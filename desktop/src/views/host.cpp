@@ -1,6 +1,5 @@
 // views/host.cpp — Remote collaboration host page unified into one flex::Layout tree.
 #include "views/host/internal.hpp"
-#include "i18n.hpp"
 
 #include <algorithm>
 
@@ -10,20 +9,6 @@ namespace {
 float gPageScroll = 0.0f;
 float gPageScrollTarget = 0.0f;
 float gPageContentH = 0.0f;
-
-upix::ui::flex::Slot buildHeader(upix::ui::flex::Container& page, ImFont* sansMed, const char* pageTitle) {
-    using namespace upix::ui;
-    const ImVec2 tsz = calcText(sansMed, geist::type::PAGE_TITLE, pageTitle);
-    return page.slot(flex::Grow(1.0f), flex::Fixed(tsz.y));
-}
-
-void drawHeader(ImDrawList* dl, const upix::ui::flex::Layout& fx, upix::ui::flex::Slot titleSlot,
-                ImFont* sansMed, const char* pageTitle) {
-    using namespace upix::ui;
-    const auto& t = geist::tokens();
-    const flex::Rect tr = fx.rect(titleSlot);
-    ellipsisText(dl, sansMed, geist::type::PAGE_TITLE, tr.p0(), tr.w, t.ink, pageTitle);
-}
 
 } // namespace
 
@@ -48,7 +33,6 @@ void renderRemotePage(ImDrawList* dl, ImVec2 winSize, UiViewState& ui,
     const float colX = snapPx(paneX + (paneW - colW) * 0.5f);
     const float rowOutset = std::min(10.0f, (colX - paneX) * 0.5f);
 
-    const char* pageTitle = upix::i18n::tr(upix::i18n::Key::HostTitle);
     const float pageScrollUsed = gPageScroll;
 
     static flex::Context pageCtx;
@@ -59,7 +43,6 @@ void renderRemotePage(ImDrawList* dl, ImVec2 winSize, UiViewState& ui,
         .height = flex::Auto(),
     });
 
-    const flex::Slot hdrSlot = buildHeader(page, sansMed, pageTitle);
     const host_detail::HeroSlots heroSlots =
         host_detail::buildHeroCard(page, colW, snap, sansMed, sans, mono);
     const host_detail::TrustedSlots trustedSlots =
@@ -71,8 +54,6 @@ void renderRemotePage(ImDrawList* dl, ImVec2 winSize, UiViewState& ui,
         pageFx.solveWidth(ImVec2(colX, paneY + host_detail::kPagePad - pageScrollUsed), colW);
 
     dl->PushClipRect(ImVec2(paneX, paneY), winSize, true);
-
-    drawHeader(dl, pageFx, hdrSlot, sansMed, pageTitle);
 
     ImVec2 ipTrig0{};
     ImVec2 ipTrig1{};

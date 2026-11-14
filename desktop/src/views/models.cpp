@@ -124,24 +124,11 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     gScrollTarget = std::clamp(gScrollTarget, 0.0f, maxScroll);
     gScroll = std::clamp(motion::smoothScroll(ImGui::GetID("models.scroll"), gScrollTarget), 0.0f, maxScroll);
 
-    // Prepare catalog summary, filter tabs, banner state, and grouped models before unified flex solve.
-    std::unordered_set<std::string> catalogNames;
-    double totalInstalledMB = 0.0;
-    for (const auto& m : snap.installed) {
-        catalogNames.insert(m.name);
-        totalInstalledMB += parseSizeMB(m.size);
-    }
-    for (const auto& m : snap.remote) {
-        catalogNames.insert(m.name);
-    }
-    const std::string subText = upix::i18n::fmt(
-        upix::i18n::Key::ModelsSummaryFmt,
-        snap.installed.size(), catalogNames.size(), formatTotalMB(totalInstalledMB));
+    // Prepare filter tabs, banner state, and grouped models before unified flex solve.
 
     using upix::i18n::Key;
     using upix::i18n::tr;
     const ImVec2 titleSz = calcText(sansMed, geist::type::PAGE_TITLE, tr(Key::ModelsTitle));
-    const ImVec2 subSz = calcText(mono, geist::type::MONO, subText.c_str());
     const float hdrBtnH = std::max(34.0f, std::ceil(calcText(sansMed, geist::type::BODY, tr(Key::ModelsImport)).y) + 14.0f);
     const float importW = std::ceil(calcText(sansMed, geist::type::BODY, tr(Key::ModelsImport)).x) + 22.0f;
     const float mirrorW = std::ceil(calcText(sansMed, geist::type::BODY, tr(Key::ModelsMirror)).x) + 20.0f;
@@ -163,10 +150,6 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     }
     const float sourceSegW = std::max(48.0f, std::ceil(maxSrcLblW + 24.0f)) * 3.0f + ctl::geom::SEG_PAD * 2.0f;
     const ImVec2 srcLblSz = calcText(sansMed, geist::type::BODY_SMALL, tr(Key::ModelsSourceLabel));
-    const char* srcHint = tr((sourceIdx == 0) ? Key::ModelsSourceHintHfMirror
-                             : (sourceIdx == 1) ? Key::ModelsSourceHintHf
-                                                : Key::ModelsSourceHintGh);
-    const ImVec2 srcHintSz = calcText(sans, geist::type::BODY_SMALL, srcHint);
     const bool mirrorCompact = (colW < sourceSegW + srcLblSz.x + 220.0f);
 
     const char* kTabLabels[6] = {
@@ -252,7 +235,6 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
         .width = flex::Flex(260.0f, 1.0f, 1.0f).min(200.0f),
     });
     const auto titleSlot = titles.slot(flex::Grow(1.0f), flex::Fixed(titleSz.y));
-    const auto subSlot = titles.slot(flex::Grow(1.0f), flex::Fixed(subSz.y));
 
     auto actions = hdr.row({.gap = geist::space::SM, .align = flex::Align::Center, .wrap = flex::Wrap::Wrap});
     const auto impSlot = actions.slot(flex::Fixed(importW), flex::Fixed(hdrBtnH));
@@ -276,7 +258,6 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
         .width = mirrorCompact ? flex::Fixed(std::max(120.0f, colW - 28.0f)) : flex::Grow(1.0f, 120.0f).min(120.0f),
     });
     const auto mirTitleSlot = mirrorTextCol.slot(flex::Grow(1.0f), flex::Fixed(srcLblSz.y));
-    const auto mirHintSlot = mirrorTextCol.slot(flex::Grow(1.0f), flex::Fixed(srcHintSz.y));
     const auto mirSegSlot = mirrorBar.slot(
         flex::Fixed(std::min(sourceSegW, std::max(180.0f, colW - 28.0f))),
         flex::Fixed(ctl::geom::SEG_H_COMPACT),
@@ -355,7 +336,6 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     // Draw Page Header
     drawText(cdl, sansMed, geist::type::PAGE_TITLE, pageFx.p0(titleSlot), t.ink, tr(Key::ModelsTitle));
-    ellipsisText(cdl, mono, geist::type::MONO, pageFx.p0(subSlot), pageFx.rect(subSlot).w, t.mute, subText.c_str());
 
     if (ctl::secondaryButton(cdl, ImGui::GetID("models.import"), tr(Key::ModelsImport), sansMed,
                              pageFx.p0(impSlot), pageFx.p1(impSlot), nullptr, true, false)) {
@@ -382,9 +362,7 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
         const flex::Rect mRect = mirrorBar.rect();
         ctl::flatSection(cdl, mRect.p0(), mRect.p1(), geist::radius::MD, t.surface, t.outline);
         const flex::Rect mtR = pageFx.rect(mirTitleSlot);
-        const flex::Rect mhR = pageFx.rect(mirHintSlot);
         ellipsisTextCentered(cdl, sansMed, geist::type::BODY_SMALL, mtR.x, mtR.y, mtR.bottom(), mtR.w, t.ink, tr(Key::ModelsSourceLabel));
-        ellipsisTextCentered(cdl, sans, geist::type::BODY_SMALL, mhR.x, mhR.y, mhR.bottom(), mhR.w, t.mute, srcHint);
         const flex::Rect segR = pageFx.rect(mirSegSlot);
         if (ctl::segmented(cdl, ImGui::GetID("models.source"), segR.p0(), segR.size(),
                            kSourceLabels, 3, sourceIdx, sans, geist::type::LABEL, false, true)) {

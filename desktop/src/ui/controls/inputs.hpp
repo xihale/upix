@@ -143,6 +143,110 @@ inline bool segmentedLocked(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
     return segmented(dl, id, pos, size, labels, count, current, font, fontPx, true, compact);
 }
 
+// ---------------------------------------------------------------------------
+// Select (dropdown): 34px recessed trigger with a leading label and trailing
+// chevron, opening a floating option list on the foreground popup layer.
+// Keeps the settings grid on one 180px control column while hiding long option
+// sets (4-5 entries) that would bloat a segmented control. Returns true when
+// `current` changes. Supports mouse and keyboard (Enter/Space opens, arrows
+// move, Enter picks, Esc closes).
+// ---------------------------------------------------------------------------
+inline bool selectField(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
+                        const char* const* labels, int count, int& current, ImFont* font,
+                        bool enabled = true, float fontPx = geist::type::BODY_SMALL) {
+    if (!labels || count <= 0 || size.x <= 1.0f) return false;
+    if (current < 0) current = 0;
+    if (current >= count) current = count - 1;
+    pos = snapPt(pos);
+    const auto& t = geist::tokens();
+    const bool dark = geist::mode() == geist::Mode::Dark;
+    const float h = (size.y > 1.0f) ? size.y : 34.0f;
+    const ImVec2 p1 = snapPt(pos.x + size.x, pos.y + h);
+
+    const detail::Hit hHit = detail::hit(id, pos, p1, enabled);
+    const float hovT = motion::hoverFactor(detail::salt(id, 5), enabled && hHit.hovered);
+    const ImU32 fg = enabled ? t.ink : t.faint;
+    const char* label = labels[std::clamp(current, 0, count - 1)];
+    if (!label) label = "";
+
+    if (dl) {
+        ImU32 fill = dark ? t.recessed : t.container;
+        if (enabled && hovT > 0.01f) {
+            fill = motion::mix(fill, dark ? t.high : t.high, hovT * 0.6f);
+        }
+        dl->AddRectFilled(pos, p1, fill, geist::radius::MD);
+        if (!dark) dl->AddRect(pos, p1, t.outline, geist::radius::MD, 0, hairlinePx());
+
+        const float padX = 12.0f;
+        const float textW = std::max(8.0f, (p1.x - padX) - (pos.x + padX) - 14.0f);
+        ellipsisTextCentered(dl, font, fontPx, pos.x + padX, pos.y, p1.y, textW, fg, label);
+        drawIcon(dl, "chevron-down", ImVec2(p1.x - 11.0f, pos.y + h * 0.5f), 12.0f,
+                 enabled ? t.mute : t.faint, 1.5f);
+        detail::focusRing(dl, pos, p1, geist::radius::MD, hHit.focused);
+    }
+
+    bool changed = false;
+    const bool activate = enabled && (hHit.clicked ||
+        (hHit.focused && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_Space))));
+
+    ImGui::PushID(static_cast<int>(id & 0x7fffffff));
+    if (activate) ImGui::OpenPopup("##select");
+
+    const float rowH = 34.0f;
+    const float pad = 4.0f;
+    const float menuW = size.x;
+    const float menuH = pad * 2.0f + rowH * static_cast<float>(count);
+    const ImVec2 disp = ImGui::GetIO().DisplaySize;
+    ImVec2 mp(pos.x, p1.y + 6.0f);
+    if (mp.y + menuH > disp.y - 8.0f) mp.y = pos.y - 6.0f - menuH;
+    if (mp.y < 8.0f) mp.y = 8.0f;
+    if (mp.x + menuW > disp.x - 8.0f) mp.x = std::max(8.0f, disp.x - menuW - 8.0f);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8.0f);
+    ImGui::SetNextWindowPos(snapPt(mp));
+    ImGui::SetNextWindowSize(ImVec2(menuW, menuH));
+    if (ImGui::BeginPopup("##select", ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
+                                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImDrawList* pdl = ImGui::GetWindowDrawList();
+        const ImVec2 w0 = ImGui::GetWindowPos();
+        const ImVec2 w1 = ImVec2(w0.x + menuW, w0.y + menuH);
+        pdl->AddRectFilled(w0, w1, dark ? t.highest : t.surface, 8.0f);
+        pdl->AddRect(w0, w1, dark ? t.outlineStrong : t.outline, 8.0f, 0, hairlinePx());
+
+        for (int i = 0; i < count; ++i) {
+            const ImVec2 r0 = snapPt(w0.x + pad, w0.y + pad + rowH * static_cast<float>(i));
+            const ImVec2 r1 = snapPt(r0.x + (menuW - pad * 2.0f), r0.y + rowH);
+            const detail::Hit rh = detail::hit(detail::salt(id, 100 + i), r0, r1, true);
+            const bool on = (i == current);
+            const float rhov = motion::hoverFactor(detail::salt(id, 200 + i), rh.hovered);
+            if (on && pdl) pdl->AddRectFilled(r0, r1, t.accentBg, geist::radius::MD);
+            if (!on && rhov > 0.01f) hoverWashAlpha(pdl, r0, r1, geist::radius::MD, rhov, 0.06f);
+
+            const char* opt = labels[i] ? labels[i] : "";
+            const ImU32 optFg = on ? t.ink : motion::mix(t.body, t.ink, rhov);
+            ellipsisTextCentered(pdl, font, fontPx, r0.x + 10.0f, r0.y, r1.y,
+                                 std::max(8.0f, (r1.x - 10.0f) - (r0.x + 10.0f) - 16.0f), optFg, opt);
+            if (on) {
+                drawIcon(pdl, "check", ImVec2(r1.x - 12.0f, (r0.y + r1.y) * 0.5f), 12.0f, t.accent, 1.8f);
+            }
+            if (rh.clicked) {
+                if (i != current) {
+                    current = i;
+                    changed = true;
+                }
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(3);
+    ImGui::PopID();
+    return changed;
+}
+
 // Underline tabs (.seg-tabs): shared bottom 1px t.outline rule across full row
 // width, active tab has 2px t.ink bottom indicator + t.ink text, inactive t.mute
 // -> t.ink on hover. Returns true when `current` changes.
@@ -369,7 +473,7 @@ inline bool sliderRow(ImDrawList* dl, ImGuiID id, const char* label, ImFont* san
 // (deactivate); in-range edits write through immediately. Returns true when
 // `value` changes.
 inline bool qualityField(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int minVal, int maxVal,
-                         ImFont* font) {
+                         ImFont* font, bool enabled = true) {
     pos = snapPt(pos);
     constexpr float kBoxW = 56.0f;
     constexpr float kBoxH = 26.0f;
@@ -386,7 +490,7 @@ inline bool qualityField(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int
 
     const auto& t = geist::tokens();
     if (dl) {
-        dl->AddRectFilled(box.p0(), box.p1(), t.recessed, 5.0f);
+        dl->AddRectFilled(box.p0(), box.p1(), enabled ? t.recessed : t.container, 5.0f);
     }
 
     struct Buf {
@@ -402,6 +506,14 @@ inline bool qualityField(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int
         std::snprintf(b.text, sizeof(b.text), "%d", value);
         b.synced = value;
         b.init = true;
+    }
+
+    if (!enabled) {
+        b.wasActive = false;
+        if (dl) {
+            drawTextCentered(dl, font, geist::type::MONO, box.p0(), box.p1(), t.faint, b.text);
+        }
+        return false;
     }
 
     const bool drewNative = b.wasActive;
@@ -520,8 +632,9 @@ inline bool toggle(ImDrawList* dl, ImGuiID id, ImVec2 pos, bool& checked, bool e
 }
 
 // Aliases matching DESIGN / blueprint names.
-inline bool qualityInput(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int minVal, int maxVal, ImFont* font) {
-    return qualityField(dl, id, pos, value, minVal, maxVal, font);
+inline bool qualityInput(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int minVal, int maxVal,
+                         ImFont* font, bool enabled = true) {
+    return qualityField(dl, id, pos, value, minVal, maxVal, font, enabled);
 }
 
 inline bool toggleSwitch(ImDrawList* dl, ImGuiID id, ImVec2 pos, bool& checked, bool enabled = true) {

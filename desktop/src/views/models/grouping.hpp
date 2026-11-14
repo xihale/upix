@@ -88,13 +88,6 @@ inline double parseSizeMB(const std::string& s) {
     return val;
 }
 
-inline std::string formatTotalMB(double mb) {
-    if (mb <= 0.005) return "0 MB";
-    if (mb >= 1024.0) return std::format("{:.2f} GB", mb / 1024.0);
-    if (mb >= 100.0) return std::format("{:.0f} MB", mb);
-    return std::format("{:.1f} MB", mb);
-}
-
 inline std::string_view stripFamilyPrefixForDisplay(const std::string& familyTitle,
                                                     const upix::gui::ModelItem& m) {
     using upix::i18n::Key;

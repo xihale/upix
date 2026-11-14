@@ -57,15 +57,16 @@ enum class Key {
     ScenePhotoRestore,
 
     // Settings
-    SettingsTitle,
     SettingsSecEngine,
     SettingsComputeDevice,
+    SettingsComputeDesc,
     SettingsTileSize,
     SettingsDaemonTitle,
     SettingsDaemonStarting,
     SettingsDaemonReady,
     SettingsDaemonReadyPid,
     SettingsDaemonOff,
+    SettingsDaemonDesc,
     SettingsIdleTime,
     SettingsIdle5m,
     SettingsIdle15m,
@@ -74,6 +75,8 @@ enum class Key {
     SettingsSecEncoding,
     SettingsDefaultFmt,
     SettingsDefaultQuality,
+    SettingsQualityLossyOnly,
+    SettingsQualityLossless,
     SettingsChroma,
     SettingsEncodeSpeed,
     SettingsSpeedFine,
@@ -81,6 +84,7 @@ enum class Key {
     SettingsSpeedFast,
     SettingsRecursive,
     SettingsForce,
+    SettingsForceDesc,
     SettingsSecAppearance,
     SettingsLanguage,
     SettingsLangAuto,
@@ -95,14 +99,10 @@ enum class Key {
 
     // Models
     ModelsTitle,
-    ModelsSummaryFmt,
     ModelsImport,
     ModelsMirror,
     ModelsRefresh,
     ModelsSourceLabel,
-    ModelsSourceHintHfMirror,
-    ModelsSourceHintHf,
-    ModelsSourceHintGh,
     ModelsSearchHint,
     ModelsClearFilters,
     ModelsDownloadingBanner,
@@ -160,7 +160,6 @@ enum class Key {
     InspectorCtaStart,
 
     // Host / Remote
-    HostTitle,
     HostFingerprint,
     HostAddress,
     HostPort,

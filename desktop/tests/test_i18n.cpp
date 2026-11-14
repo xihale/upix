@@ -180,13 +180,11 @@ int main() {
     CHECK(preference() == LangPref::En);
     CHECK(current_locale() == Locale::En);
     CHECK(std::string_view(tr(Key::TabSettings)) == "Settings");
-    CHECK(fmt(Key::ModelsSummaryFmt, 3, 12, "HF-Mirror") == "Cached 3 / 12 · HF-Mirror");
 
     set_preference("zh-CN");
     CHECK(preference() == LangPref::ZhCn);
     CHECK(current_locale() == Locale::ZhCn);
     CHECK(std::string_view(tr(Key::TabSettings)) == "设置");
-    CHECK(fmt(Key::ModelsSummaryFmt, 3, 12, "HF-Mirror") == "已缓存 3 / 12 · HF-Mirror");
 
     set_preference("auto");
     CHECK(preference() == LangPref::Auto);

@@ -330,6 +330,13 @@ inline void drawIcon(ImDrawList* dl, const char* kind, ImVec2 center, float size
         ImVec2 a[3] = {pt(7, 9), pt(12, 4), pt(17, 9)};
         dl->AddPolyline(a, 3, col, ImDrawFlags_None, stroke);
         dl->AddLine(pt(4, 18), pt(20, 18), col, stroke);
+    } else if (std::strcmp(kind, "export") == 0 || std::strcmp(kind, "share") == 0) {
+        // Arrow rising out of an open tray — the standard "export" glyph.
+        ImVec2 tray[4] = {pt(4, 13), pt(4, 20), pt(20, 20), pt(20, 13)};
+        dl->AddPolyline(tray, 4, col, ImDrawFlags_None, stroke);
+        dl->AddLine(pt(12, 15), pt(12, 3), col, stroke);
+        ImVec2 a[3] = {pt(7, 8), pt(12, 3), pt(17, 8)};
+        dl->AddPolyline(a, 3, col, ImDrawFlags_None, stroke);
     } else if (std::strcmp(kind, "info") == 0) {
         dl->AddCircle(pt(12, 12), 9.0f * unit, col, 24, stroke);
         dl->AddCircleFilled(pt(12, 8.2f), std::max(0.9f, 1.0f * unit), col);

@@ -69,15 +69,16 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::ScenePhotoRestore, "Photo Restore", "照片修复"},
 
     // Settings
-    {Key::SettingsTitle, "Settings", "设置"},
     {Key::SettingsSecEngine, "Inference Engine", "推理引擎"},
     {Key::SettingsComputeDevice, "Compute Device", "计算设备"},
+    {Key::SettingsComputeDesc, "GPU is faster, CPU is steadier", "GPU 更快，CPU 更稳"},
     {Key::SettingsTileSize, "Tile Size", "分块尺寸"},
     {Key::SettingsDaemonTitle, "Resident Engine", "常驻热引擎"},
     {Key::SettingsDaemonStarting, "Starting…", "正在启动…"},
     {Key::SettingsDaemonReady, "Ready", "已就绪"},
     {Key::SettingsDaemonReadyPid, "Ready · PID {}", "已就绪 · PID {}"},
     {Key::SettingsDaemonOff, "Off", "未开启"},
+    {Key::SettingsDaemonDesc, "Keeps the model warm for faster repeat upscales", "后台保活模型，加速连续超分"},
     {Key::SettingsIdleTime, "Idle Timeout", "常驻时间"},
     {Key::SettingsIdle5m, "5 min", "5分钟"},
     {Key::SettingsIdle15m, "15 min", "15分钟"},
@@ -86,6 +87,8 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::SettingsSecEncoding, "Default Encoding & Batch", "默认编码与批处理"},
     {Key::SettingsDefaultFmt, "Default Format", "默认输出格式"},
     {Key::SettingsDefaultQuality, "Default Quality", "默认质量"},
+    {Key::SettingsQualityLossyOnly, "Applies to lossy formats only", "仅对有损格式生效"},
+    {Key::SettingsQualityLossless, "PNG is lossless — quality is unused", "PNG 为无损格式，质量不生效"},
     {Key::SettingsChroma, "Chroma Subsampling", "色度抽样"},
     {Key::SettingsEncodeSpeed, "Encoding Speed", "编码速度"},
     {Key::SettingsSpeedFine, "Best", "精细"},
@@ -93,6 +96,7 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::SettingsSpeedFast, "Fast", "快速"},
     {Key::SettingsRecursive, "Include Subfolders", "文件夹包含子目录"},
     {Key::SettingsForce, "Force Re-run (Ignore Marker)", "忽略超分标记强制重跑"},
+    {Key::SettingsForceDesc, "Re-process images that already carry the upscale marker", "重新处理已带超分标记的图片"},
     {Key::SettingsSecAppearance, "Appearance & Behavior", "交互与外观"},
     {Key::SettingsLanguage, "Language", "界面语言"},
     {Key::SettingsLangAuto, "Follow System", "跟随系统"},
@@ -107,14 +111,10 @@ constexpr std::array<Entry, key_count()> kEntries = {{
 
     // Models
     {Key::ModelsTitle, "Models", "模型库"},
-    {Key::ModelsSummaryFmt, "Cached {} / {} · {}", "已缓存 {} / {} · {}"},
     {Key::ModelsImport, "Import", "导入模型"},
     {Key::ModelsMirror, "Mirror", "镜像源"},
     {Key::ModelsRefresh, "Refresh", "刷新列表"},
     {Key::ModelsSourceLabel, "Source", "下载源"},
-    {Key::ModelsSourceHintHfMirror, "Prefer HF-Mirror, fallback to Hugging Face · GitHub", "优先 HF-Mirror，失败自动回退 Hugging Face · GitHub"},
-    {Key::ModelsSourceHintHf, "Prefer Hugging Face, fallback to GitHub", "优先 Hugging Face，失败自动回退 GitHub"},
-    {Key::ModelsSourceHintGh, "Prefer GitHub, fallback to Hugging Face", "优先 GitHub，失败自动回退 Hugging Face"},
     {Key::ModelsSearchHint, "Search models...", "搜索模型..."},
     {Key::ModelsClearFilters, "Clear Filters", "清除筛选"},
     {Key::ModelsDownloadingBanner, "Downloading {}", "正在下载 {}"},
@@ -172,7 +172,6 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::InspectorCtaStart, "Start Upscale", "开始超分"},
 
     // Host / Remote
-    {Key::HostTitle, "Remote Collaboration", "远程协同"},
     {Key::HostFingerprint, "Fingerprint", "指纹"},
     {Key::HostAddress, "Address", "地址"},
     {Key::HostPort, "Port", "端口"},
