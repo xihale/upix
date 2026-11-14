@@ -448,6 +448,255 @@ int main() {
         ImGui::DestroyContext(hitCtx);
     }
 
+    // 10. Text-entry controls request the I-beam cursor while hovered; a
+    //     disabled quality field asks for no cursor at all. Both host
+    //     ImGui::InputText inside the probe window (same headless shape as 9).
+    {
+        ImGuiContext* textCtx = ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(320.0f, 240.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        io.Fonts->AddFontDefault();
+        io.Fonts->Build();
+
+        // Two frames: the first one establishes the window rect for hover.
+        auto probeCursor = [&](ImVec2 mouse, auto&& draw) {
+            io.MousePos = mouse;
+            ImGuiMouseCursor cursor = ImGuiMouseCursor_Arrow;
+            for (int i = 0; i < 2; ++i) {
+                ImGui::NewFrame();
+                ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+                ImGui::SetNextWindowSize(ImVec2(320.0f, 240.0f));
+                ImGui::Begin("text", nullptr,
+                             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar |
+                                 ImGuiWindowFlags_NoResize);
+                draw();
+                cursor = ImGui::GetMouseCursor();
+                ImGui::End();
+                ImGui::EndFrame();
+            }
+            return cursor;
+        };
+
+        int fieldValue = 42;
+        // qualityField is a 56x26 box at pos; its InputText fills x 18..58.
+        const ImGuiMouseCursor fieldCursor = probeCursor(ImVec2(20.0f, 20.0f), [&] {
+            ctl::qualityField(nullptr, 9101, ImVec2(10.0f, 10.0f), fieldValue, 0, 100,
+                              nullptr, true);
+        });
+        CHECK(fieldCursor == ImGuiMouseCursor_TextInput);
+
+        const ImGuiMouseCursor fieldDisabledCursor = probeCursor(ImVec2(20.0f, 20.0f), [&] {
+            ctl::qualityField(nullptr, 9102, ImVec2(10.0f, 10.0f), fieldValue, 0, 100,
+                              nullptr, false);
+        });
+        CHECK(fieldDisabledCursor == ImGuiMouseCursor_Arrow);
+
+        char searchBuf[32] = {};
+        // searchBox: 200x34 at (10,60); the input slot starts after the icon.
+        const ImGuiMouseCursor searchCursor = probeCursor(ImVec2(80.0f, 76.0f), [&] {
+            ctl::searchBox(nullptr, 9103, ImVec2(10.0f, 60.0f), 200.0f, 34.0f, searchBuf,
+                           sizeof(searchBuf), "Search", nullptr, false);
+        });
+        CHECK(searchCursor == ImGuiMouseCursor_TextInput);
+
+        ImGui::DestroyContext(textCtx);
+    }
+
+    // 11. modalDismiss is a pure query: Esc only when opted in, outside clicks
+    //     only when opted in and outside the optional trigger rect, and a
+    //     release-flavored dialog never dismisses on the press frame.
+    {
+        ImGuiContext* dismissCtx = ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(320.0f, 240.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        io.MousePos = ImVec2(20.0f, 20.0f);
+        io.Fonts->AddFontDefault();
+        io.Fonts->Build();
+
+        const ImVec2 dlg0(100.0f, 100.0f);
+        const ImVec2 dlg1(200.0f, 200.0f);
+        const ImVec2 outside(20.0f, 20.0f);
+        const ImVec2 inside(150.0f, 150.0f);
+
+        // One frame, with the query evaluated before EndFrame so queued input
+        // events (button down, key down) are visible on that same frame.
+        auto runFrame = [&](auto&& query) {
+            ImGui::NewFrame();
+            const bool dismissed = query();
+            ImGui::EndFrame();
+            return dismissed;
+        };
+        auto idleFrame = [&] { return runFrame([] { return false; }); };
+
+        // (a) Esc dismisses only when onEscape is set.
+        idleFrame();
+        io.AddKeyEvent(ImGuiKey_Escape, true);
+        CHECK(runFrame([&] {
+            return ctl::modalDismiss(1101, dlg0, dlg1, {.onEscape = true});
+        }));
+        io.AddKeyEvent(ImGuiKey_Escape, false);
+        idleFrame();
+
+        io.AddKeyEvent(ImGuiKey_Escape, true);
+        CHECK(!runFrame([&] {
+            return ctl::modalDismiss(1102, dlg0, dlg1, {.onEscape = false});
+        }));
+        io.AddKeyEvent(ImGuiKey_Escape, false);
+        idleFrame();
+
+        // (b) A left click outside dismisses only when onClickOutside is set.
+        io.MousePos = outside;
+        idleFrame();
+        io.AddMouseButtonEvent(0, true);
+        CHECK(runFrame([&] {
+            return ctl::modalDismiss(1103, dlg0, dlg1, {.onClickOutside = true});
+        }));
+        io.AddMouseButtonEvent(0, false);
+        idleFrame();
+
+        io.AddMouseButtonEvent(0, true);
+        CHECK(!runFrame([&] {
+            return ctl::modalDismiss(1104, dlg0, dlg1, {.onClickOutside = false});
+        }));
+        io.AddMouseButtonEvent(0, false);
+        idleFrame();
+
+        // (c) The same click is ignored inside the dialog rect.
+        io.MousePos = inside;
+        idleFrame();
+        io.AddMouseButtonEvent(0, true);
+        CHECK(!runFrame([&] {
+            return ctl::modalDismiss(1105, dlg0, dlg1, {.onClickOutside = true});
+        }));
+        io.AddMouseButtonEvent(0, false);
+        CHECK(!runFrame([&] {
+            return ctl::modalDismiss(1105, dlg0, dlg1, {.onReleaseOutside = true});
+        }));
+
+        // (d) A trigger rect covering the pointer protects the outside click.
+        io.MousePos = outside;
+        idleFrame();
+        io.AddMouseButtonEvent(0, true);
+        CHECK(!runFrame([&] {
+            return ctl::modalDismiss(1106, dlg0, dlg1,
+                                     {.onClickOutside = true, .exclude0 = ImVec2(10.0f, 10.0f),
+                                      .exclude1 = ImVec2(30.0f, 30.0f)});
+        }));
+        io.AddMouseButtonEvent(0, false);
+        idleFrame();
+
+        // (e) Release flavor: the press frame stays, the outside release closes.
+        io.AddMouseButtonEvent(0, true);
+        CHECK(!runFrame([&] {
+            return ctl::modalDismiss(1107, dlg0, dlg1, {.onReleaseOutside = true});
+        }));
+        io.AddMouseButtonEvent(0, false);
+        CHECK(runFrame([&] {
+            return ctl::modalDismiss(1107, dlg0, dlg1, {.onReleaseOutside = true});
+        }));
+
+        // Without onReleaseOutside the matching release stays open.
+        io.AddMouseButtonEvent(0, true);
+        idleFrame();
+        io.AddMouseButtonEvent(0, false);
+        CHECK(!runFrame([&] {
+            return ctl::modalDismiss(1108, dlg0, dlg1, {.onReleaseOutside = false});
+        }));
+
+        ImGui::DestroyContext(dismissCtx);
+    }
+
+    // 12. scrollThumb drag contract: an off-thumb press jumps the thumb under
+    //     the pointer, a held drag follows it, a release ends the drag, and
+    //     scroll/scrollTarget clamp to [0, contentH - paneH].
+    {
+        ImGuiContext* scrollCtx = ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(400.0f, 320.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        io.MousePos = ImVec2(314.0f, 120.0f);
+        io.Fonts->AddFontDefault();
+        io.Fonts->Build();
+
+        const ImVec2 paneMin(0.0f, 0.0f);
+        const ImVec2 paneMax(320.0f, 240.0f);
+        const float contentH = 2000.0f;
+        const float maxScroll = contentH - (paneMax.y - paneMin.y);
+        // Mirror the header: 6px track inset, thumb = max(28, track * paneH/contentH),
+        // and the drag fraction denominator is trackH - thumbH.
+        const float trackY0 = paneMin.y + 6.0f;
+        const float trackH = (paneMax.y - 6.0f) - trackY0;
+        const float thumbH = std::min(trackH, std::max(28.0f, trackH * (paneMax.y - paneMin.y) / contentH));
+        const float span = trackH - thumbH;
+
+        float scroll = 0.0f;
+        float scrollTarget = 0.0f;
+
+        auto runFrame = [&](auto&& draw) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+            ImGui::SetNextWindowSize(ImVec2(400.0f, 300.0f));
+            ImGui::Begin("scroll", nullptr,
+                         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar |
+                             ImGuiWindowFlags_NoResize);
+            draw();
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+        auto drawThumb = [&] {
+            ctl::scrollThumb(ImGui::GetWindowDrawList(), 1201, paneMin, paneMax, scroll,
+                             scrollTarget, contentH);
+        };
+
+        // Off-thumb press: the header centers the thumb under the pointer, so
+        // scroll lands where the pointer's thumb-center line falls on the track.
+        runFrame(drawThumb);
+        CHECK(near(scroll, 0.0f) && near(scrollTarget, 0.0f));
+        io.MousePos = ImVec2(314.0f, 120.0f);
+        runFrame(drawThumb); // hover frame
+        io.AddMouseButtonEvent(0, true);
+        runFrame(drawThumb);
+        const float jumpExpected = (120.0f - thumbH * 0.5f - trackY0) / span * maxScroll;
+        CHECK(near(scroll, jumpExpected));
+        CHECK(near(scrollTarget, jumpExpected));
+        CHECK(scroll == scrollTarget);
+
+        // Held drag: moving down recomputes from the same grab offset.
+        io.MousePos = ImVec2(314.0f, 200.0f);
+        runFrame(drawThumb);
+        const float dragExpected = (200.0f - thumbH * 0.5f - trackY0) / span * maxScroll;
+        CHECK(near(scroll, dragExpected));
+        CHECK(near(scrollTarget, dragExpected));
+        CHECK(scroll == scrollTarget);
+
+        // Release: the following move alone must not change scroll.
+        io.AddMouseButtonEvent(0, false);
+        runFrame(drawThumb);
+        const float releasedAt = scroll;
+        io.MousePos = ImVec2(314.0f, 40.0f);
+        runFrame(drawThumb);
+        CHECK(scroll == releasedAt);
+        CHECK(scrollTarget == releasedAt);
+
+        // Drag past both track ends clamps to [0, maxScroll].
+        io.MousePos = ImVec2(314.0f, 120.0f);
+        runFrame(drawThumb); // hover frame
+        io.AddMouseButtonEvent(0, true);
+        runFrame(drawThumb); // press frame
+        io.MousePos = ImVec2(314.0f, -100.0f);
+        runFrame(drawThumb);
+        CHECK(scroll == 0.0f && scrollTarget == 0.0f);
+        io.MousePos = ImVec2(314.0f, 400.0f);
+        runFrame(drawThumb);
+        CHECK(near(scroll, maxScroll) && near(scrollTarget, maxScroll));
+        io.AddMouseButtonEvent(0, false);
+        runFrame(drawThumb);
+
+        ImGui::DestroyContext(scrollCtx);
+    }
+
     std::printf("test_gui_math_and_motion: PASS\n");
     return 0;
 }
