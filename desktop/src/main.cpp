@@ -99,7 +99,7 @@ static float fontNominalSizeScale(const char* path, uint32_t fontNo) {
         if (f.gcount() != (std::streamsize)sizeof(rec)) return 1.0f;
         const uint32_t tag = rd32(rec);
         if (tag == 0x68656164u) headOff = rd32(rec + 8);      // 'head'
-        else if (tag == 0x68686165u) hheaOff = rd32(rec + 8); // 'hhea'
+        else if (tag == 0x68686561u) hheaOff = rd32(rec + 8); // 'hhea'
     }
     if (headOff == 0 || hheaOff == 0) return 1.0f;
     uint8_t head[20];

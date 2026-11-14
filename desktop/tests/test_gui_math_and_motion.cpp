@@ -84,13 +84,13 @@ int main() {
     CHECK(geist::tokens().checkerA != geist::tokens().checkerB);
     geist::mode() = geist::Mode::Dark;
 
-    static_assert(geist::type::PAGE_TITLE == 28.0f);
-    static_assert(geist::type::SUBHEADING == 23.0f);
-    static_assert(geist::type::BODY == 18.0f);
-    static_assert(geist::type::BODY_SMALL == 15.0f);
-    static_assert(geist::type::LABEL == 16.0f);
-    static_assert(geist::type::MONO == 15.0f);
-    static_assert(geist::type::EYEBROW == 13.0f);
+    static_assert(geist::type::PAGE_TITLE == 23.0f);
+    static_assert(geist::type::SUBHEADING == 19.0f);
+    static_assert(geist::type::BODY == 15.0f);
+    static_assert(geist::type::BODY_SMALL == 12.5f);
+    static_assert(geist::type::LABEL == 13.0f);
+    static_assert(geist::type::MONO == 12.5f);
+    static_assert(geist::type::EYEBROW == 11.0f);
     static_assert(ctl::geom::SEG_PAD == 4.0f && ctl::geom::SEG_TRACK_R == 8.0f && ctl::geom::SEG_PILL_R == 4.0f);
     static_assert(ctl::geom::SEG_H == 42.0f && ctl::geom::SEG_H_COMPACT == 38.0f && ctl::geom::TOPBAR_H == 52.0f);
     static_assert(ctl::geom::TOGGLE_W == 32.0f && ctl::geom::TOGGLE_H == 18.0f);

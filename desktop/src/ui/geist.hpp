@@ -88,15 +88,18 @@ inline constexpr float CARD = 16.0f;
 
 // Type scale (px).
 namespace type {
-inline constexpr float DISPLAY = 48.0f;
-inline constexpr float HEADING = 32.0f;
-inline constexpr float PAGE_TITLE = 28.0f;
-inline constexpr float SUBHEADING = 23.0f;
-inline constexpr float BODY = 18.0f;
-inline constexpr float BODY_SMALL = 15.0f;
-inline constexpr float LABEL = 16.0f;
-inline constexpr float MONO = 15.0f;
-inline constexpr float EYEBROW = 13.0f;
+// Nominal em pixels. Scaled to the app's tuned visual size (Latin ≈ 0.83× of
+// the raw 48/32/28/23/18/15/16/15/13 spec the loader used to render before
+// nominal-size compensation); CJK and Latin now share one scale per size.
+inline constexpr float DISPLAY = 40.0f;
+inline constexpr float HEADING = 27.0f;
+inline constexpr float PAGE_TITLE = 23.0f;
+inline constexpr float SUBHEADING = 19.0f;
+inline constexpr float BODY = 15.0f;
+inline constexpr float BODY_SMALL = 12.5f;
+inline constexpr float LABEL = 13.0f;
+inline constexpr float MONO = 12.5f;
+inline constexpr float EYEBROW = 11.0f;
 inline constexpr float TRACKING_HEADING = -0.4f;
 } // namespace type
 

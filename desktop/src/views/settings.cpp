@@ -32,7 +32,7 @@ constexpr float kCardPadTop = 14.0f;
 constexpr float kCardPadBottom = 6.0f;
 constexpr float kCtrlW = 180.0f;
 constexpr float kSelectH = 34.0f;
-constexpr float kSectionTitlePx = 18.0f;
+constexpr float kSectionTitlePx = 15.0f;
 
 float gScroll = 0.0f;
 float gScrollTarget = 0.0f;
