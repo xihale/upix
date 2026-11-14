@@ -106,6 +106,11 @@ for _, name in ipairs(host_test_targets) do
     if spec then
         target(name)
             set_kind("binary")
+            -- Test binaries are built via `xmake tests` / `xmake test` (both
+            -- build-by-name), not by a plain `xmake`: 14 binaries x (own TU
+            -- copies + full static relink) used to dominate and stall default
+            -- builds, and relink on every upix-core change.
+            set_default(false)
             if spec.deps then
                 add_deps(spec.deps)
             end

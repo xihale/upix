@@ -16,6 +16,8 @@
 
 `xmake` 自定义任务会自动将 Host 与 Android 配置隔离在 `.xmake/host` 与 `.xmake/android` 中，交叉编译则隔离在 `.xmake/cross-<plat>-<arch>`，切换目标无需重新配置。
 
+增量编译性能：裸 `xmake` 只构建核心产物（upix / upix-cli / upix-core / perf），17 个测试二进制由 `xmake tests` / `xmake test` 按需构建。Linux 宿主机构建默认通过 ccache 复用编译产物（`xmake clean -a`、切分支、切 debug/release 后的重建约数秒）；用 `xmake f --ccache=n` 关闭。
+
 ### Desktop GUI
 ```bash
 xmake gui                     # Release 编译并运行 (desktop/build/upix)

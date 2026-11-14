@@ -9,6 +9,37 @@ add_repositories("upix-local " .. os.scriptdir())
 
 add_rules("mode.debug", "mode.release")
 
+-- Compile cache: real ccache instead of xmake's built-in build cache.
+-- xmake's internal cache kept whiffing on full rebuilds (its cache key is
+-- the preprocessed text, which flips between the PCH-pragma variant and the
+-- fully-expanded variant depending on whether the .gch exists yet ->
+-- oscillating all-hit / all-miss clean rebuilds). Real ccache is stable,
+-- survives `xmake clean -a` / branch switches / mode switches, and handles
+-- GCC PCH via -include. Toggle with `xmake f --ccache=n`; auto-off when
+-- ccache is not installed.
+set_policy("build.ccache", false)
+option("compiler_cache")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Wrap host gcc/g++ with ccache")
+    on_check(function (option)
+        import("lib.detect.find_tool")
+        return find_tool("ccache") ~= nil
+    end)
+option_end()
+
+-- Linux host builds only: "ccache g++" is transparent to every flag; CI
+-- cross builds (android / mingw / macosx) keep their stock toolchains.
+-- Off switches: --compiler_cache=n, --ccache=n, or ccache not installed.
+-- Never engages when a custom toolchain (e.g. zigcc) is selected.
+if is_plat("linux") and not is_cross() and not get_config("toolchain")
+        and has_config("compiler_cache") and get_config("ccache") ~= false then
+    set_toolset("cc", "ccache gcc")
+    set_toolset("cxx", "ccache g++")
+    set_toolset("mm", "ccache gcc")
+    set_toolset("mxx", "ccache g++")
+end
+
 if is_mode("debug") and is_plat("linux", "macosx") and not is_config("toolchain", "zigcc") and not is_cross() then
     add_cxflags("-fsanitize=address")
     add_ldflags("-fsanitize=address")

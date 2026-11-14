@@ -145,10 +145,15 @@ target("upix")
         "src/views/settings.cpp"
     )
     set_targetdir("$(projectdir)/desktop/build")
+    -- std + SDL3 + imgui PCH (see src/pch.hpp): cold-build CPU of this
+    -- target measured ~10% lower; per-view TU latency drops with it.
+    set_pcxxheader("src/pch.hpp")
 
 -- Headless AppState & job lifecycle test
 target("test_app_state_jobs")
     set_kind("binary")
+    -- Built via `xmake tests` / `xmake test` (see cli/xmake.lua note).
+    set_default(false)
     add_tests("default", {rundir = "$(projectdir)"})
     add_deps("upix-core")
     add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "libdeflate",
@@ -166,6 +171,7 @@ target("test_app_state_jobs")
 -- Headless Geist math, slider magnet, DPI snap & motion spring test
 target("test_gui_math_and_motion")
     set_kind("binary")
+    set_default(false)
     add_tests("default", {rundir = "$(projectdir)"})
     add_packages("imgui")
     add_includedirs("src")
@@ -178,6 +184,7 @@ target("test_gui_math_and_motion")
 -- Headless i18n locale detection, BCP-47 normalization & translation parity test
 target("test_i18n")
     set_kind("binary")
+    set_default(false)
     add_tests("default", {rundir = "$(projectdir)"})
     add_includedirs("src")
     add_files("tests/test_i18n.cpp", "src/i18n.cpp")
