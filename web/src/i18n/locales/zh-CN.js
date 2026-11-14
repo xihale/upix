@@ -232,8 +232,6 @@ export default {
     deleteModelAria: '删除 {name}',
     retryDownloadAria: '重试下载 {name}',
     downloadAria: '下载 {name}',
-    cachedCount: '已缓存 {count} 个',
-    quotaAvailable: '可用 {size}',
     remoteUnavailLocalOnly: '远程目录不可用，仅显示本地目录',
     remoteErrorLocalOnly: '{error}，仅显示本地目录',
   },

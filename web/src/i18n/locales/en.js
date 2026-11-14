@@ -232,8 +232,6 @@ export default {
     deleteModelAria: 'Delete {name}',
     retryDownloadAria: 'Retry download {name}',
     downloadAria: 'Download {name}',
-    cachedCount: '{count} cached',
-    quotaAvailable: '{size} available',
     remoteUnavailLocalOnly: 'Remote catalog unavailable; showing local catalog only',
     remoteErrorLocalOnly: '{error}; showing local catalog only',
   },

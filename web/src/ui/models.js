@@ -1,4 +1,4 @@
-// Models view: Swiss tabular catalog with inline storage readout, collapsible
+// Models view: Swiss tabular catalog, collapsible
 // mirror bar, underline scene filters, and family-grouped index rows.
 
 import { h, reconcile, text } from './dom.js';
@@ -38,11 +38,9 @@ export function mountModels({ root, store, actions }) {
   root.classList.add('page');
   let filter = 'all';
   let query = '';
-  let quota = 0;
 
   // ── Header & actions ─────────────────────────────────────────────────────
   const pageTitle = h('h1', {}, t('models.title'));
-  const storageMeta = h('p', { class: 'page-sub mono' });
   const importInput = h('input', {
     type: 'file', multiple: true, accept: '.param,.bin,.zip', class: 'sr-only', tabindex: '-1',
     onchange: () => { if (importInput.files?.length) actions.importModels(importInput.files); importInput.value = ''; },
@@ -103,8 +101,7 @@ export function mountModels({ root, store, actions }) {
     h('header', { class: 'page-head' },
       h('div', { class: 'page-head-row' },
         h('div', { class: 'page-titles' },
-          pageTitle,
-          storageMeta),
+          pageTitle),
         h('div', { class: 'page-actions' }, importBtn, mirrorToggle, clearBtn)),
       importInput),
     mirrorPanel,
@@ -229,19 +226,9 @@ export function mountModels({ root, store, actions }) {
     reconcile(list, nodes, n => n.key, createItem, cache);
   }
 
-  async function refreshQuota() {
-    try { quota = (await navigator.storage?.estimate?.())?.quota ?? 0; } catch { quota = 0; }
-    paintStorage();
-  }
-
   function paintStorage() {
-    const { models, storageUsed } = store.get();
-    const n = models.filter(m => m.installed).length;
-    const parts = [t('models.cachedCount', { count: n })];
-    if (storageUsed) parts.push(formatBytes(storageUsed));
-    if (quota) parts.push(t('models.quotaAvailable', { size: formatBytes(quota) }));
-    text(storageMeta, parts.join(' · '));
-    clearBtn.disabled = n === 0;
+    const { models } = store.get();
+    clearBtn.disabled = models.filter(m => m.installed).length === 0;
   }
 
   store.subscribe(['locale'], () => {
@@ -261,7 +248,7 @@ export function mountModels({ root, store, actions }) {
   });
 
   store.subscribe(['models', 'downloads', 'settings', 'locale'], render);
-  store.subscribe(['models', 'storageUsed', 'locale'], paintStorage);
+  store.subscribe(['models'], paintStorage);
   store.subscribe(['remoteError', 'remoteErrorKind', 'locale'], ({ remoteError, remoteErrorKind }) => {
     remoteNote.hidden = !remoteError;
     text(remoteNote, remoteError
@@ -270,7 +257,6 @@ export function mountModels({ root, store, actions }) {
         : t('models.remoteUnavailLocalOnly'))
       : '');
   });
-  refreshQuota();
 
   // ── Drag & drop model files ──────────────────────────────────────────────
   let depth = 0;
