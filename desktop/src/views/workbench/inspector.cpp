@@ -265,15 +265,13 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
 
     const ImVec2 modNameSz = calcText(mediumFont, geist::type::BODY, mod.displayShort);
 
-    static StaticTextCache hdr1Cache, hdr2Cache, hdr3Cache, qlCache, clCache, slCache;
-    static StaticTextCache dirBtnCache, resetCache, ovTCache, bkTCache, outStaticCache;
+    static StaticTextCache hdr1Cache, hdr2Cache, qlCache, clCache, slCache;
+    static StaticTextCache resetCache, ovTCache, bkTCache, outStaticCache;
     const ImVec2 hdr1Sz = hdr1Cache.get(mediumFont, geist::type::BODY_SMALL, tr(Key::InspectorSecModel));
     const ImVec2 hdr2Sz = hdr2Cache.get(mediumFont, geist::type::BODY_SMALL, tr(Key::InspectorSecOutput));
-    const ImVec2 hdr3Sz = hdr3Cache.get(mediumFont, geist::type::BODY_SMALL, tr(Key::InspectorSecExport));
     const float hdr1RightH = modHeadRight ? calcText(mediumFont, geist::type::BODY_SMALL, modHeadRight).y : 0.0f;
     const float hdr1H = std::max({geist::type::BODY_SMALL, hdr1Sz.y, hdr1RightH});
     const float hdr2H = std::max(geist::type::BODY_SMALL, hdr2Sz.y);
-    const float hdr3H = std::max(geist::type::BODY_SMALL, hdr3Sz.y);
 
     const ImVec2 qlSz = fmtSpec.showQuality ? qlCache.get(sansFont, geist::type::BODY, tr(Key::InspectorQuality)) : ImVec2{};
     const ImVec2 clSz = fmtSpec.showChroma ? clCache.get(sansFont, geist::type::BODY, tr(Key::SettingsChroma)) : ImVec2{};
@@ -296,11 +294,8 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const float chromaSegW = calcSegW(monoFont, geist::type::BODY_SMALL, kChromaLabels, 2, 64.0f);
     const float speedSegW = calcSegW(sansFont, geist::type::BODY_SMALL, kSpeedLabels, 3, 58.0f);
 
-    const char* dirBtnLabel = hasCustom ? tr(Key::InspectorChangeDir) : tr(Key::InspectorChooseDir);
-    const ImVec2 dirBtnSz = dirBtnCache.get(sansFont, geist::type::BODY, dirBtnLabel);
-    const float dirBtnW = textBasis(dirBtnSz.x) + 20.0f;
-    const float dirBtnH = std::max(32.0f, std::ceil(dirBtnSz.y) + 8.0f);
-    const float dirBoxH = std::max(44.0f, dirBtnH + 10.0f);
+    const float resetH = 32.0f;
+    const float dirBoxH = 44.0f;
     const float resetW = (hasCustom && !dirLocked)
         ? (textBasis(resetCache.get(sansFont, geist::type::BODY, tr(Key::CommonReset)).x) + 18.0f)
         : 0.0f;
@@ -417,14 +412,13 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Slot speedSegSlot = speedRow.slot(flex::Shrink(speedSegW, 1.0f).min(144.0f),
                                                   flex::Fixed(ctl::geom::SEG_H_COMPACT));
 
-    // Section 3: 导出设置 (always expanded)
+    // Section 3: 导出 (always expanded, no header — hairline separates from 输出)
     auto sec3 = body.col({.gap = 14.0f});
     const flex::Slot accRuleSlot = sec3.slot({
         .width = flex::Auto(),
         .height = flex::Fixed(hairlinePx()),
         .margin = flex::Edges::only(0.0f, 0.0f, 0.0f, 2.0f),
     });
-    const flex::Slot hdr3Slot = sec3.slot(flex::Auto(), flex::Fixed(hdr3H));
 
     auto dirBox = sec3.row({
         .padding = flex::Edges::xy(geist::space::SM, 0.0f),
@@ -436,10 +430,9 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Slot dirPathSlot = dirBox.slot(flex::Grow(1.0f).min(28.0f), flex::Fixed(outSz.y));
     const flex::Slot dirResetSlot = dirBox.slot({
         .width = flex::Fixed(resetW),
-        .height = flex::Fixed(dirBtnH),
+        .height = flex::Fixed(resetH),
         .visible = hasCustom && !dirLocked,
     });
-    const flex::Slot dirPickSlot = dirBox.slot(flex::Fixed(dirBtnW), flex::Fixed(dirBtnH));
 
     struct SwitchSlots {
         flex::Slot tSlot, swSlot;
@@ -493,12 +486,10 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Rect speedSegR = fx.rect(speedSegSlot);
 
     const flex::Rect accRuleR = fx.rect(accRuleSlot);
-    const flex::Rect hdr3R = fx.rect(hdr3Slot);
     const flex::Rect dirBoxR = fx.rect(dirBox);
     const flex::Rect dirIconR = fx.rect(dirIconSlot);
     const flex::Rect dirPathR = fx.rect(dirPathSlot);
     const flex::Rect dirResetR = fx.rect(dirResetSlot);
-    const flex::Rect dirPickR = fx.rect(dirPickSlot);
     const flex::Rect ovTitleR = fx.rect(ovSlots.tSlot);
     const flex::Rect ovSwR = fx.rect(ovSlots.swSlot);
     const flex::Rect bkTitleR = fx.rect(bkSlots.tSlot);
@@ -646,13 +637,12 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         }
     }
 
-    // ── Section 3: 导出设置 (always expanded) ──
+    // ── Section 3: 导出 (always expanded) ──
     ctl::hairlineRule(dl, accRuleR.x, accRuleR.right(), accRuleR.y, t.outline);
-    ctl::eyebrowHeader(dl, mediumFont, hdr3R.p0(), tr(Key::InspectorSecExport));
 
     {
         const bool resetVis = fx.isVisible(dirResetSlot);
-        const float hitRight = resetVis ? (dirResetR.x - 4.0f) : (dirPickR.x - 4.0f);
+        const float hitRight = resetVis ? (dirResetR.x - 4.0f) : (dirBoxR.right() - geist::space::SM);
         const ImVec2 hitP0 = snapPt(dirBoxR.p0());
         const ImVec2 hitP1 = snapPt(std::max(hitP0.x + 8.0f, hitRight), dirBoxR.bottom());
 
@@ -672,7 +662,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         const ImU32 dirBorder = motion::mix(t.outline, t.outlineStrong, dirBorderHovT);
         dl->AddRectFilled(dirBoxR.p0(), dirBoxR.p1(), dirFill, geist::radius::MD);
         dl->AddRect(dirBoxR.p0(), dirBoxR.p1(), dirBorder, geist::radius::MD, 0, hairlinePx());
-        drawIcon(dl, "folder", dirIconR.center(), 15.0f,
+        drawIcon(dl, "export", dirIconR.center(), 15.0f,
                  dirLocked ? t.faint : motion::mix(t.mute, t.ink, dirPathHovT));
         drawTextFit(dl, outFont, outFontPx, dirPathR,
                     dirLocked ? t.faint : motion::mix(t.body, t.ink, dirPathHovT), outLabel, outSz.x);
@@ -688,11 +678,9 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
             }
             ensureVisibleOnFocus(dirResetR);
         }
-        if (ctl::secondaryButton(dl, ImGui::GetID("##pick_outdir"), dirBtnLabel, sansFont,
-                                 dirPickR.p0(), dirPickR.p1(), nullptr, !dirLocked) || dirPathClicked) {
+        if (dirPathClicked) {
             SDL_ShowOpenFolderDialog(onFileDialog, dlgOutDir, window, nullptr, false);
         }
-        ensureVisibleOnFocus(dirPickR);
     }
 
     {
