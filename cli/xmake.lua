@@ -100,6 +100,13 @@ local HOST_TEST_SPECS = {
     test_image_avif = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, avif = true, syslinks = {"dl"}},
     test_batch_paths = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_tile_band_pipeline = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- Header-only geometry contract: needs the real tile layout, so it links
+    -- upix-core (compute_tile_layout) rather than duplicating the layout loop.
+    test_band_geometry = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    test_tile_u8_gpu_route = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- Device test skeleton: needs a real Vulkan device and a model; skips loudly
+    -- (exit 0, reason printed) when either is missing.
+    test_gpu_band_pipeline = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
 }
 
 for _, name in ipairs(host_test_targets) do

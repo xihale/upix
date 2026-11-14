@@ -1,5 +1,6 @@
 #include "tile_processor.hpp"
 #include "engine.hpp"
+#include "band_geometry.hpp"
 #include "utils/logger.hpp"
 #include <cmath>
 #include <algorithm>
@@ -145,25 +146,17 @@ auto run_tiled_cpu_pipeline(
     // O(band rows × output width × (channels+1) floats) instead of the whole
     // image, while the accumulate/divide/round sequence per pixel is unchanged
     // (same tile order, same weights, same math).
-    const int band_rows = std::max(scale_factor, scale_factor * std::max(1, config.tile_size - config.overlap));
-    const int band_count = (output_height + band_rows - 1) / band_rows;
-    std::vector<int> band_last_region(band_count, -1);
-    int max_band_span = 1;
-    for (size_t i = 0; i < regions.size(); ++i) {
-        const int64_t top = static_cast<int64_t>(regions[i].y) * scale_factor;
-        const int64_t bottom = top + static_cast<int64_t>(regions[i].height) * scale_factor;
-        const int b0 = static_cast<int>(top / band_rows);
-        const int b1 = static_cast<int>((bottom - 1) / band_rows);
-        for (int b = b0; b <= b1; ++b) {
-            band_last_region[b] = static_cast<int>(i);
-        }
-        max_band_span = std::max(max_band_span, b1 - b0 + 1);
-    }
+    // Band height, band count, the per-band "last intersecting region" map and
+    // the ring size come from band_geometry.hpp, the implementation the GPU
+    // pipelines use too — so the ring invariant is unit-tested on the host.
+    const auto band_geo = band_geometry::compute(regions, scale_factor, config, output_height);
+    const int band_rows = band_geo.band_rows;
+    const int band_count = band_geo.band_count;
     // Bands complete in order and a region spans at most max_band_span
     // consecutive bands, so a ring of max_band_span + 1 slots always has a
-    // free (flushed) slot for the next band (see the flush-before-reuse proof
-    // in the band bookkeeping below).
-    const size_t band_ring_slots = static_cast<size_t>(max_band_span) + 1;
+    // free (flushed) slot for the next band (proof in band_geometry.hpp).
+    const std::vector<int>& band_last_region = band_geo.last_region;
+    const size_t band_ring_slots = band_geo.ring_slots;
     struct BandSlot {
         int band = -1;  // band index held, -1 = free (flushed or never used)
         std::vector<float> acc;
@@ -345,9 +338,10 @@ auto run_tiled_cpu_pipeline(
                     // those bands are final: normalize them into the caller's
                     // output and recycle their slots.
                     while (next_band_to_flush < band_count &&
-                           band_last_region[next_band_to_flush] <= static_cast<int>(region_idx)) {
+                           band_geometry::is_final(band_last_region, next_band_to_flush,
+                                                   static_cast<int>(region_idx))) {
                         const int b = next_band_to_flush++;
-                        BandSlot& slot = band_slots[static_cast<size_t>(b) % band_ring_slots];
+                        BandSlot& slot = band_slots[band_geometry::slot_index(b, band_ring_slots)];
                         if (slot.band != b) {
                             throw std::runtime_error("tile band flushed before its last region");
                         }
@@ -595,10 +589,14 @@ auto run_tiled_cpu_pipeline(
     // contract. On a normal run every band was already flushed in order.
     while (next_band_to_flush < band_count) {
         const int b = next_band_to_flush++;
-        BandSlot& slot = band_slots[static_cast<size_t>(b) % band_ring_slots];
+        BandSlot& slot = band_slots[band_geometry::slot_index(b, band_ring_slots)];
         const int row0 = b * band_rows;
         finalize_fn(slot.acc.data(), slot.weight.data(), row0,
                     std::min(band_rows, output_height - row0));
+        // Release like the in-loop flush does: the run is over here, but a slot
+        // left marked as held would trip the reuse guard if this tail ever runs
+        // before the stages are joined.
+        slot.band = -1;
     }
     return {};
 }
@@ -780,26 +778,74 @@ auto TileProcessor::process_image_u8(
             pipeline_config.batch_size = 2;
         }
 
+        // GPU tier: prefer the banded queue pipeline — row-band accumulators
+        // sized by band_geometry.hpp, the same scheme the host pipeline uses
+        // and the one the host tests cover — and keep the legacy whole-image
+        // u8 pipeline only as the fallback for engines without it. The two
+        // tiers used to be called independently (this entry point always took
+        // the legacy one), which let them drift.
+        //
+        // Multi-task vs single-task semantics: the queue scheduler round-robins
+        // *tasks* and each task owns its band ring, region cursor and flush
+        // order, so a one-task call is the same sequential work the legacy
+        // single-image call does — submit batching only changes how many of
+        // that task's tiles share a command buffer.
+        bool use_queue_tier = engine.supports_gpu_tile_pipeline_u8_queue();
+
         // OOM ladder (same as the float path): shrink the tile, then blend on
         // the host with only tile-sized GPU work (the inference device is
-        // unchanged — this is not a CPU fallback).
+        // unchanged — this is not a CPU fallback). An OOM keeps the ladder on
+        // the banded tier: its working set is the smaller one, so shrinking is
+        // what helps; switching tiers would allocate more, not less.
         while (true) {
-            auto result = engine.process_tiles_gpu_u8(
-                input_data,
-                output_data,
-                input_width,
-                input_height,
-                channels,
-                regions,
-                pipeline_config,
-                progress_callback,
-                cancel_flag
-            );
-            if (result.has_value()) {
-                return {};
-            }
-            if (!is_oom_error(result.error())) {
-                return std::unexpected(TileProcessorError{1, "GPU u8 tile processing failed: " + result.error().message});
+            if (use_queue_tier) {
+                GPUTileTaskU8 task;
+                task.input_data = input_data;
+                task.output_data = output_data;
+                task.input_width = input_width;
+                task.input_height = input_height;
+                task.channels = channels;
+                task.regions = &regions;
+                task.config = pipeline_config;
+                task.progress_callback = progress_callback;
+                auto queue_result = engine.process_tiles_gpu_u8_queue({task}, cancel_flag);
+                if (queue_result.has_value()) {
+                    return {};
+                }
+                if (!is_oom_error(queue_result.error())) {
+                    if (cancel_flag) {
+                        // Cancellation is not a tier problem: report it the way
+                        // the host pipeline does instead of starting a second
+                        // GPU attempt.
+                        return std::unexpected(TileProcessorError{2, "Processing cancelled"});
+                    }
+                    // Genuine capability/dispatch failure, not memory pressure:
+                    // retry the same geometry on the legacy tier instead of
+                    // failing the job.
+                    LOG_WARNING("TileProcessor",
+                        "banded u8 GPU pipeline failed ({}), falling back to the whole-image u8 tile pipeline",
+                        queue_result.error().message);
+                    use_queue_tier = false;
+                    continue;
+                }
+            } else {
+                auto result = engine.process_tiles_gpu_u8(
+                    input_data,
+                    output_data,
+                    input_width,
+                    input_height,
+                    channels,
+                    regions,
+                    pipeline_config,
+                    progress_callback,
+                    cancel_flag
+                );
+                if (result.has_value()) {
+                    return {};
+                }
+                if (!is_oom_error(result.error())) {
+                    return std::unexpected(TileProcessorError{1, "GPU u8 tile processing failed: " + result.error().message});
+                }
             }
             if (pipeline_config.tile_size <= 64) {
                 LOG_WARNING("TileProcessor",

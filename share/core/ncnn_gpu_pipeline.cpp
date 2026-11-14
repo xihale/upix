@@ -11,6 +11,7 @@
 #include "spirv_pack.hpp"
 #endif
 #include "tile_processor.hpp"
+#include "band_geometry.hpp"
 #include "utils/logger.hpp"
 #include "utils/benchmark.hpp"
 #include <net.h>
@@ -298,24 +299,15 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
                 return std::unexpected(EngineError{203, "Output image too large for Vulkan tile pipeline"});
             }
 
-            // Band metadata (mirrors the float pipeline's scheme).
-            state.band_rows = std::max(scale_factor_,
-                                       scale_factor_ * std::max(1, task.config.tile_size - task.config.overlap));
-            state.band_count = (state.out_height + state.band_rows - 1) / state.band_rows;
-            state.band_last_region.assign(state.band_count, -1);
-            state.max_band_span = 1;
-            for (size_t i = 0; i < task.regions->size(); ++i) {
-                const int64_t tile_top = static_cast<int64_t>((*task.regions)[i].y) * scale_factor_;
-                const int64_t tile_bottom =
-                    tile_top + static_cast<int64_t>((*task.regions)[i].height) * scale_factor_;
-                const int b0 = static_cast<int>(tile_top / state.band_rows);
-                const int b1 = static_cast<int>((tile_bottom - 1) / state.band_rows);
-                for (int b = b0; b <= b1; ++b) {
-                    state.band_last_region[b] = static_cast<int>(i);
-                }
-                state.max_band_span = std::max(state.max_band_span, b1 - b0 + 1);
-            }
-            state.band_ring_slots = static_cast<size_t>(state.max_band_span) + 1;
+            // Band metadata (from band_geometry.hpp, shared with the host
+            // pipeline and the float GPU pipeline).
+            const auto band_geo = band_geometry::compute(*task.regions, scale_factor_,
+                                                         task.config, state.out_height);
+            state.band_rows = band_geo.band_rows;
+            state.band_count = band_geo.band_count;
+            state.band_last_region = band_geo.last_region;
+            state.max_band_span = band_geo.max_band_span;
+            state.band_ring_slots = band_geo.ring_slots;
             state.next_band_to_flush = 0;
 
             state.progress.total_tiles = static_cast<int>(task.regions->size());
@@ -385,11 +377,13 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             }
         }
         const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
-        // Multi-Task Concurrent Tile Scheduling:
-        // Each task operates on its own dedicated output buffer (state.out_gpu_hwc).
-        // By scheduling up to 1 tile per task per submit round (local_budget = 1),
-        // multiple distinct image tasks can execute in parallel within the same VkCompute
-        // command buffer without intra-image RAW/WAR hazard.
+        // Multi-task concurrent tile scheduling:
+        // Each task owns its own band ring (per-slot acc / weight / u8 VkMats)
+        // plus its own whole-image u8 input upload, and is advanced by up to
+        // `local_budget` = its config.batch_size tiles per submit round. Several
+        // distinct image tasks can therefore share one VkCompute command buffer
+        // without intra-image RAW/WAR hazards: within a round no two recorded
+        // tiles touch the same band buffers.
         const size_t submit_budget = std::max<size_t>(1, std::min<size_t>(states.size(), 16));
 
         int input_idx = -1;
@@ -724,8 +718,9 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             // after the blends); host copies run after the submit below.
             for (auto& state : states) {
                 while (state.next_band_to_flush < state.band_count &&
-                       state.band_last_region[state.next_band_to_flush] <
-                           static_cast<int>(state.region_cursor)) {
+                       band_geometry::is_final(state.band_last_region,
+                                               state.next_band_to_flush,
+                                               static_cast<int>(state.region_cursor) - 1)) {
                     const int b = state.next_band_to_flush++;
                     QueueTaskState::BandSlot& slot =
                         state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
@@ -953,26 +948,17 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
         // accumulator (same memory profile as before this rework).
         const bool full_image_accumulator = gpu_crop_pipeline_ready_ && config.overlap > 0;
 
-        const int band_rows = std::max(scale_factor_,
-                                       scale_factor_ * std::max(1, config.tile_size - config.overlap));
-        const int band_count = (out_height + band_rows - 1) / band_rows;
-        std::vector<int> band_last_region(band_count, -1);
-        int max_band_span = 1;
-        for (size_t i = 0; i < regions.size(); ++i) {
-            const int64_t tile_top = static_cast<int64_t>(regions[i].y) * scale_factor_;
-            const int64_t tile_bottom =
-                tile_top + static_cast<int64_t>(regions[i].height) * scale_factor_;
-            const int b0 = static_cast<int>(tile_top / band_rows);
-            const int b1 = static_cast<int>((tile_bottom - 1) / band_rows);
-            for (int b = b0; b <= b1; ++b) {
-                band_last_region[b] = static_cast<int>(i);
-            }
-            max_band_span = std::max(max_band_span, b1 - b0 + 1);
-        }
+        // Band height / count / per-band last-region / ring size: shared with
+        // the host pipeline and the u8 queue pipeline (band_geometry.hpp), so
+        // the ring arithmetic is exercised by the host unit tests.
+        const auto band_geo = band_geometry::compute(regions, scale_factor_, config, out_height);
+        const int band_rows = band_geo.band_rows;
+        const int band_count = band_geo.band_count;
+        const std::vector<int>& band_last_region = band_geo.last_region;
         // Bands complete in order and a region spans at most max_band_span
         // bands, so a ring of max_band_span + 1 slots always has a flushed
-        // slot available for the next band.
-        const size_t band_ring_slots = static_cast<size_t>(max_band_span) + 1;
+        // slot available for the next band (proof in band_geometry.hpp).
+        const size_t band_ring_slots = band_geo.ring_slots;
         struct BandSlot {
             int band = -1;  // band currently held, -1 = flushed / free
             ncnn::VkMat acc;
@@ -1403,7 +1389,8 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
                         // full-image finalize, dispatched band-sized.
                         if (!full_image_accumulator) {
                             while (next_band_to_flush < band_count &&
-                                   band_last_region[next_band_to_flush] <= static_cast<int>(r_idx)) {
+                                   band_geometry::is_final(band_last_region, next_band_to_flush,
+                                                           static_cast<int>(r_idx))) {
                                 const int b = next_band_to_flush++;
                                 BandSlot& slot = band_slots[static_cast<size_t>(b) % band_ring_slots];
                                 if (slot.band != b) {
@@ -1598,9 +1585,10 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
                     // the band's row offset — same shaders and math as the old
                     // full-image finalize, dispatched band-sized.
                     while (next_band_to_flush < band_count &&
-                           band_last_region[next_band_to_flush] <= static_cast<int>(region_idx)) {
+                           band_geometry::is_final(band_last_region, next_band_to_flush,
+                                                   static_cast<int>(region_idx))) {
                         const int b = next_band_to_flush++;
-                        BandSlot& slot = band_slots[static_cast<size_t>(b) % band_ring_slots];
+                        BandSlot& slot = band_slots[band_geometry::slot_index(b, band_ring_slots)];
                         if (slot.band != b) {
                             return std::unexpected(EngineError{206, "tile band flush before its last region"});
                         }
@@ -1751,11 +1739,18 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             return std::unexpected(*oom);
         }
 
-        // NOTE (deferred): this path still accumulates the whole output image.
-        // The banded variant exists in process_tiles_gpu_u8_queue above; this
-        // function is only reached when that queue pipeline is unavailable, so
-        // moving it onto the band ring is a follow-up. Keep the two u8 paths'
-        // behavior consistent until then.
+        // Fallback tier (legacy whole-image accumulator): this path holds a
+        // float accumulator + weight map for the ENTIRE output image
+        // (out_gpu_hwc / out_gpu_weight). The banded implementation lives in
+        // process_tiles_gpu_u8_queue above and TileProcessor::process_image_u8
+        // prefers it; this function only runs when the engine has no queue tier
+        // (older/limited devices: the crop-u8 or normalize-quantize shaders are
+        // missing) or when the queue tier fails at dispatch. Keep it working as
+        // the fallback rather than deleting it — but keep the two u8 tiers'
+        // shaders, weights and normalize/quantize math identical.
+        // Routing between the tiers is pinned by cli/tests/test_tile_u8_gpu_route.cpp;
+        // pixel-level equivalence of the two tiers needs a real Vulkan device and
+        // is not covered by the host tests.
         ncnn::VkMat out_gpu_hwc;
         out_gpu_hwc.create(static_cast<int>(out_total), 4u, blob_vkallocator);
         ncnn::VkMat out_gpu_weight;

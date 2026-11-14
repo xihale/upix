@@ -216,6 +216,21 @@ public:
     // process-local instead of persisting it to disk.
     virtual auto hardware_id() const -> std::string { return {}; }
 
+    // GPU tile tiers. Three virtuals, in order of preference:
+    //   supports_gpu_tile_pipeline_u8_queue() / process_tiles_gpu_u8_queue()
+    //       banded u8 queue pipeline (per-task row-band accumulators; the
+    //       preferred production tier and the one the band geometry tests
+    //       cover). Tasks are independent: each owns its band ring and blends
+    //       its regions in layout order, so a one-task call is the sequential
+    //       single-image pipeline and a multi-task call just interleaves
+    //       independent images into shared submits.
+    //   supports_gpu_tile_pipeline()      -> process_tiles_gpu()  float tiles
+    //   supports_gpu_tile_pipeline_u8()   -> process_tiles_gpu_u8()  legacy
+    //       whole-image-u8 accumulator: the fallback when the queue tier's
+    //       shaders/pipelines are unavailable. TileProcessor::process_image_u8
+    //       prefers the queue tier and falls back here only on a failure that
+    //       is not an OOM (memory pressure walks the shrink ladder on the
+    //       cheaper banded tier instead).
     virtual bool supports_gpu_tile_pipeline() const { return false; }
     virtual bool supports_gpu_tile_pipeline_u8() const { return false; }
     virtual bool supports_gpu_tile_pipeline_u8_queue() const { return false; }
@@ -243,6 +258,9 @@ public:
         return std::unexpected(EngineError{200, "GPU tile pipeline not supported"});
     }
 
+    // Legacy whole-image-u8 tile pipeline (fallback tier; see the tier note
+    // above supports_gpu_tile_pipeline). Kept so devices without the queue
+    // tier's shaders still have a GPU u8 path.
     virtual auto process_tiles_gpu_u8(
         const uint8_t* input_data,
         uint8_t* output_data,
