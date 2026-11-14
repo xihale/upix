@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <vector>
@@ -47,6 +48,73 @@ using upix::views::renderTopBar;
 using upix::views::renderWorkbench;
 
 namespace {
+
+// Nominal-size compensation for ImGui's FreeType loader, which requests pixel
+// sizes with FT_SIZE_REQUEST_TYPE_REAL_DIM: the requested "size" maps to the
+// face's hhea (ascender - descender) span, so every font rasterizes scaled by
+// upem / realDim of its own metrics (Adwaita 0.83, Noto Sans CJK 0.69). Two
+// fonts merged into one ImFont then land on different scales — mixed Latin/CJK
+// strings misalign on the shared baseline — and every page renders below the
+// token spec. ImFontConfig::ExtraSizeScale multiplies the FT request and is
+// divided back out of the baked ascent/descent, so scaling each source by
+// realDim / upem restores nominal em semantics for every font.
+// Reads 'head'.unitsPerEm and 'hhea'.ascender/descender from the sfnt/TTC.
+static float fontNominalSizeScale(const char* path, uint32_t fontNo) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return 1.0f;
+    auto rd16 = [](const uint8_t* q) { return (uint16_t)((q[0] << 8) | q[1]); };
+    auto rd32 = [](const uint8_t* q) {
+        return ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3];
+    };
+    auto rd16s = [](const uint8_t* q) { return (int16_t)((q[0] << 8) | q[1]); };
+    uint8_t hdr[12];
+    f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (f.gcount() != (std::streamsize)sizeof(hdr)) return 1.0f;
+    uint64_t dirOff = 0;
+    if (std::memcmp(hdr, "ttcf", 4) == 0) {
+        uint8_t cnt[4];
+        f.seekg(8, std::ios::beg);
+        f.read(reinterpret_cast<char*>(cnt), 4);
+        if (f.gcount() != 4) return 1.0f;
+        const uint32_t faces = rd32(cnt);
+        if (faces == 0) return 1.0f;
+        // Face index may carry named-instance bits in the high half; those
+        // share the base face's tables (hhea is not instance-scaled).
+        if (fontNo >= faces) fontNo = 0;
+        uint8_t off[4];
+        f.seekg(12 + 4u * fontNo, std::ios::beg);
+        f.read(reinterpret_cast<char*>(off), 4);
+        if (f.gcount() != 4) return 1.0f;
+        dirOff = rd32(off);
+    }
+    uint8_t dir[12];
+    f.seekg((std::streamoff)dirOff, std::ios::beg);
+    f.read(reinterpret_cast<char*>(dir), sizeof(dir));
+    if (f.gcount() != (std::streamsize)sizeof(dir)) return 1.0f;
+    const uint16_t numTables = rd16(dir + 4);
+    uint32_t headOff = 0, hheaOff = 0;
+    for (uint16_t i = 0; i < numTables; ++i) {
+        uint8_t rec[16];
+        f.read(reinterpret_cast<char*>(rec), sizeof(rec));
+        if (f.gcount() != (std::streamsize)sizeof(rec)) return 1.0f;
+        const uint32_t tag = rd32(rec);
+        if (tag == 0x68656164u) headOff = rd32(rec + 8);      // 'head'
+        else if (tag == 0x68686165u) hheaOff = rd32(rec + 8); // 'hhea'
+    }
+    if (headOff == 0 || hheaOff == 0) return 1.0f;
+    uint8_t head[20];
+    f.seekg((std::streamoff)headOff, std::ios::beg);
+    f.read(reinterpret_cast<char*>(head), sizeof(head));
+    if (f.gcount() != (std::streamsize)sizeof(head)) return 1.0f;
+    uint8_t hhea[8];
+    f.seekg((std::streamoff)hheaOff, std::ios::beg);
+    f.read(reinterpret_cast<char*>(hhea), sizeof(hhea));
+    if (f.gcount() != (std::streamsize)sizeof(hhea)) return 1.0f;
+    const int upem = rd16(head + 18);
+    const int realDim = rd16s(hhea + 4) - rd16s(hhea + 6);
+    if (upem <= 0 || realDim <= 0) return 1.0f;
+    return static_cast<float>(realDim) / static_cast<float>(upem);
+}
 
 static VkAllocationCallbacks* g_Allocator = nullptr;
 static VkInstance g_Instance = VK_NULL_HANDLE;
@@ -1477,6 +1545,7 @@ int main(int argc, char** argv) {
         cfg.OversampleH = 1;
         cfg.OversampleV = 1;
         cfg.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
+        cfg.ExtraSizeScale = fontNominalSizeScale(path, (uint32_t)fontNo);
 #ifndef _WIN32
         int fd = ::open(path, O_RDONLY);
         if (fd >= 0) {
