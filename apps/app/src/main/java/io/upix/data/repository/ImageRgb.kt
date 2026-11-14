@@ -12,6 +12,7 @@ import io.upix.R
 import io.upix.nativelib.NCNNEngine
 import io.upix.nativelib.NativeCapabilities
 import io.upix.util.AppLocale
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -32,10 +33,22 @@ private const val ANDROID_AVIF_DECODE_SDK = 31
 internal const val MAX_ENCODED_INPUT_BYTES: Long = 256L * 1024 * 1024
 
 /**
- * Decodes [uri] into a packed RGB (3 bytes/pixel) buffer for the native layer:
- * ARGB_8888 conversion, size/heap guards and the row-wise ARGB->RGB extraction
- * in one place. Returns null on any failure; [onError] receives a diagnostic
- * message the caller can log with its own tag.
+ * Decodes [uri] into a packed RGB (3 bytes/pixel) buffer for the native layer.
+ *
+ * Two routes, chosen by [decodeRouteFor]:
+ *  - jpeg/png/webp on a build with the native decoders: the encoded bytes go
+ *    straight to libjpeg/libpng/libwebp ([NCNNEngine.nativeDecodeImage]) and
+ *    come back as packed RGB888 with the JPEG EXIF orientation baked in. No
+ *    Bitmap, no ARGB->RGB strip extraction: a 12MP input keeps one RGB frame
+ *    (36MB) on the Java heap instead of Bitmap (48MB) + rotated copy (48MB) +
+ *    strip buffer.
+ *  - everything else (AVIF, HEIF, GIF, unknown, or a failed native decode):
+ *    the platform decoder, then row-wise ARGB->RGB extraction. EXIF rotation
+ *    is applied by remapping destination indices while reading strips, so no
+ *    whole-image `createBitmap` copy either.
+ *
+ * Returns null on any failure; [onError] receives a diagnostic message the
+ * caller can log with its own tag.
  */
 internal fun decodeRgb(
     resolver: ContentResolver,
@@ -44,6 +57,35 @@ internal fun decodeRgb(
     context: Context? = null,
     onError: (message: String) -> Unit
 ): DecodedRgbImage? {
+    val label = displayName ?: uri.toString()
+    val format = encodedFormatFor(
+        displayName = displayName,
+        mimeType = runCatching { resolver.getType(uri) }.getOrNull()
+    )
+
+    if (format != null &&
+        decodeRouteFor(format, NativeCapabilities.nativeDecode) == DecodeRoute.NATIVE_FIRST
+    ) {
+        // 编码字节读取沿用远程上传路径的双重大小防护（声明值 + 实际值）。
+        val encoded = readEncodedBytes(resolver, uri, label) { message -> onError(message) }
+            ?: return null
+        val nativeDecoded = decodeNativeRgb(
+            encodedBytes = encoded.first,
+            format = format,
+            // JPEG 朝向由 native 解析；PNG/WebP 只有 Kotlin 的 ExifInterface 认，
+            // 得把朝向码传下去，否则竖拍图会被躺着放大。
+            exifOrientation = nativeDecodeOrientationCode(format) {
+                exifOrientationCodeOf(encoded.first)
+            },
+            label = label,
+            onError = onError
+        )
+        if (nativeDecoded != null) {
+            return nativeDecoded
+        }
+        // native 解码器拒绝了合法输入（子格式/版本差异）：回退平台解码。
+    }
+
     val bitmap = runCatching {
         resolver.openInputStream(uri)?.use { inputStream ->
             BitmapFactory.decodeStream(inputStream)
@@ -55,7 +97,7 @@ internal fun decodeRgb(
         if (isAvifName(displayName) || isAvifUri(resolver, uri)) {
             // 平台解码器不认（API 26-30 或 OEM 差异）：带 native dav1d 的构建
             // 走 native 解码回退，精简构建维持错误提示。
-            return decodeAvifNative(resolver, uri, displayName ?: uri.toString(), context, onError)
+            return decodeAvifNative(resolver, uri, label, context, onError)
         }
         return null
     }
@@ -63,22 +105,26 @@ internal fun decodeRgb(
     // 竖拍照片的 EXIF 朝向：解码后按角度旋转，否则人像图会被横着放大。
     // 流只能读一次，EXIF 需要单独再开一个流。
     val orientationDegrees = readExifOrientationDegrees { resolver.openInputStream(uri) }
-    val orientedBitmap = applyExifRotation(bitmap, orientationDegrees)
 
-    val argbBitmap = if (orientedBitmap.config == Bitmap.Config.ARGB_8888) {
-        orientedBitmap
+    val argbBitmap = if (bitmap.config == Bitmap.Config.ARGB_8888) {
+        bitmap
     } else {
-        val converted = orientedBitmap.copy(Bitmap.Config.ARGB_8888, false)
-        orientedBitmap.recycle()
+        val converted = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        bitmap.recycle()
         converted ?: return null
     }
 
-    val width = argbBitmap.width
-    val height = argbBitmap.height
-    if (width <= 0 || height <= 0) {
+    val sourceWidth = argbBitmap.width
+    val sourceHeight = argbBitmap.height
+    if (sourceWidth <= 0 || sourceHeight <= 0) {
         argbBitmap.recycle()
         return null
     }
+
+    // 朝向在条带读取时用下标重排烘焙：0 度是恒等映射，90/270 交换宽高。
+    // 旧实现走 Matrix.createBitmap，会再要一张全尺寸 Bitmap（12MP 再 +48MB）。
+    val rotation = normalizeRotationDegrees(orientationDegrees)
+    val (width, height) = rotatedDimensions(sourceWidth, sourceHeight, rotation)
 
     val rgbByteCount = width.toLong() * height.toLong() * RGB_CHANNELS
     if (rgbByteCount <= 0L || rgbByteCount > Int.MAX_VALUE.toLong()) {
@@ -87,8 +133,13 @@ internal fun decodeRgb(
         return null
     }
 
-    val stripRows = minOf(height, (65_536 / width).coerceIn(1, 64))
-    if (!hasSufficientHeapForRgbBuffer(width = width, stripRows = stripRows, rgbByteCount = rgbByteCount)) {
+    val stripRows = minOf(sourceHeight, (65_536 / sourceWidth).coerceIn(1, 64))
+    if (!hasSufficientHeapForRgbBuffer(
+            width = sourceWidth,
+            stripRows = stripRows,
+            rgbByteCount = rgbByteCount
+        )
+    ) {
         val runtime = Runtime.getRuntime()
         val used = runtime.totalMemory() - runtime.freeMemory()
         val available = (runtime.maxMemory() - used).coerceAtLeast(0L)
@@ -103,32 +154,41 @@ internal fun decodeRgb(
     val rgbBytes = runCatching {
         ByteArray(rgbByteCount.toInt())
     }.onFailure { throwable ->
-        onError("Failed to allocate RGB buffer for $uri (${width}x${height}): ${throwable.message}")
+        onError("Failed to allocate RGB buffer for $uri (${width}x$height): ${throwable.message}")
     }.getOrNull() ?: run {
         argbBitmap.recycle()
         return null
     }
 
-    val stripPixels = IntArray(width * stripRows)
-    var writeIndex = 0
+    val stripPixels = IntArray(sourceWidth * stripRows)
     var row = 0
-    while (row < height) {
-        val batchRows = minOf(stripRows, height - row)
+    while (row < sourceHeight) {
+        val batchRows = minOf(stripRows, sourceHeight - row)
         argbBitmap.getPixels(
             stripPixels,
             0,
-            width,
+            sourceWidth,
             0,
             row,
-            width,
+            sourceWidth,
             batchRows
         )
-        val pixelCount = width * batchRows
-        for (i in 0 until pixelCount) {
-            val pixel = stripPixels[i]
-            rgbBytes[writeIndex++] = ((pixel shr 16) and 0xFF).toByte()
-            rgbBytes[writeIndex++] = ((pixel shr 8) and 0xFF).toByte()
-            rgbBytes[writeIndex++] = (pixel and 0xFF).toByte()
+        for (stripRow in 0 until batchRows) {
+            val sourceY = row + stripRow
+            val stripBase = stripRow * sourceWidth
+            for (sourceX in 0 until sourceWidth) {
+                val pixel = stripPixels[stripBase + sourceX]
+                val target = rotatedPixelIndex(
+                    x = sourceX,
+                    y = sourceY,
+                    width = sourceWidth,
+                    height = sourceHeight,
+                    degrees = rotation
+                ) * RGB_CHANNELS
+                rgbBytes[target] = ((pixel shr 16) and 0xFF).toByte()
+                rgbBytes[target + 1] = ((pixel shr 8) and 0xFF).toByte()
+                rgbBytes[target + 2] = (pixel and 0xFF).toByte()
+            }
         }
         row += batchRows
     }
@@ -139,6 +199,68 @@ internal fun decodeRgb(
         height = height,
         rgbBytes = rgbBytes
     )
+}
+
+/**
+ * native 解码主路径：编码字节 → libjpeg/libpng/libwebp → 打包 RGB888
+ * （JPEG 的 EXIF 朝向在 native 侧烘焙，见 nativeDecodeImage）。失败返回 null
+ * 并记录原因，调用方回退平台解码。
+ */
+private fun decodeNativeRgb(
+    encodedBytes: ByteArray,
+    format: String,
+    exifOrientation: Int,
+    label: String,
+    onError: (message: String) -> Unit
+): DecodedRgbImage? {
+    if (encodedBytes.isEmpty() || encodedBytes.size > MAX_ENCODED_INPUT_BYTES) {
+        onError("Input has invalid size (${encodedBytes.size} bytes): $label")
+        return null
+    }
+    val meta = LongArray(3)
+    val pixels = runCatching {
+        NCNNEngine.nativeDecodeImage(encodedBytes, format, exifOrientation, meta)
+    }.onFailure { throwable ->
+        onError("Native decode failed for $label: ${throwable.message}")
+    }.getOrNull() ?: run {
+        val nativeError = runCatching { NCNNEngine.nativeGetLastError() }
+            .getOrNull().orEmpty().trim()
+        onError(
+            if (nativeError.isBlank()) {
+                "Native decode returned no pixels for $label"
+            } else {
+                "Native decode returned no pixels for $label ($nativeError)"
+            }
+        )
+        return null
+    }
+    return decodedRgbFromNative(pixels = pixels, meta = meta, label = label, onError = onError)
+}
+
+/** 校验 native 解码产物（尺寸、字节数、堆余量）并包装成 [DecodedRgbImage]。 */
+private fun decodedRgbFromNative(
+    pixels: ByteArray,
+    meta: LongArray,
+    label: String,
+    onError: (message: String) -> Unit
+): DecodedRgbImage? {
+    val width = meta[0].toInt()
+    val height = meta[1].toInt()
+    val rgbByteCount = width.toLong() * height.toLong() * RGB_CHANNELS
+    if (width <= 0 || height <= 0 || rgbByteCount > Int.MAX_VALUE ||
+        pixels.size != rgbByteCount.toInt()
+    ) {
+        onError(
+            "Native decode produced invalid output for $label: " +
+                "${width}x$height, bytes=${pixels.size}"
+        )
+        return null
+    }
+    if (!hasSufficientHeapForRgbBuffer(width = width, stripRows = 0, rgbByteCount = rgbByteCount)) {
+        onError("Insufficient heap for decoded image: ${width}x$height ($label)")
+        return null
+    }
+    return DecodedRgbImage(width = width, height = height, rgbBytes = pixels)
 }
 
 private fun hasSufficientHeapForRgbBuffer(
@@ -182,7 +304,7 @@ private fun decodeAvifNative(
     }
     val meta = LongArray(3)
     val pixels = runCatching {
-        NCNNEngine.nativeDecodeImage(bytes, meta)
+        NCNNEngine.nativeDecodeImage(bytes, "avif", 1, meta)
     }.onFailure { throwable ->
         onError("Native AVIF decode failed for $label: ${throwable.message}")
     }.getOrNull()
@@ -206,20 +328,7 @@ private fun decodeAvifNative(
         )
         return null
     }
-    val width = meta[0].toInt()
-    val height = meta[1].toInt()
-    val rgbByteCount = width.toLong() * height.toLong() * RGB_CHANNELS
-    if (width <= 0 || height <= 0 || rgbByteCount > Int.MAX_VALUE ||
-        pixels.size != rgbByteCount.toInt()
-    ) {
-        onError("Native AVIF decode produced invalid output: ${width}x$height, bytes=${pixels.size}")
-        return null
-    }
-    if (!hasSufficientHeapForRgbBuffer(width = width, stripRows = 0, rgbByteCount = rgbByteCount)) {
-        onError("Insufficient heap for decoded AVIF: ${width}x$height")
-        return null
-    }
-    return DecodedRgbImage(width = width, height = height, rgbBytes = pixels)
+    return decodedRgbFromNative(pixels = pixels, meta = meta, label = label, onError = onError)
 }
 
 /** Output encoding format requested from the native layer for [file]'s extension. */
@@ -315,28 +424,43 @@ internal fun probeSrMarker(
  * 提供一条独立的新流；读不到或不含 EXIF 时返回 0。
  */
 internal fun readExifOrientationDegrees(openStream: () -> InputStream?): Int {
+    return exifOrientationDegrees(readExifOrientationCode(openStream))
+}
+
+/** 原始 EXIF 朝向码（1-8，非法/缺失折算成 1）。native 解码烘焙朝向用。 */
+internal fun readExifOrientationCode(openStream: () -> InputStream?): Int {
     return runCatching {
-        openStream()?.use { stream ->
-            val exif = ExifInterface(stream)
-            when (
-                exif.getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL
-                )
-            ) {
-                ExifInterface.ORIENTATION_ROTATE_90,
-                ExifInterface.ORIENTATION_TRANSPOSE -> 90
+        openStream()?.use { stream -> ExifInterface(stream).exifOrientationCode() } ?: 1
+    }.getOrDefault(1)
+}
 
-                ExifInterface.ORIENTATION_ROTATE_180,
-                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> 180
+/** 从已经读进内存的编码字节取 EXIF 朝向码（不用再开一条流）。 */
+private fun exifOrientationCodeOf(encodedBytes: ByteArray): Int {
+    return runCatching {
+        ExifInterface(ByteArrayInputStream(encodedBytes)).exifOrientationCode()
+    }.getOrDefault(1)
+}
 
-                ExifInterface.ORIENTATION_ROTATE_270,
-                ExifInterface.ORIENTATION_TRANSVERSE -> 270
+private fun ExifInterface.exifOrientationCode(): Int {
+    val code = getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    // EXIF 1..8；注意 ORIENTATION_ROTATE_270 是 8，比 ORIENTATION_TRANSVERSE(7) 大。
+    return if (code in 1..8) code else ExifInterface.ORIENTATION_NORMAL
+}
 
-                else -> 0
-            }
-        } ?: 0
-    }.getOrDefault(0)
+/** EXIF 朝向码 → 顺时针角度（缩略图/平台解码路径用）。 */
+internal fun exifOrientationDegrees(code: Int): Int {
+    return when (code) {
+        ExifInterface.ORIENTATION_ROTATE_90,
+        ExifInterface.ORIENTATION_TRANSPOSE -> 90
+
+        ExifInterface.ORIENTATION_ROTATE_180,
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> 180
+
+        ExifInterface.ORIENTATION_ROTATE_270,
+        ExifInterface.ORIENTATION_TRANSVERSE -> 270
+
+        else -> 0
+    }
 }
 
 /** 按角度顺时针旋转 [bitmap]；0 度原样返回。非 0 度时原 bitmap 会被回收。 */

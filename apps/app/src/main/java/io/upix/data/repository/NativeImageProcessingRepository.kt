@@ -327,15 +327,14 @@ class NativeImageProcessingRepository(
         height: Int
     ): ByteArray? {
         val result = runCatching {
-            NCNNEngine.nativeProcessImage(
-                enginePtr,
-                inputBytes,
-                width,
-                height,
-                RGB_CHANNELS,
-                VALIDATION_OUTPUT_FORMAT,
-                DEFAULT_OUTPUT_QUALITY,
-                ""
+            NCNNEngine.processImage(
+                enginePtr = enginePtr,
+                inputImage = inputBytes,
+                width = width,
+                height = height,
+                channels = RGB_CHANNELS,
+                outputFormat = VALIDATION_OUTPUT_FORMAT,
+                outputQuality = DEFAULT_OUTPUT_QUALITY
             )
         }
         result.onFailure { throwable ->
@@ -509,15 +508,15 @@ class NativeImageProcessingRepository(
                     "quality=${settings.normalizedQuality}"
             )
 
-            val outputBytes = NCNNEngine.nativeProcessImage(
-                activeEnginePtr,
-                decoded.rgbBytes,
-                decoded.width,
-                decoded.height,
-                RGB_CHANNELS,
-                outputFormat,
-                settings.normalizedQuality,
-                settings.toNativeJson()
+            val outputBytes = NCNNEngine.processImage(
+                enginePtr = activeEnginePtr,
+                inputImage = decoded.rgbBytes,
+                width = decoded.width,
+                height = decoded.height,
+                channels = RGB_CHANNELS,
+                outputFormat = outputFormat,
+                outputQuality = settings.normalizedQuality,
+                encoderSettings = settings
             )
             requireNotNull(outputBytes) {
                 "Native engine returned empty result: ${input.displayName}, " +

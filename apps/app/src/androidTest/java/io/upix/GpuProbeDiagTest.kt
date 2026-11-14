@@ -107,7 +107,7 @@ class GpuProbeDiagTest {
                 "loadModel failed: ${NCNNEngine.nativeGetLastError()}"
             }
             val t1 = System.nanoTime()
-            val out = NCNNEngine.nativeProcessImage(ptr, rgb, size, size, 3, "png", 90, "")
+            val out = NCNNEngine.processImage(ptr, rgb, size, size, 3, "png", 90)
             val ms = (System.nanoTime() - t1) / 1_000_000
             if (out == null) {
                 log("run $deviceName $modelName ${size}x$size ms=$ms bytes=0 md5=- err=${NCNNEngine.nativeGetLastError()}")

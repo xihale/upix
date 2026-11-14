@@ -10,9 +10,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 
 /**
- * EncoderSettings 持久化与 native JSON 契约：
- *  - SharedPreferences 往返（含损坏回退默认）
- *  - JSON 字段名与 native upix::EncoderOptions 对齐（snake_case）
+ * EncoderSettings 持久化与参数规范化契约：
+ *  - SharedPreferences 往返（含损坏回退默认与 snake_case JSON 键兼容性）
+ *  - 默认值与质量归一化边界
  */
 @RunWith(RobolectricTestRunner::class)
 class EncoderSettingsTest {
@@ -68,8 +68,9 @@ class EncoderSettingsTest {
     }
 
     @Test
-    fun `native json uses snake_case keys matching the native struct`() {
-        val json = EncoderSettings(
+    fun `persisted json preserves snake_case keys for backwards compatibility`() {
+        val repo = repository()
+        val settings = EncoderSettings(
             quality = 85,
             pngLevel = 3,
             jpegSubsampling = 422,
@@ -78,24 +79,30 @@ class EncoderSettingsTest {
             avifSpeed = 8,
             avifSubsampling = 444,
             avifThreads = 4
-        ).toNativeJson()
-        // glaze 反射按 C++ 成员名（snake_case）解析；键名不同会被静默忽略，
-        // 参数就丢了 —— 这里逐键钉死契约。
-        assertTrue(json.contains("\"png_level\":3"))
-        assertTrue(json.contains("\"jpeg_subsampling\":422"))
-        assertTrue(json.contains("\"webp_method\":2"))
-        assertTrue(json.contains("\"webp_lossless\":true"))
-        assertTrue(json.contains("\"avif_speed\":8"))
-        assertTrue(json.contains("\"avif_subsampling\":444"))
-        assertTrue(json.contains("\"avif_threads\":4"))
+        )
+        repo.saveEncoderSettings(settings)
+        val stored = RuntimeEnvironment.getApplication()
+            .getSharedPreferences("upix_settings", 0)
+            .getString("encoder_settings", "")
+            .orEmpty()
+        assertTrue(stored.contains("\"png_level\":3"))
+        assertTrue(stored.contains("\"jpeg_subsampling\":422"))
+        assertTrue(stored.contains("\"webp_method\":2"))
+        assertTrue(stored.contains("\"webp_lossless\":true"))
+        assertTrue(stored.contains("\"avif_speed\":8"))
+        assertTrue(stored.contains("\"avif_subsampling\":444"))
+        assertTrue(stored.contains("\"avif_threads\":4"))
     }
 
     @Test
-    fun `native json round-trips through the shared serializer`() {
+    fun `persisted json ignores unknown keys on load`() {
+        val repo = repository()
         val settings = EncoderSettings(quality = 66, pngLevel = 5, avifSpeed = 10)
-        val parsed = Json { ignoreUnknownKeys = true }
-            .decodeFromString<EncoderSettings>(settings.toNativeJson())
-        assertEquals(settings, parsed)
+        val raw = Json.encodeToString(settings).dropLast(1) + ",\"future_knob\":42}"
+        RuntimeEnvironment.getApplication()
+            .getSharedPreferences("upix_settings", 0)
+            .edit().putString("encoder_settings", raw).commit()
+        assertEquals(settings, repo.loadEncoderSettings())
     }
 
     @Test

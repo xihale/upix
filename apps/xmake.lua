@@ -6,11 +6,16 @@ end
 target("upix-native")
     set_kind("shared")
     add_deps("upix-core")
-    add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "glaze", "libsodium", "libdeflate", "libomp")
+    add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "libsodium", "libdeflate", "libomp")
     if has_config("avif-encoder") or has_config("avif-decoder") then
         add_packages("libavif")
     end
-    add_files("app/src/main/cpp/jni_bridge.cpp")
+    add_files(
+        "app/src/main/cpp/jni_common.cpp",
+        "app/src/main/cpp/jni_local_engine.cpp",
+        "app/src/main/cpp/jni_remote_session.cpp",
+        "app/src/main/cpp/jni_model_ops.cpp"
+    )
     add_includedirs("$(projectdir)/share/core/distributed")
     add_syslinks("android", "log", "vulkan")
     -- ncnn's Android archive omits RTTI; consumers must not reference Layer typeinfo.

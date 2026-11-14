@@ -1,5 +1,7 @@
 package io.upix.nativelib
 
+import io.upix.data.repository.EncoderSettings
+
 object NCNNEngine {
     init {
         System.loadLibrary("upix-native")
@@ -24,8 +26,40 @@ object NCNNEngine {
         channels: Int,
         outputFormat: String,
         outputQuality: Int,
-        encoderOptionsJson: String
+        pngLevel: Int,
+        jpegSubsampling: Int,
+        webpMethod: Int,
+        webpLossless: Boolean,
+        avifSpeed: Int,
+        avifSubsampling: Int,
+        avifThreads: Int
     ): ByteArray?
+
+    fun processImage(
+        enginePtr: Long,
+        inputImage: ByteArray,
+        width: Int,
+        height: Int,
+        channels: Int,
+        outputFormat: String,
+        outputQuality: Int,
+        encoderSettings: EncoderSettings = EncoderSettings()
+    ): ByteArray? = nativeProcessImage(
+        enginePtr = enginePtr,
+        inputImage = inputImage,
+        width = width,
+        height = height,
+        channels = channels,
+        outputFormat = outputFormat,
+        outputQuality = outputQuality,
+        pngLevel = encoderSettings.pngLevel,
+        jpegSubsampling = encoderSettings.jpegSubsampling,
+        webpMethod = encoderSettings.webpMethod,
+        webpLossless = encoderSettings.webpLossless,
+        avifSpeed = encoderSettings.avifSpeed,
+        avifSubsampling = encoderSettings.avifSubsampling,
+        avifThreads = encoderSettings.avifThreads
+    )
     /**
      * PC 任务进度回调（PC→手机流式 TASK_PROGRESS）。[stage] 0=推理中（此时
      * [percent]/[etaSeconds] 有效），1=推理完成、PC 正在编码结果。
@@ -59,9 +93,45 @@ object NCNNEngine {
         inputImage: ByteArray,
         outputFormat: String,
         outputQuality: Int,
-        encoderOptionsJson: String,
+        pngLevel: Int,
+        jpegSubsampling: Int,
+        webpMethod: Int,
+        webpLossless: Boolean,
+        avifSpeed: Int,
+        avifSubsampling: Int,
+        avifThreads: Int,
         allowChunked: Boolean
     ): Boolean
+
+    fun sendDistributedTask(
+        handle: Long,
+        modelName: String,
+        tileSize: Int,
+        tileOverlap: Int,
+        inputFormat: String,
+        inputImage: ByteArray,
+        outputFormat: String,
+        outputQuality: Int,
+        encoderSettings: EncoderSettings = EncoderSettings(),
+        allowChunked: Boolean = true
+    ): Boolean = nativeSendDistributedTask(
+        handle = handle,
+        modelName = modelName,
+        tileSize = tileSize,
+        tileOverlap = tileOverlap,
+        inputFormat = inputFormat,
+        inputImage = inputImage,
+        outputFormat = outputFormat,
+        outputQuality = outputQuality,
+        pngLevel = encoderSettings.pngLevel,
+        jpegSubsampling = encoderSettings.jpegSubsampling,
+        webpMethod = encoderSettings.webpMethod,
+        webpLossless = encoderSettings.webpLossless,
+        avifSpeed = encoderSettings.avifSpeed,
+        avifSubsampling = encoderSettings.avifSubsampling,
+        avifThreads = encoderSettings.avifThreads,
+        allowChunked = allowChunked
+    )
 
     /**
      * 阻塞等待当前任务结果，期间把 PC 的进度帧转发给 [progressListener]
@@ -87,11 +157,20 @@ object NCNNEngine {
     external fun nativeCloseDistributedSession(handle: Long)
 
     /**
-     * Decodes an encoded image buffer (AVIF path; used when the platform
-     * decoder is unavailable) into raw pixels. [outMeta] receives
-     * `[width, height, channels]`; returns the pixel bytes or null.
+     * Decodes an encoded image buffer into packed RGB888 pixels (native input
+     * path: jpg/png/webp; also the AVIF fallback when the platform decoder is
+     * unavailable). [format] selects the decoder (jpg/png/webp/avif).
+     * [exifOrientation] is the raw EXIF code (1-8, 1 = none) for formats whose
+     * EXIF only Kotlin can parse (png/webp); JPEG orientation is parsed
+     * natively. [outMeta] receives `[width, height, channels]`; returns the
+     * pixel bytes or null.
      */
-    external fun nativeDecodeImage(encodedImage: ByteArray, outMeta: LongArray): ByteArray?
+    external fun nativeDecodeImage(
+        encodedImage: ByteArray,
+        format: String,
+        exifOrientation: Int,
+        outMeta: LongArray
+    ): ByteArray?
 
     external fun nativeGetScaleFactor(enginePtr: Long): Int
     external fun nativeRelease(enginePtr: Long)
@@ -135,6 +214,14 @@ object NCNNEngine {
 object NativeCapabilities {
     val avifEncode: Boolean by lazy { probe("avif-encode") }
     val avifDecode: Boolean by lazy { probe("avif-decode") }
+
+    /**
+     * Baseline native decoders (libjpeg/libpng/libwebp) are usable for the
+     * input path, so [decodeRgb] can skip BitmapFactory entirely. Always
+     * present in current builds; an older .so reports it as absent and the
+     * platform decoder stays in charge.
+     */
+    val nativeDecode: Boolean by lazy { probe("native-decode") }
 
     private fun probe(capability: String): Boolean = runCatching {
         NCNNEngine.nativeCapabilities()

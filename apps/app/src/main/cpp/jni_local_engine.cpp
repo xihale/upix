@@ -1,0 +1,650 @@
+#include "jni_common.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <ctime>
+#include <exception>
+#include <limits>
+#include <new>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "core/config.hpp"
+#include "core/engine.hpp"
+#include "utils/exif.hpp"
+#include "utils/image.hpp"
+#include "utils/sr_marker.hpp"
+
+using namespace upix;
+using namespace upix::jni;
+
+extern "C" {
+
+JNIEXPORT jlong JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeInit(
+    JNIEnv* env,
+    jobject thiz,
+    jint device_type
+) {
+    try {
+        (void)env;
+        (void)thiz;
+        auto engine = create_ncnn_engine();
+        if (!engine) {
+            set_jni_last_error("Failed to create engine");
+            LOGE("Failed to create engine");
+            return 0;
+        }
+
+        DeviceType preferred = (device_type == 1) ? DeviceType::GPU_VULKAN : DeviceType::CPU;
+        auto result = engine->initialize(preferred);
+
+        if (!result.has_value()) {
+            set_jni_last_error("Failed to initialize engine: " + result.error().message);
+            LOGE("Failed to initialize engine: %s", result.error().message.c_str());
+            return 0;
+        }
+
+        if (preferred == DeviceType::GPU_VULKAN && engine->current_device() != DeviceType::GPU_VULKAN) {
+            // GPU unavailable on this device — gracefully fall back to CPU instead of failing.
+            LOGW("GPU unavailable, falling back to CPU for engine processing");
+        }
+
+        set_jni_last_error("");
+        LOGI("Engine initialized with device type: %d", device_type);
+        return reinterpret_cast<jlong>(engine.release());
+    } catch (const std::exception& exception) {
+        set_jni_last_error(std::string("nativeInit failed: ") + exception.what());
+        return 0;
+    } catch (...) {
+        set_jni_last_error("nativeInit failed: unknown native error");
+        return 0;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeLoadModel(
+    JNIEnv* env,
+    jobject thiz,
+    jlong engine_ptr,
+    jstring model_path
+) {
+    (void)thiz;
+    try {
+        if (engine_ptr == 0) {
+            set_jni_last_error("nativeLoadModel called with null engine pointer");
+            return JNI_FALSE;
+        }
+
+        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
+        std::string base_path;
+        if (!read_jstring(env, model_path, base_path)) {
+            set_jni_last_error("Failed to read model path string from Java");
+            return JNI_FALSE;
+        }
+
+        std::string param_path = base_path + ".param";
+        std::string bin_path = base_path + ".bin";
+
+        LOGI("Loading model: %s", base_path.c_str());
+
+        auto result = engine->load_model(param_path, bin_path);
+
+        if (!result.has_value()) {
+            std::ostringstream stream;
+            stream << "nativeLoadModel failed code=" << result.error().code
+                   << " message=" << result.error().message;
+            const std::string error_message = stream.str();
+            set_jni_last_error(error_message);
+            LOGE("%s", error_message.c_str());
+            return JNI_FALSE;
+        }
+
+        set_jni_last_error("");
+        return JNI_TRUE;
+    } catch (const std::exception& exception) {
+        set_jni_last_error(std::string("nativeLoadModel failed: ") + exception.what());
+        return JNI_FALSE;
+    } catch (...) {
+        set_jni_last_error("nativeLoadModel failed: unknown native error");
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeGetLastError(
+    JNIEnv* env,
+    jobject thiz
+) {
+    (void)thiz;
+    try {
+        const std::string last_error = get_jni_last_error();
+        return env->NewStringUTF(last_error.c_str());
+    } catch (const std::exception& exception) {
+        set_jni_last_error(std::string("nativeGetLastError failed: ") + exception.what());
+    } catch (...) {
+        set_jni_last_error("nativeGetLastError failed: unknown native error");
+    }
+    return nullptr;
+}
+
+// SR-marker probe for the planner: scans the encoded input bytes for this
+// tool's own XMP marker. Returns "model|scale|ts" when found, null when the
+// input is not one of our outputs (or is unreadable — callers treat that as
+// "process normally").
+JNIEXPORT jstring JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeProbeSrMarker(
+    JNIEnv* env,
+    jobject thiz,
+    jbyteArray encoded_image
+) {
+    (void)thiz;
+    try {
+        if (encoded_image == nullptr) return nullptr;
+        const jsize size = env->GetArrayLength(encoded_image);
+        if (size <= 0) return nullptr;
+        jbyte* bytes = env->GetByteArrayElements(encoded_image, nullptr);
+        if (bytes == nullptr) return nullptr;
+        auto marker = sr_marker::probe(reinterpret_cast<const uint8_t*>(bytes),
+                                       static_cast<size_t>(size));
+        env->ReleaseByteArrayElements(encoded_image, bytes, JNI_ABORT);
+        if (!marker.has_value()) return nullptr;
+        return env->NewStringUTF(
+            (marker->model + "|" + std::to_string(marker->scale) + "|" +
+             std::to_string(marker->ts)).c_str());
+    } catch (const std::exception& exception) {
+        set_jni_last_error(std::string("nativeProbeSrMarker failed: ") + exception.what());
+        return nullptr;
+    } catch (...) {
+        set_jni_last_error("nativeProbeSrMarker failed: unknown native error");
+        return nullptr;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeCapabilities(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    // Comma-separated build capabilities; the Kotlin layer uses these to gate
+    // AVIF output/input availability (compile-time optional codecs, root
+    // xmake.lua). Empty = baseline build (no AVIF encode, platform-only decode).
+    // Baseline: libjpeg/libpng/libwebp are always linked, so the native input
+    // decode path (jpeg/png/webp, no Bitmap) is always available. Kotlin gates
+    // the route on this token, which also covers an older .so without it.
+    std::string caps = "native-decode";
+#if defined(UPIX_WITH_AVIF_ENCODER)
+    caps += ",avif-encode";
+#endif
+#if defined(UPIX_WITH_AVIF_DECODER)
+    caps += ",avif-decode";
+#endif
+    return env->NewStringUTF(caps.c_str());
+}
+
+// AVIF capabilities of the paired PC, learned from the latest successful
+// pairing handshake (CONNECT_RESPONSE). Same comma-token format as
+// nativeCapabilities(); empty = unknown / nothing learned yet.
+JNIEXPORT jstring JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativePeerCapabilities(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    std::string caps;
+    if (g_peer_avif_decode.load()) {
+        caps += "avif-decode";
+    }
+    if (g_peer_avif_encode.load()) {
+        if (!caps.empty()) {
+            caps += ",";
+        }
+        caps += "avif-encode";
+    }
+    if (g_peer_pipeline_depth.load() >= 1) {
+        if (!caps.empty()) {
+            caps += ",";
+        }
+        // Depth 2 = one task computing + one more fully staged on the wire.
+        caps += "pipeline-ahead";
+    }
+    if (g_peer_pipeline_depth.load() >= 2) {
+        // The PC keeps TWO workers alive (task N computes while N+1 is fully
+        // staged and its worker queued), so the engine may ALSO upload N+2
+        // during N's result wait — that keeps the phone's post-receive
+        // persist/commit work overlapped with PC inference of the next image.
+        caps += ",pipeline-deep";
+    }
+    return env->NewStringUTF(caps.c_str());
+}
+
+// Decode an encoded image buffer into packed RGB888 via the native Image
+// pipeline. out_meta[0..2] = width, height, channels; returns the pixel bytes.
+//
+// `format` picks the decoder ("jpg"/"png"/"webp"/"avif"). The Kotlin input path
+// uses this as the PRIMARY decoder for jpeg/png/webp — no Bitmap, no ARGB->RGB
+// strip extraction, so a 12MP input costs one RGB frame instead of Bitmap +
+// rotated copy + strip buffer. The AVIF case keeps its old role: a fallback for
+// when the platform decoder is unavailable (compile-time decoder option).
+//
+// JPEG EXIF orientation is baked into the pixels (same helper as the CLI/remote
+// path) so portrait shots stay upright, and non-3-channel decodes (grayscale
+// PNG, RGBA) are normalized to packed RGB to keep this one contract.
+JNIEXPORT jbyteArray JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeDecodeImage(
+    JNIEnv* env,
+    jobject thiz,
+    jbyteArray encoded,
+    jstring format,
+    jint exif_orientation,
+    jlongArray out_meta
+) {
+    (void)thiz;
+    try {
+        if (encoded == nullptr || format == nullptr || out_meta == nullptr ||
+            env->GetArrayLength(out_meta) < 3) {
+            set_jni_last_error("nativeDecodeImage: invalid arguments");
+            return nullptr;
+        }
+        std::string format_name;
+        if (!read_jstring(env, format, format_name) || format_name.empty()) {
+            set_jni_last_error("nativeDecodeImage: missing input format");
+            return nullptr;
+        }
+        const jsize size = env->GetArrayLength(encoded);
+        if (size <= 0) {
+            set_jni_last_error("nativeDecodeImage: empty input");
+            return nullptr;
+        }
+        std::vector<uint8_t> buffer(static_cast<size_t>(size));
+        env->GetByteArrayRegion(
+            encoded, 0, size, reinterpret_cast<jbyte*>(buffer.data()));
+
+        auto image_result = Image::load_from_memory(format_name, buffer);
+        if (!image_result) {
+            set_jni_last_error("nativeDecodeImage: " + image_result.error().message);
+            return nullptr;
+        }
+        Image& image = image_result.value();
+
+        // Portrait inputs: bake the EXIF transform into the decoded grid so the
+        // upscale runs on the upright frame (same helper as the CLI/remote
+        // path). JPEG orientation is parsed here from the encoded bytes; PNG and
+        // WebP EXIF are only readable by the Kotlin ExifInterface, so their code
+        // arrives as a parameter. AVIF keeps its libavif irot/imir semantics.
+        int orientation = 1;
+        if (format_name == "jpg" || format_name == "jpeg") {
+            orientation =
+                exif::parse_jpeg_exif_orientation(buffer.data(), buffer.size());
+        } else if (exif_orientation >= 2 && exif_orientation <= 8) {
+            orientation = static_cast<int>(exif_orientation);
+        }
+        if (orientation != 1 &&
+            !exif::autorotate_image(image, orientation)) {
+            LOGE("nativeDecodeImage: failed to apply EXIF orientation %d", orientation);
+        }
+
+        if (image.channels() != 3) {
+            auto converted = convert_image_channels(image, 3);
+            if (!converted) {
+                set_jni_last_error(
+                    "nativeDecodeImage: " + converted.error().message);
+                return nullptr;
+            }
+            image = std::move(converted.value());
+        }
+
+        const size_t pixel_bytes_size = image.size();
+        if (pixel_bytes_size == 0 ||
+            pixel_bytes_size >
+                static_cast<size_t>(std::numeric_limits<jsize>::max())) {
+            set_jni_last_error("nativeDecodeImage: decoded image too large");
+            return nullptr;
+        }
+        const jlong meta[3] = {
+            image.width(), image.height(), static_cast<jlong>(image.channels())};
+        env->SetLongArrayRegion(out_meta, 0, 3, meta);
+        const jsize pixel_bytes = static_cast<jsize>(pixel_bytes_size);
+        jbyteArray pixels = env->NewByteArray(pixel_bytes);
+        if (pixels == nullptr) {
+            set_jni_last_error(
+                "nativeDecodeImage: failed to allocate output array");
+            return nullptr;
+        }
+        env->SetByteArrayRegion(
+            pixels, 0, pixel_bytes,
+            reinterpret_cast<const jbyte*>(image.data()));
+        return pixels;
+    } catch (const std::exception& e) {
+        set_jni_last_error(std::string("nativeDecodeImage failed: ") + e.what());
+        return nullptr;
+    } catch (...) {
+        set_jni_last_error("nativeDecodeImage failed: unknown native error");
+        return nullptr;
+    }
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
+    JNIEnv* env,
+    jobject thiz,
+    jlong engine_ptr,
+    jbyteArray input_image,
+    jint width,
+    jint height,
+    jint channels,
+    jstring output_format,
+    jint output_quality,
+    jint png_level,
+    jint jpeg_subsampling,
+    jint webp_method,
+    jboolean webp_lossless,
+    jint avif_speed,
+    jint avif_subsampling,
+    jint avif_threads
+) {
+    (void)thiz;
+    if (engine_ptr == 0 || input_image == nullptr) return nullptr;
+    if (width <= 0 || height <= 0 || channels <= 0) {
+        LOGE("Invalid input shape: width=%d, height=%d, channels=%d", width, height, channels);
+        return nullptr;
+    }
+
+    auto* engine = reinterpret_cast<Engine*>(engine_ptr);
+
+    ProcessingConfig output_config;
+    output_config.output_quality = std::clamp(static_cast<int>(output_quality), 1, 100);
+    output_config.output_format = "png";
+    {
+        std::string fmt;
+        if (read_jstring(env, output_format, fmt)) {
+            output_config.output_format = normalize_output_format(fmt);
+        }
+    }
+    if (output_config.output_format.empty()) {
+        output_config.output_format = "png";
+    }
+    if (!is_supported_output_format(output_config.output_format)) {
+        const std::string message = "Unsupported output format: " + output_config.output_format;
+        LOGE("%s", message.c_str());
+        set_jni_last_error(message);
+        return nullptr;
+    }
+
+    const jsize input_size = env->GetArrayLength(input_image);
+    const int64_t expected_input_size =
+        static_cast<int64_t>(width) * static_cast<int64_t>(height) * static_cast<int64_t>(channels);
+    if (expected_input_size <= 0 || expected_input_size > std::numeric_limits<jsize>::max()) {
+        LOGE("Input dimensions overflow: width=%d, height=%d, channels=%d", width, height, channels);
+        return nullptr;
+    }
+    if (input_size != static_cast<jsize>(expected_input_size)) {
+        LOGE(
+            "Input byte array size mismatch: actual=%d expected=%lld",
+            input_size,
+            static_cast<long long>(expected_input_size)
+        );
+        return nullptr;
+    }
+
+    // Pinned, not copied. ART hands back the array's own data pointer for
+    // GetByteArrayElements (byte arrays of this size live in the non-moving
+    // large-object space), so holding it across process_u8() costs no extra
+    // bytes and only keeps the array from being moved. Copying into a
+    // std::vector to release the pin earlier would add a full-frame transient
+    // (36MB for a 12MP RGB input) on top of the same steady-state footprint —
+    // strictly worse for the peak. The pin is dropped with JNI_ABORT as soon
+    // as inference returns, before the encoder runs.
+    jbyte* input_data = env->GetByteArrayElements(input_image, nullptr);
+    if (input_data == nullptr) {
+        LOGE("Failed to access input byte array elements");
+        return nullptr;
+    }
+
+    const int scale_factor = std::max(engine->get_scale_factor(), 1);
+    const int64_t output_width64 = static_cast<int64_t>(width) * static_cast<int64_t>(scale_factor);
+    const int64_t output_height64 = static_cast<int64_t>(height) * static_cast<int64_t>(scale_factor);
+    const int64_t output_size64 = output_width64 * output_height64 * static_cast<int64_t>(channels);
+    if (output_width64 <= 0 || output_height64 <= 0 || output_size64 <= 0 ||
+        output_width64 > std::numeric_limits<int>::max() ||
+        output_height64 > std::numeric_limits<int>::max() ||
+        output_size64 > std::numeric_limits<jsize>::max()) {
+        LOGE(
+            "Output dimensions overflow: output_width=%lld output_height=%lld channels=%d",
+            static_cast<long long>(output_width64),
+            static_cast<long long>(output_height64),
+            channels
+        );
+        env->ReleaseByteArrayElements(input_image, input_data, JNI_ABORT);
+        return nullptr;
+    }
+
+    const int output_width = static_cast<int>(output_width64);
+    const int output_height = static_cast<int>(output_height64);
+
+    // Clear stale errors so a successful call leaves nativeGetLastError()
+    // empty; every nullptr return below sets a specific message instead.
+    set_jni_last_error("");
+
+    try {
+        // Single output buffer: the upscaled frame is written straight into the
+        // Image's own pixel storage (which carries the +16 byte tail the Vulkan
+        // upload path reads past), and the encoder then reads that same block.
+        // The previous shape allocated a full-frame std::vector<uint8_t> and
+        // std::copy'd it into an equally sized Image — two copies of the whole
+        // output alive at once (12MP @2x RGB: 144MB + 144MB).
+        Image output_image(output_width, output_height, channels);
+
+        auto result = engine->process_u8(
+            reinterpret_cast<const uint8_t*>(input_data),
+            output_image.data(),
+            width,
+            height,
+            channels
+        );
+
+        env->ReleaseByteArrayElements(input_image, input_data, JNI_ABORT);
+        input_data = nullptr;
+
+        if (!result.has_value()) {
+            const std::string message =
+                "Engine processing failed: " + result.error().message;
+            LOGE("%s", message.c_str());
+            set_jni_last_error(message);
+            return nullptr;
+        }
+
+        // Same SR marker the CLI writes, so phone-side outputs are
+        // recognized on re-input (planner skips them by default).
+        const auto sr_xmp = sr_marker::build_xmp(
+            engine->model_name(), scale_factor,
+            static_cast<int64_t>(time(nullptr)));
+        const EncoderOptions encoder_opts = build_encoder_options(
+            png_level,
+            jpeg_subsampling,
+            webp_method,
+            webp_lossless,
+            avif_speed,
+            avif_subsampling,
+            avif_threads
+        );
+        auto encoded_result = output_image.save_to_memory(
+            output_config.output_format,
+            output_config.output_quality,
+            sr_xmp,
+            encoder_opts
+        );
+        if (!encoded_result.has_value()) {
+            const std::string message =
+                "Failed to encode output image: " + encoded_result.error().message;
+            LOGE("%s", message.c_str());
+            set_jni_last_error(message);
+            return nullptr;
+        }
+
+        const auto& encoded = encoded_result.value();
+        jbyteArray output = env->NewByteArray(static_cast<jsize>(encoded.size()));
+        if (output == nullptr) {
+            LOGE("Failed to allocate output byte array");
+            set_jni_last_error("Failed to allocate output byte array");
+            return nullptr;
+        }
+        env->SetByteArrayRegion(
+            output,
+            0,
+            static_cast<jsize>(encoded.size()),
+            reinterpret_cast<const jbyte*>(encoded.data())
+        );
+        return output;
+    } catch (const std::bad_alloc&) {
+        if (input_data != nullptr) {
+            env->ReleaseByteArrayElements(input_image, input_data, JNI_ABORT);
+        }
+        LOGE(
+            "Out of memory during native processing buffers: input=%dx%dx%d output=%dx%dx%d",
+            width,
+            height,
+            channels,
+            output_width,
+            output_height,
+            channels
+        );
+        set_jni_last_error(
+            "Out of memory during native processing buffers: input=" +
+            std::to_string(width) + "x" + std::to_string(height) + "x" +
+            std::to_string(channels) + " output=" +
+            std::to_string(output_width) + "x" + std::to_string(output_height) + "x" +
+            std::to_string(channels)
+        );
+        return nullptr;
+    } catch (const std::exception& exception) {
+        if (input_data != nullptr) {
+            env->ReleaseByteArrayElements(input_image, input_data, JNI_ABORT);
+        }
+        LOGE("Unexpected native processing exception: %s", exception.what());
+        set_jni_last_error(std::string("Unexpected native processing exception: ") + exception.what());
+        return nullptr;
+    } catch (...) {
+        if (input_data != nullptr) {
+            env->ReleaseByteArrayElements(input_image, input_data, JNI_ABORT);
+        }
+        LOGE("Unexpected native processing exception: unknown error");
+        set_jni_last_error("Unexpected native processing exception: unknown native error");
+        return nullptr;
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeGetScaleFactor(
+    JNIEnv* env,
+    jobject thiz,
+    jlong engine_ptr
+) {
+    (void)env;
+    (void)thiz;
+    try {
+        if (engine_ptr == 0) return 2;
+
+        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
+        return engine->get_scale_factor();
+    } catch (const std::exception& exception) {
+        set_jni_last_error(std::string("nativeGetScaleFactor failed: ") + exception.what());
+        return 0;
+    } catch (...) {
+        set_jni_last_error("nativeGetScaleFactor failed: unknown native error");
+        return 0;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeDebugBlobScan(
+    JNIEnv* env,
+    jobject thiz,
+    jlong engine_ptr,
+    jbyteArray input_image,
+    jint width,
+    jint height,
+    jint channels
+) {
+    (void)thiz;
+    if (engine_ptr == 0 || input_image == nullptr) return nullptr;
+    if (width <= 0 || height <= 0 || channels <= 0) {
+        set_jni_last_error("nativeDebugBlobScan: invalid dimensions");
+        return nullptr;
+    }
+    const jsize input_size = env->GetArrayLength(input_image);
+    const int64_t expected =
+        static_cast<int64_t>(width) * static_cast<int64_t>(height) * static_cast<int64_t>(channels);
+    if (expected <= 0 || input_size != static_cast<jsize>(expected)) {
+        set_jni_last_error("nativeDebugBlobScan: input byte array size mismatch");
+        return nullptr;
+    }
+    jbyte* input_data = env->GetByteArrayElements(input_image, nullptr);
+    if (input_data == nullptr) {
+        set_jni_last_error("nativeDebugBlobScan: failed to access input bytes");
+        return nullptr;
+    }
+    std::string report;
+    try {
+        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
+        report = engine->debug_blob_scan(
+            reinterpret_cast<const uint8_t*>(input_data),
+            width,
+            height,
+            channels
+        );
+    } catch (const std::exception& exception) {
+        report = std::string("nativeDebugBlobScan failed: ") + exception.what();
+    } catch (...) {
+        report = "nativeDebugBlobScan failed: unknown native error";
+    }
+    env->ReleaseByteArrayElements(input_image, input_data, JNI_ABORT);
+    return env->NewStringUTF(report.c_str());
+}
+
+// Diagnostic: ncnn logs failures to stderr and the engine logger writes
+// stdout — Android discards both. Point fd 1 and fd 2 at one file so all of
+// it becomes retrievable on-device.
+JNIEXPORT jboolean JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeRedirectStderr(
+    JNIEnv* env,
+    jobject thiz,
+    jstring path
+) {
+    (void)thiz;
+    std::string path_str;
+    if (!read_jstring(env, path, path_str)) {
+        return JNI_FALSE;
+    }
+    fflush(stderr);
+    fflush(stdout);
+    const int fd = open(path_str.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        if (fd > STDERR_FILENO) close(fd);
+    }
+    return fd >= 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeRelease(
+    JNIEnv* env,
+    jobject thiz,
+    jlong engine_ptr
+) {
+    (void)env;
+    (void)thiz;
+    try {
+        if (engine_ptr == 0) return;
+
+        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
+        delete engine;
+        LOGI("Engine released");
+    } catch (const std::exception& exception) {
+        set_jni_last_error(std::string("nativeRelease failed: ") + exception.what());
+    } catch (...) {
+        set_jni_last_error("nativeRelease failed: unknown native error");
+    }
+}
+
+}  // extern "C"

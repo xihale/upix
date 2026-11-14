@@ -7,7 +7,6 @@ import java.io.File
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 
 /**
  * Model catalog contract: observe the available models and manage their
@@ -45,9 +44,9 @@ enum class OutputImageFormat(val forcedExtension: String?) {
 }
 
 /**
- * 高级编码参数（与 native 端 upix::EncoderOptions 对齐，字段名 snake_case
- * 以便 native 侧 glaze 反射直接解析；quality 由既有 outputQuality 通道单独
- * 传递，native 解析时会忽略该键）。默认值 = 历史行为。
+ * 高级编码参数（与 native 端 upix::EncoderOptions 一一对应；SharedPreferences
+ * 仍以 snake_case JSON 持久化以保持存储向后兼容，JNI 边界直接传递强类型参数）。
+ * 默认值 = 历史行为。
  */
 @Serializable
 data class EncoderSettings(
@@ -60,16 +59,6 @@ data class EncoderSettings(
     @SerialName("avif_subsampling") val avifSubsampling: Int = 420,
     @SerialName("avif_threads") val avifThreads: Int = 0
 ) {
-    companion object {
-        private val json = Json {
-            encodeDefaults = true
-            ignoreUnknownKeys = true
-        }
-    }
-
-    /** JNI 传递用 JSON（含 quality，native 侧忽略未知键）。 */
-    fun toNativeJson(): String = json.encodeToString(this)
-
     val normalizedQuality: Int get() = quality.coerceIn(1, 100)
 }
 

@@ -331,17 +331,17 @@ class CoordinatorClient(
                     if (handle == 0L) {
                         false
                     } else {
-                        NCNNEngine.nativeSendDistributedTask(
-                            handle,
-                            modelName,
-                            tileSize,
-                            tileOverlap,
-                            inputFormat,
-                            inputBytes,
-                            outputFormat,
-                            settings.normalizedQuality,
-                            settings.toNativeJson(),
-                            /*allowChunked=*/ false
+                        NCNNEngine.sendDistributedTask(
+                            handle = handle,
+                            modelName = modelName,
+                            tileSize = tileSize,
+                            tileOverlap = tileOverlap,
+                            inputFormat = inputFormat,
+                            inputImage = inputBytes,
+                            outputFormat = outputFormat,
+                            outputQuality = settings.normalizedQuality,
+                            encoderSettings = settings,
+                            allowChunked = false
                         )
                     }
                 }
@@ -607,17 +607,17 @@ class CoordinatorClient(
 
         val send: (Long, Boolean) -> Boolean = { handle, allowChunked ->
             try {
-                NCNNEngine.nativeSendDistributedTask(
-                    handle,
-                    modelName,
-                    normalizedTileSize,
-                    normalizedOverlap,
-                    inputFormat,
-                    inputBytes,
-                    outputFormat,
-                    settings.normalizedQuality,
-                    settings.toNativeJson(),
-                    allowChunked
+                NCNNEngine.sendDistributedTask(
+                    handle = handle,
+                    modelName = modelName,
+                    tileSize = normalizedTileSize,
+                    tileOverlap = normalizedOverlap,
+                    inputFormat = inputFormat,
+                    inputImage = inputBytes,
+                    outputFormat = outputFormat,
+                    outputQuality = settings.normalizedQuality,
+                    encoderSettings = settings,
+                    allowChunked = allowChunked
                 )
             } catch (e: UnsatisfiedLinkError) {
                 logRepository.error("CoordinatorClient", "Native bridge unavailable: ${e.message}")

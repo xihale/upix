@@ -121,7 +121,7 @@ class RemoteDistributedTest {
             handle != 0L
         )
         try {
-            val sent = NCNNEngine.nativeSendDistributedTask(
+            val sent = NCNNEngine.sendDistributedTask(
                 handle = handle,
                 modelName = model(),
                 tileSize = 64,
@@ -130,7 +130,6 @@ class RemoteDistributedTest {
                 inputImage = syntheticRgb,
                 outputFormat = format,
                 outputQuality = 95,  // ignored by lossless PNG; honors jpg/webp
-                encoderOptionsJson = "",
                 allowChunked = true
             )
             val encoded: ByteArray? = if (!sent) null else
@@ -262,7 +261,7 @@ class RemoteDistributedTest {
             var inputBytes = primeRead(nextIndex++)
             var uploaded = false
 
-            fun send(bytes: ByteArray, fmt: String): Boolean = NCNNEngine.nativeSendDistributedTask(
+            fun send(bytes: ByteArray, fmt: String): Boolean = NCNNEngine.sendDistributedTask(
                 handle = handle,
                 modelName = model(),
                 tileSize = 0,
@@ -271,7 +270,6 @@ class RemoteDistributedTest {
                 inputImage = bytes,
                 outputFormat = "jpg",
                 outputQuality = 90,
-                encoderOptionsJson = "",
                 allowChunked = true
             )
 
@@ -389,7 +387,7 @@ class RemoteDistributedTest {
             else -> "jpg"
         }
 
-        fun send(item: Item): Boolean = NCNNEngine.nativeSendDistributedTask(
+        fun send(item: Item): Boolean = NCNNEngine.sendDistributedTask(
             handle = handle,
             modelName = model(),
             tileSize = 0,
@@ -398,7 +396,6 @@ class RemoteDistributedTest {
             inputImage = item.bytes,
             outputFormat = "jpg",
             outputQuality = 90,
-            encoderOptionsJson = "",
             allowChunked = true
         )
 
@@ -484,7 +481,7 @@ class RemoteDistributedTest {
         assertTrue("openDistributedSession failed", handle != 0L)
         try {
             val bigTask = makeNoisePng(1400, 7)
-            val sentA = NCNNEngine.nativeSendDistributedTask(
+            val sentA = NCNNEngine.sendDistributedTask(
                 handle = handle,
                 modelName = model(),
                 tileSize = 64,
@@ -493,7 +490,6 @@ class RemoteDistributedTest {
                 inputImage = bigTask,
                 outputFormat = "jpg",
                 outputQuality = 90,
-                encoderOptionsJson = "",
                 allowChunked = false
             )
             assertTrue("send #0 failed", sentA)
@@ -502,7 +498,7 @@ class RemoteDistributedTest {
             // on another thread exactly like the depth-2 engine does…
             val ahead = Thread {
                 runCatching {
-                    NCNNEngine.nativeSendDistributedTask(
+                    NCNNEngine.sendDistributedTask(
                         handle = handle,
                         modelName = model(),
                         tileSize = 64,
@@ -511,7 +507,6 @@ class RemoteDistributedTest {
                         inputImage = makeNoisePng(900, 11),
                         outputFormat = "jpg",
                         outputQuality = 90,
-                        encoderOptionsJson = "",
                         allowChunked = true
                     )
                 }
