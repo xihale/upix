@@ -1,0 +1,348 @@
+#include "app_state/internal.hpp"
+#include "i18n.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <ctime>
+#include <string>
+#include <vector>
+
+namespace upix::gui {
+
+namespace detail {
+
+std::string formatHostLog(const char* tag, const std::string& msg) {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+#ifdef _WIN32
+    localtime_s(&tm_buf, &tt);
+#else
+    localtime_r(&tt, &tm_buf);
+#endif
+    char ts[16];
+    std::snprintf(ts, sizeof(ts), "%02d:%02d:%02d",
+                  tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+    return std::string(ts) + "|" + tag + "|" + msg + "|";
+}
+
+void appendHostLog(HostState& host, std::string line) {
+    if (host.logs.size() >= kMaxHostLogLines) {
+        // Drop the oldest quarter in one erase so this stays amortized O(1)
+        // instead of shifting the vector on every line past the cap.
+        const std::size_t drop = std::max<std::size_t>(1, kMaxHostLogLines / 4);
+        host.logs.erase(host.logs.begin(), host.logs.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+    host.logs.push_back(std::move(line));
+}
+
+std::vector<TrustedDeviceItem> trustedItemsFromInfos(
+    const std::vector<upix::TrustedDeviceInfo>& infos, bool online) {
+    std::vector<TrustedDeviceItem> out;
+    out.reserve(infos.size());
+    int idx = 1;
+    for (const auto& info : infos) {
+        std::string name = info.label.empty()
+            ? upix::i18n::fmt(upix::i18n::Key::HostTrustedFallbackName, idx)
+            : info.label;
+        ++idx;
+        out.push_back(TrustedDeviceItem{std::move(name), info.fingerprint, online});
+    }
+    return out;
+}
+
+std::vector<TrustedDeviceItem> loadTrustedDevicesFromDisk() {
+    auto ts = upix::TrustStore::load(upix::default_trust_path());
+    return trustedItemsFromInfos(ts.trusted_devices(), false);
+}
+
+} // namespace detail
+
+AppState::HostWorker::~HostWorker() {
+    stopping.store(true, std::memory_order_release);
+    alive->store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(pending_mtx);
+        for (const auto& p : pending_queue) {
+            coordinator.resolve_approval(p.id, false);
+        }
+        pending_queue.clear();
+    }
+    coordinator.stop();
+    if (thread.joinable()) thread.join();
+}
+
+void AppState::refreshDaemonStatus() {
+    std::string sock = upix::default_serve_socket_path();
+    auto st = upix::serve_daemon_status(sock);
+    const bool ready = st.running && (!st.socket_missing || upix::daemon_endpoint_present(sock));
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.daemon.running = ready;
+    snap_.daemon.loading = false;
+    snap_.daemon.pid = static_cast<int>(st.pid);
+    snap_.daemon.label = upix::i18n::tr(ready ? upix::i18n::Key::DaemonReady : upix::i18n::Key::DaemonStopped);
+    dirty_.store(true);
+}
+
+void AppState::setDaemonIdleSecs(int secs) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.daemon.idle_secs = std::clamp(secs, 0, 86400);
+    savePrefs();
+    dirty_.store(true);
+}
+
+void AppState::toggleDaemon() {
+    const auto snap = snapshot();
+    const bool running = snap.daemon.running;
+    const int idleSecs = snap.daemon.idle_secs;
+    const std::string modelName = snap.model;
+    const bool forceCpu = !snap.gpu;
+    std::string sock = upix::default_serve_socket_path();
+    if (running) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            snap_.daemon.loading = true;
+            snap_.daemon.label = upix::i18n::tr(upix::i18n::Key::DaemonStopping);
+            dirty_.store(true);
+        }
+        spawnWorker([this, sock](std::shared_ptr<std::atomic<bool>>) {
+            upix::serve_daemon_stop(sock);
+            post([this]() { refreshDaemonStatus(); });
+        });
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            snap_.daemon.loading = true;
+            snap_.daemon.label = upix::i18n::tr(upix::i18n::Key::DaemonStarting);
+            dirty_.store(true);
+        }
+        spawnWorker([this, sock, idleSecs, modelName, forceCpu](std::shared_ptr<std::atomic<bool>>) {
+            std::string err;
+            bool ok = upix::ensure_serve_daemon_running(
+                upix::default_models_dir(), idleSecs, err, sock, modelName, forceCpu);
+            post([this, ok, err = std::move(err)]() {
+                refreshDaemonStatus();
+                if (!ok && !err.empty()) {
+                    snap_.notice = upix::i18n::fmt(upix::i18n::Key::DaemonStartFailedFmt, err);
+                    snap_.notice_seq++;
+                }
+            });
+        });
+    }
+}
+
+void AppState::hostStart() {
+    if (host_worker_) return;
+    int port = snapshot().host.port;
+    host_worker_ = std::make_unique<HostWorker>();
+    HostWorker* w = host_worker_.get();
+
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        snap_.host.running = true;
+        detail::appendHostLog(snap_.host, detail::formatHostLog("HOST", upix::i18n::fmt(upix::i18n::Key::HostLogStartingFmt, port)));
+        dirty_.store(true);
+    }
+
+    auto aliveFlag = alive_;
+    auto hostAlive = w->alive;
+    w->thread = std::jthread([this, aliveFlag, hostAlive, w, port](std::stop_token) {
+        if (!aliveFlag->load(std::memory_order_acquire) ||
+            w->stopping.load(std::memory_order_acquire)) return;
+        try {
+            auto id = upix::IdentityKey::load_or_create(upix::default_identity_path());
+            w->coordinator.set_models_directory(upix::default_models_dir());
+            w->coordinator.set_trust_store_path(upix::default_trust_path());
+            w->coordinator.on_task_progress() = [w](float prog) {
+                w->task_pct.store(prog < 0 ? -1 : static_cast<int>(prog * 100));
+            };
+            if (w->stopping.load(std::memory_order_acquire) ||
+                !aliveFlag->load(std::memory_order_acquire)) return;
+            auto started = w->coordinator.start(static_cast<uint16_t>(port), id);
+            if (!started) {
+                post([this, hostAlive, msg = started.error().message]() {
+                    if (!hostAlive->load(std::memory_order_acquire)) return;
+                    snap_.host.running = false;
+                    snap_.host.qr_payload.clear();
+                    snap_.notice = upix::i18n::fmt(upix::i18n::Key::HostStartFailedFmt, msg);
+                    snap_.notice_seq++;
+                    detail::appendHostLog(snap_.host, detail::formatHostLog("ERR", msg));
+                    host_worker_.reset();
+                });
+                return;
+            }
+            auto card = upix::build_connection_card(static_cast<uint16_t>(port), id.public_key());
+            auto trusted = detail::trustedItemsFromInfos(w->coordinator.trusted_devices(), false);
+            post([this, hostAlive, port, card, trusted = std::move(trusted)]() mutable {
+                if (!hostAlive->load(std::memory_order_acquire)) return;
+                snap_.host.running = true;
+                snap_.host.fingerprint = card.fingerprint;
+                snap_.host.ips = card.addresses;
+                if (snap_.host.selected_ip_idx >= static_cast<int>(snap_.host.ips.size())) {
+                    snap_.host.selected_ip_idx = 0;
+                }
+                snap_.host.qr_payload = card.qr_payload;
+                snap_.host.trusted_devices = std::move(trusted);
+                detail::appendHostLog(snap_.host, detail::formatHostLog("HOST", upix::i18n::fmt(upix::i18n::Key::HostLogListeningFmt, port)));
+            });
+
+            int lastPct = -1;
+            while (!w->stopping.load(std::memory_order_acquire) &&
+                   aliveFlag->load(std::memory_order_acquire) &&
+                   w->coordinator.is_running()) {
+                if (auto pend = w->coordinator.pop_pending_approval()) {
+                    bool showNow = false;
+                    {
+                        std::lock_guard<std::mutex> lk(w->pending_mtx);
+                        showNow = w->pending_queue.empty();
+                        w->pending_queue.push_back(*pend);
+                    }
+                    post([this, hostAlive, dev = pend->device_name, fp = pend->fingerprint, showNow]() {
+                        if (!hostAlive->load(std::memory_order_acquire)) return;
+                        detail::appendHostLog(snap_.host, detail::formatHostLog("PAIR", upix::i18n::fmt(upix::i18n::Key::HostLogPairReqFmt, dev)));
+                        if (showNow || snap_.host.pending_device.empty()) {
+                            snap_.host.pending_device = dev;
+                            snap_.host.pending_fp = fp;
+                        }
+                    });
+                }
+                int pct = w->task_pct.load(std::memory_order_acquire);
+                if (pct != lastPct) {
+                    lastPct = pct;
+                    post([this, hostAlive, pct]() {
+                        if (!hostAlive->load(std::memory_order_acquire)) return;
+                        snap_.host.task_percent = pct;
+                    });
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            post([this, hostAlive]() {
+                if (!hostAlive->load(std::memory_order_acquire)) return;
+                snap_.host.running = false;
+                snap_.host.qr_payload.clear();
+            });
+        } catch (const std::exception& e) {
+            post([this, hostAlive, msg = std::string(e.what())]() {
+                if (!hostAlive->load(std::memory_order_acquire)) return;
+                snap_.host.running = false;
+                snap_.host.qr_payload.clear();
+                snap_.notice = upix::i18n::fmt(upix::i18n::Key::HostErrRuntimeFmt, msg);
+                snap_.notice_seq++;
+                detail::appendHostLog(snap_.host, detail::formatHostLog("ERR", msg));
+                host_worker_.reset();
+            });
+        } catch (...) {
+            post([this, hostAlive]() {
+                if (!hostAlive->load(std::memory_order_acquire)) return;
+                snap_.host.running = false;
+                snap_.host.qr_payload.clear();
+                snap_.notice = upix::i18n::tr(upix::i18n::Key::HostErrStartException);
+                snap_.notice_seq++;
+                host_worker_.reset();
+            });
+        }
+    });
+}
+
+void AppState::hostStop() {
+    if (!host_worker_) return;
+    host_worker_->stopping.store(true, std::memory_order_release);
+    host_worker_.reset();
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.host.running = false;
+    snap_.host.qr_payload.clear();
+    snap_.host.pending_device.clear();
+    snap_.host.pending_fp.clear();
+    detail::appendHostLog(snap_.host, detail::formatHostLog("HOST", upix::i18n::tr(upix::i18n::Key::HostLogStopped)));
+    dirty_.store(true);
+}
+
+void AppState::setHostPort(int port) {
+    if (port <= 0 || port > 65535) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.host.port = port;
+    savePrefs();
+    dirty_.store(true);
+}
+
+void AppState::selectHostIp(int idx) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (idx < 0 || idx >= static_cast<int>(snap_.host.ips.size())) return;
+    snap_.host.selected_ip_idx = idx;
+    dirty_.store(true);
+}
+
+void AppState::hostDecide(bool allow) {
+    std::string nextDev;
+    std::string nextFp;
+    std::string resolvedDev;
+    std::string resolvedFp;
+    if (host_worker_) {
+        std::lock_guard<std::mutex> lk(host_worker_->pending_mtx);
+        if (!host_worker_->pending_queue.empty()) {
+            const auto head = host_worker_->pending_queue.front();
+            resolvedDev = head.device_name;
+            resolvedFp = head.fingerprint;
+            host_worker_->coordinator.resolve_approval(head.id, allow);
+            host_worker_->pending_queue.pop_front();
+            if (!host_worker_->pending_queue.empty()) {
+                nextDev = host_worker_->pending_queue.front().device_name;
+                nextFp = host_worker_->pending_queue.front().fingerprint;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!resolvedDev.empty()) {
+        detail::appendHostLog(snap_.host, detail::formatHostLog(
+            "PAIR",
+            upix::i18n::fmt(allow ? upix::i18n::Key::HostLogPairAllowedFmt : upix::i18n::Key::HostLogPairDeniedFmt,
+                            resolvedDev)));
+        if (allow) {
+            bool exists = false;
+            for (const auto& td : snap_.host.trusted_devices) {
+                if (td.fingerprint == resolvedFp) { exists = true; break; }
+            }
+            if (!exists) {
+                snap_.host.trusted_devices.push_back(TrustedDeviceItem{resolvedDev, resolvedFp, true});
+            }
+        }
+    }
+    snap_.host.pending_device = nextDev;
+    snap_.host.pending_fp = nextFp;
+    dirty_.store(true);
+}
+
+void AppState::removeTrustedDevice(const std::string& fingerprint) {
+    if (host_worker_) {
+        host_worker_->coordinator.remove_trusted_device(fingerprint);
+    } else {
+        auto ts = upix::TrustStore::load(upix::default_trust_path());
+        if (ts.remove_by_fingerprint(fingerprint)) {
+            std::error_code ec;
+            ts.save(ec);
+        }
+    }
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.host.trusted_devices.erase(
+        std::remove_if(snap_.host.trusted_devices.begin(), snap_.host.trusted_devices.end(),
+                       [&](const TrustedDeviceItem& td) { return td.fingerprint == fingerprint; }),
+        snap_.host.trusted_devices.end());
+    dirty_.store(true);
+}
+
+void AppState::clearTrustedDevices() {
+    if (host_worker_) {
+        host_worker_->coordinator.clear_trusted_devices();
+    } else {
+        auto ts = upix::TrustStore::load(upix::default_trust_path());
+        ts.clear();
+        std::error_code ec;
+        ts.save(ec);
+    }
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.host.trusted_devices.clear();
+    dirty_.store(true);
+}
+
+} // namespace upix::gui

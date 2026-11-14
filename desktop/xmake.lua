@@ -16,7 +16,7 @@ target("upix")
 
     add_deps("upix-core")
     add_packages("libsdl3", "imgui", "ncnn~runtime", "libwebp", "libpng", "libjpeg",
-                 "libdeflate", "glaze", "qr-code-generator-cpp", "libsodium", "libcurl", "libzip")
+                 "libdeflate", "yyjson", "qr-code-generator-cpp", "libsodium", "libcurl", "libzip")
     if has_config("avif-encoder") or has_config("avif-decoder") then
         add_packages("libavif")
     end
@@ -125,7 +125,17 @@ target("upix")
     add_includedirs("src", "$(projectdir)/share")
     add_files(
         "src/main.cpp",
+        "src/app/vk_backend.cpp",
+        "src/app/vk_texture.cpp",
+        "src/app/image_scale.cpp",
+        "src/app/audit_runner.cpp",
+        "src/app/window_assets.cpp",
         "src/app_state.cpp",
+        "src/app_state/prefs.cpp",
+        "src/app_state/inputs.cpp",
+        "src/app_state/jobs.cpp",
+        "src/app_state/models.cpp",
+        "src/app_state/host.cpp",
         "src/i18n.cpp",
         "src/qrcodegen.cpp",
         "src/views/shell.cpp",
@@ -163,7 +173,7 @@ target("test_app_state_jobs")
     add_tests("default", {rundir = "$(projectdir)"})
     add_deps("upix-core")
     add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "libdeflate",
-                 "glaze", "qr-code-generator-cpp", "libsodium", "libcurl", "libzip")
+                 "yyjson", "qr-code-generator-cpp", "libsodium", "libcurl", "libzip")
     if has_config("avif-encoder") or has_config("avif-decoder") then
         add_packages("libavif")
     end
@@ -171,7 +181,15 @@ target("test_app_state_jobs")
         add_frameworks("CoreFoundation")
     end
     add_includedirs("src", "$(projectdir)/share")
-    add_files("tests/test_app_state_jobs.cpp", "src/app_state.cpp", "src/i18n.cpp", "src/qrcodegen.cpp")
+    add_files("tests/test_app_state_jobs.cpp",
+              "src/app_state.cpp",
+              "src/app_state/prefs.cpp",
+              "src/app_state/inputs.cpp",
+              "src/app_state/jobs.cpp",
+              "src/app_state/models.cpp",
+              "src/app_state/host.cpp",
+              "src/i18n.cpp",
+              "src/qrcodegen.cpp")
     set_targetdir("$(projectdir)/desktop/build/tests")
 
 -- Headless Geist math, slider magnet, DPI snap & motion spring test
@@ -189,6 +207,19 @@ target("test_gui_math_and_motion")
     end
     set_targetdir("$(projectdir)/desktop/build/tests")
 
+-- Headless GUI texture-budget test: CPU-side downscale caps & no full-res
+-- RGBA intermediate before a Vulkan upload (no GPU/display needed).
+target("test_gui_image_scale")
+    set_kind("binary")
+    set_default(false)
+    add_tests("default", {rundir = "$(projectdir)"})
+    add_includedirs("src")
+    add_files("tests/test_gui_image_scale.cpp", "src/app/image_scale.cpp")
+    if is_plat("macosx") then
+        add_frameworks("CoreFoundation")
+    end
+    set_targetdir("$(projectdir)/desktop/build/tests")
+
 -- Headless i18n locale detection, BCP-47 normalization & translation parity test
 target("test_i18n")
     set_kind("binary")
@@ -200,3 +231,23 @@ target("test_i18n")
         add_frameworks("CoreFoundation")
     end
     set_targetdir("$(projectdir)/desktop/build/tests")
+
+-- Architectural conformance lint (spec 2026-11-14 ③): fails the suite when
+-- code bypasses the control-library contracts — cursor decisions (R1),
+-- Escape handling (R2), hand-rolled outside-click dismissal (R3) — see
+-- tests/lint_ui.sh. Script target: nothing to compile, rules are rg scans.
+-- R4 (registry completeness) lands after the matrix registry merges.
+target("test_ui_lint")
+    set_kind("phony")
+    set_default(false)
+    add_tests("default", {rundir = "$(projectdir)"})
+    on_run(function ()
+        -- `xmake run` path. The script self-locates the repo root, so any cwd works.
+        os.execv("bash", {path.join(os.scriptdir(), "tests", "lint_ui.sh")})
+    end)
+    -- `xmake test` execs the target binary by default; a script target has no
+    -- product, so hook the suite gate here instead (boolean = pass/fail).
+    on_test(function (target, opt)
+        local script = path.join(os.scriptdir(), "tests", "lint_ui.sh")
+        return os.execv("bash", {script}, {try = true}) == 0
+    end)

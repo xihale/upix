@@ -77,14 +77,14 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
 
     char scBuf[32] = {};
     const char* scLbl = ctl::sceneLabel(m.scene.c_str(), scBuf, sizeof(scBuf));
-    const float sceneChipW = ctl::metaChipWidth(sans, scLbl, false, 5.0f);
+    const float sceneChipW = std::ceil(calcText(sans, geist::type::BODY_SMALL, scLbl).x);
     const std::string scaleLabel = std::format("{}×", m.scale);
-    const float scaleChipW = ctl::metaChipWidth(sansMed, scaleLabel.c_str(), false, 5.0f);
+    const float scaleChipW = std::ceil(calcText(sansMed, geist::type::BODY_SMALL, scaleLabel.c_str()).x);
     const float specColW = std::max(110.0f, scaleChipW + 5.0f + sceneChipW);
     const char* curLabel = upix::i18n::tr(upix::i18n::Key::CommonCurrent);
     const char* recLabel = upix::i18n::tr(upix::i18n::Key::CommonRecommended);
-    const float curW = current ? ctl::metaChipWidth(sansMed, curLabel, true, 5.0f) : 0.0f;
-    const float recW = m.recommended ? ctl::recChipWidth(sansMed, recLabel, 5.0f) : 0.0f;
+    const float curW = current ? std::ceil(calcText(sansMed, geist::type::BODY_SMALL, curLabel).x) : 0.0f;
+    const float recW = m.recommended ? std::ceil(calcText(sansMed, geist::type::BODY_SMALL, recLabel).x) : 0.0f;
 
     const std::string sizeStr = isMissingSize(m.size) ? std::string("—") : m.size;
     const ImVec2 sizeSz = calcText(mono, geist::type::MONO, sizeStr.c_str());
@@ -218,19 +218,20 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
     }
 
     if (fx.isVisible(curSlot)) {
-        ctl::metaChip(dl, sansMed, fx.p0(curSlot), curLabel, t.accent, t.accent, t.accentSoft,
-                      ctl::geom::META_CHIP_H, 5.0f);
+        const flex::Rect curR = fx.rect(curSlot);
+        drawTextCenteredY(dl, sansMed, geist::type::BODY_SMALL, curR.x, curR.y, curR.bottom(), t.accent, curLabel);
     }
     if (fx.isVisible(recSlot)) {
-        ctl::recChip(dl, sansMed, fx.p0(recSlot), recLabel, ctl::geom::META_CHIP_H, 5.0f);
+        const flex::Rect recR = fx.rect(recSlot);
+        drawTextCenteredY(dl, sansMed, geist::type::BODY_SMALL, recR.x, recR.y, recR.bottom(), t.accent, recLabel);
     }
     if (fx.isVisible(scaleSlot)) {
-        ctl::metaChip(dl, sansMed, fx.p0(scaleSlot), scaleLabel.c_str(), 0, t.ink, t.tagBg,
-                      ctl::geom::META_CHIP_H, 5.0f);
+        const flex::Rect scaleR = fx.rect(scaleSlot);
+        drawTextCenteredY(dl, sansMed, geist::type::BODY_SMALL, scaleR.x, scaleR.y, scaleR.bottom(), t.ink, scaleLabel.c_str());
     }
     if (fx.isVisible(sceneSlot)) {
-        ctl::metaChip(dl, sans, fx.p0(sceneSlot), scLbl, 0,
-                      t.body, t.tagBg, ctl::geom::META_CHIP_H, 5.0f);
+        const flex::Rect sceneR = fx.rect(sceneSlot);
+        drawTextCenteredY(dl, sans, geist::type::BODY_SMALL, sceneR.x, sceneR.y, sceneR.bottom(), t.body, scLbl);
     }
     if (fx.isVisible(sizeTextSlot)) {
         const flex::Rect sizeR = fx.rect(sizeTextSlot);

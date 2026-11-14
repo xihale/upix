@@ -1,0 +1,77 @@
+// app_state/internal.hpp — shared internal declarations for AppState domain TUs.
+#pragma once
+
+#include "app_state.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+namespace upix::gui {
+
+struct AppState::HostWorker {
+    std::jthread thread;
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+    std::atomic<bool> stopping{false};
+    std::atomic<int> task_pct{-1};
+    std::mutex pending_mtx;
+    std::deque<upix::PendingApproval> pending_queue;
+    upix::Coordinator coordinator;
+
+    ~HostWorker();
+};
+
+// Host activity log retention cap. The log lives in the Snapshot (copied on
+// every render) and every retained line is laid out each frame, so it must not
+// grow without bound during a long host session.
+inline constexpr std::size_t kMaxHostLogLines = 512;
+
+namespace detail {
+
+struct PrefsData {
+    std::string model = Snapshot::kDefaultModel;
+    std::string format = "";
+    int quality = 90;
+    int chroma = 420;
+    int avif_speed = 6;
+    bool webp_lossless = false;
+    int png_level = 6;
+    std::string custom_out_dir = "";
+    bool overwrite_original = false;
+    bool backup_original = true;
+    bool recursive = false;
+    bool gpu = true;
+    int tile_size = 0;
+    bool force = false;
+    bool dark_mode = true;
+    bool reduce_motion = false;
+    std::string language = "auto";
+    std::string model_source = "";
+    int host_port = 9527;
+    int daemon_idle_secs = 300;
+};
+
+bool isSupportedImage(const std::filesystem::path& p);
+bool shouldSkipUpixDir(const std::filesystem::path& p);
+std::vector<std::string> gatherSupportedImagesInDir(const std::filesystem::path& root, bool recursive);
+
+std::string formatBytes(std::uint64_t bytes);
+std::string uniqueOutputPath(const std::string& candidate, std::unordered_set<std::string>& reserved);
+
+std::vector<ModelFamily> buildGroups(const std::vector<ModelItem>& list, bool remote,
+                                     std::unordered_set<std::string>& seen);
+
+std::string formatHostLog(const char* tag, const std::string& msg);
+void appendHostLog(HostState& host, std::string line);
+std::vector<TrustedDeviceItem> trustedItemsFromInfos(
+    const std::vector<upix::TrustedDeviceInfo>& infos, bool online);
+std::vector<TrustedDeviceItem> loadTrustedDevicesFromDisk();
+
+} // namespace detail
+} // namespace upix::gui

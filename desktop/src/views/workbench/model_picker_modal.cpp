@@ -112,7 +112,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     const float inputH = std::max(30.0f, std::ceil(geist::type::BODY) + 8.0f);
     const float kBarH = std::max(50.0f, inputH + 18.0f);
     const float kFootH = std::max(44.0f, std::ceil(msz.y) + 20.0f);
-    const float kHdrH = std::max(32.0f, std::ceil(calcText(mediumFont, geist::type::BODY_SMALL, tr(Key::ModelsProbeText)).y) + 12.0f);
+    const float kHdrH = std::max(32.0f, std::ceil(calcText(mediumFont, geist::type::BODY, tr(Key::ModelsProbeText)).y) + 12.0f);
     const float kRowH = std::max({52.0f, ctl::geom::ROW_MIN_H,
                                   std::ceil(calcText(mediumFont, geist::type::BODY, tr(Key::ModelsProbeText)).y) + 28.0f});
     constexpr float kGrpGap = 6.0f;
@@ -232,8 +232,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
             const auto& g = groups[gi];
             const bool cjkHdr = ctl::hasNonAsciiUtf8(g.label.c_str());
             ImFont* hdrFont = cjkHdr ? mediumFont : monoFont;
-            const float hdrFs = cjkHdr ? geist::type::BODY_SMALL : geist::type::EYEBROW;
-            const float hdrBoxH = std::max({hdrFs, calcText(hdrFont, hdrFs, g.label.c_str()).y, 20.0f});
+            const float hdrBoxH = std::ceil(calcText(hdrFont, geist::type::BODY, g.label.c_str()).y);
 
             auto gCol = listCol.col({.gap = 0.0f});
             auto hdrRow = gCol.row({
@@ -337,7 +336,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                 formatInto(cntStr, "{}", g.items.size());
                 const bool cjkHdr = ctl::hasNonAsciiUtf8(g.label.c_str());
                 ImFont* hdrFont = cjkHdr ? mediumFont : monoFont;
-                ctl::familyGroupChip(mdl, hdrFont, hdrR.p0(), g.label.c_str(), cntStr);
+                ctl::familyGroupChip(mdl, hdrFont, hdrR.p0(), g.label.c_str(), cntStr, hdrR.h);
             }
 
             for (size_t mi = 0; mi < g.items.size(); ++mi, ++flatIdx) {

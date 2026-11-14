@@ -1,0 +1,269 @@
+#include "app_state/internal.hpp"
+#include "i18n.hpp"
+
+#include <algorithm>
+#include <filesystem>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace upix::gui {
+
+namespace fs = std::filesystem;
+
+namespace detail {
+
+std::vector<ModelFamily> buildGroups(const std::vector<ModelItem>& list, bool remote,
+                                     std::unordered_set<std::string>& seen) {
+    std::vector<std::string> names;
+    std::unordered_map<std::string, ModelItem> byName;
+    for (const auto& m : list) {
+        if (seen.count(m.name)) continue;
+        seen.insert(m.name);
+        names.push_back(m.name);
+        byName[m.name] = m;
+    }
+    std::vector<ModelFamily> out;
+    std::vector<ModelItem> orphans;
+    // Rule 4 (model_families.hpp): recommended-first / fewest-members ordering.
+    for (const auto& g : upix::groups(names, [&](const std::string& n) {
+             const auto found = byName.find(n);
+             return found != byName.end() && found->second.recommended;
+         })) {
+        std::vector<ModelItem> items;
+        for (const auto& it : g.items) {
+            auto found = byName.find(it.name);
+            if (found == byName.end()) continue;
+            ModelItem mi = found->second;
+            mi.short_name = it.short_name;
+            mi.remote = remote;
+            items.push_back(std::move(mi));
+        }
+        if (items.empty()) continue;
+        if (g.label.empty()) {
+            orphans.insert(orphans.end(), items.begin(), items.end());
+        } else {
+            out.push_back(ModelFamily{g.label, std::move(items)});
+        }
+    }
+    if (!orphans.empty()) {
+        out.push_back(ModelFamily{upix::i18n::tr(upix::i18n::Key::ModelsStandalone), std::move(orphans)});
+    }
+    return out;
+}
+
+} // namespace detail
+
+void AppState::rebuildModelGroups() {
+    std::unordered_set<std::string> seen;
+    snap_.installed_groups = detail::buildGroups(snap_.installed, false, seen);
+    snap_.remote_groups = detail::buildGroups(snap_.remote, true, seen);
+    if (snap_.model.empty() && !snap_.installed.empty()) {
+        snap_.model = snap_.installed.front().name;
+    }
+}
+
+void AppState::clearModelsStatus() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.models_status.clear();
+    dirty_.store(true);
+}
+
+void AppState::setModelSource(const std::string& src) {
+    auto parsed = upix::parse_model_source(src);
+    if (!parsed) return;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        const std::string normalized(upix::model_source_id(*parsed));
+        if (snap_.model_source == normalized) return;
+        snap_.model_source = normalized;
+        auto_dl_default_attempted_ = false;
+        savePrefs();
+        dirty_.store(true);
+    }
+    refreshModels();
+}
+
+void AppState::refreshModels() {
+    upix::ModelSource src = upix::default_model_source();
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (auto parsed = upix::parse_model_source(snap_.model_source)) {
+            src = *parsed;
+        }
+    }
+    spawnWorker([this, src](std::shared_ptr<std::atomic<bool>>) {
+        const std::string dir = upix::default_models_dir();
+        std::vector<ModelItem> inst;
+        {
+            upix::ModelManager mgr(dir);
+            auto models = mgr.scan_models();
+            if (models) {
+                for (const auto& m : *models) {
+                    auto meta = upix::classify_model_scene(m.name);
+                    inst.push_back(ModelItem{
+                        m.name, m.name, m.scale_factor,
+                        detail::formatBytes(m.total_size),
+                        std::string(meta.scene), meta.recommended, false
+                    });
+                }
+            }
+        }
+        post([this, dir, inst = std::move(inst)]() mutable {
+            snap_.models_dir = dir;
+            snap_.installed = std::move(inst);
+            rebuildModelGroups();
+        });
+
+        auto cat = upix::fetch_remote_models_or_catalog("", src);
+        std::string err = cat.fallback_error.value_or("");
+        std::optional<upix::RemoteModel> autoTarget;
+        if (!cat.fallback_error) {
+            for (const auto& m : cat.models) {
+                if (m.name == Snapshot::kDefaultModel) {
+                    autoTarget = m;
+                    break;
+                }
+            }
+        }
+        std::vector<ModelItem> rem;
+        rem.reserve(cat.models.size());
+        for (const auto& m : cat.models) {
+            auto meta = upix::classify_model_scene(m.name);
+            rem.push_back(ModelItem{
+                m.name, m.name, m.scale,
+                m.size_bytes > 0 ? detail::formatBytes(m.size_bytes)
+                                 : std::string(upix::i18n::tr(upix::i18n::Key::CommonDirectory)),
+                std::string(meta.scene), meta.recommended, true
+            });
+        }
+        post([this, rem = std::move(rem), err = std::move(err),
+              autoTarget = std::move(autoTarget)]() mutable {
+            snap_.remote_error = std::move(err);
+            snap_.remote = std::move(rem);
+            rebuildModelGroups();
+            if (autoTarget && !auto_dl_default_attempted_ &&
+                snap_.model == Snapshot::kDefaultModel && snap_.downloading.empty()) {
+                const bool installed = std::any_of(
+                    snap_.installed.begin(), snap_.installed.end(),
+                    [](const ModelItem& m) { return m.name == Snapshot::kDefaultModel; });
+                if (!installed) {
+                    auto_dl_default_attempted_ = true;
+                    startModelDownload(Snapshot::kDefaultModel, std::move(autoTarget));
+                }
+            }
+        });
+    });
+}
+
+void AppState::importModels(const std::vector<std::string>& paths) {
+    if (paths.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        snap_.models_status = upix::i18n::tr(upix::i18n::Key::ModelsImporting);
+        dirty_.store(true);
+    }
+    spawnWorker([this, paths](std::shared_ptr<std::atomic<bool>>) {
+        auto res = upix::import_model_files(paths, upix::default_models_dir());
+        post([this, res]() {
+            if (res.ok) {
+                snap_.models_status.clear();
+                refreshModels();
+            } else {
+                snap_.models_status = res.error.empty()
+                    ? upix::i18n::tr(upix::i18n::Key::ModelsImportFailed)
+                    : res.error;
+                snap_.notice = snap_.models_status;
+                snap_.notice_seq++;
+            }
+        });
+    });
+}
+
+void AppState::downloadModel(const std::string& name) {
+    startModelDownload(name, std::nullopt);
+}
+
+void AppState::startModelDownload(const std::string& name, std::optional<upix::RemoteModel> prefetched) {
+    upix::ModelSource src = upix::default_model_source();
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!snap_.downloading.empty()) return;
+        if (auto parsed = upix::parse_model_source(snap_.model_source)) {
+            src = *parsed;
+        }
+        snap_.downloading = name;
+        snap_.download_pct = 0;
+        snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadingFmt, name);
+        dirty_.store(true);
+    }
+    spawnWorker([this, name, src, prefetched = std::move(prefetched)](std::shared_ptr<std::atomic<bool>>) {
+        std::optional<upix::RemoteModel> resolved = prefetched;
+        if (!resolved) {
+            std::string err;
+            auto remote = upix::fetch_remote_models("", src, err);
+            if (remote) {
+                for (const auto& m : *remote) {
+                    if (m.name == name) { resolved = m; break; }
+                }
+            }
+        }
+        if (!resolved) {
+            post([this, name]() {
+                snap_.downloading.clear();
+                snap_.download_pct = -1;
+                snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsNotFoundRemoteFmt, name);
+                snap_.notice = snap_.models_status;
+                snap_.notice_seq++;
+            });
+            return;
+        }
+        auto res = upix::download_model(*resolved, upix::default_models_dir(),
+            [this, name](const upix::DownloadProgress& p) {
+                if (p.total <= 0) return;
+                int pct = static_cast<int>(p.downloaded * 100 / p.total);
+                post([this, name, pct]() {
+                    snap_.download_pct = pct;
+                    snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadPctFmt, name, pct);
+                });
+            },
+            src);
+        post([this, name, res]() {
+            snap_.downloading.clear();
+            snap_.download_pct = -1;
+            if (res.ok) {
+                snap_.models_status.clear();
+                if (snap_.job.phase == JobPhase::Error && snap_.job.missing_model == name) {
+                    snap_.job = JobState{};
+                    for (auto& inp : snap_.inputs) {
+                        if (inp.status_kind == 3) {
+                            inp.status_kind = 0;
+                            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
+                        }
+                    }
+                }
+                refreshModels();
+            } else {
+                snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadFailedFmt, name);
+                snap_.notice = snap_.models_status;
+                snap_.notice_seq++;
+            }
+        });
+    });
+}
+
+void AppState::removeModel(const std::string& name) {
+    std::string dir = upix::default_models_dir();
+    std::error_code ec;
+    fs::remove(fs::path(dir) / (name + ".param"), ec);
+    fs::remove(fs::path(dir) / (name + ".bin"), ec);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        snap_.models_status.clear();
+        dirty_.store(true);
+    }
+    refreshModels();
+}
+
+} // namespace upix::gui

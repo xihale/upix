@@ -1,4 +1,5 @@
 #include "app_state.hpp"
+#include "app_state/internal.hpp"
 #include "i18n.hpp"
 
 #include <cstdio>
@@ -49,6 +50,29 @@ void unsetEnvVar(const char* name) {
 int main() {
     CHECK(std::string(upix::gui::Snapshot::kDefaultModel) == "Real-ESRGANv3-anime-x2");
     CHECK(upix::gui::Snapshot{}.model == "Real-ESRGANv3-anime-x2");
+
+    // Job bookkeeping is metadata only: completed results are remembered as
+    // file paths (strings), never as decoded pixels or encoded bytes. Guard the
+    // struct sizes so a future field cannot silently pin a 144 MB result buffer
+    // in the GUI's snapshot (or in every post()/snapshot() copy of it).
+    CHECK(sizeof(upix::gui::JobState) < 1024);
+    CHECK(sizeof(upix::gui::InputItem) < 512);
+    CHECK(sizeof(upix::gui::Snapshot) < 65536);
+
+    // Host activity log is retained in the GUI snapshot and laid out every
+    // frame: keep it bounded so a long-running host session cannot grow the
+    // snapshot (and per-frame flex work) without limit.
+    {
+        upix::gui::HostState host;
+        for (int i = 0; i < 5000; ++i) {
+            upix::gui::detail::appendHostLog(host, "line" + std::to_string(i));
+        }
+        CHECK(host.logs.size() <= upix::gui::kMaxHostLogLines);
+        CHECK(host.logs.size() >= upix::gui::kMaxHostLogLines / 2);
+        CHECK(host.logs.back() == "line4999");
+        // Retained lines stay a contiguous suffix of what was appended.
+        CHECK(host.logs.front() == "line" + std::to_string(5000 - host.logs.size()));
+    }
 
     const fs::path tmpRoot = fs::temp_directory_path() / "upix_test_app_state_jobs";
     std::error_code ec;
@@ -181,6 +205,23 @@ int main() {
         upix::gui::AppState app3(prefsFile.string());
         CHECK(app3.snapshot().language == "auto");
         CHECK(upix::i18n::preference() == upix::i18n::LangPref::Auto);
+    }
+
+    // 10. Partial JSON with unknown keys and out-of-range values clamps cleanly
+    {
+        writeDummyFile(prefsFile,
+                       R"({"unknown_future_key":123,"quality":999,"chroma":999,"avif_speed":99,"png_level":-3,"webp_lossless":true,"host_port":70000,"daemon_idle_secs":-5,"model_source":"github"})");
+        upix::gui::AppState app4(prefsFile.string());
+        auto s4 = app4.snapshot();
+        CHECK(s4.model == upix::gui::Snapshot::kDefaultModel);
+        CHECK(s4.quality == 100);
+        CHECK(s4.chroma == 420);
+        CHECK(s4.avif_speed == 10);
+        CHECK(s4.png_level == 0);
+        CHECK(s4.webp_lossless == true);
+        CHECK(s4.host.port == 9527);
+        CHECK(s4.daemon.idle_secs == 0);
+        CHECK(s4.model_source == "github");
     }
 
     fs::remove_all(tmpRoot, ec);

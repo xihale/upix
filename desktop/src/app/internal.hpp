@@ -1,0 +1,94 @@
+// app/internal.hpp — shared Vulkan, texture, audit, and window-asset declarations for desktop main.
+#pragma once
+
+#include "app_state.hpp"
+#include "views/common.hpp"
+
+#include "imgui.h"
+#include "backends/imgui_impl_vulkan.h"
+
+#include <SDL3/SDL.h>
+#include <vulkan/vulkan.h>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace upix::app {
+
+struct OffscreenTarget {
+    uint32_t width = 1280;
+    uint32_t height = 840;
+    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkRenderPass renderPass = VK_NULL_HANDLE;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    VkCommandPool commandPool = VK_NULL_HANDLE;
+    VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkClearValue clearValue{};
+};
+
+struct VkContext {
+    VkAllocationCallbacks* allocator = nullptr;
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    uint32_t queueFamily = static_cast<uint32_t>(-1);
+    VkQueue queue = VK_NULL_HANDLE;
+    VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+    ImGui_ImplVulkanH_Window mainWindowData{};
+    uint32_t minImageCount = 2;
+    bool swapChainRebuild = false;
+    bool offscreenMode = false;
+
+    OffscreenTarget offscreen;
+
+    // Dedicated upload command pool + fence (isolated from swapchain frame pools)
+    VkCommandPool uploadPool = VK_NULL_HANDLE;
+    VkCommandBuffer uploadCmd = VK_NULL_HANDLE;
+    VkFence uploadFence = VK_NULL_HANDLE;
+
+    uint64_t frameCounter = 0;
+};
+
+VkContext& vk();
+
+// vk_backend.cpp
+void checkVkResult(VkResult err);
+uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties);
+void setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain);
+void setupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface, int width, int height,
+                       VkImageUsageFlags extraUsage);
+void cleanupVulkanWindow();
+void cleanupVulkan();
+void frameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* drawData);
+void framePresent(ImGui_ImplVulkanH_Window* wd);
+bool captureSwapchainToPng(ImGui_ImplVulkanH_Window* wd, const std::string& outPath);
+void createOffscreenTarget(OffscreenTarget* ot, uint32_t w, uint32_t h);
+void destroyOffscreenTarget(OffscreenTarget* ot);
+void offscreenFrameRender(OffscreenTarget* ot, ImDrawData* drawData);
+bool captureOffscreenToPng(OffscreenTarget* ot, const std::string& outPath);
+
+// vk_texture.cpp
+void destroyVulkanTextureImmediate(upix::views::VulkanTexture& tex);
+void flushDestroyQueue(bool forceAll = false);
+void queueDestroyVulkanTexture(upix::views::VulkanTexture& tex);
+void ensureStageTextures(upix::views::UiViewState& ui, const upix::gui::Snapshot& snap);
+
+// audit_runner.cpp
+bool runAuditMotion(ImGui_ImplVulkanH_Window* wd, OffscreenTarget* ot,
+                    upix::gui::AppState& app, upix::views::UiViewState& ui,
+                    std::optional<bool> themeOverride);
+
+// window_assets.cpp
+void loadUiFonts(ImGuiIO& io, upix::views::UiViewState& ui);
+void releaseUiFontPages(const upix::views::UiViewState& ui);
+void unmapUiFonts(upix::views::UiViewState& ui);
+SDL_Surface* createUpixWindowIcon();
+SDL_HitTestResult SDLCALL windowHitTestCallback(SDL_Window* win, const SDL_Point* area, void* data);
+
+} // namespace upix::app

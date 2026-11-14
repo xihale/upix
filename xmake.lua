@@ -287,6 +287,10 @@ add_requires("ncnn~runtime 20260526", {configs = {vulkan = true, online_spirv = 
 add_requires("libwebp >=1.6.0", {configs = {libwebpmux = true}})
 add_requires("libpng", "libjpeg", "libsodium")
 add_requires("glaze v7.9.0")
+-- Desktop AppState prefs/tests read+write JSON through yyjson (desktop/xmake.lua
+-- links it); the require has to exist here or add_packages("yyjson") silently
+-- contributes nothing and the GUI/test binaries fail to link.
+add_requires("yyjson")
 add_requires("libdeflate", {system = not is_plat("android") and not is_cross()})
 -- One libavif require with the merged codec set (aom/dav1d) so both options
 -- share a single package install. Must stay in table-config form: variadic

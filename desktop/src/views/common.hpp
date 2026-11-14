@@ -22,6 +22,7 @@
 #include <string>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace upix::views {
@@ -124,6 +125,10 @@ struct UiViewState {
     // Small bounded LRU filmstrip thumbnail cache (keyed by input file path)
     std::unordered_map<std::string, VulkanTexture> thumbCache;
     std::vector<std::string> thumbLru;
+
+    // Paths whose decode/upload already failed (corrupt file, OOM, no device
+    // memory). Kept bounded; prevents a multi-hundred-MB re-decode per frame.
+    std::unordered_set<std::string> failedTexPaths;
 
     std::vector<MmapFontRegion> mappedFonts;
 };

@@ -1,0 +1,360 @@
+#include "app_state/internal.hpp"
+#include "i18n.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace upix::gui {
+
+namespace fs = std::filesystem;
+
+namespace detail {
+
+std::string formatBytes(std::uint64_t bytes) {
+    char buf[64];
+    double mb = static_cast<double>(bytes) / 1048576.0;
+    if (mb >= 10.0) std::snprintf(buf, sizeof(buf), "%.1f MB", mb);
+    else std::snprintf(buf, sizeof(buf), "%.2f MB", mb);
+    return buf;
+}
+
+std::string uniqueOutputPath(const std::string& candidate, std::unordered_set<std::string>& reserved) {
+    if (!reserved.count(candidate)) {
+        reserved.insert(candidate);
+        return candidate;
+    }
+    fs::path p(candidate);
+    const fs::path dir = p.parent_path();
+    const std::string stem = p.stem().string();
+    const std::string ext = p.extension().string();
+    for (int n = 2; n < 10000; ++n) {
+        std::string alt = (dir / (stem + "_" + std::to_string(n) + ext)).string();
+        if (!reserved.count(alt)) {
+            reserved.insert(alt);
+            return alt;
+        }
+    }
+    reserved.insert(candidate);
+    return candidate;
+}
+
+} // namespace detail
+
+void AppState::startJob() {
+    Snapshot runSnap;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
+        if (snap_.inputs.empty() || snap_.model.empty()) return;
+
+        // Check whether chosen model actually exists before spawning inference.
+        const std::string modelsDir = upix::default_models_dir();
+        const bool paramExists = fs::exists(fs::path(modelsDir) / (snap_.model + ".param"));
+        const bool binExists = fs::exists(fs::path(modelsDir) / (snap_.model + ".bin"));
+        if (!paramExists || !binExists) {
+            snap_.job = JobState{};
+            snap_.job.phase = JobPhase::Error;
+            snap_.job.missing_model = snap_.model;
+            snap_.job.message = upix::i18n::fmt(upix::i18n::Key::JobErrMissingModelFmt, snap_.model);
+            snap_.job.diag_detail = upix::i18n::tr(upix::i18n::Key::JobErrMissingModelDetail);
+            for (auto& inp : snap_.inputs) {
+                inp.status_kind = 3;
+                inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusMissingModel);
+            }
+            dirty_.store(true);
+            return;
+        }
+
+        snap_.job = JobState{};
+        snap_.job.phase = JobPhase::Running;
+        snap_.job.total = static_cast<int>(snap_.inputs.size());
+        snap_.job.index = 1;
+        snap_.job.current_file = snap_.inputs.front().name;
+        for (auto& inp : snap_.inputs) {
+            inp.status_kind = 0;
+            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
+            inp.output_path.clear();
+        }
+        snap_.inputs.front().status_kind = 1;
+        snap_.inputs.front().status_text = upix::i18n::tr(upix::i18n::Key::StatusInferring);
+        runSnap = snap_;
+        dirty_.store(true);
+    }
+
+    job_cancel_.store(false);
+    if (job_thread_.joinable()) job_thread_.join();
+
+    auto aliveFlag = alive_;
+    job_thread_ = std::jthread([this, aliveFlag, runSnap](std::stop_token) {
+        if (!aliveFlag->load(std::memory_order_acquire)) return;
+        const auto t0 = std::chrono::steady_clock::now();
+
+        upix::BatchRequest req;
+        req.models_dir = upix::default_models_dir();
+        req.model_name = runSnap.model;
+        req.use_gpu = runSnap.gpu;
+        req.force = runSnap.force;
+        req.overwrite_original = runSnap.overwrite_original;
+        req.backup_original = runSnap.backup_original;
+        req.recommend_tile_size = (runSnap.tile_size <= 0);
+        req.config.use_gpu = runSnap.gpu;
+        req.config.auto_tile_size = (runSnap.tile_size <= 0);
+        req.config.tile_size = (runSnap.tile_size > 0) ? runSnap.tile_size : 256;
+        req.config.tile_overlap = upix::kDefaultTileOverlap;
+        req.config.output_quality = runSnap.quality;
+        if (!runSnap.overwrite_original && !runSnap.format.empty()) {
+            req.config.output_format = upix::normalize_output_format(runSnap.format);
+        }
+        req.config.encoder.jpeg_subsampling = runSnap.chroma;
+        req.config.encoder.avif_subsampling = runSnap.chroma;
+        req.config.encoder.avif_speed = runSnap.avif_speed;
+        req.config.encoder.webp_lossless = runSnap.webp_lossless;
+        req.config.encoder.png_level = runSnap.png_level;
+
+        std::unordered_set<std::string> reservedOutputs;
+        std::unordered_map<std::string, size_t> pathToInputIdx;
+        std::unordered_map<std::string, size_t> outPathToInputIdx;
+        std::unordered_map<std::string, size_t> outStemToInputIdx;
+
+        auto registerTask = [&](std::string inPath, std::string outPath, size_t idx) {
+            pathToInputIdx[inPath] = idx;
+            outPathToInputIdx[outPath] = idx;
+            fs::path op(outPath);
+            outStemToInputIdx[(op.parent_path() / op.stem()).string()] = idx;
+            req.tasks.emplace_back(std::move(inPath), std::move(outPath));
+        };
+
+        for (size_t idx = 0; idx < runSnap.inputs.size(); ++idx) {
+            const auto& inp = runSnap.inputs[idx];
+            if (inp.is_dir) {
+                if (runSnap.overwrite_original) {
+                    auto files = detail::gatherSupportedImagesInDir(inp.path, runSnap.recursive);
+                    for (auto& f : files) {
+                        std::string outCopy = f;
+                        registerTask(std::move(f), std::move(outCopy), idx);
+                    }
+                } else {
+                    std::string err;
+                    std::string outDir = runSnap.custom_out_dir.empty()
+                        ? upix::derive_default_output(inp.path, req.model_name, true)
+                        : runSnap.custom_out_dir;
+                    auto tasks = upix::gather_directory_tasks(inp.path, outDir, err, runSnap.recursive);
+                    if (!tasks) {
+                        post([this, idx, err]() {
+                            snap_.job.phase = JobPhase::Error;
+                            snap_.job.message = upix::i18n::tr(upix::i18n::Key::JobErrReadDir);
+                            snap_.job.diag_detail = err;
+                            if (idx < snap_.inputs.size()) {
+                                snap_.inputs[idx].status_kind = 3;
+                                snap_.inputs[idx].status_text = upix::i18n::tr(upix::i18n::Key::StatusError);
+                            }
+                        });
+                        return;
+                    }
+                    for (auto& pair : *tasks) {
+                        pair.second = detail::uniqueOutputPath(pair.second, reservedOutputs);
+                        registerTask(std::move(pair.first), std::move(pair.second), idx);
+                    }
+                }
+            } else {
+                std::string outPath = upix::compute_batch_output_path(
+                    upix::BatchInput{inp.path, ""}, req.model_name, req.config,
+                    runSnap.custom_out_dir, runSnap.overwrite_original).string();
+                if (!runSnap.overwrite_original) {
+                    outPath = detail::uniqueOutputPath(outPath, reservedOutputs);
+                }
+                registerTask(inp.path, std::move(outPath), idx);
+            }
+        }
+
+        const int totalTasks = static_cast<int>(req.tasks.size());
+        post([this, totalTasks]() {
+            snap_.job.total = std::max(1, totalTasks);
+        });
+
+        std::mutex cbMtx;
+        int completedTasks = 0;
+        size_t lastActiveIdx = 0;
+        std::unordered_map<size_t, std::chrono::steady_clock::time_point> startByInput;
+
+        upix::BatchCallbacks cb;
+        cb.on_current = [this, &cbMtx, &pathToInputIdx, &completedTasks, &lastActiveIdx, &startByInput](const std::string& file) {
+            size_t idxCopy = 0;
+            int curNum = 1;
+            {
+                std::lock_guard<std::mutex> lk(cbMtx);
+                auto it = pathToInputIdx.find(file);
+                if (it != pathToInputIdx.end()) lastActiveIdx = it->second;
+                idxCopy = lastActiveIdx;
+                startByInput.try_emplace(idxCopy, std::chrono::steady_clock::now());
+                curNum = completedTasks + 1;
+            }
+            post([this, file, curNum, idxCopy]() {
+                snap_.job.index = curNum;
+                snap_.job.current_file = fs::path(file).filename().string();
+                snap_.job.percent = 0;
+                if (idxCopy < snap_.inputs.size()) {
+                    snap_.inputs[idxCopy].status_kind = 1;
+                    snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusInferring);
+                }
+            });
+        };
+        cb.on_progress = [this](const upix::ProcessingProgress& prog, int eta) {
+            if (prog.total_tiles <= 0) return;
+            int pct = std::min(100, static_cast<int>(prog.completed_tiles * 100 / prog.total_tiles));
+            post([this, pct, done = static_cast<int>(prog.completed_tiles),
+                  tot = static_cast<int>(prog.total_tiles), eta]() {
+                snap_.job.percent = pct;
+                snap_.job.tiles_done = done;
+                snap_.job.tiles_total = tot;
+                snap_.job.eta_sec = std::max(0, eta);
+            });
+        };
+        cb.on_saved = [this, &cbMtx, &completedTasks, &lastActiveIdx, &pathToInputIdx, &outPathToInputIdx, &outStemToInputIdx, &startByInput](const std::string& finalOut) {
+            size_t idxCopy = 0;
+            double itemSec = 0.0;
+            {
+                std::lock_guard<std::mutex> lk(cbMtx);
+                ++completedTasks;
+                if (auto it = pathToInputIdx.find(finalOut); it != pathToInputIdx.end()) {
+                    idxCopy = it->second;
+                } else if (auto oit = outPathToInputIdx.find(finalOut); oit != outPathToInputIdx.end()) {
+                    idxCopy = oit->second;
+                } else {
+                    fs::path fp(finalOut);
+                    std::string stemKey = (fp.parent_path() / fp.stem()).string();
+                    if (auto sit = outStemToInputIdx.find(stemKey); sit != outStemToInputIdx.end()) {
+                        idxCopy = sit->second;
+                    } else {
+                        idxCopy = lastActiveIdx;
+                    }
+                }
+                auto now = std::chrono::steady_clock::now();
+                if (auto stIt = startByInput.find(idxCopy); stIt != startByInput.end()) {
+                    itemSec = std::chrono::duration<double>(now - stIt->second).count();
+                }
+            }
+            std::error_code ec;
+            auto fsz = fs::file_size(finalOut, ec);
+            std::string szStr = ec ? "" : detail::formatBytes(fsz);
+            post([this, finalOut, szStr, idxCopy, itemSec]() {
+                snap_.job.outputs.push_back(finalOut);
+                if (!szStr.empty()) snap_.job.out_size_str = szStr;
+                if (idxCopy < snap_.inputs.size()) {
+                    snap_.inputs[idxCopy].output_path = finalOut;
+                    if (!snap_.inputs[idxCopy].is_dir) {
+                        snap_.inputs[idxCopy].status_kind = 2;
+                        snap_.inputs[idxCopy].status_text = upix::i18n::fmt(upix::i18n::Key::StatusDoneFmt, itemSec);
+                    } else {
+                        snap_.inputs[idxCopy].status_kind = 2;
+                        snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusBatchDone);
+                    }
+                }
+            });
+        };
+        cb.on_skipped = [this, &cbMtx, &completedTasks, &pathToInputIdx, &lastActiveIdx](const std::string& file) {
+            size_t idxCopy = 0;
+            {
+                std::lock_guard<std::mutex> lk(cbMtx);
+                ++completedTasks;
+                auto it = pathToInputIdx.find(file);
+                idxCopy = (it != pathToInputIdx.end()) ? it->second : lastActiveIdx;
+            }
+            post([this, idxCopy]() {
+                if (idxCopy < snap_.inputs.size() && !snap_.inputs[idxCopy].is_dir) {
+                    snap_.inputs[idxCopy].status_kind = 2;
+                    snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusSkipped);
+                }
+            });
+        };
+        cb.on_error = [this, &cbMtx, &pathToInputIdx, &lastActiveIdx](const std::string& file, const std::string& reason) {
+            size_t idxCopy = 0;
+            {
+                std::lock_guard<std::mutex> lk(cbMtx);
+                auto it = pathToInputIdx.find(file);
+                idxCopy = (it != pathToInputIdx.end()) ? it->second : lastActiveIdx;
+            }
+            post([this, idxCopy, reason]() {
+                if (idxCopy < snap_.inputs.size()) {
+                    snap_.inputs[idxCopy].status_kind = 3;
+                    snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                }
+                if (!reason.empty()) snap_.job.diag_detail = reason;
+            });
+        };
+
+        auto stats = upix::run_batch(req, cb, job_cancel_);
+        if (job_cancel_.load(std::memory_order_acquire)) {
+            post([this]() {
+                snap_.job.phase = JobPhase::Cancelled;
+                snap_.job.message = upix::i18n::tr(upix::i18n::Key::StatusCancelled);
+                for (auto& inp : snap_.inputs) {
+                    if (inp.status_kind == 1 || inp.status_kind == 0) {
+                        inp.status_kind = 0;
+                        inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusCancelled);
+                    }
+                }
+            });
+            return;
+        }
+        if (!stats || (stats->succeeded + stats->skipped < stats->total)) {
+            size_t failIdx = 0;
+            {
+                std::lock_guard<std::mutex> lk(cbMtx);
+                failIdx = lastActiveIdx;
+            }
+            post([this, failIdx]() {
+                snap_.job.phase = JobPhase::Error;
+                snap_.job.message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
+                if (snap_.job.diag_detail.empty()) {
+                    snap_.job.diag_detail = upix::i18n::tr(upix::i18n::Key::JobErrInferDetail);
+                }
+                for (auto& inp : snap_.inputs) {
+                    if (inp.status_kind == 1) {
+                        inp.status_kind = 3;
+                        inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                    }
+                }
+                if (failIdx < snap_.inputs.size() && snap_.inputs[failIdx].status_kind == 0) {
+                    snap_.inputs[failIdx].status_kind = 3;
+                    snap_.inputs[failIdx].status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                }
+            });
+            return;
+        }
+
+        double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        post([this, totalSec]() {
+            snap_.job.phase = JobPhase::Done;
+            snap_.job.percent = 100;
+            snap_.job.elapsed_sec = totalSec;
+            snap_.job.message = upix::i18n::tr(upix::i18n::Key::StatusDone);
+            for (auto& inp : snap_.inputs) {
+                if (inp.status_kind == 1 || inp.status_kind == 0) {
+                    inp.status_kind = 2;
+                    if (inp.status_text == upix::i18n::tr(upix::i18n::Key::StatusInferring) ||
+                        inp.status_text == upix::i18n::tr(upix::i18n::Key::StatusPending)) {
+                        inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusDone);
+                    }
+                }
+            }
+        });
+    });
+}
+
+void AppState::cancelJob() {
+    job_cancel_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (snap_.job.phase == JobPhase::Running) {
+        snap_.job.phase = JobPhase::Cancelling;
+        snap_.job.message = upix::i18n::tr(upix::i18n::Key::WbPhaseCancelling);
+        dirty_.store(true);
+    }
+}
+
+} // namespace upix::gui

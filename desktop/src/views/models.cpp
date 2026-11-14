@@ -304,8 +304,8 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
                                                      hasFilter, groups.empty());
     std::vector<GroupSlots> groupSlots;
     if (!groups.empty()) {
-        const float groupHeadH = std::ceil(std::max(calcText(mono, geist::type::BODY_SMALL, "A").y,
-                                                    calcText(sansMed, geist::type::BODY_SMALL, tr(Key::ModelsProbeText)).y)) + 8.0f;
+        const float groupHeadH = std::ceil(std::max(calcText(mono, geist::type::BODY, "A").y,
+                                                    calcText(sansMed, geist::type::BODY, tr(Key::ModelsProbeText)).y)) + 8.0f;
         const float rowH = modelRowHeight(sansMed);
         auto groupsCol = page.col({
             .gap = geist::space::XXL,
@@ -429,8 +429,8 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
             ImFont* groupHeadFont = isAsciiGroup ? mono : sansMed;
             const flex::Rect headR = pageFx.rect(gs.head);
             ctl::familyGroupChip(cdl, groupHeadFont,
-                                 ImVec2(headR.x, headR.y + std::max(0.0f, (headR.h - 20.0f) * 0.5f)),
-                                 g.title.c_str(), cnt.c_str());
+                                 headR.p0(),
+                                 g.title.c_str(), cnt.c_str(), headR.h);
 
             for (size_t ri = 0; ri < g.items.size(); ++ri) {
                 drawModelRow(cdl, sans, sansMed, mono, pageFx.rect(gs.rows[ri]), rowOutset,
