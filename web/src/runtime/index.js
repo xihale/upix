@@ -458,6 +458,11 @@ export class UpixRuntime {
     }
 
     const pinnedInput = this.wasm.pinImageU8(decoded.pixels, inW, inH, srcChannels);
+
+    // `pinnedInput` now owns the only needed copy (inside WASM linear memory).
+    // Drop the JS-side decoded pixels: they would otherwise stay reachable for
+    // the entire tiled run (e.g. 48MB for a 12MP RGBA source).
+    decoded.pixels = null;
     let currentTileSize = tileSize > 0 ? tileSize : chooseAutoTileSize(backendUsed, modelPayload.name);
     let finalPixelsU8;
     let deviceName;
@@ -669,7 +674,6 @@ export class UpixRuntime {
     return {
       skipped: false,
       blob: encoded.blob,
-      bytes: encoded.bytes,
       mimeType: encoded.mimeType,
       filename,
       inputWidth: inW,

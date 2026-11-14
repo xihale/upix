@@ -408,6 +408,9 @@ export async function encodeOutputImage(
   const fmt = (outputFormat || 'png').toLowerCase().replace(/^\./, '');
 
   if (fmt === 'jpg' || fmt === 'jpeg') {
+    // `encodeJpeg` returns a transient view into WASM linear memory; wrapping
+    // it in a Blob synchronously hands the bytes to blob storage without a
+    // retained JS-heap copy.
     const bytes = wasmBridge.encodeJpeg(
       pixelsU8,
       width,
@@ -418,7 +421,6 @@ export async function encodeOutputImage(
       xmp,
     );
     return {
-      bytes,
       blob: new Blob([bytes], { type: 'image/jpeg' }),
       mimeType: 'image/jpeg',
       ext: 'jpg',
@@ -445,10 +447,14 @@ export async function encodeOutputImage(
 
     // Some browsers silently fall back to `image/png` if WebP encoding is absent.
     if (rawBlob.type === 'image/webp') {
+      if (!xmp) {
+        // No XMP rewrite needed: pass the canvas Blob straight through without
+        // materializing its bytes into the JS heap.
+        return { blob: rawBlob, mimeType: 'image/webp', ext: 'webp' };
+      }
       const rawWebp = new Uint8Array(await rawBlob.arrayBuffer());
       const muxed = wasmBridge.webpAttachXmp(rawWebp, xmp);
       return {
-        bytes: muxed,
         blob: new Blob([muxed], { type: 'image/webp' }),
         mimeType: 'image/webp',
         ext: 'webp',
@@ -467,7 +473,6 @@ export async function encodeOutputImage(
     xmp,
   );
   return {
-    bytes,
     blob: new Blob([bytes], { type: 'image/png' }),
     mimeType: 'image/png',
     ext: 'png',

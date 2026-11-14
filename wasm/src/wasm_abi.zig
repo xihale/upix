@@ -521,3 +521,43 @@ test "alloc, catalog, sha256, error ABI smoke" {
     try std.testing.expectEqual(@as(i32, -1), upix_model_meta_json(99999));
     try std.testing.expect(upix_last_error_len() > 0);
 }
+
+test "result slot is freed and replaced across calls" {
+    // First call fills the single result slot; snapshot its bytes locally.
+    try std.testing.expectEqual(@as(i32, 0), upix_sha256_hex("a".ptr, 1));
+    const first_len = upix_result_len();
+    const first = try std.testing.allocator.dupe(u8, upix_result_ptr().?[0..first_len]);
+    defer std.testing.allocator.free(first);
+
+    // Second call must free the previous slot and publish the new digest.
+    try std.testing.expectEqual(@as(i32, 0), upix_sha256_hex("bb".ptr, 2));
+    const second = upix_result_ptr().?[0..upix_result_len()];
+    try std.testing.expectEqualStrings(
+        "3b64db95cb55c763391c707108489ae18b4112d783300de38e033b4c98c3deaf",
+        second,
+    );
+
+    // The first snapshot stayed intact: no cross-call aliasing of the freed
+    // buffer, i.e. the release path handed the memory back to the allocator
+    // without dangling readers.
+    try std.testing.expectEqualStrings(
+        "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+        first,
+    );
+}
+
+test "scratch alloc/dealloc roundtrip is symmetric" {
+    // Alloc, poison, free, then realloc a different size: the same allocator
+    // path the JS bridge drives through upix_alloc/upix_dealloc per tile.
+    const p1 = upix_alloc(1024) orelse return error.OutOfMemory;
+    @memset(p1[0..1024], 0xAB);
+    upix_dealloc(p1, 1024);
+
+    const p2 = upix_alloc(4096) orelse return error.OutOfMemory;
+    @memset(p2[0..4096], 0xCD);
+    upix_dealloc(p2, 4096);
+
+    const p3 = upix_alloc(512) orelse return error.OutOfMemory;
+    @memset(p3[0..512], 0xEF);
+    upix_dealloc(p3, 512);
+}

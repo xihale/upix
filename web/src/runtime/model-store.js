@@ -74,12 +74,23 @@ function idbGet(db, storeName, key) {
   });
 }
 
-function idbGetAll(db, storeName) {
+// Visit each stored record exactly once via a cursor. Unlike `getAll`, this
+// never materializes more than one record's `binBytes` (model weights) at a
+// time, so listing N installed models peaks at ~1x the largest model instead
+// of N x model-size.
+function idbVisitAll(db, storeName, visit) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readonly');
-    const req = tx.objectStore(storeName).getAll();
-    req.onsuccess = () => resolve(req.result || []);
-    req.onerror = () => reject(req.error);
+    const req = tx.objectStore(storeName).openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (cursor) {
+        visit(cursor.value);
+        cursor.continue();
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
   });
 }
 
@@ -196,13 +207,13 @@ export class UpixModelStore {
     this.wasm = wasmBridge;
     this.dbPromise = null;
     this.localDevModels = null; // Map<name, { sizeBytes }> when Vite dev middleware is present
-    this.payloadCache = new Map(); // LRU Map<name, { name, paramText, binBytes }> (max 4)
+    this.payloadCache = new Map(); // LRU Map<name, { name, paramText, binBytes }> (max 1)
   }
 
   rememberPayload(payload) {
     if (this.payloadCache.has(payload.name)) {
       this.payloadCache.delete(payload.name);
-    } else if (this.payloadCache.size >= 4) {
+    } else if (this.payloadCache.size >= 1) {
       const oldestKey = this.payloadCache.keys().next().value;
       this.payloadCache.delete(oldestKey);
     }
@@ -302,14 +313,26 @@ export class UpixModelStore {
       this.db(),
     ]);
 
-    const installedRecords = db ? await idbGetAll(db, STORE_MODELS).catch(() => []) : [];
     const installedByName = new Map();
     let storageUsedBytes = 0;
-    for (const rec of installedRecords) {
-      // Do not keep heavy ArrayBuffers in the list response!
-      const bytes = (rec.binBytes ? rec.binBytes.byteLength : 0) + (rec.paramText ? rec.paramText.length : 0);
-      storageUsedBytes += bytes;
-      installedByName.set(rec.name, { ...rec, byteSize: bytes });
+    if (db) {
+      // Metadata-only, one record at a time: keeps every model's `binBytes`
+      // (weights) out of the JS heap while building the list.
+      await idbVisitAll(db, STORE_MODELS, (rec) => {
+        const byteSize = rec.sizeBytes
+          ?? (rec.binBytes ? rec.binBytes.byteLength : 0) + (rec.paramText ? rec.paramText.length : 0);
+        storageUsedBytes += byteSize;
+        installedByName.set(rec.name, {
+          name: rec.name,
+          shortName: rec.shortName,
+          family: rec.family,
+          scale: rec.scale,
+          scene: rec.scene,
+          sha256: rec.sha256,
+          source: rec.source,
+          byteSize,
+        });
+      }).catch(() => {});
     }
 
     const remoteByName = new Map();
@@ -345,10 +368,9 @@ export class UpixModelStore {
     }
 
     // Include any custom user-imported models not in the published catalog.
-    for (const rec of installedRecords) {
+    for (const rec of installedByName.values()) {
       if (seen.has(rec.name)) continue;
       const classified = this.wasm.classifyModel(rec.name) || {};
-      const bytes = (rec.binBytes ? rec.binBytes.byteLength : 0) + (rec.paramText ? rec.paramText.length : 0);
       out.push({
         name: rec.name,
         shortName: rec.shortName || classified.short_name || rec.name,
@@ -356,7 +378,7 @@ export class UpixModelStore {
         scale: rec.scale || classified.scale || 2,
         scene: rec.scene || classified.scene || 'custom',
         recommended: false,
-        sizeBytes: bytes,
+        sizeBytes: rec.byteSize,
         sha256: rec.sha256 || '',
         url: '',
         installed: true,
@@ -535,6 +557,12 @@ export class UpixModelStore {
     if (!paramBytes || !binBytes) {
       throw new Error(t('runtime.zipMissingFiles', { name }));
     }
+
+    // The extracted entries own the payload now; release the archive copy so
+    // `saveVerifiedPair` (WASM probe + IndexedDB write) runs without the
+    // extra model-sized buffer on the heap.
+    // eslint-disable-next-line no-useless-assignment -- the point is to drop the last reference so the archive buffer is collectable during the await-heavy persist path
+    zipBytes = null;
 
     const paramText = new TextDecoder('utf-8').decode(paramBytes);
     return this.saveVerifiedPair(name, paramText, binBytes, {

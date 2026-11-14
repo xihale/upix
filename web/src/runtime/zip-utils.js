@@ -17,12 +17,38 @@ const CRC32_TABLE = (() => {
   return table;
 })();
 
-export function crc32(bytes) {
-  let crc = 0xffffffff;
-  for (let i = 0; i < bytes.length; i += 1) {
-    crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+// Incremental CRC-32 so streaming sources (Blob parts) never need to be
+// materialized into the JS heap just to compute a checksum.
+function crc32Init() {
+  return 0xffffffff;
+}
+
+function crc32Feed(crc, chunk) {
+  let c = crc;
+  for (let i = 0; i < chunk.length; i += 1) {
+    c = CRC32_TABLE[(c ^ chunk[i]) & 0xff] ^ (c >>> 8);
   }
+  return c;
+}
+
+function crc32Done(crc) {
   return (crc ^ 0xffffffff) >>> 0;
+}
+
+export function crc32(bytes) {
+  return crc32Done(crc32Feed(crc32Init(), bytes));
+}
+
+/** CRC-32 of a `Blob` (or any object with `.stream()`), chunk by chunk. */
+async function crc32OfBlob(blob) {
+  const reader = blob.stream().getReader();
+  let crc = crc32Init();
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    crc = crc32Feed(crc, value);
+  }
+  return crc32Done(crc);
 }
 
 async function inflateRaw(compressedBytes, expectedSize) {
@@ -148,16 +174,24 @@ export async function createZipBlob(entries) {
   let offset = 0;
   for (const item of entries) {
     const payload = item.bytes ?? item.blob ?? item.data;
-    let rawBytes;
+    let rawBytes = null; // Uint8Array path (used directly as a Blob part)
+    let blobPart = null; // Blob path (streamed CRC + zero-copy part)
     if (payload instanceof Uint8Array) {
       rawBytes = payload;
     } else if (payload instanceof ArrayBuffer) {
       rawBytes = new Uint8Array(payload);
+    } else if (payload instanceof Blob
+      || (payload && typeof payload.stream === 'function' && typeof payload.size === 'number')) {
+      // Blob/File: hand it to the archive as a part without ever pulling its
+      // bytes into the JS heap; the CRC streams over chunks.
+      blobPart = payload;
     } else if (payload && typeof payload.arrayBuffer === 'function') {
       rawBytes = new Uint8Array(await payload.arrayBuffer());
     } else {
       throw new Error(t('runtime.zipCorruptEntry', { name: item.name }));
     }
+    const size = blobPart ? blobPart.size : rawBytes.byteLength;
+    const checksum = blobPart ? await crc32OfBlob(blobPart) : crc32(rawBytes);
 
     // Deduplicate colliding archive filenames gracefully.
     let safeName = (item.name || 'image.png').replace(/^[/\\]+/, '');
@@ -172,8 +206,6 @@ export async function createZipBlob(entries) {
     usedNames.add(safeName);
 
     const nameBytes = encoder.encode(safeName);
-    const checksum = crc32(rawBytes);
-    const size = rawBytes.byteLength;
 
     // Local file header (30 bytes + name)
     const lfh = new Uint8Array(30 + nameBytes.byteLength);
@@ -213,7 +245,7 @@ export async function createZipBlob(entries) {
     cv.setUint32(42, offset, true);
     cdh.set(nameBytes, 46);
 
-    localParts.push(lfh, rawBytes);
+    localParts.push(lfh, blobPart ?? rawBytes);
     centralParts.push(cdh);
     offset += lfh.byteLength + size;
   }

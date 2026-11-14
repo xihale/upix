@@ -536,7 +536,7 @@ async function main() {
             tileSizeUsed: res.tileSizeUsed,
             tilesTotal: res.tilesTotal,
             totalMs: +(endNow - t0).toFixed(2),
-            outputBytes: res.bytes.byteLength,
+            outputBytes: res.blob.size,
             phases,
           };
         }
@@ -588,8 +588,8 @@ async function main() {
             force: true,
             outputFormat: 'png',
           });
-          const bmpA = await createImageBitmap(new Blob([nn.bytes], { type: 'image/png' }));
-          const bmpB = await createImageBitmap(new Blob([ref.bytes], { type: 'image/png' }));
+          const bmpA = await createImageBitmap(nn.blob);
+          const bmpB = await createImageBitmap(ref.blob);
           const oc = new OffscreenCanvas(bmpA.width, bmpA.height);
           const ctx = oc.getContext('2d', { willReadFrequently: true });
           ctx.drawImage(bmpA, 0, 0);

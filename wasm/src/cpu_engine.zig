@@ -3420,3 +3420,129 @@ test "real models SPAN, Real-CUGAN, RealPLKSR infer cleanly if present" {
         } else |_| {}
     }
 }
+
+// ---------------------------------------------------------------------------
+// Buffer reuse / release-path regression tests
+// ---------------------------------------------------------------------------
+
+test "workspace buffer reuse across tile sizes keeps outputs bit-identical" {
+    // One engine processes 12x10, then 7x6 (recycle/realloc churns the tensor
+    // free-list and the grow-once scratch), then 12x10 again. Fresh engines
+    // run the same sizes: the reused-engine outputs must match bit-exactly,
+    // proving recycled buffers never leak stale contents into results.
+    const alloc = std.testing.allocator;
+    const W1: usize = 12;
+    const H1: usize = 10;
+    const W2: usize = 7;
+    const H2: usize = 6;
+    const CIN: usize = 3;
+    const COUT: usize = 4;
+    const maxk: usize = 9;
+
+    const weights = try alloc.alloc(f32, COUT * CIN * maxk);
+    defer alloc.free(weights);
+    for (weights, 0..) |*v, i| v.* = testPrng(0x1234 +% i, i, -0.7, 0.7);
+    const bias = try alloc.alloc(f32, COUT);
+    defer alloc.free(bias);
+    for (bias, 0..) |*v, i| v.* = testPrng(0x77, i, -0.2, 0.2);
+
+    var bb = BinBuilder.init(alloc);
+    defer bb.deinit();
+    try bb.tagged(weights);
+    try bb.raw(bias);
+    const bin = try bb.finish();
+    defer alloc.free(bin);
+
+    const param = try std.fmt.allocPrint(alloc, "7767517\n2 2\nInput in0 0 1 in0 0={d} 1={d} 2={d}\nConvolution conv0 1 1 in0 c1 0={d} 1=3 11=3 2=1 12=1 3=1 13=1 4=1 14=1 15=1 16=1 5=1 6={d}\n", .{ W1, H1, CIN, COUT, COUT * CIN * maxk });
+    defer alloc.free(param);
+
+    const input1 = try testInputChw(alloc, W1, H1, CIN);
+    defer alloc.free(input1);
+    const input2 = try testInputChw(alloc, W2, H2, CIN);
+    defer alloc.free(input2);
+
+    // Reuse engine: three consecutive runs with different tile sizes.
+    var eng = WasmCpuEngine.init(alloc);
+    defer eng.deinit();
+    try eng.loadModelBytes("reuse", param, bin);
+    const run1 = try runGraphDirect(alloc, &eng, input1, W1, H1, CIN);
+    defer alloc.free(run1);
+    const run2 = try runGraphDirect(alloc, &eng, input2, W2, H2, CIN);
+    defer alloc.free(run2);
+    const run3 = try runGraphDirect(alloc, &eng, input1, W1, H1, CIN);
+    defer alloc.free(run3);
+
+    // Fresh engines: one run each on untouched workspaces.
+    var eng_fresh1 = WasmCpuEngine.init(alloc);
+    defer eng_fresh1.deinit();
+    try eng_fresh1.loadModelBytes("fresh1", param, bin);
+    const fresh1 = try runGraphDirect(alloc, &eng_fresh1, input1, W1, H1, CIN);
+    defer alloc.free(fresh1);
+
+    var eng_fresh2 = WasmCpuEngine.init(alloc);
+    defer eng_fresh2.deinit();
+    try eng_fresh2.loadModelBytes("fresh2", param, bin);
+    const fresh2 = try runGraphDirect(alloc, &eng_fresh2, input2, W2, H2, CIN);
+    defer alloc.free(fresh2);
+
+    try std.testing.expectEqualSlices(f32, fresh1, run3);
+    try std.testing.expectEqualSlices(f32, fresh2, run2);
+    try std.testing.expectEqualSlices(f32, run1, run3);
+}
+
+test "processImageU8Single is leak-free and reuse-safe with overlap blending" {
+    // 4 tiles with ragged edge regions exercise extractTileU8, the quadratic
+    // blend weights (allocated and freed per tile) and the grow-once tile
+    // scratch. `std.testing.allocator` fails the test on any leak, and a
+    // second run on the same engine must reproduce the first bit-exactly.
+    const alloc = std.testing.allocator;
+    const W: usize = 10;
+    const H: usize = 10;
+    const CH: usize = 3;
+
+    // Conv 3x3 (3 -> 12 ch) + PixelShuffle(2): a valid SR-shaped graph whose
+    // output has the input's channel count at twice the resolution, which
+    // `engine.process` requires.
+    const ps_c: usize = 12;
+    const weights = try alloc.alloc(f32, ps_c * CH * 9);
+    defer alloc.free(weights);
+    for (weights, 0..) |*v, i| v.* = testPrng(0xBEEF +% i, i, -0.5, 0.5);
+    const bias = try alloc.alloc(f32, ps_c);
+    defer alloc.free(bias);
+    for (bias, 0..) |*v, i| v.* = 0.1 * @as(f32, @floatFromInt(i));
+
+    var bb = BinBuilder.init(alloc);
+    defer bb.deinit();
+    try bb.tagged(weights);
+    try bb.raw(bias);
+    const bin = try bb.finish();
+    defer alloc.free(bin);
+    const param = try std.fmt.allocPrint(alloc, "7767517\n3 3\nInput in0 0 1 in0 0={d} 1={d} 2={d}\nConvolution conv0 1 1 in0 c1 0={d} 1=3 11=3 2=1 12=1 3=1 13=1 4=1 14=1 15=1 16=1 5=1 6={d}\nPixelShuffle ps 1 1 c1 out 0=2 1=0\n", .{ W, H, CH, ps_c, ps_c * CH * 9 });
+    defer alloc.free(param);
+
+    const img = try alloc.alloc(u8, W * H * CH);
+    defer alloc.free(img);
+    for (img, 0..) |*px, i| px.* = @truncate((i *% 2654435761) >> 13);
+
+    var eng = WasmCpuEngine.init(alloc);
+    defer eng.deinit();
+    try eng.loadModelBytes("pipeline", param, bin);
+    const s: usize = @intCast(@max(eng.getScaleFactor(), 1));
+
+    const out1 = try processImageU8Single(alloc, img, @intCast(W), @intCast(H), @intCast(CH), &eng, 8, 2, false);
+    defer alloc.free(out1);
+    try std.testing.expectEqual(W * s * H * s * CH, out1.len);
+
+    // Same engine, recycled workspace: deterministic repeat.
+    const out2 = try processImageU8Single(alloc, img, @intCast(W), @intCast(H), @intCast(CH), &eng, 8, 2, false);
+    defer alloc.free(out2);
+    try std.testing.expectEqualSlices(u8, out1, out2);
+
+    // Fresh engine: identical result proves the release paths are sound.
+    var eng_fresh = WasmCpuEngine.init(alloc);
+    defer eng_fresh.deinit();
+    try eng_fresh.loadModelBytes("pipeline-fresh", param, bin);
+    const out_fresh = try processImageU8Single(alloc, img, @intCast(W), @intCast(H), @intCast(CH), &eng_fresh, 8, 2, false);
+    defer alloc.free(out_fresh);
+    try std.testing.expectEqualSlices(u8, out1, out_fresh);
+}

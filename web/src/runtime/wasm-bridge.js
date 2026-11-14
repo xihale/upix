@@ -154,6 +154,19 @@ export class UpixWasmBridge {
     return new Uint8Array(this.memory.buffer, ptr, len).slice();
   }
 
+  /**
+   * Zero-copy view over the last WASM result buffer. The view is only valid
+   * until the next WASM call (the slot is freed/replaced) and detached if
+   * linear memory grows — hand it to `new Blob([...])` synchronously so the
+   * bytes move into blob storage without an intermediate JS-heap copy.
+   */
+  readResultBytesView() {
+    const ptr = this.exports.upix_result_ptr() >>> 0;
+    const len = this.exports.upix_result_len() >>> 0;
+    if (!ptr || !len) return new Uint8Array(0);
+    return new Uint8Array(this.memory.buffer, ptr, len);
+  }
+
   readResultText() {
     const ptr = this.exports.upix_result_ptr() >>> 0;
     const len = this.exports.upix_result_len() >>> 0;
@@ -474,7 +487,7 @@ export class UpixWasmBridge {
         x.len,
       );
       if (rc !== 0) throw new Error(this.readLastError());
-      return this.readResultBytesCopy();
+      return this.readResultBytesView();
     } finally {
       this.free(px.ptr, px.len);
       this.free(x.ptr, x.len);
@@ -497,7 +510,7 @@ export class UpixWasmBridge {
         x.len,
       );
       if (rc !== 0) throw new Error(this.readLastError());
-      return this.readResultBytesCopy();
+      return this.readResultBytesView();
     } finally {
       this.free(px.ptr, px.len);
       this.free(x.ptr, x.len);
@@ -511,7 +524,7 @@ export class UpixWasmBridge {
     try {
       const rc = this.exports.upix_webp_attach_xmp(w.ptr, w.len, x.ptr, x.len);
       if (rc !== 0) return webpBytes instanceof Uint8Array ? webpBytes : new Uint8Array(webpBytes);
-      return this.readResultBytesCopy();
+      return this.readResultBytesView();
     } finally {
       this.free(w.ptr, w.len);
       this.free(x.ptr, x.len);
