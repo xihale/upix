@@ -95,15 +95,14 @@
 .top-meta-btn:hover { background: var(--bg-subtle); color: var(--ink); }
 .status-dot-host { display: inline-flex; }
 
-/* ── Metadata tags & status dots: fill-only chips, no borders ─────────── */
+/* ── Metadata tags & status dots: bare text, slight tint, no chip ────── */
 .tag-meta {
   display: inline-flex; align-items: center;
-  height: 18px; padding: 0 5px; border-radius: var(--r-xs);
   font-size: var(--fs-xs); font-weight: 400; line-height: 1; white-space: nowrap;
-  color: var(--ink-secondary); background: var(--bg-subtle);
+  color: var(--ink-secondary);
 }
 .tag-scale { color: var(--ink); font-weight: 500; }
-.tag-rec { color: var(--accent); font-weight: 500; background: var(--accent-soft); }
+.tag-rec { color: var(--accent); font-weight: 500; }
 
 .status-dot {
   display: inline-block; flex: none; width: var(--dot-size); height: var(--dot-size); border-radius: 50%;

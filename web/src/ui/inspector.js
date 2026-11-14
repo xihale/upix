@@ -4,7 +4,7 @@
 import { h, text } from './dom.js';
 import { icon } from './icons.js';
 import {
-  OUTPUT_FORMAT_LABELS, formatBytes, getOutputFormats, inferInputFormat, isFollowOutputFormat, normalizeOutputFormat,
+getOutputFormats, inferInputFormat, isFollowOutputFormat, normalizeOutputFormat,
 } from './format.js';
 import {
   accordion, progressBar, rangeRow, recBadge, scaleBadge, sceneBadge, section, segmented, selectControl, stackField, switchRow,
@@ -19,8 +19,7 @@ export function mountInspector({ host, store, actions }) {
 
   // ── 1. Model ─────────────────────────────────────────────────────────────
   const modelState = h('span', { class: 'sec-meta mono' });
-  const modelDl = h('button', { type: 'button', class: 'link-btn', hidden: true });
-  const modelHeadEnd = h('span', { class: 'sec-end' }, modelState, modelDl);
+  const modelHeadEnd = h('span', { class: 'sec-end' }, modelState);
 
   const modelName = h('span', { class: 'model-name mono truncate' });
   const modelTags = h('span', { class: 'model-tags' });
@@ -41,7 +40,6 @@ export function mountInspector({ host, store, actions }) {
     options: getOutputFormats(),
     onChange: v => set({ outputFormat: v }),
   });
-  const followHint = h('p', { class: 'field-hint', hidden: true });
   const quality = rangeRow({
     label: t('inspector.quality'), min: 1, max: 100, value: store.get().settings.quality,
     onChange: v => set({ quality: v }),
@@ -129,8 +127,11 @@ export function mountInspector({ host, store, actions }) {
   }, t('inspector.zipAll'));
   const dock = h('div', { class: 'cta-dock' }, cta, saveBtn, zipBtn, ctaHint);
 
-  const modelSec = section(t('inspector.secModel'), modelHeadEnd, modelTrigger, modelBar.el);
-  const outputSec = section(t('inspector.secOutput'), null, format.el, followHint, quality.el, lossless.el, subsampling, pngLevel);
+  // No section titles in the workbench inspector: the model trigger and the
+  // labelled format control identify themselves. The model head keeps only the
+  // download state; selecting an uninstalled model auto-downloads it.
+  const modelSec = section(null, modelHeadEnd, modelTrigger, modelBar.el);
+  const outputSec = section(null, null, format.el, quality.el, lossless.el, subsampling, pngLevel);
   const scroll = h('div', { class: 'inspector-scroll' }, modelSec, outputSec, advSection.el);
   host.append(scroll, dock);
 
@@ -150,8 +151,6 @@ export function mountInspector({ host, store, actions }) {
   store.subscribe(['locale'], () => {
     modelTrigger.title = t('inspector.selectModelTitle');
     modelBar.setLabel(t('common.downloadProgress'));
-    text(modelSec.querySelector('.sec-title'), t('inspector.secModel'));
-    text(outputSec.querySelector('.sec-title'), t('inspector.secOutput'));
     format.setLabel(t('inspector.outputFormat'));
     format.setOptions(getOutputFormats());
     quality.setLabel(t('inspector.quality'));
@@ -188,7 +187,6 @@ export function mountInspector({ host, store, actions }) {
     text(modelName, m ? (m.shortName || m.name) : s.modelsLoading ? t('common.loading') : t('inspector.selectModel'));
     modelName.title = m?.name ?? '';
     modelTags.replaceChildren(...(m ? [scaleBadge(m.scale), sceneBadge(m.scene), ...(m.recommended ? [recBadge()] : [])] : []));
-    modelDl.hidden = !m || m.installed;
     modelBar.el.hidden = !(dl && !dl.error);
     if (!m) {
       text(modelState, '');
@@ -198,14 +196,11 @@ export function mountInspector({ host, store, actions }) {
       const pct = dl.total ? (dl.loaded / dl.total) * 100 : 0;
       modelBar.set(pct);
       text(modelState, dl.phase === 'verify' ? t('inspector.verifying') : `${Math.round(pct)}%`);
-      text(modelDl, t('common.cancel'));
-      modelDl.onclick = () => actions.cancelDownload(m.name);
     } else if (m.installed) {
       text(modelState, '');
     } else {
-      text(modelState, dl?.error ? t('inspector.downloadFailed') : formatBytes(m.sizeBytes));
-      text(modelDl, dl?.error ? t('common.retry') : t('common.download'));
-      modelDl.onclick = () => actions.downloadModel(m.name);
+      // Selection auto-downloads; surface a failure without a button.
+      text(modelState, dl?.error ? t('inspector.downloadFailed') : '');
     }
   });
 
@@ -253,21 +248,6 @@ export function mountInspector({ host, store, actions }) {
       ? (srcFmt ? normalizeOutputFormat(srcFmt) : '')
       : normalizeOutputFormat(s.outputFormat);
 
-    followHint.hidden = !follow;
-    if (follow) {
-      if (!active) {
-        text(followHint, t('inspector.followInput'));
-      } else if (srcFmt === 'avif') {
-        text(followHint, queue.length > 1 ? t('inspector.followAvifBatch') : t('inspector.followAvifSingle'));
-      } else if (effectiveFmt) {
-        const label = OUTPUT_FORMAT_LABELS[effectiveFmt] ?? effectiveFmt.toUpperCase();
-        text(followHint, queue.length > 1
-          ? t('inspector.followBatch', { format: label })
-          : t('inspector.followSingle', { format: label }));
-      } else {
-        text(followHint, t('inspector.followInput'));
-      }
-    }
 
     const lossy = effectiveFmt === 'jpeg' || (effectiveFmt === 'webp' && !s.webpLossless);
     quality.el.hidden = !lossy;

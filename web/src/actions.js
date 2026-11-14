@@ -436,7 +436,13 @@ export function createActions({ runtime, store, toast }) {
     } catch (error) { toast(t('actions.importFailed', { error: errorMessage(error) }), 'error'); }
   }
 
-  const selectModel = name => setSettings({ modelName: name });
+  function selectModel(name) {
+    setSettings({ modelName: name });
+    // Auto-download: selecting an uninstalled model starts fetching it right
+    // away instead of requiring a separate download click.
+    const model = findModel(name);
+    if (model && !model.installed) downloadModel(name);
+  }
 
   function setMirror(value) {
     store.set({ mirrorBaseUrl: value.trim() });
