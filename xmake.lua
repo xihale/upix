@@ -15,16 +15,29 @@ add_rules("mode.debug", "mode.release")
 -- fully-expanded variant depending on whether the .gch exists yet ->
 -- oscillating all-hit / all-miss clean rebuilds). Real ccache is stable,
 -- survives `xmake clean -a` / branch switches / mode switches, and handles
--- GCC PCH via -include. Toggle with `xmake f --ccache=n`; auto-off when
+-- PCH via -include. Toggle with `xmake f --ccache=n`; auto-off when
 -- ccache is not installed.
 set_policy("build.ccache", false)
 option("compiler_cache")
     set_default(true)
     set_showmenu(true)
-    set_description("Wrap host gcc/g++ with ccache")
+    set_description("Wrap the host compiler with ccache")
     on_check(function (option)
         import("lib.detect.find_tool")
         return find_tool("ccache") ~= nil
+    end)
+option_end()
+
+-- Host linux builds default to clang; it compiles this glaze/imgui-heavy
+-- codebase ~40% cheaper than gcc (cold full build 11min CPU -> 6.6min).
+-- Falls back to gcc when clang++ is missing; --toolchain=... overrides.
+option("host_clang")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Use clang for host linux builds (fallback gcc)")
+    on_check(function (option)
+        import("lib.detect.find_tool")
+        return find_tool("clang++") ~= nil
     end)
 option_end()
 
@@ -38,24 +51,43 @@ option("linker_lld")
     end)
 option_end()
 
--- Linux host builds only: "ccache g++" is transparent to every flag; CI
--- cross builds (android / mingw / macosx) keep their stock toolchains.
--- Off switches: --compiler_cache=n, --ccache=n, or ccache not installed.
--- Never engages when a custom toolchain (e.g. zigcc) is selected.
-if is_plat("linux") and not is_cross() and not get_config("toolchain")
-        and has_config("compiler_cache") and get_config("ccache") ~= false then
-    set_toolset("cc", "ccache gcc")
-    set_toolset("cxx", "ccache g++")
-    set_toolset("mm", "ccache gcc")
-    set_toolset("mxx", "ccache g++")
-end
-
--- bfd spends ~2x lld on every link of these fat static binaries; lld saves
--- ~3s per clean rebuild and halves the 17 test-binary relinks. Host linux
--- only; off switches: --linker_lld=n or ld.lld not installed.
-if is_plat("linux") and not is_cross() and not get_config("toolchain")
-        and has_config("linker_lld") then
-    add_ldflags("-fuse-ld=lld", {force = true})
+-- Linux host builds only. Cross builds (android ndk / mingw zigcc / macosx)
+-- and explicit pins keep whatever they select: --cc/--cxx (the release/CI
+-- workflows pin gcc-14) always win, then --toolchain=...; project defaults
+-- only apply when neither is set.
+if is_plat("linux") and not is_cross() and not is_config("toolchain", "zigcc")
+        and not get_config("cc") and not get_config("cxx") then
+    -- Compiler program: clang by default; gcc when clang++ is missing or
+    -- --toolchain=gcc is forced. The default gcc toolchain's flag generation
+    -- is used for both: every flag this project sets is clang-compatible,
+    -- and clang-only quirk flags in targets are gated on tools={"clang"}.
+    local use_clang = not is_config("toolchain", "gcc") and has_config("host_clang")
+    local cc, cxx
+    if use_clang then
+        cc, cxx = "clang", "clang++"
+    else
+        cc, cxx = "gcc", "g++"
+    end
+    -- Wrap the active compiler with ccache (--ccache=n or --compiler_cache=n
+    -- disables; missing ccache disables via on_check). CCACHE_SLOPPINESS is
+    -- ccache's documented requirement for caching PCH compiles; the "env"
+    -- prefix keeps it project-scoped instead of touching the machine's
+    -- ccache.conf. Links drive through the ld/sh toolsets, not cxx, so they
+    -- get plain clang++ (ccache does not cache links anyway).
+    if has_config("compiler_cache") and get_config("ccache") ~= false then
+        set_toolset("cc", "env CCACHE_SLOPPINESS=pch_defines,time_macros ccache " .. cc)
+        set_toolset("cxx", "env CCACHE_SLOPPINESS=pch_defines,time_macros ccache " .. cxx)
+        set_toolset("mm", "env CCACHE_SLOPPINESS=pch_defines,time_macros ccache " .. cc)
+        set_toolset("mxx", "env CCACHE_SLOPPINESS=pch_defines,time_macros ccache " .. cxx)
+    end
+    set_toolset("ld", cxx)
+    set_toolset("sh", cxx)
+    -- bfd spends ~2x lld on every link of these fat static binaries; lld
+    -- halves the 17 test-binary relinks. Off switches: --linker_lld=n or
+    -- ld.lld not installed.
+    if has_config("linker_lld") then
+        add_ldflags("-fuse-ld=lld", {force = true})
+    end
 end
 
 if is_mode("debug") and is_plat("linux", "macosx") and not is_config("toolchain", "zigcc") and not is_cross() then

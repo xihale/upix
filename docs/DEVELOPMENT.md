@@ -4,7 +4,7 @@
 
 ### Native（CLI / Desktop / Android）
 - **构建工具**：`xmake >= 3.0`（统一调度 Host / Android 构建与测试）
-- **C++ 编译器**：GCC 14+ / Clang 18+ / MSVC 2022+（支持 C++23）
+- **C++ 编译器**：GCC 14+ / Clang 18+ / MSVC 2022+（支持 C++23）。Linux 宿主机构建默认 clang + ccache + lld（clang 缺失时回退 gcc；`--toolchain=gcc`、`--cc/--cxx`、`--linker_lld=n` 可覆盖），CI 发布产物仍钉 gcc-14
 - **Linux 桌面额外系统依赖**：`libvulkan-dev`、`libdeflate-dev` 以及 X11/Wayland 开发头文件（`libx11-dev`、`libxcb1-dev`、`libxext-dev`、`libxcursor-dev`、`libxfixes-dev`、`libxi-dev`、`libxrandr-dev`、`libxrender-dev`、`libxss-dev`、`libwayland-dev`）；`libsdl3`、`imgui`、`ncnn` 等由 xmake 自动拉取
 - **Android 额外依赖**：JDK 21+、Android SDK & NDK（版本定义见 [apps/app/build.gradle.kts](../apps/app/build.gradle.kts)）
 
@@ -16,7 +16,7 @@
 
 `xmake` 自定义任务会自动将 Host 与 Android 配置隔离在 `.xmake/host` 与 `.xmake/android` 中，交叉编译则隔离在 `.xmake/cross-<plat>-<arch>`，切换目标无需重新配置。
 
-增量编译性能：裸 `xmake` 只构建核心产物（upix / upix-cli / upix-core / perf），17 个测试二进制由 `xmake tests` / `xmake test` 按需构建。Linux 宿主机构建默认通过 ccache 复用编译产物（`xmake clean -a`、切分支、切 debug/release 后的重建约数秒）；用 `xmake f --ccache=n` 关闭。
+增量编译性能：裸 `xmake` 只构建核心产物（upix / upix-cli / upix-core / perf），17 个测试二进制由 `xmake tests` / `xmake test` 按需构建。Linux 宿主机构建默认 clang + ccache + lld：`xmake clean -a`、切分支、切 debug/release 后的全量重建约 6s，改任一源文件到出新二进制约 0.3s。开关：`--ccache=n`（或 `--compiler_cache=n`）关缓存、`--linker_lld=n` 关 lld、`--toolchain=gcc` 回 gcc。
 
 ### Desktop GUI
 ```bash
