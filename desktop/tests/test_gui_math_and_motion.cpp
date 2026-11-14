@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
 
 #define CHECK(expr)                                                                 \
     do {                                                                            \
@@ -398,303 +400,788 @@ int main() {
     CHECK(!hasNonAsciiUtf8(nullptr));
     static_assert(static_cast<int>(ctl::Finish::Capsule) >= 0);
 
-    // 9. Locked interaction contract: detail::hit stays inert when locked but
-    //    asks for the not-allowed cursor; a plain disabled hit shows no cursor.
+    // -----------------------------------------------------------------------
+    // 9–12. Registry-driven UI contract matrix (absorbs the former
+    // hand-written per-control probe blocks 9–12; coverage only grew).
+    //
+    // Shape: one table of controls (`kControlRegistry`) + one set of generic
+    // invariant drivers. Every row × state {default, disabled, locked,
+    // menu-layer} × probe {mouse outside, hovering, pressed, clicked} asserts
+    // the spec invariant table:
+    //
+    //   | state    | click class | text class | common                     |
+    //   |----------|-------------|------------|----------------------------|
+    //   | hover    | Hand        | TextInput  | hover is exclusive         |
+    //   | locked   | NotAllowed  | NotAllowed | zero activation            |
+    //   | disabled | no request  | no request | zero activation            |
+    //   | menu     | inert       | inert      | allowWhileMenuOpen except  |
+    //
+    // The menu layer is constructed headless exactly the way
+    // ctl::menuLayerActive() reads it — a real ImGui popup opened with
+    // OpenPopup and rendered with BeginPopup — and the driver CHECKs
+    // menuLayerActive() in every probe frame, so a construction failure or a
+    // leak fails loudly instead of passing vacuously.
+    // -----------------------------------------------------------------------
+    motion::resetMotionState(); // controls first-seed their springs cleanly
     {
-        ImGuiContext* hitCtx = ImGui::CreateContext();
+        ImGuiContext* matrixCtx = ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
-        io.DisplaySize = ImVec2(320.0f, 240.0f);
+        io.DisplaySize = ImVec2(560.0f, 420.0f);
         io.DeltaTime = 1.0f / 60.0f;
-        io.MousePos = ImVec2(20.0f, 20.0f);
+        io.ConfigInputTrickleEventQueue = false; // queued events map 1:1 onto frames
         io.Fonts->AddFontDefault();
         io.Fonts->Build();
 
-        struct Probe {
-            ctl::detail::Hit hit;
+        constexpr ImGuiWindowFlags kProbeWindowFlags = ImGuiWindowFlags_NoTitleBar |
+                                                       ImGuiWindowFlags_NoScrollbar |
+                                                       ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove;
+        const ImVec2 kAway(5.0f, 5.0f); // hover-free corner of the probe window
+        const ImVec2 kProbeWinPos(0.0f, 0.0f);
+        const ImVec2 kProbeWinSize(560.0f, 420.0f);
+        constexpr const char* kMenuLayerPopup = "##matrix_menu_layer";
+        const ImVec2 kMenuLayerPos(430.0f, 300.0f); // far from every probe point
+        constexpr ImGuiID kSelectId = 20010;
+
+        // What one probe frame observed about the control under test.
+        struct MatrixProbe {
+            ImVec2 target{};      // absolute point over the control's hit region
+            bool hovered = false;
+            bool engaged = false; // active/focused (text controls engage on click)
+            bool fired = false;   // completed activation (click, value commit, own menu)
+            bool hoverValid = false; // hovered readable on the observed frame
             ImGuiMouseCursor cursor = ImGuiMouseCursor_Arrow;
-        };
-        // Two frames: the first one establishes the window rect for hit testing.
-        auto probe = [&](bool enabled, bool locked) {
-            Probe out;
-            for (int i = 0; i < 2; ++i) {
-                ImGui::NewFrame();
-                ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
-                ImGui::SetNextWindowSize(ImVec2(320.0f, 240.0f));
-                ImGui::Begin("hit", nullptr,
-                             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar |
-                                 ImGuiWindowFlags_NoResize);
-                out.hit = ctl::detail::hit(7001, ImVec2(10.0f, 10.0f), ImVec2(80.0f, 34.0f),
-                                           enabled, false, locked);
-                out.cursor = ImGui::GetMouseCursor();
-                ImGui::End();
-                ImGui::EndFrame();
-            }
-            return out;
+            bool menuGate = false; // observed ctl::menuLayerActive() that frame
         };
 
-        const Probe active = probe(true, false);
-        CHECK(active.hit.hovered && !active.hit.clicked);
-        CHECK(active.cursor == ImGuiMouseCursor_Hand);
-
-        const Probe locked = probe(true, true);
-        CHECK(!locked.hit.hovered && !locked.hit.held && !locked.hit.clicked &&
-              !locked.hit.focused);
-        CHECK(locked.cursor == ImGuiMouseCursor_NotAllowed);
-
-        const Probe disabled = probe(false, false);
-        CHECK(!disabled.hit.hovered);
-        CHECK(disabled.cursor == ImGuiMouseCursor_Arrow);
-
-        ImGui::DestroyContext(hitCtx);
-    }
-
-    // 10. Text-entry controls request the I-beam cursor while hovered; a
-    //     disabled quality field asks for no cursor at all. Both host
-    //     ImGui::InputText inside the probe window (same headless shape as 9).
-    {
-        ImGuiContext* textCtx = ImGui::CreateContext();
-        ImGuiIO& io = ImGui::GetIO();
-        io.DisplaySize = ImVec2(320.0f, 240.0f);
-        io.DeltaTime = 1.0f / 60.0f;
-        io.Fonts->AddFontDefault();
-        io.Fonts->Build();
-
-        // Two frames: the first one establishes the window rect for hover.
-        auto probeCursor = [&](ImVec2 mouse, auto&& draw) {
-            io.MousePos = mouse;
-            ImGuiMouseCursor cursor = ImGuiMouseCursor_Arrow;
-            for (int i = 0; i < 2; ++i) {
-                ImGui::NewFrame();
-                ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
-                ImGui::SetNextWindowSize(ImVec2(320.0f, 240.0f));
-                ImGui::Begin("text", nullptr,
-                             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar |
-                                 ImGuiWindowFlags_NoResize);
-                draw();
-                cursor = ImGui::GetMouseCursor();
-                ImGui::End();
-                ImGui::EndFrame();
-            }
-            return cursor;
+        struct ControlRow {
+            const char* name;
+            ctl::HitKind kind;
+            bool enableable;  // control exposes a disabled state
+            bool lockable;    // control exposes a locked state
+            bool wiresLockedCursor = true; // locked reaches hit() as enabled+locked (NotAllowed)
+            bool allowWhileMenuOpen = false; // stays interactive while the menu layer is up
+            bool pressApplies = false;  // interaction applies while held (drag-style)
+            bool clickEngages = false;  // text controls: click engages focus instead of completing
+            bool needsMenuCleanup = false; // opens its own popup on click (selectField)
+            std::function<void()> resetState = nullptr;
+            std::function<void(MatrixProbe&, bool enabled, bool locked, bool menu)> draw;
         };
 
-        int fieldValue = 42;
-        // qualityField is a 56x26 box at pos; its InputText fills x 18..58.
-        const ImGuiMouseCursor fieldCursor = probeCursor(ImVec2(20.0f, 20.0f), [&] {
-            ctl::qualityField(nullptr, 9101, ImVec2(10.0f, 10.0f), fieldValue, 0, 100,
-                              nullptr, true);
-        });
-        CHECK(fieldCursor == ImGuiMouseCursor_TextInput);
-
-        const ImGuiMouseCursor fieldDisabledCursor = probeCursor(ImVec2(20.0f, 20.0f), [&] {
-            ctl::qualityField(nullptr, 9102, ImVec2(10.0f, 10.0f), fieldValue, 0, 100,
-                              nullptr, false);
-        });
-        CHECK(fieldDisabledCursor == ImGuiMouseCursor_Arrow);
-
+        int segCurrent = 0;
+        int tabsCurrent = 0;
+        int selCurrent = 0;
+        int sliderValue = 0;
+        int fieldValue = 50;
+        bool toggleChecked = false;
         char searchBuf[32] = {};
-        // searchBox: 200x34 at (10,60); the input slot starts after the icon.
-        const ImGuiMouseCursor searchCursor = probeCursor(ImVec2(80.0f, 76.0f), [&] {
-            ctl::searchBox(nullptr, 9103, ImVec2(10.0f, 60.0f), 200.0f, 34.0f, searchBuf,
-                           sizeof(searchBuf), "Search", nullptr, false);
-        });
-        CHECK(searchCursor == ImGuiMouseCursor_TextInput);
+        const char* const segLabels[] = {"Day", "Week", "Month"};
+        const char* const tabLabels[] = {"One", "Two"};
+        const char* const selLabels[] = {"Alpha", "Beta"};
 
-        ImGui::DestroyContext(textCtx);
+        // registry: kControlRegistry — every headless-drivable interactive control,
+        // one row each (name, HitKind, enableable, lockable, allowWhileMenuOpen,
+        // pressApplies, clickEngages, own-menu cleanup, state reset, draw lambda).
+        // A future control inherits every invariant above by adding one row.
+        // Display-only components (eyebrowHeader, familyGroupChip, sectionHeader,
+        // metaChip, recChip, badge, kbd, tooltip, progressBar) have no interaction
+        // surface to drive; scrollThumb and modalDismiss keep dedicated
+        // parametrized drivers below.
+        const ControlRow kControlRegistry[] = {
+            {.name = "ghostButton", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     p.target = ImVec2(70.0f, 44.0f);
+                     p.fired |= ctl::ghostButton(ImGui::GetWindowDrawList(), 20001, "Ghost",
+                                                 ImGui::GetFont(), ImVec2(30.0f, 30.0f), 80.0f, en);
+                     p.hovered = !menu && ImGui::IsItemHovered();
+                     p.hoverValid = true;
+                 }},
+            {.name = "chipButton", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     p.target = ImVec2(70.0f, 44.0f);
+                     p.fired |= ctl::chipButton(ImGui::GetWindowDrawList(), 20002, "Filter",
+                                                ImGui::GetFont(), ImVec2(30.0f, 30.0f), 80.0f, en);
+                     p.hovered = !menu && ImGui::IsItemHovered();
+                     p.hoverValid = true;
+                 }},
+            {.name = "primaryCta", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     p.target = ImVec2(100.0f, 53.0f);
+                     p.fired |= ctl::primaryCta(ImGui::GetWindowDrawList(), 20003, "Start",
+                                                ImGui::GetFont(), ImVec2(30.0f, 30.0f),
+                                                ImVec2(170.0f, 76.0f), en);
+                     p.hovered = !menu && ImGui::IsItemHovered();
+                     p.hoverValid = true;
+                 }},
+            {.name = "secondaryButton", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     p.target = ImVec2(100.0f, 53.0f);
+                     p.fired |= ctl::secondaryButton(ImGui::GetWindowDrawList(), 20004, "Save",
+                                                     ImGui::GetFont(), ImVec2(30.0f, 30.0f),
+                                                     ImVec2(170.0f, 76.0f), nullptr, en);
+                     p.hovered = !menu && ImGui::IsItemHovered();
+                     p.hoverValid = true;
+                 }},
+            {.name = "quietButton", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     p.target = ImVec2(100.0f, 53.0f);
+                     p.fired |= ctl::quietButton(ImGui::GetWindowDrawList(), 20005, "More",
+                                                 ImGui::GetFont(), ImVec2(30.0f, 30.0f),
+                                                 ImVec2(170.0f, 76.0f), nullptr, en);
+                     p.hovered = !menu && ImGui::IsItemHovered();
+                     p.hoverValid = true;
+                 }},
+            {.name = "iconAction", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     p.target = ImVec2(52.0f, 52.0f);
+                     p.fired |= ctl::iconAction(ImGui::GetWindowDrawList(), 20006, ImVec2(30.0f, 30.0f),
+                                                44.0f, "search", nullptr, ImGui::GetFont(),
+                                                ctl::geom::ICON, geist::radius::MD, en);
+                     p.hovered = !menu && ImGui::IsItemHovered();
+                     p.hoverValid = true;
+                 }},
+            {.name = "confirmButton", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
+             .resetState = [&] { ctl::disarmConfirm(20007); },
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     p.target = ImVec2(100.0f, 53.0f);
+                     p.fired |= ctl::confirmButton(ImGui::GetWindowDrawList(), 20007, "Delete",
+                                                   "Confirm?", ImGui::GetFont(), ImVec2(30.0f, 30.0f),
+                                                   ImVec2(170.0f, 76.0f), en) ||
+                                ctl::isConfirmArmed(20007); // first click arms, that is activation
+                     p.hovered = !menu && ImGui::IsItemHovered();
+                     p.hoverValid = true;
+                 }},
+            {.name = "segmented", .kind = ctl::HitKind::click, .enableable = false, .lockable = true,
+             .wiresLockedCursor = false, // segmented passes enabled=!locked: locked is dim+inert, no cursor
+             .resetState = [&] { segCurrent = 0; },
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool lk, bool menu) {
+                     (void)en; // segmented has no enabled parameter; `locked` is its inert state
+                     p.target = ImVec2(34.0f + ((150.0f - 8.0f) / 3.0f) * 2.5f, 51.0f); // last segment
+                     p.fired |= ctl::segmented(ImGui::GetWindowDrawList(), 20008, ImVec2(30.0f, 30.0f),
+                                               ImVec2(150.0f, 42.0f), segLabels, 3, segCurrent,
+                                               ImGui::GetFont(), geist::type::BODY, lk);
+                     p.hovered = !menu && ImGui::IsItemHovered(); // target sits on the last-submitted segment
+                     p.hoverValid = true;
+                 }},
+            {.name = "underlineTabs", .kind = ctl::HitKind::click, .enableable = false, .lockable = true,
+             .wiresLockedCursor = false, // underlineTabs passes enabled=!locked: locked is dim+inert, no cursor
+             .resetState = [&] { tabsCurrent = 0; },
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool lk, bool menu) {
+                     (void)en; // underlineTabs has no enabled parameter either
+                     const float w1 = std::ceil(calcText(ImGui::GetFont(), geist::type::BODY, "One").x) + 4.0f;
+                     const float w2 = std::ceil(calcText(ImGui::GetFont(), geist::type::BODY, "Two").x) + 4.0f;
+                     p.target = ImVec2(30.0f + w1 + geist::space::LG + w2 * 0.5f, 47.0f); // last tab
+                     p.fired |= ctl::underlineTabs(ImGui::GetWindowDrawList(), 20009, ImVec2(30.0f, 30.0f),
+                                                   ImVec2(240.0f, 34.0f), tabLabels, 2, tabsCurrent,
+                                                   ImGui::GetFont(), geist::type::BODY,
+                                                   geist::space::LG, lk);
+                     p.hovered = !menu && ImGui::IsItemHovered(); // target sits on the last-submitted tab
+                     p.hoverValid = true;
+                 }},
+            {.name = "selectField", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
+             .needsMenuCleanup = true,
+             .resetState = [&] { selCurrent = 0; },
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     p.target = ImVec2(100.0f, 47.0f);
+                     p.fired |= ctl::selectField(ImGui::GetWindowDrawList(), kSelectId,
+                                                 ImVec2(30.0f, 30.0f), ImVec2(140.0f, 34.0f),
+                                                 selLabels, 2, selCurrent, ImGui::GetFont(), en);
+                     ImGui::PushID(static_cast<int>(kSelectId & 0x7fffffff));
+                     const bool ownMenuOpen = ImGui::IsPopupOpen("##select");
+                     ImGui::PopID();
+                     if (ownMenuOpen) p.fired = true; // trigger click opened its option menu
+                     p.hovered = (!menu && !ownMenuOpen) ? ImGui::IsItemHovered() : false;
+                     p.hoverValid = !ownMenuOpen; // once open, the last item is an option row
+                 }},
+            {.name = "qualitySlider", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
+             .pressApplies = true,
+             .resetState = [&] { sliderValue = 0; },
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     p.target = ImVec2(174.0f, 39.0f);
+                     p.fired |= ctl::qualitySlider(ImGui::GetWindowDrawList(), 20011,
+                                                   ImVec2(30.0f, 30.0f), 160.0f, sliderValue, 0, 100, en);
+                     p.hovered = !menu && ImGui::IsItemHovered();
+                     p.hoverValid = true;
+                 }},
+            {.name = "qualityField", .kind = ctl::HitKind::text, .enableable = true, .lockable = false,
+             .clickEngages = true,
+             .resetState = [&] { fieldValue = 50; },
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     p.target = ImVec2(58.0f, 43.0f);
+                     p.fired |= ctl::qualityField(nullptr, 20012, ImVec2(30.0f, 30.0f), fieldValue, 0, 100,
+                                                  nullptr, en);
+                     const bool fresh = en && !menu; // disabled & menu-gated paths submit no item
+                     p.hovered = fresh && ImGui::IsItemHovered();
+                     p.engaged = fresh && ImGui::IsItemActive();
+                     p.hoverValid = true;
+                 }},
+            {.name = "searchBox", .kind = ctl::HitKind::text, .enableable = false, .lockable = false,
+             .clickEngages = true,
+             .resetState = [&] { searchBuf[0] = '\0'; },
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     (void)en; // searchBox has no enabled parameter: disabled/locked cells are skipped
+                     p.target = ImVec2(130.0f, 47.0f);
+                     p.fired |= ctl::searchBox(nullptr, 20013, ImVec2(30.0f, 30.0f), 200.0f, 34.0f,
+                                               searchBuf, sizeof(searchBuf), "Search", nullptr, false);
+                     p.hovered = !menu && ImGui::IsItemHovered();
+                     p.engaged = !menu && ImGui::IsItemActive();
+                     p.hoverValid = true;
+                 }},
+            {.name = "toggle", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
+             .resetState = [&] { toggleChecked = false; },
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     p.target = ImVec2(46.0f, 39.0f);
+                     p.fired |= ctl::toggle(ImGui::GetWindowDrawList(), 20015, ImVec2(30.0f, 30.0f),
+                                            toggleChecked, en);
+                     p.hovered = !menu && ImGui::IsItemHovered();
+                     p.hoverValid = true;
+                 }},
+            {.name = "cardRow", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     p.target = ImVec2(130.0f, 56.0f);
+                     const ctl::CardRowResult cr = ctl::cardRow(ImGui::GetWindowDrawList(), 20014,
+                                                                ImVec2(30.0f, 30.0f), 200.0f, "Title",
+                                                                "Sub", ImGui::GetFont(), en);
+                     p.fired |= cr.clicked;
+                     p.hovered = (en && !menu) && ImGui::IsItemHovered(); // inert rows submit no item
+                     p.hoverValid = true;
+                 }},
+        };
+
+        auto findRow = [&](const char* n) -> const ControlRow& {
+            for (const ControlRow& r : kControlRegistry) {
+                if (std::strcmp(r.name, n) == 0) return r;
+            }
+            std::fprintf(stderr, "registry row %s missing\n", n);
+            std::exit(1);
+        };
+
+        MatrixProbe st;
+
+        // One frame of the probe window: draws `row`, records the observation,
+        // opens/renders the menu-layer popup when `wantGate`, and CHECKs that
+        // ctl::menuLayerActive() matches the constructed state every frame.
+        auto runFrame = [&](const ControlRow& row, bool en, bool lk, bool wantGate, int mousePhase,
+                            int keyPhase, const ImVec2& at, bool allowOwnMenu = false,
+                            bool constructMenu = false) {
+            if (mousePhase == 1) io.AddMouseButtonEvent(0, true);
+            if (mousePhase == 2) io.AddMouseButtonEvent(0, false);
+            if (keyPhase == 1) io.AddKeyEvent(ImGuiKey_Escape, true);
+            if (keyPhase == 2) io.AddKeyEvent(ImGuiKey_Escape, false);
+            io.MousePos = at;
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(kProbeWinPos);
+            ImGui::SetNextWindowSize(kProbeWinSize);
+            ImGui::Begin("matrix", nullptr, kProbeWindowFlags);
+            if (constructMenu && !ImGui::IsPopupOpen(kMenuLayerPopup)) ImGui::OpenPopup(kMenuLayerPopup);
+            st.hovered = false;
+            st.engaged = false;
+            row.draw(st, en, lk, wantGate);
+            st.cursor = ImGui::GetMouseCursor();
+            st.menuGate = ctl::menuLayerActive();
+            // Menu layer genuinely up (or genuinely absent). Rows that own a
+            // popup may flip it on themselves on click frames; leak detection
+            // stays strict on the row-less idle frames.
+            CHECK(st.menuGate == wantGate || (allowOwnMenu && st.menuGate));
+            if (constructMenu) {
+                ImGui::SetNextWindowPos(kMenuLayerPos);
+                if (ImGui::BeginPopup(kMenuLayerPopup)) ImGui::EndPopup();
+            }
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        // Row-less frame (input resets, popup cleanup) with the same gate CHECK.
+        auto runIdleFrame = [&](bool wantGate, int mousePhase, int keyPhase) {
+            if (mousePhase == 1) io.AddMouseButtonEvent(0, true);
+            if (mousePhase == 2) io.AddMouseButtonEvent(0, false);
+            if (keyPhase == 1) io.AddKeyEvent(ImGuiKey_Escape, true);
+            if (keyPhase == 2) io.AddKeyEvent(ImGuiKey_Escape, false);
+            io.MousePos = kAway;
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(kProbeWinPos);
+            ImGui::SetNextWindowSize(kProbeWinSize);
+            ImGui::Begin("matrix", nullptr, kProbeWindowFlags);
+            if (wantGate && !ImGui::IsPopupOpen(kMenuLayerPopup)) ImGui::OpenPopup(kMenuLayerPopup);
+            CHECK(ctl::menuLayerActive() == wantGate);
+            if (wantGate) {
+                ImGui::SetNextWindowPos(kMenuLayerPos);
+                if (ImGui::BeginPopup(kMenuLayerPopup)) ImGui::EndPopup();
+            }
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        // Esc press+release with the pointer parked away: clears a focused text
+        // field, confirm-button arming, and any leftover key/button state. While
+        // the menu layer is up the resetter keeps it up (wantGate passes through).
+        auto resetInput = [&](bool wantGate = false) {
+            runIdleFrame(wantGate, 0, 1);
+            runIdleFrame(wantGate, 0, 2);
+        };
+
+        auto closeMenuLayer = [&]() {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(kProbeWinPos);
+            ImGui::SetNextWindowSize(kProbeWinSize);
+            ImGui::Begin("matrix", nullptr, kProbeWindowFlags);
+            if (ImGui::BeginPopup(kMenuLayerPopup)) {
+                ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+            }
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        auto closeSelectMenu = [&]() {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(kProbeWinPos);
+            ImGui::SetNextWindowSize(kProbeWinSize);
+            ImGui::Begin("matrix", nullptr, kProbeWindowFlags);
+            ImGui::PushID(static_cast<int>(kSelectId & 0x7fffffff));
+            if (ImGui::BeginPopup("##select")) {
+                ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        enum class MxState { Default, Disabled, Locked, Menu };
+
+        // The generic invariant driver: one registry row × one state, probed
+        // {outside, hover, press, click} against the spec invariant table.
+        auto runCell = [&](const ControlRow& row, MxState state) {
+            const bool en = (state != MxState::Disabled);
+            const bool lk = (state == MxState::Locked);
+            const bool menu = (state == MxState::Menu);
+            const bool gated = menu && !row.allowWhileMenuOpen;
+            const bool inert = (state == MxState::Disabled) || (state == MxState::Locked) || gated;
+            const ImGuiMouseCursor kindCur = (row.kind == ctl::HitKind::text) ? ImGuiMouseCursor_TextInput
+                                                                              : ImGuiMouseCursor_Hand;
+            // Cursor while the pointer sits on the control: interactive rows
+            // request their kind; locked asks NotAllowed (for controls whose
+            // locked state reaches hit() as enabled+locked); disabled and
+            // menu-gated rows must not request anything (Arrow stays).
+            ImGuiMouseCursor hoverCur = kindCur;
+            if (state == MxState::Locked) hoverCur = row.wiresLockedCursor ? ImGuiMouseCursor_NotAllowed
+                                                                           : ImGuiMouseCursor_Arrow;
+            else if (state == MxState::Disabled || gated) hoverCur = ImGuiMouseCursor_Arrow;
+
+            if (row.resetState) row.resetState();
+            st.fired = false;
+
+            // — mouse outside: nothing reacts in any state (including a queued
+            //   click, which is why the press/click sequences below always start
+            //   with the pointer over the control).
+            resetInput(menu);
+            runFrame(row, en, lk, menu, 0, 0, kAway, false, menu);
+            CHECK(!st.hovered && !st.engaged && !st.fired);
+            CHECK(st.cursor == ImGuiMouseCursor_Arrow);
+
+            // — hovering.
+            resetInput(menu);
+            runFrame(row, en, lk, menu, 0, 0, st.target, false, menu); // establish hover
+            runFrame(row, en, lk, menu, 0, 0, st.target, false, menu); // observe
+            CHECK(st.cursor == hoverCur);
+            if (inert) {
+                CHECK(!st.hovered && !st.engaged && !st.fired);
+            } else {
+                CHECK(st.hovered && !st.engaged && !st.fired);
+            }
+
+            // — pressed (button held over the control, not released).
+            resetInput(menu);
+            runFrame(row, en, lk, menu, 0, 0, st.target, false, menu);
+            runFrame(row, en, lk, menu, 1, 0, st.target, false, menu); // press frame
+            CHECK(st.cursor == hoverCur);
+            if (inert) {
+                CHECK(!st.hovered && !st.engaged && !st.fired);
+            } else {
+                CHECK(st.hovered);
+                if (!row.pressApplies) CHECK(!st.fired); // no completion before release
+            }
+            runFrame(row, en, lk, menu, 2, 0, st.target, row.needsMenuCleanup, menu); // release, unobserved
+            if (row.needsMenuCleanup) closeSelectMenu(); // that release already opened its own menu
+
+            // — clicked (press then release over the control).
+            resetInput(menu);
+            runFrame(row, en, lk, menu, 0, 0, st.target);
+            runFrame(row, en, lk, menu, 1, 0, st.target, false, menu);
+            runFrame(row, en, lk, menu, 2, 0, st.target, row.needsMenuCleanup, menu); // release frame, observed
+            CHECK(st.cursor == hoverCur);
+            if (inert) {
+                CHECK(!st.hovered && !st.engaged && !st.fired);
+            } else {
+                CHECK(st.fired || (row.clickEngages && st.engaged));
+                if (st.hoverValid) CHECK(st.hovered);
+            }
+
+            // Rows that open their own popup on click must not leak it into the
+            // next cell (it would flip menuLayerActive() for unrelated probes).
+            if (row.needsMenuCleanup) closeSelectMenu();
+        };
+
+        for (const ControlRow& row : kControlRegistry) {
+            runCell(row, MxState::Default);
+            if (row.enableable) runCell(row, MxState::Disabled);
+            if (row.lockable) runCell(row, MxState::Locked);
+            runCell(row, MxState::Menu);
+            closeMenuLayer();
+            if (row.needsMenuCleanup) closeSelectMenu();
+        }
+
+        // Primitive-level driver for detail::hit itself (absorbs old block 9):
+        // every row above routes through it; this pins its locked/disabled
+        // branches directly — locked stays inert but asks for the not-allowed
+        // cursor, a plain disabled hit shows no cursor at all.
+        {
+            struct HitProbe {
+                ctl::detail::Hit hit;
+                ImGuiMouseCursor cursor = ImGuiMouseCursor_Arrow;
+            };
+            auto hitProbe = [&](bool enabled, bool locked, ctl::HitKind kind = ctl::HitKind::click) {
+                HitProbe out;
+                for (int i = 0; i < 2; ++i) { // frame 1 establishes the window rect
+                    io.MousePos = ImVec2(20.0f, 20.0f);
+                    ImGui::NewFrame();
+                    ImGui::SetNextWindowPos(kProbeWinPos);
+                    ImGui::SetNextWindowSize(kProbeWinSize);
+                    ImGui::Begin("matrix", nullptr, kProbeWindowFlags);
+                    out.hit = ctl::detail::hit(7001, ImVec2(10.0f, 10.0f), ImVec2(80.0f, 34.0f),
+                                               enabled, false, locked, kind);
+                    out.cursor = ImGui::GetMouseCursor();
+                    ImGui::End();
+                    ImGui::EndFrame();
+                }
+                return out;
+            };
+            const HitProbe active = hitProbe(true, false);
+            CHECK(active.hit.hovered && !active.hit.clicked);
+            CHECK(active.cursor == ImGuiMouseCursor_Hand);
+            const HitProbe locked = hitProbe(true, true);
+            CHECK(!locked.hit.hovered && !locked.hit.held && !locked.hit.clicked && !locked.hit.focused);
+            CHECK(locked.cursor == ImGuiMouseCursor_NotAllowed);
+            const HitProbe disabled = hitProbe(false, false);
+            CHECK(!disabled.hit.hovered);
+            CHECK(disabled.cursor == ImGuiMouseCursor_Arrow);
+            const HitProbe lockedText = hitProbe(true, true, ctl::HitKind::text);
+            CHECK(lockedText.cursor == ImGuiMouseCursor_NotAllowed); // text kind locks to the same shape
+            resetInput();
+        }
+
+        // Hover exclusivity: two controls far apart in the same frame — at most
+        // one hovered, and the cursor decision always names the hovered one.
+        {
+            const ControlRow& ghostRow = findRow("ghostButton");
+            bool hGhost = false;
+            bool hField = false;
+            ImGuiMouseCursor cur = ImGuiMouseCursor_Arrow;
+            auto dualFrame = [&](const ImVec2& at) {
+                io.MousePos = at;
+                ImGui::NewFrame();
+                ImGui::SetNextWindowPos(kProbeWinPos);
+                ImGui::SetNextWindowSize(kProbeWinSize);
+                ImGui::Begin("matrix", nullptr, kProbeWindowFlags);
+                MatrixProbe pa;
+                ghostRow.draw(pa, true, false, false);
+                hGhost = pa.hovered;
+                int exclValue = 50;
+                ctl::qualityField(nullptr, 20012, ImVec2(200.0f, 30.0f), exclValue, 0, 100, nullptr, true);
+                hField = ImGui::IsItemHovered();
+                cur = ImGui::GetMouseCursor();
+                ImGui::End();
+                ImGui::EndFrame();
+            };
+            resetInput();
+            dualFrame(ImVec2(70.0f, 44.0f)); // over the ghost button only
+            CHECK(hGhost && !hField);
+            CHECK(cur == ImGuiMouseCursor_Hand);
+            resetInput();
+            dualFrame(ImVec2(228.0f, 43.0f)); // over the quality field's input only
+            CHECK(!hGhost && hField);
+            CHECK(cur == ImGuiMouseCursor_TextInput);
+            resetInput();
+            dualFrame(kAway); // over neither
+            CHECK(!hGhost && !hField);
+            CHECK(cur == ImGuiMouseCursor_Arrow);
+        }
+
+        // selectField menu semantics — the allowWhileMenuOpen whitelist's only
+        // user. The trigger's option menu is itself a popup, so while it is open
+        // ctl::menuLayerActive() reads true (the trigger underneath goes inert)
+        // and the option rows opt back in; Esc and outside clicks close it.
+        {
+            const ControlRow& selRow = findRow("selectField");
+            selCurrent = 0;
+            resetInput();
+            runFrame(selRow, true, false, false, 0, 0, ImVec2(100.0f, 47.0f)); // hover trigger
+            runFrame(selRow, true, false, false, 1, 0, ImVec2(100.0f, 47.0f)); // press
+            runFrame(selRow, true, false, true, 2, 0, ImVec2(100.0f, 47.0f));  // release opens the menu
+            CHECK(st.fired);
+            // One settle frame first: a freshly-opened popup becomes hoverable on
+            // the frame after it rendered (the app redraws it every frame, so the
+            // settle frame mirrors production; nothing is skipped or faked).
+            // Option rows live at face (30,70)-(170,146): rows at y 74..108 and 108..142.
+            runFrame(selRow, true, false, true, 0, 0, ImVec2(100.0f, 47.0f)); // settle frame
+            runFrame(selRow, true, false, true, 0, 0, ImVec2(100.0f, 91.0f)); // hover option "Alpha"
+            CHECK(st.cursor == ImGuiMouseCursor_Hand); // whitelisted row keeps its click cursor
+            CHECK(st.cursor == ImGuiMouseCursor_Hand); // whitelisted row keeps its click cursor
+            runFrame(selRow, true, false, true, 1, 0, ImVec2(100.0f, 125.0f)); // press option "Beta"
+            runFrame(selRow, true, false, false, 2, 0, ImVec2(100.0f, 125.0f)); // release picks + closes
+            CHECK(selCurrent == 1);
+
+            // Reopen, then Esc closes.
+            resetInput();
+            runFrame(selRow, true, false, false, 0, 0, ImVec2(100.0f, 47.0f));
+            runFrame(selRow, true, false, false, 1, 0, ImVec2(100.0f, 47.0f));
+            runFrame(selRow, true, false, true, 2, 0, ImVec2(100.0f, 47.0f));
+            runFrame(selRow, true, false, true, 0, 0, ImVec2(100.0f, 47.0f)); // settle frame
+            runFrame(selRow, true, false, false, 0, 1, ImVec2(100.0f, 47.0f)); // Esc closes mid-frame
+            runIdleFrame(false, 0, 2); // release the key
+
+            // Reopen, then an outside click closes (the control's own dismiss rule).
+            resetInput();
+            runFrame(selRow, true, false, false, 0, 0, ImVec2(100.0f, 47.0f));
+            runFrame(selRow, true, false, false, 1, 0, ImVec2(100.0f, 47.0f));
+            runFrame(selRow, true, false, true, 2, 0, ImVec2(100.0f, 47.0f));
+            runFrame(selRow, true, false, true, 0, 0, ImVec2(100.0f, 47.0f)); // settle frame
+            runFrame(selRow, true, false, false, 1, 0, ImVec2(350.0f, 300.0f)); // press outside the face
+            runFrame(selRow, true, false, false, 2, 0, ImVec2(350.0f, 300.0f)); // release
+            resetInput();
+        }
+
+        // scrollThumb drag contract, parametrized (absorbs old block 12): an
+        // off-thumb press jumps the thumb under the pointer, a held drag follows
+        // the grab offset, release ends the drag, scroll clamps to
+        // [0, contentH - paneH], and the menu layer keeps the strip inert.
+        {
+            const ImVec2 paneMin(0.0f, 0.0f);
+            const ImVec2 paneMax(320.0f, 240.0f);
+            const float contentH = 2000.0f;
+            const float maxScroll = contentH - (paneMax.y - paneMin.y);
+            // Mirror the header: 6px track inset, thumb = max(28, track * paneH/contentH),
+            // drag fraction denominator = trackH - thumbH.
+            const float trackY0 = paneMin.y + 6.0f;
+            const float trackH = (paneMax.y - 6.0f) - trackY0;
+            const float thumbH = std::min(trackH, std::max(28.0f, trackH * (paneMax.y - paneMin.y) / contentH));
+            const float span = trackH - thumbH;
+
+            float scroll = 0.0f;
+            float scrollTarget = 0.0f;
+            auto sbFrame = [&](int mousePhase, const ImVec2& at, bool wantGate) {
+                if (mousePhase == 1) io.AddMouseButtonEvent(0, true);
+                if (mousePhase == 2) io.AddMouseButtonEvent(0, false);
+                io.MousePos = at;
+                ImGui::NewFrame();
+                ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+                ImGui::SetNextWindowSize(ImVec2(400.0f, 300.0f));
+                ImGui::Begin("scrollthumb", nullptr, kProbeWindowFlags);
+                if (wantGate && !ImGui::IsPopupOpen(kMenuLayerPopup)) ImGui::OpenPopup(kMenuLayerPopup);
+                ctl::scrollThumb(ImGui::GetWindowDrawList(), 21001, paneMin, paneMax, scroll,
+                                 scrollTarget, contentH);
+                CHECK(ctl::menuLayerActive() == wantGate);
+                if (wantGate) {
+                    ImGui::SetNextWindowPos(kMenuLayerPos);
+                    if (ImGui::BeginPopup(kMenuLayerPopup)) ImGui::EndPopup();
+                }
+                ImGui::End();
+                ImGui::EndFrame();
+            };
+
+            // Case 1 — off-thumb jump, held drag follows the grab offset, release stops.
+            sbFrame(0, ImVec2(314.0f, 120.0f), false); // hover
+            sbFrame(1, ImVec2(314.0f, 120.0f), false); // press jumps the thumb under the pointer
+            float expected = (120.0f - thumbH * 0.5f - trackY0) / span * maxScroll;
+            CHECK(near(scroll, expected) && near(scrollTarget, expected) && scroll == scrollTarget);
+            sbFrame(0, ImVec2(314.0f, 200.0f), false); // held drag follows
+            expected = (200.0f - thumbH * 0.5f - trackY0) / span * maxScroll;
+            CHECK(near(scroll, expected) && near(scrollTarget, expected));
+            sbFrame(2, ImVec2(314.0f, 200.0f), false); // release
+            const float releasedAt = scroll;
+            sbFrame(0, ImVec2(314.0f, 40.0f), false); // a move alone changes nothing
+            CHECK(scroll == releasedAt && scrollTarget == releasedAt);
+
+            // Case 2 — dragging past both track ends clamps to [0, maxScroll].
+            sbFrame(0, ImVec2(314.0f, 120.0f), false); // hover
+            sbFrame(1, ImVec2(314.0f, 120.0f), false); // press
+            sbFrame(0, ImVec2(314.0f, -100.0f), false);
+            CHECK(scroll == 0.0f && scrollTarget == 0.0f);
+            sbFrame(0, ImVec2(314.0f, 400.0f), false);
+            CHECK(near(scroll, maxScroll) && near(scrollTarget, maxScroll));
+            sbFrame(2, ImVec2(314.0f, 400.0f), false);
+
+            // Case 3 — pressing ON the thumb honors the grab offset (no jump).
+            scroll = scrollTarget = maxScroll * 0.5f;
+            const float thumbY = trackY0 + 0.5f * span;
+            sbFrame(0, ImVec2(314.0f, thumbY + thumbH * 0.5f), false); // hover the thumb
+            sbFrame(1, ImVec2(314.0f, thumbY + thumbH * 0.5f), false); // press on the thumb
+            CHECK(near(scroll, maxScroll * 0.5f) && near(scrollTarget, maxScroll * 0.5f));
+            sbFrame(0, ImVec2(314.0f, thumbY + thumbH * 0.5f + 30.0f), false); // drag +30px
+            CHECK(near(scroll, maxScroll * 0.5f + 30.0f / span * maxScroll));
+            CHECK(scroll == scrollTarget);
+            sbFrame(2, ImVec2(314.0f, thumbY + thumbH * 0.5f + 30.0f), false);
+
+            // Case 4 — the menu layer keeps the strip inert (no jump, no drag).
+            scroll = scrollTarget = 0.0f;
+            sbFrame(0, ImVec2(314.0f, 120.0f), true); // menu layer up
+            sbFrame(1, ImVec2(314.0f, 120.0f), true); // press while gated
+            CHECK(scroll == 0.0f && scrollTarget == 0.0f);
+            sbFrame(0, ImVec2(314.0f, 220.0f), true); // drag while gated
+            CHECK(scroll == 0.0f && scrollTarget == 0.0f);
+            sbFrame(2, ImVec2(314.0f, 220.0f), true); // release while gated
+            closeMenuLayer();
+        }
+
+    // The single cursor decision point (Wave 1 §①): disabled → no request,
+        // locked → NotAllowed, click → Hand, text → TextInput. The matrix rows
+        // above verified the wiring through real controls; this pins the decision.
+        CHECK(ctl::cursorFor(ctl::HitKind::click, true, false) == ImGuiMouseCursor_Hand);
+        CHECK(ctl::cursorFor(ctl::HitKind::click, true, true) == ImGuiMouseCursor_NotAllowed);
+        CHECK(ctl::cursorFor(ctl::HitKind::click, false, false) == ImGuiMouseCursor_Arrow);
+        CHECK(ctl::cursorFor(ctl::HitKind::click, false, true) == ImGuiMouseCursor_Arrow);
+        CHECK(ctl::cursorFor(ctl::HitKind::text, true, false) == ImGuiMouseCursor_TextInput);
+        CHECK(ctl::cursorFor(ctl::HitKind::text, true, true) == ImGuiMouseCursor_NotAllowed);
+        CHECK(ctl::cursorFor(ctl::HitKind::text, false, false) == ImGuiMouseCursor_Arrow);
+        CHECK(ctl::cursorFor(ctl::HitKind::text, false, true) == ImGuiMouseCursor_Arrow);
+
+        // hoverCursor / requestCursor one-liners route through the same decision.
+        {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(kProbeWinPos);
+            ImGui::SetNextWindowSize(kProbeWinSize);
+            ImGui::Begin("cursors", nullptr, kProbeWindowFlags);
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Arrow);
+            ctl::hoverCursor(false, ctl::HitKind::click);
+            CHECK(ImGui::GetMouseCursor() == ImGuiMouseCursor_Arrow);
+            ctl::hoverCursor(true, ctl::HitKind::click);
+            CHECK(ImGui::GetMouseCursor() == ImGuiMouseCursor_Hand);
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Arrow);
+            ctl::hoverCursor(true, ctl::HitKind::text);
+            CHECK(ImGui::GetMouseCursor() == ImGuiMouseCursor_TextInput);
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Arrow);
+            ctl::requestCursor(ImGuiMouseCursor_ResizeAll);
+            CHECK(ImGui::GetMouseCursor() == ImGuiMouseCursor_ResizeAll);
+            ImGui::End();
+            ImGui::EndFrame();
+        }
+
+        ImGui::DestroyContext(matrixCtx);
     }
 
-    // 11. modalDismiss is a pure query: Esc only when opted in, outside clicks
-    //     only when opted in and outside the optional trigger rect, and a
-    //     release-flavored dialog never dismisses on the press frame.
+    // modalDismiss flavor × pointer-zone × exclude-rect × input-phase grid
+    // (absorbs old block 11), in a fresh context like the original block.
     {
         ImGuiContext* dismissCtx = ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
         io.DisplaySize = ImVec2(320.0f, 240.0f);
         io.DeltaTime = 1.0f / 60.0f;
-        io.MousePos = ImVec2(20.0f, 20.0f);
+        io.ConfigInputTrickleEventQueue = false; // queued events map 1:1 onto frames
+        io.MouseDoubleClickTime = 0.0f; // the grid asserts many rapid clicks; each must count as one
         io.Fonts->AddFontDefault();
         io.Fonts->Build();
+        ImGui::NewFrame();
+        ImGui::EndFrame(); // one settle frame so input state is live
+
 
         const ImVec2 dlg0(100.0f, 100.0f);
         const ImVec2 dlg1(200.0f, 200.0f);
-        const ImVec2 outside(20.0f, 20.0f);
-        const ImVec2 inside(150.0f, 150.0f);
+        const ImVec2 trg0(10.0f, 10.0f);
+        const ImVec2 trg1(30.0f, 30.0f);
+        enum class Fl { None, Escape, ClickOut, ReleaseOut };
+        enum class Zn { InDlg, OutAll, InTrigger };
+        enum class Ph { Idle, Press, Release, EscDown, PressInOutReleaseOut };
 
-        // One frame, with the query evaluated before EndFrame so queued input
-        // events (button down, key down) are visible on that same frame.
-        auto runFrame = [&](auto&& query) {
-            ImGui::NewFrame();
-            const bool dismissed = query();
-            ImGui::EndFrame();
-            return dismissed;
+        auto zonePt = [&](Zn z) {
+            if (z == Zn::InDlg) return ImVec2(150.0f, 150.0f);
+            if (z == Zn::OutAll) return ImVec2(50.0f, 50.0f);
+            return ImVec2(20.0f, 20.0f); // InTrigger
         };
-        auto idleFrame = [&] { return runFrame([] { return false; }); };
+        auto expect = [&](Fl fl, Zn z, bool excluded, Ph ph) {
+            auto outsideAt = [&](Zn zz, bool excl) {
+                return zz != Zn::InDlg && !(excl && zz == Zn::InTrigger);
+            };
+            if (fl == Fl::Escape) return ph == Ph::EscDown;
+            if (fl == Fl::None) return false; // dismissal requires opt-in
+            if (fl == Fl::ClickOut) return ph == Ph::Press && outsideAt(z, excluded);
+            // ReleaseOut: on the outside release, never on the press frame.
+            return (ph == Ph::Release && outsideAt(z, excluded)) ||
+                   (ph == Ph::PressInOutReleaseOut && outsideAt(Zn::OutAll, false));
+        };
 
-        // (a) Esc dismisses only when onEscape is set.
-        idleFrame();
-        io.AddKeyEvent(ImGuiKey_Escape, true);
-        CHECK(runFrame([&] {
-            return ctl::modalDismiss(1101, dlg0, dlg1, {.onEscape = true});
-        }));
-        io.AddKeyEvent(ImGuiKey_Escape, false);
-        idleFrame();
+        ImGuiID dismissId = 30000;
+        auto runCase = [&](Fl fl, Zn z, bool excluded, Ph ph) {
+            const ctl::ModalDismissOpts opts{
+                .onEscape = fl == Fl::Escape,
+                .onClickOutside = fl == Fl::ClickOut,
+                .onReleaseOutside = fl == Fl::ReleaseOut,
+                .exclude0 = excluded ? trg0 : ImVec2(),
+                .exclude1 = excluded ? trg1 : ImVec2(),
+            };
+            auto query = [&] {
+                ImGui::NewFrame();
+                const bool dismissed = ctl::modalDismiss(dismissId, dlg0, dlg1, opts);
+                ImGui::EndFrame();
+                return dismissed;
+            };
+            io.MousePos = zonePt(z); // park the pointer at the case position first
+            query(); // settle frame
+            bool got = false;
+            if (ph == Ph::Press) {
+                io.AddMouseButtonEvent(0, true);
+                got = query(); // observed press frame
+            } else if (ph == Ph::Release || ph == Ph::PressInOutReleaseOut) {
+                io.AddMouseButtonEvent(0, true);
+                query(); // unobserved press frame
+                io.MousePos = (ph == Ph::PressInOutReleaseOut) ? zonePt(Zn::OutAll) : zonePt(z);
+                io.AddMouseButtonEvent(0, false);
+                got = query(); // observed release frame
+            } else if (ph == Ph::EscDown) {
+                io.AddKeyEvent(ImGuiKey_Escape, true);
+                got = query(); // observed Esc frame
+            } else {
+                got = query(); // observed idle frame
+            }
+            if (ph == Ph::EscDown) {
+                io.AddKeyEvent(ImGuiKey_Escape, false);
+            } else {
+                io.AddMouseButtonEvent(0, false); // deterministic release
+            }
+            query(); // settle frame
+            ++dismissId;
+            CHECK(got == expect(fl, z, excluded, ph));
+        };
 
-        io.AddKeyEvent(ImGuiKey_Escape, true);
-        CHECK(!runFrame([&] {
-            return ctl::modalDismiss(1102, dlg0, dlg1, {.onEscape = false});
-        }));
-        io.AddKeyEvent(ImGuiKey_Escape, false);
-        idleFrame();
-
-        // (b) A left click outside dismisses only when onClickOutside is set.
-        io.MousePos = outside;
-        idleFrame();
-        io.AddMouseButtonEvent(0, true);
-        CHECK(runFrame([&] {
-            return ctl::modalDismiss(1103, dlg0, dlg1, {.onClickOutside = true});
-        }));
-        io.AddMouseButtonEvent(0, false);
-        idleFrame();
-
-        io.AddMouseButtonEvent(0, true);
-        CHECK(!runFrame([&] {
-            return ctl::modalDismiss(1104, dlg0, dlg1, {.onClickOutside = false});
-        }));
-        io.AddMouseButtonEvent(0, false);
-        idleFrame();
-
-        // (c) The same click is ignored inside the dialog rect.
-        io.MousePos = inside;
-        idleFrame();
-        io.AddMouseButtonEvent(0, true);
-        CHECK(!runFrame([&] {
-            return ctl::modalDismiss(1105, dlg0, dlg1, {.onClickOutside = true});
-        }));
-        io.AddMouseButtonEvent(0, false);
-        CHECK(!runFrame([&] {
-            return ctl::modalDismiss(1105, dlg0, dlg1, {.onReleaseOutside = true});
-        }));
-
-        // (d) A trigger rect covering the pointer protects the outside click.
-        io.MousePos = outside;
-        idleFrame();
-        io.AddMouseButtonEvent(0, true);
-        CHECK(!runFrame([&] {
-            return ctl::modalDismiss(1106, dlg0, dlg1,
-                                     {.onClickOutside = true, .exclude0 = ImVec2(10.0f, 10.0f),
-                                      .exclude1 = ImVec2(30.0f, 30.0f)});
-        }));
-        io.AddMouseButtonEvent(0, false);
-        idleFrame();
-
-        // (e) Release flavor: the press frame stays, the outside release closes.
-        io.AddMouseButtonEvent(0, true);
-        CHECK(!runFrame([&] {
-            return ctl::modalDismiss(1107, dlg0, dlg1, {.onReleaseOutside = true});
-        }));
-        io.AddMouseButtonEvent(0, false);
-        CHECK(runFrame([&] {
-            return ctl::modalDismiss(1107, dlg0, dlg1, {.onReleaseOutside = true});
-        }));
-
-        // Without onReleaseOutside the matching release stays open.
-        io.AddMouseButtonEvent(0, true);
-        idleFrame();
-        io.AddMouseButtonEvent(0, false);
-        CHECK(!runFrame([&] {
-            return ctl::modalDismiss(1108, dlg0, dlg1, {.onReleaseOutside = false});
-        }));
+        for (Fl fl : {Fl::None, Fl::Escape, Fl::ClickOut, Fl::ReleaseOut}) {
+            for (Zn z : {Zn::InDlg, Zn::OutAll, Zn::InTrigger}) {
+                for (bool excluded : {false, true}) {
+                    for (Ph ph : {Ph::Idle, Ph::Press, Ph::Release, Ph::EscDown}) {
+                        runCase(fl, z, excluded, ph);
+                    }
+                }
+            }
+        }
+        // A full click that starts inside the dialog still releases outside:
+        // the release flavor dismisses (protection only applies at the pointer).
+        runCase(Fl::ReleaseOut, Zn::InDlg, false, Ph::PressInOutReleaseOut);
+        runCase(Fl::ReleaseOut, Zn::InDlg, true, Ph::PressInOutReleaseOut);
 
         ImGui::DestroyContext(dismissCtx);
-    }
-
-    // 12. scrollThumb drag contract: an off-thumb press jumps the thumb under
-    //     the pointer, a held drag follows it, a release ends the drag, and
-    //     scroll/scrollTarget clamp to [0, contentH - paneH].
-    {
-        ImGuiContext* scrollCtx = ImGui::CreateContext();
-        ImGuiIO& io = ImGui::GetIO();
-        io.DisplaySize = ImVec2(400.0f, 320.0f);
-        io.DeltaTime = 1.0f / 60.0f;
-        io.MousePos = ImVec2(314.0f, 120.0f);
-        io.Fonts->AddFontDefault();
-        io.Fonts->Build();
-
-        const ImVec2 paneMin(0.0f, 0.0f);
-        const ImVec2 paneMax(320.0f, 240.0f);
-        const float contentH = 2000.0f;
-        const float maxScroll = contentH - (paneMax.y - paneMin.y);
-        // Mirror the header: 6px track inset, thumb = max(28, track * paneH/contentH),
-        // and the drag fraction denominator is trackH - thumbH.
-        const float trackY0 = paneMin.y + 6.0f;
-        const float trackH = (paneMax.y - 6.0f) - trackY0;
-        const float thumbH = std::min(trackH, std::max(28.0f, trackH * (paneMax.y - paneMin.y) / contentH));
-        const float span = trackH - thumbH;
-
-        float scroll = 0.0f;
-        float scrollTarget = 0.0f;
-
-        auto runFrame = [&](auto&& draw) {
-            ImGui::NewFrame();
-            ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
-            ImGui::SetNextWindowSize(ImVec2(400.0f, 300.0f));
-            ImGui::Begin("scroll", nullptr,
-                         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar |
-                             ImGuiWindowFlags_NoResize);
-            draw();
-            ImGui::End();
-            ImGui::EndFrame();
-        };
-        auto drawThumb = [&] {
-            ctl::scrollThumb(ImGui::GetWindowDrawList(), 1201, paneMin, paneMax, scroll,
-                             scrollTarget, contentH);
-        };
-
-        // Off-thumb press: the header centers the thumb under the pointer, so
-        // scroll lands where the pointer's thumb-center line falls on the track.
-        runFrame(drawThumb);
-        CHECK(near(scroll, 0.0f) && near(scrollTarget, 0.0f));
-        io.MousePos = ImVec2(314.0f, 120.0f);
-        runFrame(drawThumb); // hover frame
-        io.AddMouseButtonEvent(0, true);
-        runFrame(drawThumb);
-        const float jumpExpected = (120.0f - thumbH * 0.5f - trackY0) / span * maxScroll;
-        CHECK(near(scroll, jumpExpected));
-        CHECK(near(scrollTarget, jumpExpected));
-        CHECK(scroll == scrollTarget);
-
-        // Held drag: moving down recomputes from the same grab offset.
-        io.MousePos = ImVec2(314.0f, 200.0f);
-        runFrame(drawThumb);
-        const float dragExpected = (200.0f - thumbH * 0.5f - trackY0) / span * maxScroll;
-        CHECK(near(scroll, dragExpected));
-        CHECK(near(scrollTarget, dragExpected));
-        CHECK(scroll == scrollTarget);
-
-        // Release: the following move alone must not change scroll.
-        io.AddMouseButtonEvent(0, false);
-        runFrame(drawThumb);
-        const float releasedAt = scroll;
-        io.MousePos = ImVec2(314.0f, 40.0f);
-        runFrame(drawThumb);
-        CHECK(scroll == releasedAt);
-        CHECK(scrollTarget == releasedAt);
-
-        // Drag past both track ends clamps to [0, maxScroll].
-        io.MousePos = ImVec2(314.0f, 120.0f);
-        runFrame(drawThumb); // hover frame
-        io.AddMouseButtonEvent(0, true);
-        runFrame(drawThumb); // press frame
-        io.MousePos = ImVec2(314.0f, -100.0f);
-        runFrame(drawThumb);
-        CHECK(scroll == 0.0f && scrollTarget == 0.0f);
-        io.MousePos = ImVec2(314.0f, 400.0f);
-        runFrame(drawThumb);
-        CHECK(near(scroll, maxScroll) && near(scrollTarget, maxScroll));
-        io.AddMouseButtonEvent(0, false);
-        runFrame(drawThumb);
-
-        ImGui::DestroyContext(scrollCtx);
     }
 
     std::printf("test_gui_math_and_motion: PASS\n");
