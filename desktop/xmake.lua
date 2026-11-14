@@ -145,6 +145,12 @@ target("upix")
         "src/views/settings.cpp"
     )
     set_targetdir("$(projectdir)/desktop/build")
+    -- Vendored nanosvg headers trip GCC's -Wmaybe-uninitialized false positive
+    -- (nanosvg.h nsvg__parseTransform t[6]) under global -Werror; weaken it for
+    -- this TU only so the vendored header stays pristine. The flag is gcc-only;
+    -- clang (xmake f --toolchain=clang) would reject it under -Werror.
+    add_files("src/ui/icon_svg.cpp", {force = {cxxflags = "-Wno-maybe-uninitialized"}})
+    add_cxflags("-Wno-unknown-warning-option", {tools = {"clang"}, force = true})
     -- std + SDL3 + imgui PCH (see src/pch.hpp): cold-build CPU of this
     -- target measured ~10% lower; per-view TU latency drops with it.
     set_pcxxheader("src/pch.hpp")
@@ -175,7 +181,9 @@ target("test_gui_math_and_motion")
     add_tests("default", {rundir = "$(projectdir)"})
     add_packages("imgui")
     add_includedirs("src")
-    add_files("tests/test_gui_math_and_motion.cpp", "src/i18n.cpp")
+    -- drawIcon (icons.hpp) inline-calls svg::drawSvgIconIfAvailable, so this
+    -- TU has to be linked into the test as well.
+    add_files("tests/test_gui_math_and_motion.cpp", "src/i18n.cpp", "src/ui/icon_svg.cpp")
     if is_plat("macosx") then
         add_frameworks("CoreFoundation")
     end
