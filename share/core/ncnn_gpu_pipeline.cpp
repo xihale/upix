@@ -206,10 +206,25 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             int out_height = 0;
             size_t out_total = 0;
             size_t out_total_pixels = 0;
-            ncnn::VkMat out_gpu_hwc;
-            ncnn::VkMat out_gpu_weight;
-            ncnn::VkMat out_gpu_u8;
-            ncnn::Mat u8_download_scratch;
+            // Row-band state (same scheme as the float pipeline): bands
+            // complete in layout order per task; slots cycle clear -> blend ->
+            // quantize -> download and are then reused.
+            struct BandSlot {
+                int band = -1;
+                ncnn::VkMat acc;
+                ncnn::VkMat weight;
+                ncnn::VkMat u8;  // quantized words for the band
+            };
+            int band_rows = 0;
+            int band_count = 0;
+            int max_band_span = 1;
+            int band_acc_elems = 0;
+            int band_weight_elems = 0;
+            int band_u8_words = 0;
+            size_t band_ring_slots = 1;
+            int next_band_to_flush = 0;
+            std::vector<int> band_last_region;
+            std::vector<BandSlot> band_slots;
             ncnn::VkMat in_gpu_full;
             size_t region_cursor = 0;
             ProcessingProgress progress;
@@ -283,6 +298,26 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
                 return std::unexpected(EngineError{203, "Output image too large for Vulkan tile pipeline"});
             }
 
+            // Band metadata (mirrors the float pipeline's scheme).
+            state.band_rows = std::max(scale_factor_,
+                                       scale_factor_ * std::max(1, task.config.tile_size - task.config.overlap));
+            state.band_count = (state.out_height + state.band_rows - 1) / state.band_rows;
+            state.band_last_region.assign(state.band_count, -1);
+            state.max_band_span = 1;
+            for (size_t i = 0; i < task.regions->size(); ++i) {
+                const int64_t tile_top = static_cast<int64_t>((*task.regions)[i].y) * scale_factor_;
+                const int64_t tile_bottom =
+                    tile_top + static_cast<int64_t>((*task.regions)[i].height) * scale_factor_;
+                const int b0 = static_cast<int>(tile_top / state.band_rows);
+                const int b1 = static_cast<int>((tile_bottom - 1) / state.band_rows);
+                for (int b = b0; b <= b1; ++b) {
+                    state.band_last_region[b] = static_cast<int>(i);
+                }
+                state.max_band_span = std::max(state.max_band_span, b1 - b0 + 1);
+            }
+            state.band_ring_slots = static_cast<size_t>(state.max_band_span) + 1;
+            state.next_band_to_flush = 0;
+
             state.progress.total_tiles = static_cast<int>(task.regions->size());
             state.progress.completed_tiles = 0;
             states.emplace_back(std::move(state));
@@ -308,13 +343,21 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             return {};
         }
 
-        // OOM preflight: full-output accumulators + weight maps + u8 staging +
+        // OOM preflight: band accumulator ring + weight maps + u8 staging +
         // the u8 input upload + the per-tile working set, summed over tasks.
         // Nothing has been allocated yet — a refusal here is free.
         for (size_t i = 0; i < tasks.size(); ++i) {
             const auto& task = tasks[i];
+            auto& state = states[i];
+            const int max_band_rows = std::min(state.band_rows, state.out_height);
+            state.band_acc_elems = max_band_rows * state.out_width * task.channels;
+            state.band_weight_elems = max_band_rows * state.out_width;
+            state.band_u8_words = (state.band_acc_elems + 3) / 4;
             total_need_bytes +=
-                full_output_gpu_bytes(states[i].out_width, states[i].out_height, task.channels, true) +
+                state.band_ring_slots *
+                    (static_cast<size_t>(state.band_acc_elems) +
+                     static_cast<size_t>(state.band_weight_elems) +
+                     static_cast<size_t>(state.band_u8_words)) * 4 +
                 static_cast<size_t>(task.input_width) * task.input_height * task.channels +
                 tile_working_set_bytes(task.config, task.channels, model_prepadding_);
         }
@@ -322,19 +365,23 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             return std::unexpected(*oom);
         }
         for (auto& state : states) {
-            state.out_gpu_hwc.create(static_cast<int>(state.out_total), 4u, blob_vkallocator);
-            state.out_gpu_weight.create(static_cast<int>(state.out_total_pixels), 4u, blob_vkallocator);
-            // u8 output as uint32 words: whole-word stores in the quantize
-            // kernel never cross the allocation or the descriptor range.
-            state.out_gpu_u8.create((static_cast<int>(state.out_total) + 3) / 4, 4u, blob_vkallocator);
-            if (auto oom = check_vkmat_allocated(state.out_gpu_hwc, "u8 queue output accumulator")) {
-                return std::unexpected(*oom);
-            }
-            if (auto oom = check_vkmat_allocated(state.out_gpu_weight, "u8 queue weight map")) {
-                return std::unexpected(*oom);
-            }
-            if (auto oom = check_vkmat_allocated(state.out_gpu_u8, "u8 queue output staging")) {
-                return std::unexpected(*oom);
+            state.band_slots.resize(state.band_ring_slots);
+            for (auto& slot : state.band_slots) {
+                slot.acc.create(state.band_acc_elems, 4u, blob_vkallocator);
+                slot.weight.create(state.band_weight_elems, 4u, blob_vkallocator);
+                // u8 band staging as uint32 words: whole-word stores in the
+                // quantize kernel never cross the allocation or the
+                // descriptor range.
+                slot.u8.create(state.band_u8_words, 4u, blob_vkallocator);
+                if (auto oom = check_vkmat_allocated(slot.acc, "u8 queue band output accumulator")) {
+                    return std::unexpected(*oom);
+                }
+                if (auto oom = check_vkmat_allocated(slot.weight, "u8 queue band weight map")) {
+                    return std::unexpected(*oom);
+                }
+                if (auto oom = check_vkmat_allocated(slot.u8, "u8 queue band output staging")) {
+                    return std::unexpected(*oom);
+                }
             }
         }
         const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
@@ -392,7 +439,7 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
         };
 
         std::vector<ncnn::VkMat> blend_bindings(3);
-        std::vector<ncnn::vk_constant_type> blend_constants(13);
+        std::vector<ncnn::vk_constant_type> blend_constants(16);
         auto record_tile_outputs = [&](ncnn::VkCompute& cmd,
                                        QueueTaskState& state,
                                        const TileRegion& region,
@@ -462,29 +509,74 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
                 return std::unexpected(EngineError{209, std::format("Vulkan output shape mismatch (got {}x{}x{}, want {}x{}x{})", out_gpu.w, out_gpu.h, out_gpu.c, tile_out_full_w, tile_out_full_h, channels)});
             }
 
-            blend_bindings[0] = out_gpu;
-            blend_bindings[1] = state.out_gpu_hwc;
-            blend_bindings[2] = state.out_gpu_weight;
+            // Blend into every band the tile's output rect intersects. The
+            // shader's out_x/out_y/out_w/out_h stay absolute (they drive the
+            // weight ramps); dst_row0/clip_y select the destination window of
+            // the task's band buffers.
+            const int first_band = static_cast<int>(
+                static_cast<int64_t>(region.y) * scale_factor_ / state.band_rows);
+            const int last_band = static_cast<int>(
+                (static_cast<int64_t>(region.y + region.height) * scale_factor_ - 1) /
+                state.band_rows);
+            for (int b = first_band; b <= last_band; ++b) {
+                QueueTaskState::BandSlot& slot =
+                    state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
+                if (slot.band != b) {
+                    // First use after construction or flush: clear inside this
+                    // cmd so the blends below start from zero. Bands complete
+                    // in order, so a held slot is never claimed by another
+                    // band (ring size exceeds the max band span).
+                    if (slot.band >= 0) {
+                        return std::unexpected(
+                            EngineError{206, "u8 queue band slot reuse before flush"});
+                    }
+                    std::vector<ncnn::VkMat> clear_bindings(1);
+                    clear_bindings[0] = slot.acc;
+                    std::vector<ncnn::vk_constant_type> clear_constants(1);
+                    clear_constants[0].i = state.band_acc_elems;
+                    ncnn::VkMat clear_dispatcher{};
+                    clear_dispatcher.w = state.band_acc_elems;
+                    clear_dispatcher.h = 1;
+                    clear_dispatcher.c = 1;
+                    cmd.record_pipeline(clear_output_pipeline_.get(), clear_bindings,
+                                        clear_constants, clear_dispatcher);
+                    clear_bindings[0] = slot.weight;
+                    clear_constants[0].i = state.band_weight_elems;
+                    clear_dispatcher.w = state.band_weight_elems;
+                    cmd.record_pipeline(clear_output_pipeline_.get(), clear_bindings,
+                                        clear_constants, clear_dispatcher);
+                    slot.band = b;
+                }
 
-            blend_constants[0].i = tile_out_inner_w;
-            blend_constants[1].i = tile_out_inner_h;
-            blend_constants[2].i = channels;
-            blend_constants[3].i = state.out_width;
-            blend_constants[4].i = state.out_height;
-            blend_constants[5].i = static_cast<int>(region.x) * scale_factor_;
-            blend_constants[6].i = static_cast<int>(region.y) * scale_factor_;
-            blend_constants[7].i = state.task->config.overlap * scale_factor_;
-            blend_constants[8].i = tile_out_full_w;
-            blend_constants[9].i = tile_out_full_h;
-            blend_constants[10].i = src_offset_x;
-            blend_constants[11].i = src_offset_y;
-            blend_constants[12].i = static_cast<int>(out_gpu.cstep);
+                blend_bindings[0] = out_gpu;
+                blend_bindings[1] = slot.acc;
+                blend_bindings[2] = slot.weight;
 
-            ncnn::VkMat blend_dispatcher;
-            blend_dispatcher.w = tile_out_inner_w;
-            blend_dispatcher.h = tile_out_inner_h;
-            blend_dispatcher.c = channels;
-            cmd.record_pipeline(blend_tile_pipeline_.get(), blend_bindings, blend_constants, blend_dispatcher);
+                blend_constants[0].i = tile_out_inner_w;
+                blend_constants[1].i = tile_out_inner_h;
+                blend_constants[2].i = channels;
+                blend_constants[3].i = state.out_width;
+                blend_constants[4].i = state.out_height;
+                blend_constants[5].i = static_cast<int>(region.x) * scale_factor_;
+                blend_constants[6].i = static_cast<int>(region.y) * scale_factor_;
+                blend_constants[7].i = state.task->config.overlap * scale_factor_;
+                blend_constants[8].i = tile_out_full_w;
+                blend_constants[9].i = tile_out_full_h;
+                blend_constants[10].i = src_offset_x;
+                blend_constants[11].i = src_offset_y;
+                blend_constants[12].i = static_cast<int>(out_gpu.cstep);
+                blend_constants[13].i = b * state.band_rows;  // dst_row0: band base row
+                blend_constants[14].i = b * state.band_rows;  // clip_y0
+                blend_constants[15].i =
+                    std::min((b + 1) * state.band_rows, state.out_height);  // clip_y1
+
+                ncnn::VkMat blend_dispatcher;
+                blend_dispatcher.w = tile_out_inner_w;
+                blend_dispatcher.h = tile_out_inner_h;
+                blend_dispatcher.c = channels;
+                cmd.record_pipeline(blend_tile_pipeline_.get(), blend_bindings,
+                                    blend_constants, blend_dispatcher);
+            }
 
             batch_output_keepalive.emplace_back(std::move(out_gpu));
             return {};
@@ -502,8 +594,6 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
         inflight_tile_inputs.reserve(submit_budget);
         std::vector<ncnn::VkMat> normalize_quantize_bindings(3);
         std::vector<ncnn::vk_constant_type> normalize_quantize_constants(2);
-        std::vector<ncnn::VkMat> clear_bindings(1);
-        std::vector<ncnn::vk_constant_type> clear_constants(1);
         // ---- TEMP PERF INSTRUMENTATION (remove after measuring) ----
         const bool cs_perf = std::getenv("UPIX_PIPELINE_TIMER") != nullptr;
         double perf_record_ms = 0.0, perf_submit_ms = 0.0;
@@ -511,6 +601,13 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
         long perf_tiles_total = static_cast<long>(total_tiles);
         auto perf_t0 = std::chrono::steady_clock::now();
         // ---- END TEMP ----
+            // Bands flushed this round: scratch (owning the downloaded
+            // bytes) + where they land in the task's output.
+            struct BandFlushCopy {
+                ncnn::Mat scratch;
+                uint8_t* dst = nullptr;
+                size_t bytes = 0;
+            };
         while (true) {
             if (cancel_flag) {
                 return std::unexpected(EngineError{3, "Processing cancelled"});
@@ -523,23 +620,6 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             if (need_init_submit) {
                 has_init_work = true;
                 for (auto& state : states) {
-                    clear_constants[0].i = static_cast<int>(state.out_total);
-
-                    ncnn::VkMat clear_dispatcher;
-                    clear_dispatcher.w = static_cast<int>(state.out_total);
-                    clear_dispatcher.h = 1;
-                    clear_dispatcher.c = 1;
-
-                    clear_bindings[0] = state.out_gpu_hwc;
-                    cmd.record_pipeline(clear_output_pipeline_.get(), clear_bindings,
-                                        clear_constants, clear_dispatcher);
-
-                    clear_constants[0].i = static_cast<int>(state.out_total_pixels);
-                    clear_dispatcher.w = static_cast<int>(state.out_total_pixels);
-                    clear_bindings[0] = state.out_gpu_weight;
-                    cmd.record_pipeline(clear_output_pipeline_.get(), clear_bindings,
-                                        clear_constants, clear_dispatcher);
-
                     const size_t in_total = static_cast<size_t>(state.task->input_width) *
                                             state.task->input_height * state.task->channels;
                     if (in_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
@@ -552,6 +632,10 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
                     }
                 }
             }
+            // Bands flushed this round: scratch (owning the downloaded
+            // bytes) + where they land in the task's output.
+            std::vector<BandFlushCopy> band_flush_copies;
+
             batch_output_keepalive.clear();
             inflight_tile_inputs.clear();
             std::fill(submitted_tiles.begin(), submitted_tiles.end(), 0);
@@ -632,18 +716,37 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
                 }
             }
 
-            if (all_tiles_scheduled) {
-                for (auto& state : states) {
-                    normalize_quantize_bindings[0] = state.out_gpu_hwc;
-                    normalize_quantize_bindings[1] = state.out_gpu_weight;
-                    normalize_quantize_bindings[2] = state.out_gpu_u8;
+            // Flush bands that became final: every tile with index <
+            // region_cursor has completed after this round's submit, so a band
+            // whose last intersecting region is below the cursor is final. In
+            // the all_tiles_scheduled round this covers every remaining band.
+            // Quantize + download are recorded into this same cmd (ordered
+            // after the blends); host copies run after the submit below.
+            for (auto& state : states) {
+                while (state.next_band_to_flush < state.band_count &&
+                       state.band_last_region[state.next_band_to_flush] <
+                           static_cast<int>(state.region_cursor)) {
+                    const int b = state.next_band_to_flush++;
+                    QueueTaskState::BandSlot& slot =
+                        state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
+                    if (slot.band != b) {
+                        return std::unexpected(
+                            EngineError{206, "u8 queue band flush before its last region"});
+                    }
+                    const int row0 = b * state.band_rows;
+                    const int rows = std::min(state.band_rows, state.out_height - row0);
+                    const int band_pixels = rows * state.out_width;
 
-                    normalize_quantize_constants[0].i = static_cast<int>(state.out_total_pixels);
+                    normalize_quantize_bindings[0] = slot.acc;
+                    normalize_quantize_bindings[1] = slot.weight;
+                    normalize_quantize_bindings[2] = slot.u8;
+
+                    normalize_quantize_constants[0].i = band_pixels;
                     normalize_quantize_constants[1].i = state.task->channels;
 
                     ncnn::VkMat normalize_quantize_dispatcher;
                     normalize_quantize_dispatcher.w =
-                        (static_cast<int>(state.out_total_pixels) * state.task->channels + 3) / 4;
+                        (band_pixels * state.task->channels + 3) / 4;
                     normalize_quantize_dispatcher.h = 1;
                     normalize_quantize_dispatcher.c = 1;
                     cmd.record_pipeline(normalize_quantize_output_pipeline_.get(),
@@ -651,11 +754,20 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
                                         normalize_quantize_constants,
                                         normalize_quantize_dispatcher);
 
-                    state.u8_download_scratch = record_u8_download(cmd, state.out_gpu_u8, opt);
-                    if (state.u8_download_scratch.data == nullptr) {
+                    ncnn::Mat band_scratch = record_u8_download(cmd, slot.u8, opt);
+                    if (band_scratch.data == nullptr) {
                         return std::unexpected(EngineError{kErrOutOfMemory,
                             "out of host memory for u8 download scratch"});
                     }
+                    BandFlushCopy copy;
+                    copy.scratch = std::move(band_scratch);
+                    copy.dst = state.task->output_data +
+                               static_cast<size_t>(row0) * state.out_width *
+                                   state.task->channels;
+                    copy.bytes = static_cast<size_t>(rows) * state.out_width *
+                                 state.task->channels;
+                    band_flush_copies.push_back(std::move(copy));
+                    slot.band = -1;  // released: the ring may reuse it
                 }
             }
 
@@ -676,12 +788,8 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
                 }
                 return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret)});
             }
-            if (all_tiles_scheduled) {
-                for (auto& state : states) {
-                    std::memcpy(state.task->output_data,
-                                static_cast<const uint8_t*>(state.u8_download_scratch.data),
-                                state.out_total);
-                }
+            for (const auto& copy : band_flush_copies) {
+                std::memcpy(copy.dst, copy.scratch.data, copy.bytes);
             }
             recycle_tile_inputs(inflight_tile_inputs);
             need_init_submit = false;
@@ -709,44 +817,63 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
         }
 
         if (!outputs_downloaded) {
+            // Defensive: a normal run downloads every band in its
+            // all_tiles_scheduled round; this covers whatever is left.
             ncnn::VkCompute cmd(vkdev_);
-            std::vector<ncnn::Mat> scratches;
+            std::vector<BandFlushCopy> tail_copies;
             for (auto& state : states) {
-                normalize_quantize_bindings[0] = state.out_gpu_hwc;
-                normalize_quantize_bindings[1] = state.out_gpu_weight;
-                normalize_quantize_bindings[2] = state.out_gpu_u8;
+                while (state.next_band_to_flush < state.band_count) {
+                    const int b = state.next_band_to_flush++;
+                    QueueTaskState::BandSlot& slot =
+                        state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
+                    if (slot.band != b) {
+                        return std::unexpected(
+                            EngineError{206, "u8 queue band tail flush before its last region"});
+                    }
+                    const int row0 = b * state.band_rows;
+                    const int rows = std::min(state.band_rows, state.out_height - row0);
+                    const int band_pixels = rows * state.out_width;
 
-                normalize_quantize_constants[0].i = static_cast<int>(state.out_total_pixels);
-                normalize_quantize_constants[1].i = state.task->channels;
+                    normalize_quantize_bindings[0] = slot.acc;
+                    normalize_quantize_bindings[1] = slot.weight;
+                    normalize_quantize_bindings[2] = slot.u8;
 
-                ncnn::VkMat normalize_quantize_dispatcher;
-                normalize_quantize_dispatcher.w =
-                    (static_cast<int>(state.out_total_pixels) * state.task->channels + 3) / 4;
-                normalize_quantize_dispatcher.h = 1;
-                normalize_quantize_dispatcher.c = 1;
-                cmd.record_pipeline(normalize_quantize_output_pipeline_.get(),
-                                    normalize_quantize_bindings,
-                                    normalize_quantize_constants,
-                                    normalize_quantize_dispatcher);
+                    normalize_quantize_constants[0].i = band_pixels;
+                    normalize_quantize_constants[1].i = state.task->channels;
 
-                ncnn::Mat state_scratch = record_u8_download(cmd, state.out_gpu_u8, opt);
-                if (state_scratch.data == nullptr) {
-                    return std::unexpected(EngineError{kErrOutOfMemory,
-                        "out of host memory for u8 download scratch"});
+                    ncnn::VkMat normalize_quantize_dispatcher;
+                    normalize_quantize_dispatcher.w =
+                        (band_pixels * state.task->channels + 3) / 4;
+                    normalize_quantize_dispatcher.h = 1;
+                    normalize_quantize_dispatcher.c = 1;
+                    cmd.record_pipeline(normalize_quantize_output_pipeline_.get(),
+                                        normalize_quantize_bindings,
+                                        normalize_quantize_constants,
+                                        normalize_quantize_dispatcher);
+
+                    ncnn::Mat band_scratch = record_u8_download(cmd, slot.u8, opt);
+                    if (band_scratch.data == nullptr) {
+                        return std::unexpected(EngineError{kErrOutOfMemory,
+                            "out of host memory for u8 download scratch"});
+                    }
+                    BandFlushCopy copy;
+                    copy.scratch = std::move(band_scratch);
+                    copy.dst = state.task->output_data +
+                               static_cast<size_t>(row0) * state.out_width *
+                                   state.task->channels;
+                    copy.bytes = static_cast<size_t>(rows) * state.out_width *
+                                 state.task->channels;
+                    tail_copies.push_back(std::move(copy));
+                    slot.band = -1;  // released: the ring may reuse it
                 }
-                scratches.push_back(std::move(state_scratch));
             }
-
             int submit_ret = cmd.submit_and_wait();
             if (submit_ret != 0) {
-                return std::unexpected(EngineError{214, std::format("Vulkan queue normalize+quantize/download failed (error {})", submit_ret)});
+                return std::unexpected(EngineError{214, std::format(
+                    "Vulkan queue normalize+quantize/download failed (error {})", submit_ret)});
             }
-            size_t si = 0;
-            for (auto& state : states) {
-                std::memcpy(state.task->output_data,
-                            static_cast<const uint8_t*>(scratches[si].data),
-                            state.out_total);
-                ++si;
+            for (const auto& copy : tail_copies) {
+                std::memcpy(copy.dst, copy.scratch.data, copy.bytes);
             }
         }
 
@@ -810,48 +937,80 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
         opt.workspace_vkallocator = blob_vkallocator;
         opt.staging_vkallocator = staging_vkallocator;
 
-        // OOM preflight (full-output accumulator + weight map + float input
-        // upload + per-tile working set) — before any big allocation.
+        // Row-band merging (mirrors tile_processor.cpp's host pipeline): the
+        // full-image float accumulator + weight map were the dominant VRAM
+        // term on large 4x inputs. Output rows are grouped into bands; each
+        // band cycles clear -> blend its intersecting tiles -> normalize ->
+        // download straight into the caller's output, then its VkMats are
+        // reused for later bands. Tiles are blended strictly in layout order,
+        // so once a band's "last intersecting region" has been blended the
+        // band is final. Blend weights keep using absolute tile positions
+        // (out_x/out_y vs the full image), so accumulated values and the
+        // normalize math match the full-image pipeline bit for bit.
+        // The parity-pass branch below blends tiles out of layout order, so the
+        // band ring's "bands complete in order" premise only holds for the
+        // sequential branches. That branch keeps the original full-image
+        // accumulator (same memory profile as before this rework).
+        const bool full_image_accumulator = gpu_crop_pipeline_ready_ && config.overlap > 0;
+
+        const int band_rows = std::max(scale_factor_,
+                                       scale_factor_ * std::max(1, config.tile_size - config.overlap));
+        const int band_count = (out_height + band_rows - 1) / band_rows;
+        std::vector<int> band_last_region(band_count, -1);
+        int max_band_span = 1;
+        for (size_t i = 0; i < regions.size(); ++i) {
+            const int64_t tile_top = static_cast<int64_t>(regions[i].y) * scale_factor_;
+            const int64_t tile_bottom =
+                tile_top + static_cast<int64_t>(regions[i].height) * scale_factor_;
+            const int b0 = static_cast<int>(tile_top / band_rows);
+            const int b1 = static_cast<int>((tile_bottom - 1) / band_rows);
+            for (int b = b0; b <= b1; ++b) {
+                band_last_region[b] = static_cast<int>(i);
+            }
+            max_band_span = std::max(max_band_span, b1 - b0 + 1);
+        }
+        // Bands complete in order and a region spans at most max_band_span
+        // bands, so a ring of max_band_span + 1 slots always has a flushed
+        // slot available for the next band.
+        const size_t band_ring_slots = static_cast<size_t>(max_band_span) + 1;
+        struct BandSlot {
+            int band = -1;  // band currently held, -1 = flushed / free
+            ncnn::VkMat acc;
+            ncnn::VkMat weight;
+        };
+        std::vector<BandSlot> band_slots(band_ring_slots);
+        int next_band_to_flush = 0;
+
+        const int max_band_rows = std::min(band_rows, out_height);
+        const int band_acc_elems = max_band_rows * out_width * channels;
+        const int band_weight_elems = max_band_rows * out_width;
+
+        // OOM preflight (band accumulator ring + weight maps, or the full-image
+        // accumulator in the parity-pass branch + float input upload +
+        // per-tile working set) — before any big allocation.
+        const size_t accumulator_bytes = full_image_accumulator
+            ? full_output_gpu_bytes(out_width, out_height, channels, false)
+            : static_cast<size_t>(band_ring_slots) *
+                  (static_cast<size_t>(band_acc_elems) + static_cast<size_t>(band_weight_elems)) * 4;
         if (auto oom = check_gpu_memory_budget(
                 *this,
-                full_output_gpu_bytes(out_width, out_height, channels, false) +
+                accumulator_bytes +
                     static_cast<size_t>(input_width) * input_height * channels * 4 +
                     tile_working_set_bytes(config, channels, model_prepadding_),
                 "float tile pipeline")) {
             return std::unexpected(*oom);
         }
 
-        ncnn::VkMat out_gpu_hwc;
-        out_gpu_hwc.create(static_cast<int>(out_total), 4u, blob_vkallocator);
-        ncnn::VkMat out_gpu_weight;
-        out_gpu_weight.create(static_cast<int>(out_total_pixels), 4u, blob_vkallocator);
-        if (auto oom = check_vkmat_allocated(out_gpu_hwc, "float tile output accumulator")) {
-            return std::unexpected(*oom);
-        }
-        if (auto oom = check_vkmat_allocated(out_gpu_weight, "float tile weight map")) {
-            return std::unexpected(*oom);
-        }
-
-        {
-            ncnn::VkCompute cmd(vkdev_);
-            std::vector<ncnn::vk_constant_type> constants(1);
-            ncnn::VkMat dispatcher{};
-            constants[0].i = static_cast<int>(out_total);
-            dispatcher.w = static_cast<int>(out_total);
-            dispatcher.h = 1;
-            dispatcher.c = 1;
-            std::vector<ncnn::VkMat> output_bindings(1);
-            output_bindings[0] = out_gpu_hwc;
-            cmd.record_pipeline(clear_output_pipeline_.get(), output_bindings, constants, dispatcher);
-
-            constants[0].i = static_cast<int>(out_total_pixels);
-            dispatcher.w = static_cast<int>(out_total_pixels);
-            std::vector<ncnn::VkMat> weight_bindings(1);
-            weight_bindings[0] = out_gpu_weight;
-            cmd.record_pipeline(clear_output_pipeline_.get(), weight_bindings, constants, dispatcher);
-            int submit_ret = cmd.submit_and_wait();
-            if (submit_ret != 0) {
-                return std::unexpected(EngineError{204, std::format("Vulkan clear failed (error {})", submit_ret)});
+        if (!full_image_accumulator) {
+            for (auto& slot : band_slots) {
+                slot.acc.create(band_acc_elems, 4u, blob_vkallocator);
+                slot.weight.create(band_weight_elems, 4u, blob_vkallocator);
+                if (auto oom = check_vkmat_allocated(slot.acc, "float tile band output accumulator")) {
+                    return std::unexpected(*oom);
+                }
+                if (auto oom = check_vkmat_allocated(slot.weight, "float tile band weight map")) {
+                    return std::unexpected(*oom);
+                }
             }
         }
 
@@ -949,6 +1108,45 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             }
         }
 
+        // Full-image accumulator for the parity-pass branch (use_gpu_crop &&
+        // overlap > 0): that dispatch blends tiles out of layout order, so the
+        // band ring's "bands complete in order" premise does not hold there.
+        // Declared before the per-tile lambda so the blend record and the
+        // finalize below both see it; the sequential branches never touch it.
+        ncnn::VkMat full_acc;
+        ncnn::VkMat full_weight;
+        if (full_image_accumulator) {
+            full_acc.create(static_cast<int>(out_total), 4u, blob_vkallocator);
+            full_weight.create(static_cast<int>(out_total_pixels), 4u, blob_vkallocator);
+            if (auto oom = check_vkmat_allocated(full_acc, "float tile output accumulator")) {
+                return std::unexpected(*oom);
+            }
+            if (auto oom = check_vkmat_allocated(full_weight, "float tile weight map")) {
+                return std::unexpected(*oom);
+            }
+            ncnn::VkCompute clear_cmd(vkdev_);
+            std::vector<ncnn::vk_constant_type> clear_constants(1);
+            ncnn::VkMat clear_dispatcher{};
+            clear_constants[0].i = static_cast<int>(out_total);
+            clear_dispatcher.w = static_cast<int>(out_total);
+            clear_dispatcher.h = 1;
+            clear_dispatcher.c = 1;
+            std::vector<ncnn::VkMat> acc_bindings(1);
+            acc_bindings[0] = full_acc;
+            clear_cmd.record_pipeline(clear_output_pipeline_.get(), acc_bindings, clear_constants,
+                                      clear_dispatcher);
+            clear_constants[0].i = static_cast<int>(out_total_pixels);
+            clear_dispatcher.w = static_cast<int>(out_total_pixels);
+            std::vector<ncnn::VkMat> weight_bindings(1);
+            weight_bindings[0] = full_weight;
+            clear_cmd.record_pipeline(clear_output_pipeline_.get(), weight_bindings, clear_constants,
+                                      clear_dispatcher);
+            int clear_ret = clear_cmd.submit_and_wait();
+            if (clear_ret != 0) {
+                return std::unexpected(EngineError{204, std::format("Vulkan clear failed (error {})", clear_ret)});
+            }
+        }
+
         int input_idx = -1;
         int output_idx = -1;
         if (!net_->input_indexes().empty()) {
@@ -1026,31 +1224,85 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
                 return std::unexpected(EngineError{209, std::format("Vulkan output shape mismatch (got {}x{}x{}, want {}x{}x{})", out_gpu.w, out_gpu.h, out_gpu.c, tile_out_full_w, tile_out_full_h, channels)});
             }
 
-            std::vector<ncnn::VkMat> blend_bindings(3);
-            blend_bindings[0] = out_gpu;
-            blend_bindings[1] = out_gpu_hwc;
-            blend_bindings[2] = out_gpu_weight;
+            // Blend into the destination window: the full-image accumulator in
+            // the parity-pass branch, or every band the tile's output rect
+            // intersects in the sequential branches. The shader's
+            // out_x/out_y/out_w/out_h stay absolute (they drive the weight
+            // ramps); dst_row0/clip_y select the destination window.
+            auto record_blend = [&](const ncnn::VkMat& acc, const ncnn::VkMat& weight,
+                                    int dst_row0, int clip_y0, int clip_y1) {
+                std::vector<ncnn::VkMat> blend_bindings(3);
+                blend_bindings[0] = out_gpu;
+                blend_bindings[1] = acc;
+                blend_bindings[2] = weight;
 
-            std::vector<ncnn::vk_constant_type> blend_constants(13);
-            blend_constants[0].i = tile_out_inner_w;
-            blend_constants[1].i = tile_out_inner_h;
-            blend_constants[2].i = channels;
-            blend_constants[3].i = out_width;
-            blend_constants[4].i = out_height;
-            blend_constants[5].i = static_cast<int>(region.x) * scale_factor_;
-            blend_constants[6].i = static_cast<int>(region.y) * scale_factor_;
-            blend_constants[7].i = config.overlap * scale_factor_;
-            blend_constants[8].i = tile_out_full_w;
-            blend_constants[9].i = tile_out_full_h;
-            blend_constants[10].i = src_offset_x;
-            blend_constants[11].i = src_offset_y;
-            blend_constants[12].i = static_cast<int>(out_gpu.cstep);
+                std::vector<ncnn::vk_constant_type> blend_constants(16);
+                blend_constants[0].i = tile_out_inner_w;
+                blend_constants[1].i = tile_out_inner_h;
+                blend_constants[2].i = channels;
+                blend_constants[3].i = out_width;
+                blend_constants[4].i = out_height;
+                blend_constants[5].i = static_cast<int>(region.x) * scale_factor_;
+                blend_constants[6].i = static_cast<int>(region.y) * scale_factor_;
+                blend_constants[7].i = config.overlap * scale_factor_;
+                blend_constants[8].i = tile_out_full_w;
+                blend_constants[9].i = tile_out_full_h;
+                blend_constants[10].i = src_offset_x;
+                blend_constants[11].i = src_offset_y;
+                blend_constants[12].i = static_cast<int>(out_gpu.cstep);
+                blend_constants[13].i = dst_row0;
+                blend_constants[14].i = clip_y0;
+                blend_constants[15].i = clip_y1;
 
-            ncnn::VkMat blend_dispatcher;
-            blend_dispatcher.w = tile_out_inner_w;
-            blend_dispatcher.h = tile_out_inner_h;
-            blend_dispatcher.c = channels;
-            cmd.record_pipeline(blend_tile_pipeline_.get(), blend_bindings, blend_constants, blend_dispatcher);
+                ncnn::VkMat blend_dispatcher;
+                blend_dispatcher.w = tile_out_inner_w;
+                blend_dispatcher.h = tile_out_inner_h;
+                blend_dispatcher.c = channels;
+                cmd.record_pipeline(blend_tile_pipeline_.get(), blend_bindings, blend_constants,
+                                    blend_dispatcher);
+            };
+
+            if (full_image_accumulator) {
+                record_blend(full_acc, full_weight, 0, 0, out_height);
+            } else {
+                const int first_band = static_cast<int>(
+                    static_cast<int64_t>(region.y) * scale_factor_ / band_rows);
+                const int last_band = static_cast<int>(
+                    (static_cast<int64_t>(region.y + region.height) * scale_factor_ - 1) / band_rows);
+                for (int b = first_band; b <= last_band; ++b) {
+                    BandSlot& slot = band_slots[static_cast<size_t>(b) % band_ring_slots];
+                    if (slot.band != b) {
+                        // First use after construction or after a flush: clear
+                        // inside this cmd so the blends below start from zero.
+                        // The ring invariant (bands complete in order; a region
+                        // spans at most max_band_span bands) guarantees a held
+                        // slot is never claimed by a different band.
+                        if (slot.band >= 0) {
+                            return std::unexpected(
+                                EngineError{206, "tile band slot reuse before flush"});
+                        }
+                        std::vector<ncnn::VkMat> clear_bindings(1);
+                        clear_bindings[0] = slot.acc;
+                        std::vector<ncnn::vk_constant_type> clear_constants(1);
+                        clear_constants[0].i = band_acc_elems;
+                        ncnn::VkMat clear_dispatcher{};
+                        clear_dispatcher.w = band_acc_elems;
+                        clear_dispatcher.h = 1;
+                        clear_dispatcher.c = 1;
+                        cmd.record_pipeline(clear_output_pipeline_.get(), clear_bindings,
+                                            clear_constants, clear_dispatcher);
+                        clear_bindings[0] = slot.weight;
+                        clear_constants[0].i = band_weight_elems;
+                        clear_dispatcher.w = band_weight_elems;
+                        cmd.record_pipeline(clear_output_pipeline_.get(), clear_bindings,
+                                            clear_constants, clear_dispatcher);
+                        slot.band = b;
+                    }
+
+                    record_blend(slot.acc, slot.weight, b * band_rows,
+                                 b * band_rows, std::min((b + 1) * band_rows, out_height));
+                }
+            }
             batch_keepalive.emplace_back(in_gpu_chw);
             batch_keepalive.emplace_back(std::move(out_gpu));
 
@@ -1144,6 +1396,39 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
                         if (!record_result.has_value()) {
                             return std::unexpected(record_result.error());
                         }
+                        // Flush bands that became final with this tile: their last
+                        // intersecting region was just blended, so accumulate + weight are
+                        // final. Normalize and download straight into the caller's output at
+                        // the band's row offset — same shaders and math as the old
+                        // full-image finalize, dispatched band-sized.
+                        if (!full_image_accumulator) {
+                            while (next_band_to_flush < band_count &&
+                                   band_last_region[next_band_to_flush] <= static_cast<int>(r_idx)) {
+                                const int b = next_band_to_flush++;
+                                BandSlot& slot = band_slots[static_cast<size_t>(b) % band_ring_slots];
+                                if (slot.band != b) {
+                                    return std::unexpected(EngineError{206, "tile band flush before its last region"});
+                                }
+                                const int row0 = b * band_rows;
+                                const int rows = std::min(band_rows, out_height - row0);
+                                std::vector<ncnn::VkMat> band_bindings(2);
+                                band_bindings[0] = slot.acc;
+                                band_bindings[1] = slot.weight;
+                                std::vector<ncnn::vk_constant_type> band_constants(2);
+                                band_constants[0].i = rows * out_width;
+                                band_constants[1].i = channels;
+                                ncnn::VkMat band_dispatcher;
+                                band_dispatcher.w = rows * out_width;
+                                band_dispatcher.h = 1;
+                                band_dispatcher.c = channels;
+                                cmd.record_pipeline(normalize_output_pipeline_.get(), band_bindings, band_constants,
+                                                    band_dispatcher);
+                                ncnn::Mat band_cpu(rows * out_width * channels,
+                                                   output_data + static_cast<size_t>(row0) * out_width * channels, 4u);
+                                cmd.record_clone(slot.acc, band_cpu, opt);
+                                slot.band = -1;  // released: the ring may reuse it
+                            }
+                        }
                     }
 
                     int submit_ret = cmd.submit_and_wait();
@@ -1163,6 +1448,31 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
                     }
 
                     pass_cursor = chunk_end;
+                }
+            }
+
+            if (full_image_accumulator) {
+                // Whole-image finalize, as the pre-band implementation did:
+                // all four passes contributed above, so normalize once and
+                // download the full output in one clone.
+                ncnn::VkCompute finalize_cmd(vkdev_);
+                std::vector<ncnn::VkMat> normalize_bindings(2);
+                normalize_bindings[0] = full_acc;
+                normalize_bindings[1] = full_weight;
+                std::vector<ncnn::vk_constant_type> normalize_constants(2);
+                normalize_constants[0].i = static_cast<int>(out_total_pixels);
+                normalize_constants[1].i = channels;
+                ncnn::VkMat normalize_dispatcher;
+                normalize_dispatcher.w = static_cast<int>(out_total_pixels);
+                normalize_dispatcher.h = 1;
+                normalize_dispatcher.c = channels;
+                finalize_cmd.record_pipeline(normalize_output_pipeline_.get(), normalize_bindings,
+                                             normalize_constants, normalize_dispatcher);
+                ncnn::Mat out_cpu(static_cast<int>(out_total), output_data, 4u);
+                finalize_cmd.record_clone(full_acc, out_cpu, opt);
+                int finalize_ret = finalize_cmd.submit_and_wait();
+                if (finalize_ret != 0) {
+                    return std::unexpected(EngineError{214, std::format("Vulkan normalize/download failed (error {})", finalize_ret)});
                 }
             }
         } else {
@@ -1282,6 +1592,37 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
                     if (!record_result.has_value()) {
                         return std::unexpected(record_result.error());                    }
                     batch_keepalive.emplace_back(in_gpu_hwc);
+                    // Flush bands that became final with this tile: their last
+                    // intersecting region was just blended, so accumulate + weight are
+                    // final. Normalize and download straight into the caller's output at
+                    // the band's row offset — same shaders and math as the old
+                    // full-image finalize, dispatched band-sized.
+                    while (next_band_to_flush < band_count &&
+                           band_last_region[next_band_to_flush] <= static_cast<int>(region_idx)) {
+                        const int b = next_band_to_flush++;
+                        BandSlot& slot = band_slots[static_cast<size_t>(b) % band_ring_slots];
+                        if (slot.band != b) {
+                            return std::unexpected(EngineError{206, "tile band flush before its last region"});
+                        }
+                        const int row0 = b * band_rows;
+                        const int rows = std::min(band_rows, out_height - row0);
+                        std::vector<ncnn::VkMat> band_bindings(2);
+                        band_bindings[0] = slot.acc;
+                        band_bindings[1] = slot.weight;
+                        std::vector<ncnn::vk_constant_type> band_constants(2);
+                        band_constants[0].i = rows * out_width;
+                        band_constants[1].i = channels;
+                        ncnn::VkMat band_dispatcher;
+                        band_dispatcher.w = rows * out_width;
+                        band_dispatcher.h = 1;
+                        band_dispatcher.c = channels;
+                        cmd.record_pipeline(normalize_output_pipeline_.get(), band_bindings, band_constants,
+                                            band_dispatcher);
+                        ncnn::Mat band_cpu(rows * out_width * channels,
+                                           output_data + static_cast<size_t>(row0) * out_width * channels, 4u);
+                        cmd.record_clone(slot.acc, band_cpu, opt);
+                        slot.band = -1;  // released: the ring may reuse it
+                    }
                 }
 
                 int submit_ret = cmd.submit_and_wait();
@@ -1307,25 +1648,37 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             }
         }
 
-        {
+        // Defensive tail: flush any band the scheduling loops could not reach
+        // (only reachable when the layout produced no tiles; on a normal run
+        // the last tile flushed the final band inside its own submit). Same
+        // math as the in-loop flush.
+        if (!full_image_accumulator && next_band_to_flush < band_count) {
             ncnn::VkCompute cmd(vkdev_);
-            std::vector<ncnn::VkMat> normalize_bindings(2);
-            normalize_bindings[0] = out_gpu_hwc;
-            normalize_bindings[1] = out_gpu_weight;
-
-            std::vector<ncnn::vk_constant_type> normalize_constants(2);
-            normalize_constants[0].i = static_cast<int>(out_total_pixels);
-            normalize_constants[1].i = channels;
-
-            ncnn::VkMat normalize_dispatcher;
-            normalize_dispatcher.w = static_cast<int>(out_total_pixels);
-            normalize_dispatcher.h = 1;
-            normalize_dispatcher.c = channels;
-            cmd.record_pipeline(normalize_output_pipeline_.get(), normalize_bindings, normalize_constants,
-                                normalize_dispatcher);
-
-            ncnn::Mat out_cpu(static_cast<int>(out_total), output_data, 4u);
-            cmd.record_clone(out_gpu_hwc, out_cpu, opt);
+            while (next_band_to_flush < band_count) {
+                const int b = next_band_to_flush++;
+                BandSlot& slot = band_slots[static_cast<size_t>(b) % band_ring_slots];
+                if (slot.band != b) {
+                    return std::unexpected(EngineError{206, "tile band tail flush before its last region"});
+                }
+                const int row0 = b * band_rows;
+                const int rows = std::min(band_rows, out_height - row0);
+                std::vector<ncnn::VkMat> band_bindings(2);
+                band_bindings[0] = slot.acc;
+                band_bindings[1] = slot.weight;
+                std::vector<ncnn::vk_constant_type> band_constants(2);
+                band_constants[0].i = rows * out_width;
+                band_constants[1].i = channels;
+                ncnn::VkMat band_dispatcher;
+                band_dispatcher.w = rows * out_width;
+                band_dispatcher.h = 1;
+                band_dispatcher.c = channels;
+                cmd.record_pipeline(normalize_output_pipeline_.get(), band_bindings, band_constants,
+                                    band_dispatcher);
+                ncnn::Mat band_cpu(rows * out_width * channels,
+                                   output_data + static_cast<size_t>(row0) * out_width * channels, 4u);
+                cmd.record_clone(slot.acc, band_cpu, opt);
+                slot.band = -1;  // released: the ring may reuse it
+            }
             int submit_ret = cmd.submit_and_wait();
             if (submit_ret != 0) {
                 return std::unexpected(EngineError{214, std::format("Vulkan normalize/download failed (error {})", submit_ret)});
@@ -1398,6 +1751,11 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             return std::unexpected(*oom);
         }
 
+        // NOTE (deferred): this path still accumulates the whole output image.
+        // The banded variant exists in process_tiles_gpu_u8_queue above; this
+        // function is only reached when that queue pipeline is unavailable, so
+        // moving it onto the band ring is a follow-up. Keep the two u8 paths'
+        // behavior consistent until then.
         ncnn::VkMat out_gpu_hwc;
         out_gpu_hwc.create(static_cast<int>(out_total), 4u, blob_vkallocator);
         ncnn::VkMat out_gpu_weight;
@@ -1607,7 +1965,7 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             blend_bindings[1] = out_gpu_hwc;
             blend_bindings[2] = out_gpu_weight;
 
-            std::vector<ncnn::vk_constant_type> blend_constants(13);
+            std::vector<ncnn::vk_constant_type> blend_constants(16);
             blend_constants[0].i = tile_out_inner_w;
             blend_constants[1].i = tile_out_inner_h;
             blend_constants[2].i = channels;
@@ -1621,6 +1979,9 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             blend_constants[10].i = src_offset_x;
             blend_constants[11].i = src_offset_y;
             blend_constants[12].i = static_cast<int>(out_gpu.cstep);
+            blend_constants[13].i = 0;  // dst_row0 (full image)
+            blend_constants[14].i = 0;  // clip_y0
+            blend_constants[15].i = out_height;  // clip_y1
 
             ncnn::VkMat blend_dispatcher;
             blend_dispatcher.w = tile_out_inner_w;
@@ -2468,7 +2829,7 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             bb[0] = tile_f16;
             bb[1] = acc;
             bb[2] = wgt;
-            std::vector<ncnn::vk_constant_type> bc(13);
+            std::vector<ncnn::vk_constant_type> bc(16);
             bc[0].i = TW; bc[1].i = TH; bc[2].i = C;
             bc[3].i = TW; bc[4].i = TH;             // out_w/h
             bc[5].i = 0;  bc[6].i = 0;              // out_x/y
@@ -2476,6 +2837,9 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
             bc[8].i = TW; bc[9].i = TH;             // src full dims
             bc[10].i = 0; bc[11].i = 0;             // src offsets
             bc[12].i = cs;                          // src_cstep
+            bc[13].i = 0;                            // dst_row0 (full image)
+            bc[14].i = 0;                            // clip_y0
+            bc[15].i = TH;                           // clip_y1
             ncnn::VkMat bd;
             bd.w = TW; bd.h = TH; bd.c = C;
             cmd3.record_pipeline(blend_tile_pipeline_.get(), bb, bc, bd);

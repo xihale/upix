@@ -94,6 +94,27 @@ public:
         int overlap
     ) -> void;
 
+    // Band-scoped blend: `output_data`/`weight_data` hold the output row
+    // window [dst_row0, dst_row0 + dst_rows) instead of the whole image; rows
+    // outside the window are skipped. Weights always come from the tile's
+    // absolute position (out_x/out_y vs the full image extents), so a
+    // window-scoped call accumulates exactly the values the full-image blend
+    // would — with dst_row0 = 0 and dst_rows = output_height it is identical
+    // to blend_tile.
+    auto blend_tile_rows(
+        const float* tile_data,
+        float* output_data,
+        float* weight_data,
+        int output_width,
+        int output_height,
+        int channels,
+        const TileRegion& region,
+        int scale_factor,
+        int overlap,
+        int dst_row0,
+        int dst_rows
+    ) -> void;
+
 private:
 };
 

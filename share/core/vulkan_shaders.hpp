@@ -455,6 +455,15 @@ layout (push_constant) uniform parameter
     int src_offset_x;
     int src_offset_y;
     int src_cstep;
+    // Row-band accumulation support: dst buffers may hold the output row
+    // window [clip_y0, clip_y1) instead of the whole image. out_x/out_y and
+    // out_w/out_h stay ABSOLUTE (they drive blend_weight's border ramps), the
+    // write lands at row (out_py - dst_row0) of the band buffer, and rows
+    // outside [clip_y0, clip_y1) are skipped. Full-image callers pass
+    // (0, 0, out_h) and keep the exact former behavior.
+    int dst_row0;
+    int clip_y0;
+    int clip_y1;
 } p;
 
 float blend_weight(int pos, int size, int overlap, int tile_start, int full_size)
@@ -483,6 +492,8 @@ void main()
     const int out_py = p.out_y + gy;
     if (out_px < 0 || out_px >= p.out_w || out_py < 0 || out_py >= p.out_h)
         return;
+    if (out_py < p.clip_y0 || out_py >= p.clip_y1)
+        return;
 
     const float wx = blend_weight(gx, p.tile_w, p.overlap, p.out_x, p.out_w);
     const float wy = blend_weight(gy, p.tile_h, p.overlap, p.out_y, p.out_h);
@@ -495,12 +506,12 @@ void main()
 
     const int src_xy_idx = src_y * p.src_w + src_x;
     const int src_idx = gz * p.src_cstep + src_xy_idx;
-    const int dst_idx = (out_py * p.out_w + out_px) * p.channels + gz;
+    const int dst_idx = ((out_py - p.dst_row0) * p.out_w + out_px) * p.channels + gz;
     const uint bits = (src_idx & 1) == 0 ? (src_data[src_idx >> 1] & 0xFFFFu)
                                          : (src_data[src_idx >> 1] >> 16);
     dst_data[dst_idx] += unpackHalf2x16(bits).x * w;
     if (gz == 0) {
-        const int weight_idx = out_py * p.out_w + out_px;
+        const int weight_idx = (out_py - p.dst_row0) * p.out_w + out_px;
         weight_data[weight_idx] += w;
     }
 }

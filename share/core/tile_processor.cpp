@@ -119,22 +119,74 @@ auto run_tiled_cpu_pipeline(
     int input_width,
     int input_height,
     int model_channels,
+    int output_bytes_per_value,
     const std::function<void(const ProcessingProgress&)>& progress_callback,
     const std::atomic<bool>& cancel_flag,
     ExtractFn extract_tile_fn,
+    // Consumes one completed output band: acc/weight are band-local buffers
+    // covering rows [row0, row0 + rows) of the output; the final store/normalize
+    // for those rows happens here. Called from the blend thread while bands
+    // complete, in strict top-to-bottom order.
     FinalizeFn finalize_fn
 ) -> expected<void, TileProcessorError> {
     const int scale_factor = engine.get_scale_factor();
     const int output_width = input_width * scale_factor;
     const int output_height = input_height * scale_factor;
 
-    // Host RAM preflight for the full-output float accumulator + weight map:
-    // refuse with a clean error instead of std::bad_alloc mid-run.
+    // Row-band merging: instead of holding a full-output float accumulator and
+    // weight map for the whole run (the dominant allocation on large 4x jobs),
+    // output rows are grouped into bands of `band_rows` rows and each tile is
+    // blended into the 1..2 bands its output rect intersects. Tiles are laid
+    // out row-major and handed to the blend stage strictly in layout order
+    // (FIFO batches of consecutive regions), so once a tile is blended, every
+    // region intersecting a band whose "last intersecting region" index is ≤
+    // that tile's index has been blended — the band is final and can be
+    // normalized, written out, and its buffers reused. The live working set is
+    // O(band rows × output width × (channels+1) floats) instead of the whole
+    // image, while the accumulate/divide/round sequence per pixel is unchanged
+    // (same tile order, same weights, same math).
+    const int band_rows = std::max(scale_factor, scale_factor * std::max(1, config.tile_size - config.overlap));
+    const int band_count = (output_height + band_rows - 1) / band_rows;
+    std::vector<int> band_last_region(band_count, -1);
+    int max_band_span = 1;
+    for (size_t i = 0; i < regions.size(); ++i) {
+        const int64_t top = static_cast<int64_t>(regions[i].y) * scale_factor;
+        const int64_t bottom = top + static_cast<int64_t>(regions[i].height) * scale_factor;
+        const int b0 = static_cast<int>(top / band_rows);
+        const int b1 = static_cast<int>((bottom - 1) / band_rows);
+        for (int b = b0; b <= b1; ++b) {
+            band_last_region[b] = static_cast<int>(i);
+        }
+        max_band_span = std::max(max_band_span, b1 - b0 + 1);
+    }
+    // Bands complete in order and a region spans at most max_band_span
+    // consecutive bands, so a ring of max_band_span + 1 slots always has a
+    // free (flushed) slot for the next band (see the flush-before-reuse proof
+    // in the band bookkeeping below).
+    const size_t band_ring_slots = static_cast<size_t>(max_band_span) + 1;
+    struct BandSlot {
+        int band = -1;  // band index held, -1 = free (flushed or never used)
+        std::vector<float> acc;
+        std::vector<float> weight;
+    };
+    std::vector<BandSlot> band_slots(band_ring_slots);
+    for (auto& slot : band_slots) {
+        slot.acc.assign(static_cast<size_t>(band_rows) * output_width * model_channels, 0.0f);
+        slot.weight.assign(static_cast<size_t>(band_rows) * output_width, 0.0f);
+    }
+    int next_band_to_flush = 0;
+
+    // Host RAM preflight: band working set + the final output buffer the
+    // finalize step writes into — refuse with a clean error instead of
+    // std::bad_alloc mid-run.
     {
         const auto [total_mb, avail_mb] = engine.get_memory_info();
         if (avail_mb > 0) {
-            const size_t host_need = static_cast<size_t>(output_width) * output_height *
-                                     (static_cast<size_t>(model_channels) + 1) * sizeof(float);
+            const size_t host_need =
+                band_ring_slots * static_cast<size_t>(band_rows) * static_cast<size_t>(output_width) *
+                    (static_cast<size_t>(model_channels) + 1) * sizeof(float) +
+                static_cast<size_t>(output_width) * static_cast<size_t>(output_height) *
+                    static_cast<size_t>(model_channels) * static_cast<size_t>(output_bytes_per_value);
             if (host_need > avail_mb * 1024 * 1024) {
                 return std::unexpected(TileProcessorError{
                     kErrOutOfMemory,
@@ -143,9 +195,6 @@ auto run_tiled_cpu_pipeline(
             }
         }
     }
-
-    std::vector<float> output_buffer(static_cast<size_t>(output_width) * output_height * model_channels, 0.0f);
-    std::vector<float> weight_buffer(static_cast<size_t>(output_width) * output_height, 0.0f);
 
     ProcessingProgress progress;
     progress.total_tiles = static_cast<int>(regions.size());
@@ -196,7 +245,9 @@ auto run_tiled_cpu_pipeline(
 
     // Proc → blend handoff queue.
     // condition_variable_any so a stage stop wakes the wait regardless of the
-    // queue predicate.
+    // queue predicate. Producer side is bounded (kMaxQueuedBatches) so slow
+    // blending cannot make completed float batches pile up unboundedly.
+    constexpr size_t kMaxQueuedBatches = 2;
     std::deque<CompletedBatch> completed_queue;
     std::mutex completed_mutex;
     std::condition_variable_any completed_cv;
@@ -246,24 +297,82 @@ auto run_tiled_cpu_pipeline(
                     completed_batch = std::move(completed_queue.front());
                     completed_queue.pop_front();
                 }
+                // Hand the slot freed by the pop back to a producer waiting on
+                // the queue bound.
+                completed_cv.notify_one();
 
                 for (size_t idx = 0; idx < completed_batch.output_buffers.size(); ++idx) {
-                    const auto& region = regions[completed_batch.begin + idx];
-                    processor.blend_tile(completed_batch.output_buffers[idx].data(), output_buffer.data(),
-                                         weight_buffer.data(),
-                                         output_width, output_height, model_channels, region, scale_factor, config.overlap);
+                    const size_t region_idx = completed_batch.begin + idx;
+                    const auto& region = regions[region_idx];
+
+                    // Blend the tile into every band its output rect touches.
+                    const int64_t tile_top = static_cast<int64_t>(region.y) * scale_factor;
+                    const int64_t tile_bottom = tile_top + static_cast<int64_t>(region.height) * scale_factor;
+                    const int first_band = static_cast<int>(tile_top / band_rows);
+                    const int last_band = static_cast<int>((tile_bottom - 1) / band_rows);
+                    for (int b = first_band; b <= last_band; ++b) {
+                        BandSlot& slot = band_slots[static_cast<size_t>(b) % band_ring_slots];
+                        if (slot.band != b) {
+                            // The ring invariant: bands complete (flush) in
+                            // order, and each region spans at most
+                            // max_band_span bands, so the slot for a band not
+                            // yet flushed is never claimed by another band.
+                            if (slot.band >= 0) {
+                                throw std::runtime_error(
+                                    "tile band ring underflow: slot reuse before flush");
+                            }
+                            slot.band = b;
+                            std::fill(slot.acc.begin(), slot.acc.end(), 0.0f);
+                            std::fill(slot.weight.begin(), slot.weight.end(), 0.0f);
+                        }
+                        processor.blend_tile_rows(
+                            completed_batch.output_buffers[idx].data(),
+                            slot.acc.data(), slot.weight.data(),
+                            output_width, output_height, model_channels,
+                            region, scale_factor, config.overlap,
+                            /*dst_row0=*/b * band_rows,
+                            /*dst_rows=*/std::min(band_rows, output_height - b * band_rows));
+                    }
+
                     progress.completed_tiles++;
                     progress.current_tile_x = region.x;
                     progress.current_tile_y = region.y;
                     if (progress_callback) progress_callback(progress);
+
+                    // Every region intersecting a band whose last intersecting
+                    // region index is ≤ the just-blended index has now been
+                    // blended (regions blend strictly in layout order), so
+                    // those bands are final: normalize them into the caller's
+                    // output and recycle their slots.
+                    while (next_band_to_flush < band_count &&
+                           band_last_region[next_band_to_flush] <= static_cast<int>(region_idx)) {
+                        const int b = next_band_to_flush++;
+                        BandSlot& slot = band_slots[static_cast<size_t>(b) % band_ring_slots];
+                        if (slot.band != b) {
+                            throw std::runtime_error("tile band flushed before its last region");
+                        }
+                        const int row0 = b * band_rows;
+                        finalize_fn(slot.acc.data(), slot.weight.data(), row0,
+                                    std::min(band_rows, output_height - row0));
+                        slot.band = -1;
+                    }
                 }
             }
         } catch (const std::exception& e) {
-            std::lock_guard<std::mutex> lock(completed_mutex);
-            blend_error = e.what();
+            {
+                std::lock_guard<std::mutex> lock(completed_mutex);
+                blend_error = e.what();
+            }
+            // The producer waits on completed_queue capacity with blend_error
+            // in its predicate; without this notify a full queue would block
+            // it forever after the blend stage died.
+            completed_cv.notify_all();
         } catch (...) {
-            std::lock_guard<std::mutex> lock(completed_mutex);
-            blend_error = "unknown exception in blend thread";
+            {
+                std::lock_guard<std::mutex> lock(completed_mutex);
+                blend_error = "unknown exception in blend thread";
+            }
+            completed_cv.notify_all();
         }
     });
 
@@ -363,8 +472,26 @@ auto run_tiled_cpu_pipeline(
             CompletedBatch completed_batch;
             completed_batch.begin = current_batch->begin;
             completed_batch.output_buffers = std::move(current_batch->output_buffers);
+            // Bounded handoff: wait while ≥ 2 batches are queued. Blending is
+            // slower than inference per batch, and an unbounded queue here let
+            // completed float batches pile up without limit on cancel-free
+            // long runs; blend pops (and notifies) free slots as it drains.
             {
-                std::lock_guard<std::mutex> lock(completed_mutex);
+                std::unique_lock<std::mutex> lock(completed_mutex);
+                completed_cv.wait(lock, [&]() {
+                    return completed_queue.size() < kMaxQueuedBatches ||
+                           blend_stop.load(std::memory_order_relaxed) || cancel_flag ||
+                           !blend_error.empty();
+                });
+                const bool can_push = completed_queue.size() < kMaxQueuedBatches &&
+                                      !blend_stop.load(std::memory_order_relaxed) &&
+                                      !cancel_flag && blend_error.empty();
+                if (!can_push) {
+                    // Blend stage stopped or the run is being cancelled: drop
+                    // the batch, the shutdown below reports the cause.
+                    lock.unlock();
+                    break;
+                }
                 completed_queue.emplace_back(std::move(completed_batch));
             }
             completed_cv.notify_one();
@@ -411,8 +538,23 @@ auto run_tiled_cpu_pipeline(
             CompletedBatch completed_batch;
             completed_batch.begin = current_batch->begin;
             completed_batch.output_buffers = std::move(current_batch->output_buffers);
+            // Same bounded handoff as the three-stage path: blend drains and
+            // notifies, the producer never queues more than
+            // kMaxQueuedBatches completed float batches.
             {
-                std::lock_guard<std::mutex> lock(completed_mutex);
+                std::unique_lock<std::mutex> lock(completed_mutex);
+                completed_cv.wait(lock, [&]() {
+                    return completed_queue.size() < kMaxQueuedBatches ||
+                           blend_stop.load(std::memory_order_relaxed) || cancel_flag ||
+                           !blend_error.empty();
+                });
+                const bool can_push = completed_queue.size() < kMaxQueuedBatches &&
+                                      !blend_stop.load(std::memory_order_relaxed) &&
+                                      !cancel_flag && blend_error.empty();
+                if (!can_push) {
+                    lock.unlock();
+                    break;
+                }
                 completed_queue.emplace_back(std::move(completed_batch));
             }
             completed_cv.notify_one();
@@ -447,7 +589,17 @@ auto run_tiled_cpu_pipeline(
         return std::unexpected(TileProcessorError{2, "Processing cancelled"});
     }
 
-    finalize_fn(output_buffer, weight_buffer);
+    // Safety net for the degenerate no-tile case (empty layout): the blend
+    // stage never ran its flush loop, so emit the remaining bands (zero-filled
+    // accumulate + caller-side finalize) to keep the full-image finalize
+    // contract. On a normal run every band was already flushed in order.
+    while (next_band_to_flush < band_count) {
+        const int b = next_band_to_flush++;
+        BandSlot& slot = band_slots[static_cast<size_t>(b) % band_ring_slots];
+        const int row0 = b * band_rows;
+        finalize_fn(slot.acc.data(), slot.weight.data(), row0,
+                    std::min(band_rows, output_height - row0));
+    }
     return {};
 }
 
@@ -552,30 +704,43 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
     // prefetch keeps the engine fed), memcpy tile extraction, float normalize.
     return run_tiled_cpu_pipeline</*UseLoadThread=*/true>(
         *this, engine, regions, pipeline_config, input_width, input_height, model_channels,
-        progress_callback, cancel_flag,
+        /*output_bytes_per_value=*/4, progress_callback, cancel_flag,
         [&](int image_width, int ch, const TileRegion& region) {
             return extract_tile(input_data, image_width, channels, ch, region);
         },
-        [&](std::vector<float>& output_buffer, const std::vector<float>& weight_buffer) {
-            const size_t pixel_count = static_cast<size_t>(output_width) * output_height;
-            for (size_t p = 0; p < pixel_count; ++p) {
-                const float w = weight_buffer[p];
-                const size_t src_base = p * static_cast<size_t>(model_channels);
-                const size_t dst_base = p * static_cast<size_t>(channels);
-                for (int c = 0; c < model_channels; ++c) {
-                    // Unweighted pixels (no tile contributed) stay 0, which is
-                    // what the accumulator already held for them.
-                    output_data[dst_base + static_cast<size_t>(c)] =
-                        w > 1e-6f ? output_buffer[src_base + static_cast<size_t>(c)] / w : 0.0f;
+        [&](const float* band_output, const float* band_weight, int row0, int rows) {
+            // Finalize one output row band: same per-pixel math as the old
+            // whole-image finalize, restricted to [row0, row0+rows). Bands are
+            // flushed strictly top-to-bottom, so the global write order and
+            // every accumulated value match the unwindowed run bit for bit.
+            const size_t band_width = static_cast<size_t>(output_width);
+            for (int y = 0; y < rows; ++y) {
+                const size_t band_row = static_cast<size_t>(y) * band_width;
+                const size_t out_row = static_cast<size_t>(row0 + y) * band_width;
+                for (int x = 0; x < output_width; ++x) {
+                    const float w = band_weight[band_row + x];
+                    const size_t src_base = (band_row + static_cast<size_t>(x)) *
+                                            static_cast<size_t>(model_channels);
+                    const size_t dst_base = (out_row + static_cast<size_t>(x)) *
+                                            static_cast<size_t>(channels);
+                    for (int c = 0; c < model_channels; ++c) {
+                        // Unweighted pixels (no tile contributed) stay 0, which
+                        // is what the accumulator already held for them.
+                        output_data[dst_base + static_cast<size_t>(c)] =
+                            w > 1e-6f ? band_output[src_base + static_cast<size_t>(c)] / w : 0.0f;
+                    }
                 }
             }
 
             if (alpha_split) {
-                for (size_t p = 0; p < pixel_count; ++p) {
+                size_t p = static_cast<size_t>(row0) * static_cast<size_t>(output_width);
+                for (int i = 0; i < rows * output_width; ++i, ++p) {
                     output_data[p * static_cast<size_t>(channels) + 3] =
                         static_cast<float>(alpha_output[p]) / 255.0f;
                 }
-                LOG_INFO("TileProcessor", "Merged bicubic alpha into output");
+                if (row0 + rows >= output_height) {
+                    LOG_INFO("TileProcessor", "Merged bicubic alpha into output");
+                }
             }
         });
 }
@@ -681,35 +846,49 @@ auto TileProcessor::process_image_u8(
     // the memory footprint low), u8 normalize/quantize on the way out.
     return run_tiled_cpu_pipeline</*UseLoadThread=*/false>(
         *this, engine, regions, pipeline_config, input_width, input_height, model_channels,
-        progress_callback, cancel_flag,
+        /*output_bytes_per_value=*/1, progress_callback, cancel_flag,
         [&](int image_width, int ch, const TileRegion& region) {
             // Per-tile u8→float extraction (avoids full-image float copy);
             // drops the alpha channel when the net only wants RGB.
             return extract_tile_u8(input_data, image_width, channels, ch, region);
         },
-        [&](std::vector<float>& output_float, const std::vector<float>& weight_buffer) {
-            // Normalize and convert float output to u8, back onto the caller's
-            // pixel stride (which is wider than the model's when alpha was split).
-            const size_t pixel_count = static_cast<size_t>(output_width) * output_height;
-            for (size_t p = 0; p < pixel_count; ++p) {
-                const float w = weight_buffer[p];
-                if (w <= 1e-6f) {
-                    continue;
-                }
-                const size_t src_base = p * static_cast<size_t>(model_channels);
-                const size_t dst_base = p * static_cast<size_t>(channels);
-                for (int c = 0; c < model_channels; ++c) {
-                    const float v = std::clamp((output_float[src_base + c] / w) * 255.0f, 0.0f, 255.0f);
-                    output_data[dst_base + c] = static_cast<uint8_t>(v);
+        [&](const float* band_output, const float* band_weight, int row0, int rows) {
+            // Normalize and convert one output row band to u8, back onto the
+            // caller's pixel stride (which is wider than the model's when
+            // alpha was split). Same math as the old whole-image finalize,
+            // band by band in flush order.
+            const size_t band_width = static_cast<size_t>(output_width);
+            for (int y = 0; y < rows; ++y) {
+                const size_t band_row = static_cast<size_t>(y) * band_width;
+                const size_t out_row = static_cast<size_t>(row0 + y) * band_width;
+                for (int x = 0; x < output_width; ++x) {
+                    const float w = band_weight[band_row + static_cast<size_t>(x)];
+                    if (w <= 1e-6f) {
+                        continue;
+                    }
+                    const size_t src_base =
+                        (band_row + static_cast<size_t>(x)) * static_cast<size_t>(model_channels);
+                    const size_t dst_base =
+                        (out_row + static_cast<size_t>(x)) * static_cast<size_t>(channels);
+                    for (int c = 0; c < model_channels; ++c) {
+                        const float v = std::clamp(
+                            (band_output[src_base + static_cast<size_t>(c)] / w) * 255.0f,
+                            0.0f, 255.0f);
+                        output_data[dst_base + static_cast<size_t>(c)] = static_cast<uint8_t>(v);
+                    }
                 }
             }
 
-            // Replace alpha with bicubic-scaled alpha (bypasses neural network for alpha)
+            // Replace alpha with bicubic-scaled alpha (bypasses the neural
+            // network for alpha); logged once, when the last band lands.
             if (alpha_bicubic && !alpha_output.empty()) {
-                for (size_t i = 0; i < pixel_count; ++i) {
-                    output_data[i * static_cast<size_t>(channels) + 3] = alpha_output[i];
+                size_t p = static_cast<size_t>(row0) * static_cast<size_t>(output_width);
+                for (int i = 0; i < rows * output_width; ++i, ++p) {
+                    output_data[p * static_cast<size_t>(channels) + 3] = alpha_output[p];
                 }
-                LOG_INFO("TileProcessor", "Merged bicubic alpha into output");
+                if (row0 + rows >= output_height) {
+                    LOG_INFO("TileProcessor", "Merged bicubic alpha into output");
+                }
             }
         });
 }
@@ -782,6 +961,24 @@ auto TileProcessor::blend_tile(const float* tile_data, float* output_data,
                                 int output_width, int output_height, int channels,
                                 const TileRegion& region, int scale_factor,
                                 int overlap) -> void {
+    blend_tile_rows(tile_data, output_data, weight_data,
+                    output_width, output_height, channels,
+                    region, scale_factor, overlap, /*dst_row0=*/0, /*dst_rows=*/output_height);
+}
+
+// `output_data`/`weight_data` represent the output row window
+// [dst_row0, dst_row0 + dst_rows) instead of the whole image: writes land at
+// (absolute_row - dst_row0) and rows outside the window are skipped. The
+// weight ramps still come from the tile's ABSOLUTE position and the full
+// image extents (has_top/has_bottom from out_y/out_h), so a windowed call
+// accumulates precisely the values the full-image blend would, in the same
+// order. With dst_row0 = 0 and dst_rows = output_height this is the exact
+// former full-image behavior.
+auto TileProcessor::blend_tile_rows(const float* tile_data, float* output_data,
+                                     float* weight_data,
+                                     int output_width, int output_height, int channels,
+                                     const TileRegion& region, int scale_factor,
+                                     int overlap, int dst_row0, int dst_rows) -> void {
     
     uint32_t out_x = region.x * scale_factor;
     uint32_t out_y = region.y * scale_factor;
@@ -793,10 +990,24 @@ auto TileProcessor::blend_tile(const float* tile_data, float* output_data,
     const bool has_right_neighbor = (out_x + out_w) < static_cast<uint32_t>(output_width);
     const bool has_bottom_neighbor = (out_y + out_h) < static_cast<uint32_t>(output_height);
 
+    // Clip the tile's rows to the destination window.
+    uint32_t y_begin = 0;
+    uint32_t y_end = out_h;
+    if (dst_row0 > 0 || dst_rows < output_height) {
+        const int64_t first = std::max<int64_t>(0, static_cast<int64_t>(dst_row0) - out_y);
+        const int64_t last = std::min<int64_t>(static_cast<int64_t>(out_h),
+                                               static_cast<int64_t>(dst_row0 + dst_rows) - out_y);
+        if (first >= last) {
+            return;
+        }
+        y_begin = static_cast<uint32_t>(first);
+        y_end = static_cast<uint32_t>(last);
+    }
+
     if (scaled_overlap <= 0) {
-        for (uint32_t y = 0; y < out_h; ++y) {
+        for (uint32_t y = y_begin; y < y_end; ++y) {
             for (uint32_t x = 0; x < out_w; ++x) {
-                const size_t dst_pixel = static_cast<size_t>(out_y + y) * output_width + out_x + x;
+                const size_t dst_pixel = static_cast<size_t>(out_y + y - dst_row0) * output_width + out_x + x;
                 const size_t src_idx = (static_cast<size_t>(y) * out_w + x) * channels;
                 const size_t dst_idx = dst_pixel * static_cast<size_t>(channels);
                 for (int c = 0; c < channels; ++c) {
@@ -835,18 +1046,18 @@ auto TileProcessor::blend_tile(const float* tile_data, float* output_data,
         y_weight[y] = w * w;
     }
     
-    for (uint32_t y = 0; y < out_h; ++y) {
+    for (uint32_t y = y_begin; y < y_end; ++y) {
         const float yw = y_weight[y];
         for (uint32_t x = 0; x < out_w; ++x) {
             float weight = x_weight[x] * yw;
             
-            size_t dst_idx = (static_cast<size_t>(out_y + y) * output_width + out_x + x) * channels;
+            size_t dst_idx = (static_cast<size_t>(out_y + y - dst_row0) * output_width + out_x + x) * channels;
             size_t src_idx = (static_cast<size_t>(y) * out_w + x) * channels;
             
             for (int c = 0; c < channels; ++c) {
                 output_data[dst_idx + c] += tile_data[src_idx + c] * weight;
             }
-            const size_t dst_pixel = static_cast<size_t>(out_y + y) * output_width + out_x + x;
+            const size_t dst_pixel = static_cast<size_t>(out_y + y - dst_row0) * output_width + out_x + x;
             weight_data[dst_pixel] += weight;
         }
     }
