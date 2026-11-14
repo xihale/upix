@@ -159,77 +159,100 @@ inline bool selectField(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
     if (current >= count) current = count - 1;
     pos = snapPt(pos);
     const auto& t = geist::tokens();
-    const bool dark = geist::mode() == geist::Mode::Dark;
     const float h = (size.y > 1.0f) ? size.y : 34.0f;
     const ImVec2 p1 = snapPt(pos.x + size.x, pos.y + h);
 
     const detail::Hit hHit = detail::hit(id, pos, p1, enabled);
     const float hovT = motion::hoverFactor(detail::salt(id, 5), enabled && hHit.hovered);
+
+    ImGui::PushID(static_cast<int>(id & 0x7fffffff));
+    bool changed = false;
+    const bool activate = enabled && (hHit.clicked ||
+        (hHit.focused && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_Space))));
+    if (activate) ImGui::OpenPopup("##select");
+    // Open state drives the field's active styling (host IP-trigger recipe) and
+    // flips the chevron. menuLayerActive() is the app-wide gate: while a menu
+    // layer is up every window underneath goes inert (detail::hit), so the
+    // open list reads as a layer — no hover washes or wheel scrolling behind.
+    const bool menuOpen = ImGui::IsPopupOpen("##select");
+    const float openT = motion::hoverFactor(detail::salt(id, 7), menuOpen);
+    const float activeT = std::max(hovT, openT);
     const ImU32 fg = enabled ? t.ink : t.faint;
     const char* label = labels[std::clamp(current, 0, count - 1)];
     if (!label) label = "";
 
     if (dl) {
-        ImU32 fill = dark ? t.recessed : t.container;
-        if (enabled && hovT > 0.01f) {
-            fill = motion::mix(fill, dark ? t.high : t.high, hovT * 0.6f);
-        }
-        dl->AddRectFilled(pos, p1, fill, geist::radius::MD);
-        if (!dark) dl->AddRect(pos, p1, t.outline, geist::radius::MD, 0, hairlinePx());
+        // Field face shared with the host IP trigger: t.bg resting fill stepping
+        // to t.container while hovered/open, t.outline -> t.outlineStrong border.
+        dl->AddRectFilled(pos, p1, motion::mix(t.bg, t.container, activeT), geist::radius::MD);
+        dl->AddRect(pos, p1, motion::mix(t.outline, t.outlineStrong, activeT),
+                    geist::radius::MD, 0, hairlinePx());
 
         const float padX = 12.0f;
         const float textW = std::max(8.0f, (p1.x - padX) - (pos.x + padX) - 14.0f);
         ellipsisTextCentered(dl, font, fontPx, pos.x + padX, pos.y, p1.y, textW, fg, label);
-        drawIcon(dl, "chevron-down", ImVec2(p1.x - 11.0f, pos.y + h * 0.5f), 12.0f,
-                 enabled ? t.mute : t.faint, 1.5f);
+        drawIcon(dl, menuOpen ? "chevron-up" : "chevron-down",
+                 ImVec2(p1.x - 11.0f, pos.y + h * 0.5f), 11.0f,
+                 enabled ? motion::mix(t.mute, t.ink, activeT) : t.faint, 1.6f);
         detail::focusRing(dl, pos, p1, geist::radius::MD, hHit.focused);
     }
-
-    bool changed = false;
-    const bool activate = enabled && (hHit.clicked ||
-        (hHit.focused && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_Space))));
-
-    ImGui::PushID(static_cast<int>(id & 0x7fffffff));
-    if (activate) ImGui::OpenPopup("##select");
 
     const float rowH = 34.0f;
     const float pad = 4.0f;
     const float menuW = size.x;
     const float menuH = pad * 2.0f + rowH * static_cast<float>(count);
+    // Finish::Menu paints a soft shadow beyond the face (up to ~35px at the
+    // bottom edge in dark mode); give the popup window this much headroom so
+    // the shadow isn't clipped by the window bounds.
+    constexpr float kShadowPad = 36.0f;
     const ImVec2 disp = ImGui::GetIO().DisplaySize;
     ImVec2 mp(pos.x, p1.y + 6.0f);
     if (mp.y + menuH > disp.y - 8.0f) mp.y = pos.y - 6.0f - menuH;
     if (mp.y < 8.0f) mp.y = 8.0f;
     if (mp.x + menuW > disp.x - 8.0f) mp.x = std::max(8.0f, disp.x - menuW - 8.0f);
+    const ImVec2 faceP0 = snapPt(mp);
+    const ImVec2 faceP1 = snapPt(mp.x + menuW, mp.y + menuH);
+
+    // Frame the popup opens on; the opening click must not dismiss it.
+    static int sOpenFrame = -1;
+    if (activate) sOpenFrame = ImGui::GetFrameCount();
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8.0f);
-    ImGui::SetNextWindowPos(snapPt(mp));
-    ImGui::SetNextWindowSize(ImVec2(menuW, menuH));
+    ImGui::SetNextWindowPos(snapPt(faceP0.x - kShadowPad, faceP0.y - kShadowPad));
+    ImGui::SetNextWindowSize(ImVec2(menuW + kShadowPad * 2.0f, menuH + kShadowPad * 2.0f));
     if (ImGui::BeginPopup("##select", ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
                                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        // Clicks outside the menu face dismiss — including clicks landing in
+        // the shadow headroom, which ImGui counts as inside the popup window.
+        if (ImGui::GetFrameCount() != sOpenFrame &&
+            ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !mouseIn(faceP0, faceP1)) {
+            ImGui::CloseCurrentPopup();
+        }
+
         ImDrawList* pdl = ImGui::GetWindowDrawList();
-        const ImVec2 w0 = ImGui::GetWindowPos();
-        const ImVec2 w1 = ImVec2(w0.x + menuW, w0.y + menuH);
-        pdl->AddRectFilled(w0, w1, dark ? t.highest : t.surface, 8.0f);
-        pdl->AddRect(w0, w1, dark ? t.outlineStrong : t.outline, 8.0f, 0, hairlinePx());
+        // Shared floating-menu face (DESIGN.md level 2 "Floating"): popupBg
+        // fill, outline hairline, layered soft shadow + inset lip — the same
+        // Finish::Menu the host IP menu and modals use.
+        finish(pdl, faceP0, faceP1, Finish::Menu, 8.0f);
 
         for (int i = 0; i < count; ++i) {
-            const ImVec2 r0 = snapPt(w0.x + pad, w0.y + pad + rowH * static_cast<float>(i));
+            const ImVec2 r0 = snapPt(faceP0.x + pad, faceP0.y + pad + rowH * static_cast<float>(i));
             const ImVec2 r1 = snapPt(r0.x + (menuW - pad * 2.0f), r0.y + rowH);
-            const detail::Hit rh = detail::hit(detail::salt(id, 100 + i), r0, r1, true);
+            const detail::Hit rh = detail::hit(detail::salt(id, 100 + i), r0, r1, true, true);
             const bool on = (i == current);
             const float rhov = motion::hoverFactor(detail::salt(id, 200 + i), rh.hovered);
-            if (on && pdl) pdl->AddRectFilled(r0, r1, t.accentBg, geist::radius::MD);
+            if (on && pdl) pdl->AddRectFilled(r0, r1, motion::mix(t.container, t.high, rhov),
+                                              geist::radius::MD);
             if (!on && rhov > 0.01f) hoverWashAlpha(pdl, r0, r1, geist::radius::MD, rhov, 0.06f);
 
             const char* opt = labels[i] ? labels[i] : "";
             const ImU32 optFg = on ? t.ink : motion::mix(t.body, t.ink, rhov);
             ellipsisTextCentered(pdl, font, fontPx, r0.x + 10.0f, r0.y, r1.y,
                                  std::max(8.0f, (r1.x - 10.0f) - (r0.x + 10.0f) - 16.0f), optFg, opt);
-            if (on) {
+            if (on && pdl) {
                 drawIcon(pdl, "check", ImVec2(r1.x - 12.0f, (r0.y + r1.y) * 0.5f), 12.0f, t.accent, 1.8f);
             }
             if (rh.clicked) {
@@ -532,6 +555,7 @@ inline bool qualityField(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int
     std::snprintf(item, sizeof(item), "##qf%08x", static_cast<unsigned>(id));
     const bool edited = ImGui::InputText(item, b.text, sizeof(b.text), ImGuiInputTextFlags_CharsDecimal);
     const bool hovered = ImGui::IsItemHovered();
+    if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
     bool changed = false;
     auto parseInRange = [&](long& n) -> bool {
         char* end = nullptr;
@@ -697,6 +721,7 @@ inline bool searchBox(ImDrawList* dl, ImGuiID id, ImVec2 pos, float width, float
     }
     const bool focused = ImGui::IsItemActive() || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible);
     const bool hovered = ImGui::IsItemHovered() || (ImGui::IsWindowHovered() && mouseIn(box.p0(), box.p1()));
+    if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
     const float hovT = motion::hoverFactor(detail::salt(id, 5), hovered && !focused);
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(5);

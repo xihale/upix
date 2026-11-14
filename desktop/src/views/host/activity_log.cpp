@@ -222,7 +222,7 @@ void drawActivityLog(ImDrawList* dl, const upix::ui::flex::Layout& fx, const Log
     }
     dl->PopClipRect();
 
-    ctl::scrollThumb(dl, bodyR.p0(), bodyR.p1(), s.scrollUsed, totalLogH);
+    ctl::scrollThumb(dl, ImGui::GetID("host.log_thumb"), bodyR.p0(), bodyR.p1(), gLogScroll, gLogScrollTarget, totalLogH);
 
     const ImGuiIO& io = ImGui::GetIO();
     if (!modal && !ui.showIpPicker && ctl::mouseIn(bodyR.p0(), bodyR.p1()) && io.MouseWheel != 0.0f &&

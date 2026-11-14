@@ -269,12 +269,15 @@ inline void drawIcon(ImDrawList* dl, const char* kind, ImVec2 center, float size
         dl->AddTriangleFilled(p1[0], p1[1], p1[2], col);
         dl->AddTriangleFilled(p2[0], p2[1], p2[2], col);
     } else if (std::strcmp(kind, "sun") == 0) {
+        // Lucide "sun" exact geometry: circle r=4, eight rays r=8→r=10 at 45°
+        // steps (M12 2v2 / m4.93 4.93 1.41 1.41 …). Inner ends keep a clear gap
+        // from the ring so the glyph reads as a sun, not a dot cluster, at 16px.
         constexpr float kPi = 3.14159265358979323846f;
         dl->AddCircle(pt(12, 12), 4.0f * unit, col, 24, stroke);
         for (int i = 0; i < 8; ++i) {
             const float a = static_cast<float>(i) * (kPi * 0.25f);
-            const ImVec2 p0(center.x + std::cos(a) * 7.0f * unit, center.y + std::sin(a) * 7.0f * unit);
-            const ImVec2 p1(center.x + std::cos(a) * 9.5f * unit, center.y + std::sin(a) * 9.5f * unit);
+            const ImVec2 p0(center.x + std::cos(a) * 8.0f * unit, center.y + std::sin(a) * 8.0f * unit);
+            const ImVec2 p1(center.x + std::cos(a) * 10.0f * unit, center.y + std::sin(a) * 10.0f * unit);
             dl->AddLine(p0, p1, col, stroke);
         }
     } else if (std::strcmp(kind, "contrast") == 0) {

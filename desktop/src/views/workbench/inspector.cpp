@@ -585,6 +585,10 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
                                fmtLabels, 5, fmtIdx, sansFont, fmtFontPx, true)
         : ctl::segmented(dl, ImGui::GetID("##fmt"), fmtSegR.p0(), fmtSegR.size(),
                          fmtLabels, 5, fmtIdx, sansFont, fmtFontPx, false, true);
+    if (snap.overwrite_original) {
+        ctl::tooltip(dl, ImGui::GetID("fmt_locked_tip"), fmtSegR.p0(), fmtSegR.p1(),
+                     tr(Key::InspectorFmtLockedTip), sansFont, ctl::mouseIn(fmtSegR.p0(), fmtSegR.p1()), false);
+    }
     if (fmtChanged && !snap.overwrite_original) {
         app.setFormat(fmtVals[fmtIdx]);
     }
@@ -742,7 +746,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         }
     }
 
-    ctl::scrollThumb(dl, scrollViewport.p0(), scrollViewport.p1(), state.scroll, contentH);
+    ctl::scrollThumb(dl, ImGui::GetID("wb.insp_thumb"), scrollViewport.p0(), scrollViewport.p1(), state.scroll, state.scrollTarget, contentH);
     dl->PopClipRect();
 
     if (mouseOutsideScroll && !modal) {

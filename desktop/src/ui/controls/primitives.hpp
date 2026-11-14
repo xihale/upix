@@ -281,6 +281,17 @@ inline constexpr float SEG_WASH = 0.06f;      // segmented (§2.2)
 inline constexpr float SNAP_FRAC = 0.022f;    // quality slider magnet
 } // namespace geom
 
+// True while an ImGui popup layer is up (ui-layer dropdown menus open on
+// ImGui popup windows). Content in the windows underneath goes inert so the
+// open menu behaves as a layer instead of compositing with the page: no hover
+// washes, no wheel scrolling, no click-through — including the click that
+// dismisses the menu. Hits drawn inside the popup itself opt back in via
+// detail::hit's allowWhileMenuOpen.
+inline bool menuLayerActive() {
+    return ImGui::GetCurrentContext() != nullptr &&
+           ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
+}
+
 namespace detail {
 
 inline ImU32 withAlpha(ImU32 c, float a) {
@@ -341,7 +352,9 @@ struct Hit {
 
 // Item-sized hit target so keyboard focus, hand cursor and click-release
 // match ImGui buttons. `id` is mixed into the item id.
-inline Hit hit(ImGuiID id, ImVec2 p0, ImVec2 p1, bool enabled) {
+inline Hit hit(ImGuiID id, ImVec2 p0, ImVec2 p1, bool enabled,
+               bool allowWhileMenuOpen = false) {
+    if (!allowWhileMenuOpen && menuLayerActive()) return Hit{};
     Hit h;
     const ImVec2 sz(std::max(0.0f, p1.x - p0.x), std::max(0.0f, p1.y - p0.y));
     ImGui::SetCursorScreenPos(p0);

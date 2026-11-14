@@ -75,6 +75,34 @@ inline void eyebrowHeader(ImDrawList* dl, ImFont* monoFont, ImVec2 pos, const ch
     eyebrowHeader(dl, monoFont, pos, 0.0f, label, nullptr, labelCol, 0);
 }
 
+// Catalog family-group header chip: very light accent-blue fill (accentSoft),
+// label + inline member count — the count sits right after the name instead of
+// pushed to the row's right edge like eyebrowHeader. Fixed 20px height,
+// hugging content; returns the drawn width.
+inline float familyGroupChip(ImDrawList* dl, ImFont* font, ImVec2 pos, const char* label,
+                             const char* count) {
+    const auto& t = geist::tokens();
+    const char* safeLabel = label ? label : "";
+    const bool hasCount = count && count[0] != '\0';
+    pos = snapPt(pos);
+    const ImVec2 lsz = calcText(font, geist::type::BODY_SMALL, safeLabel);
+    const ImVec2 csz = hasCount ? calcText(font, geist::type::BODY_SMALL, count) : ImVec2(0.0f, 0.0f);
+    const float padX = 8.0f;
+    const float gap = 6.0f;
+    const float h = 20.0f;
+    const float w = std::ceil(padX * 2.0f + lsz.x + (hasCount ? gap + csz.x : 0.0f));
+    if (dl) {
+        dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), t.accentSoft, geist::radius::SM);
+        drawTextCenteredY(dl, font, geist::type::BODY_SMALL, pos.x + padX, pos.y, pos.y + h,
+                          t.accent, safeLabel);
+        if (hasCount) {
+            drawTextCenteredY(dl, font, geist::type::BODY_SMALL, pos.x + padX + lsz.x + gap,
+                              pos.y, pos.y + h, withAlpha(t.accent, 0.72f), count);
+        }
+    }
+    return w;
+}
+
 // 12px section label, muted ink (optionally rendered as Web mono uppercase eyebrow).
 inline void sectionHeader(ImDrawList* dl, ImFont* font, ImVec2 pos, const char* label,
                           bool eyebrow = false, float width = 0.0f,

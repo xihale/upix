@@ -123,7 +123,11 @@ std::vector<ModelFamily> buildGroups(const std::vector<ModelItem>& list, bool re
     }
     std::vector<ModelFamily> out;
     std::vector<ModelItem> orphans;
-    for (const auto& g : upix::groups(names)) {
+    // Rule 4 (model_families.hpp): recommended-first / fewest-members ordering.
+    for (const auto& g : upix::groups(names, [&](const std::string& n) {
+             const auto found = byName.find(n);
+             return found != byName.end() && found->second.recommended;
+         })) {
         std::vector<ModelItem> items;
         for (const auto& it : g.items) {
             auto found = byName.find(it.name);

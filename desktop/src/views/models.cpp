@@ -428,8 +428,9 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
                                                   [](unsigned char c) { return c < 0x80; });
             ImFont* groupHeadFont = isAsciiGroup ? mono : sansMed;
             const flex::Rect headR = pageFx.rect(gs.head);
-            ctl::eyebrowHeader(cdl, groupHeadFont, headR.p0(), headR.w,
-                               g.title.c_str(), cnt.c_str(), t.mute, t.mute, geist::type::BODY_SMALL);
+            ctl::familyGroupChip(cdl, groupHeadFont,
+                                 ImVec2(headR.x, headR.y + std::max(0.0f, (headR.h - 20.0f) * 0.5f)),
+                                 g.title.c_str(), cnt.c_str());
 
             for (size_t ri = 0; ri < g.items.size(); ++ri) {
                 drawModelRow(cdl, sans, sansMed, mono, pageFx.rect(gs.rows[ri]), rowOutset,
@@ -440,7 +441,7 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     cdl->PopClipRect();
 
-    ctl::scrollThumb(cdl, ImVec2(paneX, paneY), ImVec2(paneX + paneW, paneY + paneH), gScroll, gContentH);
+    ctl::scrollThumb(cdl, ImGui::GetID("models.thumb"), ImVec2(paneX, paneY), ImVec2(paneX + paneW, paneY + paneH), gScroll, gScrollTarget, gContentH);
 
     ImGui::EndChild();
     ImGui::PopStyleVar(1);

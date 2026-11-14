@@ -151,6 +151,7 @@ enum class Key {
     InspectorFollowOrigDir,
     InspectorOverwriteInPlace,
     InspectorOverwriteOrig,
+    InspectorFmtLockedTip,
     InspectorBackupOrig,
     InspectorCtaCancel,
     InspectorCtaAddImageFirst,

@@ -180,7 +180,11 @@ inline std::vector<MergedModelGroup> buildUnifiedFilteredGroups(const upix::gui:
 
     std::vector<MergedModelGroup> result;
     std::vector<upix::gui::ModelItem> orphans;
-    for (const auto& fg : upix::groups(candidateNames)) {
+    // Rule 4 (model_families.hpp): recommended-first / fewest-members ordering.
+    for (const auto& fg : upix::groups(candidateNames, [&](const std::string& n) {
+             const auto it = byName.find(n);
+             return it != byName.end() && it->second.recommended;
+         })) {
         std::vector<upix::gui::ModelItem> items;
         items.reserve(fg.items.size());
         for (const auto& fit : fg.items) {

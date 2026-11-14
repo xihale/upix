@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 
 namespace upix::ui::ctl {
 
@@ -435,7 +436,11 @@ inline CardRowResult cardRow(ImDrawList* dl, ImGuiID id, ImVec2 p0, float width,
 }
 
 // Subtle 3px inset scrollbar thumb (6px vertical margin, min 28px tall, 1.5px radius).
-inline void scrollThumb(ImDrawList* dl, ImVec2 paneMin, ImVec2 paneMax, float scroll, float contentH) {
+// Interactive: drag the thumb, or click the track to jump. Writes both `scroll`
+// (current) and `scrollTarget` (easing goal) so smooth-scroll views do not snap
+// back. Wheel handling stays with the caller.
+inline void scrollThumb(ImDrawList* dl, ImGuiID id, ImVec2 paneMin, ImVec2 paneMax,
+                        float& scroll, float& scrollTarget, float contentH) {
     if (!dl) return;
     const float paneH = paneMax.y - paneMin.y;
     if (contentH <= paneH + 2.0f || paneH <= 24.0f) return;
@@ -445,18 +450,46 @@ inline void scrollThumb(ImDrawList* dl, ImVec2 paneMin, ImVec2 paneMax, float sc
     const float trackH = trackY1 - trackY0;
     if (trackH <= 4.0f) return;
 
-    const float thumbH = std::min(trackH, std::max(28.0f, trackH * (paneH / contentH)));
     const float maxScroll = std::max(0.0f, contentH - paneH);
-    const float frac = (maxScroll > 0.0f) ? std::clamp(scroll / maxScroll, 0.0f, 1.0f) : 0.0f;
-    const float thumbY = trackY0 + frac * (trackH - thumbH);
+    scroll = std::clamp(scroll, 0.0f, maxScroll);
+    scrollTarget = std::clamp(scrollTarget, 0.0f, maxScroll);
+    const float thumbH = std::min(trackH, std::max(28.0f, trackH * (paneH / contentH)));
+    const float span = trackH - thumbH;
 
+    // 12px-wide grab strip along the track (thumb + padding) so the small
+    // thumb is easy to hit; inert while a menu layer owns the pointer.
+    const ImVec2 strip0(paneMax.x - 12.0f, trackY0);
+    const ImVec2 strip1(paneMax.x, trackY1);
+    const bool trackHover = !menuLayerActive() && mouseIn(strip0, strip1);
+    bool dragging = false;
+    if (!menuLayerActive()) {
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), "##sb%08x", static_cast<unsigned>(id));
+        ImGui::SetCursorScreenPos(strip0);
+        ImGui::InvisibleButton(buf, ImVec2(strip1.x - strip0.x, strip1.y - strip0.y));
+        static std::unordered_map<ImGuiID, float> grabOffsets;
+        const float restFrac = (maxScroll > 0.0f) ? std::clamp(scroll / maxScroll, 0.0f, 1.0f) : 0.0f;
+        if (ImGui::IsItemActivated()) {
+            float off = ImGui::GetIO().MousePos.y - (trackY0 + restFrac * span);
+            if (off < 0.0f || off > thumbH) off = thumbH * 0.5f;  // off-thumb click: center thumb under pointer
+            grabOffsets[id] = off;
+        }
+        dragging = ImGui::IsItemActive();
+        if (dragging) {
+            const float off = grabOffsets.count(id) ? grabOffsets[id] : thumbH * 0.5f;
+            const float f = (span > 0.0f)
+                ? std::clamp((ImGui::GetIO().MousePos.y - off - trackY0) / span, 0.0f, 1.0f)
+                : 0.0f;
+            scroll = scrollTarget = f * maxScroll;
+        }
+    }
+
+    const float frac = (maxScroll > 0.0f) ? std::clamp(scroll / maxScroll, 0.0f, 1.0f) : 0.0f;
+    const float thumbY = trackY0 + frac * span;
     const float x0 = paneMax.x - 7.0f;
     const float x1 = paneMax.x - 4.0f;
-    const bool trackHover = ImGui::GetCurrentContext()
-        ? mouseIn(ImVec2(paneMax.x - 12.0f, trackY0), ImVec2(paneMax.x, trackY1))
-        : false;
     const auto& t = geist::tokens();
-    const ImU32 col = upix::ui::withAlpha(trackHover ? t.mute : t.outlineStrong, 0.85f);
+    const ImU32 col = upix::ui::withAlpha((trackHover || dragging) ? t.mute : t.outlineStrong, 0.85f);
     dl->AddRectFilled(snapPt(x0, thumbY), snapPt(x1, thumbY + thumbH), col, 1.5f);
 }
 

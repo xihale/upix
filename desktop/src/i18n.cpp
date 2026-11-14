@@ -163,6 +163,7 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::InspectorFollowOrigDir, "Follow original", "跟随原图"},
     {Key::InspectorOverwriteInPlace, "Overwrite in place", "原位覆盖"},
     {Key::InspectorOverwriteOrig, "Overwrite original", "覆盖原图"},
+    {Key::InspectorFmtLockedTip, "Output keeps the source format while overwriting the original", "覆盖原图时输出保持原图格式"},
     {Key::InspectorBackupOrig, "Backup original (upix_orig/)", "备份原图 (upix_orig/)"},
     {Key::InspectorCtaCancel, "Cancel", "取消超分"},
     {Key::InspectorCtaAddImageFirst, "Add images first", "请先添加图像"},

@@ -82,8 +82,8 @@ void renderRemotePage(ImDrawList* dl, ImVec2 winSize, UiViewState& ui,
     gPageScroll = std::clamp(motion::smoothScroll(ImGui::GetID("host.page_scroll"), gPageScrollTarget),
                              0.0f, maxPageScroll);
 
-    ctl::scrollThumb(dl, ImVec2(paneX, paneY), ImVec2(paneX + paneW, paneY + paneH),
-                     pageScrollUsed, gPageContentH);
+    ctl::scrollThumb(dl, ImGui::GetID("host.page_thumb"), ImVec2(paneX, paneY), ImVec2(paneX + paneW, paneY + paneH),
+                     gPageScroll, gPageScrollTarget, gPageContentH);
 
     if (ipTrigDrawn && ui.showIpPicker && !modal) {
         host_detail::drawIpMenuPopup(ui, app, snap, ipTrig0, ipTrig1, winSize);

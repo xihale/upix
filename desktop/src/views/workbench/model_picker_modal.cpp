@@ -190,6 +190,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
             ImGui::SetKeyboardFocusHere();
         }
         ImGui::InputTextWithHint("##pk_q", tr(Key::ModelsSearchHint), state.search, sizeof(state.search));
+        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
         ImGui::PopStyleVar(2);
         ImGui::PopStyleColor(5);
         if (sansFont) ImGui::PopFont();
@@ -232,7 +233,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
             const bool cjkHdr = ctl::hasNonAsciiUtf8(g.label.c_str());
             ImFont* hdrFont = cjkHdr ? mediumFont : monoFont;
             const float hdrFs = cjkHdr ? geist::type::BODY_SMALL : geist::type::EYEBROW;
-            const float hdrBoxH = std::max(hdrFs, calcText(hdrFont, hdrFs, g.label.c_str()).y);
+            const float hdrBoxH = std::max({hdrFs, calcText(hdrFont, hdrFs, g.label.c_str()).y, 20.0f});
 
             auto gCol = listCol.col({.gap = 0.0f});
             auto hdrRow = gCol.row({
@@ -336,7 +337,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                 formatInto(cntStr, "{}", g.items.size());
                 const bool cjkHdr = ctl::hasNonAsciiUtf8(g.label.c_str());
                 ImFont* hdrFont = cjkHdr ? mediumFont : monoFont;
-                ctl::eyebrowHeader(mdl, hdrFont, hdrR.p0(), hdrR.w, g.label.c_str(), cntStr);
+                ctl::familyGroupChip(mdl, hdrFont, hdrR.p0(), g.label.c_str(), cntStr);
             }
 
             for (size_t mi = 0; mi < g.items.size(); ++mi, ++flatIdx) {
@@ -551,7 +552,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     }
     mdl->PopClipRect();
 
-    ctl::scrollThumb(mdl, listR.p0(), listR.p1(), state.scroll, listContentH);
+    ctl::scrollThumb(mdl, ImGui::GetID("wb.picker_thumb"), listR.p0(), listR.p1(), state.scroll, state.scrollTarget, listContentH);
 
     // ── Bottom footer (t.panelBg, 1px t.outline top border, inset from outer border) ──
     mdl->AddRectFilled(
@@ -566,11 +567,17 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
         ui.activeTab = 1;
     }
 
-    // Outer 1px frame drawn last so scrolled content and footer never clip the border.
-    mdl->AddRect(dlgRect.p0(), dlgRect.p1(), t.outline, geist::radius::LG, 0, frameInset);
+    // Outer 1px frame drawn last so scrolled content and footer never clip the
+    // border. The stroke path is inset by the hairline width (ImGui centers
+    // strokes on the path), so the outer half-pixel never pokes past the
+    // dialog's rounded silhouette onto the scrim — matching the footer inset.
+    mdl->AddRect(snapPt(dlgRect.x + frameInset, dlgRect.y + frameInset),
+                 snapPt(dlgRect.right() - frameInset, dlgRect.bottom() - frameInset),
+                 t.outline, std::max(0.0f, geist::radius::LG - frameInset), 0, frameInset);
 
-    // Scrim click closes modal
-    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ctl::mouseIn(dlgRect.p0(), dlgRect.p1())) {
+    // Scrim click or Esc closes modal (the close button advertises "Close (Esc)")
+    if ((ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ctl::mouseIn(dlgRect.p0(), dlgRect.p1())) ||
+        ImGui::IsKeyPressed(ImGuiKey_Escape)) {
         ui.showModelPicker = false;
     }
 

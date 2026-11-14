@@ -40,12 +40,12 @@ float gContentH = 0.0f;
 
 ImU32 settingsPageBg() {
     using namespace upix::ui;
-    return geist::mode() == geist::Mode::Dark ? hex(0x121214) : geist::tokens().bg;
+    return geist::tokens().bg;
 }
 
 ImU32 settingsCardBg() {
     using namespace upix::ui;
-    return geist::mode() == geist::Mode::Dark ? hex(0x1C1C1F) : geist::tokens().surface;
+    return geist::tokens().surface;
 }
 
 ImFont* subFontFor(const UiViewState& ui, ImFont* fallback) {
@@ -134,7 +134,7 @@ SectionSlots addSection(upix::ui::flex::Container& page, ImFont* headFont, const
 void drawSectionCard(ImDrawList* dl, const SectionSlots& sec) {
     using namespace upix::ui;
     const flex::Rect r = sec.card.rect();
-    const ImU32 border = geist::mode() == geist::Mode::Dark ? 0 : geist::tokens().outline;
+    const ImU32 border = geist::tokens().outline;
     ctl::flatSection(dl, r.p0(), r.p1(), geist::radius::LG, settingsCardBg(), border);
 }
 
@@ -637,7 +637,7 @@ void renderSettingsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     const bool overPage = !modal && io.MousePos.x >= paneX && io.MousePos.x < winSize.x &&
                           io.MousePos.y >= paneY && io.MousePos.y < winSize.y;
     const float prevMaxScroll = std::max(0.0f, gContentH - paneH);
-    if (overPage && io.MouseWheel != 0.0f) {
+    if (overPage && !ctl::menuLayerActive() && io.MouseWheel != 0.0f) {
         gScrollTarget -= io.MouseWheel * 48.0f;
     }
     gScrollTarget = std::clamp(gScrollTarget, 0.0f, prevMaxScroll);
@@ -656,7 +656,7 @@ void renderSettingsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     const flex::Rect pageRect = fx.solveWidth(ImVec2(colX, paneY + kPagePad - gScroll), colW);
     gContentH = pageRect.h + kPagePad * 2.0f;
-    const ScrollCtx sc{paneY, paneH, std::max(0.0f, gContentH - paneH), !modal};
+    const ScrollCtx sc{paneY, paneH, std::max(0.0f, gContentH - paneH), !modal && !ctl::menuLayerActive()};
 
     cdl->PushClipRect(ImVec2(paneX, paneY), winSize, true);
 
@@ -667,7 +667,7 @@ void renderSettingsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     cdl->PopClipRect();
 
-    ctl::scrollThumb(cdl, ImVec2(paneX, paneY), ImVec2(paneX + paneW, paneY + paneH), gScroll, gContentH);
+    ctl::scrollThumb(cdl, ImGui::GetID("settings.thumb"), ImVec2(paneX, paneY), ImVec2(paneX + paneW, paneY + paneH), gScroll, gScrollTarget, gContentH);
 
     ImGui::EndChild();
     ImGui::PopStyleVar(1);

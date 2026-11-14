@@ -179,6 +179,7 @@ bool portInputField(ImDrawList* dl, ImGuiID id, ImVec2 a, ImVec2 b, int port, bo
                           runningLocked ? t.mute : t.ink, portStr.c_str());
         if (runningLocked) {
             const bool hov = ctl::mouseIn(a, b);
+            if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_NotAllowed);
             ctl::tooltip(dl, ctl::detail::salt(id, 4), a, b,
                          upix::i18n::tr(upix::i18n::Key::HostPortLockedTip), sans, hov, false);
         }
@@ -241,6 +242,9 @@ bool portInputField(ImDrawList* dl, ImGuiID id, ImVec2 a, ImVec2 b, int port, bo
 
     const bool portHovered = !focused && (ctl::mouseIn(a, b) || itemHovered);
     const float hovT = motion::hoverFactor(ctl::detail::salt(id, 3), portHovered);
+    // Text-input (I-beam) mouse cursor: ImGui core never requests it over
+    // InputText, so opt in whenever the mouse is anywhere on the field.
+    if (ctl::mouseIn(a, b) || itemHovered) ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
 
     if (focused) {
         ctl::detail::inputFocusHalo(dl, a, b, geist::radius::MD, true);
