@@ -50,6 +50,7 @@ import io.upix.ui.components.UpixTopAppBar
 import io.upix.ui.components.FingerprintConfirmDialog
 import io.upix.ui.scanner.QRScannerScreen
 import io.upix.ui.theme.LocalScreenMargin
+import io.upix.ui.theme.LogMonoStyle
 import io.upix.ui.theme.MaxContentWidth
 import io.upix.ui.theme.Spacing
 import io.upix.ui.theme.ValueMono
@@ -248,7 +249,7 @@ private fun EndpointDetails(endpoint: RemoteEndpoint) {
         SelectionContainer {
             Text(
                 text = stringResource(R.string.connection_fingerprint, fp),
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = ValueMono.fontFamily),
+                style = LogMonoStyle,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

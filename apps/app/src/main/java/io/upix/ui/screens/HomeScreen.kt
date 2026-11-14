@@ -1,6 +1,7 @@
 package io.upix.ui.screens
 
 import android.widget.Toast
+import androidx.activity.compose.ReportDrawn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -51,7 +52,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.upix.R
@@ -182,6 +185,7 @@ fun HomeScreen(
     val snackbarPcUnreachableLocalMessage = stringResource(R.string.home_snackbar_pc_unreachable_local)
 
     val selectedInputs = state.selectedInputSources
+    ReportDrawn()
     val corruptedSources = state.corruptedInputSources
     val queueItems = processingUiState.queueItems
     // 倍率针对当前模型：只列出同系列（名称去掉 -xN 后缀）的倍率；
@@ -213,11 +217,6 @@ fun HomeScreen(
     var previewSource by rememberSaveable { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val openOutputFailedMessage = stringResource(R.string.queue_open_output_failed)
-    // 新版 BottomSheet API：skipPartiallyExpanded=true 等价于启用集不含 PartiallyExpanded。
-    val queueSheetState = rememberBottomSheetState(
-        initialValue = SheetValue.Hidden,
-        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
-    )
 
     val snackbarHostState = remember { SnackbarHostState() }
     val prevConnectionState = remember { mutableStateOf(connectionState) }
@@ -285,6 +284,7 @@ fun HomeScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .widthIn(max = MaxContentWidth)
+                    .testTag("home_scroll")
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = LocalScreenMargin.current)
                     .padding(top = Spacing.md, bottom = BottomDockClearance),
@@ -410,7 +410,8 @@ fun HomeScreen(
                 enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
             ),
             shape = MaterialTheme.shapes.extraLarge,
-            containerColor = MaterialTheme.colorScheme.surface
+            containerColor = MaterialTheme.colorScheme.surface,
+            scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
         ) {
             Text(
                 text = stringResource(R.string.home_select_output_format_sheet_title),
@@ -439,6 +440,11 @@ fun HomeScreen(
     }
 
     if (queueSheetVisible) {
+        // 新版 BottomSheet API：skipPartiallyExpanded=true 等价于启用集不含 PartiallyExpanded。
+        val queueSheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
+        )
         ModalBottomSheet(
             sheetState = queueSheetState,
             shape = MaterialTheme.shapes.extraLarge,
@@ -482,9 +488,12 @@ fun HomeScreen(
     }
 
     if (showRemoteModelsSheet) {
+        val installedModelNames = remember(state.models) {
+            state.models.mapTo(HashSet(state.models.size)) { it.name }
+        }
         RemoteModelsSheet(
             remoteModels = remoteUiState.remoteModels,
-            installedModelNames = state.models.map { it.name }.toSet(),
+            installedModelNames = installedModelNames,
             downloads = remoteUiState.downloads,
             isLoading = remoteUiState.isLoadingRemote,
             errorMessage = remoteUiState.remoteError,
@@ -558,7 +567,9 @@ private fun HomeConnectionStatus(
     )
 
     Row(
-        modifier = Modifier.padding(end = Spacing.md),
+        modifier = Modifier
+            .padding(end = Spacing.md)
+            .semantics(mergeDescendants = true) {},
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
     ) {

@@ -57,16 +57,21 @@ class ProcessingCheckpointRepository(
     // 可注入 IO 调度器（单测注入 TestDispatcher）
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ProcessingCheckpointStore {
-    private val checkpointFile = AtomicSnapshotFile(File(context.filesDir, CHECKPOINT_FILE_NAME))
+    private val appContext = context.applicationContext
+    private val checkpointFile by lazy {
+        AtomicSnapshotFile(File(appContext.filesDir, CHECKPOINT_FILE_NAME))
+    }
     private val persistenceLock = Any()
     private val _checkpoint = MutableStateFlow<ProcessingCheckpoint?>(null)
     override val checkpoint: StateFlow<ProcessingCheckpoint?> = _checkpoint.asStateFlow()
 
     // Tolerant config: unknown/missing keys decode to defaults so older cache
     // files stay readable; nullables are omitted on write like the old format.
-    private val json = Json {
-        ignoreUnknownKeys = true
-        explicitNulls = false
+    private val json by lazy {
+        Json {
+            ignoreUnknownKeys = true
+            explicitNulls = false
+        }
     }
 
     override suspend fun persistCheckpoint(checkpoint: ProcessingCheckpoint) {

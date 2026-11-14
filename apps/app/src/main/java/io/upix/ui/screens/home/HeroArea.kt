@@ -31,7 +31,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.offset
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -73,6 +72,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -191,6 +191,30 @@ private class SlashSideShape(private val isLeft: Boolean) : Shape {
     }
 }
 
+/** 左侧梯形重心（W/4, H/2）对齐，避免 BoxWithConstraints 子组合。 */
+private object LeftZoneAlignment : Alignment {
+    override fun align(
+        size: IntSize,
+        space: IntSize,
+        layoutDirection: LayoutDirection
+    ): IntOffset = IntOffset(
+        x = space.width / 4 - size.width / 2,
+        y = (space.height - size.height) / 2
+    )
+}
+
+/** 右侧梯形重心（3W/4, H/2）对齐，避免 BoxWithConstraints 子组合。 */
+private object RightZoneAlignment : Alignment {
+    override fun align(
+        size: IntSize,
+        space: IntSize,
+        layoutDirection: LayoutDirection
+    ): IntOffset = IntOffset(
+        x = (space.width * 3) / 4 - size.width / 2,
+        y = (space.height - size.height) / 2
+    )
+}
+
 /**
  * 空态：一条 "/" 细线安静地分割舞台（端点位于上下边框 1/e 处），
  * 左侧=图片、右侧=文件夹，点按对应区域触发相应选择。
@@ -200,25 +224,30 @@ private fun EmptyStage(
     onAddImage: () -> Unit,
     onAddFolder: () -> Unit
 ) {
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        // 两侧梯形重心在 (W/4, H/2) 与 (3W/4, H/2)：相对中心各偏移 W/4。
-        val dx = maxWidth / 4
-
+    Box(modifier = Modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .clip(ImageZoneShape)
                 .clickable(role = Role.Button, onClick = onAddImage),
-            contentAlignment = Alignment.Center
+            contentAlignment = LeftZoneAlignment
         ) {
-            Icon(
-                imageVector = Icons.Outlined.AddPhotoAlternate,
-                contentDescription = stringResource(R.string.hero_add_image_cd),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier
-                    .offset(x = -dx)
-                    .size(40.dp)
-            )
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.AddPhotoAlternate,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(36.dp)
+                )
+                Text(
+                    text = stringResource(R.string.hero_add_image_cd),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
 
         Box(
@@ -226,16 +255,24 @@ private fun EmptyStage(
                 .fillMaxSize()
                 .clip(FolderZoneShape)
                 .clickable(role = Role.Button, onClick = onAddFolder),
-            contentAlignment = Alignment.Center
+            contentAlignment = RightZoneAlignment
         ) {
-            Icon(
-                imageVector = Icons.Outlined.CreateNewFolder,
-                contentDescription = stringResource(R.string.hero_add_folder_cd),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier
-                    .offset(x = dx)
-                    .size(40.dp)
-            )
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.CreateNewFolder,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(36.dp)
+                )
+                Text(
+                    text = stringResource(R.string.hero_add_folder_cd),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
 
         val lineColor = MaterialTheme.colorScheme.outlineVariant
@@ -552,7 +589,8 @@ internal fun PreviewBottomSheet(
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
         ),
         shape = MaterialTheme.shapes.extraLarge,
-        containerColor = MaterialTheme.colorScheme.surface
+        containerColor = MaterialTheme.colorScheme.surface,
+        scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
     ) {
         // 照片查看器：图片铺满 sheet 宽，视口高度封顶；双指缩放（1-6x）+
         // 拖动平移 + 双击切换放大。长图（高 > 视口）在 1x 即可上下滑动查看。

@@ -54,16 +54,21 @@ class ProcessingQueueRepository(
     // 可注入 IO 调度器（与 ProcessingCheckpointRepository 同一模式，单测可注入 TestDispatcher）
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ProcessingQueueStore {
-    private val queueFile = AtomicSnapshotFile(File(context.filesDir, QUEUE_FILE_NAME))
+    private val appContext = context.applicationContext
+    private val queueFile by lazy {
+        AtomicSnapshotFile(File(appContext.filesDir, QUEUE_FILE_NAME))
+    }
     private val persistenceLock = Any()
     private val _queue = MutableStateFlow(ProcessingQueueSnapshot())
     override val queue: StateFlow<ProcessingQueueSnapshot> = _queue.asStateFlow()
 
     // Tolerant config: unknown/missing keys decode to defaults so older cache
     // files stay readable; nullables are omitted on write like the old format.
-    private val json = Json {
-        ignoreUnknownKeys = true
-        explicitNulls = false
+    private val json by lazy {
+        Json {
+            ignoreUnknownKeys = true
+            explicitNulls = false
+        }
     }
 
     override suspend fun persistQueue(snapshot: ProcessingQueueSnapshot) {

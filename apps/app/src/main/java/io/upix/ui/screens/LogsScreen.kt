@@ -20,6 +20,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -45,7 +46,6 @@ import io.upix.data.model.LogLevel
 import io.upix.ui.components.LogViewer
 import io.upix.ui.theme.LocalScreenMargin
 import io.upix.ui.theme.Spacing
-import io.upix.ui.theme.ValueMono
 
 /**
  * 日志屏：单列三段式——搜索框、筛选/工具行、日志面板。
@@ -144,36 +144,43 @@ fun LogsScreen(
                         selected = selectedLevel == level,
                         onClick = { selectedLevelOrdinal = level.ordinal },
                         label = {
-                            Text(
-                                text = stringResource(levelDisplayName(level)),
-                                style = ValueMono
-                            )
+                            Text(text = stringResource(levelDisplayName(level)))
                         }
                     )
                 }
             }
 
-            IconButton(onClick = {
-                val text = filteredLogs.joinToString(separator = "\n") { entry ->
-                    "${entry.level} [${entry.tag}] ${entry.message}"
-                }
-                clipboard.setText(AnnotatedString(text))
-                Toast.makeText(context, copiedCountMessage, Toast.LENGTH_SHORT).show()
-            }) {
+            IconButton(
+                onClick = {
+                    val text = filteredLogs.joinToString(separator = "\n") { entry ->
+                        "${entry.level} [${entry.tag}] ${entry.message}"
+                    }
+                    clipboard.setText(AnnotatedString(text))
+                    Toast.makeText(context, copiedCountMessage, Toast.LENGTH_SHORT).show()
+                },
+                enabled = filteredLogs.isNotEmpty(),
+                colors = IconButtonDefaults.iconButtonColors(
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            ) {
                 Icon(
                     imageVector = Icons.Outlined.ContentCopy,
                     contentDescription = stringResource(R.string.logs_copy),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(20.dp)
                 )
             }
 
             // 清空为破坏性动作：确认弹窗兜底（§9.3）。
-            IconButton(onClick = { showClearConfirm = true }) {
+            IconButton(
+                onClick = { showClearConfirm = true },
+                enabled = logs.isNotEmpty(),
+                colors = IconButtonDefaults.iconButtonColors(
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            ) {
                 Icon(
                     imageVector = Icons.Outlined.DeleteSweep,
                     contentDescription = stringResource(R.string.logs_clear),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(20.dp)
                 )
             }
@@ -186,7 +193,10 @@ fun LogsScreen(
         ) {
             LogViewer(
                 logs = filteredLogs,
-                modifier = Modifier.padding(Spacing.md)
+                modifier = Modifier.padding(Spacing.md),
+                emptyText = stringResource(
+                    if (logs.isNotEmpty()) R.string.logs_no_matching_results else R.string.logs_empty
+                )
             )
         }
     }

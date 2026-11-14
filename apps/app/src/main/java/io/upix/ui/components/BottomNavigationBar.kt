@@ -6,6 +6,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.navigation.NavController
 import io.upix.ui.navigation.AppScreen
@@ -24,6 +26,7 @@ fun BottomNavigationBar(navController: NavController) {
             val title = stringResource(screen.titleRes)
 
             NavigationBarItem(
+                modifier = Modifier.testTag("nav_${screen.route}"),
                 // label 已朗读，图标不带 contentDescription，避免 TalkBack 双报。
                 icon = {
                     Icon(

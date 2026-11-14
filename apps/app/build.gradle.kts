@@ -97,6 +97,16 @@ android {
         debug {
             isDebuggable = true
         }
+        create("benchmark") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+            isDebuggable = false
+            if (findProperty("upix.nonMinifiedBenchmark")?.toString()?.toBoolean() == true) {
+                isMinifyEnabled = false
+                isShrinkResources = false
+            }
+        }
     }
 
     compileOptions {
@@ -174,7 +184,9 @@ tasks.register<Exec>("xmakeNative") {
 // into testDebugUnitTest (and every other debug compile), which is why CI
 // could not run Kotlin unit tests without rebuilding ncnn.
 tasks.matching {
-    it.name == "mergeDebugJniLibFolders" || it.name == "mergeReleaseJniLibFolders"
+    it.name == "mergeDebugJniLibFolders" ||
+        it.name == "mergeReleaseJniLibFolders" ||
+        it.name == "mergeBenchmarkJniLibFolders"
 }.configureEach {
     dependsOn("xmakeNative")
 }
@@ -191,6 +203,7 @@ dependencies {
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.profileinstaller)
 
     // Compose BOM
     val composeBom = platform(libs.androidx.compose.bom)

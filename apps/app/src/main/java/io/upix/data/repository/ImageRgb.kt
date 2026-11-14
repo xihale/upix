@@ -87,7 +87,8 @@ internal fun decodeRgb(
         return null
     }
 
-    if (!hasSufficientHeapForRgbBuffer(width = width, rgbByteCount = rgbByteCount)) {
+    val stripRows = minOf(height, (65_536 / width).coerceIn(1, 64))
+    if (!hasSufficientHeapForRgbBuffer(width = width, stripRows = stripRows, rgbByteCount = rgbByteCount)) {
         val runtime = Runtime.getRuntime()
         val used = runtime.totalMemory() - runtime.freeMemory()
         val available = (runtime.maxMemory() - used).coerceAtLeast(0L)
@@ -108,24 +109,28 @@ internal fun decodeRgb(
         return null
     }
 
-    val rowPixels = IntArray(width)
+    val stripPixels = IntArray(width * stripRows)
     var writeIndex = 0
-    for (row in 0 until height) {
+    var row = 0
+    while (row < height) {
+        val batchRows = minOf(stripRows, height - row)
         argbBitmap.getPixels(
-            rowPixels,
+            stripPixels,
             0,
             width,
             0,
             row,
             width,
-            1
+            batchRows
         )
-        for (column in 0 until width) {
-            val pixel = rowPixels[column]
+        val pixelCount = width * batchRows
+        for (i in 0 until pixelCount) {
+            val pixel = stripPixels[i]
             rgbBytes[writeIndex++] = ((pixel shr 16) and 0xFF).toByte()
             rgbBytes[writeIndex++] = ((pixel shr 8) and 0xFF).toByte()
             rgbBytes[writeIndex++] = (pixel and 0xFF).toByte()
         }
+        row += batchRows
     }
     argbBitmap.recycle()
 
@@ -138,12 +143,13 @@ internal fun decodeRgb(
 
 private fun hasSufficientHeapForRgbBuffer(
     width: Int,
+    stripRows: Int,
     rgbByteCount: Long
 ): Boolean {
     val runtime = Runtime.getRuntime()
     val used = runtime.totalMemory() - runtime.freeMemory()
     val available = runtime.maxMemory() - used
-    val estimatedAdditionalBytes = rgbByteCount + (width.toLong() * Int.SIZE_BYTES)
+    val estimatedAdditionalBytes = rgbByteCount + (width.toLong() * stripRows.toLong() * Int.SIZE_BYTES)
     val safeBudget = (available * MAX_RGB_BUFFER_HEAP_RATIO).toLong()
     return estimatedAdditionalBytes <= safeBudget
 }
@@ -209,7 +215,7 @@ private fun decodeAvifNative(
         onError("Native AVIF decode produced invalid output: ${width}x$height, bytes=${pixels.size}")
         return null
     }
-    if (!hasSufficientHeapForRgbBuffer(width = width, rgbByteCount = rgbByteCount)) {
+    if (!hasSufficientHeapForRgbBuffer(width = width, stripRows = 0, rgbByteCount = rgbByteCount)) {
         onError("Insufficient heap for decoded AVIF: ${width}x$height")
         return null
     }

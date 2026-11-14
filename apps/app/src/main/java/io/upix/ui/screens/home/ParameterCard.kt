@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -25,8 +26,6 @@ import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.SubdirectoryArrowRight
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -42,9 +41,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -61,7 +61,7 @@ import io.upix.ui.theme.valueStyleFor
 
 /**
  * 参数卡：一张容器内聚合所有任务配置。
- * 行组件全部使用 M3 官方 [ListItem]（正确的字阶/高度/内边距），
+ * 行组件采用轻量 Row 布局（对齐字阶/高度/内边距），
  * 倍率用官方 [SingleChoiceSegmentedButtonRow] 直接切换（不再经 sheet）；
  * 开关行整行 toggleable + Switch 仅作指示（M3 官方模式）。
  */
@@ -93,11 +93,10 @@ internal fun ParameterCard(
         outputFormatFollowsOriginal = outputFormatFollowsOriginal,
         overwriteOriginal = overwriteOriginal
     )
-    val expandIconRotation by animateFloatAsState(
+    val expandIconRotation = animateFloatAsState(
         targetValue = if (advancedExpanded) 180f else 0f,
         label = "advancedExpandRotation"
     )
-    val transparent = ListItemDefaults.colors(containerColor = Color.Transparent)
 
     Surface(
         modifier = Modifier
@@ -116,7 +115,13 @@ internal fun ParameterCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .pressable(onClick = onPickModel)
+                        .testTag("param_model_row")
+                        .semantics(mergeDescendants = true) {}
+                        .pressable(
+                            role = Role.Button,
+                            onClickLabel = selectModelLabel,
+                            onClick = onPickModel
+                        )
                         .padding(horizontal = Spacing.lg, vertical = Spacing.md),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -189,7 +194,12 @@ internal fun ParameterCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .pressable(enabled = !overwriteOriginal, onClick = onSelectOutputFolder)
+                    .semantics(mergeDescendants = true) {}
+                    .pressable(
+                        enabled = !overwriteOriginal,
+                        role = Role.Button,
+                        onClick = onSelectOutputFolder
+                    )
                     .alpha(if (overwriteOriginal) LockedRowAlpha else 1f)
                     .padding(horizontal = Spacing.lg, vertical = Spacing.md),
                 verticalAlignment = Alignment.CenterVertically
@@ -220,69 +230,90 @@ internal fun ParameterCard(
                 )
             }
 
-            ListItem(
-                leadingContent = {
-                    Icon(
-                        imageVector = Icons.Outlined.Tune,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                },
-                trailingContent = {
-                    Icon(
-                        imageVector = Icons.Outlined.ExpandMore,
-                        contentDescription = stringResource(
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .testTag("param_advanced_row")
+                    .semantics(mergeDescendants = true) {}
+                    .pressable(
+                        role = Role.Button,
+                        onClickLabel = stringResource(
                             if (advancedExpanded) R.string.common_collapse else R.string.common_expand
-                        ),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .rotate(expandIconRotation)
-                    )
-                },
-                colors = transparent,
-                modifier = Modifier.pressable { advancedExpanded = !advancedExpanded }
+                        )
+                    ) { advancedExpanded = !advancedExpanded }
+                    .padding(horizontal = Spacing.lg, vertical = Spacing.sm),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(stringResource(R.string.config_advanced_title))
+                Icon(
+                    imageVector = Icons.Outlined.Tune,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = Spacing.md, end = Spacing.sm)
+                ) {
+                    Text(
+                        text = stringResource(R.string.config_advanced_title),
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Outlined.ExpandMore,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .graphicsLayer { rotationZ = expandIconRotation.value }
+                )
             }
 
             if (advancedExpanded) {
                 Column {
                     // 覆盖原图开启时输出写回原路径原格式：该行不可点击且整行降透明，
                     // 值静默切换为「跟随原图」——所见即实际行为，无需文字解释。
-                    ListItem(
-                        supportingContent = {
-                            Column {
-                                // 等宽字体无 CJK 字形：中文标签走系统字体，仅拉丁格式名用 mono。
-                                val displayLabel = if (overwriteOriginal) {
-                                    outputFormatFollowLabel
-                                } else {
-                                    outputFormatLabel
-                                }
-                                Text(
-                                    text = displayLabel,
-                                    style = if (displayLabel.any { it.code > 127 }) {
-                                        MaterialTheme.typography.titleSmall
-                                    } else {
-                                        ValueMono
-                                    },
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                        },
-                        leadingContent = {
-                            Icon(
-                                imageVector = Icons.Outlined.Image,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        },
-                        colors = transparent,
+                    // 等宽字体无 CJK 字形：中文标签走系统字体，仅拉丁格式名用 mono。
+                    val displayLabel = if (overwriteOriginal) {
+                        outputFormatFollowLabel
+                    } else {
+                        outputFormatLabel
+                    }
+                    Row(
                         modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .semantics(mergeDescendants = true) {}
                             .alpha(if (overwriteOriginal) LockedRowAlpha else 1f)
-                            .pressable(enabled = !overwriteOriginal, onClick = onPickFormat)
+                            .pressable(
+                                enabled = !overwriteOriginal,
+                                role = Role.Button,
+                                onClick = onPickFormat
+                            )
+                            .padding(horizontal = Spacing.lg, vertical = Spacing.sm),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(stringResource(R.string.config_output_format))
+                        Icon(
+                            imageVector = Icons.Outlined.Image,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(start = Spacing.md, end = Spacing.sm)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.config_output_format),
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                            Text(
+                                text = displayLabel,
+                                style = valueStyleFor(displayLabel),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
                     // 手动选了具体输出格式（非跟随原图）时与覆盖原图冲突：开关锁定为关，
                     // 整行降透明；已开启时保持可用以便关闭（兼容旧版持久化的冲突组合）。
@@ -328,19 +359,10 @@ private fun SwitchListItem(
     enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
-    ListItem(
-        leadingContent = {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        },
-        trailingContent = {
-            Switch(checked = checked, onCheckedChange = null, enabled = enabled)
-        },
-        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+    Row(
         modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
             .alpha(if (enabled) 1f else LockedRowAlpha)
             .toggleable(
                 value = checked,
@@ -348,8 +370,25 @@ private fun SwitchListItem(
                 role = Role.Switch,
                 onValueChange = onCheckedChange
             )
+            .padding(horizontal = Spacing.lg, vertical = Spacing.sm),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(text = title)
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(start = Spacing.md, end = Spacing.sm)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge
+            )
+        }
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
 

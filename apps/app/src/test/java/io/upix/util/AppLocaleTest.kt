@@ -11,6 +11,7 @@ import io.upix.data.model.classifyModelScene
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -62,11 +63,15 @@ class AppLocaleTest {
         assertEquals("Cancel", enCtx.getString(R.string.common_cancel))
         assertEquals("Follow system", enCtx.getString(R.string.settings_language_follow_system))
         assertEquals("简体中文", enCtx.getString(R.string.settings_language_zh_cn))
+        assertEquals("Connect", enCtx.getString(R.string.connection_connect_action))
+        assertEquals("No matching logs", enCtx.getString(R.string.logs_no_matching_results))
 
         val zhCnCtx = contextForTag("zh-CN")
         assertEquals("取消", zhCnCtx.getString(R.string.common_cancel))
         assertEquals("跟随系统", zhCnCtx.getString(R.string.settings_language_follow_system))
         assertEquals("English", zhCnCtx.getString(R.string.settings_language_en))
+        assertEquals("连接", zhCnCtx.getString(R.string.connection_connect_action))
+        assertEquals("无匹配日志", zhCnCtx.getString(R.string.logs_no_matching_results))
 
         val zhHansCtx = contextForTag("zh-Hans")
         assertEquals("取消", zhHansCtx.getString(R.string.common_cancel))
@@ -120,6 +125,23 @@ class AppLocaleTest {
             assertNotNull("Expected scene for $modelName", scene)
             assertEquals(expected.first, enCtx.getString(scene!!.labelRes))
             assertEquals(expected.second, zhCtx.getString(scene.labelRes))
+        }
+    }
+
+    @Test
+    fun `all string resources resolve cleanly and non-blank in English and Simplified Chinese`() {
+        val enCtx = contextForTag("en")
+        val zhCnCtx = contextForTag("zh-CN")
+        val stringFields = R.string::class.java.declaredFields.filter {
+            it.type == Int::class.javaPrimitiveType
+        }
+        assertTrue("Expected non-empty R.string fields", stringFields.isNotEmpty())
+        stringFields.forEach { field ->
+            val resId = field.getInt(null)
+            val enValue = enCtx.getString(resId)
+            val zhValue = zhCnCtx.getString(resId)
+            assertTrue("English string for ${field.name} must not be blank", enValue.isNotBlank())
+            assertTrue("Simplified Chinese string for ${field.name} must not be blank", zhValue.isNotBlank())
         }
     }
 

@@ -42,12 +42,16 @@ import java.time.format.DateTimeFormatter
 private const val CollapsedMessageLines = 2
 
 @Composable
-fun LogViewer(logs: List<LogEntry>, modifier: Modifier = Modifier) {
+fun LogViewer(
+    logs: List<LogEntry>,
+    modifier: Modifier = Modifier,
+    emptyText: String = stringResource(R.string.logs_empty)
+) {
     if (logs.isEmpty()) {
         // 空态：居中弱化提示，不渲染列表骨架。
         Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text(
-                text = stringResource(R.string.logs_empty),
+                text = emptyText,
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -71,7 +75,19 @@ fun LogViewer(logs: List<LogEntry>, modifier: Modifier = Modifier) {
         verticalArrangement = Arrangement.spacedBy(Spacing.xs)
     ) {
         items(items = logs, key = { it.id }) { logEntry ->
-            val fullText = "[${formatter.format(logEntry.timestamp)}] [${logEntry.tag}] [${logEntry.level}] ${logEntry.message}"
+            val headerText = remember(logEntry.id, formatter) {
+                "[${formatter.format(logEntry.timestamp)}] [${logEntry.tag}]"
+            }
+            val tint = levelColor(logEntry.level)
+            val bodyText = remember(logEntry.id, tint) {
+                buildAnnotatedString {
+                    // 仅级别标签着色，正文保持中性色，避免 E 级整行红底过重。
+                    withStyle(SpanStyle(color = tint)) {
+                        append("[${logEntry.level}] ")
+                    }
+                    append(logEntry.message)
+                }
+            }
             // 长条目默认折为 2 行省略，点击展开全文；避免超长 URL 类消息把列表撑乱。
             var expanded by remember(logEntry.id) { mutableStateOf(false) }
             Column(
@@ -79,7 +95,8 @@ fun LogViewer(logs: List<LogEntry>, modifier: Modifier = Modifier) {
                     .fillMaxWidth()
                     .combinedClickable(
                         onLongClick = {
-                            // 长按复制单条完整日志：触感反馈 + Toast 确认。
+                            // 长按复制单条完整日志：按需拼接字符串，避免滚动时分配复制文本。
+                            val fullText = "$headerText [${logEntry.level}] ${logEntry.message}"
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             clipboard.setText(AnnotatedString(fullText))
                             Toast.makeText(context, copiedMessage, Toast.LENGTH_SHORT).show()
@@ -93,20 +110,14 @@ fun LogViewer(logs: List<LogEntry>, modifier: Modifier = Modifier) {
                 // 会吞掉 combinedClickable，长按复制永远不触发。
                 Text(
                     // 标签行放不下时折两行，不省略（长 tag 不丢字）。
-                    text = "[${formatter.format(logEntry.timestamp)}] [${logEntry.tag}]",
+                    text = headerText,
                     style = LogMonoStyle,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = buildAnnotatedString {
-                        // 仅级别标签着色，正文保持中性色，避免 E 级整行红底过重。
-                        withStyle(SpanStyle(color = levelColor(logEntry.level))) {
-                            append("[${logEntry.level}] ")
-                        }
-                        append(logEntry.message)
-                    },
+                    text = bodyText,
                     style = LogMonoStyle,
                     maxLines = if (expanded) Int.MAX_VALUE else CollapsedMessageLines,
                     overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis

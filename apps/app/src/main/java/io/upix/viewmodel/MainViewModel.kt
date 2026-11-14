@@ -31,6 +31,7 @@ import io.upix.network.CoordinatorClient
 import io.upix.util.StringProvider
 import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -79,7 +80,9 @@ private data class MainTaskSettings(
     val backupOriginalImage: Boolean,
     val processNestedFolders: Boolean,
     val skipSrMarkedInputs: Boolean,
-    val outputImageFormat: OutputImageFormat
+    val outputImageFormat: OutputImageFormat,
+    val localAvifEncodeCapable: Boolean,
+    val modelDirectoryPath: String
 )
 
 // Observable state lives in StateFlow properties; the class itself never
@@ -94,7 +97,8 @@ class MainViewModel(
     private val coordinatorClient: CoordinatorClient,
     private val nativeImageProcessingRepository: ImageProcessingStore,
     private val appSettingsRepository: AppSettingsRepository,
-    private val modelsDirectory: () -> File
+    private val modelsDirectory: () -> File,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
     private val _selectedModelName = MutableStateFlow<String?>(null)
     private val _pcModels = MutableStateFlow<List<PcModel>>(emptyList())
@@ -108,18 +112,17 @@ class MainViewModel(
     private val _processNestedFolders = MutableStateFlow(true)
     private val _skipSrMarkedInputs = MutableStateFlow(true)
     private val _outputImageFormat = MutableStateFlow(OutputImageFormat.FOLLOW)
+    private val _localAvifEncodeCapable = MutableStateFlow(false)
+    private val _modelDirectoryPath = MutableStateFlow("")
+
+    @Volatile
+    private var userModifiedEncoderSettings = false
 
     // 高级编码参数：启动时从 AppSettingsRepository 恢复并推送到两个执行端
     //（本地 native / 远程 PC），变更时同路径下发+落盘。独立 StateFlow 暴露，
     // 不进 5 流上限的 uiState combine。
     private val _encoderSettings = MutableStateFlow(EncoderSettings())
     val encoderSettings: StateFlow<EncoderSettings> = _encoderSettings.asStateFlow()
-
-    init {
-        val persisted = appSettingsRepository.loadEncoderSettings()
-        _encoderSettings.value = persisted
-        pushEncoderSettings(persisted)
-    }
 
     private fun pushEncoderSettings(settings: EncoderSettings) {
         nativeImageProcessingRepository.updateEncoderSettings(settings)
@@ -128,6 +131,7 @@ class MainViewModel(
 
     /** 高级编码参数：持久化并推送到本地/远程两个执行端。 */
     fun setEncoderSettings(settings: EncoderSettings) {
+        userModifiedEncoderSettings = true
         _encoderSettings.value = settings
         appSettingsRepository.saveEncoderSettings(settings)
         pushEncoderSettings(settings)
@@ -150,16 +154,7 @@ class MainViewModel(
             selectedInputSources = selectedInputSources,
             selectedImagePath = encodedInputSource,
             selectedOutputDirectoryUri = selectedOutputDirectoryUri,
-            modelDirectoryPath = modelRepository.modelDirectoryPath(),
-            useRemote = connectionState == ConnectionState.CONNECTED,
-            // AVIF 输出能力 = 本地构建期编码器 ∥ 已连接 PC 的握手能力位。
-            // PeerCapabilities 在配对成功时刷新、断开时清零，且 CONNECTED 翻转
-            // 本身就会触发本 combine 重算，因此这里直接读值即可保持响应式。
-            avifEncodeCapable = NativeCapabilities.avifEncode ||
-                (
-                    connectionState == ConnectionState.CONNECTED &&
-                        PeerCapabilities.avifEncode
-                    )
+            useRemote = connectionState == ConnectionState.CONNECTED
         )
     }
 
@@ -185,6 +180,14 @@ class MainViewModel(
         }.sortedBy { it.name.lowercase(Locale.ROOT) }
     }
 
+    private val runtimeCapabilities = combine(
+        _skipSrMarkedInputs,
+        _localAvifEncodeCapable,
+        _modelDirectoryPath
+    ) { skipSrMarkedInputs, localAvifEncodeCapable, modelDirectoryPath ->
+        Triple(skipSrMarkedInputs, localAvifEncodeCapable, modelDirectoryPath)
+    }
+
     private val taskSettings = combine(
         _corruptedInputSources,
         _overwriteOriginalImage,
@@ -192,17 +195,23 @@ class MainViewModel(
         _processNestedFolders,
         _outputImageFormat
     ) { corruptedInputSources, overwriteOriginalImage, backupOriginalImage, processNestedFolders, outputImageFormat ->
-        // skipSrMarkedInputs 由下一级 combine 填入（5 流上限），占位值不外泄。
+        // skipSrMarkedInputs / localAvifEncodeCapable / modelDirectoryPath 由下一级 combine 填入（5 流上限），占位值不外泄。
         MainTaskSettings(
             corruptedInputSources = corruptedInputSources,
             overwriteOriginalImage = overwriteOriginalImage,
             backupOriginalImage = backupOriginalImage,
             processNestedFolders = processNestedFolders,
             skipSrMarkedInputs = true,
-            outputImageFormat = outputImageFormat
+            outputImageFormat = outputImageFormat,
+            localAvifEncodeCapable = false,
+            modelDirectoryPath = ""
         )
-    }.combine(_skipSrMarkedInputs) { settings, skipSrMarkedInputs ->
-        settings.copy(skipSrMarkedInputs = skipSrMarkedInputs)
+    }.combine(runtimeCapabilities) { settings, (skipSrMarkedInputs, localAvifEncodeCapable, modelDirectoryPath) ->
+        settings.copy(
+            skipSrMarkedInputs = skipSrMarkedInputs,
+            localAvifEncodeCapable = localAvifEncodeCapable,
+            modelDirectoryPath = modelDirectoryPath
+        )
     }
 
     val uiState: StateFlow<MainUiState> = combine(
@@ -219,6 +228,12 @@ class MainViewModel(
             processNestedFolders = settings.processNestedFolders,
             skipSrMarkedInputs = settings.skipSrMarkedInputs,
             outputImageFormat = settings.outputImageFormat,
+            modelDirectoryPath = settings.modelDirectoryPath,
+            // AVIF 输出能力 = 本地构建期编码器 ∥ 已连接 PC 的握手能力位。
+            // PeerCapabilities 在配对成功时刷新、断开时清零，且 CONNECTED 翻转
+            // 本身就会触发 baseUiState 重算，因此这里直接读值即可保持响应式。
+            avifEncodeCapable = settings.localAvifEncodeCapable ||
+                (state.useRemote && PeerCapabilities.avifEncode),
             library = library,
             uploadingToPc = uploading,
             downloadingFromPc = downloading
@@ -230,7 +245,14 @@ class MainViewModel(
     )
 
     init {
-        viewModelScope.launch {
+        viewModelScope.launch(ioDispatcher) {
+            val persisted = appSettingsRepository.loadEncoderSettings()
+            if (!userModifiedEncoderSettings) {
+                _encoderSettings.value = persisted
+                pushEncoderSettings(persisted)
+            }
+            _modelDirectoryPath.value = modelRepository.modelDirectoryPath()
+            _localAvifEncodeCapable.value = NativeCapabilities.avifEncode
             modelRepository.refreshModels()
             logRepository.info("MainViewModel", "Model initialization finished")
         }
@@ -540,7 +562,8 @@ class MainViewModel(
                     coordinatorClient = container.coordinatorClient,
                     nativeImageProcessingRepository = container.nativeImageProcessingRepository,
                     appSettingsRepository = container.appSettingsRepository,
-                    modelsDirectory = container.modelRepository::modelsDirectory
+                    modelsDirectory = { container.modelRepository.modelsDirectory() },
+                    ioDispatcher = container.ioDispatcher
                 )
             }
         }

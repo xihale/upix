@@ -11,12 +11,17 @@ import androidx.core.content.edit
  * 没有可配置的开关。当前承载高级编码参数（EncoderSettings）。
  */
 class AppSettingsRepository(context: Context) {
-    private val prefs = context.applicationContext
-        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
 
-    private val json = Json {
-        encodeDefaults = true
-        ignoreUnknownKeys = true
+    private val prefs by lazy {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    private val json by lazy {
+        Json {
+            encodeDefaults = true
+            ignoreUnknownKeys = true
+        }
     }
 
     /** 读取持久化的编码参数；无记录或损坏时回退默认值（历史行为）。 */

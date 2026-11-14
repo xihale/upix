@@ -3,13 +3,14 @@ package io.upix.ui.components
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Refresh
@@ -35,6 +36,7 @@ import io.upix.R
 import io.upix.data.model.RemoteModel
 import io.upix.data.model.classifyModelScene
 import io.upix.ui.theme.Spacing
+import io.upix.ui.theme.rememberSmoothProgress
 import io.upix.ui.theme.valueStyleFor
 import io.upix.viewmodel.RemoteModelDownloadState
 
@@ -67,7 +69,8 @@ fun RemoteModelsSheet(
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
         ),
         shape = MaterialTheme.shapes.extraLarge,
-        containerColor = MaterialTheme.colorScheme.surface
+        containerColor = MaterialTheme.colorScheme.surface,
+        scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
     ) {
         Row(
             modifier = Modifier
@@ -112,28 +115,39 @@ fun RemoteModelsSheet(
         val listMaxHeight = with(LocalDensity.current) {
             (LocalWindowInfo.current.containerSize.height * 0.7f).toDp()
         }
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = listMaxHeight)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = Spacing.xl)
-                .padding(bottom = Spacing.xl),
+                .heightIn(max = listMaxHeight),
+            contentPadding = PaddingValues(
+                start = Spacing.xl,
+                end = Spacing.xl,
+                bottom = Spacing.xl
+            ),
             verticalArrangement = Arrangement.spacedBy(Spacing.md)
         ) {
             when {
-                remoteModels.isEmpty() && isLoading -> Text(
-                    text = stringResource(R.string.models_remote_loading),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = Spacing.lg)
-                )
+                remoteModels.isEmpty() && isLoading -> item(key = "loading") {
+                    Text(
+                        text = stringResource(R.string.models_remote_loading),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = Spacing.lg)
+                    )
+                }
 
-                remoteModels.isEmpty() -> ModelFamilyEmptyCard(
-                    text = stringResource(R.string.models_remote_empty)
-                )
+                remoteModels.isEmpty() -> item(key = "empty") {
+                    ModelFamilyEmptyCard(
+                        text = stringResource(R.string.models_remote_empty)
+                    )
+                }
 
-                else -> groups.forEach { group ->
+                else -> items(
+                    items = groups,
+                    key = { group ->
+                        group.label ?: "__ungrouped__${group.items.firstOrNull()?.value?.name.orEmpty()}"
+                    }
+                ) { group ->
                     Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
                         if (group.label != null) {
                             SectionHeader(text = group.label)
@@ -170,9 +184,11 @@ private fun RemoteModelRow(
 ) {
     // 就地接住可空态：supporting/trailing 闭包里直接用这个局部 val 保住 smart cast。
     val state = downloadState
+    val sizeText = remember(model.sizeBytes) { formatSizeBytes(model.sizeBytes) }
+    val scene = remember(model.name) { classifyModelScene(model.name) }
     ModelListRow(
         label = label,
-        badge = { ModelSceneBadge(classifyModelScene(model.name)) },
+        badge = { ModelSceneBadge(scene) },
         supporting = when {
             state != null && !state.failed && state.indeterminate -> {
                 // 总大小未知（如服务端不返回 Content-Length）：不确定进度 + 已下载字节提示。
@@ -193,8 +209,9 @@ private fun RemoteModelRow(
 
             state != null && !state.failed -> {
                 {
+                    val animatedProgress = rememberSmoothProgress(state.progress)
                     LinearProgressIndicator(
-                        progress = { state.progress },
+                        progress = { animatedProgress.value },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -219,8 +236,8 @@ private fun RemoteModelRow(
                     horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
                 ) {
                     Text(
-                        text = formatSizeBytes(model.sizeBytes),
-                        style = valueStyleFor(formatSizeBytes(model.sizeBytes)),
+                        text = sizeText,
+                        style = valueStyleFor(sizeText),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
@@ -254,8 +271,8 @@ private fun RemoteModelRow(
                     horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
                 ) {
                     Text(
-                        text = formatSizeBytes(model.sizeBytes),
-                        style = valueStyleFor(formatSizeBytes(model.sizeBytes)),
+                        text = sizeText,
+                        style = valueStyleFor(sizeText),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     IconButton(onClick = { onDownload(model) }) {

@@ -19,7 +19,6 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -56,6 +55,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -181,6 +181,7 @@ fun QRScannerScreen(
         // 点关闭/返回，这条已排队的回调仍会跑——不拦就会在退出扫码页之后发起连接。
         val disposed = AtomicBoolean(false)
         // 分析线程串行回调内的统计（单线程 executor，无需原子量）。
+        val decoderSession = QrPayloadDecoder.Session()
         var firstFrame = true
         var framesSinceReport = 0
         var decodeNanosSinceReport = 0L
@@ -220,7 +221,7 @@ fun QRScannerScreen(
                             )
                         }
                         val started = System.nanoTime()
-                        val payload = decodeQrPayload(imageProxy)
+                        val payload = decodeQrPayload(imageProxy, decoderSession)
                         decodeNanosSinceReport += System.nanoTime() - started
                         if (++framesSinceReport >= REPORT_FRAMES) {
                             val avgMs = decodeNanosSinceReport / framesSinceReport / 1_000_000
@@ -454,19 +455,17 @@ fun QRScannerScreen(
     }
 }
 
-private fun decodeQrPayload(imageProxy: ImageProxy): String? {
+private fun decodeQrPayload(
+    imageProxy: ImageProxy,
+    session: QrPayloadDecoder.Session
+): String? {
     val plane = imageProxy.planes.firstOrNull() ?: return null
-    val yPlane = QrPayloadDecoder.compactYPlane(
+    return session.decode(
         buffer = plane.buffer,
         width = imageProxy.width,
         height = imageProxy.height,
         rowStride = plane.rowStride,
-        pixelStride = plane.pixelStride
-    )
-    return QrPayloadDecoder.decodeYPlane(
-        yPlane = yPlane,
-        width = imageProxy.width,
-        height = imageProxy.height,
+        pixelStride = plane.pixelStride,
         rotationDegrees = imageProxy.imageInfo.rotationDegrees
     )
 }
@@ -478,37 +477,41 @@ private fun decodeQrPayload(imageProxy: ImageProxy): String? {
 @Composable
 private fun QrReticle(modifier: Modifier = Modifier) {
     val bracketColor = Color.White.copy(alpha = 0.9f)
-    Canvas(modifier = modifier) {
-        val bracketStroke = Stroke(
-            width = 3.dp.toPx(),
-            cap = StrokeCap.Round,
-            pathEffect = PathEffect.cornerPathEffect(8.dp.toPx())
-        )
-        val inset = bracketStroke.width / 2f + 1.dp.toPx()
-        val arm = 36.dp.toPx()
-        val w = size.width
-        val h = size.height
-        val path = Path().apply {
-            moveTo(inset, inset + arm)
-            lineTo(inset, inset)
-            lineTo(inset + arm, inset)
+    Spacer(
+        modifier = modifier.drawWithCache {
+            val bracketStroke = Stroke(
+                width = 3.dp.toPx(),
+                cap = StrokeCap.Round,
+                pathEffect = PathEffect.cornerPathEffect(8.dp.toPx())
+            )
+            val inset = bracketStroke.width / 2f + 1.dp.toPx()
+            val arm = 36.dp.toPx()
+            val w = size.width
+            val h = size.height
+            val path = Path().apply {
+                moveTo(inset, inset + arm)
+                lineTo(inset, inset)
+                lineTo(inset + arm, inset)
 
-            moveTo(w - inset - arm, inset)
-            lineTo(w - inset, inset)
-            lineTo(w - inset, inset + arm)
+                moveTo(w - inset - arm, inset)
+                lineTo(w - inset, inset)
+                lineTo(w - inset, inset + arm)
 
-            moveTo(w - inset, h - inset - arm)
-            lineTo(w - inset, h - inset)
-            lineTo(w - inset - arm, h - inset)
+                moveTo(w - inset, h - inset - arm)
+                lineTo(w - inset, h - inset)
+                lineTo(w - inset - arm, h - inset)
 
-            moveTo(inset + arm, h - inset)
-            lineTo(inset, h - inset)
-            lineTo(inset, h - inset - arm)
+                moveTo(inset + arm, h - inset)
+                lineTo(inset, h - inset)
+                lineTo(inset, h - inset - arm)
+            }
+            onDrawBehind {
+                drawPath(
+                    path = path,
+                    color = bracketColor,
+                    style = bracketStroke
+                )
+            }
         }
-        drawPath(
-            path = path,
-            color = bracketColor,
-            style = bracketStroke
-        )
-    }
+    )
 }

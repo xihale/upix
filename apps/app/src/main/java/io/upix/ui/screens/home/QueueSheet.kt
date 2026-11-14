@@ -64,6 +64,7 @@ import io.upix.ui.theme.EnterSizeSpec
 import io.upix.ui.theme.Spacing
 import io.upix.ui.theme.ValueMono
 import io.upix.ui.theme.pressable
+import io.upix.ui.theme.rememberSmoothProgress
 import io.upix.ui.theme.valueStyleFor
 import io.upix.viewmodel.ProcessingQueueItemSummary
 import io.upix.viewmodel.ProcessingUiState
@@ -197,7 +198,9 @@ internal fun QueueBottomSheetContent(
             }
         } else {
             LazyColumn(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
                 verticalArrangement = Arrangement.spacedBy(Spacing.sm)
             ) {
                 itemsIndexed(items = queueItems, key = { _, item -> item.id }) { index, queueItem ->
@@ -455,8 +458,9 @@ private fun QueueItemCard(
             ) {
                 val fraction = runningProgress
                 if (fraction != null) {
+                    val smooth = rememberSmoothProgress(fraction)
                     LinearProgressIndicator(
-                        progress = { fraction.coerceIn(0.0f, 1.0f) },
+                        progress = { smooth.value },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(2.dp)

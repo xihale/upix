@@ -14,6 +14,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -23,7 +24,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -60,6 +63,7 @@ import androidx.compose.material3.adaptive.navigation.rememberListDetailPaneScaf
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -71,9 +75,15 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.upix.R
 import io.upix.data.repository.EncoderSettings
@@ -86,7 +96,9 @@ import io.upix.ui.theme.EnterMotionSpec
 import io.upix.ui.theme.LocalScreenMargin
 import io.upix.ui.theme.MaxContentWidth
 import io.upix.ui.theme.Spacing
+import io.upix.ui.theme.ValueMono
 import io.upix.ui.theme.pressable
+import io.upix.ui.theme.valueStyleFor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -192,10 +204,11 @@ fun SettingsScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .widthIn(max = MaxContentWidth)
+                        .testTag("settings_scroll")
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = LocalScreenMargin.current)
                         .padding(top = Spacing.md, bottom = Spacing.xxl),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.md)
+                    verticalArrangement = Arrangement.spacedBy(Spacing.lg)
                 ) {
                     SettingsListBody(
                         onOpenModels = onOpenModels,
@@ -252,10 +265,11 @@ private fun SettingsListDetailPane(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
+                    .testTag("settings_scroll")
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = LocalScreenMargin.current)
                     .padding(top = Spacing.md, bottom = Spacing.xxl),
-                verticalArrangement = Arrangement.spacedBy(Spacing.md)
+                verticalArrangement = Arrangement.spacedBy(Spacing.lg)
             ) {
                 listContent(openDetail)
             }
@@ -307,10 +321,11 @@ private fun SettingsListDetailPane(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .testTag("settings_scroll")
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = LocalScreenMargin.current)
                         .padding(top = Spacing.md, bottom = Spacing.xxl),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.md)
+                    verticalArrangement = Arrangement.spacedBy(Spacing.lg)
                 ) {
                     listContent(openDetail)
                 }
@@ -335,8 +350,13 @@ private fun SettingsListBody(
     var batteryUnrestricted by remember { mutableStateOf(isBatteryUnrestricted(context)) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
+        var skipInitialResume = true
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                if (skipInitialResume) {
+                    skipInitialResume = false
+                    return@LifecycleEventObserver
+                }
                 currentLanguage = AppLocale.currentLanguage()
                 batteryUnrestricted = isBatteryUnrestricted(context)
             }
@@ -349,12 +369,14 @@ private fun SettingsListBody(
         SettingsEntryRow(
             icon = Icons.Outlined.Memory,
             title = stringResource(R.string.common_model_management),
-            onClick = onOpenModels
+            onClick = onOpenModels,
+            testTag = "settings_models_row"
         )
         SettingsEntryRow(
             icon = Icons.Outlined.Tune,
             title = stringResource(R.string.common_encoder_settings),
-            onClick = onOpenEncoder
+            onClick = onOpenEncoder,
+            testTag = "settings_encoder_row"
         )
         SettingsEntryRow(
             icon = Icons.Outlined.Language,
@@ -375,12 +397,14 @@ private fun SettingsListBody(
         SettingsEntryRow(
             icon = Icons.AutoMirrored.Outlined.ReceiptLong,
             title = stringResource(R.string.common_logs),
-            onClick = onOpenLogs
+            onClick = onOpenLogs,
+            testTag = "settings_logs_row"
         )
         SettingsEntryRow(
             icon = Icons.AutoMirrored.Outlined.HelpOutline,
             title = stringResource(R.string.common_help),
-            onClick = onOpenHelp
+            onClick = onOpenHelp,
+            testTag = "settings_help_row"
         )
     }
 
@@ -439,7 +463,8 @@ private fun LanguagePickerSheet(
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
         ),
         shape = MaterialTheme.shapes.extraLarge,
-        containerColor = MaterialTheme.colorScheme.surface
+        containerColor = MaterialTheme.colorScheme.surface,
+        scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
     ) {
         Text(
             text = stringResource(R.string.settings_language_sheet_title),
@@ -530,15 +555,19 @@ private fun SettingsRow(
     title: String,
     subtitle: String? = null,
     onClick: (() -> Unit)? = null,
+    testTag: String? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
+            .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
             .then(
                 if (onClick != null) {
-                    Modifier.pressable(onClick = onClick)
+                    Modifier
+                        .semantics(mergeDescendants = true) { role = Role.Button }
+                        .pressable(onClick = onClick)
                 } else {
                     Modifier
                 }
@@ -588,12 +617,16 @@ private fun SettingsEntryRow(
     icon: ImageVector,
     title: String,
     subtitle: String? = null,
-    onClick: (() -> Unit)? = null
+    onClick: (() -> Unit)? = null,
+    testTag: String? = null
 ) {
-    SettingsRow(icon = icon, title = title, subtitle = subtitle, onClick = onClick)
+    SettingsRow(icon = icon, title = title, subtitle = subtitle, onClick = onClick, testTag = testTag)
 }
 
 // ── 编码高级设置子页 ─────────────────────────────────────────────────────────
+
+private val JpegSubsamplingOptions = listOf(420, 422, 444)
+private val AvifSubsamplingOptions = listOf(420, 444)
 
 /**
  * 编码高级设置：全局质量 + 各格式独立旋钮，分组卡承载。`showAvif` 为本地
@@ -605,101 +638,114 @@ fun EncoderSettingsPane(
     showAvif: Boolean,
     onChange: (EncoderSettings) -> Unit
 ) {
-    Column(
+    LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .widthIn(max = MaxContentWidth)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = LocalScreenMargin.current)
-            .padding(top = Spacing.md, bottom = Spacing.xxl),
-        verticalArrangement = Arrangement.spacedBy(Spacing.md)
+            .widthIn(max = MaxContentWidth),
+        contentPadding = PaddingValues(
+            start = LocalScreenMargin.current,
+            end = LocalScreenMargin.current,
+            top = Spacing.md,
+            bottom = Spacing.xxl
+        ),
+        verticalArrangement = Arrangement.spacedBy(Spacing.lg)
     ) {
-        SettingsSection(title = stringResource(R.string.settings_encoder_quality)) {
-            SettingsSliderRow(
-                title = stringResource(R.string.settings_encoder_quality),
-                hint = stringResource(R.string.settings_encoder_quality_hint),
-                valueLabel = settings.normalizedQuality.toString(),
-                value = settings.normalizedQuality.toFloat(),
-                valueRange = 1f..100f
-            ) { value -> onChange(settings.copy(quality = value)) }
+        item(key = "quality") {
+            SettingsSection(title = stringResource(R.string.settings_encoder_quality)) {
+                SettingsSliderRow(
+                    title = stringResource(R.string.settings_encoder_quality),
+                    hint = stringResource(R.string.settings_encoder_quality_hint),
+                    valueLabel = settings.normalizedQuality.toString(),
+                    value = settings.normalizedQuality.toFloat(),
+                    valueRange = 1f..100f
+                ) { value -> onChange(settings.copy(quality = value)) }
+            }
         }
 
-        SettingsSection(title = "PNG") {
-            SettingsSwitchRow(
-                title = stringResource(R.string.settings_encoder_png_level),
-                subtitle = stringResource(R.string.settings_encoder_png_level_hint),
-                checked = settings.pngLevel >= 0,
-                onCheckedChange = { custom ->
-                    onChange(settings.copy(pngLevel = if (custom) 6 else -1))
-                }
-            )
-            if (settings.pngLevel >= 0) {
-                SettingsSliderRow(
+        item(key = "png") {
+            SettingsSection(title = "PNG") {
+                SettingsSwitchRow(
                     title = stringResource(R.string.settings_encoder_png_level),
-                    valueLabel = settings.pngLevel.toString(),
-                    value = settings.pngLevel.toFloat(),
-                    valueRange = 0f..9f,
-                    steps = 8
-                ) { value -> onChange(settings.copy(pngLevel = value)) }
-            }
-        }
-
-        SettingsSection(title = "JPEG") {
-            SettingsSegmentedRow(
-                title = stringResource(R.string.settings_encoder_jpeg_subsampling),
-                options = listOf(420, 422, 444),
-                selected = settings.jpegSubsampling,
-                onSelect = { value -> onChange(settings.copy(jpegSubsampling = value)) }
-            )
-        }
-
-        SettingsSection(title = "WebP") {
-            SettingsSwitchRow(
-                title = stringResource(R.string.settings_encoder_webp_method),
-                subtitle = stringResource(R.string.settings_encoder_webp_method_hint),
-                checked = settings.webpMethod >= 0,
-                onCheckedChange = { custom ->
-                    onChange(settings.copy(webpMethod = if (custom) 4 else -1))
+                    subtitle = stringResource(R.string.settings_encoder_png_level_hint),
+                    checked = settings.pngLevel >= 0,
+                    onCheckedChange = { custom ->
+                        onChange(settings.copy(pngLevel = if (custom) 6 else -1))
+                    }
+                )
+                if (settings.pngLevel >= 0) {
+                    SettingsSliderRow(
+                        title = stringResource(R.string.settings_encoder_png_level),
+                        valueLabel = settings.pngLevel.toString(),
+                        value = settings.pngLevel.toFloat(),
+                        valueRange = 0f..9f,
+                        steps = 8
+                    ) { value -> onChange(settings.copy(pngLevel = value)) }
                 }
-            )
-            if (settings.webpMethod >= 0) {
-                SettingsSliderRow(
-                    title = stringResource(R.string.settings_encoder_webp_method),
-                    valueLabel = settings.webpMethod.toString(),
-                    value = settings.webpMethod.toFloat(),
-                    valueRange = 0f..6f,
-                    steps = 5
-                ) { value -> onChange(settings.copy(webpMethod = value)) }
             }
-            SettingsSwitchRow(
-                title = stringResource(R.string.settings_encoder_webp_lossless),
-                checked = settings.webpLossless,
-                onCheckedChange = { value -> onChange(settings.copy(webpLossless = value)) }
-            )
+        }
+
+        item(key = "jpeg") {
+            SettingsSection(title = "JPEG") {
+                SettingsSegmentedRow(
+                    title = stringResource(R.string.settings_encoder_jpeg_subsampling),
+                    options = JpegSubsamplingOptions,
+                    selected = settings.jpegSubsampling,
+                    onSelect = { value -> onChange(settings.copy(jpegSubsampling = value)) }
+                )
+            }
+        }
+
+        item(key = "webp") {
+            SettingsSection(title = "WebP") {
+                SettingsSwitchRow(
+                    title = stringResource(R.string.settings_encoder_webp_method),
+                    subtitle = stringResource(R.string.settings_encoder_webp_method_hint),
+                    checked = settings.webpMethod >= 0,
+                    onCheckedChange = { custom ->
+                        onChange(settings.copy(webpMethod = if (custom) 4 else -1))
+                    }
+                )
+                if (settings.webpMethod >= 0) {
+                    SettingsSliderRow(
+                        title = stringResource(R.string.settings_encoder_webp_method),
+                        valueLabel = settings.webpMethod.toString(),
+                        value = settings.webpMethod.toFloat(),
+                        valueRange = 0f..6f,
+                        steps = 5
+                    ) { value -> onChange(settings.copy(webpMethod = value)) }
+                }
+                SettingsSwitchRow(
+                    title = stringResource(R.string.settings_encoder_webp_lossless),
+                    checked = settings.webpLossless,
+                    onCheckedChange = { value -> onChange(settings.copy(webpLossless = value)) }
+                )
+            }
         }
 
         if (showAvif) {
-            SettingsSection(title = stringResource(R.string.settings_encoder_avif_group)) {
-                SettingsSliderRow(
-                    title = stringResource(R.string.settings_encoder_avif_speed),
-                    hint = stringResource(R.string.settings_encoder_avif_speed_hint),
-                    valueLabel = settings.avifSpeed.toString(),
-                    value = settings.avifSpeed.toFloat(),
-                    valueRange = 0f..10f,
-                    steps = 9
-                ) { value -> onChange(settings.copy(avifSpeed = value)) }
-                SettingsSegmentedRow(
-                    title = stringResource(R.string.settings_encoder_avif_subsampling),
-                    options = listOf(420, 444),
-                    selected = settings.avifSubsampling,
-                    onSelect = { value -> onChange(settings.copy(avifSubsampling = value)) }
-                )
+            item(key = "avif") {
+                SettingsSection(title = stringResource(R.string.settings_encoder_avif_group)) {
+                    SettingsSliderRow(
+                        title = stringResource(R.string.settings_encoder_avif_speed),
+                        hint = stringResource(R.string.settings_encoder_avif_speed_hint),
+                        valueLabel = settings.avifSpeed.toString(),
+                        value = settings.avifSpeed.toFloat(),
+                        valueRange = 0f..10f,
+                        steps = 9
+                    ) { value -> onChange(settings.copy(avifSpeed = value)) }
+                    SettingsSegmentedRow(
+                        title = stringResource(R.string.settings_encoder_avif_subsampling),
+                        options = AvifSubsamplingOptions,
+                        selected = settings.avifSubsampling,
+                        onSelect = { value -> onChange(settings.copy(avifSubsampling = value)) }
+                    )
+                }
             }
         }
     }
 }
 
-/** 标题 + 提示 + 当前值 + 滑杆的设置行。onValue 回传取整后的值。 */
+/** 标题 + 提示 + 当前值 + 滑杆的设置行。拖动过程仅更新本地视觉值，松手后再通过 [onValue] 落盘。 */
 @Composable
 private fun SettingsSliderRow(
     title: String,
@@ -710,6 +756,11 @@ private fun SettingsSliderRow(
     steps: Int = 0,
     onValue: (Int) -> Unit
 ) {
+    var sliderPosition by remember(value) { mutableFloatStateOf(value) }
+    var isDragging by remember { mutableStateOf(false) }
+    val displayedInt = (if (isDragging) sliderPosition else value).roundToInt()
+    val displayedLabel = if (isDragging) displayedInt.toString() else valueLabel
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -727,14 +778,24 @@ private fun SettingsSliderRow(
                 }
             }
             Text(
-                text = valueLabel,
-                style = MaterialTheme.typography.labelLarge,
+                text = displayedLabel,
+                style = valueStyleFor(displayedLabel),
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
         Slider(
-            value = value,
-            onValueChange = { raw -> onValue(raw.roundToInt()) },
+            value = if (isDragging) sliderPosition else value,
+            onValueChange = { raw ->
+                isDragging = true
+                sliderPosition = raw
+            },
+            onValueChangeFinished = {
+                isDragging = false
+                val committed = sliderPosition.roundToInt()
+                if (committed != value.roundToInt()) {
+                    onValue(committed)
+                }
+            },
             valueRange = valueRange,
             steps = steps,
             modifier = Modifier.fillMaxWidth()
@@ -742,7 +803,7 @@ private fun SettingsSliderRow(
     }
 }
 
-/** 标题 +（可选）提示 + 尾部开关的设置行。 */
+/** 标题 +（可选）提示 + 尾部开关的设置行。整行可切换且 TalkBack 仅播报单个 Switch。 */
 @Composable
 private fun SettingsSwitchRow(
     title: String,
@@ -754,6 +815,12 @@ private fun SettingsSwitchRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
+            .clip(MaterialTheme.shapes.small)
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
             .padding(horizontal = Spacing.lg, vertical = Spacing.sm),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -767,7 +834,7 @@ private fun SettingsSwitchRow(
                 )
             }
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
@@ -785,14 +852,20 @@ private fun SettingsSegmentedRow(
             .padding(horizontal = Spacing.lg, vertical = Spacing.sm)
     ) {
         Text(text = title, style = MaterialTheme.typography.bodyLarge)
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth().padding(top = Spacing.xs)) {
+        SingleChoiceSegmentedButtonRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = Spacing.xs)
+                .semantics { contentDescription = title }
+        ) {
             options.forEachIndexed { index, option ->
                 SegmentedButton(
                     selected = option == selected,
                     onClick = { onSelect(option) },
-                    shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size)
+                    shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
+                    icon = { }
                 ) {
-                    Text(text = option.toString())
+                    Text(text = option.toString(), style = ValueMono)
                 }
             }
         }

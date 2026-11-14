@@ -14,6 +14,7 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
@@ -110,6 +111,9 @@ private val UpixShapes = Shapes(
 )
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
+private val ExpressiveMotionScheme = MotionScheme.expressive()
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun UpixTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
@@ -120,10 +124,12 @@ fun UpixTheme(
     // 深色为主表达 D2）。组件只消费 MaterialTheme.colorScheme 槽位，
     // 两种来源可无缝互换。
     val context = LocalContext.current
-    val colorScheme = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        else -> if (darkTheme) DarkColorScheme else LightColorScheme
+    val colorScheme = remember(context, darkTheme) {
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+                if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            else -> if (darkTheme) DarkColorScheme else LightColorScheme
+        }
     }
     val view = LocalView.current
     if (!view.isInEditMode) {
@@ -143,7 +149,7 @@ fun UpixTheme(
     // MotionScheme.expressive() 提供；形状注入品牌化 UpixShapes（§4：8/12/16/20/24）。
     MaterialExpressiveTheme(
         colorScheme = colorScheme,
-        motionScheme = MotionScheme.expressive(),
+        motionScheme = ExpressiveMotionScheme,
         shapes = UpixShapes,
         typography = Typography,
         content = content

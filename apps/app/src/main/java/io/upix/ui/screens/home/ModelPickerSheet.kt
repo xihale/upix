@@ -2,12 +2,13 @@ package io.upix.ui.screens.home
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -64,7 +65,8 @@ internal fun ModelPickerSheet(
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
         ),
         shape = MaterialTheme.shapes.extraLarge,
-        containerColor = MaterialTheme.colorScheme.surface
+        containerColor = MaterialTheme.colorScheme.surface,
+        scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
     ) {
         Row(
             modifier = Modifier
@@ -91,42 +93,57 @@ internal fun ModelPickerSheet(
         val listMaxHeight = with(LocalDensity.current) {
             (LocalWindowInfo.current.containerSize.height * 0.7f).toDp()
         }
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = listMaxHeight)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = Spacing.xl)
-                .padding(bottom = Spacing.xl),
+                .heightIn(max = listMaxHeight),
+            contentPadding = PaddingValues(
+                start = Spacing.xl,
+                end = Spacing.xl,
+                bottom = Spacing.xl
+            ),
             verticalArrangement = Arrangement.spacedBy(Spacing.md)
         ) {
             if (groups.isEmpty()) {
-                ModelFamilyEmptyCard(text = stringResource(R.string.models_empty_hint))
-            }
-            groups.forEach { group ->
-                Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                    if (group.label != null) {
-                        SectionHeader(text = group.label)
+                item(key = "empty") {
+                    ModelFamilyEmptyCard(text = stringResource(R.string.models_empty_hint))
+                }
+            } else {
+                items(
+                    items = groups,
+                    key = { group ->
+                        group.label ?: "__ungrouped__${group.items.firstOrNull()?.value?.name.orEmpty()}"
                     }
-                    ModelFamilyCard {
-                        group.items.forEach { entry ->
-                            val sizeText = formatSizeBytes(entry.value.totalSize)
-                            ModelListRow(
-                                label = entry.label,
-                                isSelected = entry.value.name == selectedModelName,
-                                onClick = {
-                                    onSelectModel(entry.value)
-                                    onDismiss()
-                                },
-                                badge = { ModelSceneBadge(classifyModelScene(entry.value.name)) },
-                                trailing = {
-                                    Text(
-                                        text = sizeText,
-                                        style = valueStyleFor(sizeText),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                ) { group ->
+                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                        if (group.label != null) {
+                            SectionHeader(text = group.label)
+                        }
+                        ModelFamilyCard {
+                            group.items.forEach { entry ->
+                                val sizeText = remember(entry.value.totalSize) {
+                                    formatSizeBytes(entry.value.totalSize)
                                 }
-                            )
+                                val scene = remember(entry.value.name) {
+                                    classifyModelScene(entry.value.name)
+                                }
+                                ModelListRow(
+                                    label = entry.label,
+                                    isSelected = entry.value.name == selectedModelName,
+                                    onClick = {
+                                        onSelectModel(entry.value)
+                                        onDismiss()
+                                    },
+                                    badge = { ModelSceneBadge(scene) },
+                                    trailing = {
+                                        Text(
+                                            text = sizeText,
+                                            style = valueStyleFor(sizeText),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                )
+                            }
                         }
                     }
                 }

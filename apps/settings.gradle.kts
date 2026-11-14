@@ -33,3 +33,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "Upix"
 include(":app")
+include(":macrobenchmark")

@@ -29,6 +29,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.upix.data.model.ModelInfo
+import io.upix.data.model.classifyModelScene
 import io.upix.ui.theme.Spacing
 import io.upix.ui.theme.valueStyleFor
 
@@ -97,6 +98,21 @@ internal fun <T> groupByFamilyPrefix(items: List<T>, nameOf: (T) -> String): Lis
             }
         )
     }
+    // 与 share/core/model_families.hpp 规则 4 同步：独立条目（无标题）殿后；
+    // 有标题的组「含推荐成员优先、其余在后」，两档内数量少者在前（stable，
+    // 平序保持上方固定/首次出现顺序）。推荐位与场景徽标同源（classifyModelScene）。
+    groups.sortWith(
+        compareBy(
+            { group ->
+                when {
+                    group.label == null -> 2
+                    group.items.any { classifyModelScene(nameOf(it.value))?.recommended == true } -> 0
+                    else -> 1
+                }
+            },
+            { group -> group.items.size }
+        )
+    )
     return groups
 }
 

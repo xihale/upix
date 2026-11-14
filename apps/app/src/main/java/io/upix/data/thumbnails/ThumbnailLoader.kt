@@ -8,6 +8,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import io.upix.data.repository.InputSourceSpec
 import io.upix.data.repository.applyExifRotation
+import io.upix.data.repository.isImageMimeOrName
 import io.upix.data.repository.readExifOrientationDegrees
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -147,7 +148,8 @@ private fun resolveTreeSourceThumbnail(
             childrenUri,
             arrayOf(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_MIME_TYPE
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME
             ),
             null,
             null,
@@ -155,16 +157,26 @@ private fun resolveTreeSourceThumbnail(
         )?.use { cursor ->
             val documentIdIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val mimeTypeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            if (documentIdIndex < 0 || mimeTypeIndex < 0) {
+            val displayNameIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            if (documentIdIndex < 0) {
                 return@use null
             }
             while (cursor.moveToNext()) {
-                val mimeType = cursor.getString(mimeTypeIndex)?.trim().orEmpty()
-                if (!mimeType.startsWith("image/")) {
-                    continue
-                }
                 val documentId = cursor.getString(documentIdIndex)?.trim().orEmpty()
                 if (documentId.isBlank()) {
+                    continue
+                }
+                val mimeType = if (mimeTypeIndex >= 0) {
+                    cursor.getString(mimeTypeIndex)?.trim().orEmpty()
+                } else {
+                    ""
+                }
+                val displayName = if (displayNameIndex >= 0) {
+                    cursor.getString(displayNameIndex)?.trim().orEmpty()
+                } else {
+                    ""
+                }.ifEmpty { documentId.substringAfterLast(':') }
+                if (!isImageMimeOrName(mimeType = mimeType, name = displayName)) {
                     continue
                 }
                 val documentUri = DocumentsContract.buildDocumentUriUsingTree(sourceUri, documentId)
@@ -194,20 +206,23 @@ private fun openThumbnailInputStream(
     }
 }.getOrNull()
 
-private fun calculateInSampleSize(
+internal fun calculateInSampleSize(
     sourceWidth: Int,
     sourceHeight: Int,
     requestedSizePx: Int
 ): Int {
+    if (sourceWidth <= 0 || sourceHeight <= 0) return 1
+    val req = requestedSizePx.coerceAtLeast(1)
     // 规则一：最大 2^n 使降采样后两维仍 >= requested——普通图保清晰，
     // 不冲过头（旧循环 3024px 在 1080 目标下采到 756px，拉伸发糊）。
     // 规则二：投影像素超预算继续翻倍——长图（如 1080x20000）不满足规则一，
     // 会全分辨率解码爆内存；统一降到预算内。
     var sampleSize = 1
     val totalPixels = sourceWidth.toLong() * sourceHeight.toLong()
-    while (((sourceWidth / (sampleSize * 2) >= requestedSizePx &&
-                sourceHeight / (sampleSize * 2) >= requestedSizePx) ||
-            totalPixels / (sampleSize.toLong() * 4) > MaxDecodedPixels)
+    while (
+        (sourceWidth / (sampleSize * 2) >= req &&
+            sourceHeight / (sampleSize * 2) >= req) ||
+        totalPixels / (sampleSize.toLong() * sampleSize.toLong()) > MaxDecodedPixels
     ) {
         sampleSize *= 2
     }

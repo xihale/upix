@@ -31,7 +31,8 @@ import kotlinx.coroutines.launch
 
 class CoordinatorClient(
     context: Context,
-    private val logRepository: LogRepository
+    private val logRepository: LogRepository,
+    private val ensureIdentityReady: () -> Boolean = { true }
 ) {
     private val appContext = context.applicationContext
 
@@ -83,6 +84,7 @@ class CoordinatorClient(
         }
 
         val learnedPubKey = try {
+            ensureIdentityReady()
             NativeWorker.nativeRequestConnection(
                 host = normalizedHost,
                 port = port,
@@ -176,6 +178,7 @@ class CoordinatorClient(
     fun listPCModels(): List<PcModel>? = withEndpoint(
         onMissing = { null }
     ) { host, port, pubkey ->
+        ensureIdentityReady()
         val records = NativeWorker.nativeListPCModels(host, port, pubkey) ?: return@withEndpoint null
         records.lineSequence()
             .filter { it.isNotBlank() }
@@ -197,6 +200,7 @@ class CoordinatorClient(
             )
         }
     ) { host, port, pubkey ->
+        ensureIdentityReady()
         if (NativeWorker.nativeUploadModelToPC(
                 host = host,
                 port = port,
@@ -225,6 +229,7 @@ class CoordinatorClient(
             )
         }
     ) { host, port, pubkey ->
+        ensureIdentityReady()
         if (NativeWorker.nativeDownloadModelFromPC(
                 host = host,
                 port = port,
@@ -809,6 +814,7 @@ class CoordinatorClient(
     private fun openSession(endpoint: ConnectedEndpoint): Boolean {
         synchronized(sessionOpGate) {
             nativeSessionHandle = try {
+                ensureIdentityReady()
                 NCNNEngine.nativeOpenDistributedSession(
                     endpoint.host,
                     endpoint.port,

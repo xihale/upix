@@ -82,4 +82,24 @@ class GroupModelsByFamilyTest {
         assertEquals(listOf("Real-CUGAN pro", "FooBar"), groups.map { it.label })
         assertEquals(listOf("denoise-x3", "x2"), groups.flatMap { group -> group.items.map { it.label } })
     }
+
+    @Test
+    fun orderingRecommendedFirstThenSmallestThenStandalone() {
+        // 规则 4：含推荐成员的组最前，其余组按成员数升序随后，独立条目殿后。
+        val groups = groupByFamilyPrefix(
+            listOf(
+                model("AnimeJaNai-x2"),
+                model("mymodel"),
+                model("FooBar-x2"),
+                model("AnimeJaNai-x4"),
+                model("Real-ESRGANv3-general-x4"),
+                model("FooBar-x4"),
+                model("FooBar-x8")
+            )
+        ) { it.name }
+        assertEquals(
+            listOf("Real-ESRGAN v3", "AnimeJaNai", "FooBar", null),
+            groups.map { it.label }
+        )
+    }
 }

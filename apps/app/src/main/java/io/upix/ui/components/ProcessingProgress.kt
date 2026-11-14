@@ -23,7 +23,7 @@ import io.upix.data.model.ProcessingStatus
 import io.upix.data.model.ProcessingTask
 import io.upix.data.model.RemoteItemPhase
 import io.upix.ui.theme.Spacing
-import io.upix.ui.theme.smoothProgress
+import io.upix.ui.theme.rememberSmoothProgress
 import io.upix.ui.theme.valueStyleFor
 import kotlin.math.roundToInt
 
@@ -51,10 +51,10 @@ fun StageProgressOverlay(
                 .padding(horizontal = Spacing.lg, vertical = Spacing.lg),
             verticalArrangement = Arrangement.spacedBy(Spacing.sm)
         ) {
-            // 进度数值做 300ms 线性平滑（lambda 版 API）；百分比文字保持即时。
-            val animatedProgress = smoothProgress(task.progress.coerceIn(0.0f, 1.0f))
+            // 进度数值做 300ms 线性平滑（lambda 版 API + State 读取下沉到绘制阶段）；百分比文字保持即时。
+            val animatedProgress = rememberSmoothProgress(task.progress)
             LinearProgressIndicator(
-                progress = { animatedProgress },
+                progress = { animatedProgress.value },
                 modifier = Modifier.fillMaxWidth()
             )
             Text(

@@ -16,6 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavDestination
@@ -85,6 +86,7 @@ fun AdaptiveNavigationRail(navController: NavController) {
             val selected = isScreenSelected(currentDestination, screen)
             val title = stringResource(screen.titleRes)
             NavigationRailItem(
+                modifier = Modifier.testTag("nav_${screen.route}"),
                 // label 已朗读，图标不带 contentDescription，避免 TalkBack 双报。
                 icon = {
                     Icon(
@@ -143,7 +145,9 @@ fun AppNavigationDrawer(
                             label = { Text(title) },
                             selected = selected,
                             onClick = { navigateToTab(navController, screen) },
-                            modifier = Modifier.padding(vertical = 2.dp)
+                            modifier = Modifier
+                                .padding(vertical = 2.dp)
+                                .testTag("nav_${screen.route}")
                         )
                     }
                 }

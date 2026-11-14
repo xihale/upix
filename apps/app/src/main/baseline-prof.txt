@@ -1,0 +1,17 @@
+# ART Baseline Profile rules for Upix cold startup and critical UI paths.
+HSPLio/upix/UpixApplication;->**(**)**
+Lio/upix/UpixApplication;
+HSPLio/upix/AppContainer;->**(**)**
+Lio/upix/AppContainer;
+HSPLio/upix/MainActivity;->**(**)**
+Lio/upix/MainActivity;
+HSPLio/upix/UpixAppKt;->**(**)**
+Lio/upix/UpixAppKt;
+HSPLio/upix/ui/**;->**(**)**
+Lio/upix/ui/**;
+HSPLio/upix/viewmodel/**;->**(**)**
+Lio/upix/viewmodel/**;
+HSPLio/upix/data/**;->**(**)**
+Lio/upix/data/**;
+HSPLio/upix/util/**;->**(**)**
+Lio/upix/util/**;

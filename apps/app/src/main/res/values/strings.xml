@@ -165,6 +165,7 @@
     <string name="connection_status_disconnected">Not connected</string>
     <string name="connection_scan_qr">Scan QR code</string>
     <string name="connection_manual_input">Enter address manually</string>
+    <string name="connection_connect_action">Connect</string>
     <string name="connection_host_label">PC IP address</string>
     <string name="connection_port_label">Port</string>
     <string name="connection_manual_hint">Enter the IP and port shown on your PC.</string>
@@ -291,6 +292,7 @@
     <string name="logs_clear">Clear logs</string>
     <string name="logs_copy">Copy</string>
     <string name="logs_empty">No logs</string>
+    <string name="logs_no_matching_results">No matching logs</string>
     <string name="logs_clear_search_cd">Clear search</string>
 
     <!-- QR scanner -->

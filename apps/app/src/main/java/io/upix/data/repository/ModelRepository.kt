@@ -49,9 +49,11 @@ class ModelRepository(
 ) : ModelProvider {
 
     private val contentResolver = context.contentResolver
-    private val modelsDirectory = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS)
-        ?.let { directory -> File(directory, "models") }
-        ?: File(context.filesDir, "models")
+    private val modelsDirectory by lazy {
+        context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS)
+            ?.let { directory -> File(directory, "models") }
+            ?: File(context.filesDir, "models")
+    }
 
     private fun localizedGetString(@StringRes resId: Int, vararg formatArgs: Any): String =
         AppLocale.localizedContext(context).getString(resId, *formatArgs)

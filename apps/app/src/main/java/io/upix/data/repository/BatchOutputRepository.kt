@@ -30,14 +30,20 @@ class BatchOutputRepository(
 ) : BatchOutputStore {
     private val appContext = context.applicationContext
     private val contentResolver = appContext.contentResolver
-    private val publicRootOutputDir = File(
-        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-        OUTPUT_ROOT_DIR
-    )
-    private val fallbackRootOutputDir = appContext.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
-        ?.let { directory -> File(directory, OUTPUT_ROOT_DIR) }
-        ?: File(appContext.filesDir, OUTPUT_ROOT_DIR)
-    private val tempOutputRootDir = File(appContext.cacheDir, TEMP_OUTPUT_ROOT_DIR)
+    private val publicRootOutputDir by lazy {
+        File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+            OUTPUT_ROOT_DIR
+        )
+    }
+    private val fallbackRootOutputDir by lazy {
+        appContext.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+            ?.let { directory -> File(directory, OUTPUT_ROOT_DIR) }
+            ?: File(appContext.filesDir, OUTPUT_ROOT_DIR)
+    }
+    private val tempOutputRootDir by lazy {
+        File(appContext.cacheDir, TEMP_OUTPUT_ROOT_DIR)
+    }
 
     /**
      * 输出格式设置：由设置层（MainViewModel）写入，生成输出文件名时读取。

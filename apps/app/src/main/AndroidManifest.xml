@@ -43,6 +43,8 @@
         android:theme="@style/Theme.Upix"
         tools:targetApi="37">
 
+        <profileable android:shell="true" tools:targetApi="29" />
+
         <activity
             android:name=".MainActivity"
             android:enableOnBackInvokedCallback="true"

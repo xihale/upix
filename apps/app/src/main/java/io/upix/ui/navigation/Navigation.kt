@@ -10,6 +10,7 @@ import io.upix.data.model.ProcessingStatus
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -244,10 +245,6 @@ fun UpixNavigation(
             }
         }
         composable(AppScreen.Settings.route) {
-            // medium+ 双栏 detail pane 直接嵌入子页：在此收集所需状态。
-            val modelsUiState by modelsViewModel.uiState.collectAsStateWithLifecycle()
-            val logs by logRepository.logs.collectAsStateWithLifecycle()
-            val encoderSettings by mainViewModel.encoderSettings.collectAsStateWithLifecycle()
             DestinationContainer {
                 SettingsScreen(
                     onOpenModels = {
@@ -263,35 +260,49 @@ fun UpixNavigation(
                         navController.navigate(AppScreen.SettingsEncoder.route)
                     },
                     detailPaneContent = { detail ->
+                        // medium+ 双栏 detail pane 直接嵌入子页：按 detail 分支按需收集，
+                        // 避免 compact 单栏或切至其它子页时被高频流触发后台重组。
                         when (detail) {
-                            SettingsDetail.MODELS -> ModelsScreen(
-                                library = mainUiState.library,
-                                phoneModelNames = mainUiState.models.map { it.name }.toSet(),
-                                pcConnected = mainUiState.useRemote,
-                                onRefreshModels = mainViewModel::refreshModels,
-                                onImportModels = inputSelection::importModels,
-                                onDeleteModel = mainViewModel::deleteModel,
-                                modelDirectoryPath = mainUiState.modelDirectoryPath,
-                                uploadingToPc = mainUiState.uploadingToPc,
-                                downloadingFromPc = mainUiState.downloadingFromPc,
-                                onUploadToPc = mainViewModel::uploadModelToPc,
-                                onDownloadFromPc = mainViewModel::downloadModelFromPc,
-                                remoteUiState = modelsUiState,
-                                onRefreshRemoteModels = modelsViewModel::refreshRemoteModels,
-                                onDownloadRemoteModel = modelsViewModel::downloadRemoteModel,
-                                onDismissDownloadError = modelsViewModel::dismissDownloadError,
-                                onCancelDownload = modelsViewModel::cancelDownload
-                            )
-                            SettingsDetail.LOGS -> LogsScreen(
-                                logs = logs,
-                                onClearLogs = logRepository::clear
-                            )
+                            SettingsDetail.MODELS -> {
+                                val modelsUiState by modelsViewModel.uiState.collectAsStateWithLifecycle()
+                                val phoneModelNames = remember(mainUiState.models) {
+                                    mainUiState.models.mapTo(HashSet(mainUiState.models.size)) { it.name }
+                                }
+                                ModelsScreen(
+                                    library = mainUiState.library,
+                                    phoneModelNames = phoneModelNames,
+                                    pcConnected = mainUiState.useRemote,
+                                    onRefreshModels = mainViewModel::refreshModels,
+                                    onImportModels = inputSelection::importModels,
+                                    onDeleteModel = mainViewModel::deleteModel,
+                                    modelDirectoryPath = mainUiState.modelDirectoryPath,
+                                    uploadingToPc = mainUiState.uploadingToPc,
+                                    downloadingFromPc = mainUiState.downloadingFromPc,
+                                    onUploadToPc = mainViewModel::uploadModelToPc,
+                                    onDownloadFromPc = mainViewModel::downloadModelFromPc,
+                                    remoteUiState = modelsUiState,
+                                    onRefreshRemoteModels = modelsViewModel::refreshRemoteModels,
+                                    onDownloadRemoteModel = modelsViewModel::downloadRemoteModel,
+                                    onDismissDownloadError = modelsViewModel::dismissDownloadError,
+                                    onCancelDownload = modelsViewModel::cancelDownload
+                                )
+                            }
+                            SettingsDetail.LOGS -> {
+                                val logs by logRepository.logs.collectAsStateWithLifecycle()
+                                LogsScreen(
+                                    logs = logs,
+                                    onClearLogs = logRepository::clear
+                                )
+                            }
                             SettingsDetail.HELP -> HelpScreen()
-                            SettingsDetail.ENCODER -> EncoderSettingsPane(
-                                settings = encoderSettings,
-                                showAvif = mainUiState.avifEncodeCapable,
-                                onChange = mainViewModel::setEncoderSettings
-                            )
+                            SettingsDetail.ENCODER -> {
+                                val encoderSettings by mainViewModel.encoderSettings.collectAsStateWithLifecycle()
+                                EncoderSettingsPane(
+                                    settings = encoderSettings,
+                                    showAvif = mainUiState.avifEncodeCapable,
+                                    onChange = mainViewModel::setEncoderSettings
+                                )
+                            }
                         }
                     }
                 )
@@ -299,13 +310,16 @@ fun UpixNavigation(
         }
         composable(AppScreen.SettingsModels.route) {
             val modelsUiState by modelsViewModel.uiState.collectAsStateWithLifecycle()
+            val phoneModelNames = remember(mainUiState.models) {
+                mainUiState.models.mapTo(HashSet(mainUiState.models.size)) { it.name }
+            }
             SecondaryScreenScaffold(
                 titleRes = AppScreen.SettingsModels.titleRes,
                 onBack = { navController.popBackStack() }
             ) {
                 ModelsScreen(
                     library = mainUiState.library,
-                    phoneModelNames = mainUiState.models.map { it.name }.toSet(),
+                    phoneModelNames = phoneModelNames,
                     pcConnected = mainUiState.useRemote,
                     onRefreshModels = mainViewModel::refreshModels,
                     onImportModels = inputSelection::importModels,
