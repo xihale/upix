@@ -102,9 +102,11 @@ internal fun decodeRgb(
         return null
     }
 
-    // 竖拍照片的 EXIF 朝向：解码后按角度旋转，否则人像图会被横着放大。
-    // 流只能读一次，EXIF 需要单独再开一个流。
-    val orientationDegrees = readExifOrientationDegrees { resolver.openInputStream(uri) }
+    // 竖拍照片的 EXIF 朝向：解码后按朝向码烘焙，否则人像图会被横着放大。
+    // 流只能读一次，EXIF 需要单独再开一个流。这里读的是原始朝向码 1..8，
+    // 不是折叠后的角度：2/4/5/7 是镜像类朝向，折成纯旋转会画出镜像反了的图
+    // （与 native exif::autorotate_image 不一致）。
+    val orientationCode = readExifOrientationCode { resolver.openInputStream(uri) }
 
     val argbBitmap = if (bitmap.config == Bitmap.Config.ARGB_8888) {
         bitmap
@@ -121,10 +123,10 @@ internal fun decodeRgb(
         return null
     }
 
-    // 朝向在条带读取时用下标重排烘焙：0 度是恒等映射，90/270 交换宽高。
-    // 旧实现走 Matrix.createBitmap，会再要一张全尺寸 Bitmap（12MP 再 +48MB）。
-    val rotation = normalizeRotationDegrees(orientationDegrees)
-    val (width, height) = rotatedDimensions(sourceWidth, sourceHeight, rotation)
+    // 朝向在条带读取时用下标重排烘焙：0 度是恒等映射，镜像码 2/4/5/7 先镜像
+    // 再旋转，5..8 交换宽高。旧实现走 Matrix.createBitmap，会再要一张全尺寸
+    // Bitmap（12MP 再 +48MB）。
+    val (width, height) = exifOrientedDimensions(sourceWidth, sourceHeight, orientationCode)
 
     val rgbByteCount = width.toLong() * height.toLong() * RGB_CHANNELS
     if (rgbByteCount <= 0L || rgbByteCount > Int.MAX_VALUE.toLong()) {
@@ -178,12 +180,12 @@ internal fun decodeRgb(
             val stripBase = stripRow * sourceWidth
             for (sourceX in 0 until sourceWidth) {
                 val pixel = stripPixels[stripBase + sourceX]
-                val target = rotatedPixelIndex(
+                val target = exifOrientedPixelIndex(
                     x = sourceX,
                     y = sourceY,
                     width = sourceWidth,
                     height = sourceHeight,
-                    degrees = rotation
+                    orientationCode = orientationCode
                 ) * RGB_CHANNELS
                 rgbBytes[target] = ((pixel shr 16) and 0xFF).toByte()
                 rgbBytes[target + 1] = ((pixel shr 8) and 0xFF).toByte()
@@ -447,7 +449,8 @@ private fun ExifInterface.exifOrientationCode(): Int {
     return if (code in 1..8) code else ExifInterface.ORIENTATION_NORMAL
 }
 
-/** EXIF 朝向码 → 顺时针角度（缩略图/平台解码路径用）。 */
+/** EXIF 朝向码 → 顺时针角度（**丢镜像**，仅用于缩略图等纯旋转场合；解码
+ * 路径请用 [exifOrientedPixelIndex] 以免丢掉 2/4/5/7 的镜像）。 */
 internal fun exifOrientationDegrees(code: Int): Int {
     return when (code) {
         ExifInterface.ORIENTATION_ROTATE_90,

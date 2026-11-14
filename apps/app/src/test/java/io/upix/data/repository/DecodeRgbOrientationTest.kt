@@ -74,17 +74,59 @@ class DecodeRgbOrientationTest {
     }
 
     @Test
-    fun `mirrored quarter turn orientations map like quarter turns`() {
-        // ORIENTATION_TRANSPOSE / TRANSVERSE 在外层折算成 90 / 270（既有语义）
-        val transposed = decodeWithOrientation(ExifInterface.ORIENTATION_TRANSPOSE)
-        assertEquals(2 * cellSize, transposed.width)
-        assertEquals(3 * cellSize, transposed.height)
-        assertCellsRotated(transposed, degrees = 90)
+    fun `mirror orientations keep their mirror`() {
+        // 2/4/5/7 各自的完整语义：2 左右翻转、4 上下翻转、5 转置、7 反斜转置。
+        // 旧实现把它们折成纯旋转（2→180、5→90、7→270），会画出「转了但没镜像」的图。
+        for (code in intArrayOf(2, 4, 5, 7)) {
+            val decoded = decodeWithOrientation(code)
+            assertCellsOriented(decoded, code)
+        }
+    }
 
-        val transverse = decodeWithOrientation(ExifInterface.ORIENTATION_TRANSVERSE)
-        assertEquals(2 * cellSize, transverse.width)
-        assertEquals(3 * cellSize, transverse.height)
-        assertCellsRotated(transverse, degrees = 270)
+    /** 每个源格子的中心色 == 目标网格里对应格子中心的色（含镜像码）。 */
+    private fun assertCellsOriented(decoded: DecodedRgbImage, orientationCode: Int) {
+        val (dstGridWidth, dstGridHeight) = exifOrientedDimensions(
+            gridWidth,
+            gridHeight,
+            orientationCode
+        )
+        for (y in 0 until gridHeight) {
+            for (x in 0 until gridWidth) {
+                val expected = sourceColors[y * gridWidth + x]
+                val dstCell = exifOrientedPixelIndex(x, y, gridWidth, gridHeight, orientationCode)
+                val dstCellX = dstCell % dstGridWidth
+                val dstCellY = dstCell / dstGridWidth
+                val dstX = dstCellX * cellSize + cellSize / 2
+                val dstY = dstCellY * cellSize + cellSize / 2
+                val pixelOffset = (dstY * decoded.width + dstX) * RGB_CHANNELS
+                assertClose(
+                    "R",
+                    Color.red(expected),
+                    decoded.rgbBytes[pixelOffset],
+                    x,
+                    y,
+                    orientationCode
+                )
+                assertClose(
+                    "G",
+                    Color.green(expected),
+                    decoded.rgbBytes[pixelOffset + 1],
+                    x,
+                    y,
+                    orientationCode
+                )
+                assertClose(
+                    "B",
+                    Color.blue(expected),
+                    decoded.rgbBytes[pixelOffset + 2],
+                    x,
+                    y,
+                    orientationCode
+                )
+            }
+        }
+        assertEquals(dstGridWidth * cellSize, decoded.width)
+        assertEquals(dstGridHeight * cellSize, decoded.height)
     }
 
     /** 每个源格子的中心色 == 目标网格里对应格子中心的色。 */
