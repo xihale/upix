@@ -220,6 +220,38 @@ target("test_gui_image_scale")
     end
     set_targetdir("$(projectdir)/desktop/build/tests")
 
+-- Headless engine-lifecycle test (core/distributed/engine_lifecycle): the
+-- Coordinator's idle-release policy, driven by an injected fake engine factory
+-- and a fake clock (no ncnn, no Vulkan, no model files).
+target("test_engine_lifecycle")
+    set_kind("binary")
+    set_default(false)
+    add_tests("default", {rundir = "$(projectdir)"})
+    add_deps("upix-core")
+    add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "libdeflate")
+    if is_plat("macosx") then
+        add_frameworks("CoreFoundation")
+    end
+    add_includedirs("src", "$(projectdir)/share")
+    add_files("tests/test_engine_lifecycle.cpp")
+    set_targetdir("$(projectdir)/desktop/build/tests")
+
+-- Headless scaled-decode test (utils/image): decoding capped at a target
+-- longest edge must bound both the dimension and the cost — JPEG via libjpeg
+-- DCT scale factors, PNG/WebP via a post-decode box downsample.
+target("test_image_scaled_decode")
+    set_kind("binary")
+    set_default(false)
+    add_tests("default", {rundir = "$(projectdir)"})
+    add_deps("upix-core")
+    add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "libdeflate")
+    if is_plat("macosx") then
+        add_frameworks("CoreFoundation")
+    end
+    add_includedirs("src", "$(projectdir)/share")
+    add_files("tests/test_image_scaled_decode.cpp")
+    set_targetdir("$(projectdir)/desktop/build/tests")
+
 -- Headless i18n locale detection, BCP-47 normalization & translation parity test
 target("test_i18n")
     set_kind("binary")

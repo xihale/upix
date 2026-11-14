@@ -604,7 +604,25 @@ namespace {
         ~CompressGuard() { jpeg_destroy_compress(p); }
     };
 
-    auto load_jpeg(const std::vector<uint8_t>& buffer) -> expected<Image, ImageError> {
+    // libjpeg's DCT-domain downscale factor for a `max_dim` cap: 1 = full
+    // resolution. Only 1/2, 1/4 and 1/8 are used — the factors every libjpeg
+    // build supports (arbitrary num/denom is an IJG extension), and going
+    // coarser than 1/8 for a texture nobody sees at full size is not worth the
+    // quality loss. The result may still exceed `max_dim` (1/8 of a 50 MP
+    // photo is ~1 MP); the caller's box downsample finishes the job.
+    auto jpeg_scale_denom(int width, int height, int max_dim) -> int {
+        if (max_dim <= 0) {
+            return 1;
+        }
+        const int longest = std::max(width, height);
+        int denom = 1;
+        while (denom < 8 && longest / (denom * 2) >= max_dim) {
+            denom *= 2;
+        }
+        return denom;
+    }
+
+    auto load_jpeg(const std::vector<uint8_t>& buffer, int max_dim = 0) -> expected<Image, ImageError> {
         jpeg_decompress_struct cinfo{};
         JpegErrorHook hook{};
 
@@ -629,6 +647,17 @@ namespace {
             }
 
             cinfo.out_color_space = JCS_RGB;
+            // Ask the decoder for the reduced-size image directly (1/2, 1/4 or
+            // 1/8 of the DCT coefficients): output_width/height below are then
+            // the SCALED dimensions, so the Image never allocates the full
+            // frame. scale_num/scale_denom is the documented libjpeg knob;
+            // the default 1/1 means "full size".
+            const int denom = jpeg_scale_denom(cinfo.image_width,
+                                               cinfo.image_height, max_dim);
+            if (denom > 1) {
+                cinfo.scale_num = 1;
+                cinfo.scale_denom = static_cast<unsigned int>(denom);
+            }
             jpeg_start_decompress(&cinfo);
 
             int width = cinfo.output_width;
@@ -761,6 +790,116 @@ auto Image::load_from_memory(const std::string& format,
     } catch (const std::exception& e) {
         return std::unexpected(ImageError{9, "Exception during load: " + std::string(e.what())});
     }
+}
+
+auto fit_within(int width, int height, int max_dim) -> std::pair<int, int> {
+    if (width <= 0 || height <= 0 || max_dim <= 0) {
+        return {0, 0};
+    }
+    const int longest = std::max(width, height);
+    if (longest <= max_dim) {
+        return {width, height};  // never upscale
+    }
+    const double ratio = static_cast<double>(max_dim) / static_cast<double>(longest);
+    int scaled_w = static_cast<int>(std::lround(width * ratio));
+    int scaled_h = static_cast<int>(std::lround(height * ratio));
+    scaled_w = std::clamp(scaled_w, 1, max_dim);
+    scaled_h = std::clamp(scaled_h, 1, max_dim);
+    return {scaled_w, scaled_h};
+}
+
+auto downscale_image(Image& image, int max_dim) -> bool {
+    if (!image.valid()) {
+        return false;
+    }
+    const auto [dst_w, dst_h] = fit_within(image.width(), image.height(), max_dim);
+    if (dst_w <= 0 || dst_h <= 0) {
+        return false;
+    }
+    if (dst_w == image.width() && dst_h == image.height()) {
+        return false;
+    }
+    const int src_w = image.width();
+    const int src_h = image.height();
+    const int channels = image.channels();
+    if (channels < 1 || channels > 4) {
+        return false;  // the accumulator below is sized for the Image contract
+    }
+    Image out(dst_w, dst_h, channels);
+    if (!out.valid()) {
+        return false;
+    }
+    // Box filter: every destination pixel averages the source rectangle it
+    // covers, so nothing is skipped (no aliasing) and a solid region keeps its
+    // exact value. Source ranges are computed in 64-bit to keep large frames
+    // from overflowing, and every range spans at least one pixel.
+    for (int y = 0; y < dst_h; ++y) {
+        const int sy0 = static_cast<int>(static_cast<int64_t>(y) * src_h / dst_h);
+        const int sy1 = std::max(
+            sy0 + 1, static_cast<int>(static_cast<int64_t>(y + 1) * src_h / dst_h));
+        for (int x = 0; x < dst_w; ++x) {
+            const int sx0 = static_cast<int>(static_cast<int64_t>(x) * src_w / dst_w);
+            const int sx1 = std::max(
+                sx0 + 1, static_cast<int>(static_cast<int64_t>(x + 1) * src_w / dst_w));
+            uint32_t acc[4] = {0, 0, 0, 0};
+            for (int sy = sy0; sy < sy1; ++sy) {
+                const uint8_t* row =
+                    image.data() + static_cast<size_t>(sy) * src_w * channels;
+                for (int sx = sx0; sx < sx1; ++sx) {
+                    const uint8_t* px = row + static_cast<size_t>(sx) * channels;
+                    for (int k = 0; k < channels; ++k) {
+                        acc[k] += px[k];
+                    }
+                }
+            }
+            const uint32_t count = static_cast<uint32_t>(sx1 - sx0) *
+                                   static_cast<uint32_t>(sy1 - sy0);
+            uint8_t* dst = out.data() +
+                           (static_cast<size_t>(y) * dst_w + x) * channels;
+            for (int k = 0; k < channels; ++k) {
+                dst[k] = static_cast<uint8_t>((acc[k] + count / 2) / count);
+            }
+        }
+    }
+    image = std::move(out);
+    return true;
+}
+
+auto Image::load_scaled(const std::filesystem::path& path, int max_dim)
+    -> expected<Image, ImageError> {
+    auto file_data = load_raw(path);
+    if (!file_data.has_value()) {
+        return std::unexpected(file_data.error());
+    }
+    return load_from_memory_scaled(path.extension().string(), *file_data, max_dim);
+}
+
+auto Image::load_from_memory_scaled(const std::string& format,
+                                    const std::vector<uint8_t>& data, int max_dim)
+    -> expected<Image, ImageError> {
+    // JPEG does the reduction inside the decoder (see load_jpeg); the other
+    // formats have no cheap decode-time scaling here, so they decode at full
+    // size and are box-downsampled below. avif has no in-memory scaled entry
+    // point in this build, so it takes the same fallback.
+    expected<Image, ImageError> decoded = [&]() -> expected<Image, ImageError> {
+        const std::string fmt = normalize_image_format(format);
+        if ((fmt == "jpg" || fmt == "jpeg") && max_dim > 0) {
+            try {
+                return load_jpeg(data, max_dim);
+            } catch (const std::exception& e) {
+                return std::unexpected(
+                    ImageError{9, "Exception during load: " + std::string(e.what())});
+            }
+        }
+        return load_from_memory(format, data);
+    }();
+    if (!decoded.has_value()) {
+        return decoded;
+    }
+    // Finishes the cap for formats without decoder-level scaling and for the
+    // 1/8 floor of libjpeg (a huge source still overshoots `max_dim`).
+    downscale_image(*decoded, max_dim);
+    return decoded;
 }
 
 auto Image::save(const std::filesystem::path& path, int quality,

@@ -3,6 +3,7 @@
 #include "protocol.hpp"
 #include "crypto_session.hpp"
 #include "identity.hpp"
+#include "engine_lifecycle.hpp"
 #include "core/engine.hpp"
 #include "core/model_manager.hpp"
 #include "core/tile_processor.hpp"
@@ -17,6 +18,7 @@
 #include <vector>
 #include <functional>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <stop_token>
 #include <thread>
@@ -83,6 +85,14 @@ public:
 
     void stop();
     bool is_running() const;
+
+    // Idle window after which the local engine is destroyed and its model
+    // weights freed (recreated transparently on the next submission).
+    // 0 = keep the engine warm for the process lifetime (pre-policy behavior).
+    // Defaults to UPIX_COORDINATOR_ENGINE_IDLE_SECS or 120s; call before
+    // start() — the reaper thread is sized from the policy at start().
+    void set_engine_idle_timeout(std::chrono::seconds idle_timeout);
+    auto engine_idle_timeout() const -> std::chrono::seconds;
 
     // Upscale a submitted image on the PC's local engine. `image_data` is raw
     // u8 pixels (width*height*channels). Replaces the old multi-worker
@@ -333,8 +343,18 @@ private:
 
     // Lazily create + initialize the local engine (GPU → CPU fallback) and load
     // `model_name` if it isn't already loaded. Idempotent. Returns false on
-    // init/load failure (engine_mutex_ NOT held — acquires it internally).
-    bool ensure_engine_ready(const std::string& model_name);
+    // init/load failure. **engine_mutex_ must already be held** by the caller:
+    // engine creation is serialized together with inference, and the reaper can
+    // only destroy the engine while holding that lock.
+    bool ensure_engine_ready_locked(const std::string& model_name);
+
+    // Destroy the idle local engine (releasing its model weights) when the
+    // idle policy says so. Takes engine_mutex_; returns true when released.
+    bool release_engine_if_idle();
+
+    // Reaper thread body: sleeps in `sweep_interval()` slices and calls
+    // release_engine_if_idle(). Started by start(), joined by stop().
+    void engine_reaper_loop(std::stop_token st);
 
     // Encrypted-frame helpers. Send/open a single secretbox frame on
     // conn.session. Only valid after run_handshake() succeeds.
@@ -403,13 +423,24 @@ private:
     // legitimate load. The refused socket is closed when its unique_ptr dies.
     static constexpr size_t kMaxConcurrentClients = 8;
 
-    // Local inference engine + tile processor (lazy-init on first submit, then
-    // kept warm across requests — mirrors share/core/serve/daemon.cpp).
-    std::unique_ptr<Engine> engine_;
+    // Local inference engine + tile processor (lazy-init on first submit).
+    // The engine lives in an idle-aware slot: it is destroyed after
+    // `engine_idle_timeout()` without use and recreated on the next submit, so
+    // an idle GUI does not pin a second copy of the model weights next to the
+    // local batch pipeline's (see core/distributed/engine_lifecycle.hpp).
+    // Every access is serialized by engine_mutex_.
+    IdleEngineSlot engine_slot_;
     std::unique_ptr<TileProcessor> tile_processor_;
-    std::mutex engine_mutex_;
+    // mutable: the const idle-timeout getter reads the policy under this lock.
+    mutable std::mutex engine_mutex_;
+    // Mirror of the engine's loaded model. Cleared whenever the engine is
+    // destroyed, so the recreated engine loads the model again.
     std::string loaded_model_name_;
-    bool engine_initialized_ = false;
+    // Sleeper that enforces the idle policy while no session is running.
+    std::jthread engine_reaper_;
+    // Guards/replaces engine_reaper_ (set_engine_idle_timeout may run before
+    // start(); the reaper is (re)started there with the current policy).
+    std::mutex engine_reaper_mtx_;
 
     ModelManager model_manager_;
     // Guards model_manager_ scans/mutations against concurrent model-library

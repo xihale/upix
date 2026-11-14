@@ -101,7 +101,14 @@ static bool write_file(const std::filesystem::path& path, const uint8_t* data,
     return static_cast<bool>(out);
 }
 
-Coordinator::Coordinator() = default;
+Coordinator::Coordinator()
+    : engine_slot_(
+          // Same creation recipe as share/core/serve/daemon.cpp: GPU when it
+          // comes up, CPU otherwise. Kept as an injectable factory so the
+          // idle-release path is testable without ncnn (see
+          // desktop/tests/test_engine_lifecycle.cpp).
+          []() { return initialize_engine(SetupDevice::GPU_THEN_CPU); },
+          EngineIdlePolicy(EngineIdlePolicy::idle_timeout_from_env())) {}
 
 Coordinator::~Coordinator() {
     stop();
@@ -161,6 +168,20 @@ auto Coordinator::start(uint16_t port, IdentityKey& identity)
     running_ = true;
     // jthread move-assignment stops + joins any previous accept thread.
     accept_thread_ = std::jthread([this](std::stop_token st) { accept_loop(st); });
+
+    // Idle-release reaper: only started when the policy is enabled, so the
+    // warm-engine behavior (timeout 0) spawns no thread at all.
+    {
+        std::lock_guard<std::mutex> lk(engine_reaper_mtx_);
+        if (engine_reaper_.joinable()) {
+            engine_reaper_.request_stop();
+            engine_reaper_.join();
+        }
+        if (engine_idle_timeout().count() > 0) {
+            engine_reaper_ = std::jthread(
+                [this](std::stop_token st) { engine_reaper_loop(st); });
+        }
+    }
 
     LOG_INFO("Coordinator", "Server started on port {}", port_);
     return {};
@@ -286,6 +307,17 @@ void Coordinator::stop() {
     }
     client_threads_.clear();
 
+    // Stop the idle reaper last: with every client thread joined no task can
+    // create an engine behind its back, so it cannot resurrect one after the
+    // join.
+    {
+        std::lock_guard<std::mutex> lk(engine_reaper_mtx_);
+        if (engine_reaper_.joinable()) {
+            engine_reaper_.request_stop();
+            engine_reaper_.join();
+        }
+    }
+
     LOG_INFO("Coordinator", "Coordinator stopped");
 }
 
@@ -293,25 +325,107 @@ bool Coordinator::is_running() const {
     return running_;
 }
 
+void Coordinator::set_engine_idle_timeout(std::chrono::seconds idle_timeout) {
+    {
+        std::lock_guard<std::mutex> lk(engine_mutex_);
+        engine_slot_.set_policy(EngineIdlePolicy(idle_timeout));
+    }
+    if (idle_timeout.count() > 0) {
+        LOG_INFO("Coordinator", "Engine idle release enabled ({}s of inactivity)",
+                 idle_timeout.count());
+    } else {
+        LOG_INFO("Coordinator",
+                 "Engine idle release disabled: the local engine stays warm for "
+                 "the process lifetime");
+    }
+}
+
+auto Coordinator::engine_idle_timeout() const -> std::chrono::seconds {
+    std::lock_guard<std::mutex> lk(engine_mutex_);
+    return engine_slot_.policy().idle_timeout();
+}
+
 // Lazily create + initialize the local engine (GPU → CPU fallback) and ensure
 // `model_name` is loaded. Idempotent. Mirrors share/core/serve/daemon.cpp.
-bool Coordinator::ensure_engine_ready(const std::string& model_name) {
-    std::lock_guard<std::mutex> lk(engine_mutex_);
-
-    if (!engine_initialized_) {
-        auto init = initialize_engine(SetupDevice::GPU_THEN_CPU);
-        if (!init) {
-            LOG_ERROR("Coordinator", init.error());
-            return false;
-        }
-        engine_ = std::move(*init);
+// Caller holds engine_mutex_ (see the header): creation is serialized with
+// inference so the idle reaper can never destroy a live engine.
+bool Coordinator::ensure_engine_ready_locked(const std::string& model_name) {
+    const bool had_engine = engine_slot_.has_engine();
+    auto acquired = engine_slot_.acquire(std::chrono::steady_clock::now());
+    if (!acquired) {
+        LOG_ERROR("Coordinator", acquired.error());
+        return false;
+    }
+    Engine& engine = **acquired;
+    if (!tile_processor_) {
         tile_processor_ = std::make_unique<TileProcessor>();
-        engine_initialized_ = true;
+    }
+    if (!had_engine) {
+        // Fresh creation (first submit, or a re-create after an idle release).
+        // The model has to be loaded again — loaded_model_name_ was cleared
+        // when the previous engine was destroyed.
         LOG_INFO("Coordinator", "Local engine ready on " +
-                 std::string(engine_->current_device() == DeviceType::GPU_VULKAN ? "GPU" : "CPU"));
+                 std::string(engine.current_device() == DeviceType::GPU_VULKAN ? "GPU" : "CPU"));
     }
 
-    return switch_model(*engine_, model_manager_, loaded_model_name_, model_name, "Coordinator");
+    return switch_model(engine, model_manager_, loaded_model_name_, model_name, "Coordinator");
+}
+
+// Idle-release: destroy the local engine (and its model weights) once the
+// policy's window has elapsed without a submission. The next submission
+// re-creates it through the slot's factory, so remote service availability is
+// unchanged — only the warm-engine shortcut is given up while nothing is
+// running. Mirrors the desktop GUI's real problem: the Coordinator's engine and
+// the local batch pipeline's EnginePool each held a full copy of the weights.
+bool Coordinator::release_engine_if_idle() {
+    std::lock_guard<std::mutex> lk(engine_mutex_);
+    if (!engine_slot_.release_if_idle(std::chrono::steady_clock::now())) {
+        return false;
+    }
+    // The destroyed engine took the model with it: the recreated engine must
+    // load it again, otherwise inference would run on an empty net.
+    const std::string previous_model = loaded_model_name_;
+    loaded_model_name_.clear();
+    tile_processor_.reset();
+    LOG_INFO("Coordinator",
+             "Released idle local engine: model '{}' unloaded after {}s without a "
+             "submission ({} instantiation(s) so far); the next submission "
+             "re-creates it",
+             previous_model.empty() ? "(none)" : previous_model,
+             engine_slot_.policy().idle_timeout().count(), engine_slot_.created());
+    return true;
+}
+
+void Coordinator::engine_reaper_loop(std::stop_token st) {
+    // Read the policy under engine_mutex_: set_engine_idle_timeout() mutates it,
+    // and it is that same lock the release path takes.
+    std::chrono::milliseconds interval;
+    {
+        std::lock_guard<std::mutex> lk(engine_mutex_);
+        interval = engine_slot_.policy().sweep_interval();
+        LOG_INFO("Coordinator",
+                 "Engine idle reaper started (release after {}s idle, sweep every "
+                 "{} ms)",
+                 engine_slot_.policy().idle_timeout().count(), interval.count());
+    }
+    if (interval.count() <= 0) {
+        return;  // policy disabled after the reaper was armed
+    }
+    std::mutex m;
+    std::condition_variable_any cv;
+    std::unique_lock lk(m);
+    while (!st.stop_requested()) {
+        // wait_for with a stop_token returns early on request_stop(); the
+        // always-false predicate makes it a plain timed wait.
+        cv.wait_for(lk, st, interval, [] { return false; });
+        if (st.stop_requested()) {
+            break;
+        }
+        lk.unlock();
+        release_engine_if_idle();
+        lk.lock();
+    }
+    LOG_INFO("Coordinator", "Engine idle reaper stopped");
 }
 
 // Upscale a submitted image on the PC's own engine. image_data is raw u8 pixels.
@@ -331,9 +445,6 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
         return cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed);
     };
 
-    if (!ensure_engine_ready(model_name)) {
-        return std::unexpected(CoordinatorError{2, "Engine/model not ready: " + model_name});
-    }
     if (canceled()) {
         return std::unexpected(CoordinatorError{7, "canceled"});
     }
@@ -360,7 +471,15 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
         if (canceled()) {
             return std::unexpected(CoordinatorError{7, "canceled"});
         }
-        scale = engine_->get_scale_factor();
+        // Engine (re)creation happens under the same lock: the idle reaper
+        // destroys the engine only while holding engine_mutex_, so an engine it
+        // released between the submit and this point is simply re-created here
+        // (with the model reloaded) instead of being dereferenced.
+        if (!ensure_engine_ready_locked(model_name)) {
+            return std::unexpected(CoordinatorError{2, "Engine/model not ready: " + model_name});
+        }
+        Engine& engine = *engine_slot_.engine();
+        scale = engine.get_scale_factor();
         out_w = width * scale;
         out_h = height * scale;
         const size_t out_bytes_n = static_cast<size_t>(out_w) * out_h * channels;
@@ -385,9 +504,9 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
             mc.min_tile_size = config.min_tile_size;
             mc.max_tile_size = config.max_tile_size;
             tile_size = optimizer.find_optimal_tile_size(
-                *engine_, mc, config, width, height);
+                engine, mc, config, width, height);
             if (tile_size <= 0) {
-                tile_size = engine_->get_recommended_tile_size();
+                tile_size = engine.get_recommended_tile_size();
             }
             LOG_INFO("Coordinator",
                      "Auto-selected tile size {} for remote task (tile_size=0)",
@@ -415,7 +534,7 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
         auto res = tile_processor_->process_image_u8(
             image_data.data(), out_bytes.data(),
             width, height, channels,
-            *engine_, tc,
+            engine, tc,
             [this, &progress_sink](const ProcessingProgress& p) {
                 const float frac = p.percentage() / 100.0f;
                 if (on_task_progress_) {
@@ -429,6 +548,11 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
             /*enable_alpha_bicubic=*/true);
         inf_s = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_inf_start).count();
+        // Idle clock starts when the engine's last work item ends, not when it
+        // started: a 10-minute upscale must not look idle one tick after it
+        // finishes. (Still under the lock, so the engine cannot be released
+        // between here and the encode below.)
+        engine_slot_.touch(std::chrono::steady_clock::now());
         if (!res) {
             inference_error = res.error().message;
         }

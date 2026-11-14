@@ -47,6 +47,22 @@ public:
                                  const std::vector<uint8_t>& data)
         -> expected<Image, ImageError>;
 
+    // Decode with the longest edge capped at `max_dim` (`<= 0` = no cap, i.e.
+    // identical to load()/load_from_memory()). Never upscales: a source that
+    // already fits decodes at full size. JPEG honours the cap in the decoder
+    // itself (libjpeg DCT scale factors 1/2, 1/4, 1/8) so the full-resolution
+    // buffer never materializes — a 50 MP photo decodes into 1/8 the area for
+    // a thumbnail instead of being decoded whole and then thrown away. The
+    // other formats decode normally and are box-downsampled afterwards
+    // (downscale_image). For thumbnail/preview paths this is the cheap entry
+    // point; full-resolution processing keeps using load().
+    static auto load_scaled(const std::filesystem::path& path, int max_dim)
+        -> expected<Image, ImageError>;
+    static auto load_from_memory_scaled(const std::string& format,
+                                        const std::vector<uint8_t>& data,
+                                        int max_dim)
+        -> expected<Image, ImageError>;
+
     // Header-only dimension sniff from memory (PNG IHDR, WebP VP8/VP8L/VP8X,
     // JPEG SOF). Safe against hostile/truncated JPEG marker chains.
     static auto probe_header_dimensions(const uint8_t* data, size_t size)
@@ -92,6 +108,17 @@ private:
     int height_ = 0;
     int channels_ = 3;  // Default RGB
 };
+
+// Largest-edge fit: `max_dim` cap preserving the aspect ratio, integer,
+// never upscaling. {0, 0} for degenerate input or `max_dim <= 0`.
+auto fit_within(int width, int height, int max_dim) -> std::pair<int, int>;
+
+// Box-average `image` down so its longest edge is at most `max_dim` (no
+// upscale, no crop). Each destination pixel is the mean of its source box, so
+// no sample is skipped and solid areas keep their exact color. Returns true
+// when the image changed; a `max_dim` that already contains the image (or a
+// degenerate one) leaves it untouched.
+auto downscale_image(Image& image, int max_dim) -> bool;
 
 // Channel-planar conversion: gray(±alpha) ↔ RGB(±alpha), alpha composited
 // onto black only when actually dropping it. Returns nullopt for unsupported

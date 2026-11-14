@@ -202,7 +202,14 @@ bool UploadVulkanTextureFromRgba(std::vector<uint8_t> rgba, int w, int h,
 
 bool LoadVulkanTextureFromFile(const std::string& path, VulkanTexture& outTex,
                                int maxDim = kStageTextureMaxDim, bool withNearest = false) {
-    auto loaded = upix::Image::load(path);
+    // Decode already capped to the texture budget: libjpeg emits 1/2, 1/4 or
+    // 1/8 of the DCT coefficients for JPEG sources, so a 12-50 MP photo never
+    // materializes a full-resolution pixel buffer just to become a 128 px
+    // thumbnail (or a 2048 px stage texture). Non-JPEG formats decode whole and
+    // are box-downsampled inside load_scaled. The RGBA resample below then only
+    // has to shrink within budget (usually 1:1).
+    auto loaded = maxDim > 0 ? upix::Image::load_scaled(path, maxDim)
+                             : upix::Image::load(path);
     if (!loaded || !loaded->valid()) return false;
     const upix::Image& srcImg = *loaded;
     // Resample straight from the decoded pixels into the capped RGBA buffer:
