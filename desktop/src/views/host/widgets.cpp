@@ -180,8 +180,8 @@ bool portInputField(ImDrawList* dl, ImGuiID id, ImVec2 a, ImVec2 b, int port, bo
         if (runningLocked) {
             const bool hov = ctl::mouseIn(a, b);
             // Locked rides the shared hit contract: inert, not-allowed cursor.
-            // allowWhileMenuOpen keeps the cursor as the old hand-rolled
-            // SetMouseCursor did, regardless of any open menu layer.
+            // allowWhileMenuOpen keeps that cursor request alive regardless of
+            // any open menu layer, as the hand-rolled version did.
             ctl::detail::hit(ctl::detail::salt(id, 5), a, b, true, true, true);
             ctl::tooltip(dl, ctl::detail::salt(id, 4), a, b,
                          upix::i18n::tr(upix::i18n::Key::HostPortLockedTip), sans, hov, false);
@@ -247,7 +247,7 @@ bool portInputField(ImDrawList* dl, ImGuiID id, ImVec2 a, ImVec2 b, int port, bo
     const float hovT = motion::hoverFactor(ctl::detail::salt(id, 3), portHovered);
     // Text-input (I-beam) mouse cursor: ImGui core never requests it over
     // InputText, so opt in whenever the mouse is anywhere on the field.
-    if (ctl::mouseIn(a, b) || itemHovered) ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+    ctl::hoverCursor(ctl::mouseIn(a, b) || itemHovered, ctl::HitKind::text);
 
     if (focused) {
         ctl::detail::inputFocusHalo(dl, a, b, geist::radius::MD, true);

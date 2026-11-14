@@ -281,6 +281,25 @@ inline constexpr float SEG_WASH = 0.06f;      // segmented (§2.2)
 inline constexpr float SNAP_FRAC = 0.022f;    // quality slider magnet
 } // namespace geom
 
+// Hover-target semantics for the cursor decision (§① one decision point).
+enum class HitKind {
+    click, // pressable geometry → hand cursor
+    text,  // text entry → I-beam cursor
+};
+
+// The single cursor decision point of the control library: every mouse-cursor
+// request in the app resolves here.
+//   disabled → Arrow, expressed as no request (Arrow is ImGui's default and
+//              inert controls never hover, so callers make no call)
+//   locked   → NotAllowed, so the reason is visible
+//   click    → Hand
+//   text     → TextInput
+inline ImGuiMouseCursor cursorFor(HitKind kind, bool enabled, bool locked) {
+    if (!enabled) return ImGuiMouseCursor_Arrow;
+    if (locked) return ImGuiMouseCursor_NotAllowed;
+    return kind == HitKind::text ? ImGuiMouseCursor_TextInput : ImGuiMouseCursor_Hand;
+}
+
 // True while an ImGui popup layer is up (ui-layer dropdown menus open on
 // ImGui popup windows). Content in the windows underneath goes inert so the
 // open menu behaves as a layer instead of compositing with the page: no hover
@@ -357,11 +376,14 @@ struct Hit {
 //   enabled=false → inert, no cursor request (a plain disabled control)
 //   locked=true   → inert, but the rect asks for the not-allowed cursor so
 //                   the reason the control is unavailable is visible
-//   otherwise     → hovered/held/clicked/focused, hand cursor on hover
+//   otherwise     → hovered/held/clicked/focused, hover cursor for `kind`
 // `locked` trails `allowWhileMenuOpen` so existing positional calls keep
-// their meaning.
+// their meaning, and `kind` trails both (default click), so every existing
+// call site keeps its exact behavior. The decision itself lives only in
+// cursorFor().
 inline Hit hit(ImGuiID id, ImVec2 p0, ImVec2 p1, bool enabled,
-               bool allowWhileMenuOpen = false, bool locked = false) {
+               bool allowWhileMenuOpen = false, bool locked = false,
+               HitKind kind = HitKind::click) {
     if (!allowWhileMenuOpen && menuLayerActive()) return Hit{};
     Hit h;
     const ImVec2 sz(std::max(0.0f, p1.x - p0.x), std::max(0.0f, p1.y - p0.y));
@@ -376,9 +398,9 @@ inline Hit hit(ImGuiID id, ImVec2 p0, ImVec2 p1, bool enabled,
     h.held = interactive && ImGui::IsItemActive();
     h.clicked = interactive && released;
     h.focused = interactive && ImGui::IsItemFocused();
-    if (h.hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (h.hovered) ImGui::SetMouseCursor(cursorFor(kind, true, false));
     else if (enabled && locked && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetMouseCursor(ImGuiMouseCursor_NotAllowed);
+        ImGui::SetMouseCursor(cursorFor(kind, true, true));
     }
     return h;
 }
@@ -445,6 +467,22 @@ inline bool mouseIn(ImVec2 p0, ImVec2 p1) {
 
 inline bool clicked(ImVec2 p0, ImVec2 p1) {
     return mouseIn(p0, p1) && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+}
+
+// One-line hover cursor for custom-geometry targets in views (bare
+// InvisibleButtons, row rects): pass the site's own hover condition and the
+// kind; the decision comes from cursorFor(). Replaces the hand-rolled
+// `if (hov) ImGui::SetMouseCursor(...)` pattern.
+inline void hoverCursor(bool hovered, HitKind kind = HitKind::click) {
+    if (hovered) ImGui::SetMouseCursor(cursorFor(kind, true, false));
+}
+
+// Raw funnel for custom-geometry drag affordances whose cursor is a fixed
+// pointer shape, not a hover-kind decision (stage pan, split-compare handle).
+// It makes no decision of its own — views keep their own drag/hover
+// conditions and must not call ImGui::SetMouseCursor directly.
+inline void requestCursor(ImGuiMouseCursor cursor) {
+    ImGui::SetMouseCursor(cursor);
 }
 
 inline void hoverWashAlpha(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius, float factor,

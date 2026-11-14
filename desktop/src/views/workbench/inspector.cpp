@@ -524,7 +524,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         const bool trigHeld = ImGui::IsItemActive();
         const bool trigFocused = ImGui::IsItemFocused();
         ensureVisibleOnFocus(mpR);
-        if (trigHov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ctl::hoverCursor(trigHov);
 
         const float hovT = motion::hoverFactor(ImGui::GetID("##mp_hov"), trigHov || ui.showModelPicker);
         const float liftT = trigHeld ? 1.0f : hovT;
@@ -656,7 +656,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
             ImGui::SetCursorScreenPos(hitP0);
             dirPathClicked = ImGui::InvisibleButton("##dir_box_hit", ImVec2(hitP1.x - hitP0.x, hitP1.y - hitP0.y));
             dirPathHov = ImGui::IsItemHovered();
-            if (dirPathHov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ctl::hoverCursor(dirPathHov);
         }
         const bool dirAnyHov = !dirLocked && ctl::mouseIn(dirBoxR.p0(), dirBoxR.p1());
         const float dirPathHovT = motion::hoverFactor(ImGui::GetID("##dir_path_hov"), dirPathHov);
@@ -694,7 +694,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
             ImGui::SetCursorScreenPos(snapPt(ovTitleR.p0()));
             ovLblClicked = ImGui::InvisibleButton("##ov_lbl_hit", ovTitleR.size());
             ovLblHov = ImGui::IsItemHovered();
-            if (ovLblHov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ctl::hoverCursor(ovLblHov);
         }
         const float ovHovT = motion::hoverFactor(ImGui::GetID("##ov_lbl_hov"),
                                                  !isRunning && (ovLblHov || ctl::mouseIn(ovSwR.p0(), ovSwR.p1())));
@@ -724,7 +724,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
             ImGui::SetCursorScreenPos(snapPt(bkTitleR.p0()));
             bkLblClicked = ImGui::InvisibleButton("##bk_lbl_hit", bkTitleR.size());
             bkLblHov = ImGui::IsItemHovered();
-            if (bkLblHov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ctl::hoverCursor(bkLblHov);
         }
         const float bkHovT = motion::hoverFactor(ImGui::GetID("##bk_lbl_hov"),
                                                  !isRunning && (bkLblHov || ctl::mouseIn(bkSwR.p0(), bkSwR.p1())));

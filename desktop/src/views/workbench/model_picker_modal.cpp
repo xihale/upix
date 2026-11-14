@@ -190,7 +190,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
             ImGui::SetKeyboardFocusHere();
         }
         ImGui::InputTextWithHint("##pk_q", tr(Key::ModelsSearchHint), state.search, sizeof(state.search));
-        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+        ctl::hoverCursor(ImGui::IsItemHovered(), ctl::HitKind::text);
         ImGui::PopStyleVar(2);
         ImGui::PopStyleColor(5);
         if (sansFont) ImGui::PopFont();
@@ -470,9 +470,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                     mdl->AddRectFilled(bg0, bg1, withAlpha(restSelBg, rowHovT), geist::radius::MD);
                 }
 
-                if (rowHov && !overDlBtn && canPick) {
-                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                }
+                ctl::hoverCursor(rowHov && !overDlBtn && canPick);
 
                 drawTextFit(mdl, mediumFont, geist::type::BODY, nameR, t.ink, rowTitle, nameSz.x);
                 if (nameShortened) {

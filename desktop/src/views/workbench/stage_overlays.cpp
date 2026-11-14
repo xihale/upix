@@ -243,7 +243,7 @@ void renderEmptyDropzone(ImDrawList* dl, const upix::ui::flex::Rect& stageRect,
         ImGui::SetNextItemAllowOverlap();
         cardBgClicked = ImGui::InvisibleButton("##empty_dz_card", cardR.size());
         cardBgHov = ctl::mouseIn(cardR.p0(), cardR.p1()) && !overChildBtn;
-        if (ImGui::IsItemHovered() && !overChildBtn) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ctl::hoverCursor(ImGui::IsItemHovered() && !overChildBtn);
     }
     const float hovT = motion::hoverFactor(ImGui::GetID("##empty_dz_hov"), cardBgHov);
 
@@ -278,7 +278,7 @@ void renderEmptyDropzone(ImDrawList* dl, const upix::ui::flex::Rect& stageRect,
         ImGui::SetCursorScreenPos(snapPt(recLblR.p0()));
         recLblClicked = ImGui::InvisibleButton("##empty_rec_lbl", recLblR.size());
         recLblHov = ImGui::IsItemHovered();
-        if (recLblHov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ctl::hoverCursor(recLblHov);
     }
     const float recLblHovT = motion::hoverFactor(ImGui::GetID("##empty_rec_lbl_hov"), recLblHov);
     drawTextFit(dl, sansFont, geist::type::BODY_SMALL, recLblR,
@@ -392,7 +392,7 @@ void renderFloatingZoomCapsule(ImDrawList* dl, const upix::ui::flex::Rect& viewR
         const bool hov = ImGui::IsItemHovered();
         const bool held = ImGui::IsItemActive();
         const bool focused = ImGui::GetIO().NavVisible && ImGui::IsItemFocused();
-        if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ctl::hoverCursor(hov);
 
         const ImGuiID bid = ImGui::GetID("##zbtn_id");
         const float hovT = motion::hoverFactor(ctl::detail::salt(bid, 1), hov);

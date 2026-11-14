@@ -553,9 +553,15 @@ inline bool qualityField(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int
     ImGui::SetNextItemWidth(std::max(12.0f, inR.w));
     char item[24];
     std::snprintf(item, sizeof(item), "##qf%08x", static_cast<unsigned>(id));
+    // Menu-layer gate (the one approved behavior change): while a menu layer
+    // is up the field is non-interactive — no focus, no activation, no cursor
+    // request — via the same BeginDisabled gate detail::hit uses.
+    const bool menuGate = menuLayerActive();
+    if (menuGate) ImGui::BeginDisabled();
     const bool edited = ImGui::InputText(item, b.text, sizeof(b.text), ImGuiInputTextFlags_CharsDecimal);
+    if (menuGate) ImGui::EndDisabled();
     const bool hovered = ImGui::IsItemHovered();
-    if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+    hoverCursor(hovered, HitKind::text);
     bool changed = false;
     auto parseInRange = [&](long& n) -> bool {
         char* end = nullptr;
@@ -716,12 +722,19 @@ inline bool searchBox(ImDrawList* dl, ImGuiID id, ImVec2 pos, float width, float
     ImGui::SetNextItemWidth(std::max(16.0f, inR.w));
     char item[24];
     std::snprintf(item, sizeof(item), "##srch%08x", static_cast<unsigned>(id));
+    // Menu-layer gate (the one approved behavior change): while a menu layer
+    // is up the field is non-interactive — no focus, no activation — and the
+    // window-hover arm may not request a cursor either.
+    const bool menuGate = menuLayerActive();
+    if (menuGate) ImGui::BeginDisabled();
     if (ImGui::InputTextWithHint(item, safePlaceholder, buf, bufCap)) {
         changed = true;
     }
+    if (menuGate) ImGui::EndDisabled();
     const bool focused = ImGui::IsItemActive() || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible);
-    const bool hovered = ImGui::IsItemHovered() || (ImGui::IsWindowHovered() && mouseIn(box.p0(), box.p1()));
-    if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+    const bool hovered = !menuGate &&
+                         (ImGui::IsItemHovered() || (ImGui::IsWindowHovered() && mouseIn(box.p0(), box.p1())));
+    hoverCursor(hovered, HitKind::text);
     const float hovT = motion::hoverFactor(detail::salt(id, 5), hovered && !focused);
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(5);

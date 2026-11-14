@@ -208,7 +208,7 @@ void drawHeroCard(ImDrawList* dl, const upix::ui::flex::Layout& fx, const HeroSl
         const bool trigHov = canPick && ImGui::IsItemHovered();
         const bool trigFocused = canPick && ImGui::IsItemFocused();
         if (!canPick) ImGui::EndDisabled();
-        if (trigHov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ctl::hoverCursor(trigHov);
         if (trigClicked && canPick) {
             ui.showIpPicker = !ui.showIpPicker;
         }

@@ -193,7 +193,7 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
             clicked = ImGui::InvisibleButton("##film_card", cardR.size());
             hov = inStripClip && ImGui::IsItemHovered() && !overRm;
             focused = ImGui::GetIO().NavVisible && ImGui::IsItemFocused();
-            if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ctl::hoverCursor(hov);
             ctl::tooltip(dl, ImGui::GetID("##film_tip"), c0, c1, tipText,
                          sansFont, hov, false);
             ImGui::PopID();
@@ -252,7 +252,7 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
                 addHov = !isRunning && inStripClip && ImGui::IsItemHovered();
                 addHeld = !isRunning && inStripClip && ImGui::IsItemActive();
                 addFocused = !isRunning && ImGui::GetIO().NavVisible && ImGui::IsItemFocused();
-                if (addHov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ctl::hoverCursor(addHov);
                 if (!isRunning) {
                     ctl::tooltip(dl, ImGui::GetID("##dock_add_tip"), a0, a1, tr(Key::DockAddImage), sansFont, addHov, false);
                 }

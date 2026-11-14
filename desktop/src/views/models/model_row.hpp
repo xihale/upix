@@ -185,7 +185,7 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
         rowClicked = ImGui::InvisibleButton("##row_sel", ImVec2(hitP1.x - hitP0.x, hitP1.y - hitP0.y));
         rowHovered = ImGui::IsItemHovered();
         rowFocused = ImGui::IsItemFocused();
-        if (rowHovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ctl::hoverCursor(rowHovered);
     }
 
     const bool anyHover = rowHovered || (mouseInPane && ctl::mouseIn(rr.p0(), rr.p1()));

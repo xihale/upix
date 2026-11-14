@@ -98,9 +98,7 @@ void drawIpMenuPopup(UiViewState& ui, upix::gui::AppState& app, const upix::gui:
         const bool hov = ctl::mouseIn(rr.p0(), rr.p1());
         const float hovT = motion::hoverFactor(
             ctl::detail::salt(ImGui::GetID("host.ip_item"), static_cast<int>(i)), hov);
-        if (hov) {
-            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        }
+        ctl::hoverCursor(hov);
 
         const ImU32 rowBg = isSel
             ? motion::mix(t.container, t.high, hovT)

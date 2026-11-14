@@ -68,7 +68,7 @@ void renderStageCanvas(ImDrawList* dl, const upix::ui::flex::Rect& stageWellR,
         }
         ui.pan.x += io.MouseDelta.x;
         ui.pan.y += io.MouseDelta.y;
-        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+        ctl::requestCursor(ImGuiMouseCursor_ResizeAll);
     }
 
     const float effZoom = ui.fitMode ? 1.0f : std::clamp(ui.zoom, 0.1f, 32.0f);
@@ -150,7 +150,7 @@ void renderStageCanvas(ImDrawList* dl, const upix::ui::flex::Rect& stageWellR,
             }
         }
         if (splitDragHov || splitDragging) {
-            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            ctl::requestCursor(ImGuiMouseCursor_ResizeEW);
         }
     }
 
