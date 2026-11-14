@@ -137,6 +137,9 @@ struct Tokens {
     ImU32 accentHover;
     ImU32 accentSoft;     // selected-row / active-tag fill
     ImU32 accentBorder;
+    ImU32 accentBg;       // quiet accent fill
+    ImU32 accentBgHover;  // quiet accent hover fill
+    ImU32 accentBgPress;  // quiet accent press fill
     // signals & danger
     ImU32 error;
     ImU32 errorHover;     // danger text hover (--danger-deep)
@@ -213,6 +216,9 @@ inline const Tokens& tokens() {
         /*accentHover*/     hex(0x66B2FF),
         /*accentSoft*/      rgba(50, 145, 255, 51),
         /*accentBorder*/    hex(0x3291FF, 0x59),
+        /*accentBg*/        rgba(50, 145, 255, 36),
+        /*accentBgHover*/   rgba(50, 145, 255, 61),
+        /*accentBgPress*/   rgba(50, 145, 255, 82),
         /*error*/           hex(0xE5484D),
         /*errorHover*/      hex(0xFF6169),
         /*errorDeep*/       hex(0xFF6169),
@@ -282,6 +288,9 @@ inline const Tokens& tokens() {
         /*accentHover*/     hex(0x0761D1),
         /*accentSoft*/      hex(0xD3E5FF),
         /*accentBorder*/    hex(0x0070F3, 0x59),
+        /*accentBg*/        rgba(0, 112, 243, 15),
+        /*accentBgHover*/   rgba(0, 112, 243, 31),
+        /*accentBgPress*/   rgba(0, 112, 243, 46),
         /*error*/           hex(0xEE0000),
         /*errorHover*/      hex(0xC50000),
         /*errorDeep*/       hex(0xC50000),

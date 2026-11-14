@@ -34,22 +34,22 @@ inline bool accentIconButton(ImDrawList* dl, ImGuiID id, ImVec2 p0, float box, c
     ImVec2 q0, q1;
     ctl::detail::scaled(p0, p1, enabled ? press : 1.0f, q0, q1);
 
-    if (enabled && (h.held || hovT > 0.01f)) {
-        const float fillA = h.held ? 0.20f : 0.12f * hovT;
-        const float borderA = h.held ? 0.40f : 0.26f * hovT;
-        dl->AddRectFilled(q0, q1, ctl::detail::withAlpha(t.accent, fillA), geist::radius::MD);
-        dl->AddRect(q0, q1, ctl::detail::withAlpha(t.accent, borderA), geist::radius::MD, 0, hairlinePx());
+    if (dl) {
+        // Isomorphic to the delete icon's quiet→hover treatment: borderless
+        // accent wash that fades in on hover and deepens on press.
+        if (enabled) {
+            if (h.held) dl->AddRectFilled(q0, q1, t.accentBgPress, geist::radius::MD);
+            else if (hovT > 0.01f) dl->AddRectFilled(q0, q1, withAlpha(t.accentBgHover, hovT), geist::radius::MD);
+        }
+        const ImU32 ink = enabled ? motion::mix(t.mute, t.accent, h.held ? 1.0f : hovT) : withAlpha(t.faint, 0.55f);
+        static flex::Context btnCtx;
+        flex::Layout fx(btnCtx);
+        auto row = fx.row({.justify = flex::Justify::Center, .align = flex::Align::Center});
+        const auto iconSlot = row.slot(flex::Fixed(14.0f), flex::Fixed(14.0f));
+        fx.solve(q0, q1);
+        drawIcon(dl, icon, fx.rect(iconSlot).center(), 14.0f, ink, 1.5f);
+        ctl::detail::focusRing(dl, p0, p1, geist::radius::MD, h.focused);
     }
-    const ImU32 ink = !enabled
-        ? t.faint
-        : motion::mix(t.accent, t.accentHover, h.held ? 1.0f : hovT);
-    static flex::Context btnCtx;
-    flex::Layout fx(btnCtx);
-    auto row = fx.row({.justify = flex::Justify::Center, .align = flex::Align::Center});
-    const auto iconSlot = row.slot(flex::Fixed(14.0f), flex::Fixed(14.0f));
-    fx.solve(q0, q1);
-    drawIcon(dl, icon, fx.rect(iconSlot).center(), 14.0f, ink, 1.5f);
-    ctl::detail::focusRing(dl, p0, p1, geist::radius::MD, h.focused);
     if (tip && tip[0]) {
         ctl::tooltip(dl, ctl::detail::salt(id, 4), p0, p1, tip, font, h.hovered, h.focused);
     }
@@ -173,11 +173,12 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
     const flex::Rect rr = rowRect;
     const flex::Rect actionR = actionRow.rect();
 
-    // Clicking anywhere on a cached row selects that model (outside right action slot).
+    // Row click target (outside right action slot): a cached row selects the
+    // model; a remote row starts its download.
     bool rowHovered = false;
     bool rowClicked = false;
     bool rowFocused = false;
-    if (installed && !downloading) {
+    if (!downloading) {
         const ImVec2 hitP0(rr.x, rr.y);
         const ImVec2 hitP1(std::max(hitP0.x + 1.0f, actionR.x - 4.0f), rr.bottom());
         ImGui::SetCursorScreenPos(hitP0);
@@ -201,7 +202,11 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
         ctl::detail::focusRing(dl, rr.p0(), rr.p1(), geist::radius::MD, true);
     }
     if (rowClicked) {
-        app.setModel(m.name);
+        if (installed) {
+            app.setModel(m.name);
+        } else {
+            app.downloadModel(m.name);
+        }
     }
 
     const flex::Rect nameR = fx.rect(nameSlot);
