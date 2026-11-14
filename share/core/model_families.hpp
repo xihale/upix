@@ -10,6 +10,10 @@
 //      in first-appearance order after an alphabetical sort; a one-member
 //      stem stays ungrouped for the same reason.
 //   3. Short names drop the family/stem prefix and one leading dash.
+//   4. Display ordering: headerless standalone entries always come last;
+//      the headed groups run recommended-members-first, then the rest —
+//      both tiers fewest-members first (stable over the fixed known-family /
+//      first-appearance order above).
 //
 // Header-only on purpose: desktop consumes it without linking share objects
 // (CMake include path only), keeping the Qt build free of the engine.
@@ -56,7 +60,9 @@ inline auto model_stem(std::string_view name) -> std::string_view {
     return name;
 }
 
-inline auto groups(const std::vector<std::string>& names) -> std::vector<FamilyGroup> {
+template <typename RecommendedOf>
+inline auto groups(const std::vector<std::string>& names, RecommendedOf recommended_of)
+    -> std::vector<FamilyGroup> {
     std::vector<std::string> sorted = names;
     std::sort(sorted.begin(), sorted.end());
 
@@ -120,7 +126,27 @@ inline auto groups(const std::vector<std::string>& names) -> std::vector<FamilyG
         }
         out.push_back({stem, std::move(items)});
     }
+
+    // Rule 4: standalone entries last; headed groups recommended-first then
+    // the rest, each tier fewest-members first, stable over the emission
+    // order (known families fixed, stems first-appearance) for ties.
+    const auto group_has_rec = [&](const FamilyGroup& g) {
+        return std::any_of(g.items.begin(), g.items.end(),
+                           [&](const FamilyItem& it) { return recommended_of(it.name); });
+    };
+    std::stable_sort(out.begin(), out.end(), [&](const FamilyGroup& a, const FamilyGroup& b) {
+        const int ra = a.label.empty() ? 2 : (group_has_rec(a) ? 0 : 1);
+        const int rb = b.label.empty() ? 2 : (group_has_rec(b) ? 0 : 1);
+        if (ra != rb) return ra < rb;
+        return a.items.size() < b.items.size();
+    });
     return out;
+}
+
+// Name-only overload: no recommended knowledge, so tiers 0/1 collapse and
+// the ordering is fewest-members first with standalone entries last.
+inline auto groups(const std::vector<std::string>& names) -> std::vector<FamilyGroup> {
+    return groups(names, [](const std::string&) { return false; });
 }
 
 }  // namespace upix
