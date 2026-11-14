@@ -398,6 +398,56 @@ int main() {
     CHECK(!hasNonAsciiUtf8(nullptr));
     static_assert(static_cast<int>(ctl::Finish::Capsule) >= 0);
 
+    // 9. Locked interaction contract: detail::hit stays inert when locked but
+    //    asks for the not-allowed cursor; a plain disabled hit shows no cursor.
+    {
+        ImGuiContext* hitCtx = ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(320.0f, 240.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        io.MousePos = ImVec2(20.0f, 20.0f);
+        io.Fonts->AddFontDefault();
+        io.Fonts->Build();
+
+        struct Probe {
+            ctl::detail::Hit hit;
+            ImGuiMouseCursor cursor = ImGuiMouseCursor_Arrow;
+        };
+        // Two frames: the first one establishes the window rect for hit testing.
+        auto probe = [&](bool enabled, bool locked) {
+            Probe out;
+            for (int i = 0; i < 2; ++i) {
+                ImGui::NewFrame();
+                ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+                ImGui::SetNextWindowSize(ImVec2(320.0f, 240.0f));
+                ImGui::Begin("hit", nullptr,
+                             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar |
+                                 ImGuiWindowFlags_NoResize);
+                out.hit = ctl::detail::hit(7001, ImVec2(10.0f, 10.0f), ImVec2(80.0f, 34.0f),
+                                           enabled, false, locked);
+                out.cursor = ImGui::GetMouseCursor();
+                ImGui::End();
+                ImGui::EndFrame();
+            }
+            return out;
+        };
+
+        const Probe active = probe(true, false);
+        CHECK(active.hit.hovered && !active.hit.clicked);
+        CHECK(active.cursor == ImGuiMouseCursor_Hand);
+
+        const Probe locked = probe(true, true);
+        CHECK(!locked.hit.hovered && !locked.hit.held && !locked.hit.clicked &&
+              !locked.hit.focused);
+        CHECK(locked.cursor == ImGuiMouseCursor_NotAllowed);
+
+        const Probe disabled = probe(false, false);
+        CHECK(!disabled.hit.hovered);
+        CHECK(disabled.cursor == ImGuiMouseCursor_Arrow);
+
+        ImGui::DestroyContext(hitCtx);
+    }
+
     std::printf("test_gui_math_and_motion: PASS\n");
     return 0;
 }

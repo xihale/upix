@@ -81,7 +81,7 @@ inline bool segmented(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
         const flex::Rect sr = fx.rect(segSlots[i]);
         const ImVec2 a = snapPt(sr.p0());
         const ImVec2 b = snapPt(sr.p1());
-        hits[i] = detail::hit(detail::salt(id, 40 + i), a, b, !locked);
+        hits[i] = detail::hit(detail::salt(id, 40 + i), a, b, !locked, false, locked);
         if (hits[i].clicked && current != i) {
             current = i;
             changed = true;
@@ -323,7 +323,7 @@ inline bool underlineTabs(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
         const flex::Rect tr = fx.rect(tabSlots[i]);
         const ImVec2 a = snapPt(tr.p0());
         const ImVec2 b = snapPt(tr.p1());
-        const detail::Hit h = detail::hit(detail::salt(id, 40 + i), a, b, !locked);
+        const detail::Hit h = detail::hit(detail::salt(id, 40 + i), a, b, !locked, false, locked);
         if (h.clicked && current != i) {
             current = i;
             changed = true;

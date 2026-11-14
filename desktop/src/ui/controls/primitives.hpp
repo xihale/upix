@@ -352,22 +352,34 @@ struct Hit {
 
 // Item-sized hit target so keyboard focus, hand cursor and click-release
 // match ImGui buttons. `id` is mixed into the item id.
+//
+// Interaction states, in order of precedence:
+//   enabled=false → inert, no cursor request (a plain disabled control)
+//   locked=true   → inert, but the rect asks for the not-allowed cursor so
+//                   the reason the control is unavailable is visible
+//   otherwise     → hovered/held/clicked/focused, hand cursor on hover
+// `locked` trails `allowWhileMenuOpen` so existing positional calls keep
+// their meaning.
 inline Hit hit(ImGuiID id, ImVec2 p0, ImVec2 p1, bool enabled,
-               bool allowWhileMenuOpen = false) {
+               bool allowWhileMenuOpen = false, bool locked = false) {
     if (!allowWhileMenuOpen && menuLayerActive()) return Hit{};
     Hit h;
     const ImVec2 sz(std::max(0.0f, p1.x - p0.x), std::max(0.0f, p1.y - p0.y));
     ImGui::SetCursorScreenPos(p0);
     char buf[32];
     std::snprintf(buf, sizeof(buf), "##ctl%08x", static_cast<unsigned>(id));
-    if (!enabled) ImGui::BeginDisabled();
+    const bool interactive = enabled && !locked;
+    if (!interactive) ImGui::BeginDisabled();
     const bool released = ImGui::InvisibleButton(buf, sz);
-    if (!enabled) ImGui::EndDisabled();
-    h.hovered = enabled && ImGui::IsItemHovered();
-    h.held = enabled && ImGui::IsItemActive();
-    h.clicked = enabled && released;
-    h.focused = enabled && ImGui::IsItemFocused();
+    if (!interactive) ImGui::EndDisabled();
+    h.hovered = interactive && ImGui::IsItemHovered();
+    h.held = interactive && ImGui::IsItemActive();
+    h.clicked = interactive && released;
+    h.focused = interactive && ImGui::IsItemFocused();
     if (h.hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    else if (enabled && locked && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_NotAllowed);
+    }
     return h;
 }
 

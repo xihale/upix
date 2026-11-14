@@ -179,7 +179,10 @@ bool portInputField(ImDrawList* dl, ImGuiID id, ImVec2 a, ImVec2 b, int port, bo
                           runningLocked ? t.mute : t.ink, portStr.c_str());
         if (runningLocked) {
             const bool hov = ctl::mouseIn(a, b);
-            if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_NotAllowed);
+            // Locked rides the shared hit contract: inert, not-allowed cursor.
+            // allowWhileMenuOpen keeps the cursor as the old hand-rolled
+            // SetMouseCursor did, regardless of any open menu layer.
+            ctl::detail::hit(ctl::detail::salt(id, 5), a, b, true, true, true);
             ctl::tooltip(dl, ctl::detail::salt(id, 4), a, b,
                          upix::i18n::tr(upix::i18n::Key::HostPortLockedTip), sans, hov, false);
         }
