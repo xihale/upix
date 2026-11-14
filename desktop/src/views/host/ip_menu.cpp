@@ -12,7 +12,7 @@ void drawIpMenuPopup(UiViewState& ui, upix::gui::AppState& app, const upix::gui:
     using namespace upix::ui;
     if (!ui.showIpPicker || snap.host.ips.empty()) return;
 
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    if (ctl::modalDismiss(ImGui::GetID("host.ip_menu"), {.onEscape = true})) {
         ui.showIpPicker = false;
         return;
     }
@@ -79,7 +79,10 @@ void drawIpMenuPopup(UiViewState& ui, upix::gui::AppState& app, const upix::gui:
     const ImVec2 m0 = menuRect.p0();
     const ImVec2 m1 = menuRect.p1();
 
-    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ctl::mouseIn(m0, m1) && !ctl::mouseIn(trig0, trig1)) {
+    // Click outside both the menu and the trigger that opened it closes the menu;
+    // the trigger's own click stays free for its toggle handler.
+    if (ctl::modalDismiss(ImGui::GetID("host.ip_menu"), m0, m1,
+                          {.onClickOutside = true, .exclude0 = trig0, .exclude1 = trig1})) {
         ui.showIpPicker = false;
         return;
     }

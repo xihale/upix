@@ -43,7 +43,8 @@ void renderPairingModal(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     // Instant scrim using t.scrim and t.scrimAlpha.
     mdl->AddRectFilled(ImVec2(0.0f, 0.0f), winSize, withAlpha(t.scrim, t.scrimAlpha));
 
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    // Esc before layout: a dismissed frame draws scrim only, no dialog pixels.
+    if (ctl::modalDismiss(ImGui::GetID("host.pairing_modal"), {.onEscape = true})) {
         app.hostDecide(false);
         ImGui::End();
         ImGui::PopStyleVar(2);
@@ -150,7 +151,8 @@ void renderPairingModal(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     fx.solve(flex::Rect{0.0f, 0.0f, winSize.x, winSize.y});
     const flex::Rect modalRect = s.modal.rect();
 
-    if (!ctl::mouseIn(modalRect.p0(), modalRect.p1()) && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+    if (ctl::modalDismiss(ImGui::GetID("host.pairing_modal"), modalRect.p0(), modalRect.p1(),
+                          {.onReleaseOutside = true})) {
         app.hostDecide(false);
         ImGui::End();
         ImGui::PopStyleVar(2);

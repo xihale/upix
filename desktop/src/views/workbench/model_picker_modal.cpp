@@ -576,8 +576,8 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                  t.outline, std::max(0.0f, geist::radius::LG - frameInset), 0, frameInset);
 
     // Scrim click or Esc closes modal (the close button advertises "Close (Esc)")
-    if ((ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ctl::mouseIn(dlgRect.p0(), dlgRect.p1())) ||
-        ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    if (ctl::modalDismiss(ImGui::GetID("wb.model_picker"), dlgRect.p0(), dlgRect.p1(),
+                          {.onEscape = true, .onClickOutside = true})) {
         ui.showModelPicker = false;
     }
 

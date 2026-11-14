@@ -12,3 +12,4 @@
 #include "ui/controls/chips.hpp"
 #include "ui/controls/buttons.hpp"
 #include "ui/controls/inputs.hpp"
+#include "ui/controls/modals.hpp"
