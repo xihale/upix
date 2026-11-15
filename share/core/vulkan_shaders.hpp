@@ -554,6 +554,13 @@ inline constexpr const char* kNormalizeQuantizeByWeightComp = R"(
 // HWC fp32 accumulation + per-pixel weight -> HWC u8-as-u32-words.
 // One invocation owns four consecutive output bytes. Dispatch: 1D over
 // (total_pixels*channels+3)/4.
+//
+// The sources stay readonly: adjacent invocations read the same weight, so
+// clearing them here would race (a byte whose neighbour ran first quantizes
+// against a zeroed weight). Slot reuse instead relies on dedicated clear
+// submits in the queue pipeline — never an in-command clear of these SSBOs,
+// which corrupted tile inference on real drivers (see
+// cli/tests/test_gpu_band_pipeline.cpp).
 layout (binding = 0) readonly buffer src_blob { float src_data[]; };
 layout (binding = 1) readonly buffer weight_blob { float weight_data[]; };
 layout (binding = 2) writeonly buffer dst_blob { uint dst_data[]; };

@@ -86,6 +86,7 @@ namespace upix {
             // quantize -> download and are then reused.
             struct BandSlot {
                 int band = -1;
+                bool ever_used = false;  // claimed at least once: a re-claim needs a clear submit
                 ncnn::VkMat acc;
                 ncnn::VkMat weight;
                 ncnn::VkMat u8;  // quantized words for the band
@@ -250,15 +251,76 @@ namespace upix {
                 }
             }
         }
+
+        // Clear every band slot in a dedicated submit before any tile work —
+        // the same pattern the legacy whole-image tier uses for its full-image
+        // accumulator. Slots recycled after a flush are re-cleared inside the
+        // tile command buffer that claims them (ordering vs the releasing
+        // flush is guaranteed by the earlier submit_and_wait).
+        {
+            ncnn::VkCompute clear_cmd(vkdev_);
+            std::vector<ncnn::VkMat> clear_bindings(1);
+            std::vector<ncnn::vk_constant_type> clear_constants(1);
+            ncnn::VkMat clear_dispatcher{};
+            clear_dispatcher.h = 1;
+            clear_dispatcher.c = 1;
+            for (auto& state : states) {
+                for (auto& slot : state.band_slots) {
+                    clear_bindings.clear();
+                    clear_bindings.push_back(slot.acc);
+                    clear_constants.clear();
+                    clear_constants.push_back({});
+                    clear_constants[0].i = state.band_acc_elems;
+                    clear_dispatcher.w = state.band_acc_elems;
+                    clear_cmd.record_pipeline(clear_output_pipeline_.get(), clear_bindings,
+                                              clear_constants, clear_dispatcher);
+                    clear_bindings.clear();
+                    clear_bindings.push_back(slot.weight);
+                    clear_constants[0].i = state.band_weight_elems;
+                    clear_dispatcher.w = state.band_weight_elems;
+                    clear_cmd.record_pipeline(clear_output_pipeline_.get(), clear_bindings,
+                                              clear_constants, clear_dispatcher);
+                }
+            }
+            if (int clear_ret = clear_cmd.submit_and_wait(); clear_ret != 0) {
+                return std::unexpected(EngineError{204, std::format("Vulkan clear failed (error {})", clear_ret)});
+            }
+        }
         const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
         // Multi-task concurrent tile scheduling:
         // Each task owns its own band ring (per-slot acc / weight / u8 VkMats)
-        // plus its own whole-image u8 input upload, and is advanced by up to
-        // `local_budget` = its config.batch_size tiles per submit round. Several
+        // and is advanced by up to `local_budget` = its config.batch_size
+        // tiles per submit round. Several
         // distinct image tasks can therefore share one VkCompute command buffer
         // without intra-image RAW/WAR hazards: within a round no two recorded
         // tiles touch the same band buffers.
         const size_t submit_budget = std::max<size_t>(1, std::min<size_t>(states.size(), 16));
+
+        // Upload the whole-image u8 inputs in a dedicated submit before any
+        // tile work — the same pattern the legacy u8 tier uses. Recording the
+        // upload clone into the first tile command buffer corrupted tile
+        // inference on real drivers here: the output was byte-stable, so it
+        // looked deterministic, and only the cross-tier device test
+        // (cli/tests/test_gpu_band_pipeline.cpp) caught it. Tile net inputs
+        // are likewise allocated fresh per tile like the legacy and float
+        // tiers; pooling them across rounds compounded the corruption.
+        for (auto& state : states) {
+            const size_t in_total = static_cast<size_t>(state.task->input_width) *
+                                    state.task->input_height * state.task->channels;
+            if (in_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
+                return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
+            }
+            ncnn::VkCompute upload_cmd(vkdev_);
+            std::vector<ncnn::VkMat> u8_upload_staging;
+            if (!detail::stage_u8_input(upload_cmd, staging_vkallocator,
+                                        state.task->input_data, in_total,
+                                        opt, state.in_gpu_full, u8_upload_staging)) {
+                return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
+            }
+            if (int upload_ret = upload_cmd.submit_and_wait(); upload_ret != 0) {
+                return std::unexpected(EngineError{206, std::format("Vulkan queue init failed (error {})", upload_ret)});
+            }
+        }
 
         int input_idx = -1;
         int output_idx = -1;
@@ -268,43 +330,6 @@ namespace upix {
         if (!net_->output_indexes().empty()) {
             output_idx = net_->output_indexes()[0];
         }
-
-        using TileInputKey = std::tuple<int, int, int>;
-        struct TileInputKeyHash {
-            auto operator()(const TileInputKey& key) const noexcept -> size_t {
-                size_t seed = 0;
-                auto mix = [&](int v) {
-                    seed ^= std::hash<int>{}(v) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
-                };
-                mix(std::get<0>(key));
-                mix(std::get<1>(key));
-                mix(std::get<2>(key));
-                return seed;
-            }
-        };
-        std::unordered_map<TileInputKey, std::vector<ncnn::VkMat>, TileInputKeyHash> tile_input_pool;
-        tile_input_pool.reserve(32);
-        auto acquire_tile_input = [&](int w, int h, int channels)
-            -> std::pair<TileInputKey, ncnn::VkMat> {
-            TileInputKey key{w, h, channels};
-            auto& bucket = tile_input_pool[key];
-            if (!bucket.empty()) {
-                ncnn::VkMat mat = std::move(bucket.back());
-                bucket.pop_back();
-                return {key, std::move(mat)};
-            }
-
-            ncnn::VkMat mat;
-            mat.create(w, h, channels, in_elemsize, 1, blob_vkallocator);
-            return {key, std::move(mat)};
-        };
-
-        auto recycle_tile_inputs = [&](std::vector<std::pair<TileInputKey, ncnn::VkMat>>& inflight_inputs) {
-            for (auto& inflight : inflight_inputs) {
-                tile_input_pool[inflight.first].emplace_back(std::move(inflight.second));
-            }
-            inflight_inputs.clear();
-        };
 
         std::vector<ncnn::VkMat> blend_bindings(3);
         std::vector<ncnn::vk_constant_type> blend_constants(16);
@@ -390,29 +415,46 @@ namespace upix {
                 QueueTaskState::BandSlot& slot =
                     state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
                 if (slot.band != b) {
-                    // First use after construction or flush: clear inside this
-                    // cmd so the blends below start from zero. Bands complete
-                    // in order, so a held slot is never claimed by another
-                    // band (ring size exceeds the max band span).
+                    // First use or reuse after a flush. Never clear these
+                    // SSBOs inside a tile command buffer: recording a clear
+                    // into the same command buffer as the tile inference
+                    // corrupted the net output on real drivers
+                    // (deterministically — pinned by the cross-tier device
+                    // test). Fresh slots were cleared in the dedicated
+                    // pre-submit; a slot recycled after a flush is cleared
+                    // here in its own tiny submit, the same pattern as the
+                    // whole-image tier's initial clear. Bands complete in
+                    // order, so a held slot is never claimed by another band
+                    // (ring size exceeds the max band span).
                     if (slot.band >= 0) {
                         return std::unexpected(
                             EngineError{206, "u8 queue band slot reuse before flush"});
                     }
-                    std::vector<ncnn::VkMat> clear_bindings(1);
-                    clear_bindings[0] = slot.acc;
-                    std::vector<ncnn::vk_constant_type> clear_constants(1);
-                    clear_constants[0].i = state.band_acc_elems;
-                    ncnn::VkMat clear_dispatcher{};
-                    clear_dispatcher.w = state.band_acc_elems;
-                    clear_dispatcher.h = 1;
-                    clear_dispatcher.c = 1;
-                    cmd.record_pipeline(clear_output_pipeline_.get(), clear_bindings,
-                                        clear_constants, clear_dispatcher);
-                    clear_bindings[0] = slot.weight;
-                    clear_constants[0].i = state.band_weight_elems;
-                    clear_dispatcher.w = state.band_weight_elems;
-                    cmd.record_pipeline(clear_output_pipeline_.get(), clear_bindings,
-                                        clear_constants, clear_dispatcher);
+                    if (slot.ever_used) {
+                        ncnn::VkCompute recycle_clear_cmd(vkdev_);
+                        std::vector<ncnn::VkMat> clear_bindings(1);
+                        std::vector<ncnn::vk_constant_type> clear_constants(1);
+                        ncnn::VkMat clear_dispatcher{};
+                        clear_dispatcher.h = 1;
+                        clear_dispatcher.c = 1;
+                        clear_bindings[0] = slot.acc;
+                        clear_constants[0].i = state.band_acc_elems;
+                        clear_dispatcher.w = state.band_acc_elems;
+                        recycle_clear_cmd.record_pipeline(clear_output_pipeline_.get(),
+                                                          clear_bindings, clear_constants,
+                                                          clear_dispatcher);
+                        clear_bindings[0] = slot.weight;
+                        clear_constants[0].i = state.band_weight_elems;
+                        clear_dispatcher.w = state.band_weight_elems;
+                        recycle_clear_cmd.record_pipeline(clear_output_pipeline_.get(),
+                                                          clear_bindings, clear_constants,
+                                                          clear_dispatcher);
+                        if (int clear_ret = recycle_clear_cmd.submit_and_wait(); clear_ret != 0) {
+                            return std::unexpected(EngineError{204,
+                                std::format("Vulkan band slot recycle clear failed (error {})", clear_ret)});
+                        }
+                    }
+                    slot.ever_used = true;
                     slot.band = b;
                 }
 
@@ -452,14 +494,11 @@ namespace upix {
 
         size_t rr_cursor = 0;
         bool outputs_downloaded = false;
-        bool need_init_submit = true;
         std::vector<int> submitted_tiles(states.size(), 0);
         std::vector<ncnn::VkMat> pre_bindings(2);
         std::vector<ncnn::vk_constant_type> pre_constants(9);
         std::vector<ncnn::VkMat> batch_output_keepalive;
-        batch_output_keepalive.reserve(submit_budget);
-        std::vector<std::pair<TileInputKey, ncnn::VkMat>> inflight_tile_inputs;
-        inflight_tile_inputs.reserve(submit_budget);
+        batch_output_keepalive.reserve(submit_budget * 2);
         std::vector<ncnn::VkMat> normalize_quantize_bindings(3);
         std::vector<ncnn::vk_constant_type> normalize_quantize_constants(2);
         // ---- TEMP PERF INSTRUMENTATION (remove after measuring) ----
@@ -483,29 +522,11 @@ namespace upix {
 
             auto perf_t_rec_start = std::chrono::steady_clock::now();
             ncnn::VkCompute cmd(vkdev_);
-            std::vector<ncnn::VkMat> u8_upload_staging;
-            bool has_init_work = false;
-            if (need_init_submit) {
-                has_init_work = true;
-                for (auto& state : states) {
-                    const size_t in_total = static_cast<size_t>(state.task->input_width) *
-                                            state.task->input_height * state.task->channels;
-                    if (in_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
-                        return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
-                    }
-                    if (!detail::stage_u8_input(cmd, staging_vkallocator,
-                                        state.task->input_data, in_total,
-                                        opt, state.in_gpu_full, u8_upload_staging)) {
-                        return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
-                    }
-                }
-            }
             // Bands flushed this round: scratch (owning the downloaded
             // bytes) + where they land in the task's output.
             std::vector<BandFlushCopy> band_flush_copies;
 
             batch_output_keepalive.clear();
-            inflight_tile_inputs.clear();
             std::fill(submitted_tiles.begin(), submitted_tiles.end(), 0);
             size_t scheduled_tiles = 0;
             size_t idle_rounds = 0;
@@ -528,8 +549,10 @@ namespace upix {
                     }
 
                     // Net input: blend-space tile grown by model_prepadding_.
-                    auto pooled_input = acquire_tile_input(pad_info.net_in_w, pad_info.net_in_h, state.task->channels);
-                    ncnn::VkMat in_gpu_chw = std::move(pooled_input.second);
+                    // Fresh allocation per tile, exactly like the legacy and
+                    // float tiers (no cross-round pooling).
+                    ncnn::VkMat in_gpu_chw;
+                    in_gpu_chw.create(pad_info.net_in_w, pad_info.net_in_h, state.task->channels, in_elemsize, 1, blob_vkallocator);
                     if (auto oom = detail::check_vkmat_allocated(in_gpu_chw, "tile net input")) {
                         return std::unexpected(*oom);
                     }
@@ -557,7 +580,9 @@ namespace upix {
                                                              batch_output_keepalive, tile_in_w, tile_in_h);
                     if (!record_result.has_value()) {
                         return std::unexpected(record_result.error());                    }
-                    inflight_tile_inputs.emplace_back(std::move(pooled_input.first), std::move(in_gpu_chw));
+                    // The crop shader reads the input and the blend reads the
+                    // net output; both must outlive this round's submit.
+                    batch_output_keepalive.emplace_back(std::move(in_gpu_chw));
 
                     state.region_cursor++;
                     submitted_tiles[rr_cursor]++;
@@ -572,7 +597,7 @@ namespace upix {
                 idle_rounds = did_work ? 0 : (idle_rounds + 1);
             }
 
-            if (scheduled_tiles == 0 && !has_init_work) {
+            if (scheduled_tiles == 0) {
                 break;
             }
 
@@ -652,16 +677,11 @@ namespace upix {
                 if (all_tiles_scheduled) {
                     return std::unexpected(EngineError{214, std::format("Vulkan queue normalize+quantize/download failed (error {})", submit_ret)});
                 }
-                if (has_init_work) {
-                    return std::unexpected(EngineError{206, std::format("Vulkan queue init failed (error {})", submit_ret)});
-                }
                 return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret)});
             }
             for (const auto& copy : band_flush_copies) {
                 std::memcpy(copy.dst, copy.scratch.data, copy.bytes);
             }
-            recycle_tile_inputs(inflight_tile_inputs);
-            need_init_submit = false;
 
             for (size_t i = 0; i < states.size(); ++i) {
                 const int completed = submitted_tiles[i];

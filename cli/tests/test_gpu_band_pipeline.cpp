@@ -19,6 +19,11 @@
 //   3. the output is not degenerate (not all one value). Adreno/Mali int8+fp16
 //      drivers have produced all-zero results for some shapes; a constant image
 //      from a gradient input is that failure mode, not a pass.
+//   4. the banded queue tier agrees with the legacy whole-image u8 tier on the
+//      same device, same shaders, same input. The tiers differ only in the
+//      accumulator shape (band ring vs whole image), so the outputs must match
+//      to fp16-reordering noise (>= 30 dB). A band-geometry or slot-reuse bug
+//      produces plausible-looking noise that checks 1-3 cannot see.
 //
 // Cross-device parity with the CPU path is intentionally NOT asserted here: the
 // GPU path quantizes through fp16 and the CPU path is fp32 ncnn, so any
@@ -38,15 +43,17 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <cmath>
 
 using namespace upix;
 
 namespace {
 
 constexpr int kWidth = 96;
-constexpr int kHeight = 64;
+constexpr int kHeight = 176;
 constexpr int kChannels = 3;
-constexpr int kTileSize = 32;
+constexpr int kTileSize = 64;
 constexpr int kOverlap = 8;
 
 int skip(const std::string& reason) {
@@ -155,7 +162,38 @@ int main() {
                     " for a gradient input (degenerate result)");
     }
 
-    std::printf("test_gpu_band_pipeline: all OK (%dx%d -> %dx%d, scale=%d, tier=%s)\n",
-                kWidth, kHeight, out_w, out_h, scale, banded_tier ? "banded-queue" : "legacy");
+    // Cross-tier agreement: the legacy whole-image u8 tier on the same device.
+    TileProcessor layout_processor;
+    const std::vector<TileRegion> regions =
+        layout_processor.compute_tile_layout(kWidth, kHeight, config);
+    if (regions.empty()) {
+        return fail("compute_tile_layout produced no regions");
+    }
+    std::vector<uint8_t> legacy_output(out_bytes, 0xEE);
+    auto legacy_result = engine.process_tiles_gpu_u8(
+        input.data(), legacy_output.data(), kWidth, kHeight, kChannels, regions,
+        config, {}, cancel);
+    if (!legacy_result.has_value()) {
+        return fail("legacy u8 tier failed: code=" +
+                    std::to_string(legacy_result.error().code) + " " +
+                    legacy_result.error().message);
+    }
+    double squared = 0.0;
+    int worst = 0;
+    for (size_t i = 0; i < out_bytes; ++i) {
+        const int d = static_cast<int>(runs[0][i]) - static_cast<int>(legacy_output[i]);
+        squared += static_cast<double>(d) * static_cast<double>(d);
+        worst = std::max(worst, std::abs(d));
+    }
+    const double mse = squared / static_cast<double>(out_bytes);
+    const double psnr = mse > 0.0 ? 10.0 * std::log10(255.0 * 255.0 / mse) : 1e9;
+    if (psnr < 30.0) {
+        return fail("banded queue tier disagrees with the legacy whole-image tier "
+                    "(psnr=" + std::to_string(psnr) + "dB, maxDiff=" +
+                    std::to_string(worst) + ") - band ring corruption");
+    }
+
+    std::printf("test_gpu_band_pipeline: all OK (%dx%d -> %dx%d, scale=%d, tier=%s, cross-tier psnr=%.1fdB)\n",
+                kWidth, kHeight, out_w, out_h, scale, banded_tier ? "banded-queue" : "legacy", psnr);
     return 0;
 }
