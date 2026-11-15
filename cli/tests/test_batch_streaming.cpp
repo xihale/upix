@@ -1,0 +1,616 @@
+// Batch-core streaming fusion — run_batch must save exactly what the
+// single-image streaming path saves.
+//
+// Contract under test:
+//   a. The same input pushed through run_batch (directory batch core) and
+//      through the single-image streaming composition (resolve path → open
+//      StreamingImageEncoder → process_image_u8 with a row-band sink →
+//      finish) produces byte-identical PNG output once the embed-creation
+//      timestamp inside the XMP marker is discounted; both carry the SR
+//      marker, and both decode to the same pixels as a whole-frame run.
+//   b. WebP output keeps the whole-frame fallback (StreamingImageEncoder
+//      does not ship a WebP row encoder) and still produces a correct,
+//      marked output.
+//   c. RGBA input into a 3-channel model (the alpha-bypass combination)
+//      keeps the whole-frame path and matches the whole-frame reference.
+//   d. overwrite_original + backup_original backs the original up into
+//      <parent>/upix_orig/ BEFORE the streaming encoder opens on the input
+//      path (the backup must hold the true original, not a truncated or
+//      upscaled file), and the output correctly overwrites the input.
+//   e. StreamingImageEncoder::open failure (unwritable output directory)
+//      falls back to the whole-frame path instead of failing the image.
+//   f. Inference failing mid-run after the encoder opened leaves no staged
+//      file behind (the encoder destructor is the cleanup path).
+//
+// Sections a–d need a real model and SKIP loudly without one (same protocol
+// as test_gpu_band_pipeline: UPIX_TEST_MODELS_DIR, default ./models, and
+// UPIX_TEST_MODEL). Sections e–f drive BatchRunner with a stub engine and
+// always run.
+//
+// Built as `test_batch_streaming`.
+#include "core/batch.hpp"
+#include "core/batch_internal.hpp"
+#include "core/config.hpp"
+#include "core/engine.hpp"
+#include "core/engine_setup.hpp"
+#include "core/model_manager.hpp"
+#include "core/tile_processor.hpp"
+#include "utils/image.hpp"
+#include "utils/sr_marker.hpp"
+#include "utils/streaming_encoder.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace upix;
+
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::abort();                                                      \
+        }                                                                      \
+    } while (0)
+
+namespace {
+
+int skip(const std::string& reason) {
+    std::printf("SKIP: %s\n", reason.c_str());
+    return 0;
+}
+
+std::string env_or(const char* name, const char* fallback) {
+    const char* value = std::getenv(name);
+    return (value != nullptr && *value != '\0') ? std::string(value) : std::string(fallback);
+}
+
+// Deterministic pattern image (gradient + stripes): an upscaler must not
+// return it constant, and every byte is exercised.
+Image make_pattern_image(int width, int height, int channels) {
+    Image img(width, height, channels);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            uint8_t* px = img.data() +
+                          (static_cast<size_t>(y) * width + x) * channels;
+            for (int c = 0; c < channels; ++c) {
+                px[c] = static_cast<uint8_t>((x * 11 + y * 7 + c * 61 +
+                                              ((y / 3) % 2) * 40) % 256);
+            }
+        }
+    }
+    return img;
+}
+
+bool write_image_png(const fs::path& path, const Image& img) {
+    fs::create_directories(path.parent_path());
+    return img.save(path, 90).has_value();
+}
+
+std::string read_file_bytes(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    CHECK(in.is_open());
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// PNG chunk walk that drops the XMP iTXt chunk (key "XML:com.adobe.xmp").
+// The only byte difference between two correct encodes of the same pixels is
+// the marker's creation timestamp, which lives in that chunk.
+std::string strip_png_xmp(const std::string& bytes) {
+    static constexpr const char* kSig = "\x89PNG\r\n\x1a\n";
+    static constexpr std::string_view kKey = "XML:com.adobe.xmp";
+    if (bytes.size() < 8 || bytes.compare(0, 8, kSig, 8) != 0) {
+        return bytes;  // not a PNG: nothing to strip
+    }
+    std::string out(kSig, 8);
+    size_t off = 8;
+    while (off + 8 <= bytes.size()) {
+        uint32_t len = 0;
+        for (int i = 0; i < 4; ++i) {
+            len = (len << 8) | static_cast<uint8_t>(bytes[off + i]);
+        }
+        const std::string type = bytes.substr(off + 4, 4);
+        const size_t data_off = off + 8;
+        if (data_off + len + 4 > bytes.size()) {
+            return bytes;  // malformed: give up and compare raw
+        }
+        const std::string& data = bytes;
+        const bool drop = type == "iTXt" && data.size() >= data_off + kKey.size() + 1 &&
+                          data.compare(data_off, kKey.size(), kKey) == 0 &&
+                          data[data_off + kKey.size()] == '\0';
+        if (!drop) {
+            out.append(bytes, off, 8 + static_cast<size_t>(len) + 4);
+        }
+        off = data_off + len + 4;
+        if (type == "IEND") break;
+    }
+    return out;
+}
+
+size_t entry_count(const fs::path& dir) {
+    size_t n = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; it != end && !ec; it.increment(ec)) {
+        ++n;
+    }
+    return n;
+}
+
+// Counting callback bundle shared by the run_batch sections.
+struct Events {
+    std::vector<std::string> saved;
+    std::vector<std::string> errors;
+    BatchCallbacks callbacks() {
+        BatchCallbacks cb;
+        cb.on_saved = [this](const std::string& p) { saved.push_back(p); };
+        cb.on_error = [this](const std::string& p, const std::string& r) {
+            (void)p;
+            errors.push_back(r);
+        };
+        return cb;
+    }
+};
+
+// The single-image streaming composition (mirror of cli/src/cmd_process.cpp's
+// streaming branch) — the oracle section (a) compares the batch output
+// against.
+void single_file_streaming_composition(
+    Engine& engine, const Image& input, const fs::path& requested_out,
+    const ProcessingConfig& cfg, const std::string& model_name, int scale) {
+    ProcessingConfig resolved_cfg = cfg;
+    resolved_cfg.output_format = "png";
+    const fs::path final_path = resolve_output_path(requested_out, resolved_cfg);
+    fs::create_directories(final_path.parent_path());
+    const auto xmp = sr_marker::build_xmp(
+        model_name, scale, static_cast<int64_t>(std::time(nullptr)));
+    auto enc = StreamingImageEncoder::open(
+        final_path, "png", input.width() * scale, input.height() * scale,
+        input.channels(), cfg.output_quality, xmp, cfg.encoder);
+    CHECK(enc != nullptr);
+    TileProcessor processor;
+    TileConfig tile_config{cfg.tile_size, cfg.tile_overlap, cfg.batch_size};
+    const std::atomic<bool> cancel{false};
+    auto result = processor.process_image_u8(
+        input.data(), /*output_data=*/nullptr, input.width(), input.height(),
+        input.channels(), engine, tile_config, {}, cancel,
+        /*enable_alpha_bicubic=*/true,
+        /*row_band_sink=*/[enc_ptr = enc.get()](int y0, int rows, const uint8_t* data) {
+            enc_ptr->write_rows(y0, rows, data);
+        });
+    CHECK(result.has_value());
+    if (!result.has_value()) {
+        std::fprintf(stderr, "  composition error: %s\n",
+                     result.error().message.c_str());
+    }
+    auto finished = enc->finish();
+    CHECK(finished.has_value());
+    if (!finished.has_value()) {
+        std::fprintf(stderr, "  composition finish error: %s\n",
+                     finished.error().message.c_str());
+    }
+}
+
+Image whole_frame_reference(Engine& engine, const Image& input,
+                            const ProcessingConfig& cfg, int scale) {
+    Image output(input.width() * scale, input.height() * scale, input.channels());
+    TileProcessor processor;
+    TileConfig tile_config{cfg.tile_size, cfg.tile_overlap, cfg.batch_size};
+    const std::atomic<bool> cancel{false};
+    auto result = processor.process_image_u8(
+        input.data(), output.data(), input.width(), input.height(),
+        input.channels(), engine, tile_config, {}, cancel,
+        /*enable_alpha_bicubic=*/true);
+    CHECK(result.has_value());
+    return output;
+}
+
+// Stub engine plumbing (same oracle shape as test_streaming_encode):
+// out[i] = in[i % in_count] * 2 + 0.25f, exact in binary floating point.
+class StubEngine final : public Engine {
+public:
+    StubEngine(int scale_factor, int model_input_channels)
+        : scale_factor_(scale_factor), model_input_channels_(model_input_channels) {}
+
+    auto initialize(DeviceType) -> expected<void, EngineError> override { return {}; }
+    auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+    auto load_model(const std::string&, const std::string&)
+        -> expected<void, EngineError> override { return {}; }
+    auto process(const float* input, float* output, int width, int height,
+                 int channels, const std::atomic<bool>& cancel_flag)
+        -> expected<void, EngineError> override {
+        if (cancel_flag.load(std::memory_order_relaxed)) {
+            return std::unexpected(EngineError{3, "Processing cancelled"});
+        }
+        ++process_calls_;
+        if (fail_after_ > 0 && process_calls_ > fail_after_) {
+            return std::unexpected(EngineError{5, "stub engine exploded mid-image"});
+        }
+        const size_t in_count =
+            static_cast<size_t>(width) * height * static_cast<size_t>(channels);
+        const size_t out_count = in_count *
+            static_cast<size_t>(scale_factor_) * static_cast<size_t>(scale_factor_);
+        for (size_t i = 0; i < out_count; ++i) {
+            output[i] = input[i % in_count] * 2.0f + 0.25f;
+        }
+        return {};
+    }
+    auto benchmark(int) -> float override { return 1.0f; }
+    void unload_model() override {}
+    auto current_device() const -> DeviceType override { return DeviceType::CPU; }
+    bool is_initialized() const override { return true; }
+    std::string model_name() const override { return "stub"; }
+    int get_scale_factor() const override { return scale_factor_; }
+    int model_input_channels() const override { return model_input_channels_; }
+    auto get_memory_info() const -> std::pair<size_t, size_t> override {
+        return {1u << 20, 1u << 20};
+    }
+
+    int process_calls_ = 0;
+    int fail_after_ = 0;  // > 0: fail every process() call after this many
+
+private:
+    int scale_factor_ = 2;
+    int model_input_channels_ = 3;
+};
+
+// BatchRunner wired to a stub engine over a small prepared task — the shared
+// setup for sections e/f, which exercise the new streaming decision code in
+// infer_prepared_task without a model.
+struct RunnerHarness {
+    ProcessingConfig cfg;
+    std::atomic<bool> cancel{false};
+    int error_count = 0;
+    std::string last_error;
+    BatchCallbacks callbacks;
+
+    RunnerHarness() {
+        cfg.tile_size = 16;
+        cfg.min_tile_size = 16;  // validate(): tile_size >= min_tile_size
+        cfg.tile_overlap = 4;
+        cfg.batch_size = 1;
+        cfg.output_quality = 90;
+        cfg.output_format = "png";
+        cfg.use_gpu = false;
+        callbacks.on_error = [this](const std::string&, const std::string& reason) {
+            ++error_count;
+            last_error = reason;
+        };
+    }
+
+    upix::detail::BatchRunner runner() {
+        return upix::detail::BatchRunner{
+            .config = cfg,
+            .callbacks = callbacks,
+            .cancel = cancel,
+            .model_name_used = std::string("stub-model"),
+            .model_total_size = 1u << 20,
+            .model_input_channels = 3,
+            .force = true,
+            .overwrite_original = false,
+            .backup_original = false,
+            .batch_start_time = std::chrono::steady_clock::now(),
+        };
+    }
+
+    upix::detail::PreparedTask prepared(const fs::path& in, const fs::path& out,
+                                        int channels) {
+        Image img = make_pattern_image(12, 10, channels);
+        upix::detail::PreparedTask task;
+        task.in_path = in.string();
+        task.out_path = out.string();
+        task.input_image = std::move(img);
+        task.width = 12;
+        task.height = 10;
+        task.channels = channels;
+        task.pixel_bytes = task.input_image.size();
+        return task;
+    }
+};
+
+// ── e. Encoder-open failure falls back to the whole-frame path ──────────────
+void test_open_failure_falls_back(const fs::path& tmp) {
+    const fs::path out_dir = tmp / "e_out";
+    fs::create_directories(out_dir);
+    const fs::path in_png = tmp / "e_in" / "in.png";
+    CHECK(write_image_png(in_png, make_pattern_image(12, 10, 3)));
+
+    // Trigger: the staged temp file lives next to the final output, so a
+    // directory without write permission makes the encoder's open() fail
+    // (fopen of the staged file). Verify the trigger actually fires —
+    // under a privileged user the chmod would not block, and the section
+    // must skip instead of silently testing nothing.
+    fs::permissions(out_dir, fs::perms::owner_read | fs::perms::owner_exec,
+                    fs::perm_options::replace);
+    {
+        auto probe = StreamingImageEncoder::open(out_dir / "probe.png", "png",
+                                                 4, 4, 3, 90, {}, {});
+        if (probe != nullptr) {
+            fs::permissions(out_dir, fs::perms::owner_all, fs::perm_options::replace);
+            std::printf("SKIP: e. directory write-permissions do not block "
+                        "staged-file creation (privileged user?)\n");
+            return;
+        }
+    }
+
+    RunnerHarness h;
+    auto runner = h.runner();
+    StubEngine engine(2, 3);
+    auto processed = runner.infer_prepared_task(
+        h.prepared(in_png, out_dir / "out.png", 3), engine);
+
+    // Permissions restored before anything else can write there.
+    fs::permissions(out_dir, fs::perms::owner_all, fs::perm_options::replace);
+
+    CHECK(processed.has_value());  // open failure must not fail the image
+    if (!processed.has_value()) {
+        std::fprintf(stderr, "  fallback infer failed: %s\n",
+                     h.last_error.c_str());
+    }
+    CHECK(processed->stream_encoder == nullptr);  // whole-frame path engaged
+    CHECK(processed->output_image.size() > 0);    // full frame was produced
+    CHECK(processed->output_image.width() == 24 && processed->output_image.height() == 20);
+
+    // The fallback task saves exactly like a classic whole-frame task.
+    CHECK(runner.save_processed_task(std::move(*processed)));
+    CHECK(h.error_count == 0);
+    auto saved = Image::load(out_dir / "out.png");
+    CHECK(saved.has_value());
+    CHECK(saved->width() == 24 && saved->height() == 20);
+    std::printf("e. encoder-open failure fell back to whole-frame and saved\n");
+}
+
+// ── f. Mid-inference failure leaves no staged file ──────────────────────────
+void test_mid_inference_failure_cleans_staged_file(const fs::path& tmp) {
+    const fs::path out_dir = tmp / "f_out";
+    fs::create_directories(out_dir);
+    const fs::path in_png = tmp / "f_in" / "in.png";
+    CHECK(write_image_png(in_png, make_pattern_image(16, 16, 3)));
+
+    RunnerHarness h;
+    h.cfg.tile_size = 8;  // multiple tiles: the engine fails after tile #1
+    auto runner = h.runner();
+    StubEngine engine(2, 3);
+    engine.fail_after_ = 1;  // first tile succeeds (bands may flush), then boom
+
+    const fs::path final_path = out_dir / "out.png";
+    auto processed = runner.infer_prepared_task(
+        h.prepared(in_png, final_path, 3), engine);
+
+    CHECK(!processed.has_value());   // failure surfaced to the caller
+    CHECK(h.error_count == 1);       // on_error behavior unchanged
+    CHECK(!fs::exists(final_path));  // nothing was ever published
+    // The staged file was created next to final_path when the encoder opened,
+    // before the engine failed — the destructor must have removed it.
+    CHECK(entry_count(out_dir) == 0);
+    std::printf("f. mid-inference failure left no staged file behind\n");
+}
+
+}  // namespace
+
+int main() {
+    const fs::path tmp = fs::temp_directory_path() / "upix-batch-streaming-test";
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+
+    // ── e/f first: stub-driven, no model needed ─────────────────────────────
+    test_open_failure_falls_back(tmp);
+    test_mid_inference_failure_cleans_staged_file(tmp);
+
+    // ── model discovery (sections a–d) ──────────────────────────────────────
+    const std::string models_dir = env_or("UPIX_TEST_MODELS_DIR", "./models");
+    const std::string model_name = env_or("UPIX_TEST_MODEL", "");
+    auto setup = setup_engine(SetupDevice::CPU, models_dir, model_name);
+    if (!setup.has_value()) {
+        return skip("CPU engine + model setup failed: " + setup.error());
+    }
+    if (setup->selected == nullptr) {
+        return skip("no model selected by setup_engine");
+    }
+    Engine& engine = *setup->engine;
+    const std::string model_used = setup->selected->name;
+    const int scale = engine.get_scale_factor();
+    const int model_channels = setup->selected->input_channels;
+    std::printf("model=%s scale=%dx input_channels=%d\n",
+                model_used.c_str(), scale, model_channels);
+
+    Events ev;
+    ProcessingConfig cfg;
+    auto reset_events = [&ev]() {
+        ev.saved.clear();
+        ev.errors.clear();
+    };
+    cfg.tile_size = 16;
+    cfg.min_tile_size = 16;     // validate(): tile_size >= min_tile_size
+    cfg.tile_overlap = 4;
+    cfg.batch_size = 1;
+    cfg.output_quality = 90;
+    cfg.output_format.clear();  // infer from output extension, like a real run
+    cfg.use_gpu = false;        // CPU engines here and in the references
+
+    const Image input = make_pattern_image(20, 14, 3);
+    const fs::path in_png = tmp / "in" / "photo.png";
+    CHECK(write_image_png(in_png, input));
+
+    // ── a. batch (directory core) vs single-file streaming composition ──────
+    {
+        reset_events();
+        const fs::path out_a = tmp / "a_out";
+        std::atomic<bool> cancel{false};
+        BatchRequest req;
+        req.tasks = {{in_png.string(), (out_a / "photo.png").string()}};
+        req.models_dir = models_dir;
+        req.model_name = model_used;
+        req.config = cfg;
+        req.force = true;
+        req.use_gpu = false;
+        req.jobs = 1;
+        req.jobs_explicit = true;
+        auto stats = run_batch(req, ev.callbacks(), cancel);
+        CHECK(stats.has_value());
+        CHECK(stats->succeeded == 1 && stats->failed() == 0);
+        CHECK(ev.errors.empty());
+        CHECK(ev.saved.size() == 1);
+
+        const fs::path batch_png = out_a / "photo.png";
+        CHECK(fs::exists(batch_png));
+
+        const fs::path single_png = tmp / "single_out" / "photo.png";
+        single_file_streaming_composition(engine, input, single_png,
+                                          cfg, model_used, scale);
+        CHECK(fs::exists(single_png));
+
+        // Decisive check: byte-identical modulo the XMP timestamp chunk.
+        const std::string batch_stripped = strip_png_xmp(read_file_bytes(batch_png));
+        const std::string single_stripped = strip_png_xmp(read_file_bytes(single_png));
+        if (batch_stripped != single_stripped) {
+            std::fprintf(stderr,
+                         "  batch png %zu bytes (xmp-stripped) vs single %zu\n",
+                         batch_stripped.size(), single_stripped.size());
+        }
+        CHECK(batch_stripped == single_stripped);
+
+        // Both carry the SR marker (the batch embeds build_xmp, too).
+        const auto batch_bytes = read_file_bytes(batch_png);
+        CHECK(sr_marker::probe(reinterpret_cast<const uint8_t*>(batch_bytes.data()),
+                               batch_bytes.size()) != std::nullopt);
+
+        // And both decode to the whole-frame reference pixels.
+        const Image reference = whole_frame_reference(engine, input, cfg, scale);
+        auto batch_img = Image::load(batch_png);
+        CHECK(batch_img.has_value());
+        CHECK(batch_img->width() == reference.width());
+        CHECK(batch_img->height() == reference.height());
+        CHECK(batch_img->channels() == reference.channels());
+        CHECK(std::memcmp(batch_img->data(), reference.data(), reference.size()) == 0);
+        std::printf("a. batch PNG == single-file streaming PNG (xmp-stripped), "
+                    "== whole-frame pixels\n");
+    }
+
+    // ── b. WebP output keeps the whole-frame fallback ────────────────────────
+    {
+        reset_events();
+        const fs::path out_w = tmp / "w_out";
+        std::atomic<bool> cancel{false};
+        BatchRequest req;
+        req.tasks = {{in_png.string(), (out_w / "photo.webp").string()}};
+        req.models_dir = models_dir;
+        req.model_name = model_used;
+        req.config = cfg;
+        req.force = true;
+        req.use_gpu = false;
+        req.jobs = 1;
+        req.jobs_explicit = true;
+        auto stats = run_batch(req, ev.callbacks(), cancel);
+        CHECK(stats.has_value());
+        CHECK(stats->succeeded == 1 && stats->failed() == 0);
+        CHECK(ev.errors.empty());
+        // Exactly one file in the output directory: the webp itself, no
+        // staged leftovers.
+        CHECK(entry_count(out_w) == 1);
+        auto webp = Image::load(out_w / "photo.webp");
+        CHECK(webp.has_value());
+        CHECK(webp->width() == input.width() * scale);
+        CHECK(webp->height() == input.height() * scale);
+        const auto webp_bytes = read_file_bytes(out_w / "photo.webp");
+        CHECK(sr_marker::probe(reinterpret_cast<const uint8_t*>(webp_bytes.data()),
+                               webp_bytes.size()) != std::nullopt);
+        std::printf("b. webp output written through the whole-frame fallback\n");
+    }
+
+    // ── c. RGBA input + 3-channel model → alpha-bypass whole-frame fallback ──
+    if (model_channels == 3) {
+        reset_events();
+        std::atomic<bool> cancel{false};
+        const Image rgba_input = make_pattern_image(16, 12, 4);
+        const fs::path in_rgba = tmp / "in" / "rgba.png";
+        CHECK(write_image_png(in_rgba, rgba_input));
+        const fs::path out_c = tmp / "c_out";
+        BatchRequest req;
+        req.tasks = {{in_rgba.string(), (out_c / "rgba.png").string()}};
+        req.models_dir = models_dir;
+        req.model_name = model_used;
+        req.config = cfg;
+        req.force = true;
+        req.use_gpu = false;
+        req.jobs = 1;
+        req.jobs_explicit = true;
+        auto stats = run_batch(req, ev.callbacks(), cancel);
+        CHECK(stats.has_value());
+        CHECK(stats->succeeded == 1 && stats->failed() == 0);
+        CHECK(ev.errors.empty());
+
+        auto out_img = Image::load(out_c / "rgba.png");
+        CHECK(out_img.has_value());
+        CHECK(out_img->channels() == 4);  // alpha carried through
+        const Image reference = whole_frame_reference(engine, rgba_input, cfg, scale);
+        CHECK(out_img->width() == reference.width());
+        CHECK(out_img->height() == reference.height());
+        CHECK(std::memcmp(out_img->data(), reference.data(), reference.size()) == 0);
+        std::printf("c. RGBA + 3-channel model used the whole-frame alpha-bypass "
+                    "path, pixels match the reference\n");
+    } else {
+        std::printf("SKIP: c. model input_channels=%d, alpha-bypass case needs 3\n",
+                    model_channels);
+    }
+
+    // ── d. overwrite_original + backup_original ordering ─────────────────────
+    {
+        reset_events();
+        std::atomic<bool> cancel{false};
+        const fs::path src = tmp / "d_src" / "holiday.png";
+        CHECK(write_image_png(src, input));
+        const auto original_bytes = read_file_bytes(src);
+
+        BatchRequest req;
+        req.tasks = {{src.string(), src.string()}};  // overwrite writes in place
+        req.models_dir = models_dir;
+        req.model_name = model_used;
+        req.config = cfg;
+        req.force = true;
+        req.use_gpu = false;
+        req.jobs = 1;
+        req.jobs_explicit = true;
+        req.overwrite_original = true;
+        req.backup_original = true;
+        auto stats = run_batch(req, ev.callbacks(), cancel);
+        CHECK(stats.has_value());
+        CHECK(stats->succeeded == 1 && stats->failed() == 0);
+        CHECK(ev.errors.empty());
+
+        // The backup holds the TRUE original: if the encoder had opened on
+        // the input path before the backup, the backup would hold truncated
+        // or upscaled bytes instead.
+        const fs::path backup = src.parent_path() / "upix_orig" / "holiday.png";
+        CHECK(fs::exists(backup));
+        auto backup_img = Image::load(backup);
+        CHECK(backup_img.has_value());
+        CHECK(backup_img->width() == input.width());
+        CHECK(backup_img->height() == input.height());
+        CHECK(std::memcmp(backup_img->data(), input.data(), input.size()) == 0);
+
+        // The output overwrote the input at upscaled dimensions.
+        auto out_img = Image::load(src);
+        CHECK(out_img.has_value());
+        CHECK(out_img->width() == input.width() * scale);
+        CHECK(out_img->height() == input.height() * scale);
+        (void)original_bytes;
+        std::printf("d. overwrite_original backed up the true original and "
+                    "overwrote in place\n");
+    }
+
+    fs::remove_all(tmp);
+    std::printf("test_batch_streaming: all OK\n");
+    return 0;
+}

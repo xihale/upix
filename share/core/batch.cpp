@@ -164,11 +164,79 @@ auto BatchRunner::infer_prepared_task(
     }
     const int out_width = static_cast<int>(out_w64);
     const int out_height = static_cast<int>(out_h64);
-    Image output_image(out_width, out_height, prepared.channels);
+
+    // Line-encodable formats (PNG/JPEG) stream: the final output path is
+    // resolved and the backup taken BEFORE inference, the StreamingImageEncoder
+    // opens on it, and finalized bands go straight from the tile pipeline into
+    // the encoder — no whole-frame output buffer is allocated. WebP/AVIF/unknown
+    // formats and the alpha-bypass combination (4-channel frame into a
+    // 3-channel model, which writes the extra channel into the frame buffer)
+    // keep the whole-frame path, as does an encoder that fails to open (the
+    // whole-frame save then reports the same restriction).
+    std::unique_ptr<StreamingImageEncoder> stream_encoder;
+    std::filesystem::path stream_final_path;
+    {
+        const std::filesystem::path out_path_obj(prepared.out_path);
+        const std::filesystem::path final_out_path = overwrite_original
+            ? fs::path(prepared.in_path)
+            : resolve_output_path(out_path_obj, config);
+        const std::string out_format =
+            infer_format_from_extension(final_out_path.string());
+        const bool alpha_split_case =
+            prepared.channels == 4 && model_input_channels == 3;
+        if (!alpha_split_case &&
+            (out_format == "png" || out_format == "jpg" || out_format == "jpeg")) {
+            // Backup BEFORE the encoder opens: with overwrite_original the
+            // final path IS the input path and the encoder writes it directly,
+            // so the original must already be safe when the first band lands.
+            if (overwrite_original && backup_original) {
+                std::string backup_err;
+                if (!backup_original_once(prepared.in_path, backup_err)) {
+                    LOG_ERROR("Task", "Failed to backup original before overwrite: {}",
+                              backup_err);
+                    if (callbacks.on_error) callbacks.on_error(prepared.in_path, backup_err);
+                    return std::nullopt;
+                }
+            }
+            if (!final_out_path.parent_path().empty()) {
+                std::error_code mk_ec;
+                std::filesystem::create_directories(final_out_path.parent_path(), mk_ec);
+                if (mk_ec) {
+                    LOG_ERROR("Task", "Cannot create output directory {}: {}",
+                              final_out_path.parent_path().string(), mk_ec.message());
+                    if (callbacks.on_error) callbacks.on_error(prepared.in_path, mk_ec.message());
+                    return std::nullopt;
+                }
+            }
+            // SR marker embeds while the bands arrive (same as the single-image
+            // path); the whole-frame path rebuilds it at save time.
+            const auto sr_xmp = sr_marker::build_xmp(
+                model_name_used, eng.get_scale_factor(),
+                static_cast<int64_t>(std::time(nullptr)));
+            stream_encoder = StreamingImageEncoder::open(
+                final_out_path, out_format, out_width, out_height,
+                prepared.channels, config.output_quality, sr_xmp, config.encoder);
+            if (stream_encoder) {
+                stream_final_path = final_out_path;
+            }
+        }
+    }
+
+    Image output_image;
+    if (!stream_encoder) {
+        output_image = Image(out_width, out_height, prepared.channels);
+    }
 
     TileProcessor processor;
+    upix::RowBandSink row_band_sink;
+    if (stream_encoder) {
+        row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
+            enc->write_rows(y0, rows, data);  // noexcept: poisons on failure
+        };
+    }
     auto result = processor.process_image_u8(
-        prepared.input_image.data(), output_image.data(),
+        prepared.input_image.data(),
+        stream_encoder ? nullptr : output_image.data(),
         prepared.width, prepared.height, prepared.channels,
         eng, tile_config,
         [&](const ProcessingProgress& prog) {
@@ -183,7 +251,9 @@ auto BatchRunner::infer_prepared_task(
             }
             callbacks.on_progress(prog, static_cast<int>(eta));
         },
-        cancel
+        cancel,
+        /*enable_alpha_bicubic=*/true,
+        std::move(row_band_sink)
     );
 
     if (!result.has_value()) {
@@ -193,6 +263,8 @@ auto BatchRunner::infer_prepared_task(
             callbacks.on_error(prepared.in_path, result.error().message);
         }
         LOG_ERROR("Task", "Processing failed: {}", result.error().message);
+        // A staged streaming file is removed by the encoder destructor when
+        // stream_encoder goes out of scope.
         return std::nullopt;
     }
 
@@ -203,12 +275,37 @@ auto BatchRunner::infer_prepared_task(
     processed.out_height = out_height;
     processed.channels = prepared.channels;
     processed.scale = eng.get_scale_factor();
-    processed.pixel_bytes = output_image.size();
-    processed.output_image = std::move(output_image);
+    if (stream_encoder) {
+        processed.pixel_bytes = 0;  // no whole-frame buffer held (queue byte caps)
+        processed.final_out_path = stream_final_path.string();
+        processed.stream_encoder = std::move(stream_encoder);
+    } else {
+        processed.pixel_bytes = output_image.size();
+        processed.output_image = std::move(output_image);
+    }
     return processed;
 }
 
 auto BatchRunner::save_processed_task(ProcessedTask&& processed) const -> bool {
+    // Streaming path: the bands were encoded into a staged file during
+    // inference (backup + directory creation already happened before the
+    // encoder opened), so saving is just publish — or report and leave the
+    // original untouched when the encode went bad mid-stream.
+    if (processed.stream_encoder) {
+        const std::filesystem::path final_out_path(processed.final_out_path);
+        auto finish_res = processed.stream_encoder->finish();
+        processed.stream_encoder.reset();
+        if (!finish_res.has_value()) {
+            LOG_ERROR("Task", "Failed to save output: {} -> {}",
+                      finish_res.error().message, final_out_path.string());
+            if (callbacks.on_error) callbacks.on_error(processed.in_path,
+                                                       finish_res.error().message);
+            return false;
+        }
+        if (callbacks.on_saved) callbacks.on_saved(final_out_path.string());
+        return true;
+    }
+
     const std::filesystem::path out_path_obj(processed.out_path);
     const std::filesystem::path final_out_path = overwrite_original
         ? fs::path(processed.in_path)

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -14,6 +15,7 @@
 #include "core/config.hpp"
 #include "core/engine.hpp"
 #include "utils/image.hpp"
+#include "utils/streaming_encoder.hpp"
 
 namespace upix::detail {
 
@@ -43,8 +45,18 @@ struct ProcessedTask {
     int out_height = 0;
     int channels = 0;
     int scale = 0;           // engine scale factor, for the SR marker
-    size_t pixel_bytes = 0;  // encoded-ready frame bytes, for queue byte caps
+    size_t pixel_bytes = 0;  // encoded-ready frame bytes, for queue byte caps;
+                             // 0 when streamed (no whole-frame buffer is held,
+                             // so the processed-queue byte cap sees it as free)
     Image output_image;
+
+    // Streaming save state (PNG/JPEG, non-alpha-bypass): when set, the bands
+    // were already encoded into a staged file next to final_out_path during
+    // inference, and save_processed_task degenerates to finish() + on_saved.
+    // The destructor deletes the staged file, so a task that never reaches
+    // save (inference failure / cancellation) cleans up after itself.
+    std::unique_ptr<StreamingImageEncoder> stream_encoder;
+    std::string final_out_path;  // resolved output path, valid when stream_encoder
 };
 
 enum class TaskResult { Success, Failure, Skipped };

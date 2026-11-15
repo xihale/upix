@@ -50,8 +50,7 @@ target("upix-cli")
         "src/cmd_completions.cpp",
         "src/cmd_complete.cpp",
         "src/cmd_process.cpp",
-        "src/process_batch.cpp",
-        "src/streaming_encoder.cpp"
+        "src/process_batch.cpp"
     )
     -- std + CLI11 + ncnn PCH (see pch.hpp): these pinned external headers
     -- were re-parsed on every TU of this target.
@@ -114,9 +113,15 @@ local HOST_TEST_SPECS = {
     test_band_geometry = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_tile_u8_gpu_route = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- Streaming row-band output: pipeline sink contract + StreamingImageEncoder
-    -- (cli/src/streaming_encoder.cpp) band parity vs the whole-frame writers.
+    -- (share/utils/streaming_encoder.cpp, compiled into upix-core) band parity
+    -- vs the whole-frame writers.
     -- The GPU queue-tier section skips loudly without a Vulkan device + model.
-    test_streaming_encode = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share", "$(projectdir)/cli/src"}, extra_files = {"$(projectdir)/cli/src/streaming_encoder.cpp"}},
+    test_streaming_encode = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- Batch-core streaming fusion: run_batch must match the single-image
+    -- streaming path byte-for-byte (XMP aside), keep the whole-frame fallback
+    -- for WebP/alpha-bypass, honor overwrite+backup ordering, and clean staged
+    -- files on failure. Model sections skip loudly without a model.
+    test_batch_streaming = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- Device test skeleton: needs a real Vulkan device and a model; skips loudly
     -- (exit 0, reason printed) when either is missing.
     test_gpu_band_pipeline = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},

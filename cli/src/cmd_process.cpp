@@ -28,7 +28,7 @@
 #include "args.hpp"
 #include "cli_app.hpp"
 #include "common.hpp"
-#include "streaming_encoder.hpp"
+#include "utils/streaming_encoder.hpp"
 #include "utils/image.hpp"
 #include "utils/exif.hpp"
 #include "utils/logger.hpp"
