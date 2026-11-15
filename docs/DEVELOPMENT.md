@@ -16,7 +16,7 @@
 
 `xmake` 自定义任务会自动将 Host 与 Android 配置隔离在 `.xmake/host` 与 `.xmake/android` 中，交叉编译则隔离在 `.xmake/cross-<plat>-<arch>`，切换目标无需重新配置。
 
-增量编译性能：裸 `xmake` 只构建核心产物（upix / upix-cli / upix-core / perf），17 个测试二进制由 `xmake tests` / `xmake test` 按需构建。Linux 宿主机构建默认 clang + ccache + lld：`xmake clean -a`、切分支、切 debug/release 后的全量重建约 6s，改任一源文件到出新二进制约 0.3s。开关：`--ccache=n`（或 `--compiler_cache=n`）关缓存、`--linker_lld=n` 关 lld、`--toolchain=gcc` 回 gcc。
+增量编译性能：裸 `xmake` 只构建核心产物（upix / upix-cli / upix-core / perf），26 个测试二进制由 `xmake tests` / `xmake test` 按需构建。Linux 宿主机构建默认 clang + ccache + lld：`xmake clean -a`、切分支、切 debug/release 后的全量重建约 6s，改任一源文件到出新二进制约 0.3s。各 C++ 目标均用版本钉死的纯外部头（std / CLI11 / ncnn / SDL3 / imgui）预编译头削减前端解析；ncnn 的 simplevk 头与真实 vulkan.h 不可共存于同一 TU，故 desktop 的 PCH 不含 ncnn。开关：`--ccache=n`（或 `--compiler_cache=n`）关缓存、`--linker_lld=n` 关 lld、`--toolchain=gcc` 回 gcc。
 
 ### Desktop GUI
 ```bash
