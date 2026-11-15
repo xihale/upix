@@ -375,7 +375,13 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
         }
 
         ncnn::VkMat out_gpu_hwc;
-        out_gpu_hwc.create(static_cast<int>(out_total), 4u, blob_vkallocator);
+        // Sized to the cstep ncnn will use for this 1-D mat: record_clone copies
+        // cstep elements, so a buffer sized exactly out_total gets one float
+        // written past its end whenever out_total is not a multiple of 4 — a
+        // heap corruption that surfaced much later as a
+        // `double free or corruption` abort.
+        out_gpu_hwc.create(static_cast<int>(detail::hwc_staging_elems(out_total)), 4u,
+                            blob_vkallocator);
         if (auto oom = detail::check_vkmat_allocated(out_gpu_hwc, "whole-image output staging")) {
             return std::unexpected(*oom);
         }

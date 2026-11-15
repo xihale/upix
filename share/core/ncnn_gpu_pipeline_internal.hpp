@@ -56,6 +56,20 @@ auto check_gpu_memory_budget(const NCNNEngineImpl& engine, size_t need_bytes,
 auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
     -> std::optional<EngineError>;
 
+// Element count a 1-D VkMat of `elems` fp32 elements needs so that ncnn's
+// cstep (which it rounds up to a 16-byte boundary) does not exceed it.
+//
+// ncnn's VkMat::create(w, elemsize) rounds the 1-D cstep up to 16 bytes, so
+// cstep can be up to 3 elements larger than w. record_clone copies cstep
+// elements, not w, so a staging buffer sized exactly `w` gets the extra
+// elements written past its end. That corrupts the heap: the symptom is a
+// `double free or corruption` abort later, in an unrelated free, whenever
+// the element count is not already a multiple of 4 (e.g. 86427 elements ->
+// cstep 86428 -> one float written past the end).
+inline size_t hwc_staging_elems(size_t elems) {
+    return (elems * 4u + 15u) / 16u * 16u / 4u;
+}
+
 } // namespace detail
 #endif
 

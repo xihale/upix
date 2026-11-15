@@ -10,6 +10,7 @@
 #include <pipeline.h>
 #endif
 #include "ncnn_engine_impl.hpp"
+#include "ncnn_gpu_pipeline_internal.hpp"
 #include "groupnorm_layer.hpp"
 #if NCNN_VULKAN
 #include "vulkan_shaders.hpp"
@@ -1755,7 +1756,13 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                 }
 
                 ncnn::VkMat out_gpu_hwc;
-                out_gpu_hwc.create(static_cast<int>(out_total), 4u, blob_vkallocator);
+                // Sized to the cstep ncnn will use for this 1-D mat: record_clone
+                // copies cstep elements, so a buffer sized exactly out_total
+                // gets one float written past its end whenever out_total is not
+                // a multiple of 4 — a heap corruption that surfaced much later
+                // as a `double free or corruption` abort.
+                out_gpu_hwc.create(static_cast<int>(detail::hwc_staging_elems(out_total)), 4u,
+                                    blob_vkallocator);
                 if (out_gpu_hwc.data == nullptr) {
                     return std::unexpected(EngineError{kErrOutOfMemory,
                         "out of GPU memory allocating Vulkan batch output"});
