@@ -3,6 +3,7 @@
 // bodies are byte-for-byte identical to the pre-split implementation.
 
 #include "engine.hpp"
+#include "gpu_deep_idle.hpp"
 #include "model_graph.hpp"
 #include "ncnn_engine_impl.hpp"
 #include "tile_processor.hpp"
@@ -72,6 +73,11 @@ std::mutex g_vulkan_init_mutex;
 
                 ncnn::create_gpu_instance();
                 int gpu_count = ncnn::get_gpu_count();
+                if (gpu_count > 0) {
+                    // The stack is present again (fresh process start or a
+                    // deep-idle rebuild): re-arm the deep-idle teardown.
+                    note_gpu_stack_present();
+                }
                 if (gpu_count == 0) {
                     // ncnn's instance creation is one-shot: gpu.cpp sets
                     // g_instance.created on the first call and every later call

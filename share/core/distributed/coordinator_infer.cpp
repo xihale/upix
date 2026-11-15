@@ -2,6 +2,7 @@
 #include "coordinator_internal.hpp"
 #include "core/tile_types.hpp"
 #include "core/engine_setup.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "utils/image.hpp"
 #include "utils/logger.hpp"
 #include "utils/sr_marker.hpp"
@@ -44,6 +45,8 @@ auto Coordinator::engine_idle_timeout() const -> std::chrono::seconds {
 // inference so the idle reaper can never destroy a live engine.
 bool Coordinator::ensure_engine_ready_locked(const std::string& model_name) {
     const bool had_engine = engine_slot_.has_engine();
+    // Phone submissions keep the deep-idle clock fresh too (same GPU stack).
+    note_gpu_activity();
     auto acquired = engine_slot_.acquire(std::chrono::steady_clock::now());
     if (!acquired) {
         LOG_ERROR("Coordinator", acquired.error());
@@ -246,6 +249,7 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
         // finishes. (Still under the lock, so the engine cannot be released
         // between here and the encode below.)
         engine_slot_.touch(std::chrono::steady_clock::now());
+        note_gpu_activity();
         if (!res) {
             inference_error = res.error().message;
         }

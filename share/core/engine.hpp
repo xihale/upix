@@ -9,6 +9,7 @@
 #include <future>
 #include <cstdint>
 #include "core/tile_types.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "utils/expected.hpp"
 
 namespace upix {
@@ -70,7 +71,12 @@ struct GPUTileTaskU8 {
 
 class Engine {
 public:
-    virtual ~Engine() = default;
+    // Live-engine tracking for the GPU deep-idle teardown: the base ctor/dtor
+    // counts every engine, so the reaper can refuse to release the global
+    // Vulkan stack while any engine (GPU or CPU, coordinator, pool or
+    // stack-local) still exists. Cheap relaxed atomics; see gpu_deep_idle.hpp.
+    Engine() noexcept { note_engine_alive(1); }
+    virtual ~Engine() { note_engine_alive(-1); }
 
     virtual auto initialize(DeviceType preferred = DeviceType::GPU_VULKAN)
         -> expected<void, EngineError> = 0;

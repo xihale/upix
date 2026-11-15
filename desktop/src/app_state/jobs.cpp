@@ -1,4 +1,5 @@
 #include "app_state/internal.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "i18n.hpp"
 
 #include <algorithm>
@@ -93,6 +94,9 @@ void AppState::startJob() {
     job_thread_ = std::jthread([this, aliveFlag, runSnap](std::stop_token) {
         if (!aliveFlag->load(std::memory_order_acquire)) return;
         const auto t0 = std::chrono::steady_clock::now();
+        // Keep the deep-idle release away while this batch runs (engine
+        // creation below re-arms the Vulkan stack too).
+        upix::note_gpu_activity();
 
         upix::BatchRequest req;
         req.models_dir = upix::default_models_dir();
@@ -206,6 +210,7 @@ void AppState::startJob() {
         };
         cb.on_progress = [this](const upix::ProcessingProgress& prog, int eta) {
             if (prog.total_tiles <= 0) return;
+            upix::note_gpu_activity();
             int pct = std::min(100, static_cast<int>(prog.completed_tiles * 100 / prog.total_tiles));
             post([this, pct, done = static_cast<int>(prog.completed_tiles),
                   tot = static_cast<int>(prog.total_tiles), eta]() {
@@ -289,6 +294,10 @@ void AppState::startJob() {
         };
 
         auto stats = upix::run_batch(req, cb, job_cancel_);
+        // Engines are stack-local to run_batch and die above; hand the heap
+        // fragments back and re-arm the deep-idle clock from this job's end.
+        upix::trim_process_memory();
+        upix::note_gpu_activity();
         if (job_cancel_.load(std::memory_order_acquire)) {
             post([this]() {
                 snap_.job.phase = JobPhase::Cancelled;

@@ -269,6 +269,21 @@ target("probe_engine_rebuild")
     add_files("tests/probe_engine_rebuild.cpp")
     set_targetdir("$(projectdir)/desktop/build/tests")
 
+-- Deep-idle release of the process-global Vulkan stack (policy + lifecycle):
+-- pure part runs everywhere; the GPU part skips loudly without device+models.
+target("test_gpu_deep_idle")
+    set_kind("binary")
+    set_default(false)
+    add_tests("default", {rundir = "$(projectdir)"})
+    add_deps("upix-core")
+    add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "libdeflate")
+    if is_plat("macosx") then
+        add_frameworks("CoreFoundation")
+    end
+    add_includedirs("src", "$(projectdir)/share")
+    add_files("tests/test_gpu_deep_idle.cpp")
+    set_targetdir("$(projectdir)/desktop/build/tests")
+
 -- Headless i18n locale detection, BCP-47 normalization & translation parity test
 target("test_i18n")
     set_kind("binary")
