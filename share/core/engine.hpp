@@ -60,6 +60,12 @@ struct GPUTileTaskU8 {
     const std::vector<TileRegion>* regions = nullptr;
     TileConfig config{};
     std::function<void(const ProcessingProgress&)> progress_callback{};
+    // Optional streaming sink (see RowBandSink in tile_types.hpp). When set,
+    // the banded queue tier hands each finalized band to it instead of
+    // writing into output_data — output_data may then be null. Engines
+    // without a banded implementation must refuse sink tasks (the base-class
+    // default below does) so TileProcessor falls back to a tier that can.
+    RowBandSink row_band_sink{};
 };
 
 class Engine {
@@ -291,6 +297,13 @@ public:
         for (const auto& task : tasks) {
             if (task.regions == nullptr) {
                 return std::unexpected(EngineError{202, "GPU u8 queue task has null regions"});
+            }
+            // The legacy fallback writes whole frames into output_data; a
+            // streaming task has no frame buffer. Refuse so TileProcessor
+            // re-routes the job to a tier that honors the sink.
+            if (task.row_band_sink) {
+                return std::unexpected(EngineError{205,
+                    "streaming sink task reached an engine without a banded queue pipeline"});
             }
             auto result = process_tiles_gpu_u8(
                 task.input_data,

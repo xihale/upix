@@ -50,7 +50,8 @@ target("upix-cli")
         "src/cmd_completions.cpp",
         "src/cmd_complete.cpp",
         "src/cmd_process.cpp",
-        "src/process_batch.cpp"
+        "src/process_batch.cpp",
+        "src/streaming_encoder.cpp"
     )
     -- std + CLI11 + ncnn PCH (see pch.hpp): these pinned external headers
     -- were re-parsed on every TU of this target.
@@ -112,6 +113,10 @@ local HOST_TEST_SPECS = {
     -- upix-core (compute_tile_layout) rather than duplicating the layout loop.
     test_band_geometry = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_tile_u8_gpu_route = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- Streaming row-band output: pipeline sink contract + StreamingImageEncoder
+    -- (cli/src/streaming_encoder.cpp) band parity vs the whole-frame writers.
+    -- The GPU queue-tier section skips loudly without a Vulkan device + model.
+    test_streaming_encode = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share", "$(projectdir)/cli/src"}, extra_files = {"$(projectdir)/cli/src/streaming_encoder.cpp"}},
     -- Device test skeleton: needs a real Vulkan device and a model; skips loudly
     -- (exit 0, reason printed) when either is missing.
     test_gpu_band_pipeline = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},

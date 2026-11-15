@@ -155,7 +155,9 @@ namespace upix {
         size_t total_tiles = 0;
         size_t total_need_bytes = 0;
         for (const auto& task : tasks) {
-            if (task.input_data == nullptr || task.output_data == nullptr || task.regions == nullptr) {
+            if (task.input_data == nullptr ||
+                (task.output_data == nullptr && !task.row_band_sink) ||
+                task.regions == nullptr) {
                 return std::unexpected(EngineError{205, "GPU queue task has null buffers"});
             }
             if (task.channels <= 0 || task.input_width <= 0 || task.input_height <= 0) {
@@ -205,6 +207,26 @@ namespace upix {
             for (const auto& state : states) {
                 if (state.task->output_data != nullptr) {
                     std::memset(state.task->output_data, 0, state.out_total);
+                } else if (state.task->row_band_sink) {
+                    // Streaming task: no region touched any band, so every
+                    // row is unweighted — hand the sink the zeroed bands the
+                    // frame buffer would have received.
+                    const size_t row_bytes =
+                        static_cast<size_t>(state.out_width) * state.task->channels;
+                    const int rows_per_band = std::min(state.band_rows, state.out_height);
+                    std::vector<uint8_t> zeros(row_bytes * static_cast<size_t>(rows_per_band), 0);
+                    for (int y = 0; y < state.out_height; y += rows_per_band) {
+                        try {
+                            state.task->row_band_sink(
+                                y, std::min(rows_per_band, state.out_height - y), zeros.data());
+                        } catch (const std::exception& e) {
+                            return std::unexpected(EngineError{1,
+                                std::format("output sink failed: {}", e.what())});
+                        } catch (...) {
+                            return std::unexpected(EngineError{1,
+                                "output sink failed (unknown exception)"});
+                        }
+                    }
                 }
             }
             return {};
@@ -509,11 +531,37 @@ namespace upix {
         auto perf_t0 = std::chrono::steady_clock::now();
         // ---- END TEMP ----
         // Bands flushed this round: scratch (owning the downloaded
-        // bytes) + where they land in the task's output.
+        // bytes) + where they land. Whole-frame tasks memcpy into their
+        // output buffer; streaming tasks hand the finalized band to their
+        // row-band sink.
         struct BandFlushCopy {
             ncnn::Mat scratch;
-            uint8_t* dst = nullptr;
+            uint8_t* dst = nullptr;             // whole-frame path
+            const GPUTileTaskU8* sink_task = nullptr;  // streaming path
+            int sink_row0 = 0;
+            int sink_rows = 0;
             size_t bytes = 0;
+        };
+        auto publish_band_copies = [](std::vector<BandFlushCopy>& copies)
+            -> expected<void, EngineError> {
+            for (const auto& copy : copies) {
+                if (copy.dst != nullptr) {
+                    std::memcpy(copy.dst, copy.scratch.data, copy.bytes);
+                } else if (copy.sink_task != nullptr) {
+                    try {
+                        copy.sink_task->row_band_sink(
+                            copy.sink_row0, copy.sink_rows,
+                            static_cast<const uint8_t*>(copy.scratch.data));
+                    } catch (const std::exception& e) {
+                        return std::unexpected(EngineError{1,
+                            std::format("output sink failed: {}", e.what())});
+                    } catch (...) {
+                        return std::unexpected(EngineError{1,
+                            "output sink failed (unknown exception)"});
+                    }
+                }
+            }
+            return {};
         };
         while (true) {
             if (cancel_flag) {
@@ -655,9 +703,15 @@ namespace upix {
                     }
                     BandFlushCopy copy;
                     copy.scratch = std::move(band_scratch);
-                    copy.dst = state.task->output_data +
-                               static_cast<size_t>(row0) * state.out_width *
-                                   state.task->channels;
+                    if (state.task->row_band_sink) {
+                        copy.sink_task = state.task;
+                        copy.sink_row0 = row0;
+                        copy.sink_rows = rows;
+                    } else {
+                        copy.dst = state.task->output_data +
+                                   static_cast<size_t>(row0) * state.out_width *
+                                       state.task->channels;
+                    }
                     copy.bytes = static_cast<size_t>(rows) * state.out_width *
                                  state.task->channels;
                     band_flush_copies.push_back(std::move(copy));
@@ -679,8 +733,9 @@ namespace upix {
                 }
                 return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret)});
             }
-            for (const auto& copy : band_flush_copies) {
-                std::memcpy(copy.dst, copy.scratch.data, copy.bytes);
+            if (auto published = publish_band_copies(band_flush_copies);
+                !published.has_value()) {
+                return published;
             }
 
             for (size_t i = 0; i < states.size(); ++i) {
@@ -747,9 +802,15 @@ namespace upix {
                     }
                     BandFlushCopy copy;
                     copy.scratch = std::move(band_scratch);
-                    copy.dst = state.task->output_data +
-                               static_cast<size_t>(row0) * state.out_width *
-                                   state.task->channels;
+                    if (state.task->row_band_sink) {
+                        copy.sink_task = state.task;
+                        copy.sink_row0 = row0;
+                        copy.sink_rows = rows;
+                    } else {
+                        copy.dst = state.task->output_data +
+                                   static_cast<size_t>(row0) * state.out_width *
+                                       state.task->channels;
+                    }
                     copy.bytes = static_cast<size_t>(rows) * state.out_width *
                                  state.task->channels;
                     tail_copies.push_back(std::move(copy));
@@ -762,8 +823,9 @@ namespace upix {
                 return std::unexpected(EngineError{214, std::format(
                     "Vulkan queue normalize+quantize/download failed (error {})", submit_ret)});
             }
-            for (const auto& copy : tail_copies) {
-                std::memcpy(copy.dst, copy.scratch.data, copy.bytes);
+            if (auto published = publish_band_copies(tail_copies);
+                !published.has_value()) {
+                return published;
             }
         }
 

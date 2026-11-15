@@ -28,6 +28,7 @@
 #include "args.hpp"
 #include "cli_app.hpp"
 #include "common.hpp"
+#include "streaming_encoder.hpp"
 #include "utils/image.hpp"
 #include "utils/exif.hpp"
 #include "utils/logger.hpp"
@@ -413,7 +414,42 @@ int cmd_process(const args::Process& a) {
     }
     const int out_width = static_cast<int>(out_w64);
     const int out_height = static_cast<int>(out_h64);
-    upix::Image output_image(out_width, out_height, image.channels());
+
+    // Output path + SR marker are needed before processing now: streaming
+    // formats embed the marker while the bands arrive.
+    const auto final_output_path = upix::resolve_output_path(eff_output, config);
+    // Match the daemon path: an explicit -o into a not-yet-existing directory
+    // creates it instead of failing at open() time.
+    if (!final_output_path.parent_path().empty()) {
+        std::error_code mk_ec;
+        std::filesystem::create_directories(final_output_path.parent_path(), mk_ec);
+    }
+    const auto sr_xmp = upix::sr_marker::build_xmp(
+        model_name_resolved, scale, static_cast<int64_t>(std::time(nullptr)));
+
+    // Line-encodable formats (PNG/JPEG) stream: finalized bands go straight
+    // from the tile pipeline into the encoder, so no whole-frame output
+    // buffer is allocated. WebP/AVIF/unknown formats and the alpha-bypass
+    // combination (4-channel image into a 3-channel model, which writes the
+    // extra channel into the frame buffer) keep the whole-frame path.
+    std::unique_ptr<upix::StreamingImageEncoder> stream_encoder;
+    {
+        const std::string out_format =
+            infer_format_from_extension(final_output_path.string());
+        const bool alpha_split_case =
+            image.channels() == 4 && engine->model_input_channels() == 3;
+        if (!alpha_split_case &&
+            (out_format == "png" || out_format == "jpg" || out_format == "jpeg")) {
+            stream_encoder = upix::StreamingImageEncoder::open(
+                final_output_path, out_format, out_width, out_height,
+                image.channels(), config.output_quality, sr_xmp, config.encoder);
+        }
+    }
+    const bool streaming = stream_encoder != nullptr;
+    upix::Image output_image;
+    if (!streaming) {
+        output_image = upix::Image(out_width, out_height, image.channels());
+    }
 
     LOG_INFO("Engine", "Processing image with tile_size={} overlap={} batch_size={}...",
              config.tile_size, config.tile_overlap, config.batch_size);
@@ -424,8 +460,14 @@ int cmd_process(const args::Process& a) {
     }
 
     auto process_start_time = std::chrono::steady_clock::now();
+    upix::RowBandSink row_band_sink;
+    if (streaming) {
+        row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
+            enc->write_rows(y0, rows, data);  // noexcept: poisons on failure
+        };
+    }
     auto process_result = processor.process_image_u8(
-        image.data(), output_image.data(),
+        image.data(), streaming ? nullptr : output_image.data(),
         image.width(), image.height(), image.channels(),
         *engine, tile_config,
         [&](const upix::ProcessingProgress& progress) {
@@ -441,29 +483,32 @@ int cmd_process(const args::Process& a) {
                 }
             }
         },
-        g_cancel_requested
+        g_cancel_requested,
+        /*enable_alpha_bicubic=*/true,
+        std::move(row_band_sink)
     );
 
     if (!process_result.has_value()) {
         LOG_ERROR("Engine", "Processing failed: {}", process_result.error().message);
-        return 1;
+        return 1;  // a staged streaming file is removed by the encoder destructor
     }
 
-    const auto final_output_path = upix::resolve_output_path(eff_output, config);
-    // Match the daemon path: an explicit -o into a not-yet-existing directory
-    // creates it instead of failing at open() time.
-    if (!final_output_path.parent_path().empty()) {
-        std::error_code mk_ec;
-        std::filesystem::create_directories(final_output_path.parent_path(), mk_ec);
-    }
     LOG_INFO("Engine", "Inference done, encoding and saving output...");
-    const auto sr_xmp = upix::sr_marker::build_xmp(
-        model_name_resolved, scale, static_cast<int64_t>(std::time(nullptr)));
-    auto save_result = output_image.save(final_output_path, config.output_quality, sr_xmp, config.encoder);
-    if (!save_result.has_value()) {
-        LOG_ERROR("Engine", "Failed to save output {}: {}",
-                  final_output_path.string(), save_result.error().message);
-        return 1;
+    if (streaming) {
+        auto finish_result = stream_encoder->finish();
+        stream_encoder.reset();
+        if (!finish_result.has_value()) {
+            LOG_ERROR("Engine", "Failed to save output {}: {}",
+                      final_output_path.string(), finish_result.error().message);
+            return 1;
+        }
+    } else {
+        auto save_result = output_image.save(final_output_path, config.output_quality, sr_xmp, config.encoder);
+        if (!save_result.has_value()) {
+            LOG_ERROR("Engine", "Failed to save output {}: {}",
+                      final_output_path.string(), save_result.error().message);
+            return 1;
+        }
     }
 
     if (machine_output_enabled()) {

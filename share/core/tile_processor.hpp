@@ -52,7 +52,13 @@ public:
         const TileConfig& config,
         std::function<void(const ProcessingProgress&)> progress_callback = {},
         const std::atomic<bool>& cancel_flag = {},
-        bool enable_alpha_bicubic = true
+        bool enable_alpha_bicubic = true,
+        // Optional streaming sink (RowBandSink in tile_types.hpp): when set,
+        // finalized output bands are handed to it in order and `output_data`
+        // may be null — no whole-frame buffer is written (or required). The
+        // banded GPU queue tier and the host banded path both honor it; the
+        // alpha-bicubic combination cannot stream and is refused.
+        RowBandSink row_band_sink = {}
     ) -> expected<void, TileProcessorError>;
     
     // Extract one tile as interleaved floats. `src_channels` is the source

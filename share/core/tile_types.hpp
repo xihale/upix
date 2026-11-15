@@ -1,8 +1,22 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 namespace upix {
+
+// Streaming row-band output sink: consumes finalized output bands
+// [y0, y0 + rows) of an upscale as interleaved 8-bit rows (stride
+// out_width * channels; `data` holds rows * stride bytes and is only valid
+// for the duration of the call). Bands arrive strictly in top-to-bottom
+// order, non-overlapping, covering [0, out_height) exactly once. Must not
+// throw; a consumer that cannot keep writing should swallow the failure and
+// report it through its own channel (the encoder writes a staged file that
+// finish() refuses to publish). With a sink set, the pipeline's whole-frame
+// output buffer may be null: bands stream straight to the consumer instead
+// (PNG/JPEG-style line encoders), removing the O(out W × out H × channels)
+// host allocation.
+using RowBandSink = std::function<void(int y0, int rows, const uint8_t* data)>;
 
 struct TileRegion {
     uint32_t x;

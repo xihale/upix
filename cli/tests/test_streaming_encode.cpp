@@ -1,0 +1,539 @@
+// Streaming row-band output — pipeline sink + line-encodable formats.
+//
+// Contract under test:
+//   1. TileProcessor::process_image_u8 accepts an optional row-band sink; when
+//      it is set the finalized output bands are handed to it strictly in
+//      order, non-overlapping, covering [0, out_height) exactly once, and the
+//      bytes match a full-frame run bit for bit (same blend + quantize math,
+//      only the destination of the finalized band differs). output_data may
+//      be nullptr in sink mode — no whole-frame buffer exists there.
+//   2. StreamingImageEncoder (PNG via libpng, JPEG via libjpeg) turns those
+//      bands into the same bytes the whole-frame encoders produce: the PNG
+//      file is bit-identical to the libpng whole-frame streaming writer and
+//      decodes to pixels identical to the libdeflate whole-frame writer;
+//      the JPEG decodes to >= 40 dB PSNR vs the whole-frame libjpeg encode.
+//   3. Misuse is reported, not crashed on: out-of-order or incomplete band
+//      feeds fail finish() (and leave no staged file behind).
+//   4. On a real Vulkan device the banded queue tier honors the sink the same
+//      way (skipped loudly when no device/model is available, like
+//      test_gpu_band_pipeline).
+//
+// Built as `test_streaming_encode`.
+#include "core/tile_processor.hpp"
+#include "core/engine.hpp"
+#include "core/engine_setup.hpp"
+#include "utils/image.hpp"
+#include "utils/image_internal.hpp"
+#include "streaming_encoder.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace upix;
+
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::abort();                                                      \
+        }                                                                      \
+    } while (0)
+
+namespace {
+
+constexpr const char* kXmp =
+    "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">test-packet</x:xmpmeta>";
+
+// Deterministic stub engine: out[i] = in[i % in_count] * 2 + 0.25f (exact in
+// binary floating point; same oracle pattern as test_tile_band_pipeline).
+class StubEngine final : public Engine {
+public:
+    StubEngine(int scale_factor, int model_input_channels)
+        : scale_factor_(scale_factor), model_input_channels_(model_input_channels) {}
+
+    auto initialize(DeviceType) -> expected<void, EngineError> override { return {}; }
+    auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+    auto load_model(const std::string&, const std::string&)
+        -> expected<void, EngineError> override { return {}; }
+    auto process(const float* input, float* output, int width, int height,
+                 int channels, const std::atomic<bool>& cancel_flag)
+        -> expected<void, EngineError> override {
+        if (cancel_flag.load(std::memory_order_relaxed)) {
+            return std::unexpected(EngineError{3, "Processing cancelled"});
+        }
+        const size_t in_count =
+            static_cast<size_t>(width) * height * static_cast<size_t>(channels);
+        const size_t out_count =
+            static_cast<size_t>(width) * height * static_cast<size_t>(channels) *
+            static_cast<size_t>(scale_factor_) * scale_factor_;
+        process_calls_++;
+        for (size_t i = 0; i < out_count; ++i) {
+            output[i] = input[i % in_count] * 2.0f + 0.25f;
+        }
+        return {};
+    }
+    auto benchmark(int) -> float override { return 1.0f; }
+    void unload_model() override {}
+    auto current_device() const -> DeviceType override { return DeviceType::CPU; }
+    bool is_initialized() const override { return true; }
+    std::string model_name() const override { return "stub"; }
+    int get_scale_factor() const override { return scale_factor_; }
+    int model_input_channels() const override { return model_input_channels_; }
+    auto get_memory_info() const -> std::pair<size_t, size_t> override {
+        return {1u << 20, 1u << 20};
+    }
+
+private:
+    int scale_factor_ = 2;
+    int model_input_channels_ = 3;
+
+public:
+    int process_calls_ = 0;
+};
+
+// Collects the bands handed to a sink: arrival-ordered (y0, rows) ranges plus
+// the concatenated bytes (stride = out_width * channels).
+struct SinkCapture {
+    int out_width = 0;
+    int channels = 0;
+    std::vector<std::pair<int, int>> ranges;
+    std::vector<uint8_t> bytes;
+
+    void reset(int width, int chans) {
+        out_width = width;
+        channels = chans;
+        ranges.clear();
+        bytes.clear();
+    }
+    void sink(int y0, int rows, const uint8_t* data) noexcept {
+        ranges.emplace_back(y0, rows);
+        bytes.insert(bytes.end(), data,
+                     data + static_cast<size_t>(rows) * out_width * channels);
+    }
+
+    // Ordered, contiguous, exact coverage of [0, out_height).
+    void check_coverage(int out_height, const char* what) const {
+        CHECK(!ranges.empty());
+        int expect_y0 = 0;
+        for (const auto& [y0, rows] : ranges) {
+            (void)what;
+            CHECK(rows > 0);
+            CHECK(y0 == expect_y0);
+            expect_y0 = y0 + rows;
+        }
+        CHECK(expect_y0 == out_height);
+    }
+};
+
+struct CaseConfig {
+    int width = 10;
+    int height = 7;
+    int channels = 3;
+    int tile_size = 4;
+    int overlap = 1;
+    int batch_size = 1;
+    int scale = 2;
+    int model_channels = 3;
+};
+
+// Runs the u8 pipeline full-frame and with a sink (output_data = nullptr),
+// then asserts ordered/exact coverage and byte equality between the two.
+void run_host_sink_case(const CaseConfig& cfg, bool alpha_bicubic = true) {
+    StubEngine engine(cfg.scale, cfg.model_channels);
+
+    const int out_width = cfg.width * cfg.scale;
+    const int out_height = cfg.height * cfg.scale;
+    std::vector<uint8_t> input(static_cast<size_t>(cfg.width) * cfg.height * cfg.channels);
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = static_cast<uint8_t>((i * 31 + 7) % 256);
+    }
+    std::vector<uint8_t> full_frame(static_cast<size_t>(out_width) * out_height * cfg.channels, 0xAB);
+
+    std::atomic<bool> cancel{false};
+    TileProcessor processor;
+    auto full_result = processor.process_image_u8(
+        input.data(), full_frame.data(), cfg.width, cfg.height, cfg.channels,
+        engine, TileConfig{cfg.tile_size, cfg.overlap, cfg.batch_size},
+        {}, cancel, alpha_bicubic);
+    CHECK(full_result.has_value());
+    if (!full_result.has_value()) {
+        std::fprintf(stderr, "  full-frame error: %s\n",
+                     full_result.error().message.c_str());
+    }
+
+    SinkCapture captured;
+    captured.reset(out_width, cfg.channels);
+    auto sink_result = processor.process_image_u8(
+        input.data(), /*output_data=*/nullptr, cfg.width, cfg.height, cfg.channels,
+        engine, TileConfig{cfg.tile_size, cfg.overlap, cfg.batch_size},
+        {}, cancel, alpha_bicubic,
+        /*row_band_sink=*/[&captured](int y0, int rows, const uint8_t* data) {
+            captured.sink(y0, rows, data);
+        });
+    CHECK(sink_result.has_value());
+    if (!sink_result.has_value()) {
+        std::fprintf(stderr, "  sink error: %s\n", sink_result.error().message.c_str());
+    }
+
+    captured.check_coverage(out_height, "host");
+    CHECK(captured.bytes == full_frame);
+}
+
+double psnr_db(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    CHECK(a.size() == b.size() && !a.empty());
+    double squared = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        squared += d * d;
+    }
+    const double mse = squared / static_cast<double>(a.size());
+    return mse > 0.0 ? 10.0 * std::log10(255.0 * 255.0 / mse) : 1e9;
+}
+
+std::vector<uint8_t> read_file_bytes(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in),
+                                std::istreambuf_iterator<char>());
+}
+
+// The libpng compression level the whole-frame paths use (mirrored from
+// share/utils: png_zlib_level with -1 = derive from quality).
+int png_level_from_quality(int quality, const EncoderOptions& opts) {
+    if (opts.png_level >= 0) {
+        return std::clamp(opts.png_level, 0, 9);
+    }
+    const int clamped = std::clamp(quality, 1, 100);
+    return std::clamp(((100 - clamped) * 9 + 50) / 100, 0, 9);
+}
+
+std::filesystem::path test_dir() {
+    std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                "upix_test_streaming_encode";
+    std::filesystem::create_directories(dir);
+    return dir;
+}
+
+// Synthetic image the codec-parity sections share (gradient + stripes, no
+// engine involved): bands of 7 rows must reassemble the exact same file the
+// whole-frame writers produce.
+struct SyntheticImage {
+    int width = 61;
+    int height = 37;
+    int channels = 3;
+    std::vector<uint8_t> pixels;
+
+    static SyntheticImage make(int width, int height, int channels) {
+        SyntheticImage img;
+        img.width = width;
+        img.height = height;
+        img.channels = channels;
+        img.pixels.resize(static_cast<size_t>(width) * height * channels);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                uint8_t* px = img.pixels.data() +
+                              (static_cast<size_t>(y) * width + x) * channels;
+                for (int c = 0; c < channels; ++c) {
+                    px[c] = static_cast<uint8_t>((x * 4 + y * 7 + c * 61) % 256);
+                }
+            }
+        }
+        return img;
+    }
+
+    Image to_image() const {
+        Image image(width, height, channels);
+        std::memcpy(image.data(), pixels.data(), pixels.size());
+        return image;
+    }
+};
+
+void test_png_band_parity(const std::filesystem::path& dir) {
+    const SyntheticImage img = SyntheticImage::make(61, 37, 3);
+    const int quality = 90;
+    const int level = png_level_from_quality(quality, EncoderOptions{});
+    const Image image = img.to_image();
+
+    // Whole-frame references: the libdeflate fast writer (Image::save below
+    // the streaming threshold) and the libpng whole-frame streaming writer
+    // (Image::save at/above it).
+    auto ref_mem = detail::save_png_to_memory(image, quality, kXmp, {});
+    CHECK(ref_mem.has_value());
+    const auto ref_stream_path = dir / "ref_whole.png";
+    auto ref_stream = detail::save_png_streaming(image, ref_stream_path, level, kXmp);
+    CHECK(ref_stream.has_value());
+
+    // Streaming encoder fed 7-row bands through the same interface the
+    // pipeline's sink uses.
+    const auto stream_path = dir / "banded.png";
+    auto enc = StreamingImageEncoder::open(stream_path, "png", img.width, img.height,
+                                           img.channels, quality, kXmp, {});
+    CHECK(enc != nullptr);
+    for (int y0 = 0; y0 < img.height; y0 += 7) {
+        const int rows = std::min(7, img.height - y0);
+        enc->write_rows(y0, rows,
+                        img.pixels.data() + static_cast<size_t>(y0) * img.width * img.channels);
+    }
+    auto finished = enc->finish();
+    CHECK(finished.has_value());
+    if (!finished.has_value()) {
+        std::fprintf(stderr, "  png finish error: %s\n", finished.error().message.c_str());
+    }
+
+    // Bit-identical to the libpng whole-frame streaming writer.
+    const auto banded_bytes = read_file_bytes(stream_path);
+    const auto ref_stream_bytes = read_file_bytes(ref_stream_path);
+    if (banded_bytes != ref_stream_bytes) {
+        std::fprintf(stderr,
+                     "  png bytes differ: banded=%zu whole-stream=%zu whole-mem=%zu\n",
+                     banded_bytes.size(), ref_stream_bytes.size(), ref_mem->size());
+    }
+    CHECK(banded_bytes == ref_stream_bytes);
+
+    // Decoded pixels identical to the libdeflate whole-frame writer's output.
+    auto banded_img = Image::load(stream_path);
+    CHECK(banded_img.has_value());
+    auto ref_img = Image::load(ref_stream_path);
+    CHECK(ref_img.has_value());
+    CHECK(banded_img->width() == img.width && banded_img->height() == img.height);
+    CHECK(std::memcmp(banded_img->data(), ref_img->data(),
+                      static_cast<size_t>(img.width) * img.height * img.channels) == 0);
+    auto mem_img = Image::load_from_memory("png", ref_mem.value());
+    CHECK(mem_img.has_value());
+    CHECK(std::memcmp(banded_img->data(), mem_img->data(),
+                      static_cast<size_t>(img.width) * img.height * img.channels) == 0);
+}
+
+void test_jpeg_band_parity(const std::filesystem::path& dir) {
+    const SyntheticImage img = SyntheticImage::make(61, 37, 3);
+    const int quality = 90;
+
+    auto ref_mem = detail::save_jpeg_to_memory(img.to_image(), quality, kXmp, {});
+    CHECK(ref_mem.has_value());
+
+    const auto stream_path = dir / "banded.jpg";
+    auto enc = StreamingImageEncoder::open(stream_path, "jpg", img.width, img.height,
+                                           img.channels, quality, kXmp, {});
+    CHECK(enc != nullptr);
+    constexpr int kBandRows = 5;
+    for (int y0 = 0; y0 < img.height; y0 += kBandRows) {
+        const int rows = std::min(kBandRows, img.height - y0);
+        enc->write_rows(y0, rows,
+                        img.pixels.data() + static_cast<size_t>(y0) * img.width * img.channels);
+    }
+    auto finished = enc->finish();
+    CHECK(finished.has_value());
+    if (!finished.has_value()) {
+        std::fprintf(stderr, "  jpeg finish error: %s\n", finished.error().message.c_str());
+    }
+
+    auto banded_img = Image::load(stream_path);
+    CHECK(banded_img.has_value());
+    auto ref_img = Image::load_from_memory("jpg", ref_mem.value());
+    CHECK(ref_img.has_value());
+    const double psnr = psnr_db(
+        std::vector<uint8_t>(banded_img->data(),
+                             banded_img->data() + banded_img->size()),
+        std::vector<uint8_t>(ref_img->data(), ref_img->data() + ref_img->size()));
+    std::printf("jpeg banded vs whole-frame psnr = %.1f dB\n", psnr);
+    CHECK(psnr >= 40.0);
+}
+
+void test_encoder_rejects_bad_feeds(const std::filesystem::path& dir) {
+    const SyntheticImage img = SyntheticImage::make(16, 12, 3);
+
+    // Out-of-order feed: finish must fail, no staged file may survive.
+    {
+        const auto path = dir / "bad_order.png";
+        auto enc = StreamingImageEncoder::open(path, "png", img.width, img.height,
+                                               img.channels, 90, {}, {});
+        CHECK(enc != nullptr);
+        enc->write_rows(5, 3, img.pixels.data() + 5 * img.width * img.channels);
+        auto finished = enc->finish();
+        CHECK(!finished.has_value());
+        enc.reset();
+        CHECK(!std::filesystem::exists(path));
+    }
+    // Incomplete coverage: finish must fail and clean up.
+    {
+        const auto path = dir / "incomplete.jpg";
+        auto enc = StreamingImageEncoder::open(path, "jpg", img.width, img.height,
+                                               img.channels, 90, {}, {});
+        CHECK(enc != nullptr);
+        enc->write_rows(0, 4, img.pixels.data());
+        auto finished = enc->finish();
+        CHECK(!finished.has_value());
+        enc.reset();
+        CHECK(!std::filesystem::exists(path));
+    }
+    // Unsupported channel count for JPEG: open returns null (caller falls
+    // back to the whole-frame path, which reports the same restriction).
+    {
+        auto enc = StreamingImageEncoder::open(dir / "unused.jpg", "jpg",
+                                               img.width, img.height, 2, 90, {}, {});
+        CHECK(enc == nullptr);
+    }
+}
+
+// Real-device section: the banded GPU queue tier must honor the sink exactly
+// like the host path. Skips loudly without a Vulkan device + model.
+int test_gpu_queue_tier_sink() {
+    auto env_or = [](const char* name, const char* fallback) -> std::string {
+        const char* v = std::getenv(name);
+        return (v != nullptr && *v != '\0') ? std::string(v) : std::string(fallback);
+    };
+    const std::string models_dir = env_or("UPIX_TEST_MODELS_DIR", "./models");
+    const std::string model_name = env_or("UPIX_TEST_MODEL", "");
+
+    auto setup = setup_engine(SetupDevice::GPU, models_dir, model_name);
+    if (!setup.has_value()) {
+        std::printf("SKIP: GPU engine + model setup failed: %s\n", setup.error().c_str());
+        return 0;
+    }
+    Engine& engine = *setup->engine;
+    if (engine.current_device() != DeviceType::GPU_VULKAN) {
+        std::printf("SKIP: engine initialized on CPU, not Vulkan\n");
+        return 0;
+    }
+    if (!engine.supports_gpu_tile_pipeline_u8_queue()) {
+        std::printf("SKIP: device/model does not support the banded u8 queue tier\n");
+        return 0;
+    }
+
+    constexpr int kWidth = 96;
+    constexpr int kHeight = 176;
+    constexpr int kChannels = 3;
+    constexpr int kTileSize = 64;
+    constexpr int kOverlap = 8;
+    const int scale = engine.get_scale_factor();
+    const int out_w = kWidth * scale;
+    const int out_h = kHeight * scale;
+
+    std::vector<uint8_t> input(static_cast<size_t>(kWidth) * kHeight * kChannels);
+    for (int y = 0; y < kHeight; ++y) {
+        for (int x = 0; x < kWidth; ++x) {
+            uint8_t* px = input.data() +
+                          (static_cast<size_t>(y) * kWidth + x) * kChannels;
+            const bool stripe = (y / 8) % 2 == 0;
+            px[0] = static_cast<uint8_t>(x * 255 / (kWidth - 1));
+            px[1] = static_cast<uint8_t>(y * 255 / (kHeight - 1));
+            px[2] = stripe ? 32 : 224;
+        }
+    }
+
+    const TileConfig config{kTileSize, kOverlap, 1};
+    const std::atomic<bool> cancel{false};
+
+    std::vector<uint8_t> full_frame(static_cast<size_t>(out_w) * out_h * kChannels, 0xEE);
+    {
+        TileProcessor processor;
+        auto result = processor.process_image_u8(input.data(), full_frame.data(),
+                                                 kWidth, kHeight, kChannels, engine,
+                                                 config, {}, cancel, true);
+        CHECK(result.has_value());
+        if (!result.has_value()) {
+            std::fprintf(stderr, "  gpu full-frame error: %s\n",
+                         result.error().message.c_str());
+        }
+    }
+
+    SinkCapture captured;
+    captured.reset(out_w, kChannels);
+    {
+        TileProcessor processor;
+        auto result = processor.process_image_u8(
+            input.data(), /*output_data=*/nullptr, kWidth, kHeight, kChannels,
+            engine, config, {}, cancel, true,
+            [&captured](int y0, int rows, const uint8_t* data) {
+                captured.sink(y0, rows, data);
+            });
+        CHECK(result.has_value());
+        if (!result.has_value()) {
+            std::fprintf(stderr, "  gpu sink error: %s\n",
+                         result.error().message.c_str());
+        }
+    }
+
+    captured.check_coverage(out_h, "gpu");
+    if (captured.bytes != full_frame) {
+        size_t first = 0;
+        while (first < captured.bytes.size() &&
+               captured.bytes[first] == full_frame[first]) {
+            ++first;
+        }
+        std::fprintf(stderr,
+                     "FAIL: gpu sink bytes differ from full-frame run "
+                     "(first differing byte %zu of %zu)\n",
+                     first, full_frame.size());
+        std::abort();
+    }
+    std::printf("gpu queue tier sink: %d bands cover %d rows, bytes identical\n",
+                static_cast<int>(captured.ranges.size()), out_h);
+    return 0;
+}
+
+} // namespace
+
+int main() {
+    // ── 1. Host banded path: ordered coverage + full-frame byte parity ──────
+    // Multi-band: bands cut through tile interiors, several flush cycles.
+    run_host_sink_case(CaseConfig{.width = 10, .height = 7, .channels = 3,
+                                  .tile_size = 4, .overlap = 1, .batch_size = 1});
+    // Single band: whole output in one callback.
+    run_host_sink_case(CaseConfig{.width = 3, .height = 2, .channels = 3,
+                                  .tile_size = 8, .overlap = 1, .batch_size = 1});
+    // Batched tiles + non-divisible edges.
+    run_host_sink_case(CaseConfig{.width = 16, .height = 40, .channels = 3,
+                                  .tile_size = 8, .overlap = 2, .batch_size = 2});
+    // band_count > ring_slots: the band ring wraps more than once.
+    run_host_sink_case(CaseConfig{.width = 9, .height = 33, .channels = 3,
+                                  .tile_size = 6, .overlap = 3, .batch_size = 1});
+
+    // ── 2. Alpha-bypass and sink interaction ────────────────────────────────
+    // RGBA into an RGB model with alpha bicubic writes the extra channel into
+    // the whole-frame buffer — that combination cannot stream and must be
+    // refused, not crashed on.
+    {
+        StubEngine engine(2, 3);
+        CaseConfig cfg{.width = 8, .height = 6, .channels = 4,
+                       .tile_size = 4, .overlap = 1, .batch_size = 1};
+        std::vector<uint8_t> input(static_cast<size_t>(cfg.width) * cfg.height * 4,
+                                   static_cast<uint8_t>(128));
+        std::atomic<bool> cancel{false};
+        TileProcessor processor;
+        auto result = processor.process_image_u8(
+            input.data(), /*output_data=*/nullptr, cfg.width, cfg.height, 4,
+            engine, TileConfig{cfg.tile_size, cfg.overlap, cfg.batch_size},
+            {}, cancel, /*enable_alpha_bicubic=*/true,
+            [](int, int, const uint8_t*) {});
+        CHECK(!result.has_value());
+        CHECK(result.error().message.find("sink") != std::string::npos);
+    }
+    // No alpha bypass (4-channel-capable path): sink works, matches full-frame.
+    run_host_sink_case(CaseConfig{.width = 8, .height = 6, .channels = 4,
+                                  .tile_size = 4, .overlap = 1, .batch_size = 1,
+                                  .model_channels = 4},
+                       /*alpha_bicubic=*/false);
+
+    // ── 3. Encoder parity (PNG bit-identical, JPEG >= 40 dB) ───────────────
+    const auto dir = test_dir();
+    test_png_band_parity(dir);
+    test_jpeg_band_parity(dir);
+    test_encoder_rejects_bad_feeds(dir);
+
+    // ── 4. GPU queue tier sink (skips without a device) ─────────────────────
+    test_gpu_queue_tier_sink();
+
+    std::filesystem::remove_all(dir);
+    std::printf("test_streaming_encode: all OK\n");
+    return 0;
+}

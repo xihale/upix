@@ -753,13 +753,24 @@ auto TileProcessor::process_image_u8(
     const TileConfig& config,
     std::function<void(const ProcessingProgress&)> progress_callback,
     const std::atomic<bool>& cancel_flag,
-    bool enable_alpha_bicubic
+    bool enable_alpha_bicubic,
+    RowBandSink row_band_sink
 ) -> expected<void, TileProcessorError> {
-    if (input_data == nullptr || output_data == nullptr) {
+    if (input_data == nullptr || (output_data == nullptr && !row_band_sink)) {
         return std::unexpected(TileProcessorError{3, "Null image buffer for u8 processing"});
     }
     if (input_width <= 0 || input_height <= 0 || channels <= 0) {
         return std::unexpected(TileProcessorError{4, "Invalid image dimensions"});
+    }
+    // The alpha bypass writes bicubic-scaled alpha into the whole-frame output
+    // buffer, which does not exist in sink mode. Refuse the combination so a
+    // streaming caller never silently degrades to a full-frame allocation.
+    if (row_band_sink && channels == 4 && enable_alpha_bicubic &&
+        engine.model_input_channels() == 3) {
+        return std::unexpected(TileProcessorError{3,
+            "streaming sink is unsupported with the alpha-bypass path "
+            "(4-channel image into a 3-channel model); process with "
+            "enable_alpha_bicubic=false or without the sink"});
     }
 
     // Same normalized config as the float path: the blend weights must use the
@@ -808,6 +819,7 @@ auto TileProcessor::process_image_u8(
                 task.regions = &regions;
                 task.config = pipeline_config;
                 task.progress_callback = progress_callback;
+                task.row_band_sink = row_band_sink;
                 auto queue_result = engine.process_tiles_gpu_u8_queue({task}, cancel_flag);
                 if (queue_result.has_value()) {
                     return {};
@@ -818,6 +830,15 @@ auto TileProcessor::process_image_u8(
                         // the host pipeline does instead of starting a second
                         // GPU attempt.
                         return std::unexpected(TileProcessorError{2, "Processing cancelled"});
+                    }
+                    if (row_band_sink) {
+                        // The legacy whole-image tier cannot stream: sink tasks
+                        // have no frame buffer to hand it. Re-route to the host
+                        // banded pipeline below, which honors the sink too.
+                        LOG_WARNING("TileProcessor",
+                            "banded u8 GPU pipeline failed ({}), falling back to the host-side banded pipeline (streaming sink)",
+                            queue_result.error().message);
+                        break;
                     }
                     // Genuine capability/dispatch failure, not memory pressure:
                     // retry the same geometry on the legacy tier instead of
@@ -890,9 +911,13 @@ auto TileProcessor::process_image_u8(
 
     // Host-side u8 path: one-ahead batch prefetch (per-tile u8→float extraction keeps
     // the memory footprint low), u8 normalize/quantize on the way out.
+    // Sink mode: bands are quantized into a reusable band-local staging buffer
+    // and handed to the consumer in flush order; the whole-frame output term
+    // drops out of the host-memory preflight because there is no frame buffer.
+    std::vector<uint8_t> band_u8_staging;
     return run_tiled_cpu_pipeline</*UseLoadThread=*/false>(
         *this, engine, regions, pipeline_config, input_width, input_height, model_channels,
-        /*output_bytes_per_value=*/1, progress_callback, cancel_flag,
+        /*output_bytes_per_value=*/row_band_sink ? 0 : 1, progress_callback, cancel_flag,
         [&](int image_width, int ch, const TileRegion& region) {
             // Per-tile u8→float extraction (avoids full-image float copy);
             // drops the alpha channel when the net only wants RGB.
@@ -903,10 +928,27 @@ auto TileProcessor::process_image_u8(
             // caller's pixel stride (which is wider than the model's when
             // alpha was split). Same math as the old whole-image finalize,
             // band by band in flush order.
+            // Sink mode: destination is a reusable band-local staging buffer
+            // (zero-filled, since the skip-unweighted rule below must leave a
+            // defined value where no tile contributed), and the finalized
+            // rows go straight to the consumer. Alpha bypass is refused with
+            // a sink at entry, so the staging stride is the full channel
+            // count and no post-pass writes into the (null) frame buffer.
+            uint8_t* sink_staging = nullptr;
+            if (row_band_sink) {
+                const size_t need = static_cast<size_t>(rows) * output_width * channels;
+                if (band_u8_staging.size() < need) {
+                    band_u8_staging.resize(need);
+                }
+                std::memset(band_u8_staging.data(), 0, need);
+                sink_staging = band_u8_staging.data();
+            }
+            uint8_t* const dst_base_ptr = row_band_sink ? sink_staging : output_data;
+            const size_t dst_row0 = row_band_sink ? 0u : static_cast<size_t>(row0);
             const size_t band_width = static_cast<size_t>(output_width);
             for (int y = 0; y < rows; ++y) {
                 const size_t band_row = static_cast<size_t>(y) * band_width;
-                const size_t out_row = static_cast<size_t>(row0 + y) * band_width;
+                const size_t out_row = (dst_row0 + static_cast<size_t>(y)) * band_width;
                 for (int x = 0; x < output_width; ++x) {
                     const float w = band_weight[band_row + static_cast<size_t>(x)];
                     if (w <= 1e-6f) {
@@ -920,9 +962,14 @@ auto TileProcessor::process_image_u8(
                         const float v = std::clamp(
                             (band_output[src_base + static_cast<size_t>(c)] / w) * 255.0f,
                             0.0f, 255.0f);
-                        output_data[dst_base + static_cast<size_t>(c)] = static_cast<uint8_t>(v);
+                        dst_base_ptr[dst_base + static_cast<size_t>(c)] = static_cast<uint8_t>(v);
                     }
                 }
+            }
+
+            if (row_band_sink) {
+                row_band_sink(row0, rows, sink_staging);
+                return;
             }
 
             // Replace alpha with bicubic-scaled alpha (bypasses the neural
