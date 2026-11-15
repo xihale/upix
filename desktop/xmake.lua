@@ -252,6 +252,23 @@ target("test_image_scaled_decode")
     add_files("tests/test_image_scaled_decode.cpp")
     set_targetdir("$(projectdir)/desktop/build/tests")
 
+-- Diagnostic probe (NOT a suite test; needs a real GPU + a model file):
+-- decomposes the coordinator idle-wake rebuild path and compares full engine
+-- recreate against keep-the-object unload/load cycles. Build explicitly:
+--   xmake build -y probe_engine_rebuild
+--   desktop/build/tests/probe_engine_rebuild <models-dir>/Real-CUGAN-denoise-x2.param
+target("probe_engine_rebuild")
+    set_kind("binary")
+    set_default(false)
+    add_deps("upix-core")
+    add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "libdeflate")
+    if is_plat("macosx") then
+        add_frameworks("CoreFoundation")
+    end
+    add_includedirs("src", "$(projectdir)/share")
+    add_files("tests/probe_engine_rebuild.cpp")
+    set_targetdir("$(projectdir)/desktop/build/tests")
+
 -- Headless i18n locale detection, BCP-47 normalization & translation parity test
 target("test_i18n")
     set_kind("binary")
