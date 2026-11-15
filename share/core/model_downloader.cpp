@@ -1,7 +1,8 @@
-// See model_downloader.hpp. libcurl for HTTP(S), glaze for the manifest JSON,
+// See model_downloader.hpp. libcurl for HTTP(S), yyjson for the manifest JSON,
 // libsodium for sha256, libzip for extraction.
 #include "core/model_downloader.hpp"
 #include "core/model_catalog.hpp"
+#include "utils/yyjson_helpers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,7 +30,6 @@
 #include <curl/curl.h>
 #include <zip.h>
 #include <sodium.h>
-#include <glaze/glaze.hpp>
 
 namespace fs = std::filesystem;
 
@@ -386,21 +386,50 @@ auto create_stage(const fs::path& dir, std::string& error) -> fs::path {
     return {};
 }
 
-}  // namespace
+auto parse_manifest_json(std::string_view body, int& version_out,
+                         std::vector<RemoteModel>& models_out,
+                         std::string& error_out) -> bool {
+    auto doc = detail::parse_json_object(body, error_out);
+    if (!doc) {
+        return false;
+    }
+    yyjson_val* root = yyjson_doc_get_root(doc.get());
+    version_out = 0;
+    if (!detail::read_json_int(root, "version", version_out, error_out)) {
+        return false;
+    }
+    yyjson_val* models_val = yyjson_obj_get(root, "models");
+    if (!models_val) {
+        return true;
+    }
+    if (!yyjson_is_arr(models_val)) {
+        error_out = "field 'models' must be an array";
+        return false;
+    }
+    models_out.reserve(yyjson_arr_size(models_val));
+    size_t idx = 0;
+    size_t max = 0;
+    yyjson_val* item = nullptr;
+    yyjson_arr_foreach(models_val, idx, max, item) {
+        if (!yyjson_is_obj(item)) {
+            error_out = std::format("models[{}] must be an object", idx);
+            return false;
+        }
+        RemoteModel entry;
+        entry.scale = 2;
+        if (!detail::read_json_string(item, "name", entry.name, error_out) ||
+            !detail::read_json_int(item, "scale", entry.scale, error_out) ||
+            !detail::read_json_u64(item, "size_bytes", entry.size_bytes, error_out) ||
+            !detail::read_json_string(item, "sha256", entry.sha256, error_out) ||
+            !detail::read_json_string(item, "url", entry.url, error_out)) {
+            return false;
+        }
+        models_out.push_back(std::move(entry));
+    }
+    return true;
+}
 
-// Manifest JSON schema. Glaze reflection requires external linkage, so this
-// lives at namespace scope (not inside the parse function).
-struct ManifestJson {
-    int version = 0;
-    struct Entry {
-        std::string name;
-        int scale = 2;
-        std::uint64_t size_bytes = 0;
-        std::string sha256;
-        std::string url;
-    };
-    std::vector<Entry> models;
-};
+}  // namespace
 
 auto catalog_models() -> std::vector<RemoteModel> {
     std::vector<RemoteModel> out;
@@ -586,25 +615,20 @@ auto fetch_remote_models(const std::string& repo, ModelSource source, std::strin
             continue;
         }
 
-        ManifestJson parsed;
-        auto err = glz::read<glz::opts{.error_on_unknown_keys = false}>(parsed, body);
-        if (err) {
-            last_err = "failed to parse manifest: " + glz::format_error(err, body);
+        int version = 0;
+        std::vector<RemoteModel> out;
+        std::string parse_err;
+        if (!parse_manifest_json(body, version, out, parse_err)) {
+            last_err = "failed to parse manifest: " + parse_err;
             continue;
         }
-        if (parsed.version != 1) {
+        if (version != 1) {
             last_err = std::format(
                 "unsupported manifest version {} (this build understands version 1)",
-                parsed.version);
+                version);
             continue;
         }
 
-        std::vector<RemoteModel> out;
-        out.reserve(parsed.models.size());
-        for (auto& m : parsed.models) {
-            out.push_back(RemoteModel{std::move(m.name), m.scale, m.size_bytes,
-                                      std::move(m.sha256), std::move(m.url)});
-        }
         error.clear();
         return out;
     }

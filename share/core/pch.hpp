@@ -1,5 +1,5 @@
 // Precompiled header for upix-core (see set_pcxxheader in share/xmake.lua).
-// std-only on purpose: glaze/ncnn/project headers stay out so every TU keeps
+// std-only on purpose: yyjson/ncnn/project headers stay out so every TU keeps
 // its own include dependency graph (touching engine headers must not
 // invalidate the whole target). List mirrors the headers that most core/
 // utils TUs already include (directly or transitively); TUs keep their

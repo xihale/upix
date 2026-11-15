@@ -28,7 +28,7 @@ option("compiler_cache")
     end)
 option_end()
 
--- Host linux builds default to clang; it compiles this glaze/imgui-heavy
+-- Host linux builds default to clang; it compiles this imgui-heavy
 -- codebase ~40% cheaper than gcc (cold full build 11min CPU -> 6.6min).
 -- Falls back to gcc when clang++ is missing; --toolchain=... overrides.
 option("host_clang")
@@ -278,19 +278,15 @@ add_requires("ncnn~runtime 20260526", {configs = {vulkan = true, online_spirv = 
 -- APK embedded for months. Security-relevant embeds get a floor pin that
 -- turns an unresolvable floor into a loud failure; the libwebp manifest is
 -- vendored into the upix-local repo (packages/l/libwebp) because xrepo
--- upstream stopped at 1.3.0. glaze gets an exact pin: header-only static on
--- both platforms and a history of breaking major bumps. libpng/libjpeg/
+-- upstream stopped at 1.3.0. yyjson gets an exact pin: statically embedded
+-- on both platforms for manifest/config/prefs JSON parsing. libpng/libjpeg/
 -- libsodium/libdeflate stay unpinned — host builds link rolling system libs
 -- (libjpeg's IJG 9f vs turbo 3.x version lines are not even comparable), and
 -- none of them is currently behind a security fix.
 -- libwebpmux: XMP marker chunks for WebP outputs (image.cpp post-mux).
 add_requires("libwebp >=1.6.0", {configs = {libwebpmux = true}})
 add_requires("libpng", "libjpeg", "libsodium")
-add_requires("glaze v7.9.0")
--- Desktop AppState prefs/tests read+write JSON through yyjson (desktop/xmake.lua
--- links it); the require has to exist here or add_packages("yyjson") silently
--- contributes nothing and the GUI/test binaries fail to link.
-add_requires("yyjson")
+add_requires("yyjson 0.13.0")
 add_requires("libdeflate", {system = not is_plat("android") and not is_cross()})
 -- One libavif require with the merged codec set (aom/dav1d) so both options
 -- share a single package install. Must stay in table-config form: variadic

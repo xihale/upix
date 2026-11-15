@@ -30,7 +30,7 @@ target("upix-cli")
     end)
 
     add_deps("upix-core")
-    add_packages("ncnn~runtime", "libwebp", "glaze", "qr-code-generator-cpp", "cli11", "libsodium", "libcurl", "libzip")
+    add_packages("ncnn~runtime", "libwebp", "qr-code-generator-cpp", "cli11", "libsodium", "libcurl", "libzip")
     if has_config("avif-encoder") or has_config("avif-decoder") then
         add_packages("libavif")
     end
@@ -61,7 +61,7 @@ table.sort(host_test_targets)
 
 -- Package sets shared by several test binaries.
 local TEST_CODEC_PKGS = {"libwebp", "libpng", "libjpeg", "libdeflate"}
-local TEST_ENGINE_PKGS = {"ncnn~runtime", "glaze", "libsodium", "libwebp", "libpng", "libjpeg", "libdeflate"}
+local TEST_ENGINE_PKGS = {"ncnn~runtime", "libsodium", "libwebp", "libpng", "libjpeg", "libdeflate"}
 
 local HOST_TEST_SPECS = {
     test_crypto = {deps = {"upix-core"}, packages = {"libsodium"}},
@@ -75,13 +75,13 @@ local HOST_TEST_SPECS = {
         -- share/core/model_downloader.cpp compiles in directly; openssl is
         -- the independent sha256 oracle its libsodium implementation is
         -- cross-checked against (see root xmake.lua).
-        packages = {"libcurl", "openssl", "libzip", "glaze", "libsodium"},
+        packages = {"libcurl", "openssl", "libzip", "yyjson", "libsodium"},
         includedirs = {"$(projectdir)/share"},
         extra_files = {"$(projectdir)/share/core/model_downloader.cpp"},
     },
     test_processing_config = {
         deps = {"upix-core"},
-        packages = {"ncnn~runtime", "libwebp", "glaze", "qr-code-generator-cpp", "cli11", "libsodium", "libcurl", "libzip"},
+        packages = {"ncnn~runtime", "libwebp", "qr-code-generator-cpp", "cli11", "libsodium", "libcurl", "libzip"},
         avif = true,
         includedirs = {"$(projectdir)/cli/src", "$(projectdir)/share"},
         extra_files = {"$(projectdir)/cli/src/common.cpp"},
@@ -90,7 +90,7 @@ local HOST_TEST_SPECS = {
         -- Compiles cli/src/common.cpp in (like test_processing_config):
         -- json_escape / build_connection_card live there.
         deps = {"upix-core"},
-        packages = {"ncnn~runtime", "libwebp", "glaze", "qr-code-generator-cpp", "cli11", "libsodium", "libcurl", "libzip"},
+        packages = {"ncnn~runtime", "libwebp", "qr-code-generator-cpp", "cli11", "libsodium", "libcurl", "libzip"},
         avif = true,
         includedirs = {"$(projectdir)/cli/src", "$(projectdir)/share"},
         extra_files = {"$(projectdir)/cli/src/common.cpp"},

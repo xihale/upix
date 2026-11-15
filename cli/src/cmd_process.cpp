@@ -38,7 +38,6 @@
 #include "core/engine.hpp"
 #include "core/engine_setup.hpp"
 #include "core/model_manager.hpp"
-#include "core/tile_optimizer.hpp"
 #include "core/tile_processor.hpp"
 #include "process_batch.hpp"  // run_batch (directory path, Layer 2 Task 4)
 

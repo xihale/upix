@@ -1,9 +1,9 @@
 #include "config.hpp"
 #include "utils/logger.hpp"
+#include "utils/yyjson_helpers.hpp"
 #include <fstream>
 #include <sstream>
 #include <cctype>
-#include "glaze/glaze.hpp"
 
 namespace upix {
 
@@ -26,27 +26,22 @@ constexpr auto normalize_output_extension(std::string_view format) -> std::strin
     return std::string(format);
 }
 
-} // namespace
+auto parse_encoder_json(yyjson_val* obj, EncoderOptions& encoder,
+                        std::string& error_out) -> bool {
+    if (!yyjson_is_obj(obj)) {
+        error_out = "field 'encoder' must be an object";
+        return false;
+    }
+    return detail::read_json_int(obj, "png_level", encoder.png_level, error_out) &&
+           detail::read_json_int(obj, "jpeg_subsampling", encoder.jpeg_subsampling, error_out) &&
+           detail::read_json_int(obj, "webp_method", encoder.webp_method, error_out) &&
+           detail::read_json_bool(obj, "webp_lossless", encoder.webp_lossless, error_out) &&
+           detail::read_json_int(obj, "avif_speed", encoder.avif_speed, error_out) &&
+           detail::read_json_int(obj, "avif_subsampling", encoder.avif_subsampling, error_out) &&
+           detail::read_json_int(obj, "avif_threads", encoder.avif_threads, error_out);
+}
 
-// On-disk shape for ProcessingConfig. Kept separate so the in-memory struct
-// can evolve (e.g. std::filesystem::path) without coupling to the JSON layout.
-// Lives in a named (non-anonymous) namespace: glaze's reflection requires the
-// type to have external linkage, which anonymous-namespace types lack.
-namespace detail {
-struct ConfigJson {
-    int tile_size = kDefaultTileSize;
-    int tile_overlap = kDefaultTileOverlap;
-    int batch_size = kDefaultBatchSize;
-    bool auto_tile_size = false;
-    int min_tile_size = kDefaultMinTileSize;
-    int max_tile_size = kDefaultMaxTileSize;
-    bool use_gpu = true;
-    std::string model_name;
-    std::string output_format;
-    int output_quality = kDefaultOutputQuality;
-    EncoderOptions encoder;
-};
-} // namespace detail
+} // namespace
 
 auto normalize_output_format(std::string_view format) -> std::string {
     std::string normalized;
@@ -88,23 +83,32 @@ auto ProcessingConfig::load(const std::filesystem::path& path)
     buffer << file.rdbuf();
     std::string json = buffer.str();
 
-    detail::ConfigJson parsed;
-    if (auto err = glz::read<glz::opts{.error_on_unknown_keys = false}>(parsed, json); err) {
-        return std::unexpected("Failed to parse config JSON: " + glz::format_error(err, json));
+    std::string parse_err;
+    auto doc = detail::parse_json_object(json, parse_err);
+    if (!doc) {
+        return std::unexpected("Failed to parse config JSON: " + parse_err);
     }
+    yyjson_val* root = yyjson_doc_get_root(doc.get());
 
     ProcessingConfig config;
-    config.tile_size = parsed.tile_size;
-    config.tile_overlap = parsed.tile_overlap;
-    config.batch_size = parsed.batch_size;
-    config.auto_tile_size = parsed.auto_tile_size;
-    config.min_tile_size = parsed.min_tile_size;
-    config.max_tile_size = parsed.max_tile_size;
-    config.use_gpu = parsed.use_gpu;
-    config.model_name = parsed.model_name;
-    config.output_quality = parsed.output_quality;
-    config.output_format = normalize_output_format(parsed.output_format);
-    config.encoder = parsed.encoder;
+    if (!detail::read_json_int(root, "tile_size", config.tile_size, parse_err) ||
+        !detail::read_json_int(root, "tile_overlap", config.tile_overlap, parse_err) ||
+        !detail::read_json_int(root, "batch_size", config.batch_size, parse_err) ||
+        !detail::read_json_bool(root, "auto_tile_size", config.auto_tile_size, parse_err) ||
+        !detail::read_json_int(root, "min_tile_size", config.min_tile_size, parse_err) ||
+        !detail::read_json_int(root, "max_tile_size", config.max_tile_size, parse_err) ||
+        !detail::read_json_bool(root, "use_gpu", config.use_gpu, parse_err) ||
+        !detail::read_json_string(root, "model_name", config.model_name, parse_err) ||
+        !detail::read_json_string(root, "output_format", config.output_format, parse_err) ||
+        !detail::read_json_int(root, "output_quality", config.output_quality, parse_err)) {
+        return std::unexpected("Failed to parse config JSON: " + parse_err);
+    }
+    if (yyjson_val* enc_val = yyjson_obj_get(root, "encoder")) {
+        if (!parse_encoder_json(enc_val, config.encoder, parse_err)) {
+            return std::unexpected("Failed to parse config JSON: " + parse_err);
+        }
+    }
+    config.output_format = normalize_output_format(config.output_format);
 
     return config;
 }

@@ -1,0 +1,101 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "core/batch.hpp"
+#include "core/config.hpp"
+#include "core/engine.hpp"
+#include "utils/image.hpp"
+
+namespace upix::detail {
+
+struct PreparedTask {
+    std::string in_path;
+    std::string out_path;
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    size_t pixel_bytes = 0;  // decoded frame bytes, for queue byte caps
+    Image input_image;
+};
+
+// Tri-state outcome: a marker skip is neither a success nor a
+// failure, so plain optional<PreparedTask> cannot represent it.
+enum class PrepareStatus { Ok, Skipped, Failed };
+
+struct PrepareOutcome {
+    PrepareStatus status = PrepareStatus::Failed;
+    std::optional<PreparedTask> task;
+};
+
+struct ProcessedTask {
+    std::string in_path;
+    std::string out_path;
+    int out_width = 0;
+    int out_height = 0;
+    int channels = 0;
+    int scale = 0;           // engine scale factor, for the SR marker
+    size_t pixel_bytes = 0;  // encoded-ready frame bytes, for queue byte caps
+    Image output_image;
+};
+
+enum class TaskResult { Success, Failure, Skipped };
+
+struct BatchRunner {
+    const ProcessingConfig& config;
+    const BatchCallbacks& callbacks;
+    const std::atomic<bool>& cancel;
+    const std::string& model_name_used;
+    size_t model_total_size = 0;
+    int model_input_channels = 3;
+    bool force = false;
+    bool overwrite_original = false;
+    bool backup_original = true;
+    std::chrono::steady_clock::time_point batch_start_time;
+    std::atomic<size_t> skip_count{0};
+
+    auto prepare_task(const std::string& in_path,
+                      const std::string& out_path) -> PrepareOutcome;
+
+    auto infer_prepared_task(PreparedTask&& prepared,
+                             Engine& eng) const -> std::optional<ProcessedTask>;
+
+    auto save_processed_task(ProcessedTask&& processed) const -> bool;
+
+    auto process_one(const std::string& in_path,
+                     const std::string& out_path,
+                     Engine& eng) -> TaskResult;
+};
+
+auto sniff_image_dimensions(const std::filesystem::path& path)
+    -> std::pair<uint32_t, uint32_t>;
+
+// Unified prepare/SR/save bounded-queue pipeline used by both single-engine
+// (1 engine) and multi-engine (N engines) GPU batch execution. Returns the
+// number of tasks successfully saved.
+auto run_gpu_pipeline(
+    BatchRunner& runner,
+    std::span<const std::pair<std::string, std::string>> tasks,
+    std::span<Engine* const> engines) -> size_t;
+
+// Multi-engine GPU branch: initializes primary engine #0, runs VRAM admission
+// control, initializes remaining workers, applies optional tile-size
+// recommendation, and executes run_gpu_pipeline. Returns nullopt if primary
+// engine #0 fails to initialize.
+auto run_gpu_multi_engine_batch(
+    BatchRunner& runner,
+    ProcessingConfig& config,
+    const BatchRequest& request,
+    std::span<const std::pair<std::string, std::string>> tasks,
+    const std::string& param_path,
+    const std::string& bin_path) -> std::optional<size_t>;
+
+}  // namespace upix::detail

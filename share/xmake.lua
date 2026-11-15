@@ -4,7 +4,7 @@ target("upix-core")
     set_kind("static")
     add_rules("upix.host_isa", "upix.upx")
 
-    add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "glaze", "libsodium")
+    add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "yyjson", "libsodium")
     add_packages("libdeflate")
     -- Model release downloads (core/model_downloader.cpp): desktop + CLI
     -- only — Android fetches models through its own store flow and must not

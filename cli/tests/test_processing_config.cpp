@@ -89,6 +89,51 @@ int main() {
         return fail("explicit tile size did not suppress the derived recommendation");
     }
 
+    // Direct ProcessingConfig::load checks: unknown keys ignored, nested encoder
+    // options parsed, missing fields keep defaults, and invalid types fail.
+    {
+        std::ofstream ext_file(config_path);
+        ext_file << R"({
+            "unknown_top_level": {"nested": [1, 2, 3]},
+            "tile_size": 128,
+            "output_format": ".JPEG ",
+            "encoder": {
+                "unknown_encoder_key": true,
+                "png_level": 5,
+                "jpeg_subsampling": 444,
+                "webp_lossless": true,
+                "avif_speed": 4
+            }
+        })";
+        if (!ext_file) {
+            std::filesystem::remove(config_path);
+            return fail("could not write extended config file");
+        }
+    }
+    auto loaded_ext = upix::ProcessingConfig::load(config_path);
+    if (!loaded_ext.has_value() || loaded_ext->tile_size != 128 ||
+        loaded_ext->tile_overlap != upix::kDefaultTileOverlap ||
+        loaded_ext->output_format != "jpeg" ||
+        loaded_ext->encoder.png_level != 5 ||
+        loaded_ext->encoder.jpeg_subsampling != 444 ||
+        !loaded_ext->encoder.webp_lossless ||
+        loaded_ext->encoder.webp_method != -1 ||
+        loaded_ext->encoder.avif_speed != 4 ||
+        loaded_ext->encoder.avif_subsampling != 420) {
+        std::filesystem::remove(config_path);
+        return fail("ProcessingConfig::load failed unknown-key/nested-encoder/default check");
+    }
+
+    {
+        std::ofstream bad_file(config_path);
+        bad_file << R"({"tile_size": "not-an-int"})";
+    }
+    auto loaded_bad = upix::ProcessingConfig::load(config_path);
+    if (loaded_bad.has_value()) {
+        std::filesystem::remove(config_path);
+        return fail("ProcessingConfig::load should reject wrong field type");
+    }
+
     std::filesystem::remove(config_path);
     return 0;
 }
