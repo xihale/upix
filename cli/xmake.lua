@@ -38,6 +38,11 @@ target("upix-cli")
     add_files(
         "src/main.cpp",
         "src/cli_app.cpp",
+        "src/cli_app_upscale.cpp",
+        "src/cli_app_model.cpp",
+        "src/cli_app_host.cpp",
+        "src/cli_app_daemon.cpp",
+        "src/cli_app_completions.cpp",
         "src/common.cpp",
         "src/cmd_model.cpp",
         "src/cmd_host.cpp",
