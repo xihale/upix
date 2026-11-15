@@ -27,6 +27,10 @@ struct PreparedTask {
     int channels = 0;
     size_t pixel_bytes = 0;  // decoded frame bytes, for queue byte caps
     Image input_image;
+    // Index into the caller's task list: lets run_gpu_pipeline's save stage
+    // report per-task outcomes (for the device-loss retry) without another
+    // path lookup.
+    size_t task_index = 0;
 };
 
 // Tri-state outcome: a marker skip is neither a success nor a
@@ -49,6 +53,7 @@ struct ProcessedTask {
                              // 0 when streamed (no whole-frame buffer is held,
                              // so the processed-queue byte cap sees it as free)
     Image output_image;
+    size_t task_index = 0;   // see PreparedTask::task_index
 
     // Streaming save state (PNG/JPEG, non-alpha-bypass): when set, the bands
     // were already encoded into a staged file next to final_out_path during
@@ -60,6 +65,21 @@ struct ProcessedTask {
 };
 
 enum class TaskResult { Success, Failure, Skipped };
+
+// Per-task outcome of one run_gpu_pipeline round, index-aligned with the
+// round's task list; the device-loss retry layer (batch_gpu.cpp) merges
+// rounds from these. Saved is only set by the save stage — a task is never
+// double-counted across rounds.
+enum class GpuTaskStatus { Saved, FailedRetryable, FailedStalled, FailedPermanent };
+
+// Why infer_prepared_task failed, from the TileProcessorError's structured
+// markers (core/gpu_retry.hpp). retryable = device-lost aftermath, worth a
+// stack rebuild; stalled = the submit watchdog fired, engines must be LEAKED
+// and the failure is final.
+struct InferenceFailure {
+    bool retryable = false;
+    bool stalled = false;
+};
 
 struct BatchRunner {
     const ProcessingConfig& config;
@@ -77,8 +97,9 @@ struct BatchRunner {
     auto prepare_task(const std::string& in_path,
                       const std::string& out_path) -> PrepareOutcome;
 
-    auto infer_prepared_task(PreparedTask&& prepared,
-                             Engine& eng) const -> std::optional<ProcessedTask>;
+    auto infer_prepared_task(PreparedTask&& prepared, Engine& eng,
+                             InferenceFailure* failure = nullptr) const
+        -> std::optional<ProcessedTask>;
 
     auto save_processed_task(ProcessedTask&& processed) const -> bool;
 
@@ -92,11 +113,15 @@ auto sniff_image_dimensions(const std::filesystem::path& path)
 
 // Unified prepare/SR/save bounded-queue pipeline used by both single-engine
 // (1 engine) and multi-engine (N engines) GPU batch execution. Returns the
-// number of tasks successfully saved.
+// number of tasks successfully saved. When `outcomes` is given it is resized
+// to tasks.size() and reports each task's fate (the retry layer decides from
+// it; stages that cannot report — prepare skip/failure, save failure,
+// cancellation — stay FailedPermanent).
 auto run_gpu_pipeline(
     BatchRunner& runner,
     std::span<const std::pair<std::string, std::string>> tasks,
-    std::span<Engine* const> engines) -> size_t;
+    std::span<Engine* const> engines,
+    std::vector<GpuTaskStatus>* outcomes = nullptr) -> size_t;
 
 // Multi-engine GPU branch: initializes primary engine #0, runs VRAM admission
 // control, initializes remaining workers, applies optional tile-size

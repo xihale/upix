@@ -45,6 +45,17 @@ namespace upix {
         if (cancel_flag) {
             return std::unexpected(EngineError{3, "Processing cancelled"});
         }
+        // TEST-ONLY (UPIX_TEST_INJECT_SUBMIT_STALL=1, default off): fail at
+        // dispatch so the caller falls back to the legacy whole-image u8
+        // tier, where the submit-thread stall injection lives (see
+        // ncnn_gpu_pipeline_u8.cpp). Deliberately not marked transient/OOM:
+        // the fallback must look like an ordinary capability failure.
+        if (const char* inject = std::getenv("UPIX_TEST_INJECT_SUBMIT_STALL");
+            inject != nullptr && inject[0] == '1') {
+            return std::unexpected(EngineError{206,
+                "injected queue dispatch failure (test-only "
+                "UPIX_TEST_INJECT_SUBMIT_STALL)"});
+        }
 
         ncnn::VkAllocator* blob_vkallocator = vkdev_->acquire_blob_allocator();
         ncnn::VkAllocator* staging_vkallocator = vkdev_->acquire_staging_allocator();
@@ -729,9 +740,11 @@ namespace upix {
             }
             if (submit_ret != 0) {
                 if (all_tiles_scheduled) {
-                    return std::unexpected(EngineError{214, std::format("Vulkan queue normalize+quantize/download failed (error {})", submit_ret)});
+                    // Device-lost aftermath (phenotype A): retryable after a
+                    // stack rebuild (see core/gpu_retry.hpp).
+                    return std::unexpected(EngineError{214, std::format("Vulkan queue normalize+quantize/download failed (error {})", submit_ret), /*transient_gpu=*/true});
                 }
-                return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret)});
+                return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret), /*transient_gpu=*/true});
             }
             if (auto published = publish_band_copies(band_flush_copies);
                 !published.has_value()) {
@@ -821,7 +834,7 @@ namespace upix {
             int submit_ret = cmd.submit_and_wait();
             if (submit_ret != 0) {
                 return std::unexpected(EngineError{214, std::format(
-                    "Vulkan queue normalize+quantize/download failed (error {})", submit_ret)});
+                    "Vulkan queue normalize+quantize/download failed (error {})", submit_ret), /*transient_gpu=*/true});
             }
             if (auto published = publish_band_copies(tail_copies);
                 !published.has_value()) {

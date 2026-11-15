@@ -125,6 +125,14 @@ local HOST_TEST_SPECS = {
     -- Device test skeleton: needs a real Vulkan device and a model; skips loudly
     -- (exit 0, reason printed) when either is missing.
     test_gpu_band_pipeline = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- Retry classification (pure): the transient/stall decision table + the
+    -- UPIX_GPU_RETRY_MAX / UPIX_GPU_SUBMIT_WATCHDOG_SECS parsing. No GPU.
+    test_gpu_retry_classifier = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- Device end-to-end for the device-loss recovery: real GPU + models + the
+    -- CLI binary; skips loudly when any is missing. Drives the test-only
+    -- injections (UPIX_TEST_INJECT_VK_LOST / UPIX_TEST_INJECT_SUBMIT_STALL)
+    -- through the actual `upix-cli` process.
+    test_gpu_retry_recovery = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- Blob allocator budget cap: pure budget-resolution checks + allocator
     -- cap/reuse/clear behavior on a real device (skips loudly without one).
     test_gpu_blob_budget = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},

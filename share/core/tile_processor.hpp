@@ -13,6 +13,12 @@ namespace upix {
 struct TileProcessorError {
     int code;
     std::string message;
+    // Retry classification propagated from the inner EngineError (see
+    // core/gpu_retry.hpp): transient_gpu = device-lost aftermath the batch
+    // layer may retry after a stack rebuild; submit_stalled = the submit
+    // watchdog fired, engines must be leaked, never retried.
+    bool transient_gpu = false;
+    bool submit_stalled = false;
 };
 
 class Image;

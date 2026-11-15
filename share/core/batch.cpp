@@ -28,6 +28,7 @@
 #include "utils/sr_marker.hpp"
 #include "core/engine.hpp"
 #include "core/engine_pool.hpp"
+#include "core/gpu_retry.hpp"
 #include "core/model_manager.hpp"
 #include "core/tile_processor.hpp"
 
@@ -109,7 +110,11 @@ auto BatchRunner::prepare_task(const std::string& in_path,
 }
 
 auto BatchRunner::infer_prepared_task(
-    PreparedTask&& prepared, Engine& eng) const -> std::optional<ProcessedTask> {
+    PreparedTask&& prepared, Engine& eng,
+    InferenceFailure* failure) const -> std::optional<ProcessedTask> {
+    if (failure != nullptr) {
+        *failure = InferenceFailure{};
+    }
     if (callbacks.on_current) {
         callbacks.on_current(fs::path(prepared.in_path).filename().string());
     }
@@ -263,6 +268,11 @@ auto BatchRunner::infer_prepared_task(
             callbacks.on_error(prepared.in_path, result.error().message);
         }
         LOG_ERROR("Task", "Processing failed: {}", result.error().message);
+        if (failure != nullptr) {
+            // Structured recovery markers only — no message sniffing here.
+            failure->retryable = is_retryable_gpu_failure(result.error());
+            failure->stalled = is_stalled_gpu_failure(result.error());
+        }
         // A staged streaming file is removed by the encoder destructor when
         // stream_encoder goes out of scope.
         return std::nullopt;
@@ -271,6 +281,7 @@ auto BatchRunner::infer_prepared_task(
     ProcessedTask processed;
     processed.in_path = prepared.in_path;
     processed.out_path = prepared.out_path;
+    processed.task_index = prepared.task_index;
     processed.out_width = out_width;
     processed.out_height = out_height;
     processed.channels = prepared.channels;

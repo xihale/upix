@@ -107,6 +107,29 @@ void note_gpu_stack_present() {
     g_stack_torn_down = false;
 }
 
+// Shared teardown body; callers hold g_vulkan_init_mutex and have passed the
+// g_engines_alive / torn-down checks under g_deep_idle_mutex.
+static bool teardown_vulkan_stack_locked(const char* why) {
+#if NCNN_VULKAN
+    if (ncnn::get_gpu_count() == 0) {
+        return false; // never created, CPU-only, or already released
+    }
+    ncnn::destroy_gpu_instance();
+    {
+        std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+        g_stack_torn_down = true;
+    }
+    LOG_INFO("Engine",
+             "GPU stack released ({}): the next job pays the full re-init",
+             why);
+    trim_process_memory();
+    return true;
+#else
+    (void)why;
+    return false;
+#endif
+}
+
 bool deep_idle_release_gpu_if_expired() {
     // The always-warm coupling: a live coordinator engine holds ncnn device
     // pointers that a global teardown would strand, so the user's explicit
@@ -150,23 +173,38 @@ bool deep_idle_release_gpu_if_expired() {
             return false;
         }
     }
-#if NCNN_VULKAN
-    if (ncnn::get_gpu_count() == 0) {
-        return false; // never created, CPU-only, or already released
+    const bool released = teardown_vulkan_stack_locked("idle window expired");
+    if (released) {
+        note_gpu_activity();
     }
-    ncnn::destroy_gpu_instance();
+    return released;
+}
+
+bool deep_idle_force_release_gpu() {
+    // No quiet-time check, no always-warm coupling — but the same live-engine
+    // hard guard and the same init-mutex serialization as the idle path (an
+    // engine rebuild that races us re-creates engines under this mutex, and
+    // the guard re-check below sees their constructors' count).
+    std::lock_guard<std::mutex> init_lock(detail::g_vulkan_init_mutex);
     {
         std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
-        g_stack_torn_down = true;
+        if (g_engines_alive.load(std::memory_order_acquire) != 0) {
+            LOG_WARNING("Engine",
+                        "Refusing forced GPU stack release: {} engine(s) still "
+                        "alive (a global teardown would strand their device "
+                        "state)",
+                        g_engines_alive.load(std::memory_order_acquire));
+            return false;
+        }
+        if (g_stack_torn_down) {
+            return true;  // idempotent: nothing left to release
+        }
     }
-    LOG_INFO("Engine",
-             "GPU deep idle: released the process-global Vulkan stack "
-             "(next job pays the full re-init)");
-    trim_process_memory();
-    return true;
-#else
-    return false;
-#endif
+    const bool released = teardown_vulkan_stack_locked("forced after device loss");
+    if (released) {
+        note_gpu_activity();
+    }
+    return released;
 }
 
 void trim_process_memory() {

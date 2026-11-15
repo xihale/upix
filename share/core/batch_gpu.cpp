@@ -18,6 +18,8 @@
 #include <vector>
 
 #include "core/engine.hpp"
+#include "core/gpu_deep_idle.hpp"
+#include "core/gpu_retry.hpp"
 #include "utils/logger.hpp"
 
 namespace upix::detail {
@@ -25,9 +27,20 @@ namespace upix::detail {
 auto run_gpu_pipeline(
     BatchRunner& runner,
     std::span<const std::pair<std::string, std::string>> tasks,
-    std::span<Engine* const> engines) -> size_t {
+    std::span<Engine* const> engines,
+    std::vector<GpuTaskStatus>* outcomes) -> size_t {
     if (engines.empty()) {
+        if (outcomes != nullptr) {
+            outcomes->assign(tasks.size(), GpuTaskStatus::FailedPermanent);
+        }
         return 0;
+    }
+    // Every task starts final-failed; the save stage is the only place that
+    // flips Saved, and the engine threads may upgrade a failure to the
+    // retryable/stall kinds. One writer per task index (a task is prepared,
+    // inferred and saved exactly once per round).
+    if (outcomes != nullptr) {
+        outcomes->assign(tasks.size(), GpuTaskStatus::FailedPermanent);
     }
 
     // Pipelined stage structure: decode and encode run on their own thread
@@ -86,9 +99,12 @@ auto run_gpu_pipeline(
                 auto prepared = runner.prepare_task(task.first, task.second);
                 if (prepared.status != PrepareStatus::Ok) {
                     // Skip (already logged + counted) or load
-                    // failure (error logged) — never enqueued.
+                    // failure (error logged) — never enqueued, and
+                    // neither is retryable (nothing GPU-related went
+                    // wrong), so the outcome stays FailedPermanent.
                     continue;
                 }
+                prepared.task->task_index = idx;
                 const size_t task_bytes = prepared.task.value().pixel_bytes;
                 std::unique_lock<std::mutex> lock(prepared_mutex);
                 while ((prepared_queue.size() >= prepared_queue_limit ||
@@ -141,8 +157,17 @@ auto run_gpu_pipeline(
                 }
                 prepared_cv.notify_all();
 
-                auto processed = runner.infer_prepared_task(std::move(prepared.value()), eng);
+                const size_t task_index = prepared.value().task_index;
+                InferenceFailure failure;
+                auto processed = runner.infer_prepared_task(std::move(prepared.value()), eng,
+                                                            &failure);
                 if (!processed.has_value()) {
+                    if (outcomes != nullptr) {
+                        (*outcomes)[task_index] = failure.stalled
+                            ? GpuTaskStatus::FailedStalled
+                            : failure.retryable ? GpuTaskStatus::FailedRetryable
+                                                : GpuTaskStatus::FailedPermanent;
+                    }
                     continue;
                 }
 
@@ -193,7 +218,11 @@ auto run_gpu_pipeline(
                 }
                 processed_cv.notify_one();
 
+                const size_t task_index = processed->task_index;
                 if (runner.save_processed_task(std::move(processed.value()))) {
+                    if (outcomes != nullptr) {
+                        (*outcomes)[task_index] = GpuTaskStatus::Saved;
+                    }
                     save_success_count.fetch_add(1);
                 }
             }
@@ -292,30 +321,39 @@ auto run_gpu_multi_engine_batch(
     }
     size_t worker_count = std::min(requested_workers, tasks.size());
 
-    std::vector<std::unique_ptr<Engine>> gpu_engines;
-    gpu_engines.reserve(worker_count);
-    gpu_engines.push_back(std::move(primary.engine));
-
-    if (worker_count > 1) {
-        std::vector<std::future<EngineInitResult>> init_futures;
-        init_futures.reserve(worker_count - 1);
-        for (size_t i = 1; i < worker_count; ++i) {
-            init_futures.emplace_back(std::async(std::launch::async,
-                                                 [&, i]() { return init_engine(i); }));
-        }
-        // Degrade to the engines that did come up instead of
-        // failing the whole run: VRAM exhaustion on init of the
-        // Nth engine leaves 1..N-1 perfectly usable.
-        for (auto& init_future : init_futures) {
-            auto init_result = init_future.get();
-            if (!init_result.engine) {
-                LOG_WARNING("Engine", "{}, continuing with {} workers",
-                            init_result.error, gpu_engines.size());
-                break;
+    // Spawns engine #0 plus `count`-1 workers with the existing degrade
+    // semantics (VRAM exhaustion on worker N leaves 1..N-1 usable). Used for
+    // the initial spawn and for each device-loss rebuild round.
+    auto spawn_engines = [&](size_t count,
+                             EngineInitResult first) -> std::vector<std::unique_ptr<Engine>> {
+        std::vector<std::unique_ptr<Engine>> engines;
+        engines.reserve(count);
+        engines.push_back(std::move(first.engine));
+        if (count > 1) {
+            std::vector<std::future<EngineInitResult>> init_futures;
+            init_futures.reserve(count - 1);
+            for (size_t i = 1; i < count; ++i) {
+                init_futures.emplace_back(std::async(std::launch::async,
+                                                     [&, i]() { return init_engine(i); }));
             }
-            gpu_engines.push_back(std::move(init_result.engine));
+            // Degrade to the engines that did come up instead of
+            // failing the whole run: VRAM exhaustion on init of the
+            // Nth engine leaves 1..N-1 perfectly usable.
+            for (auto& init_future : init_futures) {
+                auto init_result = init_future.get();
+                if (!init_result.engine) {
+                    LOG_WARNING("Engine", "{}, continuing with {} workers",
+                                init_result.error, engines.size());
+                    break;
+                }
+                engines.push_back(std::move(init_result.engine));
+            }
         }
-    }
+        return engines;
+    };
+
+    std::vector<std::unique_ptr<Engine>> gpu_engines =
+        spawn_engines(worker_count, std::move(primary));
     worker_count = gpu_engines.size();
     LOG_INFO("Engine", "GPU engine workers ready: {}", worker_count);
 
@@ -330,12 +368,81 @@ auto run_gpu_multi_engine_batch(
         LOG_INFO("Engine", "Auto-selected tile size: {}", config.tile_size);
     }
 
-    std::vector<Engine*> engine_ptrs;
-    engine_ptrs.reserve(gpu_engines.size());
-    for (const auto& eng : gpu_engines) {
-        engine_ptrs.push_back(eng.get());
+    // Run one pipeline round over `pending`, collect the retryable failures,
+    // and on device loss (phenotype A) tear down the process-global Vulkan
+    // stack, rebuild the engines and re-run just the failed files. Errors
+    // marked stalled (phenotype B, the submit watchdog) are final: the
+    // engines are deliberately LEAKED (see below) and no retry is attempted.
+    const int retry_budget = gpu_retry_budget_from_env();
+    std::vector<std::pair<std::string, std::string>> pending(tasks.begin(), tasks.end());
+    size_t total_saved = 0;
+    bool any_stalled = false;
+    for (int attempt = 0;; ++attempt) {
+        std::vector<Engine*> engine_ptrs;
+        engine_ptrs.reserve(gpu_engines.size());
+        for (const auto& eng : gpu_engines) {
+            engine_ptrs.push_back(eng.get());
+        }
+        std::vector<GpuTaskStatus> outcomes;
+        total_saved += run_gpu_pipeline(runner, pending, engine_ptrs, &outcomes);
+
+        std::vector<std::pair<std::string, std::string>> retryable;
+        for (size_t i = 0; i < outcomes.size(); ++i) {
+            if (outcomes[i] == GpuTaskStatus::FailedRetryable) {
+                retryable.push_back(pending[i]);
+            } else if (outcomes[i] == GpuTaskStatus::FailedStalled) {
+                any_stalled = true;
+            }
+        }
+
+        if (retryable.empty() || any_stalled || runner.cancel.load() ||
+            attempt >= retry_budget) {
+            break;
+        }
+
+        LOG_WARNING("Engine",
+                    "GPU device-loss recovery: {} of {} file(s) failed with a "
+                    "transient Vulkan error; attempt {}/{} — rebuilding the "
+                    "GPU stack and re-running only those files",
+                    retryable.size(), pending.size(), attempt + 1, retry_budget);
+
+        // Destroy every engine first (the unique_ptrs here — the hard guard
+        // in deep_idle_force_release_gpu counts live engines, so they must
+        // all be dead before the teardown).
+        gpu_engines.clear();
+        if (!deep_idle_force_release_gpu()) {
+            LOG_WARNING("Engine",
+                        "GPU stack release refused; giving up on the remaining "
+                        "{} file(s)", retryable.size());
+            break;
+        }
+        auto rebuilt = init_engine(0);
+        if (!rebuilt.engine) {
+            LOG_WARNING("Engine",
+                        "GPU engine rebuild failed ({}); giving up on the "
+                        "remaining {} file(s)", rebuilt.error, retryable.size());
+            break;
+        }
+        gpu_engines = spawn_engines(worker_count, std::move(rebuilt));
+        worker_count = gpu_engines.size();
+        pending = std::move(retryable);
     }
-    return run_gpu_pipeline(runner, tasks, engine_ptrs);
+
+    if (any_stalled) {
+        // Phenotype B: the submit watchdog abandoned the u8 submit thread,
+        // which stays pinned inside submit_and_wait on this context. Freeing
+        // the engines (net, pipelines, device refs) — or anything else that
+        // still references the old context — is use-after-free against that
+        // unjoinable thread, so the unique_ptrs are released on purpose.
+        // The leaked engines keep g_engines_alive > 0 forever, which makes
+        // both deep_idle_force_release_gpu and the desktop reaper refuse
+        // every later teardown — deep idle stays disabled for this process.
+        // That is the accepted cost of exiting cleanly instead of wedging.
+        for (auto& eng : gpu_engines) {
+            (void)eng.release();
+        }
+    }
+    return total_saved;
 }
 
 }  // namespace upix::detail

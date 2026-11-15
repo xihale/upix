@@ -30,12 +30,29 @@ struct DeviceCapability {
 struct EngineError {
     int code;
     std::string message;
+    // Structured retry classification, stamped at the error's creation site
+    // (never inferred from message text — see core/gpu_retry.hpp):
+    //  - transient_gpu: device-lost aftermath (submit/fence-level failures
+    //    and the empty-GPU-output signature). The batch/single-file layers
+    //    may rebuild the Vulkan stack and re-run this file.
+    //  - submit_stalled: the u8 submit watchdog fired (phenotype B). Final —
+    //    no retry; the engine owner must LEAK the engine because the
+    //    abandoned submit thread still references its Vulkan state.
+    bool transient_gpu = false;
+    bool submit_stalled = false;
 };
 
 // Error code reserved for "allocation refused by preflight or the device ran
 // out of memory mid-run". Callers use is_oom_error() to trigger the shrink /
 // fallback ladder instead of failing the whole job.
 inline constexpr int kErrOutOfMemory = 230;
+
+// Error code reserved for "the u8 submit watchdog declared the submit thread
+// abandoned" (phenotype B: a fence that will never signal). Carries
+// submit_stalled=true — final, no retry; the engine owner must leak the
+// engine because the detached submit thread is pinned inside the old
+// context (see core/gpu_retry.hpp).
+inline constexpr int kErrSubmitStalled = 215;
 
 inline bool is_oom_error(const EngineError& e) {
     return e.code == kErrOutOfMemory || e.message.find("out of memory") != std::string::npos;
@@ -47,7 +64,14 @@ inline bool is_oom_error(const EngineError& e) {
 // so the fallback ladder picks it up instead of failing the whole job.
 inline std::optional<EngineError> empty_gpu_output_error(int w, int h, int c) {
     if (w == 0 && h == 0 && c == 0) {
-        return EngineError{kErrOutOfMemory, "Vulkan output empty (out of GPU memory)"};
+        // Marked transient: on NVIDIA a lost device surfaces as mid-run
+        // allocation refusals, so an empty output that survived the whole
+        // tile-shrink ladder is the observed end-state of device loss, not a
+        // shape bug and usually not a healable OOM either. is_oom_error
+        // still holds, so the ladder runs first and a genuine OOM it heals
+        // never reaches the retry layer.
+        return EngineError{kErrOutOfMemory, "Vulkan output empty (out of GPU memory)",
+                           /*transient_gpu=*/true};
     }
     return std::nullopt;
 }

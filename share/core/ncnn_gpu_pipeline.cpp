@@ -405,7 +405,14 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
 
         ret = cmd.submit_and_wait();
         if (ret != 0) {
-            return std::unexpected(EngineError{17, std::format("Vulkan submit failed (error {})", ret)});
+            // Device-lost aftermath (phenotype A): this is the whole-image /
+            // per-batch float pipeline's only submit point, and the host-side
+            // banded fallback lands here too. Marked transient so the
+            // device-loss retry (core/gpu_retry.hpp) picks the file up; a
+            // real Xid-13 loss surfaced exactly through this unmarked error
+            // and the file was misclassified as permanent.
+            return std::unexpected(EngineError{17, std::format("Vulkan submit failed (error {})", ret),
+                                               /*transient_gpu=*/true});
         }
 
         return {};

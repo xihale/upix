@@ -34,6 +34,8 @@
 #include "utils/logger.hpp"
 #include "utils/sr_marker.hpp"
 #include "core/config.hpp"
+#include "core/gpu_deep_idle.hpp"
+#include "core/gpu_retry.hpp"
 #include "core/serve/daemon.hpp"  // default_serve_socket_path
 #include "core/serve/daemon_control.hpp"
 #include "core/engine.hpp"
@@ -386,8 +388,7 @@ int cmd_process(const args::Process& a) {
         return 1;
     }
 
-    // 使用 TileProcessor 进行瓦片处理
-    upix::TileProcessor processor;
+    // 使用 TileProcessor 进行瓦片处理 (created per attempt inside the retry loop)
     upix::TileConfig tile_config;
     tile_config.tile_size = config.tile_size;
     tile_config.overlap = config.tile_overlap;
@@ -432,24 +433,35 @@ int cmd_process(const args::Process& a) {
     // buffer is allocated. WebP/AVIF/unknown formats and the alpha-bypass
     // combination (4-channel image into a 3-channel model, which writes the
     // extra channel into the frame buffer) keep the whole-frame path.
-    std::unique_ptr<upix::StreamingImageEncoder> stream_encoder;
-    {
+    // Opened fresh on every retry attempt (the previous attempt's staged
+    // file is removed by the encoder destructor, so a retry publishes only
+    // its own complete encode).
+    auto open_stream_encoder = [&]() -> std::unique_ptr<upix::StreamingImageEncoder> {
         const std::string out_format =
             infer_format_from_extension(final_output_path.string());
         const bool alpha_split_case =
             image.channels() == 4 && engine->model_input_channels() == 3;
-        if (!alpha_split_case &&
-            (out_format == "png" || out_format == "jpg" || out_format == "jpeg")) {
-            stream_encoder = upix::StreamingImageEncoder::open(
-                final_output_path, out_format, out_width, out_height,
-                image.channels(), config.output_quality, sr_xmp, config.encoder);
+        if (alpha_split_case ||
+            (out_format != "png" && out_format != "jpg" && out_format != "jpeg")) {
+            return nullptr;
         }
-    }
-    const bool streaming = stream_encoder != nullptr;
-    upix::Image output_image;
-    if (!streaming) {
-        output_image = upix::Image(out_width, out_height, image.channels());
-    }
+        return upix::StreamingImageEncoder::open(
+            final_output_path, out_format, out_width, out_height,
+            image.channels(), config.output_quality, sr_xmp, config.encoder);
+    };
+
+    // GPU device-loss recovery (phenotype A): a transient-marked inference
+    // failure triggers an engine rebuild + full re-inference. A stall
+    // (phenotype B, submit_stalled) is final — and the engine must be LEAKED
+    // (release()) because the abandoned submit thread is pinned inside the
+    // old context; destroying it is use-after-free. The leaked engine keeps
+    // g_engines_alive > 0, so every later deep-idle release refuses for this
+    // process — the accepted cost of a clean exit.
+    const int gpu_retry_budget =
+        engine->current_device() == upix::DeviceType::GPU_VULKAN
+            ? upix::gpu_retry_budget_from_env() : 0;
+    bool processed_ok = false;
+    upix::TileProcessorError last_error{1, "processing did not run"};
 
     LOG_INFO("Engine", "Processing image with tile_size={} overlap={} batch_size={}...",
              config.tile_size, config.tile_overlap, config.batch_size);
@@ -460,55 +472,116 @@ int cmd_process(const args::Process& a) {
     }
 
     auto process_start_time = std::chrono::steady_clock::now();
-    upix::RowBandSink row_band_sink;
-    if (streaming) {
-        row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
-            enc->write_rows(y0, rows, data);  // noexcept: poisons on failure
-        };
-    }
-    auto process_result = processor.process_image_u8(
-        image.data(), streaming ? nullptr : output_image.data(),
-        image.width(), image.height(), image.channels(),
-        *engine, tile_config,
-        [&](const upix::ProcessingProgress& progress) {
-            // Human: always print progress to stderr with ETA.
-            // Machine: one JSON event per update on stdout.
-            report_progress(progress, process_start_time);
-            if (enable_progress_log_single && progress.total_tiles > 0) {
-                float pct = progress.percentage();
-                if (progress.completed_tiles % 10 == 0 ||
-                    progress.completed_tiles == progress.total_tiles) {
-                    LOG_INFO("Engine", "Progress: {}/{} tiles ({:.0f}%)",
-                             progress.completed_tiles, progress.total_tiles, pct);
+
+    for (int attempt = 0;; ++attempt) {
+        auto stream_encoder = open_stream_encoder();
+        const bool streaming = stream_encoder != nullptr;
+        upix::Image output_image;
+        if (!streaming) {
+            output_image = upix::Image(out_width, out_height, image.channels());
+        }
+        upix::RowBandSink row_band_sink;
+        if (streaming) {
+            row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
+                enc->write_rows(y0, rows, data);  // noexcept: poisons on failure
+            };
+        }
+        upix::TileProcessor processor;
+        auto process_result = processor.process_image_u8(
+            image.data(), streaming ? nullptr : output_image.data(),
+            image.width(), image.height(), image.channels(),
+            *engine, tile_config,
+            [&](const upix::ProcessingProgress& progress) {
+                // Human: always print progress to stderr with ETA.
+                // Machine: one JSON event per update on stdout.
+                report_progress(progress, process_start_time);
+                if (enable_progress_log_single && progress.total_tiles > 0) {
+                    float pct = progress.percentage();
+                    if (progress.completed_tiles % 10 == 0 ||
+                        progress.completed_tiles == progress.total_tiles) {
+                        LOG_INFO("Engine", "Progress: {}/{} tiles ({:.0f}%)",
+                                 progress.completed_tiles, progress.total_tiles, pct);
+                    }
+                }
+            },
+            g_cancel_requested,
+            /*enable_alpha_bicubic=*/true,
+            std::move(row_band_sink)
+        );
+
+        if (process_result.has_value()) {
+            LOG_INFO("Engine", "Inference done, encoding and saving output...");
+            if (streaming) {
+                auto finish_result = stream_encoder->finish();
+                stream_encoder.reset();
+                if (!finish_result.has_value()) {
+                    LOG_ERROR("Engine", "Failed to save output {}: {}",
+                              final_output_path.string(), finish_result.error().message);
+                    return 1;
+                }
+            } else {
+                auto save_result = output_image.save(final_output_path, config.output_quality, sr_xmp, config.encoder);
+                if (!save_result.has_value()) {
+                    LOG_ERROR("Engine", "Failed to save output {}: {}",
+                              final_output_path.string(), save_result.error().message);
+                    return 1;
                 }
             }
-        },
-        g_cancel_requested,
-        /*enable_alpha_bicubic=*/true,
-        std::move(row_band_sink)
-    );
+            processed_ok = true;
+            break;
+        }
 
-    if (!process_result.has_value()) {
-        LOG_ERROR("Engine", "Processing failed: {}", process_result.error().message);
-        return 1;  // a staged streaming file is removed by the encoder destructor
+        const bool stalled = is_stalled_gpu_failure(process_result.error());
+        if (stalled) {
+            // The submit watchdog abandoned the u8 submit thread: it stays
+            // pinned inside submit_and_wait on this engine's context. LEAK
+            // the engine (documented in core/gpu_retry.hpp) — its destructor
+            // would free Vulkan state the detached thread still references.
+            (void)engine.release();
+            last_error = process_result.error();
+            break;
+        }
+        if (!is_retryable_gpu_failure(process_result.error()) ||
+            attempt >= gpu_retry_budget || g_cancel_requested.load()) {
+            last_error = process_result.error();
+            break;
+        }
+
+        LOG_WARNING("Engine",
+                    "GPU device-loss recovery: inference failed with a "
+                    "transient Vulkan error ({}); attempt {}/{} — rebuilding "
+                    "the engine and re-running from scratch",
+                    process_result.error().message, attempt + 1, gpu_retry_budget);
+        engine.reset();  // last engine gone → the stack release guard passes
+        if (!upix::deep_idle_force_release_gpu()) {
+            LOG_WARNING("Engine", "GPU stack release refused; giving up on this image");
+            last_error = process_result.error();
+            break;
+        }
+        auto rebuilt = upix::initialize_engine(upix::SetupDevice::GPU);
+        if (!rebuilt.has_value()) {
+            LOG_WARNING("Engine", "GPU engine rebuild failed ({}); giving up on this image",
+                        rebuilt.error());
+            last_error = process_result.error();
+            break;
+        }
+        engine = std::move(rebuilt.value());
+        auto load_result = engine->load_model(selected_model->param_path.string(),
+                                              selected_model->bin_path.string());
+        if (!load_result.has_value()) {
+            LOG_ERROR("Engine", "Failed to load model into the rebuilt engine: {}",
+                      load_result.error().message);
+            last_error = process_result.error();
+            break;
+        }
+        if (!engine->scale_factor_detected()) {
+            engine->set_scale_factor(selected_model->scale_factor);
+        }
     }
 
-    LOG_INFO("Engine", "Inference done, encoding and saving output...");
-    if (streaming) {
-        auto finish_result = stream_encoder->finish();
-        stream_encoder.reset();
-        if (!finish_result.has_value()) {
-            LOG_ERROR("Engine", "Failed to save output {}: {}",
-                      final_output_path.string(), finish_result.error().message);
-            return 1;
-        }
-    } else {
-        auto save_result = output_image.save(final_output_path, config.output_quality, sr_xmp, config.encoder);
-        if (!save_result.has_value()) {
-            LOG_ERROR("Engine", "Failed to save output {}: {}",
-                      final_output_path.string(), save_result.error().message);
-            return 1;
-        }
+    if (!processed_ok) {
+        LOG_ERROR("Engine", "Processing failed: {}", last_error.message);
+        return 1;  // a staged streaming file is removed by the encoder destructor
     }
 
     if (machine_output_enabled()) {

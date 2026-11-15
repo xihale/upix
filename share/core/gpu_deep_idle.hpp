@@ -90,6 +90,23 @@ void note_gpu_activity();
 // from anywhere, including when no Vulkan support was compiled in.
 bool deep_idle_release_gpu_if_expired();
 
+// Force-release the process-global Vulkan stack, ignoring the quiet-time
+// policy — the GPU device-loss retry needs the teardown RIGHT NOW, not
+// after UPIX_GPU_DEEP_IDLE_SECS of quiet, and the always-warm coupling
+// (UPIX_COORDINATOR_ENGINE_IDLE_SECS=0) is a policy about idle-time
+// bookkeeping, not a safety boundary for recovery. The LIVE-ENGINE hard
+// guard is kept: g_engines_alive != 0 → refused (false), because any live
+// engine holds ncnn device/net state a global teardown would strand. That
+// guard is also what keeps a stalled-submit process safe: the leaked
+// engines never run their destructors, the count never reaches 0, and both
+// this entry point and the desktop reaper refuse forever after. Idempotent
+// when the stack is already torn down (returns true). Caller must have
+// destroyed its engines first. Serializes on g_vulkan_init_mutex, so it
+// cannot race engine creation or the desktop reaper. Calls
+// note_gpu_activity() after a successful release so the idle clock starts
+// fresh.
+bool deep_idle_force_release_gpu();
+
 // Return free heap to the OS where the allocator supports it (glibc
 // malloc_trim; no-op elsewhere). Call after a job's big transient buffers die
 // and after a deep release, so post-job RSS settles at the true floor.

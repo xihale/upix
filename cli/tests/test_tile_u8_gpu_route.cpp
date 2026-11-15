@@ -58,6 +58,13 @@ public:
           queue_error_is_oom_(queue_error_is_oom),
           fail_legacy_times_(fail_legacy_times) {}
 
+    // Retry-classification knobs for the recovery cases (set directly by the
+    // test after construction): the bits the stub's errors are stamped with.
+    bool queue_error_transient = false;
+    bool queue_error_stalled = false;
+    bool legacy_error_transient = false;
+    bool legacy_error_stalled = false;
+
     auto initialize(DeviceType) -> expected<void, EngineError> override { return {}; }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
     auto load_model(const std::string&, const std::string&)
@@ -119,7 +126,9 @@ public:
             if (queue_error_is_oom_) {
                 return std::unexpected(EngineError{kErrOutOfMemory, "stub: out of GPU memory"});
             }
-            return std::unexpected(EngineError{211, "stub: queue tier unavailable"});
+            return std::unexpected(EngineError{211, "stub: queue tier unavailable",
+                                               queue_error_transient,
+                                               queue_error_stalled});
         }
         return {};
     }
@@ -141,7 +150,9 @@ public:
         legacy_tile_sizes.push_back(config.tile_size);
         if (fail_legacy_times_ > 0) {
             --fail_legacy_times_;
-            return std::unexpected(EngineError{212, "stub: legacy tier failed"});
+            return std::unexpected(EngineError{212, "stub: legacy tier failed",
+                                               legacy_error_transient,
+                                               legacy_error_stalled});
         }
         if (output != nullptr) {
             const size_t out_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) *
@@ -344,6 +355,57 @@ int main() {
         CHECK(result.error().message.find("cancelled") != std::string::npos);
         CHECK(engine.queue_calls == 1);
         CHECK(engine.legacy_calls == 0);
+        CHECK(!result.error().transient_gpu);
+        CHECK(!result.error().submit_stalled);
+    }
+
+    // 8. Device-lost aftermath survives the tier wrapping: a transient-marked
+    //    legacy-tier error reaches the caller with the marker intact, so the
+    //    batch layer can retry it after a stack rebuild. An unmarked error
+    //    from the same site must stay unmarked (no heuristic re-marking).
+    {
+        GpuStubEngine engine(/*queue_tier=*/false, 0, false, /*fail_legacy_times=*/1);
+        engine.legacy_error_transient = true;
+        Harness h;
+        auto result = h.run(engine, /*tile_size=*/4, /*overlap=*/1);
+        CHECK(!result.has_value());
+        CHECK(result.error().transient_gpu);
+        CHECK(!result.error().submit_stalled);
+    }
+    {
+        GpuStubEngine engine(/*queue_tier=*/false, 0, false, /*fail_legacy_times=*/1);
+        Harness h;
+        auto result = h.run(engine, /*tile_size=*/4, /*overlap=*/1);
+        CHECK(!result.has_value());
+        CHECK(!result.error().transient_gpu);
+        CHECK(!result.error().submit_stalled);
+    }
+
+    // 9. A stalled submit is final: the error comes straight back with the
+    //    stall marker and NO tier fallback, NO shrink ladder, NO host-side
+    //    pipeline — any further submit on the abandoned context could wedge
+    //    or crash the process (the detached submit thread is pinned there).
+    {
+        GpuStubEngine engine(/*queue_tier=*/true, /*fail_queue_times=*/1);
+        engine.queue_error_stalled = true;
+        Harness h;
+        auto result = h.run(engine, /*tile_size=*/4, /*overlap=*/1);
+        CHECK(!result.has_value());
+        CHECK(result.error().submit_stalled);
+        CHECK(!result.error().transient_gpu);
+        CHECK(engine.queue_calls == 1);
+        CHECK(engine.legacy_calls == 0);  // no legacy-tier fallback
+        CHECK(engine.legacy_tile_sizes.empty());
+    }
+    {
+        GpuStubEngine engine(/*queue_tier=*/false, 0, false, /*fail_legacy_times=*/1);
+        engine.legacy_error_stalled = true;
+        Harness h;
+        auto result = h.run(engine, /*tile_size=*/4, /*overlap=*/1);
+        CHECK(!result.has_value());
+        CHECK(result.error().submit_stalled);
+        CHECK(!result.error().transient_gpu);
+        CHECK(engine.legacy_calls == 1);
     }
 
     std::printf("test_tile_u8_gpu_route: all OK\n");

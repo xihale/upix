@@ -2,6 +2,7 @@
 // Split out of ncnn_gpu_pipeline.cpp for readability.
 
 #include "engine.hpp"
+#include "gpu_retry.hpp"
 #include "ncnn_engine_impl.hpp"
 #include "ncnn_gpu_pipeline_internal.hpp"
 #if NCNN_VULKAN
@@ -133,7 +134,8 @@ namespace upix {
 
             int submit_ret = cmd.submit_and_wait();
             if (submit_ret != 0) {
-                return std::unexpected(EngineError{204, std::format("Vulkan clear failed (error {})", submit_ret)});
+                return std::unexpected(EngineError{204, std::format("Vulkan clear failed (error {})", submit_ret),
+                                                   /*transient_gpu=*/true});
             }
         }
 
@@ -224,7 +226,8 @@ namespace upix {
             }
             int submit_ret = cmd.submit_and_wait();
             if (submit_ret != 0) {
-                return std::unexpected(EngineError{212, std::format("Vulkan u8 input upload failed (error {})", submit_ret)});
+                return std::unexpected(EngineError{212, std::format("Vulkan u8 input upload failed (error {})", submit_ret),
+                                                   /*transient_gpu=*/true});
             }
         }
 
@@ -447,43 +450,81 @@ namespace upix {
             };
             ChunkSlot slots[2];
 
+            // Watchdog window for phenotype B (a fence that never signals;
+            // the observed hangs never recover). Parsed once per process —
+            // the env is fixed at startup. 0 = disabled, restoring the old
+            // unbounded wait.
+            static const std::chrono::seconds submit_watchdog =
+                gpu_submit_watchdog_from_env();
+
             struct SubmitJob {
                 ncnn::VkCompute* cmd;
                 std::promise<int> result;
             };
-            std::mutex submit_mutex;
-            std::condition_variable submit_cv;
-            std::deque<SubmitJob> submit_jobs;
-            bool submit_stop = false;
-            std::thread submit_thread([&] {
+            // The whole submit-thread apparatus lives on the heap: when the
+            // watchdog abandons the thread, the state is release()d (leaked)
+            // because the detached thread still references the mutex/cv/deque
+            // and the popped job's promise — destroying any of them under the
+            // thread would be use-after-free.
+            struct SubmitThreadState {
+                std::mutex mutex;
+                std::condition_variable cv;
+                std::deque<SubmitJob> jobs;
+                bool stop = false;
+                bool abandoned = false;
+                std::thread thread;
+            };
+            auto submit_state = std::make_unique<SubmitThreadState>();
+            submit_state->thread = std::thread([&st = *submit_state] {
+                // TEST-ONLY (UPIX_TEST_INJECT_SUBMIT_STALL=1, default off):
+                // never complete the FIRST submit, simulating a hung fence —
+                // the flush_slot watchdog must convert the hang into a clean
+                // stall error instead of wedging the process.
+                const bool inject_stall = [] {
+                    const char* v = std::getenv("UPIX_TEST_INJECT_SUBMIT_STALL");
+                    return v != nullptr && v[0] == '1';
+                }();
+                static std::atomic<bool> stall_injected{false};
                 while (true) {
                     SubmitJob job{nullptr, {}};
                     {
-                        std::unique_lock<std::mutex> lock(submit_mutex);
-                        submit_cv.wait(lock, [&] { return submit_stop || !submit_jobs.empty(); });
-                        if (submit_jobs.empty()) {
+                        std::unique_lock<std::mutex> lock(st.mutex);
+                        st.cv.wait(lock, [&] { return st.stop || !st.jobs.empty(); });
+                        if (st.jobs.empty()) {
                             return;  // stop requested and queue drained
                         }
-                        job = std::move(submit_jobs.front());
-                        submit_jobs.pop_front();
+                        job = std::move(st.jobs.front());
+                        st.jobs.pop_front();
+                    }
+                    if (inject_stall && !stall_injected.exchange(true)) {
+                        // TEST-ONLY: park forever with the promise
+                        // unsatisfied; the popped job is unreachable.
+                        for (;;) {
+                            std::this_thread::sleep_for(std::chrono::seconds(1));
+                        }
                     }
                     job.result.set_value(job.cmd->submit_and_wait());
                 }
             });
             struct SubmitThreadGuard {
-                std::thread& thread;
-                std::mutex& mutex;
-                std::condition_variable& cv;
-                bool& stop;
+                SubmitThreadState& st;
                 ~SubmitThreadGuard() {
                     {
-                        std::lock_guard<std::mutex> lock(mutex);
-                        stop = true;
+                        std::lock_guard<std::mutex> lock(st.mutex);
+                        st.stop = true;
                     }
-                    cv.notify_all();
-                    thread.join();
+                    st.cv.notify_all();
+                    if (st.abandoned) {
+                        // The watchdog fired: the thread is pinned inside
+                        // submit_and_wait on the abandoned context and can
+                        // never be joined. Detach and let it leak with the
+                        // rest of the stalled context (see flush_slot).
+                        st.thread.detach();
+                    } else {
+                        st.thread.join();
+                    }
                 }
-            } submit_thread_guard{submit_thread, submit_mutex, submit_cv, submit_stop};
+            } submit_thread_guard{*submit_state};
 
             // Completion-ordered tile count (progress bookkeeping); the
             // record-side count below drives the is_last_batch decision.
@@ -494,13 +535,81 @@ namespace upix {
             // Wait for the chunk recorded into slot `s` two iterations ago,
             // then do its post-completion work (output copy, progress,
             // keepalive recycle, command reset) on the main thread.
+            //
+            // Watchdog (phenotype B containment): when the bounded wait
+            // times out, the submit thread is declared abandoned. Everything
+            // the thread or the wedged submission still references is LEAKED
+            // on purpose — the VkComputes (their fences are what the thread
+            // waits on), the keepalive/accumulator VkMats (their buffers
+            // would be recycled into the blob allocator and re-handed to the
+            // next job while the wedged submission still writes them), the
+            // allocators (VkAllocGuard cleanup would clear/reclaim device
+            // memory under the wedged submission), and the submit-thread
+            // state (the detached thread still touches it). The engine owner
+            // leaks the engine in response to the stall marker
+            // (is_stalled_gpu_failure); the leaked engine keeps
+            // g_engines_alive > 0, which refuses every later teardown for
+            // this process — the accepted cost of exiting cleanly.
+            auto abandon_after_stall = [&]() {
+                struct StalledContext {
+                    std::vector<std::unique_ptr<ncnn::VkCompute>> cmds;
+                    std::vector<ncnn::VkMat> mats;
+                };
+                auto* leaked = new StalledContext();
+                for (auto& s : slots) {
+                    if (s.cmd) {
+                        leaked->cmds.push_back(std::move(s.cmd));
+                    }
+                    for (auto& m : s.keepalive) {
+                        leaked->mats.push_back(std::move(m));
+                    }
+                    s.keepalive.clear();
+                }
+                leaked->mats.push_back(std::move(out_gpu_hwc));
+                leaked->mats.push_back(std::move(out_gpu_weight));
+                leaked->mats.push_back(std::move(in_gpu_full));
+                alloc_guard.dev = nullptr;  // disarm VkAllocGuard: leak the allocators
+                (void)submit_state.release();  // the detached thread's mutex/cv/deque/promise
+            };
+
             auto flush_slot = [&](size_t s) -> expected<void, EngineError> {
                 ChunkSlot& slot = slots[s];
                 if (!slot.pending) {
                     return {};
                 }
                 const auto p2_wait_start = std::chrono::steady_clock::now();
-                const int submit_ret = slot.pending_future.get();
+                int submit_ret = 0;
+                bool stalled = false;
+                if (submit_watchdog.count() > 0) {
+                    if (slot.pending_future.wait_for(submit_watchdog) ==
+                        std::future_status::ready) {
+                        submit_ret = slot.pending_future.get();
+                    } else {
+                        // The fence will (per every observation of this
+                        // phenotype) never signal. Abandon the thread and
+                        // fail the call with the structured stall marker.
+                        {
+                            std::lock_guard<std::mutex> lock(submit_state->mutex);
+                            submit_state->stop = true;
+                            submit_state->abandoned = true;
+                        }
+                        submit_state->cv.notify_all();
+                        abandon_after_stall();
+                        stalled = true;
+                    }
+                } else {
+                    submit_ret = slot.pending_future.get();
+                }
+                if (stalled) {
+                    LOG_ERROR("Engine",
+                              "Vulkan submit stalled for {}s (watchdog) — the "
+                              "submit thread is abandoned and the GPU stack "
+                              "must be rebuilt by restarting the process",
+                              submit_watchdog.count());
+                    return std::unexpected(EngineError{kErrSubmitStalled,
+                        "Vulkan submit stalled (watchdog) — GPU restart required",
+                        /*transient_gpu=*/false, /*submit_stalled=*/true});
+                }
                 if (cs_perf2) {
                     p2_submit_ms += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - p2_wait_start).count();
@@ -509,9 +618,13 @@ namespace upix {
                 slot.pending = false;
                 if (submit_ret != 0) {
                     if (slot.pending_is_last) {
-                        return std::unexpected(EngineError{214, std::format("Vulkan normalize+quantize/download failed (error {})", submit_ret)});
+                        // Device-lost aftermath (phenotype A): the fence wait
+                        // returned an error — retryable after a stack rebuild.
+                        return std::unexpected(EngineError{214, std::format("Vulkan normalize+quantize/download failed (error {})", submit_ret),
+                                                           /*transient_gpu=*/true});
                     }
-                    return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret)});
+                    return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret),
+                                                       /*transient_gpu=*/true});
                 }
                 if (slot.pending_is_last) {
                     if (slot.pending_scratch.data == nullptr) {
@@ -541,7 +654,8 @@ namespace upix {
                 if (slot.cmd) {
                     int reset_ret = slot.cmd->reset();
                     if (reset_ret != 0) {
-                        return std::unexpected(EngineError{210, std::format("Vulkan command buffer reset failed (error {})", reset_ret)});
+                        return std::unexpected(EngineError{210, std::format("Vulkan command buffer reset failed (error {})", reset_ret),
+                                                           /*transient_gpu=*/true});
                     }
                 }
                 return {};
@@ -649,10 +763,10 @@ namespace upix {
                         slot.pending_future = result.get_future();
                         SubmitJob job{&cmd, std::move(result)};
                         {
-                            std::lock_guard<std::mutex> lock(submit_mutex);
-                            submit_jobs.push_back(std::move(job));
+                            std::lock_guard<std::mutex> lock(submit_state->mutex);
+                            submit_state->jobs.push_back(std::move(job));
                         }
-                        submit_cv.notify_one();
+                        submit_state->cv.notify_one();
                         slot.pending = true;
                         slot.pending_is_last = is_last_batch;
                     }
@@ -800,9 +914,13 @@ namespace upix {
                 int submit_ret = cmd.submit_and_wait();
                 if (submit_ret != 0) {
                     if (is_last_batch) {
-                        return std::unexpected(EngineError{214, std::format("Vulkan normalize+quantize/download failed (error {})", submit_ret)});
+                        // Device-lost aftermath (phenotype A): retryable after
+                        // a stack rebuild (see core/gpu_retry.hpp).
+                        return std::unexpected(EngineError{214, std::format("Vulkan normalize+quantize/download failed (error {})", submit_ret),
+                                                           /*transient_gpu=*/true});
                     }
-                    return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret)});
+                    return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret),
+                                                       /*transient_gpu=*/true});
                 }
                 if (is_last_batch) {
                     if (u8_scratch.data == nullptr) {
@@ -843,7 +961,8 @@ namespace upix {
             record_normalize_quantize_download(cmd, out_gpu_u8, u8_scratch);
             int submit_ret = cmd.submit_and_wait();
             if (submit_ret != 0) {
-                return std::unexpected(EngineError{214, std::format("Vulkan normalize+quantize/download failed (error {})", submit_ret)});
+                return std::unexpected(EngineError{214, std::format("Vulkan normalize+quantize/download failed (error {})", submit_ret),
+                                                   /*transient_gpu=*/true});
             }
             if (u8_scratch.data == nullptr) {
                 return std::unexpected(EngineError{kErrOutOfMemory,

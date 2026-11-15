@@ -248,6 +248,11 @@ auto run_tiled_cpu_pipeline(
     std::atomic<bool> blend_stop{false};
     std::string process_error;
     std::string blend_error;
+    // Recovery markers from the engine error that set process_error (same
+    // single-writer discipline: the proc stage writes both before
+    // process_done, the main thread reads them after the joins).
+    bool process_transient_gpu = false;
+    bool process_submit_stalled = false;
 
     // NDK libc++ ships without std::jthread/std::stop_token, so the stage
     // threads poll a stop flag instead. This shell keeps the jthread contract
@@ -460,6 +465,8 @@ auto run_tiled_cpu_pipeline(
             );
             if (!result.has_value()) {
                 process_error = "Batch processing failed: " + result.error().message;
+                process_transient_gpu = result.error().transient_gpu;
+                process_submit_stalled = result.error().submit_stalled;
                 break;
             }
 
@@ -526,6 +533,8 @@ auto run_tiled_cpu_pipeline(
             );
             if (!result.has_value()) {
                 process_error = "Batch processing failed: " + result.error().message;
+                process_transient_gpu = result.error().transient_gpu;
+                process_submit_stalled = result.error().submit_stalled;
                 break;
             }
 
@@ -576,7 +585,9 @@ auto run_tiled_cpu_pipeline(
     }
 
     if (!process_error.empty()) {
-        return std::unexpected(TileProcessorError{1, process_error});
+        return std::unexpected(TileProcessorError{1, process_error,
+                                                  process_transient_gpu,
+                                                  process_submit_stalled});
     }
 
     if (cancel_flag) {
@@ -657,7 +668,12 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
                 return {};
             }
             if (!is_oom_error(result.error())) {
-                return std::unexpected(TileProcessorError{1, "GPU tile processing failed: " + result.error().message});
+                // Propagate the recovery markers (gpu_retry.hpp): a
+                // transient-marked failure stays retryable after a stack
+                // rebuild, an unmarked one stays final.
+                return std::unexpected(TileProcessorError{1,
+                    "GPU tile processing failed: " + result.error().message,
+                    result.error().transient_gpu, result.error().submit_stalled});
             }
             if (pipeline_config.tile_size <= 64) {
                 LOG_WARNING("TileProcessor",
@@ -762,6 +778,26 @@ auto TileProcessor::process_image_u8(
     if (input_width <= 0 || input_height <= 0 || channels <= 0) {
         return std::unexpected(TileProcessorError{4, "Invalid image dimensions"});
     }
+
+    // TEST-ONLY injection (UPIX_TEST_INJECT_VK_LOST=1, default off): fail the
+    // FIRST process_image_u8 call of the process with a device-lost
+    // (transient) signature so the in-process retry can be exercised on a
+    // healthy device. Injected above the tier logic on purpose: a deeper
+    // one-shot injection would be masked by the tier/host fallbacks, which
+    // legitimately succeed on a live device — only the file-level failure
+    // reproduces what phenotype A looks like to the batch layer.
+    if (const char* inject = std::getenv("UPIX_TEST_INJECT_VK_LOST");
+        inject != nullptr && inject[0] == '1') {
+        static std::atomic<bool> injected{false};
+        if (!injected.exchange(true)) {
+            LOG_WARNING("TileProcessor",
+                        "TEST-ONLY: injected Vulkan device-lost failure "
+                        "(UPIX_TEST_INJECT_VK_LOST)");
+            return std::unexpected(TileProcessorError{1,
+                "injected device lost (test): Vulkan submit failed (error -4)",
+                /*transient_gpu=*/true, /*submit_stalled=*/false});
+        }
+    }
     // The alpha bypass writes bicubic-scaled alpha into the whole-frame output
     // buffer, which does not exist in sink mode. Refuse the combination so a
     // streaming caller never silently degrades to a full-frame allocation.
@@ -824,6 +860,17 @@ auto TileProcessor::process_image_u8(
                 if (queue_result.has_value()) {
                     return {};
                 }
+                if (queue_result.error().submit_stalled) {
+                    // The submit watchdog declared the submit thread
+                    // abandoned: the old context is pinned by a detached
+                    // thread and every further submit on it could wedge or
+                    // fault. Return immediately — no tier fallback, no
+                    // shrink ladder, no host-side pipeline.
+                    return std::unexpected(TileProcessorError{
+                        queue_result.error().code, queue_result.error().message,
+                        queue_result.error().transient_gpu,
+                        queue_result.error().submit_stalled});
+                }
                 if (!is_oom_error(queue_result.error())) {
                     if (cancel_flag) {
                         // Cancellation is not a tier problem: report it the way
@@ -864,8 +911,17 @@ auto TileProcessor::process_image_u8(
                 if (result.has_value()) {
                     return {};
                 }
+                if (result.error().submit_stalled) {
+                    // Same contract as the queue tier's stall above: final,
+                    // no ladder, no host pipeline.
+                    return std::unexpected(TileProcessorError{
+                        result.error().code, result.error().message,
+                        result.error().transient_gpu, result.error().submit_stalled});
+                }
                 if (!is_oom_error(result.error())) {
-                    return std::unexpected(TileProcessorError{1, "GPU u8 tile processing failed: " + result.error().message});
+                    return std::unexpected(TileProcessorError{1,
+                        "GPU u8 tile processing failed: " + result.error().message,
+                        result.error().transient_gpu, result.error().submit_stalled});
                 }
             }
             if (pipeline_config.tile_size <= 64) {
