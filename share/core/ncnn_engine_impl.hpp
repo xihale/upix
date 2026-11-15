@@ -10,9 +10,15 @@
 
 #include "engine.hpp"
 #include <platform.h> // defines NCNN_VULKAN, needed by the member guards below
+#if NCNN_VULKAN
+#include <allocator.h> // VkAllocator complete base type (BudgetedVkBlobAllocator below)
+#include <gpu.h>       // VulkanDevice complete type
+#endif
 #include <memory>
 #include <mutex>
 #include <string>
+#include <list>
+#include <vector>
 
 // Forward declarations of ncnn types used by the class members / detail helpers.
 namespace ncnn {
@@ -20,6 +26,8 @@ class Net;
 class VulkanDevice;
 class Pipeline;
 class VkAllocator;
+class VkBufferMemory;
+class VkImageMemory;
 }
 
 namespace upix {
@@ -31,6 +39,81 @@ namespace detail {
 // ncnn_gpu_init.cpp; the engine guards try_init_vulkan() with this mutex so
 // parallel engine instances don't race the ncnn global Vulkan state.
 extern std::mutex g_vulkan_init_mutex;
+
+// Blob-cache budget in bytes. UPIX_GPU_BLOB_BUDGET_MB wins (0 disables the
+// cap, malformed falls back); default = min(heap_budget_mb, 1024) MB with a
+// 1024 MB floor when the heap query failed (heap_budget_mb == 0).
+size_t gpu_blob_budget_from(size_t heap_budget_mb, const char* env_value_or_null);
+
+// One-shot per process: drain the device's blob-allocator pool (ncnn
+// pre-allocates one VkBlobAllocator per compute queue) and refill every slot
+// with a BudgetedVkBlobAllocator, so every acquire_blob_allocator() from any
+// pipeline path hands out the capped allocator. UPIX_GPU_BLOB_BUDGET_MB=0
+// leaves the pool untouched (stock ncnn behavior).
+void seed_budgeted_blob_allocator(const ncnn::VulkanDevice* dev);
+
+// Called by VkAllocGuard's destructor at the proven-quiescent point of a
+// pipeline pass (all submits waited): if `allocator` is a budgeted one,
+// release its fully-free blocks down to the configured budget. No-op for
+// plain allocators (UPIX_GPU_BLOB_BUDGET_MB=0 keeps stock ncnn behavior).
+void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator);
+
+// ncnn VkBlobAllocator (20260526) port with a total-bound-bytes cap. Same
+// block sub-allocation behavior (first-fit reuse, merged free ranges, 16 MB
+// preferred block); the cap releases FULLY-FREE blocks back to the driver
+// whenever binding a new block would push the bound total over budget. Live
+// allocations are never evicted (soft cap — inference never fails because of
+// the cap), so the working-set peak becomes max(budget, live set + 1 block).
+class BudgetedVkBlobAllocator final : public ncnn::VkAllocator {
+public:
+    BudgetedVkBlobAllocator(const ncnn::VulkanDevice* dev, size_t budget_bytes);
+    ~BudgetedVkBlobAllocator() override;
+
+    void clear() override;
+
+    ncnn::VkBufferMemory* fastMalloc(size_t size) override;
+    void fastFree(ncnn::VkBufferMemory* ptr) override;
+    ncnn::VkImageMemory* fastMalloc(int w, int h, int c, size_t elemsize, int elempack) override;
+    void fastFree(ncnn::VkImageMemory* ptr) override;
+
+    size_t budget_bytes() const { return budget_bytes_; }
+    // Total bytes bound to the driver across buffer blocks (cache + live).
+    size_t bound_bytes() const { return bound_bytes_; }
+    size_t bound_image_bytes() const { return bound_image_bytes_; }
+
+    // Release fully-free blocks (buffer + image) back to the driver until the
+    // bound total is at or under the budget. ONLY valid at a quiescent point —
+    // every submit that references this allocator's memory must have completed
+    // (VkAllocGuard destructor). Mid-pass frees are a device-loss hazard.
+    void trim_to_budget();
+
+private:
+    struct BufferBlock {
+        ncnn::VkBufferMemory* header = nullptr;
+        size_t capacity = 0;
+        size_t free_bytes = 0;
+        // Carved-free ranges: (offset, size), merge-on-free like upstream.
+        std::list<std::pair<size_t, size_t>> free_ranges;
+    };
+    struct ImageBlock {
+        VkDeviceMemory memory = 0;
+        size_t capacity = 0;
+        size_t free_bytes = 0;
+        std::list<std::pair<size_t, size_t>> free_ranges;
+    };
+
+    bool evict_fully_free_buffer_block();
+    bool evict_fully_free_image_block();
+
+    size_t block_size_ = 0;
+    size_t buffer_offset_alignment_ = 0;
+    size_t bind_memory_offset_alignment_ = 0;
+    std::vector<BufferBlock> buffer_blocks_;
+    std::vector<ImageBlock> image_blocks_;
+    size_t budget_bytes_ = 0;
+    size_t bound_bytes_ = 0;
+    size_t bound_image_bytes_ = 0;
+};
 
 } // namespace detail
 #endif

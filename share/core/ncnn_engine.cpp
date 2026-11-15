@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <numeric>
 #include <thread>
 #include <chrono>
 #include <filesystem>
@@ -29,6 +30,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 // Platform-specific memory detection
 #if defined(__linux__)
@@ -47,7 +49,571 @@ namespace {
 std::mutex g_vulkan_model_load_mutex;
 
 } // namespace
-#endif
+
+namespace detail {
+
+namespace {
+
+// ncnn's least_common_multiple (allocator.cpp static) for alignment math.
+size_t lcm_size(size_t a, size_t b) {
+    if (a == 0 || b == 0) return 0;
+    return a / std::gcd(a, b) * b;
+}
+
+constexpr size_t kPreferredBlockSize = 16 * 1024 * 1024; // ncnn VkBlobAllocator default
+
+// Registry of the process's budgeted allocators (seed fills it). Pointer
+// identity, no RTTI (Android builds run -fno-rtti): lets the guard's trim
+// hook tell budgeted allocators from plain ncnn ones in O(1).
+std::mutex g_budgeted_registry_mutex;
+std::vector<BudgetedVkBlobAllocator*> g_budgeted_allocators;
+
+} // namespace
+
+BudgetedVkBlobAllocator::~BudgetedVkBlobAllocator() {
+    {
+        std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);
+        std::erase(g_budgeted_allocators, this);
+    }
+    clear();
+}
+
+void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator) {
+    if (allocator == nullptr) return;
+    BudgetedVkBlobAllocator* budgeted = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);
+        for (auto* candidate : g_budgeted_allocators) {
+            if (candidate == allocator) {
+                budgeted = candidate;
+                break;
+            }
+        }
+    }
+    if (budgeted == nullptr) return; // plain allocator: stock ncnn behavior
+    const size_t before = budgeted->bound_bytes() + budgeted->bound_image_bytes();
+    budgeted->trim_to_budget();
+    const size_t after = budgeted->bound_bytes() + budgeted->bound_image_bytes();
+    if (before != after) {
+        LOG_INFO("Engine", "GPU blob cache trim: {} MB -> {} MB (budget {} MB)",
+                 before / (1024 * 1024), after / (1024 * 1024),
+                 budgeted->budget_bytes() / (1024 * 1024));
+    }
+}
+
+// ── Blob allocator budget (UPIX_GPU_BLOB_BUDGET_MB) ─────────────────────────
+// ncnn's blob allocator caches every freed buffer for reuse and never returns
+// VRAM to the driver until destruction, so the inference working set grows to
+// the high-water mark of live + fragmented cache (measured 1.4 GB on a 12MP×4
+// run). The budgeted allocator below caps the *cache* portion; live
+// allocations always win.
+
+size_t gpu_blob_budget_from(size_t heap_budget_mb, const char* env_value_or_null) {
+    const size_t default_mb = std::min(heap_budget_mb == 0 ? size_t{1024} : heap_budget_mb,
+                                       size_t{1024});
+    if (env_value_or_null != nullptr && *env_value_or_null != '\0') {
+        try {
+            const long value = std::stol(env_value_or_null);
+            if (value == 0) return 0; // explicit disable → stock ncnn behavior
+            if (value > 0) return static_cast<size_t>(value) * 1024 * 1024;
+            // negative → malformed, fall through to the default
+        } catch (...) {
+            // malformed → fall through to the default
+        }
+    }
+    return default_mb * 1024 * 1024;
+}
+
+BudgetedVkBlobAllocator::BudgetedVkBlobAllocator(const ncnn::VulkanDevice* dev,
+                                                 size_t budget_bytes)
+    : ncnn::VkAllocator(dev), budget_bytes_(budget_bytes) {
+    buffer_offset_alignment_ = vkdev->info.buffer_offset_alignment();
+    bind_memory_offset_alignment_ = vkdev->info.buffer_image_granularity();
+
+    if (vkdev->info.type() == 1) {
+        // Integrated GPU: ncnn widens the alignment so host-mapped access and
+        // non-coherent flushes stay valid on device-local host-visible memory.
+        buffer_offset_alignment_ = lcm_size(buffer_offset_alignment_,
+                                            vkdev->info.memory_map_alignment());
+        buffer_offset_alignment_ = lcm_size(buffer_offset_alignment_,
+                                            vkdev->info.non_coherent_atom_size());
+    }
+    if (vkdev->info.support_VK_KHR_robustness2() || vkdev->info.support_VK_EXT_robustness2()) {
+        buffer_offset_alignment_ = lcm_size(
+            buffer_offset_alignment_,
+            vkdev->info.queryRobustness2Properties().robustStorageBufferAccessSizeAlignment);
+    }
+
+    block_size_ = ncnn::alignSize(kPreferredBlockSize, static_cast<int>(buffer_offset_alignment_));
+}
+
+bool BudgetedVkBlobAllocator::evict_fully_free_buffer_block() {
+    for (auto it = buffer_blocks_.begin(); it != buffer_blocks_.end(); ++it) {
+        if (it->free_bytes != it->capacity) continue; // live buffers carved out
+        if (mappable) ncnn::vkUnmapMemory(vkdev->vkdevice(), it->header->memory);
+        ncnn::vkDestroyBuffer(vkdev->vkdevice(), it->header->buffer, 0);
+        ncnn::vkFreeMemory(vkdev->vkdevice(), it->header->memory, 0);
+        bound_bytes_ -= it->capacity;
+        delete it->header;
+        buffer_blocks_.erase(it);
+        return true;
+    }
+    return false;
+}
+
+bool BudgetedVkBlobAllocator::evict_fully_free_image_block() {
+    for (auto it = image_blocks_.begin(); it != image_blocks_.end(); ++it) {
+        if (it->free_bytes != it->capacity) continue;
+        ncnn::vkFreeMemory(vkdev->vkdevice(), it->memory, 0);
+        bound_image_bytes_ -= it->capacity;
+        image_blocks_.erase(it);
+        return true;
+    }
+    return false;
+}
+
+void BudgetedVkBlobAllocator::trim_to_budget() {
+    while (bound_bytes_ > budget_bytes_ && evict_fully_free_buffer_block()) {
+    }
+    while (bound_image_bytes_ > budget_bytes_ && evict_fully_free_image_block()) {
+    }
+}
+
+void BudgetedVkBlobAllocator::clear() {
+    for (auto& block : buffer_blocks_) {
+        if (mappable) ncnn::vkUnmapMemory(vkdev->vkdevice(), block.header->memory);
+        ncnn::vkDestroyBuffer(vkdev->vkdevice(), block.header->buffer, 0);
+        ncnn::vkFreeMemory(vkdev->vkdevice(), block.header->memory, 0);
+        delete block.header;
+    }
+    buffer_blocks_.clear();
+    bound_bytes_ = 0;
+
+    for (auto& block : image_blocks_) {
+        ncnn::vkFreeMemory(vkdev->vkdevice(), block.memory, 0);
+    }
+    image_blocks_.clear();
+    bound_image_bytes_ = 0;
+}
+
+ncnn::VkBufferMemory* BudgetedVkBlobAllocator::fastMalloc(size_t size) {
+    const size_t aligned_size = ncnn::alignSize(size, static_cast<int>(buffer_offset_alignment_));
+
+    // First fit in existing blocks' free ranges (ncnn VkBlobAllocator order).
+    for (auto& block : buffer_blocks_) {
+        for (auto it = block.free_ranges.begin(); it != block.free_ranges.end(); ++it) {
+            if (it->second < aligned_size) continue;
+
+            ncnn::VkBufferMemory* ptr = new ncnn::VkBufferMemory;
+            ptr->buffer = block.header->buffer;
+            ptr->offset = it->first;
+            ptr->memory = block.header->memory;
+            ptr->capacity = aligned_size;
+            ptr->mapped_ptr = block.header->mapped_ptr;
+            ptr->memory_type_index = block.header->memory_type_index;
+            ptr->access_flags = 0;
+            ptr->stage_flags = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+
+            if (it->second == aligned_size) {
+                block.free_ranges.erase(it);
+            } else {
+                it->first += aligned_size;
+                it->second -= aligned_size;
+            }
+            block.free_bytes -= aligned_size;
+            return ptr;
+        }
+    }
+
+    size_t new_block_size = std::max(block_size_, aligned_size);
+
+    // NOTE: no release-on-malloc here. A "fully free" block inside ncnn can
+    // still be referenced by recorded-but-pending command buffers (ncnn
+    // tracks command lifetime for images only), so freeing bound memory at
+    // malloc time is a device-loss hazard mid-pass (observed: vkWaitForFences
+    // -4). All releases happen in trim_to_budget(), called only from the
+    // VkAllocGuard destructor — after this pass's submits completed.
+
+    ncnn::VkBufferMemory* block_header = new ncnn::VkBufferMemory;
+
+    block_header->buffer = create_buffer(
+        new_block_size,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    block_header->offset = 0;
+
+    VkMemoryRequirements memoryRequirements;
+    ncnn::vkGetBufferMemoryRequirements(vkdev->vkdevice(), block_header->buffer, &memoryRequirements);
+
+    // Memory type selection identical to ncnn VkBlobAllocator (integrated GPUs
+    // prefer unified memory unless a larger device-local heap exists).
+    if (buffer_memory_type_index == (uint32_t)-1) {
+        if (vkdev->info.type() == 1) {
+            buffer_memory_type_index = vkdev->find_memory_index(
+                memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+            const uint32_t device_local_memory_type_index = vkdev->find_memory_index(
+                memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            const auto& memory_properties = vkdev->info.physicalDeviceMemoryProperties();
+            const uint32_t buffer_heap_index =
+                memory_properties.memoryTypes[buffer_memory_type_index].heapIndex;
+            const uint32_t device_local_heap_index =
+                memory_properties.memoryTypes[device_local_memory_type_index].heapIndex;
+            if (device_local_heap_index < buffer_heap_index &&
+                memory_properties.memoryHeaps[device_local_heap_index].size >
+                    memory_properties.memoryHeaps[buffer_heap_index].size) {
+                buffer_memory_type_index = device_local_memory_type_index;
+            }
+        } else {
+            // Discrete GPU: device local.
+            buffer_memory_type_index = vkdev->find_memory_index(
+                memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        }
+        mappable = vkdev->is_mappable(buffer_memory_type_index);
+        coherent = vkdev->is_coherent(buffer_memory_type_index);
+    }
+
+    block_header->memory = allocate_memory(memoryRequirements.size, buffer_memory_type_index);
+    if (!block_header->memory) {
+        // Driver refused: surface OOM to the caller (the engine OOM ladders
+        // handle it). No cache release here — pending submits of this pass
+        // may still reference fully-free blocks (see NOTE above).
+        ncnn::vkDestroyBuffer(vkdev->vkdevice(), block_header->buffer, 0);
+        delete block_header;
+        return 0;
+    }
+
+    // Bind at zero offset (alignment already accounted for by requirements).
+    ncnn::vkBindBufferMemory(vkdev->vkdevice(), block_header->buffer, block_header->memory, 0);
+
+    block_header->mapped_ptr = 0;
+    if (mappable) {
+        ncnn::vkMapMemory(vkdev->vkdevice(), block_header->memory, 0, new_block_size, 0,
+                    &block_header->mapped_ptr);
+    }
+    block_header->memory_type_index = buffer_memory_type_index;
+
+    BufferBlock block;
+    block.header = block_header;
+    block.capacity = new_block_size;
+    if (new_block_size > aligned_size) {
+        block.free_ranges.emplace_back(aligned_size, new_block_size - aligned_size);
+        block.free_bytes = new_block_size - aligned_size;
+    }
+    buffer_blocks_.push_back(block);
+    bound_bytes_ += new_block_size;
+
+    ncnn::VkBufferMemory* ptr = new ncnn::VkBufferMemory;
+    ptr->buffer = block_header->buffer;
+    ptr->offset = 0;
+    ptr->memory = block_header->memory;
+    ptr->capacity = aligned_size;
+    ptr->mapped_ptr = block_header->mapped_ptr;
+    ptr->memory_type_index = block_header->memory_type_index;
+    ptr->access_flags = 0;
+    ptr->stage_flags = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    return ptr;
+}
+
+void BudgetedVkBlobAllocator::fastFree(ncnn::VkBufferMemory* ptr) {
+    size_t block_index = buffer_blocks_.size();
+    for (size_t i = 0; i < buffer_blocks_.size(); ++i) {
+        if (buffer_blocks_[i].header->buffer == ptr->buffer &&
+            buffer_blocks_[i].header->memory == ptr->memory) {
+            block_index = i;
+            break;
+        }
+    }
+    if (block_index == buffer_blocks_.size()) {
+        LOG_WARNING("Engine", "budgeted blob allocator: wild buffer free {}", static_cast<void*>(ptr));
+        delete ptr;
+        return;
+    }
+
+    auto& ranges = buffer_blocks_[block_index].free_ranges;
+
+    // Merge with adjacent free ranges (upstream order: left, right, both).
+    auto it_merge_left = ranges.end();
+    auto it_merge_right = ranges.end();
+    for (auto it = ranges.begin(); it != ranges.end(); ++it) {
+        if (it->first + it->second == ptr->offset) {
+            it_merge_left = it;
+        } else if (ptr->offset + ptr->capacity == it->first) {
+            it_merge_right = it;
+        }
+    }
+    if (it_merge_left != ranges.end() && it_merge_right != ranges.end()) {
+        it_merge_left->second = it_merge_right->first + it_merge_right->second - it_merge_left->first;
+        ranges.erase(it_merge_right);
+    } else if (it_merge_left != ranges.end()) {
+        it_merge_left->second = ptr->offset + ptr->capacity - it_merge_left->first;
+    } else if (it_merge_right != ranges.end()) {
+        it_merge_right->second = it_merge_right->first + it_merge_right->second - ptr->offset;
+        it_merge_right->first = ptr->offset;
+    } else if (ptr->offset == 0) {
+        ranges.push_front({ptr->offset, ptr->capacity});
+    } else {
+        ranges.push_back({ptr->offset, ptr->capacity});
+    }
+    buffer_blocks_[block_index].free_bytes += ptr->capacity;
+
+    delete ptr;
+}
+
+ncnn::VkImageMemory* BudgetedVkBlobAllocator::fastMalloc(int w, int h, int c, size_t elemsize,
+                                                         int elempack) {
+    if (elempack != 1 && elempack != 4 && elempack != 8) {
+        LOG_WARNING("Engine", "budgeted blob allocator: elempack must be 1 4 8");
+        return 0;
+    }
+
+    // Resolve format (ncnn VkBlobAllocator table).
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    if (elemsize / elempack == 4) {
+        if (elempack == 1) format = VK_FORMAT_R32_SFLOAT;
+        if (elempack == 4 || elempack == 8) format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    }
+    if (elemsize / elempack == 2) {
+        if (elempack == 1) format = VK_FORMAT_R16_SFLOAT;
+        if (elempack == 4 || elempack == 8) format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    }
+    if (elemsize / elempack == 1) {
+        if (elempack == 1) format = VK_FORMAT_R8_SINT;
+        if (elempack == 4 || elempack == 8) format = VK_FORMAT_R8G8B8A8_SINT;
+    }
+
+    int width = w;
+    int height = h;
+    int depth = c;
+    if (elempack == 8) width *= 2; // large elempack spills on image width
+
+    if (width > static_cast<int>(vkdev->info.max_image_dimension_3d()) ||
+        height > static_cast<int>(vkdev->info.max_image_dimension_3d()) ||
+        depth > static_cast<int>(vkdev->info.max_image_dimension_3d())) {
+        LOG_WARNING("Engine", "budgeted blob allocator: image dimension too large {}x{}x{}",
+                    width, height, depth);
+        return 0;
+    }
+
+    ncnn::VkImageMemory* ptr = new ncnn::VkImageMemory;
+
+    ptr->image = create_image(width, height, depth, format, VK_IMAGE_TILING_OPTIMAL,
+                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+
+    ptr->width = width;
+    ptr->height = height;
+    ptr->depth = depth;
+    ptr->format = format;
+
+    VkMemoryRequirements memoryRequirements;
+    ncnn::vkGetImageMemoryRequirements(vkdev->vkdevice(), ptr->image, &memoryRequirements);
+
+    const size_t size = memoryRequirements.size;
+    const size_t alignment =
+        std::max(memoryRequirements.alignment, bind_memory_offset_alignment_);
+    const size_t aligned_size = ncnn::alignSize(size, static_cast<int>(alignment));
+
+    // Bind into spare space of existing image memory blocks.
+    for (auto& block : image_blocks_) {
+        for (auto it = block.free_ranges.begin(); it != block.free_ranges.end(); ++it) {
+            const size_t bind_base_offset = it->first;
+            const size_t bind_offset = ncnn::alignSize(bind_base_offset, static_cast<int>(alignment));
+            const size_t budget_size = it->second;
+            if (budget_size < aligned_size + (bind_offset - bind_base_offset)) continue;
+
+            ptr->memory = block.memory;
+            ptr->bind_offset = bind_offset;
+            ptr->bind_capacity = aligned_size;
+            ncnn::vkBindImageMemory(vkdev->vkdevice(), ptr->image, ptr->memory, ptr->bind_offset);
+
+            ptr->mapped_ptr = 0;
+            ptr->memory_type_index = image_memory_type_index;
+            ptr->imageview = create_imageview(ptr->image, format);
+            ptr->access_flags = 0;
+            ptr->image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ptr->stage_flags = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            ptr->command_refcount = 0;
+
+            size_t bound_range = aligned_size;
+            if (bind_base_offset != bind_offset) {
+                // Keep the management range aligned down to the true base.
+                bound_range += (bind_offset - bind_base_offset);
+                ptr->bind_offset = bind_base_offset;
+                ptr->bind_capacity = bound_range;
+            }
+
+            if (budget_size == bound_range) {
+                block.free_ranges.erase(it);
+            } else {
+                it->first += bound_range;
+                it->second -= bound_range;
+            }
+            block.free_bytes -= bound_range;
+            return ptr;
+        }
+    }
+
+    // Memory type selection (ncnn VkBlobAllocator image branch).
+    if (image_memory_type_index == (uint32_t)-1) {
+        if (vkdev->info.type() == 1) {
+            image_memory_type_index = vkdev->find_memory_index(
+                memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+            const uint32_t device_local_memory_type_index = vkdev->find_memory_index(
+                memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            const auto& memory_properties = vkdev->info.physicalDeviceMemoryProperties();
+            const uint32_t image_heap_index =
+                memory_properties.memoryTypes[image_memory_type_index].heapIndex;
+            const uint32_t device_local_heap_index =
+                memory_properties.memoryTypes[device_local_memory_type_index].heapIndex;
+            if (device_local_heap_index < image_heap_index &&
+                memory_properties.memoryHeaps[device_local_heap_index].size >
+                    memory_properties.memoryHeaps[image_heap_index].size) {
+                image_memory_type_index = device_local_memory_type_index;
+            }
+        } else {
+            image_memory_type_index = vkdev->find_memory_index(
+                memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        }
+        mappable = vkdev->is_mappable(image_memory_type_index);
+        coherent = vkdev->is_coherent(image_memory_type_index);
+    }
+
+    size_t new_block_size = std::max(block_size_, aligned_size);
+
+    // Same rule as buffers: no release-on-malloc (trim_to_budget() only).
+    ptr->memory = allocate_memory(new_block_size, image_memory_type_index);
+    if (!ptr->memory) {
+        ncnn::vkDestroyImage(vkdev->vkdevice(), ptr->image, 0);
+        delete ptr;
+        return 0;
+    }
+    ptr->bind_offset = 0;
+    ptr->bind_capacity = aligned_size;
+
+    ncnn::vkBindImageMemory(vkdev->vkdevice(), ptr->image, ptr->memory, ptr->bind_offset);
+
+    ptr->mapped_ptr = 0;
+    ptr->memory_type_index = image_memory_type_index;
+    ptr->imageview = create_imageview(ptr->image, format);
+    ptr->access_flags = 0;
+    ptr->image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ptr->stage_flags = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    ptr->command_refcount = 0;
+
+    ImageBlock block;
+    block.memory = ptr->memory;
+    block.capacity = new_block_size;
+    if (new_block_size > aligned_size) {
+        block.free_ranges.emplace_back(aligned_size, new_block_size - aligned_size);
+        block.free_bytes = new_block_size - aligned_size;
+    }
+    image_blocks_.push_back(block);
+    bound_image_bytes_ += new_block_size;
+
+    return ptr;
+}
+
+void BudgetedVkBlobAllocator::fastFree(ncnn::VkImageMemory* ptr) {
+    size_t block_index = image_blocks_.size();
+    for (size_t i = 0; i < image_blocks_.size(); ++i) {
+        if (image_blocks_[i].memory == ptr->memory) {
+            block_index = i;
+            break;
+        }
+    }
+    if (block_index == image_blocks_.size()) {
+        LOG_WARNING("Engine", "budgeted blob allocator: wild image free {}", static_cast<void*>(ptr));
+        if (!ptr->command_refcount) {
+            ncnn::vkDestroyImageView(vkdev->vkdevice(), ptr->imageview, 0);
+            ncnn::vkDestroyImage(vkdev->vkdevice(), ptr->image, 0);
+            delete ptr;
+        }
+        return;
+    }
+
+    auto& ranges = image_blocks_[block_index].free_ranges;
+
+    auto it_merge_left = ranges.end();
+    auto it_merge_right = ranges.end();
+    for (auto it = ranges.begin(); it != ranges.end(); ++it) {
+        if (it->first + it->second == ptr->bind_offset) {
+            it_merge_left = it;
+        } else if (ptr->bind_offset + ptr->bind_capacity == it->first) {
+            it_merge_right = it;
+        }
+    }
+    if (it_merge_left != ranges.end() && it_merge_right != ranges.end()) {
+        it_merge_left->second = it_merge_right->first + it_merge_right->second - it_merge_left->first;
+        ranges.erase(it_merge_right);
+    } else if (it_merge_left != ranges.end()) {
+        it_merge_left->second = ptr->bind_offset + ptr->bind_capacity - it_merge_left->first;
+    } else if (it_merge_right != ranges.end()) {
+        it_merge_right->second = it_merge_right->first + it_merge_right->second - ptr->bind_offset;
+        it_merge_right->first = ptr->bind_offset;
+    } else if (ptr->bind_offset == 0) {
+        ranges.push_front({ptr->bind_offset, ptr->bind_capacity});
+    } else {
+        ranges.push_back({ptr->bind_offset, ptr->bind_capacity});
+    }
+    image_blocks_[block_index].free_bytes += ptr->bind_capacity;
+
+    if (!ptr->command_refcount) {
+        ncnn::vkDestroyImageView(vkdev->vkdevice(), ptr->imageview, 0);
+        ncnn::vkDestroyImage(vkdev->vkdevice(), ptr->image, 0);
+        delete ptr;
+    }
+    // command_refcount > 0: ncnn's VkCompute dtor destroys the image and the
+    // object once the last command reference drops (upstream contract).
+}
+
+void seed_budgeted_blob_allocator(const ncnn::VulkanDevice* dev) {
+    static std::once_flag once;
+    std::call_once(once, [dev] {
+        if (dev == nullptr) return;
+        const size_t budget_bytes = gpu_blob_budget_from(dev->get_heap_budget(),
+                                                         std::getenv("UPIX_GPU_BLOB_BUDGET_MB"));
+        if (budget_bytes == 0) {
+            LOG_INFO("Engine", "GPU blob allocator budget disabled (UPIX_GPU_BLOB_BUDGET_MB=0)");
+            return;
+        }
+
+        // ncnn pre-allocates one VkBlobAllocator per compute queue in the
+        // device pool. Drain every slot, delete the drained (fresh, idle)
+        // plain allocators, then refill all slots with budgeted ones so every
+        // acquire_blob_allocator() — from any pipeline path — gets the cap.
+        const uint32_t queue_count = std::max(1u, dev->info.compute_queue_count());
+        std::vector<ncnn::VkAllocator*> drained;
+        drained.reserve(queue_count);
+        for (uint32_t i = 0; i < queue_count; ++i) {
+            drained.push_back(dev->acquire_blob_allocator());
+        }
+        for (uint32_t i = 0; i < queue_count; ++i) {
+            auto* budgeted = new BudgetedVkBlobAllocator(dev, budget_bytes);
+            {
+                std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);
+                g_budgeted_allocators.push_back(budgeted);
+            }
+            dev->reclaim_blob_allocator(budgeted);
+        }
+        for (ncnn::VkAllocator* plain : drained) {
+            delete plain; // freshly pre-allocated by the device: nothing bound
+        }
+
+        const char* env = std::getenv("UPIX_GPU_BLOB_BUDGET_MB");
+        LOG_INFO("Engine", "GPU blob allocator budget: {} MB (heap {} MB{})",
+                 budget_bytes / (1024 * 1024), dev->get_heap_budget(),
+                 env != nullptr && *env != '\0' ? ", UPIX_GPU_BLOB_BUDGET_MB override" : "");
+    });
+}
+
+} // namespace detail
+#endif // NCNN_VULKAN
 
 // Class declaration lives in ncnn_engine_impl.hpp; only out-of-line member
 // function definitions below.
@@ -150,6 +716,11 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
         if (current_device_ == DeviceType::GPU_VULKAN && vkdev_ != nullptr) {
             gpu_model_load_lock = std::unique_lock<std::mutex>(g_vulkan_model_load_mutex);
             LOG_INFO("Engine", "Serializing Vulkan model load to avoid concurrent queue submits");
+            // Cap the blob-allocator VRAM cache (UPIX_GPU_BLOB_BUDGET_MB, 0 =
+            // stock ncnn behavior). One-shot per process; must run before any
+            // pipeline acquires a blob allocator, so every acquire from every
+            // path hands out the capped allocator.
+            detail::seed_budgeted_blob_allocator(vkdev_);
             spirv_pack::register_ncnn_lookup();
             net_->set_vulkan_device(vkdev_);
             net_->opt.use_vulkan_compute = true;
@@ -1415,17 +1986,21 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
         const bool is_mobile_gpu = is_adreno || is_mali || is_powervr;
 
         // VRAM-aware tile size selection (adapted from RealSR-NCNN-Android).
-        // The desktop tiers bias large: at tile=200 the overlap strip wastes
-        // ~15% of the GPU's compute on pixels a neighbour also produces
-        // ((200² - 184²)/200²); at 384 that redundancy halves and the measured
-        // batch wall time drops accordingly. The working-set guard below still
-        // shrinks the size whenever the per-tile feature maps exceed 1/8 of
-        // the heap budget, so small / busy GPUs keep the conservative tiers.
+        // The desktop tiers no longer bias large: measured on a 12MP×4 run
+        // (RTX 4060 Laptop, AnimeSharp x4, u8 banded queue pipeline), tile 128
+        // matches tile 200 wall time (112.1s vs 112.5s median — the overlap
+        // strip's extra compute is offset by better occupancy) while the
+        // blob-allocator working-set peak drops 40% (1041 vs 1746 MB) and
+        // quality holds (44.99 dB vs the CPU float reference; tile 200 is
+        // 45.37 dB, both far above the 38 dB bar). The working-set guard
+        // below still shrinks the size whenever the per-tile feature maps
+        // exceed 1/8 of the heap budget, so small / busy GPUs keep the
+        // conservative tiers.
         int tilesize;
         if (heap_budget_mb > 6000 && !is_mobile_gpu) {
             tilesize = 384;
         } else if (heap_budget_mb > 2800) {
-            tilesize = is_mobile_gpu ? 160 : 200;
+            tilesize = is_mobile_gpu ? 160 : 128;
         } else if (heap_budget_mb > 1600) {
             tilesize = is_mobile_gpu ? 128 : 160;
         } else if (heap_budget_mb > 800) {

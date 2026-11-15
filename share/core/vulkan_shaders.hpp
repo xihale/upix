@@ -22,6 +22,14 @@ namespace upix::detail {
 
 #if NCNN_VULKAN
 
+// Defined in ncnn_engine.cpp. Releases fully-free cache blocks of the
+// budgeted blob allocator (UPIX_GPU_BLOB_BUDGET_MB) down to its budget cap;
+// no-op for plain ncnn allocators. Must only run at a quiescent point — the
+// VkAllocGuard destructor below, after the pass's submits completed (ncnn
+// tracks command lifetime for images only, so freeing blob memory mid-pass
+// is a device-loss hazard).
+void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator);
+
 // RAII wrapper that returns blob/staging allocators to their device on scope
 // exit. Used by every Vulkan code path that acquires allocators for a tile pass.
 struct VkAllocGuard {
@@ -36,8 +44,10 @@ struct VkAllocGuard {
             // process lifetime. Clearing here — submits are done and the
             // allocator is exclusively ours until reclaim — keeps per-image
             // RSS flat. Blob buffers are VRAM-backed on dGPU and worth
-            // reusing across images, so they are kept.
+            // reusing across images, so they are kept (trimmed only when a
+            // blob budget is configured; see trim_budgeted_blob_allocator).
             if (staging) staging->clear();
+            if (blob) trim_budgeted_blob_allocator(blob);
             if (blob) dev->reclaim_blob_allocator(blob);
             if (staging) dev->reclaim_staging_allocator(staging);
         }
