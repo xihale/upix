@@ -47,6 +47,9 @@ target("upix-cli")
         "src/cmd_process.cpp",
         "src/process_batch.cpp"
     )
+    -- std + CLI11 + ncnn PCH (see pch.hpp): these pinned external headers
+    -- were re-parsed on every TU of this target.
+    set_pcxxheader("pch.hpp")
 
 -- ── Host test binaries ───────────────────────────────────────────────────────
 -- Single source of truth: one standalone test = one cli/tests/test_*.cpp (own

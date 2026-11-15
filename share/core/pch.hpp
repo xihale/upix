@@ -1,9 +1,9 @@
 // Precompiled header for upix-core (see set_pcxxheader in share/xmake.lua).
-// std-only on purpose: yyjson/ncnn/project headers stay out so every TU keeps
-// its own include dependency graph (touching engine headers must not
-// invalidate the whole target). List mirrors the headers that most core/
-// utils TUs already include (directly or transitively); TUs keep their
-// explicit #includes — the PCH just makes them cheap to re-parse.
+// Std + ncnn: ncnn is a version-pinned external package, so the PCH only
+// rebuilds when the pin moves (and a full rebuild is correct then anyway).
+// yyjson is a tiny C header (negligible parse cost) and project headers stay
+// out so touching them does not invalidate the whole target; TUs keep their
+// explicit #includes — the PCH just makes re-parsing free.
 #pragma once
 
 #include <algorithm>
@@ -41,3 +41,5 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <net.h>

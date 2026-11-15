@@ -37,6 +37,9 @@ target("upix-perf-tool")
     add_packages("ncnn~runtime", "cli11")
     add_includedirs("$(projectdir)/share")
     add_files("upix_perf_main.cpp")
+    -- Reuse the cli target's PCH (std + CLI11 + ncnn): upix_perf_main pulls
+    -- the exact same pinned external header set.
+    set_pcxxheader("$(projectdir)/cli/pch.hpp")
 
     if is_plat("linux", "bsd") then
         add_syslinks("dl")  -- NVML is dlopen'd at runtime by share/perf probes

@@ -27,3 +27,6 @@ target("upix-perf")
         "tests/gpu_concurrency.cpp",
         "tests/gpu_reuse.cpp"
     )
+    -- std + ncnn PCH (see pch.hpp): the probes drive ncnn's Vulkan API
+    -- directly and were re-parsing ncnn/net.h on every TU.
+    set_pcxxheader("pch.hpp")

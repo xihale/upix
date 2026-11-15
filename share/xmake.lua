@@ -31,7 +31,7 @@ target("upix-core")
         add_defines("UPIX_WITH_AVIF_DECODER")
     end
     add_includedirs(".", {public = true})
-    -- std-only PCH (see core/pch.hpp): cuts front-end time on every TU
+    -- std + ncnn PCH (see core/pch.hpp): cuts front-end time on every TU
     -- (cold-build CPU of this target measured ~13% lower with -O3).
     set_pcxxheader("core/pch.hpp")
     if is_plat("linux", "bsd") then
