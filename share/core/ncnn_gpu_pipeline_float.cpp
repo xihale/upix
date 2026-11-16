@@ -548,8 +548,13 @@ namespace upix {
                                 band_dispatcher.c = channels;
                                 cmd.record_pipeline(normalize_output_pipeline_.get(), band_bindings, band_constants,
                                                     band_dispatcher);
-                                ncnn::Mat band_cpu(rows * out_width * channels,
-                                                   output_data + static_cast<size_t>(row0) * out_width * channels, 4u);
+                                // Flat 1-D Mat: ncnn writes total() elements, and a
+                                // plain Mat(w, ptr, 4u) reports total() == cstep
+                                // (w rounded up to 16 bytes), which writes up to 3
+                                // elements past the caller's band buffer.
+                                ncnn::Mat band_cpu = detail::flat_1d_mat(
+                                    static_cast<size_t>(rows) * out_width * channels,
+                                    output_data + static_cast<size_t>(row0) * out_width * channels);
                                 cmd.record_clone(slot.acc, band_cpu, opt);
                                 slot.band = -1;  // released: the ring may reuse it
                             }
@@ -593,8 +598,16 @@ namespace upix {
                 normalize_dispatcher.c = channels;
                 finalize_cmd.record_pipeline(normalize_output_pipeline_.get(), normalize_bindings,
                                              normalize_constants, normalize_dispatcher);
-                ncnn::Mat out_cpu(static_cast<int>(out_total), output_data, 4u);
+                // Flat 1-D Mat: ncnn writes total() elements, and a plain
+                // Mat(w, ptr, 4u) reports total() == cstep (w rounded up to
+                // 16 bytes), which writes up to 3 elements past the output
+                // buffer.
+                ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, output_data);
                 finalize_cmd.record_clone(full_acc, out_cpu, opt);
+                if (out_cpu.data != static_cast<void*>(output_data)) {
+                    return std::unexpected(EngineError{215,
+                        "Vulkan output staging replaced the caller's buffer"});
+                }
                 int finalize_ret = finalize_cmd.submit_and_wait();
                 if (finalize_ret != 0) {
                     return std::unexpected(EngineError{214, std::format("Vulkan normalize/download failed (error {})", finalize_ret)});
@@ -744,8 +757,13 @@ namespace upix {
                         band_dispatcher.c = channels;
                         cmd.record_pipeline(normalize_output_pipeline_.get(), band_bindings, band_constants,
                                             band_dispatcher);
-                        ncnn::Mat band_cpu(rows * out_width * channels,
-                                           output_data + static_cast<size_t>(row0) * out_width * channels, 4u);
+                        // Flat 1-D Mat: ncnn writes total() elements, and a
+                        // plain Mat(w, ptr, 4u) reports total() == cstep
+                        // (w rounded up to 16 bytes), which writes up to 3
+                        // elements past the caller's band buffer.
+                        ncnn::Mat band_cpu = detail::flat_1d_mat(
+                            static_cast<size_t>(rows) * out_width * channels,
+                            output_data + static_cast<size_t>(row0) * out_width * channels);
                         cmd.record_clone(slot.acc, band_cpu, opt);
                         slot.band = -1;  // released: the ring may reuse it
                     }
@@ -800,8 +818,13 @@ namespace upix {
                 band_dispatcher.c = channels;
                 cmd.record_pipeline(normalize_output_pipeline_.get(), band_bindings, band_constants,
                                     band_dispatcher);
-                ncnn::Mat band_cpu(rows * out_width * channels,
-                                   output_data + static_cast<size_t>(row0) * out_width * channels, 4u);
+                // Flat 1-D Mat: ncnn writes total() elements, and a plain
+                // Mat(w, ptr, 4u) reports total() == cstep (w rounded up to
+                // 16 bytes), which writes up to 3 elements past the caller's
+                // band buffer.
+                ncnn::Mat band_cpu = detail::flat_1d_mat(
+                    static_cast<size_t>(rows) * out_width * channels,
+                    output_data + static_cast<size_t>(row0) * out_width * channels);
                 cmd.record_clone(slot.acc, band_cpu, opt);
                 slot.band = -1;  // released: the ring may reuse it
             }

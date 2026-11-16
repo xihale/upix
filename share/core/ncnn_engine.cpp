@@ -1684,7 +1684,10 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                     return std::unexpected(EngineError{3, "Processing cancelled"});
                 }
 
-                ncnn::Mat in_cpu(static_cast<int>(in_total), const_cast<float*>(inputs[i]), 4u);
+                // Flat 1-D Mat: ncnn copies total() elements, and a plain
+                // Mat(w, ptr, 4u) reports total() == cstep (w rounded up to
+                // 16 bytes), which reads up to 3 elements past the tile.
+                ncnn::Mat in_cpu = detail::flat_1d_mat(in_total, const_cast<float*>(inputs[i]));
                 ncnn::VkMat in_gpu_hwc;
                 cmd.record_clone(in_cpu, in_gpu_hwc, opt);
 
@@ -1756,13 +1759,13 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                 }
 
                 ncnn::VkMat out_gpu_hwc;
-                // Sized to the cstep ncnn will use for this 1-D mat: record_clone
-                // copies cstep elements, so a buffer sized exactly out_total
-                // gets one float written past its end whenever out_total is not
-                // a multiple of 4 — a heap corruption that surfaced much later
-                // as a `double free or corruption` abort.
-                out_gpu_hwc.create(static_cast<int>(detail::hwc_staging_elems(out_total)), 4u,
-                                    blob_vkallocator);
+                // out_total elements, not a cstep-padded count: ncnn's
+                // VkMat::create() already allocates the buffer by its own
+                // cstep, so the GPU side needs no padding. Padding the
+                // element count here instead changed w, which broke
+                // record_clone's create_like() pointer match below and
+                // silently dropped the whole tile.
+                out_gpu_hwc.create(static_cast<int>(out_total), 4u, blob_vkallocator);
                 if (out_gpu_hwc.data == nullptr) {
                     return std::unexpected(EngineError{kErrOutOfMemory,
                         "out of GPU memory allocating Vulkan batch output"});
@@ -1784,8 +1787,19 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                 post_dispatcher.c = channels;
                 cmd.record_pipeline(postproc_chw_to_hwc_.get(), post_bindings, post_constants, post_dispatcher);
 
-                ncnn::Mat out_cpu(static_cast<int>(out_total), outputs[i], 4u);
+                // Flat 1-D Mat: ncnn writes total() elements, and a plain
+                // Mat(w, ptr, 4u) reports total() == cstep (w rounded up to
+                // 16 bytes), which writes up to 3 elements past the output
+                // buffer. It also keeps record_clone's destination pointer:
+                // create_like() reallocates the destination unless w and the
+                // allocator match bit-exactly, and a reallocated destination
+                // means the result never reaches the caller's buffer.
+                ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, outputs[i]);
                 cmd.record_clone(out_gpu_hwc, out_cpu, opt);
+                if (out_cpu.data != static_cast<void*>(outputs[i])) {
+                    return std::unexpected(EngineError{215,
+                        "Vulkan output staging replaced the caller's buffer"});
+                }
             }
 
             int submit_ret = cmd.submit_and_wait();

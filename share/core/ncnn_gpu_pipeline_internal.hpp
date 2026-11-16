@@ -56,18 +56,32 @@ auto check_gpu_memory_budget(const NCNNEngineImpl& engine, size_t need_bytes,
 auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
     -> std::optional<EngineError>;
 
-// Element count a 1-D VkMat of `elems` fp32 elements needs so that ncnn's
-// cstep (which it rounds up to a 16-byte boundary) does not exceed it.
+// A 1-D ncnn::Mat over a host buffer that holds exactly `elems` elements.
 //
-// ncnn's VkMat::create(w, elemsize) rounds the 1-D cstep up to 16 bytes, so
-// cstep can be up to 3 elements larger than w. record_clone copies cstep
-// elements, not w, so a staging buffer sized exactly `w` gets the extra
-// elements written past its end. That corrupts the heap: the symptom is a
-// `double free or corruption` abort later, in an unrelated free, whenever
-// the element count is not already a multiple of 4 (e.g. 86427 elements ->
-// cstep 86428 -> one float written past the end).
-inline size_t hwc_staging_elems(size_t elems) {
-    return (elems * 4u + 15u) / 16u * 16u / 4u;
+// ncnn rounds a 1-D Mat's cstep up to a 16-byte boundary and Mat::total()
+// returns cstep * c, so the plain `ncnn::Mat(w, ptr, elemsize)` reports
+// total() == cstep and record_clone copies cstep elements -- up to 3 past
+// the end of a buffer that holds exactly w. AddressSanitizer caught that
+// read on a real batch: a 125x83 edge tile (31125 elements) was read as
+// 31128, 12 bytes past the allocation.
+//
+// The host buffer really is a flat array of exactly `elems` elements, so
+// declare it as one: cstep == elems, total() == elems. record_clone then
+// copies exactly as many elements as the buffer holds.
+//
+// This also keeps record_clone's destination pointer. Its
+// record_clone(VkMat, Mat) calls dst.create_like(src), which reallocates
+// the destination unless w and the allocator match bit-exactly. Sizing the
+// Mat's w to the padded cstep instead made that guard fail, so the result
+// was written to a throwaway buffer and the caller's output buffer was
+// silently left untouched -- a corrupted tile with no error anywhere.
+//
+// `data` must point to at least `elems` elements of `elemsize` bytes.
+inline ncnn::Mat flat_1d_mat(size_t elems, void* data, size_t elemsize = 4u) {
+    ncnn::Mat m(static_cast<int>(elems), data, elemsize);
+    // Flat array: no row padding, so total() == elems.
+    m.cstep = elems;
+    return m;
 }
 
 } // namespace detail

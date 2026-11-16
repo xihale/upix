@@ -375,13 +375,12 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
         }
 
         ncnn::VkMat out_gpu_hwc;
-        // Sized to the cstep ncnn will use for this 1-D mat: record_clone copies
-        // cstep elements, so a buffer sized exactly out_total gets one float
-        // written past its end whenever out_total is not a multiple of 4 — a
-        // heap corruption that surfaced much later as a
-        // `double free or corruption` abort.
-        out_gpu_hwc.create(static_cast<int>(detail::hwc_staging_elems(out_total)), 4u,
-                            blob_vkallocator);
+        // out_total elements, not a cstep-padded count: ncnn's VkMat::create()
+        // already allocates the buffer by its own cstep, so the GPU side needs
+        // no padding. Padding the element count here instead changed w, which
+        // broke record_clone's create_like() pointer match below and silently
+        // dropped the whole frame.
+        out_gpu_hwc.create(static_cast<int>(out_total), 4u, blob_vkallocator);
         if (auto oom = detail::check_vkmat_allocated(out_gpu_hwc, "whole-image output staging")) {
             return std::unexpected(*oom);
         }
@@ -406,8 +405,15 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
             return std::unexpected(EngineError{3, "Processing cancelled"});
         }
 
-        ncnn::Mat out_cpu(static_cast<int>(out_total), output, 4u);
+        // Flat 1-D Mat: ncnn writes total() elements, and a plain
+        // Mat(w, ptr, 4u) reports total() == cstep (w rounded up to 16
+        // bytes), which writes up to 3 elements past the output buffer.
+        ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, output);
         cmd.record_clone(out_gpu_hwc, out_cpu, opt);
+        if (out_cpu.data != static_cast<void*>(output)) {
+            return std::unexpected(EngineError{215,
+                "Vulkan output staging replaced the caller's buffer"});
+        }
 
         ret = cmd.submit_and_wait();
         if (ret != 0) {
