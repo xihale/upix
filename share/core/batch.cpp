@@ -173,11 +173,12 @@ auto BatchRunner::infer_prepared_task(
     // Line-encodable formats (PNG/JPEG) stream: the final output path is
     // resolved and the backup taken BEFORE inference, the StreamingImageEncoder
     // opens on it, and finalized bands go straight from the tile pipeline into
-    // the encoder — no whole-frame output buffer is allocated. WebP/AVIF/unknown
-    // formats and the alpha-bypass combination (4-channel frame into a
-    // 3-channel model, which writes the extra channel into the frame buffer)
-    // keep the whole-frame path, as does an encoder that fails to open (the
-    // whole-frame save then reports the same restriction).
+    // the encoder — no whole-frame output buffer is allocated. RGBA inputs fed
+    // to an RGB model stream too: the host bicubic alpha is merged into each
+    // band in flush order. WebP/AVIF/unknown formats keep the whole-frame path,
+    // as does an encoder that fails to open (JPEG has no 4-channel row
+    // encoder, so an RGBA JPEG lands here) — the whole-frame save then reports
+    // the same restriction.
     std::unique_ptr<StreamingImageEncoder> stream_encoder;
     std::filesystem::path stream_final_path;
     {
@@ -187,10 +188,7 @@ auto BatchRunner::infer_prepared_task(
             : resolve_output_path(out_path_obj, config);
         const std::string out_format =
             infer_format_from_extension(final_out_path.string());
-        const bool alpha_split_case =
-            prepared.channels == 4 && model_input_channels == 3;
-        if (!alpha_split_case &&
-            (out_format == "png" || out_format == "jpg" || out_format == "jpeg")) {
+        if (out_format == "png" || out_format == "jpg" || out_format == "jpeg") {
             // Backup BEFORE the encoder opens: with overwrite_original the
             // final path IS the input path and the encoder writes it directly,
             // so the original must already be safe when the first band lands.

@@ -430,19 +430,18 @@ int cmd_process(const args::Process& a) {
 
     // Line-encodable formats (PNG/JPEG) stream: finalized bands go straight
     // from the tile pipeline into the encoder, so no whole-frame output
-    // buffer is allocated. WebP/AVIF/unknown formats and the alpha-bypass
-    // combination (4-channel image into a 3-channel model, which writes the
-    // extra channel into the frame buffer) keep the whole-frame path.
+    // buffer is allocated. RGBA inputs fed to an RGB model stream too — the
+    // host bicubic alpha is merged into each band in flush order. WebP/AVIF/
+    // unknown formats keep the whole-frame path, as does a format the encoder
+    // declines (JPEG has no 4-channel row encoder, so an RGBA JPEG lands
+    // there).
     // Opened fresh on every retry attempt (the previous attempt's staged
     // file is removed by the encoder destructor, so a retry publishes only
     // its own complete encode).
     auto open_stream_encoder = [&]() -> std::unique_ptr<upix::StreamingImageEncoder> {
         const std::string out_format =
             infer_format_from_extension(final_output_path.string());
-        const bool alpha_split_case =
-            image.channels() == 4 && engine->model_input_channels() == 3;
-        if (alpha_split_case ||
-            (out_format != "png" && out_format != "jpg" && out_format != "jpeg")) {
+        if (out_format != "png" && out_format != "jpg" && out_format != "jpeg") {
             return nullptr;
         }
         return upix::StreamingImageEncoder::open(

@@ -12,7 +12,12 @@
 //      does not ship a WebP row encoder) and still produces a correct,
 //      marked output.
 //   c. RGBA input into a 3-channel model (the alpha-bypass combination)
-//      keeps the whole-frame path and matches the whole-frame reference.
+//      streams too — the bicubic alpha is merged into each output band — and
+//      matches the whole-frame reference.
+//   g. The same decision at the infer_prepared_task level (stub engine, no
+//      model): the streaming encoder is opened for a 4-channel input, no
+//      whole-frame image is held, and the saved pixels equal the whole-frame
+//      alpha-bypass run.
 //   d. overwrite_original + backup_original backs the original up into
 //      <parent>/upix_orig/ BEFORE the streaming encoder opens on the input
 //      path (the backup must hold the true original, not a truncated or
@@ -397,6 +402,71 @@ void test_mid_inference_failure_cleans_staged_file(const fs::path& tmp) {
     std::printf("f. mid-inference failure left no staged file behind\n");
 }
 
+// ── g. RGBA input + 3-channel model streams (alpha merged per band) ────────
+// The alpha-bypass combination used to keep the whole-frame path because the
+// host bicubic alpha was merged into the frame buffer as a post-pass. It is
+// now merged into each output band in flush order, so the batch layer streams
+// it exactly like RGB — no whole-frame image is allocated — while the pixels
+// still match the whole-frame run byte for byte.
+void test_alpha_split_streams(const fs::path& tmp) {
+    const fs::path out_dir = tmp / "g_out";
+    fs::create_directories(out_dir);
+    const fs::path in_png = tmp / "g_in" / "rgba.png";
+    CHECK(write_image_png(in_png, make_pattern_image(12, 10, 4)));
+
+    RunnerHarness h;
+    // Several bands: out = 24x20, band_rows = 2 * (8 - 4) = 8.
+    h.cfg.tile_size = 8;
+    h.cfg.min_tile_size = 8;
+    auto runner = h.runner();
+    StubEngine engine(2, 3);  // scale 2, 3-channel model
+
+    upix::detail::PreparedTask task;
+    task.in_path = in_png.string();
+    task.out_path = (out_dir / "out.png").string();
+    task.input_image = make_pattern_image(12, 10, 4);
+    task.width = 12;
+    task.height = 10;
+    task.channels = 4;
+    task.pixel_bytes = task.input_image.size();
+
+    auto processed = runner.infer_prepared_task(std::move(task), engine);
+    CHECK(processed.has_value());
+    if (!processed.has_value()) {
+        std::fprintf(stderr, "  g.infer failed: %s\n", h.last_error.c_str());
+    }
+    // The whole point: the encoder opened, so no whole-frame buffer exists.
+    CHECK(processed->stream_encoder != nullptr);
+    CHECK(processed->pixel_bytes == 0);
+    CHECK(processed->output_image.size() == 0);
+    CHECK(h.error_count == 0);
+
+    CHECK(runner.save_processed_task(std::move(*processed)));
+    CHECK(h.error_count == 0);
+    CHECK(entry_count(out_dir) == 1);  // the png, no staged leftovers
+
+    auto saved = Image::load(out_dir / "out.png");
+    CHECK(saved.has_value());
+    CHECK(saved->channels() == 4);
+
+    // Oracle: the same input through the whole-frame alpha-bypass path (the
+    // only path this combination had before), same stub engine.
+    Image reference(12 * 2, 10 * 2, 4);
+    const Image pattern = make_pattern_image(12, 10, 4);
+    TileProcessor processor;
+    const std::atomic<bool> cancel{false};
+    auto ref = processor.process_image_u8(
+        pattern.data(), reference.data(), 12, 10, 4, engine,
+        TileConfig{h.cfg.tile_size, h.cfg.tile_overlap, h.cfg.batch_size}, {}, cancel,
+        /*enable_alpha_bicubic=*/true);
+    CHECK(ref.has_value());
+    CHECK(saved->width() == reference.width());
+    CHECK(saved->height() == reference.height());
+    CHECK(std::memcmp(saved->data(), reference.data(), reference.size()) == 0);
+    std::printf("g. RGBA + 3-channel model streamed through the encoder, "
+                "pixels == whole-frame alpha-bypass run\n");
+}
+
 }  // namespace
 
 int main() {
@@ -404,9 +474,10 @@ int main() {
     fs::remove_all(tmp);
     fs::create_directories(tmp);
 
-    // ── e/f first: stub-driven, no model needed ─────────────────────────────
+    // ── e/f/g first: stub-driven, no model needed ───────────────────────────
     test_open_failure_falls_back(tmp);
     test_mid_inference_failure_cleans_staged_file(tmp);
+    test_alpha_split_streams(tmp);
 
     // ── model discovery (sections a–d) ──────────────────────────────────────
     const std::string models_dir = env_or("UPIX_TEST_MODELS_DIR", "./models");
@@ -558,8 +629,8 @@ int main() {
         CHECK(out_img->width() == reference.width());
         CHECK(out_img->height() == reference.height());
         CHECK(std::memcmp(out_img->data(), reference.data(), reference.size()) == 0);
-        std::printf("c. RGBA + 3-channel model used the whole-frame alpha-bypass "
-                    "path, pixels match the reference\n");
+        std::printf("c. RGBA + 3-channel model streamed, pixels match the "
+                    "whole-frame reference\n");
     } else {
         std::printf("SKIP: c. model input_channels=%d, alpha-bypass case needs 3\n",
                     model_channels);

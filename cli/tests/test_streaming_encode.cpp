@@ -6,7 +6,10 @@
 //      order, non-overlapping, covering [0, out_height) exactly once, and the
 //      bytes match a full-frame run bit for bit (same blend + quantize math,
 //      only the destination of the finalized band differs). output_data may
-//      be nullptr in sink mode — no whole-frame buffer exists there.
+//      be nullptr in sink mode — no whole-frame buffer exists there. That
+//      holds for the alpha-bicubic bypass too: the host-side alpha is scaled
+//      per band into the band's 4th channel, so an RGBA image into a
+//      3-channel model streams with no whole-frame buffer at all.
 //   2. StreamingImageEncoder (PNG via libpng, JPEG via libjpeg) turns those
 //      bands into the same bytes the whole-frame encoders produce: the PNG
 //      file is bit-identical to the libpng whole-frame streaming writer and
@@ -499,25 +502,24 @@ int main() {
                                   .tile_size = 6, .overlap = 3, .batch_size = 1});
 
     // ── 2. Alpha-bypass and sink interaction ────────────────────────────────
-    // RGBA into an RGB model with alpha bicubic writes the extra channel into
-    // the whole-frame buffer — that combination cannot stream and must be
-    // refused, not crashed on.
-    {
-        StubEngine engine(2, 3);
-        CaseConfig cfg{.width = 8, .height = 6, .channels = 4,
-                       .tile_size = 4, .overlap = 1, .batch_size = 1};
-        std::vector<uint8_t> input(static_cast<size_t>(cfg.width) * cfg.height * 4,
-                                   static_cast<uint8_t>(128));
-        std::atomic<bool> cancel{false};
-        TileProcessor processor;
-        auto result = processor.process_image_u8(
-            input.data(), /*output_data=*/nullptr, cfg.width, cfg.height, 4,
-            engine, TileConfig{cfg.tile_size, cfg.overlap, cfg.batch_size},
-            {}, cancel, /*enable_alpha_bicubic=*/true,
-            [](int, int, const uint8_t*) {});
-        CHECK(!result.has_value());
-        CHECK(result.error().message.find("sink") != std::string::npos);
-    }
+    // RGBA into an RGB model: the alpha channel is bicubic-scaled on the host,
+    // and that scaling is driven band by band in flush order, so the sink
+    // receives 4-channel rows with the alpha already merged and the bytes
+    // match the whole-frame run exactly. Single band...
+    run_host_sink_case(CaseConfig{.width = 8, .height = 6, .channels = 4,
+                                  .tile_size = 4, .overlap = 1, .batch_size = 1,
+                                  .model_channels = 3},
+                       /*alpha_bicubic=*/true);
+    // ...and multiple bands that cut through tile interiors, with batching and
+    // a scale-3 vertical window (bicubic rows come from neighbouring bands).
+    run_host_sink_case(CaseConfig{.width = 13, .height = 21, .channels = 4,
+                                  .tile_size = 6, .overlap = 1, .batch_size = 2,
+                                  .scale = 3, .model_channels = 3},
+                       /*alpha_bicubic=*/true);
+    run_host_sink_case(CaseConfig{.width = 9, .height = 33, .channels = 4,
+                                  .tile_size = 6, .overlap = 3, .batch_size = 1,
+                                  .model_channels = 3},
+                       /*alpha_bicubic=*/true);
     // No alpha bypass (4-channel-capable path): sink works, matches full-frame.
     run_host_sink_case(CaseConfig{.width = 8, .height = 6, .channels = 4,
                                   .tile_size = 4, .overlap = 1, .batch_size = 1,

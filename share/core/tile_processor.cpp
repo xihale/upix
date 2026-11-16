@@ -612,6 +612,200 @@ auto run_tiled_cpu_pipeline(
     return {};
 }
 
+// Bicubic interpolation kernel (Mitchell-Netravali, B=1/3, C=1/3)
+inline auto bicubic_kernel(float t) -> float {
+    constexpr float a = -0.5f;
+    t = std::abs(t);
+    if (t <= 1.0f) {
+        return (a + 2.0f) * t * t * t - (a + 3.0f) * t * t + 1.0f;
+    } else if (t < 2.0f) {
+        return a * t * t * t - 5.0f * a * t * t + 8.0f * a * t - 4.0f * a;
+    }
+    return 0.0f;
+}
+
+// Separable Catmull-Rom bicubic scale of one u8 channel, split into "build the
+// horizontal tap table once" and "produce any output row range on demand".
+//
+// Producing rows on demand is what lets the alpha bypass stream: the tile
+// pipeline finalizes output bands in flush order, so the alpha channel can be
+// scaled band by band into the band being finalized instead of into a
+// whole-plane buffer (1 byte per OUTPUT pixel — 36 MB for a 7680x4800 output).
+// Nothing is cached across calls and an output row's value depends only on its
+// own index and the source rows it taps, so rows produced band-by-band are
+// bit-identical to the same rows of a whole-plane call. That invariant is what
+// streaming correctness rests on (test_streaming_encode compares a sink run
+// against a full-frame run byte for byte).
+//
+// The source is read interleaved: pixel `i` of a source row is at
+// `src[i * src_stride + src_offset]`, so an RGBA alpha plane is read in place
+// instead of being de-interleaved into a scratch plane first.
+//
+// Destination addressing is (row pitch, pixel stride):
+// output pixel (dst_y0 + i, x) lands at `dst[i * dst_row_pitch +
+// x * dst_pixel_stride]`, so a caller can write a plain plane (pitch = dst_w,
+// stride = 1) or one channel of an interleaved band (pitch = row bytes, stride
+// = channel count) without a staging copy.
+class BicubicRows {
+public:
+    BicubicRows(const uint8_t* src, uint32_t src_w, uint32_t src_h,
+                uint32_t dst_w, uint32_t dst_h,
+                uint32_t src_stride = 1, uint32_t src_offset = 0)
+        : src_(src), src_w_(src_w), src_h_(src_h), dst_w_(dst_w), dst_h_(dst_h),
+          src_stride_(std::max(1u, src_stride)), src_offset_(src_offset) {
+        if (src_ == nullptr || src_w_ == 0 || src_h_ == 0 || dst_w_ == 0 || dst_h_ == 0) {
+            return;
+        }
+        const float scale_x = static_cast<float>(src_w_) / static_cast<float>(dst_w_);
+        const int max_sx = static_cast<int>(src_w_) - 1;
+        h_taps_.resize(dst_w_);
+        for (uint32_t dx = 0; dx < dst_w_; ++dx) {
+            const float sx = (static_cast<float>(dx) + 0.5f) * scale_x - 0.5f;
+            const int sx0 = static_cast<int>(std::floor(sx));
+            const float w0 = bicubic_kernel(sx - static_cast<float>(sx0 - 1));
+            const float w1 = bicubic_kernel(sx - static_cast<float>(sx0));
+            const float w2 = bicubic_kernel(sx - static_cast<float>(sx0 + 1));
+            const float w3 = bicubic_kernel(sx - static_cast<float>(sx0 + 2));
+            const float wsum = w0 + w1 + w2 + w3;
+            const float inv = std::abs(wsum) > 1e-6f ? (1.0f / wsum) : 0.0f;
+            h_taps_[dx] = HTap{
+                static_cast<size_t>(std::clamp(sx0 - 1, 0, max_sx)),
+                static_cast<size_t>(std::clamp(sx0,     0, max_sx)),
+                static_cast<size_t>(std::clamp(sx0 + 1, 0, max_sx)),
+                static_cast<size_t>(std::clamp(sx0 + 2, 0, max_sx)),
+                w0 * inv, w1 * inv, w2 * inv, w3 * inv,
+            };
+        }
+        scale_y_ = static_cast<float>(src_h_) / static_cast<float>(dst_h_);
+        max_sy_ = static_cast<int>(src_h_) - 1;
+        valid_ = true;
+    }
+
+    // Produce output rows [dst_y0, dst_y0 + rows) into `dst`.
+    void scale_rows(uint8_t* dst, size_t dst_row_pitch, size_t dst_pixel_stride,
+                    uint32_t dst_y0, uint32_t rows) const {
+        if (!valid_ || dst == nullptr || rows == 0 || dst_y0 >= dst_h_) {
+            return;
+        }
+        rows = std::min(rows, dst_h_ - dst_y0);
+        const size_t dst_w_sz = static_cast<size_t>(dst_w_);
+        const size_t src_w_sz = static_cast<size_t>(src_w_);
+
+        auto process_rows = [&](uint32_t local_begin, uint32_t row_count) {
+            std::array<int, 4> cached_cy{-1, -1, -1, -1};
+            std::vector<float> row_cache(dst_w_sz * 4, 0.0f);
+
+            for (uint32_t local_y = 0; local_y < row_count; ++local_y) {
+                const uint32_t dy = dst_y0 + local_begin + local_y;
+                uint8_t* drow = dst + static_cast<size_t>(local_begin + local_y) *
+                                          dst_row_pitch;
+
+                const float sy = (static_cast<float>(dy) + 0.5f) * scale_y_ - 0.5f;
+                const int sy0 = static_cast<int>(std::floor(sy));
+                const std::array<int, 4> cys{
+                    std::clamp(sy0 - 1, 0, max_sy_),
+                    std::clamp(sy0,     0, max_sy_),
+                    std::clamp(sy0 + 1, 0, max_sy_),
+                    std::clamp(sy0 + 2, 0, max_sy_),
+                };
+
+                float wy0 = bicubic_kernel(sy - static_cast<float>(sy0 - 1));
+                float wy1 = bicubic_kernel(sy - static_cast<float>(sy0));
+                float wy2 = bicubic_kernel(sy - static_cast<float>(sy0 + 1));
+                float wy3 = bicubic_kernel(sy - static_cast<float>(sy0 + 2));
+                const float wysum = wy0 + wy1 + wy2 + wy3;
+                // The kernel has negative lobes, so weight_sum can collapse to
+                // (near) zero on degenerate size pairs; clamp to black instead of NaN/inf.
+                if (std::abs(wysum) <= 1e-6f) {
+                    if (dst_pixel_stride == 1) {
+                        std::memset(drow, 0, dst_w_sz);
+                    } else {
+                        for (size_t dx = 0; dx < dst_w_sz; ++dx) {
+                            drow[dx * dst_pixel_stride] = 0;
+                        }
+                    }
+                    continue;
+                }
+                const float inv_wy = 1.0f / wysum;
+                wy0 *= inv_wy;
+                wy1 *= inv_wy;
+                wy2 *= inv_wy;
+                wy3 *= inv_wy;
+
+                for (const int cy : cys) {
+                    const size_t slot = static_cast<size_t>(cy) & 3u;
+                    if (cached_cy[slot] != cy) {
+                        const uint8_t* srow = src_ +
+                            static_cast<size_t>(cy) * src_w_sz * src_stride_ + src_offset_;
+                        float* cbuf = row_cache.data() + slot * dst_w_sz;
+                        for (size_t dx = 0; dx < dst_w_sz; ++dx) {
+                            const HTap& t = h_taps_[dx];
+                            cbuf[dx] = static_cast<float>(srow[t.c0 * src_stride_]) * t.w0 +
+                                       static_cast<float>(srow[t.c1 * src_stride_]) * t.w1 +
+                                       static_cast<float>(srow[t.c2 * src_stride_]) * t.w2 +
+                                       static_cast<float>(srow[t.c3 * src_stride_]) * t.w3;
+                        }
+                        cached_cy[slot] = cy;
+                    }
+                }
+
+                const float* r0 = row_cache.data() + (static_cast<size_t>(cys[0]) & 3u) * dst_w_sz;
+                const float* r1 = row_cache.data() + (static_cast<size_t>(cys[1]) & 3u) * dst_w_sz;
+                const float* r2 = row_cache.data() + (static_cast<size_t>(cys[2]) & 3u) * dst_w_sz;
+                const float* r3 = row_cache.data() + (static_cast<size_t>(cys[3]) & 3u) * dst_w_sz;
+
+                for (size_t dx = 0; dx < dst_w_sz; ++dx) {
+                    const float val = r0[dx] * wy0 + r1[dx] * wy1 + r2[dx] * wy2 + r3[dx] * wy3;
+                    drow[dx * dst_pixel_stride] =
+                        static_cast<uint8_t>(std::clamp(val, 0.0f, 255.0f));
+                }
+            }
+        };
+
+        const size_t hw = std::thread::hardware_concurrency();
+        if (hw > 1 && static_cast<size_t>(rows) * dst_w_sz >= (256u * 1024u) && rows >= 16) {
+            const size_t threads = std::min({hw, size_t{8}, static_cast<size_t>(rows)});
+            const uint32_t rows_per_thread =
+                static_cast<uint32_t>((static_cast<size_t>(rows) + threads - 1) / threads);
+            std::vector<std::thread> workers;
+            workers.reserve(threads - 1);
+            uint32_t y0 = 0;
+            for (size_t i = 0; i < threads && y0 < rows; ++i) {
+                const uint32_t count = std::min(rows_per_thread, rows - y0);
+                if (i + 1 < threads && y0 + count < rows) {
+                    workers.emplace_back([&, y0, count]() { process_rows(y0, count); });
+                } else {
+                    process_rows(y0, count);
+                }
+                y0 += count;
+            }
+            for (auto& w : workers) {
+                w.join();
+            }
+        } else {
+            process_rows(0, rows);
+        }
+    }
+
+private:
+    struct HTap {
+        size_t c0, c1, c2, c3;
+        float w0, w1, w2, w3;
+    };
+
+    const uint8_t* src_ = nullptr;
+    uint32_t src_w_ = 0;
+    uint32_t src_h_ = 0;
+    uint32_t dst_w_ = 0;
+    uint32_t dst_h_ = 0;
+    uint32_t src_stride_ = 1;
+    uint32_t src_offset_ = 0;
+    float scale_y_ = 1.0f;
+    int max_sy_ = 0;
+    bool valid_ = false;
+    std::vector<HTap> h_taps_;
+};
+
 } // namespace
 
 auto TileProcessor::process_image(const float* input_data, float* output_data,
@@ -701,6 +895,11 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
     const bool alpha_split = (channels == 4 && engine.model_input_channels() == 3);
     const int model_channels = alpha_split ? 3 : channels;
 
+    // The alpha here stays a whole-plane buffer, unlike the u8 streaming path
+    // which scales alpha band by band: this float entry point has no sink
+    // variant, so it always materializes the whole float output frame (16
+    // bytes per RGBA pixel) and the alpha plane is 1/16 of that — scaling it
+    // per band would only add a staging + float conversion pass per band.
     std::vector<uint8_t> alpha_output;
     if (alpha_split) {
         std::vector<uint8_t> alpha_input(static_cast<size_t>(input_width) * input_height);
@@ -798,16 +997,10 @@ auto TileProcessor::process_image_u8(
                 /*transient_gpu=*/true, /*submit_stalled=*/false});
         }
     }
-    // The alpha bypass writes bicubic-scaled alpha into the whole-frame output
-    // buffer, which does not exist in sink mode. Refuse the combination so a
-    // streaming caller never silently degrades to a full-frame allocation.
-    if (row_band_sink && channels == 4 && enable_alpha_bicubic &&
-        engine.model_input_channels() == 3) {
-        return std::unexpected(TileProcessorError{3,
-            "streaming sink is unsupported with the alpha-bypass path "
-            "(4-channel image into a 3-channel model); process with "
-            "enable_alpha_bicubic=false or without the sink"});
-    }
+    // The alpha bypass now scales alpha band by band into the band being
+    // finalized (see the finalize lambda), so it streams like any other
+    // channel: a sink caller gets 4-channel rows with alpha already merged and
+    // needs no whole-frame buffer.
 
     // Same normalized config as the float path: the blend weights must use the
     // overlap the layout actually applied, and the host-side stage must see the
@@ -947,21 +1140,26 @@ auto TileProcessor::process_image_u8(
     // handed a 4th channel it never emits back (process()'s output-shape check
     // would reject every tile), so the tiles handed to the engine are RGB and
     // alpha is scaled here on the host and merged into the output's 4th
-    // channel at the end. `enable_alpha_bicubic=false` keeps alpha on the
-    // network input path, which only a 4-channel model can consume.
+    // channel band by band, in flush order (see the finalize below).
+    // `enable_alpha_bicubic=false` keeps alpha on the network input path, which
+    // only a 4-channel model can consume.
     const bool alpha_bicubic = channels == 4 && enable_alpha_bicubic &&
                                engine.model_input_channels() == 3;
     const int model_channels = alpha_bicubic ? 3 : channels;
 
-    std::vector<uint8_t> alpha_output;
+    // Only the horizontal tap table is held here (4 floats + 4 indices per
+    // output column, built once); the alpha rows are produced on demand from
+    // the interleaved input plane, so neither a whole-plane alpha buffer nor a
+    // whole-frame output buffer is required for the alpha bypass.
+    std::optional<BicubicRows> alpha_scaler;
     if (alpha_bicubic) {
-        std::vector<uint8_t> alpha_input(static_cast<size_t>(input_width) * input_height);
-        for (size_t i = 0; i < alpha_input.size(); ++i) {
-            alpha_input[i] = input_data[i * static_cast<size_t>(channels) + 3];
-        }
-        alpha_output.resize(static_cast<size_t>(output_width) * output_height);
-        bicubic_scale_u8(alpha_input.data(), input_width, input_height,
-                         alpha_output.data(), output_width, output_height);
+        alpha_scaler.emplace(input_data,
+                             static_cast<uint32_t>(input_width),
+                             static_cast<uint32_t>(input_height),
+                             static_cast<uint32_t>(output_width),
+                             static_cast<uint32_t>(output_height),
+                             static_cast<uint32_t>(channels),
+                             /*src_offset=*/3u);
         LOG_INFO("TileProcessor", "Alpha channel bypassed neural network (bicubic)");
     }
 
@@ -987,9 +1185,7 @@ auto TileProcessor::process_image_u8(
             // Sink mode: destination is a reusable band-local staging buffer
             // (zero-filled, since the skip-unweighted rule below must leave a
             // defined value where no tile contributed), and the finalized
-            // rows go straight to the consumer. Alpha bypass is refused with
-            // a sink at entry, so the staging stride is the full channel
-            // count and no post-pass writes into the (null) frame buffer.
+            // rows go straight to the consumer.
             uint8_t* sink_staging = nullptr;
             if (row_band_sink) {
                 const size_t need = static_cast<size_t>(rows) * output_width * channels;
@@ -1023,21 +1219,28 @@ auto TileProcessor::process_image_u8(
                 }
             }
 
-            if (row_band_sink) {
-                row_band_sink(row0, rows, sink_staging);
-                return;
-            }
-
             // Replace alpha with bicubic-scaled alpha (bypasses the neural
-            // network for alpha); logged once, when the last band lands.
-            if (alpha_bicubic && !alpha_output.empty()) {
-                size_t p = static_cast<size_t>(row0) * static_cast<size_t>(output_width);
-                for (int i = 0; i < rows * output_width; ++i, ++p) {
-                    output_data[p * static_cast<size_t>(channels) + 3] = alpha_output[p];
-                }
+            // network for alpha), produced for THIS band and written straight
+            // into the destination's 4th channel — the band staging buffer
+            // when streaming, the caller's frame otherwise. Bands are
+            // finalized in flush order, so alpha lands in the same rows the
+            // whole-frame path would write, with the same per-row kernel
+            // result. Logged once, when the last band lands.
+            if (alpha_scaler.has_value()) {
+                alpha_scaler->scale_rows(
+                    dst_base_ptr +
+                        dst_row0 * band_width * static_cast<size_t>(channels) +
+                        static_cast<size_t>(channels - 1),
+                    band_width * static_cast<size_t>(channels),
+                    static_cast<size_t>(channels),
+                    static_cast<uint32_t>(row0), static_cast<uint32_t>(rows));
                 if (row0 + rows >= output_height) {
                     LOG_INFO("TileProcessor", "Merged bicubic alpha into output");
                 }
+            }
+
+            if (row_band_sink) {
+                row_band_sink(row0, rows, sink_staging);
             }
         });
 }
@@ -1212,20 +1415,9 @@ auto TileProcessor::blend_tile_rows(const float* tile_data, float* output_data,
     }
 }
 
-// Bicubic interpolation kernel (Mitchell-Netravali, B=1/3, C=1/3)
-static inline float bicubic_kernel(float t) {
-    float a = -0.5f;
-    t = std::abs(t);
-    if (t <= 1.0f) {
-        return (a + 2.0f) * t * t * t - (a + 3.0f) * t * t + 1.0f;
-    } else if (t < 2.0f) {
-        return a * t * t * t - 5.0f * a * t * t + 8.0f * a * t - 4.0f * a;
-    }
-    return 0.0f;
-}
-
-// Separable Catmull-Rom bicubic scale for a single channel (u8 in, u8 out) —
-// 2-pass horizontal-then-vertical with a per-band 4-row ring cache.
+// Whole-plane convenience wrapper: the same BicubicRows kernel driven over
+// every output row. The streaming path calls BicubicRows::scale_rows directly,
+// band by band, and both produce identical bytes for the same rows.
 void TileProcessor::bicubic_scale_u8(
     const uint8_t* src, uint32_t src_w, uint32_t src_h,
     uint8_t* dst, uint32_t dst_w, uint32_t dst_h)
@@ -1234,123 +1426,9 @@ void TileProcessor::bicubic_scale_u8(
         src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0) {
         return;
     }
-
-    const size_t dst_needed = static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h);
-    const float scale_x = static_cast<float>(src_w) / static_cast<float>(dst_w);
-    const float scale_y = static_cast<float>(src_h) / static_cast<float>(dst_h);
-    const int max_sx = static_cast<int>(src_w) - 1;
-    const int max_sy = static_cast<int>(src_h) - 1;
-    const size_t dst_w_sz = static_cast<size_t>(dst_w);
-    const size_t src_w_sz = static_cast<size_t>(src_w);
-
-    struct HTap {
-        size_t c0, c1, c2, c3;
-        float w0, w1, w2, w3;
-    };
-    std::vector<HTap> h_taps(dst_w_sz);
-    for (uint32_t dx = 0; dx < dst_w; ++dx) {
-        const float sx = (static_cast<float>(dx) + 0.5f) * scale_x - 0.5f;
-        const int sx0 = static_cast<int>(std::floor(sx));
-        const float w0 = bicubic_kernel(sx - static_cast<float>(sx0 - 1));
-        const float w1 = bicubic_kernel(sx - static_cast<float>(sx0));
-        const float w2 = bicubic_kernel(sx - static_cast<float>(sx0 + 1));
-        const float w3 = bicubic_kernel(sx - static_cast<float>(sx0 + 2));
-        const float wsum = w0 + w1 + w2 + w3;
-        const float inv = std::abs(wsum) > 1e-6f ? (1.0f / wsum) : 0.0f;
-        h_taps[dx] = HTap{
-            static_cast<size_t>(std::clamp(sx0 - 1, 0, max_sx)),
-            static_cast<size_t>(std::clamp(sx0,     0, max_sx)),
-            static_cast<size_t>(std::clamp(sx0 + 1, 0, max_sx)),
-            static_cast<size_t>(std::clamp(sx0 + 2, 0, max_sx)),
-            w0 * inv, w1 * inv, w2 * inv, w3 * inv,
-        };
-    }
-
-    auto process_band = [&](uint32_t y_begin, uint32_t row_count) {
-        std::array<int, 4> cached_cy{-1, -1, -1, -1};
-        std::vector<float> row_cache(dst_w_sz * 4, 0.0f);
-
-        for (uint32_t local_y = 0; local_y < row_count; ++local_y) {
-            const uint32_t dy = y_begin + local_y;
-            uint8_t* drow = dst + static_cast<size_t>(dy) * dst_w_sz;
-
-            const float sy = (static_cast<float>(dy) + 0.5f) * scale_y - 0.5f;
-            const int sy0 = static_cast<int>(std::floor(sy));
-            const std::array<int, 4> cys{
-                std::clamp(sy0 - 1, 0, max_sy),
-                std::clamp(sy0,     0, max_sy),
-                std::clamp(sy0 + 1, 0, max_sy),
-                std::clamp(sy0 + 2, 0, max_sy),
-            };
-
-            float wy0 = bicubic_kernel(sy - static_cast<float>(sy0 - 1));
-            float wy1 = bicubic_kernel(sy - static_cast<float>(sy0));
-            float wy2 = bicubic_kernel(sy - static_cast<float>(sy0 + 1));
-            float wy3 = bicubic_kernel(sy - static_cast<float>(sy0 + 2));
-            const float wysum = wy0 + wy1 + wy2 + wy3;
-            // The kernel has negative lobes, so weight_sum can collapse to
-            // (near) zero on degenerate size pairs; clamp to black instead of NaN/inf.
-            if (std::abs(wysum) <= 1e-6f) {
-                std::memset(drow, 0, dst_w_sz);
-                continue;
-            }
-            const float inv_wy = 1.0f / wysum;
-            wy0 *= inv_wy;
-            wy1 *= inv_wy;
-            wy2 *= inv_wy;
-            wy3 *= inv_wy;
-
-            for (const int cy : cys) {
-                const size_t slot = static_cast<size_t>(cy) & 3u;
-                if (cached_cy[slot] != cy) {
-                    const uint8_t* srow = src + static_cast<size_t>(cy) * src_w_sz;
-                    float* cbuf = row_cache.data() + slot * dst_w_sz;
-                    for (size_t dx = 0; dx < dst_w_sz; ++dx) {
-                        const HTap& t = h_taps[dx];
-                        cbuf[dx] = static_cast<float>(srow[t.c0]) * t.w0 +
-                                   static_cast<float>(srow[t.c1]) * t.w1 +
-                                   static_cast<float>(srow[t.c2]) * t.w2 +
-                                   static_cast<float>(srow[t.c3]) * t.w3;
-                    }
-                    cached_cy[slot] = cy;
-                }
-            }
-
-            const float* r0 = row_cache.data() + (static_cast<size_t>(cys[0]) & 3u) * dst_w_sz;
-            const float* r1 = row_cache.data() + (static_cast<size_t>(cys[1]) & 3u) * dst_w_sz;
-            const float* r2 = row_cache.data() + (static_cast<size_t>(cys[2]) & 3u) * dst_w_sz;
-            const float* r3 = row_cache.data() + (static_cast<size_t>(cys[3]) & 3u) * dst_w_sz;
-
-            for (size_t dx = 0; dx < dst_w_sz; ++dx) {
-                const float val = r0[dx] * wy0 + r1[dx] * wy1 + r2[dx] * wy2 + r3[dx] * wy3;
-                drow[dx] = static_cast<uint8_t>(std::clamp(val, 0.0f, 255.0f));
-            }
-        }
-    };
-
-    const size_t hw = std::thread::hardware_concurrency();
-    if (hw > 1 && dst_needed >= (256u * 1024u) && dst_h >= 16) {
-        const size_t threads = std::min({hw, size_t{8}, static_cast<size_t>(dst_h)});
-        const uint32_t rows_per_thread =
-            static_cast<uint32_t>((static_cast<size_t>(dst_h) + threads - 1) / threads);
-        std::vector<std::thread> workers;
-        workers.reserve(threads - 1);
-        uint32_t y0 = 0;
-        for (size_t i = 0; i < threads && y0 < dst_h; ++i) {
-            const uint32_t rows = std::min(rows_per_thread, dst_h - y0);
-            if (i + 1 < threads && y0 + rows < dst_h) {
-                workers.emplace_back([&, y0, rows]() { process_band(y0, rows); });
-            } else {
-                process_band(y0, rows);
-            }
-            y0 += rows;
-        }
-        for (auto& w : workers) {
-            w.join();
-        }
-    } else {
-        process_band(0, dst_h);
-    }
+    const BicubicRows scaler(src, src_w, src_h, dst_w, dst_h);
+    scaler.scale_rows(dst, static_cast<size_t>(dst_w), /*dst_pixel_stride=*/1,
+                      /*dst_y0=*/0, dst_h);
 }
 
 } // namespace upix
