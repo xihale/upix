@@ -84,6 +84,30 @@ inline ncnn::Mat flat_1d_mat(size_t elems, void* data, size_t elemsize = 4u) {
     return m;
 }
 
+// A 1-D VkMat view over the first `elems` elements of a capacity-sized band
+// accumulator, for downloading a band whose row count is smaller than the
+// accumulator's maximum.
+//
+// record_clone(VkMat, Mat) keeps the caller's destination only when the two
+// Mats' shapes match bit-exactly (dims/w/elemsize/elempack via
+// create_like()); otherwise it reallocates the destination and the download
+// lands in a throwaway buffer -- the caller's band silently stays untouched.
+// A slot accumulator is sized for max_band_rows rows, so a short final band
+// downloaded straight from it never reaches the caller's buffer.
+//
+// The view shares the slot's device buffer: a VkMat copy shares the refcount
+// but owns its geometry fields, so shrinking the view's logical shape leaves
+// the slot untouched and the ring free to reuse it. total() for a 1-D Mat is
+// cstep, so cstep must shrink with w for the copy length to be exactly
+// `elems`.
+inline ncnn::VkMat flat_1d_vkmat_prefix(const ncnn::VkMat& src, size_t elems) {
+    ncnn::VkMat view = src;
+    view.dims = 1;
+    view.w = static_cast<int>(elems);
+    view.cstep = elems;
+    return view;
+}
+
 } // namespace detail
 #endif
 

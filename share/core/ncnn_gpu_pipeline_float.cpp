@@ -555,7 +555,15 @@ namespace upix {
                                 ncnn::Mat band_cpu = detail::flat_1d_mat(
                                     static_cast<size_t>(rows) * out_width * channels,
                                     output_data + static_cast<size_t>(row0) * out_width * channels);
-                                cmd.record_clone(slot.acc, band_cpu, opt);
+                                // Download only this band's valid prefix: the slot is sized
+                                // for max_band_rows, and a capacity-vs-band shape mismatch makes
+                                // record_clone reallocate the destination, silently losing the
+                                // whole band.
+                                cmd.record_clone(
+                                    detail::flat_1d_vkmat_prefix(
+                                        slot.acc,
+                                        static_cast<size_t>(rows) * out_width * channels),
+                                    band_cpu, opt);
                                 slot.band = -1;  // released: the ring may reuse it
                             }
                         }
@@ -764,7 +772,15 @@ namespace upix {
                         ncnn::Mat band_cpu = detail::flat_1d_mat(
                             static_cast<size_t>(rows) * out_width * channels,
                             output_data + static_cast<size_t>(row0) * out_width * channels);
-                        cmd.record_clone(slot.acc, band_cpu, opt);
+                        // Download only this band's valid prefix: the slot is sized
+                        // for max_band_rows, and a capacity-vs-band shape mismatch makes
+                        // record_clone reallocate the destination, silently losing the
+                        // whole band.
+                        cmd.record_clone(
+                            detail::flat_1d_vkmat_prefix(
+                                slot.acc,
+                                static_cast<size_t>(rows) * out_width * channels),
+                            band_cpu, opt);
                         slot.band = -1;  // released: the ring may reuse it
                     }
                 }
@@ -825,7 +841,15 @@ namespace upix {
                 ncnn::Mat band_cpu = detail::flat_1d_mat(
                     static_cast<size_t>(rows) * out_width * channels,
                     output_data + static_cast<size_t>(row0) * out_width * channels);
-                cmd.record_clone(slot.acc, band_cpu, opt);
+                // Download only this band's valid prefix: the slot is sized
+                // for max_band_rows, and a capacity-vs-band shape mismatch makes
+                // record_clone reallocate the destination, silently losing the
+                // whole band.
+                cmd.record_clone(
+                    detail::flat_1d_vkmat_prefix(
+                        slot.acc,
+                        static_cast<size_t>(rows) * out_width * channels),
+                    band_cpu, opt);
                 slot.band = -1;  // released: the ring may reuse it
             }
             int submit_ret = cmd.submit_and_wait();
