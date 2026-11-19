@@ -20,6 +20,7 @@
 #include "core/distributed/identity.hpp"
 #include "protocol.hpp"
 #include "utils/encoder_options.hpp"
+#include "utils/expected.hpp"
 #include "utils/network.hpp"
 
 #define LOG_TAG "Upix"
@@ -72,21 +73,22 @@ auto build_encoder_options(
     jint avif_threads
 ) -> upix::EncoderOptions;
 
-// Reads a non-null Java string into `out`. Returns false if `value` is null
+// Reads a non-null Java string. Returns an error message if `value` is null
 // or GetStringUTFChars fails.
-auto read_jstring(JNIEnv* env, jstring value, std::string& out) -> bool;
+auto read_jstring(JNIEnv* env, jstring value) -> upix::expected<std::string, std::string>;
+
+using DecryptedFrame = std::pair<upix::MessageHeader, std::vector<uint8_t>>;
 
 // Client side of the 3-message ECDH+signature handshake. Mirrors
 // Coordinator::run_handshake() byte-for-byte. On success returns an activated
-// EncryptedSession; on failure returns nullopt and sets error_msg.
+// EncryptedSession.
 auto run_client_handshake(
     upix::TCPSocket& socket,
     const std::array<uint8_t, 32>& peer_identity_pubkey,
     const upix::IdentityKey& local_identity,
-    std::string& error_msg,
     bool tofu_mode = false,
     std::array<uint8_t, 32>* learned_peer_pub = nullptr
-) -> std::optional<upix::EncryptedSession>;
+) -> upix::expected<upix::EncryptedSession, std::string>;
 
 // Pairing handshake after ECDH: sends CONNECT_REQUEST and validates
 // CONNECT_RESPONSE, updating peer capability atomics on approval.
@@ -94,27 +96,23 @@ auto perform_connect_request(
     upix::TCPSocket& socket,
     upix::EncryptedSession& session,
     const std::string& device_name,
-    const std::string& own_fingerprint,
-    std::string& error_msg
-) -> bool;
+    const std::string& own_fingerprint
+) -> upix::expected<void, std::string>;
 
 // Reads + decrypts one sealed frame from the server.
 auto recv_encrypted_frame(
     upix::TCPSocket& socket,
-    upix::EncryptedSession& session,
-    std::string& error_msg
-) -> std::optional<std::pair<upix::MessageHeader, std::vector<uint8_t>>>;
+    upix::EncryptedSession& session
+) -> upix::expected<DecryptedFrame, std::string>;
 
 // Polled variant of recv_encrypted_frame for the distributed receive loop:
-// waits at most poll_ms for the first byte of a frame, then finishes the
-// frame under IO_TIMEOUT_MS.
+// waits at most poll_ms for the first byte of a frame (returning std::nullopt
+// on poll timeout), then finishes the frame under IO_TIMEOUT_MS.
 auto recv_encrypted_frame_poll(
     upix::TCPSocket& socket,
     upix::EncryptedSession& session,
-    int poll_ms,
-    std::string& error_msg,
-    bool& timed_out
-) -> std::optional<std::pair<upix::MessageHeader, std::vector<uint8_t>>>;
+    int poll_ms
+) -> upix::expected<std::optional<DecryptedFrame>, std::string>;
 
 struct PairedLink {
     upix::TCPSocket socket;
@@ -125,28 +123,28 @@ struct PairedLink {
 auto open_paired_link(
     const std::string& host,
     uint16_t port,
-    const std::array<uint8_t, 32>& peer_pk,
-    std::string& error_msg
-) -> std::optional<PairedLink>;
+    const std::array<uint8_t, 32>& peer_pk
+) -> upix::expected<PairedLink, std::string>;
 
 auto send_sealed(
     PairedLink& link,
     upix::MessageType type,
     const void* payload,
-    size_t len,
-    std::string& error_msg
-) -> bool;
+    size_t len
+) -> upix::expected<void, std::string>;
+
+struct EndpointParams {
+    std::string host;
+    uint16_t port = 0;
+    std::array<uint8_t, 32> peer_pk{};
+};
 
 // Parses host/port/base64-pubkey params shared by model-library JNI calls.
-// Returns false and sets jni last error on failure.
 auto resolve_endpoint_params(
     JNIEnv* env,
     jstring host,
     jint port,
-    jstring peer_pubkey_b64,
-    std::string& host_out,
-    uint16_t& port_out,
-    std::array<uint8_t, 32>& peer_pk_out
-) -> bool;
+    jstring peer_pubkey_b64
+) -> upix::expected<EndpointParams, std::string>;
 
 }  // namespace upix::jni

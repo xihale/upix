@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstring>
 #include <exception>
+#include <format>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -85,10 +86,9 @@ auto send_distributed_submit(
     int output_quality,
     const upix::EncoderOptions& encoder_opts,
     bool allow_chunked
-) -> bool {
+) -> upix::expected<void, std::string> {
     if (input_len == 0 || input_len > MAX_SUBMIT_INPUT_BYTES) {
-        set_jni_last_error("Distributed processing input size is invalid");
-        return false;
+        return std::unexpected("Distributed processing input size is invalid");
     }
     upix::ClientTaskSubmit submit_request{};
     std::strncpy(submit_request.model_name, model_name.c_str(),
@@ -117,10 +117,9 @@ auto send_distributed_submit(
         submit_header.payload_length = static_cast<uint32_t>(plaintext.size());
         auto submit_wire = session.seal(submit_header, plaintext.data());
         if (!socket.send_all(submit_wire.data(), submit_wire.size()).has_value()) {
-            set_jni_last_error("Distributed submit send failed");
-            return false;
+            return std::unexpected("Distributed submit send failed");
         }
-        return true;
+        return {};
     }
 
     // Chunked: struct-only frame, then ≤8MB DATA chunks sealed one at a
@@ -132,8 +131,7 @@ auto send_distributed_submit(
         submit_header.payload_length = static_cast<uint32_t>(sizeof(submit_request));
         auto submit_wire = session.seal(submit_header, &submit_request);
         if (!socket.send_all(submit_wire.data(), submit_wire.size()).has_value()) {
-            set_jni_last_error("Distributed submit send failed");
-            return false;
+            return std::unexpected("Distributed submit send failed");
         }
     }
     size_t offset = 0;
@@ -145,12 +143,11 @@ auto send_distributed_submit(
         chunk_header.payload_length = static_cast<uint32_t>(n);
         auto chunk_wire = session.seal(chunk_header, input_data + offset);
         if (!socket.send_all(chunk_wire.data(), chunk_wire.size()).has_value()) {
-            set_jni_last_error("Distributed submit chunk send failed");
-            return false;
+            return std::unexpected("Distributed submit chunk send failed");
         }
         offset += n;
     }
-    return true;
+    return {};
 }
 
 // Drain MSG_TASK_PROGRESS frames (each forwarded to progress_cb) until the
@@ -159,13 +156,13 @@ auto send_distributed_submit(
 // a blocking receive so a cross-thread nativeCancelDistributedTask is
 // honored within one tick: the loop then sends MSG_TASK_CANCEL itself and
 // keeps draining for the PC's "canceled" response. Returns the result bytes
-// without the ClientTaskResponse header, or nullopt (thread-local error
-// set). Cancel-related failures report "Distributed task canceled..." so the
-// Kotlin layer can distinguish them from both task errors and PC-gone.
+// without the ClientTaskResponse header, or an error string. Cancel-related
+// failures report "Distributed task canceled..." so the Kotlin layer can
+// distinguish them from both task errors and PC-gone.
 auto receive_distributed_result(
     DistributedSession& session_state,
     const std::function<void(uint32_t stage, uint32_t percent, uint32_t eta)>& progress_cb
-) -> std::optional<std::vector<uint8_t>> {
+) -> upix::expected<std::vector<uint8_t>, std::string> {
     upix::TCPSocket& socket = session_state.socket;
     upix::EncryptedSession& session = *session_state.session;
 
@@ -201,40 +198,33 @@ auto receive_distributed_result(
             const uint8_t empty = 0;
             auto wire = session.seal(cancel_hdr, &empty);
             if (!socket.send_all(wire.data(), wire.size()).has_value()) {
-                set_jni_last_error("Distributed task canceled (connection lost)");
-                return std::nullopt;
+                return std::unexpected("Distributed task canceled (connection lost)");
             }
             LOGI("Sent MSG_TASK_CANCEL; waiting for the PC to abort the task");
             cancel_deadline = std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(CANCEL_DRAIN_TIMEOUT_MS);
         }
-        std::string frame_error;
-        bool timed_out = false;
-        auto frame = recv_encrypted_frame_poll(
-            socket, session, RECEIVE_POLL_MS, frame_error, timed_out);
-        if (!frame) {
-            if (timed_out) {
-                if (std::chrono::steady_clock::now() >= cancel_deadline) {
-                    set_jni_last_error(
-                        "Distributed task canceled (no response from PC)");
-                    return std::nullopt;
-                }
-                continue;  // ordinary poll tick / still draining after cancel
-            }
+        auto frame_res = recv_encrypted_frame_poll(socket, session, RECEIVE_POLL_MS);
+        if (!frame_res) {
             if (session_state.cancel_sent.load()) {
                 // Old PC (no CANCEL support) dropped the connection, or the
                 // link died right after we canceled: the user asked for a
                 // cancel, not a PC failure.
-                set_jni_last_error("Distributed task canceled (connection lost)");
-                return std::nullopt;
+                return std::unexpected("Distributed task canceled (connection lost)");
             }
-            set_jni_last_error("Distributed " + frame_error);
-            return std::nullopt;
+            return std::unexpected(std::format("Distributed {}", frame_res.error()));
         }
-        if (frame->first.type == upix::MessageType::MSG_TASK_PROGRESS &&
-            frame->second.size() >= sizeof(upix::TaskProgress)) {
+        if (!frame_res->has_value()) {
+            if (std::chrono::steady_clock::now() >= cancel_deadline) {
+                return std::unexpected("Distributed task canceled (no response from PC)");
+            }
+            continue;  // ordinary poll tick / still draining after cancel
+        }
+        auto& frame = **frame_res;
+        if (frame.first.type == upix::MessageType::MSG_TASK_PROGRESS &&
+            frame.second.size() >= sizeof(upix::TaskProgress)) {
             upix::TaskProgress prog{};
-            std::memcpy(&prog, frame->second.data(), sizeof(prog));
+            std::memcpy(&prog, frame.second.data(), sizeof(prog));
             if (progress_cb) {
                 progress_cb(prog.stage, prog.percent, prog.eta_seconds);
             } else if (prog.stage == 0) {
@@ -242,10 +232,9 @@ auto receive_distributed_result(
             }
             continue;  // progress update; drain and wait for the result
         }
-        if (frame->first.type == upix::MessageType::MSG_CLIENT_DATA) {
+        if (frame.first.type == upix::MessageType::MSG_CLIENT_DATA) {
             if (!have_response) {
-                set_jni_last_error("Distributed result data arrived before the response header");
-                return std::nullopt;
+                return std::unexpected("Distributed result data arrived before the response header");
             }
             // One reserve per result: the total is declared by the response
             // header, so growing chunk-by-chunk with reallocation is waste.
@@ -253,32 +242,28 @@ auto receive_distributed_result(
                 result_payload.reserve(expected_total);
             }
             result_payload.insert(result_payload.end(),
-                                  frame->second.begin(), frame->second.end());
+                                  frame.second.begin(), frame.second.end());
             if (result_payload.size() > MAX_TOTAL_RESULT_BYTES) {
-                set_jni_last_error("Distributed result exceeds the total size limit");
-                return std::nullopt;
+                return std::unexpected("Distributed result exceeds the total size limit");
             }
             if (result_payload.size() >= expected_total) {
                 break;
             }
             continue;
         }
-        if (frame->first.type != upix::MessageType::MSG_CLIENT_RESPONSE) {
-            set_jni_last_error("Distributed response frame type is invalid");
-            return std::nullopt;
+        if (frame.first.type != upix::MessageType::MSG_CLIENT_RESPONSE) {
+            return std::unexpected("Distributed response frame type is invalid");
         }
         have_response = true;
-        result_payload = std::move(frame->second);
+        result_payload = std::move(frame.second);
         if (result_payload.size() < sizeof(upix::ClientTaskResponse)) {
-            set_jni_last_error("Distributed response payload is truncated");
-            return std::nullopt;
+            return std::unexpected("Distributed response payload is truncated");
         }
         const auto* hdr = reinterpret_cast<const upix::ClientTaskResponse*>(
             result_payload.data());
         expected_total = sizeof(upix::ClientTaskResponse) + hdr->result_data_length;
         if (expected_total > MAX_TOTAL_RESULT_BYTES) {
-            set_jni_last_error("Distributed result exceeds the total size limit");
-            return std::nullopt;
+            return std::unexpected("Distributed result exceeds the total size limit");
         }
         if (result_payload.size() >= expected_total) {
             break;  // single-frame result (the common case)
@@ -287,21 +272,19 @@ auto receive_distributed_result(
     const auto* task_response = reinterpret_cast<const upix::ClientTaskResponse*>(
         result_payload.data());
     if (task_response->success == 0) {
-        set_jni_last_error("Distributed task failed: " +
-                           std::string(task_response->error_message));
-        return std::nullopt;
+        return std::unexpected(std::format(
+            "Distributed task failed: {}",
+            static_cast<const char*>(task_response->error_message)));
     }
     // result_data_length is only trusted as a byte count to wait for; the
     // truncation check validates it against bytes actually received, so no
     // allocation ever happens from a claimed length.
     const size_t resp_hdr_size = sizeof(upix::ClientTaskResponse);
     if (resp_hdr_size + task_response->result_data_length > result_payload.size()) {
-        set_jni_last_error("Distributed result payload truncated");
-        return std::nullopt;
+        return std::unexpected("Distributed result payload truncated");
     }
     if (task_response->result_data_length > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
-        set_jni_last_error("Distributed result is too large for a Java byte array");
-        return std::nullopt;
+        return std::unexpected("Distributed result is too large for a Java byte array");
     }
     result_payload.erase(result_payload.begin(),
                          result_payload.begin() + static_cast<long>(resp_hdr_size));
@@ -331,15 +314,14 @@ Java_io_upix_nativelib_NCNNEngine_nativeOpenDistributedSession(
             return 0;
         }
 
-        std::string host_str;
-        std::string peer_pubkey_b64_str;
-        if (!read_jstring(env, host, host_str) ||
-            !read_jstring(env, peer_pubkey_b64, peer_pubkey_b64_str)) {
+        auto host_str = read_jstring(env, host);
+        auto peer_pubkey_b64_str = read_jstring(env, peer_pubkey_b64);
+        if (!host_str || !peer_pubkey_b64_str) {
             set_jni_last_error("Failed to read distributed session strings from Java");
             return 0;
         }
 
-        auto peer_pk_bytes = upix::base64_decode(peer_pubkey_b64_str);
+        auto peer_pk_bytes = upix::base64_decode(*peer_pubkey_b64_str);
         if (!peer_pk_bytes || peer_pk_bytes->size() != 32) {
             set_jni_last_error("invalid peer identity pubkey (expected 32-byte base64)");
             return 0;
@@ -355,21 +337,21 @@ Java_io_upix_nativelib_NCNNEngine_nativeOpenDistributedSession(
 
         auto* session_state = new DistributedSession();
         if (!session_state->socket.connect_with_timeout(
-                host_str, static_cast<uint16_t>(port), CONNECT_TIMEOUT_MS)) {
+                *host_str, static_cast<uint16_t>(port), CONNECT_TIMEOUT_MS)) {
             delete session_state;
-            set_jni_last_error("Distributed connect failed (timeout or unreachable): " +
-                               host_str + ":" + std::to_string(port));
+            set_jni_last_error(std::format(
+                "Distributed connect failed (timeout or unreachable): {}:{}",
+                *host_str, port));
             return 0;
         }
         session_state->socket.set_timeout(IO_TIMEOUT_MS);
 
-        std::string handshake_error;
-        auto session = run_client_handshake(
-            session_state->socket, peer_pk, *identity, handshake_error);
-        if (!session.has_value()) {
+        auto session = run_client_handshake(session_state->socket, peer_pk, *identity);
+        if (!session) {
             session_state->socket.close();
             delete session_state;
-            set_jni_last_error("Distributed handshake failed: " + handshake_error);
+            set_jni_last_error(std::format(
+                "Distributed handshake failed: {}", session.error()));
             return 0;
         }
 
@@ -377,19 +359,19 @@ Java_io_upix_nativelib_NCNNEngine_nativeOpenDistributedSession(
         // trusted peers auto-approve; first-time peers block on the PC's
         // interactive approval. Only after approval may submits travel.
         const std::string own_fp = upix::fingerprint(identity->public_key());
-        std::string pairing_error;
-        if (!perform_connect_request(
-                session_state->socket, *session, "Upix-Android", own_fp, pairing_error)) {
+        if (auto connect_res = perform_connect_request(
+                session_state->socket, *session, "Upix-Android", own_fp); !connect_res) {
             session_state->socket.close();
             delete session_state;
-            set_jni_last_error("Distributed pairing failed: " + pairing_error);
+            set_jni_last_error(std::format(
+                "Distributed pairing failed: {}", connect_res.error()));
             return 0;
         }
 
         session_state->session = std::move(*session);
         return reinterpret_cast<jlong>(session_state);
     } catch (const std::exception& exception) {
-        set_jni_last_error(std::string("nativeOpenDistributedSession failed: ") + exception.what());
+        set_jni_last_error(std::format("nativeOpenDistributedSession failed: {}", exception.what()));
         return 0;
     } catch (...) {
         set_jni_last_error("nativeOpenDistributedSession failed: unknown native error");
@@ -436,20 +418,16 @@ Java_io_upix_nativelib_NCNNEngine_nativeSendDistributedTask(
             return JNI_FALSE;
         }
 
-        std::string model_str;
-        std::string input_format_str;
-        if (!read_jstring(env, model_name, model_str) ||
-            !read_jstring(env, input_format, input_format_str)) {
+        auto model_str = read_jstring(env, model_name);
+        auto input_format_str = read_jstring(env, input_format);
+        if (!model_str || !input_format_str) {
             set_jni_last_error("Failed to read distributed task strings from Java");
             return JNI_FALSE;
         }
 
         std::string output_format_str = "jpg";
-        {
-            std::string raw_out_format;
-            if (read_jstring(env, output_format, raw_out_format)) {
-                output_format_str = normalize_output_format(raw_out_format);
-            }
+        if (auto raw_out_format = read_jstring(env, output_format)) {
+            output_format_str = normalize_output_format(*raw_out_format);
         }
         if (!is_supported_output_format(output_format_str)) {
             output_format_str = "jpg";
@@ -482,22 +460,26 @@ Java_io_upix_nativelib_NCNNEngine_nativeSendDistributedTask(
             avif_threads
         );
 
-        const bool sent = send_distributed_submit(
+        auto sent = send_distributed_submit(
             session_state->socket,
             *session_state->session,
-            model_str,
+            *model_str,
             tile_size,
             tile_overlap,
-            input_format_str,
+            *input_format_str,
             input_bytes.data(),
             input_bytes.size(),
             output_format_str,
             static_cast<int>(output_quality),
             encoder_opts,
             allow_chunked == JNI_TRUE);
-        return sent ? JNI_TRUE : JNI_FALSE;
+        if (!sent) {
+            set_jni_last_error(sent.error());
+            return JNI_FALSE;
+        }
+        return JNI_TRUE;
     } catch (const std::exception& exception) {
-        set_jni_last_error(std::string("nativeSendDistributedTask failed: ") + exception.what());
+        set_jni_last_error(std::format("nativeSendDistributedTask failed: {}", exception.what()));
         return JNI_FALSE;
     } catch (...) {
         set_jni_last_error("nativeSendDistributedTask failed: unknown native error");
@@ -549,8 +531,9 @@ Java_io_upix_nativelib_NCNNEngine_nativeReceiveDistributedResult(
         }
 
         auto result = receive_distributed_result(*session_state, progress_cb);
-        if (!result.has_value()) {
-            return nullptr;  // error already in the thread-local slot
+        if (!result) {
+            set_jni_last_error(result.error());
+            return nullptr;
         }
         jbyteArray encoded_array =
             env->NewByteArray(static_cast<jsize>(result->size()));
@@ -564,7 +547,7 @@ Java_io_upix_nativelib_NCNNEngine_nativeReceiveDistributedResult(
         set_jni_last_error("");
         return encoded_array;
     } catch (const std::exception& exception) {
-        set_jni_last_error(std::string("nativeReceiveDistributedResult failed: ") + exception.what());
+        set_jni_last_error(std::format("nativeReceiveDistributedResult failed: {}", exception.what()));
         return nullptr;
     } catch (...) {
         set_jni_last_error("nativeReceiveDistributedResult failed: unknown native error");

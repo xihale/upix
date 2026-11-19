@@ -7,9 +7,9 @@
 #include <cstdio>
 #include <ctime>
 #include <exception>
+#include <format>
 #include <limits>
 #include <new>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -44,7 +44,7 @@ Java_io_upix_nativelib_NCNNEngine_nativeInit(
         auto result = engine->initialize(preferred);
 
         if (!result.has_value()) {
-            set_jni_last_error("Failed to initialize engine: " + result.error().message);
+            set_jni_last_error(std::format("Failed to initialize engine: {}", result.error().message));
             LOGE("Failed to initialize engine: %s", result.error().message.c_str());
             return 0;
         }
@@ -58,7 +58,7 @@ Java_io_upix_nativelib_NCNNEngine_nativeInit(
         LOGI("Engine initialized with device type: %d", device_type);
         return reinterpret_cast<jlong>(engine.release());
     } catch (const std::exception& exception) {
-        set_jni_last_error(std::string("nativeInit failed: ") + exception.what());
+        set_jni_last_error(std::format("nativeInit failed: {}", exception.what()));
         return 0;
     } catch (...) {
         set_jni_last_error("nativeInit failed: unknown native error");
@@ -81,24 +81,24 @@ Java_io_upix_nativelib_NCNNEngine_nativeLoadModel(
         }
 
         auto* engine = reinterpret_cast<Engine*>(engine_ptr);
-        std::string base_path;
-        if (!read_jstring(env, model_path, base_path)) {
+        auto base_path = read_jstring(env, model_path);
+        if (!base_path) {
             set_jni_last_error("Failed to read model path string from Java");
             return JNI_FALSE;
         }
 
-        std::string param_path = base_path + ".param";
-        std::string bin_path = base_path + ".bin";
+        std::string param_path = std::format("{}.param", *base_path);
+        std::string bin_path = std::format("{}.bin", *base_path);
 
-        LOGI("Loading model: %s", base_path.c_str());
+        LOGI("Loading model: %s", base_path->c_str());
 
         auto result = engine->load_model(param_path, bin_path);
 
         if (!result.has_value()) {
-            std::ostringstream stream;
-            stream << "nativeLoadModel failed code=" << result.error().code
-                   << " message=" << result.error().message;
-            const std::string error_message = stream.str();
+            const std::string error_message = std::format(
+                "nativeLoadModel failed code={} message={}",
+                result.error().code,
+                result.error().message);
             set_jni_last_error(error_message);
             LOGE("%s", error_message.c_str());
             return JNI_FALSE;
@@ -107,7 +107,7 @@ Java_io_upix_nativelib_NCNNEngine_nativeLoadModel(
         set_jni_last_error("");
         return JNI_TRUE;
     } catch (const std::exception& exception) {
-        set_jni_last_error(std::string("nativeLoadModel failed: ") + exception.what());
+        set_jni_last_error(std::format("nativeLoadModel failed: {}", exception.what()));
         return JNI_FALSE;
     } catch (...) {
         set_jni_last_error("nativeLoadModel failed: unknown native error");
@@ -125,7 +125,7 @@ Java_io_upix_nativelib_NCNNEngine_nativeGetLastError(
         const std::string last_error = get_jni_last_error();
         return env->NewStringUTF(last_error.c_str());
     } catch (const std::exception& exception) {
-        set_jni_last_error(std::string("nativeGetLastError failed: ") + exception.what());
+        set_jni_last_error(std::format("nativeGetLastError failed: {}", exception.what()));
     } catch (...) {
         set_jni_last_error("nativeGetLastError failed: unknown native error");
     }
@@ -153,11 +153,11 @@ Java_io_upix_nativelib_NCNNEngine_nativeProbeSrMarker(
                                        static_cast<size_t>(size));
         env->ReleaseByteArrayElements(encoded_image, bytes, JNI_ABORT);
         if (!marker.has_value()) return nullptr;
-        return env->NewStringUTF(
-            (marker->model + "|" + std::to_string(marker->scale) + "|" +
-             std::to_string(marker->ts)).c_str());
+        const std::string formatted = std::format(
+            "{}|{}|{}", marker->model, marker->scale, marker->ts);
+        return env->NewStringUTF(formatted.c_str());
     } catch (const std::exception& exception) {
-        set_jni_last_error(std::string("nativeProbeSrMarker failed: ") + exception.what());
+        set_jni_last_error(std::format("nativeProbeSrMarker failed: {}", exception.what()));
         return nullptr;
     } catch (...) {
         set_jni_last_error("nativeProbeSrMarker failed: unknown native error");
@@ -245,8 +245,8 @@ Java_io_upix_nativelib_NCNNEngine_nativeDecodeImage(
             set_jni_last_error("nativeDecodeImage: invalid arguments");
             return nullptr;
         }
-        std::string format_name;
-        if (!read_jstring(env, format, format_name) || format_name.empty()) {
+        auto format_name = read_jstring(env, format);
+        if (!format_name || format_name->empty()) {
             set_jni_last_error("nativeDecodeImage: missing input format");
             return nullptr;
         }
@@ -259,9 +259,9 @@ Java_io_upix_nativelib_NCNNEngine_nativeDecodeImage(
         env->GetByteArrayRegion(
             encoded, 0, size, reinterpret_cast<jbyte*>(buffer.data()));
 
-        auto image_result = Image::load_from_memory(format_name, buffer);
+        auto image_result = Image::load_from_memory(*format_name, buffer);
         if (!image_result) {
-            set_jni_last_error("nativeDecodeImage: " + image_result.error().message);
+            set_jni_last_error(std::format("nativeDecodeImage: {}", image_result.error().message));
             return nullptr;
         }
         Image& image = image_result.value();
@@ -272,7 +272,7 @@ Java_io_upix_nativelib_NCNNEngine_nativeDecodeImage(
         // WebP EXIF are only readable by the Kotlin ExifInterface, so their code
         // arrives as a parameter. AVIF keeps its libavif irot/imir semantics.
         int orientation = 1;
-        if (format_name == "jpg" || format_name == "jpeg") {
+        if (*format_name == "jpg" || *format_name == "jpeg") {
             orientation =
                 exif::parse_jpeg_exif_orientation(buffer.data(), buffer.size());
         } else if (exif_orientation >= 2 && exif_orientation <= 8) {
@@ -287,7 +287,7 @@ Java_io_upix_nativelib_NCNNEngine_nativeDecodeImage(
             auto converted = convert_image_channels(image, 3);
             if (!converted) {
                 set_jni_last_error(
-                    "nativeDecodeImage: " + converted.error().message);
+                    std::format("nativeDecodeImage: {}", converted.error().message));
                 return nullptr;
             }
             image = std::move(converted.value());
@@ -315,7 +315,7 @@ Java_io_upix_nativelib_NCNNEngine_nativeDecodeImage(
             reinterpret_cast<const jbyte*>(image.data()));
         return pixels;
     } catch (const std::exception& e) {
-        set_jni_last_error(std::string("nativeDecodeImage failed: ") + e.what());
+        set_jni_last_error(std::format("nativeDecodeImage failed: {}", e.what()));
         return nullptr;
     } catch (...) {
         set_jni_last_error("nativeDecodeImage failed: unknown native error");
@@ -354,17 +354,15 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
     ProcessingConfig output_config;
     output_config.output_quality = std::clamp(static_cast<int>(output_quality), 1, 100);
     output_config.output_format = "png";
-    {
-        std::string fmt;
-        if (read_jstring(env, output_format, fmt)) {
-            output_config.output_format = normalize_output_format(fmt);
-        }
+    if (auto fmt = read_jstring(env, output_format)) {
+        output_config.output_format = normalize_output_format(*fmt);
     }
     if (output_config.output_format.empty()) {
         output_config.output_format = "png";
     }
     if (!is_supported_output_format(output_config.output_format)) {
-        const std::string message = "Unsupported output format: " + output_config.output_format;
+        const std::string message = std::format(
+            "Unsupported output format: {}", output_config.output_format);
         LOGE("%s", message.c_str());
         set_jni_last_error(message);
         return nullptr;
@@ -446,8 +444,8 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
         input_data = nullptr;
 
         if (!result.has_value()) {
-            const std::string message =
-                "Engine processing failed: " + result.error().message;
+            const std::string message = std::format(
+                "Engine processing failed: {}", result.error().message);
             LOGE("%s", message.c_str());
             set_jni_last_error(message);
             return nullptr;
@@ -474,8 +472,8 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
             encoder_opts
         );
         if (!encoded_result.has_value()) {
-            const std::string message =
-                "Failed to encode output image: " + encoded_result.error().message;
+            const std::string message = std::format(
+                "Failed to encode output image: {}", encoded_result.error().message);
             LOGE("%s", message.c_str());
             set_jni_last_error(message);
             return nullptr;
@@ -508,20 +506,16 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
             output_height,
             channels
         );
-        set_jni_last_error(
-            "Out of memory during native processing buffers: input=" +
-            std::to_string(width) + "x" + std::to_string(height) + "x" +
-            std::to_string(channels) + " output=" +
-            std::to_string(output_width) + "x" + std::to_string(output_height) + "x" +
-            std::to_string(channels)
-        );
+        set_jni_last_error(std::format(
+            "Out of memory during native processing buffers: input={}x{}x{} output={}x{}x{}",
+            width, height, channels, output_width, output_height, channels));
         return nullptr;
     } catch (const std::exception& exception) {
         if (input_data != nullptr) {
             env->ReleaseByteArrayElements(input_image, input_data, JNI_ABORT);
         }
         LOGE("Unexpected native processing exception: %s", exception.what());
-        set_jni_last_error(std::string("Unexpected native processing exception: ") + exception.what());
+        set_jni_last_error(std::format("Unexpected native processing exception: {}", exception.what()));
         return nullptr;
     } catch (...) {
         if (input_data != nullptr) {
@@ -547,7 +541,7 @@ Java_io_upix_nativelib_NCNNEngine_nativeGetScaleFactor(
         auto* engine = reinterpret_cast<Engine*>(engine_ptr);
         return engine->get_scale_factor();
     } catch (const std::exception& exception) {
-        set_jni_last_error(std::string("nativeGetScaleFactor failed: ") + exception.what());
+        set_jni_last_error(std::format("nativeGetScaleFactor failed: {}", exception.what()));
         return 0;
     } catch (...) {
         set_jni_last_error("nativeGetScaleFactor failed: unknown native error");
@@ -593,7 +587,7 @@ Java_io_upix_nativelib_NCNNEngine_nativeDebugBlobScan(
             channels
         );
     } catch (const std::exception& exception) {
-        report = std::string("nativeDebugBlobScan failed: ") + exception.what();
+        report = std::format("nativeDebugBlobScan failed: {}", exception.what());
     } catch (...) {
         report = "nativeDebugBlobScan failed: unknown native error";
     }
@@ -611,13 +605,13 @@ Java_io_upix_nativelib_NCNNEngine_nativeRedirectStderr(
     jstring path
 ) {
     (void)thiz;
-    std::string path_str;
-    if (!read_jstring(env, path, path_str)) {
+    auto path_str = read_jstring(env, path);
+    if (!path_str) {
         return JNI_FALSE;
     }
     fflush(stderr);
     fflush(stdout);
-    const int fd = open(path_str.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int fd = open(path_str->c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
         dup2(fd, STDOUT_FILENO);
         dup2(fd, STDERR_FILENO);
@@ -641,7 +635,7 @@ Java_io_upix_nativelib_NCNNEngine_nativeRelease(
         delete engine;
         LOGI("Engine released");
     } catch (const std::exception& exception) {
-        set_jni_last_error(std::string("nativeRelease failed: ") + exception.what());
+        set_jni_last_error(std::format("nativeRelease failed: {}", exception.what()));
     } catch (...) {
         set_jni_last_error("nativeRelease failed: unknown native error");
     }
