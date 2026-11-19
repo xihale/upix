@@ -72,6 +72,8 @@ void createOffscreenTarget(OffscreenTarget* ot, uint32_t w, uint32_t h);
 void destroyOffscreenTarget(OffscreenTarget* ot);
 void offscreenFrameRender(OffscreenTarget* ot, ImDrawData* drawData);
 bool captureOffscreenToPng(OffscreenTarget* ot, const std::string& outPath);
+bool captureDrawDataToTexture(ImDrawData* drawData, uint32_t w, uint32_t h, VkFormat format,
+                              VkClearValue clearValue, upix::views::VulkanTexture& outTex);
 
 // vk_texture.cpp
 void destroyVulkanTextureImmediate(upix::views::VulkanTexture& tex);
@@ -80,9 +82,9 @@ void queueDestroyVulkanTexture(upix::views::VulkanTexture& tex);
 void ensureStageTextures(upix::views::UiViewState& ui, const upix::gui::Snapshot& snap);
 
 // audit_runner.cpp
-bool runAuditMotion(ImGui_ImplVulkanH_Window* wd, OffscreenTarget* ot,
+bool runAuditMotion(ImGui_ImplVulkanH_Window* wd, OffscreenTarget* ot, SDL_Window* window,
                     upix::gui::AppState& app, upix::views::UiViewState& ui,
-                    std::optional<bool> themeOverride);
+                    std::optional<bool> themeOverride, float offscreenScale = 1.0f);
 
 // window_assets.cpp
 void loadUiFonts(ImGuiIO& io, upix::views::UiViewState& ui);
@@ -90,5 +92,10 @@ void releaseUiFontPages(const upix::views::UiViewState& ui);
 void unmapUiFonts(upix::views::UiViewState& ui);
 SDL_Surface* createUpixWindowIcon();
 SDL_HitTestResult SDLCALL windowHitTestCallback(SDL_Window* win, const SDL_Point* area, void* data);
+void getWindowPixelScale(SDL_Window* window, int& outWinW, int& outWinH,
+                         int& outFbW, int& outFbH, float& outScaleX, float& outScaleY);
+void installSdlImeScaleWrapper(SDL_Window* window);
+void syncImGuiStyleScale(float dpiScale);
+void beginSdlPhysicalFrame(SDL_Window* window, bool scanAllQueuedEvents = true);
 
 } // namespace upix::app

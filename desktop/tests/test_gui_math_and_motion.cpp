@@ -25,26 +25,27 @@ int main() {
 
     // 1. Geist Light & Dark tokens sanity
     geist::mode() = geist::Mode::Dark;
-    CHECK(geist::tokens().bg == hex(0x000000));
-    CHECK(geist::tokens().wellBg == hex(0x000000));
-    CHECK(geist::tokens().lowest == hex(0x000000));
-    CHECK(geist::tokens().panelBg == hex(0x0A0A0A));
-    CHECK(geist::tokens().surface == hex(0x111111));
-    CHECK(geist::tokens().popupBg == hex(0x111111));
-    CHECK(geist::tokens().recessed == hex(0x141414));
-    CHECK(geist::tokens().outline == hex(0x1F1F1F));
-    CHECK(geist::tokens().outlineStrong == hex(0x333333));
-    CHECK(geist::tokens().ctaDisabledBg == hex(0x141414));
-    CHECK(geist::tokens().ctaDisabledFg == hex(0x666666));
-    CHECK(geist::tokens().segTrack == hex(0x000000));
-    CHECK(geist::tokens().segThumb == hex(0x1F1F1F));
-    CHECK(geist::tokens().segBorder == hex(0x242424));
+    CHECK(geist::tokens().bg == hex(0x09090B));
+    CHECK(geist::tokens().wellBg == hex(0x060608));
+    CHECK(geist::tokens().lowest == hex(0x060608));
+    CHECK(geist::tokens().panelBg == hex(0x111114));
+    CHECK(geist::tokens().surface == hex(0x111114));
+    CHECK(geist::tokens().popupBg == hex(0x18181C));
+    CHECK(geist::tokens().recessed == hex(0x15151A));
+    CHECK(geist::tokens().outline == hex(0x232329));
+    CHECK(geist::tokens().outlineStrong == hex(0x34343D));
+    CHECK(geist::tokens().ctaDisabledBg == hex(0x18181C));
+    CHECK(geist::tokens().ctaDisabledFg == hex(0x63636E));
+    CHECK(geist::tokens().segTrack == hex(0x0C0C0F));
+    CHECK(geist::tokens().segThumb == hex(0x222228));
+    CHECK(geist::tokens().segBorder == hex(0x25252C));
     CHECK(geist::tokens().segFg == hex(0xFFFFFF));
-    CHECK(geist::tokens().segFgMuted == hex(0x888888));
+    CHECK(geist::tokens().segFgMuted == hex(0x8E8E98));
     CHECK(geist::tokens().segThumbRim == rgba(255, 255, 255, 31));
-    CHECK(geist::tokens().dropzoneBg == hex(0x070707));
-    CHECK(geist::tokens().dropzoneBorder == hex(0x262626));
-    CHECK(geist::tokens().switchKnobOff == hex(0xD4D4D4));
+    CHECK(geist::tokens().dropzoneBg == hex(0x0E0E12));
+    CHECK(geist::tokens().dropzoneBorder == hex(0x2A2A32));
+    CHECK(geist::tokens().switchKnobOff == hex(0xD4D4D8));
+    CHECK(geist::tokens().pick == hex(0xD4A04A));
     CHECK(geist::tokens().tagBg == hex(0x1F1F1F));
     CHECK(geist::tokens().accent == hex(0x3291FF));
     CHECK(geist::tokens().regMark == hex(0x404040));
@@ -81,6 +82,7 @@ int main() {
     CHECK(geist::tokens().dangerBgHover == rgba(238, 0, 0, 31));
     CHECK(geist::tokens().dangerBgPress == rgba(238, 0, 0, 46));
     CHECK(geist::tokens().accent == hex(0x0070F3));
+    CHECK(geist::tokens().pick == hex(0xA16207));
     CHECK(geist::tokens().veilAlpha == 0.82f);
     CHECK(geist::tokens().scrimAlpha == 0.48f);
     CHECK(geist::tokens().curtainHaloAlpha == 0.72f);
@@ -100,12 +102,22 @@ int main() {
     static_assert(ctl::geom::TOGGLE_KNOB == 14.0f && ctl::geom::TOGGLE_TRAVEL == 14.0f);
     static_assert(ctl::geom::SLIDER_TRACK == 4.0f && ctl::geom::SLIDER_KNOB == 14.0f);
 
-    // 2. Wayland DPI physical-pixel snapping
+    // 2. Physical-pixel grid snapping & dp() scaling helpers (Best Practice A)
     currentDpiScale() = 1.25f;
-    CHECK(std::fabs(hairlinePx() - 0.8f) < 1e-4f);
-    CHECK(std::fabs(snapPx(10.3f) * 1.25f - std::round(10.3f * 1.25f)) < 1e-4f);
+    CHECK(std::fabs(hairlinePx() - 1.0f) < 1e-5f);
+    CHECK(std::fabs(snapPx(10.3f) - 10.0f) < 1e-5f);
+    CHECK(std::fabs(snapPx(10.6f) - 11.0f) < 1e-5f);
+    CHECK(std::fabs(dp(10.0f) - 12.5f) < 1e-5f);
+    CHECK(std::fabs(dpI(10.0f) - 13.0f) < 1e-5f);
+    CHECK(std::fabs(dpI(12.0f) - 15.0f) < 1e-5f);
+    currentDpiScale() = 1.5f;
+    CHECK(std::fabs(hairlinePx() - 1.0f) < 1e-5f);
+    CHECK(std::fabs(dp(10.0f) - 15.0f) < 1e-5f);
+    CHECK(std::fabs(dp(15.0f) - 22.5f) < 1e-5f);
+    CHECK(std::fabs(dpI(15.0f) - 23.0f) < 1e-5f);
     currentDpiScale() = 1.0f;
     CHECK(std::fabs(hairlinePx() - 1.0f) < 1e-5f);
+    CHECK(std::fabs(dp(10.0f) - 10.0f) < 1e-5f);
 
     // 3. Magnetic 5-tick quality slider math (0/25/50/75/100% within 2.2%)
     CHECK(ctl::quantizeSliderValue(0.015f, 1, 100) == 1);
@@ -368,27 +380,29 @@ int main() {
         }
     }
 
-    // 7i. DPI snapping at 1.25x & 1.5x (exact physical grid alignment, seamless adjacent edges)
-    {
-        currentDpiScale() = 1.25f;
+    // 7i. Physical-pixel snapping at 1.25x & 1.5x (integer physical grid alignment, seamless adjacent edges)
+    for (float scale : {1.25f, 1.5f}) {
+        currentDpiScale() = scale;
+        const float w = dp(100.0f);
+        const float h = dp(20.0f);
         flex::Layout fx(fxCtx);
         auto r = fx.row({.gap = 0.0f});
-        auto c0 = r.slot(flex::Grow(1.0f), flex::Fixed(20.0f));
-        auto c1 = r.slot(flex::Grow(1.0f), flex::Fixed(20.0f));
-        auto c2 = r.slot(flex::Grow(1.0f), flex::Fixed(20.0f));
-        fx.solve(flex::Rect{0.0f, 0.0f, 100.0f, 20.0f}, true);
+        auto c0 = r.slot(flex::Grow(1.0f), flex::Fixed(h));
+        auto c1 = r.slot(flex::Grow(1.0f), flex::Fixed(h));
+        auto c2 = r.slot(flex::Grow(1.0f), flex::Fixed(h));
+        fx.solve(flex::Rect{0.0f, 0.0f, w, h}, true);
         const flex::Rect r0 = fx.rect(c0);
         const flex::Rect r1 = fx.rect(c1);
         const flex::Rect r2 = fx.rect(c2);
-        auto onGrid125 = [&](float v) { return near(v * 1.25f, std::round(v * 1.25f), 1e-4f); };
-        CHECK(onGrid125(r0.x) && onGrid125(r0.right()));
-        CHECK(onGrid125(r1.x) && onGrid125(r1.right()));
-        CHECK(onGrid125(r2.x) && onGrid125(r2.right()));
+        auto onPhysGrid = [&](float v) { return near(v, std::round(v), 1e-4f); };
+        CHECK(onPhysGrid(r0.x) && onPhysGrid(r0.right()));
+        CHECK(onPhysGrid(r1.x) && onPhysGrid(r1.right()));
+        CHECK(onPhysGrid(r2.x) && onPhysGrid(r2.right()));
         CHECK(near(r0.right(), r1.x, 1e-5f));
         CHECK(near(r1.right(), r2.x, 1e-5f));
-        CHECK(near(r2.right(), 100.0f, 1e-5f));
-        currentDpiScale() = 1.0f;
+        CHECK(near(r2.right(), w, 1e-5f));
     }
+    currentDpiScale() = 1.0f;
 
     // 8. UTF-8 non-ASCII detection for eyebrowHeader CJK vs ASCII typography
     CHECK(hasNonAsciiUtf8("模型"));

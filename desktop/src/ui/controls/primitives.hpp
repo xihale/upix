@@ -17,11 +17,12 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 namespace upix::ui {
 
 inline void drawBox(ImDrawList* dl, ImVec2 p0, ImVec2 p1, ImU32 fill, ImU32 border,
-                    float radius = 8.0f, ImDrawFlags flags = 0) {
+                    float radius = dp(8.0f), ImDrawFlags flags = 0) {
     if (!dl) return;
     p0 = snapPt(p0);
     p1 = snapPt(p1);
@@ -90,13 +91,14 @@ inline float textOpticalMidOffset(ImFont* font, float size, const char* text) {
     if (!font || size <= 0.0f || !font->IsLoaded()) return size * 0.5f;
     ImFontBaked* baked = font->GetFontBaked(size);
     if (!baked) return size * 0.5f;
+    const float scale = (baked->Size > 0.0f) ? (size / baked->Size) : 1.0f;
 
     auto glyphBox = [&](unsigned int cp, float& minY, float& maxY) -> bool {
         const ImFontGlyph* g = baked->FindGlyphNoFallback(static_cast<ImWchar>(cp));
         if (!g) g = baked->FindGlyph(static_cast<ImWchar>(cp));
         if (!g || !g->Visible || g->Y1 <= g->Y0) return false;
-        minY = std::min(minY, g->Y0);
-        maxY = std::max(maxY, g->Y1);
+        minY = std::min(minY, g->Y0 * scale);
+        maxY = std::max(maxY, g->Y1 * scale);
         return true;
     };
 
@@ -140,15 +142,35 @@ inline float drawTextPosYCentered(ImFont* font, float size, float rectMinY, floa
     return snapPx((rectMinY + rectMaxY) * 0.5f - textOpticalMidOffset(font, size, text));
 }
 
+namespace detail {
+inline void drawTrackedText(ImDrawList* dl, ImFont* font, float size, ImVec2 pos,
+                            ImU32 col, const char* text, float trackingPx) {
+    if (!dl || !font || size <= 0.0f || !text || !text[0] || (col & IM_COL32_A_MASK) == 0) return;
+    if (std::fabs(trackingPx) < 0.01f) {
+        dl->AddText(font, size, snapPt(pos), col, text);
+        return;
+    }
+    float x = snapPx(pos.x);
+    const float y = snapPx(pos.y);
+    const char* p = text;
+    while (*p) {
+        const char* prev = p;
+        (void)decodeUtf8(p);
+        dl->AddText(font, size, snapPt(x, y), col, prev, p);
+        x += font->CalcTextSizeA(size, FLT_MAX, 0.0f, prev, p).x + trackingPx;
+    }
+}
+} // namespace detail
+
 inline void drawText(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 col, const char* text) {
-    if (!dl || !font || !text) return;
+    if (!dl || !font || size <= 0.0f || !text || !text[0]) return;
     dl->AddText(font, size, snapPt(pos), col, text);
 }
 
 inline void drawTextCenteredY(ImDrawList* dl, ImFont* font, float size,
                               float x, float rectMinY, float rectMaxY, ImU32 col, const char* text) {
     if (!dl || !font || !text) return;
-    dl->AddText(font, size, ImVec2(snapPx(x), drawTextPosYCentered(font, size, rectMinY, rectMaxY, text)), col, text);
+    drawText(dl, font, size, ImVec2(snapPx(x), drawTextPosYCentered(font, size, rectMinY, rectMaxY, text)), col, text);
 }
 
 inline void drawTextCentered(ImDrawList* dl, ImFont* font, float size,
@@ -157,14 +179,14 @@ inline void drawTextCentered(ImDrawList* dl, ImFont* font, float size,
     const ImVec2 sz = calcText(font, size, text);
     const ImVec2 pos(snapPx(rectMin.x + (rectMax.x - rectMin.x - sz.x) * 0.5f),
                      drawTextPosYCentered(font, size, rectMin.y, rectMax.y, text));
-    dl->AddText(font, size, pos, col, text);
+    drawText(dl, font, size, pos, col, text);
 }
 
 // Clip text gracefully with "..." when width exceeds `maxWidth`.
 inline std::string fitTextEllipsis(ImFont* font, float size, const char* text, float maxWidth) {
     if (!text || !text[0]) return {};
     std::string s(text);
-    if (!font || maxWidth <= 8.0f) return s;
+    if (!font || maxWidth <= dp(8.0f)) return s;
     if (calcText(font, size, s.c_str()).x <= maxWidth) return s;
     const float dotsW = calcText(font, size, "...").x;
     if (dotsW >= maxWidth) return "...";
@@ -202,6 +224,10 @@ inline void drawIconLabelCentered(ImDrawList* dl, ImVec2 q0, ImVec2 q1, ImFont* 
     if (!hasIcon && !hasLabel) return;
 
     const ImVec2 ts = hasLabel ? calcText(font, fontSize, safeLabel) : ImVec2(0.0f, 0.0f);
+    const float availW = std::max(0.0f, q1.x - q0.x);
+    const float needW = (hasIcon ? iconSize + (hasLabel ? gap : 0.0f) : 0.0f) + ts.x;
+    const bool fitsFull = hasLabel && (availW + 0.5f >= needW);
+
     static flex::Context ctx;
     flex::Layout fx(ctx);
     auto row = fx.row({
@@ -211,16 +237,20 @@ inline void drawIconLabelCentered(ImDrawList* dl, ImVec2 q0, ImVec2 q1, ImFont* 
     });
     const flex::Slot iconSlot = row.slot(flex::Fixed(iconSize), flex::Fixed(iconSize),
                                          flex::AlignSelf::Center, {}, hasIcon);
-    const flex::Slot textSlot = row.slot(flex::Shrink(std::ceil(ts.x), 1.0f).min(0.0f), flex::Fixed(ts.y),
+    const flex::Slot textSlot = row.slot(flex::Shrink(ts.x, 1.0f).min(0.0f), flex::Fixed(ts.y),
                                          flex::AlignSelf::Center, {}, hasLabel);
-    fx.solve(flex::Rect{q0.x, q0.y, std::max(0.0f, q1.x - q0.x), std::max(0.0f, q1.y - q0.y)});
+    fx.solve(flex::Rect{q0.x, q0.y, availW, std::max(0.0f, q1.y - q0.y)}, false);
 
     if (fx.isVisible(iconSlot)) {
         drawIcon(dl, icon, fx.rect(iconSlot).center(), iconSize, col);
     }
     if (fx.isVisible(textSlot)) {
         const flex::Rect tr = fx.rect(textSlot);
-        ellipsisTextCentered(dl, font, fontSize, tr.x, q0.y, q1.y, tr.w, col, safeLabel);
+        if (fitsFull) {
+            drawTextCenteredY(dl, font, fontSize, tr.x, q0.y, q1.y, col, safeLabel);
+        } else {
+            ellipsisTextCentered(dl, font, fontSize, tr.x, q0.y, q1.y, tr.w, col, safeLabel);
+        }
     }
 }
 
@@ -337,7 +367,7 @@ inline ImGuiID salt(ImGuiID id, int n) {
 }
 
 inline void focusRing(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius, bool focused,
-                      float offset = 0.0f, float thickness = 2.0f) {
+                      float offset = 0.0f, float thickness = dp(2.0f)) {
     (void)dl;
     (void)p0;
     (void)p1;
@@ -353,12 +383,14 @@ inline void inputFocusHalo(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius,
     const auto& t = geist::tokens();
     p0 = snapPt(p0);
     p1 = snapPt(p1);
+    const float outPad = dp(1.5f);
+    const float borderTh = std::max(hairlinePx(), dp(1.5f));
     if (invalid) {
-        dl->AddRect(ImVec2(p0.x - 1.5f, p0.y - 1.5f), ImVec2(p1.x + 1.5f, p1.y + 1.5f),
-                    t.errorSoft, radius + 1.5f, 0, 3.0f);
-        dl->AddRect(p0, p1, t.error, radius, 0, std::max(hairlinePx(), 1.5f));
+        dl->AddRect(ImVec2(p0.x - outPad, p0.y - outPad), ImVec2(p1.x + outPad, p1.y + outPad),
+                    t.errorSoft, radius + outPad, 0, dp(3.0f));
+        dl->AddRect(p0, p1, t.error, radius, 0, borderTh);
     } else {
-        dl->AddRect(p0, p1, t.outlineStrong, radius, 0, std::max(hairlinePx(), 1.5f));
+        dl->AddRect(p0, p1, t.outlineStrong, radius, 0, borderTh);
     }
 }
 
@@ -440,23 +472,7 @@ inline void asciiUpperCopy(const char* src, char* dst, size_t cap) {
     dst[i] = '\0';
 }
 
-inline void drawTrackedText(ImDrawList* dl, ImFont* font, float size, ImVec2 pos,
-                            ImU32 col, const char* text, float trackingPx) {
-    if (!dl || !font || !text || !text[0]) return;
-    if (std::fabs(trackingPx) < 0.01f) {
-        drawText(dl, font, size, pos, col, text);
-        return;
-    }
-    float x = snapPx(pos.x);
-    const float y = snapPx(pos.y);
-    const char* p = text;
-    while (*p) {
-        const char* n = nextUtf8(p);
-        dl->AddText(font, size, snapPt(x, y), col, p, n);
-        x += font->CalcTextSizeA(size, FLT_MAX, 0.0f, p, n).x + trackingPx;
-        p = n;
-    }
-}
+using upix::ui::detail::drawTrackedText;
 
 } // namespace detail
 
@@ -543,7 +559,7 @@ inline float progressSpring(ImGuiID id, float fraction01, float width) {
 }
 
 // Continuous "working" arc — not an entrance. `turnsPerSec` ~ 0.8.
-inline void busyArc(ImDrawList* dl, ImVec2 center, float radius, ImU32 col, float stroke = 1.8f) {
+inline void busyArc(ImDrawList* dl, ImVec2 center, float radius, ImU32 col, float stroke = dp(1.8f)) {
     if (!dl) return;
     if (!motion::reduceMotion() && ImGui::GetCurrentContext()) motion::markMotionActive();
     const float a0 = static_cast<float>(ImGui::GetTime()) * 5.0f;
@@ -566,26 +582,99 @@ inline ImU32 sceneDotColor(const char* scene) {
     return t.sceneGeneral;
 }
 
-// Localize canonical scene strings ("动漫", "照片", "修复", "通用"/"综合"/"").
-// Writes into `out` (NUL-terminated, cap includes NUL).
-inline const char* sceneLabel(const char* scene, char* out, int cap) {
-    const char* mapped = nullptr;
-    if (!scene || !scene[0] || std::strcmp(scene, "通用") == 0 ||
-        std::strcmp(scene, "综合") == 0 || std::strcmp(scene, "General") == 0) {
-        mapped = upix::i18n::tr(upix::i18n::Key::SceneGeneral);
-    } else if (std::strcmp(scene, "动漫") == 0 || std::strcmp(scene, "Anime") == 0) {
-        mapped = upix::i18n::tr(upix::i18n::Key::SceneAnime);
-    } else if (std::strcmp(scene, "照片") == 0 || std::strcmp(scene, "Photo") == 0) {
-        mapped = upix::i18n::tr(upix::i18n::Key::ScenePhoto);
-    } else if (std::strcmp(scene, "修复") == 0 || std::strcmp(scene, "Restore") == 0) {
-        mapped = upix::i18n::tr(upix::i18n::Key::SceneRestore);
-    } else if (std::strcmp(scene, "照片修复") == 0 || std::strcmp(scene, "Photo Restore") == 0) {
-        mapped = upix::i18n::tr(upix::i18n::Key::ScenePhotoRestore);
-    } else {
-        mapped = scene;
+// Localize canonical scene strings ("动漫", "照片", "修复", "视频", "游戏", "通用"/"综合"/"").
+// Multi-tag strings such as "照片,修复" split into separate localized tags.
+struct SceneTagList {
+    static constexpr int kMaxTags = 4;
+    const char* tags[kMaxTags] = {};
+    int count = 0;
+};
+
+namespace detail {
+
+inline const char* singleSceneLabel(std::string_view tag, char* scratch = nullptr, int cap = 0) {
+    if (tag.empty() || tag == "通用" || tag == "综合" || tag == "General" || tag == "general") {
+        return upix::i18n::tr(upix::i18n::Key::SceneGeneral);
     }
-    if (!out || cap < 2) return mapped;
-    std::snprintf(out, static_cast<size_t>(cap), "%s", mapped);
+    if (tag == "动漫" || tag == "Anime" || tag == "anime") {
+        return upix::i18n::tr(upix::i18n::Key::SceneAnime);
+    }
+    if (tag == "照片" || tag == "Photo" || tag == "photo") {
+        return upix::i18n::tr(upix::i18n::Key::ScenePhoto);
+    }
+    if (tag == "修复" || tag == "Restore" || tag == "restore") {
+        return upix::i18n::tr(upix::i18n::Key::SceneRestore);
+    }
+    if (tag == "视频" || tag == "Video" || tag == "video") {
+        return upix::i18n::tr(upix::i18n::Key::SceneVideo);
+    }
+    if (tag == "游戏" || tag == "Game" || tag == "game") {
+        return upix::i18n::tr(upix::i18n::Key::SceneGame);
+    }
+    if (scratch && cap > 1) {
+        const size_t n = std::min(tag.size(), static_cast<size_t>(cap - 1));
+        std::memcpy(scratch, tag.data(), n);
+        scratch[n] = '\0';
+        return scratch;
+    }
+    return nullptr;
+}
+
+} // namespace detail
+
+inline SceneTagList parseSceneTags(const char* scene, char* unknownScratch = nullptr, int scratchCap = 0) {
+    SceneTagList list{};
+    if (!scene || !scene[0]) {
+        list.tags[list.count++] = upix::i18n::tr(upix::i18n::Key::SceneGeneral);
+        return list;
+    }
+    std::string_view sv(scene);
+    size_t pos = 0;
+    int scratchOff = 0;
+    while (pos < sv.size() && list.count < SceneTagList::kMaxTags) {
+        size_t end = pos;
+        while (end < sv.size()) {
+            const unsigned char c = static_cast<unsigned char>(sv[end]);
+            if (c == ',' || c == '/' || c == '|') break;
+            if (end + 1 < sv.size() && c == 0xC2 && static_cast<unsigned char>(sv[end + 1]) == 0xB7) break; // UTF-8 '·'
+            ++end;
+        }
+        std::string_view token = sv.substr(pos, end - pos);
+        while (!token.empty() && token.front() == ' ') token.remove_prefix(1);
+        while (!token.empty() && token.back() == ' ') token.remove_suffix(1);
+        if (!token.empty()) {
+            char* dst = (unknownScratch && scratchCap - scratchOff > 1) ? (unknownScratch + scratchOff) : nullptr;
+            const int rem = dst ? (scratchCap - scratchOff) : 0;
+            if (const char* lbl = detail::singleSceneLabel(token, dst, rem)) {
+                list.tags[list.count++] = lbl;
+                if (lbl == dst) {
+                    scratchOff += static_cast<int>(std::strlen(lbl)) + 1;
+                }
+            }
+        }
+        if (end >= sv.size()) break;
+        const unsigned char sep = static_cast<unsigned char>(sv[end]);
+        pos = end + ((sep == 0xC2) ? 2 : 1);
+    }
+    if (list.count == 0) {
+        list.tags[list.count++] = upix::i18n::tr(upix::i18n::Key::SceneGeneral);
+    }
+    return list;
+}
+
+// Writes comma-joined localized scene tags into `out` (NUL-terminated, cap includes NUL).
+inline const char* sceneLabel(const char* scene, char* out, int cap) {
+    char scratch[64] = {};
+    const SceneTagList tags = parseSceneTags(scene, scratch, sizeof(scratch));
+    if (!out || cap < 2) return tags.tags[0];
+    int used = 0;
+    out[0] = '\0';
+    for (int i = 0; i < tags.count && used < cap - 1; ++i) {
+        const int n = std::snprintf(out + used, static_cast<size_t>(cap - used),
+                                    i == 0 ? "%s" : ", %s", tags.tags[i]);
+        if (n <= 0) break;
+        used += std::min(n, cap - 1 - used);
+    }
     return out;
 }
 

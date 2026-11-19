@@ -66,7 +66,8 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::ScenePhoto, "Photo", "照片"},
     {Key::SceneGeneral, "General", "综合"},
     {Key::SceneRestore, "Restore", "修复"},
-    {Key::ScenePhotoRestore, "Photo Restore", "照片修复"},
+    {Key::SceneVideo, "Video", "视频"},
+    {Key::SceneGame, "Game", "游戏"},
 
     // Settings
     {Key::SettingsSecEngine, "Inference Engine", "推理引擎"},

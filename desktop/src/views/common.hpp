@@ -98,12 +98,26 @@ struct UiViewState {
     bool showModelPicker = false;
     bool showIpPicker = false;
     bool requestOpenFiles = false;
+    TopbarHitRegion modelTriggerRect;
+    TopbarHitRegion modelPickerOriginRect;
+    bool modelPickerHasOrigin = false;
+    float modelPickerAnimT = 0.0f;
+    int prevRenderedTab = -1;
+    int tabTransitionDir = 0;
+    double tabTransitionStartSec = 0.0;
+    bool tabTransitionActive = false;
     std::string modelsSceneFilter = "all";
     char modelsSearch[128] = {};
     float zoom = 1.0f;
     ImVec2 pan{0.0f, 0.0f};
     bool fitMode = true;
     int requestDarkMode = -1; // -1 none, 0 light, 1 dark
+    ImVec2 themeOrigin{0.0f, 0.0f};
+    bool themeRevealActive = false;
+    double themeRevealStartSec = 0.0;
+    VulkanTexture themeRevealTex;
+    int themeRevealFbW = 0;
+    int themeRevealFbH = 0;
 
     bool showWindowControls = false;
     bool windowMaximized = false;
@@ -133,7 +147,8 @@ struct UiViewState {
     std::vector<MmapFontRegion> mappedFonts;
 };
 
-inline void drawCheckerboard(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float cellPx = 10.0f) {
+inline void drawCheckerboard(ImDrawList* dl, ImVec2 p0, ImVec2 p1,
+                             float cellPx = upix::ui::dp(10.0f)) {
     using namespace upix::ui;
     const auto& t = geist::tokens();
     p0 = snapPt(p0);
@@ -173,7 +188,7 @@ inline void drawStageArtwork(ImDrawList* dl, ImVec2 p0, ImVec2 p1, bool highRes,
 }
 
 inline void drawMiniThumb(ImDrawList* dl, ImVec2 p0, ImVec2 p1, const UiViewState& ui,
-                          float radius = 4.0f, size_t cropIdx = 0, const std::string& path = {}) {
+                          float radius = upix::ui::dp(4.0f), size_t cropIdx = 0, const std::string& path = {}) {
     using namespace upix::ui;
     p0 = snapPt(p0);
     p1 = snapPt(p1);

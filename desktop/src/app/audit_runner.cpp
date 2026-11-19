@@ -5,7 +5,6 @@
 #include "ui/motion.hpp"
 
 #include "imgui.h"
-#include "backends/imgui_impl_sdl3.h"
 #include "backends/imgui_impl_vulkan.h"
 
 #include <SDL3/SDL.h>
@@ -19,9 +18,9 @@
 
 namespace upix::app {
 
-bool runAuditMotion(ImGui_ImplVulkanH_Window* wd, OffscreenTarget* ot,
+bool runAuditMotion(ImGui_ImplVulkanH_Window* wd, OffscreenTarget* ot, SDL_Window* window,
                     upix::gui::AppState& app, upix::views::UiViewState& ui,
-                    std::optional<bool> themeOverride) {
+                    std::optional<bool> themeOverride, float offscreenScale) {
     using namespace upix::ui;
     using upix::views::kTopbarH;
     using upix::views::renderTopBar;
@@ -29,6 +28,22 @@ bool runAuditMotion(ImGui_ImplVulkanH_Window* wd, OffscreenTarget* ot,
     auto& ctx = vk();
     const char* states[] = {"empty", "default", "running", "done", "error", "models", "host", "pairing", "settings"};
     bool ok = true;
+
+    auto beginAuditFrame = [&]() {
+        if (ot) {
+            ImGuiIO& io = ImGui::GetIO();
+            io.DisplaySize = ImVec2(static_cast<float>(ot->width), static_cast<float>(ot->height));
+            io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+            io.DeltaTime = 1.0f / 60.0f;
+            currentDpiScale() = offscreenScale;
+            syncImGuiStyleScale(offscreenScale);
+            ImGui_ImplVulkan_NewFrame();
+        } else {
+            SDL_PumpEvents();
+            ImGui_ImplVulkan_NewFrame();
+            beginSdlPhysicalFrame(window);
+        }
+    };
 
     ImFont* medFont = ui.fontSansMedium ? ui.fontSansMedium : ui.fontSans;
     const char* kTabLabels[4] = {
@@ -43,16 +58,16 @@ bool runAuditMotion(ImGui_ImplVulkanH_Window* wd, OffscreenTarget* ot,
     auto ensureTabsMeasured = [&]() {
         if (tabsMeasured) return;
         tabsMeasured = true;
-        constexpr float kWordPx = std::max(18.0f, geist::type::BODY);
+        const float kWordPx = std::max(dp(18.0f), dp(geist::type::BODY));
         const float wordW = std::ceil(calcText(medFont, kWordPx, "Upix").x);
-        const float brandW = 18.0f + geist::space::SM + wordW;
-        const float sepX = snapPx(snapPx(geist::space::XL) + brandW + geist::space::XL);
-        const float tabsX = snapPx(sepX + hairlinePx() + geist::space::XL);
+        const float brandW = dp(18.0f) + dp(geist::space::SM) + wordW;
+        const float sepX = snapPx(snapPx(dp(geist::space::XL)) + brandW + dp(geist::space::XL));
+        const float tabsX = snapPx(sepX + hairlinePx() + dp(geist::space::XL));
         float curX = tabsX;
         for (int i = 0; i < 4; ++i) {
-            tabWs[i] = std::ceil(calcText(medFont, geist::type::BODY, kTabLabels[i]).x) + 8.0f;
+            tabWs[i] = std::ceil(calcText(medFont, dp(geist::type::BODY), kTabLabels[i]).x) + dp(8.0f);
             tabXs[i] = curX;
-            curX += tabWs[i] + geist::space::XL;
+            curX += tabWs[i] + dp(geist::space::XL);
         }
     };
 
@@ -69,16 +84,7 @@ bool runAuditMotion(ImGui_ImplVulkanH_Window* wd, OffscreenTarget* ot,
 
         float barX0 = 0.0f;
         for (int f = 0; f < 5; ++f) {
-            if (ot) {
-                ImGuiIO& io = ImGui::GetIO();
-                io.DisplaySize = ImVec2(static_cast<float>(ot->width), static_cast<float>(ot->height));
-                io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
-                io.DeltaTime = 1.0f / 60.0f;
-            } else {
-                SDL_PumpEvents();
-            }
-            ImGui_ImplVulkan_NewFrame();
-            if (!ot) ImGui_ImplSDL3_NewFrame();
+            beginAuditFrame();
             ImGui::NewFrame();
             ensureTabsMeasured();
             ImVec2 winSize = ImGui::GetIO().DisplaySize;
@@ -126,22 +132,14 @@ bool runAuditMotion(ImGui_ImplVulkanH_Window* wd, OffscreenTarget* ot,
         const int clickTargets[3] = {1, 3, 0};
         for (int targetTab : clickTargets) {
             const float clickX = tabXs[targetTab] + tabWs[targetTab] * 0.5f;
-            const float clickY = kTopbarH * 0.5f;
+            const float clickY = dp(kTopbarH) * 0.5f;
             for (int step = 0; step < 3; ++step) {
+                beginAuditFrame();
                 ImGuiIO& io = ImGui::GetIO();
-                if (ot) {
-                    io.DisplaySize = ImVec2(static_cast<float>(ot->width), static_cast<float>(ot->height));
-                    io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
-                    io.DeltaTime = 1.0f / 60.0f;
-                } else {
-                    SDL_PumpEvents();
-                }
                 io.AddMousePosEvent(clickX, clickY);
                 if (step == 0) io.AddMouseButtonEvent(0, true);
                 else if (step == 1) io.AddMouseButtonEvent(0, false);
 
-                ImGui_ImplVulkan_NewFrame();
-                if (!ot) ImGui_ImplSDL3_NewFrame();
                 ImGui::NewFrame();
                 ImVec2 winSize = ImGui::GetIO().DisplaySize;
                 ImGui::SetNextWindowPos(ImVec2(0, 0));

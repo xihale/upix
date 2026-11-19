@@ -540,4 +540,172 @@ bool captureOffscreenToPng(OffscreenTarget* ot, const std::string& outPath) {
                                ot->format, ot->width, ot->height, outPath);
 }
 
+bool captureDrawDataToTexture(ImDrawData* drawData, uint32_t w, uint32_t h, VkFormat format,
+                              VkClearValue clearValue, upix::views::VulkanTexture& outTex) {
+    if (!drawData || w == 0 || h == 0) return false;
+    auto& ctx = vk();
+    queueDestroyVulkanTexture(outTex);
+
+    upix::views::VulkanTexture tex;
+    VkImageCreateInfo imgInfo = {};
+    imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imgInfo.imageType = VK_IMAGE_TYPE_2D;
+    imgInfo.format = format;
+    imgInfo.extent = {w, h, 1};
+    imgInfo.mipLevels = 1;
+    imgInfo.arrayLayers = 1;
+    imgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imgInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    imgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(ctx.device, &imgInfo, ctx.allocator, &tex.image) != VK_SUCCESS) {
+        destroyVulkanTextureImmediate(tex);
+        return false;
+    }
+
+    VkMemoryRequirements memReq;
+    vkGetImageMemoryRequirements(ctx.device, tex.image, &memReq);
+    uint32_t memIdx = findMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (memIdx == UINT32_MAX) {
+        destroyVulkanTextureImmediate(tex);
+        return false;
+    }
+    VkMemoryAllocateInfo allocInfo = {};
+    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocInfo.allocationSize = memReq.size;
+    allocInfo.memoryTypeIndex = memIdx;
+    if (vkAllocateMemory(ctx.device, &allocInfo, ctx.allocator, &tex.memory) != VK_SUCCESS ||
+        vkBindImageMemory(ctx.device, tex.image, tex.memory, 0) != VK_SUCCESS) {
+        destroyVulkanTextureImmediate(tex);
+        return false;
+    }
+
+    VkImageViewCreateInfo viewInfo = {};
+    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    viewInfo.image = tex.image;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = format;
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(ctx.device, &viewInfo, ctx.allocator, &tex.view) != VK_SUCCESS) {
+        destroyVulkanTextureImmediate(tex);
+        return false;
+    }
+
+    VkSamplerCreateInfo sampInfo = {};
+    sampInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sampInfo.magFilter = VK_FILTER_LINEAR;
+    sampInfo.minFilter = VK_FILTER_LINEAR;
+    sampInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sampInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampInfo.maxAnisotropy = 1.0f;
+    if (vkCreateSampler(ctx.device, &sampInfo, ctx.allocator, &tex.sampler) != VK_SUCCESS) {
+        destroyVulkanTextureImmediate(tex);
+        return false;
+    }
+
+    VkAttachmentDescription attachment = {};
+    attachment.format = format;
+    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkAttachmentReference colorRef = {};
+    colorRef.attachment = 0;
+    colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkSubpassDescription subpass = {};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &colorRef;
+
+    VkSubpassDependency deps[2] = {};
+    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps[0].dstSubpass = 0;
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+    deps[1].srcSubpass = 0;
+    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+    VkRenderPassCreateInfo rpInfo = {};
+    rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpInfo.attachmentCount = 1;
+    rpInfo.pAttachments = &attachment;
+    rpInfo.subpassCount = 1;
+    rpInfo.pSubpasses = &subpass;
+    rpInfo.dependencyCount = 2;
+    rpInfo.pDependencies = deps;
+
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (vkCreateRenderPass(ctx.device, &rpInfo, ctx.allocator, &rp) != VK_SUCCESS) {
+        destroyVulkanTextureImmediate(tex);
+        return false;
+    }
+
+    VkFramebufferCreateInfo fbInfo = {};
+    fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbInfo.renderPass = rp;
+    fbInfo.attachmentCount = 1;
+    fbInfo.pAttachments = &tex.view;
+    fbInfo.width = w;
+    fbInfo.height = h;
+    fbInfo.layers = 1;
+
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (vkCreateFramebuffer(ctx.device, &fbInfo, ctx.allocator, &fb) != VK_SUCCESS) {
+        vkDestroyRenderPass(ctx.device, rp, ctx.allocator);
+        destroyVulkanTextureImmediate(tex);
+        return false;
+    }
+
+    checkVkResult(vkResetFences(ctx.device, 1, &ctx.uploadFence));
+    checkVkResult(vkResetCommandPool(ctx.device, ctx.uploadPool, 0));
+
+    VkCommandBufferBeginInfo beginInfo = {};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    checkVkResult(vkBeginCommandBuffer(ctx.uploadCmd, &beginInfo));
+
+    VkRenderPassBeginInfo rpBegin = {};
+    rpBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rpBegin.renderPass = rp;
+    rpBegin.framebuffer = fb;
+    rpBegin.renderArea.extent = {w, h};
+    rpBegin.clearValueCount = 1;
+    rpBegin.pClearValues = &clearValue;
+    vkCmdBeginRenderPass(ctx.uploadCmd, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
+
+    ImGui_ImplVulkan_RenderDrawData(drawData, ctx.uploadCmd);
+    vkCmdEndRenderPass(ctx.uploadCmd);
+    checkVkResult(vkEndCommandBuffer(ctx.uploadCmd));
+
+    VkSubmitInfo submit = {};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &ctx.uploadCmd;
+    checkVkResult(vkQueueSubmit(ctx.queue, 1, &submit, ctx.uploadFence));
+    checkVkResult(vkWaitForFences(ctx.device, 1, &ctx.uploadFence, VK_TRUE, UINT64_MAX));
+
+    vkDestroyFramebuffer(ctx.device, fb, ctx.allocator);
+    vkDestroyRenderPass(ctx.device, rp, ctx.allocator);
+
+    tex.desc = ImGui_ImplVulkan_AddTexture(tex.sampler, tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    tex.width = static_cast<int>(w);
+    tex.height = static_cast<int>(h);
+    outTex = tex;
+    return true;
+}
+
 } // namespace upix::app

@@ -24,16 +24,25 @@ inline ImU32 withAlpha(ImU32 col, float alpha) {
     return (col & ~IM_COL32_A_MASK) | (static_cast<ImU32>(a) << IM_COL32_A_SHIFT);
 }
 
-// Physical pixel grid snapping helper for Wayland fractional scaling (e.g. 1.25x, 1.5x)
+// Physical pixel coordinate space (Best Practice A: DisplayFramebufferScale = 1,1).
+// currentDpiScale() holds the active DPI scale factor (e.g. 1.0, 1.25, 1.5, 2.0)
+// used by dp()/dpI() to convert logical dp tokens into physical pixels.
 inline float& currentDpiScale() {
     static float s = 1.0f;
     return s;
 }
 
+inline float dp(float v) {
+    const float s = currentDpiScale();
+    return (s > 0.0f) ? (v * s) : v;
+}
+
+inline float dpI(float v) {
+    return std::round(dp(v));
+}
+
 inline float snapPx(float v) {
-    float s = currentDpiScale();
-    if (s <= 0.0f) return std::round(v);
-    return std::round(v * s) / s;
+    return std::round(v);
 }
 
 inline ImVec2 snapPt(float x, float y) {
@@ -44,10 +53,9 @@ inline ImVec2 snapPt(ImVec2 p) {
     return ImVec2(snapPx(p.x), snapPx(p.y));
 }
 
-// 1 physical pixel thickness in logical coordinates (prevents blurry 1.25x hairlines).
+// 1 physical pixel thickness in physical pixel coordinates.
 inline float hairlinePx() {
-    float s = currentDpiScale();
-    return (s > 0.0f) ? (1.0f / s) : 1.0f;
+    return 1.0f;
 }
 
 inline float easeOutExpo(float t) {
@@ -155,6 +163,7 @@ struct Tokens {
     ImU32 errorPress;     // alias of dangerBgPress
     ImU32 errorBadgeFg;
     ImU32 warning;        // star gold
+    ImU32 pick;           // curated top-pick bare text tint
     // scene dots (Geist accents, tiny circles only)
     ImU32 sceneAnime;
     ImU32 scenePhoto;
@@ -188,33 +197,33 @@ struct Tokens {
 
 inline const Tokens& tokens() {
     static const Tokens dark = {
-        /*bg*/              hex(0x000000),
-        /*panelBg*/         hex(0x0A0A0A),
-        /*recessed*/        hex(0x141414),
-        /*lowest*/          hex(0x000000),
-        /*surface*/         hex(0x111111),
-        /*container*/       hex(0x141414),
-        /*high*/            hex(0x1C1C1C),
-        /*highest*/         hex(0x242424),
-        /*btnGhostHover*/   hex(0x141414),
-        /*segTrack*/        hex(0x000000),
-        /*segThumb*/        hex(0x1F1F1F),
-        /*outline*/         hex(0x1F1F1F),
-        /*outlineStrong*/   hex(0x333333),
-        /*outlineInput*/    hex(0x333333),
-        /*ink*/             hex(0xEDEDED),
-        /*inkHover*/        hex(0xD4D4D4),
-        /*inkPress*/        hex(0xA3A3A3),
-        /*onInk*/           hex(0x000000),
-        /*body*/            hex(0xA1A1A1),
-        /*mute*/            hex(0x737373),
-        /*faint*/           hex(0x525252),
-        /*ctaDisabledBg*/   hex(0x141414),
-        /*ctaDisabledFg*/   hex(0x666666),
-        /*primary*/         hex(0xEDEDED),
-        /*primaryHover*/    hex(0xD4D4D4),
-        /*primaryPress*/    hex(0xA3A3A3),
-        /*onPrimary*/       hex(0x000000),
+        /*bg*/              hex(0x09090B),
+        /*panelBg*/         hex(0x111114),
+        /*recessed*/        hex(0x15151A),
+        /*lowest*/          hex(0x060608),
+        /*surface*/         hex(0x111114),
+        /*container*/       hex(0x15151A),
+        /*high*/            hex(0x1C1C22),
+        /*highest*/         hex(0x24242C),
+        /*btnGhostHover*/   hex(0x15151A),
+        /*segTrack*/        hex(0x0C0C0F),
+        /*segThumb*/        hex(0x222228),
+        /*outline*/         hex(0x232329),
+        /*outlineStrong*/   hex(0x34343D),
+        /*outlineInput*/    hex(0x34343D),
+        /*ink*/             hex(0xEDEDEF),
+        /*inkHover*/        hex(0xD4D4D8),
+        /*inkPress*/        hex(0xA1A1AA),
+        /*onInk*/           hex(0x09090B),
+        /*body*/            hex(0xA1A1AA),
+        /*mute*/            hex(0x71717A),
+        /*faint*/           hex(0x52525B),
+        /*ctaDisabledBg*/   hex(0x18181C),
+        /*ctaDisabledFg*/   hex(0x63636E),
+        /*primary*/         hex(0xEDEDEF),
+        /*primaryHover*/    hex(0xD4D4D8),
+        /*primaryPress*/    hex(0xA1A1AA),
+        /*onPrimary*/       hex(0x09090B),
         /*accent*/          hex(0x3291FF),
         /*accentHover*/     hex(0x66B2FF),
         /*accentSoft*/      rgba(50, 145, 255, 51),
@@ -233,22 +242,23 @@ inline const Tokens& tokens() {
         /*errorPress*/      rgba(229, 72, 77, 82),
         /*errorBadgeFg*/    hex(0xFF6169),
         /*warning*/         hex(0xF5A623),
+        /*pick*/            hex(0xD4A04A),
         /*sceneAnime*/      hex(0xA579E8),
         /*scenePhoto*/      hex(0xF7B955),
         /*sceneGeneral*/    hex(0x3291FF),
         /*sceneRestore*/    hex(0xF06FA3),
         /*scrim*/           hex(0x000000),
-        /*popupBg*/         hex(0x111111),
-        /*wellBg*/          hex(0x000000),
+        /*popupBg*/         hex(0x18181C),
+        /*wellBg*/          hex(0x060608),
         /*qrPaper*/         hex(0xFFFFFF),
         /*qrInk*/           hex(0x171717),
-        /*segBorder*/       hex(0x242424),
+        /*segBorder*/       hex(0x25252C),
         /*segFg*/           hex(0xFFFFFF),
-        /*segFgMuted*/      hex(0x888888),
+        /*segFgMuted*/      hex(0x8E8E98),
         /*segThumbRim*/     rgba(255, 255, 255, 31),
-        /*dropzoneBg*/      hex(0x070707),
-        /*dropzoneBorder*/  hex(0x262626),
-        /*switchKnobOff*/   hex(0xD4D4D4),
+        /*dropzoneBg*/      hex(0x0E0E12),
+        /*dropzoneBorder*/  hex(0x2A2A32),
+        /*switchKnobOff*/   hex(0xD4D4D8),
         /*regMark*/         hex(0x404040),
         /*checkerA*/        hex(0x161618),
         /*checkerB*/        hex(0x1E1E21),
@@ -305,6 +315,7 @@ inline const Tokens& tokens() {
         /*errorPress*/      rgba(238, 0, 0, 46),
         /*errorBadgeFg*/    hex(0xEE0000),
         /*warning*/         hex(0xF5A623),
+        /*pick*/            hex(0xA16207),
         /*sceneAnime*/      hex(0x7928CA),
         /*scenePhoto*/      hex(0xF5A623),
         /*sceneGeneral*/    hex(0x0070F3),

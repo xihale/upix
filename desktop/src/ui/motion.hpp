@@ -5,6 +5,8 @@
 // overlays, and newly mounted controls start at their target on frame 1.
 #pragma once
 
+#include "ui/geist.hpp"
+
 #include "imgui.h"
 
 #include <algorithm>
@@ -17,9 +19,9 @@ namespace upix::ui {
 namespace motion {
 
 // Duration tokens (ms).
-inline constexpr float INSTANT = 120.0f;
-inline constexpr float FAST = 180.0f;
-inline constexpr float BASE = 240.0f;
+inline constexpr float INSTANT = 45.0f;
+inline constexpr float FAST = 110.0f;
+inline constexpr float BASE = 180.0f;
 inline constexpr float TOOLTIP_DELAY = 500.0f;
 
 // Damped-spring parameter pairs (stiffness / damping).
@@ -27,8 +29,8 @@ struct SpringParams {
     float stiffness;
     float damping;
 };
-inline constexpr SpringParams PRESS{520.0f, 34.0f}; // press rebound: crisp, no wobble
-inline constexpr SpringParams PLACE{320.0f, 30.0f}; // switch knob home
+inline constexpr SpringParams PRESS{1250.0f, 54.0f}; // press rebound: snappy, crisp, no wobble
+inline constexpr SpringParams PLACE{680.0f, 44.0f};  // switch knob home
 
 // Press scale tokens. Text controls 0.97; pure-icon controls 0.94.
 // The main CTA never scales — it sinks 1 whole pixel instead (§2.2).
@@ -322,6 +324,45 @@ inline ImU32 mix(ImU32 a, ImU32 b, float t) {
     ImVec4 r{ca.x + (cb.x - ca.x) * t, ca.y + (cb.y - ca.y) * t,
              ca.z + (cb.z - ca.z) * t, ca.w + (cb.w - ca.w) * t};
     return ImGui::ColorConvertFloat4ToU32(r);
+}
+
+// Interpolate a shared-element container box from `src` to `dst` (`t` in [0..~1.05]).
+inline void morphRect(ImVec2 srcP0, ImVec2 srcP1, ImVec2 dstP0, ImVec2 dstP1,
+                      float t, ImVec2& outP0, ImVec2& outP1) {
+    if (reduceMotion()) {
+        outP0 = dstP0;
+        outP1 = dstP1;
+        return;
+    }
+    outP0 = ImVec2(srcP0.x + (dstP0.x - srcP0.x) * t, srcP0.y + (dstP0.y - srcP0.y) * t);
+    outP1 = ImVec2(srcP1.x + (dstP1.x - srcP1.x) * t, srcP1.y + (dstP1.y - srcP1.y) * t);
+}
+
+// Unfurl a floating popup menu from its anchor edge (`openBelow` / `alignRight`).
+inline void unfurlPopupRect(ImVec2 faceP0, ImVec2 faceP1, float t, bool openBelow,
+                            bool alignRight, ImVec2& outP0, ImVec2& outP1,
+                            float minScaleY = 0.28f, float minScaleX = 0.94f, float slidePx = dp(6.0f)) {
+    if (reduceMotion()) {
+        outP0 = faceP0;
+        outP1 = faceP1;
+        return;
+    }
+    const float w = faceP1.x - faceP0.x;
+    const float h = faceP1.y - faceP0.y;
+    const float clT = std::clamp(t, 0.0f, 1.0f);
+    const float sy = minScaleY + (1.0f - minScaleY) * std::max(0.0f, t);
+    const float sx = minScaleX + (1.0f - minScaleX) * clT;
+    const float curW = w * sx;
+    const float curH = h * sy;
+    const float slideY = (1.0f - clT) * (openBelow ? -slidePx : slidePx);
+    const float x0 = alignRight ? (faceP1.x - curW) : (faceP0.x + (w - curW) * 0.5f);
+    if (openBelow) {
+        outP0 = ImVec2(x0, faceP0.y + slideY);
+        outP1 = ImVec2(x0 + curW, outP0.y + curH);
+    } else {
+        outP1 = ImVec2(x0 + curW, faceP1.y + slideY);
+        outP0 = ImVec2(x0, outP1.y - curH);
+    }
 }
 
 } // namespace motion

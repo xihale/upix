@@ -232,6 +232,7 @@ int main(int argc, char** argv) {
 
     if (!offscreen) {
         ImGui_ImplSDL3_InitForVulkan(window);
+        upix::app::installSdlImeScaleWrapper(window);
     }
     ImGui_ImplVulkan_InitInfo initInfo = {};
     initInfo.Instance = ctx.instance;
@@ -282,7 +283,8 @@ int main(int argc, char** argv) {
     }
 
     if (auditMotion) {
-        bool pass = upix::app::runAuditMotion(wd, offscreen ? &ctx.offscreen : nullptr, app, ui, themeOverride);
+        bool pass = upix::app::runAuditMotion(
+            wd, offscreen ? &ctx.offscreen : nullptr, window, app, ui, themeOverride, offscreenScale);
         vkDeviceWaitIdle(ctx.device);
         upix::app::flushDestroyQueue(true);
         ImGui_ImplVulkan_Shutdown();
@@ -370,15 +372,20 @@ int main(int argc, char** argv) {
                 }
                 if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && window &&
                     event.button.windowID == SDL_GetWindowID(window) && !ui.modalBlockingHitTest) {
-                    const float mx = event.button.x;
-                    const float my = event.button.y;
-                    const bool inDragBar = (my >= 0.0f && my < kTopbarH &&
+                    int winW = 0, winH = 0, fbW = 0, fbH = 0;
+                    float scaleX = 1.0f, scaleY = 1.0f;
+                    upix::app::getWindowPixelScale(window, winW, winH, fbW, fbH, scaleX, scaleY);
+                    const float mx = event.button.x * scaleX;
+                    const float my = event.button.y * scaleY;
+                    const bool inDragBar = (my >= 0.0f && my < upix::ui::dp(kTopbarH) &&
                                             !ui.topbarBrandRect.contains(mx, my) &&
                                             !ui.topbarTabsRect.contains(mx, my) &&
                                             !ui.topbarRightRect.contains(mx, my));
                     if (inDragBar) {
                         if (event.button.button == SDL_BUTTON_RIGHT) {
-                            SDL_ShowWindowSystemMenu(window, static_cast<int>(mx), static_cast<int>(my));
+                            SDL_ShowWindowSystemMenu(window,
+                                                     static_cast<int>(event.button.x),
+                                                     static_cast<int>(event.button.y));
                         } else if (event.button.button == SDL_BUTTON_LEFT && event.button.clicks == 2) {
                             ui.requestWindowAction = 2;
                         }
@@ -480,16 +487,19 @@ int main(int argc, char** argv) {
                 ctx.swapChainRebuild = false;
             }
         } else {
-            io.DisplaySize = ImVec2(static_cast<float>(targetW), static_cast<float>(targetH));
-            io.DisplayFramebufferScale = ImVec2(offscreenScale, offscreenScale);
+            io.DisplaySize = ImVec2(static_cast<float>(ctx.offscreen.width),
+                                    static_cast<float>(ctx.offscreen.height));
+            io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
             io.DeltaTime = 1.0f / 60.0f;
+            upix::ui::currentDpiScale() = offscreenScale;
+            upix::app::syncImGuiStyleScale(offscreenScale);
         }
 
         upix::app::flushDestroyQueue(false);
 
         ImGui_ImplVulkan_NewFrame();
         if (!offscreen) {
-            ImGui_ImplSDL3_NewFrame();
+            upix::app::beginSdlPhysicalFrame(window);
         }
 
         if (benchFrames > 0 && renderedCount == benchWarmup) {
@@ -502,30 +512,13 @@ int main(int argc, char** argv) {
 #endif
         }
 
-        const float fbScale = (io.DisplayFramebufferScale.x > 0.0f) ? io.DisplayFramebufferScale.x : 1.0f;
-        float rasterScale = fbScale;
-        if (!offscreen && window) {
-            const float pixelDensity = SDL_GetWindowPixelDensity(window);
-            if (pixelDensity > 0.0f && std::fabs(fbScale - pixelDensity) < 0.02f) {
-                rasterScale = pixelDensity;
-            }
-        }
-        upix::ui::currentDpiScale() = fbScale;
-        if (ui.fontSans) ui.fontSans->CurrentRasterizerDensity = rasterScale;
-        if (ui.fontSansMedium) ui.fontSansMedium->CurrentRasterizerDensity = rasterScale;
-        if (ui.fontMono) ui.fontMono->CurrentRasterizerDensity = rasterScale;
-
         auto snap = app.snapshot();
         upix::ui::geist::mode() = snap.dark_mode ? upix::ui::geist::Mode::Dark : upix::ui::geist::Mode::Light;
-        upix::ui::motion::reduceMotion() = snap.reduce_motion;
+        upix::ui::motion::reduceMotion() = snap.reduce_motion || !shotPath.empty();
         upix::ui::motion::beginMotionFrame();
         dlgFolder.recursive.store(snap.recursive, std::memory_order_release);
 
         ImGui::NewFrame();
-        // We already snap coordinates to physical pixels via snapPx()/snapPt();
-        // ImGui's default IM_TRUNC() in RenderText() destroys sub-logical physical
-        // alignment at fractional DPI (e.g. 1.25x/1.5x) and blurs glyphs.
-        ImGui::GetDrawListSharedData()->InitialFlags |= ImDrawListFlags_TextNoPixelSnap;
 
         ImVec2 winSize = io.DisplaySize;
         ImGui::SetNextWindowPos(ImVec2(0, 0));
@@ -537,17 +530,7 @@ int main(int argc, char** argv) {
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus |
                      ImGuiWindowFlags_NoBackground);
 
-        if (io.BackendFlags & ImGuiBackendFlags_RendererHasTextures) {
-            ImGui::SetFontRasterizerDensity(rasterScale);
-        }
-        if (ui.fontSans) ui.fontSans->CurrentRasterizerDensity = rasterScale;
-        if (ui.fontSansMedium) ui.fontSansMedium->CurrentRasterizerDensity = rasterScale;
-        if (ui.fontMono) ui.fontMono->CurrentRasterizerDensity = rasterScale;
-
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->Flags |= ImDrawListFlags_TextNoPixelSnap;
-        ImGui::GetForegroundDrawList()->Flags |= ImDrawListFlags_TextNoPixelSnap;
-        ImGui::GetBackgroundDrawList()->Flags |= ImDrawListFlags_TextNoPixelSnap;
         const auto& gt = upix::ui::geist::tokens();
         dl->AddRectFilled(ImVec2(0, 0), winSize, gt.bg);
 
@@ -575,13 +558,15 @@ int main(int argc, char** argv) {
             ui.requestWindowAction = 0;
             redrawFrames = std::max(redrawFrames, 2);
         }
-        if (ui.requestDarkMode >= 0) {
-            const bool wantDark = (ui.requestDarkMode != 0);
-            app.setDarkMode(wantDark);
-            upix::ui::geist::mode() = wantDark ? upix::ui::geist::Mode::Dark : upix::ui::geist::Mode::Light;
-            snap.dark_mode = wantDark;
-            redrawFrames = std::max(redrawFrames, 2);
-            ui.requestDarkMode = -1;
+        if (ui.prevRenderedTab < 0) {
+            ui.prevRenderedTab = ui.activeTab;
+        } else if (ui.prevRenderedTab != ui.activeTab) {
+            if (!upix::ui::motion::reduceMotion()) {
+                ui.tabTransitionActive = true;
+                ui.tabTransitionStartSec = ImGui::GetTime();
+                ui.tabTransitionDir = (ui.activeTab > ui.prevRenderedTab) ? 1 : -1;
+            }
+            ui.prevRenderedTab = ui.activeTab;
         }
         if (ui.activeTab == 0) {
             renderWorkbench(dl, winSize, ui, app, snap, window, &dlgFiles, &dlgFolder, &dlgOutDir);
@@ -592,7 +577,80 @@ int main(int argc, char** argv) {
         } else if (ui.activeTab == 3) {
             renderSettingsPage(dl, winSize, ui, app, snap);
         }
+        if (ui.tabTransitionActive) {
+            constexpr double kTabDurSec = 0.12;
+            const double elapsed = ImGui::GetTime() - ui.tabTransitionStartSec;
+            if (upix::ui::motion::reduceMotion() || elapsed >= kTabDurSec) {
+                ui.tabTransitionActive = false;
+            } else {
+                const float p = std::clamp(static_cast<float>(elapsed / kTabDurSec), 0.0f, 1.0f);
+                const float inv = 1.0f - p;
+                const float ease = 1.0f - inv * inv * inv;
+                const ImVec2 paneMin(0.0f, upix::ui::dp(upix::views::kTopbarH));
+                ImDrawList* fdl = ImGui::GetForegroundDrawList();
+                fdl->AddRectFilled(paneMin, winSize, upix::ui::withAlpha(gt.bg, (1.0f - ease) * 0.58f));
+                redrawFrames = std::max(redrawFrames, 2);
+            }
+        }
         renderPairingModal(dl, winSize, ui, app, snap);
+
+        if (ui.themeRevealActive) {
+            const int curFbW = offscreen ? static_cast<int>(ctx.offscreen.width) : wd->Width;
+            const int curFbH = offscreen ? static_cast<int>(ctx.offscreen.height) : wd->Height;
+            constexpr double kThemeRevealSec = 0.42;
+            const double elapsed = ImGui::GetTime() - ui.themeRevealStartSec;
+            const double progress = std::clamp(elapsed / kThemeRevealSec, 0.0, 1.0);
+            if (!ui.themeRevealTex.valid() || ui.themeRevealFbW != curFbW || ui.themeRevealFbH != curFbH ||
+                winSize.x <= 1.0f || winSize.y <= 1.0f || progress >= 1.0) {
+                ui.themeRevealActive = false;
+                upix::app::queueDestroyVulkanTexture(ui.themeRevealTex);
+                redrawFrames = std::max(redrawFrames, 4);
+            } else {
+                const float inv = 1.0f - static_cast<float>(progress);
+                const float eased = 1.0f - inv * inv * inv;
+                const ImVec2 origin = (ui.themeOrigin.x > 0.0f || ui.themeOrigin.y > 0.0f)
+                    ? ui.themeOrigin
+                    : ImVec2(winSize.x * 0.5f, winSize.y * 0.5f);
+                const float maxR = std::hypot(std::max(origin.x, winSize.x - origin.x),
+                                              std::max(origin.y, winSize.y - origin.y));
+                const float r = maxR * eased;
+                const float outerR = maxR + upix::ui::dp(32.0f);
+                constexpr int kSegs = 96;
+                ImDrawList* fdl = ImGui::GetForegroundDrawList();
+                fdl->PushClipRect(ImVec2(0.0f, 0.0f), winSize, false);
+                fdl->PushTexture(ImTextureRef(reinterpret_cast<ImTextureID>(ui.themeRevealTex.desc)));
+                fdl->PrimReserve(kSegs * 6, (kSegs + 1) * 2);
+                const ImDrawIdx baseIdx = static_cast<ImDrawIdx>(fdl->_VtxCurrentIdx);
+                constexpr float kTwoPi = 6.28318530718f;
+                for (int i = 0; i <= kSegs; ++i) {
+                    const float ang = kTwoPi * (static_cast<float>(i) / static_cast<float>(kSegs));
+                    const float dx = std::cos(ang);
+                    const float dy = std::sin(ang);
+                    const ImVec2 pIn(origin.x + r * dx, origin.y + r * dy);
+                    const ImVec2 pOut(origin.x + outerR * dx, origin.y + outerR * dy);
+                    const ImVec2 uvIn(pIn.x / winSize.x, pIn.y / winSize.y);
+                    const ImVec2 uvOut(pOut.x / winSize.x, pOut.y / winSize.y);
+                    fdl->PrimWriteVtx(pIn, uvIn, IM_COL32_WHITE);
+                    fdl->PrimWriteVtx(pOut, uvOut, IM_COL32_WHITE);
+                }
+                for (int i = 0; i < kSegs; ++i) {
+                    const ImDrawIdx a = static_cast<ImDrawIdx>(baseIdx + i * 2);
+                    const ImDrawIdx b = static_cast<ImDrawIdx>(a + 1);
+                    const ImDrawIdx c = static_cast<ImDrawIdx>(a + 2);
+                    const ImDrawIdx d = static_cast<ImDrawIdx>(a + 3);
+                    fdl->PrimWriteIdx(a); fdl->PrimWriteIdx(b); fdl->PrimWriteIdx(d);
+                    fdl->PrimWriteIdx(a); fdl->PrimWriteIdx(d); fdl->PrimWriteIdx(c);
+                }
+                fdl->PopTexture();
+                const float edgeAlpha = (1.0f - static_cast<float>(progress)) * 0.35f;
+                if (r > 1.0f && edgeAlpha > 0.01f) {
+                    fdl->AddCircle(origin, r, upix::ui::withAlpha(gt.outlineStrong, edgeAlpha), kSegs,
+                                   upix::ui::hairlinePx());
+                }
+                fdl->PopClipRect();
+                redrawFrames = std::max(redrawFrames, 2);
+            }
+        }
 
         if (ui.showWindowControls && !ui.windowMaximized) {
             ImGui::GetForegroundDrawList()->AddRect(
@@ -605,6 +663,32 @@ int main(int argc, char** argv) {
         ImGui::Render();
         ImDrawData* drawData = ImGui::GetDrawData();
         const ImVec4 clearVec = ImGui::ColorConvertU32ToFloat4(gt.bg);
+        if (ui.requestDarkMode >= 0) {
+            const bool wantDark = (ui.requestDarkMode != 0);
+            ui.requestDarkMode = -1;
+            if (wantDark != snap.dark_mode) {
+                if (!upix::ui::motion::reduceMotion() && !offscreen && shotPath.empty() &&
+                    wd->Width > 0 && wd->Height > 0) {
+                    VkClearValue snapClear{};
+                    snapClear.color.float32[0] = clearVec.x;
+                    snapClear.color.float32[1] = clearVec.y;
+                    snapClear.color.float32[2] = clearVec.z;
+                    snapClear.color.float32[3] = 1.0f;
+                    if (upix::app::captureDrawDataToTexture(
+                            drawData, static_cast<uint32_t>(wd->Width), static_cast<uint32_t>(wd->Height),
+                            wd->SurfaceFormat.format, snapClear, ui.themeRevealTex)) {
+                        ui.themeRevealActive = true;
+                        ui.themeRevealStartSec = ImGui::GetTime();
+                        ui.themeRevealFbW = wd->Width;
+                        ui.themeRevealFbH = wd->Height;
+                    }
+                }
+                app.setDarkMode(wantDark);
+                upix::ui::geist::mode() = wantDark ? upix::ui::geist::Mode::Dark : upix::ui::geist::Mode::Light;
+                snap.dark_mode = wantDark;
+                redrawFrames = std::max(redrawFrames, 2);
+            }
+        }
         if (offscreen) {
             ctx.offscreen.clearValue.color.float32[0] = clearVec.x;
             ctx.offscreen.clearValue.color.float32[1] = clearVec.y;
@@ -692,6 +776,7 @@ int main(int argc, char** argv) {
     vkDeviceWaitIdle(ctx.device);
     upix::app::destroyVulkanTextureImmediate(ui.beforeTex);
     upix::app::destroyVulkanTextureImmediate(ui.afterTex);
+    upix::app::destroyVulkanTextureImmediate(ui.themeRevealTex);
     for (auto& [_, t] : ui.thumbCache) {
         upix::app::destroyVulkanTextureImmediate(t);
     }

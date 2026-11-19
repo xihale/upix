@@ -54,7 +54,8 @@ enum class Key {
     ScenePhoto,
     SceneGeneral,
     SceneRestore,
-    ScenePhotoRestore,
+    SceneVideo,
+    SceneGame,
 
     // Settings
     SettingsSecEngine,

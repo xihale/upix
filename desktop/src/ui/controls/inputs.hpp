@@ -10,8 +10,30 @@
 #include <cstdlib>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace upix::ui::ctl {
+
+namespace detail {
+
+struct SelectAnimState {
+    motion::Spring1D spring{};
+    int lastFrame = -1;
+    ImVec2 faceP0{};
+    ImVec2 faceP1{};
+    bool openBelow = true;
+    int current = 0;
+    float fontPx = 0.0f;
+    ImFont* font = nullptr;
+    std::vector<std::string> labels;
+};
+
+inline auto& selectAnimStore() {
+    static std::unordered_map<ImGuiID, SelectAnimState> store;
+    return store;
+}
+
+} // namespace detail
 
 // ---------------------------------------------------------------------------
 // Segmented track: flat t.segTrack + 1px t.segBorder, radius 8,
@@ -28,17 +50,25 @@ inline bool segmented(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
     if (current >= count) current = count - 1;
     pos = snapPt(pos);
     const bool dark = geist::mode() == geist::Mode::Dark;
-    float useFontPx = (fontPx > 0.0f) ? fontPx : (compact ? geist::type::BODY_SMALL : geist::type::BODY);
+    const float bodyFs = dp(geist::type::BODY);
+    const float bodySmallFs = dp(geist::type::BODY_SMALL);
+    const float eyebrowFs = dp(geist::type::EYEBROW);
+    float useFontPx = (fontPx > 0.0f) ? fontPx : (compact ? bodySmallFs : bodyFs);
+    const float segH = dp(geom::SEG_H);
+    const float segHCompact = dp(geom::SEG_H_COMPACT);
     const float trackH = (size.y <= 0.0f)
-        ? (compact ? geom::SEG_H_COMPACT : geom::SEG_H)
-        : (compact ? std::min(size.y, geom::SEG_H_COMPACT) : size.y);
+        ? (compact ? segHCompact : segH)
+        : (compact ? std::min(size.y, segHCompact) : size.y);
+    const float pad = dp(geom::SEG_PAD);
+    const float trackR = dp(geom::SEG_TRACK_R);
+    const float pillR = dp(geom::SEG_PILL_R);
     const ImVec2 p1 = snapPt(pos.x + size.x, pos.y + trackH);
     const float trackW = std::max(1.0f, p1.x - pos.x);
     const float snappedH = std::max(1.0f, p1.y - pos.y);
     const auto& t = geist::tokens();
     if (dl) {
-        dl->AddRectFilled(pos, p1, t.segTrack, geom::SEG_TRACK_R);
-        dl->AddRect(pos, p1, t.segBorder, geom::SEG_TRACK_R, 0, hairlinePx());
+        dl->AddRectFilled(pos, p1, t.segTrack, trackR);
+        dl->AddRect(pos, p1, t.segBorder, trackR, 0, hairlinePx());
     }
 
     constexpr int kMaxSeg = 16;
@@ -46,7 +76,7 @@ inline bool segmented(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
     static flex::Context segCtx;
     flex::Layout fx(segCtx);
     auto row = fx.row({
-        .padding = flex::Edges::all(geom::SEG_PAD),
+        .padding = flex::Edges::all(pad),
         .gap = 0.0f,
         .align = flex::Align::Stretch,
     });
@@ -56,9 +86,9 @@ inline bool segmented(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
     }
     fx.solve(flex::Rect{pos.x, pos.y, trackW, snappedH});
 
-    // Keep at least ~9px horizontal breathing room per side inside tight cells.
+    // Keep at least ~9dp horizontal breathing room per side inside tight cells.
     if (font) {
-        const float cellW = std::max(0.0f, trackW - geom::SEG_PAD * 2.0f) / static_cast<float>(n);
+        const float cellW = std::max(0.0f, trackW - pad * 2.0f) / static_cast<float>(n);
         auto maxWAt = [&](float px) {
             float m = 0.0f;
             for (int i = 0; i < n; ++i) {
@@ -66,11 +96,11 @@ inline bool segmented(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
             }
             return m;
         };
-        if (useFontPx > geist::type::BODY_SMALL && maxWAt(useFontPx) + 20.0f > cellW) {
-            useFontPx = geist::type::BODY_SMALL;
+        if (useFontPx > bodySmallFs && maxWAt(useFontPx) + dp(20.0f) > cellW) {
+            useFontPx = bodySmallFs;
         }
-        if (useFontPx > geist::type::EYEBROW && maxWAt(useFontPx) + 18.0f > cellW) {
-            useFontPx = geist::type::EYEBROW;
+        if (useFontPx > eyebrowFs && maxWAt(useFontPx) + dp(18.0f) > cellW) {
+            useFontPx = eyebrowFs;
         }
     }
 
@@ -92,7 +122,7 @@ inline bool segmented(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
         hovTs[i] = motion::hoverFactor(detail::salt(id, 80 + i), !locked && !on && hits[i].hovered);
         if (dl && !on && hovTs[i] > 0.01f) {
             const flex::Rect sr = fx.rect(segSlots[i]);
-            hoverWashAlpha(dl, snapPt(sr.p0()), snapPt(sr.p1()), geom::SEG_PILL_R, hovTs[i], 0.08f);
+            hoverWashAlpha(dl, snapPt(sr.p0()), snapPt(sr.p1()), pillR, hovTs[i], 0.08f);
         }
     }
 
@@ -103,10 +133,10 @@ inline bool segmented(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
     const ImVec2 s1 = snapPt(pillX + pillW, curR.bottom());
     if (dl) {
         if (!dark) {
-            finish(dl, s0, s1, Finish::Whisper, geom::SEG_PILL_R);
+            finish(dl, s0, s1, Finish::Whisper, pillR);
         }
-        dl->AddRectFilled(s0, s1, t.segThumb, geom::SEG_PILL_R);
-        dl->AddRect(s0, s1, t.segThumbRim, geom::SEG_PILL_R, 0, hairlinePx());
+        dl->AddRectFilled(s0, s1, t.segThumb, pillR);
+        dl->AddRect(s0, s1, t.segThumbRim, pillR, 0, hairlinePx());
     }
 
     if (dl) {
@@ -123,14 +153,14 @@ inline bool segmented(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
             else if (on) ink = t.segFg;
             else ink = motion::mix(t.segFgMuted, t.segFg, hovTs[i]);
             const char* lbl = labels[i] ? labels[i] : "";
-            const float maxLblW = std::max(8.0f, (t1.x - t0.x) - 12.0f);
+            const float maxLblW = std::max(dp(8.0f), (t1.x - t0.x) - dp(12.0f));
             if (font && calcText(font, useFontPx, lbl).x > maxLblW) {
                 const std::string fitted = fitTextEllipsis(font, useFontPx, lbl, maxLblW);
                 drawTextCentered(dl, font, useFontPx, t0, t1, ink, fitted.c_str());
             } else {
                 drawTextCentered(dl, font, useFontPx, t0, t1, ink, lbl);
             }
-            detail::focusRing(dl, a, b, geom::SEG_PILL_R, hits[i].focused);
+            detail::focusRing(dl, a, b, pillR, hits[i].focused);
         }
     }
     return changed;
@@ -153,13 +183,14 @@ inline bool segmentedLocked(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
 // ---------------------------------------------------------------------------
 inline bool selectField(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
                         const char* const* labels, int count, int& current, ImFont* font,
-                        bool enabled = true, float fontPx = geist::type::BODY_SMALL) {
+                        bool enabled = true, float fontPx = dp(geist::type::BODY_SMALL)) {
     if (!labels || count <= 0 || size.x <= 1.0f) return false;
     if (current < 0) current = 0;
     if (current >= count) current = count - 1;
     pos = snapPt(pos);
     const auto& t = geist::tokens();
-    const float h = (size.y > 1.0f) ? size.y : 34.0f;
+    const float h = (size.y > 1.0f) ? size.y : dp(34.0f);
+    const float rMd = dp(geist::radius::MD);
     const ImVec2 p1 = snapPt(pos.x + size.x, pos.y + h);
 
     const detail::Hit hHit = detail::hit(id, pos, p1, enabled);
@@ -177,6 +208,24 @@ inline bool selectField(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
     const bool menuOpen = ImGui::IsPopupOpen("##select");
     const float openT = motion::hoverFactor(detail::salt(id, 7), menuOpen);
     const float activeT = std::max(hovT, openT);
+
+    static int lastAnimPrune = -1;
+    static std::uint64_t animEpoch = 0;
+    const int curFrame = motion::detail::currentFrame();
+    auto& animStore = detail::selectAnimStore();
+    motion::detail::pruneStore(animStore, curFrame, lastAnimPrune, animEpoch);
+    detail::SelectAnimState& anim = animStore[id];
+    if (anim.lastFrame < 0 || anim.lastFrame + 120 < curFrame) {
+        anim.spring.value = menuOpen ? 1.0f : 0.0f;
+        anim.spring.velocity = 0.0f;
+    }
+    anim.lastFrame = curFrame;
+    const motion::SpringParams popParams = menuOpen
+        ? motion::fitted(135.0f, 0.88f)
+        : motion::fitted(95.0f, 0.96f);
+    const float popT = motion::advance(anim.spring, menuOpen ? 1.0f : 0.0f,
+                                       popParams, motion::detail::currentDt());
+
     const ImU32 fg = enabled ? t.ink : t.faint;
     const char* label = labels[std::clamp(current, 0, count - 1)];
     if (!label) label = "";
@@ -184,34 +233,49 @@ inline bool selectField(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
     if (dl) {
         // Field face shared with the host IP trigger: t.bg resting fill stepping
         // to t.container while hovered/open, t.outline -> t.outlineStrong border.
-        dl->AddRectFilled(pos, p1, motion::mix(t.bg, t.container, activeT), geist::radius::MD);
+        dl->AddRectFilled(pos, p1, motion::mix(t.bg, t.container, activeT), rMd);
         dl->AddRect(pos, p1, motion::mix(t.outline, t.outlineStrong, activeT),
-                    geist::radius::MD, 0, hairlinePx());
+                    rMd, 0, hairlinePx());
 
-        const float padX = 12.0f;
-        const float textW = std::max(8.0f, (p1.x - padX) - (pos.x + padX) - 14.0f);
+        const float padX = dp(12.0f);
+        const float chevSz = dp(11.0f);
+        const float textW = std::max(dp(8.0f), (p1.x - padX) - (pos.x + padX) - dp(14.0f));
         ellipsisTextCentered(dl, font, fontPx, pos.x + padX, pos.y, p1.y, textW, fg, label);
-        drawIcon(dl, menuOpen ? "chevron-up" : "chevron-down",
-                 ImVec2(p1.x - 11.0f, pos.y + h * 0.5f), 11.0f,
-                 enabled ? motion::mix(t.mute, t.ink, activeT) : t.faint, 1.6f);
-        detail::focusRing(dl, pos, p1, geist::radius::MD, hHit.focused);
+        constexpr float kPi = 3.14159265f;
+        drawChevronRotated(dl, ImVec2(p1.x - dp(11.0f), pos.y + h * 0.5f), chevSz,
+                           std::clamp(popT, 0.0f, 1.0f) * kPi,
+                           enabled ? motion::mix(t.mute, t.ink, activeT) : t.faint, dp(1.6f));
+        detail::focusRing(dl, pos, p1, rMd, hHit.focused);
     }
 
-    const float rowH = 34.0f;
-    const float pad = 4.0f;
+    const float rowH = dp(34.0f);
+    const float pad = dp(4.0f);
     const float menuW = size.x;
     const float menuH = pad * 2.0f + rowH * static_cast<float>(count);
-    // Finish::Menu paints a soft shadow beyond the face (up to ~35px at the
+    // Finish::Menu paints a soft shadow beyond the face (up to ~35dp at the
     // bottom edge in dark mode); give the popup window this much headroom so
     // the shadow isn't clipped by the window bounds.
-    constexpr float kShadowPad = 36.0f;
+    const float kShadowPad = dp(36.0f);
+    const float gapY = dp(6.0f);
+    const float edgeMargin = dp(8.0f);
+    const float menuR = dp(8.0f);
     const ImVec2 disp = ImGui::GetIO().DisplaySize;
-    ImVec2 mp(pos.x, p1.y + 6.0f);
-    if (mp.y + menuH > disp.y - 8.0f) mp.y = pos.y - 6.0f - menuH;
-    if (mp.y < 8.0f) mp.y = 8.0f;
-    if (mp.x + menuW > disp.x - 8.0f) mp.x = std::max(8.0f, disp.x - menuW - 8.0f);
+    ImVec2 mp(pos.x, p1.y + gapY);
+    bool openBelow = true;
+    if (mp.y + menuH > disp.y - edgeMargin) {
+        mp.y = pos.y - gapY - menuH;
+        openBelow = false;
+    }
+    if (mp.y < edgeMargin) mp.y = edgeMargin;
+    if (mp.x + menuW > disp.x - edgeMargin) mp.x = std::max(edgeMargin, disp.x - menuW - edgeMargin);
     const ImVec2 faceP0 = snapPt(mp);
     const ImVec2 faceP1 = snapPt(mp.x + menuW, mp.y + menuH);
+
+    auto morphBox = [&](ImVec2 f0, ImVec2 f1, bool below, ImVec2& out0, ImVec2& out1) {
+        motion::unfurlPopupRect(f0, f1, popT, below, false, out0, out1);
+        out0 = snapPt(out0);
+        out1 = snapPt(out1);
+    };
 
     // Frame the popup opens on; the opening click must not dismiss it.
     static int sOpenFrame = -1;
@@ -219,11 +283,22 @@ inline bool selectField(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, menuR);
     ImGui::SetNextWindowPos(snapPt(faceP0.x - kShadowPad, faceP0.y - kShadowPad));
     ImGui::SetNextWindowSize(ImVec2(menuW + kShadowPad * 2.0f, menuH + kShadowPad * 2.0f));
     if (ImGui::BeginPopup("##select", ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
                                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+        anim.faceP0 = faceP0;
+        anim.faceP1 = faceP1;
+        anim.openBelow = openBelow;
+        anim.current = current;
+        anim.fontPx = fontPx;
+        anim.font = font;
+        anim.labels.resize(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            anim.labels[static_cast<size_t>(i)] = labels[i] ? labels[i] : "";
+        }
+
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
         // Clicks outside the menu face dismiss — including clicks landing in
         // the shadow headroom, which ImGui counts as inside the popup window.
@@ -233,37 +308,98 @@ inline bool selectField(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
         }
 
         ImDrawList* pdl = ImGui::GetWindowDrawList();
+        ImVec2 curP0 = faceP0;
+        ImVec2 curP1 = faceP1;
+        if (!motion::reduceMotion() && popT < 0.999f) {
+            morphBox(faceP0, faceP1, openBelow, curP0, curP1);
+        }
+        const float contentAlpha = motion::reduceMotion() ? 1.0f : std::clamp(popT * 1.4f, 0.0f, 1.0f);
+
         // Shared floating-menu face (DESIGN.md level 2 "Floating"): popupBg
         // fill, outline hairline, layered soft shadow + inset lip — the same
         // Finish::Menu the host IP menu and modals use.
-        finish(pdl, faceP0, faceP1, Finish::Menu, 8.0f);
+        finish(pdl, curP0, curP1, Finish::Menu, menuR);
+        if (pdl) pdl->PushClipRect(curP0, curP1, true);
 
-        for (int i = 0; i < count; ++i) {
-            const ImVec2 r0 = snapPt(faceP0.x + pad, faceP0.y + pad + rowH * static_cast<float>(i));
+        detail::Hit rowHits[32] = {};
+        int hoveredIdx = -1;
+        const int drawCount = std::min(count, 32);
+        for (int i = 0; i < drawCount; ++i) {
+            const ImVec2 r0 = snapPt(curP0.x + pad, curP0.y + pad + rowH * static_cast<float>(i));
             const ImVec2 r1 = snapPt(r0.x + (menuW - pad * 2.0f), r0.y + rowH);
-            const detail::Hit rh = detail::hit(detail::salt(id, 100 + i), r0, r1, true, true);
+            rowHits[i] = detail::hit(detail::salt(id, 100 + i), r0, r1, true, true);
+            if (rowHits[i].hovered) hoveredIdx = i;
+        }
+        const float targetRelY = pad + rowH * static_cast<float>(hoveredIdx >= 0 ? hoveredIdx : current);
+        const float relY = snapPx(selectionSpring(detail::salt(id, 300), targetRelY, 170.0f));
+        if (pdl && hoveredIdx >= 0 && hoveredIdx != current) {
+            const ImVec2 pr0 = snapPt(curP0.x + pad, curP0.y + relY);
+            const ImVec2 pr1 = snapPt(pr0.x + (menuW - pad * 2.0f), pr0.y + rowH);
+            hoverWashAlpha(pdl, pr0, pr1, rMd, contentAlpha, 0.06f);
+        }
+
+        const float optPadX = dp(10.0f);
+        for (int i = 0; i < count; ++i) {
+            const ImVec2 r0 = snapPt(curP0.x + pad, curP0.y + pad + rowH * static_cast<float>(i));
+            const ImVec2 r1 = snapPt(r0.x + (menuW - pad * 2.0f), r0.y + rowH);
+            const detail::Hit rh = (i < drawCount)
+                ? rowHits[i]
+                : detail::hit(detail::salt(id, 100 + i), r0, r1, true, true);
             const bool on = (i == current);
             const float rhov = motion::hoverFactor(detail::salt(id, 200 + i), rh.hovered);
-            if (on && pdl) pdl->AddRectFilled(r0, r1, motion::mix(t.container, t.high, rhov),
-                                              geist::radius::MD);
-            if (!on && rhov > 0.01f) hoverWashAlpha(pdl, r0, r1, geist::radius::MD, rhov, 0.06f);
+            if (on && pdl) {
+                pdl->AddRectFilled(r0, r1, withAlpha(motion::mix(t.container, t.high, rhov), contentAlpha), rMd);
+            }
 
             const char* opt = labels[i] ? labels[i] : "";
-            const ImU32 optFg = on ? t.ink : motion::mix(t.body, t.ink, rhov);
-            ellipsisTextCentered(pdl, font, fontPx, r0.x + 10.0f, r0.y, r1.y,
-                                 std::max(8.0f, (r1.x - 10.0f) - (r0.x + 10.0f) - 16.0f), optFg, opt);
+            const ImU32 optFg = withAlpha(on ? t.ink : motion::mix(t.body, t.ink, rhov), contentAlpha);
+            ellipsisTextCentered(pdl, font, fontPx, r0.x + optPadX, r0.y, r1.y,
+                                 std::max(dp(8.0f), (r1.x - optPadX) - (r0.x + optPadX) - dp(16.0f)), optFg, opt);
             if (on && pdl) {
-                drawIcon(pdl, "check", ImVec2(r1.x - 12.0f, (r0.y + r1.y) * 0.5f), 12.0f, t.accent, 1.8f);
+                drawIcon(pdl, "check", ImVec2(r1.x - dp(12.0f), (r0.y + r1.y) * 0.5f), dp(12.0f),
+                         withAlpha(t.accent, contentAlpha), dp(1.8f));
             }
             if (rh.clicked) {
                 if (i != current) {
                     current = i;
+                    anim.current = i;
                     changed = true;
                 }
                 ImGui::CloseCurrentPopup();
             }
         }
+        if (pdl) pdl->PopClipRect();
         ImGui::EndPopup();
+    } else if (dl && !motion::reduceMotion() && popT > 0.02f && !anim.labels.empty()) {
+        ImDrawList* fdl = ImGui::GetForegroundDrawList();
+        ImVec2 curP0, curP1;
+        morphBox(anim.faceP0, anim.faceP1, anim.openBelow, curP0, curP1);
+        const float tailAlpha = std::clamp(popT, 0.0f, 1.0f);
+        const float curH = curP1.y - curP0.y;
+        const float optPadX = dp(10.0f);
+        if (curH > dp(4.0f)) {
+            fdl->AddRectFilled(curP0, curP1, withAlpha(t.popupBg, tailAlpha * 0.96f), menuR);
+            fdl->AddRect(curP0, curP1, withAlpha(t.outline, tailAlpha), menuR, 0, hairlinePx());
+            fdl->PushClipRect(curP0, curP1, true);
+            const float animMenuW = anim.faceP1.x - anim.faceP0.x;
+            for (int i = 0; i < static_cast<int>(anim.labels.size()); ++i) {
+                const ImVec2 r0 = snapPt(curP0.x + pad, curP0.y + pad + rowH * static_cast<float>(i));
+                const ImVec2 r1 = snapPt(r0.x + (animMenuW - pad * 2.0f), r0.y + rowH);
+                const bool on = (i == anim.current);
+                if (on) {
+                    fdl->AddRectFilled(r0, r1, withAlpha(t.container, tailAlpha), rMd);
+                }
+                ellipsisTextCentered(fdl, anim.font, anim.fontPx, r0.x + optPadX, r0.y, r1.y,
+                                     std::max(dp(8.0f), (r1.x - optPadX) - (r0.x + optPadX) - dp(16.0f)),
+                                     withAlpha(on ? t.ink : t.body, tailAlpha),
+                                     anim.labels[static_cast<size_t>(i)].c_str());
+                if (on) {
+                    drawIcon(fdl, "check", ImVec2(r1.x - dp(12.0f), (r0.y + r1.y) * 0.5f), dp(12.0f),
+                             withAlpha(t.accent, tailAlpha), dp(1.8f));
+                }
+            }
+            fdl->PopClipRect();
+        }
     }
     ImGui::PopStyleVar(3);
     ImGui::PopID();
@@ -275,7 +411,7 @@ inline bool selectField(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
 // -> t.ink on hover. Returns true when `current` changes.
 inline bool underlineTabs(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
                           const char* const* labels, int count, int& current, ImFont* font,
-                          float fontPx = geist::type::BODY, float gap = geist::space::LG,
+                          float fontPx = dp(geist::type::BODY), float gap = dp(geist::space::LG),
                           bool locked = false, bool bottomRuleFlush = true) {
     if (!labels || count <= 0 || size.x <= 1.0f || size.y <= 1.0f) return false;
     if (current < 0) current = 0;
@@ -295,12 +431,12 @@ inline bool underlineTabs(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
     const int n = std::min(count, kMaxInline);
     for (int i = 0; i < n; ++i) {
         const ImVec2 ts = calcText(font, fontPx, labels[i] ? labels[i] : "");
-        widths[i] = std::ceil(ts.x) + 4.0f;
+        widths[i] = std::ceil(ts.x) + dp(4.0f);
         totalW += widths[i];
     }
     float useGap = gap;
     if (n > 1 && totalW + useGap * static_cast<float>(n - 1) > size.x) {
-        useGap = std::max(4.0f, (size.x - totalW) / static_cast<float>(n - 1));
+        useGap = std::max(dp(4.0f), (size.x - totalW) / static_cast<float>(n - 1));
     }
 
     static flex::Context tabCtx;
@@ -311,12 +447,14 @@ inline bool underlineTabs(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
     });
     flex::Slot tabSlots[kMaxInline];
     for (int i = 0; i < n; ++i) {
-        tabSlots[i] = row.slot(flex::Shrink(widths[i], 1.0f).min(12.0f), flex::Fraction(1.0f));
+        tabSlots[i] = row.slot(flex::Shrink(widths[i], 1.0f).min(dp(12.0f)), flex::Fraction(1.0f));
     }
     fx.solve(flex::Rect{pos.x, pos.y, size.x, size.y});
 
-    const float barH = std::max(lineT, snapPx(2.0f));
+    const float barH = std::max(lineT, snapPx(dp(2.0f)));
     const float barBottom = bottomRuleFlush ? p1.y : (p1.y - lineT);
+    const float rMd = dp(geist::radius::MD);
+    const float rSm = dp(geist::radius::SM);
 
     bool changed = false;
     for (int i = 0; i < n; ++i) {
@@ -332,10 +470,10 @@ inline bool underlineTabs(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
         const float hovT = motion::hoverFactor(detail::salt(id, 80 + i), !locked && !on && h.hovered);
         if (dl) {
             if (!on && hovT > 0.01f) {
-                const float pillTop = snapPx(a.y + 3.0f);
-                const float pillBot = snapPx(barBottom - barH - 4.0f);
-                if (pillBot > pillTop + 4.0f) {
-                    hoverWashAlpha(dl, ImVec2(a.x, pillTop), ImVec2(b.x, pillBot), geist::radius::MD, hovT, 0.07f);
+                const float pillTop = snapPx(a.y + dp(3.0f));
+                const float pillBot = snapPx(barBottom - barH - dp(4.0f));
+                if (pillBot > pillTop + dp(4.0f)) {
+                    hoverWashAlpha(dl, ImVec2(a.x, pillTop), ImVec2(b.x, pillBot), rMd, hovT, 0.07f);
                 }
             }
             ImU32 ink = t.mute;
@@ -349,7 +487,7 @@ inline bool underlineTabs(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
             } else {
                 drawTextCentered(dl, font, fontPx, a, b, ink, lbl);
             }
-            detail::focusRing(dl, a, b, geist::radius::SM, h.focused);
+            detail::focusRing(dl, a, b, rSm, h.focused);
         }
     }
 
@@ -387,14 +525,17 @@ inline bool qualitySlider(ImDrawList* dl, ImGuiID id, ImVec2 pos, float width,
                           int& value, int minVal, int maxVal, bool enabled = true) {
     if (!(width > 1.0f) || maxVal <= minVal) return false;
     pos = snapPt(pos);
+    const float trackH = dp(geom::SLIDER_TRACK);
+    const float sliderH = dp(geom::SLIDER_H);
+    const float knobD = dp(geom::SLIDER_KNOB);
 
     static flex::Context ctx;
     flex::Layout fx(ctx);
     auto row = fx.row({
         .align = flex::Align::Center,
     });
-    const flex::Slot trackSlot = row.slot(flex::Grow(1.0f), flex::Fixed(geom::SLIDER_TRACK));
-    const flex::Rect box = fx.solve(flex::Rect{pos.x, pos.y, width, geom::SLIDER_H});
+    const flex::Slot trackSlot = row.slot(flex::Grow(1.0f), flex::Fixed(trackH));
+    const flex::Rect box = fx.solve(flex::Rect{pos.x, pos.y, width, sliderH});
     const flex::Rect tr = fx.rect(trackSlot);
 
     const detail::Hit h = detail::hit(id, box.p0(), box.p1(), enabled);
@@ -422,7 +563,7 @@ inline bool qualitySlider(ImDrawList* dl, ImGuiID id, ImVec2 pos, float width,
     if (dl) {
         const float frac = std::clamp(static_cast<float>(value - minVal) / static_cast<float>(maxVal - minVal), 0.0f, 1.0f);
         const auto& t = geist::tokens();
-        const float trackR = geom::SLIDER_TRACK * 0.5f;
+        const float trackR = trackH * 0.5f;
         const float fillW = snapPx(frac * tr.w);
         const ImU32 trackBg = enabled ? motion::mix(t.outline, t.outlineStrong, hovT * 0.5f) : t.outline;
         dl->AddRectFilled(tr.p0(), tr.p1(), trackBg, trackR);
@@ -430,8 +571,8 @@ inline bool qualitySlider(ImDrawList* dl, ImGuiID id, ImVec2 pos, float width,
             dl->AddRectFilled(tr.p0(), ImVec2(tr.x + fillW, tr.bottom()),
                               enabled ? t.ink : t.mute, trackR);
         }
-        const float baseKnobR = geom::SLIDER_KNOB * 0.5f;
-        const float knobR = baseKnobR + (enabled ? (hovT * 0.75f + actT * 0.5f) : 0.0f);
+        const float baseKnobR = knobD * 0.5f;
+        const float knobR = baseKnobR + (enabled ? (hovT * dp(0.75f) + actT * dp(0.5f)) : 0.0f);
         const float cx = std::clamp(tr.x + fillW, tr.x + baseKnobR, tr.right() - baseKnobR);
         const ImVec2 c = snapPt(cx, tr.midY());
         const ImVec2 k0(c.x - knobR, c.y - knobR);
@@ -440,7 +581,7 @@ inline bool qualitySlider(ImDrawList* dl, ImGuiID id, ImVec2 pos, float width,
         dl->AddCircleFilled(c, knobR, t.surface, 28);
         const ImU32 knobBorder = motion::mix(t.outlineInput, t.ink, enabled ? std::max(hovT * 0.55f, actT) : 0.0f);
         dl->AddCircle(c, knobR - hairlinePx() * 0.5f, knobBorder, 28, hairlinePx());
-        detail::focusRing(dl, box.p0(), box.p1(), geist::radius::MD, h.focused);
+        detail::focusRing(dl, box.p0(), box.p1(), dp(geist::radius::MD), h.focused);
     }
     return changed;
 }
@@ -460,35 +601,37 @@ inline bool sliderRow(ImDrawList* dl, ImGuiID id, const char* label, ImFont* san
     const char* safeLabel = label ? label : "";
     char valBuf[32];
     std::snprintf(valBuf, sizeof(valBuf), "%d%s", value, suffix ? suffix : "");
-    const ImVec2 lsz = calcText(sans, geist::type::BODY, safeLabel);
-    const ImVec2 vsz = calcText(mono, geist::type::BODY_SMALL, valBuf);
+    const float bodyFs = dp(geist::type::BODY);
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const ImVec2 lsz = calcText(sans, bodyFs, safeLabel);
+    const ImVec2 vsz = calcText(mono, smallFs, valBuf);
     const float headH = std::max(lsz.y, vsz.y);
 
     static flex::Context ctx;
     flex::Layout fx(ctx);
     auto col = fx.col({
-        .gap = 6.0f,
+        .gap = dp(6.0f),
         .width = flex::Fixed(width),
         .height = flex::Auto(),
     });
     auto headRow = col.row({
-        .gap = 8.0f,
+        .gap = dp(8.0f),
         .align = flex::Align::Center,
         .width = flex::Grow(1.0f),
         .height = flex::Fixed(headH),
     });
-    const flex::Slot lblSlot = headRow.slot(flex::Grow(1.0f).min(16.0f), flex::Fixed(lsz.y));
+    const flex::Slot lblSlot = headRow.slot(flex::Grow(1.0f).min(dp(16.0f)), flex::Fixed(lsz.y));
     const flex::Slot valSlot = headRow.slot(flex::Fixed(std::ceil(vsz.x)), flex::Fixed(vsz.y));
-    const flex::Slot sliderSlot = col.slot(flex::Grow(1.0f), flex::Fixed(geom::SLIDER_H));
+    const flex::Slot sliderSlot = col.slot(flex::Grow(1.0f), flex::Fixed(dp(geom::SLIDER_H)));
     fx.solveWidth(pos, width);
 
     const flex::Rect lr = fx.rect(lblSlot);
     const flex::Rect vr = fx.rect(valSlot);
     const flex::Rect sr = fx.rect(sliderSlot);
 
-    ellipsisTextCentered(dl, sans, geist::type::BODY, lr.x, lr.y, lr.bottom(), lr.w,
+    ellipsisTextCentered(dl, sans, bodyFs, lr.x, lr.y, lr.bottom(), lr.w,
                          enabled ? t.body : t.faint, safeLabel);
-    drawTextCenteredY(dl, mono, geist::type::BODY_SMALL, vr.x, vr.y, vr.bottom(),
+    drawTextCenteredY(dl, mono, smallFs, vr.x, vr.y, vr.bottom(),
                       enabled ? t.ink : t.faint, valBuf);
     return qualitySlider(dl, id, sr.p0(), sr.w, value, minVal, maxVal, enabled);
 }
@@ -499,13 +642,15 @@ inline bool sliderRow(ImDrawList* dl, ImGuiID id, const char* label, ImFont* san
 inline bool qualityField(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int minVal, int maxVal,
                          ImFont* font, bool enabled = true) {
     pos = snapPt(pos);
-    constexpr float kBoxW = 56.0f;
-    constexpr float kBoxH = 26.0f;
+    const float kBoxW = dp(56.0f);
+    const float kBoxH = dp(26.0f);
+    const float monoFs = dp(geist::type::MONO);
+    const float fieldR = dp(5.0f);
 
     static flex::Context ctx;
     flex::Layout fx(ctx);
     auto row = fx.row({
-        .padding = flex::Edges::xy(8.0f, 0.0f),
+        .padding = flex::Edges::xy(dp(8.0f), 0.0f),
         .align = flex::Align::Center,
     });
     const flex::Slot inSlot = row.slot(flex::Grow(1.0f), flex::Fraction(1.0f));
@@ -514,7 +659,7 @@ inline bool qualityField(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int
 
     const auto& t = geist::tokens();
     if (dl) {
-        dl->AddRectFilled(box.p0(), box.p1(), enabled ? t.recessed : t.container, 5.0f);
+        dl->AddRectFilled(box.p0(), box.p1(), enabled ? t.recessed : t.container, fieldR);
     }
 
     struct Buf {
@@ -535,23 +680,23 @@ inline bool qualityField(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int
     if (!enabled) {
         b.wasActive = false;
         if (dl) {
-            drawTextCentered(dl, font, geist::type::MONO, box.p0(), box.p1(), t.faint, b.text);
+            drawTextCentered(dl, font, monoFs, box.p0(), box.p1(), t.faint, b.text);
         }
         return false;
     }
 
     const bool drewNative = b.wasActive;
-    const float padY = snapPx(std::max(0.0f, drawTextPosYCentered(font, geist::type::MONO,
+    const float padY = snapPx(std::max(0.0f, drawTextPosYCentered(font, monoFs,
                                                                   inR.y, inR.bottom(), b.text) - inR.y));
     ImGui::SetCursorScreenPos(snapPt(inR.p0()));
     ImGui::PushID(static_cast<int>(id & 0x7fffffff));
-    if (font) ImGui::PushFont(font, geist::type::MONO);
+    if (font) ImGui::PushFont(font, monoFs);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_Text, drewNative ? t.ink : IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, padY));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-    ImGui::SetNextItemWidth(std::max(12.0f, inR.w));
+    ImGui::SetNextItemWidth(std::max(dp(12.0f), inR.w));
     char item[24];
     std::snprintf(item, sizeof(item), "##qf%08x", static_cast<unsigned>(id));
     // Menu-layer gate (the one approved behavior change): while a menu layer
@@ -604,12 +749,12 @@ inline bool qualityField(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int
     const bool focused = active || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible);
     const float hovT = motion::hoverFactor(detail::salt(id, 5), hovered && !focused);
     if (!drewNative && dl) {
-        drawTextCentered(dl, font, geist::type::MONO, box.p0(), box.p1(), t.ink, b.text);
+        drawTextCentered(dl, font, monoFs, box.p0(), box.p1(), t.ink, b.text);
     }
     if (focused) {
-        detail::inputFocusHalo(dl, box.p0(), box.p1(), 5.0f, true);
+        detail::inputFocusHalo(dl, box.p0(), box.p1(), fieldR, true);
     } else if (dl) {
-        dl->AddRect(box.p0(), box.p1(), motion::mix(t.outlineInput, t.mute, hovT * 0.45f), 5.0f, 0, hairlinePx());
+        dl->AddRect(box.p0(), box.p1(), motion::mix(t.outlineInput, t.mute, hovT * 0.45f), fieldR, 0, hairlinePx());
     }
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(3);
@@ -623,15 +768,18 @@ inline bool qualityField(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int
 // On track: t.ink (hover t.inkHover), on knob: t.onInk. Returns true when flipped.
 inline bool toggle(ImDrawList* dl, ImGuiID id, ImVec2 pos, bool& checked, bool enabled = true) {
     pos = snapPt(pos);
+    const float togW = dp(geom::TOGGLE_W);
+    const float togH = dp(geom::TOGGLE_H);
+    const float knobD = dp(geom::TOGGLE_KNOB);
 
     static flex::Context ctx;
     flex::Layout fx(ctx);
     auto row = fx.row({
-        .padding = flex::Edges::all(2.0f),
+        .padding = flex::Edges::all(dp(2.0f)),
         .align = flex::Align::Center,
     });
-    const flex::Slot trackSlot = row.slot(flex::Grow(1.0f), flex::Fixed(geom::TOGGLE_KNOB));
-    const flex::Rect box = fx.solve(flex::Rect{pos.x, pos.y, geom::TOGGLE_W, geom::TOGGLE_H});
+    const flex::Slot trackSlot = row.slot(flex::Grow(1.0f), flex::Fixed(knobD));
+    const flex::Rect box = fx.solve(flex::Rect{pos.x, pos.y, togW, togH});
     const flex::Rect tr = fx.rect(trackSlot);
 
     const detail::Hit h = detail::hit(id, box.p0(), box.p1(), enabled);
@@ -645,19 +793,19 @@ inline bool toggle(ImDrawList* dl, ImGuiID id, ImVec2 pos, bool& checked, bool e
         const ImU32 offTrack = motion::mix(t.outlineStrong, t.mute, hovT);
         const ImU32 onTrack = motion::mix(t.ink, t.inkHover, hovT);
         const ImU32 track = enabled ? motion::mix(offTrack, onTrack, u) : t.container;
-        dl->AddRectFilled(box.p0(), box.p1(), track, geom::TOGGLE_H * 0.5f);
+        dl->AddRectFilled(box.p0(), box.p1(), track, togH * 0.5f);
         if (!enabled) {
-            dl->AddRect(box.p0(), box.p1(), t.outline, geom::TOGGLE_H * 0.5f, 0, hairlinePx());
+            dl->AddRect(box.p0(), box.p1(), t.outline, togH * 0.5f, 0, hairlinePx());
         }
-        const float kr = geom::TOGGLE_KNOB * 0.5f;
-        const float travelRange = std::max(0.0f, tr.w - geom::TOGGLE_KNOB);
+        const float kr = knobD * 0.5f;
+        const float travelRange = std::max(0.0f, tr.w - knobD);
         const ImVec2 c = snapPt(tr.x + kr + travel * travelRange, tr.midY());
         const ImVec2 k0(c.x - kr, c.y - kr);
         const ImVec2 k1(c.x + kr, c.y + kr);
         detail::drawOuter(dl, k0, k1, kr, shadowBlack(1.0f, 2.0f, 0.0f, 0.16f));
         const ImU32 knob = motion::mix(t.switchKnobOff, t.onInk, u);
         dl->AddCircleFilled(c, kr, enabled ? knob : motion::mix(knob, t.mute, 0.45f), 28);
-        detail::focusRing(dl, box.p0(), box.p1(), geom::TOGGLE_H * 0.5f, h.focused, 2.0f);
+        detail::focusRing(dl, box.p0(), box.p1(), togH * 0.5f, h.focused, dp(2.0f));
     }
     return h.clicked;
 }
@@ -678,33 +826,36 @@ inline bool toggleSwitch(ImDrawList* dl, ImGuiID id, ImVec2 pos, bool& checked, 
 inline bool searchBox(ImDrawList* dl, ImGuiID id, ImVec2 pos, float width, float height,
                       char* buf, size_t bufCap, const char* placeholder, ImFont* font,
                       bool underlineOnly = false) {
-    if (!buf || bufCap == 0 || width <= 40.0f) return false;
+    if (!buf || bufCap == 0 || width <= dp(40.0f)) return false;
     pos = snapPt(pos);
     const auto& t = geist::tokens();
     const bool hasText = buf[0] != '\0';
+    const float iconSz = dp(14.0f);
+    const float clearSz = dp(20.0f);
+    const float rMd = dp(geist::radius::MD);
 
     static flex::Context srchCtx;
     flex::Layout fx(srchCtx);
     auto row = fx.row({
-        .padding = flex::Edges::only(underlineOnly ? 2.0f : 8.0f, 0.0f, 4.0f, 0.0f),
-        .gap = 6.0f,
+        .padding = flex::Edges::only(underlineOnly ? dp(2.0f) : dp(8.0f), 0.0f, dp(4.0f), 0.0f),
+        .gap = dp(6.0f),
         .align = flex::Align::Center,
     });
-    const flex::Slot iconSlot = row.slot(flex::Fixed(14.0f), flex::Fixed(14.0f));
-    const flex::Slot inputSlot = row.slot(flex::Grow(1.0f).min(16.0f), flex::Fraction(1.0f));
-    const flex::Slot clearSlot = row.slot(flex::Fixed(20.0f), flex::Fixed(20.0f),
+    const flex::Slot iconSlot = row.slot(flex::Fixed(iconSz), flex::Fixed(iconSz));
+    const flex::Slot inputSlot = row.slot(flex::Grow(1.0f).min(dp(16.0f)), flex::Fraction(1.0f));
+    const flex::Slot clearSlot = row.slot(flex::Fixed(clearSz), flex::Fixed(clearSz),
                                           flex::AlignSelf::Center, {}, hasText);
     const flex::Rect box = fx.solve(flex::Rect{pos.x, pos.y, width, height});
 
     if (dl && !underlineOnly) {
-        dl->AddRectFilled(box.p0(), box.p1(), t.surface, geist::radius::MD);
+        dl->AddRectFilled(box.p0(), box.p1(), t.surface, rMd);
     }
 
     const flex::Rect iconR = fx.rect(iconSlot);
     const flex::Rect inR = fx.rect(inputSlot);
-    if (dl) drawIcon(dl, "search", iconR.center(), 14.0f, t.mute, 1.5f);
+    if (dl) drawIcon(dl, "search", iconR.center(), iconSz, t.mute, dp(1.5f));
 
-    const float textPx = (height < 28.0f) ? geist::type::BODY_SMALL : geist::type::BODY;
+    const float textPx = (height < dp(28.0f)) ? dp(geist::type::BODY_SMALL) : dp(geist::type::BODY);
     const char* safePlaceholder = placeholder ? placeholder : "";
     const float padY = snapPx(std::max(0.0f, drawTextPosYCentered(font, textPx, inR.y, inR.bottom(),
                                                                   hasText ? buf : safePlaceholder) - inR.y));
@@ -718,9 +869,9 @@ inline bool searchBox(ImDrawList* dl, ImGuiID id, ImVec2 pos, float width, float
     ImGui::PushStyleColor(ImGuiCol_Text, t.ink);
     ImGui::PushStyleColor(ImGuiCol_TextDisabled, t.faint);
     ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, t.accentSoft);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(snapPx(2.0f), padY));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(snapPx(dp(2.0f)), padY));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-    ImGui::SetNextItemWidth(std::max(16.0f, inR.w));
+    ImGui::SetNextItemWidth(std::max(dp(16.0f), inR.w));
     char item[24];
     std::snprintf(item, sizeof(item), "##srch%08x", static_cast<unsigned>(id));
     // Menu-layer gate (the one approved behavior change): while a menu layer
@@ -744,13 +895,13 @@ inline bool searchBox(ImDrawList* dl, ImGuiID id, ImVec2 pos, float width, float
 
     if (dl) {
         if (underlineOnly) {
-            const float lineH = focused ? std::max(hairlinePx(), snapPx(2.0f)) : hairlinePx();
+            const float lineH = focused ? std::max(hairlinePx(), snapPx(dp(2.0f))) : hairlinePx();
             const ImU32 lineCol = focused ? t.outlineStrong : motion::mix(t.outline, t.outlineStrong, hovT);
             dl->AddRectFilled(snapPt(box.x, box.bottom() - lineH), box.p1(), lineCol);
         } else if (focused) {
-            detail::inputFocusHalo(dl, box.p0(), box.p1(), geist::radius::MD, true);
+            detail::inputFocusHalo(dl, box.p0(), box.p1(), rMd, true);
         } else {
-            dl->AddRect(box.p0(), box.p1(), motion::mix(t.outlineInput, t.mute, hovT * 0.45f), geist::radius::MD, 0, hairlinePx());
+            dl->AddRect(box.p0(), box.p1(), motion::mix(t.outlineInput, t.mute, hovT * 0.45f), rMd, 0, hairlinePx());
         }
     }
 
@@ -762,10 +913,10 @@ inline bool searchBox(ImDrawList* dl, ImGuiID id, ImVec2 pos, float width, float
         const float clrHovT = motion::hoverFactor(detail::salt(id, 10), clrHit.hovered);
         if (dl) {
             if (clrHit.held || clrHovT > 0.01f) {
-                hoverWashAlpha(dl, c0, c1, geist::radius::SM, clrHit.held ? 1.0f : clrHovT, clrHit.held ? 0.14f : 0.09f);
+                hoverWashAlpha(dl, c0, c1, dp(geist::radius::SM), clrHit.held ? 1.0f : clrHovT, clrHit.held ? 0.14f : 0.09f);
             }
-            drawIcon(dl, "x", clrR.center(), 11.0f,
-                     motion::mix(t.mute, t.ink, clrHit.held ? 1.0f : clrHovT), 1.5f);
+            drawIcon(dl, "x", clrR.center(), dp(11.0f),
+                     motion::mix(t.mute, t.ink, clrHit.held ? 1.0f : clrHovT), dp(1.5f));
         }
         if (clrHit.clicked) {
             buf[0] = '\0';

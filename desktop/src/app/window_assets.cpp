@@ -1,6 +1,8 @@
 #include "app/internal.hpp"
 
+#include "imgui_internal.h"
 #include "imgui_freetype.h"
+#include "backends/imgui_impl_sdl3.h"
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -10,6 +12,7 @@
 #endif
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -201,10 +204,11 @@ void loadUiFonts(ImGuiIO& io, UiViewState& ui) {
         ImFontConfig cfg;
         cfg.MergeMode = merge;
         cfg.FontNo = static_cast<ImU32>(fontNo);
-        cfg.PixelSnapH = false;
+        cfg.PixelSnapH = true;
         cfg.OversampleH = 1;
         cfg.OversampleV = 1;
         cfg.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
+        cfg.RasterizerMultiply = 1.15f;
         cfg.ExtraSizeScale = FontNominalSizeScale(path, static_cast<uint32_t>(fontNo));
 #ifndef _WIN32
         int fd = ::open(path, O_RDONLY);
@@ -378,13 +382,138 @@ SDL_Surface* createUpixWindowIcon() {
     return base;
 }
 
+namespace {
+
+using SetImeDataFn = void (*)(ImGuiContext* ctx, ImGuiViewport* viewport, ImGuiPlatformImeData* data);
+
+struct SdlImeWrapperState {
+    SetImeDataFn origFn = nullptr;
+    SDL_Window* window = nullptr;
+};
+
+SdlImeWrapperState& imeWrapperState() {
+    static SdlImeWrapperState s;
+    return s;
+}
+
+void wrappedSdlSetImeData(ImGuiContext* ctx, ImGuiViewport* viewport, ImGuiPlatformImeData* data) {
+    auto& st = imeWrapperState();
+    if (!st.origFn) return;
+    if (!data) {
+        st.origFn(ctx, viewport, data);
+        return;
+    }
+
+    SDL_Window* win = st.window;
+    if (!win && viewport && viewport->PlatformHandle) {
+        win = static_cast<SDL_Window*>(viewport->PlatformHandle);
+    }
+    int winW = 0, winH = 0, fbW = 0, fbH = 0;
+    float scaleX = 1.0f, scaleY = 1.0f;
+    getWindowPixelScale(win, winW, winH, fbW, fbH, scaleX, scaleY);
+
+    ImGuiPlatformImeData scaled = *data;
+    if (scaleX > 0.0f) {
+        const float vpX = viewport ? viewport->Pos.x : 0.0f;
+        scaled.InputPos.x = vpX + (data->InputPos.x - vpX) / scaleX;
+    }
+    if (scaleY > 0.0f) {
+        const float vpY = viewport ? viewport->Pos.y : 0.0f;
+        scaled.InputPos.y = vpY + (data->InputPos.y - vpY) / scaleY;
+        scaled.InputLineHeight = data->InputLineHeight / scaleY;
+    }
+    st.origFn(ctx, viewport, &scaled);
+}
+
+} // namespace
+
+void getWindowPixelScale(SDL_Window* window, int& outWinW, int& outWinH,
+                         int& outFbW, int& outFbH, float& outScaleX, float& outScaleY) {
+    outWinW = 0;
+    outWinH = 0;
+    outFbW = 0;
+    outFbH = 0;
+    outScaleX = 1.0f;
+    outScaleY = 1.0f;
+    if (!window) return;
+    SDL_GetWindowSize(window, &outWinW, &outWinH);
+    SDL_GetWindowSizeInPixels(window, &outFbW, &outFbH);
+    if (outWinW > 0 && outFbW > 0) {
+        outScaleX = static_cast<float>(outFbW) / static_cast<float>(outWinW);
+    }
+    if (outWinH > 0 && outFbH > 0) {
+        outScaleY = static_cast<float>(outFbH) / static_cast<float>(outWinH);
+    }
+}
+
+void installSdlImeScaleWrapper(SDL_Window* window) {
+    ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+    auto& st = imeWrapperState();
+    st.window = window;
+    if (pio.Platform_SetImeDataFn && pio.Platform_SetImeDataFn != wrappedSdlSetImeData) {
+        st.origFn = pio.Platform_SetImeDataFn;
+        pio.Platform_SetImeDataFn = wrappedSdlSetImeData;
+    }
+}
+
+void syncImGuiStyleScale(float dpiScale) {
+    const float targetScale = (dpiScale > 0.0f) ? dpiScale : 1.0f;
+    ImGuiContext* ctx = ImGui::GetCurrentContext();
+    static ImGuiContext* s_lastCtx = nullptr;
+    static float s_lastScale = -1.0f;
+    if (ctx == s_lastCtx && std::fabs(targetScale - s_lastScale) <= 1e-4f) {
+        return;
+    }
+    s_lastCtx = ctx;
+    s_lastScale = targetScale;
+
+    ImGuiStyle style;
+    style.Colors[ImGuiCol_NavCursor] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+    style.Colors[ImGuiCol_NavWindowingHighlight] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+    style.ScaleAllSizes(targetScale);
+    ImGui::GetStyle() = style;
+}
+
+void beginSdlPhysicalFrame(SDL_Window* window, bool scanAllQueuedEvents) {
+    ImGuiContext* g = GImGui;
+    const int sdlQueueStart = g ? g->InputEventsQueue.Size : 0;
+    ImGui_ImplSDL3_NewFrame();
+
+    int winW = 0, winH = 0, fbW = 0, fbH = 0;
+    float scaleX = 1.0f, scaleY = 1.0f;
+    getWindowPixelScale(window, winW, winH, fbW, fbH, scaleX, scaleY);
+
+    if (g && (scaleX != 1.0f || scaleY != 1.0f)) {
+        const int startIdx = scanAllQueuedEvents ? 0 : sdlQueueStart;
+        for (int i = startIdx; i < g->InputEventsQueue.Size; ++i) {
+            ImGuiInputEvent& ev = g->InputEventsQueue[i];
+            if (ev.Type == ImGuiInputEventType_MousePos &&
+                ev.MousePos.PosX > -FLT_MAX && ev.MousePos.PosY > -FLT_MAX) {
+                ev.MousePos.PosX *= scaleX;
+                ev.MousePos.PosY *= scaleY;
+            }
+        }
+    }
+
+    ImGuiIO& io = ImGui::GetIO();
+    if (fbW > 0 && fbH > 0) {
+        io.DisplaySize = ImVec2(static_cast<float>(fbW), static_cast<float>(fbH));
+    }
+    io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+
+    const float dpiScale = (scaleX > 0.0f) ? scaleX : 1.0f;
+    upix::ui::currentDpiScale() = dpiScale;
+    syncImGuiStyleScale(dpiScale);
+}
+
 SDL_HitTestResult SDLCALL windowHitTestCallback(SDL_Window* win, const SDL_Point* area, void* data) {
     auto* ui = static_cast<UiViewState*>(data);
     if (!win || !area || !ui) return SDL_HITTEST_NORMAL;
     if (ui->modalBlockingHitTest) return SDL_HITTEST_NORMAL;
 
-    int w = 0, h = 0;
-    SDL_GetWindowSize(win, &w, &h);
+    int w = 0, h = 0, pw = 0, ph = 0;
+    float scaleX = 1.0f, scaleY = 1.0f;
+    getWindowPixelScale(win, w, h, pw, ph, scaleX, scaleY);
     const bool maximized = (SDL_GetWindowFlags(win) & SDL_WINDOW_MAXIMIZED) != 0;
 
     if (!maximized && w > 0 && h > 0) {
@@ -403,12 +532,12 @@ SDL_HitTestResult SDLCALL windowHitTestCallback(SDL_Window* win, const SDL_Point
         if (right) return SDL_HITTEST_RESIZE_RIGHT;
     }
 
-    const float x = static_cast<float>(area->x);
-    const float y = static_cast<float>(area->y);
-    if (y >= 0.0f && y < kTopbarH &&
-        !ui->topbarBrandRect.contains(x, y) &&
-        !ui->topbarTabsRect.contains(x, y) &&
-        !ui->topbarRightRect.contains(x, y)) {
+    const float px = static_cast<float>(area->x) * scaleX;
+    const float py = static_cast<float>(area->y) * scaleY;
+    if (py >= 0.0f && py < upix::ui::dp(kTopbarH) &&
+        !ui->topbarBrandRect.contains(px, py) &&
+        !ui->topbarTabsRect.contains(px, py) &&
+        !ui->topbarRightRect.contains(px, py)) {
         return SDL_HITTEST_DRAGGABLE;
     }
     return SDL_HITTEST_NORMAL;

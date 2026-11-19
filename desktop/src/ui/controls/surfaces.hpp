@@ -57,10 +57,14 @@ inline void drawOuter(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius, const 
     const float minDim = std::min(w, h);
     if (minDim <= 0.0f) return;
 
+    const float sy = dp(s.y);
+    const float sblur = dp(s.blur);
+    const float sspread = dp(s.spread);
     const float alpha = static_cast<float>(a8) / 255.0f;
-    const float effSpread = std::max(s.spread, -0.18f * minDim);
-    const float yScale = (minDim < 56.0f) ? std::clamp(minDim / 56.0f, 0.35f, 1.0f) : 1.0f;
-    const float effY = s.y * yScale;
+    const float effSpread = std::max(sspread, -0.18f * minDim);
+    const float minRef = dp(56.0f);
+    const float yScale = (minDim < minRef) ? std::clamp(minDim / minRef, 0.35f, 1.0f) : 1.0f;
+    const float effY = sy * yScale;
     const ImVec2 a(p0.x - effSpread, p0.y - effSpread + effY);
     const ImVec2 b(p1.x + effSpread, p1.y + effSpread + effY);
     const float rad = std::max(0.0f, radius + effSpread);
@@ -76,14 +80,14 @@ inline void drawOuter(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius, const 
         painted = painted + (1.0f - painted) * actualLayer;
         dl->AddRectFilled(q0, q1, rgb | (static_cast<ImU32>(la) << IM_COL32_A_SHIFT), rr);
     };
-    if (s.blur < 0.35f) {
+    if (sblur < 0.35f) {
         paintTo(a, b, rad, alpha);
         return;
     }
     constexpr int kSteps = 6;
     for (int i = kSteps - 1; i >= 1; --i) {
         const float u = static_cast<float>(i) / static_cast<float>(kSteps);
-        const float d = s.blur * u;
+        const float d = sblur * u;
         const float falloff = (1.0f - u) * (1.0f - u); // quadratic falloff, 0 at outer edge
         paintTo(ImVec2(a.x - d, a.y - d), ImVec2(b.x + d, b.y + d), rad + d, alpha * falloff);
     }
@@ -96,6 +100,8 @@ inline void drawInner(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius, const 
     if (!dl) return;
     const int a8 = static_cast<int>((s.col >> IM_COL32_A_SHIFT) & 0xFF);
     if (a8 <= 0) return;
+    const float sy = dp(s.y);
+    const float sblur = dp(s.blur);
     const float alpha = static_cast<float>(a8) / 255.0f;
     const ImU32 rgb = s.col & ~IM_COL32_A_MASK;
     auto colA = [&](float a) -> ImU32 {
@@ -104,7 +110,7 @@ inline void drawInner(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius, const 
         return rgb | (static_cast<ImU32>(la) << IM_COL32_A_SHIFT);
     };
     dl->PushClipRect(p0, p1, true);
-    if (s.blur <= 0.0f && s.y == 0.0f) {
+    if (sblur <= 0.0f && sy == 0.0f) {
         const float th = hairlinePx();
         const float d = th * 0.5f;
         const ImU32 c = colA(alpha);
@@ -112,8 +118,8 @@ inline void drawInner(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius, const 
         dl->PopClipRect();
         return;
     }
-    const float reach = std::max(s.blur, hairlinePx());
-    int N = s.blur < 0.75f ? 1 : static_cast<int>(std::ceil(s.blur));
+    const float reach = std::max(sblur, hairlinePx());
+    int N = sblur < 0.75f ? 1 : static_cast<int>(std::ceil(sblur));
     if (N > 6) N = 6;
     const float th = std::max(reach / static_cast<float>(N), hairlinePx());
     for (int i = 0; i < N; ++i) {
@@ -127,8 +133,8 @@ inline void drawInner(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius, const 
         dl->AddRect(ImVec2(p0.x + d, p0.y + d), ImVec2(p1.x - d, p1.y - d), c, rr, 0, th);
     }
     // Top lip: the +y offset of an inset shadow lands on the top edge.
-    if (s.y > 0.0f) {
-        const float lip = std::max(hairlinePx(), std::min(s.y + s.blur * 0.5f, 3.0f));
+    if (sy > 0.0f) {
+        const float lip = std::max(hairlinePx(), std::min(sy + sblur * 0.5f, dp(3.0f)));
         const float insetX = std::min(radius, (p1.x - p0.x) * 0.5f);
         const ImU32 c = colA(alpha);
         if (c) {
@@ -159,7 +165,7 @@ inline ShadowSpec shadowWhite(float y, float blur, float spread, float alpha, bo
 // Draw a finished surface. Returns the rect content was (or should be) drawn
 // in. `pressed` on Primary sinks the face 1 physical pixel and swaps in the
 // PrimaryPress look (no shadow). Glass / Menu / Card / … ignore it.
-inline ImVec4 finish(ImDrawList* dl, ImVec2 p0, ImVec2 p1, Finish f, float radius = geist::radius::MD,
+inline ImVec4 finish(ImDrawList* dl, ImVec2 p0, ImVec2 p1, Finish f, float radius = dp(geist::radius::MD),
                      bool pressed = false) {
     p0 = snapPt(p0);
     p1 = snapPt(p1);
@@ -277,7 +283,7 @@ inline ImVec4 finish(ImDrawList* dl, ImVec2 p0, ImVec2 p1, Finish f, float radiu
     }
 
     float sink = 0.0f;
-    if (f == Finish::PrimaryPress && pressed) sink = snapPx(1.0f);
+    if (f == Finish::PrimaryPress && pressed) sink = 1.0f;
     if (sink != 0.0f) {
         p0.y += sink;
         p1.y += sink;
@@ -342,7 +348,7 @@ inline void drawRaisedFace(ImDrawList* dl, ImVec2 q0, ImVec2 q1, float radius,
 
 // Flat hairline surface for sections (no drop shadow).
 inline ImVec4 flatSection(ImDrawList* dl, ImVec2 p0, ImVec2 p1,
-                          float radius = geom::CARD_R, ImU32 fill = 0, ImU32 border = 0) {
+                          float radius = dp(geom::CARD_R), ImU32 fill = 0, ImU32 border = 0) {
     p0 = snapPt(p0);
     p1 = snapPt(p1);
     if (!dl) return ImVec4(p0.x, p0.y, p1.x, p1.y);
@@ -356,11 +362,11 @@ inline ImVec4 flatSection(ImDrawList* dl, ImVec2 p0, ImVec2 p1,
 
 // Grouping card: radius 12, Card finish (fill + hairline + whisper).
 inline ImVec4 groupCard(ImDrawList* dl, ImVec2 p0, ImVec2 p1) {
-    return finish(dl, p0, p1, Finish::Card, geom::CARD_R);
+    return finish(dl, p0, p1, Finish::Card, dp(geom::CARD_R));
 }
 
 // Horizontal hairline divider inside a card with optional horizontal inset.
-inline void cardDivider(ImDrawList* dl, float x0, float x1, float y, float inset = geom::ROW_PX) {
+inline void cardDivider(ImDrawList* dl, float x0, float x1, float y, float inset = dp(geom::ROW_PX)) {
     hHairline(dl, x0 + inset, x1 - inset, y);
 }
 
@@ -381,21 +387,26 @@ inline CardRowResult cardRow(ImDrawList* dl, ImGuiID id, ImVec2 p0, float width,
     p0 = snapPt(p0);
     const char* safeTitle = title ? title : "";
     const bool hasSub = subtitle && subtitle[0] != '\0';
-    const ImVec2 tsz = calcText(font, geist::type::BODY, safeTitle);
-    const ImVec2 ssz = hasSub ? calcText(font, geom::ROW_SUB, subtitle) : ImVec2(0.0f, 0.0f);
+    const float bodyFs = dp(geist::type::BODY);
+    const float subFs = dp(geom::ROW_SUB);
+    const float rowPadX = dp(geom::ROW_PX);
+    const float rowPadY = dp(geom::ROW_PY);
+    const float rowRadius = dp(geist::radius::MD);
+    const ImVec2 tsz = calcText(font, bodyFs, safeTitle);
+    const ImVec2 ssz = hasSub ? calcText(font, subFs, subtitle) : ImVec2(0.0f, 0.0f);
 
     static flex::Context ctx;
     flex::Layout fx(ctx);
     auto row = fx.row({
-        .padding = flex::Edges::xy(geom::ROW_PX, geom::ROW_PY),
+        .padding = flex::Edges::xy(rowPadX, rowPadY),
         .gap = 0.0f,
         .align = flex::Align::Center,
         .width = flex::Fixed(std::max(0.0f, width)),
-        .height = flex::Auto().min(geom::ROW_MIN_H),
+        .height = flex::Auto().min(dp(geom::ROW_MIN_H)),
     });
     auto textCol = row.col({
-        .gap = 3.0f,
-        .width = flex::Grow(1.0f).min(40.0f),
+        .gap = dp(3.0f),
+        .width = flex::Grow(1.0f).min(dp(40.0f)),
         .height = flex::Auto(),
     });
     const flex::Slot titleSlot = textCol.slot(flex::Grow(1.0f), flex::Fixed(tsz.y));
@@ -409,7 +420,7 @@ inline CardRowResult cardRow(ImDrawList* dl, ImGuiID id, ImVec2 p0, float width,
 
     CardRowResult res;
     res.bottomY = rowR.bottom();
-    res.rightAnchorX = rowR.right() - geom::ROW_PX;
+    res.rightAnchorX = rowR.right() - rowPadX;
     res.centerY = rowR.midY();
 
     if (interactive) {
@@ -418,19 +429,19 @@ inline CardRowResult cardRow(ImDrawList* dl, ImGuiID id, ImVec2 p0, float width,
         res.clicked = hitRes.clicked;
         const float hovT = motion::hoverFactor(detail::salt(id, 1), hitRes.hovered);
         if (hitRes.held || hovT > 0.01f) {
-            const flex::Rect washR = rowR.inset(2.0f);
-            hoverWashAlpha(dl, washR.p0(), washR.p1(), geist::radius::MD,
+            const flex::Rect washR = rowR.inset(dp(2.0f));
+            hoverWashAlpha(dl, washR.p0(), washR.p1(), rowRadius,
                            hitRes.held ? 1.0f : hovT,
                            hitRes.held ? (geom::HOVER_WASH * 1.4f) : geom::HOVER_WASH);
         }
-        detail::focusRing(dl, rowR.p0(), rowR.p1(), geist::radius::MD, hitRes.focused);
+        detail::focusRing(dl, rowR.p0(), rowR.p1(), rowRadius, hitRes.focused);
     }
 
     const flex::Rect tr = fx.rect(titleSlot);
-    ellipsisTextCentered(dl, font, geist::type::BODY, tr.x, tr.y, tr.bottom(), tr.w, t.ink, safeTitle);
+    ellipsisTextCentered(dl, font, bodyFs, tr.x, tr.y, tr.bottom(), tr.w, t.ink, safeTitle);
     if (fx.isVisible(subSlot)) {
         const flex::Rect sr = fx.rect(subSlot);
-        ellipsisTextCentered(dl, font, geom::ROW_SUB, sr.x, sr.y, sr.bottom(), sr.w, t.mute, subtitle);
+        ellipsisTextCentered(dl, font, subFs, sr.x, sr.y, sr.bottom(), sr.w, t.mute, subtitle);
     }
     return res;
 }
@@ -443,22 +454,23 @@ inline void scrollThumb(ImDrawList* dl, ImGuiID id, ImVec2 paneMin, ImVec2 paneM
                         float& scroll, float& scrollTarget, float contentH) {
     if (!dl) return;
     const float paneH = paneMax.y - paneMin.y;
-    if (contentH <= paneH + 2.0f || paneH <= 24.0f) return;
+    if (contentH <= paneH + 2.0f || paneH <= dp(24.0f)) return;
 
-    const float trackY0 = paneMin.y + 6.0f;
-    const float trackY1 = paneMax.y - 6.0f;
+    const float marginY = dp(6.0f);
+    const float trackY0 = paneMin.y + marginY;
+    const float trackY1 = paneMax.y - marginY;
     const float trackH = trackY1 - trackY0;
-    if (trackH <= 4.0f) return;
+    if (trackH <= dp(4.0f)) return;
 
     const float maxScroll = std::max(0.0f, contentH - paneH);
     scroll = std::clamp(scroll, 0.0f, maxScroll);
     scrollTarget = std::clamp(scrollTarget, 0.0f, maxScroll);
-    const float thumbH = std::min(trackH, std::max(28.0f, trackH * (paneH / contentH)));
+    const float thumbH = std::min(trackH, std::max(dp(28.0f), trackH * (paneH / contentH)));
     const float span = trackH - thumbH;
 
     // 12px-wide grab strip along the track (thumb + padding) so the small
     // thumb is easy to hit; inert while a menu layer owns the pointer.
-    const ImVec2 strip0(paneMax.x - 12.0f, trackY0);
+    const ImVec2 strip0(paneMax.x - dp(12.0f), trackY0);
     const ImVec2 strip1(paneMax.x, trackY1);
     const bool trackHover = !menuLayerActive() && mouseIn(strip0, strip1);
     bool dragging = false;
@@ -486,11 +498,11 @@ inline void scrollThumb(ImDrawList* dl, ImGuiID id, ImVec2 paneMin, ImVec2 paneM
 
     const float frac = (maxScroll > 0.0f) ? std::clamp(scroll / maxScroll, 0.0f, 1.0f) : 0.0f;
     const float thumbY = trackY0 + frac * span;
-    const float x0 = paneMax.x - 7.0f;
-    const float x1 = paneMax.x - 4.0f;
+    const float x0 = paneMax.x - dp(7.0f);
+    const float x1 = paneMax.x - dp(4.0f);
     const auto& t = geist::tokens();
     const ImU32 col = upix::ui::withAlpha((trackHover || dragging) ? t.mute : t.outlineStrong, 0.85f);
-    dl->AddRectFilled(snapPt(x0, thumbY), snapPt(x1, thumbY + thumbH), col, 1.5f);
+    dl->AddRectFilled(snapPt(x0, thumbY), snapPt(x1, thumbY + thumbH), col, dp(1.5f));
 }
 
 } // namespace upix::ui::ctl

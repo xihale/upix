@@ -93,7 +93,7 @@ inline void drawBrandMark(ImDrawList* dl, ImVec2 p0, float size) {
     dl->AddConcavePolyFilled(arrowPts.Data, arrowPts.Size, t.ink);
 }
 
-inline void drawIcon(ImDrawList* dl, const char* kind, ImVec2 center, float size, ImU32 col, float stroke = 1.5f) {
+inline void drawIcon(ImDrawList* dl, const char* kind, ImVec2 center, float size, ImU32 col, float stroke = dp(1.5f)) {
     if (!dl || !kind || !kind[0]) return;
     if (svg::drawSvgIconIfAvailable(dl, kind, center, size, col, stroke)) return;
     auto pt = [&](float vx, float vy) -> ImVec2 {
@@ -139,6 +139,22 @@ inline void drawIcon(ImDrawList* dl, const char* kind, ImVec2 center, float size
         ImVec2 a[3] = {pt(7, 8), pt(12, 3), pt(17, 8)};
         dl->AddPolyline(a, 3, col, ImDrawFlags_None, stroke);
     }
+}
+
+// Smoothly rotated Lucide chevron-down geometry (angleRad=0 points down, PI points up).
+inline void drawChevronRotated(ImDrawList* dl, ImVec2 center, float size, float angleRad,
+                               ImU32 col, float stroke = dp(1.6f)) {
+    if (!dl || size <= 0.0f) return;
+    const float c = std::cos(angleRad);
+    const float s = std::sin(angleRad);
+    const float scale = size / 24.0f;
+    auto rotPt = [&](float vx, float vy) -> ImVec2 {
+        const float lx = (vx - 12.0f) * scale;
+        const float ly = (vy - 12.0f) * scale;
+        return ImVec2(center.x + lx * c - ly * s, center.y + lx * s + ly * c);
+    };
+    ImVec2 pts[3] = {rotPt(6.0f, 9.0f), rotPt(12.0f, 15.0f), rotPt(18.0f, 9.0f)};
+    dl->AddPolyline(pts, 3, col, ImDrawFlags_None, stroke);
 }
 
 } // namespace upix::ui

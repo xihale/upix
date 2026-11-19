@@ -49,17 +49,19 @@ inline bool ghostButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* f
                         ImVec2 p0, float alignW = 0.0f, bool enabled = true) {
     const auto& t = geist::tokens();
     const char* safeLabel = label ? label : "";
-    const ImVec2 ts = calcText(font, geom::LABEL, safeLabel);
+    const float fs = dp(geom::LABEL);
+    const float r = dp(geist::radius::MD);
+    const ImVec2 ts = calcText(font, fs, safeLabel);
     p0 = snapPt(p0);
 
     static flex::Context ctx;
     flex::Layout fx(ctx);
     auto row = fx.row({
-        .padding = flex::Edges::xy(geom::GHOST_PX, 0.0f),
+        .padding = flex::Edges::xy(dp(geom::GHOST_PX), 0.0f),
         .justify = flex::Justify::Center,
         .align = flex::Align::Center,
         .width = (alignW > 0.0f) ? flex::Fixed(alignW) : flex::Auto(),
-        .height = flex::Fixed(geom::GHOST_H),
+        .height = flex::Fixed(dp(geom::GHOST_H)),
     });
     const flex::Slot lblSlot = row.slot(flex::Shrink(std::ceil(ts.x), 1.0f).min(0.0f), flex::Fixed(ts.y));
     const flex::Rect box = fx.solveAuto(p0);
@@ -72,16 +74,16 @@ inline bool ghostButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* f
     detail::scaled(box.p0(), box.p1(), enabled ? press : 1.0f, q0, q1);
     if (dl) {
         if (enabled && (h.held || hovT > 0.01f)) {
-            hoverWashAlpha(dl, q0, q1, geist::radius::MD, h.held ? 1.0f : hovT, h.held ? 0.13f : 0.09f);
+            hoverWashAlpha(dl, q0, q1, r, h.held ? 1.0f : hovT, h.held ? 0.13f : 0.09f);
         }
         const ImU32 ink = enabled ? motion::mix(t.mute, t.ink, h.held ? 1.0f : hovT) : t.faint;
         if (ts.x > lr.w) {
-            const std::string fitted = fitTextEllipsis(font, geom::LABEL, safeLabel, lr.w);
-            drawTextCentered(dl, font, geom::LABEL, q0, q1, ink, fitted.c_str());
+            const std::string fitted = fitTextEllipsis(font, fs, safeLabel, lr.w);
+            drawTextCentered(dl, font, fs, q0, q1, ink, fitted.c_str());
         } else {
-            drawTextCentered(dl, font, geom::LABEL, q0, q1, ink, safeLabel);
+            drawTextCentered(dl, font, fs, q0, q1, ink, safeLabel);
         }
-        detail::focusRing(dl, box.p0(), box.p1(), geist::radius::MD, h.focused);
+        detail::focusRing(dl, box.p0(), box.p1(), r, h.focused);
     }
     return h.clicked;
 }
@@ -92,17 +94,19 @@ inline bool chipButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* fo
                        ImVec2 p0, float alignW = 0.0f, bool enabled = true) {
     const auto& t = geist::tokens();
     const char* safeLabel = label ? label : "";
-    const ImVec2 ts = calcText(font, geom::LABEL, safeLabel);
+    const float fs = dp(geom::LABEL);
+    const float r = dp(geist::radius::MD);
+    const ImVec2 ts = calcText(font, fs, safeLabel);
     p0 = snapPt(p0);
 
     static flex::Context ctx;
     flex::Layout fx(ctx);
     auto row = fx.row({
-        .padding = flex::Edges::xy(geom::GHOST_PX, 0.0f),
+        .padding = flex::Edges::xy(dp(geom::GHOST_PX), 0.0f),
         .justify = flex::Justify::Center,
         .align = flex::Align::Center,
         .width = (alignW > 0.0f) ? flex::Fixed(alignW) : flex::Auto(),
-        .height = flex::Fixed(geom::GHOST_H),
+        .height = flex::Fixed(dp(geom::GHOST_H)),
     });
     const flex::Slot lblSlot = row.slot(flex::Shrink(std::ceil(ts.x), 1.0f).min(0.0f), flex::Fixed(ts.y));
     const flex::Rect box = fx.solveAuto(p0);
@@ -115,22 +119,22 @@ inline bool chipButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* fo
     detail::scaled(box.p0(), box.p1(), enabled ? press : 1.0f, q0, q1);
     if (dl) {
         if (!enabled) {
-            finish(dl, q0, q1, Finish::Raised, geist::radius::MD);
-            dl->AddRect(q0, q1, t.outline, geist::radius::MD, 0, hairlinePx());
+            finish(dl, q0, q1, Finish::Raised, r);
+            dl->AddRect(q0, q1, t.outline, r, 0, hairlinePx());
         } else {
             const ImU32 activeBg = (geist::mode() == geist::Mode::Dark) ? t.highest : t.high;
             const ImU32 bg = h.held ? activeBg : motion::mix(t.container, t.high, hovT);
-            dl->AddRectFilled(q0, q1, bg, geist::radius::MD);
-            dl->AddRect(q0, q1, motion::mix(t.outline, t.outlineStrong, h.held ? 1.0f : hovT), geist::radius::MD, 0, hairlinePx());
+            dl->AddRectFilled(q0, q1, bg, r);
+            dl->AddRect(q0, q1, motion::mix(t.outline, t.outlineStrong, h.held ? 1.0f : hovT), r, 0, hairlinePx());
         }
         const ImU32 ink = enabled ? t.ink : t.mute;
         if (ts.x > lr.w) {
-            const std::string fitted = fitTextEllipsis(font, geom::LABEL, safeLabel, lr.w);
-            drawTextCentered(dl, font, geom::LABEL, q0, q1, ink, fitted.c_str());
+            const std::string fitted = fitTextEllipsis(font, fs, safeLabel, lr.w);
+            drawTextCentered(dl, font, fs, q0, q1, ink, fitted.c_str());
         } else {
-            drawTextCentered(dl, font, geom::LABEL, q0, q1, ink, safeLabel);
+            drawTextCentered(dl, font, fs, q0, q1, ink, safeLabel);
         }
-        detail::focusRing(dl, box.p0(), box.p1(), geist::radius::MD, h.focused);
+        detail::focusRing(dl, box.p0(), box.p1(), r, h.focused);
     }
     return h.clicked;
 }
@@ -141,29 +145,30 @@ inline bool chipButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* fo
 inline bool primaryCta(ImDrawList* dl, ImGuiID id, const char* label, ImFont* font,
                        ImVec2 p0, ImVec2 p1, bool enabled = true, const char* icon = nullptr) {
     const auto& t = geist::tokens();
+    const float r = dp(geist::radius::MD);
     p0 = snapPt(p0);
     p1 = snapPt(p1);
     const detail::Hit h = detail::hit(id, p0, p1, enabled);
     const float hovT = motion::hoverFactor(detail::salt(id, 5), enabled && h.hovered);
     const float sinkT = motion::springTo(detail::salt(id, 2), (enabled && h.held) ? 1.0f : 0.0f, motion::PRESS, 0.0f);
-    const float dy = snapPx(sinkT);
+    const float dy = snapPx(sinkT * dp(1.5f));
     ImVec2 q0(p0.x, p0.y + dy);
     ImVec2 q1(p1.x, p1.y + dy);
     if (dl) {
         if (!enabled) {
-            dl->AddRectFilled(q0, q1, t.ctaDisabledBg, geist::radius::MD);
-            dl->AddRect(q0, q1, t.outline, geist::radius::MD, 0, hairlinePx());
-        } else if (h.held) {
-            finish(dl, q0, q1, Finish::PrimaryPress, geist::radius::MD);
+            dl->AddRectFilled(q0, q1, t.ctaDisabledBg, r);
+            dl->AddRect(q0, q1, t.outline, r, 0, hairlinePx());
         } else {
-            finish(dl, q0, q1, Finish::Primary, geist::radius::MD);
-            if (hovT > 0.01f) {
-                dl->AddRectFilled(q0, q1, motion::mix(t.ink, t.inkHover, hovT), geist::radius::MD);
+            if (sinkT < 0.85f) {
+                finish(dl, q0, q1, Finish::Primary, r);
             }
+            const ImU32 hoverFill = motion::mix(t.ink, t.inkHover, hovT);
+            const ImU32 finalFill = motion::mix(hoverFill, t.inkPress, std::clamp(sinkT, 0.0f, 1.0f));
+            dl->AddRectFilled(q0, q1, finalFill, r);
         }
         const ImU32 ink = enabled ? t.onInk : t.ctaDisabledFg;
-        drawIconLabelCentered(dl, q0, q1, font, geist::type::BODY, icon, 15.0f, 8.0f, ink, label);
-        detail::focusRing(dl, p0, p1, geist::radius::MD, h.focused);
+        drawIconLabelCentered(dl, q0, q1, font, dp(geist::type::BODY), icon, dp(15.0f), dp(8.0f), ink, label);
+        detail::focusRing(dl, p0, p1, r, h.focused);
     }
     return h.clicked;
 }
@@ -177,8 +182,10 @@ inline bool primaryButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont*
 // When destructive=true: borderless t.dangerBg + t.error text (hover t.dangerBgHover + t.errorHover, press t.dangerBgPress).
 inline bool secondaryButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* font,
                             ImVec2 p0, ImVec2 p1, const char* icon = nullptr,
-                            bool enabled = true, bool destructive = false) {
+                            bool enabled = true, bool destructive = false,
+                            float fontSize = dp(geist::type::BODY)) {
     const auto& t = geist::tokens();
+    const float r = dp(geist::radius::MD);
     p0 = snapPt(p0);
     p1 = snapPt(p1);
     const detail::Hit h = detail::hit(id, p0, p1, enabled);
@@ -191,21 +198,21 @@ inline bool secondaryButton(ImDrawList* dl, ImGuiID id, const char* label, ImFon
         ImU32 ink = t.ink;
         if (destructive) {
             if (!enabled) {
-                dl->AddRectFilled(q0, q1, t.ctaDisabledBg, geist::radius::MD);
-                dl->AddRect(q0, q1, t.outline, geist::radius::MD, 0, hairlinePx());
+                dl->AddRectFilled(q0, q1, t.ctaDisabledBg, r);
+                dl->AddRect(q0, q1, t.outline, r, 0, hairlinePx());
                 ink = t.faint;
             } else {
                 const ImU32 bg = h.held ? t.dangerBgPress : motion::mix(t.dangerBg, t.dangerBgHover, hovT);
-                dl->AddRectFilled(q0, q1, bg, geist::radius::MD);
+                dl->AddRectFilled(q0, q1, bg, r);
                 ink = motion::mix(t.error, t.errorHover, h.held ? 1.0f : hovT);
             }
         } else {
-            detail::drawRaisedFace(dl, q0, q1, geist::radius::MD, enabled, hovT, true, h.held);
+            detail::drawRaisedFace(dl, q0, q1, r, enabled, hovT, true, h.held);
             ink = enabled ? t.ink : t.faint;
         }
 
-        drawIconLabelCentered(dl, q0, q1, font, geist::type::BODY, icon, 14.0f, 8.0f, ink, label);
-        detail::focusRing(dl, p0, p1, geist::radius::MD, h.focused);
+        drawIconLabelCentered(dl, q0, q1, font, fontSize, icon, dp(14.0f), dp(8.0f), ink, label);
+        detail::focusRing(dl, p0, p1, r, h.focused);
     }
     return h.clicked;
 }
@@ -215,8 +222,9 @@ inline bool secondaryButton(ImDrawList* dl, ImGuiID id, const char* label, ImFon
 inline bool quietButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* font,
                         ImVec2 p0, ImVec2 p1, const char* icon = nullptr,
                         bool enabled = true, bool destructive = false,
-                        float fontSize = geist::type::BODY_SMALL) {
+                        float fontSize = dp(geist::type::BODY_SMALL)) {
     const auto& t = geist::tokens();
+    const float r = dp(geist::radius::MD);
     p0 = snapPt(p0);
     p1 = snapPt(p1);
     const detail::Hit h = detail::hit(id, p0, p1, enabled);
@@ -228,10 +236,10 @@ inline bool quietButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* f
     if (dl) {
         if (enabled) {
             if (destructive) {
-                if (h.held) dl->AddRectFilled(q0, q1, t.dangerBgPress, geist::radius::MD);
-                else if (hovT > 0.01f) dl->AddRectFilled(q0, q1, upix::ui::withAlpha(t.dangerBgHover, hovT), geist::radius::MD);
+                if (h.held) dl->AddRectFilled(q0, q1, t.dangerBgPress, r);
+                else if (hovT > 0.01f) dl->AddRectFilled(q0, q1, upix::ui::withAlpha(t.dangerBgHover, hovT), r);
             } else if (h.held || hovT > 0.01f) {
-                hoverWashAlpha(dl, q0, q1, geist::radius::MD, h.held ? 1.0f : hovT, h.held ? 0.13f : 0.09f);
+                hoverWashAlpha(dl, q0, q1, r, h.held ? 1.0f : hovT, h.held ? 0.13f : 0.09f);
             }
         }
 
@@ -241,15 +249,15 @@ inline bool quietButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* f
                 ? motion::mix(t.error, t.errorHover, h.held ? 1.0f : hovT)
                 : motion::mix(t.body, t.ink, h.held ? 1.0f : hovT));
 
-        drawIconLabelCentered(dl, q0, q1, font, fontSize, icon, 14.0f, 6.0f, ink, label ? label : "");
-        detail::focusRing(dl, p0, p1, geist::radius::MD, h.focused);
+        drawIconLabelCentered(dl, q0, q1, font, fontSize, icon, dp(14.0f), dp(6.0f), ink, label ? label : "");
+        detail::focusRing(dl, p0, p1, r, h.focused);
     }
     return h.clicked;
 }
 
 inline bool dangerQuietButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* font,
                               ImVec2 p0, ImVec2 p1, const char* icon = nullptr,
-                              bool enabled = true, float fontSize = geist::type::BODY_SMALL) {
+                              bool enabled = true, float fontSize = dp(geist::type::BODY_SMALL)) {
     return quietButton(dl, id, label, font, p0, p1, icon, enabled, true, fontSize);
 }
 
@@ -257,8 +265,8 @@ inline bool dangerQuietButton(ImDrawList* dl, ImGuiID id, const char* label, ImF
 // t.container on hover. Pass bordered=true for Raised face + hairline.
 // Press spring 0.94, tooltip from `tip` (500ms / focus immediate / Esc).
 inline bool iconAction(ImDrawList* dl, ImGuiID id, ImVec2 p0, float box, const char* icon,
-                       const char* tip, ImFont* font, float iconPx = geom::ICON,
-                       float radius = geist::radius::MD, bool enabled = true,
+                       const char* tip, ImFont* font, float iconPx = dp(geom::ICON),
+                       float radius = dp(geist::radius::MD), bool enabled = true,
                        bool bordered = false, bool destructive = false) {
     p0 = snapPt(p0);
     const ImVec2 p1 = snapPt(p0.x + box, p0.y + box);
@@ -300,8 +308,8 @@ inline bool iconAction(ImDrawList* dl, ImGuiID id, ImVec2 p0, float box, const c
 }
 
 inline bool iconButton(ImDrawList* dl, ImGuiID id, ImVec2 p0, float box, const char* icon,
-                       const char* tip, ImFont* font, float iconPx = geom::ICON,
-                       float radius = geist::radius::MD, bool enabled = true,
+                       const char* tip, ImFont* font, float iconPx = dp(geom::ICON),
+                       float radius = dp(geist::radius::MD), bool enabled = true,
                        bool bordered = false) {
     return iconAction(dl, id, p0, box, icon, tip, font, iconPx, radius, enabled, bordered);
 }
@@ -316,9 +324,12 @@ inline bool iconButton(ImDrawList* dl, ImGuiID id, ImVec2 p0, float box, const c
 inline bool confirmButton(ImDrawList* dl, ImGuiID id, const char* restLabel, const char* confirmLabel,
                           ImFont* font, ImVec2 p0, ImVec2 p1, bool enabled = true,
                           const char* icon = nullptr, const char* tip = nullptr,
-                          float iconPx = 14.0f, float disarmSeconds = 3.0f,
+                          float iconPx = dp(14.0f), float disarmSeconds = 3.0f,
                           bool quietRest = true, bool destructiveRest = true) {
     const auto& t = geist::tokens();
+    const float r = dp(geist::radius::MD);
+    const float bodyFs = dp(geist::type::BODY);
+    const float smallFs = dp(geist::type::BODY_SMALL);
     p0 = snapPt(p0);
     p1 = snapPt(p1);
     auto& st = detail::confirmStore()[id];
@@ -341,19 +352,22 @@ inline bool confirmButton(ImDrawList* dl, ImGuiID id, const char* restLabel, con
     ImVec2 r0 = p0;
     ImVec2 r1 = p1;
     const bool iconOnlyRest = (!restLabel || !restLabel[0]) && icon && icon[0];
+    const float restW = p1.x - p0.x;
+    float targetArmW = restW;
     if (st.armed && iconOnlyRest) {
-        const ImVec2 armTs = calcText(font, geist::type::BODY_SMALL, armText);
+        const ImVec2 armTs = calcText(font, smallFs, armText);
         static flex::Context armCtx;
         flex::Layout armFx(armCtx);
         auto armRow = armFx.row({
-            .padding = flex::Edges::xy(8.0f, 0.0f),
+            .padding = flex::Edges::xy(dp(8.0f), 0.0f),
             .justify = flex::Justify::Center,
             .align = flex::Align::Center,
         });
         armRow.slot(flex::Fixed(std::ceil(armTs.x)), flex::Fixed(armTs.y));
         const flex::Rect armBox = armFx.solveAuto(p0);
-        if (armBox.w > (p1.x - p0.x)) {
-            r0.x = snapPx(p1.x - armBox.w);
+        if (armBox.w > restW) {
+            targetArmW = armBox.w;
+            r0.x = snapPx(p1.x - targetArmW);
         }
     }
 
@@ -363,36 +377,50 @@ inline bool confirmButton(ImDrawList* dl, ImGuiID id, const char* restLabel, con
         st.remainingSec = 0.0f;
         r0 = p0;
         r1 = p1;
+        targetArmW = restW;
     }
 
     const detail::Hit h = detail::hit(id, r0, r1, enabled);
     const float hovT = motion::hoverFactor(detail::salt(id, 6), enabled && h.hovered);
+    const float armT = motion::springTo(detail::salt(id, 11), st.armed ? 1.0f : 0.0f,
+                                        motion::fitted(110.0f, 0.86f), st.armed ? 1.0f : 0.0f);
+    const float drawW = iconOnlyRest
+        ? motion::springTo(detail::salt(id, 12), targetArmW, motion::fitted(115.0f, 0.86f), targetArmW)
+        : restW;
+    const ImVec2 drawR0(iconOnlyRest ? snapPx(p1.x - std::max(restW, drawW)) : r0.x, r0.y);
     const float press = motion::pressScale(detail::salt(id, 7), h.held,
                                            (iconOnlyRest && !st.armed) ? motion::PRESS_SCALE_ICON : motion::PRESS_SCALE);
     ImVec2 q0, q1;
-    detail::scaled(r0, r1, enabled ? press : 1.0f, q0, q1);
+    detail::scaled(drawR0, r1, enabled ? press : 1.0f, q0, q1);
 
     if (dl) {
-        if (st.armed) {
-            const ImU32 bg = h.held ? t.dangerBgPress : motion::mix(t.dangerBg, t.dangerBgHover, hovT);
-            const ImU32 fg = motion::mix(t.error, t.errorHover, h.held ? 1.0f : hovT);
-            dl->AddRectFilled(q0, q1, bg, geist::radius::MD);
-            const float fs = iconOnlyRest ? geist::type::BODY_SMALL : geist::type::BODY;
-            drawIconLabelCentered(dl, q0, q1, font, fs, nullptr, 0.0f, 0.0f, fg, armText);
+        if (st.armed || (iconOnlyRest && armT > 0.05f)) {
+            const float aMix = std::clamp(armT, 0.0f, 1.0f);
+            const ImU32 bgBase = h.held ? t.dangerBgPress : motion::mix(t.dangerBg, t.dangerBgHover, hovT);
+            const ImU32 bg = withAlpha(bgBase, aMix * static_cast<float>((bgBase >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f);
+            const ImU32 fg = motion::mix(t.mute, motion::mix(t.error, t.errorHover, h.held ? 1.0f : hovT), aMix);
+            if ((bg >> IM_COL32_A_SHIFT) > 0) dl->AddRectFilled(q0, q1, bg, r);
+            if (st.armed || aMix > 0.35f) {
+                const float fs = iconOnlyRest ? smallFs : bodyFs;
+                drawIconLabelCentered(dl, q0, q1, font, fs, nullptr, 0.0f, 0.0f, withAlpha(fg, aMix), armText);
+            } else if (iconOnlyRest) {
+                drawIconLabelCentered(dl, q0, q1, font, smallFs, icon, iconPx, 0.0f,
+                                      withAlpha(t.mute, 1.0f - aMix), "");
+            }
         } else if (iconOnlyRest) {
             if (enabled) {
-                if (h.held) dl->AddRectFilled(q0, q1, t.dangerBgPress, geist::radius::MD);
-                else if (hovT > 0.01f) dl->AddRectFilled(q0, q1, upix::ui::withAlpha(t.dangerBgHover, hovT), geist::radius::MD);
+                if (h.held) dl->AddRectFilled(q0, q1, t.dangerBgPress, r);
+                else if (hovT > 0.01f) dl->AddRectFilled(q0, q1, upix::ui::withAlpha(t.dangerBgHover, hovT), r);
             }
             const ImU32 ink = enabled ? motion::mix(t.mute, t.error, h.held ? 1.0f : hovT) : upix::ui::withAlpha(t.faint, 0.55f);
-            drawIconLabelCentered(dl, q0, q1, font, geist::type::BODY_SMALL, icon, iconPx, 0.0f, ink, "");
+            drawIconLabelCentered(dl, q0, q1, font, smallFs, icon, iconPx, 0.0f, ink, "");
         } else if (quietRest) {
             if (enabled) {
                 if (destructiveRest) {
-                    if (h.held) dl->AddRectFilled(q0, q1, t.dangerBgPress, geist::radius::MD);
-                    else if (hovT > 0.01f) dl->AddRectFilled(q0, q1, upix::ui::withAlpha(t.dangerBgHover, hovT), geist::radius::MD);
+                    if (h.held) dl->AddRectFilled(q0, q1, t.dangerBgPress, r);
+                    else if (hovT > 0.01f) dl->AddRectFilled(q0, q1, upix::ui::withAlpha(t.dangerBgHover, hovT), r);
                 } else if (h.held || hovT > 0.01f) {
-                    hoverWashAlpha(dl, q0, q1, geist::radius::MD, h.held ? 1.0f : hovT, h.held ? 0.13f : 0.09f);
+                    hoverWashAlpha(dl, q0, q1, r, h.held ? 1.0f : hovT, h.held ? 0.13f : 0.09f);
                 }
             }
             const ImU32 ink = !enabled
@@ -400,15 +428,15 @@ inline bool confirmButton(ImDrawList* dl, ImGuiID id, const char* restLabel, con
                 : (destructiveRest
                     ? motion::mix(t.error, t.errorHover, h.held ? 1.0f : hovT)
                     : motion::mix(t.body, t.ink, h.held ? 1.0f : hovT));
-            drawIconLabelCentered(dl, q0, q1, font, geist::type::BODY_SMALL, icon, iconPx, 6.0f,
+            drawIconLabelCentered(dl, q0, q1, font, smallFs, icon, iconPx, dp(6.0f),
                                   ink, restLabel ? restLabel : "");
         } else {
-            detail::drawRaisedFace(dl, q0, q1, geist::radius::MD, enabled, hovT, true, h.held);
+            detail::drawRaisedFace(dl, q0, q1, r, enabled, hovT, true, h.held);
             const ImU32 ink = enabled ? motion::mix(t.body, t.ink, hovT) : t.faint;
-            drawIconLabelCentered(dl, q0, q1, font, geist::type::BODY, icon, iconPx, 6.0f,
+            drawIconLabelCentered(dl, q0, q1, font, bodyFs, icon, iconPx, dp(6.0f),
                                   ink, restLabel ? restLabel : "");
         }
-        detail::focusRing(dl, r0, r1, geist::radius::MD, h.focused);
+        detail::focusRing(dl, r0, r1, r, h.focused);
     }
 
     if (!st.armed && iconOnlyRest && enabled && tip && tip[0]) {

@@ -12,12 +12,13 @@
 // QueueDestroyVulkanTexture pattern of the thumbnail cache.
 #include "ui/icon_svg.hpp"
 
-#include "ui/geist.hpp" // currentDpiScale, snapPt
+#include "ui/geist.hpp" // snapPt
 
 #include "imgui_internal.h" // ImGui::RegisterUserTexture / UnregisterUserTexture
 
 #include "nanosvg/nanosvg_impl.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -134,15 +135,13 @@ SvgTexCache& cache() {
     return c;
 }
 
-void drawTexture(ImDrawList* dl, ImTextureData* tex, ImVec2 center, float size, ImU32 col) {
-    float s = currentDpiScale();
-    if (s <= 0.0f) s = 1.0f;
-    // Quad spans exactly sizePx physical pixels (texture is rasterized at
-    // ceil(size*dpi)), anchored on the snapped DPI grid for 1:1 texel mapping.
-    const float half = size * 0.5f;
-    const ImVec2 p0 = snapPt(center.x - half, center.y - half);
-    const float span = static_cast<float>(tex->Width) / s;
-    const ImVec2 p1(p0.x + span, p0.y + span);
+void drawTexture(ImDrawList* dl, ImTextureData* tex, ImVec2 center, ImU32 col) {
+    // Quad spans exact tex->Width × tex->Height physical pixels, centered and
+    // snapped to the physical pixel grid for 1:1 texel mapping.
+    const float w = static_cast<float>(tex->Width);
+    const float h = static_cast<float>(tex->Height);
+    const ImVec2 p0 = snapPt(center.x - w * 0.5f, center.y - h * 0.5f);
+    const ImVec2 p1(p0.x + w, p0.y + h);
     dl->AddImage(tex->GetTexRef(), p0, p1, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), col);
 }
 
@@ -156,10 +155,7 @@ bool drawSvgIconIfAvailable(ImDrawList* dl, const char* kind, ImVec2 center,
     SvgTexCache& c = cache();
     c.sweep();
 
-    float dpi = currentDpiScale();
-    if (dpi <= 0.0f) dpi = 1.0f;
-    int sizePx = static_cast<int>(std::ceil(size * dpi));
-    if (sizePx < 1) sizePx = 1;
+    int sizePx = std::max(1, static_cast<int>(std::ceil(size)));
     if (sizePx > kMaxTexPx) sizePx = kMaxTexPx;
 
     const std::string name = resolveAlias(kind);
@@ -170,7 +166,7 @@ bool drawSvgIconIfAvailable(ImDrawList* dl, const char* kind, ImVec2 center,
     const uint64_t frame = static_cast<uint64_t>(ImGui::GetFrameCount());
     if (auto it = c.live.find(key); it != c.live.end()) {
         it->second.lastUseFrame = frame;
-        drawTexture(dl, it->second.tex, center, size, col);
+        drawTexture(dl, it->second.tex, center, col);
         return true;
     }
 
@@ -209,7 +205,7 @@ bool drawSvgIconIfAvailable(ImDrawList* dl, const char* kind, ImVec2 center,
     c.live.emplace(key, SvgTexCache::Entry{tex, frame});
     c.enforceBound(frame);
 
-    drawTexture(dl, tex, center, size, col);
+    drawTexture(dl, tex, center, col);
     return true;
 }
 
