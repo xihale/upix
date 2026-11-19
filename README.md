@@ -53,6 +53,7 @@ upix-cli daemon status
 
 ## 文档索引
 
+- [代码地图与模块索引](CODEMAP.md)
 - [文档总览](docs/README.md)
 - [架构概览](docs/ARCHITECTURE.md)
 - [构建与开发指南](docs/DEVELOPMENT.md)
