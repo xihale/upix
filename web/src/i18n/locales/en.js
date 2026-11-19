@@ -79,6 +79,8 @@ export default {
   scenes: {
     anime: 'Anime',
     photo: 'Photo',
+    video: 'Video',
+    game: 'Game',
     general: 'General',
     restore: 'Restore',
     custom: 'Custom',

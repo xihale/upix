@@ -79,6 +79,8 @@ export default {
   scenes: {
     anime: '动漫',
     photo: '照片',
+    video: '视频',
+    game: '游戏',
     general: '综合',
     restore: '修复',
     custom: '自定义',

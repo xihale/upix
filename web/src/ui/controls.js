@@ -3,7 +3,8 @@
 
 import { clamp, h, text } from './dom.js';
 import { icon } from './icons.js';
-import { sceneLabel } from './format.js';
+import { sceneLabel, sceneLabels } from './format.js';
+import { closeTopLayer, animateToastExit } from './motion.js';
 import { formatNumber, t } from '../i18n/index.js';
 
 let seq = 0;
@@ -218,11 +219,24 @@ export function selectControl({ label, options, value, onChange }) {
     }
   }
 
+  function detachListeners() {
+    document.removeEventListener('pointerdown', onOutsidePointer, true);
+    document.removeEventListener('keydown', onEscape, true);
+    window.removeEventListener('resize', onResize);
+    window.removeEventListener('scroll', onScroll, true);
+  }
+
   function close(restoreFocus = false) {
-    if (menu.matches(':popover-open')) {
-      try { menu.hidePopover(); } catch { /* ignore */ }
-    }
+    if (!menu.matches(':popover-open')) return;
+    detachListeners();
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.classList.remove('is-open');
     if (restoreFocus) trigger.focus();
+    closeTopLayer(menu, () => {
+      if (menu.matches(':popover-open')) {
+        try { menu.hidePopover(); } catch { /* ignore */ }
+      }
+    });
   }
 
   function choose(val) {
@@ -235,17 +249,21 @@ export function selectControl({ label, options, value, onChange }) {
   }
 
   function open(focusIndex) {
-    if (menu.matches(':popover-open')) { close(false); return; }
+    if (menu.matches(':popover-open') && !menu.hasAttribute('data-closing')) { close(false); return; }
     if (!trigger.isConnected) return;
+    menu.removeAttribute('data-closing');
     const r = trigger.getBoundingClientRect();
     menu.style.left = `${r.left}px`;
     menu.style.width = `${r.width}px`;
     menu.style.top = `${r.bottom + 4}px`;
-    try { menu.showPopover(); } catch { return; }
+    try { menu.showPopover(); } catch { /* already open during closing */ }
     const mh = menu.offsetHeight;
     const vh = window.innerHeight;
-    const top = r.bottom + 4 + mh <= vh - 8 ? r.bottom + 4 : Math.max(8, r.top - 4 - mh);
+    const placeBelow = r.bottom + 4 + mh <= vh - 8;
+    const top = placeBelow ? r.bottom + 4 : Math.max(8, r.top - 4 - mh);
     menu.style.top = `${top}px`;
+    menu.dataset.placement = placeBelow ? 'bottom' : 'top';
+    menu.style.transformOrigin = placeBelow ? 'top left' : 'bottom left';
     const target = focusIndex != null
       ? optionEls[focusIndex]
       : (optionEls.find(b => b.dataset.value === String(current) && !b.disabled)
@@ -276,10 +294,8 @@ export function selectControl({ label, options, value, onChange }) {
       window.addEventListener('resize', onResize);
       window.addEventListener('scroll', onScroll, true);
     } else {
-      document.removeEventListener('pointerdown', onOutsidePointer, true);
-      document.removeEventListener('keydown', onEscape, true);
-      window.removeEventListener('resize', onResize);
-      window.removeEventListener('scroll', onScroll, true);
+      menu.removeAttribute('data-closing');
+      detachListeners();
     }
   });
 
@@ -323,11 +339,12 @@ export function selectControl({ label, options, value, onChange }) {
     if (nextSig === sig) return;
     sig = nextSig;
     items = opts;
-    optionEls = opts.map(o => h('button', {
+    optionEls = opts.map((o, idx) => h('button', {
       type: 'button',
       role: 'option',
       class: 'select-opt',
       disabled: !!o.disabled,
+      style: { '--opt-i': Math.min(idx, 8) },
       dataset: { value: String(o.value) },
       onclick: () => { if (!o.disabled) choose(o.value); },
     },
@@ -385,16 +402,21 @@ export function accordion(title, ...children) {
   },
   h('span', { class: 'acc-titles' }, titleEl, summaryEl),
   icon('chevron-right', 14, 'acc-chevron'));
-  const body = h('div', { class: 'acc-body', id: bodyId, hidden: true }, ...children);
+  const inner = h('div', { class: 'acc-body-inner' }, ...children);
+  const body = h('div', { class: 'acc-body', id: bodyId, 'aria-hidden': 'true' }, inner);
+  body.inert = true;
+  const sec = h('section', { class: 'acc-sec' }, trigger, body);
 
   function setOpen(next) {
     open = !!next;
     trigger.setAttribute('aria-expanded', String(open));
-    body.hidden = !open;
+    sec.classList.toggle('is-open', open);
+    body.setAttribute('aria-hidden', String(!open));
+    body.inert = !open;
   }
 
   return {
-    el: h('section', { class: 'acc-sec' }, trigger, body),
+    el: sec,
     setTitle(val) { text(titleEl, val); },
     setSummary(val) { text(summaryEl, val); summaryEl.hidden = !val; },
     setOpen,
@@ -412,6 +434,10 @@ export function section(title, headerEnd, ...children) {
 
 export function scaleBadge(scale) {
   return h('span', { class: 'tag-meta tag-scale mono', title: t('common.scaleTitle', { scale }) }, `${scale}×`);
+}
+
+export function sceneBadges(scene) {
+  return sceneLabels(scene).map(label => h('span', { class: 'tag-meta' }, label));
 }
 
 export function sceneBadge(scene) {
@@ -490,6 +516,7 @@ export function confirmButton({ label, confirmLabel = t('common.confirm'), iconN
     }
     btn.setAttribute('aria-label', btn.dataset.armed === 'true' ? `${curConfirm} ${curLabel}` : curLabel);
   };
+  btn.disarm = reset;
   return btn;
 }
 
@@ -509,8 +536,12 @@ export function createToaster(host) {
     } catch { /* fallback to z-index when Popover API unavailable */ }
   };
   const dismiss = item => {
-    item.remove();
-    syncTopLayer();
+    if (!item.isConnected || item.dataset.closing === 'true') return;
+    item.dataset.closing = 'true';
+    animateToastExit(item, () => {
+      item.remove();
+      syncTopLayer();
+    });
   };
   return function toast(message, kind = 'info') {
     const item = h('button', { type: 'button', class: `toast is-${kind}`, onclick: () => dismiss(item) },

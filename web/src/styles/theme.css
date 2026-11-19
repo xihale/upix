@@ -35,6 +35,9 @@
   --accent: #0070f3;
   --accent-deep: #0761d1;
   --accent-soft: #d3e5ff;
+  --accent-bg: rgb(0 112 243 / .06);
+  --accent-bg-hover: rgb(0 112 243 / .12);
+  --accent-bg-active: rgb(0 112 243 / .18);
   --signal: var(--accent);
 
   /* Semantic */
@@ -45,6 +48,7 @@
   --danger-bg-hover: rgb(238 0 0 / .12);
   --danger-bg-active: rgb(238 0 0 / .18);
   --warning: #f5a623;
+  --pick: #a16207;
 
   /* Focus & overlays */
   --focus-ring: 2px solid #0070f3;
@@ -104,10 +108,10 @@
   --fs-xl: 20px;
   --fs-2xl: 24px;
 
-  /* Direct-manipulation feedback only; zero entrance animations */
-  --dur-instant: 90ms;
-  --dur-base: 140ms;
-  --ease: cubic-bezier(.2, 0, 0, 1);
+  /* Motion: responsive Geist springs & tactile transitions */
+  --dur-instant: 60ms;
+  --dur-base: 120ms;
+  --ease: cubic-bezier(.22, 1, .36, 1);
 
   --topbar-h: 52px;
   --inspector-w: 336px;
@@ -152,30 +156,34 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']):not(:has(> head > meta[name='color-scheme'][content='light'])) {
     color-scheme: dark;
-    --bg: #000000;
-    --bg-well: #000000;
-    --bg-panel: #0a0a0a;
-    --bg-elevated: #111111;
-    --bg-subtle: #141414;
-    --rule: #1f1f1f;
-    --rule-strong: #333333;
-    --ink: #ededed;
-    --ink-secondary: #a1a1a1;
-    --ink-muted: #737373;
-    --ink-disabled: #525252;
-    --on-ink: #000000;
-    --cta-disabled-bg: #141414;
-    --cta-disabled-fg: #666666;
+    --bg: #09090b;
+    --bg-well: #060608;
+    --bg-panel: #111114;
+    --bg-elevated: #18181c;
+    --bg-subtle: #15151a;
+    --rule: #232329;
+    --rule-strong: #34343d;
+    --ink: #ededef;
+    --ink-secondary: #a1a1aa;
+    --ink-muted: #71717a;
+    --ink-disabled: #52525b;
+    --on-ink: #09090b;
+    --cta-disabled-bg: #18181c;
+    --cta-disabled-fg: #63636e;
     /* Solid ink buttons invert to near-white in dark; hover/active mirror the
        light ladder (#171717→#383838→#666, each step toward mid-gray) instead
        of collapsing the button to charcoal. */
-    --ink-hover: #d4d4d4;
-    --ink-active: #a3a3a3;
+    --ink-hover: #d4d4d8;
+    --ink-active: #a1a1aa;
     --accent: #3291ff;
     --accent-deep: #66b2ff;
     --accent-soft: rgb(50 145 255 / .20);
+    --accent-bg: rgb(50 145 255 / .14);
+    --accent-bg-hover: rgb(50 145 255 / .24);
+    --accent-bg-active: rgb(50 145 255 / .32);
     --signal: var(--accent);
     --ok: #3291ff;
+    --pick: #d4a04a;
     --danger: #e5484d;
     --danger-deep: #ff6169;
     --danger-bg: rgb(229 72 77 / .14);
@@ -183,8 +191,8 @@
     --danger-bg-active: rgb(229 72 77 / .32);
     --focus-ring: 2px solid #3291ff;
     --scrim: rgb(0 0 0 / .72);
-    --veil: rgb(0 0 0 / .82);
-    --curtain-halo: rgb(0 0 0 / .72);
+    --veil: rgb(9 9 11 / .84);
+    --curtain-halo: rgb(9 9 11 / .72);
     --shadow-whisper: 0 1px 2px rgb(0 0 0 / .5);
     --shadow-float:
       inset 0 0 0 1px rgb(255 255 255 / .08),
@@ -192,17 +200,17 @@
       0 12px 32px -4px rgb(0 0 0 / .8);
     --shadow-btn: 0 1px 1px rgb(0 0 0 / .4);
 
-    --seg-track: #000000;
-    --seg-track-border: #242424;
+    --seg-track: #0c0c0f;
+    --seg-track-border: #25252c;
     --seg-track-shadow: none;
-    --seg-thumb: #1f1f1f;
+    --seg-thumb: #222228;
     --seg-thumb-shadow: inset 0 0 0 1px rgb(255 255 255 / .12);
     --seg-fg: #ffffff;
-    --seg-fg-muted: #888888;
+    --seg-fg-muted: #8e8e98;
     --seg-fg-disabled: var(--ink-disabled);
-    --switch-knob-off: #d4d4d4;
-    --dz-border: #262626;
-    --dz-bg: #070707;
+    --switch-knob-off: #d4d4d8;
+    --dz-border: #2a2a32;
+    --dz-bg: #0e0e12;
     --dz-border-active: var(--accent);
     --dz-bg-active: rgb(50 145 255 / .06);
   }
@@ -211,30 +219,34 @@
 :root[data-theme='dark'],
 :root:has(> head > meta[name='color-scheme'][content='dark']) {
   color-scheme: dark;
-  --bg: #000000;
-  --bg-well: #000000;
-  --bg-panel: #0a0a0a;
-  --bg-elevated: #111111;
-  --bg-subtle: #141414;
-  --rule: #1f1f1f;
-  --rule-strong: #333333;
-  --ink: #ededed;
-  --ink-secondary: #a1a1a1;
-  --ink-muted: #737373;
-  --ink-disabled: #525252;
-  --on-ink: #000000;
-  --cta-disabled-bg: #141414;
-  --cta-disabled-fg: #666666;
+  --bg: #09090b;
+  --bg-well: #060608;
+  --bg-panel: #111114;
+  --bg-elevated: #18181c;
+  --bg-subtle: #15151a;
+  --rule: #232329;
+  --rule-strong: #34343d;
+  --ink: #ededef;
+  --ink-secondary: #a1a1aa;
+  --ink-muted: #71717a;
+  --ink-disabled: #52525b;
+  --on-ink: #09090b;
+  --cta-disabled-bg: #18181c;
+  --cta-disabled-fg: #63636e;
   /* Solid ink buttons invert to near-white in dark; hover/active mirror the
      light ladder (#171717→#383838→#666, each step toward mid-gray) instead
      of collapsing the button to charcoal. */
-  --ink-hover: #d4d4d4;
-  --ink-active: #a3a3a3;
+  --ink-hover: #d4d4d8;
+  --ink-active: #a1a1aa;
   --accent: #3291ff;
   --accent-deep: #66b2ff;
   --accent-soft: rgb(50 145 255 / .20);
+  --accent-bg: rgb(50 145 255 / .14);
+  --accent-bg-hover: rgb(50 145 255 / .24);
+  --accent-bg-active: rgb(50 145 255 / .32);
   --signal: var(--accent);
   --ok: #3291ff;
+  --pick: #d4a04a;
   --danger: #e5484d;
   --danger-deep: #ff6169;
   --danger-bg: rgb(229 72 77 / .14);
@@ -242,8 +254,8 @@
   --danger-bg-active: rgb(229 72 77 / .32);
   --focus-ring: 2px solid #3291ff;
   --scrim: rgb(0 0 0 / .72);
-  --veil: rgb(0 0 0 / .82);
-  --curtain-halo: rgb(0 0 0 / .72);
+  --veil: rgb(9 9 11 / .84);
+  --curtain-halo: rgb(9 9 11 / .72);
   --shadow-whisper: 0 1px 2px rgb(0 0 0 / .5);
   --shadow-float:
     inset 0 0 0 1px rgb(255 255 255 / .08),
@@ -251,17 +263,17 @@
     0 12px 32px -4px rgb(0 0 0 / .8);
   --shadow-btn: 0 1px 1px rgb(0 0 0 / .4);
 
-  --seg-track: #000000;
-  --seg-track-border: #242424;
+  --seg-track: #0c0c0f;
+  --seg-track-border: #25252c;
   --seg-track-shadow: none;
-  --seg-thumb: #1f1f1f;
+  --seg-thumb: #222228;
   --seg-thumb-shadow: inset 0 0 0 1px rgb(255 255 255 / .12);
   --seg-fg: #ffffff;
-  --seg-fg-muted: #888888;
+  --seg-fg-muted: #8e8e98;
   --seg-fg-disabled: var(--ink-disabled);
-  --switch-knob-off: #d4d4d4;
-  --dz-border: #262626;
-  --dz-bg: #070707;
+  --switch-knob-off: #d4d4d8;
+  --dz-border: #2a2a32;
+  --dz-bg: #0e0e12;
   --dz-border-active: var(--accent);
   --dz-bg-active: rgb(50 145 255 / .06);
 }

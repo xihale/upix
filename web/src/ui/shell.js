@@ -5,6 +5,7 @@ import { h, text } from './dom.js';
 import { BACKEND_IDS, getBackends } from './format.js';
 import { brandMark, icon } from './icons.js';
 import { segmented, stackField, statusDot } from './controls.js';
+import { animateTabEnter, closeDialogMorph, closeTopLayer, openDialogMorph } from './motion.js';
 import { resolveLocale, t } from '../i18n/index.js';
 
 export const TABS = [
@@ -39,11 +40,24 @@ function createLangSwitcher({ store }) {
 
   let optionEls = [];
 
+  function detachListeners() {
+    document.removeEventListener('pointerdown', onOutsidePointer, true);
+    document.removeEventListener('keydown', onEscape, true);
+    window.removeEventListener('resize', onResize);
+    window.removeEventListener('scroll', onScroll, true);
+  }
+
   function close(restoreFocus = false) {
-    if (menu.matches(':popover-open')) {
-      try { menu.hidePopover(); } catch { /* ignore */ }
-    }
+    if (!menu.matches(':popover-open')) return;
+    detachListeners();
+    btn.setAttribute('aria-expanded', 'false');
+    btn.classList.remove('is-open');
     if (restoreFocus) btn.focus();
+    closeTopLayer(menu, () => {
+      if (menu.matches(':popover-open')) {
+        try { menu.hidePopover(); } catch { /* ignore */ }
+      }
+    });
   }
 
   function choose(pref) {
@@ -53,19 +67,23 @@ function createLangSwitcher({ store }) {
   }
 
   function open() {
-    if (menu.matches(':popover-open')) { close(false); return; }
+    if (menu.matches(':popover-open') && !menu.hasAttribute('data-closing')) { close(false); return; }
     if (!btn.isConnected) return;
+    menu.removeAttribute('data-closing');
     const r = btn.getBoundingClientRect();
     const width = Math.max(168, r.width);
     const left = Math.max(8, Math.min(window.innerWidth - width - 8, r.right - width));
     menu.style.left = `${left}px`;
     menu.style.width = `${width}px`;
     menu.style.top = `${r.bottom + 4}px`;
-    try { menu.showPopover(); } catch { return; }
+    try { menu.showPopover(); } catch { /* already open during closing */ }
     const mh = menu.offsetHeight;
     const vh = window.innerHeight;
-    const top = r.bottom + 4 + mh <= vh - 8 ? r.bottom + 4 : Math.max(8, r.top - 4 - mh);
+    const placeBelow = r.bottom + 4 + mh <= vh - 8;
+    const top = placeBelow ? r.bottom + 4 : Math.max(8, r.top - 4 - mh);
     menu.style.top = `${top}px`;
+    menu.dataset.placement = placeBelow ? 'bottom' : 'top';
+    menu.style.transformOrigin = placeBelow ? 'top right' : 'bottom right';
     const cur = store.get().localePref;
     (optionEls.find(b => b.dataset.value === cur) ?? optionEls[0])?.focus();
   }
@@ -89,10 +107,8 @@ function createLangSwitcher({ store }) {
       window.addEventListener('resize', onResize);
       window.addEventListener('scroll', onScroll, true);
     } else {
-      document.removeEventListener('pointerdown', onOutsidePointer, true);
-      document.removeEventListener('keydown', onEscape, true);
-      window.removeEventListener('resize', onResize);
-      window.removeEventListener('scroll', onScroll, true);
+      menu.removeAttribute('data-closing');
+      detachListeners();
     }
   });
 
@@ -149,13 +165,14 @@ function createLangSwitcher({ store }) {
       { value: 'zh-CN', label: t('lang.zhCN') },
       { value: 'en', label: t('lang.en') },
     ];
-    optionEls = opts.map(o => {
+    optionEls = opts.map((o, idx) => {
       const selected = o.value === localePref;
       return h('button', {
         type: 'button',
         role: 'option',
         class: `select-opt${selected ? ' is-selected' : ''}`,
         'aria-selected': String(selected),
+        style: { '--opt-i': Math.min(idx, 8) },
         dataset: { value: o.value },
         onclick: () => choose(o.value),
       },
@@ -218,43 +235,98 @@ export function mountShell({ root, store, actions, toastHost }) {
   const sheetCloseBtn = h('button', {
     type: 'button', class: 'icon-btn icon-btn-sm',
     'aria-label': t('common.close'), title: t('common.close'),
-    onclick: () => sheet.close(),
+    onclick: () => closeSheet(),
   }, icon('x', 14));
   const specsBtn = h('button', {
     type: 'button', class: 'link-btn',
-    onclick: () => { sheet.close(); store.set({ tab: 'runtime' }); },
+    onclick: () => { closeSheet({ restoreFocus: false, instant: true }); store.set({ tab: 'runtime' }); },
   }, t('sheet.specsLink'));
+  const sheetHead = h('div', { class: 'sheet-head' }, sheetTitle, sheetCloseBtn);
+  const sheetBody = h('div', { class: 'sheet-body' }, sheetSeg.el, sheetNote, webnnRows);
+  const sheetFoot = h('div', { class: 'sheet-foot' }, specsBtn);
 
   const sheet = h('dialog', { class: 'sheet', 'aria-labelledby': 'sheet-title' },
-    h('div', { class: 'sheet-head' }, sheetTitle, sheetCloseBtn),
-    h('div', { class: 'sheet-body' }, sheetSeg.el, sheetNote, webnnRows),
-    h('div', { class: 'sheet-foot' }, specsBtn));
-  sheet.addEventListener('click', e => { if (e.target === sheet) sheet.close(); });
-  document.body.append(sheet);
-
+    sheetHead, sheetBody, sheetFoot);
   const statusBtn = h('button', {
     type: 'button', class: 'top-meta-btn',
-    onclick: () => sheet.showModal(),
+    onclick: () => openDialogMorph({
+      dialog: sheet,
+      anchor: statusBtn,
+      contentEls: [sheetHead, sheetBody, sheetFoot],
+    }),
   }, statusDotHost, statusName);
+  const closeSheet = ({ restoreFocus = true, instant = false } = {}) => closeDialogMorph({
+    dialog: sheet,
+    anchor: statusBtn,
+    contentEls: [sheetHead, sheetBody, sheetFoot],
+    restoreFocus,
+    instant,
+  });
+  sheet.addEventListener('cancel', e => {
+    e.preventDefault();
+    closeSheet();
+  });
+  sheet.addEventListener('click', e => { if (e.target === sheet) closeSheet(); });
+  document.body.append(sheet);
 
   const langSwitcher = createLangSwitcher({ store });
 
+  let activeThemeTx = null;
+  const resolveScheme = theme => {
+    if (theme === 'light' || theme === 'dark') return theme;
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  };
   const themeBtn = h('button', {
     type: 'button', class: 'icon-btn theme-btn',
     onclick: () => {
       const cur = store.get().theme;
-      store.set({ theme: (THEMES[cur] ?? THEMES.system).next });
+      const next = (THEMES[cur] ?? THEMES.system).next;
+      const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      if (reduced || !document.startViewTransition || resolveScheme(cur) === resolveScheme(next)) {
+        store.set({ theme: next });
+        return;
+      }
+      const rect = themeBtn.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      const endRadius = Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y));
+      const rootEl = document.documentElement;
+      rootEl.dataset.themeTransition = 'true';
+      const transition = document.startViewTransition(() => {
+        store.set({ theme: next });
+      });
+      activeThemeTx = transition;
+      transition.ready
+        .then(() => {
+          if (activeThemeTx !== transition) return;
+          rootEl.animate(
+            {
+              clipPath: [
+                `circle(0px at ${x}px ${y}px)`,
+                `circle(${endRadius}px at ${x}px ${y}px)`,
+              ],
+            },
+            {
+              duration: 420,
+              easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+              pseudoElement: '::view-transition-new(root)',
+            },
+          );
+        })
+        .catch(() => {});
+      transition.finished.finally(() => {
+        if (activeThemeTx === transition) {
+          activeThemeTx = null;
+          delete rootEl.dataset.themeTransition;
+        }
+      });
     },
   });
 
   const navEl = h('nav', { class: 'topbar-nav', 'aria-label': t('nav.label') }, tabsSeg.el);
   const brandEl = h('a', {
-    class: 'brand', href: '#top', 'aria-label': t('nav.brandLabel'),
-    onclick: e => {
-      e.preventDefault();
-      if (location.hash !== '#top') location.hash = '#top';
-      window.scrollTo(0, 0);
-    },
+    class: 'brand', href: '#workbench', 'aria-label': t('nav.brandLabel'),
+    onclick: e => { e.preventDefault(); store.set({ tab: 'workbench' }); },
   }, brandMark(18), h('span', { class: 'wordmark' }, 'Upix'));
 
   const header = h('header', { class: 'topbar' },
@@ -270,10 +342,19 @@ export function mountShell({ root, store, actions, toastHost }) {
   const main = h('main', { class: 'view-host', id: 'main', tabindex: '-1' }, ...Object.values(views));
   root.append(header, main, toastHost);
 
+  let lastTab = store.get().tab;
   store.subscribe(['tab'], ({ tab }) => {
     for (const [name, el] of Object.entries(views)) el.hidden = name !== tab;
+    if (tab !== lastTab) {
+      const prevIdx = TABS.findIndex(entry => entry.value === lastTab);
+      const nextIdx = TABS.findIndex(entry => entry.value === tab);
+      lastTab = tab;
+      if (prevIdx >= 0 && nextIdx >= 0 && prevIdx !== nextIdx) {
+        animateTabEnter(views[tab], nextIdx > prevIdx ? 1 : -1);
+      }
+    }
     tabsSeg.set(tab);
-    if (!root.hidden && location.hash.slice(1) !== tab) history.replaceState(null, '', `#${tab}`);
+    if (location.hash.slice(1) !== tab) history.replaceState(null, '', `#${tab}`);
   });
 
   store.subscribe(['theme', 'locale'], ({ theme }) => {
@@ -376,7 +457,6 @@ export function mountShell({ root, store, actions, toastHost }) {
   fromHash();
   window.addEventListener('hashchange', fromHash);
   window.addEventListener('keydown', event => {
-    if (root.hidden) return;
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
     const tab = TABS[Number(event.key) - 1];
     if (!tab) return;

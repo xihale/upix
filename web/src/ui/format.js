@@ -97,20 +97,55 @@ export function benchRows(caps, lab = {}) {
 const SCENE_ALIASES = {
   anime: 'anime', 动漫: 'anime',
   photo: 'photo', 照片: 'photo',
-  general: 'general', 综合: 'general',
+  video: 'video', 视频: 'video',
+  game: 'game', 游戏: 'game',
+  general: 'general', 综合: 'general', 通用: 'general',
   restore: 'restore', restoration: 'restore', 修复: 'restore',
   custom: 'custom', 自定义: 'custom',
 };
 
+function splitSceneTokens(scene) {
+  return String(scene ?? '')
+    .split(/[,·/|]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+export function sceneKeys(scene) {
+  const tokens = splitSceneTokens(scene);
+  if (!tokens.length) return ['general'];
+  const keys = [];
+  for (const tok of tokens) {
+    const key = SCENE_ALIASES[tok.toLowerCase()];
+    if (key && !keys.includes(key)) keys.push(key);
+  }
+  return keys.length ? keys : ['general'];
+}
+
 export function sceneKey(scene) {
-  return SCENE_ALIASES[String(scene ?? '').trim().toLowerCase()] ?? 'general';
+  const keys = sceneKeys(scene);
+  return keys.includes('restore') ? 'restore' : keys[0];
+}
+
+export function matchesSceneFilter(scene, filter) {
+  if (!filter || filter === 'all') return true;
+  return sceneKeys(scene).includes(filter);
+}
+
+export function sceneLabels(scene) {
+  const tokens = splitSceneTokens(scene);
+  if (!tokens.length) return [t('scenes.general')];
+  const labels = [];
+  for (const tok of tokens) {
+    const key = SCENE_ALIASES[tok.toLowerCase()];
+    const label = key ? t(`scenes.${key}`) : tok;
+    if (label && !labels.includes(label)) labels.push(label);
+  }
+  return labels.length ? labels : [t('scenes.general')];
 }
 
 export function sceneLabel(scene) {
-  const raw = String(scene ?? '').trim();
-  const key = SCENE_ALIASES[raw.toLowerCase()];
-  if (key) return t(`scenes.${key}`);
-  return raw || t('scenes.general');
+  return sceneLabels(scene).join(', ');
 }
 
 const FAMILY_ALIASES = {
@@ -120,9 +155,14 @@ const FAMILY_ALIASES = {
   本地导入: 'imported',
 };
 
+function familyAliasKey(family) {
+  const raw = String(family ?? '').trim();
+  return FAMILY_ALIASES[raw.toLowerCase()] ?? FAMILY_ALIASES[raw] ?? null;
+}
+
 export function familyLabel(family) {
   const raw = String(family ?? '').trim();
-  const key = FAMILY_ALIASES[raw.toLowerCase()] ?? FAMILY_ALIASES[raw];
+  const key = familyAliasKey(raw);
   return key ? t(`families.${key}`) : raw;
 }
 
@@ -134,23 +174,46 @@ export function matchesModelQuery(model, query) {
     model.family,
     familyLabel(model.family),
     sceneLabel(model.scene),
-    sceneKey(model.scene),
+    sceneKeys(model.scene).join(' '),
     model.scene,
   ].join(' ').toLowerCase();
   return hay.includes(query);
 }
 
+/**
+ * Group models by family and order groups with synthetic catch-all buckets
+ * (standalone/imported) last, more recommended models first, then fewer total
+ * models first. Recommended items also surface first within each group.
+ */
 export function groupModelsByFamily(models) {
   const families = new Map();
   for (const m of models) {
     const fam = familyLabel(m.family);
-    if (!families.has(fam)) families.set(fam, []);
-    families.get(fam).push(m);
+    if (!families.has(fam)) {
+      const alias = familyAliasKey(m.family);
+      families.set(fam, {
+        family: fam,
+        synthetic: alias === 'standalone' || alias === 'imported',
+        items: [],
+      });
+    }
+    families.get(fam).items.push(m);
   }
+  const groups = [...families.values()].map(g => {
+    const items = [...g.items].sort((a, b) => Number(!!b.recommended) - Number(!!a.recommended));
+    const recCount = items.reduce((n, m) => n + (m.recommended ? 1 : 0), 0);
+    return { ...g, items, recCount };
+  });
+  groups.sort((a, b) => {
+    if (a.synthetic !== b.synthetic) return a.synthetic ? 1 : -1;
+    if (a.recCount !== b.recCount) return b.recCount - a.recCount;
+    if (a.items.length !== b.items.length) return a.items.length - b.items.length;
+    return 0;
+  });
   const nodes = [];
-  for (const [family, items] of families) {
-    nodes.push({ key: `g:${family}`, kind: 'group', family, count: items.length });
-    for (const model of items) nodes.push({ key: `m:${model.name}`, kind: 'model', model });
+  for (const g of groups) {
+    nodes.push({ key: `g:${g.family}`, kind: 'group', family: g.family, count: g.items.length });
+    for (const model of g.items) nodes.push({ key: `m:${model.name}`, kind: 'model', model });
   }
   return nodes;
 }
