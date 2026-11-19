@@ -50,6 +50,7 @@ void Coordinator::resolve_approval(uint64_t id, bool approved) {
 
 auto Coordinator::start(uint16_t port, IdentityKey& identity)
     -> expected<void, CoordinatorError> {
+    std::lock_guard<std::mutex> start_lock(stop_mutex_);
 
     if (running_) {
         return {};
