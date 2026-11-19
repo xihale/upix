@@ -6,8 +6,8 @@
 // `test_protocol` target; runs as a standalone binary that aborts on failure.
 #include "core/distributed/protocol.hpp"
 #include <cstring>
+#include <print>
 #include <span>
-#include <cstdio>
 #include <cstdlib>
 #include <vector>
 using namespace upix;  // NOLINT
@@ -16,7 +16,7 @@ using namespace upix;  // NOLINT
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
             std::abort();                                                      \
         }                                                                      \
     } while (0)
@@ -51,7 +51,7 @@ int main() {
         CHECK(parsed->type == t);
         CHECK(parsed->payload_length == 32);
     }
-    std::printf("OK header round-trip for all message types\n");
+    std::println("OK header round-trip for all message types");
 
     // ── 2. Checksum covers the full frame ─────────────────────────────────
     // Contract: crc32 over the ENTIRE frame ([0, total_size)) computed while
@@ -110,7 +110,7 @@ int main() {
         CHECK(Protocol::compute_checksum(pl.data(), pl.size()) ==
               Protocol::compute_checksum(pl.data(), pl.size()));
     }
-    std::printf("OK checksum = full-frame crc32; tamper first/last payload byte\n");
+    std::println("OK checksum = full-frame crc32; tamper first/last payload byte");
 
     // ── 3. parse_header rejection paths ───────────────────────────────────
     {
@@ -132,7 +132,7 @@ int main() {
         CHECK(z.has_value());
         CHECK(z->payload_length == 0);
     }
-    std::printf("OK parse_header rejects short/bad-magic, accepts zero-payload\n");
+    std::println("OK parse_header rejects short/bad-magic, accepts zero-payload");
 
     // ── 4. POD struct memcpy round-trips ──────────────────────────────────
     // The wire payload is the raw struct, so a stable layout + lossless memcpy
@@ -230,7 +230,7 @@ int main() {
         CHECK(std::memcmp(&r, &back, sizeof(r)) == 0);
         CHECK(back.result_data_length == 4096);
     }
-    std::printf("OK struct memcpy round-trips (submit/connect/response)\n");
+    std::println("OK struct memcpy round-trips (submit/connect/response)");
 
     // ── 5. Full frame: header + ClientTaskSubmit + input file bytes ────────
     {
@@ -271,8 +271,8 @@ int main() {
         CHECK(body[sizeof(back)] == 0x00);
         CHECK(body[sizeof(back) + 1] == 0x01);
     }
-    std::printf("OK full frame (header + submit + input bytes)\n");
+    std::println("OK full frame (header + submit + input bytes)");
 
-    std::printf("ALL PROTOCOL TESTS PASSED\n");
+    std::println("ALL PROTOCOL TESTS PASSED");
     return 0;
 }

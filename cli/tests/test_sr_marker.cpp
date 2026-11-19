@@ -5,10 +5,10 @@
 #include "utils/sr_marker.hpp"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <print>
 #include <string>
 #include <vector>
 
@@ -17,7 +17,7 @@ using namespace upix;
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
             std::abort();                                                      \
         }                                                                      \
     } while (0)
@@ -39,8 +39,8 @@ static auto round_trip(const std::string& format, const std::string& model,
     auto img = make_test_image(16, 16);
     auto encoded = img.save_to_memory(format, 90, sr_marker::build_xmp(model, scale, ts));
     if (!encoded) {
-        std::fprintf(stderr, "SKIP %s round-trip: %s\n",
-                     format.c_str(), encoded.error().message.c_str());
+        std::println(stderr, "SKIP {} round-trip: {}",
+                     format, encoded.error().message);
         return false;
     }
     // Unmarked control first: same pixels, no marker string — probe must
@@ -62,7 +62,7 @@ static auto round_trip(const std::string& format, const std::string& model,
     CHECK(decoded.has_value());
     CHECK(decoded->width() == 16);
     CHECK(decoded->height() == 16);
-    std::fprintf(stderr, "OK %s round-trip\n", format.c_str());
+    std::println(stderr, "OK {} round-trip", format);
     return true;
 }
 
@@ -161,9 +161,9 @@ int main() {
         if (avif444) {
             CHECK(sr_marker::probe(avif444->data(), avif444->size()).has_value());
         } else {
-            std::fprintf(stderr, "SKIP avif opts round-trip\n");
+            std::println(stderr, "SKIP avif opts round-trip");
         }
-        std::fprintf(stderr, "OK marker under encoder options\n");
+        std::println(stderr, "OK marker under encoder options");
     }
 
     // Streaming-PNG path: >=128 MiB raw sends Image::save through
@@ -183,9 +183,9 @@ int main() {
         CHECK(streaming_marker->model == "streaming");
         CHECK(streaming_marker->ts == 1724500005);
         std::filesystem::remove(big_path);
-        std::fprintf(stderr, "OK png streaming round-trip\n");
+        std::println(stderr, "OK png streaming round-trip");
     }
 
-    std::fprintf(stderr, "OK sr_marker\n");
+    std::println(stderr, "OK sr_marker");
     return 0;
 }

@@ -24,10 +24,10 @@
 
 #include <atomic>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <print>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,7 +37,7 @@ using namespace upix;
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
             std::abort();                                                      \
         }                                                                      \
     } while (0)
@@ -408,6 +408,6 @@ int main() {
         CHECK(engine.legacy_calls == 1);
     }
 
-    std::printf("test_tile_u8_gpu_route: all OK\n");
+    std::println("test_tile_u8_gpu_route: all OK");
     return 0;
 }

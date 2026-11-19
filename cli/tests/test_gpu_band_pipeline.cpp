@@ -39,8 +39,8 @@
 #include "core/tile_processor.hpp"
 
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
+#include <print>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -57,12 +57,12 @@ constexpr int kTileSize = 64;
 constexpr int kOverlap = 8;
 
 int skip(const std::string& reason) {
-    std::printf("SKIP: %s\n", reason.c_str());
+    std::println("SKIP: {}", reason);
     return 0;
 }
 
 int fail(const std::string& reason) {
-    std::fprintf(stderr, "FAIL: %s\n", reason.c_str());
+    std::println(stderr, "FAIL: {}", reason);
     return 1;
 }
 
@@ -93,10 +93,10 @@ int main() {
         return skip("device/model does not support the u8 GPU tile pipeline");
     }
     const bool banded_tier = engine.supports_gpu_tile_pipeline_u8_queue();
-    std::printf("device=%s model=%s banded_queue_tier=%s\n",
-                engine.model_name().c_str(),
-                setup->selected != nullptr ? setup->selected->name.c_str() : "<none>",
-                banded_tier ? "yes" : "no (legacy whole-image tier)");
+    std::println("device={} model={} banded_queue_tier={}",
+                 engine.model_name(),
+                 setup->selected != nullptr ? setup->selected->name.c_str() : "<none>",
+                 banded_tier ? "yes" : "no (legacy whole-image tier)");
 
     const int scale = engine.get_scale_factor();
     if (scale <= 0) {
@@ -105,7 +105,7 @@ int main() {
 
     const int out_w = kWidth * scale;
     const int out_h = kHeight * scale;
-    const size_t out_bytes = static_cast<size_t>(out_w) * out_h * kChannels;
+    const size_t out_bytes = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * kChannels;
 
     // Deterministic gradient + a horizontal band: an upscaler must not turn
     // this into a constant image.
@@ -193,7 +193,7 @@ int main() {
                     std::to_string(worst) + ") - band ring corruption");
     }
 
-    std::printf("test_gpu_band_pipeline: all OK (%dx%d -> %dx%d, scale=%d, tier=%s, cross-tier psnr=%.1fdB)\n",
-                kWidth, kHeight, out_w, out_h, scale, banded_tier ? "banded-queue" : "legacy", psnr);
+    std::println("test_gpu_band_pipeline: all OK ({}x{} -> {}x{}, scale={}, tier={}, cross-tier psnr={:.1f}dB)",
+                 kWidth, kHeight, out_w, out_h, scale, banded_tier ? "banded-queue" : "legacy", psnr);
     return 0;
 }

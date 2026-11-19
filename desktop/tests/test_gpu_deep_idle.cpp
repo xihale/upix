@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <print>
 #include <string>
 #include <thread>
 #include <vector>
@@ -40,7 +41,7 @@ int failures = 0;
 
 void expect(bool condition, const char* what, int line) {
     if (!condition) {
-        std::fprintf(stderr, "FAIL[%d]: %s\n", line, what);
+        std::println(stderr, "FAIL[{}]: {}", line, what);
         ++failures;
     }
 }
@@ -53,12 +54,12 @@ std::string env_or(const char* name, const char* fallback) {
 }
 
 int skip(const std::string& reason) {
-    std::printf("SKIP: %s\n", reason.c_str());
+    std::println("SKIP: {}", reason);
     return 0;
 }
 
 int fail(const std::string& reason) {
-    std::fprintf(stderr, "FAIL: %s\n", reason.c_str());
+    std::println(stderr, "FAIL: {}", reason);
     ++failures;
     return 1;
 }
@@ -77,7 +78,7 @@ std::vector<uint8_t> make_input() {
     for (int y = 0; y < kHeight; ++y) {
         for (int x = 0; x < kWidth; ++x) {
             uint8_t* px = input.data() +
-                          (static_cast<size_t>(y) * kWidth + x) * kChannels;
+                          (static_cast<size_t>(y) * kWidth + static_cast<size_t>(x)) * kChannels;
             const bool stripe = (y / 8) % 2 == 0;
             px[0] = static_cast<uint8_t>(x * 255 / (kWidth - 1));
             px[1] = static_cast<uint8_t>(y * 255 / (kHeight - 1));
@@ -93,7 +94,8 @@ std::vector<uint8_t> infer_once(Engine& engine, const std::vector<uint8_t>& inpu
     if (scale <= 0) return {};
     const int out_w = kWidth * scale;
     const int out_h = kHeight * scale;
-    std::vector<uint8_t> output(static_cast<size_t>(out_w) * out_h * kChannels, 0xEE);
+    std::vector<uint8_t> output(
+        static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * kChannels, 0xEE);
     const TileConfig config{64, 8, 1};
     const std::atomic<bool> cancel{false};
     TileProcessor processor;
@@ -206,7 +208,7 @@ int test_gpu_lifecycle() {
     set_env("UPIX_GPU_DEEP_IDLE_SECS", "1");
     set_env("UPIX_COORDINATOR_ENGINE_IDLE_SECS", "120");
 
-    std::printf("rss at test start: %s\n", human_mb(rss_kb()).c_str());
+    std::println("rss at test start: {}", human_mb(rss_kb()));
 
     auto setup = setup_engine(SetupDevice::GPU, models_dir,
                               model_name.empty() ? "" : fs::path(param).stem().string());
@@ -226,7 +228,7 @@ int test_gpu_lifecycle() {
         return fail("pre-teardown inference failed");
     }
     note_gpu_activity();
-    std::printf("rss after init + load + inference: %s\n", human_mb(rss_kb()).c_str());
+    std::println("rss after init + load + inference: {}", human_mb(rss_kb()));
 
     // Fresh activity: nothing to release.
     EXPECT(!deep_idle_release_gpu_if_expired());
@@ -239,7 +241,7 @@ int test_gpu_lifecycle() {
     // Past the 1s budget: teardown happens.
     std::this_thread::sleep_for(std::chrono::milliseconds{1300});
     EXPECT(deep_idle_release_gpu_if_expired());
-    std::printf("rss after deep release: %s\n", human_mb(rss_kb()).c_str());
+    std::println("rss after deep release: {}", human_mb(rss_kb()));
 
     // A second attempt is a no-op (the stack is already gone).
     EXPECT(!deep_idle_release_gpu_if_expired());
@@ -257,22 +259,22 @@ int test_gpu_lifecycle() {
         const auto after = infer_once(engine2, input);
         revived_ok = (after == baseline);
         if (!revived_ok) {
-            std::fprintf(stderr, "FAIL: post-teardown inference differs from the "
-                                 "baseline (stale device suspected)\n");
+            std::println(stderr, "FAIL: post-teardown inference differs from the "
+                                 "baseline (stale device suspected)");
             ++failures;
         }
     }
     const auto revive_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     note_gpu_activity();
-    std::printf("revive init+load+infer = %.1f ms (identical=%s), rss: %s\n",
-                revive_ms, revived_ok ? "yes" : "NO", human_mb(rss_kb()).c_str());
+    std::println("revive init+load+infer = {:.1f} ms (identical={}), rss: {}",
+                 revive_ms, revived_ok ? "yes" : "NO", human_mb(rss_kb()));
     revived->reset();
 
     // Cycle it once more to catch leaks across teardown/rebuild pairs.
     std::this_thread::sleep_for(std::chrono::milliseconds{1300});
     EXPECT(deep_idle_release_gpu_if_expired());
-    std::printf("rss after second release: %s\n", human_mb(rss_kb()).c_str());
+    std::println("rss after second release: {}", human_mb(rss_kb()));
 
     // Live-engine guard: with a real engine held across the window, the
     // release must refuse (a global teardown would strand its device state)
@@ -307,13 +309,13 @@ int main() {
     test_policy_unit();
 
     if (failures > 0) {
-        std::fprintf(stderr, "FAIL: %d assertion(s) failed (policy unit part)\n", failures);
+        std::println(stderr, "FAIL: {} assertion(s) failed (policy unit part)", failures);
         return 1;
     }
 
     const int rc = test_gpu_lifecycle();
     if (rc == 0 && failures == 0) {
-        std::printf("test_gpu_deep_idle: all OK\n");
+        std::println("test_gpu_deep_idle: all OK");
     }
     return rc;
 }

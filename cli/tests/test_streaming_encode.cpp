@@ -33,11 +33,11 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <print>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,7 +47,7 @@ using namespace upix;
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
             std::abort();                                                      \
         }                                                                      \
     } while (0)
@@ -75,10 +75,11 @@ public:
             return std::unexpected(EngineError{3, "Processing cancelled"});
         }
         const size_t in_count =
-            static_cast<size_t>(width) * height * static_cast<size_t>(channels);
+            static_cast<size_t>(width) * static_cast<size_t>(height) *
+            static_cast<size_t>(channels);
         const size_t out_count =
-            static_cast<size_t>(width) * height * static_cast<size_t>(channels) *
-            static_cast<size_t>(scale_factor_) * scale_factor_;
+            in_count * static_cast<size_t>(scale_factor_) *
+            static_cast<size_t>(scale_factor_);
         process_calls_++;
         for (size_t i = 0; i < out_count; ++i) {
             output[i] = input[i % in_count] * 2.0f + 0.25f;
@@ -121,7 +122,8 @@ struct SinkCapture {
     void sink(int y0, int rows, const uint8_t* data) noexcept {
         ranges.emplace_back(y0, rows);
         bytes.insert(bytes.end(), data,
-                     data + static_cast<size_t>(rows) * out_width * channels);
+                     data + static_cast<size_t>(rows) * static_cast<size_t>(out_width) *
+                                static_cast<size_t>(channels));
     }
 
     // Ordered, contiguous, exact coverage of [0, out_height).
@@ -156,11 +158,15 @@ void run_host_sink_case(const CaseConfig& cfg, bool alpha_bicubic = true) {
 
     const int out_width = cfg.width * cfg.scale;
     const int out_height = cfg.height * cfg.scale;
-    std::vector<uint8_t> input(static_cast<size_t>(cfg.width) * cfg.height * cfg.channels);
+    std::vector<uint8_t> input(static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height) *
+                               static_cast<size_t>(cfg.channels));
     for (size_t i = 0; i < input.size(); ++i) {
         input[i] = static_cast<uint8_t>((i * 31 + 7) % 256);
     }
-    std::vector<uint8_t> full_frame(static_cast<size_t>(out_width) * out_height * cfg.channels, 0xAB);
+    std::vector<uint8_t> full_frame(static_cast<size_t>(out_width) *
+                                        static_cast<size_t>(out_height) *
+                                        static_cast<size_t>(cfg.channels),
+                                    0xAB);
 
     std::atomic<bool> cancel{false};
     TileProcessor processor;
@@ -170,8 +176,8 @@ void run_host_sink_case(const CaseConfig& cfg, bool alpha_bicubic = true) {
         {}, cancel, alpha_bicubic);
     CHECK(full_result.has_value());
     if (!full_result.has_value()) {
-        std::fprintf(stderr, "  full-frame error: %s\n",
-                     full_result.error().message.c_str());
+        std::println(stderr, "  full-frame error: {}",
+                     full_result.error().message);
     }
 
     SinkCapture captured;
@@ -185,7 +191,7 @@ void run_host_sink_case(const CaseConfig& cfg, bool alpha_bicubic = true) {
         });
     CHECK(sink_result.has_value());
     if (!sink_result.has_value()) {
-        std::fprintf(stderr, "  sink error: %s\n", sink_result.error().message.c_str());
+        std::println(stderr, "  sink error: {}", sink_result.error().message);
     }
 
     captured.check_coverage(out_height, "host");
@@ -240,11 +246,14 @@ struct SyntheticImage {
         img.width = width;
         img.height = height;
         img.channels = channels;
-        img.pixels.resize(static_cast<size_t>(width) * height * channels);
+        img.pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) *
+                          static_cast<size_t>(channels));
         for (int y = 0; y < height; ++y) {
             for (int x = 0; x < width; ++x) {
                 uint8_t* px = img.pixels.data() +
-                              (static_cast<size_t>(y) * width + x) * channels;
+                              (static_cast<size_t>(y) * static_cast<size_t>(width) +
+                               static_cast<size_t>(x)) *
+                                  static_cast<size_t>(channels);
                 for (int c = 0; c < channels; ++c) {
                     px[c] = static_cast<uint8_t>((x * 4 + y * 7 + c * 61) % 256);
                 }
@@ -284,20 +293,22 @@ void test_png_band_parity(const std::filesystem::path& dir) {
     for (int y0 = 0; y0 < img.height; y0 += 7) {
         const int rows = std::min(7, img.height - y0);
         enc->write_rows(y0, rows,
-                        img.pixels.data() + static_cast<size_t>(y0) * img.width * img.channels);
+                        img.pixels.data() + static_cast<size_t>(y0) *
+                                                static_cast<size_t>(img.width) *
+                                                static_cast<size_t>(img.channels));
     }
     auto finished = enc->finish();
     CHECK(finished.has_value());
     if (!finished.has_value()) {
-        std::fprintf(stderr, "  png finish error: %s\n", finished.error().message.c_str());
+        std::println(stderr, "  png finish error: {}", finished.error().message);
     }
 
     // Bit-identical to the libpng whole-frame streaming writer.
     const auto banded_bytes = read_file_bytes(stream_path);
     const auto ref_stream_bytes = read_file_bytes(ref_stream_path);
     if (banded_bytes != ref_stream_bytes) {
-        std::fprintf(stderr,
-                     "  png bytes differ: banded=%zu whole-stream=%zu whole-mem=%zu\n",
+        std::println(stderr,
+                     "  png bytes differ: banded={} whole-stream={} whole-mem={}",
                      banded_bytes.size(), ref_stream_bytes.size(), ref_mem->size());
     }
     CHECK(banded_bytes == ref_stream_bytes);
@@ -309,11 +320,13 @@ void test_png_band_parity(const std::filesystem::path& dir) {
     CHECK(ref_img.has_value());
     CHECK(banded_img->width() == img.width && banded_img->height() == img.height);
     CHECK(std::memcmp(banded_img->data(), ref_img->data(),
-                      static_cast<size_t>(img.width) * img.height * img.channels) == 0);
+                      static_cast<size_t>(img.width) * static_cast<size_t>(img.height) *
+                          static_cast<size_t>(img.channels)) == 0);
     auto mem_img = Image::load_from_memory("png", ref_mem.value());
     CHECK(mem_img.has_value());
     CHECK(std::memcmp(banded_img->data(), mem_img->data(),
-                      static_cast<size_t>(img.width) * img.height * img.channels) == 0);
+                      static_cast<size_t>(img.width) * static_cast<size_t>(img.height) *
+                          static_cast<size_t>(img.channels)) == 0);
 }
 
 void test_jpeg_band_parity(const std::filesystem::path& dir) {
@@ -331,12 +344,14 @@ void test_jpeg_band_parity(const std::filesystem::path& dir) {
     for (int y0 = 0; y0 < img.height; y0 += kBandRows) {
         const int rows = std::min(kBandRows, img.height - y0);
         enc->write_rows(y0, rows,
-                        img.pixels.data() + static_cast<size_t>(y0) * img.width * img.channels);
+                        img.pixels.data() + static_cast<size_t>(y0) *
+                                                static_cast<size_t>(img.width) *
+                                                static_cast<size_t>(img.channels));
     }
     auto finished = enc->finish();
     CHECK(finished.has_value());
     if (!finished.has_value()) {
-        std::fprintf(stderr, "  jpeg finish error: %s\n", finished.error().message.c_str());
+        std::println(stderr, "  jpeg finish error: {}", finished.error().message);
     }
 
     auto banded_img = Image::load(stream_path);
@@ -347,7 +362,7 @@ void test_jpeg_band_parity(const std::filesystem::path& dir) {
         std::vector<uint8_t>(banded_img->data(),
                              banded_img->data() + banded_img->size()),
         std::vector<uint8_t>(ref_img->data(), ref_img->data() + ref_img->size()));
-    std::printf("jpeg banded vs whole-frame psnr = %.1f dB\n", psnr);
+    std::println("jpeg banded vs whole-frame psnr = {:.1f} dB", psnr);
     CHECK(psnr >= 40.0);
 }
 
@@ -399,16 +414,16 @@ int test_gpu_queue_tier_sink() {
 
     auto setup = setup_engine(SetupDevice::GPU, models_dir, model_name);
     if (!setup.has_value()) {
-        std::printf("SKIP: GPU engine + model setup failed: %s\n", setup.error().c_str());
+        std::println("SKIP: GPU engine + model setup failed: {}", setup.error());
         return 0;
     }
     Engine& engine = *setup->engine;
     if (engine.current_device() != DeviceType::GPU_VULKAN) {
-        std::printf("SKIP: engine initialized on CPU, not Vulkan\n");
+        std::println("SKIP: engine initialized on CPU, not Vulkan");
         return 0;
     }
     if (!engine.supports_gpu_tile_pipeline_u8_queue()) {
-        std::printf("SKIP: device/model does not support the banded u8 queue tier\n");
+        std::println("SKIP: device/model does not support the banded u8 queue tier");
         return 0;
     }
 
@@ -425,7 +440,7 @@ int test_gpu_queue_tier_sink() {
     for (int y = 0; y < kHeight; ++y) {
         for (int x = 0; x < kWidth; ++x) {
             uint8_t* px = input.data() +
-                          (static_cast<size_t>(y) * kWidth + x) * kChannels;
+                          (static_cast<size_t>(y) * kWidth + static_cast<size_t>(x)) * kChannels;
             const bool stripe = (y / 8) % 2 == 0;
             px[0] = static_cast<uint8_t>(x * 255 / (kWidth - 1));
             px[1] = static_cast<uint8_t>(y * 255 / (kHeight - 1));
@@ -436,7 +451,8 @@ int test_gpu_queue_tier_sink() {
     const TileConfig config{kTileSize, kOverlap, 1};
     const std::atomic<bool> cancel{false};
 
-    std::vector<uint8_t> full_frame(static_cast<size_t>(out_w) * out_h * kChannels, 0xEE);
+    std::vector<uint8_t> full_frame(
+        static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * kChannels, 0xEE);
     {
         TileProcessor processor;
         auto result = processor.process_image_u8(input.data(), full_frame.data(),
@@ -444,8 +460,8 @@ int test_gpu_queue_tier_sink() {
                                                  config, {}, cancel, true);
         CHECK(result.has_value());
         if (!result.has_value()) {
-            std::fprintf(stderr, "  gpu full-frame error: %s\n",
-                         result.error().message.c_str());
+            std::println(stderr, "  gpu full-frame error: {}",
+                         result.error().message);
         }
     }
 
@@ -461,8 +477,8 @@ int test_gpu_queue_tier_sink() {
             });
         CHECK(result.has_value());
         if (!result.has_value()) {
-            std::fprintf(stderr, "  gpu sink error: %s\n",
-                         result.error().message.c_str());
+            std::println(stderr, "  gpu sink error: {}",
+                         result.error().message);
         }
     }
 
@@ -473,14 +489,14 @@ int test_gpu_queue_tier_sink() {
                captured.bytes[first] == full_frame[first]) {
             ++first;
         }
-        std::fprintf(stderr,
+        std::println(stderr,
                      "FAIL: gpu sink bytes differ from full-frame run "
-                     "(first differing byte %zu of %zu)\n",
+                     "(first differing byte {} of {})",
                      first, full_frame.size());
         std::abort();
     }
-    std::printf("gpu queue tier sink: %d bands cover %d rows, bytes identical\n",
-                static_cast<int>(captured.ranges.size()), out_h);
+    std::println("gpu queue tier sink: {} bands cover {} rows, bytes identical",
+                 static_cast<int>(captured.ranges.size()), out_h);
     return 0;
 }
 
@@ -536,6 +552,6 @@ int main() {
     test_gpu_queue_tier_sink();
 
     std::filesystem::remove_all(dir);
-    std::printf("test_streaming_encode: all OK\n");
+    std::println("test_streaming_encode: all OK");
     return 0;
 }

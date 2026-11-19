@@ -26,15 +26,15 @@
 #include "core/tile_processor.hpp"
 
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
+#include <print>
 
 using namespace upix;
 
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
             std::abort();                                                      \
         }                                                                      \
     } while (0)
@@ -180,6 +180,6 @@ int main() {
     test_leak_decision();
     test_retry_budget_env();
     test_watchdog_env();
-    std::printf("test_gpu_retry_classifier: all OK\n");
+    std::println("test_gpu_retry_classifier: all OK");
     return 0;
 }

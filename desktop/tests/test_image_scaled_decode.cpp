@@ -15,15 +15,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
+#include <print>
 #include <string>
 #include <vector>
 
 #define CHECK(expr)                                                                 \
     do {                                                                            \
         if (!(expr)) {                                                              \
-            std::fprintf(stderr, "CHECK failed (%s:%d): %s\n", __FILE__, __LINE__,  \
+            std::println(stderr, "CHECK failed ({}:{}): {}", __FILE__, __LINE__,    \
                          #expr);                                                    \
             std::exit(1);                                                           \
         }                                                                           \
@@ -46,7 +46,10 @@ void fillQuadrants(upix::Image& img) {
             uint8_t r = (left == top) ? 255 : 0;
             uint8_t g = right ? 255 : 0;
             uint8_t b = bottom ? 255 : 0;
-            uint8_t* px = img.data() + (static_cast<size_t>(y) * w + x) * img.channels();
+            uint8_t* px = img.data() +
+                          (static_cast<size_t>(y) * static_cast<size_t>(w) +
+                           static_cast<size_t>(x)) *
+                              static_cast<size_t>(img.channels());
             px[0] = r;
             px[1] = g;
             px[2] = b;
@@ -67,7 +70,9 @@ Rgb sampleCenter(const upix::Image& img, int cx, int cy) {
             int x = std::clamp(cx + dx, 0, img.width() - 1);
             int y = std::clamp(cy + dy, 0, img.height() - 1);
             const uint8_t* px = img.data() +
-                                (static_cast<size_t>(y) * img.width() + x) * img.channels();
+                                (static_cast<size_t>(y) * static_cast<size_t>(img.width()) +
+                                 static_cast<size_t>(x)) *
+                                    static_cast<size_t>(img.channels());
             for (int k = 0; k < 3; ++k) acc[k] += px[k];
             ++n;
         }
@@ -89,8 +94,8 @@ void checkQuadrants(const upix::Image& img, int tolerance, const char* what) {
                         std::abs(got.g - want.g) <= tolerance &&
                         std::abs(got.b - want.b) <= tolerance;
         if (!ok) {
-            std::fprintf(stderr,
-                         "%s: %s quadrant got (%d,%d,%d) want (%d,%d,%d) tol=%d\n",
+            std::println(stderr,
+                         "{}: {} quadrant got ({},{},{}) want ({},{},{}) tol={}",
                          what, cell, got.r, got.g, got.b, want.r, want.g, want.b,
                          tolerance);
         }
@@ -220,7 +225,8 @@ int main() {
         for (int y = 0; y < rgba.height(); ++y) {
             for (int x = 0; x < rgba.width(); ++x) {
                 uint8_t* px = rgba.data() +
-                              (static_cast<size_t>(y) * rgba.width() + x) * 4;
+                              (static_cast<size_t>(y) * static_cast<size_t>(rgba.width()) +
+                               static_cast<size_t>(x)) * 4;
                 px[0] = 10;
                 px[1] = 20;
                 px[2] = 30;
@@ -243,7 +249,8 @@ int main() {
         upix::Image gray(90, 30, 1);
         for (int y = 0; y < gray.height(); ++y) {
             for (int x = 0; x < gray.width(); ++x) {
-                gray.data()[static_cast<size_t>(y) * gray.width() + x] = 77;
+                gray.data()[static_cast<size_t>(y) * static_cast<size_t>(gray.width()) +
+                            static_cast<size_t>(x)] = 77;
             }
         }
         auto gray_encoded = gray.save_to_memory("png", 90);
@@ -267,6 +274,6 @@ int main() {
         CHECK(!bad.has_value());
     }
 
-    std::printf("test_image_scaled_decode: all checks passed\n");
+    std::println("test_image_scaled_decode: all checks passed");
     return 0;
 }

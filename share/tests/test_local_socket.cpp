@@ -6,9 +6,9 @@
 
 #include <atomic>
 #include <chrono>
-#include <memory>
-#include <cstdio>
 #include <cstring>
+#include <memory>
+#include <print>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,7 +27,7 @@ namespace {
 int g_failures = 0;
 
 void check(bool ok, const char* what) {
-    std::printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+    std::println("{} {}", ok ? "PASS" : "FAIL", what);
     if (!ok) ++g_failures;
 }
 
@@ -47,7 +47,7 @@ int main() {
         check(listen_res.has_value(), "listen on a fresh endpoint");
         if (!listen_res) return 1;
 
-        std::thread srv([&] {
+        std::jthread srv([&] {
             auto client = server.accept();
             if (!client) return;
             std::vector<uint8_t> buf(256 * 1024);
@@ -103,7 +103,7 @@ int main() {
         std::atomic<bool> interrupted{false};
         std::atomic<LocalSocket*> conn_ptr{nullptr};
 
-        std::thread srv([&] {
+        std::jthread srv([&] {
             auto client = server.accept();
             if (!client) return;
             conn_ptr.store(client->get());
@@ -137,7 +137,7 @@ int main() {
         std::atomic<bool> interrupted{false};
         std::atomic<LocalSocket*> conn_ptr{nullptr};
 
-        std::thread srv([&] {
+        std::jthread srv([&] {
             auto client = server.accept();
             if (!client) return;
             conn_ptr.store(client->get());
@@ -164,7 +164,7 @@ int main() {
         check(server.listen(ep).has_value(), "listen for truncated-frame EOF test");
         std::atomic<bool> eof_failed{false};
 
-        std::thread srv([&] {
+        std::jthread srv([&] {
             auto client = server.accept();
             if (!client) return;
             uint8_t buf[64]{};
@@ -189,14 +189,14 @@ int main() {
         check(server.listen(ep).has_value(), "listen for the tick test");
         int ticks = 0;
         std::unique_ptr<LocalSocket> accepted;
-        std::thread client_thread;
+        std::jthread client_thread;
         for (int i = 0; i < 200 && !accepted; ++i) {
             auto c = server.accept();
             if (!c) {
                 ++ticks;
                 if (ticks == 2 && !client_thread.joinable()) {
                     // Second timeout: dial from a client thread.
-                    client_thread = std::thread([&] {
+                    client_thread = std::jthread([&] {
                         LocalSocket s;
                         (void)s.connect(ep);
                         std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -220,7 +220,7 @@ int main() {
         check(server.listen(ep).has_value(), "listen for the watch test");
         std::atomic<bool> done{false};
         std::atomic<intptr_t> watch{-1};
-        std::thread srv([&] {
+        std::jthread srv([&] {
             auto client = server.accept();
             if (!client) return;
             // The daemon's pattern: dup the connection handle into the thread
@@ -242,7 +242,7 @@ int main() {
         server.stop();
     }
 
-    std::printf("RESULT: %s (%d failures)\n", g_failures ? "FAIL" : "PASS",
-                g_failures);
+    std::println("RESULT: {} ({} failures)", g_failures ? "FAIL" : "PASS",
+                 g_failures);
     return g_failures ? 1 : 0;
 }

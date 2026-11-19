@@ -6,10 +6,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <print>
 using namespace upix;  // NOLINT
 using namespace upix::sodium;
 
@@ -18,7 +18,7 @@ using namespace upix::sodium;
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
             std::abort();                                                      \
         }                                                                      \
     } while (0)
@@ -32,7 +32,7 @@ int main() {
     auto sa = x25519_shared(a.private_key, b.public_key);
     auto sb = x25519_shared(b.private_key, a.public_key);
     CHECK(std::memcmp(sa.data(), sb.data(), 32) == 0);
-    std::printf("OK x25519 shared secret matches\n");
+    std::println("OK x25519 shared secret matches");
 
     // 2. Ed25519 sign/verify
     auto id = ed25519_keygen();
@@ -43,7 +43,7 @@ int main() {
                          (const uint8_t*)msg, sizeof(msg) - 1));
     CHECK(!ed25519_verify(id.public_key, sig,
                           (const uint8_t*)"hello crossscalX", sizeof(msg) - 1));
-    std::printf("OK ed25519 sign/verify + tamper reject\n");
+    std::println("OK ed25519 sign/verify + tamper reject");
 
     // 3. secretbox seal/open 往返
     uint8_t key[32] = {};
@@ -55,13 +55,13 @@ int main() {
     CHECK(opened.has_value());
     CHECK(opened->size() == pt.size());
     CHECK(std::memcmp(opened->data(), pt.data(), pt.size()) == 0);
-    std::printf("OK secretbox roundtrip\n");
+    std::println("OK secretbox roundtrip");
 
     // 4. secretbox 篡改应失败
     sealed[30] ^= 0xFF;
     auto tampered = secretbox_open(key, sealed.data(), sealed.size());
     CHECK(!tampered.has_value());
-    std::printf("OK secretbox tamper reject\n");
+    std::println("OK secretbox tamper reject");
 
     // 5. IdentityKey load_or_create 幂等
     namespace fs = std::filesystem;
@@ -74,14 +74,14 @@ int main() {
     }
     // 验签往返
     {
-        auto id = IdentityKey::load_or_create(tmp);
+        auto ident = IdentityKey::load_or_create(tmp);
         const char m[] = "id test";
-        auto sig = id.sign((const uint8_t*)m, sizeof(m)-1);
-        CHECK(ed25519_verify(id.public_key(), sig,
+        auto id_sig = ident.sign((const uint8_t*)m, sizeof(m)-1);
+        CHECK(ed25519_verify(ident.public_key(), id_sig,
                              (const uint8_t*)m, sizeof(m)-1));
     }
     fs::remove(tmp);
-    std::printf("OK identity load_or_create + sign\n");
+    std::println("OK identity load_or_create + sign");
 
     // 6. fingerprint 稳定 + 格式 + base64 往返
     std::array<uint8_t,32> pk{}; pk[0] = 0xAB; pk[1] = 0xCD;
@@ -98,7 +98,7 @@ int main() {
     CHECK(dec.has_value());
     CHECK(dec->size() == 32);
     CHECK(std::memcmp(dec->data(), pk.data(), 32) == 0);
-    std::printf("OK fingerprint + base64 roundtrip\n");
+    std::println("OK fingerprint + base64 roundtrip");
 
     // 7. TrustStore add/contains/save/load
     fs::path ts_path = fs::temp_directory_path() / "cs_test_trust";
@@ -116,13 +116,13 @@ int main() {
         CHECK(ts2.size() == 1);
     }
     fs::remove(ts_path);
-    std::printf("OK truststore add/contains/save/load\n");
+    std::println("OK truststore add/contains/save/load");
 
     // 8. EncryptedSession seal/open 往返
     {
         EncryptedSession s;
         EncryptedSession::SessionKey k{};
-        for (auto& b : k) b = 0x42;
+        for (auto& byte : k) byte = 0x42;
         s.activate(k);
 
         MessageHeader hdr;
@@ -134,35 +134,35 @@ int main() {
         auto wire = s.seal(hdr, payload.data());
         CHECK(wire.size() == 14 + 24 + 64 + 16);
 
-        auto opened = s.open(wire.data(), wire.size());
-        CHECK(opened.has_value());
-        CHECK(opened->first.type == MessageType::MSG_CLIENT_SUBMIT);
-        CHECK(opened->first.payload_length == 64);
-        CHECK(opened->second.size() == 64);
-        CHECK(std::memcmp(opened->second.data(), payload.data(), 64) == 0);
+        auto sess_opened = s.open(wire.data(), wire.size());
+        CHECK(sess_opened.has_value());
+        CHECK(sess_opened->first.type == MessageType::MSG_CLIENT_SUBMIT);
+        CHECK(sess_opened->first.payload_length == 64);
+        CHECK(sess_opened->second.size() == 64);
+        CHECK(std::memcmp(sess_opened->second.data(), payload.data(), 64) == 0);
 
         // 篡改密文应失败(flip a ciphertext byte at offset 14+24+5 = 43)
         wire[43] ^= 0xFF;
         CHECK(!s.open(wire.data(), wire.size()));
-        printf("OK encrypted session seal/open + tamper reject\n");
+        std::println("OK encrypted session seal/open + tamper reject");
     }
 
     // 9. EncryptedSession empty payload round-trip (MSG_CLIENT_SUBMIT-style)
     {
         EncryptedSession s;
         EncryptedSession::SessionKey k{};
-        for (auto& b : k) b = 0x42;
+        for (auto& byte : k) byte = 0x42;
         s.activate(k);
         MessageHeader hdr;
         hdr.type = MessageType::MSG_CLIENT_SUBMIT;
         hdr.payload_length = 0;
         auto wire = s.seal(hdr, nullptr);
         CHECK(wire.size() == 14 + 24 + 0 + 16);  // 54
-        auto opened = s.open(wire.data(), wire.size());
-        CHECK(opened.has_value());
-        CHECK(opened->first.payload_length == 0);
-        CHECK(opened->second.empty());
-        printf("OK encrypted session empty payload\n");
+        auto empty_opened = s.open(wire.data(), wire.size());
+        CHECK(empty_opened.has_value());
+        CHECK(empty_opened->first.payload_length == 0);
+        CHECK(empty_opened->second.empty());
+        std::println("OK encrypted session empty payload");
     }
 
     // 10. open rejects too-short / tampered wire
@@ -185,9 +185,9 @@ int main() {
         // checksum = 0
         // bytes 14.. end are all zero nonce+ct → MAC will fail
         CHECK(!s.open(bogus.data(), bogus.size()));
-        printf("OK encrypted session rejects short/bogus wire\n");
+        std::println("OK encrypted session rejects short/bogus wire");
     }
 
-    std::printf("ALL CRYPTO TESTS PASSED\n");
+    std::println("ALL CRYPTO TESTS PASSED");
     return 0;
 }

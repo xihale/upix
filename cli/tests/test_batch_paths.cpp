@@ -8,11 +8,11 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <print>
 #include <string>
 #include <vector>
 
@@ -22,7 +22,7 @@ using namespace upix;
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
             std::abort();                                                      \
         }                                                                      \
     } while (0)
@@ -230,7 +230,8 @@ void test_bicubic_separable() {
             }
             const uint8_t ref = static_cast<uint8_t>(
                 std::clamp(std::abs(wsum) > 1e-6f ? sum / wsum : 0.0f, 0.0f, 255.0f));
-            const uint8_t got = dst[static_cast<size_t>(dy) * dw + dx];
+            const uint8_t got = dst[static_cast<size_t>(dy) * static_cast<size_t>(dw) +
+                                    static_cast<size_t>(dx)];
             CHECK(std::abs(static_cast<int>(got) - static_cast<int>(ref)) <= 1);
         }
     }
@@ -257,6 +258,6 @@ int main() {
     CHECK(stats.failed() == 0);
 
     fs::remove_all(tmp);
-    std::puts("test_batch_paths: all OK");
+    std::println("test_batch_paths: all OK");
     return 0;
 }

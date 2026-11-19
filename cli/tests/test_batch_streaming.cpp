@@ -48,12 +48,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <print>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -65,7 +65,7 @@ using namespace upix;
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
             std::abort();                                                      \
         }                                                                      \
     } while (0)
@@ -73,7 +73,7 @@ using namespace upix;
 namespace {
 
 int skip(const std::string& reason) {
-    std::printf("SKIP: %s\n", reason.c_str());
+    std::println("SKIP: {}", reason);
     return 0;
 }
 
@@ -89,7 +89,9 @@ Image make_pattern_image(int width, int height, int channels) {
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {
             uint8_t* px = img.data() +
-                          (static_cast<size_t>(y) * width + x) * channels;
+                          (static_cast<size_t>(y) * static_cast<size_t>(width) +
+                           static_cast<size_t>(x)) *
+                              static_cast<size_t>(channels);
             for (int c = 0; c < channels; ++c) {
                 px[c] = static_cast<uint8_t>((x * 11 + y * 7 + c * 61 +
                                               ((y / 3) % 2) * 40) % 256);
@@ -123,7 +125,7 @@ std::string strip_png_xmp(const std::string& bytes) {
     size_t off = 8;
     while (off + 8 <= bytes.size()) {
         uint32_t len = 0;
-        for (int i = 0; i < 4; ++i) {
+        for (size_t i = 0; i < 4; ++i) {
             len = (len << 8) | static_cast<uint8_t>(bytes[off + i]);
         }
         const std::string type = bytes.substr(off + 4, 4);
@@ -196,14 +198,14 @@ void single_file_streaming_composition(
         });
     CHECK(result.has_value());
     if (!result.has_value()) {
-        std::fprintf(stderr, "  composition error: %s\n",
-                     result.error().message.c_str());
+        std::println(stderr, "  composition error: {}",
+                     result.error().message);
     }
     auto finished = enc->finish();
     CHECK(finished.has_value());
     if (!finished.has_value()) {
-        std::fprintf(stderr, "  composition finish error: %s\n",
-                     finished.error().message.c_str());
+        std::println(stderr, "  composition finish error: {}",
+                     finished.error().message);
     }
 }
 
@@ -243,7 +245,8 @@ public:
             return std::unexpected(EngineError{5, "stub engine exploded mid-image"});
         }
         const size_t in_count =
-            static_cast<size_t>(width) * height * static_cast<size_t>(channels);
+            static_cast<size_t>(width) * static_cast<size_t>(height) *
+            static_cast<size_t>(channels);
         const size_t out_count = in_count *
             static_cast<size_t>(scale_factor_) * static_cast<size_t>(scale_factor_);
         for (size_t i = 0; i < out_count; ++i) {
@@ -276,6 +279,7 @@ private:
 struct RunnerHarness {
     ProcessingConfig cfg;
     std::atomic<bool> cancel{false};
+    std::string model_name{"stub-model"};
     int error_count = 0;
     std::string last_error;
     BatchCallbacks callbacks;
@@ -299,7 +303,7 @@ struct RunnerHarness {
             .config = cfg,
             .callbacks = callbacks,
             .cancel = cancel,
-            .model_name_used = std::string("stub-model"),
+            .model_name_used = model_name,
             .model_total_size = 1u << 20,
             .model_input_channels = 3,
             .force = true,
@@ -343,8 +347,8 @@ void test_open_failure_falls_back(const fs::path& tmp) {
                                                  4, 4, 3, 90, {}, {});
         if (probe != nullptr) {
             fs::permissions(out_dir, fs::perms::owner_all, fs::perm_options::replace);
-            std::printf("SKIP: e. directory write-permissions do not block "
-                        "staged-file creation (privileged user?)\n");
+            std::println("SKIP: e. directory write-permissions do not block "
+                         "staged-file creation (privileged user?)");
             return;
         }
     }
@@ -360,8 +364,8 @@ void test_open_failure_falls_back(const fs::path& tmp) {
 
     CHECK(processed.has_value());  // open failure must not fail the image
     if (!processed.has_value()) {
-        std::fprintf(stderr, "  fallback infer failed: %s\n",
-                     h.last_error.c_str());
+        std::println(stderr, "  fallback infer failed: {}",
+                     h.last_error);
     }
     CHECK(processed->stream_encoder == nullptr);  // whole-frame path engaged
     CHECK(processed->output_image.size() > 0);    // full frame was produced
@@ -373,7 +377,7 @@ void test_open_failure_falls_back(const fs::path& tmp) {
     auto saved = Image::load(out_dir / "out.png");
     CHECK(saved.has_value());
     CHECK(saved->width() == 24 && saved->height() == 20);
-    std::printf("e. encoder-open failure fell back to whole-frame and saved\n");
+    std::println("e. encoder-open failure fell back to whole-frame and saved");
 }
 
 // ── f. Mid-inference failure leaves no staged file ──────────────────────────
@@ -399,7 +403,7 @@ void test_mid_inference_failure_cleans_staged_file(const fs::path& tmp) {
     // The staged file was created next to final_path when the encoder opened,
     // before the engine failed — the destructor must have removed it.
     CHECK(entry_count(out_dir) == 0);
-    std::printf("f. mid-inference failure left no staged file behind\n");
+    std::println("f. mid-inference failure left no staged file behind");
 }
 
 // ── g. RGBA input + 3-channel model streams (alpha merged per band) ────────
@@ -433,7 +437,7 @@ void test_alpha_split_streams(const fs::path& tmp) {
     auto processed = runner.infer_prepared_task(std::move(task), engine);
     CHECK(processed.has_value());
     if (!processed.has_value()) {
-        std::fprintf(stderr, "  g.infer failed: %s\n", h.last_error.c_str());
+        std::println(stderr, "  g.infer failed: {}", h.last_error);
     }
     // The whole point: the encoder opened, so no whole-frame buffer exists.
     CHECK(processed->stream_encoder != nullptr);
@@ -463,8 +467,8 @@ void test_alpha_split_streams(const fs::path& tmp) {
     CHECK(saved->width() == reference.width());
     CHECK(saved->height() == reference.height());
     CHECK(std::memcmp(saved->data(), reference.data(), reference.size()) == 0);
-    std::printf("g. RGBA + 3-channel model streamed through the encoder, "
-                "pixels == whole-frame alpha-bypass run\n");
+    std::println("g. RGBA + 3-channel model streamed through the encoder, "
+                 "pixels == whole-frame alpha-bypass run");
 }
 
 }  // namespace
@@ -493,8 +497,8 @@ int main() {
     const std::string model_used = setup->selected->name;
     const int scale = engine.get_scale_factor();
     const int model_channels = setup->selected->input_channels;
-    std::printf("model=%s scale=%dx input_channels=%d\n",
-                model_used.c_str(), scale, model_channels);
+    std::println("model={} scale={}x input_channels={}",
+                 model_used, scale, model_channels);
 
     Events ev;
     ProcessingConfig cfg;
@@ -546,8 +550,8 @@ int main() {
         const std::string batch_stripped = strip_png_xmp(read_file_bytes(batch_png));
         const std::string single_stripped = strip_png_xmp(read_file_bytes(single_png));
         if (batch_stripped != single_stripped) {
-            std::fprintf(stderr,
-                         "  batch png %zu bytes (xmp-stripped) vs single %zu\n",
+            std::println(stderr,
+                         "  batch png {} bytes (xmp-stripped) vs single {}",
                          batch_stripped.size(), single_stripped.size());
         }
         CHECK(batch_stripped == single_stripped);
@@ -565,8 +569,8 @@ int main() {
         CHECK(batch_img->height() == reference.height());
         CHECK(batch_img->channels() == reference.channels());
         CHECK(std::memcmp(batch_img->data(), reference.data(), reference.size()) == 0);
-        std::printf("a. batch PNG == single-file streaming PNG (xmp-stripped), "
-                    "== whole-frame pixels\n");
+        std::println("a. batch PNG == single-file streaming PNG (xmp-stripped), "
+                     "== whole-frame pixels");
     }
 
     // ── b. WebP output keeps the whole-frame fallback ────────────────────────
@@ -597,7 +601,7 @@ int main() {
         const auto webp_bytes = read_file_bytes(out_w / "photo.webp");
         CHECK(sr_marker::probe(reinterpret_cast<const uint8_t*>(webp_bytes.data()),
                                webp_bytes.size()) != std::nullopt);
-        std::printf("b. webp output written through the whole-frame fallback\n");
+        std::println("b. webp output written through the whole-frame fallback");
     }
 
     // ── c. RGBA input + 3-channel model → alpha-bypass whole-frame fallback ──
@@ -629,11 +633,11 @@ int main() {
         CHECK(out_img->width() == reference.width());
         CHECK(out_img->height() == reference.height());
         CHECK(std::memcmp(out_img->data(), reference.data(), reference.size()) == 0);
-        std::printf("c. RGBA + 3-channel model streamed, pixels match the "
-                    "whole-frame reference\n");
+        std::println("c. RGBA + 3-channel model streamed, pixels match the "
+                     "whole-frame reference");
     } else {
-        std::printf("SKIP: c. model input_channels=%d, alpha-bypass case needs 3\n",
-                    model_channels);
+        std::println("SKIP: c. model input_channels={}, alpha-bypass case needs 3",
+                     model_channels);
     }
 
     // ── d. overwrite_original + backup_original ordering ─────────────────────
@@ -677,11 +681,11 @@ int main() {
         CHECK(out_img->width() == input.width() * scale);
         CHECK(out_img->height() == input.height() * scale);
         (void)original_bytes;
-        std::printf("d. overwrite_original backed up the true original and "
-                    "overwrote in place\n");
+        std::println("d. overwrite_original backed up the true original and "
+                     "overwrote in place");
     }
 
     fs::remove_all(tmp);
-    std::printf("test_batch_streaming: all OK\n");
+    std::println("test_batch_streaming: all OK");
     return 0;
 }

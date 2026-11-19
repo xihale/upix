@@ -28,6 +28,7 @@
 #include <fstream>
 #include <functional>
 #include <optional>
+#include <print>
 #include <random>
 #include <string>
 #include <system_error>
@@ -73,7 +74,7 @@ void restore_stdout_fd(int saved_fd) {
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
             std::abort();                                                      \
         }                                                                      \
     } while (0)
@@ -122,7 +123,7 @@ auto client_handshake(TCPSocket& sock, const IdentityKey& server_identity,
     std::array<uint8_t, 32> s_id_pub{};
     std::memcpy(s_id_pub.data(), s_hello.id_pub, 32);
     if (s_id_pub != server_identity.public_key()) {
-        std::fprintf(stderr, "server identity mismatch (MITM check failed)\n");
+        std::println(stderr, "server identity mismatch (MITM check failed)");
         return std::nullopt;
     }
     std::array<uint8_t, 64> s_sig{};
@@ -308,7 +309,9 @@ auto make_noise_jpeg(int width, int height, int jpeg_quality)
     Image img(width, height, 3);
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {
-            uint8_t* px = img.data() + (static_cast<size_t>(y) * width + x) * 3;
+            uint8_t* px = img.data() +
+                          (static_cast<size_t>(y) * static_cast<size_t>(width) +
+                           static_cast<size_t>(x)) * 3;
             px[0] = static_cast<uint8_t>(rng());
             px[1] = static_cast<uint8_t>(rng());
             px[2] = static_cast<uint8_t>(rng());
@@ -570,7 +573,7 @@ int main() {
         Image img(64, 48, 3);
         for (int y = 0; y < 48; ++y) {
             for (int x = 0; x < 64; ++x) {
-                uint8_t* px = img.data() + (static_cast<size_t>(y) * 64 + x) * 3;
+                uint8_t* px = img.data() + (static_cast<size_t>(y) * 64 + static_cast<size_t>(x)) * 3;
                 px[0] = static_cast<uint8_t>(x * 4);
                 px[1] = static_cast<uint8_t>(y * 5);
                 px[2] = 0x80;
@@ -588,8 +591,8 @@ int main() {
     CHECK(first->first.success == 0);  // engine/model not ready (empty models dir)
     CHECK(first->first.result_data_length == 0);
     CHECK(first->second.empty());
-    std::printf("OK submit #1 answered on-session (failure: %s)\n",
-                first->first.error_message);
+    std::println("OK submit #1 answered on-session (failure: {})",
+                 first->first.error_message);
 
     // Idle gap between submits (the phone writes output N + checkpoints here).
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -599,7 +602,7 @@ int main() {
     CHECK(second.has_value());
     CHECK(second->first.success == 0);
     CHECK(second->first.result_data_length == 0);
-    std::printf("OK submit #2 answered on the same connection\n");
+    std::println("OK submit #2 answered on the same connection");
 
     // Identical failure text for identical requests.
     CHECK(std::strcmp(first->first.error_message, second->first.error_message) == 0);
@@ -610,13 +613,13 @@ int main() {
     auto third = submit_and_await(sock, session, garbage, "no-such-model");
     CHECK(third.has_value());
     CHECK(third->first.success == 0);
-    std::printf("OK undecodable input answered without killing the session\n");
+    std::println("OK undecodable input answered without killing the session");
 
     // ── Task #4 after the decode failure: session still usable. ─────────────
     auto fourth = submit_and_await(sock, session, png_bytes, "no-such-model");
     CHECK(fourth.has_value());
     CHECK(fourth->first.success == 0);
-    std::printf("OK submit #4 after decode failure still answered\n");
+    std::println("OK submit #4 after decode failure still answered");
 
     // ── Stray MSG_TASK_CANCEL with no task in flight: must be ignored, the
     //    session stays usable (a cancel can race the response on the wire —
@@ -628,7 +631,7 @@ int main() {
         auto fifth = submit_and_await(sock, session, png_bytes, "no-such-model");
         CHECK(fifth.has_value());
         CHECK(fifth->first.success == 0);
-        std::printf("OK stray CANCEL (no task running) ignored; session usable\n");
+        std::println("OK stray CANCEL (no task running) ignored; session usable");
     }
 
     // ── Chunked submit (new format): struct-only frame + MSG_CLIENT_DATA
@@ -648,15 +651,15 @@ int main() {
         CHECK(chunked.has_value());
         CHECK(chunked->first.success == 0);
         CHECK(chunked->first.result_data_length == 0);
-        std::printf("OK chunked submit answered on-session (failure: %s)\n",
-                    chunked->first.error_message);
+        std::println("OK chunked submit answered on-session (failure: {})",
+                     chunked->first.error_message);
 
         // Mixed formats on one session: legacy single frame still works after
         // a chunked one.
         auto legacy_after = submit_and_await(sock, session, png_bytes, "no-such-model");
         CHECK(legacy_after.has_value());
         CHECK(legacy_after->first.success == 0);
-        std::printf("OK legacy single-frame submit after a chunked one\n");
+        std::println("OK legacy single-frame submit after a chunked one");
     }
 
     // ── Malformed chunked submit: struct promises N bytes but a non-DATA
@@ -681,12 +684,12 @@ int main() {
         const std::string err = broken->first.error_message;
         CHECK(err.find("interrupted") != std::string::npos ||
               err.find("CLIENT_DATA") != std::string::npos);
-        std::printf("OK malformed chunked submit rejected per-task: %s\n", err.c_str());
+        std::println("OK malformed chunked submit rejected per-task: {}", err);
 
         auto recovered = submit_and_await(sock, session, png_bytes, "no-such-model");
         CHECK(recovered.has_value());
         CHECK(recovered->first.success == 0);
-        std::printf("OK session usable after a malformed chunked submit\n");
+        std::println("OK session usable after a malformed chunked submit");
     }
 
     // ── Truncated CLIENT_SUBMIT: a payload shorter than ClientTaskSubmit is
@@ -702,7 +705,7 @@ int main() {
         // Dropped, not answered: the next read sees EOF/error, not a frame.
         auto after = drain_until_response(sock, session, nullptr);
         CHECK(!after.has_value());
-        std::printf("OK truncated CLIENT_SUBMIT dropped without an OOB read\n");
+        std::println("OK truncated CLIENT_SUBMIT dropped without an OOB read");
     }
 
     sock.close();
@@ -839,7 +842,7 @@ int main() {
         }
 
         pairing.stop();
-        std::printf("OK denied/revoked reconnect prompts again; approved identity persisted before response & 0600\n");
+        std::println("OK denied/revoked reconnect prompts again; approved identity persisted before response & 0600");
     }
 
     // ── Model upload installs a PAIR and must never damage the installed one.
@@ -921,9 +924,9 @@ int main() {
         };
 
         // 1) Clean install.
-        auto first = attempt("pairtest", "param-v1", "bin-v1");
-        CHECK(first.has_value());
-        CHECK(first->success == 1);
+        auto clean_upload = attempt("pairtest", "param-v1", "bin-v1");
+        CHECK(clean_upload.has_value());
+        CHECK(clean_upload->success == 1);
         CHECK(read_file(upload_models / "pairtest.param") == "param-v1");
         CHECK(read_file(upload_models / "pairtest.bin") == "bin-v1");
 
@@ -959,7 +962,7 @@ int main() {
         CHECK(read_file(upload_models / "pairtest.bin.upix-backup" / "occupied.txt") == "x");
 
         uploads.stop();
-        std::printf("OK model upload keeps the installed pair on every failure path\n");
+        std::println("OK model upload keeps the installed pair on every failure path");
     }
 
     // ── An authenticated peer cannot skip CONNECT_REQUEST and reach a
@@ -1009,7 +1012,7 @@ int main() {
         gated.resolve_approval(pending_request->id, true);
         pending_sock.close();
         gated.stop();
-        std::printf("OK task and model frames are gated by CONNECT_REQUEST approval\n");
+        std::println("OK task and model frames are gated by CONNECT_REQUEST approval");
     }
 
     // ── stop rejects both a queued request and one already popped by the UI;
@@ -1041,7 +1044,7 @@ int main() {
         popped.resolve_approval(popped_request->id, true);
         CHECK(!recv_connect_response(popped_sock, *popped_session).has_value());
         popped_sock.close();
-        std::printf("OK stop rejects queued and popped approvals; late resolution is safe\n");
+        std::println("OK stop rejects queued and popped approvals; late resolution is safe");
     }
 
     // ── stop() with silent sessions. One peer connects and never sends its
@@ -1072,8 +1075,8 @@ int main() {
         silent.stop();
         const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - stop_t0).count();
-        std::printf("OK stop with two silent sessions returned in %lld ms\n",
-                    static_cast<long long>(stop_ms));
+        std::println("OK stop with two silent sessions returned in {} ms",
+                     static_cast<long long>(stop_ms));
         // Poll granularity (500 ms accept tick) plus handler join, nowhere
         // near the 10 s/30 s windows the handlers are parked in.
         CHECK(stop_ms < 3000);
@@ -1083,8 +1086,8 @@ int main() {
         CHECK(!idle.receive(&byte, 1).has_value());
         mute.close();
         idle.close();
-        std::printf("OK stop drops silent and idle sessions instead of waiting "
-                    "out their receive timeouts\n");
+        std::println("OK stop drops silent and idle sessions instead of waiting "
+                     "out their receive timeouts");
     }
 
     // ── Optional real-model success path (needs UPIX_TEST_MODEL_DIR + _NAME):
@@ -1143,8 +1146,8 @@ int main() {
         // exactly those bytes. Compare the decoded pixels (and the encoded
         // size) instead — deterministic for a deterministic pipeline.
         CHECK(outputs_equivalent(real_first->second, real_second->second));
-        std::printf("OK real-model path (%s): two submits on one session, %zu-byte "
-                    "pixel-identical results\n", model_name_env, real_first->second.size());
+        std::println("OK real-model path ({}): two submits on one session, {}-byte "
+                     "pixel-identical results", model_name_env, real_first->second.size());
 
         // ── tile_size=0 (remote auto): the PC must resolve it itself. The
         //    PC log line "Auto-selected tile size ... for remote task" goes
@@ -1174,13 +1177,13 @@ int main() {
         }
         CHECK(captured.find("Auto-selected tile size") != std::string::npos);
         CHECK(captured.find("for remote task") != std::string::npos);
-        std::printf("OK tile_size=0 auto path: PC logged auto-selection\n");
+        std::println("OK tile_size=0 auto path: PC logged auto-selection");
         auto auto_second = submit_and_await(rsock, *rsession, png_bytes, model_name_env, 0);
         CHECK(auto_second.has_value());
         CHECK(auto_second->first.success == 1);
         CHECK(outputs_equivalent(auto_first->second, auto_second->second));
-        std::printf("OK tile_size=0 auto path: two 0-submits pixel-identical "
-                    "(probe cache picked the same tile)\n");
+        std::println("OK tile_size=0 auto path: two 0-submits pixel-identical "
+                     "(probe cache picked the same tile)");
 
         // ── Protocol-level task cancel. Submit a multi-second task, shoot
         //    MSG_TASK_CANCEL at the first progress tick, and require:
@@ -1217,8 +1220,8 @@ int main() {
             const double cancel_s = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t_cancel).count();
             CHECK(cancel_s < 60.0);
-            std::printf("OK MSG_TASK_CANCEL answered '%s' after %.2f s\n",
-                        canceled->first.error_message, cancel_s);
+            std::println("OK MSG_TASK_CANCEL answered '{}' after {:.2f} s",
+                         canceled->first.error_message, cancel_s);
 
             // Session reuse after the cancel: the very next submit must
             // still succeed on the same connection.
@@ -1226,7 +1229,7 @@ int main() {
                                           model_name_env);
             CHECK(after.has_value());
             CHECK(after->first.success == 1);
-            std::printf("OK session still serves submits after a cancel\n");
+            std::println("OK session still serves submits after a cancel");
         }
 
         // ── Dead connection mid-task: the PC must ABORT the task (not run
@@ -1269,18 +1272,18 @@ int main() {
             // the handler noticing the dead peer, and — the one that matters
             // for "PC stops computing" — the worker actually exiting
             // inference after the cancel.
-            const auto cap_path = dir / "disconnect_capture.log";
+            const auto disc_cap_path = dir / "disconnect_capture.log";
             std::fflush(stdout);
-            const int saved_stdout = dup_stdout_fd();
-            CHECK(saved_stdout >= 0);
-            const std::string cap_path_str = cap_path.string();
-            CHECK(std::freopen(cap_path_str.c_str(), "w", stdout) != nullptr);
+            const int disc_saved_stdout = dup_stdout_fd();
+            CHECK(disc_saved_stdout >= 0);
+            const std::string disc_cap_path_str = disc_cap_path.string();
+            CHECK(std::freopen(disc_cap_path_str.c_str(), "w", stdout) != nullptr);
             bool aborted = false;
             auto t_drop = std::chrono::steady_clock::now();
             double abort_s = 0.0;
             for (int i = 0; i < 480 && !aborted; ++i) {  // ≤ 120 s
                 std::fflush(stdout);
-                std::ifstream in(cap_path);
+                std::ifstream in(disc_cap_path);
                 std::string line;
                 while (std::getline(in, line)) {
                     if (line.find("inference stopped after cancel") !=
@@ -1296,10 +1299,10 @@ int main() {
                 }
             }
             std::fflush(stdout);
-            restore_stdout_fd(saved_stdout);
+            restore_stdout_fd(disc_saved_stdout);
             CHECK(aborted);
-            std::printf("OK dead-connection mid-task: PC inference stopped after "
-                        "%.2f s (handler noticed at first poll tick)\n", abort_s);
+            std::println("OK dead-connection mid-task: PC inference stopped after "
+                         "{:.2f} s (handler noticed at first poll tick)", abort_s);
 
             // The surviving session must still work (engine freed, no
             // cross-connection cancel bleed).
@@ -1307,7 +1310,7 @@ int main() {
                                           model_name_env);
             CHECK(after.has_value());
             CHECK(after->first.success == 1);
-            std::printf("OK other session unaffected by the dropped one\n");
+            std::println("OK other session unaffected by the dropped one");
         }
 
         // ── Submit-ahead staging (pipeline_depth >= 1): while a multi-second
@@ -1360,10 +1363,10 @@ int main() {
             CHECK(serial_b.has_value());
             CHECK(serial_b->first.success == 1);
             CHECK(outputs_equivalent(resp_b->second, serial_b->second));
-            std::printf("OK submit-ahead staging: %.2f MB+%.2f MB pipelined, "
-                        "responses in order, pixels identical to serial\n",
-                        static_cast<double>(slow.size()) / (1024.0 * 1024.0),
-                        static_cast<double>(pipelined.size()) / (1024.0 * 1024.0));
+            std::println("OK submit-ahead staging: {:.2f} MB+{:.2f} MB pipelined, "
+                         "responses in order, pixels identical to serial",
+                         static_cast<double>(slow.size()) / (1024.0 * 1024.0),
+                         static_cast<double>(pipelined.size()) / (1024.0 * 1024.0));
         }
 
         // ── Submit-ahead prefetch DECODE failure: the head staged entry now
@@ -1413,9 +1416,9 @@ int main() {
                 rsock, *rsession, slow, model_name_env, "jpg", 0);
             CHECK(after.has_value());
             CHECK(after->first.success == 1);
-            std::printf("OK submit-ahead prefetch failure: '%s' propagated "
-                        "per-task, session survived\n",
-                        err.c_str());
+            std::println("OK submit-ahead prefetch failure: '{}' propagated "
+                         "per-task, session survived",
+                         err);
         }
 
         // ── Big input, chunked vs single-frame upload. The same noise JPEG
@@ -1429,8 +1432,8 @@ int main() {
             constexpr uint64_t MB = 1024ull * 1024ull;
             CHECK(big.size() >= 8 * MB);
             CHECK(big.size() <= 20 * MB);
-            std::printf("big-input test: %.2f MB noise JPEG\n",
-                        static_cast<double>(big.size()) / MB);
+            std::println("big-input test: {:.2f} MB noise JPEG",
+                         static_cast<double>(big.size()) / MB);
 
             const bool can_measure = reset_peak_rss();
             auto via_chunks = submit_chunked_and_await(
@@ -1449,19 +1452,19 @@ int main() {
             const long peak_single = can_measure ? peak_rss_kb() : -1;
 
             CHECK(outputs_equivalent(via_chunks->second, via_single->second));
-            std::printf("OK big input: chunked and single-frame outputs equivalent "
-                        "(%zu vs %zu bytes)\n",
-                        via_chunks->second.size(), via_single->second.size());
+            std::println("OK big input: chunked and single-frame outputs equivalent "
+                         "({} vs {} bytes)",
+                         via_chunks->second.size(), via_single->second.size());
 
             if (can_measure && peak_chunked > 0 && peak_single > 0) {
                 const double c = static_cast<double>(peak_chunked) / 1024.0;
                 const double s = static_cast<double>(peak_single) / 1024.0;
-                std::printf("peak RSS: chunked %.1f MB vs single-frame %.1f MB "
-                            "(saved %.1f MB)\n", c, s, s - c);
+                std::println("peak RSS: chunked {:.1f} MB vs single-frame {:.1f} MB "
+                             "(saved {:.1f} MB)", c, s, s - c);
                 CHECK(peak_chunked < peak_single);
             } else {
-                std::printf("peak RSS probe unavailable; skipping the "
-                            "chunked<singe assertion\n");
+                std::println("peak RSS probe unavailable; skipping the "
+                             "chunked<singe assertion");
             }
         }
 
@@ -1476,7 +1479,7 @@ int main() {
                 Image img(64, 48, 3);
                 for (int y = 0; y < 48; ++y) {
                     for (int x = 0; x < 64; ++x) {
-                        uint8_t* px = img.data() + (static_cast<size_t>(y) * 64 + x) * 3;
+                        uint8_t* px = img.data() + (static_cast<size_t>(y) * 64 + static_cast<size_t>(x)) * 3;
                         px[0] = static_cast<uint8_t>(x * 4);
                         px[1] = static_cast<uint8_t>(y * 5);
                         px[2] = 0x80;
@@ -1517,7 +1520,7 @@ int main() {
             Image img(64, 48, 3);
             for (int y = 0; y < 48; ++y) {
                 for (int x = 0; x < 64; ++x) {
-                    uint8_t* px = img.data() + (static_cast<size_t>(y) * 64 + x) * 3;
+                    uint8_t* px = img.data() + (static_cast<size_t>(y) * 64 + static_cast<size_t>(x)) * 3;
                     px[0] = static_cast<uint8_t>(x * 4);
                     px[1] = static_cast<uint8_t>(y * 5);
                     px[2] = 0x80;
@@ -1534,10 +1537,10 @@ int main() {
             CHECK(decoded->width() > decoded->height());  // landscape base
             CHECK(exif_jpeg_dims.first == decoded->height());
             CHECK(exif_jpeg_dims.second == decoded->width());
-            std::printf("OK orientation=6 remote path: output %dx%d vs baseline "
-                        "%dx%d (width/height swapped)\n",
-                        exif_jpeg_dims.first, exif_jpeg_dims.second,
-                        decoded->width(), decoded->height());
+            std::println("OK orientation=6 remote path: output {}x{} vs baseline "
+                         "{}x{} (width/height swapped)",
+                         exif_jpeg_dims.first, exif_jpeg_dims.second,
+                         decoded->width(), decoded->height());
         }
 
         rsock.close();
@@ -1545,6 +1548,6 @@ int main() {
     }
 
     std::filesystem::remove_all(dir);
-    std::printf("ALL DISTRIBUTED SESSION TESTS PASSED\n");
+    std::println("ALL DISTRIBUTED SESSION TESTS PASSED");
     return 0;
 }

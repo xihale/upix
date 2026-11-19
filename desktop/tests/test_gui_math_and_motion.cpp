@@ -9,11 +9,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <print>
 
 #define CHECK(expr)                                                                 \
     do {                                                                            \
         if (!(expr)) {                                                              \
-            std::fprintf(stderr, "CHECK failed (%s:%d): %s\n", __FILE__, __LINE__,  \
+            std::println(stderr, "CHECK failed ({}:{}): {}", __FILE__, __LINE__,    \
                          #expr);                                                    \
             std::exit(1);                                                           \
         }                                                                           \
@@ -666,7 +667,7 @@ int main() {
             for (const ControlRow& r : kControlRegistry) {
                 if (std::strcmp(r.name, n) == 0) return r;
             }
-            std::fprintf(stderr, "registry row %s missing\n", n);
+            std::println(stderr, "registry row {} missing", n);
             std::exit(1);
         };
 
@@ -1184,6 +1185,6 @@ int main() {
         ImGui::DestroyContext(dismissCtx);
     }
 
-    std::printf("test_gui_math_and_motion: PASS\n");
+    std::println("test_gui_math_and_motion: PASS");
     return 0;
 }

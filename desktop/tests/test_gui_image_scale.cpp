@@ -3,9 +3,9 @@
 // 4x SR output (192 MP => 768 MB as RGBA) just to fill a viewport-sized image.
 #include "app/image_scale.hpp"
 
-#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <print>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -14,7 +14,7 @@
 #define CHECK(expr)                                                                 \
     do {                                                                            \
         if (!(expr)) {                                                              \
-            std::fprintf(stderr, "CHECK failed (%s:%d): %s\n", __FILE__, __LINE__,  \
+            std::println(stderr, "CHECK failed ({}:{}): {}", __FILE__, __LINE__,    \
                          #expr);                                                    \
             std::exit(1);                                                           \
         }                                                                           \
@@ -24,7 +24,9 @@ namespace {
 
 // Solid-fill producer so subsampling/interpolation results are predictable.
 std::vector<std::uint8_t> solid(int w, int h, int ch, std::uint8_t value) {
-    return std::vector<std::uint8_t>(static_cast<std::size_t>(w) * h * ch, value);
+    return std::vector<std::uint8_t>(
+        static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * static_cast<std::size_t>(ch),
+        value);
 }
 
 int roundToInt(double v) { return static_cast<int>(v + (v < 0 ? -0.5 : 0.5)); }
@@ -79,7 +81,8 @@ int main() {
         // Horizontal gradient so bilinear sampling lands on predictable values.
         for (int y = 0; y < H; ++y) {
             for (int x = 0; x < W; ++x) {
-                std::uint8_t* px = &src[(static_cast<std::size_t>(y) * W + x) * 3];
+                std::uint8_t* px =
+                    &src[(static_cast<std::size_t>(y) * W + static_cast<std::size_t>(x)) * 3];
                 px[0] = static_cast<std::uint8_t>(x * 255 / (W - 1));
                 px[1] = static_cast<std::uint8_t>(y * 255 / (H - 1));
                 px[2] = 7;
@@ -88,7 +91,8 @@ int main() {
         const RgbaImage out = toRgbaCapped(src.data(), W, H, 3, kStageTextureMaxDim);
         CHECK(out.width == 2048);
         CHECK(out.height == 1536);
-        CHECK(out.pixels.size() == static_cast<std::size_t>(out.width) * out.height * 4);
+        CHECK(out.pixels.size() ==
+              static_cast<std::size_t>(out.width) * static_cast<std::size_t>(out.height) * 4);
         // No full-resolution RGBA intermediate: the buffer handed to the
         // uploader is bounded by the cap, not by the source (48 MB here).
         CHECK(out.pixels.size() < static_cast<std::size_t>(W) * H * 4 / 2);
@@ -96,7 +100,10 @@ int main() {
 
         // Corners keep the source colors; alpha is opaque.
         auto pixel = [&](int x, int y, int c) {
-            return out.pixels[(static_cast<std::size_t>(y) * out.width + x) * 4 + c];
+            return out.pixels[(static_cast<std::size_t>(y) * static_cast<std::size_t>(out.width) +
+                               static_cast<std::size_t>(x)) *
+                                  4 +
+                              static_cast<std::size_t>(c)];
         };
         CHECK(pixel(0, 0, 2) == 7);
         CHECK(pixel(out.width - 1, out.height - 1, 2) == 7);
@@ -192,7 +199,7 @@ int main() {
         downscaleRgba(rgba, w, h, kStageTextureMaxDim);
         CHECK(w == 2048);
         CHECK(h == 1536);
-        CHECK(rgba.size() == static_cast<std::size_t>(w) * h * 4);
+        CHECK(rgba.size() == static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4);
         for (std::size_t i = 0; i < rgba.size(); i += 4) {
             CHECK(rgba[i + 0] == 21);
             CHECK(rgba[i + 1] == 22);
@@ -229,6 +236,6 @@ int main() {
         CHECK(!texturePathPending(failed, "/tmp/f199"));
     }
 
-    std::printf("test_gui_image_scale: PASS\n");
+    std::println("test_gui_image_scale: PASS");
     return 0;
 }

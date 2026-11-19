@@ -1,8 +1,8 @@
 #include "i18n.hpp"
 
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <print>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -11,7 +11,7 @@
 #define CHECK(expr)                                                                 \
     do {                                                                            \
         if (!(expr)) {                                                              \
-            std::fprintf(stderr, "CHECK failed (%s:%d): %s\n", __FILE__, __LINE__,  \
+            std::println(stderr, "CHECK failed ({}:{}): {}", __FILE__, __LINE__,    \
                          #expr);                                                    \
             std::exit(1);                                                           \
         }                                                                           \
@@ -190,6 +190,6 @@ int main() {
     CHECK(preference() == LangPref::Auto);
     CHECK(current_locale() == detect_os_locale());
 
-    std::printf("test_i18n: PASS (%zu keys verified)\n", key_count());
+    std::println("test_i18n: PASS ({} keys verified)", key_count());
     return 0;
 }

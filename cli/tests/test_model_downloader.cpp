@@ -1,8 +1,9 @@
 // End-to-end checks for staged model downloads through curl's file:// protocol.
 // Run: xmake build test_model_downloader && cli/build/test_model_downloader
-#include <cstdio>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <print>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,8 +36,9 @@ static std::string sha256_hex(const fs::path& p) {
     unsigned int len = 0;
     EVP_DigestFinal_ex(ctx, digest, &len);
     EVP_MD_CTX_free(ctx);
-    char hex[65];
-    for (unsigned int i = 0; i < len; ++i) std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    std::string hex;
+    hex.reserve(len * 2);
+    for (unsigned int i = 0; i < len; ++i) hex += std::format("{:02x}", digest[i]);
     return hex;
 }
 
@@ -82,22 +84,30 @@ int main() {
 
     fs::path valid_zip = tmp / "valid.zip";
     if (!make_zip(valid_zip, {{"foo.param", "param-one"}, {"foo.bin", "bin-one"},
-                              {"metadata/readme.txt", "ignored"}}))
-        return std::puts("valid zip build failed"), 1;
+                              {"metadata/readme.txt", "ignored"}})) {
+        std::println("valid zip build failed");
+        return 1;
+    }
     RemoteModel valid = model_for("foo", valid_zip);
     auto first = upix::download_model(valid, models_dir.string(), {}, kPolicy);
     if (!first.ok || read_file(models_dir / "foo.param") != "param-one" ||
-        read_file(models_dir / "foo.bin") != "bin-one" || !no_stage_residue(models_dir))
-        return std::fprintf(stderr, "valid install failed: %s\n", first.message.c_str()), 1;
+        read_file(models_dir / "foo.bin") != "bin-one" || !no_stage_residue(models_dir)) {
+        std::println(stderr, "valid install failed: {}", first.message);
+        return 1;
+    }
 
     fs::path replacement_zip = tmp / "replacement.zip";
-    if (!make_zip(replacement_zip, {{"foo.param", "param-two"}, {"foo.bin", "bin-two"}}))
-        return std::puts("replacement zip build failed"), 1;
+    if (!make_zip(replacement_zip, {{"foo.param", "param-two"}, {"foo.bin", "bin-two"}})) {
+        std::println("replacement zip build failed");
+        return 1;
+    }
     auto replacement = upix::download_model(model_for("foo", replacement_zip),
                                                    models_dir.string(), {}, kPolicy);
     if (!replacement.ok || read_file(models_dir / "foo.param") != "param-two" ||
-        read_file(models_dir / "foo.bin") != "bin-two" || !no_stage_residue(models_dir))
-        return std::puts("valid replacement failed"), 1;
+        read_file(models_dir / "foo.bin") != "bin-two" || !no_stage_residue(models_dir)) {
+        std::println("valid replacement failed");
+        return 1;
+    }
 
     const std::vector<std::vector<Entry>> invalid_archives = {
         {{"foo.param", "only-param"}},
@@ -109,34 +119,44 @@ int main() {
     };
     for (std::size_t i = 0; i < invalid_archives.size(); ++i) {
         fs::path invalid_zip = tmp / ("invalid-" + std::to_string(i) + ".zip");
-        if (!make_zip(invalid_zip, invalid_archives[i]))
-            return std::puts("invalid zip build failed"), 1;
+        if (!make_zip(invalid_zip, invalid_archives[i])) {
+            std::println("invalid zip build failed");
+            return 1;
+        }
         auto rejected = upix::download_model(model_for("foo", invalid_zip),
                                                     models_dir.string(), {}, kPolicy);
         if (rejected.ok || read_file(models_dir / "foo.param") != "param-two" ||
-            read_file(models_dir / "foo.bin") != "bin-two" || !no_stage_residue(models_dir))
-            return std::puts("invalid archive changed installed model or left residue"), 1;
+            read_file(models_dir / "foo.bin") != "bin-two" || !no_stage_residue(models_dir)) {
+            std::println("invalid archive changed installed model or left residue");
+            return 1;
+        }
     }
 
     RemoteModel bad_sha = valid;
     bad_sha.sha256 = "deadbeef";
     auto rejected_sha = upix::download_model(bad_sha, models_dir.string(), {}, kPolicy);
     if (rejected_sha.ok || read_file(models_dir / "foo.param") != "param-two" ||
-        read_file(models_dir / "foo.bin") != "bin-two" || !no_stage_residue(models_dir))
-        return std::puts("bad sha changed installed model or left residue"), 1;
+        read_file(models_dir / "foo.bin") != "bin-two" || !no_stage_residue(models_dir)) {
+        std::println("bad sha changed installed model or left residue");
+        return 1;
+    }
 
     const fs::path outside_param = tmp / "escaped.param";
     const fs::path outside_bin = tmp / "escaped.bin";
     write_file(outside_param, "outside-param");
     write_file(outside_bin, "outside-bin");
     const fs::path path_zip = tmp / "path-name.zip";
-    if (!make_zip(path_zip, {{"../escaped.param", "new-param"}, {"../escaped.bin", "new-bin"}}))
-        return std::puts("path-name zip build failed"), 1;
+    if (!make_zip(path_zip, {{"../escaped.param", "new-param"}, {"../escaped.bin", "new-bin"}})) {
+        std::println("path-name zip build failed");
+        return 1;
+    }
     auto rejected_path = upix::download_model(model_for("../escaped", path_zip),
                                                   models_dir.string(), {}, kPolicy);
     if (rejected_path.ok || read_file(outside_param) != "outside-param" ||
-        read_file(outside_bin) != "outside-bin" || !no_stage_residue(models_dir))
-        return std::puts("model name escaped installation directory"), 1;
+        read_file(outside_bin) != "outside-bin" || !no_stage_residue(models_dir)) {
+        std::println("model name escaped installation directory");
+        return 1;
+    }
 
     fs::remove(models_dir / "foo.bin");
     fs::create_directories(models_dir / "foo.bin");
@@ -145,10 +165,12 @@ int main() {
         model_for("foo", replacement_zip), models_dir.string(), {}, kPolicy);
     if (rejected_destination.ok || read_file(models_dir / "foo.param") != "param-two" ||
         read_file(models_dir / "foo.bin" / "keep.txt") != "unrelated contents" ||
-        !no_stage_residue(models_dir))
-        return std::puts("nonregular destination was changed or left stage residue"), 1;
+        !no_stage_residue(models_dir)) {
+        std::println("nonregular destination was changed or left stage residue");
+        return 1;
+    }
 
     fs::remove_all(tmp);
-    std::puts("test_model_downloader: all OK");
+    std::println("test_model_downloader: all OK");
     return 0;
 }

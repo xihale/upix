@@ -25,9 +25,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <print>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,7 +37,7 @@ using namespace upix;
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
             std::abort();                                                      \
         }                                                                      \
     } while (0)
@@ -117,8 +117,10 @@ class ReferenceMixer {
 public:
     ReferenceMixer(int out_width, int out_height, int model_channels)
         : out_width_(out_width), out_height_(out_height), model_channels_(model_channels),
-          acc_(static_cast<size_t>(out_width) * out_height * model_channels, 0.0f),
-          weight_(static_cast<size_t>(out_width) * out_height, 0.0f) {}
+          acc_(static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+                   static_cast<size_t>(model_channels),
+               0.0f),
+          weight_(static_cast<size_t>(out_width) * static_cast<size_t>(out_height), 0.0f) {}
 
     void blend(const std::vector<float>& tile_out, const TileRegion& region,
                int scale_factor, int overlap) {
@@ -133,7 +135,8 @@ public:
                               int row0, int rows) const {
         for (int y = row0; y < row0 + rows; ++y) {
             for (int x = 0; x < out_width_; ++x) {
-                const size_t p = static_cast<size_t>(y) * out_width_ + x;
+                const size_t p = static_cast<size_t>(y) * static_cast<size_t>(out_width_) +
+                                 static_cast<size_t>(x);
                 const float w = weight_[p];
                 for (int c = 0; c < model_channels_; ++c) {
                     output_data[p * static_cast<size_t>(caller_channels) +
@@ -151,7 +154,8 @@ public:
                            int row0, int rows) const {
         for (int y = row0; y < row0 + rows; ++y) {
             for (int x = 0; x < out_width_; ++x) {
-                const size_t p = static_cast<size_t>(y) * out_width_ + x;
+                const size_t p = static_cast<size_t>(y) * static_cast<size_t>(out_width_) +
+                                 static_cast<size_t>(x);
                 const float w = weight_[p];
                 if (w <= 1e-6f) {
                     continue;
@@ -201,11 +205,14 @@ void run_float_case(const CaseConfig& cfg, bool expect_cancel_midway = false) {
     const bool alpha_split = cfg.channels == 4 && cfg.model_channels == 3;
 
     // Deterministic input in [0, 1] with exact float representation.
-    std::vector<float> input(static_cast<size_t>(cfg.width) * cfg.height * cfg.channels);
+    std::vector<float> input(static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height) *
+                             static_cast<size_t>(cfg.channels));
     for (size_t i = 0; i < input.size(); ++i) {
         input[i] = static_cast<float>(static_cast<int>(i % 251)) / 256.0f;
     }
-    std::vector<float> output(static_cast<size_t>(out_width) * out_height * cfg.channels, -1.0f);
+    std::vector<float> output(static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+                                  static_cast<size_t>(cfg.channels),
+                              -1.0f);
 
     std::atomic<bool> cancel{false};
     int completions_at_cancel = -1;
@@ -232,8 +239,8 @@ void run_float_case(const CaseConfig& cfg, bool expect_cancel_midway = false) {
         // callback saw at least two tiles before cancelling.
         CHECK(!result.has_value());
         if (!result.has_value()) {
-            std::fprintf(stderr, "  cancel error (expected): code=%d %s\n",
-                         result.error().code, result.error().message.c_str());
+            std::println(stderr, "  cancel error (expected): code={} {}",
+                         result.error().code, result.error().message);
         }
         CHECK(result.error().message.find("cancelled") != std::string::npos);
         CHECK(completions_at_cancel >= 2);
@@ -242,7 +249,7 @@ void run_float_case(const CaseConfig& cfg, bool expect_cancel_midway = false) {
 
     CHECK(result.has_value());
     if (!result.has_value()) {
-        std::fprintf(stderr, "  engine error: %s\n", result.error().message.c_str());
+        std::println(stderr, "  engine error: {}", result.error().message);
     }
 
     // Reference: extract every region exactly like the pipeline does, apply the
@@ -254,8 +261,10 @@ void run_float_case(const CaseConfig& cfg, bool expect_cancel_midway = false) {
     for (const auto& region : regions) {
         auto tile = TileProcessor::extract_tile(input.data(), cfg.width, cfg.channels,
                                                 model_channels, region);
-        const size_t in_count = static_cast<size_t>(region.width) * region.height * model_channels;
-        const size_t out_count = in_count * cfg.scale * cfg.scale;
+        const size_t in_count =
+            static_cast<size_t>(region.width) * region.height * static_cast<size_t>(model_channels);
+        const size_t out_count =
+            in_count * static_cast<size_t>(cfg.scale) * static_cast<size_t>(cfg.scale);
         // Separate output buffer: the stub reads pristine tile input; an
         // in-place transform would cascade tile[i % in_count] through the
         // values it already wrote.
@@ -269,16 +278,22 @@ void run_float_case(const CaseConfig& cfg, bool expect_cancel_midway = false) {
     std::vector<float> expected_output(output.size(), 0.0f);
     mixer.normalize_rows_float(expected_output.data(), cfg.channels, 0, out_height);
     if (alpha_split) {
-        std::vector<uint8_t> alpha_in(static_cast<size_t>(cfg.width) * cfg.height);
+        std::vector<uint8_t> alpha_in(
+            static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height));
         for (size_t i = 0; i < alpha_in.size(); ++i) {
             alpha_in[i] = static_cast<uint8_t>(std::lround(std::clamp(
-                input[i * cfg.channels + 3], 0.0f, 1.0f) * 255.0f));
+                input[i * static_cast<size_t>(cfg.channels) + 3], 0.0f, 1.0f) * 255.0f));
         }
-        std::vector<uint8_t> alpha_out(static_cast<size_t>(out_width) * out_height);
-        TileProcessor::bicubic_scale_u8(alpha_in.data(), cfg.width, cfg.height,
-                                        alpha_out.data(), out_width, out_height);
+        std::vector<uint8_t> alpha_out(
+            static_cast<size_t>(out_width) * static_cast<size_t>(out_height));
+        TileProcessor::bicubic_scale_u8(alpha_in.data(),
+                                        static_cast<uint32_t>(cfg.width),
+                                        static_cast<uint32_t>(cfg.height),
+                                        alpha_out.data(),
+                                        static_cast<uint32_t>(out_width),
+                                        static_cast<uint32_t>(out_height));
         for (size_t p = 0; p < alpha_out.size(); ++p) {
-            expected_output[p * cfg.channels + 3] =
+            expected_output[p * static_cast<size_t>(cfg.channels) + 3] =
                 static_cast<float>(alpha_out[p]) / 255.0f;
         }
     }
@@ -293,9 +308,9 @@ void run_float_case(const CaseConfig& cfg, bool expect_cancel_midway = false) {
         }
         if (bad != SIZE_MAX) {
             const size_t px = bad / static_cast<size_t>(cfg.channels);
-            std::fprintf(stderr,
-                         "DIFF case %dx%d c=%d tile=%d ovl=%d batch=%d scale=%d mc=%d: "
-                         "first bad value idx=%zu (px x=%zu y=%zu c=%zu): got %.9g want %.9g\n",
+            std::println(stderr,
+                         "DIFF case {}x{} c={} tile={} ovl={} batch={} scale={} mc={}: "
+                         "first bad value idx={} (px x={} y={} c={}): got {:.9g} want {:.9g}",
                          cfg.width, cfg.height, cfg.channels, cfg.tile_size, cfg.overlap,
                          cfg.batch_size, cfg.scale, cfg.model_channels, bad,
                          px % static_cast<size_t>(out_width), px / static_cast<size_t>(out_width),
@@ -313,11 +328,13 @@ void run_u8_case(const CaseConfig& cfg, bool alpha_bicubic = true) {
     const int out_height = cfg.height * cfg.scale;
     const bool alpha_split = cfg.channels == 4 && alpha_bicubic && cfg.model_channels == 3;
 
-    std::vector<uint8_t> input(static_cast<size_t>(cfg.width) * cfg.height * cfg.channels);
+    std::vector<uint8_t> input(static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height) *
+                               static_cast<size_t>(cfg.channels));
     for (size_t i = 0; i < input.size(); ++i) {
         input[i] = static_cast<uint8_t>((i * 31 + 7) % 256);
     }
-    std::vector<uint8_t> output(static_cast<size_t>(out_width) * out_height * cfg.channels,
+    std::vector<uint8_t> output(static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+                                    static_cast<size_t>(cfg.channels),
                                 0xAB);
 
     std::atomic<bool> cancel{false};
@@ -328,7 +345,7 @@ void run_u8_case(const CaseConfig& cfg, bool alpha_bicubic = true) {
                                              {}, cancel, alpha_bicubic);
     CHECK(result.has_value());
     if (!result.has_value()) {
-        std::fprintf(stderr, "  engine error: %s\n", result.error().message.c_str());
+        std::println(stderr, "  engine error: {}", result.error().message);
     }
 
     auto regions = reference_regions(cfg);
@@ -337,8 +354,10 @@ void run_u8_case(const CaseConfig& cfg, bool alpha_bicubic = true) {
     for (const auto& region : regions) {
         auto tile = TileProcessor::extract_tile_u8(input.data(), cfg.width, cfg.channels,
                                                    model_channels, region);
-        const size_t in_count = static_cast<size_t>(region.width) * region.height * model_channels;
-        const size_t out_count = in_count * cfg.scale * cfg.scale;
+        const size_t in_count =
+            static_cast<size_t>(region.width) * region.height * static_cast<size_t>(model_channels);
+        const size_t out_count =
+            in_count * static_cast<size_t>(cfg.scale) * static_cast<size_t>(cfg.scale);
         std::vector<float> tile_out(out_count);
         for (size_t i = 0; i < out_count; ++i) {
             tile_out[i] = tile[i % in_count] * 2.0f + 0.25f;
@@ -351,15 +370,21 @@ void run_u8_case(const CaseConfig& cfg, bool alpha_bicubic = true) {
     std::vector<uint8_t> expected_output(output.size(), 0xAB);
     mixer.normalize_rows_u8(expected_output.data(), cfg.channels, 0, out_height);
     if (alpha_split) {
-        std::vector<uint8_t> alpha_in(static_cast<size_t>(cfg.width) * cfg.height);
+        std::vector<uint8_t> alpha_in(
+            static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height));
         for (size_t i = 0; i < alpha_in.size(); ++i) {
-            alpha_in[i] = input[i * cfg.channels + 3];
+            alpha_in[i] = input[i * static_cast<size_t>(cfg.channels) + 3];
         }
-        std::vector<uint8_t> alpha_out(static_cast<size_t>(out_width) * out_height);
-        TileProcessor::bicubic_scale_u8(alpha_in.data(), cfg.width, cfg.height,
-                                        alpha_out.data(), out_width, out_height);
+        std::vector<uint8_t> alpha_out(
+            static_cast<size_t>(out_width) * static_cast<size_t>(out_height));
+        TileProcessor::bicubic_scale_u8(alpha_in.data(),
+                                        static_cast<uint32_t>(cfg.width),
+                                        static_cast<uint32_t>(cfg.height),
+                                        alpha_out.data(),
+                                        static_cast<uint32_t>(out_width),
+                                        static_cast<uint32_t>(out_height));
         for (size_t p = 0; p < alpha_out.size(); ++p) {
-            expected_output[p * cfg.channels + 3] = alpha_out[p];
+            expected_output[p * static_cast<size_t>(cfg.channels) + 3] = alpha_out[p];
         }
     }
 
@@ -511,7 +536,7 @@ int main() {
                                               TileConfig{64, 16, 1}, {}, cancel);
         CHECK(result.has_value());
         if (!result.has_value()) {
-            std::fprintf(stderr, "  engine error: %s\n", result.error().message.c_str());
+            std::println(stderr, "  engine error: {}", result.error().message);
         }
     }
 
@@ -532,14 +557,14 @@ int main() {
                                               TileConfig{64, 16, 1}, {}, cancel);
         CHECK(!result.has_value());
         if (!result.has_value()) {
-            std::fprintf(stderr, "  preflight error (expected): code=%d %s\n",
-                         result.error().code, result.error().message.c_str());
+            std::println(stderr, "  preflight error (expected): code={} {}",
+                         result.error().code, result.error().message);
         }
         CHECK(result.error().code == kErrOutOfMemory);
         CHECK(result.error().message.find("out of host memory") != std::string::npos);
         CHECK(engine.process_calls == 0);  // refused before any inference
     }
 
-    std::printf("test_tile_band_pipeline: all OK\n");
+    std::println("test_tile_band_pipeline: all OK");
     return 0;
 }

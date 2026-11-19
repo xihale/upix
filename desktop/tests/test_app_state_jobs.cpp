@@ -2,17 +2,17 @@
 #include "app_state/internal.hpp"
 #include "i18n.hpp"
 
-#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <print>
 #include <string>
 #include <vector>
 
 #define CHECK(expr)                                                                 \
     do {                                                                            \
         if (!(expr)) {                                                              \
-            std::fprintf(stderr, "CHECK failed (%s:%d): %s\n", __FILE__, __LINE__,  \
+            std::println(stderr, "CHECK failed ({}:{}): {}", __FILE__, __LINE__,    \
                          #expr);                                                    \
             std::exit(1);                                                           \
         }                                                                           \
@@ -225,6 +225,6 @@ int main() {
     }
 
     fs::remove_all(tmpRoot, ec);
-    std::printf("test_app_state_jobs: PASS\n");
+    std::println("test_app_state_jobs: PASS");
     return 0;
 }

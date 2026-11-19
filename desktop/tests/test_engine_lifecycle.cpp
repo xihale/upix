@@ -8,9 +8,9 @@
 #include "core/distributed/coordinator.hpp"
 
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <print>
 #include <string>
 #include <deque>
 #include <vector>
@@ -18,7 +18,7 @@
 #define CHECK(expr)                                                                 \
     do {                                                                            \
         if (!(expr)) {                                                              \
-            std::fprintf(stderr, "CHECK failed (%s:%d): %s\n", __FILE__, __LINE__,  \
+            std::println(stderr, "CHECK failed ({}:{}): {}", __FILE__, __LINE__,    \
                          #expr);                                                    \
             std::exit(1);                                                           \
         }                                                                           \
@@ -235,6 +235,6 @@ int main() {
         CHECK(coordinator.engine_idle_timeout() == 0s);
     }
 
-    std::printf("test_engine_lifecycle: all checks passed\n");
+    std::println("test_engine_lifecycle: all checks passed");
     return 0;
 }

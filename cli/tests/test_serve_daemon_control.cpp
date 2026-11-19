@@ -14,6 +14,8 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <print>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -21,12 +23,12 @@
 
 using namespace upix;  // NOLINT
 
-#define CHECK(cond)                                                            \
-    do {                                                                       \
-        if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-            std::abort();                                                      \
-        }                                                                      \
+#define CHECK(cond)                                                               \
+    do {                                                                          \
+        if (!(cond)) {                                                            \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond);    \
+            std::abort();                                                         \
+        }                                                                         \
     } while (0)
 
 namespace {
@@ -141,7 +143,7 @@ int main() {
         CHECK(lres.has_value());
         CHECK(daemon_endpoint_present(sock_path));
 
-        std::thread srv([&]() {
+        std::jthread srv([&]() {
             auto acc = server.accept();
             CHECK(acc.has_value());
             auto sock = std::move(*acc);
@@ -217,8 +219,7 @@ int main() {
         LocalServer server;
         CHECK(server.listen(sock_path).has_value());
 
-        std::atomic<bool> stop_server{false};
-        std::thread srv([&]() {
+        std::jthread srv([&](std::stop_token stop_server) {
             auto acc = server.accept();
             CHECK(acc.has_value());
             auto sock = std::move(*acc);
@@ -229,7 +230,7 @@ int main() {
             auto f1 = make_frame(MessageType::MSG_SERVE_PROGRESS, &p1, sizeof(p1));
             CHECK(sock->send_all(f1.data(), f1.size()).has_value());
             // Park holding socket open until client cancels and exits serve_request.
-            while (!stop_server.load()) {
+            while (!stop_server.stop_requested()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         });
@@ -242,7 +243,7 @@ int main() {
             args, sock_path, &cancel,
             [&](uint32_t, uint32_t, uint32_t) { cancel.store(true); });
         const auto elapsed = std::chrono::steady_clock::now() - t0;
-        stop_server.store(true);
+        srv.request_stop();
         srv.join();
         server.stop();
 
@@ -258,7 +259,7 @@ int main() {
         LocalServer server;
         CHECK(server.listen(sock_path).has_value());
 
-        std::thread srv([&]() {
+        std::jthread srv([&]() {
             auto acc = server.accept();
             CHECK(acc.has_value());
             auto sock = std::move(*acc);
@@ -305,7 +306,7 @@ int main() {
         LocalServer server;
         CHECK(server.listen(sock_path).has_value());
 
-        std::thread srv([&]() {
+        std::jthread srv([&]() {
             auto acc = server.accept();
             CHECK(acc.has_value());
             auto sock = std::move(*acc);
@@ -342,6 +343,6 @@ int main() {
     }
 
     fs::remove_all(dir, ec);
-    std::printf("ALL SERVE DAEMON CONTROL TESTS PASSED\n");
+    std::println("ALL SERVE DAEMON CONTROL TESTS PASSED");
     return 0;
 }

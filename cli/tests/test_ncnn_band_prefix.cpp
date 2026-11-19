@@ -33,9 +33,9 @@
 #include <gpu.h>
 
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <print>
 #include <vector>
 
 namespace {
@@ -43,14 +43,14 @@ namespace {
 #define CHECK(cond)                                                     \
     do {                                                                \
         if (!(cond)) {                                                  \
-            std::fprintf(stderr, "FAIL: %s (%s:%d)\n", #cond,           \
+            std::println(stderr, "FAIL: {} ({}:{})", #cond,             \
                          __FILE__, __LINE__);                           \
             return 1;                                                   \
         }                                                               \
     } while (0)
 
 int skip(const char* reason) {
-    std::printf("SKIP: %s\n", reason);
+    std::println("SKIP: {}", reason);
     return 0;
 }
 
@@ -97,9 +97,9 @@ int run_clone_checks(ncnn::VulkanDevice* dev, ncnn::VkAllocator* blob,
                                         [](float v) { return v == 0.f; });
         CHECK(replaced || zeroed);  // the caller's buffer did not get the band
         if (!replaced) {
-            std::fprintf(stderr,
+            std::println(stderr,
                          "note: this ncnn keeps the dst on shape mismatch; "
-                         "re-examine the hazard reasoning\n");
+                         "re-examine the hazard reasoning");
             return 1;
         }
     }
@@ -134,7 +134,7 @@ int run_clone_checks(ncnn::VulkanDevice* dev, ncnn::VkAllocator* blob,
                           static_cast<size_t>(kMaxElems) * sizeof(float)) == 0);
     }
 
-    std::printf("test_ncnn_band_prefix: clone checks OK\n");
+    std::println("test_ncnn_band_prefix: clone checks OK");
     return 0;
 }
 
@@ -200,6 +200,6 @@ int main() {
         return rc;
     }
 
-    std::printf("test_ncnn_band_prefix: all OK\n");
+    std::println("test_ncnn_band_prefix: all OK");
     return 0;
 }

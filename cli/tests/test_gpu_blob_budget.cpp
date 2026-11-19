@@ -24,9 +24,9 @@
 #include <gpu.h>
 
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <print>
 #include <vector>
 
 using upix::detail::BudgetedVkBlobAllocator;
@@ -37,7 +37,7 @@ namespace {
 constexpr size_t kMB = 1024ull * 1024ull;
 
 int check_fail(const char* what, const char* file, int line) {
-    std::fprintf(stderr, "FAIL: %s:%d: %s\n", file, line, what);
+    std::println(stderr, "FAIL: {}:{}: {}", file, line, what);
     return 1;
 }
 
@@ -49,7 +49,7 @@ int check_fail(const char* what, const char* file, int line) {
     } while (0)
 
 int skip(const char* reason) {
-    std::printf("SKIP: %s\n", reason);
+    std::println("SKIP: {}", reason);
     return 0;
 }
 
@@ -114,8 +114,8 @@ int main() {
     // all 128 MB forever.
     alloc.trim_to_budget();
     if (alloc.bound_bytes() > budget) {
-        std::fprintf(stderr,
-                     "FAIL: bound bytes %zu exceed budget %zu after quiescent trim\n",
+        std::println(stderr,
+                     "FAIL: bound bytes {} exceed budget {} after quiescent trim",
                      alloc.bound_bytes(), budget);
         return 1;
     }
@@ -127,8 +127,8 @@ int main() {
         return check_fail("post-trim allocation failed", __FILE__, __LINE__);
     }
     if (alloc.bound_bytes() > budget + 20 * kMB) {
-        std::fprintf(stderr,
-                     "FAIL: bound bytes %zu exceed budget %zu + live 20 MB\n",
+        std::println(stderr,
+                     "FAIL: bound bytes {} exceed budget {} + live 20 MB",
                      alloc.bound_bytes(), budget);
         return 1;
     }
@@ -168,7 +168,7 @@ int main() {
     CHECK(alloc.bound_bytes() == 0);
     CHECK(alloc.bound_image_bytes() == 0);
 
-    std::printf("test_gpu_blob_budget: all OK (budget=%zuMB, final bound=%zu+%zu bytes)\n",
-                budget / kMB, alloc.bound_bytes(), alloc.bound_image_bytes());
+    std::println("test_gpu_blob_budget: all OK (budget={}MB, final bound={}+{} bytes)",
+                 budget / kMB, alloc.bound_bytes(), alloc.bound_image_bytes());
     return 0;
 }

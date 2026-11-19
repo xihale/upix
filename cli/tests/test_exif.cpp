@@ -14,9 +14,9 @@
 #include "utils/exif.hpp"
 #include "utils/image.hpp"
 
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <print>
 #include <vector>
 
 using namespace upix;
@@ -24,7 +24,7 @@ using namespace upix;
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
             std::abort();                                                      \
         }                                                                      \
     } while (0)
@@ -76,12 +76,18 @@ auto inject_exif(const std::vector<uint8_t>& jpeg, int orientation)
 
 // Deterministic gradient with a unique value per (pixel, channel).
 auto gradient_pixels(int w, int h, int c) -> std::vector<uint8_t> {
-    std::vector<uint8_t> p(static_cast<size_t>(w) * h * c);
+    std::vector<uint8_t> p(static_cast<size_t>(w) * static_cast<size_t>(h) *
+                           static_cast<size_t>(c));
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
             for (int k = 0; k < c; ++k) {
-                p[(static_cast<size_t>(y) * w + x) * c + k] =
-                    static_cast<uint8_t>((static_cast<size_t>(y) * w + x) * 8 + k * 3);
+                p[(static_cast<size_t>(y) * static_cast<size_t>(w) +
+                   static_cast<size_t>(x)) *
+                      static_cast<size_t>(c) +
+                  static_cast<size_t>(k)] =
+                    static_cast<uint8_t>((static_cast<size_t>(y) * static_cast<size_t>(w) +
+                                          static_cast<size_t>(x)) * 8 +
+                                         static_cast<size_t>(k) * 3);
             }
         }
     }
@@ -106,7 +112,11 @@ auto check_transform(int w, int h, int c, int orientation) -> void {
     int oh = 0;
     std::tie(ow, oh) = expected_dims(w, h, orientation);
 
-    std::vector<uint8_t> ref(static_cast<size_t>(ow) * oh * c, 0xAB);
+    const auto ow_u = static_cast<size_t>(ow);
+    const auto oh_u = static_cast<size_t>(oh);
+    const auto w_u = static_cast<size_t>(w);
+    const auto c_u = static_cast<size_t>(c);
+    std::vector<uint8_t> ref(ow_u * oh_u * c_u, 0xAB);
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
             int dx = 0;
@@ -121,8 +131,10 @@ auto check_transform(int w, int h, int c, int orientation) -> void {
                 default: dx = y;        dy = w - 1 - x;     break;  // 8
             }
             for (int k = 0; k < c; ++k) {
-                ref[(static_cast<size_t>(dy) * ow + dx) * c + k] =
-                    golden[(static_cast<size_t>(y) * w + x) * c + k];
+                ref[(static_cast<size_t>(dy) * ow_u + static_cast<size_t>(dx)) * c_u +
+                    static_cast<size_t>(k)] =
+                    golden[(static_cast<size_t>(y) * w_u + static_cast<size_t>(x)) * c_u +
+                           static_cast<size_t>(k)];
             }
         }
     }
@@ -130,9 +142,8 @@ auto check_transform(int w, int h, int c, int orientation) -> void {
     CHECK(exif::apply_exif_orientation_u8(pixels, w, h, c, orientation));
     CHECK(w == ow);
     CHECK(h == oh);
-    CHECK(pixels.size() >= static_cast<size_t>(ow) * oh * c);
-    CHECK(std::memcmp(pixels.data(), ref.data(),
-                      static_cast<size_t>(ow) * oh * c) == 0);
+    CHECK(pixels.size() >= ow_u * oh_u * c_u);
+    CHECK(std::memcmp(pixels.data(), ref.data(), ow_u * oh_u * c_u) == 0);
 }
 
 // xorshift64* — deterministic fuzz source.
@@ -184,7 +195,7 @@ int main() {
         } else {
             CHECK(!exif::autorotate_image(*decoded, o));
         }
-        std::fprintf(stderr, "OK parse orientation=%d\n", o);
+        std::println(stderr, "OK parse orientation={}", o);
     }
 
     // ── (b) pixel-level transforms, every orientation, several geometries. ──
@@ -194,7 +205,7 @@ int main() {
         check_transform(6, 6, 3, o);    // square
         check_transform(1, 8, 3, o);    // degenerate width
         check_transform(8, 1, 3, o);    // degenerate height
-        std::fprintf(stderr, "OK transform orientation=%d\n", o);
+        std::println(stderr, "OK transform orientation={}", o);
     }
     check_transform(9, 4, 1, 6);  // channels 1 and 4 on the classic portrait
     check_transform(9, 4, 4, 6);  // value
@@ -202,7 +213,7 @@ int main() {
     check_transform(9, 4, 4, 8);
     check_transform(9, 4, 1, 3);
     check_transform(9, 4, 4, 3);
-    std::fprintf(stderr, "OK transforms for channels 1/4\n");
+    std::println(stderr, "OK transforms for channels 1/4");
 
     // Tail slack (Image's +16 upload slack) must survive every transform
     // untouched, and the vector size must not change.
@@ -218,7 +229,7 @@ int main() {
             CHECK(tail == 0x5C);
         }
     }
-    std::fprintf(stderr, "OK tail slack preserved\n");
+    std::println(stderr, "OK tail slack preserved");
 
     // ── invalid apply() arguments: refused, pixels untouched. ───────────────
     {
@@ -240,7 +251,7 @@ int main() {
         CHECK(!exif::apply_exif_orientation_u8(short_buffer, sw, sh, 3, 6));
         CHECK(short_buffer.size() == 10);
     }
-    std::fprintf(stderr, "OK invalid apply arguments rejected\n");
+    std::println(stderr, "OK invalid apply arguments rejected");
 
     // ── (c) hostile / truncated parse inputs. ───────────────────────────────
     CHECK(exif::parse_jpeg_exif_orientation(nullptr, 0) == 1);
@@ -273,7 +284,7 @@ int main() {
         const int v = exif::parse_jpeg_exif_orientation(tagged6.data(), n);
         CHECK(v == 1 || v == 6);
     }
-    std::fprintf(stderr, "OK all %zu prefixes of a valid file\n", tagged6.size());
+    std::println(stderr, "OK all {} prefixes of a valid file", tagged6.size());
 
     // Seeded byte-flip fuzz on the valid file: any mutation is fine as long
     // as parsing stays in 1-8 and does not crash.
@@ -289,7 +300,7 @@ int main() {
             CHECK(v >= 1 && v <= 8);
         }
     }
-    std::fprintf(stderr, "OK 5000 mutation iterations\n");
+    std::println(stderr, "OK 5000 mutation iterations");
 
     // Oversized IFD entry count (0xFFFF) inside a small segment, plus a
     // next-IFD style offset far past the segment: both must read as 1.
@@ -343,8 +354,8 @@ int main() {
                   with_tiff_patch(tagged6, value_at, {0x07, 0x00}).data(),
                   tagged6.size()) == 7);                         // still honest
     }
-    std::fprintf(stderr, "OK hostile EXIF bodies\n");
+    std::println(stderr, "OK hostile EXIF bodies");
 
-    std::printf("ALL EXIF TESTS PASSED\n");
+    std::println("ALL EXIF TESTS PASSED");
     return 0;
 }

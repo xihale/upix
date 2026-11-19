@@ -27,18 +27,18 @@
 #include <mat.h>
 
 #include <cstddef>
-#include <cstdio>
 #include <cstdlib>
+#include <print>
 #include <vector>
 
 using namespace upix;
 
-#define CHECK(cond)                                                             \
-    do {                                                                        \
-        if (!(cond)) {                                                          \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-            std::abort();                                                       \
-        }                                                                       \
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
+            std::abort();                                                      \
+        }                                                                      \
     } while (0)
 
 namespace {
@@ -100,6 +100,6 @@ int main() {
         }
     }
 
-    std::printf("test_ncnn_cstep_contract: all OK\n");
+    std::println("test_ncnn_cstep_contract: all OK");
     return 0;
 }

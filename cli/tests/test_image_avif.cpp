@@ -4,9 +4,9 @@
 #include "utils/image_avif.hpp"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <print>
 #include <vector>
 
 using namespace upix;
@@ -14,7 +14,7 @@ using namespace upix;
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
             std::abort();                                                      \
         }                                                                      \
     } while (0)
@@ -79,7 +79,7 @@ int main() {
     }
     auto encoded = src.save_to_memory("avif", 80);
     if (!encoded) {
-        std::fprintf(stderr, "SKIP avif round-trip: %s\n", encoded.error().message.c_str());
+        std::println(stderr, "SKIP avif round-trip: {}", encoded.error().message);
         return 0;
     }
     CHECK(avif_codec::looks_like_avif(encoded->data(), encoded->size()));
@@ -112,11 +112,11 @@ int main() {
                 std::max(max_delta444, std::abs(src.data()[i] - loaded444->data()[i]));
         }
         CHECK(max_delta444 < 40);
-        std::fprintf(stderr, "OK avif round-trip (420 max delta %d, 444 max delta %d)\n",
+        std::println(stderr, "OK avif round-trip (420 max delta {}, 444 max delta {})",
                      max_delta, max_delta444);
     } else {
-        std::fprintf(stderr, "SKIP avif 444 round-trip: %s\n",
-                     encoded444.error().message.c_str());
+        std::println(stderr, "SKIP avif 444 round-trip: {}",
+                     encoded444.error().message);
     }
     return 0;
 }

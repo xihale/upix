@@ -25,9 +25,9 @@
 #include "core/tile_processor.hpp"
 
 #include <cstdint>
-#include <cstdio>
-#include <format>
 #include <cstdlib>
+#include <format>
+#include <print>
 #include <string>
 #include <vector>
 
@@ -36,7 +36,7 @@ using namespace upix;
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
             std::abort();                                                      \
         }                                                                      \
     } while (0)
@@ -78,9 +78,9 @@ void replay_ring_lifecycle(const std::vector<TileRegion>& regions, int scale,
             const size_t slot = band_geometry::slot_index(b, geo.ring_slots);
             if (slot_band[slot] != b) {
                 if (slot_band[slot] >= 0) {
-                    std::fprintf(stderr,
-                                 "FAIL %s: band %d reuses slot %zu still holding band %d "
-                                 "(ring_slots=%zu max_band_span=%d band_count=%d)\n",
+                    std::println(stderr,
+                                 "FAIL {}: band {} reuses slot {} still holding band {} "
+                                 "(ring_slots={} max_band_span={} band_count={})",
                                  label, b, slot, slot_band[slot], geo.ring_slots,
                                  geo.max_band_span, geo.band_count);
                     std::abort();
@@ -227,6 +227,6 @@ int main() {
         CHECK(geo_a.last_region == geo_b.last_region);
     }
 
-    std::printf("test_band_geometry: all OK\n");
+    std::println("test_band_geometry: all OK");
     return 0;
 }

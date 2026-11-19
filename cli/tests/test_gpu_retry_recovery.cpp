@@ -33,11 +33,11 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <print>
 #include <string>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -53,14 +53,14 @@ int g_failures = 0;
 
 int check(bool cond, const std::string& what) {
     if (!cond) {
-        std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+        std::println(stderr, "FAIL: {}", what);
         ++g_failures;
     }
     return cond ? 0 : 1;
 }
 
 int skip(const std::string& reason) {
-    std::printf("SKIP: %s\n", reason.c_str());
+    std::println("SKIP: {}", reason);
     return 0;
 }
 
@@ -132,14 +132,14 @@ ChildResult run_child(const std::string& bin, const std::vector<std::string>& ar
         if (elapsed > timeout_secs) {
             kill(pid, SIGTERM);
             sleep(5);
-            int status = 0;
-            if (waitpid(pid, &status, WNOHANG) == pid) {
+            int kill_status = 0;
+            if (waitpid(pid, &kill_status, WNOHANG) == pid) {
                 res.timed_out = true;
                 res.exit_code = -1;
                 break;
             }
             kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
+            waitpid(pid, &kill_status, 0);
             res.timed_out = true;
             res.exit_code = -1;
             break;
@@ -168,7 +168,10 @@ fs::path write_png(const fs::path& dir, const std::string& name) {
     upix::Image img(w, h, c);
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
-            uint8_t* px = img.data() + (static_cast<size_t>(y) * w + x) * c;
+            uint8_t* px = img.data() +
+                          (static_cast<size_t>(y) * static_cast<size_t>(w) +
+                           static_cast<size_t>(x)) *
+                              static_cast<size_t>(c);
             px[0] = static_cast<uint8_t>(x * 255 / (w - 1));
             px[1] = static_cast<uint8_t>(y * 255 / (h - 1));
             px[2] = ((y / 8) % 2 == 0) ? 32 : 224;
@@ -271,9 +274,9 @@ int main() {
     fs::remove_all(work, ec);
 
     if (g_failures == 0) {
-        std::printf("test_gpu_retry_recovery: all OK\n");
+        std::println("test_gpu_retry_recovery: all OK");
         return 0;
     }
-    std::fprintf(stderr, "FAIL: %d check(s) failed\n", g_failures);
+    std::println(stderr, "FAIL: {} check(s) failed", g_failures);
     return 1;
 }
