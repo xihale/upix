@@ -1,12 +1,14 @@
-// Models view: Swiss tabular catalog, collapsible
-// mirror bar, underline scene filters, and family-grouped index rows.
+// Models view: clean Geist tabular catalog with tucked maintenance popover,
+// restrained background download progress, and inline download/delete actions.
 
 import { h, reconcile, text } from './dom.js';
 import { icon } from './icons.js';
 import {
-  downloadProgress, formatBytes, groupModelsByFamily, isModelFile, matchesModelQuery, sceneKey,
+  downloadProgress, formatBytes, groupModelsByFamily, matchesModelQuery, matchesSceneFilter,
 } from './format.js';
-import { confirmButton, progressBar, recBadge, scaleBadge, sceneBadge, segmented } from './controls.js';
+import { getModelHint, isCuratedPick } from './modelCatalogMeta.js';
+import { confirmButton, scaleBadge, sceneBadges, segmented } from './controls.js';
+import { closeTopLayer } from './motion.js';
 import { resolveWebModelSource } from '../runtime/model-store.js';
 import { getLocale, t } from '../i18n/index.js';
 
@@ -34,49 +36,108 @@ function getSourceOptions() {
   ];
 }
 
+function sourceShortLabel(sourceId) {
+  return resolveWebModelSource(sourceId) === 'hf' ? 'Hugging Face' : 'HF-Mirror';
+}
+
 export function mountModels({ root, store, actions }) {
-  root.classList.add('page');
+  root.classList.add('page', 'page-models');
   let filter = 'all';
   let query = '';
 
-  // ── Header & actions ─────────────────────────────────────────────────────
+  // ── Header & tucked utility menu ─────────────────────────────────────────
   const pageTitle = h('h1', {}, t('models.title'));
+  const cacheSummary = h('p', { class: 'page-sub mono' });
   const importInput = h('input', {
     type: 'file', multiple: true, accept: '.param,.bin,.zip', class: 'sr-only', tabindex: '-1',
     onchange: () => { if (importInput.files?.length) actions.importModels(importInput.files); importInput.value = ''; },
   });
   const importBtn = h('button', {
     type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => importInput.click(),
-  }, t('models.importBtn'));
-  const mirrorToggle = h('button', {
-    type: 'button', class: 'btn btn-quiet btn-sm', 'aria-expanded': 'false',
-    onclick: () => {
-      mirrorPanel.hidden = !mirrorPanel.hidden;
-      mirrorToggle.setAttribute('aria-expanded', String(!mirrorPanel.hidden));
-    },
-  }, t('models.sourceToggle'));
-  const clearBtn = confirmButton({
-    label: t('models.clearCache'), confirmLabel: t('models.confirmClear'), className: 'btn btn-danger-quiet btn-sm',
-    iconName: null, onConfirm: () => actions.clearCache(),
-  });
+  }, icon('plus', 14), h('span', {}, t('models.importBtn')));
 
-  // ── Collapsible mirror bar ───────────────────────────────────────────────
-  const initialSource = resolveWebModelSource(store.get().mirrorBaseUrl);
+  const moreSourceText = h('span', { class: 'lib-source-tag mono' });
+  const moreBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-quiet btn-sm lib-more-btn',
+    'aria-haspopup': 'true',
+    'aria-expanded': 'false',
+    title: t('models.moreActions'),
+  }, icon('sliders', 14), moreSourceText, icon('chevron-down', 13));
+
   const sourceLabel = h('span', { class: 'field-label' }, t('models.sourceLabel'));
   const sourceSeg = segmented({
     label: t('models.downloadSourceLabel'),
     size: 'sm',
-    value: initialSource,
+    fill: true,
+    value: resolveWebModelSource(store.get().mirrorBaseUrl),
     options: getSourceOptions(),
     onChange: (v) => {
       actions.setMirror(v);
       actions.refreshModels({ remote: true });
     },
   });
-  const mirrorPanel = h('div', { class: 'mirror-panel', hidden: true },
-    h('div', { class: 'mirror-controls' },
-      sourceLabel,
-      sourceSeg.el));
+  const refreshBtn = h('button', {
+    type: 'button', class: 'btn btn-secondary btn-sm btn-block',
+    onclick: () => { closeMenu(); actions.refreshModels({ remote: true }); },
+  }, icon('refresh', 14), h('span', {}, t('models.refreshCatalog')));
+  const clearBtn = confirmButton({
+    label: t('models.clearCache'),
+    confirmLabel: t('models.confirmClear'),
+    className: 'btn btn-danger-quiet btn-sm btn-block',
+    iconName: null,
+    onConfirm: () => { closeMenu(); actions.clearCache(); },
+  });
+
+  const libMenu = h('div', {
+    class: 'lib-menu',
+    popover: 'manual',
+    role: 'region',
+    'aria-label': t('models.moreActions'),
+  },
+  h('div', { class: 'lib-menu-sec' }, sourceLabel, sourceSeg.el),
+  h('div', { class: 'lib-menu-actions' }, refreshBtn, clearBtn));
+
+  const detachMenuListeners = () => {
+    document.removeEventListener('pointerdown', onOutsideMenuPointer, true);
+    document.removeEventListener('keydown', onMenuEscape, true);
+    window.removeEventListener('resize', closeMenu);
+    window.removeEventListener('scroll', closeMenu, true);
+  };
+  function closeMenu(restoreFocus = false) {
+    if (!libMenu.matches(':popover-open')) return;
+    detachMenuListeners();
+    moreBtn.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) moreBtn.focus();
+    closeTopLayer(libMenu, () => {
+      if (libMenu.matches(':popover-open')) {
+        try { libMenu.hidePopover(); } catch { /* ignore */ }
+      }
+    });
+  }
+  const onOutsideMenuPointer = (e) => {
+    if (!moreBtn.contains(e.target) && !libMenu.contains(e.target)) closeMenu(false);
+  };
+  const onMenuEscape = (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); closeMenu(true); }
+  };
+  moreBtn.addEventListener('click', () => {
+    if (libMenu.matches(':popover-open') && !libMenu.hasAttribute('data-closing')) {
+      closeMenu(false);
+      return;
+    }
+    libMenu.removeAttribute('data-closing');
+    const r = moreBtn.getBoundingClientRect();
+    libMenu.style.top = `${r.bottom + 6}px`;
+    libMenu.style.right = `${Math.max(12, window.innerWidth - r.right)}px`;
+    libMenu.style.left = 'auto';
+    try { libMenu.showPopover(); } catch { /* ignore */ }
+    moreBtn.setAttribute('aria-expanded', 'true');
+    document.addEventListener('pointerdown', onOutsideMenuPointer, true);
+    document.addEventListener('keydown', onMenuEscape, true);
+    window.addEventListener('resize', closeMenu);
+    window.addEventListener('scroll', closeMenu, true);
+  });
 
   // ── Filters + Search on one shared rule ──────────────────────────────────
   const filterSeg = segmented({
@@ -100,18 +161,17 @@ export function mountModels({ root, store, actions }) {
   root.append(
     h('header', { class: 'page-head' },
       h('div', { class: 'page-head-row' },
-        h('div', { class: 'page-titles' },
-          pageTitle),
-        h('div', { class: 'page-actions' }, importBtn, mirrorToggle, clearBtn)),
+        h('div', { class: 'page-titles' }, pageTitle, cacheSummary),
+        h('div', { class: 'page-actions' }, importBtn, moreBtn)),
       importInput),
-    mirrorPanel,
+    libMenu,
     toolbar,
     remoteNote,
     list,
     empty,
     veil);
 
-  // ── Tabular rows ─────────────────────────────────────────────────────────
+  // ── Clean tabular rows (one row per model) ───────────────────────────────
   const cache = new Map();
 
   function createItem(node) {
@@ -123,21 +183,21 @@ export function mountModels({ root, store, actions }) {
         update(n) { text(title, n.family); text(count, `${n.count}`); },
       };
     }
+
     let model = null;
-    const dot = h('i', { class: 'row-dot', 'aria-hidden': 'true' });
     const name = h('span', { class: 'row-name mono' });
     const extraTags = h('span', { class: 'row-tags' });
-    const metaCol = h('span', { class: 'row-spec' });
-    const size = h('span', { class: 'row-size mono' });
     const source = h('span', { class: 'tag-meta' });
+    const pickPill = h('span', { class: 'pick-pill' }, t('models.pickBadge'));
     const select = h('button', {
       type: 'button', class: 'row-select',
       onclick: () => model && actions.selectModel(model.name),
     },
-    dot,
-    h('div', { class: 'row-main' }, name, extraTags),
-    metaCol,
-    size);
+    h('div', { class: 'row-main' }, name, extraTags));
+
+    const specCol = h('div', { class: 'row-spec' });
+    const size = h('span', { class: 'row-size mono' });
+
     const pctEl = h('span', { class: 'row-progress mono', hidden: true });
     const cancelBtn = h('button', {
       type: 'button', class: 'icon-btn icon-btn-sm', title: t('common.cancel'), hidden: true,
@@ -150,8 +210,8 @@ export function mountModels({ root, store, actions }) {
     }, icon('download', 14));
     const action = h('div', { class: 'row-action' }, pctEl, cancelBtn, errEl, downloadBtn);
     let deleteBtn = null;
-    const bar = progressBar(t('common.downloadProgress'));
-    const el = h('div', { class: 'model-row' }, select, action, bar.el);
+    const el = h('div', { class: 'model-row' }, select, specCol, size, action);
+
     let lastSig = '';
     return {
       el,
@@ -160,51 +220,84 @@ export function mountModels({ root, store, actions }) {
         const s = store.get();
         const dlState = downloadProgress(s.downloads[model.name]);
         const current = s.settings.modelName === model.name;
-        bar.el.hidden = !dlState.busy;
+        const pick = isCuratedPick(model);
+
+        el.classList.toggle('is-downloading', dlState.busy);
         if (dlState.busy) {
-          bar.set(dlState.pct);
+          const p = Math.max(0, Math.min(1, (dlState.pct ?? 0) / 100));
+          el.style.setProperty('--dl-p', String(p));
+          el.setAttribute('aria-busy', 'true');
           text(pctEl, dlState.label);
+        } else {
+          el.style.removeProperty('--dl-p');
+          el.removeAttribute('aria-busy');
         }
+
         const sig = [
-          getLocale(), model.name, model.installed, model.source, model.scale, model.recommended, current, dlState.busy, dlState.error,
+          getLocale(),
+          model.name,
+          model.installed,
+          model.source,
+          model.scale,
+          pick,
+          current,
+          dlState.busy,
+          dlState.error,
         ].join('|');
         if (sig === lastSig) return;
         lastSig = sig;
-        bar.setLabel(t('common.downloadProgress'));
-        text(name, model.name);
+
+        text(name, model.shortName || model.name);
+        select.title = `${model.name} — ${getModelHint(model)}`;
         select.setAttribute('aria-pressed', String(current));
         select.setAttribute('aria-label', t('models.selectModelAria', { name: model.name }));
+
+        text(pickPill, t('models.pickBadge'));
         extraTags.replaceChildren(
-          ...(model.recommended ? [recBadge()] : []),
+          ...(pick ? [pickPill] : []),
           ...(model.installed && model.source === 'imported' ? [(text(source, t('models.importedBadge')), source)] : []));
-        metaCol.replaceChildren(scaleBadge(model.scale), sceneBadge(model.scene));
-        text(size, formatBytes(model.sizeBytes));
+
+        specCol.replaceChildren(scaleBadge(model.scale), ...sceneBadges(model.scene));
+        text(size, model.sizeBytes ? formatBytes(model.sizeBytes) : '—');
         el.classList.toggle('is-current', current);
+        el.classList.toggle('is-remote', !model.installed);
+
         pctEl.hidden = !dlState.busy;
         cancelBtn.hidden = !dlState.busy;
         cancelBtn.title = t('common.cancel');
         cancelBtn.setAttribute('aria-label', t('models.cancelDownloadAria', { name: model.name }));
+
         if (model.installed && !dlState.busy) {
+          const deleteTitle = current ? t('models.deleteCurrentTip') : t('models.deleteModelAria', { name: model.name });
           if (!deleteBtn) {
             deleteBtn = confirmButton({
-              label: t('models.deleteModelAria', { name: model.name }), confirmLabel: t('common.delete'),
-              iconName: 'trash', className: 'icon-btn icon-btn-danger',
+              label: t('models.deleteModelAria', { name: model.name }),
+              title: deleteTitle,
+              confirmLabel: t('common.delete'),
+              iconName: 'trash',
+              className: 'icon-btn icon-btn-danger',
               onConfirm: () => model && actions.deleteModel(model.name),
             });
             action.append(deleteBtn);
           } else {
             deleteBtn.setLabels({
               label: t('models.deleteModelAria', { name: model.name }),
+              title: deleteTitle,
               confirmLabel: t('common.delete'),
             });
           }
+          if (current) deleteBtn.disarm?.();
+          deleteBtn.disabled = current;
           deleteBtn.hidden = false;
         } else if (deleteBtn) {
+          deleteBtn.disarm?.();
           deleteBtn.hidden = true;
         }
+
         errEl.hidden = dlState.busy || model.installed || !dlState.error;
         text(errEl, t('models.failed'));
         if (dlState.error) errEl.title = dlState.error;
+
         downloadBtn.hidden = dlState.busy || model.installed;
         downloadBtn.title = dlState.error ? t('common.retry') : t('common.download');
         downloadBtn.setAttribute('aria-label', dlState.error
@@ -217,8 +310,8 @@ export function mountModels({ root, store, actions }) {
   function render() {
     const { models } = store.get();
     const match = m => {
-      if (filter === 'rec' && !m.recommended) return false;
-      if (['anime', 'photo', 'general', 'restore'].includes(filter) && sceneKey(m.scene) !== filter) return false;
+      if (filter === 'rec' && !isCuratedPick(m)) return false;
+      if (['anime', 'photo', 'general', 'restore'].includes(filter) && !matchesSceneFilter(m.scene, filter)) return false;
       return matchesModelQuery(m, query);
     };
     const nodes = groupModelsByFamily(models.filter(match));
@@ -227,50 +320,64 @@ export function mountModels({ root, store, actions }) {
   }
 
   function paintStorage() {
-    const { models } = store.get();
-    clearBtn.disabled = models.filter(m => m.installed).length === 0;
+    const s = store.get();
+    const cachedCount = s.models.filter(m => m.installed).length;
+    const totalCount = s.models.length;
+    const sizeText = s.storageUsedBytes > 0 ? ` · ${formatBytes(s.storageUsedBytes)}` : '';
+    text(cacheSummary, `${t('models.cachedSummary', { installed: cachedCount, total: totalCount })}${sizeText}`);
+    text(moreSourceText, sourceShortLabel(s.mirrorBaseUrl));
+    clearBtn.disabled = s.models.filter(m => m.cachedInIdb).length === 0;
   }
 
   store.subscribe(['locale'], () => {
     text(pageTitle, t('models.title'));
-    text(importBtn, t('models.importBtn'));
-    text(mirrorToggle, t('models.sourceToggle'));
-    clearBtn.setLabels({ label: t('models.clearCache'), confirmLabel: t('models.confirmClear') });
+    text(importBtn.lastChild, t('models.importBtn'));
+    moreBtn.title = t('models.moreActions');
+    libMenu.setAttribute('aria-label', t('models.moreActions'));
     text(sourceLabel, t('models.sourceLabel'));
     sourceSeg.setLabel(t('models.downloadSourceLabel'));
     sourceSeg.setOptions(getSourceOptions());
+    text(refreshBtn.lastChild, t('models.refreshCatalog'));
+    clearBtn.setLabels({ label: t('models.clearCache'), confirmLabel: t('models.confirmClear') });
     filterSeg.setLabel(t('models.sceneFilter'));
     filterSeg.setOptions(getFilters());
     search.placeholder = t('models.searchPlaceholder');
     search.setAttribute('aria-label', t('models.searchLabel'));
     text(empty, t('models.empty'));
     text(veilText, t('models.dropToImport'));
+    paintStorage();
+    render();
   });
 
-  store.subscribe(['models', 'downloads', 'settings', 'locale'], render);
-  store.subscribe(['models'], paintStorage);
-  store.subscribe(['remoteError', 'remoteErrorKind', 'locale'], ({ remoteError, remoteErrorKind }) => {
-    remoteNote.hidden = !remoteError;
-    text(remoteNote, remoteError
-      ? (remoteErrorKind === 'hf'
+  store.subscribe(['models', 'downloads', 'settings', 'storageUsedBytes'], () => {
+    paintStorage();
+    render();
+  });
+  store.subscribe(['remoteError', 'remoteErrorKind', 'mirrorBaseUrl', 'locale'], ({ remoteError, remoteErrorKind, mirrorBaseUrl }) => {
+    sourceSeg.set(resolveWebModelSource(mirrorBaseUrl));
+    text(moreSourceText, sourceShortLabel(mirrorBaseUrl));
+    if (remoteError && remoteErrorKind !== 'hf') {
+      remoteNote.hidden = false;
+      text(remoteNote, remoteError
         ? t('models.remoteErrorLocalOnly', { error: remoteError })
-        : t('models.remoteUnavailLocalOnly'))
-      : '');
+        : t('models.remoteUnavailLocalOnly'));
+    } else {
+      remoteNote.hidden = true;
+    }
   });
 
-  // ── Drag & drop model files ──────────────────────────────────────────────
-  let depth = 0;
-  const hasFiles = e => [...(e.dataTransfer?.types ?? [])].includes('Files');
-  root.addEventListener('dragenter', e => { if (hasFiles(e)) { depth++; root.dataset.drag = 'true'; } });
-  root.addEventListener('dragover', e => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
-  root.addEventListener('dragleave', e => { if (hasFiles(e) && --depth <= 0) { depth = 0; delete root.dataset.drag; } });
-  root.addEventListener('drop', e => {
-    if (!hasFiles(e)) return;
-    e.preventDefault();
-    depth = 0;
-    delete root.dataset.drag;
-    const files = [...e.dataTransfer.files].filter(isModelFile);
-    if (files.length) actions.importModels(files);
-    else actions.addFiles(e.dataTransfer.files);
+  root.addEventListener('dragover', e => {
+    if ([...(e.dataTransfer?.items ?? [])].some(i => i.kind === 'file')) {
+      e.preventDefault(); root.dataset.drag = 'true';
+    }
   });
+  root.addEventListener('dragleave', e => { if (!root.contains(e.relatedTarget)) delete root.dataset.drag; });
+  root.addEventListener('drop', e => {
+    e.preventDefault(); delete root.dataset.drag;
+    const files = [...(e.dataTransfer?.files ?? [])];
+    if (files.length) actions.importModels(files);
+  });
+
+  paintStorage();
+  render();
 }

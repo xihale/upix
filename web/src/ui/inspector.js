@@ -7,7 +7,7 @@ import {
 getOutputFormats, inferInputFormat, isFollowOutputFormat, normalizeOutputFormat,
 } from './format.js';
 import {
-  accordion, progressBar, rangeRow, recBadge, scaleBadge, sceneBadge, section, segmented, selectControl, stackField, switchRow,
+  accordion, progressBar, rangeRow, recBadge, scaleBadge, sceneBadges, section, segmented, selectControl, stackField, switchRow,
 } from './controls.js';
 import { mountModelPicker } from './modelPicker.js';
 import { t } from '../i18n/index.js';
@@ -26,7 +26,7 @@ export function mountInspector({ host, store, actions }) {
   const modelTrigger = h('button', {
     type: 'button', class: 'model-trigger', 'aria-haspopup': 'dialog',
     title: t('inspector.selectModelTitle'),
-    onclick: () => picker.open(),
+    onclick: () => picker.open(modelTrigger),
   },
   h('span', { class: 'model-main' }, modelName, modelTags),
   icon('chevron-down', 14, 'model-chevron'));
@@ -131,7 +131,8 @@ export function mountInspector({ host, store, actions }) {
   // labelled format control identify themselves. The model head keeps only the
   // download state; selecting an uninstalled model auto-downloads it.
   const modelSec = section(null, modelHeadEnd, modelTrigger, modelBar.el);
-  const outputSec = section(null, null, format.el, quality.el, lossless.el, subsampling, pngLevel);
+  // Keep lossless above quality so toggling it hides quality below without shifting the switch.
+  const outputSec = section(null, null, format.el, lossless.el, quality.el, subsampling, pngLevel);
   const scroll = h('div', { class: 'inspector-scroll' }, modelSec, outputSec, advSection.el);
   host.append(scroll, dock);
 
@@ -140,7 +141,7 @@ export function mountInspector({ host, store, actions }) {
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
       if (store.get().tab === 'workbench') {
         event.preventDefault();
-        picker.open();
+        picker.open(modelTrigger);
       }
     }
   });
@@ -186,7 +187,7 @@ export function mountInspector({ host, store, actions }) {
     const dl = m && s.downloads[m.name];
     text(modelName, m ? (m.shortName || m.name) : s.modelsLoading ? t('common.loading') : t('inspector.selectModel'));
     modelName.title = m?.name ?? '';
-    modelTags.replaceChildren(...(m ? [scaleBadge(m.scale), sceneBadge(m.scene), ...(m.recommended ? [recBadge()] : [])] : []));
+    modelTags.replaceChildren(...(m ? [scaleBadge(m.scale), ...sceneBadges(m.scene), ...(m.recommended ? [recBadge()] : [])] : []));
     modelBar.el.hidden = !(dl && !dl.error);
     if (!m) {
       text(modelState, '');
