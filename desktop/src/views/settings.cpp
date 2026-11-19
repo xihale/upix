@@ -60,12 +60,12 @@ struct TitleSubSlots {
 
 TitleSubSlots addTitleSubCol(upix::ui::flex::Container& parent, ImFont* titleFont, ImFont* subFont,
                              const char* title, const char* sub,
-                             upix::ui::flex::Len widthSpec = upix::ui::flex::Grow(1.0f).min(48.0f)) {
+                             upix::ui::flex::Len widthSpec = upix::ui::flex::Grow(1.0f).min(upix::ui::dp(48.0f))) {
     using namespace upix::ui;
-    const ImVec2 tsz = calcText(titleFont, geist::type::BODY, title ? title : "");
+    const ImVec2 tsz = calcText(titleFont, dp(geist::type::BODY), title ? title : "");
     const bool hasSub = sub && sub[0] != '\0';
-    const ImVec2 ssz = hasSub ? calcText(subFont, ctl::geom::ROW_SUB, sub) : ImVec2(0.0f, 0.0f);
-    auto c = parent.col({.gap = 2.0f, .width = widthSpec, .height = flex::Auto()});
+    const ImVec2 ssz = hasSub ? calcText(subFont, dp(ctl::geom::ROW_SUB), sub) : ImVec2(0.0f, 0.0f);
+    auto c = parent.col({.gap = dp(2.0f), .width = widthSpec, .height = flex::Auto()});
     auto tSlot = c.slot(flex::Grow(1.0f), flex::Fixed(tsz.y));
     flex::Slot sSlot;
     if (hasSub) {
@@ -78,10 +78,10 @@ void drawTitleSub(ImDrawList* dl, ImFont* titleFont, ImFont* subFont, const upix
                   const TitleSubSlots& slots, const char* title, const char* sub, bool enabled = true) {
     using namespace upix::ui;
     const auto& t = geist::tokens();
-    ellipsisText(dl, titleFont, geist::type::BODY, fx.p0(slots.title), fx.size(slots.title).x,
+    ellipsisText(dl, titleFont, dp(geist::type::BODY), fx.p0(slots.title), fx.size(slots.title).x,
                  enabled ? t.ink : t.mute, title ? title : "");
     if (slots.sub.valid() && sub && sub[0] != '\0') {
-        ellipsisText(dl, subFont, ctl::geom::ROW_SUB, fx.p0(slots.sub), fx.size(slots.sub).x,
+        ellipsisText(dl, subFont, dp(ctl::geom::ROW_SUB), fx.p0(slots.sub), fx.size(slots.sub).x,
                      enabled ? t.mute : t.faint, sub);
     }
 }
@@ -99,11 +99,11 @@ ControlRowSlots addControlRow(upix::ui::flex::Container& list, ImFont* titleFont
                               bool visible = true, bool enabled = true) {
     using namespace upix::ui;
     auto r = list.row({
-        .padding = flex::Edges::xy(0.0f, kRowPadY),
-        .gap = ctl::geom::ROW_GAP,
+        .padding = flex::Edges::xy(0.0f, dp(kRowPadY)),
+        .gap = dp(ctl::geom::ROW_GAP),
         .align = flex::Align::Center,
         .width = flex::Grow(1.0f),
-        .height = flex::Auto().min(kRowMinH),
+        .height = flex::Auto().min(dp(kRowMinH)),
         .visible = visible,
     });
     auto text = addTitleSubCol(r, titleFont, subFont, title, sub);
@@ -119,14 +119,15 @@ struct SectionSlots {
 
 SectionSlots addSection(upix::ui::flex::Container& page, ImFont* headFont, const char* label) {
     using namespace upix::ui;
+    const float secTitlePx = dp(kSectionTitlePx);
     auto card = page.col({
-        .padding = flex::Edges::only(kCardPadX, kCardPadTop, kCardPadX, kCardPadBottom),
-        .gap = kHeaderGap,
+        .padding = flex::Edges::only(dp(kCardPadX), dp(kCardPadTop), dp(kCardPadX), dp(kCardPadBottom)),
+        .gap = dp(kHeaderGap),
         .width = flex::Grow(1.0f),
         .height = flex::Auto(),
     });
-    const ImVec2 hsz = calcText(headFont, kSectionTitlePx, label ? label : "");
-    auto hdr = card.slot(flex::Grow(1.0f), flex::Fixed(std::max(hsz.y, kSectionTitlePx)));
+    const ImVec2 hsz = calcText(headFont, secTitlePx, label ? label : "");
+    auto hdr = card.slot(flex::Grow(1.0f), flex::Fixed(std::max(hsz.y, secTitlePx)));
     auto list = card.col({.width = flex::Grow(1.0f), .height = flex::Auto()});
     return {card, hdr, list};
 }
@@ -135,13 +136,13 @@ void drawSectionCard(ImDrawList* dl, const SectionSlots& sec) {
     using namespace upix::ui;
     const flex::Rect r = sec.card.rect();
     const ImU32 border = geist::tokens().outline;
-    ctl::flatSection(dl, r.p0(), r.p1(), geist::radius::LG, settingsCardBg(), border);
+    ctl::flatSection(dl, r.p0(), r.p1(), dp(geist::radius::LG), settingsCardBg(), border);
 }
 
 void drawSectionTitle(ImDrawList* dl, ImFont* font, const upix::ui::flex::Layout& fx,
                       const upix::ui::flex::Slot& slot, const char* label) {
     using namespace upix::ui;
-    ellipsisText(dl, font, kSectionTitlePx, fx.p0(slot), fx.size(slot).x, geist::tokens().ink, label);
+    ellipsisText(dl, font, dp(kSectionTitlePx), fx.p0(slot), fx.size(slot).x, geist::tokens().ink, label);
 }
 
 template <typename T, size_t N>
@@ -164,23 +165,24 @@ void drawRowHover(ImDrawList* dl, const upix::ui::flex::Layout& fx, upix::ui::fl
     using namespace upix::ui;
     if (!enabled) return;
     const flex::Rect r = fx.rect(row);
-    const ImVec2 p0 = snapPt(r.x - 10.0f, r.y + 1.0f);
-    const ImVec2 p1 = snapPt(r.right() + 10.0f, r.bottom() - 1.0f);
+    const ImVec2 p0 = snapPt(r.x - dp(10.0f), r.y + dp(1.0f));
+    const ImVec2 p1 = snapPt(r.right() + dp(10.0f), r.bottom() - dp(1.0f));
     const bool hovered = sc.interactive && ctl::mouseIn(p0, p1);
     const float hovT = motion::hoverFactor(ImGui::GetID(idKey), hovered);
     if (hovT > 0.01f) {
-        ctl::hoverWashAlpha(dl, p0, p1, geist::radius::MD, hovT, 0.04f);
+        ctl::hoverWashAlpha(dl, p0, p1, dp(geist::radius::MD), hovT, 0.04f);
     }
 }
 
 void keepNavFocusInView(const upix::ui::flex::Rect& r, const ScrollCtx& sc) {
     if (!(ImGui::IsItemFocused() && ImGui::GetIO().NavVisible)) return;
+    const float pad = upix::ui::dp(kPagePad);
     const float top = (r.y - sc.paneY) + gScroll;
     const float bot = (r.bottom() - sc.paneY) + gScroll;
-    if (top - gScrollTarget < kPagePad) {
-        gScrollTarget = std::clamp(top - kPagePad, 0.0f, sc.maxScroll);
-    } else if (bot - gScrollTarget > sc.paneH - kPagePad) {
-        gScrollTarget = std::clamp(bot - (sc.paneH - kPagePad), 0.0f, sc.maxScroll);
+    if (top - gScrollTarget < pad) {
+        gScrollTarget = std::clamp(top - pad, 0.0f, sc.maxScroll);
+    } else if (bot - gScrollTarget > sc.paneH - pad) {
+        gScrollTarget = std::clamp(bot - (sc.paneH - pad), 0.0f, sc.maxScroll);
     }
 }
 
@@ -203,17 +205,19 @@ EngineSection buildEngineSection(upix::ui::flex::Container& page, const UiViewSt
     EngineSection out;
     out.sec = addSection(page, sansMed, tr(Key::SettingsSecEngine));
     ImFont* subFont = subFontFor(ui, sansMed);
+    const float ctrlW = dp(kCtrlW);
+    const float selectH = dp(kSelectH);
 
     out.gpu = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsComputeDevice),
-                            tr(Key::SettingsComputeDesc), flex::Fixed(kCtrlW),
-                            flex::Fixed(ctl::geom::SEG_H_COMPACT));
+                            nullptr, flex::Fixed(ctrlW),
+                            flex::Fixed(dp(ctl::geom::SEG_H_COMPACT)));
     out.tile = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsTileSize), nullptr,
-                             flex::Fixed(kCtrlW), flex::Fixed(kSelectH));
+                             flex::Fixed(ctrlW), flex::Fixed(selectH));
     out.daemon = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsDaemonTitle),
-                               tr(Key::SettingsDaemonDesc), flex::Fixed(ctl::geom::TOGGLE_W),
-                               flex::Fixed(ctl::geom::TOGGLE_H));
+                               nullptr, flex::Fixed(dp(ctl::geom::TOGGLE_W)),
+                               flex::Fixed(dp(ctl::geom::TOGGLE_H)));
     out.idle = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsIdleTime), nullptr,
-                             flex::Fixed(kCtrlW), flex::Fixed(kSelectH), true, snap.daemon.running);
+                             flex::Fixed(ctrlW), flex::Fixed(selectH), true, snap.daemon.running);
     return out;
 }
 
@@ -225,17 +229,17 @@ void drawEngineSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const E
     using upix::i18n::tr;
     ImFont* subFont = subFontFor(ui, sansMed);
     ImFont* ctlFont = ui.fontSans ? ui.fontSans : sansMed;
+    const float labelFs = dp(geist::type::LABEL);
 
     drawSectionCard(dl, s.sec);
     drawSectionTitle(dl, sansMed, fx, s.sec.header, tr(Key::SettingsSecEngine));
 
     static constexpr const char* kDevLabels[2] = {"GPU", "CPU"};
     drawRowHover(dl, fx, s.gpu.row, "row-gpu", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.gpu.text, tr(Key::SettingsComputeDevice),
-                 tr(Key::SettingsComputeDesc));
+    drawTitleSub(dl, sansMed, subFont, fx, s.gpu.text, tr(Key::SettingsComputeDevice), nullptr);
     int devIdx = snap.gpu ? 0 : 1;
     if (ctl::segmented(dl, ImGui::GetID("seg-gpu"), fx.p0(s.gpu.control), fx.size(s.gpu.control),
-                       kDevLabels, 2, devIdx, ctlFont, geist::type::LABEL, false, true)) {
+                       kDevLabels, 2, devIdx, ctlFont, labelFs, false, true)) {
         app.setGpu(devIdx == 0);
     }
 
@@ -250,8 +254,7 @@ void drawEngineSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const E
     }
 
     drawRowHover(dl, fx, s.daemon.row, "row-daemon", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.daemon.text, tr(Key::SettingsDaemonTitle),
-                 tr(Key::SettingsDaemonDesc));
+    drawTitleSub(dl, sansMed, subFont, fx, s.daemon.text, tr(Key::SettingsDaemonTitle), nullptr);
     bool daemonOn = snap.daemon.running || snap.daemon.loading;
     if (ctl::toggleSwitch(dl, ImGui::GetID("sw-daemon"), fx.p0(s.daemon.control), daemonOn,
                           !snap.daemon.loading)) {
@@ -301,23 +304,25 @@ EncodingSection buildEncodingSection(upix::ui::flex::Container& page, const UiVi
     const bool isPng = (snap.format == "png");
     const bool showChroma = (snap.format == "jpg" || snap.format == "avif");
     const bool showSpeed = (snap.format == "avif");
-    const char* qualitySub = snap.format.empty()
-        ? tr(Key::SettingsQualityLossyOnly)
-        : (isPng ? tr(Key::SettingsQualityLossless) : nullptr);
+    const float ctrlW = dp(kCtrlW);
+    const float selectH = dp(kSelectH);
+    const float segH = dp(ctl::geom::SEG_H_COMPACT);
+    const float toggleW = dp(ctl::geom::TOGGLE_W);
+    const float toggleH = dp(ctl::geom::TOGGLE_H);
 
     out.fmt = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsDefaultFmt), nullptr,
-                            flex::Fixed(kCtrlW), flex::Fixed(kSelectH));
+                            flex::Fixed(ctrlW), flex::Fixed(selectH));
     out.quality = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsDefaultQuality),
-                                qualitySub, flex::Fixed(kCtrlW), flex::Fixed(kSelectH), true, !isPng);
+                                nullptr, flex::Fixed(ctrlW), flex::Fixed(selectH), true, !isPng);
     out.chroma = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsChroma), nullptr,
-                               flex::Fixed(kCtrlW), flex::Fixed(ctl::geom::SEG_H_COMPACT), showChroma);
+                               flex::Fixed(ctrlW), flex::Fixed(segH), showChroma);
     out.speed = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsEncodeSpeed), nullptr,
-                              flex::Fixed(kCtrlW), flex::Fixed(ctl::geom::SEG_H_COMPACT), showSpeed);
+                              flex::Fixed(ctrlW), flex::Fixed(segH), showSpeed);
     out.rec = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsRecursive), nullptr,
-                            flex::Fixed(ctl::geom::TOGGLE_W), flex::Fixed(ctl::geom::TOGGLE_H));
+                            flex::Fixed(toggleW), flex::Fixed(toggleH));
     out.force = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsForce),
-                              tr(Key::SettingsForceDesc), flex::Fixed(ctl::geom::TOGGLE_W),
-                              flex::Fixed(ctl::geom::TOGGLE_H));
+                              nullptr, flex::Fixed(toggleW),
+                              flex::Fixed(toggleH));
     return out;
 }
 
@@ -330,6 +335,7 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
     ImFont* subFont = subFontFor(ui, sansMed);
     ImFont* ctlFont = ui.fontSans ? ui.fontSans : sansMed;
     ImFont* monoFont = ui.fontMono ? ui.fontMono : sansMed;
+    const float labelFs = dp(geist::type::LABEL);
 
     drawSectionCard(dl, s.sec);
     drawSectionTitle(dl, sansMed, fx, s.sec.header, tr(Key::SettingsSecEncoding));
@@ -350,16 +356,13 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
     if (fx.isVisible(s.quality.row)) {
         drawRowHover(dl, fx, s.quality.row, "row-quality", sc, s.quality.enabled);
         drawTitleSub(dl, sansMed, subFont, fx, s.quality.text, tr(Key::SettingsDefaultQuality),
-                     snap.format.empty() ? tr(Key::SettingsQualityLossyOnly)
-                                         : (snap.format == "png" ? tr(Key::SettingsQualityLossless)
-                                                                 : nullptr),
-                     s.quality.enabled);
+                     nullptr, s.quality.enabled);
         const flex::Rect cr = fx.rect(s.quality.control);
-        constexpr float kInputW = 56.0f;
-        constexpr float kGap = 8.0f;
-        constexpr float kInputH = 28.0f;
-        const float sliderW = std::max(60.0f, cr.w - kInputW - kGap);
-        const ImVec2 sp(cr.x, cr.y + (cr.h - ctl::geom::SLIDER_H) * 0.5f);
+        const float kInputW = dp(56.0f);
+        const float kGap = dp(8.0f);
+        const float kInputH = dp(28.0f);
+        const float sliderW = std::max(dp(60.0f), cr.w - kInputW - kGap);
+        const ImVec2 sp(cr.x, cr.y + (cr.h - dp(ctl::geom::SLIDER_H)) * 0.5f);
         const ImVec2 ip(cr.right() - kInputW, cr.y + (cr.h - kInputH) * 0.5f);
         int q = snap.quality;
         if (ctl::slider(dl, ImGui::GetID("qs-quality"), sp, sliderW, q, 1, 100, s.quality.enabled)) {
@@ -380,7 +383,7 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
         int cIdx = (snap.chroma == 444) ? 0 : 1;
         if (ctl::segmented(dl, ImGui::GetID("seg-chroma"), fx.p0(s.chroma.control),
                            fx.size(s.chroma.control), kChromaLabels, 2, cIdx, ctlFont,
-                           geist::type::LABEL, false, true)) {
+                           labelFs, false, true)) {
             app.setChroma(kChromaVals[cIdx]);
         }
     }
@@ -397,7 +400,7 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
         int sIdx = findOptionIndex(kSpeedVals, snap.avif_speed, 1);
         if (ctl::segmented(dl, ImGui::GetID("seg-speed"), fx.p0(s.speed.control),
                            fx.size(s.speed.control), kSpeedLabels, 3, sIdx, ctlFont,
-                           geist::type::LABEL, false, true)) {
+                           labelFs, false, true)) {
             app.setAvifSpeed(kSpeedVals[sIdx]);
         }
     }
@@ -411,8 +414,7 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
     keepNavFocusInView(fx.rect(s.rec.control), sc);
 
     drawRowHover(dl, fx, s.force.row, "row-force", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.force.text, tr(Key::SettingsForce),
-                 tr(Key::SettingsForceDesc));
+    drawTitleSub(dl, sansMed, subFont, fx, s.force.text, tr(Key::SettingsForce), nullptr);
     bool force = snap.force;
     if (ctl::toggleSwitch(dl, ImGui::GetID("sw-force"), fx.p0(s.force.control), force)) {
         app.setForce(force);
@@ -438,18 +440,19 @@ AppearanceSection buildAppearanceSection(upix::ui::flex::Container& page, const 
     AppearanceSection out;
     out.sec = addSection(page, sansMed, tr(Key::SettingsSecAppearance));
     ImFont* subFont = subFontFor(ui, sansMed);
+    const float ctrlW = dp(kCtrlW);
 
     out.language = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsLanguage), nullptr,
-                                 flex::Fixed(kCtrlW), flex::Fixed(kSelectH));
+                                 flex::Fixed(ctrlW), flex::Fixed(dp(kSelectH)));
     out.theme = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsTheme), nullptr,
-                              flex::Fixed(kCtrlW), flex::Fixed(ctl::geom::SEG_H_COMPACT));
+                              flex::Fixed(ctrlW), flex::Fixed(dp(ctl::geom::SEG_H_COMPACT)));
     out.motion = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsReduceMotion), nullptr,
-                               flex::Fixed(ctl::geom::TOGGLE_W), flex::Fixed(ctl::geom::TOGGLE_H));
+                               flex::Fixed(dp(ctl::geom::TOGGLE_W)), flex::Fixed(dp(ctl::geom::TOGGLE_H)));
     return out;
 }
 
 void drawAppearanceSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const AppearanceSection& s,
-                           const UiViewState& ui, upix::gui::AppState& app, const upix::gui::Snapshot& snap,
+                           UiViewState& ui, upix::gui::AppState& app, const upix::gui::Snapshot& snap,
                            ImFont* sansMed, const ScrollCtx& sc) {
     using namespace upix::ui;
     using upix::i18n::Key;
@@ -481,8 +484,9 @@ void drawAppearanceSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, con
     drawTitleSub(dl, sansMed, subFont, fx, s.theme.text, tr(Key::SettingsTheme), nullptr);
     int themeIdx = snap.dark_mode ? 0 : 1;
     if (ctl::segmented(dl, ImGui::GetID("seg-theme"), fx.p0(s.theme.control), fx.size(s.theme.control),
-                       kThemeLabels, 2, themeIdx, ctlFont, geist::type::LABEL, false, true)) {
-        app.setDarkMode(themeIdx == 0);
+                       kThemeLabels, 2, themeIdx, ctlFont, dp(geist::type::LABEL), false, true)) {
+        ui.requestDarkMode = (themeIdx == 0) ? 1 : 0;
+        ui.themeOrigin = fx.rect(s.theme.control).center();
     }
     keepNavFocusInView(fx.rect(s.theme.control), sc);
 
@@ -522,22 +526,26 @@ AboutSection buildAboutSection(upix::ui::flex::Container& page, const UiViewStat
     out.sec = addSection(page, sansMed, tr(Key::SettingsSecAbout));
     ImFont* subFont = subFontFor(ui, sansMed);
     ImFont* monoFont = ui.fontMono ? ui.fontMono : sansMed;
+    const float bodyFs = dp(geist::type::BODY);
+    const float monoFs = dp(geist::type::MONO);
+    const float rowPadY = dp(kRowPadY);
+    const float rowGap = dp(ctl::geom::ROW_GAP);
 
-    const ImVec2 btnSz = calcText(subFont, geist::type::BODY, tr(Key::CommonOpenDir));
-    const float dirBtnW = std::max(84.0f, std::ceil(btnSz.x) + 28.0f);
-    const float dirBtnH = std::max(32.0f, std::ceil(btnSz.y) + 12.0f);
+    const ImVec2 btnSz = calcText(subFont, bodyFs, tr(Key::CommonOpenDir));
+    const float dirBtnW = std::max(dp(84.0f), std::ceil(btnSz.x) + dp(28.0f));
+    const float dirBtnH = std::max(dp(32.0f), std::ceil(btnSz.y) + dp(12.0f));
     const char* dirPath = snap.models_dir.empty() ? "—" : snap.models_dir.c_str();
-    const ImVec2 dirPathSz = calcText(monoFont, geist::type::MONO, dirPath);
-    const float dirWellH = std::max(32.0f, std::ceil(dirPathSz.y) + 12.0f);
+    const ImVec2 dirPathSz = calcText(monoFont, monoFs, dirPath);
+    const float dirWellH = std::max(dp(32.0f), std::ceil(dirPathSz.y) + dp(12.0f));
 
     out.dirRow = out.sec.list.col({
-        .padding = flex::Edges::xy(0.0f, kRowPadY),
-        .gap = 6.0f,
+        .padding = flex::Edges::xy(0.0f, rowPadY),
+        .gap = dp(6.0f),
         .width = flex::Grow(1.0f),
         .height = flex::Auto(),
     });
     auto dirTop = out.dirRow.row({
-        .gap = ctl::geom::ROW_GAP,
+        .gap = rowGap,
         .align = flex::Align::Center,
         .width = flex::Grow(1.0f),
         .height = flex::Auto(),
@@ -545,31 +553,31 @@ AboutSection buildAboutSection(upix::ui::flex::Container& page, const UiViewStat
     out.dirText = addTitleSubCol(dirTop, sansMed, subFont, tr(Key::SettingsModelsDir), nullptr);
     out.dirBtn = dirTop.slot(flex::Fixed(dirBtnW), flex::Fixed(dirBtnH), flex::AlignSelf::Center);
     out.dirWell = out.dirRow.row({
-        .padding = flex::Edges::xy(10.0f, 0.0f),
-        .gap = 6.0f,
+        .padding = flex::Edges::xy(dp(10.0f), 0.0f),
+        .gap = dp(6.0f),
         .align = flex::Align::Center,
         .width = flex::Grow(1.0f),
         .height = flex::Fixed(dirWellH),
     });
-    out.dirIcon = out.dirWell.slot(flex::Fixed(13.0f), flex::Fixed(13.0f), flex::AlignSelf::Center);
-    out.dirPath = out.dirWell.slot(flex::Grow(1.0f).min(24.0f), flex::Fixed(dirPathSz.y),
+    out.dirIcon = out.dirWell.slot(flex::Fixed(dp(13.0f)), flex::Fixed(dp(13.0f)), flex::AlignSelf::Center);
+    out.dirPath = out.dirWell.slot(flex::Grow(1.0f).min(dp(24.0f)), flex::Fixed(dirPathSz.y),
                                    flex::AlignSelf::Center);
 
     out.verStr = "v";
     out.verStr += snap.version.empty() ? "0.2.0" : snap.version;
     out.verStr += " · ncnn · Vulkan";
-    const ImVec2 aboutTsz = calcText(sansMed, geist::type::BODY, "Upix");
-    const ImVec2 verSz = calcText(monoFont, geist::type::MONO, out.verStr.c_str());
+    const ImVec2 aboutTsz = calcText(sansMed, bodyFs, "Upix");
+    const ImVec2 verSz = calcText(monoFont, monoFs, out.verStr.c_str());
 
     out.aboutRow = out.sec.list.row({
-        .padding = flex::Edges::xy(0.0f, kRowPadY),
-        .gap = ctl::geom::ROW_GAP,
+        .padding = flex::Edges::xy(0.0f, rowPadY),
+        .gap = rowGap,
         .align = flex::Align::Center,
         .width = flex::Grow(1.0f),
-        .height = flex::Auto().min(44.0f),
+        .height = flex::Auto().min(dp(44.0f)),
     });
-    out.aboutTitle = out.aboutRow.slot(flex::Grow(1.0f).min(40.0f), flex::Fixed(aboutTsz.y));
-    out.aboutVer = out.aboutRow.slot(flex::Shrink(verSz.x, 1.0f).min(40.0f), flex::Fixed(verSz.y));
+    out.aboutTitle = out.aboutRow.slot(flex::Grow(1.0f).min(dp(40.0f)), flex::Fixed(aboutTsz.y));
+    out.aboutVer = out.aboutRow.slot(flex::Shrink(verSz.x, 1.0f).min(dp(40.0f)), flex::Fixed(verSz.y));
     return out;
 }
 
@@ -582,6 +590,8 @@ void drawAboutSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const Ab
     const auto& t = geist::tokens();
     ImFont* subFont = subFontFor(ui, sansMed);
     ImFont* monoFont = ui.fontMono ? ui.fontMono : sansMed;
+    const float bodyFs = dp(geist::type::BODY);
+    const float monoFs = dp(geist::type::MONO);
 
     drawSectionCard(dl, s.sec);
     drawSectionTitle(dl, sansMed, fx, s.sec.header, tr(Key::SettingsSecAbout));
@@ -598,16 +608,16 @@ void drawAboutSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const Ab
     }
     keepNavFocusInView(fx.rect(s.dirBtn), sc);
 
-    ctl::flatSection(dl, s.dirWell.p0(), s.dirWell.p1(), geist::radius::MD, t.recessed, t.outline);
-    drawIcon(dl, "folder", fx.rect(s.dirIcon).center(), 13.0f, t.mute, 1.5f);
+    ctl::flatSection(dl, s.dirWell.p0(), s.dirWell.p1(), dp(geist::radius::MD), t.recessed, t.outline);
+    drawIcon(dl, "folder", fx.rect(s.dirIcon).center(), dp(13.0f), t.mute, dp(1.5f));
     const flex::Rect dr = fx.rect(s.dirPath);
     const char* dirPath = snap.models_dir.empty() ? "—" : snap.models_dir.c_str();
-    ellipsisTextCentered(dl, monoFont, geist::type::MONO, dr.x, dr.y, dr.bottom(), dr.w, t.body, dirPath);
+    ellipsisTextCentered(dl, monoFont, monoFs, dr.x, dr.y, dr.bottom(), dr.w, t.body, dirPath);
 
     const flex::Rect atr = fx.rect(s.aboutTitle);
-    ellipsisTextCentered(dl, sansMed, geist::type::BODY, atr.x, atr.y, atr.bottom(), atr.w, t.ink, "Upix");
+    ellipsisTextCentered(dl, sansMed, bodyFs, atr.x, atr.y, atr.bottom(), atr.w, t.ink, "Upix");
     const flex::Rect avr = fx.rect(s.aboutVer);
-    ellipsisTextCentered(dl, monoFont, geist::type::MONO, avr.x, avr.y, avr.bottom(), avr.w,
+    ellipsisTextCentered(dl, monoFont, monoFs, avr.x, avr.y, avr.bottom(), avr.w,
                          t.mute, s.verStr.c_str());
 }
 
@@ -618,11 +628,12 @@ void renderSettingsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     using namespace upix::ui;
 
     const float paneX = 0.0f;
-    const float paneY = kTopbarH;
+    const float paneY = dp(kTopbarH);
     const float paneW = std::max(0.0f, winSize.x);
-    const float paneH = std::max(0.0f, winSize.y - kTopbarH);
-    const float colW = std::min(kColMax, std::max(320.0f, paneW - 64.0f));
+    const float paneH = std::max(0.0f, winSize.y - paneY);
+    const float colW = std::min(dp(kColMax), std::max(dp(320.0f), paneW - dp(64.0f)));
     const float colX = snapPx(paneX + (paneW - colW) * 0.5f);
+    const float pagePad = dp(kPagePad);
 
     ImGui::SetCursorScreenPos(ImVec2(paneX, paneY));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
@@ -638,7 +649,7 @@ void renderSettingsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
                           io.MousePos.y >= paneY && io.MousePos.y < winSize.y;
     const float prevMaxScroll = std::max(0.0f, gContentH - paneH);
     if (overPage && !ctl::menuLayerActive() && io.MouseWheel != 0.0f) {
-        gScrollTarget -= io.MouseWheel * 48.0f;
+        gScrollTarget -= io.MouseWheel * dp(48.0f);
     }
     gScrollTarget = std::clamp(gScrollTarget, 0.0f, prevMaxScroll);
     gScroll = std::clamp(motion::smoothScroll(ImGui::GetID("settings.scroll"), gScrollTarget), 0.0f, prevMaxScroll);
@@ -647,15 +658,15 @@ void renderSettingsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     static flex::Context sCtx;
     flex::Layout fx(sCtx);
-    auto page = fx.col({.gap = kSectionGap, .width = flex::Fixed(colW), .height = flex::Auto()});
+    auto page = fx.col({.gap = dp(kSectionGap), .width = flex::Fixed(colW), .height = flex::Auto()});
 
     const EngineSection secEngine = buildEngineSection(page, ui, snap, sansMed);
     const EncodingSection secEncoding = buildEncodingSection(page, ui, snap, sansMed);
     const AppearanceSection secAppearance = buildAppearanceSection(page, ui, sansMed);
     const AboutSection secAbout = buildAboutSection(page, ui, snap, sansMed);
 
-    const flex::Rect pageRect = fx.solveWidth(ImVec2(colX, paneY + kPagePad - gScroll), colW);
-    gContentH = pageRect.h + kPagePad * 2.0f;
+    const flex::Rect pageRect = fx.solveWidth(ImVec2(colX, paneY + pagePad - gScroll), colW);
+    gContentH = pageRect.h + pagePad * 2.0f;
     const ScrollCtx sc{paneY, paneH, std::max(0.0f, gContentH - paneH), !modal && !ctl::menuLayerActive()};
 
     cdl->PushClipRect(ImVec2(paneX, paneY), winSize, true);

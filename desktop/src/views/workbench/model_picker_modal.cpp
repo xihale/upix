@@ -3,6 +3,7 @@
 #include "views/models/grouping.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <string>
@@ -39,17 +40,27 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     static int kbCursor = -1;
     static std::string lastQuery;
 
+    const bool interactive = ui.showModelPicker;
+    const float rawBoxT = motion::reduceMotion() ? 1.0f : ui.modelPickerAnimT;
+    const float clampedT = std::clamp(rawBoxT, 0.0f, 1.0f);
+    // Keep box coordinates clean inside [0..1] (no edge clipping on slight bounce).
+    const float boxT = rawBoxT;
+
     ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
     ImGui::SetNextWindowSize(winSize);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::Begin("##model_picker_modal_layer", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground);
+    ImGuiWindowFlags modalFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                  ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground;
+    if (!interactive) {
+        modalFlags |= ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
+                      ImGuiWindowFlags_NoBringToFrontOnFocus;
+    }
+    ImGui::Begin("##model_picker_modal_layer", nullptr, modalFlags);
     ImDrawList* mdl = ImGui::GetWindowDrawList();
 
-    // Full-window backdrop scrim
-    mdl->AddRectFilled(ImVec2(0.0f, 0.0f), winSize, withAlpha(t.scrim, t.scrimAlpha));
+    // Full-window backdrop scrim fading cleanly with morph progress.
+    mdl->AddRectFilled(ImVec2(0.0f, 0.0f), winSize, withAlpha(t.scrim, t.scrimAlpha * clampedT));
 
     struct FilteredGroup {
         std::string label;
@@ -104,23 +115,34 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
         for (const auto* m : g.items) flatItems.push_back(m);
     }
 
-    const float dlgW = std::min(660.0f, std::max(320.0f, winSize.x - 48.0f));
-    const float dlgH = std::min(560.0f, std::max(280.0f, winSize.y - 64.0f));
+    const float bodyFs = dp(geist::type::BODY);
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float monoFs = dp(geist::type::MONO);
+    const float rLg = dp(geist::radius::LG);
+    const float rMd = dp(geist::radius::MD);
+    const float rSm = dp(geist::radius::SM);
+    const float spSm = dp(geist::space::SM);
+    const float spMd = dp(geist::space::MD);
+    const float spLg = dp(geist::space::LG);
+    const float metaChipH = dp(ctl::geom::META_CHIP_H);
+
+    const float dlgW = std::min(dp(660.0f), std::max(dp(320.0f), winSize.x - dp(48.0f)));
+    const float dlgH = std::min(dp(560.0f), std::max(dp(280.0f), winSize.y - dp(64.0f)));
 
     const char* manageLabel = tr(Key::PickerManageModels);
-    const ImVec2 msz = calcText(mediumFont, geist::type::BODY_SMALL, manageLabel);
-    const float inputH = std::max(30.0f, std::ceil(geist::type::BODY) + 8.0f);
-    const float kBarH = std::max(50.0f, inputH + 18.0f);
-    const float kFootH = std::max(44.0f, std::ceil(msz.y) + 20.0f);
-    const float kHdrH = std::max(32.0f, std::ceil(calcText(mediumFont, geist::type::BODY, tr(Key::ModelsProbeText)).y) + 12.0f);
-    const float kRowH = std::max({52.0f, ctl::geom::ROW_MIN_H,
-                                  std::ceil(calcText(mediumFont, geist::type::BODY, tr(Key::ModelsProbeText)).y) + 28.0f});
-    constexpr float kGrpGap = 6.0f;
+    const ImVec2 msz = calcText(mediumFont, smallFs, manageLabel);
+    const float inputH = std::max(dp(30.0f), std::ceil(bodyFs) + dp(8.0f));
+    const float kBarH = std::max(dp(50.0f), inputH + dp(18.0f));
+    const float kFootH = std::max(dp(44.0f), std::ceil(msz.y) + dp(20.0f));
+    const float kHdrH = std::max(dp(32.0f), std::ceil(calcText(mediumFont, bodyFs, tr(Key::ModelsProbeText)).y) + dp(12.0f));
+    const float kRowH = std::max({dp(52.0f), dp(ctl::geom::ROW_MIN_H),
+                                  std::ceil(calcText(mediumFont, bodyFs, tr(Key::ModelsProbeText)).y) + dp(28.0f)});
+    const float kGrpGap = dp(6.0f);
 
     static flex::Context modalCtx;
     flex::Layout fx(modalCtx);
     auto screen = fx.col({
-        .padding = flex::Edges::xy(24.0f, 32.0f),
+        .padding = flex::Edges::xy(dp(24.0f), dp(32.0f)),
         .justify = flex::Justify::Center,
         .align = flex::Align::Center,
     });
@@ -129,34 +151,85 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
         .height = flex::Fixed(dlgH),
     });
     auto bar = dlg.row({
-        .padding = flex::Edges::xy(geist::space::LG, 0.0f),
-        .gap = geist::space::MD,
+        .padding = flex::Edges::xy(spLg, 0.0f),
+        .gap = spMd,
         .align = flex::Align::Center,
         .height = flex::Fixed(kBarH),
     });
-    const flex::Slot sIconSlot = bar.slot(flex::Fixed(18.0f), flex::Fixed(18.0f));
-    const flex::Slot inputSlot = bar.slot(flex::Grow(1.0f).min(60.0f), flex::Fixed(inputH));
+    const float sIconSz = dp(18.0f);
+    const float barBtnSz = dp(28.0f);
+    const flex::Slot sIconSlot = bar.slot(flex::Fixed(sIconSz), flex::Fixed(sIconSz));
+    const flex::Slot inputSlot = bar.slot(flex::Grow(1.0f).min(dp(60.0f)), flex::Fixed(inputH));
     const flex::Slot clearSlot = bar.slot({
-        .width = flex::Fixed(28.0f),
-        .height = flex::Fixed(28.0f),
+        .width = flex::Fixed(barBtnSz),
+        .height = flex::Fixed(barBtnSz),
         .visible = (state.search[0] != '\0'),
     });
-    const flex::Slot closeSlot = bar.slot(flex::Fixed(28.0f), flex::Fixed(28.0f));
+    const flex::Slot closeSlot = bar.slot(flex::Fixed(barBtnSz), flex::Fixed(barBtnSz));
 
     const flex::Slot listSlot = dlg.slot(flex::Auto(), flex::Grow(1.0f));
 
     auto foot = dlg.row({
-        .padding = flex::Edges::xy(geist::space::LG, 0.0f),
-        .gap = geist::space::MD,
+        .padding = flex::Edges::xy(spLg, 0.0f),
+        .gap = spMd,
         .align = flex::Align::Center,
         .height = flex::Fixed(kFootH),
     });
     foot.spacer(1.0f);
     const flex::Slot mngSlot = foot.slot(
-        flex::Fixed(std::ceil(msz.x) + 16.0f),
-        flex::Fixed(std::max(28.0f, std::ceil(msz.y) + 10.0f)));
+        flex::Fixed(std::ceil(msz.x) + dp(16.0f)),
+        flex::Fixed(std::max(dp(28.0f), std::ceil(msz.y) + dp(10.0f))));
 
     fx.solve(flex::Rect{0.0f, 0.0f, winSize.x, winSize.y});
+    const flex::Rect targetDlgRect = fx.rect(dlg);
+
+    float srcX0 = targetDlgRect.x + targetDlgRect.w * 0.06f;
+    float srcY0 = targetDlgRect.y + targetDlgRect.h * 0.06f;
+    float srcX1 = targetDlgRect.right() - targetDlgRect.w * 0.06f;
+    float srcY1 = targetDlgRect.bottom() - targetDlgRect.h * 0.06f;
+    const float minOriginSz = dp(10.0f);
+    const auto hasBox = [&](const TopbarHitRegion& r) {
+        return (r.x1 - r.x0) > minOriginSz && (r.y1 - r.y0) > minOriginSz;
+    };
+    if (!interactive && hasBox(ui.modelTriggerRect)) {
+        srcX0 = ui.modelTriggerRect.x0;
+        srcY0 = ui.modelTriggerRect.y0;
+        srcX1 = ui.modelTriggerRect.x1;
+        srcY1 = ui.modelTriggerRect.y1;
+    } else if (ui.modelPickerHasOrigin && hasBox(ui.modelPickerOriginRect)) {
+        srcX0 = ui.modelPickerOriginRect.x0;
+        srcY0 = ui.modelPickerOriginRect.y0;
+        srcX1 = ui.modelPickerOriginRect.x1;
+        srcY1 = ui.modelPickerOriginRect.y1;
+    } else if (hasBox(ui.modelTriggerRect)) {
+        srcX0 = ui.modelTriggerRect.x0;
+        srcY0 = ui.modelTriggerRect.y0;
+        srcX1 = ui.modelTriggerRect.x1;
+        srcY1 = ui.modelTriggerRect.y1;
+    }
+
+    ImVec2 curP0, curP1;
+    motion::morphRect(ImVec2(srcX0, srcY0), ImVec2(srcX1, srcY1),
+                      targetDlgRect.p0(), targetDlgRect.p1(), boxT, curP0, curP1);
+    curP0 = snapPt(curP0);
+    curP1 = snapPt(curP1);
+    const float curRadius = rMd + (rLg - rMd) * clampedT;
+
+    // Box leads, text follows: content stays tucked behind surface until the
+    // container has mostly reached target width/height, and fades out early on close.
+    const float revealT = motion::reduceMotion()
+        ? 1.0f
+        : (interactive
+            ? std::clamp((clampedT - 0.35f) / 0.65f, 0.0f, 1.0f)
+            : std::clamp((clampedT - 0.50f) / 0.50f, 0.0f, 1.0f));
+
+    // Anchor inner dialog layout to the morphing card's top-left corner so text
+    // glides together with the container instead of sitting frozen in the center.
+    const float shiftX = (clampedT < 0.999f) ? snapPx(curP0.x - targetDlgRect.x) : 0.0f;
+    const float shiftY = (clampedT < 0.999f) ? snapPx(curP0.y - targetDlgRect.y) : 0.0f;
+    if (shiftX != 0.0f || shiftY != 0.0f) {
+        fx.solve(flex::Rect{shiftX, shiftY, winSize.x, winSize.y});
+    }
 
     const flex::Rect dlgRect = fx.rect(dlg);
     const flex::Rect barR = fx.rect(bar);
@@ -168,22 +241,24 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     const flex::Rect footR = fx.rect(foot);
     const flex::Rect mngR = fx.rect(mngSlot);
 
-    ctl::finish(mdl, dlgRect.p0(), dlgRect.p1(), ctl::Finish::Menu, geist::radius::LG);
-    mdl->AddRectFilled(dlgRect.p0(), dlgRect.p1(), t.surface, geist::radius::LG);
+    ctl::finish(mdl, curP0, curP1, ctl::Finish::Menu, curRadius);
+    mdl->AddRectFilled(curP0, curP1, t.surface, curRadius);
+    mdl->PushClipRect(curP0, curP1, true);
 
+    if (revealT > 0.01f) {
     // ── Top search bar ──
-    drawIcon(mdl, "search", searchIconR.center(), 17.0f, t.mute, 1.5f);
-    {
-        const float padY = snapPx(std::max(0.0f, (inputR.h - geist::type::BODY) * 0.5f));
+    drawIcon(mdl, "search", searchIconR.center(), dp(17.0f), t.mute, dp(1.5f));
+    if (interactive && clampedT > 0.85f) {
+        const float padY = snapPx(std::max(0.0f, (inputR.h - bodyFs) * 0.5f));
         ImGui::PushID("##picker_modal_input");
         ImGui::SetCursorScreenPos(snapPt(inputR.x, inputR.y));
-        if (sansFont) ImGui::PushFont(sansFont, geist::type::BODY);
+        if (sansFont) ImGui::PushFont(sansFont, bodyFs);
         ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_Text, t.ink);
         ImGui::PushStyleColor(ImGuiCol_TextDisabled, t.faint);
         ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, t.accentSoft);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(snapPx(2.0f), padY));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(dpI(2.0f), padY));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
         ImGui::SetNextItemWidth(inputR.w);
         if (justOpened || ImGui::IsWindowAppearing()) {
@@ -195,15 +270,20 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
         ImGui::PopStyleColor(5);
         if (sansFont) ImGui::PopFont();
         ImGui::PopID();
+    } else if (revealT > 0.01f) {
+        const char* previewText = state.search[0] ? state.search : tr(Key::ModelsSearchHint);
+        const ImU32 previewCol = state.search[0] ? t.ink : t.faint;
+        ellipsisTextCentered(mdl, sansFont, bodyFs, inputR.x + dp(2.0f), inputR.y, inputR.bottom(),
+                             std::max(dp(8.0f), inputR.w - dp(4.0f)), previewCol, previewText);
     }
-    if (state.search[0] != '\0') {
+    if (interactive && state.search[0] != '\0') {
         if (ctl::iconAction(mdl, ImGui::GetID("##picker_clear_q"), clearSearchR.p0(), clearSearchR.w, "x",
-                            tr(Key::PickerClearSearch), sansFont, 13.0f, geist::radius::SM, true, false)) {
+                            tr(Key::PickerClearSearch), sansFont, dp(13.0f), rSm, true, false)) {
             state.search[0] = '\0';
         }
     }
     if (ctl::iconAction(mdl, ImGui::GetID("##picker_close"), closeR.p0(), closeR.w, "x",
-                        tr(Key::PickerCloseEsc), sansFont, 15.0f, geist::radius::SM, true, false)) {
+                        tr(Key::PickerCloseEsc), sansFont, dp(15.0f), rSm, interactive, false)) {
         ui.showModelPicker = false;
     }
     ctl::hHairline(mdl, dlgRect.x + hairlinePx(), dlgRect.right() - hairlinePx(),
@@ -220,10 +300,10 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     flatItemTop.clear();
     flatItemTop.reserve(totalHits);
 
-    float listContentH = 96.0f;
+    float listContentH = dp(96.0f);
     if (totalHits > 0) {
         auto listCol = listFx.col({
-            .padding = flex::Edges::only(0.0f, 4.0f, 0.0f, 10.0f),
+            .padding = flex::Edges::only(0.0f, dp(4.0f), 0.0f, dp(10.0f)),
             .gap = kGrpGap,
         });
         grpHdrSlots.reserve(groups.size());
@@ -232,11 +312,11 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
             const auto& g = groups[gi];
             const bool cjkHdr = ctl::hasNonAsciiUtf8(g.label.c_str());
             ImFont* hdrFont = cjkHdr ? mediumFont : monoFont;
-            const float hdrBoxH = std::ceil(calcText(hdrFont, geist::type::BODY, g.label.c_str()).y);
+            const float hdrBoxH = std::ceil(calcText(hdrFont, bodyFs, g.label.c_str()).y);
 
             auto gCol = listCol.col({.gap = 0.0f});
             auto hdrRow = gCol.row({
-                .padding = flex::Edges::xy(geist::space::LG, 0.0f),
+                .padding = flex::Edges::xy(spLg, 0.0f),
                 .align = flex::Align::Center,
                 .height = flex::Fixed(kHdrH),
             });
@@ -268,7 +348,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
 
     // Keyboard navigation (↑↓ · ↵ · Esc) with auto-scroll
     bool kbMoved = false;
-    if (!flatItems.empty()) {
+    if (interactive && !flatItems.empty()) {
         const int nItems = static_cast<int>(flatItems.size());
         if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) {
             kbCursor = (kbCursor < 0) ? 0 : (kbCursor + 1) % nItems;
@@ -284,7 +364,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     if (kbMoved && kbCursor >= 0 && static_cast<size_t>(kbCursor) < flatItemTop.size() && maxScroll > 0.0f) {
         const float itemTop = flatItemTop[static_cast<size_t>(kbCursor)];
         const float itemBot = itemTop + kRowH;
-        const float pad = 4.0f;
+        const float pad = dp(4.0f);
         if (itemTop - pad < state.scrollTarget) {
             state.scrollTarget = std::max(0.0f, itemTop - pad);
         } else if (itemBot + pad > state.scrollTarget + listR.h) {
@@ -294,28 +374,27 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
 
     ImGuiIO& io = ImGui::GetIO();
     if (ctl::mouseIn(listR.p0(), listR.p1()) && std::fabs(io.MouseWheel) > 0.001f && maxScroll > 0.0f) {
-        state.scrollTarget -= io.MouseWheel * 36.0f;
+        state.scrollTarget -= io.MouseWheel * dp(36.0f);
     }
     state.scrollTarget = std::clamp(state.scrollTarget, 0.0f, maxScroll);
     state.scroll = std::clamp(motion::smoothScroll(ImGui::GetID("wb.picker_scroll"), state.scrollTarget), 0.0f, maxScroll);
 
     const float frameInset = hairlinePx();
-    const float rowW = std::max(1.0f, listR.w - frameInset * 2.0f - (maxScroll > 0.0f ? 10.0f : 0.0f));
+    const float rowW = std::max(1.0f, listR.w - frameInset * 2.0f - (maxScroll > 0.0f ? dp(10.0f) : 0.0f));
     if (totalHits > 0) {
         listFx.solveWidth(ImVec2(listR.x + frameInset, listR.y - state.scroll), rowW);
     }
 
     const ImVec2 listClipMin(listR.x + frameInset, listR.y);
-    const ImVec2 listClipMax(listR.right() - frameInset, std::max(listR.y + 2.0f, listR.bottom() - frameInset));
+    const ImVec2 listClipMax(listR.right() - frameInset, std::max(listR.y + dp(2.0f), listR.bottom() - frameInset));
     mdl->PushClipRect(listClipMin, listClipMax, true);
     if (totalHits == 0) {
         const char* emptyTitle = tr(Key::ModelsEmptyFiltered);
-        drawTextCentered(mdl, sansFont, geist::type::BODY, listR.p0(), listR.p1(), t.mute, emptyTitle);
+        drawTextCentered(mdl, sansFont, bodyFs, listR.p0(), listR.p1(), t.mute, emptyTitle);
     } else {
-        const bool dark = (geist::mode() == geist::Mode::Dark);
-        constexpr float kActionBox = 28.0f;
-        const float sizeColW = std::max(78.0f, std::ceil(calcText(monoFont, geist::type::MONO, "999.99 MB").x) + 6.0f);
-        const float pctMaxW = std::ceil(calcText(monoFont, geist::type::MONO, "100%").x) + 2.0f;
+        const float kActionBox = dp(28.0f);
+        const float sizeColW = std::max(dp(78.0f), std::ceil(calcText(monoFont, monoFs, "999.99 MB").x) + dp(6.0f));
+        const float pctMaxW = std::ceil(calcText(monoFont, monoFs, "100%").x) + dp(2.0f);
         bool anyDlInPicker = false;
         for (const auto* item : flatItems) {
             if (item->remote && snap.downloading == item->name && snap.download_pct >= 0) {
@@ -323,7 +402,8 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                 break;
             }
         }
-        const float trailColW = anyDlInPicker ? std::max(54.0f, pctMaxW + 14.0f) : kActionBox;
+        const float trailColW = anyDlInPicker ? std::max(dp(54.0f), pctMaxW + dp(14.0f)) : kActionBox;
+        const float chipPadX = dp(6.0f);
 
         int flatIdx = 0;
         static flex::Context rowCtx;
@@ -356,47 +436,57 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                 const std::string displayTitleStr(models_detail::stripFamilyPrefixForDisplay(g.label, *m));
                 const char* rowTitle = displayTitleStr.c_str();
                 const bool nameShortened = (displayTitleStr != m->name);
-                const ImVec2 nameSz = calcText(mediumFont, geist::type::BODY, rowTitle);
+                const ImVec2 nameSz = calcText(mediumFont, bodyFs, rowTitle);
 
                 char scaleBuf[16] = {};
                 formatInto(scaleBuf, "{}×", std::max(1, m->scale));
-                const float scaleChipW = ctl::metaChipWidth(monoFont, scaleBuf, false, 6.0f);
+                const float scaleChipW = ctl::metaChipWidth(monoFont, scaleBuf, false, chipPadX);
 
-                char sceneBuf[32] = {};
-                const char* sLbl = ctl::sceneLabel(m->scene.c_str(), sceneBuf, sizeof(sceneBuf));
-                const float sceneChipW = ctl::metaChipWidth(sansFont, sLbl, false, 6.0f);
-                const float recChipW = m->recommended ? ctl::recChipWidth(sansFont, tr(Key::CommonRecommended), 6.0f) : 0.0f;
-                const float curChipW = showRemCurChip ? ctl::metaChipWidth(mediumFont, tr(Key::CommonCurrent), true, 6.0f) : 0.0f;
+                char sceneBuf[64] = {};
+                const ctl::SceneTagList sceneTags = ctl::parseSceneTags(m->scene.c_str(), sceneBuf, sizeof(sceneBuf));
+                std::array<float, ctl::SceneTagList::kMaxTags> sceneChipWs{};
+                for (int ti = 0; ti < sceneTags.count; ++ti) {
+                    sceneChipWs[static_cast<size_t>(ti)] = ctl::metaChipWidth(sansFont, sceneTags.tags[ti], false, chipPadX);
+                }
+                const float recChipW = m->recommended ? ctl::recChipWidth(sansFont, tr(Key::CommonRecommended), chipPadX) : 0.0f;
+                const float curChipW = showRemCurChip ? ctl::metaChipWidth(mediumFont, tr(Key::CommonCurrent), true, chipPadX) : 0.0f;
 
                 const char* sizeStr = m->size.empty() ? "—" : m->size.c_str();
-                const ImVec2 sizeSz = calcText(monoFont, geist::type::MONO, sizeStr);
-                const bool showSize = (rowR.w >= 420.0f);
+                const ImVec2 sizeSz = calcText(monoFont, monoFs, sizeStr);
+                const bool showSize = (rowR.w >= dp(420.0f));
 
                 char pctStr[16] = {};
                 if (isDl) formatInto(pctStr, "{}%", std::clamp(snap.download_pct, 0, 100));
-                const ImVec2 pctSz = isDl ? calcText(monoFont, geist::type::MONO, pctStr) : ImVec2{};
+                const ImVec2 pctSz = isDl ? calcText(monoFont, monoFs, pctStr) : ImVec2{};
 
                 flex::Layout rfx(rowCtx);
                 auto rCol = rfx.col({
-                    .padding = flex::Edges::xy(geist::space::LG, 0.0f),
+                    .padding = flex::Edges::xy(spLg, 0.0f),
                 });
                 auto r = rCol.row({
-                    .gap = geist::space::SM,
+                    .gap = spSm,
                     .align = flex::Align::Center,
                     .height = flex::Grow(1.0f),
                 });
-                const flex::Slot nameSlot = r.slot(flex::Shrink(textBasis(nameSz.x), 1.0f).min(52.0f),
+                const flex::Slot nameSlot = r.slot(flex::Shrink(textBasis(nameSz.x), 1.0f).min(dp(52.0f)),
                                                    flex::Fixed(nameSz.y));
-                const flex::Slot scaleSlot = r.slot(flex::Fixed(scaleChipW), flex::Fixed(ctl::geom::META_CHIP_H));
-                const flex::Slot sceneSlot = r.slot(flex::Fixed(sceneChipW), flex::Fixed(ctl::geom::META_CHIP_H));
+                const flex::Slot scaleSlot = r.slot(flex::Fixed(scaleChipW), flex::Fixed(metaChipH));
+                std::array<flex::Slot, ctl::SceneTagList::kMaxTags> sceneSlots{};
+                for (int ti = 0; ti < ctl::SceneTagList::kMaxTags; ++ti) {
+                    sceneSlots[static_cast<size_t>(ti)] = r.slot({
+                        .width = flex::Fixed(sceneChipWs[static_cast<size_t>(ti)]),
+                        .height = flex::Fixed(metaChipH),
+                        .visible = ti < sceneTags.count,
+                    });
+                }
                 const flex::Slot recSlot = r.slot({
                     .width = flex::Fixed(recChipW),
-                    .height = flex::Fixed(ctl::geom::META_CHIP_H),
+                    .height = flex::Fixed(metaChipH),
                     .visible = m->recommended,
                 });
                 const flex::Slot curSlot = r.slot({
                     .width = flex::Fixed(curChipW),
-                    .height = flex::Fixed(ctl::geom::META_CHIP_H),
+                    .height = flex::Fixed(metaChipH),
                     .visible = showRemCurChip,
                 });
                 r.spacer(1.0f);
@@ -409,15 +499,16 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                 });
                 const flex::Slot sizeSlot = sizeBox.slot(flex::Fixed(textBasis(sizeSz.x)), flex::Fixed(sizeSz.y));
                 auto actBox = r.row({
-                    .gap = 6.0f,
+                    .gap = dp(6.0f),
                     .justify = flex::Justify::End,
                     .align = flex::Align::Center,
                     .width = flex::Fixed(trailColW),
                     .height = flex::Fixed(kActionBox),
                 });
+                const float busySz = dp(8.0f);
                 const flex::Slot busySlot = actBox.slot({
-                    .width = flex::Fixed(8.0f),
-                    .height = flex::Fixed(8.0f),
+                    .width = flex::Fixed(busySz),
+                    .height = flex::Fixed(busySz),
                     .visible = isDl,
                 });
                 const flex::Slot pctSlot = actBox.slot({
@@ -432,14 +523,17 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                 });
                 const flex::Slot dlBarSlot = rCol.slot({
                     .width = flex::Auto(),
-                    .height = flex::Fixed(2.0f),
+                    .height = flex::Fixed(dp(2.0f)),
                     .visible = isDl,
                 });
 
                 rfx.solve(rowR);
                 const flex::Rect nameR = rfx.rect(nameSlot);
                 const flex::Rect scaleR = rfx.rect(scaleSlot);
-                const flex::Rect sceneR = rfx.rect(sceneSlot);
+                std::array<flex::Rect, ctl::SceneTagList::kMaxTags> sceneRs{};
+                for (int ti = 0; ti < sceneTags.count; ++ti) {
+                    sceneRs[static_cast<size_t>(ti)] = rfx.rect(sceneSlots[static_cast<size_t>(ti)]);
+                }
                 const flex::Rect recR = rfx.rect(recSlot);
                 const flex::Rect curR = rfx.rect(curSlot);
                 const flex::Rect sizeR = rfx.rect(sizeSlot);
@@ -458,43 +552,46 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                     ImGui::GetID("##pk_row_hov"),
                     (rowHov && !overDlBtn && canPick) || isKb);
 
-                const ImVec2 bg0 = snapPt(rowR.x + 6.0f, rowR.y + 1.0f);
-                const ImVec2 bg1 = snapPt(rowR.right() - 6.0f, rowR.bottom() - 1.0f);
-                const ImU32 restSelBg = dark ? t.high : t.container;
-                const ImU32 hovSelBg = dark ? t.highest : t.high;
+                const ImVec2 bg0 = snapPt(rowR.x + dp(6.0f), rowR.y + dp(1.0f));
+                const ImVec2 bg1 = snapPt(rowR.right() - dp(6.0f), rowR.bottom() - dp(1.0f));
                 if (isSel) {
-                    const ImU32 fill = (rowHovT > 0.01f) ? motion::mix(restSelBg, hovSelBg, rowHovT) : restSelBg;
-                    mdl->AddRectFilled(bg0, bg1, fill, geist::radius::MD);
+                    const ImU32 fill = (rowHovT > 0.01f) ? motion::mix(t.panelBg, t.container, rowHovT) : t.panelBg;
+                    const ImU32 border = (rowHovT > 0.01f) ? motion::mix(t.outline, t.outlineStrong, rowHovT) : t.outline;
+                    mdl->AddRectFilled(bg0, bg1, fill, rMd);
+                    mdl->AddRect(bg0, bg1, border, rMd, 0, hairlinePx());
                 } else if (rowHovT > 0.01f) {
-                    mdl->AddRectFilled(bg0, bg1, withAlpha(restSelBg, rowHovT), geist::radius::MD);
+                    mdl->AddRectFilled(bg0, bg1, withAlpha(t.container, rowHovT), rMd);
                 }
 
                 ctl::hoverCursor(rowHov && !overDlBtn && canPick);
 
-                drawTextFit(mdl, mediumFont, geist::type::BODY, nameR, t.ink, rowTitle, nameSz.x);
+                drawTextFit(mdl, mediumFont, bodyFs, nameR, t.ink, rowTitle, nameSz.x);
                 if (nameShortened) {
                     ctl::tooltip(mdl, ImGui::GetID("##pk_name_tip"), nameR.p0(), nameR.p1(),
                                  m->name.c_str(), sansFont, inListClip && ctl::mouseIn(nameR.p0(), nameR.p1()), false);
                 }
-                ctl::metaChip(mdl, monoFont, scaleR.p0(), scaleBuf, 0, t.ink, t.tagBg, ctl::geom::META_CHIP_H, 6.0f);
-                ctl::metaChip(mdl, sansFont, sceneR.p0(), sLbl, 0, t.body, t.tagBg, ctl::geom::META_CHIP_H, 6.0f);
+                ctl::metaChip(mdl, monoFont, scaleR.p0(), scaleBuf, 0, t.ink, t.tagBg, metaChipH, chipPadX);
+                for (int ti = 0; ti < sceneTags.count; ++ti) {
+                    ctl::metaChip(mdl, sansFont, sceneRs[static_cast<size_t>(ti)].p0(), sceneTags.tags[ti],
+                                  0, t.body, t.tagBg, metaChipH, chipPadX);
+                }
                 if (m->recommended) {
-                    ctl::recChip(mdl, sansFont, recR.p0(), tr(Key::CommonRecommended), ctl::geom::META_CHIP_H, 6.0f);
+                    ctl::recChip(mdl, sansFont, recR.p0(), tr(Key::CommonRecommended), metaChipH, chipPadX);
                 }
                 if (showRemCurChip) {
                     ctl::metaChip(mdl, mediumFont, curR.p0(), tr(Key::CommonCurrent), t.accent, t.accent, t.accentSoft,
-                                  ctl::geom::META_CHIP_H, 6.0f);
+                                  metaChipH, chipPadX);
                 }
 
                 if (showSize) {
-                    drawTextCenteredY(mdl, monoFont, geist::type::MONO, sizeR.x, sizeR.y, sizeR.bottom(),
+                    drawTextCenteredY(mdl, monoFont, monoFs, sizeR.x, sizeR.y, sizeR.bottom(),
                                       t.mute, sizeStr);
                 }
 
                 bool dlClicked = false;
                 if (isDl) {
-                    ctl::busyArc(mdl, snapPt(busyR.center()), 3.5f, t.accent, 1.5f);
-                    drawTextCenteredY(mdl, monoFont, geist::type::MONO,
+                    ctl::busyArc(mdl, snapPt(busyR.center()), dp(3.5f), t.accent, dp(1.5f));
+                    drawTextCenteredY(mdl, monoFont, monoFs,
                                       pctR.x, pctR.y, pctR.bottom(), t.accent, pctStr);
                     ctl::progressBar(mdl, ImGui::GetID("##pk_dl_bar"), dlBarR.p0(), dlBarR.w,
                                      std::clamp(static_cast<float>(snap.download_pct) / 100.0f, 0.0f, 1.0f),
@@ -504,8 +601,8 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                     const ImVec2 savedPos = io.MousePos;
                     if (!inListClip) io.MousePos = ImVec2(-1.0e6f, -1.0e6f);
                     dlClicked = ctl::iconAction(mdl, ImGui::GetID("##pk_dl"), btnR.p0(), kActionBox,
-                                                "download", tr(Key::ModelsDownload), sansFont, 15.0f,
-                                                geist::radius::MD, canDl, false);
+                                                "download", tr(Key::ModelsDownload), sansFont, dp(15.0f),
+                                                rMd, canDl, false);
                     if (!canDl && inListClip) {
                         ctl::tooltip(mdl, ImGui::GetID("##pk_dl_busy_tip"), btnR.p0(), btnR.p1(),
                                      tr(Key::ModelsBusyDownloadingTip), sansFont, ctl::mouseIn(btnR.p0(), btnR.p1()), false);
@@ -515,10 +612,10 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                     }
                     if (!inListClip) io.MousePos = savedPos;
                 } else if (isSel) {
-                    drawIcon(mdl, "check", snapPt(btnR.center()), 16.0f, t.accent, 1.85f);
+                    drawIcon(mdl, "check", snapPt(btnR.center()), dp(16.0f), t.accent, dp(1.85f));
                 }
 
-                if (rowHov && !dlClicked && !overDlBtn && canPick &&
+                if (interactive && rowHov && !dlClicked && !overDlBtn && canPick &&
                     ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                     pickModelRow(*m);
                 }
@@ -531,7 +628,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     if (maxScroll > 0.0f) {
         const ImU32 fadeOpaque = t.surface;
         const ImU32 fadeClear = withAlpha(t.surface, 0.0f);
-        const float fadeH = std::min(14.0f, listR.h * 0.15f);
+        const float fadeH = std::min(dp(14.0f), listR.h * 0.15f);
         if (fadeH > 1.0f) {
             if (state.scroll > 1.0f) {
                 mdl->AddRectFilledMultiColor(
@@ -555,26 +652,46 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     mdl->AddRectFilled(
         snapPt(footR.x + frameInset, footR.y),
         snapPt(footR.right() - frameInset, footR.bottom() - frameInset),
-        t.panelBg, std::max(0.0f, geist::radius::LG - frameInset), ImDrawFlags_RoundCornersBottom);
+        t.panelBg, std::max(0.0f, rLg - frameInset), ImDrawFlags_RoundCornersBottom);
     ctl::hHairline(mdl, footR.x + frameInset, footR.right() - frameInset, footR.y, t.outline);
 
     if (ctl::quietButton(mdl, ImGui::GetID("##picker_manage_models"), manageLabel, mediumFont,
-                         mngR.p0(), mngR.p1(), nullptr, true, false, geist::type::BODY_SMALL)) {
+                         mngR.p0(), mngR.p1(), nullptr, interactive, false, smallFs)) {
         ui.showModelPicker = false;
         ui.activeTab = 1;
     }
+    } // if (revealT > 0.01f)
+
+    if (revealT > 0.01f && revealT < 0.999f) {
+        mdl->AddRectFilled(curP0, curP1, withAlpha(t.surface, 1.0f - revealT), curRadius);
+    }
+    if (clampedT < 0.58f && !snap.model.empty()) {
+        const float ghostA = std::clamp(1.0f - clampedT / 0.58f, 0.0f, 1.0f);
+        const char* activeLabel = snap.model.c_str();
+        for (const auto* m : flatItems) {
+            if (m && m->name == snap.model) {
+                activeLabel = m->short_name.empty() ? m->name.c_str() : m->short_name.c_str();
+                break;
+            }
+        }
+        drawTextCenteredY(mdl, mediumFont, bodyFs,
+                          curP0.x + dp(12.0f), curP0.y + dp(10.0f), curP0.y + dp(34.0f),
+                          withAlpha(t.ink, ghostA), activeLabel);
+    }
+    mdl->PopClipRect();
 
     // Outer 1px frame drawn last so scrolled content and footer never clip the
     // border. The stroke path is inset by the hairline width (ImGui centers
     // strokes on the path), so the outer half-pixel never pokes past the
     // dialog's rounded silhouette onto the scrim — matching the footer inset.
-    mdl->AddRect(snapPt(dlgRect.x + frameInset, dlgRect.y + frameInset),
-                 snapPt(dlgRect.right() - frameInset, dlgRect.bottom() - frameInset),
-                 t.outline, std::max(0.0f, geist::radius::LG - frameInset), 0, frameInset);
+    const float frameInsetFinal = hairlinePx();
+    mdl->AddRect(snapPt(curP0.x + frameInsetFinal, curP0.y + frameInsetFinal),
+                 snapPt(curP1.x - frameInsetFinal, curP1.y - frameInsetFinal),
+                 t.outline, std::max(0.0f, curRadius - frameInsetFinal), 0, frameInsetFinal);
 
     // Scrim click or Esc closes modal (the close button advertises "Close (Esc)")
-    if (ctl::modalDismiss(ImGui::GetID("wb.model_picker"), dlgRect.p0(), dlgRect.p1(),
-                          {.onEscape = true, .onClickOutside = true})) {
+    if (interactive && ctl::modalDismiss(ImGui::GetID("wb.model_picker"), dlgRect.p0(), dlgRect.p1(),
+                                         {.onEscape = true, .onClickOutside = true})) {
         ui.showModelPicker = false;
     }
 

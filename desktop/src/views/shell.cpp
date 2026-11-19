@@ -14,9 +14,9 @@ void renderTopBar(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::g
     const auto& t = geist::tokens();
 
     const float barW = std::max(0.0f, winSize.x);
-    const float barH = kTopbarH;
-    const float padX = geist::space::XL; // 20px
-    const float gap = geist::space::XL;  // 20px
+    const float barH = dp(kTopbarH);
+    const float padX = dp(geist::space::XL); // 20dp
+    const float gap = dp(geist::space::XL);  // 20dp
 
     dl->AddRectFilled(ImVec2(0.0f, 0.0f), snapPt(barW, barH), t.panelBg);
     ctl::hHairline(dl, 0.0f, barW, barH - hairlinePx(), t.outline);
@@ -29,26 +29,31 @@ void renderTopBar(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::g
     const bool modalOpen = ui.showModelPicker || !snap.host.pending_device.empty();
     const bool interactive = !modalOpen;
 
-    constexpr float kPillPadX = 10.0f;
-    constexpr float kDotDia = 6.0f;
-    constexpr float kDotGap = 6.0f;
-    constexpr float kBrandSize = 18.0f;
-    constexpr float kBrandGap = geist::space::SM; // 8px
-    constexpr float kWordPx = std::max(18.0f, geist::type::BODY);
-    constexpr float kSepH = 18.0f;
+    const float kPillPadX = dp(10.0f);
+    const float kDotDia = dp(6.0f);
+    const float kDotGap = dp(6.0f);
+    const float kBrandSize = dp(18.0f);
+    const float kBrandGap = dp(geist::space::SM); // 8dp
+    const float kWordPx = dp(std::max(18.0f, geist::type::BODY));
+    const float kSepH = dp(18.0f);
+    const float bodyFs = dp(geist::type::BODY);
+    const float monoFs = dp(geist::type::MONO);
+    const float smGap = dp(geist::space::SM);
+    const float rMd = dp(geist::radius::MD);
+    const float rSm = dp(geist::radius::SM);
 
     const char* backendLabel = snap.gpu ? "Vulkan" : "CPU";
-    const ImVec2 backendSz = calcText(monoFont, geist::type::MONO, backendLabel);
-    const float kCtrlH = std::max(34.0f, std::ceil(backendSz.y) + 12.0f);
+    const ImVec2 backendSz = calcText(monoFont, monoFs, backendLabel);
+    const float kCtrlH = std::max(dp(34.0f), std::ceil(backendSz.y) + dp(12.0f));
     const float pillW = kPillPadX * 2.0f + kDotDia + kDotGap + std::ceil(backendSz.x);
     const ImVec2 wordSz = calcText(mediumFont, kWordPx, "Upix");
     const float wordW = std::ceil(wordSz.x);
     const float brandW = kBrandSize + kBrandGap + wordW;
-    constexpr float kWinBtnGap = 4.0f;
+    const float kWinBtnGap = dp(4.0f);
     const float winCtrlsW = ui.showWindowControls
-        ? (geist::space::SM + hairlinePx() + geist::space::SM + kCtrlH * 3.0f + kWinBtnGap * 2.0f)
+        ? (smGap + hairlinePx() + smGap + kCtrlH * 3.0f + kWinBtnGap * 2.0f)
         : 0.0f;
-    const float rightW = pillW + geist::space::SM + kCtrlH + winCtrlsW;
+    const float rightW = pillW + smGap + kCtrlH + winCtrlsW;
 
     const char* kTabLabels[4] = {
         upix::i18n::tr(upix::i18n::Key::TabWorkbench),
@@ -65,14 +70,14 @@ void renderTopBar(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::g
     float tabWs[4] = {};
     float tabsTextW = 0.0f;
     for (int i = 0; i < 4; ++i) {
-        tabWs[i] = std::ceil(calcText(mediumFont, geist::type::BODY, kTabLabels[i]).x) + 8.0f;
+        tabWs[i] = std::ceil(calcText(mediumFont, bodyFs, kTabLabels[i]).x) + dp(8.0f);
         tabsTextW += tabWs[i];
     }
     const float tabsAvailW = std::max(
-        0.0f, barW - padX * 2.0f - brandW - hairlinePx() - gap * 2.0f - rightW - geist::space::LG);
+        0.0f, barW - padX * 2.0f - brandW - hairlinePx() - gap * 2.0f - rightW - dp(geist::space::LG));
     const float tabsNeedW = tabsTextW + gap * 3.0f;
     const float useGap = (tabsNeedW > tabsAvailW)
-                             ? std::max(4.0f, (tabsAvailW - tabsTextW) / 3.0f)
+                             ? std::max(dp(4.0f), (tabsAvailW - tabsTextW) / 3.0f)
                              : gap;
 
     static flex::Context sCtx;
@@ -101,7 +106,7 @@ void renderTopBar(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::g
 
     topRow.spacer(1.0f);
 
-    auto rightRow = topRow.row({.gap = geist::space::SM,
+    auto rightRow = topRow.row({.gap = smGap,
                                 .align = flex::Align::Center,
                                 .width = flex::Auto().shrink(0.0f)});
     auto pillRow = rightRow.row({.padding = flex::Edges::xy(kPillPadX, 0.0f),
@@ -152,7 +157,7 @@ void renderTopBar(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::g
         }
         drawBrandMark(dl, snapPt(markR.x, markR.y), kBrandSize);
         drawTextCenteredY(dl, mediumFont, kWordPx, wordR.x, wordR.y, wordR.bottom(), t.ink, "Upix");
-        ctl::detail::focusRing(dl, b0, b1, geist::radius::MD, focused);
+        ctl::detail::focusRing(dl, b0, b1, rMd, focused);
         ctl::tooltip(dl, ImGui::GetID("topbar.brand.tip"), b0, b1, "Upix", sansFont,
                      interactive && hit.hovered, focused);
     }
@@ -184,17 +189,17 @@ void renderTopBar(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::g
                 const float hovT = motion::hoverFactor(ctl::detail::salt(tabsId, 80 + i),
                                                        interactive && !on && h.hovered);
                 if (!on && (hovT > 0.01f || (interactive && h.held))) {
-                    const float pillPadY = 9.0f;
-                    const ImVec2 pillA = snapPt(std::max(tabsR.x, tr.x - 2.0f), tr.y + pillPadY);
-                    const ImVec2 pillB = snapPt(std::min(tabsR.right(), tr.right() + 2.0f), tr.bottom() - pillPadY);
+                    const float pillPadY = dp(9.0f);
+                    const ImVec2 pillA = snapPt(std::max(tabsR.x, tr.x - dp(2.0f)), tr.y + pillPadY);
+                    const ImVec2 pillB = snapPt(std::min(tabsR.right(), tr.right() + dp(2.0f)), tr.bottom() - pillPadY);
                     const float cov = (interactive && h.held) ? ctl::geom::HOVER_WASH * 1.4f : ctl::geom::HOVER_WASH;
                     const float fac = (interactive && h.held) ? 1.0f : hovT;
-                    ctl::hoverWashAlpha(dl, pillA, pillB, geist::radius::MD, fac, cov);
+                    ctl::hoverWashAlpha(dl, pillA, pillB, rMd, fac, cov);
                 }
                 const ImU32 ink = on ? t.ink : motion::mix(t.mute, t.ink, hovT);
                 ImFont* tabFont = on ? mediumFont : sansFont;
-                drawTextCentered(dl, tabFont, geist::type::BODY, a, b, ink, kTabLabels[i]);
-                ctl::detail::focusRing(dl, a, b, geist::radius::SM, interactive && h.focused);
+                drawTextCentered(dl, tabFont, bodyFs, a, b, ink, kTabLabels[i]);
+                ctl::detail::focusRing(dl, a, b, rSm, interactive && h.focused);
                 ctl::tooltip(dl, ImGui::GetID(kTabTips[i]), a, b, kTabTips[i], sansFont,
                              noModal && h.hovered, interactive && h.focused);
             }
@@ -203,7 +208,7 @@ void renderTopBar(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::g
             const flex::Rect activeR = topFx.rect(tabSlots[activeIdx]);
             const float barX = ctl::selectionSpring(ctl::detail::salt(tabsId, 10), activeR.x);
             const float barW2 = ctl::selectionSpring(ctl::detail::salt(tabsId, 11), activeR.w);
-            const float barH2 = std::max(lineT, snapPx(2.0f));
+            const float barH2 = std::max(lineT, dpI(2.0f));
             dl->AddRectFilled(snapPt(barX, barH - barH2), snapPt(barX + barW2, barH), t.ink);
         }
     }
@@ -219,20 +224,20 @@ void renderTopBar(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::g
         const ctl::detail::Hit hit = ctl::detail::hit(pillId, p0, p1, interactive);
         const float hovT = motion::hoverFactor(ctl::detail::salt(pillId, 1), interactive && hit.hovered);
         if (interactive && hit.held) {
-            dl->AddRectFilled(p0, p1, t.highest, geist::radius::MD);
-            dl->AddRect(p0, p1, t.outlineStrong, geist::radius::MD, 0, hairlinePx());
+            dl->AddRectFilled(p0, p1, t.highest, rMd);
+            dl->AddRect(p0, p1, t.outlineStrong, rMd, 0, hairlinePx());
         } else if (hovT > 0.01f) {
-            dl->AddRectFilled(p0, p1, ctl::detail::withAlpha(t.high, hovT), geist::radius::MD);
+            dl->AddRectFilled(p0, p1, ctl::detail::withAlpha(t.high, hovT), rMd);
             dl->AddRect(p0, p1, ctl::detail::withAlpha(t.outlineStrong, hovT * 0.75f),
-                        geist::radius::MD, 0, hairlinePx());
+                        rMd, 0, hairlinePx());
         }
         const ImVec2 dotC = snapPt(dotR.center());
         const ImU32 dotCol = snap.gpu ? t.accent : motion::mix(t.mute, t.ink, hovT);
         dl->AddCircleFilled(dotC, kDotDia * 0.5f, dotCol, 16);
-        drawTextCenteredY(dl, monoFont, geist::type::MONO, lblR.x, lblR.y, lblR.bottom(),
+        drawTextCenteredY(dl, monoFont, monoFs, lblR.x, lblR.y, lblR.bottom(),
                           motion::mix(t.body, t.ink, hovT), backendLabel);
         const bool focused = interactive && hit.focused && ImGui::GetIO().NavVisible;
-        ctl::detail::focusRing(dl, p0, p1, geist::radius::MD, focused);
+        ctl::detail::focusRing(dl, p0, p1, rMd, focused);
         const char* tip = upix::i18n::tr(
             snap.gpu ? upix::i18n::Key::BackendTipGpu : upix::i18n::Key::BackendTipCpu);
         ctl::tooltip(dl, ImGui::GetID("topbar.backend.tip"), p0, p1, tip, sansFont,
@@ -248,9 +253,10 @@ void renderTopBar(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::g
         const bool isDark = (geist::mode() == geist::Mode::Dark);
         const char* themeIcon = isDark ? "moon" : "sun";
         if (ctl::iconAction(dl, ImGui::GetID("topbar.theme"), snapPt(themeR.x, themeR.y), kCtrlH,
-                            themeIcon, upix::i18n::tr(upix::i18n::Key::ThemeToggleTip), sansFont, 16.0f,
-                            geist::radius::MD, interactive, false)) {
+                            themeIcon, upix::i18n::tr(upix::i18n::Key::ThemeToggleTip), sansFont, dp(16.0f),
+                            rMd, interactive, false)) {
             ui.requestDarkMode = isDark ? 0 : 1;
+            ui.themeOrigin = themeR.center();
         }
     }
 
@@ -261,8 +267,8 @@ void renderTopBar(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::g
 
         const flex::Rect minR = topFx.rect(minSlot);
         if (ctl::iconAction(dl, ImGui::GetID("topbar.win_min"), snapPt(minR.x, minR.y), kCtrlH,
-                            "win-minimize", upix::i18n::tr(upix::i18n::Key::WinMinimize), sansFont, 14.0f,
-                            geist::radius::MD, interactive, false)) {
+                            "win-minimize", upix::i18n::tr(upix::i18n::Key::WinMinimize), sansFont, dp(14.0f),
+                            rMd, interactive, false)) {
             ui.requestWindowAction = 1;
         }
 
@@ -271,15 +277,15 @@ void renderTopBar(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::g
         const char* maxTip = upix::i18n::tr(
             ui.windowMaximized ? upix::i18n::Key::WinRestore : upix::i18n::Key::WinMaximize);
         if (ctl::iconAction(dl, ImGui::GetID("topbar.win_max"), snapPt(maxR.x, maxR.y), kCtrlH,
-                            maxIcon, maxTip, sansFont, 14.0f,
-                            geist::radius::MD, interactive, false)) {
+                            maxIcon, maxTip, sansFont, dp(14.0f),
+                            rMd, interactive, false)) {
             ui.requestWindowAction = 2;
         }
 
         const flex::Rect closeR = topFx.rect(closeSlot);
         if (ctl::iconAction(dl, ImGui::GetID("topbar.win_close"), snapPt(closeR.x, closeR.y), kCtrlH,
-                            "x", upix::i18n::tr(upix::i18n::Key::WinClose), sansFont, 14.0f,
-                            geist::radius::MD, interactive, false, true)) {
+                            "x", upix::i18n::tr(upix::i18n::Key::WinClose), sansFont, dp(14.0f),
+                            rMd, interactive, false, true)) {
             ui.requestWindowAction = 3;
         }
     }

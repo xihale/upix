@@ -22,13 +22,19 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
     dl->AddRectFilled(dockRect.p0(), dockRect.p1(), t.panelBg);
     ctl::hHairline(dl, dockRect.x, dockRect.right(), dockRect.y, t.outline);
 
+    const float bodyFs = dp(geist::type::BODY);
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float monoFs = dp(geist::type::MONO);
+    const float rMd = dp(geist::radius::MD);
+    const float rSm = dp(geist::radius::SM);
+
     size_t doneCnt = 0;
     for (const auto& it : snap.inputs) {
-        if (it.status_kind == 2) ++doneCnt;
+        if (it.status_kind == 2 && !it.skipped) ++doneCnt;
     }
     char cntBuf[32] = {};
     const char* cntText = formatInto(cntBuf, "{}/{}", doneCnt, snap.inputs.size());
-    const ImVec2 cntSz = calcText(monoFont, geist::type::MONO, cntText);
+    const ImVec2 cntSz = calcText(monoFont, monoFs, cntText);
 
     using upix::i18n::Key;
     using upix::i18n::tr;
@@ -36,14 +42,14 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
     const ImGuiID clearId = ImGui::GetID("##dock_clear");
     const bool clearArmed = ctl::isConfirmArmed(clearId);
     const char* clearLabel = tr(clearArmed ? Key::CommonConfirmClearQ : Key::CommonClear);
-    const float clearFs = clearArmed ? geist::type::BODY : geist::type::BODY_SMALL;
-    const float clearW = std::max(52.0f, std::ceil(calcText(sansFont, clearFs, clearLabel).x) + 20.0f);
-    const float actBtnH = std::max(32.0f, std::ceil(calcText(sansFont, geist::type::BODY, tr(Key::CommonConfirmQ)).y) + 10.0f);
+    const float clearFs = clearArmed ? bodyFs : smallFs;
+    const float clearW = std::max(dp(52.0f), std::ceil(calcText(sansFont, clearFs, clearLabel).x) + dp(20.0f));
+    const float actBtnH = std::max(dp(32.0f), std::ceil(calcText(sansFont, bodyFs, tr(Key::CommonConfirmQ)).y) + dp(10.0f));
 
-    constexpr float kCardW = 76.0f;
-    constexpr float kCardH = 54.0f;
-    constexpr float kCardGap = 8.0f;
-    constexpr float kAddTileW = 48.0f;
+    const float kCardW = dp(76.0f);
+    const float kCardH = dp(54.0f);
+    const float kCardGap = dp(8.0f);
+    const float kAddTileW = dp(48.0f);
 
     // 1. Measure intrinsic filmstrip width via stripFx first (hysteresis-free overflow check).
     static flex::Context stripCtx;
@@ -67,17 +73,17 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
                             bool& outAddVis, flex::Rect& outCntR, flex::Rect& outClearR, bool snapDpi) {
         flex::Layout fx(dockBarCtx);
         auto row = fx.row({
-            .padding = flex::Edges::xy(geist::space::LG, 8.0f),
-            .gap = geist::space::MD,
+            .padding = flex::Edges::xy(dp(geist::space::LG), dp(8.0f)),
+            .gap = dp(geist::space::MD),
             .align = flex::Align::Center,
         });
         const flex::Slot stripSlot = row.slot({
             .width = flex::Grow(1.0f),
             .height = flex::Fraction(1.0f),
-            .margin = flex::Edges::only(0.0f, 0.0f, 12.0f, 0.0f),
+            .margin = flex::Edges::only(0.0f, 0.0f, dp(12.0f), 0.0f),
         });
         auto acts = row.row({
-            .gap = geist::space::SM,
+            .gap = dp(geist::space::SM),
             .align = flex::Align::Center,
         });
         const flex::Slot addActSlot = acts.slot({
@@ -104,20 +110,20 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
 
     if (addActVis) {
         if (ctl::iconAction(dl, ImGui::GetID("##dock_add_persistent"), addActR.p0(), addActR.w, "plus",
-                            tr(Key::DockAddImage), sansFont, 15.0f, geist::radius::MD, !isRunning, false)) {
+                            tr(Key::DockAddImage), sansFont, dp(15.0f), rMd, !isRunning, false)) {
             SDL_ShowOpenFileDialog(onFileDialog, dlgFiles, window, nullptr, 0, nullptr, true);
         }
     }
-    drawTextCenteredY(dl, monoFont, geist::type::MONO, cntR.x, cntR.y, cntR.bottom(), t.mute, cntText);
+    drawTextCenteredY(dl, monoFont, monoFs, cntR.x, cntR.y, cntR.bottom(), t.mute, cntText);
     if (ctl::confirmButton(dl, clearId, tr(Key::CommonClear), tr(Key::CommonConfirmClearQ), sansFont,
                            clearR.p0(), clearR.p1(), !isRunning,
-                           nullptr, nullptr, 15.0f, 3.0f, true, false)) {
+                           nullptr, nullptr, dp(15.0f), 3.0f, true, false)) {
         app.clearInputs();
     }
 
     const float maxDockScroll = std::max(0.0f, stripContentW - stripR.w);
     if (!modal && ctl::mouseIn(stripR.p0(), stripR.p1()) && std::fabs(io.MouseWheel) > 0.001f && maxDockScroll > 0.0f) {
-        state.scrollTarget -= io.MouseWheel * 48.0f;
+        state.scrollTarget -= io.MouseWheel * dp(48.0f);
     }
     state.scrollTarget = std::clamp(state.scrollTarget, 0.0f, maxDockScroll);
     state.scroll = std::clamp(motion::smoothScroll(ImGui::GetID("wb.dock_scroll"), state.scrollTarget), 0.0f, maxDockScroll);
@@ -126,6 +132,8 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
 
     dl->PushClipRect(stripR.p0(), stripR.p1(), true);
     const bool dark = (geist::mode() == geist::Mode::Dark);
+    const float thumbSz = dp(42.0f);
+    const float actColW = dp(20.0f);
     static flex::Context cardCtx;
     for (size_t i = 0; i < snap.inputs.size(); ++i) {
         const auto& item = snap.inputs[i];
@@ -138,21 +146,21 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
 
         flex::Layout cardFx(cardCtx);
         auto card = cardFx.row({
-            .padding = flex::Edges::only(6.0f, 6.0f, 4.0f, 6.0f),
-            .gap = 4.0f,
+            .padding = flex::Edges::only(dp(6.0f), dp(6.0f), dp(4.0f), dp(6.0f)),
+            .gap = dp(4.0f),
             .align = flex::Align::Center,
             .width = flex::Fixed(kCardW),
             .height = flex::Fixed(kCardH),
         });
-        const flex::Slot thumbSlot = card.slot(flex::Fixed(42.0f), flex::Fixed(42.0f));
+        const flex::Slot thumbSlot = card.slot(flex::Fixed(thumbSz), flex::Fixed(thumbSz));
         auto actionCol = card.col({
             .justify = flex::Justify::SpaceBetween,
             .align = flex::Align::Center,
-            .width = flex::Fixed(20.0f),
-            .height = flex::Fixed(42.0f),
+            .width = flex::Fixed(actColW),
+            .height = flex::Fixed(thumbSz),
         });
-        const flex::Slot rmSlot = actionCol.slot(flex::Fixed(20.0f), flex::Fixed(20.0f));
-        const flex::Slot dotSlot = actionCol.slot(flex::Fixed(12.0f), flex::Fixed(14.0f));
+        const flex::Slot rmSlot = actionCol.slot(flex::Fixed(actColW), flex::Fixed(actColW));
+        const flex::Slot dotSlot = actionCol.slot(flex::Fixed(dp(12.0f)), flex::Fixed(dp(14.0f)));
         cardFx.solve(cardR);
 
         const flex::Rect thumbR = cardFx.rect(thumbSlot);
@@ -165,6 +173,9 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
         if (item.status_kind == 1) {
             dotCol = t.accent;
             stStr = formatInto(pctTextBuf, "{}%", snap.job.percent);
+        } else if (item.skipped) {
+            dotCol = t.warning;
+            stStr = tr(Key::StatusSkipped);
         } else if (item.status_kind == 2) {
             dotCol = t.accent;
             stStr = tr(Key::DockDone);
@@ -181,6 +192,7 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
         const bool overRm = !modal && !isRunning && inStripClip && ctl::mouseIn(rmR.p0(), rmR.p1());
 
         bool hov = false;
+        bool held = false;
         bool clicked = false;
         bool focused = false;
         bool rmClicked = false;
@@ -192,6 +204,7 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
             ImGui::SetNextItemAllowOverlap();
             clicked = ImGui::InvisibleButton("##film_card", cardR.size());
             hov = inStripClip && ImGui::IsItemHovered() && !overRm;
+            held = ImGui::IsItemActive() && !overRm;
             focused = ImGui::GetIO().NavVisible && ImGui::IsItemFocused();
             ctl::hoverCursor(hov);
             ctl::tooltip(dl, ImGui::GetID("##film_tip"), c0, c1, tipText,
@@ -201,29 +214,37 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
             cardHovId = ctl::detail::salt(ImGui::GetID("##film_card_hov_m"), static_cast<int>(i));
         }
 
-        const float cardHovT = motion::hoverFactor(cardHovId, hov);
-        const ImU32 cardRestBg = (isActive && dark) ? t.container : t.surface;
-        const ImU32 cardHovBg = dark ? t.high : t.container;
-        dl->AddRectFilled(c0, c1, motion::mix(cardRestBg, cardHovBg, cardHovT), geist::radius::MD);
+        const float cardPress = motion::pressScale(
+            ctl::detail::salt(cardHovId, 2), held, motion::PRESS_SCALE);
+        ImVec2 dc0, dc1;
+        ctl::detail::scaled(c0, c1, cardPress, dc0, dc1);
 
-        drawMiniThumb(dl, snapPt(thumbR.p0()), snapPt(thumbR.p1()), ui, geist::radius::SM, i, item.path);
+        const float cardHovT = motion::hoverFactor(cardHovId, hov);
+        const float cardActT = motion::approach(
+            ctl::detail::salt(cardHovId, 3), isActive ? 1.0f : 0.0f, motion::FAST, isActive ? 1.0f : 0.0f);
+        const ImU32 cardRestBg = dark ? motion::mix(t.surface, t.container, cardActT) : t.surface;
+        const ImU32 cardHovBg = dark ? t.high : t.container;
+        dl->AddRectFilled(dc0, dc1, motion::mix(cardRestBg, cardHovBg, cardHovT), rMd);
+
+        drawMiniThumb(dl, snapPt(thumbR.p0()), snapPt(thumbR.p1()), ui, rSm, i, item.path);
 
         const ImVec2 dotC = snapPt(dotR.center());
         if (item.status_kind == 1) {
-            dl->AddCircleFilled(dotC, 6.0f, t.accentSoft, 16);
+            dl->AddCircleFilled(dotC, dp(6.0f), t.accentSoft, 16);
         }
-        dl->AddCircleFilled(dotC, 3.5f, dotCol, 16);
+        dl->AddCircleFilled(dotC, dp(3.5f), dotCol, 16);
 
-        const ImU32 cardBorder = isActive ? t.ink : motion::mix(t.outline, t.outlineStrong, cardHovT);
-        dl->AddRect(c0, c1, cardBorder, geist::radius::MD, 0, hairlinePx());
-        ctl::detail::focusRing(dl, c0, c1, geist::radius::MD, focused);
+        const ImU32 restBorder = motion::mix(t.outline, t.outlineStrong, cardHovT);
+        const ImU32 cardBorder = motion::mix(restBorder, t.ink, cardActT);
+        dl->AddRect(dc0, dc1, cardBorder, rMd, 0, hairlinePx());
+        ctl::detail::focusRing(dl, c0, c1, rMd, focused);
 
         if (!modal) {
             ImGui::PushID(static_cast<int>(i));
             const ImVec2 savedPos = ImGui::GetIO().MousePos;
             if (!inStripClip) ImGui::GetIO().MousePos = ImVec2(-1.0e6f, -1.0e6f);
             rmClicked = ctl::iconAction(dl, ImGui::GetID("##film_rm"), rmR.p0(), rmR.w, "x",
-                                        tr(Key::DockRemoveImage), sansFont, 12.5f, geist::radius::SM, !isRunning, false);
+                                        tr(Key::DockRemoveImage), sansFont, dp(12.5f), rSm, !isRunning, false);
             if (!inStripClip) ImGui::GetIO().MousePos = savedPos;
             ImGui::PopID();
         }
@@ -263,24 +284,24 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
             ctl::detail::scaled(a0, a1, press, qa0, qa1);
             const float liftT = addHeld ? 1.0f : hovT;
             if (!isRunning && liftT > 0.01f) {
-                dl->AddRectFilled(qa0, qa1, withAlpha(dark ? t.high : t.container, liftT), geist::radius::MD);
+                dl->AddRectFilled(qa0, qa1, withAlpha(dark ? t.high : t.container, liftT), rMd);
             }
             const ImU32 dashCol = isRunning ? t.outline : motion::mix(t.outlineStrong, t.ink, liftT * 0.65f);
             const ImU32 iconCol = isRunning ? t.faint : motion::mix(t.mute, t.ink, liftT);
-            drawDashedRoundedRect(dl, qa0, qa1, geist::radius::MD, dashCol, hairlinePx(), 5.0f, 3.0f);
-            drawIcon(dl, "plus", ImVec2((qa0.x + qa1.x) * 0.5f, (qa0.y + qa1.y) * 0.5f), 16.0f, iconCol);
-            ctl::detail::focusRing(dl, a0, a1, geist::radius::MD, addFocused);
+            drawDashedRoundedRect(dl, qa0, qa1, rMd, dashCol, hairlinePx(), dp(5.0f), dp(3.0f));
+            drawIcon(dl, "plus", ImVec2((qa0.x + qa1.x) * 0.5f, (qa0.y + qa1.y) * 0.5f), dp(16.0f), iconCol);
+            ctl::detail::focusRing(dl, a0, a1, rMd, addFocused);
             if (addClicked && !isRunning) {
                 SDL_ShowOpenFileDialog(onFileDialog, dlgFiles, window, nullptr, 0, nullptr, true);
             }
         }
     }
 
-    // Subtle 14px horizontal fade gradients into t.panelBg when filmstrip overflows
+    // Subtle 14dp horizontal fade gradients into t.panelBg when filmstrip overflows
     {
         const ImU32 fadeOpaque = t.panelBg;
         const ImU32 fadeClear = withAlpha(t.panelBg, 0.0f);
-        const float fadeW = std::min(14.0f, stripR.w * 0.25f);
+        const float fadeW = std::min(dp(14.0f), stripR.w * 0.25f);
         if (fadeW > 1.0f) {
             if (state.scroll > 1.0f) {
                 dl->AddRectFilledMultiColor(
