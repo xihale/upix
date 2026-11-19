@@ -403,7 +403,8 @@ export class UpixRuntime {
     const decoded = await decodeInputImage(fileOrBlob, this.wasm, { metadataOnly: false });
     const { width: inW, height: inH, channels: srcChannels, srMarker, format: inputFormat } = decoded;
 
-    if (!force && srMarker) {
+    const sameMarkerModel = !srMarker?.model || !modelName || srMarker.model === modelName;
+    if (!force && srMarker && sameMarkerModel) {
       return {
         skipped: true,
         skipReason: t('runtime.skipSrMarker', {

@@ -31,4 +31,12 @@ auto build_xmp(std::string_view model, int scale, int64_t ts) -> std::string;
 // truncated/foreign-marker edge: scale and ts must parse).
 auto probe(const uint8_t* data, size_t size) -> std::optional<SrMarker>;
 
+// Only skip when the input's SR marker matches the currently selected model
+// (or when either side omits a model name); switching to a different model
+// re-processes without requiring --force.
+inline auto matches_model(const SrMarker& marker, std::string_view target_model) -> bool {
+    if (target_model.empty() || marker.model.empty()) return true;
+    return marker.model == target_model;
+}
+
 }  // namespace upix::sr_marker

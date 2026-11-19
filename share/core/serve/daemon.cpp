@@ -317,13 +317,24 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
     // protocol client (desktop now, whatever next) gets the CLI's idempotent
     // re-run semantics. raw is already in hand — the check costs nothing.
     if (!req.force) {
+        std::string target_model = bounded_string(req.model_name,
+                                                  sizeof(req.model_name));
+        if (target_model.empty()) {
+            std::lock_guard<std::mutex> lk(engine_mutex_);
+            target_model = loaded_model_name_;
+        }
         if (auto marker = sr_marker::probe(raw->data(), raw->size())) {
+            if (sr_marker::matches_model(*marker, target_model)) {
+                LOG_INFO("Daemon",
+                         "Skipped (already super-resolved by this tool): {} "
+                         "[model={} scale={}x ts={}]",
+                         input_path, marker->model, marker->scale, marker->ts);
+                send_serve_skipped(*sock);
+                return;
+            }
             LOG_INFO("Daemon",
-                     "Skipped (already super-resolved by this tool): {} "
-                     "[model={} scale={}x ts={}]",
-                     input_path, marker->model, marker->scale, marker->ts);
-            send_serve_skipped(*sock);
-            return;
+                     "Re-processing with {} (previously super-resolved with {}): {}",
+                     target_model, marker->model, input_path);
         }
     }
     const int exif_orientation =

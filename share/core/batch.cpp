@@ -63,13 +63,18 @@ auto BatchRunner::prepare_task(const std::string& in_path,
     if (!force) {
         if (auto marker = sr_marker::probe(raw.value().data(),
                                            raw.value().size())) {
-            skip_count.fetch_add(1);
+            if (sr_marker::matches_model(*marker, model_name_used)) {
+                skip_count.fetch_add(1);
+                LOG_INFO("Task",
+                         "Skipped (already super-resolved by this tool): {} "
+                         "[model={} scale={}x ts={}]; --force re-processes",
+                         in_path, marker->model, marker->scale, marker->ts);
+                if (callbacks.on_skipped) callbacks.on_skipped(in_path);
+                return {PrepareStatus::Skipped, std::nullopt};
+            }
             LOG_INFO("Task",
-                     "Skipped (already super-resolved by this tool): {} "
-                     "[model={} scale={}x ts={}]; --force re-processes",
-                     in_path, marker->model, marker->scale, marker->ts);
-            if (callbacks.on_skipped) callbacks.on_skipped(in_path);
-            return {PrepareStatus::Skipped, std::nullopt};
+                     "Re-processing with {} (previously super-resolved with {}): {}",
+                     model_name_used, marker->model, in_path);
         }
     }
     auto img_res = Image::load_from_memory(

@@ -343,7 +343,8 @@ export function mountStage({ host, dropTarget, store, actions }) {
 
     // SR marker notice
     const marker = item.marker;
-    const showNotice = !!marker && item.status !== 'done' && item.status !== 'processing';
+    const sameMarkerModel = !marker?.model || !settings.modelName || marker.model === settings.modelName;
+    const showNotice = !!marker && sameMarkerModel && item.status !== 'done' && item.status !== 'processing';
     notice.hidden = !showNotice;
     if (showNotice) {
       const forced = item.force || settings.force;

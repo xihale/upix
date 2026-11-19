@@ -186,6 +186,16 @@ int main() {
         std::println(stderr, "OK png streaming round-trip");
     }
 
+    // Model-aware skip predicate: same model skips, different model re-processes.
+    {
+        sr_marker::SrMarker m{"Real-ESRGANv3-anime-x2", 2, 1724500000};
+        CHECK(sr_marker::matches_model(m, "Real-ESRGANv3-anime-x2"));
+        CHECK(!sr_marker::matches_model(m, "Real-ESRGANv3-anime-x3"));
+        CHECK(sr_marker::matches_model(m, ""));
+        sr_marker::SrMarker empty_model{"", 2, 1724500000};
+        CHECK(sr_marker::matches_model(empty_model, "Real-ESRGANv3-anime-x3"));
+    }
+
     std::println(stderr, "OK sr_marker");
     return 0;
 }

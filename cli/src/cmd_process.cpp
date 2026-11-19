@@ -249,13 +249,21 @@ int cmd_process(const args::Process& a) {
         }
         input_bytes = std::move(raw.value());
         if (!a.force) {
+            const std::string target_model = !model_name.empty()
+                ? model_name
+                : first_model_name(models_dir);
             if (auto marker = upix::sr_marker::probe(input_bytes.data(),
                                                      input_bytes.size())) {
+                if (upix::sr_marker::matches_model(*marker, target_model)) {
+                    LOG_INFO("Engine",
+                             "Skipped (already super-resolved by this tool): {} "
+                             "[model={} scale={}x ts={}]; re-run with --force to process anyway",
+                             input_path, marker->model, marker->scale, marker->ts);
+                    return 0;
+                }
                 LOG_INFO("Engine",
-                         "Skipped (already super-resolved by this tool): {} "
-                         "[model={} scale={}x ts={}]; re-run with --force to process anyway",
-                         input_path, marker->model, marker->scale, marker->ts);
-                return 0;
+                         "Re-processing with {} (previously super-resolved with {}): {}",
+                         target_model, marker->model, input_path);
             }
         }
     }
