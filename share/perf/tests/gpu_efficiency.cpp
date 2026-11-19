@@ -11,8 +11,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
 #include <print>
+#include <stop_token>
 #include <thread>
 #include <vector>
 
@@ -24,14 +27,14 @@ namespace {
 auto percentile(std::vector<double> v, double pct) -> double {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
-    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * (v.size() - 1)));
+    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * static_cast<double>(v.size() - 1)));
     return v[idx];
 }
 
 auto percentile_u(std::vector<unsigned> v, double pct) -> double {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
-    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * (v.size() - 1)));
+    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * static_cast<double>(v.size() - 1)));
     return static_cast<double>(v[idx]);
 }
 
@@ -48,18 +51,20 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
                NvmlProbe& nvml, Workload& wl, Reporter& rep,
                std::string_view device_label) -> PhaseResult {
     PhaseResult r;
-    std::atomic<bool> sampling{true};
     std::vector<Sample>& samples = r.samples;
 
     // Background sampler. Independent of timing so it never perturbs it.
-    std::thread sampler([&] {
+    std::jthread sampler([&](std::stop_token st) {
         using namespace std::chrono;
         auto next = steady_clock::now();
         const auto interval = milliseconds(cfg.sample_ms);
-        while (sampling.load(std::memory_order_relaxed)) {
+        std::mutex m;
+        std::condition_variable_any cv;
+        std::unique_lock lk(m);
+        while (!st.stop_requested()) {
             samples.push_back(nvml.sample());
             next += interval;
-            std::this_thread::sleep_until(next);
+            cv.wait_until(lk, st, next, [] { return false; });
         }
     });
 
@@ -106,7 +111,7 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
     r.wall_ms = phase_timer.elapsed_ms();
     r.iterations = i;
 
-    sampling.store(false, std::memory_order_relaxed);
+    sampler.request_stop();
     sampler.join();
 
     // Emit samples for this phase.
@@ -127,7 +132,7 @@ auto summarize(const PhaseResult& r, std::string_view device_label, Reporter& re
     if (!r.tile_ms.empty()) {
         double sum = 0.0;
         for (double m : r.tile_ms) sum += m;
-        ms_avg = sum / r.tile_ms.size();
+        ms_avg = sum / static_cast<double>(r.tile_ms.size());
         ms_p50 = percentile(r.tile_ms, 50.0);
         ms_p99 = percentile(r.tile_ms, 99.0);
     }
@@ -146,24 +151,24 @@ auto summarize(const PhaseResult& r, std::string_view device_label, Reporter& re
         if (!utils.empty()) {
             double sum = 0.0;
             for (auto u : utils) sum += u;
-            gpu_util_avg = sum / utils.size();
+            gpu_util_avg = sum / static_cast<double>(utils.size());
             gpu_util_p50 = percentile_u(utils, 50.0);
             gpu_util_p99 = percentile_u(utils, 99.0);
             gpu_util_peak = static_cast<double>(*std::max_element(utils.begin(), utils.end()));
             // active_ratio = fraction of samples where util >= 10% (GPU awake).
             int active = 0;
             for (auto u : utils) if (u >= 10) ++active;
-            active_ratio = static_cast<double>(active) / utils.size() * 100.0;
+            active_ratio = static_cast<double>(active) / static_cast<double>(utils.size()) * 100.0;
         }
         if (!mems.empty()) {
             double sum = 0.0;
             for (auto m : mems) sum += m;
-            mem_avg = sum / mems.size();
+            mem_avg = sum / static_cast<double>(mems.size());
         }
         if (!powers.empty()) {
             double sum = 0.0;
             for (auto p : powers) sum += p;
-            power_avg = sum / powers.size();
+            power_avg = sum / static_cast<double>(powers.size());
             power_peak = static_cast<double>(*std::max_element(powers.begin(), powers.end()));
         }
     }
@@ -179,7 +184,9 @@ auto summarize(const PhaseResult& r, std::string_view device_label, Reporter& re
         r.iterations, tiles_per_s, ms_avg, ms_p50, ms_p99,
         gpu_util_avg, gpu_util_p50, gpu_util_p99, gpu_util_peak,
         active_ratio, mem_avg, power_avg, power_peak);
-    rep.emit_summary(std::string_view(buf, n));
+    if (n > 0) {
+        rep.emit_summary(std::string_view(buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1)));
+    }
 
     // Console block.
     std::print("\n┌─ [{}] ─────────────────────────────────\n", std::string(device_label));
@@ -251,7 +258,9 @@ auto GpuEfficiencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
         cfg.model_name.c_str(), cfg.scale,
         cfg.tile_width, cfg.tile_height, cfg.channels, cfg.duration_s, cfg.warmup_s,
         gpu_name.c_str(), mem.first, has_nvml ? "true" : "false");
-    rep.emit_meta(std::string_view(meta, n));
+    if (n > 0) {
+        rep.emit_meta(std::string_view(meta, std::min(static_cast<size_t>(n), sizeof(meta) - 1)));
+    }
 
     std::print("\n═══ GPU Efficiency Test ═══\n");
     std::print("model: {} ({}x), tile {}x{}x{}, warmup {:.1f}s, duration {:.1f}s\n",

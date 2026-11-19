@@ -42,11 +42,14 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <print>
+#include <stop_token>
 #include <thread>
 #include <vector>
 
@@ -58,14 +61,14 @@ namespace {
 auto percentile(std::vector<double> v, double pct) -> double {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
-    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * (v.size() - 1)));
+    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * static_cast<double>(v.size() - 1)));
     return v[idx];
 }
 
 auto percentile_u(std::vector<unsigned> v, double pct) -> double {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
-    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * (v.size() - 1)));
+    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * static_cast<double>(v.size() - 1)));
     return static_cast<double>(v[idx]);
 }
 
@@ -291,8 +294,11 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
 
     const int out_width = width * scale;
     const int out_height = height * scale;
-    const size_t in_total = static_cast<size_t>(width) * height * channels;
-    const size_t out_total = static_cast<size_t>(out_width) * out_height * channels;
+    const size_t in_total =
+        static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels);
+    const size_t out_total =
+        static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+        static_cast<size_t>(channels);
 
     ncnn::VkCompute& cmd = *ctx.cmd;
 
@@ -386,13 +392,13 @@ struct WorkerStats {
 
 // Mode A worker: drives Engine::process() (which internally constructs a fresh
 // VkCompute + Extractor per tile). Identical to GpuConcurrencyTest's worker.
-auto mode_a_worker(Engine& engine, const TestConfig& cfg, Workload& wl,
-                   std::atomic<bool>& stop, WorkerStats& stats) -> void {
+auto mode_a_worker(std::stop_token stop, Engine& engine, const TestConfig& cfg,
+                   Workload& wl, WorkerStats& stats) -> void {
     auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
     std::atomic<bool> cancel{false};
     TimerProbe tile_timer;
     tile_timer.start();
-    while (!stop.load(std::memory_order_relaxed)) {
+    while (!stop.stop_requested()) {
         tile_timer.tic();
         auto res = engine.process(tp.input.get(), tp.output.get(),
                                   cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
@@ -410,12 +416,12 @@ auto mode_a_worker(Engine& engine, const TestConfig& cfg, Workload& wl,
 // Mode B worker: reuses one VkCompute (ctx->cmd) across all tiles, calling
 // cmd.reset() between iterations. Everything else (Net, pipelines, allocators)
 // is also per-thread and reused.
-auto mode_b_worker(ReuseContext& ctx, const TestConfig& cfg, Workload& wl,
-                   std::atomic<bool>& stop, WorkerStats& stats) -> void {
+auto mode_b_worker(std::stop_token stop, ReuseContext& ctx, const TestConfig& cfg,
+                   Workload& wl, WorkerStats& stats) -> void {
     auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
     TimerProbe tile_timer;
     tile_timer.start();
-    while (!stop.load(std::memory_order_relaxed)) {
+    while (!stop.stop_requested()) {
         tile_timer.tic();
         int ret = reuse_forward(ctx, tp.input.get(), tp.output.get(),
                                 cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
@@ -431,15 +437,18 @@ auto mode_b_worker(ReuseContext& ctx, const TestConfig& cfg, Workload& wl,
     }
 }
 
-auto sampler_loop(NvmlProbe& nvml, std::vector<Sample>& out,
-                  std::atomic<bool>& sampling, int sample_ms) -> void {
+auto sampler_loop(std::stop_token st, NvmlProbe& nvml, std::vector<Sample>& out,
+                  int sample_ms) -> void {
     using namespace std::chrono;
     auto next = steady_clock::now();
     const auto interval = milliseconds(sample_ms);
-    while (sampling.load(std::memory_order_relaxed)) {
+    std::mutex m;
+    std::condition_variable_any cv;
+    std::unique_lock lk(m);
+    while (!st.stop_requested()) {
         out.push_back(nvml.sample());
         next += interval;
-        std::this_thread::sleep_until(next);
+        cv.wait_until(lk, st, next, [] { return false; });
     }
 }
 
@@ -467,14 +476,14 @@ auto summarize_phase(const std::vector<WorkerStats>& workers,
     if (wall_ms > 0.0) s.tiles_per_s = s.total_iterations / (wall_ms / 1000.0);
 
     std::vector<double> all_ms;
-    all_ms.reserve(s.total_iterations);
+    all_ms.reserve(static_cast<size_t>(s.total_iterations));
     for (const auto& w : workers) {
         for (double m : w.tile_ms) all_ms.push_back(m);
     }
     if (!all_ms.empty()) {
         double sum = 0.0;
         for (double m : all_ms) sum += m;
-        s.ms_avg = sum / all_ms.size();
+        s.ms_avg = sum / static_cast<double>(all_ms.size());
         s.ms_p50 = percentile(all_ms, 50.0);
         s.ms_p99 = percentile(all_ms, 99.0);
     }
@@ -487,7 +496,7 @@ auto summarize_phase(const std::vector<WorkerStats>& workers,
         if (!utils.empty()) {
             double sum = 0.0;
             for (auto u : utils) sum += u;
-            s.gpu_util_avg = sum / utils.size();
+            s.gpu_util_avg = sum / static_cast<double>(utils.size());
             s.gpu_util_p50 = percentile_u(utils, 50.0);
             s.gpu_util_peak = static_cast<double>(*std::max_element(utils.begin(), utils.end()));
         }
@@ -500,13 +509,15 @@ auto summarize_phase(const std::vector<WorkerStats>& workers,
         if (!workers[i].tile_ms.empty()) {
             double ss = 0.0;
             for (double m : workers[i].tile_ms) ss += m;
-            t_avg = ss / workers[i].tile_ms.size();
+            t_avg = ss / static_cast<double>(workers[i].tile_ms.size());
         }
         char tb[64];
         int tn = std::snprintf(tb, sizeof(tb),
                                "{\"iters\":%d,\"ms_avg\":%.3f}",
                                workers[i].iterations, t_avg);
-        per_thread.append(tb, tn);
+        if (tn > 0) {
+            per_thread.append(tb, std::min(static_cast<size_t>(tn), sizeof(tb) - 1));
+        }
     }
 
     char buf[640];
@@ -519,7 +530,9 @@ auto summarize_phase(const std::vector<WorkerStats>& workers,
         s.ms_avg, s.ms_p50, s.ms_p99,
         s.gpu_util_avg, s.gpu_util_p50, s.gpu_util_peak,
         wall_ms, per_thread.c_str());
-    rep.emit_summary(std::string_view(buf, n));
+    if (n > 0) {
+        rep.emit_summary(std::string_view(buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1)));
+    }
     return s;
 }
 
@@ -530,31 +543,31 @@ template <typename WorkerFn>
 auto run_phase(const TestConfig& cfg, int concurrency, Reporter& rep,
                NvmlProbe& nvml, bool has_nvml, WorkerFn&& worker_fn,
                std::string_view mode_tag) -> PhaseSummary {
-    std::vector<WorkerStats> workers(concurrency);
+    std::vector<WorkerStats> workers(static_cast<size_t>(concurrency));
     std::vector<Sample> samples;
-    std::atomic<bool> sampling{true};
-    std::atomic<bool> stop{false};
 
-    std::thread sampler;
+    std::jthread sampler;
     if (has_nvml) {
-        sampler = std::thread(sampler_loop, std::ref(nvml), std::ref(samples),
-                              std::ref(sampling), cfg.sample_ms);
+        sampler = std::jthread(sampler_loop, std::ref(nvml), std::ref(samples),
+                               cfg.sample_ms);
     }
 
-    std::vector<std::thread> threads;
-    threads.reserve(concurrency);
+    std::vector<std::jthread> threads;
+    threads.reserve(static_cast<size_t>(concurrency));
     for (int i = 0; i < concurrency; ++i) {
-        threads.emplace_back(worker_fn, i, std::ref(stop), std::ref(workers[i]));
+        threads.emplace_back(worker_fn, i, std::ref(workers[static_cast<size_t>(i)]));
     }
 
     Timer phase_timer;
     std::this_thread::sleep_for(std::chrono::duration<double>(cfg.duration_s));
-    stop.store(true, std::memory_order_relaxed);
+    for (auto& t : threads) t.request_stop();
     for (auto& t : threads) t.join();
     double wall_ms = phase_timer.elapsed_ms();
 
-    sampling.store(false, std::memory_order_relaxed);
-    if (sampler.joinable()) sampler.join();
+    if (sampler.joinable()) {
+        sampler.request_stop();
+        sampler.join();
+    }
 
     int global_i = 0;
     for (const auto& w : workers) {
@@ -601,7 +614,7 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
 
     // ---- Build N engines for Mode A (identical to GpuConcurrencyTest). ----
     std::vector<std::unique_ptr<Engine>> engines;
-    engines.reserve(concurrency);
+    engines.reserve(static_cast<size_t>(concurrency));
     for (int i = 0; i < concurrency; ++i) {
         auto e = create_ncnn_engine();
         auto init_res = e->initialize(DeviceType::GPU_VULKAN);
@@ -623,7 +636,7 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
 
     // ---- Build N ReuseContexts for Mode B (own ncnn::Net per thread). ----
     std::vector<std::unique_ptr<ReuseContext>> contexts;
-    contexts.reserve(concurrency);
+    contexts.reserve(static_cast<size_t>(concurrency));
     for (int i = 0; i < concurrency; ++i) {
         auto ctx = build_reuse_context(cfg);
         if (!ctx) {
@@ -653,7 +666,9 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
         cfg.tile_width, cfg.tile_height, cfg.channels, concurrency,
         cfg.duration_s, cfg.warmup_s, gpu_name.c_str(), mem.first,
         has_nvml ? "true" : "false");
-    rep.emit_meta(std::string_view(meta, n));
+    if (n > 0) {
+        rep.emit_meta(std::string_view(meta, std::min(static_cast<size_t>(n), sizeof(meta) - 1)));
+    }
 
     std::print("\n═══ GPU VkCompute Reuse A/B Test ═══\n");
     std::print("model: {} ({}x), tile {}x{}x{}, concurrency {}\n",
@@ -669,8 +684,8 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     std::print("\n── correctness gate ──\n");
     {
         auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
-        const size_t out_w = static_cast<size_t>(cfg.tile_width) * cfg.scale;
-        const size_t out_h = static_cast<size_t>(cfg.tile_height) * cfg.scale;
+        const size_t out_w = static_cast<size_t>(cfg.tile_width) * static_cast<size_t>(cfg.scale);
+        const size_t out_h = static_cast<size_t>(cfg.tile_height) * static_cast<size_t>(cfg.scale);
         const size_t out_elems = out_w * out_h * static_cast<size_t>(cfg.channels);
         std::vector<float> out_a(tp.output.get(), tp.output.get() + out_elems);
         std::vector<float> out_b(out_elems);
@@ -715,7 +730,9 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
             "\"event\":\"correctness\",\"mode_a_vs_b_max_abs\":%.3e,\"mode_a_vs_b_mean_abs\":%.3e,"
             "\"mode_b_b_max_abs\":%.3e,\"mode_b_b_mean_abs\":%.3e,\"elements\":%zu",
             d_ab.max_abs, d_ab.mean_abs, d_bb.max_abs, d_bb.mean_abs, nelems);
-        rep.emit_summary(std::string_view(cbuf, cn));
+        if (cn > 0) {
+            rep.emit_summary(std::string_view(cbuf, std::min(static_cast<size_t>(cn), sizeof(cbuf) - 1)));
+        }
 
         std::print("  Mode A vs Mode B : max_abs {:.3e} | mean_abs {:.3e}  ({} elements)\n",
                    d_ab.max_abs, d_ab.mean_abs, nelems);
@@ -764,8 +781,8 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     // ================ PHASE A: baseline (fresh VkCompute per tile) ================
     std::print("\n── phase A: baseline (fresh VkCompute per tile) ──\n");
     PhaseSummary sa = run_phase(cfg, concurrency, rep, nvml, has_nvml,
-        [&](int idx, std::atomic<bool>& stop, WorkerStats& st) {
-            mode_a_worker(*engines[idx], cfg, wl, stop, st);
+        [&](std::stop_token stop, int idx, WorkerStats& st) {
+            mode_a_worker(stop, *engines[static_cast<size_t>(idx)], cfg, wl, st);
         }, "A_baseline");
     std::print("  tiles/sec : {:.2f}\n", sa.tiles_per_s);
     std::print("  latency   : avg {:.3f} ms | p50 {:.3f} ms | p99 {:.3f} ms\n",
@@ -778,8 +795,8 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     // ================ PHASE B: reuse (one VkCompute per thread, reset() between) ================
     std::print("\n── phase B: VkCompute reuse (cmd.reset() per tile) ──\n");
     PhaseSummary sb = run_phase(cfg, concurrency, rep, nvml, has_nvml,
-        [&](int idx, std::atomic<bool>& stop, WorkerStats& st) {
-            mode_b_worker(*contexts[idx], cfg, wl, stop, st);
+        [&](std::stop_token stop, int idx, WorkerStats& st) {
+            mode_b_worker(stop, *contexts[static_cast<size_t>(idx)], cfg, wl, st);
         }, "B_reuse");
     std::print("  tiles/sec : {:.2f}\n", sb.tiles_per_s);
     std::print("  latency   : avg {:.3f} ms | p50 {:.3f} ms | p99 {:.3f} ms\n",
@@ -809,7 +826,9 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
         "\"event\":\"verdict\",\"a_tiles_per_s\":%.4f,\"b_tiles_per_s\":%.4f,"
         "\"delta_pct\":%.4f,\"a_ms_avg\":%.3f,\"b_ms_avg\":%.3f,\"lat_delta_pct\":%.4f",
         sa.tiles_per_s, sb.tiles_per_s, pct, sa.ms_avg, sb.ms_avg, dlat_pct);
-    rep.emit_summary(std::string_view(vbuf, vn));
+    if (vn > 0) {
+        rep.emit_summary(std::string_view(vbuf, std::min(static_cast<size_t>(vn), sizeof(vbuf) - 1)));
+    }
 
     if (pct > 1.0) {
         std::print("  >> reuse HELPED: {:.1f}% faster. VkCompute reconstruction was a real cost. <<\n", pct);

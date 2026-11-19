@@ -6,8 +6,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <format>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -83,7 +83,7 @@ auto run_gpu_pipeline(
     std::atomic<size_t> active_engines{engines.size()};
 
     std::atomic<size_t> next_prepare{0};
-    std::vector<std::thread> prepare_threads;
+    std::vector<std::jthread> prepare_threads;
     prepare_threads.reserve(kPrepareWorkers);
     for (size_t i = 0; i < kPrepareWorkers; ++i) {
         prepare_threads.emplace_back([&]() {
@@ -129,7 +129,7 @@ auto run_gpu_pipeline(
         });
     }
 
-    std::vector<std::thread> engine_threads;
+    std::vector<std::jthread> engine_threads;
     engine_threads.reserve(engines.size());
     for (Engine* engine_ptr : engines) {
         engine_threads.emplace_back([&, engine_ptr]() {
@@ -198,7 +198,7 @@ auto run_gpu_pipeline(
         });
     }
 
-    std::vector<std::thread> save_threads;
+    std::vector<std::jthread> save_threads;
     save_threads.reserve(kSaveWorkers);
     for (size_t i = 0; i < kSaveWorkers; ++i) {
         save_threads.emplace_back([&]() {
@@ -330,17 +330,32 @@ auto run_gpu_multi_engine_batch(
         engines.reserve(count);
         engines.push_back(std::move(first.engine));
         if (count > 1) {
-            std::vector<std::future<EngineInitResult>> init_futures;
-            init_futures.reserve(count - 1);
-            for (size_t i = 1; i < count; ++i) {
-                init_futures.emplace_back(std::async(std::launch::async,
-                                                     [&, i]() { return init_engine(i); }));
+            std::vector<EngineInitResult> init_results(count - 1);
+            std::exception_ptr first_exc;
+            std::mutex exc_mutex;
+            {
+                std::vector<std::jthread> init_threads;
+                init_threads.reserve(count - 1);
+                for (size_t i = 1; i < count; ++i) {
+                    init_threads.emplace_back([&, i]() {
+                        try {
+                            init_results[i - 1] = init_engine(i);
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lock(exc_mutex);
+                            if (!first_exc) {
+                                first_exc = std::current_exception();
+                            }
+                        }
+                    });
+                }
+            }
+            if (first_exc) {
+                std::rethrow_exception(first_exc);
             }
             // Degrade to the engines that did come up instead of
             // failing the whole run: VRAM exhaustion on init of the
             // Nth engine leaves 1..N-1 perfectly usable.
-            for (auto& init_future : init_futures) {
-                auto init_result = init_future.get();
+            for (auto& init_result : init_results) {
                 if (!init_result.engine) {
                     LOG_WARNING("Engine", "{}, continuing with {} workers",
                                 init_result.error, engines.size());

@@ -104,7 +104,7 @@ auto append_png_u32(std::vector<uint8_t>& out, uint32_t value) -> void {
 constexpr auto put_be_u32(std::array<uint8_t, 13>& out, size_t offset,
                           uint32_t value) -> void {
     for (const int i : std::views::iota(0, 4)) {
-        out[offset + i] = static_cast<uint8_t>(value >> (24 - 8 * i));
+        out[offset + static_cast<size_t>(i)] = static_cast<uint8_t>(value >> (24 - 8 * i));
     }
 }
 
@@ -169,7 +169,9 @@ auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int leve
             uint8_t* dst = filtered.get() + static_cast<size_t>(y) * (stride + 1);
             dst[0] = 3;  // PNG filter type Average (0=none 1=sub 2=up 3=avg 4=paeth)
             for (size_t x = 0; x < stride; ++x) {
-                const int left = x >= static_cast<size_t>(channels) ? row[x - channels] : 0;
+                const int left = x >= static_cast<size_t>(channels)
+                                     ? row[x - static_cast<size_t>(channels)]
+                                     : 0;
                 const int up = prev != nullptr ? prev[x] : 0;
                 dst[1 + x] = static_cast<uint8_t>(row[x] - ((left + up) >> 1));
             }
@@ -180,17 +182,14 @@ auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int leve
         const size_t parallel_threshold = 16u << 20;  // filter cost ~bandwidth-bound
         if (hw > 1 && filtered_bytes >= parallel_threshold) {
             const int threads = static_cast<int>(std::min<size_t>(hw, 8u));
-            std::vector<std::thread> pool;
-            pool.reserve(threads - 1);
+            std::vector<std::jthread> pool;
+            pool.reserve(static_cast<size_t>(threads - 1));
             for (int t = 1; t < threads; ++t) {
                 const int y_begin = static_cast<int>(1LL * height * t / threads);
                 const int y_end = static_cast<int>(1LL * height * (t + 1) / threads);
                 pool.emplace_back(filter_rows, y_begin, y_end);
             }
             filter_rows(0, static_cast<int>(1LL * height / threads));
-            for (auto& th : pool) {
-                th.join();
-            }
         } else {
             filter_rows(0, height);
         }
@@ -244,7 +243,7 @@ auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int leve
 
 auto png_write_to_stream(png_structp png, png_bytep data, png_size_t length) -> void {
     auto* file = static_cast<std::ofstream*>(png_get_io_ptr(png));
-    file->write(reinterpret_cast<const char*>(data), length);
+    file->write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(length));
     if (!*file) {
         png_error(png, "PNG write failed");
     }
@@ -377,7 +376,8 @@ auto save_png_streaming(const Image& image, const std::filesystem::path& path, i
         }
         png_write_info(png, info);
 
-        const size_t stride = static_cast<size_t>(image.width()) * channels;
+        const size_t stride =
+            static_cast<size_t>(image.width()) * static_cast<size_t>(channels);
         std::ranges::transform(std::views::iota(0, image.height()), rows.begin(),
             [&](int y) {
                 return const_cast<png_bytep>(image.data() +
@@ -449,17 +449,17 @@ auto load_png(const std::vector<uint8_t>& buffer) -> expected<Image, ImageError>
     PngReadContext ctx{buffer.data(), buffer.size(), 0};
     png_set_read_fn(png, &ctx,
                     [](png_structp png_ptr, png_bytep outBytes, png_size_t byteCountToRead) {
-                        PngReadContext* ctx = static_cast<PngReadContext*>(png_get_io_ptr(png_ptr));
-                        if (ctx->offset + byteCountToRead > ctx->size) {
+                        auto* rctx = static_cast<PngReadContext*>(png_get_io_ptr(png_ptr));
+                        if (rctx->offset + byteCountToRead > rctx->size) {
                             png_error(png_ptr, "Read beyond buffer");
                         }
-                        std::memcpy(outBytes, ctx->data + ctx->offset, byteCountToRead);
-                        ctx->offset += byteCountToRead;
+                        std::memcpy(outBytes, rctx->data + rctx->offset, byteCountToRead);
+                        rctx->offset += byteCountToRead;
                     });
     
     png_read_info(png, info);
-    const int width = png_get_image_width(png, info);
-    const int height = png_get_image_height(png, info);
+    const int width = static_cast<int>(png_get_image_width(png, info));
+    const int height = static_cast<int>(png_get_image_height(png, info));
     const png_byte color_type = png_get_color_type(png, info);
     const png_byte bit_depth = png_get_bit_depth(png, info);
 
@@ -535,10 +535,10 @@ auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp
     // error must come back as ImageError, not kill the process.
     cinfo.err = &hook.pub;
     jpeg_std_error(&hook.pub);
-    hook.pub.error_exit = [](j_common_ptr cinfo) {
-        auto* self = reinterpret_cast<JpegErrorHook*>(cinfo->err);
+    hook.pub.error_exit = [](j_common_ptr jerr_info) {
+        auto* self = reinterpret_cast<JpegErrorHook*>(jerr_info->err);
         char buf[JMSG_LENGTH_MAX] = {};
-        (*cinfo->err->format_message)(cinfo, buf);
+        (*jerr_info->err->format_message)(jerr_info, buf);
         self->message = buf;
         throw std::runtime_error(buf);
     };
@@ -546,8 +546,8 @@ auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp
     CompressGuard guard{&cinfo};
     jpeg_mem_dest(&cinfo, &out_buffer, &out_size);
 
-    cinfo.image_width = width;
-    cinfo.image_height = height;
+    cinfo.image_width = static_cast<JDIMENSION>(width);
+    cinfo.image_height = static_cast<JDIMENSION>(height);
     cinfo.input_components = channels;
     cinfo.in_color_space = channels == 1 ? JCS_GRAYSCALE : JCS_RGB;
 
@@ -584,11 +584,12 @@ auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp
                           static_cast<unsigned int>(app1.size()));
     }
 
-    std::vector<JSAMPROW> row_pointers(height);
-    const size_t row_stride = static_cast<size_t>(width) * channels;
+    std::vector<JSAMPROW> row_pointers(static_cast<size_t>(height));
+    const size_t row_stride = static_cast<size_t>(width) * static_cast<size_t>(channels);
     const uint8_t* data = image.data();
     for (const int y : std::views::iota(0, height)) {
-        row_pointers[y] = const_cast<JSAMPROW>(&data[static_cast<size_t>(y) * row_stride]);
+        row_pointers[static_cast<size_t>(y)] =
+            const_cast<JSAMPROW>(&data[static_cast<size_t>(y) * row_stride]);
     }
 
     try {
@@ -649,10 +650,10 @@ auto load_jpeg(const std::vector<uint8_t>& buffer, int max_dim) -> expected<Imag
 
     cinfo.err = &hook.pub;
     jpeg_std_error(&hook.pub);
-    hook.pub.error_exit = [](j_common_ptr cinfo) {
-        auto* self = reinterpret_cast<JpegErrorHook*>(cinfo->err);
+    hook.pub.error_exit = [](j_common_ptr jerr_info) {
+        auto* self = reinterpret_cast<JpegErrorHook*>(jerr_info->err);
         char buf[JMSG_LENGTH_MAX] = {};
-        (*cinfo->err->format_message)(cinfo, buf);
+        (*jerr_info->err->format_message)(jerr_info, buf);
         self->message = buf;
         throw std::runtime_error(buf);
     };
@@ -673,16 +674,16 @@ auto load_jpeg(const std::vector<uint8_t>& buffer, int max_dim) -> expected<Imag
         // the SCALED dimensions, so the Image never allocates the full
         // frame. scale_num/scale_denom is the documented libjpeg knob;
         // the default 1/1 means "full size".
-        const int denom = jpeg_scale_denom(cinfo.image_width,
-                                           cinfo.image_height, max_dim);
+        const int denom = jpeg_scale_denom(static_cast<int>(cinfo.image_width),
+                                           static_cast<int>(cinfo.image_height), max_dim);
         if (denom > 1) {
             cinfo.scale_num = 1;
             cinfo.scale_denom = static_cast<unsigned int>(denom);
         }
         jpeg_start_decompress(&cinfo);
 
-        int width = cinfo.output_width;
-        int height = cinfo.output_height;
+        int width = static_cast<int>(cinfo.output_width);
+        int height = static_cast<int>(cinfo.output_height);
         int channels = cinfo.output_components;
 
         Image img(width, height, channels);
@@ -691,9 +692,10 @@ auto load_jpeg(const std::vector<uint8_t>& buffer, int max_dim) -> expected<Imag
             // jpeg_read_scanlines increments output_scanline, so capture the
             // row index before the call and decode straight into the image
             // buffer — no per-row temporary.
-            const int row_index = cinfo.output_scanline;
+            const JDIMENSION row_index = cinfo.output_scanline;
             JSAMPROW row = img.data() +
-                           static_cast<size_t>(row_index) * width * channels;
+                           static_cast<size_t>(row_index) * static_cast<size_t>(width) *
+                               static_cast<size_t>(channels);
             JSAMPARRAY scanlines = &row;
             jpeg_read_scanlines(&cinfo, scanlines, 1);
         }
@@ -799,7 +801,7 @@ auto load_webp(const std::vector<uint8_t>& buffer) -> expected<Image, ImageError
     cfg.output.is_external_memory = 1;
     cfg.output.u.RGBA.rgba = img.data();
     cfg.output.u.RGBA.stride = width * 3;
-    cfg.output.u.RGBA.size = static_cast<size_t>(width) * height * 3;
+    cfg.output.u.RGBA.size = static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
 
     if (WebPDecode(buffer.data(), buffer.size(), &cfg) != VP8_STATUS_OK) {
         return std::unexpected(ImageError{7, "WebP decode failed"});

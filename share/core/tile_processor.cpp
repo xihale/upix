@@ -6,14 +6,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <exception>
 #include <format>
 #include <functional>
-#include <future>
 #include <optional>
 #include <cstring>
 #include <deque>
 #include <mutex>
 #include <condition_variable>
+#include <stop_token>
 #include <thread>
 
 namespace upix {
@@ -105,7 +106,7 @@ struct CompletedBatch {
 //   true  — three stages: dedicated load thread feeding a bounded ready queue
 //           (capacity 2), main-thread engine processing, blend thread
 //           (float path).
-//   false — two stages: one-ahead batch prefetch via std::async on the main
+//   false — two stages: one-ahead batch prefetch via std::jthread on the main
 //           thread, blend thread (u8 path).
 // `model_channels` is the channel count the engine and the blend work in — the
 // model's own count, which is 3 when an RGBA image was split for an RGB model.
@@ -164,8 +165,13 @@ auto run_tiled_cpu_pipeline(
     };
     std::vector<BandSlot> band_slots(band_ring_slots);
     for (auto& slot : band_slots) {
-        slot.acc.assign(static_cast<size_t>(band_rows) * output_width * model_channels, 0.0f);
-        slot.weight.assign(static_cast<size_t>(band_rows) * output_width, 0.0f);
+        slot.acc.assign(
+            static_cast<size_t>(band_rows) * static_cast<size_t>(output_width) *
+                static_cast<size_t>(model_channels),
+            0.0f);
+        slot.weight.assign(
+            static_cast<size_t>(band_rows) * static_cast<size_t>(output_width),
+            0.0f);
     }
     int next_band_to_flush = 0;
 
@@ -229,7 +235,9 @@ auto run_tiled_cpu_pipeline(
 
             int tile_out_w = static_cast<int>(regions[j].width) * scale_factor;
             int tile_out_h = static_cast<int>(regions[j].height) * scale_factor;
-            batch.output_buffers.emplace_back(static_cast<size_t>(tile_out_w) * tile_out_h * model_channels);
+            batch.output_buffers.emplace_back(
+                static_cast<size_t>(tile_out_w) * static_cast<size_t>(tile_out_h) *
+                static_cast<size_t>(model_channels));
             batch.batch_outputs.push_back(batch.output_buffers.back().data());
         }
 
@@ -245,7 +253,6 @@ auto run_tiled_cpu_pipeline(
     std::mutex completed_mutex;
     std::condition_variable_any completed_cv;
     bool process_done = false;
-    std::atomic<bool> blend_stop{false};
     std::string process_error;
     std::string blend_error;
     // Recovery markers from the engine error that set process_error (same
@@ -254,38 +261,20 @@ auto run_tiled_cpu_pipeline(
     bool process_transient_gpu = false;
     bool process_submit_stalled = false;
 
-    // NDK libc++ ships without std::jthread/std::stop_token, so the stage
-    // threads poll a stop flag instead. This shell keeps the jthread contract
-    // that matters here: if the main thread throws between spawn and the
-    // explicit joins below, the destructor signals stop and joins instead of
-    // leaving an unjoined thread to std::terminate during unwind.
-    struct StageThread {
-        std::thread thread{};
-        std::function<void()> request_stop{};
-        ~StageThread() {
-            if (thread.joinable()) {
-                request_stop();
-                thread.join();
-            }
-        }
-    };
-
     // --- Blend stage (blend/save thread) ---
+    // Structured std::jthread stage: if the main thread throws between spawn
+    // and the explicit join below, ~jthread() requests stop (waking
+    // condition_variable_any) and joins instead of terminating during unwind.
     // The lambda catch-and-records so a throwing stage degrades to a reported
     // error rather than a crash.
-    StageThread blend_stage{.request_stop = [&] {
-        blend_stop.store(true, std::memory_order_relaxed);
-        completed_cv.notify_all();
-    }};
-    blend_stage.thread = std::thread([&] {
+    std::jthread blend_stage([&](std::stop_token stop_tok) {
         try {
             while (true) {
                 CompletedBatch completed_batch;
                 {
                     std::unique_lock<std::mutex> lock(completed_mutex);
-                    completed_cv.wait(lock, [&]() {
-                        return !completed_queue.empty() || process_done ||
-                               blend_stop.load(std::memory_order_relaxed);
+                    completed_cv.wait(lock, stop_tok, [&]() {
+                        return !completed_queue.empty() || process_done;
                     });
                     if (completed_queue.empty()) {
                         // Queue drained and producer done, or stop requested
@@ -387,21 +376,16 @@ auto run_tiled_cpu_pipeline(
         std::mutex ready_mutex;
         std::condition_variable_any ready_cv;
         bool load_done = false;
-        std::atomic<bool> load_stop{false};
         std::string load_error;
 
         // --- Stage 1: Load thread (tile extraction) ---
-        // Stop-flag-aware wait: an exception on the main thread no longer
-        // strands this thread during unwind (StageThread's destructor sets the
-        // flag and joins, and the flag wakes the bounded-queue wait).
-        StageThread load_stage{.request_stop = [&] {
-            load_stop.store(true, std::memory_order_relaxed);
-            ready_cv.notify_all();
-        }};
-        load_stage.thread = std::thread([&] {
+        // Stop-token-aware wait: an exception on the main thread no longer
+        // strands this thread during unwind (~jthread() requests stop and
+        // joins, and condition_variable_any wakes the bounded-queue wait).
+        std::jthread load_stage([&](std::stop_token stop_tok) {
             size_t next_idx = 0;
             try {
-                while (!cancel_flag && !load_stop.load(std::memory_order_relaxed)) {
+                while (!cancel_flag && !stop_tok.stop_requested()) {
                     auto batch = build_batch(next_idx);
                     if (!batch.has_value()) {
                         break;
@@ -410,11 +394,10 @@ auto run_tiled_cpu_pipeline(
 
                     {
                         std::unique_lock<std::mutex> lock(ready_mutex);
-                        ready_cv.wait(lock, [&]() {
-                            return ready_queue.size() < kReadyQueueCapacity || cancel_flag ||
-                                   load_stop.load(std::memory_order_relaxed);
+                        ready_cv.wait(lock, stop_tok, [&]() {
+                            return ready_queue.size() < kReadyQueueCapacity || cancel_flag;
                         });
-                        if (cancel_flag || load_stop.load(std::memory_order_relaxed)) break;
+                        if (cancel_flag || stop_tok.stop_requested()) break;
                         ready_queue.emplace_back(std::move(batch));
                     }
                     ready_cv.notify_one();
@@ -439,9 +422,9 @@ auto run_tiled_cpu_pipeline(
             {
                 std::unique_lock<std::mutex> lock(ready_mutex);
                 ready_cv.wait(lock, [&]() {
-                    return !ready_queue.empty() || load_done;
+                    return !ready_queue.empty() || load_done || cancel_flag;
                 });
-                if (ready_queue.empty() && load_done) {
+                if (cancel_flag || (ready_queue.empty() && load_done)) {
                     break;
                 }
                 if (!ready_queue.empty()) {
@@ -481,11 +464,11 @@ auto run_tiled_cpu_pipeline(
                 std::unique_lock<std::mutex> lock(completed_mutex);
                 completed_cv.wait(lock, [&]() {
                     return completed_queue.size() < kMaxQueuedBatches ||
-                           blend_stop.load(std::memory_order_relaxed) || cancel_flag ||
+                           blend_stage.get_stop_token().stop_requested() || cancel_flag ||
                            !blend_error.empty();
                 });
                 const bool can_push = completed_queue.size() < kMaxQueuedBatches &&
-                                      !blend_stop.load(std::memory_order_relaxed) &&
+                                      !blend_stage.get_stop_token().stop_requested() &&
                                       !cancel_flag && blend_error.empty();
                 if (!can_push) {
                     // Blend stage stopped or the run is being cancelled: drop
@@ -498,13 +481,15 @@ auto run_tiled_cpu_pipeline(
             completed_cv.notify_one();
         }
 
-        // Shutdown pipeline
+        // Shutdown pipeline: wake load_stage first if it is sleeping on a
+        // full ready_queue (e.g. cancelled mid-run before draining).
         {
             std::lock_guard<std::mutex> lock(completed_mutex);
             process_done = true;
         }
         completed_cv.notify_all();
-        load_stage.thread.join();
+        load_stage.request_stop();
+        load_stage.join();
         {
             std::lock_guard<std::mutex> lock(ready_mutex);
             if (!load_error.empty() && process_error.empty()) {
@@ -513,13 +498,23 @@ auto run_tiled_cpu_pipeline(
         }
     } else {
         // --- Two-stage pipeline: one-ahead batch prefetch | blend ---
+        struct BatchPrefetch {
+            std::optional<BatchWork> result;
+            std::exception_ptr exc;
+            std::jthread thread;
+        };
+
         auto current_batch = build_batch(0);
         while (current_batch.has_value() && !cancel_flag) {
-            std::future<std::optional<BatchWork>> next_batch_future;
+            BatchPrefetch next_batch;
             if (current_batch->end < regions.size()) {
                 size_t next_start = current_batch->end;
-                next_batch_future = std::async(std::launch::async, [&, next_start]() {
-                    return build_batch(next_start);
+                next_batch.thread = std::jthread([&, next_start]() {
+                    try {
+                        next_batch.result = build_batch(next_start);
+                    } catch (...) {
+                        next_batch.exc = std::current_exception();
+                    }
                 });
             }
 
@@ -548,11 +543,11 @@ auto run_tiled_cpu_pipeline(
                 std::unique_lock<std::mutex> lock(completed_mutex);
                 completed_cv.wait(lock, [&]() {
                     return completed_queue.size() < kMaxQueuedBatches ||
-                           blend_stop.load(std::memory_order_relaxed) || cancel_flag ||
+                           blend_stage.get_stop_token().stop_requested() || cancel_flag ||
                            !blend_error.empty();
                 });
                 const bool can_push = completed_queue.size() < kMaxQueuedBatches &&
-                                      !blend_stop.load(std::memory_order_relaxed) &&
+                                      !blend_stage.get_stop_token().stop_requested() &&
                                       !cancel_flag && blend_error.empty();
                 if (!can_push) {
                     lock.unlock();
@@ -562,8 +557,12 @@ auto run_tiled_cpu_pipeline(
             }
             completed_cv.notify_one();
 
-            if (next_batch_future.valid()) {
-                current_batch = next_batch_future.get();
+            if (next_batch.thread.joinable()) {
+                next_batch.thread.join();
+                if (next_batch.exc) {
+                    std::rethrow_exception(next_batch.exc);
+                }
+                current_batch = std::move(next_batch.result);
             } else {
                 current_batch = std::nullopt;
             }
@@ -576,7 +575,7 @@ auto run_tiled_cpu_pipeline(
         completed_cv.notify_all();
     }
 
-    blend_stage.thread.join();
+    blend_stage.join();
     {
         std::lock_guard<std::mutex> lock(completed_mutex);
         if (!blend_error.empty() && process_error.empty()) {
@@ -767,7 +766,7 @@ public:
             const size_t threads = std::min({hw, size_t{8}, static_cast<size_t>(rows)});
             const uint32_t rows_per_thread =
                 static_cast<uint32_t>((static_cast<size_t>(rows) + threads - 1) / threads);
-            std::vector<std::thread> workers;
+            std::vector<std::jthread> workers;
             workers.reserve(threads - 1);
             uint32_t y0 = 0;
             for (size_t i = 0; i < threads && y0 < rows; ++i) {
@@ -778,9 +777,6 @@ public:
                     process_rows(y0, count);
                 }
                 y0 += count;
-            }
-            for (auto& w : workers) {
-                w.join();
             }
         } else {
             process_rows(0, rows);
@@ -902,14 +898,20 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
     // per band would only add a staging + float conversion pass per band.
     std::vector<uint8_t> alpha_output;
     if (alpha_split) {
-        std::vector<uint8_t> alpha_input(static_cast<size_t>(input_width) * input_height);
+        std::vector<uint8_t> alpha_input(
+            static_cast<size_t>(input_width) * static_cast<size_t>(input_height));
         for (size_t i = 0; i < alpha_input.size(); ++i) {
             alpha_input[i] = static_cast<uint8_t>(std::lround(std::clamp(
                 input_data[i * static_cast<size_t>(channels) + 3], 0.0f, 1.0f) * 255.0f));
         }
-        alpha_output.resize(static_cast<size_t>(output_width) * output_height);
-        bicubic_scale_u8(alpha_input.data(), input_width, input_height,
-                         alpha_output.data(), output_width, output_height);
+        alpha_output.resize(
+            static_cast<size_t>(output_width) * static_cast<size_t>(output_height));
+        bicubic_scale_u8(alpha_input.data(),
+                         static_cast<uint32_t>(input_width),
+                         static_cast<uint32_t>(input_height),
+                         alpha_output.data(),
+                         static_cast<uint32_t>(output_width),
+                         static_cast<uint32_t>(output_height));
         LOG_INFO("TileProcessor", "Alpha channel bypassed neural network (bicubic)");
     }
 
@@ -931,7 +933,7 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
                 const size_t band_row = static_cast<size_t>(y) * band_width;
                 const size_t out_row = static_cast<size_t>(row0 + y) * band_width;
                 for (int x = 0; x < output_width; ++x) {
-                    const float w = band_weight[band_row + x];
+                    const float w = band_weight[band_row + static_cast<size_t>(x)];
                     const size_t src_base = (band_row + static_cast<size_t>(x)) *
                                             static_cast<size_t>(model_channels);
                     const size_t dst_base = (out_row + static_cast<size_t>(x)) *
@@ -1188,7 +1190,8 @@ auto TileProcessor::process_image_u8(
             // rows go straight to the consumer.
             uint8_t* sink_staging = nullptr;
             if (row_band_sink) {
-                const size_t need = static_cast<size_t>(rows) * output_width * channels;
+                const size_t need = static_cast<size_t>(rows) * static_cast<size_t>(output_width) *
+                                    static_cast<size_t>(channels);
                 if (band_u8_staging.size() < need) {
                     band_u8_staging.resize(need);
                 }
@@ -1248,31 +1251,33 @@ auto TileProcessor::process_image_u8(
 auto TileProcessor::extract_tile(const float* image_data, int image_width,
                                   int src_channels, int dst_channels,
                                   const TileRegion& region) -> std::vector<float> {
-    
-    std::vector<float> tile(static_cast<size_t>(region.width) * region.height * dst_channels);
-    
+    const auto img_w = static_cast<size_t>(image_width);
+    const auto src_ch = static_cast<size_t>(src_channels);
+    const auto dst_ch = static_cast<size_t>(dst_channels);
+    std::vector<float> tile(static_cast<size_t>(region.width) * region.height * dst_ch);
+
     for (uint32_t y = 0; y < region.height; ++y) {
-        const size_t src_idx = (static_cast<size_t>(region.y + y) * image_width + region.x) * src_channels;
-        const size_t dst_idx = static_cast<size_t>(y) * region.width * dst_channels;
+        const size_t src_idx = (static_cast<size_t>(region.y + y) * img_w + region.x) * src_ch;
+        const size_t dst_idx = static_cast<size_t>(y) * region.width * dst_ch;
         if (src_channels == dst_channels) {
             std::memcpy(
                 tile.data() + dst_idx,
                 image_data + src_idx,
-                static_cast<size_t>(region.width) * dst_channels * sizeof(float)
+                static_cast<size_t>(region.width) * dst_ch * sizeof(float)
             );
         } else {
             // De-interleave: keep the leading dst_channels of every source
             // pixel (how an RGBA source feeds an RGB model).
             for (uint32_t x = 0; x < region.width; ++x) {
                 std::memcpy(
-                    tile.data() + dst_idx + static_cast<size_t>(x) * dst_channels,
-                    image_data + src_idx + static_cast<size_t>(x) * src_channels,
-                    static_cast<size_t>(dst_channels) * sizeof(float)
+                    tile.data() + dst_idx + static_cast<size_t>(x) * dst_ch,
+                    image_data + src_idx + static_cast<size_t>(x) * src_ch,
+                    dst_ch * sizeof(float)
                 );
             }
         }
     }
-    
+
     return tile;
 }
 
@@ -1281,24 +1286,27 @@ auto TileProcessor::extract_tile(const float* image_data, int image_width,
 auto TileProcessor::extract_tile_u8(const uint8_t* image_data, int image_width,
                                      int src_channels, int dst_channels,
                                      const TileRegion& region) -> std::vector<float> {
-    const size_t tile_values = static_cast<size_t>(region.width) * region.height * dst_channels;
+    const auto img_w = static_cast<size_t>(image_width);
+    const auto src_ch = static_cast<size_t>(src_channels);
+    const auto dst_ch = static_cast<size_t>(dst_channels);
+    const size_t tile_values = static_cast<size_t>(region.width) * region.height * dst_ch;
     std::vector<float> tile(tile_values);
     constexpr float kInv255 = 1.0f / 255.0f;
 
     for (uint32_t y = 0; y < region.height; ++y) {
-        const size_t src_idx = (static_cast<size_t>(region.y + y) * image_width + region.x) * src_channels;
-        const size_t dst_idx = static_cast<size_t>(y) * region.width * dst_channels;
+        const size_t src_idx = (static_cast<size_t>(region.y + y) * img_w + region.x) * src_ch;
+        const size_t dst_idx = static_cast<size_t>(y) * region.width * dst_ch;
         if (src_channels == dst_channels) {
-            for (size_t c = 0, cw = static_cast<size_t>(region.width) * dst_channels; c < cw; ++c) {
+            for (size_t c = 0, cw = static_cast<size_t>(region.width) * dst_ch; c < cw; ++c) {
                 tile[dst_idx + c] = static_cast<float>(image_data[src_idx + c]) * kInv255;
             }
         } else {
             // De-interleave: convert only the leading dst_channels of each
             // source pixel (how an RGBA source feeds an RGB model).
             for (uint32_t x = 0; x < region.width; ++x) {
-                const uint8_t* src_px = image_data + src_idx + static_cast<size_t>(x) * src_channels;
-                float* dst_px = tile.data() + dst_idx + static_cast<size_t>(x) * dst_channels;
-                for (int c = 0; c < dst_channels; ++c) {
+                const uint8_t* src_px = image_data + src_idx + static_cast<size_t>(x) * src_ch;
+                float* dst_px = tile.data() + dst_idx + static_cast<size_t>(x) * dst_ch;
+                for (size_t c = 0; c < dst_ch; ++c) {
                     dst_px[c] = static_cast<float>(src_px[c]) * kInv255;
                 }
             }
@@ -1332,10 +1340,13 @@ auto TileProcessor::blend_tile_rows(const float* tile_data, float* output_data,
                                      const TileRegion& region, int scale_factor,
                                      int overlap, int dst_row0, int dst_rows) -> void {
     
-    uint32_t out_x = region.x * scale_factor;
-    uint32_t out_y = region.y * scale_factor;
-    uint32_t out_w = region.width * scale_factor;
-    uint32_t out_h = region.height * scale_factor;
+    const auto sf_u = static_cast<uint32_t>(scale_factor);
+    const auto out_w_u = static_cast<size_t>(output_width);
+    const auto ch_u = static_cast<size_t>(channels);
+    uint32_t out_x = region.x * sf_u;
+    uint32_t out_y = region.y * sf_u;
+    uint32_t out_w = region.width * sf_u;
+    uint32_t out_h = region.height * sf_u;
     int scaled_overlap = overlap * scale_factor;
     const bool has_left_neighbor = out_x > 0;
     const bool has_top_neighbor = out_y > 0;
@@ -1346,9 +1357,9 @@ auto TileProcessor::blend_tile_rows(const float* tile_data, float* output_data,
     uint32_t y_begin = 0;
     uint32_t y_end = out_h;
     if (dst_row0 > 0 || dst_rows < output_height) {
-        const int64_t first = std::max<int64_t>(0, static_cast<int64_t>(dst_row0) - out_y);
+        const int64_t first = std::max<int64_t>(0, static_cast<int64_t>(dst_row0) - static_cast<int64_t>(out_y));
         const int64_t last = std::min<int64_t>(static_cast<int64_t>(out_h),
-                                               static_cast<int64_t>(dst_row0 + dst_rows) - out_y);
+                                               static_cast<int64_t>(dst_row0 + dst_rows) - static_cast<int64_t>(out_y));
         if (first >= last) {
             return;
         }
@@ -1356,14 +1367,16 @@ auto TileProcessor::blend_tile_rows(const float* tile_data, float* output_data,
         y_end = static_cast<uint32_t>(last);
     }
 
+    const auto dst_row0_i64 = static_cast<int64_t>(dst_row0);
     if (scaled_overlap <= 0) {
         for (uint32_t y = y_begin; y < y_end; ++y) {
+            const auto rel_y = static_cast<size_t>(static_cast<int64_t>(out_y + y) - dst_row0_i64);
             for (uint32_t x = 0; x < out_w; ++x) {
-                const size_t dst_pixel = static_cast<size_t>(out_y + y - dst_row0) * output_width + out_x + x;
-                const size_t src_idx = (static_cast<size_t>(y) * out_w + x) * channels;
-                const size_t dst_idx = dst_pixel * static_cast<size_t>(channels);
-                for (int c = 0; c < channels; ++c) {
-                    output_data[dst_idx + static_cast<size_t>(c)] += tile_data[src_idx + static_cast<size_t>(c)];
+                const size_t dst_pixel = rel_y * out_w_u + out_x + x;
+                const size_t src_idx = (static_cast<size_t>(y) * out_w + x) * ch_u;
+                const size_t dst_idx = dst_pixel * ch_u;
+                for (size_t c = 0; c < ch_u; ++c) {
+                    output_data[dst_idx + c] += tile_data[src_idx + c];
                 }
                 weight_data[dst_pixel] += 1.0f;
             }
@@ -1400,16 +1413,17 @@ auto TileProcessor::blend_tile_rows(const float* tile_data, float* output_data,
     
     for (uint32_t y = y_begin; y < y_end; ++y) {
         const float yw = y_weight[y];
+        const auto rel_y = static_cast<size_t>(static_cast<int64_t>(out_y + y) - dst_row0_i64);
         for (uint32_t x = 0; x < out_w; ++x) {
             float weight = x_weight[x] * yw;
-            
-            size_t dst_idx = (static_cast<size_t>(out_y + y - dst_row0) * output_width + out_x + x) * channels;
-            size_t src_idx = (static_cast<size_t>(y) * out_w + x) * channels;
-            
-            for (int c = 0; c < channels; ++c) {
+
+            const size_t dst_pixel = rel_y * out_w_u + out_x + x;
+            const size_t dst_idx = dst_pixel * ch_u;
+            const size_t src_idx = (static_cast<size_t>(y) * out_w + x) * ch_u;
+
+            for (size_t c = 0; c < ch_u; ++c) {
                 output_data[dst_idx + c] += tile_data[src_idx + c] * weight;
             }
-            const size_t dst_pixel = static_cast<size_t>(out_y + y - dst_row0) * output_width + out_x + x;
             weight_data[dst_pixel] += weight;
         }
     }

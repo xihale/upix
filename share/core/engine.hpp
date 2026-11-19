@@ -6,7 +6,9 @@
 #include <memory>
 #include <optional>
 #include <vector>
-#include <future>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <cstdint>
 #include "core/tile_types.hpp"
 #include "core/gpu_deep_idle.hpp"
@@ -176,19 +178,30 @@ public:
             return process(inputs[0], outputs[0], width, height, channels, cancel_flag);
         }
 
-        std::vector<std::future<expected<void, EngineError>>> futures;
-        futures.reserve(inputs.size());
-        for (size_t i = 0; i < inputs.size(); ++i) {
-            futures.push_back(std::async(
-                std::launch::async,
-                [this, i, &inputs, &outputs, width, height, channels, &cancel_flag]() {
-                    return process(inputs[i], outputs[i], width, height, channels, cancel_flag);
-                }
-            ));
+        std::vector<expected<void, EngineError>> results(inputs.size());
+        std::exception_ptr first_exc;
+        std::mutex exc_mutex;
+        {
+            std::vector<std::jthread> workers;
+            workers.reserve(inputs.size());
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                workers.emplace_back([&, i]() {
+                    try {
+                        results[i] = process(inputs[i], outputs[i], width, height, channels, cancel_flag);
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lock(exc_mutex);
+                        if (!first_exc) {
+                            first_exc = std::current_exception();
+                        }
+                    }
+                });
+            }
+        }
+        if (first_exc) {
+            std::rethrow_exception(first_exc);
         }
 
-        for (auto& fut : futures) {
-            auto result = fut.get();
+        for (auto& result : results) {
             if (!result) return result;
         }
         return {};

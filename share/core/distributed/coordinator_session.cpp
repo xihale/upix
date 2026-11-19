@@ -459,11 +459,6 @@ bool Coordinator::pump_session_submits(
             std::lock_guard<std::mutex> lk(t->run->send_order_m);
             t->run->send_order_cv.notify_all();
         }
-        for (auto& t : inflight) {
-            if (t->thread.joinable()) {
-                t->thread.join();
-            }
-        }
         inflight.clear();
     };
 
@@ -545,9 +540,9 @@ bool Coordinator::pump_session_submits(
             auto live = std::make_unique<LiveTask>();
             auto predecoded = std::move(cap.ahead);
             auto* run_ptr = live->run.get();
-            live->thread = std::thread(
+            live->thread = std::jthread(
                 [this, &conn, task = std::move(task), input = std::move(input),
-                 run_ptr, p = std::move(predecoded)]() mutable {
+                 run_ptr, p = std::move(predecoded)](std::stop_token) mutable {
                     run_client_task(conn, task, std::move(input), *run_ptr,
                                     std::move(p));
                 });
@@ -557,9 +552,6 @@ bool Coordinator::pump_session_submits(
         // Reap finished tasks and exit once nothing is left to serve.
         for (auto it = inflight.begin(); it != inflight.end();) {
             if ((*it)->run->done.load()) {
-                if (it->get()->thread.joinable()) {
-                    it->get()->thread.join();
-                }
                 it = inflight.erase(it);
             } else {
                 ++it;

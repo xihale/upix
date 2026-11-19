@@ -20,12 +20,13 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <format>
 #include <functional>
-#include <future>
 #include <limits>
 #include <optional>
 #include <ranges>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -55,8 +56,11 @@ namespace upix {
 
         const int out_width = input_width * scale_factor_;
         const int out_height = input_height * scale_factor_;
-        const size_t out_total = static_cast<size_t>(out_width) * out_height * channels;
-        const size_t out_total_pixels = static_cast<size_t>(out_width) * out_height;
+        const size_t out_total =
+            static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+            static_cast<size_t>(channels);
+        const size_t out_total_pixels =
+            static_cast<size_t>(out_width) * static_cast<size_t>(out_height);
         if (out_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
             return std::unexpected(EngineError{203, "Output image too large for Vulkan tile pipeline"});
         }
@@ -113,13 +117,15 @@ namespace upix {
         // accumulator in the parity-pass branch + float input upload +
         // per-tile working set) — before any big allocation.
         const size_t accumulator_bytes = full_image_accumulator
-            ? detail::full_output_gpu_bytes(out_width, out_height, channels, false)
+            ? detail::full_output_gpu_bytes(static_cast<size_t>(out_width),
+                                            static_cast<size_t>(out_height), channels, false)
             : static_cast<size_t>(band_ring_slots) *
                   (static_cast<size_t>(band_acc_elems) + static_cast<size_t>(band_weight_elems)) * 4;
         if (auto oom = detail::check_gpu_memory_budget(
                 *this,
                 accumulator_bytes +
-                    static_cast<size_t>(input_width) * input_height * channels * 4 +
+                    static_cast<size_t>(input_width) * static_cast<size_t>(input_height) *
+                        static_cast<size_t>(channels) * 4 +
                     detail::tile_working_set_bytes(config, channels, model_prepadding_),
                 "float tile pipeline")) {
             return std::unexpected(*oom);
@@ -146,7 +152,9 @@ namespace upix {
         // Tiles with grid coordinates of the same parity (gx % 2, gy % 2) have strictly non-overlapping
         // inner and output blending areas. All tiles within the same pass can be safely recorded and
         // executed in the SAME VkCompute command buffer without memory hazards.
-        const size_t in_total_full = static_cast<size_t>(input_width) * input_height * channels;
+        const size_t in_total_full =
+            static_cast<size_t>(input_width) * static_cast<size_t>(input_height) *
+            static_cast<size_t>(channels);
         if (in_total_full > static_cast<size_t>(std::numeric_limits<int>::max())) {
             return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
         }
@@ -446,7 +454,7 @@ namespace upix {
                     const auto& reg = regions[i];
                     int gx = static_cast<int>(reg.x) / tile_step;
                     int gy = static_cast<int>(reg.y) / tile_step;
-                    int pass_id = ((gy & 1) << 1) | (gx & 1);
+                    const size_t pass_id = static_cast<size_t>(((gy & 1) << 1) | (gx & 1));
                     pass_indices[pass_id].push_back(i);
                 }
             } else {
@@ -459,7 +467,7 @@ namespace upix {
             const size_t heap_budget_mb = static_cast<size_t>(vkdev_->get_heap_budget());
             const size_t max_tiles_per_submit = (heap_budget_mb > 2000) ? 64 : 16;
 
-            for (int pass_id = 0; pass_id < 4; ++pass_id) {
+            for (size_t pass_id = 0; pass_id < 4; ++pass_id) {
                 const auto& p_indices = pass_indices[pass_id];
                 if (p_indices.empty()) continue;
 
@@ -482,7 +490,9 @@ namespace upix {
                         const TilePadInfo pad_info = compute_pad(region);
                         const int tile_in_w = pad_info.in_w;
                         const int tile_in_h = pad_info.in_h;
-                        const size_t tile_in_total = static_cast<size_t>(tile_in_w) * tile_in_h * channels;
+                        const size_t tile_in_total =
+                            static_cast<size_t>(tile_in_w) * static_cast<size_t>(tile_in_h) *
+                            static_cast<size_t>(channels);
                         if (tile_in_total == 0) {
                             return std::unexpected(EngineError{206, "Invalid tile dimensions"});
                         }
@@ -552,17 +562,20 @@ namespace upix {
                                 // plain Mat(w, ptr, 4u) reports total() == cstep
                                 // (w rounded up to 16 bytes), which writes up to 3
                                 // elements past the caller's band buffer.
+                                const size_t band_elems =
+                                    static_cast<size_t>(rows) * static_cast<size_t>(out_width) *
+                                    static_cast<size_t>(channels);
                                 ncnn::Mat band_cpu = detail::flat_1d_mat(
-                                    static_cast<size_t>(rows) * out_width * channels,
-                                    output_data + static_cast<size_t>(row0) * out_width * channels);
+                                    band_elems,
+                                    output_data + static_cast<size_t>(row0) *
+                                                      static_cast<size_t>(out_width) *
+                                                      static_cast<size_t>(channels));
                                 // Download only this band's valid prefix: the slot is sized
                                 // for max_band_rows, and a capacity-vs-band shape mismatch makes
                                 // record_clone reallocate the destination, silently losing the
                                 // whole band.
                                 cmd.record_clone(
-                                    detail::flat_1d_vkmat_prefix(
-                                        slot.acc,
-                                        static_cast<size_t>(rows) * out_width * channels),
+                                    detail::flat_1d_vkmat_prefix(slot.acc, band_elems),
                                     band_cpu, opt);
                                 slot.band = -1;  // released: the ring may reuse it
                             }
@@ -644,7 +657,9 @@ namespace upix {
                     const TilePadInfo pad_info = compute_pad(region);
                     const int tile_in_w = pad_info.in_w;
                     const int tile_in_h = pad_info.in_h;
-                    const size_t tile_in_total = static_cast<size_t>(tile_in_w) * tile_in_h * channels;
+                    const size_t tile_in_total =
+                        static_cast<size_t>(tile_in_w) * static_cast<size_t>(tile_in_h) *
+                        static_cast<size_t>(channels);
                     if (tile_in_total == 0) {
                         return std::nullopt;
                     }
@@ -653,7 +668,9 @@ namespace upix {
                     // replicate (clamp) at the image border like the GPU
                     // crop shader; mirror everywhere else, as before.
                     const bool replicate = model_prepadding_ > 0;
-                    std::vector<float> tile_input(static_cast<size_t>(pad_info.net_in_w) * pad_info.net_in_h * channels);
+                    std::vector<float> tile_input(
+                        static_cast<size_t>(pad_info.net_in_w) *
+                        static_cast<size_t>(pad_info.net_in_h) * static_cast<size_t>(channels));
                     for (int y = 0; y < pad_info.net_in_h; ++y) {
                         int src_y = pad_info.net_tile_y + y;
                         src_y = replicate ? std::clamp(src_y, 0, input_height - 1)
@@ -662,8 +679,14 @@ namespace upix {
                             int src_x = pad_info.net_tile_x + x;
                             src_x = replicate ? std::clamp(src_x, 0, input_width - 1)
                                               : (input_width - 1) - std::abs(std::abs(src_x) - (input_width - 1));
-                            const size_t src_idx = (static_cast<size_t>(src_y) * input_width + src_x) * channels;
-                            const size_t dst_idx = (static_cast<size_t>(y) * pad_info.net_in_w + x) * channels;
+                            const size_t src_idx =
+                                (static_cast<size_t>(src_y) * static_cast<size_t>(input_width) +
+                                 static_cast<size_t>(src_x)) *
+                                static_cast<size_t>(channels);
+                            const size_t dst_idx =
+                                (static_cast<size_t>(y) * static_cast<size_t>(pad_info.net_in_w) +
+                                 static_cast<size_t>(x)) *
+                                static_cast<size_t>(channels);
                             std::memcpy(
                                 tile_input.data() + dst_idx,
                                 input_data + src_idx,
@@ -677,13 +700,23 @@ namespace upix {
                 return batch;
             };
 
+            struct BatchPrefetch {
+                std::optional<BatchWork> result;
+                std::exception_ptr exc;
+                std::jthread thread;
+            };
+
             auto current_batch = build_batch(0);
             while (current_batch.has_value()) {
-                std::future<std::optional<BatchWork>> next_batch_future;
+                BatchPrefetch next_batch;
                 if (current_batch->end < regions.size()) {
                     size_t next_start = current_batch->end;
-                    next_batch_future = std::async(std::launch::async, [&, next_start]() {
-                        return build_batch(next_start);
+                    next_batch.thread = std::jthread([&, next_start]() {
+                        try {
+                            next_batch.result = build_batch(next_start);
+                        } catch (...) {
+                            next_batch.exc = std::current_exception();
+                        }
                     });
                 }
 
@@ -696,14 +729,17 @@ namespace upix {
                     const TilePadInfo pad_info = compute_pad(region);
                     const int tile_in_w = pad_info.in_w;
                     const int tile_in_h = pad_info.in_h;
-                    const size_t tile_in_total = static_cast<size_t>(tile_in_w) * tile_in_h * channels;
+                    const size_t tile_in_total =
+                        static_cast<size_t>(tile_in_w) * static_cast<size_t>(tile_in_h) *
+                        static_cast<size_t>(channels);
                     if (tile_in_total == 0) {
                         return std::unexpected(EngineError{206, "Invalid tile dimensions"});
                     }
 
                     // Net input: blend-space tile grown by model_prepadding_.
                     const size_t net_in_total =
-                        static_cast<size_t>(pad_info.net_in_w) * pad_info.net_in_h * channels;
+                        static_cast<size_t>(pad_info.net_in_w) *
+                        static_cast<size_t>(pad_info.net_in_h) * static_cast<size_t>(channels);
                     ncnn::VkMat in_gpu_hwc;
                     if (!detail::stage_raw_input(cmd, staging_vkallocator,
                                          current_batch->input_buffers[idx].data(),
@@ -769,17 +805,20 @@ namespace upix {
                         // plain Mat(w, ptr, 4u) reports total() == cstep
                         // (w rounded up to 16 bytes), which writes up to 3
                         // elements past the caller's band buffer.
+                        const size_t band_elems =
+                            static_cast<size_t>(rows) * static_cast<size_t>(out_width) *
+                            static_cast<size_t>(channels);
                         ncnn::Mat band_cpu = detail::flat_1d_mat(
-                            static_cast<size_t>(rows) * out_width * channels,
-                            output_data + static_cast<size_t>(row0) * out_width * channels);
+                            band_elems,
+                            output_data + static_cast<size_t>(row0) *
+                                              static_cast<size_t>(out_width) *
+                                              static_cast<size_t>(channels));
                         // Download only this band's valid prefix: the slot is sized
                         // for max_band_rows, and a capacity-vs-band shape mismatch makes
                         // record_clone reallocate the destination, silently losing the
                         // whole band.
                         cmd.record_clone(
-                            detail::flat_1d_vkmat_prefix(
-                                slot.acc,
-                                static_cast<size_t>(rows) * out_width * channels),
+                            detail::flat_1d_vkmat_prefix(slot.acc, band_elems),
                             band_cpu, opt);
                         slot.band = -1;  // released: the ring may reuse it
                     }
@@ -800,8 +839,12 @@ namespace upix {
                     }
                 }
 
-                if (next_batch_future.valid()) {
-                    current_batch = next_batch_future.get();
+                if (next_batch.thread.joinable()) {
+                    next_batch.thread.join();
+                    if (next_batch.exc) {
+                        std::rethrow_exception(next_batch.exc);
+                    }
+                    current_batch = std::move(next_batch.result);
                 } else {
                     current_batch = std::nullopt;
                 }
@@ -838,17 +881,19 @@ namespace upix {
                 // Mat(w, ptr, 4u) reports total() == cstep (w rounded up to
                 // 16 bytes), which writes up to 3 elements past the caller's
                 // band buffer.
+                const size_t band_elems =
+                    static_cast<size_t>(rows) * static_cast<size_t>(out_width) *
+                    static_cast<size_t>(channels);
                 ncnn::Mat band_cpu = detail::flat_1d_mat(
-                    static_cast<size_t>(rows) * out_width * channels,
-                    output_data + static_cast<size_t>(row0) * out_width * channels);
+                    band_elems,
+                    output_data + static_cast<size_t>(row0) * static_cast<size_t>(out_width) *
+                                      static_cast<size_t>(channels));
                 // Download only this band's valid prefix: the slot is sized
                 // for max_band_rows, and a capacity-vs-band shape mismatch makes
                 // record_clone reallocate the destination, silently losing the
                 // whole band.
                 cmd.record_clone(
-                    detail::flat_1d_vkmat_prefix(
-                        slot.acc,
-                        static_cast<size_t>(rows) * out_width * channels),
+                    detail::flat_1d_vkmat_prefix(slot.acc, band_elems),
                     band_cpu, opt);
                 slot.band = -1;  // released: the ring may reuse it
             }

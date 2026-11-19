@@ -25,7 +25,6 @@
 #include <mutex>
 #include <queue>
 #include <future>
-#include <thread>
 #include <filesystem>
 #include <unordered_map>
 
@@ -305,7 +304,7 @@ private:
     // worker references (run atomics are taken by reference inside its body).
     struct LiveTask {
         std::unique_ptr<ClientTaskRun> run{std::make_unique<ClientTaskRun>()};
-        std::thread thread;
+        std::jthread thread;
         LiveTask() = default;
         LiveTask(const LiveTask&) = delete;
         LiveTask& operator=(const LiveTask&) = delete;
@@ -326,7 +325,7 @@ private:
     bool pump_session_submits(WorkerConnection& conn, std::stop_token& st,
                               CapturedSubmit&& first);
 
-    // Worker body of one CLIENT_SUBMIT (runs on its own std::thread):
+    // Worker body of one CLIENT_SUBMIT (runs on its own std::jthread):
     // decode (or await the submit-ahead prefetch) → process_locally
     // (cancel-aware) → terminal response. All mid-task sends (progress,
     // response, DATA continuations) happen here, on this thread, so they

@@ -627,40 +627,38 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
 
     std::atomic<size_t> success_count{0};
     std::atomic<size_t> next_task{0};
-    std::vector<std::thread> workers;
-    workers.reserve(worker_count);
+    {
+        std::vector<std::jthread> workers;
+        workers.reserve(worker_count);
 
-    for (size_t i = 0; i < worker_count; ++i) {
-        workers.emplace_back([&]() {
-            while (!cancel.load()) {
-                size_t idx = next_task.fetch_add(1);
-                if (idx >= tasks.size()) {
-                    break;
+        for (size_t i = 0; i < worker_count; ++i) {
+            workers.emplace_back([&]() {
+                while (!cancel.load()) {
+                    size_t idx = next_task.fetch_add(1);
+                    if (idx >= tasks.size()) {
+                        break;
+                    }
+                    upix::Engine* eng = pool.acquire();
+                    bool ok = false;
+                    try {
+                        ok = runner.process_one(tasks[idx].first, tasks[idx].second, *eng) ==
+                             detail::TaskResult::Success;
+                    } catch (const std::exception& e) {
+                        LOG_ERROR("Engine", "Task processing exception: {}", e.what());
+                        if (callbacks.on_error) callbacks.on_error(tasks[idx].first, e.what());
+                        ok = false;
+                    } catch (...) {
+                        LOG_ERROR("Engine", "Task processing unknown exception");
+                        if (callbacks.on_error) callbacks.on_error(tasks[idx].first, "unknown processing exception");
+                        ok = false;
+                    }
+                    pool.release(eng);
+                    if (ok) {
+                        success_count.fetch_add(1);
+                    }
                 }
-                upix::Engine* eng = pool.acquire();
-                bool ok = false;
-                try {
-                    ok = runner.process_one(tasks[idx].first, tasks[idx].second, *eng) ==
-                         detail::TaskResult::Success;
-                } catch (const std::exception& e) {
-                    LOG_ERROR("Engine", "Task processing exception: {}", e.what());
-                    if (callbacks.on_error) callbacks.on_error(tasks[idx].first, e.what());
-                    ok = false;
-                } catch (...) {
-                    LOG_ERROR("Engine", "Task processing unknown exception");
-                    if (callbacks.on_error) callbacks.on_error(tasks[idx].first, "unknown processing exception");
-                    ok = false;
-                }
-                pool.release(eng);
-                if (ok) {
-                    success_count.fetch_add(1);
-                }
-            }
-        });
-    }
-
-    for (auto& w : workers) {
-        w.join();
+            });
+        }
     }
 
     return finalize_stats(success_count.load());

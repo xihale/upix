@@ -11,9 +11,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <print>
+#include <stop_token>
 #include <thread>
 #include <vector>
 
@@ -27,14 +30,14 @@ namespace {
 auto percentile(std::vector<double> v, double pct) -> double {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
-    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * (v.size() - 1)));
+    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * static_cast<double>(v.size() - 1)));
     return v[idx];
 }
 
 auto percentile_u(std::vector<unsigned> v, double pct) -> double {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
-    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * (v.size() - 1)));
+    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * static_cast<double>(v.size() - 1)));
     return static_cast<double>(v[idx]);
 }
 
@@ -59,8 +62,8 @@ struct WorkerStats {
     bool failed = false;
 };
 
-auto worker(Engine& engine, const TestConfig& cfg, Workload& wl,
-            std::atomic<bool>& stop, WorkerStats& stats) -> void {
+auto worker(std::stop_token stop, Engine& engine, const TestConfig& cfg,
+            Workload& wl, WorkerStats& stats) -> void {
     // Each thread owns its own tile buffers (process reads/writes them).
     auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
     std::atomic<bool> cancel{false};
@@ -68,7 +71,7 @@ auto worker(Engine& engine, const TestConfig& cfg, Workload& wl,
     TimerProbe tile_timer;
     tile_timer.start();
 
-    while (!stop.load(std::memory_order_relaxed)) {
+    while (!stop.stop_requested()) {
         tile_timer.tic();
         auto res = engine.process(tp.input.get(), tp.output.get(),
                                   cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
@@ -84,15 +87,18 @@ auto worker(Engine& engine, const TestConfig& cfg, Workload& wl,
 }
 
 // Background NVML sampler. Same pattern as gpu_efficiency's run_phase sampler.
-auto sampler_loop(NvmlProbe& nvml, std::vector<Sample>& out,
-                  std::atomic<bool>& sampling, int sample_ms) -> void {
+auto sampler_loop(std::stop_token st, NvmlProbe& nvml, std::vector<Sample>& out,
+                  int sample_ms) -> void {
     using namespace std::chrono;
     auto next = steady_clock::now();
     const auto interval = milliseconds(sample_ms);
-    while (sampling.load(std::memory_order_relaxed)) {
+    std::mutex m;
+    std::condition_variable_any cv;
+    std::unique_lock lk(m);
+    while (!st.stop_requested()) {
         out.push_back(nvml.sample());
         next += interval;
-        std::this_thread::sleep_until(next);
+        cv.wait_until(lk, st, next, [] { return false; });
     }
 }
 
@@ -104,7 +110,7 @@ auto summarize_concurrent(const ConcurrencyResult& r, const std::vector<WorkerSt
 
     // Aggregate latency across all threads (for an overall per-tile number).
     std::vector<double> all_ms;
-    all_ms.reserve(r.total_iterations);
+    all_ms.reserve(static_cast<size_t>(r.total_iterations));
     for (const auto& w : workers) {
         for (double m : w.tile_ms) all_ms.push_back(m);
     }
@@ -112,7 +118,7 @@ auto summarize_concurrent(const ConcurrencyResult& r, const std::vector<WorkerSt
     if (!all_ms.empty()) {
         double sum = 0.0;
         for (double m : all_ms) sum += m;
-        ms_avg = sum / all_ms.size();
+        ms_avg = sum / static_cast<double>(all_ms.size());
         ms_p50 = percentile(all_ms, 50.0);
         ms_p99 = percentile(all_ms, 99.0);
     }
@@ -131,23 +137,23 @@ auto summarize_concurrent(const ConcurrencyResult& r, const std::vector<WorkerSt
         if (!utils.empty()) {
             double sum = 0.0;
             for (auto u : utils) sum += u;
-            gpu_util_avg = sum / utils.size();
+            gpu_util_avg = sum / static_cast<double>(utils.size());
             gpu_util_p50 = percentile_u(utils, 50.0);
             gpu_util_p99 = percentile_u(utils, 99.0);
             gpu_util_peak = static_cast<double>(*std::max_element(utils.begin(), utils.end()));
             int active = 0;
             for (auto u : utils) if (u >= 10) ++active;
-            active_ratio = static_cast<double>(active) / utils.size() * 100.0;
+            active_ratio = static_cast<double>(active) / static_cast<double>(utils.size()) * 100.0;
         }
         if (!mems.empty()) {
             double sum = 0.0;
             for (auto m : mems) sum += m;
-            mem_avg = sum / mems.size();
+            mem_avg = sum / static_cast<double>(mems.size());
         }
         if (!powers.empty()) {
             double sum = 0.0;
             for (auto p : powers) sum += p;
-            power_avg = sum / powers.size();
+            power_avg = sum / static_cast<double>(powers.size());
             power_peak = static_cast<double>(*std::max_element(powers.begin(), powers.end()));
         }
     }
@@ -160,12 +166,14 @@ auto summarize_concurrent(const ConcurrencyResult& r, const std::vector<WorkerSt
         if (!workers[i].tile_ms.empty()) {
             double s = 0.0;
             for (double m : workers[i].tile_ms) s += m;
-            t_avg = s / workers[i].tile_ms.size();
+            t_avg = s / static_cast<double>(workers[i].tile_ms.size());
         }
         char tb[64];
         int tn = std::snprintf(tb, sizeof(tb), "{\"iters\":%d,\"ms_avg\":%.3f}",
                                workers[i].iterations, t_avg);
-        per_thread.append(tb, tn);
+        if (tn > 0) {
+            per_thread.append(tb, std::min(static_cast<size_t>(tn), sizeof(tb) - 1));
+        }
     }
 
     char buf[768];
@@ -178,7 +186,9 @@ auto summarize_concurrent(const ConcurrencyResult& r, const std::vector<WorkerSt
         concurrency, r.total_iterations, tiles_per_s, ms_avg, ms_p50, ms_p99,
         gpu_util_avg, gpu_util_p50, gpu_util_p99, gpu_util_peak,
         active_ratio, mem_avg, power_avg, power_peak, per_thread.c_str());
-    rep.emit_summary(std::string_view(buf, n));
+    if (n > 0) {
+        rep.emit_summary(std::string_view(buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1)));
+    }
 
     // Console block — mirrors gpu-efficiency so the two are eyeball-comparable.
     std::print("\n┌─ [gpu x{}] ─────────────────────────────\n", concurrency);
@@ -200,7 +210,7 @@ auto summarize_concurrent(const ConcurrencyResult& r, const std::vector<WorkerSt
         if (!workers[i].tile_ms.empty()) {
             double s = 0.0;
             for (double m : workers[i].tile_ms) s += m;
-            t_avg = s / workers[i].tile_ms.size();
+            t_avg = s / static_cast<double>(workers[i].tile_ms.size());
         }
         std::print("│   t{} : {} iters, avg {:.3f} ms\n", i, workers[i].iterations, t_avg);
     }
@@ -228,7 +238,7 @@ auto GpuConcurrencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     // anyway, so we load all N up front (single-threaded) and only then spawn
     // workers — the workers only call process().
     std::vector<std::unique_ptr<Engine>> engines;
-    engines.reserve(concurrency);
+    engines.reserve(static_cast<size_t>(concurrency));
     for (int i = 0; i < concurrency; ++i) {
         auto e = create_ncnn_engine();
         auto init_res = e->initialize(DeviceType::GPU_VULKAN);
@@ -268,7 +278,9 @@ auto GpuConcurrencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
         cfg.tile_width, cfg.tile_height, cfg.channels, concurrency,
         cfg.duration_s, cfg.warmup_s, gpu_name.c_str(), mem.first,
         has_nvml ? "true" : "false");
-    rep.emit_meta(std::string_view(meta, n));
+    if (n > 0) {
+        rep.emit_meta(std::string_view(meta, std::min(static_cast<size_t>(n), sizeof(meta) - 1)));
+    }
 
     std::print("\n═══ GPU Concurrency Test ═══\n");
     std::print("model: {} ({}x), tile {}x{}x{}, concurrency {} (independent engines)\n",
@@ -290,9 +302,10 @@ auto GpuConcurrencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
             // isn't a cold path. Use a fixed small count per engine rather than
             // a per-engine timer so warmup is bounded regardless of tile cost.
             for (int w = 0; w < 3; ++w) {
-                auto res = engines[i]->process(tp.input.get(), tp.output.get(),
-                                               cfg.tile_width, cfg.tile_height,
-                                               cfg.channels, cancel);
+                auto res = engines[static_cast<size_t>(i)]->process(
+                    tp.input.get(), tp.output.get(),
+                    cfg.tile_width, cfg.tile_height,
+                    cfg.channels, cancel);
                 if (!res) {
                     LOG_ERROR("Perf", "warmup process failed (engine " +
                                        std::to_string(i) + "): " + res.error().message);
@@ -305,28 +318,24 @@ auto GpuConcurrencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
 
     // ---- Timed concurrent phase ----
     ConcurrencyResult r;
-    r.per_thread_tile_ms.resize(concurrency);
-    std::vector<WorkerStats> workers(concurrency);
+    r.per_thread_tile_ms.resize(static_cast<size_t>(concurrency));
+    std::vector<WorkerStats> workers(static_cast<size_t>(concurrency));
 
-    std::atomic<bool> sampling{true};
-    std::atomic<bool> stop{false};
-
-    std::thread sampler(sampler_loop, std::ref(nvml), std::ref(r.samples),
-                        std::ref(sampling), cfg.sample_ms);
+    std::jthread sampler(sampler_loop, std::ref(nvml), std::ref(r.samples),
+                         cfg.sample_ms);
 
     // Spawn workers, each bound to its own engine.
-    std::vector<std::thread> threads;
-    threads.reserve(concurrency);
-    for (int i = 0; i < concurrency; ++i) {
+    std::vector<std::jthread> threads;
+    threads.reserve(static_cast<size_t>(concurrency));
+    for (size_t i = 0; i < static_cast<size_t>(concurrency); ++i) {
         threads.emplace_back(worker, std::ref(*engines[i]), std::ref(cfg), std::ref(wl),
-                             std::ref(stop), std::ref(workers[i]));
+                             std::ref(workers[i]));
     }
 
     // Let them run for the configured duration, then signal stop.
     Timer phase_timer;
     std::this_thread::sleep_for(std::chrono::duration<double>(cfg.duration_s));
-    stop.store(true, std::memory_order_relaxed);
-
+    for (auto& t : threads) t.request_stop();
     for (auto& t : threads) t.join();
 
     r.wall_ms = phase_timer.elapsed_ms();
@@ -334,7 +343,7 @@ auto GpuConcurrencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
         r.total_iterations += w.iterations;
     }
 
-    sampling.store(false, std::memory_order_relaxed);
+    sampler.request_stop();
     sampler.join();
 
     // Emit per-tile events. The tile index space is global; we emit each

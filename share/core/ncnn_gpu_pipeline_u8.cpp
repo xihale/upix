@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <format>
 #include <functional>
 #include <future>
@@ -33,6 +34,7 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <stop_token>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -63,8 +65,11 @@ namespace upix {
 
         const int out_width = input_width * scale_factor_;
         const int out_height = input_height * scale_factor_;
-        const size_t out_total = static_cast<size_t>(out_width) * out_height * channels;
-        const size_t out_total_pixels = static_cast<size_t>(out_width) * out_height;
+        const size_t out_total =
+            static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+            static_cast<size_t>(channels);
+        const size_t out_total_pixels =
+            static_cast<size_t>(out_width) * static_cast<size_t>(out_height);
         if (out_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
             return std::unexpected(EngineError{203, "Output image too large for Vulkan tile pipeline"});
         }
@@ -84,7 +89,8 @@ namespace upix {
         // so it is budgeted up front.
         if (auto oom = detail::check_gpu_memory_budget(
                 *this,
-                detail::full_output_gpu_bytes(out_width, out_height, channels, true) +
+                detail::full_output_gpu_bytes(static_cast<size_t>(out_width),
+                                              static_cast<size_t>(out_height), channels, true) +
                     detail::tile_working_set_bytes(config, channels, model_prepadding_),
                 "u8 tile pipeline")) {
             return std::unexpected(*oom);
@@ -147,7 +153,9 @@ namespace upix {
         // Tiles with grid coordinates of the same parity (gx % 2, gy % 2) have strictly non-overlapping
         // inner and output blending areas. All tiles within the same pass can be safely recorded and
         // executed in the SAME VkCompute command buffer without memory hazards.
-        const size_t in_total_full = static_cast<size_t>(input_width) * input_height * channels;
+        const size_t in_total_full =
+            static_cast<size_t>(input_width) * static_cast<size_t>(input_height) *
+            static_cast<size_t>(channels);
         if (in_total_full > static_cast<size_t>(std::numeric_limits<int>::max())) {
             return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
         }
@@ -392,7 +400,7 @@ namespace upix {
                     const auto& reg = regions[i];
                     int gx = static_cast<int>(reg.x) / tile_step;
                     int gy = static_cast<int>(reg.y) / tile_step;
-                    int pass_id = ((gy & 1) << 1) | (gx & 1);
+                    const size_t pass_id = static_cast<size_t>(((gy & 1) << 1) | (gx & 1));
                     pass_indices[pass_id].push_back(i);
                 }
             } else {
@@ -465,17 +473,18 @@ namespace upix {
             // watchdog abandons the thread, the state is release()d (leaked)
             // because the detached thread still references the mutex/cv/deque
             // and the popped job's promise — destroying any of them under the
-            // thread would be use-after-free.
+            // thread would be use-after-free. On normal or early exit,
+            // ~SubmitThreadState() destroys `thread` first: std::jthread calls
+            // request_stop() (waking condition_variable_any) and joins before
+            // the queue, cv, and mutex are torn down.
             struct SubmitThreadState {
                 std::mutex mutex;
-                std::condition_variable cv;
+                std::condition_variable_any cv;
                 std::deque<SubmitJob> jobs;
-                bool stop = false;
-                bool abandoned = false;
-                std::thread thread;
+                std::jthread thread;
             };
             auto submit_state = std::make_unique<SubmitThreadState>();
-            submit_state->thread = std::thread([&st = *submit_state] {
+            submit_state->thread = std::jthread([&st = *submit_state](std::stop_token stop_tok) {
                 // TEST-ONLY (UPIX_TEST_INJECT_SUBMIT_STALL=1, default off):
                 // never complete the FIRST submit, simulating a hung fence —
                 // the flush_slot watchdog must convert the hang into a clean
@@ -489,7 +498,7 @@ namespace upix {
                     SubmitJob job{nullptr, {}};
                     {
                         std::unique_lock<std::mutex> lock(st.mutex);
-                        st.cv.wait(lock, [&] { return st.stop || !st.jobs.empty(); });
+                        st.cv.wait(lock, stop_tok, [&] { return !st.jobs.empty(); });
                         if (st.jobs.empty()) {
                             return;  // stop requested and queue drained
                         }
@@ -506,25 +515,6 @@ namespace upix {
                     job.result.set_value(job.cmd->submit_and_wait());
                 }
             });
-            struct SubmitThreadGuard {
-                SubmitThreadState& st;
-                ~SubmitThreadGuard() {
-                    {
-                        std::lock_guard<std::mutex> lock(st.mutex);
-                        st.stop = true;
-                    }
-                    st.cv.notify_all();
-                    if (st.abandoned) {
-                        // The watchdog fired: the thread is pinned inside
-                        // submit_and_wait on the abandoned context and can
-                        // never be joined. Detach and let it leak with the
-                        // rest of the stalled context (see flush_slot).
-                        st.thread.detach();
-                    } else {
-                        st.thread.join();
-                    }
-                }
-            } submit_thread_guard{*submit_state};
 
             // Completion-ordered tile count (progress bookkeeping); the
             // record-side count below drives the is_last_batch decision.
@@ -568,6 +558,8 @@ namespace upix {
                 leaked->mats.push_back(std::move(out_gpu_hwc));
                 leaked->mats.push_back(std::move(out_gpu_weight));
                 leaked->mats.push_back(std::move(in_gpu_full));
+                submit_state->thread.request_stop();
+                submit_state->thread.detach();
                 alloc_guard.dev = nullptr;  // disarm VkAllocGuard: leak the allocators
                 (void)submit_state.release();  // the detached thread's mutex/cv/deque/promise
             };
@@ -588,12 +580,6 @@ namespace upix {
                         // The fence will (per every observation of this
                         // phenotype) never signal. Abandon the thread and
                         // fail the call with the structured stall marker.
-                        {
-                            std::lock_guard<std::mutex> lock(submit_state->mutex);
-                            submit_state->stop = true;
-                            submit_state->abandoned = true;
-                        }
-                        submit_state->cv.notify_all();
                         abandon_after_stall();
                         stalled = true;
                     }
@@ -661,7 +647,7 @@ namespace upix {
                 return {};
             };
 
-            for (int pass_id = 0; pass_id < 4; ++pass_id) {
+            for (size_t pass_id = 0; pass_id < 4; ++pass_id) {
                 const auto& p_indices = pass_indices[pass_id];
                 if (p_indices.empty()) continue;
 
@@ -700,7 +686,9 @@ namespace upix {
                         const TilePadInfo pad_info = compute_pad(region);
                         const int tile_in_w = pad_info.in_w;
                         const int tile_in_h = pad_info.in_h;
-                        const size_t tile_in_total = static_cast<size_t>(tile_in_w) * tile_in_h * channels;
+                        const size_t tile_in_total =
+                            static_cast<size_t>(tile_in_w) * static_cast<size_t>(tile_in_h) *
+                            static_cast<size_t>(channels);
                         if (tile_in_total == 0) {
                             return std::unexpected(EngineError{206, "Invalid tile dimensions"});
                         }
@@ -805,7 +793,9 @@ namespace upix {
                     const TilePadInfo pad_info = compute_pad(region);
                     const int tile_in_w = pad_info.in_w;
                     const int tile_in_h = pad_info.in_h;
-                    const size_t tile_in_total = static_cast<size_t>(tile_in_w) * tile_in_h * channels;
+                    const size_t tile_in_total =
+                        static_cast<size_t>(tile_in_w) * static_cast<size_t>(tile_in_h) *
+                        static_cast<size_t>(channels);
                     if (tile_in_total == 0) {
                         return std::nullopt;
                     }
@@ -814,7 +804,9 @@ namespace upix {
                     // replicate (clamp) at the image border like the GPU
                     // crop shader; mirror everywhere else, as before.
                     const bool replicate = model_prepadding_ > 0;
-                    std::vector<uint8_t> tile_input(static_cast<size_t>(pad_info.net_in_w) * pad_info.net_in_h * channels);
+                    std::vector<uint8_t> tile_input(
+                        static_cast<size_t>(pad_info.net_in_w) *
+                        static_cast<size_t>(pad_info.net_in_h) * static_cast<size_t>(channels));
                     for (int y = 0; y < pad_info.net_in_h; ++y) {
                         int src_y = pad_info.net_tile_y + y;
                         src_y = replicate ? std::clamp(src_y, 0, input_height - 1)
@@ -823,8 +815,14 @@ namespace upix {
                             int src_x = pad_info.net_tile_x + x;
                             src_x = replicate ? std::clamp(src_x, 0, input_width - 1)
                                               : (input_width - 1) - std::abs(std::abs(src_x) - (input_width - 1));
-                            const size_t src_idx = (static_cast<size_t>(src_y) * input_width + src_x) * channels;
-                            const size_t dst_idx = (static_cast<size_t>(y) * pad_info.net_in_w + x) * channels;
+                            const size_t src_idx =
+                                (static_cast<size_t>(src_y) * static_cast<size_t>(input_width) +
+                                 static_cast<size_t>(src_x)) *
+                                static_cast<size_t>(channels);
+                            const size_t dst_idx =
+                                (static_cast<size_t>(y) * static_cast<size_t>(pad_info.net_in_w) +
+                                 static_cast<size_t>(x)) *
+                                static_cast<size_t>(channels);
                             std::memcpy(
                                 tile_input.data() + dst_idx,
                                 input_data + src_idx,
@@ -838,13 +836,23 @@ namespace upix {
                 return batch;
             };
 
+            struct BatchPrefetch {
+                std::optional<BatchWork> result;
+                std::exception_ptr exc;
+                std::jthread thread;
+            };
+
             auto current_batch = build_batch(0);
             while (current_batch.has_value()) {
-                std::future<std::optional<BatchWork>> next_batch_future;
+                BatchPrefetch next_batch;
                 if (current_batch->end < regions.size()) {
                     size_t next_start = current_batch->end;
-                    next_batch_future = std::async(std::launch::async, [&, next_start]() {
-                        return build_batch(next_start);
+                    next_batch.thread = std::jthread([&, next_start]() {
+                        try {
+                            next_batch.result = build_batch(next_start);
+                        } catch (...) {
+                            next_batch.exc = std::current_exception();
+                        }
                     });
                 }
 
@@ -857,14 +865,17 @@ namespace upix {
                     const TilePadInfo pad_info = compute_pad(region);
                     const int tile_in_w = pad_info.in_w;
                     const int tile_in_h = pad_info.in_h;
-                    const size_t tile_in_total = static_cast<size_t>(tile_in_w) * tile_in_h * channels;
+                    const size_t tile_in_total =
+                        static_cast<size_t>(tile_in_w) * static_cast<size_t>(tile_in_h) *
+                        static_cast<size_t>(channels);
                     if (tile_in_total == 0) {
                         return std::unexpected(EngineError{206, "Invalid tile dimensions"});
                     }
 
                     // Net input: blend-space tile grown by model_prepadding_.
                     const size_t net_in_total =
-                        static_cast<size_t>(pad_info.net_in_w) * pad_info.net_in_h * channels;
+                        static_cast<size_t>(pad_info.net_in_w) *
+                        static_cast<size_t>(pad_info.net_in_h) * static_cast<size_t>(channels);
                     ncnn::VkMat in_gpu_hwc;
                     if (!detail::stage_u8_input(cmd, staging_vkallocator,
                                         current_batch->input_buffers[idx].data(), net_in_total,
@@ -942,8 +953,12 @@ namespace upix {
                     }
                 }
 
-                if (next_batch_future.valid()) {
-                    current_batch = next_batch_future.get();
+                if (next_batch.thread.joinable()) {
+                    next_batch.thread.join();
+                    if (next_batch.exc) {
+                        std::rethrow_exception(next_batch.exc);
+                    }
+                    current_batch = std::move(next_batch.result);
                 } else {
                     current_batch = std::nullopt;
                 }
@@ -981,7 +996,7 @@ namespace upix {
                 "(submit={:.0f}% of total, {:.3f}ms/submit, record={:.0f}%)",
                 p2_tiles, p2_submits, p2_total_ms, p2_record_ms, p2_submit_ms,
                 p2_total_ms > 0 ? 100.0 * p2_submit_ms / p2_total_ms : 0.0,
-                p2_submits > 0 ? p2_submit_ms / p2_submits : 0.0,
+                p2_submits > 0 ? p2_submit_ms / static_cast<double>(p2_submits) : 0.0,
                 p2_total_ms > 0 ? 100.0 * p2_record_ms / p2_total_ms : 0.0);
         }
         // ---- END TEMP ----
