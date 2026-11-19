@@ -1,5 +1,7 @@
 #pragma once
 
+#include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <format>
@@ -7,6 +9,8 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <type_traits>
 
 #include <yyjson.h>
 
@@ -46,112 +50,231 @@ inline auto parse_json_object(std::string_view json, std::string& error_out)
     return doc;
 }
 
-inline auto read_json_int(yyjson_val* obj, const char* key, int& out,
-                          std::string& error_out) -> bool {
-    yyjson_val* val = yyjson_obj_get(obj, key);
-    if (!val) {
-        return true;
+template <typename T>
+struct JsonMeta;
+
+template <typename T, typename Member>
+struct JsonField {
+    const char* key;
+    Member T::* member;
+};
+
+template <typename T, typename Member>
+JsonField(const char*, Member T::*) -> JsonField<T, Member>;
+
+template <typename T>
+concept JsonDescribed = requires {
+    JsonMeta<std::remove_cvref_t<T>>::fields;
+};
+
+template <typename T>
+concept JsonSignedInt = std::signed_integral<T> && !std::same_as<T, bool>;
+
+template <typename T>
+concept JsonUnsignedInt = std::unsigned_integral<T> && !std::same_as<T, bool>;
+
+template <typename T>
+concept JsonScalar =
+    std::same_as<T, bool> ||
+    JsonSignedInt<T> ||
+    JsonUnsignedInt<T> ||
+    std::floating_point<T> ||
+    std::same_as<T, std::string>;
+
+template <typename T>
+concept JsonCodecType = JsonScalar<T> || JsonDescribed<T>;
+
+template <JsonSignedInt T>
+constexpr auto json_int_range_label() noexcept -> const char* {
+    if constexpr (std::same_as<T, int>) {
+        return "int";
+    } else if constexpr (std::same_as<T, int64_t>) {
+        return "int64";
+    } else {
+        return "integer";
     }
-    if (!yyjson_is_int(val)) {
-        error_out = std::format("field '{}' must be an integer", key);
-        return false;
-    }
-    if (yyjson_is_uint(val)) {
-        const uint64_t u = yyjson_get_uint(val);
-        if (u > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
-            error_out = std::format("field '{}' is out of int range", key);
-            return false;
-        }
-        out = static_cast<int>(u);
-        return true;
-    }
-    const int64_t s = yyjson_get_sint(val);
-    if (s < std::numeric_limits<int>::min() ||
-        s > std::numeric_limits<int>::max()) {
-        error_out = std::format("field '{}' is out of int range", key);
-        return false;
-    }
-    out = static_cast<int>(s);
-    return true;
 }
 
-inline auto read_json_i64(yyjson_val* obj, const char* key, int64_t& out,
-                          std::string& error_out) -> bool {
-    yyjson_val* val = yyjson_obj_get(obj, key);
-    if (!val) {
-        return true;
-    }
-    if (!yyjson_is_int(val)) {
-        error_out = std::format("field '{}' must be an integer", key);
+template <JsonCodecType T>
+auto read_json_field(yyjson_val* obj, const char* key, T& out,
+                     std::string& error_out) -> bool;
+
+template <JsonDescribed T>
+inline auto read_json_object(yyjson_val* obj, T& out, std::string& error_out)
+    -> bool {
+    if (!yyjson_is_obj(obj)) {
+        error_out = "JSON value must be an object";
         return false;
     }
-    if (yyjson_is_uint(val)) {
-        const uint64_t u = yyjson_get_uint(val);
-        if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-            error_out = std::format("field '{}' is out of int64 range", key);
-            return false;
-        }
-        out = static_cast<int64_t>(u);
-        return true;
-    }
-    out = yyjson_get_sint(val);
-    return true;
+    return std::apply(
+        [&](const auto&... field) {
+            return (... && read_json_field(obj, field.key, out.*(field.member),
+                                           error_out));
+        },
+        JsonMeta<std::remove_cvref_t<T>>::fields);
 }
 
-inline auto read_json_u64(yyjson_val* obj, const char* key, uint64_t& out,
-                          std::string& error_out) -> bool {
-    yyjson_val* val = yyjson_obj_get(obj, key);
-    if (!val) {
-        return true;
+template <JsonDescribed T>
+inline void read_json_object_lenient(yyjson_val* obj, T& out) {
+    if (!yyjson_is_obj(obj)) {
+        return;
     }
-    if (!yyjson_is_uint(val)) {
-        error_out = std::format("field '{}' must be a non-negative integer", key);
-        return false;
-    }
-    out = yyjson_get_uint(val);
-    return true;
+    std::string ignored_err;
+    std::apply(
+        [&](const auto&... field) {
+            (..., static_cast<void>(read_json_field(
+                      obj, field.key, out.*(field.member), ignored_err)));
+        },
+        JsonMeta<std::remove_cvref_t<T>>::fields);
 }
 
-inline auto read_json_bool(yyjson_val* obj, const char* key, bool& out,
-                           std::string& error_out) -> bool {
-    yyjson_val* val = yyjson_obj_get(obj, key);
-    if (!val) {
-        return true;
-    }
-    if (!yyjson_is_bool(val)) {
-        error_out = std::format("field '{}' must be a boolean", key);
-        return false;
-    }
-    out = yyjson_get_bool(val);
-    return true;
-}
-
-inline auto read_json_float(yyjson_val* obj, const char* key, float& out,
+template <JsonCodecType T>
+inline auto read_json_field(yyjson_val* obj, const char* key, T& out,
                             std::string& error_out) -> bool {
     yyjson_val* val = yyjson_obj_get(obj, key);
     if (!val) {
         return true;
     }
-    if (!yyjson_is_num(val)) {
-        error_out = std::format("field '{}' must be a number", key);
+    if constexpr (std::same_as<T, bool>) {
+        if (!yyjson_is_bool(val)) {
+            error_out = std::format("field '{}' must be a boolean", key);
+            return false;
+        }
+        out = yyjson_get_bool(val);
+        return true;
+    } else if constexpr (JsonSignedInt<T>) {
+        if (!yyjson_is_int(val)) {
+            error_out = std::format("field '{}' must be an integer", key);
+            return false;
+        }
+        if (yyjson_is_uint(val)) {
+            const uint64_t u = yyjson_get_uint(val);
+            if (u > static_cast<uint64_t>(std::numeric_limits<T>::max())) {
+                error_out = std::format("field '{}' is out of {} range", key,
+                                        json_int_range_label<T>());
+                return false;
+            }
+            out = static_cast<T>(u);
+            return true;
+        }
+        const int64_t s = yyjson_get_sint(val);
+        if (s < static_cast<int64_t>(std::numeric_limits<T>::min()) ||
+            s > static_cast<int64_t>(std::numeric_limits<T>::max())) {
+            error_out = std::format("field '{}' is out of {} range", key,
+                                    json_int_range_label<T>());
+            return false;
+        }
+        out = static_cast<T>(s);
+        return true;
+    } else if constexpr (JsonUnsignedInt<T>) {
+        if (!yyjson_is_uint(val)) {
+            error_out =
+                std::format("field '{}' must be a non-negative integer", key);
+            return false;
+        }
+        const uint64_t u = yyjson_get_uint(val);
+        if (u > static_cast<uint64_t>(std::numeric_limits<T>::max())) {
+            error_out = std::format("field '{}' is out of range", key);
+            return false;
+        }
+        out = static_cast<T>(u);
+        return true;
+    } else if constexpr (std::floating_point<T>) {
+        if (!yyjson_is_num(val)) {
+            error_out = std::format("field '{}' must be a number", key);
+            return false;
+        }
+        out = static_cast<T>(yyjson_get_num(val));
+        return true;
+    } else if constexpr (std::same_as<T, std::string>) {
+        if (!yyjson_is_str(val)) {
+            error_out = std::format("field '{}' must be a string", key);
+            return false;
+        }
+        if (const char* s = yyjson_get_str(val)) {
+            out.assign(s, yyjson_get_len(val));
+        } else {
+            out.clear();
+        }
+        return true;
+    } else if constexpr (JsonDescribed<T>) {
+        if (!yyjson_is_obj(val)) {
+            error_out = std::format("field '{}' must be an object", key);
+            return false;
+        }
+        return read_json_object(val, out, error_out);
+    }
+}
+
+template <JsonDescribed T, typename OutContainer>
+inline auto read_json_array(yyjson_val* obj, const char* key, OutContainer& out,
+                            std::string& error_out) -> bool {
+    yyjson_val* arr = yyjson_obj_get(obj, key);
+    if (!arr) {
+        return true;
+    }
+    if (!yyjson_is_arr(arr)) {
+        error_out = std::format("field '{}' must be an array", key);
         return false;
     }
-    out = static_cast<float>(yyjson_get_num(val));
+    out.reserve(out.size() + yyjson_arr_size(arr));
+    size_t idx = 0;
+    size_t max = 0;
+    yyjson_val* item = nullptr;
+    yyjson_arr_foreach(arr, idx, max, item) {
+        if (!yyjson_is_obj(item)) {
+            error_out = std::format("{}[{}] must be an object", key, idx);
+            return false;
+        }
+        T entry{};
+        if (!read_json_object(item, entry, error_out)) {
+            return false;
+        }
+        out.push_back(std::move(entry));
+    }
     return true;
 }
 
-inline auto read_json_string(yyjson_val* obj, const char* key, std::string& out,
-                             std::string& error_out) -> bool {
-    yyjson_val* val = yyjson_obj_get(obj, key);
-    if (!val) {
-        return true;
-    }
-    if (!yyjson_is_str(val)) {
-        error_out = std::format("field '{}' must be a string", key);
+template <JsonCodecType T>
+auto write_json_field(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key,
+                      const T& val) -> bool;
+
+template <JsonDescribed T>
+inline auto write_json_object(yyjson_mut_doc* doc, yyjson_mut_val* obj,
+                              const T& in) -> bool {
+    if (!doc || !obj) {
         return false;
     }
-    out.assign(yyjson_get_str(val), yyjson_get_len(val));
-    return true;
+    return std::apply(
+        [&](const auto&... field) {
+            return (... &&
+                    write_json_field(doc, obj, field.key, in.*(field.member)));
+        },
+        JsonMeta<std::remove_cvref_t<T>>::fields);
+}
+
+template <JsonCodecType T>
+inline auto write_json_field(yyjson_mut_doc* doc, yyjson_mut_val* obj,
+                             const char* key, const T& val) -> bool {
+    if constexpr (std::same_as<T, bool>) {
+        return yyjson_mut_obj_add_bool(doc, obj, key, val);
+    } else if constexpr (JsonSignedInt<T>) {
+        return yyjson_mut_obj_add_sint(doc, obj, key, static_cast<int64_t>(val));
+    } else if constexpr (JsonUnsignedInt<T>) {
+        return yyjson_mut_obj_add_uint(doc, obj, key,
+                                       static_cast<uint64_t>(val));
+    } else if constexpr (std::floating_point<T>) {
+        return yyjson_mut_obj_add_real(doc, obj, key, static_cast<double>(val));
+    } else if constexpr (std::same_as<T, std::string>) {
+        return yyjson_mut_obj_add_strncpy(doc, obj, key, val.data(),
+                                          val.size());
+    } else if constexpr (JsonDescribed<T>) {
+        yyjson_mut_val* child = yyjson_mut_obj(doc);
+        if (!child || !write_json_object(doc, child, val)) {
+            return false;
+        }
+        return yyjson_mut_obj_add_val(doc, obj, key, child);
+    }
 }
 
 } // namespace upix::detail

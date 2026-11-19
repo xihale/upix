@@ -1,42 +1,49 @@
 #include "app_state/internal.hpp"
 #include "i18n.hpp"
 #include "utils/platform.hpp"
-
-#include <yyjson.h>
+#include "utils/yyjson_helpers.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <memory>
 #include <sstream>
 #include <string>
+
+namespace upix::detail {
+
+template <>
+struct JsonMeta<upix::gui::detail::PrefsData> {
+    using P = upix::gui::detail::PrefsData;
+    static constexpr std::tuple fields{
+        JsonField{"model", &P::model},
+        JsonField{"format", &P::format},
+        JsonField{"quality", &P::quality},
+        JsonField{"chroma", &P::chroma},
+        JsonField{"avif_speed", &P::avif_speed},
+        JsonField{"webp_lossless", &P::webp_lossless},
+        JsonField{"png_level", &P::png_level},
+        JsonField{"custom_out_dir", &P::custom_out_dir},
+        JsonField{"overwrite_original", &P::overwrite_original},
+        JsonField{"backup_original", &P::backup_original},
+        JsonField{"recursive", &P::recursive},
+        JsonField{"gpu", &P::gpu},
+        JsonField{"tile_size", &P::tile_size},
+        JsonField{"force", &P::force},
+        JsonField{"dark_mode", &P::dark_mode},
+        JsonField{"reduce_motion", &P::reduce_motion},
+        JsonField{"language", &P::language},
+        JsonField{"model_source", &P::model_source},
+        JsonField{"host_port", &P::host_port},
+        JsonField{"daemon_idle_secs", &P::daemon_idle_secs},
+    };
+};
+
+} // namespace upix::detail
 
 namespace upix::gui {
 
 namespace fs = std::filesystem;
-
-namespace {
-
-struct YyjsonDocDeleter {
-    void operator()(yyjson_doc* d) const {
-        if (d) yyjson_doc_free(d);
-    }
-};
-
-struct YyjsonMutDocDeleter {
-    void operator()(yyjson_mut_doc* d) const {
-        if (d) yyjson_mut_doc_free(d);
-    }
-};
-
-struct FreeDeleter {
-    void operator()(char* p) const {
-        std::free(p);
-    }
-};
-
-} // namespace
 
 std::string AppState::resolvePrefsPath() const {
     if (!prefs_path_.empty()) return prefs_path_;
@@ -63,51 +70,13 @@ void AppState::loadPrefs() {
     const std::string content = ss.str();
     if (content.empty()) return;
 
-    std::unique_ptr<yyjson_doc, YyjsonDocDeleter> doc(
-        yyjson_read(content.data(), content.size(), 0));
+    std::string parse_err;
+    auto doc = upix::detail::parse_json_object(content, parse_err);
     if (!doc) return;
     yyjson_val* root = yyjson_doc_get_root(doc.get());
-    if (!yyjson_is_obj(root)) return;
 
     detail::PrefsData data;
-    auto readStr = [&](const char* key, std::string& dst) {
-        if (yyjson_val* v = yyjson_obj_get(root, key); yyjson_is_str(v)) {
-            if (const char* s = yyjson_get_str(v)) {
-                dst.assign(s, yyjson_get_len(v));
-            }
-        }
-    };
-    auto readInt = [&](const char* key, int& dst) {
-        if (yyjson_val* v = yyjson_obj_get(root, key); yyjson_is_int(v)) {
-            dst = yyjson_get_int(v);
-        }
-    };
-    auto readBool = [&](const char* key, bool& dst) {
-        if (yyjson_val* v = yyjson_obj_get(root, key); yyjson_is_bool(v)) {
-            dst = yyjson_get_bool(v);
-        }
-    };
-
-    readStr("model", data.model);
-    readStr("format", data.format);
-    readInt("quality", data.quality);
-    readInt("chroma", data.chroma);
-    readInt("avif_speed", data.avif_speed);
-    readBool("webp_lossless", data.webp_lossless);
-    readInt("png_level", data.png_level);
-    readStr("custom_out_dir", data.custom_out_dir);
-    readBool("overwrite_original", data.overwrite_original);
-    readBool("backup_original", data.backup_original);
-    readBool("recursive", data.recursive);
-    readBool("gpu", data.gpu);
-    readInt("tile_size", data.tile_size);
-    readBool("force", data.force);
-    readBool("dark_mode", data.dark_mode);
-    readBool("reduce_motion", data.reduce_motion);
-    readStr("language", data.language);
-    readStr("model_source", data.model_source);
-    readInt("host_port", data.host_port);
-    readInt("daemon_idle_secs", data.daemon_idle_secs);
+    upix::detail::read_json_object_lenient(root, data);
 
     if (!data.model.empty()) snap_.model = data.model;
     snap_.overwrite_original = data.overwrite_original;
@@ -159,47 +128,18 @@ void AppState::savePrefs() {
     data.host_port = snap_.host.port;
     data.daemon_idle_secs = snap_.daemon.idle_secs;
 
-    std::unique_ptr<yyjson_mut_doc, YyjsonMutDocDeleter> doc(yyjson_mut_doc_new(nullptr));
+    upix::detail::YyjsonMutDocPtr doc(yyjson_mut_doc_new(nullptr));
     if (!doc) return;
     yyjson_mut_val* root = yyjson_mut_obj(doc.get());
     if (!root) return;
     yyjson_mut_doc_set_root(doc.get(), root);
 
-    auto addStr = [&](const char* key, const std::string& val) {
-        return yyjson_mut_obj_add_strncpy(doc.get(), root, key, val.data(), val.size());
-    };
-    auto addInt = [&](const char* key, int val) {
-        return yyjson_mut_obj_add_int(doc.get(), root, key, val);
-    };
-    auto addBool = [&](const char* key, bool val) {
-        return yyjson_mut_obj_add_bool(doc.get(), root, key, val);
-    };
-
-    if (!addStr("model", data.model) ||
-        !addStr("format", data.format) ||
-        !addInt("quality", data.quality) ||
-        !addInt("chroma", data.chroma) ||
-        !addInt("avif_speed", data.avif_speed) ||
-        !addBool("webp_lossless", data.webp_lossless) ||
-        !addInt("png_level", data.png_level) ||
-        !addStr("custom_out_dir", data.custom_out_dir) ||
-        !addBool("overwrite_original", data.overwrite_original) ||
-        !addBool("backup_original", data.backup_original) ||
-        !addBool("recursive", data.recursive) ||
-        !addBool("gpu", data.gpu) ||
-        !addInt("tile_size", data.tile_size) ||
-        !addBool("force", data.force) ||
-        !addBool("dark_mode", data.dark_mode) ||
-        !addBool("reduce_motion", data.reduce_motion) ||
-        !addStr("language", data.language) ||
-        !addStr("model_source", data.model_source) ||
-        !addInt("host_port", data.host_port) ||
-        !addInt("daemon_idle_secs", data.daemon_idle_secs)) {
+    if (!upix::detail::write_json_object(doc.get(), root, data)) {
         return;
     }
 
     size_t len = 0;
-    std::unique_ptr<char, FreeDeleter> json(yyjson_mut_write(doc.get(), 0, &len));
+    upix::detail::YyjsonStrPtr json(yyjson_mut_write(doc.get(), 0, &len));
     if (!json) return;
 
     const fs::path p = resolvePrefsPath();

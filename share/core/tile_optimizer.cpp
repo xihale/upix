@@ -29,11 +29,13 @@ auto TileSizeOptimizer::calculate_tile_memory(
     const ModelConstraints& model
 ) const -> size_t {
     // 输入 tile 内存
-    size_t input_mem = static_cast<size_t>(tile_size) * tile_size * channels * sizeof(float);
+    size_t input_mem = static_cast<size_t>(tile_size) * static_cast<size_t>(tile_size) *
+                       static_cast<size_t>(channels) * sizeof(float);
 
     // 输出 tile 内存
     int out_size = tile_size * scale_factor;
-    size_t output_mem = static_cast<size_t>(out_size) * out_size * channels * sizeof(float);
+    size_t output_mem = static_cast<size_t>(out_size) * static_cast<size_t>(out_size) *
+                        static_cast<size_t>(channels) * sizeof(float);
 
     // 中间激活内存（模型相关）
     size_t activation_mem = (input_mem + output_mem) *
@@ -58,8 +60,10 @@ auto TileSizeOptimizer::benchmark_tile_size(
     int scale = engine.get_scale_factor();
 
     try {
-        std::vector<float> input(static_cast<size_t>(tile_size) * tile_size * 3, 0.5f);
-        std::vector<float> output(static_cast<size_t>(tile_size) * tile_size * 3 * scale * scale);
+        const auto tile_u = static_cast<size_t>(tile_size);
+        const auto scale_u = static_cast<size_t>(scale);
+        std::vector<float> input(tile_u * tile_u * 3, 0.5f);
+        std::vector<float> output(tile_u * tile_u * 3 * scale_u * scale_u);
 
         std::atomic<bool> cancel = false;
 
@@ -189,6 +193,37 @@ auto unix_now_sec() -> int64_t {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+struct TileBenchRow {
+    std::string hw;
+    std::string model;
+    int device = 0;
+    int tile = 0;
+    float tps = 0.0f;
+    uint64_t mem_mb = 0;
+    int64_t t = 0;
+};
+
+} // namespace
+
+namespace detail {
+
+template <>
+struct JsonMeta<TileBenchRow> {
+    static constexpr std::tuple fields{
+        JsonField{"hw", &TileBenchRow::hw},
+        JsonField{"model", &TileBenchRow::model},
+        JsonField{"device", &TileBenchRow::device},
+        JsonField{"tile", &TileBenchRow::tile},
+        JsonField{"tps", &TileBenchRow::tps},
+        JsonField{"mem_mb", &TileBenchRow::mem_mb},
+        JsonField{"t", &TileBenchRow::t},
+    };
+};
+
+} // namespace detail
+
+namespace {
+
 // Merge disk rows into the cache. Once per process, under the probe mutex.
 // Unparsable or foreign-version files are ignored and rewritten on save.
 auto tile_bench_load_once() -> void {
@@ -225,7 +260,7 @@ auto tile_bench_load_once() -> void {
     yyjson_val* root = yyjson_doc_get_root(doc.get());
 
     int version = 0;
-    if (!detail::read_json_int(root, "version", version, parse_err) || version != 1) {
+    if (!detail::read_json_field(root, "version", version, parse_err) || version != 1) {
         if (!parse_err.empty()) {
             LOG_DEBUG("TileOptimizer", "Auto-tile cache unreadable ({}), starting fresh",
                       parse_err);
@@ -233,45 +268,22 @@ auto tile_bench_load_once() -> void {
         return;
     }
 
-    yyjson_val* entries = yyjson_obj_get(root, "entries");
-    if (!entries) {
-        return;
-    }
-    if (!yyjson_is_arr(entries)) {
-        LOG_DEBUG("TileOptimizer", "Auto-tile cache unreadable (entries must be an array), starting fresh");
+    std::vector<TileBenchRow> rows;
+    if (!detail::read_json_array<TileBenchRow>(root, "entries", rows, parse_err)) {
+        LOG_DEBUG("TileOptimizer", "Auto-tile cache unreadable ({}), starting fresh",
+                  parse_err);
         return;
     }
 
     size_t merged = 0;
     auto& cache = tile_bench_cache();
-    size_t idx = 0;
-    size_t max = 0;
-    yyjson_val* item = nullptr;
-    yyjson_arr_foreach(entries, idx, max, item) {
-        if (!yyjson_is_obj(item)) {
-            LOG_DEBUG("TileOptimizer", "Auto-tile cache unreadable (entry {} is not an object), starting fresh", idx);
-            return;
-        }
-        TileBenchKey key;
-        float tps = 0.0f;
-        uint64_t mem_mb = 0;
-        int64_t t = 0;
-        if (!detail::read_json_string(item, "hw", key.hw, parse_err) ||
-            !detail::read_json_string(item, "model", key.model_name, parse_err) ||
-            !detail::read_json_int(item, "device", key.device, parse_err) ||
-            !detail::read_json_int(item, "tile", key.tile_size, parse_err) ||
-            !detail::read_json_float(item, "tps", tps, parse_err) ||
-            !detail::read_json_u64(item, "mem_mb", mem_mb, parse_err) ||
-            !detail::read_json_i64(item, "t", t, parse_err)) {
-            LOG_DEBUG("TileOptimizer", "Auto-tile cache unreadable ({}), starting fresh",
-                      parse_err);
-            return;
-        }
+    for (auto& row : rows) {
+        TileBenchKey key{std::move(row.hw), std::move(row.model), row.device, row.tile};
         if (cache.contains(key)) {
             continue;  // a measurement taken this process is fresher
         }
         cache.emplace(std::move(key), DevicePerformanceProfile::TileBenchmark{
-            key.tile_size, tps, static_cast<size_t>(mem_mb), true, t});
+            row.tile, row.tps, static_cast<size_t>(row.mem_mb), true, row.t});
         ++merged;
     }
     if (merged > 0) {
@@ -303,15 +315,20 @@ auto tile_bench_save() -> void {
         if (!bench.success || key.hw.empty()) {
             continue;  // failures / fingerprint-less devices stay process-local
         }
-        yyjson_mut_val* row = yyjson_mut_obj(doc.get());
-        yyjson_mut_obj_add_strncpy(doc.get(), row, "hw", key.hw.data(), key.hw.size());
-        yyjson_mut_obj_add_strncpy(doc.get(), row, "model", key.model_name.data(), key.model_name.size());
-        yyjson_mut_obj_add_int(doc.get(), row, "device", key.device);
-        yyjson_mut_obj_add_int(doc.get(), row, "tile", key.tile_size);
-        yyjson_mut_obj_add_real(doc.get(), row, "tps", static_cast<double>(bench.tiles_per_second));
-        yyjson_mut_obj_add_uint(doc.get(), row, "mem_mb", static_cast<uint64_t>(bench.memory_usage_mb));
-        yyjson_mut_obj_add_sint(doc.get(), row, "t", bench.measured_at_sec);
-        yyjson_mut_arr_append(entries, row);
+        yyjson_mut_val* row_val = yyjson_mut_obj(doc.get());
+        const TileBenchRow row{
+            key.hw,
+            key.model_name,
+            key.device,
+            key.tile_size,
+            bench.tiles_per_second,
+            static_cast<uint64_t>(bench.memory_usage_mb),
+            bench.measured_at_sec,
+        };
+        if (!detail::write_json_object(doc.get(), row_val, row)) {
+            return;
+        }
+        yyjson_mut_arr_append(entries, row_val);
     }
 
     size_t json_len = 0;

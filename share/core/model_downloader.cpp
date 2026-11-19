@@ -33,6 +33,21 @@
 
 namespace fs = std::filesystem;
 
+namespace upix::detail {
+
+template <>
+struct JsonMeta<RemoteModel> {
+    static constexpr std::tuple fields{
+        JsonField{"name", &RemoteModel::name},
+        JsonField{"scale", &RemoteModel::scale},
+        JsonField{"size_bytes", &RemoteModel::size_bytes},
+        JsonField{"sha256", &RemoteModel::sha256},
+        JsonField{"url", &RemoteModel::url},
+    };
+};
+
+} // namespace upix::detail
+
 namespace upix {
 namespace {
 
@@ -288,7 +303,8 @@ auto extract_zip(const fs::path& zip_path, const fs::path& out_dir,
         return false;
     }
     for (zip_int64_t i = 0; i < count; ++i) {
-        const char* raw_name = zip_get_name(zip.get(), i, ZIP_FL_ENC_GUESS);
+        const auto idx = static_cast<zip_uint64_t>(i);
+        const char* raw_name = zip_get_name(zip.get(), idx, ZIP_FL_ENC_GUESS);
         if (!raw_name) {
             error = "cannot read zip entry name";
             return false;
@@ -317,11 +333,11 @@ auto extract_zip(const fs::path& zip_path, const fs::path& out_dir,
 
         zip_stat_t stat;
         zip_stat_init(&stat);
-        if (zip_stat_index(zip.get(), i, 0, &stat) != 0 || !(stat.valid & ZIP_STAT_SIZE)) {
+        if (zip_stat_index(zip.get(), idx, 0, &stat) != 0 || !(stat.valid & ZIP_STAT_SIZE)) {
             error = std::format("cannot inspect zip entry '{}'", name);
             return false;
         }
-        zip_file_t* opened = zip_fopen_index(zip.get(), i, 0);
+        zip_file_t* opened = zip_fopen_index(zip.get(), idx, 0);
         if (!opened) {
             error = std::format("cannot read zip entry '{}'", name);
             return false;
@@ -395,38 +411,8 @@ auto parse_manifest_json(std::string_view body, int& version_out,
     }
     yyjson_val* root = yyjson_doc_get_root(doc.get());
     version_out = 0;
-    if (!detail::read_json_int(root, "version", version_out, error_out)) {
-        return false;
-    }
-    yyjson_val* models_val = yyjson_obj_get(root, "models");
-    if (!models_val) {
-        return true;
-    }
-    if (!yyjson_is_arr(models_val)) {
-        error_out = "field 'models' must be an array";
-        return false;
-    }
-    models_out.reserve(yyjson_arr_size(models_val));
-    size_t idx = 0;
-    size_t max = 0;
-    yyjson_val* item = nullptr;
-    yyjson_arr_foreach(models_val, idx, max, item) {
-        if (!yyjson_is_obj(item)) {
-            error_out = std::format("models[{}] must be an object", idx);
-            return false;
-        }
-        RemoteModel entry;
-        entry.scale = 2;
-        if (!detail::read_json_string(item, "name", entry.name, error_out) ||
-            !detail::read_json_int(item, "scale", entry.scale, error_out) ||
-            !detail::read_json_u64(item, "size_bytes", entry.size_bytes, error_out) ||
-            !detail::read_json_string(item, "sha256", entry.sha256, error_out) ||
-            !detail::read_json_string(item, "url", entry.url, error_out)) {
-            return false;
-        }
-        models_out.push_back(std::move(entry));
-    }
-    return true;
+    return detail::read_json_field(root, "version", version_out, error_out) &&
+           detail::read_json_array<RemoteModel>(root, "models", models_out, error_out);
 }
 
 }  // namespace

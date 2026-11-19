@@ -5,6 +5,40 @@
 #include <sstream>
 #include <cctype>
 
+namespace upix::detail {
+
+template <>
+struct JsonMeta<EncoderOptions> {
+    static constexpr std::tuple fields{
+        JsonField{"png_level", &EncoderOptions::png_level},
+        JsonField{"jpeg_subsampling", &EncoderOptions::jpeg_subsampling},
+        JsonField{"webp_method", &EncoderOptions::webp_method},
+        JsonField{"webp_lossless", &EncoderOptions::webp_lossless},
+        JsonField{"avif_speed", &EncoderOptions::avif_speed},
+        JsonField{"avif_subsampling", &EncoderOptions::avif_subsampling},
+        JsonField{"avif_threads", &EncoderOptions::avif_threads},
+    };
+};
+
+template <>
+struct JsonMeta<ProcessingConfig> {
+    static constexpr std::tuple fields{
+        JsonField{"tile_size", &ProcessingConfig::tile_size},
+        JsonField{"tile_overlap", &ProcessingConfig::tile_overlap},
+        JsonField{"batch_size", &ProcessingConfig::batch_size},
+        JsonField{"auto_tile_size", &ProcessingConfig::auto_tile_size},
+        JsonField{"min_tile_size", &ProcessingConfig::min_tile_size},
+        JsonField{"max_tile_size", &ProcessingConfig::max_tile_size},
+        JsonField{"use_gpu", &ProcessingConfig::use_gpu},
+        JsonField{"model_name", &ProcessingConfig::model_name},
+        JsonField{"output_format", &ProcessingConfig::output_format},
+        JsonField{"output_quality", &ProcessingConfig::output_quality},
+        JsonField{"encoder", &ProcessingConfig::encoder},
+    };
+};
+
+} // namespace upix::detail
+
 namespace upix {
 
 namespace {
@@ -24,21 +58,6 @@ constexpr auto normalize_output_extension(std::string_view format) -> std::strin
         return "jpg";
     }
     return std::string(format);
-}
-
-auto parse_encoder_json(yyjson_val* obj, EncoderOptions& encoder,
-                        std::string& error_out) -> bool {
-    if (!yyjson_is_obj(obj)) {
-        error_out = "field 'encoder' must be an object";
-        return false;
-    }
-    return detail::read_json_int(obj, "png_level", encoder.png_level, error_out) &&
-           detail::read_json_int(obj, "jpeg_subsampling", encoder.jpeg_subsampling, error_out) &&
-           detail::read_json_int(obj, "webp_method", encoder.webp_method, error_out) &&
-           detail::read_json_bool(obj, "webp_lossless", encoder.webp_lossless, error_out) &&
-           detail::read_json_int(obj, "avif_speed", encoder.avif_speed, error_out) &&
-           detail::read_json_int(obj, "avif_subsampling", encoder.avif_subsampling, error_out) &&
-           detail::read_json_int(obj, "avif_threads", encoder.avif_threads, error_out);
 }
 
 } // namespace
@@ -91,22 +110,8 @@ auto ProcessingConfig::load(const std::filesystem::path& path)
     yyjson_val* root = yyjson_doc_get_root(doc.get());
 
     ProcessingConfig config;
-    if (!detail::read_json_int(root, "tile_size", config.tile_size, parse_err) ||
-        !detail::read_json_int(root, "tile_overlap", config.tile_overlap, parse_err) ||
-        !detail::read_json_int(root, "batch_size", config.batch_size, parse_err) ||
-        !detail::read_json_bool(root, "auto_tile_size", config.auto_tile_size, parse_err) ||
-        !detail::read_json_int(root, "min_tile_size", config.min_tile_size, parse_err) ||
-        !detail::read_json_int(root, "max_tile_size", config.max_tile_size, parse_err) ||
-        !detail::read_json_bool(root, "use_gpu", config.use_gpu, parse_err) ||
-        !detail::read_json_string(root, "model_name", config.model_name, parse_err) ||
-        !detail::read_json_string(root, "output_format", config.output_format, parse_err) ||
-        !detail::read_json_int(root, "output_quality", config.output_quality, parse_err)) {
+    if (!detail::read_json_object(root, config, parse_err)) {
         return std::unexpected("Failed to parse config JSON: " + parse_err);
-    }
-    if (yyjson_val* enc_val = yyjson_obj_get(root, "encoder")) {
-        if (!parse_encoder_json(enc_val, config.encoder, parse_err)) {
-            return std::unexpected("Failed to parse config JSON: " + parse_err);
-        }
     }
     config.output_format = normalize_output_format(config.output_format);
 
