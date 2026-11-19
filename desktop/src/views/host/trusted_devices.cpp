@@ -16,65 +16,78 @@ TrustedSlots buildTrustedDevices(upix::ui::flex::Container& page, float colW,
     const size_t nDev = snap.host.trusted_devices.size();
     s.countStr = std::to_string(nDev);
     s.clearId = ImGui::GetID("host.clear_trusted");
+    const float bodyFs = dp(geist::type::BODY);
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float monoFs = dp(geist::type::MONO);
+    const float spSm = dp(geist::space::SM);
+    const float metaChipH = dp(ctl::geom::META_CHIP_H);
 
     using upix::i18n::Key;
     using upix::i18n::tr;
     const char* clrLabel = tr(Key::CommonClear);
     const char* clrConfirm = tr(Key::CommonConfirmClearQ);
     const char* activeClrLabel = ctl::isConfirmArmed(s.clearId) ? clrConfirm : clrLabel;
-    const ImVec2 clrSz = calcText(sansMed, geist::type::BODY_SMALL, activeClrLabel);
-    const float cw = std::ceil(clrSz.x) + 20.0f;
-    const float ch = std::max(30.0f, std::ceil(clrSz.y) + 12.0f);
+    const ImVec2 clrSz = calcText(sansMed, smallFs, activeClrLabel);
+    const float cw = std::ceil(clrSz.x) + dp(20.0f);
+    const float ch = std::max(dp(30.0f), std::ceil(clrSz.y) + dp(12.0f));
 
-    const ImVec2 titleSz = calcText(sansMed, geist::type::BODY_SMALL, tr(Key::HostTrustedTitle));
-    const ImVec2 countSz = calcText(mono, geist::type::MONO, s.countStr.c_str());
-    const float headH = std::max(36.0f, std::ceil(std::max(titleSz.y, countSz.y)) + 14.0f);
+    const ImVec2 titleSz = calcText(sansMed, smallFs, tr(Key::HostTrustedTitle));
+    const ImVec2 countSz = calcText(mono, monoFs, s.countStr.c_str());
+    const ImVec2 dashSz = calcText(sans, smallFs, "—");
+    const ImVec2 hintSz = calcText(sans, smallFs, tr(Key::HostNoTrustedHint));
+    const float headH = std::max(dp(36.0f), std::ceil(std::max(titleSz.y, countSz.y)) + dp(14.0f));
 
     auto sec = page.col({.width = flex::Grow(1.0f)});
     auto head = sec.row({
-        .gap = geist::space::SM,
+        .gap = spSm,
         .align = flex::Align::Center,
         .width = flex::Grow(1.0f),
         .height = flex::Fixed(headH),
     });
-    s.title = head.slot(flex::Fixed(std::ceil(titleSz.x) + 4.0f), flex::Fixed(titleSz.y));
-    s.count = head.slot(flex::Fixed(std::ceil(countSz.x) + 2.0f), flex::Fixed(countSz.y));
-    head.spacer(1.0f);
+    s.title = head.slot(flex::Fixed(std::ceil(titleSz.x) + dp(4.0f)), flex::Fixed(titleSz.y));
+    s.count = head.slot(flex::Fixed(std::ceil(countSz.x) + dp(2.0f)), flex::Fixed(countSz.y));
+    if (nDev == 0) {
+        const bool showHint = (colW >= dp(360.0f));
+        s.emptyDash = head.slot(flex::Fixed(std::ceil(dashSz.x) + dp(2.0f)), flex::Fixed(dashSz.y),
+                                flex::AlignSelf::Center, {}, showHint);
+        s.emptyHint = head.slot(flex::Grow(1.0f).min(dp(40.0f)), flex::Fixed(hintSz.y),
+                                flex::AlignSelf::Center, {}, showHint);
+    } else {
+        head.spacer(1.0f);
+    }
     s.clear = head.slot(flex::Fixed(cw), flex::Fixed(ch), flex::AlignSelf::Center, {}, nDev > 0);
     s.headDiv = sec.slot(flex::Grow(1.0f), flex::Fixed(hairlinePx()));
 
     if (nDev == 0) {
-        const float emptyH = std::max(54.0f, std::ceil(calcText(sans, geist::type::BODY_SMALL, tr(Key::HostNoTrusted)).y) + 28.0f);
-        s.empty = sec.slot(flex::Grow(1.0f), flex::Fixed(emptyH));
-        s.emptyDiv = sec.slot(flex::Grow(1.0f), flex::Fixed(hairlinePx()));
         return s;
     }
 
-    const float badgeW = ctl::metaChipWidth(sans, tr(Key::HostTrustedBadge), false, 6.0f);
-    const float btnBox = 30.0f;
-    const float rowH = std::max(52.0f, std::ceil(calcText(sansMed, geist::type::BODY, "Ag").y) + 24.0f);
+    const float badgeW = ctl::metaChipWidth(sans, tr(Key::HostTrustedBadge), false, dp(6.0f));
+    const float btnBox = dp(30.0f);
+    const float dotSz = dp(8.0f);
+    const float rowH = std::max(dp(46.0f), std::ceil(calcText(sansMed, bodyFs, "Ag").y) + dp(20.0f));
     s.rows.reserve(nDev);
 
     for (size_t i = 0; i < nDev; ++i) {
         const auto& d = snap.host.trusted_devices[i];
         TrustedRowSlots rs;
         rs.fpText = dottedFp(d.fingerprint);
-        const ImVec2 fpSz = calcText(mono, geist::type::MONO, rs.fpText.c_str());
-        const ImVec2 nameSz = calcText(sansMed, geist::type::BODY, d.name.c_str());
-        const float fpSlotW = std::ceil(fpSz.x) + 2.0f;
-        const float minRowForFp = 8.0f + 40.0f + badgeW + fpSlotW + btnBox + geist::space::SM * 4.0f;
+        const ImVec2 fpSz = calcText(mono, monoFs, rs.fpText.c_str());
+        const ImVec2 nameSz = calcText(sansMed, bodyFs, d.name.c_str());
+        const float fpSlotW = std::ceil(fpSz.x) + dp(2.0f);
+        const float minRowForFp = dotSz + dp(40.0f) + badgeW + fpSlotW + btnBox + spSm * 4.0f;
         const bool showFp = (colW >= minRowForFp);
 
         rs.row = sec.row({
-            .gap = 10.0f,
+            .gap = dp(10.0f),
             .align = flex::Align::Center,
             .width = flex::Grow(1.0f),
             .height = flex::Fixed(rowH),
         });
-        rs.dot = rs.row.slot(flex::Fixed(8.0f), flex::Fixed(8.0f));
-        rs.name = rs.row.slot(flex::Shrink(std::ceil(nameSz.x) + 2.0f, 1.0f).min(40.0f),
+        rs.dot = rs.row.slot(flex::Fixed(dotSz), flex::Fixed(dotSz));
+        rs.name = rs.row.slot(flex::Shrink(std::ceil(nameSz.x) + dp(2.0f), 1.0f).min(dp(40.0f)),
                               flex::Fixed(nameSz.y));
-        rs.badge = rs.row.slot(flex::Fixed(badgeW), flex::Fixed(ctl::geom::META_CHIP_H));
+        rs.badge = rs.row.slot(flex::Fixed(badgeW), flex::Fixed(metaChipH));
         rs.row.spacer(1.0f);
         rs.fp = rs.row.slot(flex::Fixed(fpSlotW), flex::Fixed(fpSz.y),
                             flex::AlignSelf::Center, {}, showFp);
@@ -94,13 +107,30 @@ void drawTrustedDevices(ImDrawList* dl, const upix::ui::flex::Layout& fx, const 
                         float rowOutset, bool modal) {
     using namespace upix::ui;
     const auto& t = geist::tokens();
+    const float bodyFs = dp(geist::type::BODY);
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float monoFs = dp(geist::type::MONO);
+    const float rMd = dp(geist::radius::MD);
 
     using upix::i18n::Key;
     using upix::i18n::tr;
     const flex::Rect trR = fx.rect(s.title);
     const flex::Rect cr = fx.rect(s.count);
-    drawTextCenteredY(dl, sansMed, geist::type::BODY_SMALL, trR.x, trR.y, trR.bottom(), t.mute, tr(Key::HostTrustedTitle));
-    drawTextCenteredY(dl, mono, geist::type::MONO, cr.x, cr.y, cr.bottom(), t.mute, s.countStr.c_str());
+    drawTextCenteredY(dl, sansMed, smallFs, trR.x, trR.y, trR.bottom(), t.mute, tr(Key::HostTrustedTitle));
+    drawTextCenteredY(dl, mono, monoFs, cr.x, cr.y, cr.bottom(), t.mute, s.countStr.c_str());
+
+    const size_t nDev = snap.host.trusted_devices.size();
+    if (nDev == 0) {
+        if (fx.isVisible(s.emptyDash)) {
+            const flex::Rect dr = fx.rect(s.emptyDash);
+            drawTextCenteredY(dl, sans, smallFs, dr.x, dr.y, dr.bottom(), t.faint, "—");
+        }
+        if (fx.isVisible(s.emptyHint)) {
+            const flex::Rect hr = fx.rect(s.emptyHint);
+            ellipsisTextCentered(dl, sans, smallFs, hr.x, hr.y, hr.bottom(), hr.w,
+                                 t.mute, tr(Key::HostNoTrustedHint));
+        }
+    }
 
     if (fx.isVisible(s.clear)) {
         if (ctl::confirmButton(dl, s.clearId, tr(Key::CommonClear), tr(Key::CommonConfirmClearQ),
@@ -112,14 +142,7 @@ void drawTrustedDevices(ImDrawList* dl, const upix::ui::flex::Layout& fx, const 
     const flex::Rect hd = fx.rect(s.headDiv);
     ctl::hairlineRule(dl, hd.x, hd.right(), hd.y);
 
-    const size_t nDev = snap.host.trusted_devices.size();
     if (nDev == 0) {
-        const flex::Rect er = fx.rect(s.empty);
-        const std::string fitted = fitTextEllipsis(
-            sans, geist::type::BODY_SMALL, tr(Key::HostNoTrusted), er.w - 24.0f);
-        drawTextCentered(dl, sans, geist::type::BODY_SMALL, er.p0(), er.p1(), t.mute, fitted.c_str());
-        const flex::Rect ed = fx.rect(s.emptyDiv);
-        ctl::hairlineRule(dl, ed.x, ed.right(), ed.y);
         return;
     }
 
@@ -134,25 +157,25 @@ void drawTrustedDevices(ImDrawList* dl, const upix::ui::flex::Layout& fx, const 
         if (rowHovT > 0.005f) {
             dl->AddRectFilled(snapPt(rr.x - rowOutset, rr.y),
                               snapPt(rr.right() + rowOutset, rr.bottom()),
-                              upix::ui::withAlpha(t.container, rowHovT), geist::radius::MD);
+                              upix::ui::withAlpha(t.container, rowHovT), rMd);
         }
 
-        dl->AddCircleFilled(snapPt(fx.rect(rs.dot).center()), 3.0f, d.online ? t.accent : t.mute);
+        dl->AddCircleFilled(snapPt(fx.rect(rs.dot).center()), dp(3.0f), d.online ? t.accent : t.mute);
 
         const flex::Rect nr = fx.rect(rs.name);
-        ellipsisTextCentered(dl, sansMed, geist::type::BODY, nr.x, nr.y, nr.bottom(), nr.w, t.ink, d.name.c_str());
+        ellipsisTextCentered(dl, sansMed, bodyFs, nr.x, nr.y, nr.bottom(), nr.w, t.ink, d.name.c_str());
 
         ctl::metaChip(dl, sans, fx.p0(rs.badge), tr(Key::HostTrustedBadge), 0, t.body, t.tagBg);
 
         if (fx.isVisible(rs.fp)) {
             const flex::Rect fpr = fx.rect(rs.fp);
-            drawTextCenteredY(dl, mono, geist::type::MONO, fpr.x, fpr.y, fpr.bottom(), t.mute, rs.fpText.c_str());
+            drawTextCenteredY(dl, mono, monoFs, fpr.x, fpr.y, fpr.bottom(), t.mute, rs.fpText.c_str());
         }
 
         ImGui::PushID(static_cast<int>(i));
         if (ctl::confirmButton(dl, ImGui::GetID("host.untrust"), nullptr, tr(Key::CommonConfirmQ), sansMed,
                                fx.p0(rs.del), fx.p1(rs.del),
-                               !modal && !ui.showIpPicker, "trash", tr(Key::HostRemoveDevice), 13.5f)) {
+                               !modal && !ui.showIpPicker, "trash", tr(Key::HostRemoveDevice), dp(13.5f))) {
             app.removeTrustedDevice(d.fingerprint);
         }
         ImGui::PopID();

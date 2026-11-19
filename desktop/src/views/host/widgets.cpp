@@ -59,16 +59,25 @@ const char* ipKind(const std::string& ip) {
 
 float ctaWidth(ImFont* font, const char* label, bool withIcon) {
     using namespace upix::ui;
-    const float text = calcText(font, geist::type::BODY, label).x;
-    const float icon = withIcon ? (15.0f + geist::space::SM) : 0.0f;
-    const float w = std::ceil((text + icon + geist::space::LG * 2.0f) / 4.0f) * 4.0f;
-    return std::max(108.0f, w);
+    const float text = calcText(font, dp(geist::type::BODY), label).x;
+    const float icon = withIcon ? (dp(15.0f) + dp(geist::space::SM)) : 0.0f;
+    const float grid4 = dp(4.0f);
+    const float w = std::ceil((text + icon + dp(geist::space::LG) * 2.0f) / grid4) * grid4;
+    return std::max(dp(108.0f), w);
 }
 
-void drawQr(ImDrawList* dl, ImVec2 well0, ImVec2 well1, const std::string& payload, bool live) {
+void drawQr(ImDrawList* dl, ImVec2 well0, ImVec2 well1, const std::string& payload, bool live, ImFont* sans) {
     using namespace upix::ui;
     const auto& t = geist::tokens();
+    const bool dark = geist::mode() == geist::Mode::Dark;
     const float lineT = hairlinePx();
+    const float rLg = dp(geist::radius::LG);
+    const float rMd = dp(geist::radius::MD);
+    const ImU32 bezelBg = dark ? t.panelBg : t.recessed;
+
+    // Shared recessed QR bay in both idle and live states so toggling never shifts geometry.
+    dl->AddRectFilled(well0, well1, bezelBg, rLg);
+    dl->AddRect(well0, well1, t.outline, rLg, 0, lineT);
 
     if (live && !payload.empty()) {
         try {
@@ -76,14 +85,13 @@ void drawQr(ImDrawList* dl, ImVec2 well0, ImVec2 well1, const std::string& paylo
                 qrcodegen::QrCode::encodeText(payload.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
             const int qsz = qr.getSize();
             const float wellSz = well1.x - well0.x;
-            const float scale = currentDpiScale() > 0.0f ? currentDpiScale() : 1.0f;
-            constexpr float kFramePad = 12.0f;
-            constexpr float kBracketGap = 5.0f;
-            const float maxMatrixSz = std::max(64.0f, wellSz - (kFramePad + kBracketGap) * 2.0f);
+            const float kFramePad = dp(8.0f);
+            const float kBezelPad = dp(12.0f);
+            const float maxMatrixSz = std::max(dp(64.0f), wellSz - (kFramePad + kBezelPad) * 2.0f);
 
-            int modPx = static_cast<int>(std::floor(maxMatrixSz * scale / static_cast<float>(std::max(qsz, 1))));
+            int modPx = static_cast<int>(std::floor(maxMatrixSz / static_cast<float>(std::max(qsz, 1))));
             if (modPx < 1) modPx = 1;
-            const float mod = static_cast<float>(modPx) / scale;
+            const float mod = static_cast<float>(modPx);
             const float matrixSz = mod * static_cast<float>(qsz);
             const float plateSz = matrixSz + kFramePad * 2.0f;
 
@@ -91,13 +99,10 @@ void drawQr(ImDrawList* dl, ImVec2 well0, ImVec2 well1, const std::string& paylo
                                          well0.y + (wellSz - plateSz) * 0.5f);
             const ImVec2 plate1 = snapPt(plate0.x + plateSz, plate0.y + plateSz);
 
-            // Compact 12px white margin plate tightly hugged by 1px accent corner brackets.
-            dl->AddRectFilled(plate0, plate1, t.qrPaper, geist::radius::MD);
-            dl->AddRect(plate0, plate1, t.outline, geist::radius::MD, 0, lineT);
+            drawRegistrationMarks(dl, well0, well1, dp(6.0f), dp(8.0f), lineT, withAlpha(t.accent, 0.55f));
 
-            const ImVec2 br0 = snapPt(plate0.x - kBracketGap, plate0.y - kBracketGap);
-            const ImVec2 br1 = snapPt(plate1.x + kBracketGap, plate1.y + kBracketGap);
-            drawRegistrationMarks(dl, br0, br1, 0.0f, 12.0f, lineT, t.accent);
+            dl->AddRectFilled(plate0, plate1, t.qrPaper, rMd);
+            dl->AddRect(plate0, plate1, t.outline, rMd, 0, lineT);
 
             const float ox = plate0.x + kFramePad;
             const float oy = plate0.y + kFramePad;
@@ -118,69 +123,93 @@ void drawQr(ImDrawList* dl, ImVec2 well0, ImVec2 well1, const std::string& paylo
         return;
     }
 
-    // Idle dormant state: subtle well + 1px regMark corner brackets.
-    dl->AddRectFilled(well0, well1, t.wellBg, geist::radius::LG);
-    dl->AddRect(well0, well1, t.outline, geist::radius::LG, 0, lineT);
-    drawRegistrationMarks(dl, well0, well1, 10.0f, 12.0f, lineT, t.regMark);
+    // Idle dormant state: faint dot grid + corner marks + icon & caption.
+    const float wellW = well1.x - well0.x;
+    const float wellH = well1.y - well0.y;
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const char* hint = upix::i18n::tr(upix::i18n::Key::HostQrIdleHint);
+    const std::string fitted = fitTextEllipsis(sans, smallFs, hint, std::max(dp(40.0f), wellW - dp(28.0f)));
+    const ImVec2 hsz = calcText(sans, smallFs, fitted.c_str());
+    const float kIconSz = dp(22.0f);
+    const float kGap = dp(8.0f);
+    const float totalH = kIconSz + kGap + hsz.y;
+    const ImVec2 mid((well0.x + well1.x) * 0.5f, (well0.y + well1.y) * 0.5f);
+    const float clearHalfW = std::max(kIconSz * 0.5f, hsz.x * 0.5f) + dp(10.0f);
+    const float clearHalfH = totalH * 0.5f + dp(8.0f);
 
-    const ImU32 ghost = t.faint;
-    auto finder = [&](ImVec2 tl) {
-        dl->AddRect(tl, ImVec2(tl.x + 28.0f, tl.y + 28.0f), ghost, 4.0f, 0, 2.0f);
-        dl->AddRectFilled(ImVec2(tl.x + 8.0f, tl.y + 8.0f), ImVec2(tl.x + 20.0f, tl.y + 20.0f), ghost, 2.0f);
-    };
-    finder(ImVec2(well0.x + 36.0f, well0.y + 36.0f));
-    finder(ImVec2(well1.x - 36.0f - 28.0f, well0.y + 36.0f));
-    finder(ImVec2(well0.x + 36.0f, well1.y - 36.0f - 28.0f));
-    for (int gy = 0; gy < 7; ++gy) {
-        for (int gx = 0; gx < 7; ++gx) {
-            const bool finderCell = (gx < 2 && gy < 2) || (gx > 4 && gy < 2) || (gx < 2 && gy > 4);
-            const bool center = gx >= 2 && gx <= 4 && gy >= 2 && gy <= 4;
-            if (finderCell || center) continue;
-            if ((gx * 3 + gy * 5) % 2 != 0) continue;
-            const ImVec2 d(well0.x + 48.0f + static_cast<float>(gx) * 16.0f,
-                           well0.y + 48.0f + static_cast<float>(gy) * 16.0f);
-            dl->AddRectFilled(d, ImVec2(d.x + 4.0f, d.y + 4.0f), ghost, 1.5f);
+    const ImU32 dotCol = withAlpha(t.faint, dark ? 0.30f : 0.45f);
+    constexpr int kCols = 7;
+    constexpr int kRows = 7;
+    const float inset = dp(22.0f);
+    const float stepX = (wellW - inset * 2.0f) / static_cast<float>(kCols - 1);
+    const float stepY = (wellH - inset * 2.0f) / static_cast<float>(kRows - 1);
+    const float dotR = dp(1.1f);
+    for (int gy = 0; gy < kRows; ++gy) {
+        const float gy_f = static_cast<float>(gy);
+        for (int gx = 0; gx < kCols; ++gx) {
+            const float px = well0.x + inset + static_cast<float>(gx) * stepX;
+            const float py = well0.y + inset + gy_f * stepY;
+            if (std::fabs(px - mid.x) < clearHalfW && std::fabs(py - mid.y) < clearHalfH) continue;
+            dl->AddCircleFilled(snapPt(px, py), dotR, dotCol);
         }
     }
-    const ImVec2 mid((well0.x + well1.x) * 0.5f, (well0.y + well1.y) * 0.5f);
-    const ImVec2 b0 = snapPt(mid.x - 22.0f, mid.y - 22.0f);
-    const ImVec2 b1 = snapPt(mid.x + 22.0f, mid.y + 22.0f);
-    dl->AddRectFilled(b0, b1, t.container, 10.0f);
-    dl->AddRect(b0, b1, t.outline, 10.0f, 0, lineT);
-    drawIcon(dl, "qr-code", mid, 18.0f, t.mute, 1.6f);
+
+    drawRegistrationMarks(dl, well0, well1, dp(6.0f), dp(8.0f), lineT, t.regMark);
+
+    const ImVec2 iconC(mid.x, mid.y - totalH * 0.5f + kIconSz * 0.5f);
+    drawIcon(dl, "qr-code", iconC, kIconSz, t.mute, dp(1.5f));
+    const ImVec2 textP0(mid.x - hsz.x * 0.5f, mid.y - totalH * 0.5f + kIconSz + kGap);
+    drawText(dl, sans, smallFs, snapPt(textP0), t.mute, fitted.c_str());
 }
 
 bool portInputField(ImDrawList* dl, ImGuiID id, ImVec2 a, ImVec2 b, int port, bool editable,
-                    bool runningLocked, ImFont* mono, ImFont* sans, int& outPort) {
+                    bool runningLocked, ImFont* mono, ImFont* sans, int& outPort,
+                    ImDrawFlags roundFlags, bool drawBorder) {
     using namespace upix::ui;
     const auto& t = geist::tokens();
+    const bool dark = geist::mode() == geist::Mode::Dark;
+    const float monoFs = dp(geist::type::MONO);
+    const float rMd = dp(geist::radius::MD);
     a = snapPt(a);
     b = snapPt(b);
 
-    const ImVec2 colon = calcText(mono, geist::type::MONO, ":");
+    struct PortBuf {
+        char text[12] = {};
+        int synced = -1;
+        bool init = false;
+        bool wasActive = false;
+    };
+    static std::unordered_map<ImGuiID, PortBuf> bufs;
+    PortBuf& buf = bufs[id];
+
+    const ImVec2 colon = calcText(mono, monoFs, ":");
+    const ImU32 fieldBg = dark ? t.container : t.recessed;
 
     if (!editable) {
-        dl->AddRectFilled(a, b, runningLocked ? t.recessed : t.bg, geist::radius::MD);
-        dl->AddRect(a, b, t.outline, geist::radius::MD, 0, hairlinePx());
+        buf.wasActive = false;
+        dl->AddRectFilled(a, b, fieldBg, rMd, roundFlags);
+        if (drawBorder) {
+            dl->AddRect(a, b, t.outline, rMd, roundFlags, hairlinePx());
+        }
 
         const std::string portStr = std::to_string(port);
-        const ImVec2 ps = calcText(mono, geist::type::MONO, portStr.c_str());
+        const ImVec2 ps = calcText(mono, monoFs, portStr.c_str());
 
         static flex::Context roCtx;
         flex::Layout fx(roCtx);
         auto row = fx.row({
-            .gap = 5.0f,
-            .justify = flex::Justify::Center,
+            .padding = flex::Edges::only(dp(10.0f), 0.0f, dp(8.0f), 0.0f),
+            .gap = dp(5.0f),
             .align = flex::Align::Center,
         });
         const auto colonSlot = row.slot(flex::Fixed(colon.x), flex::Fixed(colon.y));
-        const auto portSlot = row.slot(flex::Fixed(ps.x), flex::Fixed(ps.y));
+        const auto portSlot = row.slot(flex::Grow(1.0f).min(dp(24.0f)), flex::Fixed(ps.y));
         fx.solve(flex::Rect{a.x, a.y, std::max(0.0f, b.x - a.x), std::max(0.0f, b.y - a.y)});
 
         const flex::Rect cr = fx.rect(colonSlot);
         const flex::Rect pr = fx.rect(portSlot);
-        drawTextCenteredY(dl, mono, geist::type::MONO, cr.x, a.y, b.y, t.faint, ":");
-        drawTextCenteredY(dl, mono, geist::type::MONO, pr.x, a.y, b.y,
+        drawTextCenteredY(dl, mono, monoFs, cr.x, a.y, b.y, t.faint, ":");
+        drawTextCenteredY(dl, mono, monoFs, pr.x, a.y, b.y,
                           runningLocked ? t.mute : t.ink, portStr.c_str());
         if (runningLocked) {
             const bool hov = ctl::mouseIn(a, b);
@@ -194,45 +223,39 @@ bool portInputField(ImDrawList* dl, ImGuiID id, ImVec2 a, ImVec2 b, int port, bo
         return false;
     }
 
-    struct PortBuf {
-        char text[12] = {};
-        int synced = -1;
-        bool init = false;
-    };
-    static std::unordered_map<ImGuiID, PortBuf> bufs;
-    PortBuf& buf = bufs[id];
     if (!buf.init || (buf.synced != port && !ImGui::IsAnyItemActive())) {
         std::snprintf(buf.text, sizeof(buf.text), "%d", port);
         buf.synced = port;
         buf.init = true;
     }
 
-    dl->AddRectFilled(a, b, t.bg, geist::radius::MD);
+    dl->AddRectFilled(a, b, fieldBg, rMd, roundFlags);
 
     static flex::Context edCtx;
     flex::Layout fx(edCtx);
     auto row = fx.row({
-        .padding = flex::Edges::only(12.0f, 0.0f, 10.0f, 0.0f),
-        .gap = 5.0f,
+        .padding = flex::Edges::only(dp(10.0f), 0.0f, dp(8.0f), 0.0f),
+        .gap = dp(5.0f),
         .align = flex::Align::Center,
     });
     const auto colonSlot = row.slot(flex::Fixed(colon.x), flex::Fixed(colon.y));
-    const auto inputSlot = row.slot(flex::Grow(1.0f).min(24.0f), flex::Fixed(std::max(0.0f, b.y - a.y)));
+    const auto inputSlot = row.slot(flex::Grow(1.0f).min(dp(24.0f)), flex::Fixed(std::max(0.0f, b.y - a.y)));
     fx.solve(flex::Rect{a.x, a.y, std::max(0.0f, b.x - a.x), std::max(0.0f, b.y - a.y)});
 
     const flex::Rect cr = fx.rect(colonSlot);
     const flex::Rect ir = fx.rect(inputSlot);
-    drawTextCenteredY(dl, mono, geist::type::MONO, cr.x, a.y, b.y, t.faint, ":");
+    drawTextCenteredY(dl, mono, monoFs, cr.x, a.y, b.y, t.faint, ":");
 
-    const float inputW = std::max(24.0f, ir.w);
+    const bool drewNative = buf.wasActive;
+    const float inputW = std::max(dp(24.0f), ir.w);
     const float portPadY =
-        snapPx(std::max(0.0f, drawTextPosYCentered(mono, geist::type::MONO, a.y, b.y, buf.text) - a.y));
+        snapPx(std::max(0.0f, drawTextPosYCentered(mono, monoFs, a.y, b.y, buf.text) - a.y));
     ImGui::PushID(static_cast<int>(id & 0x7fffffff));
     ImGui::SetCursorScreenPos(snapPt(ir.x, a.y));
-    if (mono) ImGui::PushFont(mono, geist::type::MONO);
+    if (mono) ImGui::PushFont(mono, monoFs);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_Text, t.ink);
+    ImGui::PushStyleColor(ImGuiCol_Text, drewNative ? t.ink : IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, portPadY));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
     ImGui::SetNextItemWidth(inputW);
@@ -240,9 +263,13 @@ bool portInputField(ImDrawList* dl, ImGuiID id, ImVec2 a, ImVec2 b, int port, bo
     std::snprintf(item, sizeof(item), "##port%08x", static_cast<unsigned>(id));
     const bool edited = ImGui::InputText(item, buf.text, sizeof(buf.text), ImGuiInputTextFlags_CharsDecimal);
     const bool active = ImGui::IsItemActive();
+    buf.wasActive = active;
     const bool focused = active || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible);
     const bool itemHovered = ImGui::IsItemHovered();
     const bool deactivated = ImGui::IsItemDeactivatedAfterEdit();
+    if (!drewNative) {
+        drawTextCenteredY(dl, mono, monoFs, ir.x, a.y, b.y, t.ink, buf.text);
+    }
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(3);
     if (mono) ImGui::PopFont();
@@ -255,9 +282,11 @@ bool portInputField(ImDrawList* dl, ImGuiID id, ImVec2 a, ImVec2 b, int port, bo
     ctl::hoverCursor(ctl::mouseIn(a, b) || itemHovered, ctl::HitKind::text);
 
     if (focused) {
-        ctl::detail::inputFocusHalo(dl, a, b, geist::radius::MD, true);
-    } else {
-        dl->AddRect(a, b, motion::mix(t.outline, t.outlineInput, hovT), geist::radius::MD, 0, hairlinePx());
+        ctl::detail::inputFocusHalo(dl, a, b, rMd, true);
+    } else if (drawBorder) {
+        dl->AddRect(a, b, motion::mix(t.outline, t.outlineInput, hovT), rMd, roundFlags, hairlinePx());
+    } else if (hovT > 0.01f) {
+        dl->AddRect(a, b, withAlpha(t.outlineInput, hovT), rMd, roundFlags, hairlinePx());
     }
 
     bool changed = false;

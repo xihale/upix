@@ -24,21 +24,22 @@ void renderRemotePage(ImDrawList* dl, ImVec2 winSize, UiViewState& ui,
     if (modal) ui.showIpPicker = false;
 
     const float paneX = 0.0f;
-    const float paneY = kTopbarH;
+    const float paneY = dp(kTopbarH);
     const float paneW = std::max(0.0f, winSize.x);
-    const float paneH = std::max(0.0f, winSize.y - kTopbarH);
+    const float paneH = std::max(0.0f, winSize.y - paneY);
     dl->AddRectFilled(ImVec2(paneX, paneY), winSize, t.bg);
 
-    const float colW = std::min(host_detail::kColMax, std::max(320.0f, paneW - 64.0f));
+    const float colW = std::min(dp(host_detail::kColMax), std::max(dp(320.0f), paneW - dp(64.0f)));
     const float colX = snapPx(paneX + (paneW - colW) * 0.5f);
-    const float rowOutset = std::min(10.0f, (colX - paneX) * 0.5f);
+    const float rowOutset = std::min(dp(10.0f), (colX - paneX) * 0.5f);
+    const float pagePad = dp(host_detail::kPagePad);
 
     const float pageScrollUsed = gPageScroll;
 
     static flex::Context pageCtx;
     flex::Layout pageFx(pageCtx);
     auto page = pageFx.col({
-        .gap = geist::space::XXXL,
+        .gap = dp(geist::space::XXXL),
         .width = flex::Fixed(colW),
         .height = flex::Auto(),
     });
@@ -51,7 +52,7 @@ void renderRemotePage(ImDrawList* dl, ImVec2 winSize, UiViewState& ui,
         host_detail::buildActivityLog(page, colW, snap, sansMed, sans, mono);
 
     const flex::Rect pageRect =
-        pageFx.solveWidth(ImVec2(colX, paneY + host_detail::kPagePad - pageScrollUsed), colW);
+        pageFx.solveWidth(ImVec2(colX, paneY + pagePad - pageScrollUsed), colW);
 
     dl->PushClipRect(ImVec2(paneX, paneY), winSize, true);
 
@@ -70,13 +71,13 @@ void renderRemotePage(ImDrawList* dl, ImVec2 winSize, UiViewState& ui,
 
     dl->PopClipRect();
 
-    gPageContentH = pageRect.h + host_detail::kPagePad * 2.0f;
+    gPageContentH = pageRect.h + pagePad * 2.0f;
     const float maxPageScroll = std::max(0.0f, gPageContentH - paneH);
     const ImGuiIO& io = ImGui::GetIO();
     const bool overPage = io.MousePos.x >= paneX && io.MousePos.x < winSize.x &&
                           io.MousePos.y >= paneY && io.MousePos.y < winSize.y;
     if (!modal && !ui.showIpPicker && !wheelConsumed && overPage && io.MouseWheel != 0.0f) {
-        gPageScrollTarget -= io.MouseWheel * 48.0f;
+        gPageScrollTarget -= io.MouseWheel * dp(48.0f);
     }
     gPageScrollTarget = std::clamp(gPageScrollTarget, 0.0f, maxPageScroll);
     gPageScroll = std::clamp(motion::smoothScroll(ImGui::GetID("host.page_scroll"), gPageScrollTarget),
@@ -85,7 +86,7 @@ void renderRemotePage(ImDrawList* dl, ImVec2 winSize, UiViewState& ui,
     ctl::scrollThumb(dl, ImGui::GetID("host.page_thumb"), ImVec2(paneX, paneY), ImVec2(paneX + paneW, paneY + paneH),
                      gPageScroll, gPageScrollTarget, gPageContentH);
 
-    if (ipTrigDrawn && ui.showIpPicker && !modal) {
+    if (ipTrigDrawn && !modal) {
         host_detail::drawIpMenuPopup(ui, app, snap, ipTrig0, ipTrig1, winSize);
     }
 }

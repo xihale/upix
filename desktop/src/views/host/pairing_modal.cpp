@@ -40,8 +40,13 @@ void renderPairingModal(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
                  ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground);
     ImDrawList* mdl = ImGui::GetWindowDrawList();
 
-    // Instant scrim using t.scrim and t.scrimAlpha.
-    mdl->AddRectFilled(ImVec2(0.0f, 0.0f), winSize, withAlpha(t.scrim, t.scrimAlpha));
+    // Smooth spring reveal when modal opens.
+    const float enterT = std::clamp(
+        motion::springTo(ImGui::GetID("host.pairing_modal_enter"), 1.0f, motion::fitted(165.0f, 0.88f), 0.0f),
+        0.0f, 1.0f);
+
+    // Scrim using t.scrim and t.scrimAlpha.
+    mdl->AddRectFilled(ImVec2(0.0f, 0.0f), winSize, withAlpha(t.scrim, t.scrimAlpha * enterT));
 
     // Esc before layout: a dismissed frame draws scrim only, no dialog pixels.
     if (ctl::modalDismiss(ImGui::GetID("host.pairing_modal"), {.onEscape = true})) {
@@ -57,9 +62,20 @@ void renderPairingModal(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
         return;
     }
 
-    constexpr float kMarginX = 16.0f;
-    constexpr float kMarginY = 16.0f;
-    const float mw = std::min(432.0f, std::max(280.0f, winSize.x - kMarginX * 2.0f));
+    const float bodyFs = dp(geist::type::BODY);
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float monoFs = dp(geist::type::MONO);
+    const float rLg = dp(geist::radius::LG);
+    const float rMd = dp(geist::radius::MD);
+    const float rSm = dp(geist::radius::SM);
+    const float spSm = dp(geist::space::SM);
+    const float spMd = dp(geist::space::MD);
+    const float spLg = dp(geist::space::LG);
+    const float spXxl = dp(geist::space::XXL);
+
+    const float kMarginX = dp(16.0f);
+    const float kMarginY = dp(16.0f);
+    const float mw = std::min(dp(432.0f), std::max(dp(280.0f), winSize.x - kMarginX * 2.0f));
 
     using upix::i18n::Key;
     using upix::i18n::tr;
@@ -70,13 +86,14 @@ void renderPairingModal(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     const char* allowLabel = tr(Key::HostPairAllow);
     const auto groups = host_detail::fpGroups(snap.host.pending_fp);
 
-    const ImVec2 hsz = calcText(sansMed, geist::type::BODY, heading);
-    const ImVec2 dsz = calcText(ui.fontMono, geist::type::MONO, snap.host.pending_device.c_str());
-    const float tagW = ctl::metaChipWidth(ui.fontMono, pairTag, false, 6.0f);
+    const ImVec2 hsz = calcText(sansMed, bodyFs, heading);
+    const ImVec2 dsz = calcText(ui.fontMono, monoFs, snap.host.pending_device.c_str());
+    const float tagW = ctl::metaChipWidth(ui.fontMono, pairTag, false, dp(6.0f));
+    const float grid4 = dp(4.0f);
     const float denyW = std::max(
-        88.0f, std::ceil((calcText(sansMed, geist::type::BODY, denyLabel).x + geist::space::LG * 2.0f) / 4.0f) * 4.0f);
+        dp(88.0f), std::ceil((calcText(sansMed, bodyFs, denyLabel).x + spLg * 2.0f) / grid4) * grid4);
     const float allowW = host_detail::ctaWidth(sansMed, allowLabel, true);
-    const float btnH = std::max(40.0f, std::ceil(calcText(sansMed, geist::type::BODY, allowLabel).y) + 18.0f);
+    const float btnH = std::max(dp(40.0f), std::ceil(calcText(sansMed, bodyFs, allowLabel).y) + dp(18.0f));
 
     auto measureWrapped = [](ImFont* font, float fontPx, const char* text) {
         return [=](float availW, float /*availH*/) -> flex::IntrinsicSize {
@@ -84,7 +101,7 @@ void renderPairingModal(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
             if (!font) return {0.0f, fontPx};
             const float wrapW = flex::detail::isDefinite(availW) ? std::max(1.0f, availW) : FLT_MAX;
             const ImVec2 sz = font->CalcTextSizeA(fontPx, FLT_MAX, wrapW, text);
-            return {std::min(wrapW, std::ceil(sz.x) + 2.0f), std::ceil(sz.y) + 1.0f};
+            return {std::min(wrapW, std::ceil(sz.x) + dp(2.0f)), std::ceil(sz.y) + dp(1.0f)};
         };
     };
 
@@ -100,47 +117,48 @@ void renderPairingModal(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     PairingModalSlots s;
     s.modal = overlay.col({
-        .padding = flex::Edges::xy(geist::space::XXL, geist::space::XXL),
-        .gap = geist::space::LG,
+        .padding = flex::Edges::xy(spXxl, spXxl),
+        .gap = spLg,
         .align = flex::Align::Stretch,
         .width = flex::Fixed(mw),
         .height = flex::Auto(),
     });
 
     auto hdr = s.modal.row({
-        .gap = geist::space::MD,
+        .gap = spMd,
         .align = flex::Align::Center,
     });
-    s.icon = hdr.slot(flex::Fixed(38.0f), flex::Fixed(38.0f));
+    const float iconBox = dp(38.0f);
+    s.icon = hdr.slot(flex::Fixed(iconBox), flex::Fixed(iconBox));
     auto titleCol = hdr.col({
-        .gap = 3.0f,
-        .width = flex::Grow(1.0f, 40.0f).min(40.0f),
+        .gap = dp(3.0f),
+        .width = flex::Grow(1.0f, dp(40.0f)).min(dp(40.0f)),
     });
     s.heading = titleCol.slot(flex::Grow(1.0f), flex::Fixed(hsz.y));
     s.device = titleCol.slot(flex::Grow(1.0f), flex::Fixed(dsz.y));
-    s.pairTag = hdr.slot(flex::Fixed(tagW), flex::Fixed(ctl::geom::META_CHIP_H), flex::AlignSelf::Start);
+    s.pairTag = hdr.slot(flex::Fixed(tagW), flex::Fixed(dp(ctl::geom::META_CHIP_H)), flex::AlignSelf::Start);
 
-    s.body = s.modal.measured(measureWrapped(ui.fontSans, geist::type::BODY_SMALL, body),
+    s.body = s.modal.measured(measureWrapped(ui.fontSans, smallFs, body),
                               flex::Grow(1.0f), flex::Auto());
 
     // Single clean row of 4 borderless fingerprint pills (no nested box).
     auto pillsRow = s.modal.row({
-        .padding = flex::Edges::xy(0.0f, geist::space::XS),
-        .gap = geist::space::SM,
-        .rowGap = geist::space::SM,
+        .padding = flex::Edges::xy(0.0f, dp(geist::space::XS)),
+        .gap = spSm,
+        .rowGap = spSm,
         .justify = flex::Justify::Center,
         .align = flex::Align::Center,
         .wrap = flex::Wrap::Wrap,
     });
-    const float pillH = std::max(32.0f, std::ceil(calcText(ui.fontMono, geist::type::BODY, "0000").y) + 12.0f);
+    const float pillH = std::max(dp(32.0f), std::ceil(calcText(ui.fontMono, bodyFs, "0000").y) + dp(12.0f));
     for (size_t i = 0; i < 4; ++i) {
-        const float pw = std::max(64.0f, std::ceil(calcText(ui.fontMono, geist::type::BODY, groups[i].c_str()).x) + 24.0f);
+        const float pw = std::max(dp(64.0f), std::ceil(calcText(ui.fontMono, bodyFs, groups[i].c_str()).x) + dp(24.0f));
         s.pills[i] = pillsRow.slot(flex::Fixed(pw), flex::Fixed(pillH));
     }
 
     auto btnRow = s.modal.row({
-        .gap = geist::space::SM,
-        .rowGap = geist::space::SM,
+        .gap = spSm,
+        .rowGap = spSm,
         .justify = flex::Justify::End,
         .align = flex::Align::Center,
         .wrap = flex::Wrap::Wrap,
@@ -148,7 +166,8 @@ void renderPairingModal(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     s.deny = btnRow.slot(flex::Fixed(denyW), flex::Fixed(btnH));
     s.allow = btnRow.slot(flex::Fixed(allowW), flex::Fixed(btnH));
 
-    fx.solve(flex::Rect{0.0f, 0.0f, winSize.x, winSize.y});
+    const float slideY = motion::reduceMotion() ? 0.0f : snapPx((1.0f - enterT) * dp(12.0f));
+    fx.solve(flex::Rect{0.0f, slideY, winSize.x, winSize.y});
     const flex::Rect modalRect = s.modal.rect();
 
     if (ctl::modalDismiss(ImGui::GetID("host.pairing_modal"), modalRect.p0(), modalRect.p1(),
@@ -159,32 +178,35 @@ void renderPairingModal(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
         return;
     }
 
-    // Single Finish::Menu modal (radius 12px LG, 1px t.outlineInput border, no double-nested card).
-    ctl::finish(mdl, modalRect.p0(), modalRect.p1(), ctl::Finish::Menu, geist::radius::LG, false);
-    mdl->AddRect(modalRect.p0(), modalRect.p1(), t.outlineInput, geist::radius::LG, 0, hairlinePx());
+    // Single Finish::Menu modal (radius 12dp LG, 1px t.outlineInput border, no double-nested card).
+    const float modalScale = motion::reduceMotion() ? 1.0f : (0.94f + 0.06f * enterT);
+    ImVec2 animP0, animP1;
+    ctl::detail::scaled(modalRect.p0(), modalRect.p1(), modalScale, animP0, animP1);
+    ctl::finish(mdl, animP0, animP1, ctl::Finish::Menu, rLg, false);
+    mdl->PushClipRect(animP0, animP1, true);
 
     const flex::Rect iconR = fx.rect(s.icon);
-    mdl->AddRectFilled(iconR.p0(), iconR.p1(), t.accentSoft, geist::radius::MD);
-    drawIcon(mdl, "smartphone", iconR.center(), 16.0f, t.accent, 1.6f);
+    mdl->AddRectFilled(iconR.p0(), iconR.p1(), t.accentSoft, rMd);
+    drawIcon(mdl, "smartphone", iconR.center(), dp(16.0f), t.accent, dp(1.6f));
 
     const flex::Rect hdrR = fx.rect(s.heading);
-    ellipsisText(mdl, sansMed, geist::type::BODY, hdrR.p0(), hdrR.w, t.ink, heading);
+    ellipsisText(mdl, sansMed, bodyFs, hdrR.p0(), hdrR.w, t.ink, heading);
     const flex::Rect devR = fx.rect(s.device);
-    ellipsisText(mdl, ui.fontMono, geist::type::MONO, devR.p0(), devR.w, t.body,
+    ellipsisText(mdl, ui.fontMono, monoFs, devR.p0(), devR.w, t.body,
                  snap.host.pending_device.c_str());
 
     ctl::metaChip(mdl, ui.fontMono, fx.p0(s.pairTag), pairTag, 0, t.mute, t.tagBg);
 
     const flex::Rect bodyR = fx.rect(s.body);
     if (ui.fontSans) {
-        mdl->AddText(ui.fontSans, geist::type::BODY_SMALL, snapPt(bodyR.p0()), t.mute, body, nullptr,
+        mdl->AddText(ui.fontSans, smallFs, snapPt(bodyR.p0()), t.mute, body, nullptr,
                      std::max(1.0f, bodyR.w));
     }
 
     for (size_t i = 0; i < 4; ++i) {
         const flex::Rect pr = fx.rect(s.pills[i]);
-        mdl->AddRectFilled(pr.p0(), pr.p1(), t.tagBg, geist::radius::SM);
-        drawTextCentered(mdl, ui.fontMono, geist::type::BODY, pr.p0(), pr.p1(), t.ink, groups[i].c_str());
+        mdl->AddRectFilled(pr.p0(), pr.p1(), t.tagBg, rSm);
+        drawTextCentered(mdl, ui.fontMono, bodyFs, pr.p0(), pr.p1(), t.ink, groups[i].c_str());
     }
 
     if (ctl::secondaryButton(mdl, ImGui::GetID("pair.deny"), denyLabel, sansMed,
@@ -195,6 +217,15 @@ void renderPairingModal(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
                         fx.p0(s.allow), fx.p1(s.allow), true, "check")) {
         app.hostDecide(true);
     }
+
+    const float contentReveal = motion::reduceMotion()
+        ? 1.0f
+        : std::clamp((enterT - 0.30f) / 0.70f, 0.0f, 1.0f);
+    if (contentReveal < 0.99f) {
+        mdl->AddRectFilled(animP0, animP1, withAlpha(t.popupBg, 1.0f - contentReveal), rLg);
+    }
+    mdl->PopClipRect();
+    mdl->AddRect(animP0, animP1, withAlpha(t.outlineInput, enterT), rLg, 0, hairlinePx());
 
     ImGui::End();
     ImGui::PopStyleVar(2);

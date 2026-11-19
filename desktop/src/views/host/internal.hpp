@@ -17,24 +17,27 @@ struct HeroSlots {
     upix::ui::flex::Container card;
     upix::ui::flex::Slot qr;
     upix::ui::flex::Slot fpLbl;
-    std::array<upix::ui::flex::Slot, 4> chips{};
+    upix::ui::flex::Container fpBar;
+    upix::ui::flex::Slot fpText;
+    upix::ui::flex::Slot fpSep;
     upix::ui::flex::Slot copy;
-    upix::ui::flex::Slot div1;
-    upix::ui::flex::Slot ipLbl;
+    upix::ui::flex::Slot epLbl;
+    upix::ui::flex::Container epBar;
     upix::ui::flex::Container ipTrig;
-    upix::ui::flex::Slot ipTrigDot;
     upix::ui::flex::Slot ipTrigText;
     upix::ui::flex::Slot ipTrigKind;
     upix::ui::flex::Slot ipTrigChev;
-    upix::ui::flex::Slot div2;
-    upix::ui::flex::Slot portLbl;
+    upix::ui::flex::Slot epSep;
     upix::ui::flex::Slot port;
+    upix::ui::flex::Slot footerDiv;
+    upix::ui::flex::Container footerBar;
     upix::ui::flex::Slot statusDot;
     upix::ui::flex::Slot state;
     upix::ui::flex::Slot sub;
     upix::ui::flex::Slot cta;
 
     std::array<std::string, 4> groups{};
+    std::string fpDotted;
     std::string curIp;
     std::string subStatus;
     const char* stateText = "IDLE";
@@ -58,10 +61,10 @@ struct TrustedRowSlots {
 struct TrustedSlots {
     upix::ui::flex::Slot title;
     upix::ui::flex::Slot count;
+    upix::ui::flex::Slot emptyDash;
+    upix::ui::flex::Slot emptyHint;
     upix::ui::flex::Slot clear;
     upix::ui::flex::Slot headDiv;
-    upix::ui::flex::Slot empty;
-    upix::ui::flex::Slot emptyDiv;
     std::vector<TrustedRowSlots> rows;
     std::string countStr;
     ImGuiID clearId = 0;
@@ -77,25 +80,23 @@ struct LogEntry {
 
 struct LogRowSlots {
     upix::ui::flex::Slot time;
-    upix::ui::flex::Slot badge;
+    upix::ui::flex::Slot tag;
     upix::ui::flex::Slot msg;
     upix::ui::flex::Slot note;
     LogEntry data;
 };
 
 struct LogSlots {
-    upix::ui::flex::Slot sig;
     upix::ui::flex::Slot title;
-    upix::ui::flex::Slot model;
     upix::ui::flex::Slot bar;
     upix::ui::flex::Slot pct;
-    upix::ui::flex::Slot headDiv;
     upix::ui::flex::Container viewport;
     upix::ui::flex::Container list;
     std::vector<LogRowSlots> lines;
     std::string pctLabel;
     float frac = 0.0f;
     float scrollUsed = 0.0f;
+    bool hasTask = false;
     bool visible = false;
 };
 
@@ -104,10 +105,11 @@ std::string dottedFp(const std::string& fp);
 const char* ipKind(const std::string& ip);
 float ctaWidth(ImFont* font, const char* label, bool withIcon);
 
-void drawQr(ImDrawList* dl, ImVec2 well0, ImVec2 well1, const std::string& payload, bool live);
+void drawQr(ImDrawList* dl, ImVec2 well0, ImVec2 well1, const std::string& payload, bool live, ImFont* sans);
 
 bool portInputField(ImDrawList* dl, ImGuiID id, ImVec2 a, ImVec2 b, int port, bool editable,
-                    bool runningLocked, ImFont* mono, ImFont* sans, int& outPort);
+                    bool runningLocked, ImFont* mono, ImFont* sans, int& outPort,
+                    ImDrawFlags roundFlags = ImDrawFlags_RoundCornersAll, bool drawBorder = true);
 
 void drawIpMenuPopup(UiViewState& ui, upix::gui::AppState& app, const upix::gui::Snapshot& snap,
                      ImVec2 trig0, ImVec2 trig1, ImVec2 winSize);

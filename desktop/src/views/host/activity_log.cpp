@@ -46,62 +46,62 @@ LogEntry parseLogEntry(const std::string& raw) {
 
 LogSlots buildActivityLog(upix::ui::flex::Container& page, float colW,
                           const upix::gui::Snapshot& snap,
-                          ImFont* sansMed, ImFont* sans, ImFont* mono) {
+                          ImFont* sansMed, ImFont* /*sans*/, ImFont* mono) {
     using namespace upix::ui;
     LogSlots s;
     const bool running = snap.host.running;
     s.visible = running || !snap.host.logs.empty();
     if (!s.visible) return s;
 
-    const float lineH = std::max(32.0f, std::ceil(std::max(calcText(sans, geist::type::BODY_SMALL, "Ag").y,
-                                                           ctl::geom::META_CHIP_H)) + 8.0f);
-    const float bodyH = std::max(112.0f, lineH * 3.5f + 8.0f);
+    const float monoFs = dp(geist::type::MONO);
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float progressH = dp(ctl::geom::PROGRESS_H);
+    const float monoH = std::ceil(calcText(mono, monoFs, "0").y);
+    const float lineH = std::max(dp(26.0f), monoH + dp(10.0f));
+    const float kBoxPadY = dp(12.0f);
+    const float bodyH = std::max(dp(148.0f), lineH * 5.0f + kBoxPadY * 2.0f);
     s.scrollUsed = gLogScroll;
 
-    const ImVec2 ts = calcText(sansMed, geist::type::BODY_SMALL, upix::i18n::tr(upix::i18n::Key::HostLogTitle));
-    const bool hasModel = !snap.model.empty();
-    const float modelChipW = hasModel ? ctl::metaChipWidth(mono, snap.model.c_str(), false, 6.0f) : 0.0f;
+    const ImVec2 ts = calcText(sansMed, smallFs, upix::i18n::tr(upix::i18n::Key::HostLogTitle));
 
-    const bool havePct = snap.host.task_percent >= 0;
-    s.frac = havePct ? static_cast<float>(std::clamp(snap.host.task_percent, 0, 100)) / 100.0f : (running ? 1.0f : 0.0f);
-    if (havePct) {
+    s.hasTask = (snap.host.task_percent >= 0);
+    s.frac = s.hasTask ? static_cast<float>(std::clamp(snap.host.task_percent, 0, 100)) / 100.0f : 0.0f;
+    if (s.hasTask) {
         s.pctLabel = std::to_string(std::clamp(snap.host.task_percent, 0, 100)) + "%";
-    } else {
-        s.pctLabel = running ? "LIVE" : "IDLE";
     }
-    const ImVec2 ps = calcText(mono, geist::type::MONO, s.pctLabel.c_str());
-    const float pctBoxW = std::ceil(std::max(ps.x, calcText(mono, geist::type::MONO, "100%").x)) + 2.0f;
-    const float headH = std::max(36.0f, std::ceil(std::max(ts.y, ctl::geom::META_CHIP_H)) + 12.0f);
+    const ImVec2 ps = s.hasTask ? calcText(mono, monoFs, s.pctLabel.c_str()) : ImVec2(0.0f, 0.0f);
+    const float pctBoxW = s.hasTask
+        ? std::ceil(std::max(ps.x, calcText(mono, monoFs, "100%").x)) + dp(2.0f)
+        : 0.0f;
+    const float headH = std::max(dp(34.0f), std::ceil(ts.y) + dp(12.0f));
 
-    auto sec = page.col({.width = flex::Grow(1.0f)});
+    auto sec = page.col({.gap = dp(geist::space::XS), .width = flex::Grow(1.0f)});
     auto head = sec.row({
-        .gap = geist::space::SM,
+        .gap = dp(geist::space::SM),
         .align = flex::Align::Center,
         .width = flex::Grow(1.0f),
         .height = flex::Fixed(headH),
     });
-    s.sig = head.slot(flex::Fixed(6.0f), flex::Fixed(6.0f));
-    s.title = head.slot(flex::Fixed(std::ceil(ts.x) + 4.0f), flex::Fixed(ts.y));
-    s.model = head.slot(flex::Shrink(modelChipW, 1.0f).min(48.0f),
-                        flex::Fixed(ctl::geom::META_CHIP_H),
-                        flex::AlignSelf::Center, {}, hasModel);
+    s.title = head.slot(flex::Fixed(std::ceil(ts.x) + dp(4.0f)), flex::Fixed(ts.y));
     head.spacer(1.0f);
-    s.bar = head.slot(flex::Shrink(136.0f, 1.0f).min(28.0f), flex::Fixed(ctl::geom::PROGRESS_H));
+    s.bar = head.slot(flex::Shrink(dp(136.0f), 1.0f).min(dp(28.0f)), flex::Fixed(progressH),
+                      flex::AlignSelf::Center, {}, s.hasTask);
     auto pctBox = head.row({
         .justify = flex::Justify::End,
         .align = flex::Align::Center,
         .width = flex::Fixed(pctBoxW),
-        .height = flex::Fixed(ps.y),
+        .height = flex::Fixed(std::max(1.0f, ps.y)),
+        .visible = s.hasTask,
     });
-    s.pct = pctBox.slot(flex::Fixed(std::ceil(ps.x)), flex::Fixed(ps.y));
-    s.headDiv = sec.slot(flex::Grow(1.0f), flex::Fixed(hairlinePx()));
+    s.pct = pctBox.slot(flex::Fixed(std::ceil(ps.x)), flex::Fixed(std::max(1.0f, ps.y)));
 
     s.viewport = sec.col({
+        .padding = flex::Edges::xy(dp(14.0f), kBoxPadY),
         .width = flex::Grow(1.0f),
         .height = flex::Fixed(bodyH),
     });
     s.list = s.viewport.col({
-        .margin = flex::Edges::only(0.0f, 8.0f - s.scrollUsed, 0.0f, 0.0f),
+        .margin = flex::Edges::only(0.0f, -s.scrollUsed, 0.0f, 0.0f),
         .width = flex::Grow(1.0f),
         .height = flex::Auto(),
     });
@@ -119,23 +119,23 @@ LogSlots buildActivityLog(upix::ui::flex::Container& page, float colW,
     }
 
     bool hasAnyTime = false;
-    float maxBadgeW = 0.0f;
+    float maxTagW = 0.0f;
     for (const LogEntry& e : entries) {
         if (!e.ts.empty()) hasAnyTime = true;
-        maxBadgeW = std::max(maxBadgeW, ctl::metaChipWidth(mono, e.tag.c_str(), false, 6.0f));
+        const std::string bracketed = "[" + e.tag + "]";
+        maxTagW = std::max(maxTagW, calcText(mono, monoFs, bracketed.c_str()).x);
     }
 
-    const bool showTime = (colW >= 460.0f) && hasAnyTime;
-    const ImVec2 timeSampleSz = calcText(mono, geist::type::MONO, "00:00:00");
-    const float timeColW = std::ceil(timeSampleSz.x) + 2.0f;
-    const float badgeColW = std::ceil(maxBadgeW);
+    const bool showTime = (colW >= dp(460.0f)) && hasAnyTime;
+    const ImVec2 timeSampleSz = calcText(mono, monoFs, "00:00:00");
+    const float timeColW = std::ceil(timeSampleSz.x) + dp(4.0f);
+    const float tagColW = std::ceil(maxTagW) + dp(2.0f);
 
     s.lines.reserve(entries.size());
     for (LogEntry& entry : entries) {
-        const ImVec2 nsz = entry.note.empty() ? ImVec2(0.0f, 0.0f) : calcText(mono, geist::type::MONO, entry.note.c_str());
-        const ImVec2 msz = calcText(sans, geist::type::BODY_SMALL, entry.msg.c_str());
+        const ImVec2 nsz = entry.note.empty() ? ImVec2(0.0f, 0.0f) : calcText(mono, monoFs, entry.note.c_str());
         auto lr = s.list.row({
-            .gap = 10.0f,
+            .gap = dp(10.0f),
             .align = flex::Align::Center,
             .width = flex::Grow(1.0f),
             .height = flex::Fixed(lineH),
@@ -143,14 +143,13 @@ LogSlots buildActivityLog(upix::ui::flex::Container& page, float colW,
         LogRowSlots row;
         row.time = lr.slot(flex::Fixed(timeColW), flex::Fixed(std::ceil(timeSampleSz.y)),
                            flex::AlignSelf::Center, {}, showTime);
-        // Fixed badge column matched to the widest active tag so messages align cleanly.
-        row.badge = lr.slot(flex::Fixed(badgeColW), flex::Fixed(ctl::geom::META_CHIP_H));
-        row.msg = lr.slot(flex::Grow(1.0f, 40.0f).min(40.0f), flex::Fixed(msz.y));
+        row.tag = lr.slot(flex::Fixed(tagColW), flex::Fixed(monoH));
+        row.msg = lr.slot(flex::Grow(1.0f, dp(40.0f)).min(dp(40.0f)), flex::Fixed(monoH));
         auto noteBox = lr.row({
             .justify = flex::Justify::End,
             .align = flex::Align::Center,
             .alignSelf = flex::AlignSelf::Center,
-            .width = flex::Fixed(std::ceil(nsz.x) + 2.0f),
+            .width = flex::Fixed(std::ceil(nsz.x) + dp(2.0f)),
             .height = flex::Fixed(nsz.y),
             .visible = !entry.note.empty(),
         });
@@ -163,60 +162,63 @@ LogSlots buildActivityLog(upix::ui::flex::Container& page, float colW,
 
 void drawActivityLog(ImDrawList* dl, const upix::ui::flex::Layout& fx, const LogSlots& s,
                      const UiViewState& ui, const upix::gui::Snapshot& snap,
-                     ImFont* sansMed, ImFont* sans, ImFont* mono,
+                     ImFont* sansMed, ImFont* /*sans*/, ImFont* mono,
                      bool modal, bool& wheelConsumed) {
     if (!s.visible) return;
     using namespace upix::ui;
     const auto& t = geist::tokens();
+    const bool dark = geist::mode() == geist::Mode::Dark;
     const ImU32 sig = snap.host.running ? t.accent : t.mute;
+    const float monoFs = dp(geist::type::MONO);
+    const float smallFs = dp(geist::type::BODY_SMALL);
 
-    dl->AddCircleFilled(snapPt(fx.rect(s.sig).center()), 3.0f, sig);
     {
         const flex::Rect tr = fx.rect(s.title);
-        drawTextCenteredY(dl, sansMed, geist::type::BODY_SMALL, tr.x, tr.y, tr.bottom(), t.mute,
+        drawTextCenteredY(dl, sansMed, smallFs, tr.x, tr.y, tr.bottom(), t.mute,
                           upix::i18n::tr(upix::i18n::Key::HostLogTitle));
     }
-    if (fx.isVisible(s.model)) {
-        const flex::Rect mr = fx.rect(s.model);
-        const std::string fitted = fitTextEllipsis(mono, geist::type::BODY_SMALL, snap.model.c_str(),
-                                                   std::max(16.0f, mr.w - 12.0f));
-        ctl::metaChip(dl, mono, mr.p0(), fitted.c_str(), 0, t.body, t.tagBg, ctl::geom::META_CHIP_H, 6.0f);
+    if (s.hasTask) {
+        const flex::Rect barR = fx.rect(s.bar);
+        if (barR.w >= dp(16.0f)) {
+            ctl::progressBar(dl, ImGui::GetID("host.taskbar"), barR.p0(), barR.w, s.frac, dp(ctl::geom::PROGRESS_H));
+        }
+        const flex::Rect pctR = fx.rect(s.pct);
+        drawTextCenteredY(dl, mono, monoFs, pctR.x, pctR.y, pctR.bottom(), sig,
+                          s.pctLabel.c_str());
     }
-    const flex::Rect barR = fx.rect(s.bar);
-    if (barR.w >= 16.0f) {
-        ctl::progressBar(dl, ImGui::GetID("host.taskbar"), barR.p0(), barR.w, s.frac, ctl::geom::PROGRESS_H);
-    }
-    const flex::Rect pctR = fx.rect(s.pct);
-    drawTextCenteredY(dl, mono, geist::type::MONO, pctR.x, pctR.y, pctR.bottom(), sig,
-                      s.pctLabel.c_str());
-
-    const flex::Rect hd = fx.rect(s.headDiv);
-    ctl::hairlineRule(dl, hd.x, hd.right(), hd.y);
 
     const flex::Rect bodyR = s.viewport.rect();
-    const float totalLogH = 12.0f + s.list.rect().h;
+    const ImU32 drawerBg = dark ? t.panelBg : t.recessed;
+    ctl::flatSection(dl, bodyR.p0(), bodyR.p1(), dp(geist::radius::MD), drawerBg, t.outline);
+
+    const float totalLogH = dp(24.0f) + s.list.rect().h;
     const float maxLogScroll = std::max(0.0f, totalLogH - bodyR.h);
 
-    dl->PushClipRect(ImVec2(bodyR.x, bodyR.y + 2.0f), ImVec2(bodyR.right(), bodyR.bottom() - 2.0f), true);
+    const float clipYPad = dp(4.0f);
+    const float clipXPad = hairlinePx();
+    dl->PushClipRect(ImVec2(bodyR.x + clipXPad, bodyR.y + clipYPad),
+                     ImVec2(bodyR.right() - clipXPad, bodyR.bottom() - clipYPad), true);
     for (const LogRowSlots& lr : s.lines) {
         if (fx.isVisible(lr.time) && !lr.data.ts.empty()) {
             const flex::Rect tr = fx.rect(lr.time);
-            drawTextCenteredY(dl, mono, geist::type::MONO, tr.x, tr.y, tr.bottom(), t.faint, lr.data.ts.c_str());
+            drawTextCenteredY(dl, mono, monoFs, tr.x, tr.y, tr.bottom(), t.mute, lr.data.ts.c_str());
         }
 
         const bool isErr = (lr.data.tag == "ERR");
-        const ImU32 tagFg = lr.data.task ? t.accent : (isErr ? t.error : t.mute);
-        const ImU32 tagBg = lr.data.task ? t.accentSoft : (isErr ? t.errorSoft : t.tagBg);
-        ctl::metaChip(dl, mono, fx.p0(lr.badge), lr.data.tag.c_str(), 0,
-                      tagFg, tagBg, ctl::geom::META_CHIP_H, 6.0f);
+        const bool isHost = (lr.data.tag == "HOST");
+        const ImU32 hostTagCol = dark ? hex(0x6BA4E8) : hex(0x1D5FB8);
+        const ImU32 tagFg = lr.data.task ? t.accent : (isErr ? t.error : (isHost ? hostTagCol : t.mute));
+        const std::string tagStr = "[" + lr.data.tag + "]";
+        const flex::Rect br = fx.rect(lr.tag);
+        drawTextCenteredY(dl, mono, monoFs, br.x, br.y, br.bottom(), tagFg, tagStr.c_str());
 
         const flex::Rect mr = fx.rect(lr.msg);
-        ellipsisTextCentered(dl, sans, geist::type::BODY_SMALL, mr.x, mr.y, mr.bottom(), mr.w,
+        ellipsisTextCentered(dl, mono, monoFs, mr.x, mr.y, mr.bottom(), mr.w,
                              lr.data.task ? t.ink : t.body, lr.data.msg.c_str());
 
         if (fx.isVisible(lr.note)) {
             const flex::Rect nr = fx.rect(lr.note);
-            drawTextCenteredY(dl, mono, geist::type::MONO, nr.x, nr.y, nr.bottom(),
+            drawTextCenteredY(dl, mono, monoFs, nr.x, nr.y, nr.bottom(),
                               lr.data.task ? t.accent : t.mute, lr.data.note.c_str());
         }
     }
@@ -227,7 +229,7 @@ void drawActivityLog(ImDrawList* dl, const upix::ui::flex::Layout& fx, const Log
     const ImGuiIO& io = ImGui::GetIO();
     if (!modal && !ui.showIpPicker && ctl::mouseIn(bodyR.p0(), bodyR.p1()) && io.MouseWheel != 0.0f &&
         maxLogScroll > 0.0f) {
-        gLogScrollTarget = std::clamp(gLogScrollTarget - io.MouseWheel * 28.0f, 0.0f, maxLogScroll);
+        gLogScrollTarget = std::clamp(gLogScrollTarget - io.MouseWheel * dp(28.0f), 0.0f, maxLogScroll);
         wheelConsumed = true;
     } else {
         gLogScrollTarget = std::clamp(gLogScrollTarget, 0.0f, maxLogScroll);
