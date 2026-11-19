@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <ctime>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -62,6 +64,7 @@ std::vector<TrustedDeviceItem> loadTrustedDevicesFromDisk() {
 AppState::HostWorker::~HostWorker() {
     stopping.store(true, std::memory_order_release);
     alive->store(false, std::memory_order_release);
+    thread.request_stop();
     {
         std::lock_guard<std::mutex> lk(pending_mtx);
         for (const auto& p : pending_queue) {
@@ -147,8 +150,16 @@ void AppState::hostStart() {
 
     auto aliveFlag = alive_;
     auto hostAlive = w->alive;
-    w->thread = std::jthread([this, aliveFlag, hostAlive, w, port](std::stop_token) {
-        if (!aliveFlag->load(std::memory_order_acquire) ||
+    auto prevStop = host_stop_future_;
+    w->thread = std::jthread([this, aliveFlag, hostAlive, w, port, prevStop](std::stop_token st) {
+        while (prevStop.valid() &&
+               prevStop.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready) {
+            if (st.stop_requested() || w->stopping.load(std::memory_order_acquire) ||
+                !aliveFlag->load(std::memory_order_acquire)) {
+                return;
+            }
+        }
+        if (st.stop_requested() || !aliveFlag->load(std::memory_order_acquire) ||
             w->stopping.load(std::memory_order_acquire)) return;
         try {
             auto id = upix::IdentityKey::load_or_create(upix::default_identity_path());
@@ -188,7 +199,10 @@ void AppState::hostStart() {
             });
 
             int lastPct = -1;
-            while (!w->stopping.load(std::memory_order_acquire) &&
+            std::mutex pollMtx;
+            std::condition_variable_any pollCv;
+            while (!st.stop_requested() &&
+                   !w->stopping.load(std::memory_order_acquire) &&
                    aliveFlag->load(std::memory_order_acquire) &&
                    w->coordinator.is_running()) {
                 if (auto pend = w->coordinator.pop_pending_approval()) {
@@ -215,7 +229,8 @@ void AppState::hostStart() {
                         snap_.host.task_percent = pct;
                     });
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                std::unique_lock<std::mutex> pollLk(pollMtx);
+                pollCv.wait_for(pollLk, st, std::chrono::milliseconds(100), [] { return false; });
             }
             post([this, hostAlive]() {
                 if (!hostAlive->load(std::memory_order_acquire)) return;
@@ -247,15 +262,37 @@ void AppState::hostStart() {
 
 void AppState::hostStop() {
     if (!host_worker_) return;
-    host_worker_->stopping.store(true, std::memory_order_release);
-    host_worker_.reset();
-    std::lock_guard<std::mutex> lk(mtx_);
-    snap_.host.running = false;
-    snap_.host.qr_payload.clear();
-    snap_.host.pending_device.clear();
-    snap_.host.pending_fp.clear();
-    detail::appendHostLog(snap_.host, detail::formatHostLog("HOST", upix::i18n::tr(upix::i18n::Key::HostLogStopped)));
-    dirty_.store(true);
+    std::shared_ptr<HostWorker> doomed = std::move(host_worker_);
+    doomed->stopping.store(true, std::memory_order_release);
+    doomed->alive->store(false, std::memory_order_release);
+    doomed->thread.request_stop();
+    {
+        std::lock_guard<std::mutex> lk(doomed->pending_mtx);
+        for (const auto& p : doomed->pending_queue) {
+            doomed->coordinator.resolve_approval(p.id, false);
+        }
+        doomed->pending_queue.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        snap_.host.running = false;
+        snap_.host.task_percent = -1;
+        snap_.host.qr_payload.clear();
+        snap_.host.pending_device.clear();
+        snap_.host.pending_fp.clear();
+        detail::appendHostLog(snap_.host, detail::formatHostLog("HOST", upix::i18n::tr(upix::i18n::Key::HostLogStopped)));
+        dirty_.store(true);
+    }
+    auto prevStop = host_stop_future_;
+    auto stopDone = std::make_shared<std::promise<void>>();
+    host_stop_future_ = stopDone->get_future().share();
+    // Tear down Coordinator + accept thread on a tracked background worker so
+    // stopping the host service never blocks the UI render loop.
+    spawnWorker([doomed = std::move(doomed), prevStop, stopDone](std::shared_ptr<std::atomic<bool>>) mutable {
+        if (prevStop.valid()) prevStop.wait();
+        doomed.reset();
+        stopDone->set_value();
+    });
 }
 
 void AppState::setHostPort(int port) {

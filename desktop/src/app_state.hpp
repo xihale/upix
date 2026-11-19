@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -254,6 +255,7 @@ private:
 
     struct HostWorker;
     std::unique_ptr<HostWorker> host_worker_;
+    std::shared_future<void> host_stop_future_;
 };
 
 } // namespace upix::gui
