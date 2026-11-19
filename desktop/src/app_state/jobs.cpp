@@ -1,6 +1,7 @@
 #include "app_state/internal.hpp"
 #include "core/gpu_deep_idle.hpp"
 #include "i18n.hpp"
+#include "utils/sr_marker.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -46,7 +47,7 @@ std::string uniqueOutputPath(const std::string& candidate, std::unordered_set<st
 
 } // namespace detail
 
-void AppState::startJob() {
+void AppState::startJob(bool forceOverride) {
     Snapshot runSnap;
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -80,6 +81,9 @@ void AppState::startJob() {
             inp.status_kind = 0;
             inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
             inp.output_path.clear();
+            inp.skipped = false;
+            inp.sr_model.clear();
+            inp.sr_scale = 0;
         }
         snap_.inputs.front().status_kind = 1;
         snap_.inputs.front().status_text = upix::i18n::tr(upix::i18n::Key::StatusInferring);
@@ -91,7 +95,7 @@ void AppState::startJob() {
     if (job_thread_.joinable()) job_thread_.join();
 
     auto aliveFlag = alive_;
-    job_thread_ = std::jthread([this, aliveFlag, runSnap](std::stop_token) {
+    job_thread_ = std::jthread([this, aliveFlag, runSnap, forceOverride](std::stop_token) {
         if (!aliveFlag->load(std::memory_order_acquire)) return;
         const auto t0 = std::chrono::steady_clock::now();
         // Keep the deep-idle release away while this batch runs (engine
@@ -102,7 +106,7 @@ void AppState::startJob() {
         req.models_dir = upix::default_models_dir();
         req.model_name = runSnap.model;
         req.use_gpu = runSnap.gpu;
-        req.force = runSnap.force;
+        req.force = forceOverride || runSnap.force;
         req.overwrite_original = runSnap.overwrite_original;
         req.backup_original = runSnap.backup_original;
         req.recommend_tile_size = (runSnap.tile_size <= 0);
@@ -220,7 +224,7 @@ void AppState::startJob() {
                 snap_.job.eta_sec = std::max(0, eta);
             });
         };
-        cb.on_saved = [this, &cbMtx, &completedTasks, &lastActiveIdx, &pathToInputIdx, &outPathToInputIdx, &outStemToInputIdx, &startByInput](const std::string& finalOut) {
+        cb.on_saved = [this, &cbMtx, &completedTasks, &lastActiveIdx, &pathToInputIdx, &outPathToInputIdx, &outStemToInputIdx, &startByInput, &runSnap](const std::string& finalOut) {
             size_t idxCopy = 0;
             double itemSec = 0.0;
             {
@@ -247,11 +251,29 @@ void AppState::startJob() {
             std::error_code ec;
             auto fsz = fs::file_size(finalOut, ec);
             std::string szStr = ec ? "" : detail::formatBytes(fsz);
-            post([this, finalOut, szStr, idxCopy, itemSec]() {
+            const auto outDims = upix::Image::probe_dimensions(finalOut);
+            std::optional<std::pair<int, int>> inDims;
+            if (idxCopy < runSnap.inputs.size() && !runSnap.inputs[idxCopy].is_dir) {
+                inDims = upix::Image::probe_dimensions(runSnap.inputs[idxCopy].path);
+            }
+            post([this, finalOut, szStr, idxCopy, itemSec, outDims, inDims]() {
                 snap_.job.outputs.push_back(finalOut);
                 if (!szStr.empty()) snap_.job.out_size_str = szStr;
+                if (outDims) {
+                    snap_.job.out_w = outDims->first;
+                    snap_.job.out_h = outDims->second;
+                }
+                if (inDims) {
+                    snap_.job.in_w = inDims->first;
+                    snap_.job.in_h = inDims->second;
+                }
                 if (idxCopy < snap_.inputs.size()) {
                     snap_.inputs[idxCopy].output_path = finalOut;
+                    snap_.inputs[idxCopy].skipped = false;
+                    if (inDims) {
+                        snap_.inputs[idxCopy].width = inDims->first;
+                        snap_.inputs[idxCopy].height = inDims->second;
+                    }
                     if (!snap_.inputs[idxCopy].is_dir) {
                         snap_.inputs[idxCopy].status_kind = 2;
                         snap_.inputs[idxCopy].status_text = upix::i18n::fmt(upix::i18n::Key::StatusDoneFmt, itemSec);
@@ -262,7 +284,7 @@ void AppState::startJob() {
                 }
             });
         };
-        cb.on_skipped = [this, &cbMtx, &completedTasks, &pathToInputIdx, &lastActiveIdx](const std::string& file) {
+        cb.on_skipped = [this, &cbMtx, &completedTasks, &pathToInputIdx, &lastActiveIdx, &runSnap](const std::string& file) {
             size_t idxCopy = 0;
             {
                 std::lock_guard<std::mutex> lk(cbMtx);
@@ -270,9 +292,20 @@ void AppState::startJob() {
                 auto it = pathToInputIdx.find(file);
                 idxCopy = (it != pathToInputIdx.end()) ? it->second : lastActiveIdx;
             }
-            post([this, idxCopy]() {
+            std::string srModel = runSnap.model;
+            int srScale = 0;
+            if (auto raw = upix::Image::load_raw(file)) {
+                if (auto marker = upix::sr_marker::probe(raw->data(), raw->size())) {
+                    if (!marker->model.empty()) srModel = marker->model;
+                    srScale = marker->scale;
+                }
+            }
+            post([this, idxCopy, srModel = std::move(srModel), srScale]() {
                 if (idxCopy < snap_.inputs.size() && !snap_.inputs[idxCopy].is_dir) {
                     snap_.inputs[idxCopy].status_kind = 2;
+                    snap_.inputs[idxCopy].skipped = true;
+                    snap_.inputs[idxCopy].sr_model = srModel;
+                    snap_.inputs[idxCopy].sr_scale = srScale;
                     snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusSkipped);
                 }
             });

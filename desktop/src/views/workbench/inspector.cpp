@@ -4,6 +4,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <format>
@@ -131,13 +132,16 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     dl->AddRectFilled(inspRect.p0(), inspRect.p1(), t.panelBg);
 
     // Track parameter signature while in Done/Compare phase to flip CTA to "重新超分" on edits.
+    const bool isDone = (snap.job.phase == upix::gui::JobPhase::Done);
+    const bool activeSkipped = activeItem && activeItem->skipped;
+    const bool doneReady = isCompare || (isDone && activeSkipped);
     const std::string curParamSig = std::format(
         "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         snap.model, snap.format, snap.quality, snap.chroma, snap.avif_speed,
         snap.webp_lossless ? 1 : 0, snap.tile_size,
         snap.gpu ? 1 : 0, snap.force ? 1 : 0,
         snap.overwrite_original ? 1 : 0);
-    if (isCompare) {
+    if (doneReady) {
         if (state.prevJobPhase != upix::gui::JobPhase::Done ||
             state.prevDoneOutputs != snap.job.outputs ||
             state.doneParamSig.empty()) {
@@ -149,14 +153,16 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         state.prevDoneOutputs.clear();
     }
     state.prevJobPhase = snap.job.phase;
-    const bool doneParamsChanged = isCompare && (curParamSig != state.doneParamSig);
+    const bool doneParamsChanged = doneReady && (curParamSig != state.doneParamSig);
 
     static const std::string kEmptyStr;
-    const std::string& outPath = (activeItem && !activeItem->output_path.empty())
-        ? activeItem->output_path
+    const std::string& outPath = (activeItem && !activeItem->is_dir)
+        ? (!activeItem->output_path.empty()
+               ? activeItem->output_path
+               : (activeSkipped ? activeItem->path : kEmptyStr))
         : (snap.job.outputs.empty() ? kEmptyStr : snap.job.outputs.back());
     const bool hasOut = !outPath.empty();
-    const bool hasActiveDone = !isCompare && activeItem && activeItem->status_kind == 2 && hasOut;
+    const bool hasActiveDone = !doneReady && activeItem && activeItem->status_kind == 2 && !activeSkipped && hasOut;
 
     CtaMode ctaMode = CtaMode::StartOrResume;
     if (isRunning) {
@@ -165,23 +171,36 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         ctaMode = CtaMode::DownloadMissingModel;
     } else if (snap.inputs.empty() || snap.model.empty()) {
         ctaMode = CtaMode::DisabledPrereq;
-    } else if (isCompare) {
+    } else if (doneReady) {
         ctaMode = doneParamsChanged ? CtaMode::CompareChanged : CtaMode::CompareReady;
     }
 
-    const float dockInnerW = std::max(120.0f, inspRect.w - 40.0f);
-    const float ctaPriH = ctl::geom::CTA_H;
-    const float ctaSecH = std::max(ctl::geom::BTN_H + 4.0f, ctaPriH - 4.0f);
+    const float bodyFs = dp(geist::type::BODY);
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float labelFs = dp(geist::type::LABEL);
+    const float monoFs = dp(geist::type::MONO);
+    const float rMd = dp(geist::radius::MD);
+    const float spSm = dp(geist::space::SM);
+    const float spMd = dp(geist::space::MD);
+    const float metaChipH = dp(ctl::geom::META_CHIP_H);
+
+    const float dockInnerW = std::max(dp(120.0f), inspRect.w - dp(40.0f));
+    const float ctaPriH = dp(ctl::geom::CTA_H);
+    const float ctaSecH = std::max(dp(ctl::geom::BTN_H) + dp(4.0f), ctaPriH - dp(4.0f));
     using upix::i18n::Key;
     using upix::i18n::tr;
-    const float openImgBtnW = std::max(84.0f, std::ceil(calcText(sansFont, geist::type::BODY, tr(Key::CommonOpenImage)).x) + 24.0f);
-    const float revealBtnW = std::max(84.0f, std::ceil(calcText(sansFont, geist::type::BODY, tr(Key::CommonRevealFile)).x) + 24.0f);
-    const float rerunPriMinW = std::ceil(calcText(mediumFont, geist::type::BODY, tr(Key::InspectorCtaRerun)).x) + 28.0f;
+    const float openImgBtnW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, tr(Key::CommonOpenImage)).x) + dp(24.0f));
+    const float revealBtnW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, tr(Key::CommonRevealFile)).x) + dp(24.0f));
+    const bool skipSameModel = activeSkipped &&
+        (activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model);
+    const bool skipNeedsForce = activeSkipped && skipSameModel && !snap.force;
+    const char* rerunLabel = skipNeedsForce ? tr(Key::InspectorCtaForceRerun) : tr(Key::InspectorCtaRerun);
+    const float rerunPriMinW = std::ceil(calcText(mediumFont, bodyFs, rerunLabel).x) + dp(28.0f);
     const char* cmpOpenLabel = (activeItem && activeItem->is_dir) ? tr(Key::CommonOpenDir) : tr(Key::CommonOpenImage);
-    const float cmpOpenMinW = std::ceil(calcText(mediumFont, geist::type::BODY, cmpOpenLabel).x) + 28.0f;
-    const bool doneNeedsTwoRows = isCompare && (doneParamsChanged
-        ? (dockInnerW < rerunPriMinW + geist::space::SM + openImgBtnW)
-        : (dockInnerW < cmpOpenMinW + revealBtnW + ctaPriH + geist::space::SM * 2.0f));
+    const float cmpOpenMinW = std::ceil(calcText(mediumFont, bodyFs, cmpOpenLabel).x) + dp(28.0f);
+    const bool doneNeedsTwoRows = doneReady && (doneParamsChanged
+        ? (dockInnerW < rerunPriMinW + spSm + openImgBtnW)
+        : (dockInnerW < cmpOpenMinW + revealBtnW + ctaPriH + spSm * 2.0f));
 
     // 1. Solve outer Inspector Pane (Scroll Viewport + Hairline Seam + Sticky CTA Dock) in one tree.
     static flex::Context paneCtx;
@@ -189,11 +208,11 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     auto paneCol = paneFx.col({
         .align = flex::Align::Stretch,
     });
-    const flex::Slot scrollSlot = paneCol.slot(flex::Auto(), flex::Grow(1.0f).min(64.0f));
+    const flex::Slot scrollSlot = paneCol.slot(flex::Auto(), flex::Grow(1.0f).min(dp(64.0f)));
     const flex::Slot seamSlot = paneCol.slot(flex::Auto(), flex::Fixed(hairlinePx()));
     auto ctaDock = paneCol.col({
-        .padding = flex::Edges::only(20.0f, 16.0f, 20.0f, 20.0f),
-        .gap = geist::space::SM,
+        .padding = flex::Edges::only(dp(20.0f), dp(16.0f), dp(20.0f), dp(20.0f)),
+        .gap = spSm,
         .align = flex::Align::Stretch,
         .height = flex::Auto(),
     });
@@ -206,24 +225,24 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
             ctaPrimarySlot = ctaDock.slot(flex::Auto(), flex::Fixed(ctaPriH));
             ctaSecondarySlot = ctaDock.slot(flex::Auto(), flex::Fixed(ctaSecH));
         } else {
-            auto row = ctaDock.row({.gap = geist::space::SM, .align = flex::Align::Center});
+            auto row = ctaDock.row({.gap = spSm, .align = flex::Align::Center});
             ctaPrimarySlot = row.slot(flex::Grow(1.0f), flex::Fixed(ctaPriH));
             ctaSecondarySlot = row.slot(flex::Fixed(openImgBtnW), flex::Fixed(ctaPriH));
         }
     } else if (ctaMode == CtaMode::CompareReady) {
         if (doneNeedsTwoRows) {
             ctaPrimarySlot = ctaDock.slot(flex::Auto(), flex::Fixed(ctaPriH));
-            auto subRow = ctaDock.row({.gap = geist::space::SM, .align = flex::Align::Center});
+            auto subRow = ctaDock.row({.gap = spSm, .align = flex::Align::Center});
             ctaSecondarySlot = subRow.slot(flex::Grow(1.0f), flex::Fixed(ctaSecH));
             ctaIconSlot = subRow.slot(flex::Fixed(ctaSecH), flex::Fixed(ctaSecH));
         } else {
-            auto row = ctaDock.row({.gap = geist::space::SM, .align = flex::Align::Center});
+            auto row = ctaDock.row({.gap = spSm, .align = flex::Align::Center});
             ctaPrimarySlot = row.slot(flex::Grow(1.0f), flex::Fixed(ctaPriH));
             ctaSecondarySlot = row.slot(flex::Fixed(revealBtnW), flex::Fixed(ctaPriH));
             ctaIconSlot = row.slot(flex::Fixed(ctaPriH), flex::Fixed(ctaPriH));
         }
     } else if (ctaMode == CtaMode::StartOrResume && hasActiveDone) {
-        auto row = ctaDock.row({.gap = geist::space::SM, .align = flex::Align::Center});
+        auto row = ctaDock.row({.gap = spSm, .align = flex::Align::Center});
         ctaPrimarySlot = row.slot(flex::Grow(1.0f), flex::Fixed(ctaPriH));
         ctaSecondarySlot = row.slot(flex::Fixed(openImgBtnW), flex::Fixed(ctaPriH));
     } else {
@@ -257,33 +276,39 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
 
     char modScaleBuf[16] = {};
     formatInto(modScaleBuf, "{}×", mod.scale);
-    char modSceneBuf[32] = {};
-    const char* modSceneLbl = ctl::sceneLabel(mod.scene, modSceneBuf, sizeof(modSceneBuf));
-    const float scaleChipW = ctl::metaChipWidth(monoFont, modScaleBuf, false, 6.0f);
-    const float sceneChipW = ctl::metaChipWidth(sansFont, modSceneLbl, false, 6.0f);
-    const float recChipW = mod.recommended ? ctl::recChipWidth(sansFont, tr(Key::CommonRecommended), 6.0f) : 0.0f;
+    char modSceneBuf[64] = {};
+    const ctl::SceneTagList modSceneTags = ctl::parseSceneTags(mod.scene, modSceneBuf, sizeof(modSceneBuf));
+    const float chipPadX = dp(6.0f);
+    const float scaleChipW = ctl::metaChipWidth(monoFont, modScaleBuf, false, chipPadX);
+    std::array<float, ctl::SceneTagList::kMaxTags> sceneChipWs{};
+    for (int ti = 0; ti < modSceneTags.count; ++ti) {
+        sceneChipWs[static_cast<size_t>(ti)] = ctl::metaChipWidth(sansFont, modSceneTags.tags[ti], false, chipPadX);
+    }
+    const float recChipW = mod.recommended ? ctl::recChipWidth(sansFont, tr(Key::CommonRecommended), chipPadX) : 0.0f;
 
-    const ImVec2 modNameSz = calcText(mediumFont, geist::type::BODY, mod.displayShort);
+    const ImVec2 modNameSz = calcText(mediumFont, bodyFs, mod.displayShort);
 
     static StaticTextCache hdr1Cache, hdr2Cache, qlCache, clCache, slCache;
     static StaticTextCache resetCache, ovTCache, bkTCache, outStaticCache;
-    const ImVec2 hdr1Sz = hdr1Cache.get(mediumFont, geist::type::BODY_SMALL, tr(Key::InspectorSecModel));
-    const ImVec2 hdr2Sz = hdr2Cache.get(mediumFont, geist::type::BODY_SMALL, tr(Key::InspectorSecOutput));
-    const float hdr1RightH = modHeadRight ? calcText(mediumFont, geist::type::BODY_SMALL, modHeadRight).y : 0.0f;
-    const float hdr1H = std::max({geist::type::BODY_SMALL, hdr1Sz.y, hdr1RightH});
-    const float hdr2H = std::max(geist::type::BODY_SMALL, hdr2Sz.y);
+    const ImVec2 hdr1Sz = hdr1Cache.get(mediumFont, smallFs, tr(Key::InspectorSecModel));
+    const ImVec2 hdr2Sz = hdr2Cache.get(mediumFont, smallFs, tr(Key::InspectorSecOutput));
+    const float hdr1RightH = modHeadRight ? calcText(mediumFont, smallFs, modHeadRight).y : 0.0f;
+    const float hdr1H = std::max({smallFs, hdr1Sz.y, hdr1RightH});
+    const float hdr2H = std::max(smallFs, hdr2Sz.y);
 
-    const ImVec2 qlSz = fmtSpec.showQuality ? qlCache.get(sansFont, geist::type::BODY, tr(Key::InspectorQuality)) : ImVec2{};
-    const ImVec2 clSz = fmtSpec.showChroma ? clCache.get(sansFont, geist::type::BODY, tr(Key::SettingsChroma)) : ImVec2{};
-    const ImVec2 slSz = fmtSpec.showSpeed ? slCache.get(sansFont, geist::type::BODY, tr(Key::SettingsEncodeSpeed)) : ImVec2{};
+    const ImVec2 qlSz = fmtSpec.showQuality ? qlCache.get(sansFont, bodyFs, tr(Key::InspectorQuality)) : ImVec2{};
+    const ImVec2 clSz = fmtSpec.showChroma ? clCache.get(sansFont, bodyFs, tr(Key::SettingsChroma)) : ImVec2{};
+    const ImVec2 slSz = fmtSpec.showSpeed ? slCache.get(sansFont, bodyFs, tr(Key::SettingsEncodeSpeed)) : ImVec2{};
 
+    const float segPad = dp(ctl::geom::SEG_PAD);
+    const float segHCompact = dp(ctl::geom::SEG_H_COMPACT);
     auto calcSegW = [&](ImFont* font, float fontPx, const char* const* labels, int count, float minCellW) {
         float maxW = 0.0f;
         for (int i = 0; i < count; ++i) {
             maxW = std::max(maxW, calcText(font, fontPx, labels[i]).x);
         }
-        const float cellW = std::max(minCellW, std::ceil(maxW + 28.0f));
-        return cellW * static_cast<float>(count) + ctl::geom::SEG_PAD * 2.0f;
+        const float cellW = std::max(minCellW, std::ceil(maxW + dp(28.0f)));
+        return cellW * static_cast<float>(count) + segPad * 2.0f;
     };
     static constexpr const char* kChromaLabels[2] = {"4:4:4", "4:2:0"};
     const char* kSpeedLabels[3] = {
@@ -291,19 +316,19 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         tr(Key::SettingsSpeedBalanced),
         tr(Key::SettingsSpeedFast),
     };
-    const float chromaSegW = calcSegW(monoFont, geist::type::BODY_SMALL, kChromaLabels, 2, 64.0f);
-    const float speedSegW = calcSegW(sansFont, geist::type::BODY_SMALL, kSpeedLabels, 3, 58.0f);
+    const float chromaSegW = calcSegW(monoFont, smallFs, kChromaLabels, 2, dp(64.0f));
+    const float speedSegW = calcSegW(sansFont, smallFs, kSpeedLabels, 3, dp(58.0f));
 
-    const float resetH = 32.0f;
-    const float dirBoxH = 44.0f;
+    const float resetH = dp(32.0f);
+    const float dirBoxH = dp(44.0f);
     const float resetW = (hasCustom && !dirLocked)
-        ? (textBasis(resetCache.get(sansFont, geist::type::BODY, tr(Key::CommonReset)).x) + 18.0f)
+        ? (textBasis(resetCache.get(sansFont, bodyFs, tr(Key::CommonReset)).x) + dp(18.0f))
         : 0.0f;
 
     char outBuf[256] = {};
     const char* outLabel = tr(Key::InspectorFollowOrigDir);
     ImFont* outFont = sansFont;
-    float outFontPx = geist::type::BODY_SMALL;
+    float outFontPx = smallFs;
     bool outIsStatic = false;
     if (dirLocked) {
         outLabel = tr(Key::InspectorOverwriteInPlace);
@@ -311,7 +336,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     } else if (hasCustom) {
         outLabel = snap.custom_out_dir.c_str();
         outFont = monoFont;
-        outFontPx = geist::type::MONO;
+        outFontPx = monoFs;
     } else {
         bool hasBatchRoot = false;
         for (const auto& it : snap.inputs) {
@@ -323,7 +348,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         if (hasBatchRoot) {
             outLabel = formatInto(outBuf, "upix_{}/", snap.model.empty() ? "out" : snap.model);
             outFont = monoFont;
-            outFontPx = geist::type::MONO;
+            outFontPx = monoFs;
         } else {
             outIsStatic = true;
         }
@@ -334,100 +359,108 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
 
     const char* ovTitle = tr(Key::InspectorOverwriteOrig);
     const char* bkTitle = tr(Key::InspectorBackupOrig);
-    const ImVec2 ovTSz = ovTCache.get(sansFont, geist::type::BODY, ovTitle);
-    const ImVec2 bkTSz = snap.overwrite_original ? bkTCache.get(sansFont, geist::type::BODY, bkTitle) : ImVec2{};
+    const ImVec2 ovTSz = ovTCache.get(sansFont, bodyFs, ovTitle);
+    const ImVec2 bkTSz = snap.overwrite_original ? bkTCache.get(sansFont, bodyFs, bkTitle) : ImVec2{};
 
     // 3. Build unified Inspector Scrollable Body Flexbox tree.
     static flex::Context bodyCtx;
     flex::Layout fx(bodyCtx);
     auto body = fx.col({
-        .padding = flex::Edges::xy(20.0f, 24.0f),
-        .gap = 26.0f,
+        .padding = flex::Edges::xy(dp(20.0f), dp(24.0f)),
+        .gap = dp(26.0f),
     });
 
     // Section 1: 模型
-    auto sec1 = body.col({.gap = 12.0f});
+    auto sec1 = body.col({.gap = dp(12.0f)});
     const flex::Slot hdr1Slot = sec1.slot(flex::Auto(), flex::Fixed(hdr1H));
     auto trigCol = sec1.col({
-        .padding = flex::Edges::xy(12.0f, 12.0f),
-        .gap = 8.0f,
+        .padding = flex::Edges::xy(dp(12.0f), dp(12.0f)),
+        .gap = dp(8.0f),
     });
     auto trigTop = trigCol.row({
-        .gap = geist::space::SM,
+        .gap = spSm,
         .align = flex::Align::Center,
     });
-    const flex::Slot mpNameSlot = trigTop.slot(flex::Grow(1.0f).min(40.0f), flex::Fixed(modNameSz.y));
-    const flex::Slot mpChevSlot = trigTop.slot(flex::Fixed(16.0f), flex::Fixed(16.0f));
+    const flex::Slot mpNameSlot = trigTop.slot(flex::Grow(1.0f).min(dp(40.0f)), flex::Fixed(modNameSz.y));
+    const flex::Slot mpChevSlot = trigTop.slot(flex::Fixed(dp(16.0f)), flex::Fixed(dp(16.0f)));
     auto trigTags = trigCol.row({
-        .gap = 6.0f,
-        .rowGap = 6.0f,
+        .gap = dp(6.0f),
+        .rowGap = dp(6.0f),
         .align = flex::Align::Center,
         .wrap = flex::Wrap::Wrap,
     });
-    const flex::Slot mpScaleSlot = trigTags.slot(flex::Fixed(scaleChipW), flex::Fixed(ctl::geom::META_CHIP_H));
-    const flex::Slot mpSceneSlot = trigTags.slot(flex::Fixed(sceneChipW), flex::Fixed(ctl::geom::META_CHIP_H));
+    const flex::Slot mpScaleSlot = trigTags.slot(flex::Fixed(scaleChipW), flex::Fixed(metaChipH));
+    std::array<flex::Slot, ctl::SceneTagList::kMaxTags> mpSceneSlots{};
+    for (int ti = 0; ti < ctl::SceneTagList::kMaxTags; ++ti) {
+        mpSceneSlots[static_cast<size_t>(ti)] = trigTags.slot({
+            .width = flex::Fixed(sceneChipWs[static_cast<size_t>(ti)]),
+            .height = flex::Fixed(metaChipH),
+            .visible = ti < modSceneTags.count,
+        });
+    }
     const flex::Slot mpRecSlot = trigTags.slot({
         .width = flex::Fixed(recChipW),
-        .height = flex::Fixed(ctl::geom::META_CHIP_H),
+        .height = flex::Fixed(metaChipH),
         .visible = mod.recommended,
     });
+    const float dlBarH = dp(3.0f);
     const flex::Slot mpBarSlot = sec1.slot({
         .width = flex::Auto(),
-        .height = flex::Fixed(3.0f),
+        .height = flex::Fixed(dlBarH),
         .visible = mod.downloading,
     });
 
     // Section 2: 输出
-    auto sec2 = body.col({.gap = 14.0f});
+    auto sec2 = body.col({.gap = dp(14.0f)});
     const flex::Slot hdr2Slot = sec2.slot(flex::Auto(), flex::Fixed(hdr2H));
-    const flex::Slot fmtSegSlot = sec2.slot(flex::Auto(), flex::Fixed(ctl::geom::SEG_H_COMPACT));
+    const flex::Slot fmtSegSlot = sec2.slot(flex::Auto(), flex::Fixed(segHCompact));
 
     auto qGroup = sec2.col({
-        .gap = 8.0f,
+        .gap = dp(8.0f),
         .visible = fmtSpec.showQuality,
     });
     auto qRow = qGroup.row({
-        .gap = geist::space::SM,
+        .gap = spSm,
         .align = flex::Align::Center,
     });
     const flex::Slot qLblSlot = qRow.slot(flex::Grow(1.0f), flex::Fixed(qlSz.y));
-    const flex::Slot qInSlot = qRow.slot(flex::Fixed(56.0f), flex::Fixed(26.0f));
-    const flex::Slot qSliderSlot = qGroup.slot(flex::Auto(), flex::Fixed(ctl::geom::SLIDER_H));
+    const flex::Slot qInSlot = qRow.slot(flex::Fixed(dp(56.0f)), flex::Fixed(dp(26.0f)));
+    const flex::Slot qSliderSlot = qGroup.slot(flex::Auto(), flex::Fixed(dp(ctl::geom::SLIDER_H)));
 
     auto chromaRow = sec2.row({
-        .gap = geist::space::SM,
+        .gap = spSm,
         .align = flex::Align::Center,
         .visible = fmtSpec.showChroma,
     });
     const flex::Slot chromaLblSlot = chromaRow.slot(flex::Grow(1.0f), flex::Fixed(clSz.y));
-    const flex::Slot chromaSegSlot = chromaRow.slot(flex::Shrink(chromaSegW, 1.0f).min(116.0f),
-                                                    flex::Fixed(ctl::geom::SEG_H_COMPACT));
+    const flex::Slot chromaSegSlot = chromaRow.slot(flex::Shrink(chromaSegW, 1.0f).min(dp(116.0f)),
+                                                    flex::Fixed(segHCompact));
 
     auto speedRow = sec2.row({
-        .gap = geist::space::SM,
+        .gap = spSm,
         .align = flex::Align::Center,
         .visible = fmtSpec.showSpeed,
     });
     const flex::Slot speedLblSlot = speedRow.slot(flex::Grow(1.0f), flex::Fixed(slSz.y));
-    const flex::Slot speedSegSlot = speedRow.slot(flex::Shrink(speedSegW, 1.0f).min(144.0f),
-                                                  flex::Fixed(ctl::geom::SEG_H_COMPACT));
+    const flex::Slot speedSegSlot = speedRow.slot(flex::Shrink(speedSegW, 1.0f).min(dp(144.0f)),
+                                                  flex::Fixed(segHCompact));
 
     // Section 3: 导出 (always expanded, no header — hairline separates from 输出)
-    auto sec3 = body.col({.gap = 14.0f});
+    auto sec3 = body.col({.gap = dp(14.0f)});
     const flex::Slot accRuleSlot = sec3.slot({
         .width = flex::Auto(),
         .height = flex::Fixed(hairlinePx()),
-        .margin = flex::Edges::only(0.0f, 0.0f, 0.0f, 2.0f),
+        .margin = flex::Edges::only(0.0f, 0.0f, 0.0f, dp(2.0f)),
     });
 
     auto dirBox = sec3.row({
-        .padding = flex::Edges::xy(geist::space::SM, 0.0f),
-        .gap = 6.0f,
+        .padding = flex::Edges::xy(spSm, 0.0f),
+        .gap = dp(6.0f),
         .align = flex::Align::Center,
         .height = flex::Fixed(dirBoxH),
     });
-    const flex::Slot dirIconSlot = dirBox.slot(flex::Fixed(16.0f), flex::Fixed(16.0f));
-    const flex::Slot dirPathSlot = dirBox.slot(flex::Grow(1.0f).min(28.0f), flex::Fixed(outSz.y));
+    const flex::Slot dirIconSlot = dirBox.slot(flex::Fixed(dp(16.0f)), flex::Fixed(dp(16.0f)));
+    const flex::Slot dirPathSlot = dirBox.slot(flex::Grow(1.0f).min(dp(28.0f)), flex::Fixed(outSz.y));
     const flex::Slot dirResetSlot = dirBox.slot({
         .width = flex::Fixed(resetW),
         .height = flex::Fixed(resetH),
@@ -437,16 +470,18 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     struct SwitchSlots {
         flex::Slot tSlot, swSlot;
     };
+    const float toggleW = dp(ctl::geom::TOGGLE_W);
+    const float toggleH = dp(ctl::geom::TOGGLE_H);
     auto addSwitchRow = [&](ImVec2 tSz, bool vis) -> SwitchSlots {
-        const float rowH = std::max(tSz.y, ctl::geom::TOGGLE_H) + 4.0f;
+        const float rowH = std::max(tSz.y, toggleH) + dp(4.0f);
         auto swRow = sec3.row({
-            .gap = geist::space::SM,
+            .gap = spSm,
             .align = flex::Align::Center,
             .height = flex::Fixed(rowH),
             .visible = vis,
         });
-        const flex::Slot ts = swRow.slot(flex::Grow(1.0f).min(48.0f), flex::Fixed(tSz.y));
-        const flex::Slot sw = swRow.slot(flex::Fixed(ctl::geom::TOGGLE_W), flex::Fixed(ctl::geom::TOGGLE_H));
+        const flex::Slot ts = swRow.slot(flex::Grow(1.0f).min(dp(48.0f)), flex::Fixed(tSz.y));
+        const flex::Slot sw = swRow.slot(flex::Fixed(toggleW), flex::Fixed(toggleH));
         return {ts, sw};
     };
 
@@ -457,7 +492,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const float maxInspScroll = std::max(0.0f, contentH - scrollViewport.h);
     if (!modal && ctl::mouseIn(scrollViewport.p0(), scrollViewport.p1()) &&
         std::fabs(io.MouseWheel) > 0.001f && maxInspScroll > 0.0f) {
-        state.scrollTarget -= io.MouseWheel * 36.0f;
+        state.scrollTarget -= io.MouseWheel * dp(36.0f);
     }
     state.scrollTarget = std::clamp(state.scrollTarget, 0.0f, maxInspScroll);
     state.scroll = std::clamp(motion::smoothScroll(ImGui::GetID("wb.insp_scroll"), state.scrollTarget),
@@ -471,7 +506,10 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Rect mpNameR = fx.rect(mpNameSlot);
     const flex::Rect mpChevR = fx.rect(mpChevSlot);
     const flex::Rect mpScaleR = fx.rect(mpScaleSlot);
-    const flex::Rect mpSceneR = fx.rect(mpSceneSlot);
+    std::array<flex::Rect, ctl::SceneTagList::kMaxTags> mpSceneRs{};
+    for (int ti = 0; ti < modSceneTags.count; ++ti) {
+        mpSceneRs[static_cast<size_t>(ti)] = fx.rect(mpSceneSlots[static_cast<size_t>(ti)]);
+    }
     const flex::Rect mpRecR = fx.rect(mpRecSlot);
     const flex::Rect mpBarR = fx.rect(mpBarSlot);
 
@@ -505,9 +543,9 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     auto ensureVisibleOnFocus = [&](const flex::Rect& r) {
         if (ImGui::IsItemFocused() && maxInspScroll > 0.0f) {
             if (r.y < scrollViewport.y) {
-                state.scrollTarget = std::max(0.0f, state.scrollTarget - (scrollViewport.y - r.y) - geist::space::MD);
+                state.scrollTarget = std::max(0.0f, state.scrollTarget - (scrollViewport.y - r.y) - spMd);
             } else if (r.bottom() > scrollViewport.bottom()) {
-                state.scrollTarget = std::min(maxInspScroll, state.scrollTarget + (r.bottom() - scrollViewport.bottom()) + geist::space::MD);
+                state.scrollTarget = std::min(maxInspScroll, state.scrollTarget + (r.bottom() - scrollViewport.bottom()) + spMd);
             }
         }
     };
@@ -518,6 +556,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     ctl::eyebrowHeader(dl, mediumFont, hdr1R.p0(), hdr1R.w, tr(Key::InspectorSecModel), modHeadRight,
                        t.mute, mod.downloading ? t.ink : t.mute);
     {
+        ui.modelTriggerRect = {mpR.x, mpR.y, mpR.right(), mpR.bottom()};
         ImGui::SetCursorScreenPos(mpR.p0());
         const bool trigClicked = ImGui::InvisibleButton("##model_picker_btn", mpR.size());
         const bool trigHov = ImGui::IsItemHovered();
@@ -526,38 +565,52 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         ensureVisibleOnFocus(mpR);
         ctl::hoverCursor(trigHov);
 
+        const float press = motion::pressScale(ImGui::GetID("##mp_press"), trigHeld, motion::PRESS_SCALE);
+        ImVec2 card0, card1;
+        ctl::detail::scaled(mpR.p0(), mpR.p1(), press, card0, card1);
+
         const float hovT = motion::hoverFactor(ImGui::GetID("##mp_hov"), trigHov || ui.showModelPicker);
         const float liftT = trigHeld ? 1.0f : hovT;
+        const float detachT = std::clamp(ui.modelPickerAnimT, 0.0f, 1.0f);
+        const float restAlpha = 1.0f - detachT * 0.72f;
         const ImU32 trigHovBg = dark ? (trigHeld ? t.highest : t.high) : (trigHeld ? t.high : t.container);
         const ImU32 trigFill = motion::mix(t.surface, trigHovBg, liftT);
         const ImU32 trigBorder = motion::mix(t.outline, t.outlineStrong, liftT);
-        dl->AddRectFilled(mpR.p0(), mpR.p1(), trigFill, geist::radius::MD);
-        dl->AddRect(mpR.p0(), mpR.p1(), trigBorder, geist::radius::MD, 0, hairlinePx());
-        ctl::detail::focusRing(dl, mpR.p0(), mpR.p1(), geist::radius::MD, trigFocused);
+        dl->AddRectFilled(card0, card1, withAlpha(trigFill, restAlpha), rMd);
+        dl->AddRect(card0, card1, withAlpha(trigBorder, restAlpha), rMd, 0, hairlinePx());
+        ctl::detail::focusRing(dl, mpR.p0(), mpR.p1(), rMd, trigFocused);
 
-        const ImU32 nameCol = (mod.installed || snap.model.empty())
+        const ImU32 nameCol = withAlpha((mod.installed || snap.model.empty())
             ? t.ink
-            : motion::mix(t.mute, t.ink, liftT * 0.6f);
-        drawTextFit(dl, mediumFont, geist::type::BODY, mpNameR, nameCol, mod.displayShort, modNameSz.x);
-        drawIcon(dl, ui.showModelPicker ? "chevron-up" : "chevron-down",
-                 mpChevR.center(), 15.0f, motion::mix(t.mute, t.ink, liftT));
+            : motion::mix(t.mute, t.ink, liftT * 0.6f), restAlpha);
+        drawTextFit(dl, mediumFont, bodyFs, mpNameR, nameCol, mod.displayShort, modNameSz.x);
+        constexpr float kPi = 3.14159265f;
+        drawChevronRotated(dl, mpChevR.center(), dp(15.0f), detachT * kPi,
+                           withAlpha(motion::mix(t.mute, t.ink, liftT), restAlpha), dp(1.6f));
 
-        ctl::metaChip(dl, monoFont, mpScaleR.p0(), modScaleBuf, 0, t.ink, t.tagBg, ctl::geom::META_CHIP_H, 6.0f);
-        ctl::metaChip(dl, sansFont, mpSceneR.p0(), modSceneLbl, 0, t.body, t.tagBg, ctl::geom::META_CHIP_H, 6.0f);
+        ctl::metaChip(dl, monoFont, mpScaleR.p0(), modScaleBuf, 0, withAlpha(t.ink, restAlpha),
+                      withAlpha(t.tagBg, restAlpha), metaChipH, chipPadX);
+        for (int ti = 0; ti < modSceneTags.count; ++ti) {
+            ctl::metaChip(dl, sansFont, mpSceneRs[static_cast<size_t>(ti)].p0(), modSceneTags.tags[ti],
+                          0, withAlpha(t.body, restAlpha), withAlpha(t.tagBg, restAlpha),
+                          metaChipH, chipPadX);
+        }
         if (mod.recommended) {
-            ctl::recChip(dl, sansFont, mpRecR.p0(), tr(Key::CommonRecommended), ctl::geom::META_CHIP_H, 6.0f);
+            ctl::recChip(dl, sansFont, mpRecR.p0(), tr(Key::CommonRecommended), metaChipH, chipPadX);
         }
 
         if (trigClicked) {
             ui.showModelPicker = !ui.showModelPicker;
             if (ui.showModelPicker) {
+                ui.modelPickerOriginRect = ui.modelTriggerRect;
+                ui.modelPickerHasOrigin = true;
                 pickerState.reset();
             }
         }
     }
     if (fx.isVisible(mpBarSlot)) {
         ctl::progressBar(dl, ImGui::GetID("##mp_dl_bar"), mpBarR.p0(), mpBarR.w,
-                         static_cast<float>(snap.download_pct) / 100.0f, 3.0f);
+                         static_cast<float>(snap.download_pct) / 100.0f, dlBarH);
     }
 
     // ── Section 2: 输出 ──
@@ -576,10 +629,10 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     }
     float maxFmtItemW = 0.0f;
     for (int i = 0; i < 5; ++i) {
-        maxFmtItemW = std::max(maxFmtItemW, calcText(sansFont, geist::type::LABEL, fmtLabels[i]).x);
+        maxFmtItemW = std::max(maxFmtItemW, calcText(sansFont, labelFs, fmtLabels[i]).x);
     }
-    const float fmtCellW = (fmtSegR.w - ctl::geom::SEG_PAD * 2.0f) / 5.0f;
-    const float fmtFontPx = (maxFmtItemW + 24.0f > fmtCellW) ? geist::type::BODY_SMALL : geist::type::LABEL;
+    const float fmtCellW = (fmtSegR.w - segPad * 2.0f) / 5.0f;
+    const float fmtFontPx = (maxFmtItemW + dp(24.0f) > fmtCellW) ? smallFs : labelFs;
     const bool fmtChanged = snap.overwrite_original
         ? ctl::segmentedLocked(dl, ImGui::GetID("##fmt"), fmtSegR.p0(), fmtSegR.size(),
                                fmtLabels, 5, fmtIdx, sansFont, fmtFontPx, true)
@@ -594,7 +647,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     }
 
     if (fx.isVisible(qGroup.handle())) {
-        drawTextCenteredY(dl, sansFont, geist::type::BODY, qLblR.x, qLblR.y, qLblR.bottom(), t.body,
+        drawTextCenteredY(dl, sansFont, bodyFs, qLblR.x, qLblR.y, qLblR.bottom(), t.body,
                           tr(Key::InspectorQuality));
         int q = snap.quality;
         if (ctl::qualityInput(dl, ImGui::GetID("##q_input"), qInR.p0(), q, 1, 100, monoFont)) {
@@ -608,19 +661,19 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     }
 
     if (fx.isVisible(chromaRow.handle())) {
-        drawTextCenteredY(dl, sansFont, geist::type::BODY, chromaLblR.x, chromaLblR.y, chromaLblR.bottom(),
+        drawTextCenteredY(dl, sansFont, bodyFs, chromaLblR.x, chromaLblR.y, chromaLblR.bottom(),
                           t.body, tr(Key::SettingsChroma));
         const char* chromaLabels[2] = {"4:4:4", "4:2:0"};
         const int chromaVals[2] = {444, 420};
         int chromaIdx = (snap.chroma == 444) ? 0 : 1;
         if (ctl::segmented(dl, ImGui::GetID("##chroma"), chromaSegR.p0(), chromaSegR.size(),
-                           chromaLabels, 2, chromaIdx, monoFont, geist::type::BODY_SMALL, false, true)) {
+                           chromaLabels, 2, chromaIdx, monoFont, smallFs, false, true)) {
             app.setChroma(chromaVals[chromaIdx]);
         }
     }
 
     if (fx.isVisible(speedRow.handle())) {
-        drawTextCenteredY(dl, sansFont, geist::type::BODY, speedLblR.x, speedLblR.y, speedLblR.bottom(),
+        drawTextCenteredY(dl, sansFont, bodyFs, speedLblR.x, speedLblR.y, speedLblR.bottom(),
                           t.body, tr(Key::SettingsEncodeSpeed));
         const char* spdLabels[3] = {
             tr(Key::SettingsSpeedFine),
@@ -636,7 +689,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
             }
         }
         if (ctl::segmented(dl, ImGui::GetID("##spd"), speedSegR.p0(), speedSegR.size(),
-                           spdLabels, 3, spdIdx, sansFont, geist::type::BODY_SMALL, false, true)) {
+                           spdLabels, 3, spdIdx, sansFont, smallFs, false, true)) {
             app.setAvifSpeed(spdVals[spdIdx]);
         }
     }
@@ -646,9 +699,9 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
 
     {
         const bool resetVis = fx.isVisible(dirResetSlot);
-        const float hitRight = resetVis ? (dirResetR.x - 4.0f) : (dirBoxR.right() - geist::space::SM);
+        const float hitRight = resetVis ? (dirResetR.x - dp(4.0f)) : (dirBoxR.right() - spSm);
         const ImVec2 hitP0 = snapPt(dirBoxR.p0());
-        const ImVec2 hitP1 = snapPt(std::max(hitP0.x + 8.0f, hitRight), dirBoxR.bottom());
+        const ImVec2 hitP1 = snapPt(std::max(hitP0.x + dp(8.0f), hitRight), dirBoxR.bottom());
 
         bool dirPathClicked = false;
         bool dirPathHov = false;
@@ -664,9 +717,9 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
 
         const ImU32 dirFill = motion::mix(t.surface, dark ? t.high : t.container, dirPathHovT);
         const ImU32 dirBorder = motion::mix(t.outline, t.outlineStrong, dirBorderHovT);
-        dl->AddRectFilled(dirBoxR.p0(), dirBoxR.p1(), dirFill, geist::radius::MD);
-        dl->AddRect(dirBoxR.p0(), dirBoxR.p1(), dirBorder, geist::radius::MD, 0, hairlinePx());
-        drawIcon(dl, "export", dirIconR.center(), 15.0f,
+        dl->AddRectFilled(dirBoxR.p0(), dirBoxR.p1(), dirFill, rMd);
+        dl->AddRect(dirBoxR.p0(), dirBoxR.p1(), dirBorder, rMd, 0, hairlinePx());
+        drawIcon(dl, "export", dirIconR.center(), dp(15.0f),
                  dirLocked ? t.faint : motion::mix(t.mute, t.ink, dirPathHovT));
         drawTextFit(dl, outFont, outFontPx, dirPathR,
                     dirLocked ? t.faint : motion::mix(t.body, t.ink, dirPathHovT), outLabel, outSz.x);
@@ -687,6 +740,8 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         }
     }
 
+    const float rowHoverPadX = dp(6.0f);
+    const float rowHoverPadY = dp(4.0f);
     {
         bool ovLblClicked = false;
         bool ovLblHov = false;
@@ -699,11 +754,11 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         const float ovHovT = motion::hoverFactor(ImGui::GetID("##ov_lbl_hov"),
                                                  !isRunning && (ovLblHov || ctl::mouseIn(ovSwR.p0(), ovSwR.p1())));
         if (ovHovT > 0.01f) {
-            const ImVec2 r0 = snapPt(ovTitleR.x - 6.0f, std::min(ovTitleR.y, ovSwR.y) - 4.0f);
-            const ImVec2 r1 = snapPt(ovSwR.right() + 6.0f, std::max(ovTitleR.bottom(), ovSwR.bottom()) + 4.0f);
-            ctl::hoverWashAlpha(dl, r0, r1, geist::radius::MD, ovHovT, 0.045f);
+            const ImVec2 r0 = snapPt(ovTitleR.x - rowHoverPadX, std::min(ovTitleR.y, ovSwR.y) - rowHoverPadY);
+            const ImVec2 r1 = snapPt(ovSwR.right() + rowHoverPadX, std::max(ovTitleR.bottom(), ovSwR.bottom()) + rowHoverPadY);
+            ctl::hoverWashAlpha(dl, r0, r1, rMd, ovHovT, 0.045f);
         }
-        drawTextFit(dl, sansFont, geist::type::BODY, ovTitleR,
+        drawTextFit(dl, sansFont, bodyFs, ovTitleR,
                     !isRunning ? t.ink : t.mute, ovTitle, ovTSz.x);
         bool nextOv = snap.overwrite_original;
         const bool toggled = ctl::toggleSwitch(dl, ImGui::GetID("##sw_overwrite"), ovSwR.p0(), nextOv, !isRunning);
@@ -729,11 +784,11 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         const float bkHovT = motion::hoverFactor(ImGui::GetID("##bk_lbl_hov"),
                                                  !isRunning && (bkLblHov || ctl::mouseIn(bkSwR.p0(), bkSwR.p1())));
         if (bkHovT > 0.01f) {
-            const ImVec2 r0 = snapPt(bkTitleR.x - 6.0f, std::min(bkTitleR.y, bkSwR.y) - 4.0f);
-            const ImVec2 r1 = snapPt(bkSwR.right() + 6.0f, std::max(bkTitleR.bottom(), bkSwR.bottom()) + 4.0f);
-            ctl::hoverWashAlpha(dl, r0, r1, geist::radius::MD, bkHovT, 0.045f);
+            const ImVec2 r0 = snapPt(bkTitleR.x - rowHoverPadX, std::min(bkTitleR.y, bkSwR.y) - rowHoverPadY);
+            const ImVec2 r1 = snapPt(bkSwR.right() + rowHoverPadX, std::max(bkTitleR.bottom(), bkSwR.bottom()) + rowHoverPadY);
+            ctl::hoverWashAlpha(dl, r0, r1, rMd, bkHovT, 0.045f);
         }
-        drawTextFit(dl, sansFont, geist::type::BODY, bkTitleR,
+        drawTextFit(dl, sansFont, bodyFs, bkTitleR,
                     !isRunning ? t.ink : t.mute, bkTitle, bkTSz.x);
         bool nextBk = snap.backup_original;
         const bool toggled = ctl::toggleSwitch(dl, ImGui::GetID("##sw_backup"), bkSwR.p0(), nextBk, !isRunning);
@@ -760,75 +815,167 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Rect secR = paneFx.rect(ctaSecondarySlot);
     const flex::Rect icoR = paneFx.rect(ctaIconSlot);
 
-    switch (ctaMode) {
-    case CtaMode::CancelRunning: {
-        const bool canCancel = (snap.job.phase == upix::gui::JobPhase::Running);
-        if (ctl::secondaryButton(dl, ImGui::GetID("##cancel_job"),
-                                 canCancel ? tr(Key::InspectorCtaCancel) : tr(Key::WbPhaseCancelling), mediumFont,
-                                 priR.p0(), priR.p1(), nullptr, canCancel, true)) {
-            app.cancelJob();
+    // Resolve active primary CTA target metadata uniformly so mode & label changes morph smoothly.
+    const bool isCancelMode = (ctaMode == CtaMode::CancelRunning);
+    const bool isDisabledMode = (ctaMode == CtaMode::DisabledPrereq);
+    bool priEnabled = true;
+    const char* priLabel = "";
+    const char* priIcon = nullptr;
+    if (ctaMode == CtaMode::CancelRunning) {
+        priEnabled = (snap.job.phase == upix::gui::JobPhase::Running);
+        priLabel = priEnabled ? tr(Key::InspectorCtaCancel) : tr(Key::WbPhaseCancelling);
+    } else if (ctaMode == CtaMode::DownloadMissingModel) {
+        priLabel = tr(Key::ModelsDownload);
+        priIcon = "download";
+    } else if (ctaMode == CtaMode::DisabledPrereq) {
+        priEnabled = false;
+        priLabel = snap.inputs.empty() ? tr(Key::InspectorCtaAddImageFirst) : tr(Key::InspectorCtaSelectModelFirst);
+    } else if (ctaMode == CtaMode::CompareChanged) {
+        priLabel = rerunLabel;
+    } else if (ctaMode == CtaMode::CompareReady) {
+        priEnabled = hasOut;
+        priLabel = cmpOpenLabel;
+    } else {
+        size_t doneCnt = 0;
+        for (const auto& it : snap.inputs) {
+            if (it.status_kind == 2 && !it.skipped) ++doneCnt;
         }
-        break;
+        const bool sameModel = activeSkipped &&
+            (activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model);
+        const bool needsForce = activeSkipped && sameModel && !snap.force;
+        const bool resuming = !activeSkipped &&
+            ((doneCnt > 0) || (snap.job.phase == upix::gui::JobPhase::Cancelled) || isError);
+        priLabel = activeSkipped
+            ? (needsForce ? tr(Key::InspectorCtaForceRerun) : tr(Key::InspectorCtaRerun))
+            : (resuming ? tr(Key::InspectorCtaResume) : tr(Key::InspectorCtaStart));
     }
-    case CtaMode::DownloadMissingModel: {
-        if (ctl::primaryButton(dl, ImGui::GetID("##cta_dl_model"), tr(Key::ModelsDownload), mediumFont,
-                               priR.p0(), priR.p1(), true, "download")) {
+
+    if (state.curCtaLabel.empty()) {
+        state.curCtaLabel = priLabel;
+    } else if (state.curCtaLabel != priLabel) {
+        state.prevCtaLabel = state.curCtaLabel;
+        state.curCtaLabel = priLabel;
+        state.ctaSwapStartSec = ImGui::GetTime();
+    }
+    float swapT = 1.0f;
+    if (!motion::reduceMotion() && state.ctaSwapStartSec >= 0.0) {
+        constexpr double kCtaSwapSec = 0.13;
+        const double elapsed = ImGui::GetTime() - state.ctaSwapStartSec;
+        if (elapsed < kCtaSwapSec) {
+            const float u = std::clamp(static_cast<float>(elapsed / kCtaSwapSec), 0.0f, 1.0f);
+            swapT = motion::settle(u);
+            motion::markMotionActive();
+        } else {
+            state.ctaSwapStartSec = -1.0;
+        }
+    }
+
+    const float cancelT = std::clamp(
+        motion::springTo(ImGui::GetID("##cta_cancel_t"), isCancelMode ? 1.0f : 0.0f,
+                         motion::fitted(145.0f, 0.88f), isCancelMode ? 1.0f : 0.0f),
+        0.0f, 1.0f);
+    const float disabledT = std::clamp(
+        motion::springTo(ImGui::GetID("##cta_disabled_t"), isDisabledMode ? 1.0f : 0.0f,
+                         motion::fitted(135.0f, 0.90f), isDisabledMode ? 1.0f : 0.0f),
+        0.0f, 1.0f);
+
+    bool priClicked = false;
+    {
+        const ImVec2 p0 = snapPt(priR.p0());
+        const ImVec2 p1 = snapPt(priR.p1());
+        const ImGuiID priId = ImGui::GetID("##inspector_primary_cta");
+        const ctl::detail::Hit h = ctl::detail::hit(priId, p0, p1, priEnabled);
+        const float hovT = motion::hoverFactor(ctl::detail::salt(priId, 5), priEnabled && h.hovered);
+        const float pressT = motion::springTo(ctl::detail::salt(priId, 2),
+                                              (priEnabled && h.held) ? 1.0f : 0.0f, motion::PRESS, 0.0f);
+        const float pressClamp = std::clamp(pressT, 0.0f, 1.0f);
+        const float sinkPx = snapPx(pressT * dp(1.4f) * (1.0f - cancelT) * (1.0f - disabledT));
+        const float scaleMix = 1.0f - 0.025f * pressT * cancelT;
+        ImVec2 q0, q1;
+        ctl::detail::scaled(ImVec2(p0.x, p0.y + sinkPx), ImVec2(p1.x, p1.y + sinkPx),
+                            priEnabled ? scaleMix : 1.0f, q0, q1);
+
+        const bool darkCta = (geist::mode() == geist::Mode::Dark);
+        const float primaryFactor = (1.0f - cancelT) * (1.0f - disabledT);
+        if (primaryFactor > 0.08f && pressClamp < 0.85f) {
+            ctl::detail::drawOuter(
+                dl, q0, q1, rMd,
+                ctl::shadowBlack(1.0f, 1.0f, 0.0f,
+                                 (darkCta ? 0.30f : 0.18f) * primaryFactor * (1.0f - pressClamp)));
+        }
+        const ImU32 priBg = motion::mix(motion::mix(t.ink, t.inkHover, hovT), t.inkPress, pressClamp);
+        const ImU32 cancelBg = motion::mix(motion::mix(t.dangerBg, t.dangerBgHover, hovT), t.dangerBgPress, pressClamp);
+        const ImU32 activeBg = motion::mix(priBg, cancelBg, cancelT);
+        const ImU32 finalBg = motion::mix(activeBg, t.ctaDisabledBg, disabledT);
+        dl->AddRectFilled(q0, q1, finalBg, rMd);
+        if (disabledT > 0.01f) {
+            dl->AddRect(q0, q1, withAlpha(t.outline, disabledT), rMd, 0, hairlinePx());
+        }
+
+        const ImU32 priInk = t.onInk;
+        const ImU32 cancelInk = priEnabled
+            ? motion::mix(t.error, t.errorHover, std::max(hovT, pressClamp))
+            : t.faint;
+        const ImU32 finalInk = motion::mix(motion::mix(priInk, cancelInk, cancelT), t.ctaDisabledFg, disabledT);
+
+        const float swapSlide = dp(6.0f);
+        dl->PushClipRect(q0, q1, true);
+        if (swapT < 0.99f && !state.prevCtaLabel.empty()) {
+            const float outDy = snapPx(-swapT * swapSlide);
+            drawIconLabelCentered(dl, ImVec2(q0.x, q0.y + outDy), ImVec2(q1.x, q1.y + outDy),
+                                  mediumFont, bodyFs, nullptr, 0.0f, 0.0f,
+                                  withAlpha(finalInk, 1.0f - swapT), state.prevCtaLabel.c_str());
+        }
+        const float inDy = snapPx((1.0f - swapT) * swapSlide);
+        drawIconLabelCentered(dl, ImVec2(q0.x, q0.y + inDy), ImVec2(q1.x, q1.y + inDy),
+                              mediumFont, bodyFs, priIcon, dp(15.0f), dp(8.0f),
+                              withAlpha(finalInk, swapT), priLabel);
+        dl->PopClipRect();
+        ctl::detail::focusRing(dl, p0, p1, rMd, h.focused);
+        priClicked = h.clicked;
+    }
+
+    switch (ctaMode) {
+    case CtaMode::CancelRunning:
+        if (priClicked) app.cancelJob();
+        break;
+    case CtaMode::DownloadMissingModel:
+        if (priClicked) {
             app.downloadModel(snap.job.missing_model);
             ui.activeTab = 1;
         }
         break;
-    }
-    case CtaMode::DisabledPrereq: {
-        const char* emptyLabel = snap.inputs.empty()
-            ? tr(Key::InspectorCtaAddImageFirst)
-            : tr(Key::InspectorCtaSelectModelFirst);
-        ctl::primaryButton(dl, ImGui::GetID("##cta_disabled"), emptyLabel, mediumFont,
-                           priR.p0(), priR.p1(), false);
+    case CtaMode::DisabledPrereq:
         break;
-    }
-    case CtaMode::CompareChanged: {
-        if (ctl::primaryButton(dl, ImGui::GetID("##cta_rerun"), tr(Key::InspectorCtaRerun), mediumFont,
-                               priR.p0(), priR.p1(), true)) {
+    case CtaMode::CompareChanged:
+        if (priClicked) {
             state.doneParamSig.clear();
             state.prevDoneOutputs.clear();
-            app.startJob();
+            app.startJob(skipNeedsForce);
         }
         if (hasOut && ctl::secondaryButton(dl, ImGui::GetID("##cta_open_img"), tr(Key::CommonOpenImage), sansFont,
                                            secR.p0(), secR.p1(), nullptr, true)) {
             openFileInSystem(outPath);
         }
         break;
-    }
-    case CtaMode::CompareReady: {
-        if (ctl::primaryButton(dl, ImGui::GetID("##cta_open_img"), cmpOpenLabel, mediumFont,
-                               priR.p0(), priR.p1(), hasOut)) {
-            openFileInSystem(outPath);
-        }
+    case CtaMode::CompareReady:
+        if (priClicked) openFileInSystem(outPath);
         if (ctl::secondaryButton(dl, ImGui::GetID("##cta_reveal_file"), tr(Key::CommonRevealFile), sansFont,
                                  secR.p0(), secR.p1(), nullptr, hasOut)) {
             revealFileParentInSystem(outPath);
         }
         if (ctl::iconAction(dl, ImGui::GetID("##cta_rerun_icon"), icoR.p0(), icoR.w,
-                            "refresh", tr(Key::InspectorCtaRerun), sansFont, 17.0f, geist::radius::MD, true, true)) {
+                            "refresh", rerunLabel, sansFont, dp(17.0f), rMd, true, true)) {
             state.doneParamSig.clear();
             state.prevDoneOutputs.clear();
-            app.startJob();
+            app.startJob(skipNeedsForce);
         }
         break;
-    }
     case CtaMode::StartOrResume: {
-        size_t doneCnt = 0;
-        for (const auto& it : snap.inputs) {
-            if (it.status_kind == 2) ++doneCnt;
-        }
-        const bool resuming = (doneCnt > 0) ||
-                              (snap.job.phase == upix::gui::JobPhase::Cancelled) ||
-                              isError;
-        const char* label = resuming ? tr(Key::InspectorCtaResume) : tr(Key::InspectorCtaStart);
-        if (ctl::primaryButton(dl, ImGui::GetID("##cta_start"), label, mediumFont,
-                               priR.p0(), priR.p1(), true)) {
-            app.startJob();
-        }
+        const bool sameModel = activeSkipped &&
+            (activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model);
+        const bool needsForce = activeSkipped && sameModel && !snap.force;
+        if (priClicked) app.startJob(needsForce);
         if (hasActiveDone && ctl::secondaryButton(dl, ImGui::GetID("##cta_open_done"), tr(Key::CommonOpenImage), sansFont,
                                                   secR.p0(), secR.p1(), nullptr, true)) {
             openFileInSystem(outPath);

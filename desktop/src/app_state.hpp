@@ -43,6 +43,9 @@ struct InputItem {
     int height = 0;
     std::string status_text;
     int status_kind = 0; // 0=pending, 1=running, 2=done, 3=error
+    bool skipped = false;
+    std::string sr_model;
+    int sr_scale = 0;
 };
 
 struct ModelItem {
@@ -76,9 +79,9 @@ struct JobState {
     double elapsed_sec = 0.0;
     std::string current_file;
     std::vector<std::string> outputs;
-    int in_w = 640, in_h = 427;
-    int out_w = 2560, out_h = 1708;
-    std::string out_size_str = "14.2 MB";
+    int in_w = 0, in_h = 0;
+    int out_w = 0, out_h = 0;
+    std::string out_size_str;
 };
 
 struct TrustedDeviceItem {
@@ -179,7 +182,7 @@ public:
     void clearInputs();
     void removeInput(const std::string& path);
     void setActiveInput(int idx);
-    void startJob();
+    void startJob(bool forceOverride = false);
     void cancelJob();
 
     void setModel(const std::string& m);

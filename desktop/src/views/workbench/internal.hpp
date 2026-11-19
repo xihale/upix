@@ -22,7 +22,7 @@ inline constexpr float kZoomCapsuleH = 34.0f;
 inline constexpr float kZoomCapsuleMargin = 12.0f;
 
 inline float textBasis(float w) {
-    return std::ceil(w) + 2.0f;
+    return std::ceil(w) + upix::ui::dp(2.0f);
 }
 
 template <size_t N, typename... Args>
@@ -44,17 +44,17 @@ inline const char* formatKeyInto(char (&buf)[N], upix::i18n::Key key, Args&&... 
 struct StaticTextCache {
     const ImFont* font = nullptr;
     float size = 0.0f;
-    float fbScale = 0.0f;
+    float dpiScale = 0.0f;
     const char* ptr = nullptr;
     ImVec2 val{};
 
     ImVec2 get(ImFont* f, float sz, const char* text) {
         if (!f) f = ImGui::GetFont();
-        const float fb = ImGui::GetIO().DisplayFramebufferScale.x;
-        if (font != f || size != sz || fbScale != fb || ptr != text) {
+        const float dpi = upix::ui::currentDpiScale();
+        if (font != f || size != sz || dpiScale != dpi || ptr != text) {
             font = f;
             size = sz;
-            fbScale = fb;
+            dpiScale = dpi;
             ptr = text;
             val = upix::ui::calcText(f, sz, text);
         }
@@ -103,10 +103,14 @@ struct InspectorState {
     std::string doneParamSig;
     upix::gui::JobPhase prevJobPhase = upix::gui::JobPhase::Idle;
     std::vector<std::string> prevDoneOutputs;
+    std::string prevCtaLabel;
+    std::string curCtaLabel;
+    double ctaSwapStartSec = -1.0;
 };
 
 void drawDashedRoundedRect(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius,
-                           ImU32 col, float thickness, float dashLen = 6.0f, float gapLen = 4.0f);
+                           ImU32 col, float thickness,
+                           float dashLen = upix::ui::dp(6.0f), float gapLen = upix::ui::dp(4.0f));
 
 const char* inferInputFormatLabel(const upix::gui::InputItem* active);
 int modelScaleFor(const upix::gui::Snapshot& snap);
@@ -124,6 +128,11 @@ void renderFloatingZoomCapsule(ImDrawList* dl, const upix::ui::flex::Rect& viewR
 
 void renderRunningTelemetryPill(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
                                 const UiViewState& ui, const upix::gui::Snapshot& snap);
+
+void renderSkippedNoticePill(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
+                             const UiViewState& ui, upix::gui::AppState& app,
+                             const upix::gui::Snapshot& snap, const upix::gui::InputItem* activeItem,
+                             bool modal);
 
 void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
                          UiViewState& ui, upix::gui::AppState& app,

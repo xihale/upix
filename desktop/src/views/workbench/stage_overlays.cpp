@@ -161,8 +161,16 @@ void renderEmptyDropzone(ImDrawList* dl, const upix::ui::flex::Rect& stageRect,
     ImFont* sansFont = ui.fontSans ? ui.fontSans : ImGui::GetFont();
     ImFont* mediumFont = ui.fontSansMedium ? ui.fontSansMedium : sansFont;
 
-    const float cardW = std::min(460.0f, std::max(240.0f, stageRect.w - geist::space::XXXL * 1.5f));
-    const float cardH = std::min(248.0f, std::max(176.0f, stageRect.h - geist::space::XXXL - 36.0f));
+    const float bodyFs = dp(geist::type::BODY);
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float subFs = dp(geist::type::SUBHEADING);
+    const float spSm = dp(geist::space::SM);
+    const float spXxxl = dp(geist::space::XXXL);
+    const float rLg = dp(geist::radius::LG);
+    const float rMd = dp(geist::radius::MD);
+
+    const float cardW = std::min(dp(460.0f), std::max(dp(240.0f), stageRect.w - spXxxl * 1.5f));
+    const float cardH = std::min(dp(248.0f), std::max(dp(176.0f), stageRect.h - spXxxl - dp(36.0f)));
 
     using upix::i18n::Key;
     using upix::i18n::tr;
@@ -171,40 +179,41 @@ void renderEmptyDropzone(ImDrawList* dl, const upix::ui::flex::Rect& stageRect,
     const char* folderLabel = tr(Key::WbSelectFolder);
     const char* recLabel = tr(Key::WbIncludeSubfolders);
 
-    const ImVec2 titleSz = calcText(mediumFont, geist::type::SUBHEADING, dropTitle);
-    const ImVec2 recSz = calcText(sansFont, geist::type::BODY_SMALL, recLabel);
-    const ImVec2 filesSz = calcText(mediumFont, geist::type::BODY, filesLabel);
-    const ImVec2 folderSz = calcText(sansFont, geist::type::BODY, folderLabel);
-    const float btnH = std::max(ctl::geom::BTN_H, std::ceil(filesSz.y) + 14.0f);
-    const float innerW = std::max(140.0f, cardW - geist::space::XXXL);
-    const float filesBtnW = std::min(innerW, std::max(108.0f, std::ceil(filesSz.x) + 32.0f));
-    const float folderBtnW = std::min(innerW, std::max(120.0f, std::ceil(folderSz.x) + 32.0f));
+    const ImVec2 titleSz = calcText(mediumFont, subFs, dropTitle);
+    const ImVec2 recSz = calcText(sansFont, smallFs, recLabel);
+    const ImVec2 filesSz = calcText(mediumFont, bodyFs, filesLabel);
+    const ImVec2 folderSz = calcText(sansFont, bodyFs, folderLabel);
+    const float btnH = std::max(dp(ctl::geom::BTN_H), std::ceil(filesSz.y) + dp(14.0f));
+    const float innerW = std::max(dp(140.0f), cardW - spXxxl);
+    const float filesBtnW = std::min(innerW, std::max(dp(108.0f), std::ceil(filesSz.x) + dp(32.0f)));
+    const float folderBtnW = std::min(innerW, std::max(dp(120.0f), std::ceil(folderSz.x) + dp(32.0f)));
 
     static flex::Context dzCtx;
     flex::Layout fx(dzCtx);
     auto stageBox = fx.col({
-        .gap = 12.0f,
+        .gap = dp(12.0f),
         .justify = flex::Justify::Center,
         .align = flex::Align::Center,
     });
     auto card = stageBox.col({
-        .padding = flex::Edges::xy(geist::space::XL, geist::space::LG),
-        .gap = 14.0f,
+        .padding = flex::Edges::xy(dp(geist::space::XL), dp(geist::space::LG)),
+        .gap = dp(14.0f),
         .justify = flex::Justify::Center,
         .align = flex::Align::Center,
         .width = flex::Fixed(cardW),
         .height = flex::Fixed(cardH),
     });
-    const flex::Slot iconSlot = card.slot(flex::Fixed(44.0f), flex::Fixed(44.0f));
+    const float iconBox = dp(44.0f);
+    const flex::Slot iconSlot = card.slot(flex::Fixed(iconBox), flex::Fixed(iconBox));
     const flex::Slot titleSlot = card.slot({
         .width = flex::Auto(),
         .height = flex::Fixed(titleSz.y),
         .alignSelf = flex::AlignSelf::Stretch,
     });
     auto btnRow = card.row({
-        .margin = flex::Edges::only(0.0f, 2.0f, 0.0f, 0.0f),
-        .gap = geist::space::SM,
-        .rowGap = geist::space::SM,
+        .margin = flex::Edges::only(0.0f, dp(2.0f), 0.0f, 0.0f),
+        .gap = spSm,
+        .rowGap = spSm,
         .justify = flex::Justify::Center,
         .align = flex::Align::Center,
         .alignSelf = flex::AlignSelf::Stretch,
@@ -213,12 +222,12 @@ void renderEmptyDropzone(ImDrawList* dl, const upix::ui::flex::Rect& stageRect,
     const flex::Slot btnFilesSlot = btnRow.slot(flex::Fixed(filesBtnW), flex::Fixed(btnH));
     const flex::Slot btnFolderSlot = btnRow.slot(flex::Fixed(folderBtnW), flex::Fixed(btnH));
     auto recRow = stageBox.row({
-        .gap = geist::space::SM,
+        .gap = spSm,
         .justify = flex::Justify::Center,
         .align = flex::Align::Center,
     });
-    const flex::Slot recLblSlot = recRow.slot(flex::Shrink(textBasis(recSz.x), 1.0f).min(40.0f), flex::Fixed(recSz.y));
-    const flex::Slot recSwSlot = recRow.slot(flex::Fixed(ctl::geom::TOGGLE_W), flex::Fixed(ctl::geom::TOGGLE_H));
+    const flex::Slot recLblSlot = recRow.slot(flex::Shrink(textBasis(recSz.x), 1.0f).min(dp(40.0f)), flex::Fixed(recSz.y));
+    const flex::Slot recSwSlot = recRow.slot(flex::Fixed(dp(ctl::geom::TOGGLE_W)), flex::Fixed(dp(ctl::geom::TOGGLE_H)));
 
     fx.solve(stageRect);
 
@@ -249,18 +258,18 @@ void renderEmptyDropzone(ImDrawList* dl, const upix::ui::flex::Rect& stageRect,
 
     const ImVec2 c0 = snapPt(cardR.p0());
     const ImVec2 c1 = snapPt(cardR.p1());
-    dl->AddRectFilled(c0, c1, motion::mix(t.dropzoneBg, t.container, hovT), geist::radius::LG);
+    dl->AddRectFilled(c0, c1, motion::mix(t.dropzoneBg, t.container, hovT), rLg);
     const ImU32 dzBorder = motion::mix(t.dropzoneBorder, t.outlineStrong, hovT);
-    drawDashedRoundedRect(dl, c0, c1, geist::radius::LG, dzBorder, hairlinePx(), 6.0f, 4.0f);
+    drawDashedRoundedRect(dl, c0, c1, rLg, dzBorder, hairlinePx(), dp(6.0f), dp(4.0f));
 
-    // 44x44 rounded r:6 icon badge
+    // 44x44dp rounded r:6 icon badge
     const ImVec2 ib0 = snapPt(iconR.p0());
     const ImVec2 ib1 = snapPt(iconR.p1());
-    dl->AddRectFilled(ib0, ib1, motion::mix(t.surface, dark ? t.high : t.surface, hovT), geist::radius::MD);
-    dl->AddRect(ib0, ib1, motion::mix(t.outline, t.outlineStrong, hovT), geist::radius::MD, 0, hairlinePx());
-    drawIcon(dl, "upload", iconR.center(), 21.0f, motion::mix(t.body, t.ink, hovT), 1.6f);
+    dl->AddRectFilled(ib0, ib1, motion::mix(t.surface, dark ? t.high : t.surface, hovT), rMd);
+    dl->AddRect(ib0, ib1, motion::mix(t.outline, t.outlineStrong, hovT), rMd, 0, hairlinePx());
+    drawIcon(dl, "upload", iconR.center(), dp(21.0f), motion::mix(t.body, t.ink, hovT), dp(1.6f));
 
-    drawTextFitCentered(dl, mediumFont, geist::type::SUBHEADING, titleR, t.ink, dropTitle, titleSz.x);
+    drawTextFitCentered(dl, mediumFont, subFs, titleR, t.ink, dropTitle, titleSz.x);
 
     if (ctl::primaryButton(dl, ImGui::GetID("##empty_pick_files"), filesLabel, mediumFont,
                            btnFilesR.p0(), btnFilesR.p1(), true)) {
@@ -281,7 +290,7 @@ void renderEmptyDropzone(ImDrawList* dl, const upix::ui::flex::Rect& stageRect,
         ctl::hoverCursor(recLblHov);
     }
     const float recLblHovT = motion::hoverFactor(ImGui::GetID("##empty_rec_lbl_hov"), recLblHov);
-    drawTextFit(dl, sansFont, geist::type::BODY_SMALL, recLblR,
+    drawTextFit(dl, sansFont, smallFs, recLblR,
                 motion::mix(t.mute, t.ink, recLblHovT), recLabel, recSz.x);
 
     bool rec = snap.recursive;
@@ -334,20 +343,24 @@ void renderFloatingZoomCapsule(ImDrawList* dl, const upix::ui::flex::Rect& viewR
         ? formatInto(pctBuf, "{:.0f}%", pct)
         : formatInto(pctBuf, "{:.1f}%", pct);
 
-    constexpr float kCapPadX = 3.0f;
-    constexpr float kCapGap = 2.0f;
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float monoFs = dp(geist::type::MONO);
+    const float capH = dp(kZoomCapsuleH);
+    const float capMargin = dp(kZoomCapsuleMargin);
+    const float kCapPadX = dp(3.0f);
+    const float kCapGap = dp(2.0f);
     float btnWidths[5] = {};
     for (int i = 0; i < 5; ++i) {
         ImFont* bf = btns[i].isMono ? monoFont : sansFont;
-        btnWidths[i] = std::ceil(calcText(bf, geist::type::BODY_SMALL, btns[i].label).x) + 16.0f;
+        btnWidths[i] = std::ceil(calcText(bf, smallFs, btns[i].label).x) + dp(16.0f);
     }
-    const float pctMaxW = std::ceil(calcText(monoFont, geist::type::MONO, "400%").x) + 14.0f;
-    const float pctW = std::max(pctMaxW, std::ceil(calcText(monoFont, geist::type::MONO, pctStr).x) + 14.0f);
+    const float pctMaxW = std::ceil(calcText(monoFont, monoFs, "400%").x) + dp(14.0f);
+    const float pctW = std::max(pctMaxW, std::ceil(calcText(monoFont, monoFs, pctStr).x) + dp(14.0f));
 
     static flex::Context zoomCtx;
     flex::Layout fx(zoomCtx);
     auto host = fx.col({
-        .padding = flex::Edges::xy(kZoomCapsuleMargin, kZoomCapsuleMargin),
+        .padding = flex::Edges::xy(capMargin, capMargin),
         .justify = flex::Justify::End,
         .align = flex::Align::Center,
     });
@@ -355,37 +368,37 @@ void renderFloatingZoomCapsule(ImDrawList* dl, const upix::ui::flex::Rect& viewR
         .padding = flex::Edges::xy(kCapPadX, kCapPadX),
         .gap = kCapGap,
         .align = flex::Align::Center,
-        .width = flex::Auto().min(180.0f),
-        .height = flex::Fixed(kZoomCapsuleH),
+        .width = flex::Auto().min(dp(180.0f)),
+        .height = flex::Fixed(capH),
     });
     flex::Slot bSlots[5];
     for (int i = 0; i < 5; ++i) {
-        bSlots[i] = capsule.slot(flex::Shrink(btnWidths[i], 1.0f).min(28.0f),
-                                 flex::Fixed(kZoomCapsuleH - kCapPadX * 2.0f));
+        bSlots[i] = capsule.slot(flex::Shrink(btnWidths[i], 1.0f).min(dp(28.0f)),
+                                 flex::Fixed(capH - kCapPadX * 2.0f));
     }
     const flex::Slot sepSlot = capsule.slot({
         .width = flex::Fixed(hairlinePx()),
-        .height = flex::Fixed(16.0f),
-        .margin = flex::Edges::xy(2.0f, 0.0f),
+        .height = flex::Fixed(dp(16.0f)),
+        .margin = flex::Edges::xy(dp(2.0f), 0.0f),
     });
-    const flex::Slot pctSlot = capsule.slot(flex::Shrink(pctW, 0.8f).min(42.0f),
-                                            flex::Fixed(kZoomCapsuleH - kCapPadX * 2.0f));
+    const flex::Slot pctSlot = capsule.slot(flex::Shrink(pctW, 0.8f).min(dp(42.0f)),
+                                            flex::Fixed(capH - kCapPadX * 2.0f));
 
     fx.solve(viewRect);
     outCapsuleR = fx.rect(capsule);
     const flex::Rect sepR = fx.rect(sepSlot);
     const flex::Rect pctR = fx.rect(pctSlot);
 
-    const float capR = kZoomCapsuleH * 0.5f;
+    const float capR = capH * 0.5f;
     ctl::finish(dl, outCapsuleR.p0(), outCapsuleR.p1(), ctl::Finish::Capsule, capR);
     dl->AddRect(outCapsuleR.p0(), outCapsuleR.p1(), t.outline, capR, 0, hairlinePx());
 
     for (int i = 0; i < 5; ++i) {
         const flex::Rect r = fx.rect(bSlots[i]);
-        if (r.w < 16.0f) continue;
+        if (r.w < dp(16.0f)) continue;
         const ImVec2 p0 = snapPt(r.p0());
         const ImVec2 p1 = snapPt(r.p1());
-        const float pillR = (kZoomCapsuleH - kCapPadX * 2.0f) * 0.5f;
+        const float pillR = (capH - kCapPadX * 2.0f) * 0.5f;
         ImGui::PushID(i);
         ImGui::SetCursorScreenPos(p0);
         const bool clicked = ImGui::InvisibleButton("##zbtn", r.size());
@@ -412,7 +425,7 @@ void renderFloatingZoomCapsule(ImDrawList* dl, const upix::ui::flex::Rect& viewR
         }
         const ImU32 fg = btns[i].active ? t.ink : motion::mix(t.mute, t.ink, held ? 1.0f : hovT);
         ImFont* bf = btns[i].isMono ? monoFont : (btns[i].active ? mediumFont : sansFont);
-        drawTextCentered(dl, bf, geist::type::BODY_SMALL, q0, q1, fg, btns[i].label);
+        drawTextCentered(dl, bf, smallFs, q0, q1, fg, btns[i].label);
         ctl::detail::focusRing(dl, p0, p1, pillR, focused);
 
         if (clicked) {
@@ -437,7 +450,7 @@ void renderFloatingZoomCapsule(ImDrawList* dl, const upix::ui::flex::Rect& viewR
     }
 
     ctl::vHairline(dl, sepR.x, sepR.y, sepR.bottom(), t.outline);
-    drawTextCentered(dl, monoFont, geist::type::MONO, pctR.p0(), pctR.p1(), t.mute, pctStr);
+    drawTextCentered(dl, monoFont, monoFs, pctR.p0(), pctR.p1(), t.mute, pctStr);
 }
 
 void renderRunningTelemetryPill(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
@@ -447,6 +460,10 @@ void renderRunningTelemetryPill(ImDrawList* dl, const upix::ui::flex::Rect& view
     ImFont* sansFont = ui.fontSans ? ui.fontSans : ImGui::GetFont();
     ImFont* mediumFont = ui.fontSansMedium ? ui.fontSansMedium : sansFont;
     ImFont* monoFont = ui.fontMono ? ui.fontMono : sansFont;
+    const float bodyFs = dp(geist::type::BODY);
+    const float monoFs = dp(geist::type::MONO);
+    const float spSm = dp(geist::space::SM);
+    const float spLg = dp(geist::space::LG);
 
     char queueBuf[24] = {};
     const bool showQueue = snap.job.total > 1;
@@ -483,27 +500,28 @@ void renderRunningTelemetryPill(ImDrawList* dl, const upix::ui::flex::Rect& view
         formatInto(statsBuf, "{} · {}", snap.model, backendStr);
     }
 
-    const ImVec2 queueSz = queueStr ? calcText(monoFont, geist::type::MONO, queueStr) : ImVec2{};
-    const ImVec2 phaseSz = calcText(mediumFont, geist::type::BODY, phaseStr);
-    const ImVec2 pctSz = calcText(monoFont, geist::type::MONO, pctStr);
-    const ImVec2 statsSz = calcText(monoFont, geist::type::MONO, statsBuf);
-    const float pillW = std::min(520.0f, std::max(260.0f, viewRect.w - geist::space::XXXL));
+    const ImVec2 queueSz = queueStr ? calcText(monoFont, monoFs, queueStr) : ImVec2{};
+    const ImVec2 phaseSz = calcText(mediumFont, bodyFs, phaseStr);
+    const ImVec2 pctSz = calcText(monoFont, monoFs, pctStr);
+    const ImVec2 statsSz = calcText(monoFont, monoFs, statsBuf);
+    const float pillW = std::min(dp(520.0f), std::max(dp(260.0f), viewRect.w - dp(geist::space::XXXL)));
+    const float progH = dp(3.0f);
 
     static flex::Context teleCtx;
     flex::Layout fx(teleCtx);
     auto host = fx.col({
-        .padding = flex::Edges::xy(geist::space::LG, 16.0f),
+        .padding = flex::Edges::xy(spLg, dp(16.0f)),
         .justify = flex::Justify::End,
         .align = flex::Align::Center,
     });
     auto pill = host.col({
-        .padding = flex::Edges::xy(geist::space::LG, 12.0f),
-        .gap = geist::space::SM,
+        .padding = flex::Edges::xy(spLg, dp(12.0f)),
+        .gap = spSm,
         .width = flex::Fixed(pillW),
         .height = flex::Auto(),
     });
     auto topRow = pill.row({
-        .gap = geist::space::SM,
+        .gap = spSm,
         .align = flex::Align::Center,
     });
     const flex::Slot queueSlot = topRow.slot({
@@ -511,14 +529,23 @@ void renderRunningTelemetryPill(ImDrawList* dl, const upix::ui::flex::Rect& view
         .height = flex::Fixed(queueSz.y),
         .visible = showQueue,
     });
-    const flex::Slot phaseSlot = topRow.slot(flex::Shrink(textBasis(phaseSz.x), 1.0f).min(48.0f),
+    const flex::Slot phaseSlot = topRow.slot(flex::Shrink(textBasis(phaseSz.x), 1.0f).min(dp(48.0f)),
                                              flex::Fixed(phaseSz.y));
     topRow.spacer(1.0f);
     const flex::Slot pctSlot = topRow.slot(flex::Fixed(std::ceil(pctSz.x)), flex::Fixed(pctSz.y));
-    const flex::Slot progSlot = pill.slot(flex::Auto(), flex::Fixed(3.0f));
+    const flex::Slot progSlot = pill.slot(flex::Auto(), flex::Fixed(progH));
     const flex::Slot statsSlot = pill.slot(flex::Auto(), flex::Fixed(statsSz.y));
 
-    fx.solve(viewRect);
+    const float enterT = std::clamp(
+        motion::springTo(ImGui::GetID("##tele_enter"), 1.0f, motion::fitted(155.0f, 0.88f), 0.0f),
+        0.0f, 1.0f);
+    const flex::Rect animViewR{
+        viewRect.x,
+        viewRect.y + snapPx((1.0f - enterT) * dp(14.0f)),
+        viewRect.w,
+        viewRect.h,
+    };
+    fx.solve(animViewR);
     const flex::Rect pillR = fx.rect(pill);
     const flex::Rect queueR = fx.rect(queueSlot);
     const bool queueVis = fx.isVisible(queueSlot);
@@ -527,17 +554,85 @@ void renderRunningTelemetryPill(ImDrawList* dl, const upix::ui::flex::Rect& view
     const flex::Rect progR = fx.rect(progSlot);
     const flex::Rect statsR = fx.rect(statsSlot);
 
-    drawFloatShadowNoBorder(dl, pillR.p0(), pillR.p1(), geist::radius::LG, t.surface);
+    drawFloatShadowNoBorder(dl, pillR.p0(), pillR.p1(), dp(geist::radius::LG), withAlpha(t.surface, enterT));
 
     if (queueVis && queueStr) {
-        drawTextCenteredY(dl, monoFont, geist::type::MONO, queueR.x, queueR.y, queueR.bottom(), t.mute, queueStr);
+        drawTextCenteredY(dl, monoFont, monoFs, queueR.x, queueR.y, queueR.bottom(),
+                          withAlpha(t.mute, enterT), queueStr);
     }
-    drawTextFit(dl, mediumFont, geist::type::BODY, phaseR, t.ink, phaseStr, phaseSz.x);
-    drawTextCenteredY(dl, monoFont, geist::type::MONO, pctR.x, pctR.y, pctR.bottom(), t.ink, pctStr);
+    drawTextFit(dl, mediumFont, bodyFs, phaseR, withAlpha(t.ink, enterT), phaseStr, phaseSz.x);
+    drawTextCenteredY(dl, monoFont, monoFs, pctR.x, pctR.y, pctR.bottom(),
+                      withAlpha(t.ink, enterT), pctStr);
 
     const float frac = std::clamp(static_cast<float>(snap.job.percent) / 100.0f, 0.0f, 1.0f);
-    ctl::progressBar(dl, ImGui::GetID("##tele_progress"), progR.p0(), progR.w, frac, 3.0f);
-    drawTextFit(dl, monoFont, geist::type::MONO, statsR, t.mute, statsBuf, statsSz.x);
+    ctl::progressBar(dl, ImGui::GetID("##tele_progress"), progR.p0(), progR.w, frac, progH);
+    drawTextFit(dl, monoFont, monoFs, statsR, withAlpha(t.mute, enterT), statsBuf, statsSz.x);
+}
+
+void renderSkippedNoticePill(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
+                             const UiViewState& ui, upix::gui::AppState& app,
+                             const upix::gui::Snapshot& snap, const upix::gui::InputItem* activeItem,
+                             bool modal) {
+    if (!activeItem || !activeItem->skipped) return;
+    using namespace upix::ui;
+    const auto& t = geist::tokens();
+    ImFont* sansFont = ui.fontSans ? ui.fontSans : ImGui::GetFont();
+    ImFont* mediumFont = ui.fontSansMedium ? ui.fontSansMedium : sansFont;
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float spLg = dp(geist::space::LG);
+
+    using upix::i18n::Key;
+    using upix::i18n::tr;
+    char msgBuf[192] = {};
+    const char* msgStr = activeItem->sr_model.empty()
+        ? tr(Key::WbSkippedNotice)
+        : formatKeyInto(msgBuf, Key::WbSkippedNoticeFmt, activeItem->sr_model);
+
+    const bool sameModel = activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model;
+    const bool needsForce = sameModel && !snap.force;
+    const char* btnLabel = needsForce ? tr(Key::InspectorCtaForceRerun) : tr(Key::InspectorCtaRerun);
+
+    const ImVec2 msgSz = calcText(sansFont, smallFs, msgStr);
+    const ImVec2 btnSz = calcText(mediumFont, smallFs, btnLabel);
+    const float btnW = std::max(dp(72.0f), std::ceil(btnSz.x) + dp(20.0f));
+    const float btnH = std::max(dp(26.0f), std::ceil(btnSz.y) + dp(10.0f));
+    const float maxPillW = std::max(dp(220.0f), viewRect.w - spLg * 2.0f);
+    const float dotSz = dp(7.0f);
+    const float pillPadX = dp(12.0f);
+    const float pillGap = dp(8.0f);
+    const float naturalW = pillPadX * 2.0f + dotSz + pillGap + std::ceil(msgSz.x) + dp(10.0f) + btnW + dp(4.0f);
+    const float pillW = std::min(maxPillW, naturalW);
+
+    static flex::Context skipCtx;
+    flex::Layout fx(skipCtx);
+    auto host = fx.col({
+        .padding = flex::Edges::xy(spLg, dp(12.0f)),
+        .justify = flex::Justify::Start,
+        .align = flex::Align::Center,
+    });
+    auto pill = host.row({
+        .padding = flex::Edges::xy(pillPadX, dp(6.0f)),
+        .gap = pillGap,
+        .align = flex::Align::Center,
+        .width = flex::Fixed(pillW),
+    });
+    const flex::Slot dotSlot = pill.slot(flex::Fixed(dotSz), flex::Fixed(dotSz));
+    const flex::Slot msgSlot = pill.slot(flex::Grow(1.0f).min(dp(40.0f)), flex::Fixed(msgSz.y));
+    const flex::Slot btnSlot = pill.slot(flex::Fixed(btnW), flex::Fixed(btnH));
+
+    fx.solve(viewRect);
+    const flex::Rect pillR = fx.rect(pill);
+    const flex::Rect dotR = fx.rect(dotSlot);
+    const flex::Rect msgR = fx.rect(msgSlot);
+    const flex::Rect btnR = fx.rect(btnSlot);
+
+    drawFloatShadowNoBorder(dl, pillR.p0(), pillR.p1(), dp(geist::radius::LG), t.surface);
+    dl->AddCircleFilled(snapPt(dotR.center()), dp(3.5f), t.warning, 16);
+    drawTextFit(dl, sansFont, smallFs, msgR, t.ink, msgStr, msgSz.x);
+    if (ctl::secondaryButton(dl, ImGui::GetID("##wb_skip_force"), btnLabel, mediumFont,
+                             btnR.p0(), btnR.p1(), nullptr, !modal, false)) {
+        app.startJob(needsForce);
+    }
 }
 
 void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
@@ -548,6 +643,11 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
     ImFont* sansFont = ui.fontSans ? ui.fontSans : ImGui::GetFont();
     ImFont* mediumFont = ui.fontSansMedium ? ui.fontSansMedium : sansFont;
     ImFont* monoFont = ui.fontMono ? ui.fontMono : sansFont;
+    const float bodyFs = dp(geist::type::BODY);
+    const float subFs = dp(geist::type::SUBHEADING);
+    const float monoFs = dp(geist::type::MONO);
+    const float spSm = dp(geist::space::SM);
+    const float spLg = dp(geist::space::LG);
 
     dl->AddRectFilled(viewRect.p0(), viewRect.p1(), withAlpha(t.bg, t.veilAlpha));
 
@@ -562,35 +662,36 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
     const char* actLabel = tr(missingModel ? Key::ModelsDownload : (noModel ? Key::WbErrSelectModel : Key::WbErrRetry));
     const char* resetLabel = tr(Key::CommonReset);
 
-    const float cardW = std::min(460.0f, std::max(260.0f, viewRect.w - geist::space::XXXL));
-    const ImVec2 titleSz = calcText(mediumFont, geist::type::SUBHEADING, titleStr);
-    const ImVec2 msgSz = calcText(sansFont, geist::type::BODY, msgStr);
-    const ImVec2 diagSz = hasDiag ? calcText(monoFont, geist::type::MONO, diagStr) : ImVec2(0.0f, 0.0f);
-    const ImVec2 actSz = calcText(mediumFont, geist::type::BODY, actLabel);
-    const float errBtnH = std::max(ctl::geom::BTN_H, std::ceil(actSz.y) + 14.0f);
-    const float actW = std::max(96.0f, std::ceil(actSz.x) + 32.0f);
-    const float resetW = std::max(84.0f, std::ceil(calcText(sansFont, geist::type::BODY, resetLabel).x) + 32.0f);
+    const float cardW = std::min(dp(460.0f), std::max(dp(260.0f), viewRect.w - dp(geist::space::XXXL)));
+    const ImVec2 titleSz = calcText(mediumFont, subFs, titleStr);
+    const ImVec2 msgSz = calcText(sansFont, bodyFs, msgStr);
+    const ImVec2 diagSz = hasDiag ? calcText(monoFont, monoFs, diagStr) : ImVec2(0.0f, 0.0f);
+    const ImVec2 actSz = calcText(mediumFont, bodyFs, actLabel);
+    const float errBtnH = std::max(dp(ctl::geom::BTN_H), std::ceil(actSz.y) + dp(14.0f));
+    const float actW = std::max(dp(96.0f), std::ceil(actSz.x) + dp(32.0f));
+    const float resetW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, resetLabel).x) + dp(32.0f));
 
     static flex::Context errCtx;
     flex::Layout fx(errCtx);
     auto host = fx.col({
-        .padding = flex::Edges::all(geist::space::LG),
+        .padding = flex::Edges::all(spLg),
         .justify = flex::Justify::Center,
         .align = flex::Align::Center,
     });
     auto card = host.col({
-        .padding = flex::Edges::all(geist::space::XXL),
-        .gap = geist::space::SM,
+        .padding = flex::Edges::all(dp(geist::space::XXL)),
+        .gap = spSm,
         .align = flex::Align::Center,
         .width = flex::Fixed(cardW),
     });
     auto headRow = card.row({
-        .gap = geist::space::SM,
+        .gap = spSm,
         .justify = flex::Justify::Center,
         .align = flex::Align::Center,
     });
-    const flex::Slot iconSlot = headRow.slot(flex::Fixed(22.0f), flex::Fixed(22.0f));
-    const flex::Slot titleSlot = headRow.slot(flex::Shrink(textBasis(titleSz.x), 1.0f).min(48.0f),
+    const float errIconBox = dp(22.0f);
+    const flex::Slot iconSlot = headRow.slot(flex::Fixed(errIconBox), flex::Fixed(errIconBox));
+    const flex::Slot titleSlot = headRow.slot(flex::Shrink(textBasis(titleSz.x), 1.0f).min(dp(48.0f)),
                                               flex::Fixed(titleSz.y));
     const flex::Slot msgSlot = card.slot({
         .width = flex::Auto(),
@@ -604,9 +705,9 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
         .visible = hasDiag,
     });
     auto btnRow = card.row({
-        .margin = flex::Edges::only(0.0f, geist::space::SM, 0.0f, 0.0f),
-        .gap = geist::space::SM,
-        .rowGap = geist::space::SM,
+        .margin = flex::Edges::only(0.0f, spSm, 0.0f, 0.0f),
+        .gap = spSm,
+        .rowGap = spSm,
         .justify = flex::Justify::Center,
         .align = flex::Align::Center,
         .alignSelf = flex::AlignSelf::Stretch,
@@ -625,12 +726,12 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
     const flex::Rect actR = fx.rect(actSlot);
     const flex::Rect resetR = fx.rect(resetSlot);
 
-    ctl::finish(dl, cardR.p0(), cardR.p1(), ctl::Finish::Menu, geist::radius::LG);
-    drawIcon(dl, "alert-circle", iconR.center(), 20.0f, t.error, 1.7f);
-    drawTextFit(dl, mediumFont, geist::type::SUBHEADING, titleR, t.error, titleStr, titleSz.x);
-    drawTextFitCentered(dl, sansFont, geist::type::BODY, msgR, t.ink, msgStr, msgSz.x);
+    ctl::finish(dl, cardR.p0(), cardR.p1(), ctl::Finish::Menu, dp(geist::radius::LG));
+    drawIcon(dl, "alert-circle", iconR.center(), dp(20.0f), t.error, dp(1.7f));
+    drawTextFit(dl, mediumFont, subFs, titleR, t.error, titleStr, titleSz.x);
+    drawTextFitCentered(dl, sansFont, bodyFs, msgR, t.ink, msgStr, msgSz.x);
     if (diagVis) {
-        drawTextFitCentered(dl, monoFont, geist::type::MONO, diagR, t.mute, diagStr, diagSz.x);
+        drawTextFitCentered(dl, monoFont, monoFs, diagR, t.mute, diagStr, diagSz.x);
     }
 
     if (ctl::secondaryButton(dl, ImGui::GetID("##err_action"), actLabel, mediumFont, actR.p0(), actR.p1())) {
@@ -638,6 +739,8 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
             app.downloadModel(snap.job.missing_model);
             ui.activeTab = 1;
         } else if (noModel) {
+            ui.modelPickerOriginRect = {actR.x, actR.y, actR.right(), actR.bottom()};
+            ui.modelPickerHasOrigin = true;
             ui.showModelPicker = true;
         } else {
             app.startJob();

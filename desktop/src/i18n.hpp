@@ -141,6 +141,8 @@ enum class Key {
     WbErrUnknownMsg,
     WbErrSelectModel,
     WbErrRetry,
+    WbSkippedNoticeFmt,
+    WbSkippedNotice,
     DockAddImage,
     DockQueued,
     DockDone,
@@ -161,6 +163,7 @@ enum class Key {
     InspectorCtaAddImageFirst,
     InspectorCtaSelectModelFirst,
     InspectorCtaRerun,
+    InspectorCtaForceRerun,
     InspectorCtaResume,
     InspectorCtaStart,
 
