@@ -51,10 +51,21 @@ option("linker_lld")
     end)
 option_end()
 
+option("thin_lto")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Enable ThinLTO (-flto=thin) for host linux release clang+lld builds")
+    on_check(function (option)
+        import("lib.detect.find_tool")
+        return find_tool("llvm-ar") ~= nil and find_tool("llvm-ranlib") ~= nil
+    end)
+option_end()
+
 -- Linux host builds only. Cross builds (android ndk / mingw zigcc / macosx)
 -- and explicit pins keep whatever they select: --cc/--cxx (the release/CI
 -- workflows pin gcc-14) always win, then --toolchain=...; project defaults
 -- only apply when neither is set.
+local using_host_clang_lld = false
 if is_plat("linux") and not is_cross() and not is_config("toolchain", "zigcc")
         and not get_config("cc") and not get_config("cxx") then
     -- Compiler program: clang by default; gcc when clang++ is missing or
@@ -87,12 +98,22 @@ if is_plat("linux") and not is_cross() and not is_config("toolchain", "zigcc")
     -- ld.lld not installed.
     if has_config("linker_lld") then
         add_ldflags("-fuse-ld=lld", {force = true})
+        if use_clang then
+            using_host_clang_lld = true
+        end
     end
 end
 
 if is_mode("debug") and is_plat("linux", "macosx") and not is_config("toolchain", "zigcc") and not is_cross() then
     add_cxflags("-fsanitize=address")
     add_ldflags("-fsanitize=address")
+end
+
+if is_mode("tsan") and is_plat("linux", "macosx") and not is_config("toolchain", "zigcc") and not is_cross() then
+    set_symbols("debug")
+    set_optimize("faster")
+    add_cxflags("-fsanitize=thread")
+    add_ldflags("-fsanitize=thread")
 end
 
 if is_mode("release") then
@@ -108,6 +129,13 @@ if is_mode("release") then
         add_ldflags("-Wl,--gc-sections")
     elseif is_plat("macosx") then
         add_ldflags("-Wl,-dead_strip")
+    end
+    if using_host_clang_lld and has_config("thin_lto") then
+        set_toolset("ar", "llvm-ar")
+        set_toolset("ranlib", "llvm-ranlib")
+        add_cxflags("-flto=thin")
+        add_ldflags("-flto=thin")
+        add_shflags("-flto=thin")
     end
 end
 
@@ -147,7 +175,7 @@ if is_plat("windows") then
         add_cxflags("/WX")
     end
 else
-    add_cxflags("-Wall", "-Wextra", "-Wpedantic")
+    add_cxflags("-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type")
     if is_mode("release") and not is_plat("android") then
         add_cxflags("-Werror")
     end
