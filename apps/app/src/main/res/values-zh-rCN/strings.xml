@@ -142,10 +142,9 @@
     <string name="model_scene_recommended">推荐</string>
     <string name="model_scene_anime">动漫</string>
     <string name="model_scene_photo">照片</string>
-    <string name="model_scene_photo_restore">照片·修复</string>
-    <string name="model_scene_video_restore">视频·修复</string>
-    <string name="model_scene_anime_restore">动漫·修复</string>
-    <string name="model_scene_game_restore">游戏·修复</string>
+    <string name="model_scene_video">视频</string>
+    <string name="model_scene_game">游戏</string>
+    <string name="model_scene_restore">修复</string>
     <string name="model_scene_general">综合</string>
 
     <!-- Connection errors (resolved by DeviceViewModel) -->

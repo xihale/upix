@@ -41,16 +41,29 @@ pub const CATALOG = [_][]const u8{
     "UltraSharp-x4",
 };
 
+pub const FamilyMatchMode = enum {
+    prefix_dash,
+    prefix_any,
+    contains,
+};
+
 pub const KnownFamily = struct {
     prefix: []const u8,
     label: []const u8,
+    mode: FamilyMatchMode = .prefix_dash,
 };
 
 pub const KNOWN_FAMILIES = [_]KnownFamily{
     .{ .prefix = "Real-ESRGANv3", .label = "Real-ESRGAN v3" },
-    .{ .prefix = "Real-ESRGAN-x4plus", .label = "Real-ESRGAN x4plus" },
+    .{ .prefix = "Real-ESRGAN", .label = "Real-ESRGAN" },
     .{ .prefix = "Real-CUGAN-pro", .label = "Real-CUGAN pro" },
     .{ .prefix = "Real-CUGAN-se", .label = "Real-CUGAN se" },
+    .{ .prefix = "Real-CUGAN", .label = "Real-CUGAN" },
+    .{ .prefix = "Archivist", .label = "Archivist" },
+    .{ .prefix = "HFA2k", .label = "HFA2k" },
+    .{ .prefix = "NomosUni", .label = "NomosUni" },
+    .{ .prefix = "Nomos", .label = "Nomos", .mode = .prefix_any },
+    .{ .prefix = "-RealPLKSR-", .label = "RealPLKSR", .mode = .contains },
 };
 
 pub const SceneRule = struct {
@@ -73,13 +86,13 @@ pub const SCENE_RULES = [_]SceneRule{
     .{ .pattern = "nomos2-otf", .scene = "照片", .recommended = false },
     .{ .pattern = "nomos8ksc", .scene = "照片", .recommended = false },
     .{ .pattern = "nomoswebphoto", .scene = "照片", .recommended = false },
-    .{ .pattern = "dejpg", .scene = "照片·修复", .recommended = false },
-    .{ .pattern = "denoise", .scene = "照片·修复", .recommended = false },
-    .{ .pattern = "deh264", .scene = "视频·修复", .recommended = false },
-    .{ .pattern = "archivist-medium", .scene = "动漫·修复", .recommended = true },
-    .{ .pattern = "archivist-rough", .scene = "动漫·修复", .recommended = false },
-    .{ .pattern = "nes-composite", .scene = "游戏·修复", .recommended = false },
-    .{ .pattern = "genesis-cleanup", .scene = "游戏·修复", .recommended = false },
+    .{ .pattern = "dejpg", .scene = "照片,修复", .recommended = false },
+    .{ .pattern = "denoise", .scene = "照片,修复", .recommended = false },
+    .{ .pattern = "deh264", .scene = "视频,修复", .recommended = false },
+    .{ .pattern = "archivist-medium", .scene = "动漫,修复", .recommended = true },
+    .{ .pattern = "archivist-rough", .scene = "动漫,修复", .recommended = false },
+    .{ .pattern = "nes-composite", .scene = "游戏,修复", .recommended = false },
+    .{ .pattern = "genesis-cleanup", .scene = "游戏,修复", .recommended = false },
     .{ .pattern = "hfa2k", .scene = "动漫", .recommended = false },
     .{ .pattern = "modernspanimation", .scene = "动漫", .recommended = false },
     .{ .pattern = "ultrasharp", .scene = "综合", .recommended = true },
@@ -150,7 +163,7 @@ pub fn modelStem(name: []const u8) []const u8 {
 /// Short display name of a model (strips known family prefix and leading dash).
 pub fn shortModelName(name: []const u8) []const u8 {
     for (KNOWN_FAMILIES) |fam| {
-        if (std.mem.startsWith(u8, name, fam.prefix) and name.len > fam.prefix.len + 1 and name[fam.prefix.len] == '-') {
+        if (fam.mode == .prefix_dash and std.mem.startsWith(u8, name, fam.prefix) and name.len > fam.prefix.len + 1 and name[fam.prefix.len] == '-') {
             return name[fam.prefix.len + 1 ..];
         }
     }
@@ -217,10 +230,15 @@ fn computeCatalogFamilies(allocator: std.mem.Allocator) ![]FamilyMeta {
     for (KNOWN_FAMILIES) |fam| {
         members.clearRetainingCapacity();
         for (sorted_idx) |orig_i| {
+            if (used[orig_i]) continue;
             const name = CATALOG[orig_i];
-            if (std.mem.eql(u8, name, fam.prefix) or
-                (std.mem.startsWith(u8, name, fam.prefix) and name.len > fam.prefix.len and name[fam.prefix.len] == '-'))
-            {
+            const matched = switch (fam.mode) {
+                .prefix_dash => std.mem.eql(u8, name, fam.prefix) or
+                    (std.mem.startsWith(u8, name, fam.prefix) and name.len > fam.prefix.len and name[fam.prefix.len] == '-'),
+                .prefix_any => std.mem.startsWith(u8, name, fam.prefix),
+                .contains => std.mem.indexOf(u8, name, fam.prefix) != null,
+            };
+            if (matched) {
                 try members.append(allocator, orig_i);
             }
         }
@@ -233,7 +251,10 @@ fn computeCatalogFamilies(allocator: std.mem.Allocator) ![]FamilyMeta {
         }
         for (members.items) |orig_i| {
             const name = CATALOG[orig_i];
-            const sn = if (std.mem.eql(u8, name, fam.prefix)) name else name[fam.prefix.len + 1 ..];
+            const sn = if (fam.mode == .prefix_dash and !std.mem.eql(u8, name, fam.prefix))
+                name[fam.prefix.len + 1 ..]
+            else
+                name;
             out[orig_i] = .{ .family = fam.label, .short_name = sn };
         }
     }
@@ -399,25 +420,41 @@ test "exportCatalogJson and classifyModelJson produce valid JSON" {
     defer parsed.deinit();
     try testing.expectEqual(CATALOG.len, parsed.value.len);
 
-    // Verify Real-ESRGANv3 grouping
-    var found_v3 = false;
-    var found_bsrgan = false;
+    // Verify family groupings across multi-model series
+    const ExpectedFamily = struct {
+        name: []const u8,
+        family: []const u8,
+        short_name: []const u8,
+    };
+    const checks = [_]ExpectedFamily{
+        .{ .name = "Real-ESRGANv3-anime-x2", .family = "Real-ESRGAN v3", .short_name = "anime-x2" },
+        .{ .name = "Real-ESRGAN-x2plus", .family = "Real-ESRGAN", .short_name = "x2plus" },
+        .{ .name = "Real-ESRGAN-x4plus", .family = "Real-ESRGAN", .short_name = "x4plus" },
+        .{ .name = "Real-CUGAN-no-denoise-x2", .family = "Real-CUGAN", .short_name = "no-denoise-x2" },
+        .{ .name = "Archivist-Medium-Compact-x1", .family = "Archivist", .short_name = "Medium-Compact-x1" },
+        .{ .name = "HFA2k-LUDVAE-SPAN-x2", .family = "HFA2k", .short_name = "LUDVAE-SPAN-x2" },
+        .{ .name = "NomosUni-Compact-x2", .family = "NomosUni", .short_name = "Compact-x2" },
+        .{ .name = "Nomos2-OTF-x4", .family = "Nomos", .short_name = "Nomos2-OTF-x4" },
+        .{ .name = "DeJPG-RealPLKSR-x1", .family = "RealPLKSR", .short_name = "DeJPG-RealPLKSR-x1" },
+        .{ .name = "BSRGAN-x2", .family = "BSRGAN", .short_name = "x2" },
+        .{ .name = "AnimeSharp-x4", .family = "", .short_name = "AnimeSharp-x4" },
+    };
+    var found_count: usize = 0;
     for (parsed.value) |entry| {
         if (std.mem.eql(u8, entry.name, "Real-ESRGANv3-anime-x2")) {
-            found_v3 = true;
-            try testing.expectEqualStrings("Real-ESRGAN v3", entry.family);
-            try testing.expectEqualStrings("anime-x2", entry.short_name);
             try testing.expectEqual(@as(i32, 2), entry.scale);
             try testing.expectEqualStrings("动漫", entry.scene);
             try testing.expect(entry.recommended);
         }
-        if (std.mem.eql(u8, entry.name, "BSRGAN-x2")) {
-            found_bsrgan = true;
-            try testing.expectEqualStrings("BSRGAN", entry.family);
-            try testing.expectEqualStrings("x2", entry.short_name);
+        for (checks) |chk| {
+            if (std.mem.eql(u8, entry.name, chk.name)) {
+                found_count += 1;
+                try testing.expectEqualStrings(chk.family, entry.family);
+                try testing.expectEqualStrings(chk.short_name, entry.short_name);
+            }
         }
     }
-    try testing.expect(found_v3 and found_bsrgan);
+    try testing.expectEqual(checks.len, found_count);
 
     const cls_json = try classifyModelJson(testing.allocator, "Real-ESRGANv3-anime-x2");
     defer testing.allocator.free(cls_json);

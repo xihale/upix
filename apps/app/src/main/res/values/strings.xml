@@ -142,10 +142,9 @@
     <string name="model_scene_recommended">Recommended</string>
     <string name="model_scene_anime">Anime</string>
     <string name="model_scene_photo">Photo</string>
-    <string name="model_scene_photo_restore">Photo · Restore</string>
-    <string name="model_scene_video_restore">Video · Restore</string>
-    <string name="model_scene_anime_restore">Anime · Restore</string>
-    <string name="model_scene_game_restore">Game · Restore</string>
+    <string name="model_scene_video">Video</string>
+    <string name="model_scene_game">Game</string>
+    <string name="model_scene_restore">Restore</string>
     <string name="model_scene_general">General</string>
 
     <!-- Connection errors (resolved by DeviceViewModel) -->

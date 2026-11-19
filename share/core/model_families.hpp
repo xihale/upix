@@ -11,9 +11,10 @@
 //      stem stays ungrouped for the same reason.
 //   3. Short names drop the family/stem prefix and one leading dash.
 //   4. Display ordering: headerless standalone entries always come last;
-//      the headed groups run recommended-members-first, then the rest —
-//      both tiers fewest-members first (stable over the fixed known-family /
-//      first-appearance order above).
+//      the headed groups run more-recommended-members-first, then
+//      fewest-members first (stable over the fixed known-family /
+//      first-appearance order above). Recommended items also come first
+//      within each group.
 //
 // Header-only on purpose: desktop consumes it without linking share objects
 // (CMake include path only), keeping the Qt build free of the engine.
@@ -27,11 +28,25 @@
 
 namespace upix {
 
-inline constexpr std::string_view kKnownFamilies[][2] = {
+enum class FamilyMatchMode { PrefixDash, PrefixAny, Contains };
+
+struct KnownFamily {
+    std::string_view prefix;
+    std::string_view label;
+    FamilyMatchMode mode = FamilyMatchMode::PrefixDash;
+};
+
+inline constexpr KnownFamily kKnownFamilies[] = {
     {"Real-ESRGANv3", "Real-ESRGAN v3"},
-    {"Real-ESRGAN-x4plus", "Real-ESRGAN x4plus"},
+    {"Real-ESRGAN", "Real-ESRGAN"},
     {"Real-CUGAN-pro", "Real-CUGAN pro"},
     {"Real-CUGAN-se", "Real-CUGAN se"},
+    {"Real-CUGAN", "Real-CUGAN"},
+    {"Archivist", "Archivist"},
+    {"HFA2k", "HFA2k"},
+    {"NomosUni", "NomosUni"},
+    {"Nomos", "Nomos", FamilyMatchMode::PrefixAny},
+    {"-RealPLKSR-", "RealPLKSR", FamilyMatchMode::Contains},
 };
 
 // One grouped entry: the original model name and its short display name.
@@ -69,12 +84,28 @@ inline auto groups(const std::vector<std::string>& names, RecommendedOf recommen
     std::vector<FamilyGroup> out;
     std::vector<bool> used(sorted.size(), false);
 
-    for (const auto& [prefix, label] : kKnownFamilies) {
+    for (const auto& fam : kKnownFamilies) {
         std::vector<size_t> members;
         for (size_t i = 0; i < sorted.size(); ++i) {
+            if (used[i]) continue;
             const std::string_view n = sorted[i];
-            if (n == prefix || (n.substr(0, prefix.size()) == prefix &&
-                                n.size() > prefix.size() && n[prefix.size()] == '-')) {
+            bool matched = false;
+            switch (fam.mode) {
+                case FamilyMatchMode::PrefixDash:
+                    matched = (n == fam.prefix) ||
+                              (n.size() > fam.prefix.size() &&
+                               n.substr(0, fam.prefix.size()) == fam.prefix &&
+                               n[fam.prefix.size()] == '-');
+                    break;
+                case FamilyMatchMode::PrefixAny:
+                    matched = n.size() >= fam.prefix.size() &&
+                              n.substr(0, fam.prefix.size()) == fam.prefix;
+                    break;
+                case FamilyMatchMode::Contains:
+                    matched = n.find(fam.prefix) != std::string_view::npos;
+                    break;
+            }
+            if (matched) {
                 members.push_back(i);
             }
         }
@@ -87,9 +118,13 @@ inline auto groups(const std::vector<std::string>& names, RecommendedOf recommen
         std::vector<FamilyItem> items;
         for (const size_t i : members) {
             const std::string& n = sorted[i];
-            items.push_back({n, n == prefix ? n : n.substr(prefix.size() + 1)});
+            const std::string shortName =
+                (fam.mode == FamilyMatchMode::PrefixDash && n != fam.prefix)
+                    ? n.substr(fam.prefix.size() + 1)
+                    : n;
+            items.push_back({n, shortName});
         }
-        out.push_back({std::string(label), std::move(items)});
+        out.push_back({std::string(fam.label), std::move(items)});
     }
 
     // Unknown stems, in first-appearance order over the sorted names.
@@ -127,17 +162,26 @@ inline auto groups(const std::vector<std::string>& names, RecommendedOf recommen
         out.push_back({stem, std::move(items)});
     }
 
-    // Rule 4: standalone entries last; headed groups recommended-first then
-    // the rest, each tier fewest-members first, stable over the emission
-    // order (known families fixed, stems first-appearance) for ties.
-    const auto group_has_rec = [&](const FamilyGroup& g) {
-        return std::any_of(g.items.begin(), g.items.end(),
-                           [&](const FamilyItem& it) { return recommended_of(it.name); });
+    // Rule 4: standalone entries last; headed groups ordered by more
+    // recommended members first, then fewest members first, stable over the
+    // emission order (known families fixed, stems first-appearance) for ties.
+    // Recommended items also surface first within each group.
+    for (auto& g : out) {
+        std::stable_sort(g.items.begin(), g.items.end(), [&](const FamilyItem& a, const FamilyItem& b) {
+            return static_cast<int>(recommended_of(a.name)) > static_cast<int>(recommended_of(b.name));
+        });
+    }
+    const auto group_rec_count = [&](const FamilyGroup& g) -> size_t {
+        return static_cast<size_t>(std::count_if(g.items.begin(), g.items.end(),
+                                                 [&](const FamilyItem& it) { return recommended_of(it.name); }));
     };
     std::stable_sort(out.begin(), out.end(), [&](const FamilyGroup& a, const FamilyGroup& b) {
-        const int ra = a.label.empty() ? 2 : (group_has_rec(a) ? 0 : 1);
-        const int rb = b.label.empty() ? 2 : (group_has_rec(b) ? 0 : 1);
+        const int ra = a.label.empty() ? 1 : 0;
+        const int rb = b.label.empty() ? 1 : 0;
         if (ra != rb) return ra < rb;
+        const size_t recA = group_rec_count(a);
+        const size_t recB = group_rec_count(b);
+        if (recA != recB) return recA > recB;
         return a.items.size() < b.items.size();
     });
     return out;

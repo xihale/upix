@@ -112,19 +112,19 @@ class AppLocaleTest {
         val enCtx = contextForTag("en")
         val zhCtx = contextForTag("zh-CN")
         val samples = listOf(
-            "real-esrganv3-anime" to ("Anime" to "动漫"),
-            "real-esrganv3-general" to ("Photo" to "照片"),
-            "dejpg" to ("Photo · Restore" to "照片·修复"),
-            "deh264" to ("Video · Restore" to "视频·修复"),
-            "archivist-medium" to ("Anime · Restore" to "动漫·修复"),
-            "nes-composite" to ("Game · Restore" to "游戏·修复"),
-            "ultrasharp" to ("General" to "综合")
+            "real-esrganv3-anime" to (listOf("Anime") to listOf("动漫")),
+            "real-esrganv3-general" to (listOf("Photo") to listOf("照片")),
+            "dejpg" to (listOf("Photo", "Restore") to listOf("照片", "修复")),
+            "deh264" to (listOf("Video", "Restore") to listOf("视频", "修复")),
+            "archivist-medium" to (listOf("Anime", "Restore") to listOf("动漫", "修复")),
+            "nes-composite" to (listOf("Game", "Restore") to listOf("游戏", "修复")),
+            "ultrasharp" to (listOf("General") to listOf("综合"))
         )
         samples.forEach { (modelName, expected) ->
             val scene = classifyModelScene(modelName)
             assertNotNull("Expected scene for $modelName", scene)
-            assertEquals(expected.first, enCtx.getString(scene!!.labelRes))
-            assertEquals(expected.second, zhCtx.getString(scene.labelRes))
+            assertEquals(expected.first, scene!!.labelResList.map { enCtx.getString(it) })
+            assertEquals(expected.second, scene.labelResList.map { zhCtx.getString(it) })
         }
     }
 

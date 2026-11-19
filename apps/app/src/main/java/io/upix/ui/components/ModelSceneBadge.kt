@@ -28,11 +28,13 @@ fun ModelSceneBadge(scene: ModelScene?) {
         horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        SceneTag(
-            text = stringResource(scene.labelRes),
-            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            outlineColor = MaterialTheme.colorScheme.outlineVariant
-        )
+        scene.labelResList.forEach { labelRes ->
+            SceneTag(
+                text = stringResource(labelRes),
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                outlineColor = MaterialTheme.colorScheme.outlineVariant
+            )
+        }
         if (scene.recommended) {
             SceneTag(
                 text = stringResource(R.string.model_scene_recommended),
