@@ -8,6 +8,7 @@
 #include "imgui.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <format>
 #include <string>
@@ -18,14 +19,16 @@ inline constexpr float kActionIconBox = 28.0f;
 
 inline float modelRowHeight(ImFont* sansMed) {
     using namespace upix::ui;
-    const float textH = std::ceil(calcText(sansMed, geist::type::BODY, upix::i18n::tr(upix::i18n::Key::ModelsProbeText)).y);
-    return std::max(ctl::geom::ROW_MIN_H, std::max(textH, ctl::geom::META_CHIP_H) + 22.0f);
+    const float textH = std::ceil(calcText(sansMed, dp(geist::type::BODY), upix::i18n::tr(upix::i18n::Key::ModelsProbeText)).y);
+    return std::max(dp(ctl::geom::ROW_MIN_H), std::max(textH, dp(ctl::geom::META_CHIP_H)) + dp(22.0f));
 }
 
 inline bool accentIconButton(ImDrawList* dl, ImGuiID id, ImVec2 p0, float box, const char* icon,
                              const char* tip, ImFont* font, bool enabled) {
     using namespace upix::ui;
     const auto& t = geist::tokens();
+    const float rMd = dp(geist::radius::MD);
+    const float iconSz = dp(14.0f);
     p0 = snapPt(p0);
     const ImVec2 p1 = snapPt(p0.x + box, p0.y + box);
     const ctl::detail::Hit h = ctl::detail::hit(id, p0, p1, enabled);
@@ -38,17 +41,17 @@ inline bool accentIconButton(ImDrawList* dl, ImGuiID id, ImVec2 p0, float box, c
         // Isomorphic to the delete icon's quiet→hover treatment: borderless
         // accent wash that fades in on hover and deepens on press.
         if (enabled) {
-            if (h.held) dl->AddRectFilled(q0, q1, t.accentBgPress, geist::radius::MD);
-            else if (hovT > 0.01f) dl->AddRectFilled(q0, q1, withAlpha(t.accentBgHover, hovT), geist::radius::MD);
+            if (h.held) dl->AddRectFilled(q0, q1, t.accentBgPress, rMd);
+            else if (hovT > 0.01f) dl->AddRectFilled(q0, q1, withAlpha(t.accentBgHover, hovT), rMd);
         }
         const ImU32 ink = enabled ? motion::mix(t.mute, t.accent, h.held ? 1.0f : hovT) : withAlpha(t.faint, 0.55f);
         static flex::Context btnCtx;
         flex::Layout fx(btnCtx);
         auto row = fx.row({.justify = flex::Justify::Center, .align = flex::Align::Center});
-        const auto iconSlot = row.slot(flex::Fixed(14.0f), flex::Fixed(14.0f));
+        const auto iconSlot = row.slot(flex::Fixed(iconSz), flex::Fixed(iconSz));
         fx.solve(q0, q1);
-        drawIcon(dl, icon, fx.rect(iconSlot).center(), 14.0f, ink, 1.5f);
-        ctl::detail::focusRing(dl, p0, p1, geist::radius::MD, h.focused);
+        drawIcon(dl, icon, fx.rect(iconSlot).center(), iconSz, ink, dp(1.5f));
+        ctl::detail::focusRing(dl, p0, p1, rMd, h.focused);
     }
     if (tip && tip[0]) {
         ctl::tooltip(dl, ctl::detail::salt(id, 4), p0, p1, tip, font, h.hovered, h.focused);
@@ -63,6 +66,13 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
                          const upix::gui::Snapshot& snap, upix::gui::AppState& app) {
     using namespace upix::ui;
     const auto& t = geist::tokens();
+    const float bodyFs = dp(geist::type::BODY);
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float monoFs = dp(geist::type::MONO);
+    const float metaChipH = dp(ctl::geom::META_CHIP_H);
+    const float actionBox = dp(kActionIconBox);
+    const float rMd = dp(geist::radius::MD);
+
     const bool installed = !m.remote;
     const bool current = installed && m.name == snap.model;
     const bool downloading = m.remote && snap.downloading == m.name;
@@ -73,33 +83,38 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
     const std::string displayNameStr(stripFamilyPrefixForDisplay(familyTitle, m));
     const char* displayName = displayNameStr.c_str();
     const bool nameShortened = (displayNameStr != m.name);
-    const ImVec2 nameSz = calcText(sansMed, geist::type::BODY, displayName);
+    const ImVec2 nameSz = calcText(sansMed, bodyFs, displayName);
 
-    char scBuf[32] = {};
-    const char* scLbl = ctl::sceneLabel(m.scene.c_str(), scBuf, sizeof(scBuf));
-    const float sceneChipW = std::ceil(calcText(sans, geist::type::BODY_SMALL, scLbl).x);
+    char scBuf[64] = {};
+    const ctl::SceneTagList sceneTags = ctl::parseSceneTags(m.scene.c_str(), scBuf, sizeof(scBuf));
+    std::array<float, ctl::SceneTagList::kMaxTags> sceneTagWs{};
+    float sceneTagsW = 0.0f;
+    const float tagGap = dp(5.0f);
+    for (int ti = 0; ti < sceneTags.count; ++ti) {
+        sceneTagWs[static_cast<size_t>(ti)] = std::ceil(calcText(sans, smallFs, sceneTags.tags[ti]).x);
+        sceneTagsW += sceneTagWs[static_cast<size_t>(ti)] + (ti > 0 ? tagGap : 0.0f);
+    }
     const std::string scaleLabel = std::format("{}×", m.scale);
-    const float scaleChipW = std::ceil(calcText(sansMed, geist::type::BODY_SMALL, scaleLabel.c_str()).x);
-    const float specColW = std::max(110.0f, scaleChipW + 5.0f + sceneChipW);
-    const char* curLabel = upix::i18n::tr(upix::i18n::Key::CommonCurrent);
-    const char* recLabel = upix::i18n::tr(upix::i18n::Key::CommonRecommended);
-    const float curW = current ? std::ceil(calcText(sansMed, geist::type::BODY_SMALL, curLabel).x) : 0.0f;
-    const float recW = m.recommended ? std::ceil(calcText(sansMed, geist::type::BODY_SMALL, recLabel).x) : 0.0f;
+    const float scaleChipW = std::ceil(calcText(sansMed, smallFs, scaleLabel.c_str()).x);
+    const float specColW = std::max(dp(120.0f), scaleChipW + tagGap + sceneTagsW);
+    const char* recLabel = upix::i18n::tr(upix::i18n::Key::ModelsPickBadge);
+    const bool isPick = isCuratedPick(m.name);
+    const float recW = isPick ? std::ceil(calcText(sansMed, smallFs, recLabel).x) : 0.0f;
 
     const std::string sizeStr = isMissingSize(m.size) ? std::string("—") : m.size;
-    const ImVec2 sizeSz = calcText(mono, geist::type::MONO, sizeStr.c_str());
-    const float sizeColW = std::max(84.0f, std::ceil(calcText(mono, geist::type::MONO, "999.99 MB").x) + 8.0f);
+    const ImVec2 sizeSz = calcText(mono, monoFs, sizeStr.c_str());
+    const float sizeColW = std::max(dp(84.0f), std::ceil(calcText(mono, monoFs, "999.99 MB").x) + dp(8.0f));
 
-    const bool wideSpecs = (rowRect.w >= 540.0f);
-    const bool showSize = (rowRect.w >= 620.0f);
+    const bool wideSpecs = (rowRect.w >= dp(540.0f));
+    const bool showSize = (rowRect.w >= dp(620.0f));
 
     std::string pctText;
     if (downloading) {
         pctText = std::format("{}%", std::clamp(snap.download_pct, 0, 100));
     }
-    const ImVec2 pctSz = calcText(mono, geist::type::MONO, downloading ? pctText.c_str() : "100%");
-    const float pctColW = std::ceil(calcText(mono, geist::type::MONO, "100%").x) + 2.0f;
-    const float rightClusterW = std::max(56.0f, pctColW + 14.0f);
+    const ImVec2 pctSz = calcText(mono, monoFs, downloading ? pctText.c_str() : "100%");
+    const float pctColW = std::ceil(calcText(mono, monoFs, "100%").x) + dp(2.0f);
+    const float rightClusterW = std::max(dp(56.0f), pctColW + dp(14.0f));
 
     static flex::Context rowCtx;
     flex::Layout fx(rowCtx);
@@ -109,36 +124,40 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
         .height = flex::Fixed(rowRect.h),
     });
     auto r = rowRoot.row({
-        .gap = geist::space::MD,
+        .gap = dp(geist::space::MD),
         .align = flex::Align::Center,
         .width = flex::Grow(1.0f),
         .height = flex::Grow(1.0f),
     });
     auto mainRow = r.row({
-        .gap = geist::space::SM,
+        .gap = dp(geist::space::SM),
         .align = flex::Align::Center,
-        .width = flex::Grow(1.0f).min(40.0f),
+        .width = flex::Grow(1.0f).min(dp(40.0f)),
         .height = flex::Auto(),
     });
-    const auto nameSlot = mainRow.slot(flex::Shrink(std::ceil(nameSz.x) + 2.0f, 1.0f).min(32.0f),
+    const auto nameSlot = mainRow.slot(flex::Shrink(std::ceil(nameSz.x) + dp(2.0f), 1.0f).min(dp(32.0f)),
                                        flex::Fixed(nameSz.y));
-    const auto curSlot = mainRow.slot(flex::Fixed(curW), flex::Fixed(ctl::geom::META_CHIP_H),
-                                      flex::AlignSelf::Center, {}, current);
-    const auto recSlot = mainRow.slot(flex::Fixed(recW), flex::Fixed(ctl::geom::META_CHIP_H),
-                                      flex::AlignSelf::Center, {}, m.recommended);
+    const auto recSlot = mainRow.slot(flex::Fixed(recW), flex::Fixed(metaChipH),
+                                      flex::AlignSelf::Center, {}, isPick);
 
     auto specRow = r.row({
-        .gap = 5.0f,
+        .gap = tagGap,
         .align = flex::Align::Center,
         .alignSelf = flex::AlignSelf::Center,
         .width = flex::Fixed(specColW),
-        .height = flex::Fixed(ctl::geom::META_CHIP_H),
+        .height = flex::Fixed(metaChipH),
         .visible = wideSpecs,
     });
-    const auto scaleSlot = specRow.slot(flex::Fixed(scaleChipW), flex::Fixed(ctl::geom::META_CHIP_H),
+    const auto scaleSlot = specRow.slot(flex::Fixed(scaleChipW), flex::Fixed(metaChipH),
                                         flex::AlignSelf::Center);
-    const auto sceneSlot = specRow.slot(flex::Fixed(sceneChipW), flex::Fixed(ctl::geom::META_CHIP_H),
-                                        flex::AlignSelf::Center);
+    std::array<flex::Slot, ctl::SceneTagList::kMaxTags> sceneSlots{};
+    for (int ti = 0; ti < ctl::SceneTagList::kMaxTags; ++ti) {
+        const bool vis = (ti < sceneTags.count);
+        sceneSlots[static_cast<size_t>(ti)] = specRow.slot(
+            flex::Fixed(sceneTagWs[static_cast<size_t>(ti)]),
+            flex::Fixed(metaChipH),
+            flex::AlignSelf::Center, {}, vis);
+    }
 
     auto sizeBox = r.row({
         .justify = flex::Justify::End,
@@ -152,22 +171,18 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
                                            flex::AlignSelf::Center);
 
     auto actionRow = r.row({
-        .gap = 6.0f,
+        .gap = dp(6.0f),
         .justify = flex::Justify::End,
         .align = flex::Align::Center,
         .alignSelf = flex::AlignSelf::Center,
         .width = flex::Fixed(rightClusterW),
-        .height = flex::Fixed(kActionIconBox),
+        .height = flex::Fixed(actionBox),
     });
-    const auto busySlot = actionRow.slot(flex::Fixed(8.0f), flex::Fixed(8.0f),
-                                         flex::AlignSelf::Center, {}, downloading);
     const auto pctSlot = actionRow.slot(flex::Fixed(std::ceil(pctSz.x)), flex::Fixed(pctSz.y),
                                         flex::AlignSelf::Center, {}, downloading);
-    const auto btnSlot = actionRow.slot(flex::Fixed(kActionIconBox), flex::Fixed(kActionIconBox),
+    const auto btnSlot = actionRow.slot(flex::Fixed(actionBox), flex::Fixed(actionBox),
                                         flex::AlignSelf::Center, {}, !downloading);
 
-    const auto dlBarSlot = rowRoot.slot(flex::Grow(1.0f), flex::Fixed(2.0f),
-                                        flex::AlignSelf::Stretch, {}, downloading);
     fx.solve(rowRect);
 
     const flex::Rect rr = rowRect;
@@ -180,7 +195,7 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
     bool rowFocused = false;
     if (!downloading) {
         const ImVec2 hitP0(rr.x, rr.y);
-        const ImVec2 hitP1(std::max(hitP0.x + 1.0f, actionR.x - 4.0f), rr.bottom());
+        const ImVec2 hitP1(std::max(hitP0.x + 1.0f, actionR.x - dp(4.0f)), rr.bottom());
         ImGui::SetCursorScreenPos(hitP0);
         rowClicked = ImGui::InvisibleButton("##row_sel", ImVec2(hitP1.x - hitP0.x, hitP1.y - hitP0.y));
         rowHovered = ImGui::IsItemHovered();
@@ -191,15 +206,26 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
     const bool anyHover = rowHovered || (mouseInPane && ctl::mouseIn(rr.p0(), rr.p1()));
     const float rowHovT = motion::hoverFactor(ImGui::GetID("row_hov"), anyHover && !downloading);
     if (current) {
-        const ImU32 fill = (rowHovT > 0.01f) ? motion::mix(t.container, t.high, rowHovT) : t.container;
-        dl->AddRectFilled(rr.p0(), rr.p1(), fill, geist::radius::MD);
-    } else if (installed && rowHovT > 0.01f) {
-        dl->AddRectFilled(rr.p0(), rr.p1(), ctl::detail::withAlpha(t.container, rowHovT), geist::radius::MD);
-    } else if (!installed && rowHovT > 0.01f) {
-        ctl::hoverWashAlpha(dl, rr.p0(), rr.p1(), geist::radius::MD, rowHovT, 0.03f);
+        const ImU32 fill = (rowHovT > 0.01f) ? motion::mix(t.panelBg, t.container, rowHovT) : t.panelBg;
+        const ImU32 border = (rowHovT > 0.01f) ? motion::mix(t.outline, t.outlineStrong, rowHovT) : t.outline;
+        dl->AddRectFilled(rr.p0(), rr.p1(), fill, rMd);
+        dl->AddRect(rr.p0(), rr.p1(), border, rMd, 0, hairlinePx());
+    } else if (rowHovT > 0.01f) {
+        dl->AddRectFilled(rr.p0(), rr.p1(), ctl::detail::withAlpha(t.container, rowHovT), rMd);
+    }
+    if (downloading) {
+        const float frac = snap.download_pct < 0
+                               ? 0.0f
+                               : std::clamp(static_cast<float>(snap.download_pct) / 100.0f, 0.0f, 1.0f);
+        if (frac > 0.0f) {
+            const float fillW = std::max(dp(8.0f), rr.w * frac);
+            dl->PushClipRect(rr.p0(), ImVec2(rr.x + fillW, rr.bottom()), true);
+            dl->AddRectFilled(rr.p0(), rr.p1(), ctl::detail::withAlpha(t.accent, 0.08f), rMd);
+            dl->PopClipRect();
+        }
     }
     if (rowFocused) {
-        ctl::detail::focusRing(dl, rr.p0(), rr.p1(), geist::radius::MD, true);
+        ctl::detail::focusRing(dl, rr.p0(), rr.p1(), rMd, true);
     }
     if (rowClicked) {
         if (installed) {
@@ -210,56 +236,57 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
     }
 
     const flex::Rect nameR = fx.rect(nameSlot);
-    ellipsisTextCentered(dl, sansMed, geist::type::BODY, nameR.x, nameR.y, nameR.bottom(), nameR.w, t.ink, displayName);
-    if (nameShortened) {
+    const ImU32 nameCol = installed ? t.ink : motion::mix(t.body, t.ink, rowHovT);
+    ellipsisTextCentered(dl, sansMed, bodyFs, nameR.x, nameR.y, nameR.bottom(), nameR.w, nameCol, displayName);
+    const char* hint = modelHint(m.name);
+    if (nameShortened || hint) {
         const bool nameHov = mouseInPane && ctl::mouseIn(nameR.p0(), nameR.p1());
-        ctl::tooltip(dl, ImGui::GetID("name_tip"), nameR.p0(), nameR.p1(),
-                     m.name.c_str(), sans, nameHov, rowFocused);
+        if (nameHov || rowFocused) {
+            std::string tip = nameShortened ? m.name : std::string();
+            if (hint) {
+                if (!tip.empty()) tip += " — ";
+                tip += hint;
+            }
+            ctl::tooltip(dl, ImGui::GetID("name_tip"), nameR.p0(), nameR.p1(),
+                         tip.c_str(), sans, nameHov, rowFocused);
+        }
     }
 
-    if (fx.isVisible(curSlot)) {
-        const flex::Rect curR = fx.rect(curSlot);
-        drawTextCenteredY(dl, sansMed, geist::type::BODY_SMALL, curR.x, curR.y, curR.bottom(), t.accent, curLabel);
-    }
     if (fx.isVisible(recSlot)) {
         const flex::Rect recR = fx.rect(recSlot);
-        drawTextCenteredY(dl, sansMed, geist::type::BODY_SMALL, recR.x, recR.y, recR.bottom(), t.accent, recLabel);
+        drawTextCenteredY(dl, sansMed, smallFs, recR.x, recR.y, recR.bottom(), t.pick, recLabel);
     }
     if (fx.isVisible(scaleSlot)) {
         const flex::Rect scaleR = fx.rect(scaleSlot);
-        drawTextCenteredY(dl, sansMed, geist::type::BODY_SMALL, scaleR.x, scaleR.y, scaleR.bottom(), t.ink, scaleLabel.c_str());
+        drawTextCenteredY(dl, sansMed, smallFs, scaleR.x, scaleR.y, scaleR.bottom(), t.ink, scaleLabel.c_str());
     }
-    if (fx.isVisible(sceneSlot)) {
-        const flex::Rect sceneR = fx.rect(sceneSlot);
-        drawTextCenteredY(dl, sans, geist::type::BODY_SMALL, sceneR.x, sceneR.y, sceneR.bottom(), t.body, scLbl);
+    for (int ti = 0; ti < sceneTags.count; ++ti) {
+        const auto slot = sceneSlots[static_cast<size_t>(ti)];
+        if (fx.isVisible(slot)) {
+            const flex::Rect sceneR = fx.rect(slot);
+            drawTextCenteredY(dl, sans, smallFs, sceneR.x, sceneR.y, sceneR.bottom(),
+                              t.body, sceneTags.tags[ti]);
+        }
     }
     if (fx.isVisible(sizeTextSlot)) {
         const flex::Rect sizeR = fx.rect(sizeTextSlot);
-        drawTextCenteredY(dl, mono, geist::type::MONO, sizeR.x,
+        drawTextCenteredY(dl, mono, monoFs, sizeR.x,
                           sizeR.y, sizeR.bottom(), t.mute, sizeStr.c_str());
     }
 
-    // Right action column & bottom download progress bar
+    // Right action column (restrained percentage readout during download)
     if (downloading) {
-        if (fx.isVisible(busySlot)) {
-            ctl::busyArc(dl, snapPt(fx.rect(busySlot).center()), 3.5f, t.accent, 1.5f);
-        }
         if (fx.isVisible(pctSlot)) {
             const flex::Rect pctR = fx.rect(pctSlot);
-            drawTextCenteredY(dl, mono, geist::type::MONO, pctR.x, pctR.y, pctR.bottom(),
-                              t.accent, pctText.c_str());
-        }
-        if (fx.isVisible(dlBarSlot)) {
-            const flex::Rect barR = fx.rect(dlBarSlot);
-            const float frac = snap.download_pct < 0 ? 0.0f : std::clamp(static_cast<float>(snap.download_pct) / 100.0f, 0.0f, 1.0f);
-            ctl::progressBar(dl, ImGui::GetID("dlbar"), barR.p0(), barR.w, frac, barR.h);
+            drawTextCenteredY(dl, mono, monoFs, pctR.x, pctR.y, pctR.bottom(),
+                              t.body, pctText.c_str());
         }
     } else if (installed) {
         const flex::Rect btnR = fx.rect(btnSlot);
         if (ctl::confirmButton(dl, ImGui::GetID("del"), nullptr,
                                upix::i18n::tr(upix::i18n::Key::CommonConfirmQ), sansMed, btnR.p0(), btnR.p1(),
                                !current, "trash",
-                               current ? nullptr : upix::i18n::tr(upix::i18n::Key::ModelsDelete), 14.0f)) {
+                               current ? nullptr : upix::i18n::tr(upix::i18n::Key::ModelsDelete), dp(14.0f))) {
             app.removeModel(m.name);
         }
         if (current) {
@@ -270,7 +297,7 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
     } else {
         const bool busyDownloading = !snap.downloading.empty();
         const flex::Rect btnR = fx.rect(btnSlot);
-        if (accentIconButton(dl, ImGui::GetID("dl"), btnR.p0(), kActionIconBox, "download",
+        if (accentIconButton(dl, ImGui::GetID("dl"), btnR.p0(), actionBox, "download",
                              upix::i18n::tr(busyDownloading ? upix::i18n::Key::ModelsBusyDownloadingTip
                                                             : upix::i18n::Key::ModelsDownload),
                              sans, !busyDownloading)) {

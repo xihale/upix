@@ -21,13 +21,13 @@ namespace upix::views {
 namespace {
 
 constexpr float kPagePad = upix::ui::geist::space::XXXL;
-constexpr float kColMax = 980.0f;
+constexpr float kColMax = 820.0f;
 
 float gScroll = 0.0f;
 float gScrollTarget = 0.0f;
 float gContentH = 0.0f;
 std::string gDismissedBannerStatus;
-bool gMirrorOpen = false;
+bool gOptionsOpen = false;
 
 struct EmptyStateSlots {
     upix::ui::flex::Slot icon;
@@ -38,24 +38,24 @@ struct EmptyStateSlots {
 EmptyStateSlots addEmptyState(upix::ui::flex::Container& parent, ImFont* sans, ImFont* sansMed,
                               float colW, const char* title, bool withClearFilter, bool visible) {
     using namespace upix::ui;
-    const ImVec2 tsz = calcText(sansMed, geist::type::BODY, title);
-    const ImVec2 bsz = calcText(sans, geist::type::BODY_SMALL, upix::i18n::tr(upix::i18n::Key::ModelsClearFilters));
-    const float btnW = std::ceil(bsz.x) + 28.0f;
-    const float btnH = std::max(32.0f, std::ceil(bsz.y) + 14.0f);
+    const ImVec2 tsz = calcText(sansMed, dp(geist::type::BODY), title);
+    const ImVec2 bsz = calcText(sans, dp(geist::type::BODY_SMALL), upix::i18n::tr(upix::i18n::Key::ModelsClearFilters));
+    const float btnW = std::ceil(bsz.x) + dp(28.0f);
+    const float btnH = std::max(dp(32.0f), std::ceil(bsz.y) + dp(14.0f));
 
     auto box = parent.col({
-        .padding = flex::Edges::xy(geist::space::LG, geist::space::XXXL),
-        .gap = geist::space::SM,
+        .padding = flex::Edges::xy(dp(geist::space::LG), dp(geist::space::XXXL)),
+        .gap = dp(geist::space::SM),
         .justify = flex::Justify::Center,
         .align = flex::Align::Center,
         .width = flex::Fixed(colW),
         .visible = visible,
     });
-    const auto iconSlot = box.slot(flex::Fixed(20.0f), flex::Fixed(20.0f));
-    const auto titleSlot = box.slot(flex::Auto(std::ceil(tsz.x) + 4.0f),
-                                    flex::Fixed(std::ceil(tsz.y) + 2.0f));
+    const auto iconSlot = box.slot(flex::Fixed(dp(20.0f)), flex::Fixed(dp(20.0f)));
+    const auto titleSlot = box.slot(flex::Auto(std::ceil(tsz.x) + dp(4.0f)),
+                                    flex::Fixed(std::ceil(tsz.y) + dp(2.0f)));
     const auto btnSlot = box.slot(flex::Fixed(btnW), flex::Fixed(btnH), flex::AlignSelf::Center,
-                                  flex::Edges::only(0.0f, geist::space::XS, 0.0f, 0.0f), withClearFilter);
+                                  flex::Edges::only(0.0f, dp(geist::space::XS), 0.0f, 0.0f), withClearFilter);
     return {iconSlot, titleSlot, btnSlot};
 }
 
@@ -64,8 +64,8 @@ bool drawEmptyState(ImDrawList* dl, const upix::ui::flex::Layout& fx, const Empt
                     const char* title, bool withClearFilter) {
     using namespace upix::ui;
     const auto& t = geist::tokens();
-    drawIcon(dl, "layers", fx.rect(slots.icon).center(), 18.0f, t.mute);
-    drawTextCentered(dl, sansMed, geist::type::BODY, fx.p0(slots.title), fx.p1(slots.title), t.ink, title);
+    drawIcon(dl, "layers", fx.rect(slots.icon).center(), dp(18.0f), t.mute);
+    drawTextCentered(dl, sansMed, dp(geist::type::BODY), fx.p0(slots.title), fx.p1(slots.title), t.ink, title);
     if (withClearFilter && fx.isVisible(slots.button)) {
         return ctl::secondaryButton(dl, btnId, upix::i18n::tr(upix::i18n::Key::ModelsClearFilters),
                                     sans, fx.p0(slots.button), fx.p1(slots.button));
@@ -90,18 +90,29 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     ImFont* sansMed = ui.fontSansMedium ? ui.fontSansMedium : ui.fontSans;
     ImFont* mono = ui.fontMono;
 
+    const float bodyFs = dp(geist::type::BODY);
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float labelFs = dp(geist::type::LABEL);
+    const float monoFs = dp(geist::type::MONO);
+    const float pageTitleFs = dp(geist::type::PAGE_TITLE);
+    const float rMd = dp(geist::radius::MD);
+    const float rLg = dp(geist::radius::LG);
+    const float spSm = dp(geist::space::SM);
+    const float spMd = dp(geist::space::MD);
+    const float spLg = dp(geist::space::LG);
+
     const float paneX = 0.0f;
-    const float paneY = kTopbarH;
+    const float paneY = dp(kTopbarH);
     const float paneW = std::max(0.0f, winSize.x);
     const float paneH = std::max(0.0f, winSize.y - paneY);
 
-    const bool narrow = (paneW <= 860.0f);
-    const float padX = narrow ? 16.0f : 24.0f;
-    const float topPad = kPagePad;
-    const float bottomPad = narrow ? 48.0f : 64.0f;
-    const float secGap = narrow ? 20.0f : geist::space::XXL;
-    const float colW = std::min(kColMax, std::max(280.0f, paneW - padX * 2.0f));
-    const float rowOutset = std::min(12.0f, padX * 0.5f);
+    const bool narrow = (paneW <= dp(860.0f));
+    const float padX = narrow ? dp(16.0f) : dp(24.0f);
+    const float topPad = dp(kPagePad);
+    const float bottomPad = narrow ? dp(48.0f) : dp(64.0f);
+    const float secGap = narrow ? dp(20.0f) : dp(geist::space::XXL);
+    const float colW = std::min(dp(kColMax), std::max(dp(280.0f), paneW - padX * 2.0f));
+    const float rowOutset = std::min(dp(12.0f), padX * 0.5f);
     const float pageW = colW + rowOutset * 2.0f;
     const float pageX = snapPx(paneX + (paneW - pageW) * 0.5f);
 
@@ -115,11 +126,12 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     const ImGuiIO& io = ImGui::GetIO();
     const bool modal = !snap.host.pending_device.empty();
-    const bool overPage = !modal && io.MousePos.x >= paneX && io.MousePos.x < winSize.x &&
+    const bool overPage = !modal && !gOptionsOpen &&
+                          io.MousePos.x >= paneX && io.MousePos.x < winSize.x &&
                           io.MousePos.y >= paneY && io.MousePos.y < winSize.y;
     const float maxScroll = std::max(0.0f, gContentH - paneH);
     if (overPage && io.MouseWheel != 0.0f) {
-        gScrollTarget -= io.MouseWheel * 48.0f;
+        gScrollTarget -= io.MouseWheel * dp(48.0f);
     }
     gScrollTarget = std::clamp(gScrollTarget, 0.0f, maxScroll);
     gScroll = std::clamp(motion::smoothScroll(ImGui::GetID("models.scroll"), gScrollTarget), 0.0f, maxScroll);
@@ -128,12 +140,9 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     using upix::i18n::Key;
     using upix::i18n::tr;
-    const ImVec2 titleSz = calcText(sansMed, geist::type::PAGE_TITLE, tr(Key::ModelsTitle));
-    const float hdrBtnH = std::max(34.0f, std::ceil(calcText(sansMed, geist::type::BODY, tr(Key::ModelsImport)).y) + 14.0f);
-    const float importW = std::ceil(calcText(sansMed, geist::type::BODY, tr(Key::ModelsImport)).x) + 22.0f;
-    const float mirrorW = std::ceil(calcText(sansMed, geist::type::BODY, tr(Key::ModelsMirror)).x) + 20.0f;
-    const float refreshW = std::ceil(calcText(sansMed, geist::type::BODY, tr(Key::ModelsRefresh)).x) + 20.0f;
-    const float dirW = std::ceil(calcText(sansMed, geist::type::BODY, tr(Key::CommonOpenDir)).x) + 20.0f;
+    const ImVec2 titleSz = calcText(sansMed, pageTitleFs, tr(Key::ModelsTitle));
+    const float hdrBtnH = std::max(dp(34.0f), std::ceil(calcText(sansMed, bodyFs, tr(Key::ModelsImport)).y) + dp(14.0f));
+    const float importW = std::ceil(calcText(sansMed, bodyFs, tr(Key::ModelsImport)).x) + dp(22.0f);
 
     static constexpr const char* kSourceLabels[3] = {"HF-Mirror", "Hugging Face", "GitHub"};
     static constexpr const char* kSourceValues[3] = {"hf-mirror", "hf", "github"};
@@ -144,17 +153,18 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
             break;
         }
     }
+    const char* activeSourceLabel = kSourceLabels[sourceIdx];
+    const float optsW = std::ceil(calcText(mono, smallFs, activeSourceLabel).x) + dp(38.0f);
     float maxSrcLblW = 0.0f;
     for (int i = 0; i < 3; ++i) {
-        maxSrcLblW = std::max(maxSrcLblW, calcText(sans, geist::type::LABEL, kSourceLabels[i]).x);
+        maxSrcLblW = std::max(maxSrcLblW, calcText(sans, labelFs, kSourceLabels[i]).x);
     }
-    const float sourceSegW = std::max(48.0f, std::ceil(maxSrcLblW + 24.0f)) * 3.0f + ctl::geom::SEG_PAD * 2.0f;
-    const ImVec2 srcLblSz = calcText(sansMed, geist::type::BODY_SMALL, tr(Key::ModelsSourceLabel));
-    const bool mirrorCompact = (colW < sourceSegW + srcLblSz.x + 220.0f);
+    const float sourceSegW = std::max(dp(48.0f), std::ceil(maxSrcLblW + dp(24.0f))) * 3.0f + dp(ctl::geom::SEG_PAD) * 2.0f;
+    const ImVec2 srcLblSz = calcText(sansMed, smallFs, tr(Key::ModelsSourceLabel));
 
     const char* kTabLabels[6] = {
         tr(Key::SceneAll),
-        tr(Key::CommonRecommended),
+        tr(Key::ModelsFilterPick),
         tr(Key::SceneAnime),
         tr(Key::ScenePhoto),
         tr(Key::SceneGeneral),
@@ -168,15 +178,15 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
             break;
         }
     }
-    constexpr float tabGap = geist::space::XL;
+    const float tabGap = dp(geist::space::XL);
     float tabsNeedW = 0.0f;
     for (int i = 0; i < 6; ++i) {
-        tabsNeedW += std::ceil(calcText(sansMed, geist::type::BODY, kTabLabels[i]).x) + 4.0f;
+        tabsNeedW += std::ceil(calcText(sansMed, bodyFs, kTabLabels[i]).x) + dp(4.0f);
     }
     tabsNeedW += tabGap * 5.0f;
-    const float toolbarH = std::max(36.0f, std::ceil(calcText(sansMed, geist::type::BODY, kTabLabels[0]).y) + 16.0f);
-    const float searchW = std::max(220.0f, std::ceil(calcText(sans, geist::type::BODY, tr(Key::ModelsSearchHint)).x) + 64.0f);
-    const bool singleRow = (colW >= tabsNeedW + searchW + geist::space::LG);
+    const float toolbarH = std::max(dp(36.0f), std::ceil(calcText(sansMed, bodyFs, kTabLabels[0]).y) + dp(16.0f));
+    const float searchW = std::max(dp(220.0f), std::ceil(calcText(sans, bodyFs, tr(Key::ModelsSearchHint)).x) + dp(64.0f));
+    const bool singleRow = (colW >= tabsNeedW + searchW + spLg);
 
     const std::string qLower = toLowerTrimmed(ui.modelsSearch);
     const bool hasFilter = !qLower.empty() || (ui.modelsSceneFilter != "all" && !ui.modelsSceneFilter.empty());
@@ -202,15 +212,15 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     const std::string bannerMsg = hasDownload
         ? upix::i18n::fmt(Key::ModelsDownloadingBanner, snap.downloading)
         : snap.models_status;
-    const ImVec2 msz = showBanner ? calcText(sans, geist::type::BODY_SMALL, bannerMsg.c_str()) : ImVec2(0.0f, 0.0f);
+    const ImVec2 msz = showBanner ? calcText(sans, smallFs, bannerMsg.c_str()) : ImVec2(0.0f, 0.0f);
     const std::string pctStr = hasDownload
         ? std::format("{}%", std::clamp(snap.download_pct, 0, 100))
         : std::string();
-    const ImVec2 psz = (showBanner && hasDownload) ? calcText(mono, geist::type::MONO, pctStr.c_str()) : ImVec2(0.0f, 0.0f);
-    const float pctW = (showBanner && hasDownload) ? (std::ceil(calcText(mono, geist::type::MONO, "100%").x) + 2.0f) : 0.0f;
+    const ImVec2 psz = (showBanner && hasDownload) ? calcText(mono, monoFs, pctStr.c_str()) : ImVec2(0.0f, 0.0f);
+    const float pctW = (showBanner && hasDownload) ? (std::ceil(calcText(mono, monoFs, "100%").x) + dp(2.0f)) : 0.0f;
 
     const char* emptyTitle = tr(hasFilter ? Key::ModelsEmptyFiltered : Key::ModelsEmptyCatalog);
-    const float bannerH = std::max(40.0f, std::ceil(std::max(msz.y, psz.y)) + 16.0f);
+    const float bannerH = std::max(dp(40.0f), std::ceil(std::max(msz.y, psz.y)) + dp(16.0f));
 
     // Pass 1: Build ONE unified page flex tree.
     static flex::Context pageCtx;
@@ -223,50 +233,27 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     // 1. Page Header
     auto hdr = page.row({
-        .gap = geist::space::LG,
-        .rowGap = geist::space::MD,
+        .gap = spLg,
+        .rowGap = spMd,
         .justify = flex::Justify::SpaceBetween,
         .align = flex::Align::Center,
         .wrap = flex::Wrap::Wrap,
         .width = flex::Fixed(colW),
     });
     auto titles = hdr.col({
-        .gap = 4.0f,
-        .width = flex::Flex(260.0f, 1.0f, 1.0f).min(200.0f),
+        .gap = dp(4.0f),
+        .width = flex::Flex(dp(260.0f), 1.0f, 1.0f).min(dp(200.0f)),
     });
     const auto titleSlot = titles.slot(flex::Grow(1.0f), flex::Fixed(titleSz.y));
 
-    auto actions = hdr.row({.gap = geist::space::SM, .align = flex::Align::Center, .wrap = flex::Wrap::Wrap});
+    auto actions = hdr.row({.gap = spSm, .align = flex::Align::Center, .wrap = flex::Wrap::Wrap});
     const auto impSlot = actions.slot(flex::Fixed(importW), flex::Fixed(hdrBtnH));
-    const auto mirSlot = actions.slot(flex::Fixed(mirrorW), flex::Fixed(hdrBtnH));
-    const auto refSlot = actions.slot(flex::Fixed(refreshW), flex::Fixed(hdrBtnH));
-    const auto dirSlot = actions.slot(flex::Fixed(dirW), flex::Fixed(hdrBtnH));
-
-    // 1b. Collapsible Mirror Source Bar
-    auto mirrorBar = page.row({
-        .padding = flex::Edges::xy(14.0f, 10.0f),
-        .gap = geist::space::MD,
-        .rowGap = geist::space::SM,
-        .justify = flex::Justify::SpaceBetween,
-        .align = flex::Align::Center,
-        .wrap = flex::Wrap::Wrap,
-        .width = flex::Fixed(colW),
-        .visible = gMirrorOpen,
-    });
-    auto mirrorTextCol = mirrorBar.col({
-        .gap = 2.0f,
-        .width = mirrorCompact ? flex::Fixed(std::max(120.0f, colW - 28.0f)) : flex::Grow(1.0f, 120.0f).min(120.0f),
-    });
-    const auto mirTitleSlot = mirrorTextCol.slot(flex::Grow(1.0f), flex::Fixed(srcLblSz.y));
-    const auto mirSegSlot = mirrorBar.slot(
-        flex::Fixed(std::min(sourceSegW, std::max(180.0f, colW - 28.0f))),
-        flex::Fixed(ctl::geom::SEG_H_COMPACT),
-        flex::AlignSelf::Center);
+    const auto optsSlot = actions.slot(flex::Fixed(optsW), flex::Fixed(hdrBtnH));
 
     // 2. Shared-Rule Filter & Search Toolbar
     auto tb = page.row({
-        .gap = geist::space::LG,
-        .rowGap = geist::space::SM,
+        .gap = spLg,
+        .rowGap = spSm,
         .justify = flex::Justify::SpaceBetween,
         .align = flex::Align::End,
         .wrap = flex::Wrap::Wrap,
@@ -276,18 +263,20 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     const auto searchSlot = tb.slot(flex::Fixed(singleRow ? searchW : colW), flex::Fixed(toolbarH));
 
     // 3. Conditional Download / Status Banner
+    const float progressH = dp(ctl::geom::PROGRESS_H);
+    const float closeSz = dp(28.0f);
     auto banner = page.row({
-        .padding = flex::Edges::only(14.0f, 6.0f, 8.0f, 6.0f),
-        .gap = 10.0f,
+        .padding = flex::Edges::only(dp(14.0f), dp(6.0f), dp(8.0f), dp(6.0f)),
+        .gap = dp(10.0f),
         .align = flex::Align::Center,
         .width = flex::Fixed(colW),
         .height = flex::Fixed(bannerH),
         .visible = showBanner,
     });
-    const auto dotSlot = banner.slot(flex::Fixed(6.0f), flex::Fixed(6.0f));
-    const auto msgSlot = banner.slot(flex::Grow(1.0f, 40.0f).min(40.0f), flex::Fixed(msz.y));
-    const auto barSlot = banner.slot(flex::Shrink(140.0f, 1.0f).min(60.0f),
-                                     flex::Fixed(ctl::geom::PROGRESS_H), flex::AlignSelf::Center, {}, hasDownload);
+    const auto dotSlot = banner.slot(flex::Fixed(dp(6.0f)), flex::Fixed(dp(6.0f)));
+    const auto msgSlot = banner.slot(flex::Grow(1.0f, dp(40.0f)).min(dp(40.0f)), flex::Fixed(msz.y));
+    const auto barSlot = banner.slot(flex::Shrink(dp(140.0f), 1.0f).min(dp(60.0f)),
+                                     flex::Fixed(progressH), flex::AlignSelf::Center, {}, hasDownload);
     auto pctBox = banner.row({
         .justify = flex::Justify::End,
         .align = flex::Align::Center,
@@ -297,29 +286,36 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
         .visible = hasDownload,
     });
     const auto pctTextSlot = pctBox.slot(flex::Fixed(std::ceil(psz.x)), flex::Fixed(psz.y));
-    const auto closeSlot = banner.slot(flex::Fixed(28.0f), flex::Fixed(28.0f));
+    const auto closeSlot = banner.slot(flex::Fixed(closeSz), flex::Fixed(closeSz));
 
     // 4. EmptyState or Model Family Groups & Rows
     const EmptyStateSlots emptySlots = addEmptyState(page, sans, sansMed, colW, emptyTitle,
                                                      hasFilter, groups.empty());
     std::vector<GroupSlots> groupSlots;
+    const float kGroupTitleSize = dp(17.0f);
+    const float kGroupRulePad = dp(14.0f);
+    float groupHeadFirstH = 0.0f;
     if (!groups.empty()) {
-        const float groupHeadH = std::ceil(std::max(calcText(mono, geist::type::BODY, "A").y,
-                                                    calcText(sansMed, geist::type::BODY, tr(Key::ModelsProbeText)).y)) + 8.0f;
+        const float groupHeadTextH = std::ceil(std::max(calcText(sansMed, kGroupTitleSize, tr(Key::ModelsProbeText)).y,
+                                                        calcText(mono, monoFs, "9").y));
+        groupHeadFirstH = groupHeadTextH + dp(8.0f);
+        const float groupHeadRestH = groupHeadFirstH + kGroupRulePad;
         const float rowH = modelRowHeight(sansMed);
         auto groupsCol = page.col({
-            .gap = geist::space::XXL,
+            .gap = spLg,
             .align = flex::Align::Center,
             .width = flex::Fixed(pageW),
         });
         groupSlots.reserve(groups.size());
-        for (const auto& g : groups) {
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            const auto& g = groups[gi];
             auto grpCol = groupsCol.col({
+                .gap = dp(2.0f),
                 .align = flex::Align::Center,
                 .width = flex::Fixed(pageW),
             });
             GroupSlots gs;
-            gs.head = grpCol.slot(flex::Fixed(colW), flex::Fixed(groupHeadH));
+            gs.head = grpCol.slot(flex::Fixed(colW), flex::Fixed(gi == 0 ? groupHeadFirstH : groupHeadRestH));
             gs.rows.reserve(g.items.size());
             for (size_t ri = 0; ri < g.items.size(); ++ri) {
                 gs.rows.push_back(grpCol.slot(flex::Fixed(pageW), flex::Fixed(rowH)));
@@ -335,38 +331,38 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     cdl->PushClipRect(ImVec2(paneX, paneY), winSize, true);
 
     // Draw Page Header
-    drawText(cdl, sansMed, geist::type::PAGE_TITLE, pageFx.p0(titleSlot), t.ink, tr(Key::ModelsTitle));
+    drawText(cdl, sansMed, pageTitleFs, pageFx.p0(titleSlot), t.ink, tr(Key::ModelsTitle));
 
     if (ctl::secondaryButton(cdl, ImGui::GetID("models.import"), tr(Key::ModelsImport), sansMed,
                              pageFx.p0(impSlot), pageFx.p1(impSlot), nullptr, true, false)) {
         SDL_ShowOpenFileDialog(onFileDialog, dlgImport, window, nullptr, 0, nullptr, true);
     }
-    if (ctl::quietButton(cdl, ImGui::GetID("models.mirror"), tr(Key::ModelsMirror), sansMed,
-                         pageFx.p0(mirSlot), pageFx.p1(mirSlot), nullptr, true, false, geist::type::BODY)) {
-        gMirrorOpen = !gMirrorOpen;
-    }
-    if (ctl::quietButton(cdl, ImGui::GetID("models.refresh"), tr(Key::ModelsRefresh), sansMed,
-                         pageFx.p0(refSlot), pageFx.p1(refSlot), nullptr, true, false, geist::type::BODY)) {
-        app.refreshModels();
-    }
-    if (ctl::quietButton(cdl, ImGui::GetID("models.open_dir"), tr(Key::CommonOpenDir), sansMed,
-                         pageFx.p0(dirSlot), pageFx.p1(dirSlot), nullptr, true, false, geist::type::BODY)) {
-        std::error_code ec;
-        if (!snap.models_dir.empty()) {
-            std::filesystem::create_directories(snap.models_dir, ec);
-            openLocalPathInSystem(snap.models_dir);
-        }
-    }
 
-    if (gMirrorOpen) {
-        const flex::Rect mRect = mirrorBar.rect();
-        ctl::flatSection(cdl, mRect.p0(), mRect.p1(), geist::radius::MD, t.surface, t.outline);
-        const flex::Rect mtR = pageFx.rect(mirTitleSlot);
-        ellipsisTextCentered(cdl, sansMed, geist::type::BODY_SMALL, mtR.x, mtR.y, mtR.bottom(), mtR.w, t.ink, tr(Key::ModelsSourceLabel));
-        const flex::Rect segR = pageFx.rect(mirSegSlot);
-        if (ctl::segmented(cdl, ImGui::GetID("models.source"), segR.p0(), segR.size(),
-                           kSourceLabels, 3, sourceIdx, sans, geist::type::LABEL, false, true)) {
-            app.setModelSource(kSourceValues[sourceIdx]);
+    const ImVec2 optsP0 = pageFx.p0(optsSlot);
+    const ImVec2 optsP1 = pageFx.p1(optsSlot);
+    {
+        const ImGuiID optsId = ImGui::GetID("models.options");
+        const ctl::detail::Hit oh = ctl::detail::hit(optsId, optsP0, optsP1, true);
+        const float hovT = motion::hoverFactor(ctl::detail::salt(optsId, 5), oh.hovered || gOptionsOpen);
+        const float press = motion::pressScale(ctl::detail::salt(optsId, 1), oh.held, motion::PRESS_SCALE);
+        ImVec2 q0, q1;
+        ctl::detail::scaled(optsP0, optsP1, press, q0, q1);
+        const ImU32 bg = oh.held ? t.high : motion::mix(t.panelBg, t.container, hovT);
+        const ImU32 border = motion::mix(t.outline, t.outlineStrong, (oh.held || gOptionsOpen) ? 1.0f : hovT);
+        cdl->AddRectFilled(q0, q1, bg, rMd);
+        cdl->AddRect(q0, q1, border, rMd, 0, hairlinePx());
+        ctl::detail::focusRing(cdl, optsP0, optsP1, rMd, oh.focused);
+
+        const float textX = q0.x + dp(12.0f);
+        const float chevX = q1.x - dp(16.0f);
+        const ImU32 fg = motion::mix(t.body, t.ink, hovT);
+        drawTextCenteredY(cdl, mono, smallFs, textX, q0.y, q1.y, fg, activeSourceLabel);
+        drawChevronRotated(cdl, ImVec2(chevX, (q0.y + q1.y) * 0.5f), dp(11.0f),
+                           gOptionsOpen ? 3.14159265f : 0.0f, t.mute, dp(1.4f));
+        ctl::tooltip(cdl, ctl::detail::salt(optsId, 4), optsP0, optsP1,
+                     tr(Key::ModelsOptions), sans, oh.hovered && !gOptionsOpen, oh.focused);
+        if (oh.clicked) {
+            gOptionsOpen = !gOptionsOpen;
         }
     }
 
@@ -377,7 +373,7 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     }
     const flex::Rect tabsR = pageFx.rect(tabsSlot);
     if (ctl::underlineTabs(cdl, ImGui::GetID("models.scene"), tabsR.p0(), tabsR.size(),
-                           kTabLabels, 6, tabIdx, sansMed, geist::type::BODY, tabGap, false, true)) {
+                           kTabLabels, 6, tabIdx, sansMed, bodyFs, tabGap, false, true)) {
         ui.modelsSceneFilter = kTabValues[tabIdx];
     }
     const flex::Rect sr = pageFx.rect(searchSlot);
@@ -387,26 +383,28 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     // Draw Banner
     if (showBanner) {
         const flex::Rect bRect = banner.rect();
-        ctl::flatSection(cdl, bRect.p0(), bRect.p1(), geist::radius::MD, t.surface, t.outline);
-        cdl->AddCircleFilled(snapPt(pageFx.rect(dotSlot).center()), 3.0f, t.accent);
+        ctl::flatSection(cdl, bRect.p0(), bRect.p1(), rMd, t.surface, t.outline);
+        cdl->AddCircleFilled(snapPt(pageFx.rect(dotSlot).center()), dp(3.0f), t.accent);
 
         const flex::Rect msgR = pageFx.rect(msgSlot);
-        ellipsisTextCentered(cdl, sans, geist::type::BODY_SMALL, msgR.x, msgR.y, msgR.bottom(),
+        ellipsisTextCentered(cdl, sans, smallFs, msgR.x, msgR.y, msgR.bottom(),
                              msgR.w, t.ink, bannerMsg.c_str());
 
         if (hasDownload && pageFx.isVisible(barSlot)) {
             const flex::Rect barR = pageFx.rect(barSlot);
-            const float frac = snap.download_pct < 0 ? 0.0f : std::clamp(static_cast<float>(snap.download_pct) / 100.0f, 0.0f, 1.0f);
-            ctl::progressBar(cdl, ImGui::GetID("models.banner_bar"), barR.p0(), barR.w, frac, ctl::geom::PROGRESS_H);
+            const float frac = snap.download_pct < 0
+                                   ? 0.0f
+                                   : std::clamp(static_cast<float>(snap.download_pct) / 100.0f, 0.0f, 1.0f);
+            ctl::progressBar(cdl, ImGui::GetID("models.banner_bar"), barR.p0(), barR.w, frac, progressH);
             if (pageFx.isVisible(pctTextSlot)) {
                 const flex::Rect pctR = pageFx.rect(pctTextSlot);
-                drawTextCenteredY(cdl, mono, geist::type::MONO, pctR.x, pctR.y, pctR.bottom(),
+                drawTextCenteredY(cdl, mono, monoFs, pctR.x, pctR.y, pctR.bottom(),
                                   t.accent, pctStr.c_str());
             }
         }
 
-        if (ctl::iconAction(cdl, ImGui::GetID("models.clear_status"), pageFx.p0(closeSlot), 28.0f,
-                            "x", tr(Key::ModelsCloseBanner), sans, 11.5f, geist::radius::MD, true, false)) {
+        if (ctl::iconAction(cdl, ImGui::GetID("models.clear_status"), pageFx.p0(closeSlot), closeSz,
+                            "x", tr(Key::ModelsCloseBanner), sans, dp(11.5f), rMd, true, false)) {
             gDismissedBannerStatus = snap.models_status;
             app.clearModelsStatus();
         }
@@ -424,13 +422,16 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
             const auto& g = groups[gi];
             const auto& gs = groupSlots[gi];
             const std::string cnt = std::format("{}", g.items.size());
-            const bool isAsciiGroup = std::all_of(g.title.begin(), g.title.end(),
-                                                  [](unsigned char c) { return c < 0x80; });
-            ImFont* groupHeadFont = isAsciiGroup ? mono : sansMed;
             const flex::Rect headR = pageFx.rect(gs.head);
-            ctl::familyGroupChip(cdl, groupHeadFont,
-                                 headR.p0(),
-                                 g.title.c_str(), cnt.c_str(), headR.h);
+            ImVec2 titlePos = headR.p0();
+            if (gi > 0) {
+                ctl::hairlineRule(cdl, headR.x, headR.right(), headR.y, t.outline);
+                titlePos.y += kGroupRulePad;
+            }
+            ctl::familyGroupChip(cdl, sansMed,
+                                 titlePos,
+                                 g.title.c_str(), cnt.c_str(), groupHeadFirstH,
+                                 kGroupTitleSize, mono, monoFs);
 
             for (size_t ri = 0; ri < g.items.size(); ++ri) {
                 drawModelRow(cdl, sans, sansMed, mono, pageFx.rect(gs.rows[ri]), rowOutset,
@@ -445,6 +446,72 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     ImGui::EndChild();
     ImGui::PopStyleVar(1);
+
+    // Tucked-away Library Options Popover (Mirror Source / Refresh / Open Folder)
+    if (gOptionsOpen && !modal) {
+        if (ctl::modalDismiss(ImGui::GetID("models.options_pop"), {.onEscape = true})) {
+            gOptionsOpen = false;
+        } else {
+            const float popW = std::max(sourceSegW + dp(28.0f), dp(300.0f));
+            const float actionBtnH = std::max(dp(32.0f), std::ceil(calcText(sansMed, smallFs, tr(Key::ModelsRefresh)).y) + dp(12.0f));
+            static flex::Context popCtx;
+            flex::Layout popFx(popCtx);
+            auto popCol = popFx.col({
+                .padding = flex::Edges::all(dp(14.0f)),
+                .gap = dp(10.0f),
+                .align = flex::Align::Stretch,
+                .width = flex::Fixed(popW),
+            });
+            const auto srcLblSlot = popCol.slot(flex::Grow(1.0f), flex::Fixed(srcLblSz.y));
+            const auto srcSegSlot = popCol.slot(flex::Grow(1.0f), flex::Fixed(dp(ctl::geom::SEG_H_COMPACT)));
+            const auto ruleSlot = popCol.slot(flex::Grow(1.0f), flex::Fixed(hairlinePx()));
+            auto btnRow = popCol.row({.gap = spSm, .align = flex::Align::Center});
+            const auto refBtnSlot = btnRow.slot(flex::Grow(1.0f), flex::Fixed(actionBtnH));
+            const auto dirBtnSlot = btnRow.slot(flex::Grow(1.0f), flex::Fixed(actionBtnH));
+
+            const flex::Rect measured = popFx.solveWidth(ImVec2(0.0f, 0.0f), popW);
+            const float margin8 = dp(8.0f);
+            const float minY = paneY + dp(4.0f);
+            const float px0 = std::clamp(optsP1.x - popW, margin8, std::max(margin8, winSize.x - popW - margin8));
+            const float py0 = std::clamp(optsP1.y + dp(6.0f), minY, std::max(minY, winSize.y - measured.h - margin8));
+            const flex::Rect popRect = popFx.solveWidth(snapPt(px0, py0), popW);
+            const ImVec2 m0 = popRect.p0();
+            const ImVec2 m1 = popRect.p1();
+
+            if (ctl::modalDismiss(ImGui::GetID("models.options_pop"), m0, m1,
+                                  {.onClickOutside = true, .exclude0 = optsP0, .exclude1 = optsP1})) {
+                gOptionsOpen = false;
+            } else {
+                ImDrawList* fg = ImGui::GetForegroundDrawList();
+                ctl::finish(fg, m0, m1, ctl::Finish::Menu, rLg, false);
+                const flex::Rect slR = popFx.rect(srcLblSlot);
+                drawTextCenteredY(fg, sansMed, smallFs, slR.x, slR.y, slR.bottom(),
+                                  t.body, tr(Key::ModelsSourceLabel));
+                const flex::Rect segR = popFx.rect(srcSegSlot);
+                if (ctl::segmented(fg, ImGui::GetID("models.source"), segR.p0(), segR.size(),
+                                   kSourceLabels, 3, sourceIdx, sans, labelFs, false, true)) {
+                    app.setModelSource(kSourceValues[sourceIdx]);
+                }
+                const flex::Rect rR = popFx.rect(ruleSlot);
+                ctl::hairlineRule(fg, rR.x, rR.right(), rR.y, t.outline);
+
+                if (ctl::secondaryButton(fg, ImGui::GetID("models.refresh"), tr(Key::ModelsRefresh), sansMed,
+                                         popFx.p0(refBtnSlot), popFx.p1(refBtnSlot), nullptr, true, false, smallFs)) {
+                    gOptionsOpen = false;
+                    app.refreshModels();
+                }
+                if (ctl::secondaryButton(fg, ImGui::GetID("models.open_dir"), tr(Key::CommonOpenDir), sansMed,
+                                         popFx.p0(dirBtnSlot), popFx.p1(dirBtnSlot), nullptr, true, false, smallFs)) {
+                    gOptionsOpen = false;
+                    std::error_code ec;
+                    if (!snap.models_dir.empty()) {
+                        std::filesystem::create_directories(snap.models_dir, ec);
+                        openLocalPathInSystem(snap.models_dir);
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // namespace upix::views

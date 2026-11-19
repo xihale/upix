@@ -43,14 +43,64 @@ inline std::string toLowerAscii(const std::string& in) {
     return out;
 }
 
+inline bool isCuratedPick(std::string_view name) {
+    return name == "Real-ESRGANv3-anime-x2" ||
+           name == "AnimeSharp-x4" ||
+           name == "Real-ESRGANv3-general-x4" ||
+           name == "Real-ESRGAN-x4plus" ||
+           name == "UltraSharp-x4" ||
+           name == "Archivist-Medium-Compact-x1";
+}
+
+inline const char* modelHint(std::string_view name) {
+    const bool zh = (upix::i18n::current_locale() == upix::i18n::Locale::ZhCn);
+    auto starts = [&](std::string_view prefix) {
+        if (name.size() < prefix.size()) return false;
+        for (size_t i = 0; i < prefix.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(name[i])) != prefix[i]) return false;
+        }
+        return true;
+    };
+    if (starts("real-esrganv3-anime")) return zh ? "轻量动漫默认首选：线条利落且清噪极快" : "Lightweight anime default: crisp lines & fast denoising";
+    if (starts("real-esrganv3-general")) return zh ? "轻量照片 4× 默认首选：抗压缩稳健" : "Lightweight 4x photo default: robust against compression";
+    if (starts("real-esrgan-x4plus-anime")) return zh ? "动漫/插画 4× 参考画质，保留复杂纹理与渐变" : "Reference 4x anime quality for dense artwork";
+    if (name == "Real-ESRGAN-x4plus") return zh ? "照片 4× 重建旗舰（31 MB，建议 GPU）" : "Heavyweight 4x photo reference (31 MB, GPU recommended)";
+    if (name == "Real-ESRGAN-x2plus") return zh ? "照片 2× 参考画质（31 MB，建议 GPU）" : "Heavyweight 2x photo reference (31 MB, GPU recommended)";
+    if (name.find("no-denoise") != std::string_view::npos) return zh ? "动漫无降噪：保留原始颗粒，适合干净片源" : "Anime zero smoothing: preserves grain on clean sources";
+    if (name.find("conservative") != std::string_view::npos) return zh ? "动漫温和修复：尽量少改动原图结构" : "Conservative anime restoration";
+    if (starts("real-cugan")) return zh ? "动漫强力去噪：适合重压缩番剧与低码率截图" : "Strong anime denoising for compressed captures";
+    if (starts("animesharp")) return zh ? "动漫 4× 线条锐化经典（CC-BY-NC-SA）" : "Classic 4x anime line sharpener (CC-BY-NC-SA)";
+    if (starts("animejanai")) return zh ? "源自 mpv 实时播放生态的 2× 轻量动漫网" : "Fast 2x compact anime model from mpv";
+    if (starts("modernspanimation")) return zh ? "现代动画 2× SPAN 网络，兼顾清晰度与自然观感" : "Modern 2x anime SPAN balancing crispness & shading";
+    if (starts("hfa2k-ludvae")) return zh ? "极轻量粗糙动漫源 2× 修复网（0.8 MB）" : "Ultra-light 0.8 MB 2x cleaner for rough anime";
+    if (name == "HFA2k-x4") return zh ? "粗糙动漫源 4× 重型重建网" : "Heavyweight 4x restoration for degraded anime";
+    if (starts("ultrasharp")) return zh ? "综合写实 4× 首选：高锐度保纹理（适合干净源）" : "All-rounder 4x pick: crisp textures on clean inputs";
+    if (starts("remacri")) return zh ? "综合写实 4× 经典：观感自然温和，适合人像" : "Natural 4x classic avoiding over-sharpening";
+    if (starts("nmkd-siax")) return zh ? "专注纹理保留的 4× 写实/材质模型" : "Detail-preserving 4x model for photos & textures";
+    if (starts("bsrgan")) return zh ? "ICCV 2021 多劣化实用模型（Apache-2.0）" : "ICCV 2021 practical blind degradation model";
+    if (starts("lsdir-compact")) return zh ? "照片 4× 轻量网，同速下画面比 v3-general 更干净" : "Fast 4x photo net, cleaner than v3-general";
+    if (starts("nomoswebphoto")) return zh ? "网络照片 4× RealPLKSR：画质与体积均衡" : "Web photo 4x RealPLKSR: balanced quality & size";
+    if (starts("nomos2-otf")) return zh ? "现代相机与网络劣化 4× 照片大模型" : "Modern 4x photo model for real camera/web degradations";
+    if (starts("nomos8ksc")) return zh ? "强去模糊与去压缩 4× 照片大模型" : "Heavyweight 4x photo model with strong cleanup";
+    if (starts("nomosuni-span")) return zh ? "极轻量照片系列（0.8 MB），适合快速批处理" : "Ultra-light photo model (0.8 MB) for fast batching";
+    if (starts("nomosuni-compact")) return zh ? "轻量照片 2× 模型，适配社交软件压缩图" : "Fast 2x photo model for JPEG compression";
+    if (starts("parimg-compact")) return zh ? "轻量照片 2× 模型，清理与降噪力度更强" : "Fast 2x photo compact with stronger cleanup";
+    if (starts("archivist-medium")) return zh ? "1× 原尺寸修复首选：均衡清胶片颗粒与压缩污损" : "Top 1x restoration pick: cleans film grain & defects";
+    if (starts("archivist-rough")) return zh ? "激进 1× 修复网，仅建议重度损毁片源使用" : "Aggressive 1x cleaner for severely damaged frames";
+    if (starts("dejpg-realplksr")) return zh ? "1× 原尺寸去除严重 JPEG 8×8 块效应" : "1x specialist for removing heavy JPEG blocking";
+    if (starts("denoise-realplksr")) return zh ? "1× 原尺寸照片降噪（高 ISO 夜景与彩噪）" : "1x high-ISO photo denoiser";
+    if (starts("deh264-realplksr")) return zh ? "1× 原尺寸去除 H.264 视频压缩块与振铃" : "1x cleaner for H.264 macroblocking & ringing";
+    if (starts("nes-composite")) return zh ? "1× 复古 NES/FC 复合视频采集画面还原 RGB" : "1x NES composite capture cleanup";
+    if (starts("genesis-cleanup")) return zh ? "1× Mega Drive / Genesis 采集画面清理" : "1x Genesis/MD composite capture cleanup";
+    return nullptr;
+}
+
 inline bool filterMatches(const std::string& filter, const upix::gui::ModelItem& m) {
     if (filter == "all" || filter.empty()) return true;
-    if (filter == "rec") return m.recommended;
+    if (filter == "rec") return isCuratedPick(m.name);
     const std::string& scene = m.scene;
     if (filter == "动漫") return scene.find("动漫") != std::string::npos;
-    if (filter == "照片") {
-        return scene.find("照片") != std::string::npos && scene.find("修复") == std::string::npos;
-    }
+    if (filter == "照片") return scene.find("照片") != std::string::npos;
     if (filter == "综合") {
         return scene.find("综合") != std::string::npos || scene.find("通用") != std::string::npos || scene.empty();
     }
@@ -181,10 +231,9 @@ inline std::vector<MergedModelGroup> buildUnifiedFilteredGroups(const upix::gui:
 
     std::vector<MergedModelGroup> result;
     std::vector<upix::gui::ModelItem> orphans;
-    // Rule 4 (model_families.hpp): recommended-first / fewest-members ordering.
+    // Rule 4 (model_families.hpp): curated-pick-first / fewest-members ordering.
     for (const auto& fg : upix::groups(candidateNames, [&](const std::string& n) {
-             const auto it = byName.find(n);
-             return it != byName.end() && it->second.recommended;
+             return isCuratedPick(n);
          })) {
         std::vector<upix::gui::ModelItem> items;
         items.reserve(fg.items.size());

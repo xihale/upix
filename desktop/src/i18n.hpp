@@ -118,6 +118,9 @@ enum class Key {
     ModelsGroupInstalled,
     ModelsGroupAvailable,
     ModelsProbeText,
+    ModelsFilterPick,
+    ModelsPickBadge,
+    ModelsOptions,
 
     // Workbench
     WbCompareOrigDims,

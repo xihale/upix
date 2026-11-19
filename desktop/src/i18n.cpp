@@ -130,6 +130,9 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::ModelsGroupInstalled, "Installed", "已安装模型"},
     {Key::ModelsGroupAvailable, "Available", "可下载模型"},
     {Key::ModelsProbeText, "ModelAg", "模型Ag"},
+    {Key::ModelsFilterPick, "Top picks", "首选"},
+    {Key::ModelsPickBadge, "Pick", "首选"},
+    {Key::ModelsOptions, "Library options", "库设置"},
 
     // Workbench
     {Key::WbCompareOrigDims, "Original {}×{}", "原图 {}×{}"},
