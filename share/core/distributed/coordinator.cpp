@@ -267,14 +267,14 @@ void Coordinator::accept_loop(std::stop_token st) {
         client_threads_.push_back(std::move(entry));
         try {
             e->thread = std::jthread(
-                [this, e, sock = std::move(client.value())](std::stop_token st) mutable {
+                [this, e, sock = std::move(client.value())](std::stop_token client_st) mutable {
                     // A handler must never take the process down: an exception
                     // escaping a thread body calls std::terminate. Hostile
                     // input can throw before authentication (libsodium rejects
                     // an all-zero X25519 peer key), so the whole session runs
                     // inside this guard.
                     try {
-                        handle_client(st, std::move(sock), *e);
+                        handle_client(client_st, std::move(sock), *e);
                     } catch (const std::exception& ex) {
                         LOG_ERROR("Coordinator", "client handler aborted: {}", ex.what());
                     } catch (...) {

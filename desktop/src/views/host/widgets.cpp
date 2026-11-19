@@ -102,10 +102,14 @@ void drawQr(ImDrawList* dl, ImVec2 well0, ImVec2 well1, const std::string& paylo
             const float ox = plate0.x + kFramePad;
             const float oy = plate0.y + kFramePad;
             for (int qy = 0; qy < qsz; ++qy) {
+                const float qy_f = static_cast<float>(qy);
+                const float qy1_f = static_cast<float>(qy + 1);
                 for (int qx = 0; qx < qsz; ++qx) {
                     if (!qr.getModule(qx, qy)) continue;
-                    const ImVec2 m0 = snapPt(ox + qx * mod, oy + qy * mod);
-                    const ImVec2 m1 = snapPt(ox + (qx + 1) * mod, oy + (qy + 1) * mod);
+                    const float qx_f = static_cast<float>(qx);
+                    const float qx1_f = static_cast<float>(qx + 1);
+                    const ImVec2 m0 = snapPt(ox + qx_f * mod, oy + qy_f * mod);
+                    const ImVec2 m1 = snapPt(ox + qx1_f * mod, oy + qy1_f * mod);
                     dl->AddRectFilled(m0, m1, t.qrInk);
                 }
             }
@@ -133,7 +137,8 @@ void drawQr(ImDrawList* dl, ImVec2 well0, ImVec2 well1, const std::string& paylo
             const bool center = gx >= 2 && gx <= 4 && gy >= 2 && gy <= 4;
             if (finderCell || center) continue;
             if ((gx * 3 + gy * 5) % 2 != 0) continue;
-            const ImVec2 d(well0.x + 48.0f + gx * 16.0f, well0.y + 48.0f + gy * 16.0f);
+            const ImVec2 d(well0.x + 48.0f + static_cast<float>(gx) * 16.0f,
+                           well0.y + 48.0f + static_cast<float>(gy) * 16.0f);
             dl->AddRectFilled(d, ImVec2(d.x + 4.0f, d.y + 4.0f), ghost, 1.5f);
         }
     }

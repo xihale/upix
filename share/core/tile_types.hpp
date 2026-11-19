@@ -40,7 +40,7 @@ struct ProcessingProgress {
 
     float percentage() const {
         if (total_tiles == 0) return 0.0f;
-        return static_cast<float>(completed_tiles) / total_tiles * 100.0f;
+        return static_cast<float>(completed_tiles) / static_cast<float>(total_tiles) * 100.0f;
     }
 };
 

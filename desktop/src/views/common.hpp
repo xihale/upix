@@ -144,10 +144,14 @@ inline void drawCheckerboard(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float cellPx 
     const int cols = static_cast<int>(std::ceil((p1.x - p0.x) / cellPx));
     const int rows = static_cast<int>(std::ceil((p1.y - p0.y) / cellPx));
     for (int r = 0; r < rows; ++r) {
+        const float r_f = static_cast<float>(r);
+        const float r1_f = static_cast<float>(r + 1);
         for (int c = (r & 1); c < cols; c += 2) {
-            ImVec2 q0 = snapPt(p0.x + c * cellPx, p0.y + r * cellPx);
-            ImVec2 q1 = snapPt(std::min(p1.x, p0.x + (c + 1) * cellPx),
-                               std::min(p1.y, p0.y + (r + 1) * cellPx));
+            const float c_f = static_cast<float>(c);
+            const float c1_f = static_cast<float>(c + 1);
+            ImVec2 q0 = snapPt(p0.x + c_f * cellPx, p0.y + r_f * cellPx);
+            ImVec2 q1 = snapPt(std::min(p1.x, p0.x + c1_f * cellPx),
+                               std::min(p1.y, p0.y + r1_f * cellPx));
             if (q1.x > q0.x && q1.y > q0.y) {
                 dl->AddRectFilled(q0, q1, t.checkerB);
             }
@@ -183,8 +187,8 @@ inline void drawMiniThumb(ImDrawList* dl, ImVec2 p0, ImVec2 p1, const UiViewStat
     }
     const VulkanTexture& fallback = ui.beforeTex.valid() ? ui.beforeTex : ui.afterTex;
     if (fallback.valid()) {
-        float ox = (cropIdx % 3) * 0.08f;
-        float oy = ((cropIdx / 2) % 2) * 0.08f;
+        float ox = static_cast<float>(cropIdx % 3) * 0.08f;
+        float oy = static_cast<float>((cropIdx / 2) % 2) * 0.08f;
         ImVec2 uv0(0.10f + ox, 0.05f + oy);
         ImVec2 uv1(0.74f + ox, 0.85f + oy);
         dl->AddImageRounded((ImTextureID)(intptr_t)fallback.desc, p0, p1, uv0, uv1, rgba(255, 255, 255, 255), radius);

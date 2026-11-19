@@ -64,7 +64,7 @@ auto LocalSocket::connect(const std::string& path) -> expected<void, NetworkErro
     addr.sun_family = AF_UNIX;
     std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
 
-    if (::connect(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+    if (::connect(static_cast<int>(sock_), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         int e = errno;
         close();
         // ECONNREFUSED on a present-but-unlistened socket means a stale file
@@ -82,8 +82,8 @@ void LocalSocket::set_timeout(int timeout_ms) {
     timeval timeout{};
     timeout.tv_sec = timeout_ms / 1000;
     timeout.tv_usec = (timeout_ms % 1000) * 1000;
-    setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    setsockopt(sock_, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    setsockopt(static_cast<int>(sock_), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(static_cast<int>(sock_), SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 }
 
 void LocalSocket::close() {

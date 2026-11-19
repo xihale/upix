@@ -178,7 +178,8 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
         scale = engine.get_scale_factor();
         out_w = width * scale;
         out_h = height * scale;
-        const size_t out_bytes_n = static_cast<size_t>(out_w) * out_h * channels;
+        const size_t out_bytes_n =
+            static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * static_cast<size_t>(channels);
         if (out_w <= 0 || out_h <= 0 || out_bytes_n > detail::MAX_RAW_OUTPUT_BYTES) {
             return std::unexpected(CoordinatorError{3, "Invalid output dimensions"});
         }

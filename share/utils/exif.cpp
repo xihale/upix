@@ -75,12 +75,13 @@ auto orientation_from_tiff(const uint8_t* tiff, size_t tiff_len) -> int {
 
 // Mirror left-right (orientation 2), in place.
 auto mirror_horizontal(uint8_t* p, int w, int h, int c) -> void {
-    const size_t stride = static_cast<size_t>(w) * c;
+    const auto ch = static_cast<size_t>(c);
+    const size_t stride = static_cast<size_t>(w) * ch;
     for (int y = 0; y < h; ++y) {
         uint8_t* row = p + static_cast<size_t>(y) * stride;
         for (int x = 0; x < w / 2; ++x) {
-            uint8_t* a = row + static_cast<size_t>(x) * c;
-            uint8_t* b = row + static_cast<size_t>(w - 1 - x) * c;
+            uint8_t* a = row + static_cast<size_t>(x) * ch;
+            uint8_t* b = row + static_cast<size_t>(w - 1 - x) * ch;
             for (int k = 0; k < c; ++k) {
                 std::swap(a[k], b[k]);
             }
@@ -92,7 +93,7 @@ auto mirror_horizontal(uint8_t* p, int w, int h, int c) -> void {
 // temporary row as three memcpys — no per-pixel work (matters on 50 MP
 // phone shots).
 auto mirror_vertical(uint8_t* p, int w, int h, int c) -> void {
-    const size_t stride = static_cast<size_t>(w) * c;
+    const size_t stride = static_cast<size_t>(w) * static_cast<size_t>(c);
     std::vector<uint8_t> tmp(stride);
     for (int y = 0; y < h / 2; ++y) {
         uint8_t* a = p + static_cast<size_t>(y) * stride;
@@ -105,10 +106,11 @@ auto mirror_vertical(uint8_t* p, int w, int h, int c) -> void {
 
 // 180° (orientation 3), in place: reverse the whole pixel sequence.
 auto rotate_180(uint8_t* p, int w, int h, int c) -> void {
-    const size_t n = static_cast<size_t>(w) * h;
+    const auto ch = static_cast<size_t>(c);
+    const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
     for (size_t i = 0; i < n / 2; ++i) {
-        uint8_t* a = p + i * c;
-        uint8_t* b = p + (n - 1 - i) * c;
+        uint8_t* a = p + i * ch;
+        uint8_t* b = p + (n - 1 - i) * ch;
         for (int k = 0; k < c; ++k) {
             std::swap(a[k], b[k]);
         }
@@ -126,7 +128,9 @@ auto transpose_transform(const uint8_t* src, uint8_t* dst, int w, int h,
                          int c, int orientation) -> void {
     const int ow = h;
     const int oh = w;
-    const size_t ostride = static_cast<size_t>(ow) * c;
+    const auto ch = static_cast<size_t>(c);
+    const auto w_u = static_cast<size_t>(w);
+    const size_t ostride = static_cast<size_t>(ow) * ch;
     for (int y = 0; y < oh; ++y) {
         uint8_t* row = dst + static_cast<size_t>(y) * ostride;
         for (int x = 0; x < ow; ++x) {
@@ -138,8 +142,8 @@ auto transpose_transform(const uint8_t* src, uint8_t* dst, int w, int h,
                 case 7:  sx = w - 1 - y;     sy = h - 1 - x;     break;
                 default: sx = w - 1 - y;     sy = x;             break;  // 8
             }
-            const uint8_t* s = src + (static_cast<size_t>(sy) * w + sx) * c;
-            uint8_t* d = row + static_cast<size_t>(x) * c;
+            const uint8_t* s = src + (static_cast<size_t>(sy) * w_u + static_cast<size_t>(sx)) * ch;
+            uint8_t* d = row + static_cast<size_t>(x) * ch;
             for (int k = 0; k < c; ++k) {
                 d[k] = s[k];
             }
@@ -210,7 +214,7 @@ auto apply_exif_orientation_u8(std::vector<uint8_t>& pixels, int& w, int& h,
         return false;
     }
     const size_t needed =
-        static_cast<size_t>(w) * static_cast<size_t>(h) * channels;
+        static_cast<size_t>(w) * static_cast<size_t>(h) * static_cast<size_t>(channels);
     if (pixels.size() < needed) {
         return false;
     }

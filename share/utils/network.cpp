@@ -401,8 +401,8 @@ void TCPSocket::set_timeout(int timeout_ms) {
     tv.tv_sec = timeout_ms / 1000;
     tv.tv_usec = (timeout_ms % 1000) * 1000;
 
-    setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(static_cast<int>(sock_), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(static_cast<int>(sock_), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
 }
 
@@ -417,7 +417,7 @@ void TCPSocket::set_recv_timeout(int timeout_ms) {
     tv.tv_sec = timeout_ms / 1000;
     tv.tv_usec = (timeout_ms % 1000) * 1000;
 
-    setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(static_cast<int>(sock_), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 #endif
 }
 
@@ -627,7 +627,8 @@ std::vector<std::string> get_local_addresses() {
 // Standard CRC-32 (IEEE 802.3) — identical to the former hand-rolled table.
 // zlib ships this exact algorithm and is already linked (transitively via libpng).
 uint32_t crc32(const void* data, size_t size) {
-    return ::crc32(0L, static_cast<const Bytef*>(data), static_cast<uInt>(size));
+    return static_cast<uint32_t>(
+        ::crc32(0L, static_cast<const Bytef*>(data), static_cast<uInt>(size)));
 }
 
 } // namespace network_utils

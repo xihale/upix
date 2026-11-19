@@ -40,14 +40,16 @@ RgbaImage resampleTo(const std::uint8_t* src, int w, int h, int channels, int nw
     RgbaImage out;
     out.width = nw;
     out.height = nh;
-    out.pixels.resize(static_cast<std::size_t>(nw) * nh * 4);
+    const auto w_u = static_cast<std::size_t>(w);
+    const auto ch_u = static_cast<std::size_t>(channels);
+    out.pixels.resize(static_cast<std::size_t>(nw) * static_cast<std::size_t>(nh) * 4);
 
     if (nw == w && nh == h) {
         for (int y = 0; y < h; ++y) {
-            const std::uint8_t* row = src + static_cast<std::size_t>(y) * w * channels;
-            std::uint8_t* dst = out.pixels.data() + static_cast<std::size_t>(y) * w * 4;
+            const std::uint8_t* row = src + static_cast<std::size_t>(y) * w_u * ch_u;
+            std::uint8_t* dst = out.pixels.data() + static_cast<std::size_t>(y) * w_u * 4;
             for (int x = 0; x < w; ++x) {
-                loadRgba(row + static_cast<std::size_t>(x) * channels, channels, dst + x * 4);
+                loadRgba(row + static_cast<std::size_t>(x) * ch_u, channels, dst + x * 4);
             }
         }
         return out;
@@ -67,17 +69,19 @@ RgbaImage resampleTo(const std::uint8_t* src, int w, int h, int channels, int nw
             const float fx = std::clamp(sx - static_cast<float>(x0), 0.0f, 1.0f);
 
             std::uint8_t p00[4], p10[4], p01[4], p11[4];
-            const std::size_t rowStride = static_cast<std::size_t>(w) * channels;
-            loadRgba(src + static_cast<std::size_t>(y0) * rowStride + static_cast<std::size_t>(x0) * channels,
+            const std::size_t rowStride = w_u * ch_u;
+            loadRgba(src + static_cast<std::size_t>(y0) * rowStride + static_cast<std::size_t>(x0) * ch_u,
                      channels, p00);
-            loadRgba(src + static_cast<std::size_t>(y0) * rowStride + static_cast<std::size_t>(x1) * channels,
+            loadRgba(src + static_cast<std::size_t>(y0) * rowStride + static_cast<std::size_t>(x1) * ch_u,
                      channels, p10);
-            loadRgba(src + static_cast<std::size_t>(y1) * rowStride + static_cast<std::size_t>(x0) * channels,
+            loadRgba(src + static_cast<std::size_t>(y1) * rowStride + static_cast<std::size_t>(x0) * ch_u,
                      channels, p01);
-            loadRgba(src + static_cast<std::size_t>(y1) * rowStride + static_cast<std::size_t>(x1) * channels,
+            loadRgba(src + static_cast<std::size_t>(y1) * rowStride + static_cast<std::size_t>(x1) * ch_u,
                      channels, p11);
 
-            std::uint8_t* dst = out.pixels.data() + (static_cast<std::size_t>(y) * nw + x) * 4;
+            std::uint8_t* dst = out.pixels.data() +
+                                (static_cast<std::size_t>(y) * static_cast<std::size_t>(nw) +
+                                 static_cast<std::size_t>(x)) * 4;
             for (int c = 0; c < 4; ++c) {
                 const float top = static_cast<float>(p00[c]) +
                                   (static_cast<float>(p10[c]) - static_cast<float>(p00[c])) * fx;
@@ -113,7 +117,8 @@ RgbaImage toRgbaCapped(const std::uint8_t* src, int width, int height, int chann
 
 void downscaleRgba(std::vector<std::uint8_t>& rgba, int& width, int& height, int maxDim) {
     if (width <= 0 || height <= 0) return;
-    const std::size_t expected = static_cast<std::size_t>(width) * height * 4;
+    const std::size_t expected =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4;
     if (rgba.size() < expected) return;  // malformed buffer: leave it untouched
     const auto dims = fitWithin(width, height, maxDim);
     if (dims.first <= 0 || (dims.first == width && dims.second == height)) return;

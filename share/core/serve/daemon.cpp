@@ -400,8 +400,8 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
             // engine to ask.
             tc.tile_size = engine_->get_recommended_tile_size();
         }
-        tc.overlap = static_cast<uint32_t>(std::clamp(
-            static_cast<int32_t>(req.tile_overlap), 0, tc.tile_size / 2));
+        tc.overlap = std::clamp(
+            static_cast<int32_t>(req.tile_overlap), 0, tc.tile_size / 2);
         tc.batch_size = 1;
 
         // Stream tile progress to the client so it can render the same live

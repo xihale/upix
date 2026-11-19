@@ -26,7 +26,7 @@ std::vector<PendingTexDestroy> g_DestroyQueue;
 
 bool UploadVulkanTextureFromRgba(std::vector<uint8_t> rgba, int w, int h,
                                  VulkanTexture& outTex, bool withNearest = false) {
-    if (w <= 0 || h <= 0 || rgba.size() < static_cast<size_t>(w) * h * 4) return false;
+    if (w <= 0 || h <= 0 || rgba.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4) return false;
     // Last-line guard: a VkImage may never exceed kMaxTextureDim. Callers have
     // already capped to the stage/thumbnail budget, so this is a no-op there.
     downscaleRgba(rgba, w, h, kMaxTextureDim);
@@ -34,7 +34,7 @@ bool UploadVulkanTextureFromRgba(std::vector<uint8_t> rgba, int w, int h,
     auto& ctx = vk();
     queueDestroyVulkanTexture(outTex);
     VulkanTexture tex;
-    VkDeviceSize uploadSize = static_cast<VkDeviceSize>(w) * h * 4;
+    VkDeviceSize uploadSize = static_cast<VkDeviceSize>(w) * static_cast<VkDeviceSize>(h) * 4;
 
     VkImageCreateInfo imgInfo = {};
     imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -255,7 +255,7 @@ void UploadSyntheticStageTexture(bool highRes, VulkanTexture& outTex) {
                 g *= 0.78f;
                 b *= 0.80f;
             }
-            size_t idx = (static_cast<size_t>(y) * W + x) * 4;
+            size_t idx = (static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4;
             px[idx + 0] = static_cast<uint8_t>(std::clamp(r, 0.0f, 255.0f));
             px[idx + 1] = static_cast<uint8_t>(std::clamp(g, 0.0f, 255.0f));
             px[idx + 2] = static_cast<uint8_t>(std::clamp(b, 0.0f, 255.0f));
@@ -326,7 +326,7 @@ void ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap) {
     bool allowLastOutputFallback = snap.inputs.empty() || snap.inputs.size() == 1;
     if (!snap.inputs.empty()) {
         int active = std::clamp(snap.active_input, 0, static_cast<int>(snap.inputs.size()) - 1);
-        const auto& inp = snap.inputs[active];
+        const auto& inp = snap.inputs[static_cast<size_t>(active)];
         if (inp.is_dir) allowLastOutputFallback = true;
         if (inp.path == "__fixture_before__") {
             targetBefore = "__fixture_before__";

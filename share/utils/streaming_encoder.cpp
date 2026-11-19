@@ -181,10 +181,10 @@ struct StreamingImageEncoder::Impl {
         try {
             cinfo.err = &hook.pub;
             jpeg_std_error(&hook.pub);
-            hook.pub.error_exit = [](j_common_ptr cinfo) {
-                auto* self = reinterpret_cast<JpegErrorHook*>(cinfo->err);
+            hook.pub.error_exit = [](j_common_ptr jerr_info) {
+                auto* self = reinterpret_cast<JpegErrorHook*>(jerr_info->err);
                 char buf[JMSG_LENGTH_MAX] = {};
-                (*cinfo->err->format_message)(cinfo, buf);
+                (*jerr_info->err->format_message)(jerr_info, buf);
                 self->message = buf;
                 throw std::runtime_error(buf);
             };
@@ -237,7 +237,7 @@ struct StreamingImageEncoder::Impl {
             fail(4, "Failed to write PNG stream: " + final_path.string());
             return;
         }
-        const size_t stride = static_cast<size_t>(width) * channels;
+        const size_t stride = static_cast<size_t>(width) * static_cast<size_t>(channels);
         const uint8_t* row = data;
         for (int i = 0; i < rows; ++i, row += stride) {
             png_write_row(png, const_cast<png_bytep>(row));
@@ -247,7 +247,7 @@ struct StreamingImageEncoder::Impl {
     void write_jpeg_rows(int rows, const uint8_t* data) noexcept {
         try {
             std::vector<JSAMPROW> row_pointers(static_cast<size_t>(rows));
-            const size_t stride = static_cast<size_t>(width) * channels;
+            const size_t stride = static_cast<size_t>(width) * static_cast<size_t>(channels);
             for (int i = 0; i < rows; ++i) {
                 row_pointers[static_cast<size_t>(i)] =
                     const_cast<JSAMPROW>(data + static_cast<size_t>(i) * stride);
@@ -361,61 +361,61 @@ void StreamingImageEncoder::write_rows(int y0, int rows, const uint8_t* data) no
 }
 
 auto StreamingImageEncoder::finish() -> expected<void, ImageError> {
-    Impl& impl = *impl_;
-    if (impl.finished) {
+    Impl* volatile impl = impl_.get();
+    if (impl->finished) {
         return std::unexpected(ImageError{4, "streaming encoder finished twice"});
     }
-    impl.finished = true;
-    if (impl.poisoned) {
-        impl.cleanup();
-        impl.discard_staged_file();
-        return std::unexpected(impl.error);
+    impl->finished = true;
+    if (impl->poisoned) {
+        impl->cleanup();
+        impl->discard_staged_file();
+        return std::unexpected(impl->error);
     }
-    if (impl.next_y != impl.height) {
-        impl.cleanup();
-        impl.discard_staged_file();
+    if (impl->next_y != impl->height) {
+        impl->cleanup();
+        impl->discard_staged_file();
         return std::unexpected(ImageError{3,
             "streaming encoder feed incomplete: covered " +
-            std::to_string(impl.next_y) + " of " + std::to_string(impl.height) + " rows"});
+            std::to_string(impl->next_y) + " of " + std::to_string(impl->height) + " rows"});
     }
 
-    if (impl.format == Impl::Format::Png) {
-        if (setjmp(png_jmpbuf(impl.png))) {
-            impl.cleanup();
-            impl.discard_staged_file();
+    if (impl->format == Impl::Format::Png) {
+        if (setjmp(png_jmpbuf(impl->png))) {
+            impl->cleanup();
+            impl->discard_staged_file();
             return std::unexpected(ImageError{4, "Failed to finish PNG stream"});
         }
-        png_write_end(impl.png, impl.info);
-        impl.cleanup_png();
+        png_write_end(impl->png, impl->info);
+        impl->cleanup_png();
     } else {
         try {
-            jpeg_finish_compress(&impl.cinfo);
+            jpeg_finish_compress(&impl->cinfo);
         } catch (const std::exception& e) {
-            impl.cleanup();
-            impl.discard_staged_file();
+            impl->cleanup();
+            impl->discard_staged_file();
             return std::unexpected(ImageError{21,
                 std::string("JPEG encode failed: ") + e.what()});
         }
-        impl.cleanup_jpeg();
+        impl->cleanup_jpeg();
     }
 
-    const bool write_ok = impl.file != nullptr && !std::ferror(impl.file);
-    if (impl.file != nullptr) {
-        std::fclose(impl.file);
-        impl.file = nullptr;
+    const bool write_ok = impl->file != nullptr && !std::ferror(impl->file);
+    if (impl->file != nullptr) {
+        std::fclose(impl->file);
+        impl->file = nullptr;
     }
     if (!write_ok) {
-        impl.discard_staged_file();
+        impl->discard_staged_file();
         return std::unexpected(ImageError{4,
-            "Failed to write file: " + impl.final_path.string()});
+            "Failed to write file: " + impl->final_path.string()});
     }
 
-    auto published = detail::publish_staged_file(impl.tmp_path, impl.final_path);
+    auto published = detail::publish_staged_file(impl->tmp_path, impl->final_path);
     if (!published.has_value()) {
-        impl.discard_staged_file();
+        impl->discard_staged_file();
         return std::unexpected(published.error());
     }
-    impl.published = true;
+    impl->published = true;
     return {};
 }
 

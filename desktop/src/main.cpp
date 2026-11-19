@@ -147,8 +147,10 @@ int main(int argc, char** argv) {
 
     if (offscreen) {
         upix::app::setupVulkan({}, false);
-        const uint32_t fbW = static_cast<uint32_t>(std::max<long>(1, std::lround(targetW * offscreenScale)));
-        const uint32_t fbH = static_cast<uint32_t>(std::max<long>(1, std::lround(targetH * offscreenScale)));
+        const uint32_t fbW = static_cast<uint32_t>(
+            std::max<long>(1, std::lround(static_cast<float>(targetW) * offscreenScale)));
+        const uint32_t fbH = static_cast<uint32_t>(
+            std::max<long>(1, std::lround(static_cast<float>(targetH) * offscreenScale)));
         upix::app::createOffscreenTarget(&ctx.offscreen, fbW, fbH);
     } else {
         SDL_SetAppMetadata("Upix", UPIX_VERSION, "io.upix");
@@ -410,16 +412,22 @@ int main(int argc, char** argv) {
                                 SDL_free(raw);
                                 if (auto img = upix::Image::load_from_memory("png", bytes); img && img->valid()) {
                                     int wImg = img->width(), hImg = img->height(), ch = img->channels();
-                                    std::vector<uint8_t> rgba(static_cast<size_t>(wImg) * hImg * 4, 255);
+                                    std::vector<uint8_t> rgba(
+                                        static_cast<size_t>(wImg) * static_cast<size_t>(hImg) * 4,
+                                        255);
                                     const uint8_t* src = img->data();
                                     for (int i = 0; i < wImg * hImg; ++i) {
+                                        const size_t dstIdx = static_cast<size_t>(i) * 4;
                                         if (ch >= 3) {
-                                            rgba[i * 4 + 0] = src[i * ch + 0];
-                                            rgba[i * 4 + 1] = src[i * ch + 1];
-                                            rgba[i * 4 + 2] = src[i * ch + 2];
-                                            rgba[i * 4 + 3] = (ch == 4) ? src[i * ch + 3] : 255;
+                                            const size_t srcIdx =
+                                                static_cast<size_t>(i) * static_cast<size_t>(ch);
+                                            rgba[dstIdx + 0] = src[srcIdx + 0];
+                                            rgba[dstIdx + 1] = src[srcIdx + 1];
+                                            rgba[dstIdx + 2] = src[srcIdx + 2];
+                                            rgba[dstIdx + 3] = (ch == 4) ? src[srcIdx + 3] : 255;
                                         } else {
-                                            rgba[i * 4 + 0] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = src[i];
+                                            rgba[dstIdx + 0] = rgba[dstIdx + 1] = rgba[dstIdx + 2] =
+                                                src[static_cast<size_t>(i)];
                                         }
                                     }
                                     pasted = app.addFromClipboardRgba(wImg, hImg, rgba.data(), rgba.size());
@@ -489,8 +497,8 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
             struct rusage ru{};
             getrusage(RUSAGE_SELF, &ru);
-            benchCpuMs0 = (ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000.0 +
-                          (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1000.0;
+            benchCpuMs0 = static_cast<double>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000.0 +
+                          static_cast<double>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1000.0;
 #endif
         }
 
@@ -651,14 +659,16 @@ int main(int argc, char** argv) {
                 for (double v : kept) sum += v;
                 const size_t n = std::max<size_t>(1, kept.size());
                 auto pct = [&](double q) {
-                    return kept.empty() ? 0.0 : kept[std::min(static_cast<size_t>(q * (n - 1)), n - 1)];
+                    return kept.empty()
+                               ? 0.0
+                               : kept[std::min(static_cast<size_t>(q * static_cast<double>(n - 1)), n - 1)];
                 };
                 double cpuMs = 0.0;
 #ifndef _WIN32
                 struct rusage ru{};
                 getrusage(RUSAGE_SELF, &ru);
-                double cpuMs1 = (ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000.0 +
-                                (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1000.0;
+                double cpuMs1 = static_cast<double>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000.0 +
+                                static_cast<double>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1000.0;
                 cpuMs = (cpuMs1 - benchCpuMs0) / static_cast<double>(n);
 #endif
                 std::fprintf(stdout,

@@ -260,8 +260,8 @@ static_assert(verify_table(), "i18n kEntries must match Key enum order 1:1");
 std::string ascii_lower(std::string_view sv) {
     std::string out;
     out.reserve(sv.size());
-    for (unsigned char c : sv) {
-        out.push_back(static_cast<char>(std::tolower(c)));
+    for (char c : sv) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     }
     return out;
 }

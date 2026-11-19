@@ -180,8 +180,11 @@ namespace upix {
             state.task_index = states.size();
             state.out_width = task.input_width * scale_factor_;
             state.out_height = task.input_height * scale_factor_;
-            state.out_total = static_cast<size_t>(state.out_width) * state.out_height * task.channels;
-            state.out_total_pixels = static_cast<size_t>(state.out_width) * state.out_height;
+            state.out_total = static_cast<size_t>(state.out_width) *
+                              static_cast<size_t>(state.out_height) *
+                              static_cast<size_t>(task.channels);
+            state.out_total_pixels =
+                static_cast<size_t>(state.out_width) * static_cast<size_t>(state.out_height);
             if (state.out_total > static_cast<size_t>(std::numeric_limits<int>::max()) ||
                 state.out_total_pixels > static_cast<size_t>(std::numeric_limits<int>::max())) {
                 return std::unexpected(EngineError{203, "Output image too large for Vulkan tile pipeline"});
@@ -223,7 +226,8 @@ namespace upix {
                     // row is unweighted — hand the sink the zeroed bands the
                     // frame buffer would have received.
                     const size_t row_bytes =
-                        static_cast<size_t>(state.out_width) * state.task->channels;
+                        static_cast<size_t>(state.out_width) *
+                        static_cast<size_t>(state.task->channels);
                     const int rows_per_band = std::min(state.band_rows, state.out_height);
                     std::vector<uint8_t> zeros(row_bytes * static_cast<size_t>(rows_per_band), 0);
                     for (int y = 0; y < state.out_height; y += rows_per_band) {
@@ -258,7 +262,8 @@ namespace upix {
                     (static_cast<size_t>(state.band_acc_elems) +
                      static_cast<size_t>(state.band_weight_elems) +
                      static_cast<size_t>(state.band_u8_words)) * 4 +
-                static_cast<size_t>(task.input_width) * task.input_height * task.channels +
+                static_cast<size_t>(task.input_width) * static_cast<size_t>(task.input_height) *
+                    static_cast<size_t>(task.channels) +
                 detail::tile_working_set_bytes(task.config, task.channels, model_prepadding_);
         }
         if (auto oom = detail::check_gpu_memory_budget(*this, total_need_bytes, "u8 queue pipeline")) {
@@ -339,7 +344,8 @@ namespace upix {
         // tiers; pooling them across rounds compounded the corruption.
         for (auto& state : states) {
             const size_t in_total = static_cast<size_t>(state.task->input_width) *
-                                    state.task->input_height * state.task->channels;
+                                    static_cast<size_t>(state.task->input_height) *
+                                    static_cast<size_t>(state.task->channels);
             if (in_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
                 return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
             }
@@ -602,7 +608,9 @@ namespace upix {
                     const auto& pad_info = task_pad_infos[state.task_index][state.region_cursor];
                     const int tile_in_w = pad_info.in_w;
                     const int tile_in_h = pad_info.in_h;
-                    const size_t tile_in_total = static_cast<size_t>(tile_in_w) * tile_in_h * state.task->channels;
+                    const size_t tile_in_total =
+                        static_cast<size_t>(tile_in_w) * static_cast<size_t>(tile_in_h) *
+                        static_cast<size_t>(state.task->channels);
                     if (tile_in_total == 0) {
                         return std::unexpected(EngineError{206, "Invalid tile dimensions"});
                     }
@@ -720,11 +728,11 @@ namespace upix {
                         copy.sink_rows = rows;
                     } else {
                         copy.dst = state.task->output_data +
-                                   static_cast<size_t>(row0) * state.out_width *
-                                       state.task->channels;
+                                   static_cast<size_t>(row0) * static_cast<size_t>(state.out_width) *
+                                       static_cast<size_t>(state.task->channels);
                     }
-                    copy.bytes = static_cast<size_t>(rows) * state.out_width *
-                                 state.task->channels;
+                    copy.bytes = static_cast<size_t>(rows) * static_cast<size_t>(state.out_width) *
+                                 static_cast<size_t>(state.task->channels);
                     band_flush_copies.push_back(std::move(copy));
                     slot.band = -1;  // released: the ring may reuse it
                 }
@@ -821,11 +829,11 @@ namespace upix {
                         copy.sink_rows = rows;
                     } else {
                         copy.dst = state.task->output_data +
-                                   static_cast<size_t>(row0) * state.out_width *
-                                       state.task->channels;
+                                   static_cast<size_t>(row0) * static_cast<size_t>(state.out_width) *
+                                       static_cast<size_t>(state.task->channels);
                     }
-                    copy.bytes = static_cast<size_t>(rows) * state.out_width *
-                                 state.task->channels;
+                    copy.bytes = static_cast<size_t>(rows) * static_cast<size_t>(state.out_width) *
+                                 static_cast<size_t>(state.task->channels);
                     tail_copies.push_back(std::move(copy));
                     slot.band = -1;  // released: the ring may reuse it
                 }
@@ -851,7 +859,7 @@ namespace upix {
                 "(submit={:.0f}% of total, {:.3f}ms/submit)",
                 perf_tiles_total, perf_submits, perf_total_ms, perf_record_ms, perf_submit_ms,
                 perf_total_ms > 0 ? 100.0 * perf_submit_ms / perf_total_ms : 0.0,
-                perf_submits > 0 ? perf_submit_ms / perf_submits : 0.0);
+                perf_submits > 0 ? perf_submit_ms / static_cast<double>(perf_submits) : 0.0);
         }
         // ---- END TEMP ----
 

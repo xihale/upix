@@ -292,8 +292,9 @@ void cleanupVulkan() {
 
 void frameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* drawData) {
     auto& ctx = vk();
-    VkSemaphore imageAcquiredSemaphore = wd->FrameSemaphores[wd->SemaphoreIndex].ImageAcquiredSemaphore;
-    VkSemaphore renderCompleteSemaphore = wd->FrameSemaphores[wd->SemaphoreIndex].RenderCompleteSemaphore;
+    const auto semIdx = static_cast<int>(wd->SemaphoreIndex);
+    VkSemaphore imageAcquiredSemaphore = wd->FrameSemaphores[semIdx].ImageAcquiredSemaphore;
+    VkSemaphore renderCompleteSemaphore = wd->FrameSemaphores[semIdx].RenderCompleteSemaphore;
     VkResult err = vkAcquireNextImageKHR(ctx.device, wd->Swapchain, UINT64_MAX,
                                          imageAcquiredSemaphore, VK_NULL_HANDLE, &wd->FrameIndex);
     if (err == VK_ERROR_OUT_OF_DATE_KHR || err == VK_SUBOPTIMAL_KHR)
@@ -303,7 +304,7 @@ void frameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* drawData) {
     if (err != VK_SUBOPTIMAL_KHR)
         checkVkResult(err);
 
-    ImGui_ImplVulkanH_Frame* fd = &wd->Frames[wd->FrameIndex];
+    ImGui_ImplVulkanH_Frame* fd = &wd->Frames[static_cast<int>(wd->FrameIndex)];
     {
         err = vkWaitForFences(ctx.device, 1, &fd->Fence, VK_TRUE, UINT64_MAX);
         checkVkResult(err);
@@ -324,8 +325,8 @@ void frameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* drawData) {
         info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         info.renderPass = wd->RenderPass;
         info.framebuffer = fd->Framebuffer;
-        info.renderArea.extent.width = wd->Width;
-        info.renderArea.extent.height = wd->Height;
+        info.renderArea.extent.width = static_cast<uint32_t>(wd->Width);
+        info.renderArea.extent.height = static_cast<uint32_t>(wd->Height);
         info.clearValueCount = 1;
         info.pClearValues = &wd->ClearValue;
         vkCmdBeginRenderPass(fd->CommandBuffer, &info, VK_SUBPASS_CONTENTS_INLINE);
@@ -356,7 +357,8 @@ void frameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* drawData) {
 void framePresent(ImGui_ImplVulkanH_Window* wd) {
     auto& ctx = vk();
     if (ctx.swapChainRebuild) return;
-    VkSemaphore renderCompleteSemaphore = wd->FrameSemaphores[wd->SemaphoreIndex].RenderCompleteSemaphore;
+    VkSemaphore renderCompleteSemaphore =
+        wd->FrameSemaphores[static_cast<int>(wd->SemaphoreIndex)].RenderCompleteSemaphore;
     VkPresentInfoKHR info = {};
     info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     info.waitSemaphoreCount = 1;
@@ -375,7 +377,7 @@ void framePresent(ImGui_ImplVulkanH_Window* wd) {
 }
 
 bool captureSwapchainToPng(ImGui_ImplVulkanH_Window* wd, const std::string& outPath) {
-    ImGui_ImplVulkanH_Frame* fd = &wd->Frames[wd->FrameIndex];
+    ImGui_ImplVulkanH_Frame* fd = &wd->Frames[static_cast<int>(wd->FrameIndex)];
     return CaptureVkImageToPng(fd->Backbuffer, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                                wd->SurfaceFormat.format, static_cast<uint32_t>(wd->Width),
                                static_cast<uint32_t>(wd->Height), outPath);

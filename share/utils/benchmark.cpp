@@ -13,7 +13,7 @@ BenchmarkResult benchmark(const std::string& name,
     }
 
     std::vector<double> times;
-    times.reserve(iterations);
+    times.reserve(static_cast<size_t>(iterations));
 
     for (int i = 0; i < iterations; ++i) {
         Timer timer;

@@ -251,7 +251,7 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
         }
         if (fx.isVisible(dlBarSlot)) {
             const flex::Rect barR = fx.rect(dlBarSlot);
-            const float frac = snap.download_pct < 0 ? 0.0f : std::clamp(snap.download_pct / 100.0f, 0.0f, 1.0f);
+            const float frac = snap.download_pct < 0 ? 0.0f : std::clamp(static_cast<float>(snap.download_pct) / 100.0f, 0.0f, 1.0f);
             ctl::progressBar(dl, ImGui::GetID("dlbar"), barR.p0(), barR.w, frac, barR.h);
         }
     } else if (installed) {

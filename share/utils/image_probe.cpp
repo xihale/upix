@@ -30,12 +30,12 @@ auto Image::probe_header_dimensions(const uint8_t* data, size_t size)
                static_cast<uint32_t>(p[3]);
     };
     const auto le16 = [](const uint8_t* p) -> uint16_t {
-        return static_cast<uint16_t>(p[0]) |
-               (static_cast<uint16_t>(p[1]) << 8);
+        return static_cast<uint16_t>(static_cast<unsigned>(p[0]) |
+                                     (static_cast<unsigned>(p[1]) << 8));
     };
     const auto be16 = [](const uint8_t* p) -> uint16_t {
-        return (static_cast<uint16_t>(p[0]) << 8) |
-               static_cast<uint16_t>(p[1]);
+        return static_cast<uint16_t>((static_cast<unsigned>(p[0]) << 8) |
+                                     static_cast<unsigned>(p[1]));
     };
 
     // PNG IHDR
@@ -186,7 +186,7 @@ auto convert_image_channels(const Image& source, int target_channels)
 
     Image converted(source.width(), source.height(), target_channels);
     const size_t pixel_count =
-        static_cast<size_t>(source.width()) * source.height();
+        static_cast<size_t>(source.width()) * static_cast<size_t>(source.height());
     const uint8_t* src = source.data();
     uint8_t* dst = converted.data();
 

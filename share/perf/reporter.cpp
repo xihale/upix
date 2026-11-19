@@ -61,7 +61,10 @@ void Reporter::emit_tile(int index, double elapsed_ms) {
     char buf[96];
     int n = std::snprintf(buf, sizeof(buf),
                           "{\"type\":\"tile\",\"i\":%d,\"elapsed_ms\":%.4f}", index, elapsed_ms);
-    write(std::string_view(buf, n));
+    if (n > 0) {
+        const size_t len = std::min(static_cast<size_t>(n), sizeof(buf) - 1);
+        write(std::string_view(buf, len));
+    }
 }
 
 void Reporter::emit_summary(std::string_view json) {
@@ -77,7 +80,10 @@ void Reporter::emit_comparison(double gpu_tps, double cpu_tps) {
     int n = std::snprintf(buf, sizeof(buf),
                           "{\"type\":\"comparison\",\"gpu_tiles_per_s\":%.4f,\"cpu_tiles_per_s\":%.4f,\"speedup\":%.3f}",
                           gpu_tps, cpu_tps, speedup);
-    write(std::string_view(buf, n));
+    if (n > 0) {
+        const size_t len = std::min(static_cast<size_t>(n), sizeof(buf) - 1);
+        write(std::string_view(buf, len));
+    }
 }
 
 } // namespace upix::perf

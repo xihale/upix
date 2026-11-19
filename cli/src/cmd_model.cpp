@@ -208,7 +208,7 @@ int cmd_model_download(const args::Model& a) {
                    : std::string();
         if (!a.json) {
             std::print("Downloading {} ({}x, {}) ... ", m->name, m->scale,
-                       mb(m->size_bytes));
+                       mb(static_cast<double>(m->size_bytes)));
             std::fflush(stdout);
         }
         auto last_pct = -1;

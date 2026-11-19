@@ -149,10 +149,10 @@ namespace upix {
         if (rc == 0 && hwc_dl.data != nullptr && chw_dl.data != nullptr) {
             const auto* got = static_cast<const float*>(hwc_dl.data);
             for (int i = 0; i < W * H * C; ++i) {
-                const double d = std::fabs(static_cast<double>(got[i]) - src[i]);
+                const double d = std::fabs(static_cast<double>(got[i]) - src[static_cast<size_t>(i)]);
                 if (d > 1.0 / 512.0) {
                     if (bad < 6) {
-                        LOG_INFO("Engine", "SELFTEST mismatch i={} got={:.5f} want={:.5f}", i, got[i], src[i]);
+                        LOG_INFO("Engine", "SELFTEST mismatch i={} got={:.5f} want={:.5f}", i, got[i], src[static_cast<size_t>(i)]);
                     }
                     ++bad;
                 }
@@ -231,7 +231,8 @@ namespace upix {
                                         static_cast<int>(exp) - 15);
                     if (sgn) v = -v;
                     const float want =
-                        static_cast<float>(src8[(static_cast<size_t>(off) * C) + c]) / 255.0f;
+                        static_cast<float>(src8[(static_cast<size_t>(off) * C) + static_cast<size_t>(c)]) /
+                        255.0f;
                     if (std::fabs(v - want) > 2.0f / 255.0f) {
                         LOG_INFO("Engine", "SELFTEST crop-u8 mismatch e={} got={:.5f} want={:.5f} bits={:04x}",
                                  e, v, want, bits);
@@ -247,10 +248,11 @@ namespace upix {
         if (blend_tile_pipeline_ != nullptr && normalize_quantize_output_pipeline_ != nullptr) {
             constexpr int TW = 5, TH = 3;
             const int cs = static_cast<int>(chw2.cstep);
-            std::vector<float> tile_vals(static_cast<size_t>(C) * cs);
+            std::vector<float> tile_vals(static_cast<size_t>(C) * static_cast<size_t>(cs));
             for (int c = 0; c < C; ++c) {
                 for (int off = 0; off < TW * TH; ++off) {
-                    tile_vals[static_cast<size_t>(c) * cs + off] =
+                    tile_vals[static_cast<size_t>(c) * static_cast<size_t>(cs) +
+                              static_cast<size_t>(off)] =
                         static_cast<float>((c * 31 + off * 7) % 200) / 200.0f;
                 }
             }
@@ -374,7 +376,9 @@ namespace upix {
                 for (int c = 0; c < C && (badb < 6 || badq < 6); ++c) {
                     for (int off = 0; off < TW * TH && (badb < 6 || badq < 6); ++off) {
                         const int di = off * C + c;
-                        const float want = tile_vals[static_cast<size_t>(c) * cs + off];
+                        const float want =
+                            tile_vals[static_cast<size_t>(c) * static_cast<size_t>(cs) +
+                                      static_cast<size_t>(off)];
                         if (std::fabs(gota[di] - want) > 1.0f / 512.0f) {
                             LOG_INFO("Engine", "SELFTEST blend mismatch px={} c={} got={:.5f} want={:.5f}",
                                      off, c, gota[di], want);

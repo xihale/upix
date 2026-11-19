@@ -892,7 +892,7 @@ int main() {
             const ControlRow& ghostRow = findRow("ghostButton");
             bool hGhost = false;
             bool hField = false;
-            ImGuiMouseCursor cur = ImGuiMouseCursor_Arrow;
+            ImGuiMouseCursor exclCur = ImGuiMouseCursor_Arrow;
             auto dualFrame = [&](const ImVec2& at) {
                 io.MousePos = at;
                 ImGui::NewFrame();
@@ -905,22 +905,22 @@ int main() {
                 int exclValue = 50;
                 ctl::qualityField(nullptr, 20012, ImVec2(200.0f, 30.0f), exclValue, 0, 100, nullptr, true);
                 hField = ImGui::IsItemHovered();
-                cur = ImGui::GetMouseCursor();
+                exclCur = ImGui::GetMouseCursor();
                 ImGui::End();
                 ImGui::EndFrame();
             };
             resetInput();
             dualFrame(ImVec2(70.0f, 44.0f)); // over the ghost button only
             CHECK(hGhost && !hField);
-            CHECK(cur == ImGuiMouseCursor_Hand);
+            CHECK(exclCur == ImGuiMouseCursor_Hand);
             resetInput();
             dualFrame(ImVec2(228.0f, 43.0f)); // over the quality field's input only
             CHECK(!hGhost && hField);
-            CHECK(cur == ImGuiMouseCursor_TextInput);
+            CHECK(exclCur == ImGuiMouseCursor_TextInput);
             resetInput();
             dualFrame(kAway); // over neither
             CHECK(!hGhost && !hField);
-            CHECK(cur == ImGuiMouseCursor_Arrow);
+            CHECK(exclCur == ImGuiMouseCursor_Arrow);
         }
 
         // selectField menu semantics — the allowWhileMenuOpen whitelist's only

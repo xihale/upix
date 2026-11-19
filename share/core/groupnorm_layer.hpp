@@ -97,7 +97,7 @@ public:
                 groupnorm(static_cast<float*>(bottom_top_blob.row_range(g * channels_g, channels_g).data),
                           affine_ ? (const float*)gamma_ + g * channels_g : nullptr,
                           affine_ ? (const float*)beta_ + g * channels_g : nullptr,
-                          eps_, channels_g, w, w);
+                          eps_, channels_g, w, static_cast<size_t>(w));
             }
             return 0;
         }
@@ -167,24 +167,24 @@ public:
             w = 1;
             h = 1;
             cstep = 1;
-            channels = bottom_top_blob.w;
+            channels = static_cast<uint32_t>(bottom_top_blob.w);
         } else if (bottom_top_blob.dims == 2) {
-            w = bottom_top_blob.w;
+            w = static_cast<uint32_t>(bottom_top_blob.w);
             h = 1;
-            cstep = bottom_top_blob.w;
-            channels = bottom_top_blob.h;
+            cstep = static_cast<uint32_t>(bottom_top_blob.w);
+            channels = static_cast<uint32_t>(bottom_top_blob.h);
         } else {
-            w = bottom_top_blob.w;
-            h = bottom_top_blob.h;
+            w = static_cast<uint32_t>(bottom_top_blob.w);
+            h = static_cast<uint32_t>(bottom_top_blob.h);
             cstep = static_cast<uint32_t>(bottom_top_blob.cstep);
-            channels = bottom_top_blob.c;
+            channels = static_cast<uint32_t>(bottom_top_blob.c);
         }
         if (group_ <= 0 || channels % static_cast<uint32_t>(group_) != 0) return -100;
         const uint32_t channels_g = channels / static_cast<uint32_t>(group_);
 
         // Partials live on the layer so the recorded command can still be
         // in flight when forward returns (see the file comment).
-        const size_t stats_elems = 2u * group_ * h;
+        const size_t stats_elems = 2u * static_cast<size_t>(group_) * h;
         if (stats_.w != static_cast<int>(stats_elems)) {
             stats_.create(static_cast<int>(stats_elems), 4u, 1, opt.workspace_vkallocator);
         }
@@ -226,28 +226,29 @@ private:
     // Operates on one group's channel range, same math as ncnn groupnorm.cpp.
     static void groupnorm(float* x, const float* gamma, const float* beta, float eps,
                           int channels, int size, size_t cstep) {
+        const float count = static_cast<float>(channels * size);
         float sum = 0.f;
         for (int q = 0; q < channels; q++) {
-            const float* ptr0 = x + cstep * q;
+            const float* ptr0 = x + cstep * static_cast<size_t>(q);
             for (int i = 0; i < size; i++) {
                 sum += ptr0[i];
             }
         }
-        const float mean = sum / (channels * size);
+        const float mean = sum / count;
         float sqsum = 0.f;
         for (int q = 0; q < channels; q++) {
-            const float* ptr0 = x + cstep * q;
+            const float* ptr0 = x + cstep * static_cast<size_t>(q);
             for (int i = 0; i < size; i++) {
                 const float v = ptr0[i] - mean;
                 sqsum += v * v;
             }
         }
-        const float var = sqsum / (channels * size);
+        const float var = sqsum / count;
         const float a = 1.f / std::sqrt(var + eps);
         const float b = -mean * a;
         if (gamma && beta) {
             for (int q = 0; q < channels; q++) {
-                float* ptr0 = x + cstep * q;
+                float* ptr0 = x + cstep * static_cast<size_t>(q);
                 const float gam = gamma[q];
                 const float bet = beta[q];
                 for (int i = 0; i < size; i++) {
@@ -256,7 +257,7 @@ private:
             }
         } else {
             for (int q = 0; q < channels; q++) {
-                float* ptr0 = x + cstep * q;
+                float* ptr0 = x + cstep * static_cast<size_t>(q);
                 for (int i = 0; i < size; i++) {
                     ptr0[i] = ptr0[i] * a + b;
                 }

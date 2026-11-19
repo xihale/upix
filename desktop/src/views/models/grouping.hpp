@@ -105,7 +105,8 @@ inline std::string_view stripFamilyPrefixForDisplay(const std::string& familyTit
     auto normKey = [](std::string_view s) {
         std::string out;
         out.reserve(s.size());
-        for (unsigned char c : s) {
+        for (char ch : s) {
+            const auto c = static_cast<unsigned char>(ch);
             if (c == '-' || c == '_' || c == ' ') continue;
             out.push_back(static_cast<char>(std::tolower(c)));
         }

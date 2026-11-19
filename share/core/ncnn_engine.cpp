@@ -372,15 +372,16 @@ ncnn::VkImageMemory* BudgetedVkBlobAllocator::fastMalloc(int w, int h, int c, si
 
     // Resolve format (ncnn VkBlobAllocator table).
     VkFormat format = VK_FORMAT_UNDEFINED;
-    if (elemsize / elempack == 4) {
+    const auto ep = static_cast<size_t>(elempack);
+    if (elemsize / ep == 4) {
         if (elempack == 1) format = VK_FORMAT_R32_SFLOAT;
         if (elempack == 4 || elempack == 8) format = VK_FORMAT_R32G32B32A32_SFLOAT;
     }
-    if (elemsize / elempack == 2) {
+    if (elemsize / ep == 2) {
         if (elempack == 1) format = VK_FORMAT_R16_SFLOAT;
         if (elempack == 4 || elempack == 8) format = VK_FORMAT_R16G16B16A16_SFLOAT;
     }
-    if (elemsize / elempack == 1) {
+    if (elemsize / ep == 1) {
         if (elempack == 1) format = VK_FORMAT_R8_SINT;
         if (elempack == 4 || elempack == 8) format = VK_FORMAT_R8G8B8A8_SINT;
     }
@@ -653,7 +654,7 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
         DeviceCapability cpu;
         cpu.type = DeviceType::CPU;
         cpu.name = "CPU";
-        cpu.compute_units = std::thread::hardware_concurrency();
+        cpu.compute_units = static_cast<int>(std::thread::hardware_concurrency());
         cpu.memory_mb = 0;
         cpu.benchmark_score = 1.0f;
         devices.push_back(cpu);
@@ -980,12 +981,16 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
         }
         
         // Convert interleaved float RGB to planar format
+        const auto width_u = static_cast<size_t>(width);
+        const auto channels_u = static_cast<size_t>(channels);
         for (int c = 0; c < channels; ++c) {
             float* in_channel = in.channel(c);
             for (int h = 0; h < height; ++h) {
                 for (int w = 0; w < width; ++w) {
-                    size_t src_idx = (static_cast<size_t>(h) * width + w) * channels + c;
-                    size_t dst_idx = static_cast<size_t>(h) * width + w;
+                    size_t src_idx =
+                        (static_cast<size_t>(h) * width_u + static_cast<size_t>(w)) * channels_u +
+                        static_cast<size_t>(c);
+                    size_t dst_idx = static_cast<size_t>(h) * width_u + static_cast<size_t>(w);
                     in_channel[dst_idx] = input[src_idx];
                 }
             }
@@ -1079,12 +1084,16 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
         const int out_width = expected_out_width;
         const int out_height = expected_out_height;
 
+        const auto out_w_u = static_cast<size_t>(out_width);
+        const auto ncnn_out_w_u = static_cast<size_t>(out.w);
         for (int c = 0; c < channels; ++c) {
             const float* out_channel = out.channel(c);
             for (int h = 0; h < out_height; ++h) {
                 for (int w = 0; w < out_width; ++w) {
-                    size_t dst_idx = (static_cast<size_t>(h) * out_width + w) * channels + c;
-                    size_t src_idx = static_cast<size_t>(h) * out.w + w;
+                    size_t dst_idx =
+                        (static_cast<size_t>(h) * out_w_u + static_cast<size_t>(w)) * channels_u +
+                        static_cast<size_t>(c);
+                    size_t src_idx = static_cast<size_t>(h) * ncnn_out_w_u + static_cast<size_t>(w);
                     output[dst_idx] = out_channel[src_idx];
                 }
             }
@@ -1243,8 +1252,10 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                     // observed to submit successfully but produce all-zero output on some
                     // shapes. Detect that and fall through to the float tile pipeline
                     // rather than handing back a black image.
-                    const size_t out_bytes = static_cast<size_t>(width) * height *
-                                             scale_factor_ * scale_factor_ * channels;
+                    const size_t out_bytes =
+                        static_cast<size_t>(width) * static_cast<size_t>(height) *
+                        static_cast<size_t>(scale_factor_) * static_cast<size_t>(scale_factor_) *
+                        static_cast<size_t>(channels);
                     bool all_zero = true;
                     for (size_t i = 0; i < out_bytes; i += 4096) {
                         if (output[i] != 0) {
@@ -1270,10 +1281,14 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
             if (supports_gpu_tile_pipeline()) {
                 LOG_INFO("Engine", "Processing u8 input through Vulkan float tile pipeline (fallback)");
 
-                const size_t in_total = static_cast<size_t>(width) * height * channels;
+                const size_t in_total =
+                    static_cast<size_t>(width) * static_cast<size_t>(height) *
+                    static_cast<size_t>(channels);
                 const int out_width = width * scale_factor_;
                 const int out_height = height * scale_factor_;
-                const size_t out_total = static_cast<size_t>(out_width) * out_height * channels;
+                const size_t out_total =
+                    static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+                    static_cast<size_t>(channels);
 
                 if (auto oom = check_host_memory((in_total + out_total) * sizeof(float), get_memory_info())) {
                     return std::unexpected(*oom);
@@ -1349,11 +1364,14 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                 }
             }
 
-            const size_t compat_in_total = static_cast<size_t>(width) * height * channels;
+            const size_t compat_in_total =
+                static_cast<size_t>(width) * static_cast<size_t>(height) *
+                static_cast<size_t>(channels);
             const int compat_out_width = width * scale_factor_;
             const int compat_out_height = height * scale_factor_;
             const size_t compat_out_total =
-                static_cast<size_t>(compat_out_width) * compat_out_height * channels;
+                static_cast<size_t>(compat_out_width) * static_cast<size_t>(compat_out_height) *
+                static_cast<size_t>(channels);
 
             if (!fell_back_from_gpu_layout) {
                 // Whole-image host staging: the generic path below allocates
@@ -1403,8 +1421,12 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
         // engine still runs these tiles on the GPU.
         const int out_width = width * scale_factor_;
         const int out_height = height * scale_factor_;
-        const size_t in_total = static_cast<size_t>(width) * height * channels;
-        const size_t out_total = static_cast<size_t>(out_width) * out_height * channels;
+        const size_t in_total =
+            static_cast<size_t>(width) * static_cast<size_t>(height) *
+            static_cast<size_t>(channels);
+        const size_t out_total =
+            static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+            static_cast<size_t>(channels);
         if (auto oom = check_host_memory((in_total + out_total) * sizeof(float), get_memory_info())) {
             return std::unexpected(*oom);
         }
@@ -1440,15 +1462,22 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
 
         // Interleaved u8 -> planar float Mat, plus the same replicate-border
         // pre-padding process() applies, so blob shapes match production runs.
-        const size_t in_total = static_cast<size_t>(width) * height * channels;
+        const size_t in_total =
+            static_cast<size_t>(width) * static_cast<size_t>(height) *
+            static_cast<size_t>(channels);
         const auto input_float = u8_to_float_buffer(input, in_total);
         ncnn::Mat in(width, height, channels);
+        const auto width_u = static_cast<size_t>(width);
+        const auto channels_u = static_cast<size_t>(channels);
         for (int c = 0; c < channels; ++c) {
             float* in_channel = in.channel(c);
             for (int h = 0; h < height; ++h) {
                 for (int w = 0; w < width; ++w) {
-                    const size_t src_idx = (static_cast<size_t>(h) * width + w) * channels + c;
-                    in_channel[static_cast<size_t>(h) * width + w] = input_float[src_idx];
+                    const size_t src_idx =
+                        (static_cast<size_t>(h) * width_u + static_cast<size_t>(w)) * channels_u +
+                        static_cast<size_t>(c);
+                    in_channel[static_cast<size_t>(h) * width_u + static_cast<size_t>(w)] =
+                        input_float[src_idx];
                 }
             }
         }
@@ -1491,7 +1520,7 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
             size_t nonfinite = 0;
             for (int c = 0; c < m.c; ++c) {
                 const float* p = m.channel(c);
-                const size_t n = static_cast<size_t>(m.w) * m.h;
+                const size_t n = static_cast<size_t>(m.w) * static_cast<size_t>(m.h);
                 for (size_t i = 0; i < n; ++i) {
                     const float v = p[i];
                     if (!std::isfinite(v)) {
@@ -1548,7 +1577,8 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
         if (current_device_ == DeviceType::GPU_VULKAN && gpu_layout_pipeline_ready_) {
             const int ow = width * scale_factor_;
             const int oh = height * scale_factor_;
-            const size_t out_count = static_cast<size_t>(ow) * oh * channels;
+            const size_t out_count =
+                static_cast<size_t>(ow) * static_cast<size_t>(oh) * static_cast<size_t>(channels);
             std::vector<float> out(out_count, -777.0f);
             const std::atomic<bool> no_cancel{false};
             auto layout_result = process_vulkan_with_gpu_layout(
@@ -1571,7 +1601,8 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
         if (current_device_ == DeviceType::GPU_VULKAN && supports_gpu_tile_pipeline()) {
             const int ow = width * scale_factor_;
             const int oh = height * scale_factor_;
-            const size_t out_count = static_cast<size_t>(ow) * oh * channels;
+            const size_t out_count =
+                static_cast<size_t>(ow) * static_cast<size_t>(oh) * static_cast<size_t>(channels);
             std::vector<float> out(out_count, 0.0f);
             TileRegion region;
             region.x = 0;
@@ -1651,8 +1682,12 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
 
             const int out_width = width * scale_factor_;
             const int out_height = height * scale_factor_;
-            const size_t in_total = static_cast<size_t>(width) * height * channels;
-            const size_t out_total = static_cast<size_t>(out_width) * out_height * channels;
+            const size_t in_total =
+                static_cast<size_t>(width) * static_cast<size_t>(height) *
+                static_cast<size_t>(channels);
+            const size_t out_total =
+                static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+                static_cast<size_t>(channels);
             if (in_total > static_cast<size_t>(std::numeric_limits<int>::max()) ||
                 out_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
                 return std::unexpected(EngineError{13, "Image too large for Vulkan layout path"});
@@ -1856,8 +1891,10 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
     auto NCNNEngineImpl::benchmark(int test_tile_size) -> float {
         if (!initialized_ || !model_loaded_) return 0.0f;
         
-        std::vector<float> input(static_cast<size_t>(test_tile_size) * test_tile_size * 3, 0.5f);
-        std::vector<float> output(static_cast<size_t>(test_tile_size) * test_tile_size * 3 * scale_factor_ * scale_factor_);
+        const auto tile_u = static_cast<size_t>(test_tile_size);
+        const auto sf_u = static_cast<size_t>(scale_factor_);
+        std::vector<float> input(tile_u * tile_u * 3, 0.5f);
+        std::vector<float> output(tile_u * tile_u * 3 * sf_u * sf_u);
         
         auto result = upix::benchmark("tile_process", [&]() {
             std::atomic<bool> cancel = false;

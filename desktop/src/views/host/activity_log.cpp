@@ -63,7 +63,7 @@ LogSlots buildActivityLog(upix::ui::flex::Container& page, float colW,
     const float modelChipW = hasModel ? ctl::metaChipWidth(mono, snap.model.c_str(), false, 6.0f) : 0.0f;
 
     const bool havePct = snap.host.task_percent >= 0;
-    s.frac = havePct ? std::clamp(snap.host.task_percent, 0, 100) / 100.0f : (running ? 1.0f : 0.0f);
+    s.frac = havePct ? static_cast<float>(std::clamp(snap.host.task_percent, 0, 100)) / 100.0f : (running ? 1.0f : 0.0f);
     if (havePct) {
         s.pctLabel = std::to_string(std::clamp(snap.host.task_percent, 0, 100)) + "%";
     } else {

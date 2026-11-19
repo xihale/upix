@@ -48,7 +48,8 @@ auto sibling_tmp_path(const std::filesystem::path& target) -> std::filesystem::p
 auto normalize_fp(std::string_view fp) -> std::string {
     std::string out;
     out.reserve(fp.size());
-    for (unsigned char c : fp) {
+    for (char ch : fp) {
+        const auto c = static_cast<unsigned char>(ch);
         if (std::isspace(c) || c == '-' || c == ':') continue;
         out.push_back(static_cast<char>(std::toupper(c)));
     }

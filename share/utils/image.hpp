@@ -96,7 +96,8 @@ public:
     int channels() const { return channels_; }
     // Pixel bytes (w*h*c) — NOT data_.size(), which carries +16 upload slack.
     size_t size() const {
-        return static_cast<size_t>(width_) * height_ * channels_;
+        return static_cast<size_t>(width_) * static_cast<size_t>(height_) *
+               static_cast<size_t>(channels_);
     }
 
     // Check if valid

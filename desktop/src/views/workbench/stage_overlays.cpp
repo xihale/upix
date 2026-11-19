@@ -535,7 +535,7 @@ void renderRunningTelemetryPill(ImDrawList* dl, const upix::ui::flex::Rect& view
     drawTextFit(dl, mediumFont, geist::type::BODY, phaseR, t.ink, phaseStr, phaseSz.x);
     drawTextCenteredY(dl, monoFont, geist::type::MONO, pctR.x, pctR.y, pctR.bottom(), t.ink, pctStr);
 
-    const float frac = std::clamp(snap.job.percent / 100.0f, 0.0f, 1.0f);
+    const float frac = std::clamp(static_cast<float>(snap.job.percent) / 100.0f, 0.0f, 1.0f);
     ctl::progressBar(dl, ImGui::GetID("##tele_progress"), progR.p0(), progR.w, frac, 3.0f);
     drawTextFit(dl, monoFont, geist::type::MONO, statsR, t.mute, statsBuf, statsSz.x);
 }

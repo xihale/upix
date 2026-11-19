@@ -396,7 +396,7 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
         if (hasDownload && pageFx.isVisible(barSlot)) {
             const flex::Rect barR = pageFx.rect(barSlot);
-            const float frac = snap.download_pct < 0 ? 0.0f : std::clamp(snap.download_pct / 100.0f, 0.0f, 1.0f);
+            const float frac = snap.download_pct < 0 ? 0.0f : std::clamp(static_cast<float>(snap.download_pct) / 100.0f, 0.0f, 1.0f);
             ctl::progressBar(cdl, ImGui::GetID("models.banner_bar"), barR.p0(), barR.w, frac, ctl::geom::PROGRESS_H);
             if (pageFx.isVisible(pctTextSlot)) {
                 const flex::Rect pctR = pageFx.rect(pctTextSlot);

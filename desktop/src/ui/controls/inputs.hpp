@@ -374,7 +374,8 @@ inline float snapSliderFrac(float rawFrac, float snapFrac = geom::SNAP_FRAC) {
 inline int quantizeSliderValue(float rawFrac, int minVal, int maxVal, float snapFrac = geom::SNAP_FRAC) {
     if (maxVal <= minVal) return minVal;
     const float tpos = snapSliderFrac(rawFrac, snapFrac);
-    return std::clamp(static_cast<int>(std::lround(minVal + tpos * (maxVal - minVal))), minVal, maxVal);
+    const float scaled = static_cast<float>(minVal) + tpos * static_cast<float>(maxVal - minVal);
+    return std::clamp(static_cast<int>(std::lround(scaled)), minVal, maxVal);
 }
 
 // ---------------------------------------------------------------------------

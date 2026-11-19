@@ -126,7 +126,7 @@ auto BatchRunner::infer_prepared_task(
         TileSizeOptimizer optimizer;
         ModelConstraints mc;
         mc.model_name = model_name_used;
-        mc.model_size_mb = static_cast<float>(model_total_size) / (1024 * 1024);
+        mc.model_size_mb = model_total_size / (1024 * 1024);
         mc.min_tile_size = local_config.min_tile_size;
         mc.max_tile_size = local_config.max_tile_size;
 

@@ -107,7 +107,8 @@ ncnn::Mat record_u8_download(ncnn::VkCompute& cmd, const ncnn::VkMat& gpu_u8,
 size_t full_output_gpu_bytes(size_t out_width, size_t out_height, int channels,
                              bool with_u8_staging) {
     const size_t px = out_width * out_height;
-    return px * channels * 4 + px * 4 + (with_u8_staging ? px * channels : 0);
+    const auto ch = static_cast<size_t>(channels);
+    return px * ch * 4 + px * 4 + (with_u8_staging ? px * ch : 0);
 }
 
 // Per-tile inference working set: input tile + fp16 feature maps (~64ch,
@@ -153,14 +154,17 @@ void replicate_pad_hwc(const float* src, int w, int h, int c, int pad,
                        std::vector<float>& dst) {
     const int ow = w + 2 * pad;
     const int oh = h + 2 * pad;
-    dst.resize(static_cast<size_t>(ow) * oh * c);
+    dst.resize(static_cast<size_t>(ow) * static_cast<size_t>(oh) * static_cast<size_t>(c));
+    const auto w_u = static_cast<size_t>(w);
+    const auto ow_u = static_cast<size_t>(ow);
+    const auto c_u = static_cast<size_t>(c);
     for (int y = 0; y < oh; ++y) {
         const int sy = std::clamp(y - pad, 0, h - 1);
         for (int x = 0; x < ow; ++x) {
             const int sx = std::clamp(x - pad, 0, w - 1);
-            std::memcpy(dst.data() + (static_cast<size_t>(y) * ow + x) * c,
-                        src + (static_cast<size_t>(sy) * w + sx) * c,
-                        static_cast<size_t>(c) * sizeof(float));
+            std::memcpy(dst.data() + (static_cast<size_t>(y) * ow_u + static_cast<size_t>(x)) * c_u,
+                        src + (static_cast<size_t>(sy) * w_u + static_cast<size_t>(sx)) * c_u,
+                        c_u * sizeof(float));
         }
     }
 }
@@ -170,10 +174,13 @@ void replicate_pad_hwc(const float* src, int w, int h, int c, int pad,
 [[maybe_unused]] void crop_hwc_border(const float* src, int w, int h, int c, int pad, float* dst) {
     const int ow = w - 2 * pad;
     const int oh = h - 2 * pad;
+    const auto w_u = static_cast<size_t>(w);
+    const auto ow_u = static_cast<size_t>(ow);
+    const auto c_u = static_cast<size_t>(c);
     for (int y = 0; y < oh; ++y) {
-        std::memcpy(dst + static_cast<size_t>(y) * ow * c,
-                    src + (static_cast<size_t>(y + pad) * w + pad) * c,
-                    static_cast<size_t>(ow) * c * sizeof(float));
+        std::memcpy(dst + static_cast<size_t>(y) * ow_u * c_u,
+                    src + (static_cast<size_t>(y + pad) * w_u + static_cast<size_t>(pad)) * c_u,
+                    ow_u * c_u * sizeof(float));
     }
 }
 
@@ -206,10 +213,13 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(
                     clamped = true;
                 }
             }
-            const size_t in_total = static_cast<size_t>(width) * height * channels;
-            const size_t out_total = in_total * scale_factor_ * scale_factor_;
+            const size_t in_total =
+                static_cast<size_t>(width) * static_cast<size_t>(height) *
+                static_cast<size_t>(channels);
+            const size_t out_total =
+                in_total * static_cast<size_t>(scale_factor_) * static_cast<size_t>(scale_factor_);
             const size_t device_need =
-                static_cast<size_t>(width) * height * 64 * 2 * 4 +
+                static_cast<size_t>(width) * static_cast<size_t>(height) * 64 * 2 * 4 +
                 (in_total + out_total) * 2;
             if (device_need > budget_mb * 1024 * 1024) {
                 return std::unexpected(EngineError{kErrOutOfMemory,
@@ -259,8 +269,12 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
         // corresponds to the caller's original (width - 2*pad) * scale.
         const int out_width = (width - 2 * model_prepadding_) * scale_factor_;
         const int out_height = (height - 2 * model_prepadding_) * scale_factor_;
-        const size_t in_total = static_cast<size_t>(width) * height * channels;
-        const size_t out_total = static_cast<size_t>(out_width) * out_height * channels;
+        const size_t in_total =
+            static_cast<size_t>(width) * static_cast<size_t>(height) *
+            static_cast<size_t>(channels);
+        const size_t out_total =
+            static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+            static_cast<size_t>(channels);
         if (in_total > static_cast<size_t>(std::numeric_limits<int>::max()) ||
             out_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
             return std::unexpected(EngineError{13, "Image too large for Vulkan layout path"});

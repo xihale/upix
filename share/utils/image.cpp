@@ -126,7 +126,9 @@ Image::Image(int width, int height, int channels)
     // +16 slack: the Vulkan upload path (ncnn record_clone on a 1-D u8 Mat)
     // copies rounded-up-to-16 bytes, which reads past a exactly-sized buffer.
     // size() stays w*h*c; the tail is never part of the image.
-    data_.resize(static_cast<size_t>(width) * height * channels + 16);
+    data_.resize(static_cast<size_t>(width) * static_cast<size_t>(height) *
+                     static_cast<size_t>(channels) +
+                 16);
 }
 
 Image::Image(Image&& other) noexcept
@@ -247,9 +249,11 @@ auto downscale_image(Image& image, int max_dim) -> bool {
             uint32_t acc[4] = {0, 0, 0, 0};
             for (int sy = sy0; sy < sy1; ++sy) {
                 const uint8_t* row =
-                    image.data() + static_cast<size_t>(sy) * src_w * channels;
+                    image.data() + static_cast<size_t>(sy) * static_cast<size_t>(src_w) *
+                                       static_cast<size_t>(channels);
                 for (int sx = sx0; sx < sx1; ++sx) {
-                    const uint8_t* px = row + static_cast<size_t>(sx) * channels;
+                    const uint8_t* px =
+                        row + static_cast<size_t>(sx) * static_cast<size_t>(channels);
                     for (int k = 0; k < channels; ++k) {
                         acc[k] += px[k];
                     }
@@ -258,7 +262,9 @@ auto downscale_image(Image& image, int max_dim) -> bool {
             const uint32_t count = static_cast<uint32_t>(sx1 - sx0) *
                                    static_cast<uint32_t>(sy1 - sy0);
             uint8_t* dst = out.data() +
-                           (static_cast<size_t>(y) * dst_w + x) * channels;
+                           (static_cast<size_t>(y) * static_cast<size_t>(dst_w) +
+                            static_cast<size_t>(x)) *
+                               static_cast<size_t>(channels);
             for (int k = 0; k < channels; ++k) {
                 dst[k] = static_cast<uint8_t>((acc[k] + count / 2) / count);
             }
