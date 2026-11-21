@@ -45,18 +45,29 @@ extern std::mutex g_vulkan_init_mutex;
 // 1024 MB floor when the heap query failed (heap_budget_mb == 0).
 size_t gpu_blob_budget_from(size_t heap_budget_mb, const char* env_value_or_null);
 
-// One-shot per process: drain the device's blob-allocator pool (ncnn
-// pre-allocates one VkBlobAllocator per compute queue) and refill every slot
-// with a BudgetedVkBlobAllocator, so every acquire_blob_allocator() from any
-// pipeline path hands out the capped allocator. UPIX_GPU_BLOB_BUDGET_MB=0
-// leaves the pool untouched (stock ncnn behavior).
+// Idempotent per VulkanDevice instance: drain the device's blob-allocator
+// pool (ncnn pre-allocates one VkBlobAllocator per compute queue) and refill
+// every slot with a BudgetedVkBlobAllocator, so every acquire_blob_allocator()
+// from any pipeline path hands out the capped allocator. When
+// destroy_gpu_instance() + create_gpu_instance() rebuilds the device, the
+// old device's allocators unregister on destruction and the new device is
+// automatically re-seeded. UPIX_GPU_BLOB_BUDGET_MB=0 leaves the pool untouched
+// (stock ncnn behavior).
 void seed_budgeted_blob_allocator(const ncnn::VulkanDevice* dev);
 
-// Called by VkAllocGuard's destructor at the proven-quiescent point of a
-// pipeline pass (all submits waited): if `allocator` is a budgeted one,
-// release its fully-free blocks down to the configured budget. No-op for
-// plain allocators (UPIX_GPU_BLOB_BUDGET_MB=0 keeps stock ncnn behavior).
+// Called by VkAllocGuard's constructor/destructor to track active GPU passes
+// per seeded allocator and, at the proven-quiescent point of a pipeline pass
+// (all submits waited), release fully-free blocks down to both the
+// allocator's own cap and the shared global cap across all seeded allocators
+// without evicting from any allocator with an active pass.
+void begin_budgeted_blob_pass(ncnn::VkAllocator* allocator);
+void end_budgeted_blob_pass(ncnn::VkAllocator* allocator);
 void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator);
+
+class BudgetedVkBlobAllocator;
+void register_budgeted_blob_allocator(BudgetedVkBlobAllocator* allocator);
+void unregister_budgeted_blob_allocator(BudgetedVkBlobAllocator* allocator);
+bool is_budgeted_blob_allocator(const ncnn::VkAllocator* allocator);
 
 // ncnn VkBlobAllocator (20260526) port with a total-bound-bytes cap. Same
 // block sub-allocation behavior (first-fit reuse, merged free ranges, 16 MB
@@ -66,7 +77,8 @@ void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator);
 // the cap), so the working-set peak becomes max(budget, live set + 1 block).
 class BudgetedVkBlobAllocator final : public ncnn::VkAllocator {
 public:
-    BudgetedVkBlobAllocator(const ncnn::VulkanDevice* dev, size_t budget_bytes);
+    BudgetedVkBlobAllocator(const ncnn::VulkanDevice* dev, size_t budget_bytes,
+                            bool device_seeded = false);
     ~BudgetedVkBlobAllocator() override;
 
     void clear() override;
@@ -77,15 +89,25 @@ public:
     void fastFree(ncnn::VkImageMemory* ptr) override;
 
     size_t budget_bytes() const { return budget_bytes_; }
-    // Total bytes bound to the driver across buffer blocks (cache + live).
-    size_t bound_bytes() const { return bound_bytes_; }
-    size_t bound_image_bytes() const { return bound_image_bytes_; }
+    bool is_device_seeded() const { return device_seeded_; }
+    // Total bytes bound to the driver across buffer/image blocks (cache + live).
+    size_t bound_bytes() const;
+    size_t bound_image_bytes() const;
+    size_t total_bound_bytes() const;
+
+    size_t active_passes() const;
+    void begin_pass();
+    void end_pass();
 
     // Release fully-free blocks (buffer + image) back to the driver until the
     // bound total is at or under the budget. ONLY valid at a quiescent point —
     // every submit that references this allocator's memory must have completed
     // (VkAllocGuard destructor). Mid-pass frees are a device-loss hazard.
     void trim_to_budget();
+
+    // Evicts a single fully-free block (buffer first, then image) ONLY when
+    // active_passes_ == 0. Returns bytes freed, or 0 if active/none available.
+    size_t evict_one_block_if_idle();
 
 private:
     struct BufferBlock {
@@ -105,6 +127,7 @@ private:
     bool evict_fully_free_buffer_block();
     bool evict_fully_free_image_block();
 
+    mutable std::mutex mutex_;
     size_t block_size_ = 0;
     size_t buffer_offset_alignment_ = 0;
     size_t bind_memory_offset_alignment_ = 0;
@@ -113,6 +136,8 @@ private:
     size_t budget_bytes_ = 0;
     size_t bound_bytes_ = 0;
     size_t bound_image_bytes_ = 0;
+    size_t active_passes_ = 0;
+    bool device_seeded_ = false;
 };
 
 } // namespace detail

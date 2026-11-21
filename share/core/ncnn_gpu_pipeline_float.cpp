@@ -363,6 +363,14 @@ namespace upix {
             // ramps); dst_row0/clip_y select the destination window.
             auto record_blend = [&](const ncnn::VkMat& acc, const ncnn::VkMat& weight,
                                     int dst_row0, int clip_y0, int clip_y1) {
+                const int out_y = static_cast<int>(region.y) * scale_factor_;
+                const int y_start = std::max(0, clip_y0 - out_y);
+                const int y_end = std::min(tile_out_inner_h, clip_y1 - out_y);
+                const int clipped_h = y_end - y_start;
+                if (clipped_h <= 0) {
+                    return;
+                }
+
                 std::vector<ncnn::VkMat> blend_bindings(3);
                 blend_bindings[0] = out_gpu;
                 blend_bindings[1] = acc;
@@ -375,7 +383,7 @@ namespace upix {
                 blend_constants[3].i = out_width;
                 blend_constants[4].i = out_height;
                 blend_constants[5].i = static_cast<int>(region.x) * scale_factor_;
-                blend_constants[6].i = static_cast<int>(region.y) * scale_factor_;
+                blend_constants[6].i = out_y;
                 blend_constants[7].i = config.overlap * scale_factor_;
                 blend_constants[8].i = tile_out_full_w;
                 blend_constants[9].i = tile_out_full_h;
@@ -383,13 +391,13 @@ namespace upix {
                 blend_constants[11].i = src_offset_y;
                 blend_constants[12].i = static_cast<int>(out_gpu.cstep);
                 blend_constants[13].i = dst_row0;
-                blend_constants[14].i = clip_y0;
-                blend_constants[15].i = clip_y1;
+                blend_constants[14].i = y_start;
+                blend_constants[15].i = clipped_h;
 
                 ncnn::VkMat blend_dispatcher;
                 blend_dispatcher.w = tile_out_inner_w;
-                blend_dispatcher.h = tile_out_inner_h;
-                blend_dispatcher.c = channels;
+                blend_dispatcher.h = clipped_h;
+                blend_dispatcher.c = 1;
                 cmd.record_pipeline(blend_tile_pipeline_.get(), blend_bindings, blend_constants,
                                     blend_dispatcher);
             };
@@ -520,8 +528,8 @@ namespace upix {
                         pre_constants[8].i = (model_prepadding_ > 0) ? 1 : 0;  // border replicate
 
                         ncnn::VkMat pre_dispatcher;
-                        pre_dispatcher.w = (channels * static_cast<int>(in_gpu_chw.cstep) + 1) / 2;
-                        pre_dispatcher.h = 1;
+                        pre_dispatcher.w = (pad_info.net_in_w + 1) / 2;
+                        pre_dispatcher.h = pad_info.net_in_h;
                         pre_dispatcher.c = 1;
                         cmd.record_pipeline(preproc_hwc_crop_to_chw_.get(), pre_bindings, pre_constants, pre_dispatcher);
 

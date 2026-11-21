@@ -28,6 +28,8 @@ namespace upix::detail {
 // VkAllocGuard destructor below, after the pass's submits completed (ncnn
 // tracks command lifetime for images only, so freeing blob memory mid-pass
 // is a device-loss hazard).
+void begin_budgeted_blob_pass(ncnn::VkAllocator* allocator);
+void end_budgeted_blob_pass(ncnn::VkAllocator* allocator);
 void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator);
 
 // RAII wrapper that returns blob/staging allocators to their device on scope
@@ -36,6 +38,19 @@ struct VkAllocGuard {
     ncnn::VulkanDevice* dev = nullptr;
     ncnn::VkAllocator* blob = nullptr;
     ncnn::VkAllocator* staging = nullptr;
+
+    VkAllocGuard() = default;
+    VkAllocGuard(ncnn::VulkanDevice* d, ncnn::VkAllocator* b, ncnn::VkAllocator* s)
+        : dev(d), blob(b), staging(s) {
+        if (dev != nullptr && blob != nullptr) {
+            begin_budgeted_blob_pass(blob);
+        }
+    }
+    VkAllocGuard(const VkAllocGuard&) = delete;
+    VkAllocGuard& operator=(const VkAllocGuard&) = delete;
+    VkAllocGuard(VkAllocGuard&&) = delete;
+    VkAllocGuard& operator=(VkAllocGuard&&) = delete;
+
     ~VkAllocGuard() {
         if (dev != nullptr) {
             // Staging buffers are full-frame host-mapped coherent memory that
@@ -47,7 +62,10 @@ struct VkAllocGuard {
             // reusing across images, so they are kept (trimmed only when a
             // blob budget is configured; see trim_budgeted_blob_allocator).
             if (staging) staging->clear();
-            if (blob) trim_budgeted_blob_allocator(blob);
+            if (blob) {
+                end_budgeted_blob_pass(blob);
+                trim_budgeted_blob_allocator(blob);
+            }
             if (blob) dev->reclaim_blob_allocator(blob);
             if (staging) dev->reclaim_staging_allocator(staging);
         }
@@ -170,8 +188,12 @@ inline constexpr const char* kHwcCropToChwComp = R"(
 #version 450
 
 // HWC fp32 crop (+replicate/mirror border) -> CHW fp16-as-u32-words.
-// Absolute-word ownership over the padded tile planes; padding holes are
-// zeroed. Dispatch: 1D over (channels*dst_cstep+1)/2.
+// 2D kernel over 2-element horizontal pairs: ((tile_w + 1) / 2, tile_h, 1).
+// Eliminates per-pixel integer division/modulo while maintaining whole-word
+// write ownership for both even and odd tile widths (dst_cstep is even per
+// ncnn's 16-byte alignment).
+layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
 layout (binding = 0) readonly buffer src_blob { float src_data[]; };
 layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
 
@@ -188,55 +210,59 @@ layout (push_constant) uniform parameter
     int border_replicate;
 } p;
 
-int gather(int c, int off)
+int map_coord(int pos, int tile_off, int limit)
 {
-    const int plane = p.tile_w * p.tile_h;
-    if (off >= plane) {
-        return -1;
-    }
-    int src_x = p.tile_x + off % p.tile_w;
-    int src_y = p.tile_y + off / p.tile_w;
+    int v = tile_off + pos;
     if (p.border_replicate != 0)
     {
         // Pre-padding models: out-of-image context must replicate the edge
         // pixel (BORDER_REPLICATE), matching copy_make_border / the
         // whole-image path, not mirror it.
-        src_x = clamp(src_x, 0, p.src_w - 1);
-        src_y = clamp(src_y, 0, p.src_h - 1);
+        return clamp(v, 0, limit - 1);
     }
-    else
-    {
-        src_x = abs(src_x);
-        src_y = abs(src_y);
-        src_x = (p.src_w - 1) - abs(src_x - (p.src_w - 1));
-        src_y = (p.src_h - 1) - abs(src_y - (p.src_h - 1));
-    }
-    return (src_y * p.src_w + src_x) * p.channels + c;
+    v = abs(v);
+    return (limit - 1) - abs(v - (limit - 1));
 }
 
 void main()
 {
-    const int q = int(gl_GlobalInvocationID.x);
-    const int total = p.channels * p.dst_cstep;
+    const int gx = int(gl_GlobalInvocationID.x);
+    const int gy = int(gl_GlobalInvocationID.y);
+    if (gy >= p.tile_h)
+        return;
 
-    uint bits0 = 0u;
-    uint bits1 = 0u;
-    const int e0 = q * 2;
-    if (e0 < total) {
-        const int c0 = e0 / p.dst_cstep;
-        const int s0 = gather(c0, e0 - c0 * p.dst_cstep);
-        if (s0 >= 0) {
-            bits0 = packHalf2x16(vec2(src_data[s0], 0.0));
+    const int odd_row = (p.tile_w & 1) & (gy & 1);
+    const int x0 = gx * 2 + odd_row;
+    if (x0 >= p.tile_w)
+        return;
+
+    const int e0 = gy * p.tile_w + x0;
+    const int sx0 = map_coord(x0, p.tile_x, p.src_w);
+    const int sy0 = map_coord(gy, p.tile_y, p.src_h);
+    const int base0 = (sy0 * p.src_w + sx0) * p.channels;
+
+    bool has1 = false;
+    int base1 = 0;
+    if (x0 + 1 < p.tile_w) {
+        has1 = true;
+        const int sx1 = map_coord(x0 + 1, p.tile_x, p.src_w);
+        base1 = (sy0 * p.src_w + sx1) * p.channels;
+    } else if (gy + 1 < p.tile_h) {
+        has1 = true;
+        const int sx1 = map_coord(0, p.tile_x, p.src_w);
+        const int sy1 = map_coord(gy + 1, p.tile_y, p.src_h);
+        base1 = (sy1 * p.src_w + sx1) * p.channels;
+    }
+
+    const int word_base = e0 >> 1;
+    const int cstep_words = p.dst_cstep >> 1;
+    for (int c = 0; c < p.channels; ++c) {
+        const uint bits0 = packHalf2x16(vec2(src_data[base0 + c], 0.0));
+        uint bits1 = 0u;
+        if (has1) {
+            bits1 = packHalf2x16(vec2(src_data[base1 + c], 0.0));
         }
-        const int e1 = e0 + 1;
-        if (e1 < total) {
-            const int c1 = e1 / p.dst_cstep;
-            const int s1 = gather(c1, e1 - c1 * p.dst_cstep);
-            if (s1 >= 0) {
-                bits1 = packHalf2x16(vec2(src_data[s1], 0.0));
-            }
-        }
-        dst_data[q] = bits0 | (bits1 << 16);
+        dst_data[c * cstep_words + word_base] = bits0 | (bits1 << 16);
     }
 }
 )";
@@ -245,7 +271,9 @@ inline constexpr const char* kHwcCropU8ToChwComp = R"(
 #version 450
 
 // HWC u8-as-u32-words crop -> CHW fp16-as-u32-words.
-// Dispatch: 1D over (channels*dst_cstep+1)/2.
+// 2D kernel over 2-element horizontal pairs: ((tile_w + 1) / 2, tile_h, 1).
+layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
 layout (binding = 0) readonly buffer src_blob { uint src_data[]; };
 layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
 
@@ -262,54 +290,60 @@ layout (push_constant) uniform parameter
     int border_replicate;
 } p;
 
-int gather_byte(int c, int off)
+int map_coord(int pos, int tile_off, int limit)
 {
-    const int plane = p.tile_w * p.tile_h;
-    if (off >= plane) {
-        return -1;
-    }
-    int src_x = p.tile_x + off % p.tile_w;
-    int src_y = p.tile_y + off / p.tile_w;
+    int v = tile_off + pos;
     if (p.border_replicate != 0)
     {
-        src_x = clamp(src_x, 0, p.src_w - 1);
-        src_y = clamp(src_y, 0, p.src_h - 1);
+        return clamp(v, 0, limit - 1);
     }
-    else
-    {
-        src_x = abs(src_x);
-        src_y = abs(src_y);
-        src_x = (p.src_w - 1) - abs(src_x - (p.src_w - 1));
-        src_y = (p.src_h - 1) - abs(src_y - (p.src_h - 1));
-    }
-    return (src_y * p.src_w + src_x) * p.channels + c;
+    v = abs(v);
+    return (limit - 1) - abs(v - (limit - 1));
 }
 
 void main()
 {
-    const int q = int(gl_GlobalInvocationID.x);
-    const int total = p.channels * p.dst_cstep;
+    const int gx = int(gl_GlobalInvocationID.x);
+    const int gy = int(gl_GlobalInvocationID.y);
+    if (gy >= p.tile_h)
+        return;
 
-    uint bits0 = 0u;
-    uint bits1 = 0u;
-    const int e0 = q * 2;
-    if (e0 < total) {
-        const int c0 = e0 / p.dst_cstep;
-        const int s0 = gather_byte(c0, e0 - c0 * p.dst_cstep);
-        if (s0 >= 0) {
-            const uint b0 = (src_data[s0 >> 2] >> ((s0 & 3) * 8)) & 0xFFu;
-            bits0 = packHalf2x16(vec2(float(b0) * (1.0 / 255.0), 0.0));
+    const int odd_row = (p.tile_w & 1) & (gy & 1);
+    const int x0 = gx * 2 + odd_row;
+    if (x0 >= p.tile_w)
+        return;
+
+    const int e0 = gy * p.tile_w + x0;
+    const int sx0 = map_coord(x0, p.tile_x, p.src_w);
+    const int sy0 = map_coord(gy, p.tile_y, p.src_h);
+    const int base0 = (sy0 * p.src_w + sx0) * p.channels;
+
+    bool has1 = false;
+    int base1 = 0;
+    if (x0 + 1 < p.tile_w) {
+        has1 = true;
+        const int sx1 = map_coord(x0 + 1, p.tile_x, p.src_w);
+        base1 = (sy0 * p.src_w + sx1) * p.channels;
+    } else if (gy + 1 < p.tile_h) {
+        has1 = true;
+        const int sx1 = map_coord(0, p.tile_x, p.src_w);
+        const int sy1 = map_coord(gy + 1, p.tile_y, p.src_h);
+        base1 = (sy1 * p.src_w + sx1) * p.channels;
+    }
+
+    const int word_base = e0 >> 1;
+    const int cstep_words = p.dst_cstep >> 1;
+    for (int c = 0; c < p.channels; ++c) {
+        const int s0 = base0 + c;
+        const uint b0 = (src_data[s0 >> 2] >> ((s0 & 3) * 8)) & 0xFFu;
+        const uint bits0 = packHalf2x16(vec2(float(b0) * (1.0 / 255.0), 0.0));
+        uint bits1 = 0u;
+        if (has1) {
+            const int s1 = base1 + c;
+            const uint b1 = (src_data[s1 >> 2] >> ((s1 & 3) * 8)) & 0xFFu;
+            bits1 = packHalf2x16(vec2(float(b1) * (1.0 / 255.0), 0.0));
         }
-        const int e1 = e0 + 1;
-        if (e1 < total) {
-            const int c1 = e1 / p.dst_cstep;
-            const int s1 = gather_byte(c1, e1 - c1 * p.dst_cstep);
-            if (s1 >= 0) {
-                const uint b1 = (src_data[s1 >> 2] >> ((s1 & 3) * 8)) & 0xFFu;
-                bits1 = packHalf2x16(vec2(float(b1) * (1.0 / 255.0), 0.0));
-            }
-        }
-        dst_data[q] = bits0 | (bits1 << 16);
+        dst_data[c * cstep_words + word_base] = bits0 | (bits1 << 16);
     }
 }
 )";
@@ -373,6 +407,9 @@ void main()
 {
     const int q = int(gl_GlobalInvocationID.x);
     const int total_bytes = p.w * p.h * p.channels;
+    if (total_bytes <= 0 || uint(q) * 4u >= uint(total_bytes)) {
+        return;
+    }
 
     uint word = 0u;
     for (int j = 3; j >= 0; --j) {
@@ -408,6 +445,9 @@ layout (push_constant) uniform parameter
 void main()
 {
     const int q = int(gl_GlobalInvocationID.x);
+    if (p.total <= 0 || uint(q) * 4u >= uint(p.total)) {
+        return;
+    }
 
     uint word = 0u;
     for (int j = 3; j >= 0; --j) {
@@ -444,8 +484,12 @@ void main()
 inline constexpr const char* kBlendTileComp = R"(
 #version 450
 
-// Net tile output CHW fp16-as-u32-words -> fp32 accumulation. Read-only lane
-// extraction; dispatch grid unchanged.
+// Net tile output CHW fp16-as-u32-words -> fp32 accumulation.
+// 2D clipped dispatch: (tile_w, clipped_h, 1), local_size = (16, 16, 1).
+// Computes blend weight once per pixel, accumulates across all channels, and
+// updates weight_data once.
+layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
 layout (binding = 0) readonly buffer src_blob { uint src_data[]; };
 layout (binding = 1) buffer dst_blob { float dst_data[]; };
 layout (binding = 2) buffer weight_blob { float weight_data[]; };
@@ -465,15 +509,12 @@ layout (push_constant) uniform parameter
     int src_offset_x;
     int src_offset_y;
     int src_cstep;
-    // Row-band accumulation support: dst buffers may hold the output row
-    // window [clip_y0, clip_y1) instead of the whole image. out_x/out_y and
-    // out_w/out_h stay ABSOLUTE (they drive blend_weight's border ramps), the
-    // write lands at row (out_py - dst_row0) of the band buffer, and rows
-    // outside [clip_y0, clip_y1) are skipped. Full-image callers pass
-    // (0, 0, out_h) and keep the exact former behavior.
+    // Row-band accumulation support: dst buffers hold the output row window
+    // starting at dst_row0; host pre-clips to [y_start, y_start + clipped_h)
+    // inside the tile so straddling tiles do not launch wasted workgroups.
     int dst_row0;
-    int clip_y0;
-    int clip_y1;
+    int y_start;
+    int clipped_h;
 } p;
 
 float blend_weight(int pos, int size, int overlap, int tile_start, int full_size)
@@ -492,38 +533,36 @@ float blend_weight(int pos, int size, int overlap, int tile_start, int full_size
 void main()
 {
     const int gx = int(gl_GlobalInvocationID.x);
-    const int gy = int(gl_GlobalInvocationID.y);
-    const int gz = int(gl_GlobalInvocationID.z);
+    const int ly = int(gl_GlobalInvocationID.y);
 
-    if (gx >= p.tile_w || gy >= p.tile_h || gz >= p.channels)
+    if (gx >= p.tile_w || ly >= p.clipped_h)
         return;
 
+    const int gy = p.y_start + ly;
     const int out_px = p.out_x + gx;
     const int out_py = p.out_y + gy;
     if (out_px < 0 || out_px >= p.out_w || out_py < 0 || out_py >= p.out_h)
         return;
-    if (out_py < p.clip_y0 || out_py >= p.clip_y1)
-        return;
-
-    const float wx = blend_weight(gx, p.tile_w, p.overlap, p.out_x, p.out_w);
-    const float wy = blend_weight(gy, p.tile_h, p.overlap, p.out_y, p.out_h);
-    const float w = wx * wy;
 
     const int src_x = p.src_offset_x + gx;
     const int src_y = p.src_offset_y + gy;
     if (src_x < 0 || src_x >= p.src_w || src_y < 0 || src_y >= p.src_h)
         return;
 
+    const float wx = blend_weight(gx, p.tile_w, p.overlap, p.out_x, p.out_w);
+    const float wy = blend_weight(gy, p.tile_h, p.overlap, p.out_y, p.out_h);
+    const float w = wx * wy;
+
     const int src_xy_idx = src_y * p.src_w + src_x;
-    const int src_idx = gz * p.src_cstep + src_xy_idx;
-    const int dst_idx = ((out_py - p.dst_row0) * p.out_w + out_px) * p.channels + gz;
-    const uint bits = (src_idx & 1) == 0 ? (src_data[src_idx >> 1] & 0xFFFFu)
-                                         : (src_data[src_idx >> 1] >> 16);
-    dst_data[dst_idx] += unpackHalf2x16(bits).x * w;
-    if (gz == 0) {
-        const int weight_idx = (out_py - p.dst_row0) * p.out_w + out_px;
-        weight_data[weight_idx] += w;
+    const int dst_pixel = (out_py - p.dst_row0) * p.out_w + out_px;
+    const int dst_base = dst_pixel * p.channels;
+    for (int c = 0; c < p.channels; ++c) {
+        const int src_idx = c * p.src_cstep + src_xy_idx;
+        const uint bits = (src_idx & 1) == 0 ? (src_data[src_idx >> 1] & 0xFFFFu)
+                                             : (src_data[src_idx >> 1] >> 16);
+        dst_data[dst_base + c] += unpackHalf2x16(bits).x * w;
     }
+    weight_data[dst_pixel] += w;
 }
 )";
 
@@ -562,15 +601,16 @@ inline constexpr const char* kNormalizeQuantizeByWeightComp = R"(
 #version 450
 
 // HWC fp32 accumulation + per-pixel weight -> HWC u8-as-u32-words.
-// One invocation owns four consecutive output bytes. Dispatch: 1D over
-// (total_pixels*channels+3)/4.
+// For channels == 3 (dominant RGB path): each invocation processes 4 pixels ->
+// 3 uint32 words (eliminates e / 3 division and 3x redundant weight loads).
+// Dispatch: (total_pixels + 3) / 4 for channels == 3; otherwise
+// (total_pixels * channels + 3) / 4.
 //
 // The sources stay readonly: adjacent invocations read the same weight, so
 // clearing them here would race (a byte whose neighbour ran first quantizes
 // against a zeroed weight). Slot reuse instead relies on dedicated clear
-// submits in the queue pipeline — never an in-command clear of these SSBOs,
-// which corrupted tile inference on real drivers (see
-// cli/tests/test_gpu_band_pipeline.cpp).
+// submits/commands in the queue pipeline — never an in-command clear of these
+// SSBOs after quantize.
 layout (binding = 0) readonly buffer src_blob { float src_data[]; };
 layout (binding = 1) readonly buffer weight_blob { float weight_data[]; };
 layout (binding = 2) writeonly buffer dst_blob { uint dst_data[]; };
@@ -581,10 +621,85 @@ layout (push_constant) uniform parameter
     int channels;
 } p;
 
+uint qbyte(float val, float w)
+{
+    const float v = clamp((val / w) * 255.0, 0.0, 255.0);
+    return clamp(uint(floor(v + 0.5)), 0u, 255u);
+}
+
 void main()
 {
+    if (p.channels == 3) {
+        const int g = int(gl_GlobalInvocationID.x);
+        const int px0 = g * 4;
+        if (px0 >= p.total_pixels) {
+            return;
+        }
+        const int total_words = (p.total_pixels * 3 + 3) >> 2;
+        const int wbase = g * 3;
+
+        uint r0 = 0u, g0 = 0u, b0 = 0u;
+        {
+            const float w = weight_data[px0];
+            if (w > 1e-6) {
+                const int s = px0 * 3;
+                r0 = qbyte(src_data[s + 0], w);
+                g0 = qbyte(src_data[s + 1], w);
+                b0 = qbyte(src_data[s + 2], w);
+            }
+        }
+
+        uint r1 = 0u, g1 = 0u, b1 = 0u;
+        const int px1 = px0 + 1;
+        if (px1 < p.total_pixels) {
+            const float w = weight_data[px1];
+            if (w > 1e-6) {
+                const int s = px1 * 3;
+                r1 = qbyte(src_data[s + 0], w);
+                g1 = qbyte(src_data[s + 1], w);
+                b1 = qbyte(src_data[s + 2], w);
+            }
+        }
+
+        uint r2 = 0u, g2 = 0u, b2 = 0u;
+        const int px2 = px0 + 2;
+        if (px2 < p.total_pixels) {
+            const float w = weight_data[px2];
+            if (w > 1e-6) {
+                const int s = px2 * 3;
+                r2 = qbyte(src_data[s + 0], w);
+                g2 = qbyte(src_data[s + 1], w);
+                b2 = qbyte(src_data[s + 2], w);
+            }
+        }
+
+        uint r3 = 0u, g3 = 0u, b3 = 0u;
+        const int px3 = px0 + 3;
+        if (px3 < p.total_pixels) {
+            const float w = weight_data[px3];
+            if (w > 1e-6) {
+                const int s = px3 * 3;
+                r3 = qbyte(src_data[s + 0], w);
+                g3 = qbyte(src_data[s + 1], w);
+                b3 = qbyte(src_data[s + 2], w);
+            }
+        }
+
+        dst_data[wbase + 0] = r0 | (g0 << 8) | (b0 << 16) | (r1 << 24);
+        if (wbase + 1 < total_words) {
+            dst_data[wbase + 1] = g1 | (b1 << 8) | (r2 << 16) | (g2 << 24);
+        }
+        if (wbase + 2 < total_words) {
+            dst_data[wbase + 2] = b2 | (r3 << 8) | (g3 << 16) | (b3 << 24);
+        }
+        return;
+    }
+
     const int q = int(gl_GlobalInvocationID.x);
     const int total_bytes = p.total_pixels * p.channels;
+    if (total_bytes <= 0 || uint(q) * 4u >= uint(total_bytes)) {
+        return;
+    }
 
     uint word = 0u;
     for (int j = 3; j >= 0; --j) {
@@ -596,9 +711,7 @@ void main()
         const float w = weight_data[px];
         uint b = 0u;
         if (w > 1e-6) {
-            const float normalized = src_data[e] / w;
-            const float v = clamp(normalized * 255.0, 0.0, 255.0);
-            b = clamp(uint(floor(v + 0.5)), 0u, 255u);
+            b = qbyte(src_data[e], w);
         }
         word |= b << (j * 8);
     }
@@ -613,16 +726,15 @@ void main()
 // RealPLKSR carries 28 per tile. The engine registers a Layer that runs this
 // shader in-place instead.
 //
-// Two dispatch modes share one pipeline, selected by p.mode:
-//   0 = reduce:    one workgroup per (group,row) sums sum/sqsum over its
-//                  row across every channel of the group
-//   1 = normalize: one workgroup per (group,row) folds its group's partials
-//                  into mean/rstd, then rewrites its row in place
-// Dispatch grid (both modes): x = 2 (a single 64-wide workgroup per
-// (group,row)), y = h, z = group. Runs must stay race-free when bottom and
-// top alias (in-place): reads only touch the invoking workgroup's own words,
-// cross-workgroup facts travel exclusively through the stats buffer, and the
-// barrier between the two recorded dispatches orders stats behind reduce.
+// Three dispatch modes share one pipeline, selected by p.mode:
+//   0 = row reduce:   one 64-wide WG per (group,row) sums sum/sqsum across
+//                     the group's channels (when h == 1, writes mean/rstd
+//                     directly into stats_data[group_stats_off + g*2])
+//   1 = group reduce: one 64-wide WG per group folds the row partials into
+//                     [mean, rstd] at stats_data[group_stats_off + g*2] (h > 1)
+//   2 = normalize:    one 64-wide WG per (group,row) reads [mean, rstd] with
+//                     zero barriers and rewrites its row in place with
+//                     per-channel weights hoisted outside the pixel loop
 // Whole-word write ownership is kept over absolute buffer elements, so words
 // that straddle a row boundary (odd w) are still written exactly once — by
 // the earlier row — with both lanes normalized identically (group stats do
@@ -634,7 +746,7 @@ layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer bottom_blob { uint bottom_data[]; };
 layout (binding = 1) writeonly buffer top_blob { uint top_data[]; };
-layout (binding = 2) buffer stats_blob { float stats_data[]; };            // 2 floats per (group,row)
+layout (binding = 2) buffer stats_blob { float stats_data[]; };
 layout (binding = 3) readonly buffer weight_blob { uint weight_data[]; }; // gamma[channels] ++ beta[channels]
 
 layout (push_constant) uniform parameter
@@ -648,6 +760,7 @@ layout (push_constant) uniform parameter
     uint affine;
     float eps;
     float inv_count;
+    uint group_stats_off;
 } p;
 
 shared float s_sum[64];
@@ -700,14 +813,9 @@ void main()
 
     const uint plane = p.w * p.h;
     const uint block_begin = g * p.channels_g * p.cstep;
-    const uint block_end = block_begin + p.channels_g * p.cstep;
 
     if (p.mode == 0u)
     {
-        // reduce: one workgroup sums its (group,row) over every channel of
-        // the group. The odd trailing element of an odd-w row is skipped per
-        // channel here (guarded) — it still lands in the row partial because
-        // the pair loop covers e and e+1 up to the row end.
         float s = 0.0;
         float sq = 0.0;
         for (uint q = 0u; q < p.channels_g; q++)
@@ -731,55 +839,239 @@ void main()
         reduceShared(s, sq);
         if (gx == 0u)
         {
-            stats_data[(g * p.h + row) * 2u + 0u] = s_sum[0];
-            stats_data[(g * p.h + row) * 2u + 1u] = s_sq[0];
+            if (p.h == 1u)
+            {
+                const float mean = s_sum[0] * p.inv_count;
+                const float var = max(s_sq[0] * p.inv_count - mean * mean, 0.0);
+                stats_data[p.group_stats_off + g * 2u + 0u] = mean;
+                stats_data[p.group_stats_off + g * 2u + 1u] = inversesqrt(var + p.eps);
+            }
+            else
+            {
+                stats_data[(g * p.h + row) * 2u + 0u] = s_sum[0];
+                stats_data[(g * p.h + row) * 2u + 1u] = s_sq[0];
+            }
         }
         return;
     }
 
-    // normalize, phase A: fold the group's row partials into mean / rstd
-    float s = 0.0;
-    float sq = 0.0;
-    for (uint r = gx; r < p.h; r += 64u)
+    if (p.mode == 1u)
     {
-        s  += stats_data[(g * p.h + r) * 2u + 0u];
-        sq += stats_data[(g * p.h + r) * 2u + 1u];
+        float s = 0.0;
+        float sq = 0.0;
+        for (uint r = gx; r < p.h; r += 64u)
+        {
+            s  += stats_data[(g * p.h + r) * 2u + 0u];
+            sq += stats_data[(g * p.h + r) * 2u + 1u];
+        }
+        reduceShared(s, sq);
+        if (gx == 0u)
+        {
+            const float mean = s_sum[0] * p.inv_count;
+            const float var = max(s_sq[0] * p.inv_count - mean * mean, 0.0);
+            stats_data[p.group_stats_off + g * 2u + 0u] = mean;
+            stats_data[p.group_stats_off + g * 2u + 1u] = inversesqrt(var + p.eps);
+        }
+        return;
     }
-    reduceShared(s, sq);
-    const float mean = s_sum[0] * p.inv_count;
-    const float var = max(s_sq[0] * p.inv_count - mean * mean, 0.0);
-    const float rstd = inversesqrt(var + p.eps);
 
-    // normalize, phase B: rewrite this (group,row) stripe, one whole word at
-    // a time. Words start at even element indices; a row that begins on an
-    // odd index leaves its first element to the previous channel's row WG —
-    // that lane is normalized identically (group stats are row-independent)
-    // with the per-element channel weight. Lanes past the group block or the
-    // image plane are padding holes and are zeroed.
+    const float mean = stats_data[p.group_stats_off + g * 2u + 0u];
+    const float rstd = stats_data[p.group_stats_off + g * 2u + 1u];
+
     for (uint q = 0u; q < p.channels_g; q++)
     {
         const uint c = g * p.channels_g + q;
+        const float gamma_c = p.affine != 0u ? load_weight(c) : 1.0;
+        const float beta_c = p.affine != 0u ? load_weight(p.channels + c) : 0.0;
+        const float scale_c = gamma_c * rstd;
+
         const uint row_begin = c * p.cstep + row * p.w;
         const uint row_end = row_begin + p.w;
         const uint chan_end = (c + 1u) * p.cstep;
+#if NCNN_fp16_storage
         const uint e_first = row_begin + (row_begin & 1u);
         for (uint e0 = e_first + 2u * gx; e0 < row_end; e0 += 128u)
         {
-            const float n0 = (load_elem(e0) - mean) * rstd *
-                (p.affine != 0u ? load_weight(c) : 1.0) +
-                (p.affine != 0u ? load_weight(p.channels + c) : 0.0);
+            const float n0 = (load_elem(e0) - mean) * scale_c + beta_c;
             uint word = packHalf2x16(vec2(n0, 0.0));
             const uint e1 = e0 + 1u;
-            const uint c1 = e1 / p.cstep;
-            const uint off1 = e1 - c1 * p.cstep;
+            const uint off1 = e1 - c * p.cstep;
             if (e1 < chan_end && off1 < plane)
             {
-                const float n1 = (load_elem(e1) - mean) * rstd *
-                    (p.affine != 0u ? load_weight(c1) : 1.0) +
-                    (p.affine != 0u ? load_weight(p.channels + c1) : 0.0);
+                const float n1 = (load_elem(e1) - mean) * scale_c + beta_c;
                 word |= packHalf2x16(vec2(n1, 0.0)) << 16;
             }
             top_data[e0 >> 1] = word;
+        }
+#else
+        for (uint e = row_begin + gx; e < row_end; e += 64u)
+        {
+            top_data[e] = floatBitsToUint((load_elem(e) - mean) * scale_c + beta_c);
+        }
+#endif
+    }
+}
+)";
+
+// GroupNorm over a CHW blob in elempack-4 storage (when channels_g % 4 == 0).
+// Eliminates ncnn's pack/unpack dispatches around every GroupNorm layer.
+// p.channels_g and p.channels are in pack4 units; weight_blob remains scalar
+// (gamma[4*p.channels] ++ beta[4*p.channels]).
+inline constexpr const char* kGroupNormPack4Comp = R"(
+#version 450
+
+layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#if NCNN_fp16_storage
+layout (binding = 0) readonly buffer bottom_blob { uvec2 bottom_data[]; };
+layout (binding = 1) writeonly buffer top_blob { uvec2 top_data[]; };
+#else
+layout (binding = 0) readonly buffer bottom_blob { vec4 bottom_data[]; };
+layout (binding = 1) writeonly buffer top_blob { vec4 top_data[]; };
+#endif
+layout (binding = 2) buffer stats_blob { float stats_data[]; };
+layout (binding = 3) readonly buffer weight_blob { uint weight_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    uint w;
+    uint h;
+    uint cstep;
+    uint channels_g;
+    uint channels;
+    uint mode;
+    uint affine;
+    float eps;
+    float inv_count;
+    uint group_stats_off;
+} p;
+
+shared float s_sum[64];
+shared float s_sq[64];
+
+vec4 load_elem4(uint e)
+{
+#if NCNN_fp16_storage
+    const uvec2 w = bottom_data[e];
+    return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+#else
+    return bottom_data[e];
+#endif
+}
+
+void store_elem4(uint e, vec4 v)
+{
+#if NCNN_fp16_storage
+    top_data[e] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+#else
+    top_data[e] = v;
+#endif
+}
+
+vec4 load_weight4(uint c4)
+{
+#if NCNN_fp16_storage
+    return vec4(unpackHalf2x16(weight_data[2u * c4]),
+                unpackHalf2x16(weight_data[2u * c4 + 1u]));
+#else
+    const uint base = 4u * c4;
+    return vec4(uintBitsToFloat(weight_data[base + 0u]),
+                uintBitsToFloat(weight_data[base + 1u]),
+                uintBitsToFloat(weight_data[base + 2u]),
+                uintBitsToFloat(weight_data[base + 3u]));
+#endif
+}
+
+void reduceShared(inout float s, inout float sq)
+{
+    s_sum[gl_LocalInvocationID.x] = s;
+    s_sq[gl_LocalInvocationID.x] = sq;
+    barrier();
+    for (uint stride = 32u; stride >= 1u; stride >>= 1)
+    {
+        if (gl_LocalInvocationID.x < stride)
+        {
+            s_sum[gl_LocalInvocationID.x] += s_sum[gl_LocalInvocationID.x + stride];
+            s_sq[gl_LocalInvocationID.x] += s_sq[gl_LocalInvocationID.x + stride];
+        }
+        barrier();
+    }
+}
+
+void main()
+{
+    const uint gx  = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+    const uint g   = gl_GlobalInvocationID.z;
+
+    if (p.mode == 0u)
+    {
+        float s = 0.0;
+        float sq = 0.0;
+        for (uint q = 0u; q < p.channels_g; q++)
+        {
+            const uint row_begin = (g * p.channels_g + q) * p.cstep + row * p.w;
+            const uint row_end = row_begin + p.w;
+            for (uint e = row_begin + gx; e < row_end; e += 64u)
+            {
+                const vec4 v = load_elem4(e);
+                s += v.x + v.y + v.z + v.w;
+                sq += dot(v, v);
+            }
+        }
+        reduceShared(s, sq);
+        if (gx == 0u)
+        {
+            if (p.h == 1u)
+            {
+                const float mean = s_sum[0] * p.inv_count;
+                const float var = max(s_sq[0] * p.inv_count - mean * mean, 0.0);
+                stats_data[p.group_stats_off + g * 2u + 0u] = mean;
+                stats_data[p.group_stats_off + g * 2u + 1u] = inversesqrt(var + p.eps);
+            }
+            else
+            {
+                stats_data[(g * p.h + row) * 2u + 0u] = s_sum[0];
+                stats_data[(g * p.h + row) * 2u + 1u] = s_sq[0];
+            }
+        }
+        return;
+    }
+
+    if (p.mode == 1u)
+    {
+        float s = 0.0;
+        float sq = 0.0;
+        for (uint r = gx; r < p.h; r += 64u)
+        {
+            s  += stats_data[(g * p.h + r) * 2u + 0u];
+            sq += stats_data[(g * p.h + r) * 2u + 1u];
+        }
+        reduceShared(s, sq);
+        if (gx == 0u)
+        {
+            const float mean = s_sum[0] * p.inv_count;
+            const float var = max(s_sq[0] * p.inv_count - mean * mean, 0.0);
+            stats_data[p.group_stats_off + g * 2u + 0u] = mean;
+            stats_data[p.group_stats_off + g * 2u + 1u] = inversesqrt(var + p.eps);
+        }
+        return;
+    }
+
+    const float mean = stats_data[p.group_stats_off + g * 2u + 0u];
+    const float rstd = stats_data[p.group_stats_off + g * 2u + 1u];
+
+    for (uint q = 0u; q < p.channels_g; q++)
+    {
+        const uint c4 = g * p.channels_g + q;
+        const vec4 gamma4 = p.affine != 0u ? load_weight4(c4) : vec4(1.0);
+        const vec4 beta4 = p.affine != 0u ? load_weight4(p.channels + c4) : vec4(0.0);
+        const vec4 scale4 = gamma4 * rstd;
+        const uint row_begin = c4 * p.cstep + row * p.w;
+        const uint row_end = row_begin + p.w;
+        for (uint e = row_begin + gx; e < row_end; e += 64u)
+        {
+            store_elem4(e, (load_elem4(e) - mean) * scale4 + beta4);
         }
     }
 }
@@ -798,6 +1090,7 @@ enum class CustomShader : uint32_t {
     NormalizeByWeight = 10,
     NormalizeQuantizeByWeight = 11,
     GroupNorm = 12,
+    GroupNormPack4 = 13,
 };
 
 // Diagnostic micro-kernels (scalar float16_t SSBO bisect).
@@ -821,6 +1114,7 @@ inline constexpr CustomShaderSrc kCustomShaders[] = {
     {CustomShader::NormalizeQuantizeByWeight, "normalize_quantize_by_weight",
      kNormalizeQuantizeByWeightComp},
     {CustomShader::GroupNorm, "group_norm", kGroupNormComp},
+    {CustomShader::GroupNormPack4, "group_norm_pack4", kGroupNormPack4Comp},
 };
 
 #endif // NCNN_VULKAN

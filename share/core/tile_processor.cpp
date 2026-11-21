@@ -94,6 +94,102 @@ struct CompletedBatch {
     std::vector<std::vector<float>> output_buffers;
 };
 
+void blend_tile_rows_impl(
+    const float* tile_data, float* output_data, float* weight_data,
+    int output_width, int output_height, int channels,
+    const TileRegion& region, int scale_factor, int overlap,
+    int dst_row0, int dst_rows,
+    std::vector<float>& x_weight, std::vector<float>& y_weight)
+{
+    const auto sf_u = static_cast<uint32_t>(scale_factor);
+    const auto out_w_u = static_cast<size_t>(output_width);
+    const auto ch_u = static_cast<size_t>(channels);
+    uint32_t out_x = region.x * sf_u;
+    uint32_t out_y = region.y * sf_u;
+    uint32_t out_w = region.width * sf_u;
+    uint32_t out_h = region.height * sf_u;
+    int scaled_overlap = overlap * scale_factor;
+    const bool has_left_neighbor = out_x > 0;
+    const bool has_top_neighbor = out_y > 0;
+    const bool has_right_neighbor = (out_x + out_w) < static_cast<uint32_t>(output_width);
+    const bool has_bottom_neighbor = (out_y + out_h) < static_cast<uint32_t>(output_height);
+
+    // Clip the tile's rows to the destination window.
+    uint32_t y_begin = 0;
+    uint32_t y_end = out_h;
+    if (dst_row0 > 0 || dst_rows < output_height) {
+        const int64_t first = std::max<int64_t>(0, static_cast<int64_t>(dst_row0) - static_cast<int64_t>(out_y));
+        const int64_t last = std::min<int64_t>(static_cast<int64_t>(out_h),
+                                               static_cast<int64_t>(dst_row0 + dst_rows) - static_cast<int64_t>(out_y));
+        if (first >= last) {
+            return;
+        }
+        y_begin = static_cast<uint32_t>(first);
+        y_end = static_cast<uint32_t>(last);
+    }
+
+    const auto dst_row0_i64 = static_cast<int64_t>(dst_row0);
+    if (scaled_overlap <= 0) {
+        for (uint32_t y = y_begin; y < y_end; ++y) {
+            const auto rel_y = static_cast<size_t>(static_cast<int64_t>(out_y + y) - dst_row0_i64);
+            for (uint32_t x = 0; x < out_w; ++x) {
+                const size_t dst_pixel = rel_y * out_w_u + out_x + x;
+                const size_t src_idx = (static_cast<size_t>(y) * out_w + x) * ch_u;
+                const size_t dst_idx = dst_pixel * ch_u;
+                for (size_t c = 0; c < ch_u; ++c) {
+                    output_data[dst_idx + c] += tile_data[src_idx + c];
+                }
+                weight_data[dst_pixel] += 1.0f;
+            }
+        }
+        return;
+    }
+
+    x_weight.resize(out_w);
+    y_weight.resize(out_h);
+    const uint32_t overlap_x = std::min<uint32_t>(static_cast<uint32_t>(std::max(0, scaled_overlap)), out_w);
+    const uint32_t overlap_y = std::min<uint32_t>(static_cast<uint32_t>(std::max(0, scaled_overlap)), out_h);
+    for (uint32_t x = 0; x < out_w; ++x) {
+        float w = 1.0f;
+        if (overlap_x > 0) {
+            if (has_left_neighbor && x < overlap_x) {
+                w = static_cast<float>(x + 1) / static_cast<float>(overlap_x);
+            } else if (has_right_neighbor && x >= out_w - overlap_x) {
+                w = static_cast<float>(out_w - x) / static_cast<float>(overlap_x);
+            }
+        }
+        x_weight[x] = w * w;
+    }
+    for (uint32_t y = 0; y < out_h; ++y) {
+        float w = 1.0f;
+        if (overlap_y > 0) {
+            if (has_top_neighbor && y < overlap_y) {
+                w = static_cast<float>(y + 1) / static_cast<float>(overlap_y);
+            } else if (has_bottom_neighbor && y >= out_h - overlap_y) {
+                w = static_cast<float>(out_h - y) / static_cast<float>(overlap_y);
+            }
+        }
+        y_weight[y] = w * w;
+    }
+
+    for (uint32_t y = y_begin; y < y_end; ++y) {
+        const float yw = y_weight[y];
+        const auto rel_y = static_cast<size_t>(static_cast<int64_t>(out_y + y) - dst_row0_i64);
+        for (uint32_t x = 0; x < out_w; ++x) {
+            float weight = x_weight[x] * yw;
+
+            const size_t dst_pixel = rel_y * out_w_u + out_x + x;
+            const size_t dst_idx = dst_pixel * ch_u;
+            const size_t src_idx = (static_cast<size_t>(y) * out_w + x) * ch_u;
+
+            for (size_t c = 0; c < ch_u; ++c) {
+                output_data[dst_idx + c] += tile_data[src_idx + c] * weight;
+            }
+            weight_data[dst_pixel] += weight;
+        }
+    }
+}
+
 // Driver for the host-side tiled pipeline. ExtractFn extracts one tile as
 // floats:
 //   std::vector<float>(int image_width, int model_channels, const TileRegion&).
@@ -116,8 +212,8 @@ template <bool UseLoadThread, typename ExtractFn, typename FinalizeFn>
 auto run_tiled_cpu_pipeline(
     TileProcessor& processor,
     Engine& engine,
-    const std::vector<TileRegion>& regions,
-    const TileConfig& config,
+    const std::vector<TileRegion>& initial_regions,
+    const TileConfig& initial_config,
     int input_width,
     int input_height,
     int model_channels,
@@ -135,327 +231,339 @@ auto run_tiled_cpu_pipeline(
     const int output_width = input_width * scale_factor;
     const int output_height = input_height * scale_factor;
 
-    // Row-band merging: instead of holding a full-output float accumulator and
-    // weight map for the whole run (the dominant allocation on large 4x jobs),
-    // output rows are grouped into bands of `band_rows` rows and each tile is
-    // blended into the 1..2 bands its output rect intersects. Tiles are laid
-    // out row-major and handed to the blend stage strictly in layout order
-    // (FIFO batches of consecutive regions), so once a tile is blended, every
-    // region intersecting a band whose "last intersecting region" index is ≤
-    // that tile's index has been blended — the band is final and can be
-    // normalized, written out, and its buffers reused. The live working set is
-    // O(band rows × output width × (channels+1) floats) instead of the whole
-    // image, while the accumulate/divide/round sequence per pixel is unchanged
-    // (same tile order, same weights, same math).
-    // Band height, band count, the per-band "last intersecting region" map and
-    // the ring size come from band_geometry.hpp, the implementation the GPU
-    // pipelines use too — so the ring invariant is unit-tested on the host.
-    const auto band_geo = band_geometry::compute(regions, scale_factor, config, output_height);
-    const int band_rows = band_geo.band_rows;
-    const int band_count = band_geo.band_count;
-    // Bands complete in order and a region spans at most max_band_span
-    // consecutive bands, so a ring of max_band_span + 1 slots always has a
-    // free (flushed) slot for the next band (proof in band_geometry.hpp).
-    const std::vector<int>& band_last_region = band_geo.last_region;
-    const size_t band_ring_slots = band_geo.ring_slots;
-    struct BandSlot {
-        int band = -1;  // band index held, -1 = free (flushed or never used)
-        std::vector<float> acc;
-        std::vector<float> weight;
-    };
-    std::vector<BandSlot> band_slots(band_ring_slots);
-    for (auto& slot : band_slots) {
-        slot.acc.assign(
-            static_cast<size_t>(band_rows) * static_cast<size_t>(output_width) *
-                static_cast<size_t>(model_channels),
-            0.0f);
-        slot.weight.assign(
-            static_cast<size_t>(band_rows) * static_cast<size_t>(output_width),
-            0.0f);
-    }
-    int next_band_to_flush = 0;
+    TileConfig active_config = initial_config;
+    active_config.tile_size = std::max(1, active_config.tile_size);
+    active_config.overlap =
+        std::clamp(active_config.overlap, 0, active_config.tile_size - 1);
+    active_config.batch_size = std::max(1, active_config.batch_size);
+    std::vector<TileRegion> active_regions = initial_regions;
+    bool allow_vulkan_batch_bump = true;
 
-    // Host RAM preflight: band working set + the final output buffer the
-    // finalize step writes into — refuse with a clean error instead of
-    // std::bad_alloc mid-run.
-    {
-        const auto [total_mb, avail_mb] = engine.get_memory_info();
-        if (avail_mb > 0) {
-            const size_t host_need =
-                band_ring_slots * static_cast<size_t>(band_rows) * static_cast<size_t>(output_width) *
-                    (static_cast<size_t>(model_channels) + 1) * sizeof(float) +
-                static_cast<size_t>(output_width) * static_cast<size_t>(output_height) *
-                    static_cast<size_t>(model_channels) * static_cast<size_t>(output_bytes_per_value);
-            if (host_need > avail_mb * 1024 * 1024) {
-                return std::unexpected(TileProcessorError{
-                    kErrOutOfMemory,
-                    std::format("out of host memory: need ~{}MB, available {}MB",
-                                host_need / (1024 * 1024), avail_mb)});
-            }
+    while (true) {
+        // Row-band merging: instead of holding a full-output float accumulator and
+        // weight map for the whole run (the dominant allocation on large 4x jobs),
+        // output rows are grouped into bands of `band_rows` rows and each tile is
+        // blended into the 1..2 bands its output rect intersects. Tiles are laid
+        // out row-major and handed to the blend stage strictly in layout order
+        // (FIFO batches of consecutive regions), so once a tile is blended, every
+        // region intersecting a band whose "last intersecting region" index is ≤
+        // that tile's index has been blended — the band is final and can be
+        // normalized, written out, and its buffers reused. The live working set is
+        // O(band rows × output width × (channels+1) floats) instead of the whole
+        // image, while the accumulate/divide/round sequence per pixel is unchanged
+        // (same tile order, same weights, same math).
+        // Band height, band count, the per-band "last intersecting region" map and
+        // the ring size come from band_geometry.hpp, the implementation the GPU
+        // pipelines use too — so the ring invariant is unit-tested on the host.
+        const auto band_geo =
+            band_geometry::compute(active_regions, scale_factor, active_config, output_height);
+        const int band_rows = band_geo.band_rows;
+        const int band_count = band_geo.band_count;
+        // Bands complete in order and a region spans at most max_band_span
+        // consecutive bands, so a ring of max_band_span + 1 slots always has a
+        // free (flushed) slot for the next band (proof in band_geometry.hpp).
+        const std::vector<int>& band_last_region = band_geo.last_region;
+        const size_t band_ring_slots = band_geo.ring_slots;
+        struct BandSlot {
+            int band = -1;  // band index held, -1 = free (flushed or never used)
+            std::vector<float> acc;
+            std::vector<float> weight;
+        };
+        std::vector<BandSlot> band_slots(band_ring_slots);
+        for (auto& slot : band_slots) {
+            slot.acc.assign(
+                static_cast<size_t>(band_rows) * static_cast<size_t>(output_width) *
+                    static_cast<size_t>(model_channels),
+                0.0f);
+            slot.weight.assign(
+                static_cast<size_t>(band_rows) * static_cast<size_t>(output_width),
+                0.0f);
         }
-    }
+        int next_band_to_flush = 0;
 
-    ProcessingProgress progress;
-    progress.total_tiles = static_cast<int>(regions.size());
-    progress.completed_tiles = 0;
-
-    int effective_batch_size = std::max(1, config.batch_size);
-    if (effective_batch_size == 1 && engine.current_device() == DeviceType::GPU_VULKAN) {
-        // A small implicit batch helps keep GPU busy when callers keep the default batch_size.
-        effective_batch_size = 2;
-    }
-
-    auto build_batch = [&](size_t start_idx) -> std::optional<BatchWork> {
-        if (start_idx >= regions.size() || cancel_flag) {
-            return std::nullopt;
-        }
-
-        BatchWork batch;
-        batch.begin = start_idx;
-        batch.width = regions[start_idx].width;
-        batch.height = regions[start_idx].height;
-        batch.end = start_idx + 1;
-
-        while (batch.end < regions.size() &&
-               batch.end - start_idx < static_cast<size_t>(effective_batch_size) &&
-               regions[batch.end].width == batch.width &&
-               regions[batch.end].height == batch.height) {
-            ++batch.end;
-        }
-
-        size_t batch_count = batch.end - batch.begin;
-        batch.input_buffers.reserve(batch_count);
-        batch.batch_inputs.reserve(batch_count);
-        batch.output_buffers.reserve(batch_count);
-        batch.batch_outputs.reserve(batch_count);
-
-        for (size_t j = batch.begin; j < batch.end; ++j) {
-            batch.input_buffers.push_back(extract_tile_fn(input_width, model_channels, regions[j]));
-            batch.batch_inputs.push_back(batch.input_buffers.back().data());
-
-            int tile_out_w = static_cast<int>(regions[j].width) * scale_factor;
-            int tile_out_h = static_cast<int>(regions[j].height) * scale_factor;
-            batch.output_buffers.emplace_back(
-                static_cast<size_t>(tile_out_w) * static_cast<size_t>(tile_out_h) *
-                static_cast<size_t>(model_channels));
-            batch.batch_outputs.push_back(batch.output_buffers.back().data());
-        }
-
-        return batch;
-    };
-
-    // Proc → blend handoff queue.
-    // condition_variable_any so a stage stop wakes the wait regardless of the
-    // queue predicate. Producer side is bounded (kMaxQueuedBatches) so slow
-    // blending cannot make completed float batches pile up unboundedly.
-    constexpr size_t kMaxQueuedBatches = 2;
-    std::deque<CompletedBatch> completed_queue;
-    std::mutex completed_mutex;
-    std::condition_variable_any completed_cv;
-    bool process_done = false;
-    std::string process_error;
-    std::string blend_error;
-    // Recovery markers from the engine error that set process_error (same
-    // single-writer discipline: the proc stage writes both before
-    // process_done, the main thread reads them after the joins).
-    bool process_transient_gpu = false;
-    bool process_submit_stalled = false;
-
-    // --- Blend stage (blend/save thread) ---
-    // Structured std::jthread stage: if the main thread throws between spawn
-    // and the explicit join below, ~jthread() requests stop (waking
-    // condition_variable_any) and joins instead of terminating during unwind.
-    // The lambda catch-and-records so a throwing stage degrades to a reported
-    // error rather than a crash.
-    std::jthread blend_stage([&](std::stop_token stop_tok) {
-        try {
-            while (true) {
-                CompletedBatch completed_batch;
-                {
-                    std::unique_lock<std::mutex> lock(completed_mutex);
-                    completed_cv.wait(lock, stop_tok, [&]() {
-                        return !completed_queue.empty() || process_done;
-                    });
-                    if (completed_queue.empty()) {
-                        // Queue drained and producer done, or stop requested
-                        // (cancel / exceptional shutdown): either way, exit.
-                        break;
-                    }
-                    completed_batch = std::move(completed_queue.front());
-                    completed_queue.pop_front();
-                }
-                // Hand the slot freed by the pop back to a producer waiting on
-                // the queue bound.
-                completed_cv.notify_one();
-
-                for (size_t idx = 0; idx < completed_batch.output_buffers.size(); ++idx) {
-                    const size_t region_idx = completed_batch.begin + idx;
-                    const auto& region = regions[region_idx];
-
-                    // Blend the tile into every band its output rect touches.
-                    const int64_t tile_top = static_cast<int64_t>(region.y) * scale_factor;
-                    const int64_t tile_bottom = tile_top + static_cast<int64_t>(region.height) * scale_factor;
-                    const int first_band = static_cast<int>(tile_top / band_rows);
-                    const int last_band = static_cast<int>((tile_bottom - 1) / band_rows);
-                    for (int b = first_band; b <= last_band; ++b) {
-                        BandSlot& slot = band_slots[static_cast<size_t>(b) % band_ring_slots];
-                        if (slot.band != b) {
-                            // The ring invariant: bands complete (flush) in
-                            // order, and each region spans at most
-                            // max_band_span bands, so the slot for a band not
-                            // yet flushed is never claimed by another band.
-                            if (slot.band >= 0) {
-                                throw std::runtime_error(
-                                    "tile band ring underflow: slot reuse before flush");
-                            }
-                            slot.band = b;
-                            std::fill(slot.acc.begin(), slot.acc.end(), 0.0f);
-                            std::fill(slot.weight.begin(), slot.weight.end(), 0.0f);
-                        }
-                        processor.blend_tile_rows(
-                            completed_batch.output_buffers[idx].data(),
-                            slot.acc.data(), slot.weight.data(),
-                            output_width, output_height, model_channels,
-                            region, scale_factor, config.overlap,
-                            /*dst_row0=*/b * band_rows,
-                            /*dst_rows=*/std::min(band_rows, output_height - b * band_rows));
-                    }
-
-                    progress.completed_tiles++;
-                    progress.current_tile_x = region.x;
-                    progress.current_tile_y = region.y;
-                    if (progress_callback) progress_callback(progress);
-
-                    // Every region intersecting a band whose last intersecting
-                    // region index is ≤ the just-blended index has now been
-                    // blended (regions blend strictly in layout order), so
-                    // those bands are final: normalize them into the caller's
-                    // output and recycle their slots.
-                    while (next_band_to_flush < band_count &&
-                           band_geometry::is_final(band_last_region, next_band_to_flush,
-                                                   static_cast<int>(region_idx))) {
-                        const int b = next_band_to_flush++;
-                        BandSlot& slot = band_slots[band_geometry::slot_index(b, band_ring_slots)];
-                        if (slot.band != b) {
-                            throw std::runtime_error("tile band flushed before its last region");
-                        }
-                        const int row0 = b * band_rows;
-                        finalize_fn(slot.acc.data(), slot.weight.data(), row0,
-                                    std::min(band_rows, output_height - row0));
-                        slot.band = -1;
-                    }
+        // Host RAM preflight: band working set + the final output buffer the
+        // finalize step writes into — refuse with a clean error instead of
+        // std::bad_alloc mid-run.
+        {
+            const auto [total_mb, avail_mb] = engine.get_memory_info();
+            if (avail_mb > 0) {
+                const size_t host_need =
+                    band_ring_slots * static_cast<size_t>(band_rows) *
+                        static_cast<size_t>(output_width) *
+                        (static_cast<size_t>(model_channels) + 1) * sizeof(float) +
+                    static_cast<size_t>(output_width) * static_cast<size_t>(output_height) *
+                        static_cast<size_t>(model_channels) *
+                        static_cast<size_t>(output_bytes_per_value);
+                if (host_need > avail_mb * 1024 * 1024) {
+                    return std::unexpected(TileProcessorError{
+                        kErrOutOfMemory,
+                        std::format("out of host memory: need ~{}MB, available {}MB",
+                                    host_need / (1024 * 1024), avail_mb)});
                 }
             }
-        } catch (const std::exception& e) {
-            {
-                std::lock_guard<std::mutex> lock(completed_mutex);
-                blend_error = e.what();
-            }
-            // The producer waits on completed_queue capacity with blend_error
-            // in its predicate; without this notify a full queue would block
-            // it forever after the blend stage died.
-            completed_cv.notify_all();
-        } catch (...) {
-            {
-                std::lock_guard<std::mutex> lock(completed_mutex);
-                blend_error = "unknown exception in blend thread";
-            }
-            completed_cv.notify_all();
         }
-    });
 
-    if constexpr (UseLoadThread) {
-        // --- Three-stage pipeline: Load | Proc | Save ---
-        // Load thread extracts tiles, Proc (main thread) processes via engine,
-        // blend thread blends. Bounded queues connect stages to keep all
-        // hardware busy.
+        ProcessingProgress progress;
+        progress.total_tiles = static_cast<int>(active_regions.size());
+        progress.completed_tiles = 0;
 
-        // Bounded queue for Load → Proc pipeline (capacity 2: one processing, one ready)
-        constexpr size_t kReadyQueueCapacity = 2;
-        std::deque<std::optional<BatchWork>> ready_queue;
-        std::mutex ready_mutex;
-        std::condition_variable_any ready_cv;
-        bool load_done = false;
+        int init_batch_size = std::max(1, active_config.batch_size);
+        if (allow_vulkan_batch_bump && init_batch_size == 1 &&
+            engine.current_device() == DeviceType::GPU_VULKAN) {
+            // A small implicit batch helps keep GPU busy when callers keep the default batch_size.
+            init_batch_size = 2;
+        }
+        // Atomic because the loader / one-ahead prefetch thread reads it while
+        // the proc thread may downgrade batching to 1 on OOM.
+        std::atomic<int> effective_batch_size{init_batch_size};
+
+        auto build_batch = [&](size_t start_idx) -> std::optional<BatchWork> {
+            if (start_idx >= active_regions.size() || cancel_flag) {
+                return std::nullopt;
+            }
+
+            const size_t batch_limit = static_cast<size_t>(
+                std::max(1, effective_batch_size.load(std::memory_order_relaxed)));
+            BatchWork batch;
+            batch.begin = start_idx;
+            batch.width = active_regions[start_idx].width;
+            batch.height = active_regions[start_idx].height;
+            batch.end = start_idx + 1;
+
+            while (batch.end < active_regions.size() &&
+                   batch.end - start_idx < batch_limit &&
+                   active_regions[batch.end].width == batch.width &&
+                   active_regions[batch.end].height == batch.height) {
+                ++batch.end;
+            }
+
+            size_t batch_count = batch.end - batch.begin;
+            batch.input_buffers.reserve(batch_count);
+            batch.batch_inputs.reserve(batch_count);
+            batch.output_buffers.reserve(batch_count);
+            batch.batch_outputs.reserve(batch_count);
+
+            for (size_t j = batch.begin; j < batch.end; ++j) {
+                batch.input_buffers.push_back(
+                    extract_tile_fn(input_width, model_channels, active_regions[j]));
+                batch.batch_inputs.push_back(batch.input_buffers.back().data());
+
+                int tile_out_w = static_cast<int>(active_regions[j].width) * scale_factor;
+                int tile_out_h = static_cast<int>(active_regions[j].height) * scale_factor;
+                batch.output_buffers.emplace_back(
+                    static_cast<size_t>(tile_out_w) * static_cast<size_t>(tile_out_h) *
+                    static_cast<size_t>(model_channels));
+                batch.batch_outputs.push_back(batch.output_buffers.back().data());
+            }
+
+            return batch;
+        };
+
+        // Proc → blend handoff queue.
+        // condition_variable_any so a stage stop wakes the wait regardless of the
+        // queue predicate. Producer side is bounded (kMaxQueuedBatches) so slow
+        // blending cannot make completed float batches pile up unboundedly.
+        constexpr size_t kMaxQueuedBatches = 2;
+        std::deque<CompletedBatch> completed_queue;
+        std::mutex completed_mutex;
+        std::condition_variable_any completed_cv;
+        bool process_done = false;
         std::string load_error;
+        std::string process_error;
+        std::string blend_error;
+        // Recovery markers from the engine error that set process_error (same
+        // single-writer discipline: the proc stage writes them before
+        // process_done, the main thread reads them after the joins).
+        bool process_transient_gpu = false;
+        bool process_submit_stalled = false;
+        bool oom_at_batch1 = false;
 
-        // --- Stage 1: Load thread (tile extraction) ---
-        // Stop-token-aware wait: an exception on the main thread no longer
-        // strands this thread during unwind (~jthread() requests stop and
-        // joins, and condition_variable_any wakes the bounded-queue wait).
-        std::jthread load_stage([&](std::stop_token stop_tok) {
-            size_t next_idx = 0;
+        // --- Blend stage (blend/save thread) ---
+        // Structured std::jthread stage: if the main thread throws between spawn
+        // and the explicit join below, ~jthread() requests stop (waking
+        // condition_variable_any) and joins instead of terminating during unwind.
+        // The lambda catch-and-records so a throwing stage degrades to a reported
+        // error rather than a crash.
+        std::jthread blend_stage([&](std::stop_token stop_tok) {
             try {
-                while (!cancel_flag && !stop_tok.stop_requested()) {
-                    auto batch = build_batch(next_idx);
-                    if (!batch.has_value()) {
-                        break;
-                    }
-                    next_idx = batch->end;
-
+                std::vector<float> x_weight_scratch;
+                std::vector<float> y_weight_scratch;
+                while (true) {
+                    CompletedBatch completed_batch;
                     {
-                        std::unique_lock<std::mutex> lock(ready_mutex);
-                        ready_cv.wait(lock, stop_tok, [&]() {
-                            return ready_queue.size() < kReadyQueueCapacity || cancel_flag;
+                        std::unique_lock<std::mutex> lock(completed_mutex);
+                        completed_cv.wait(lock, stop_tok, [&]() {
+                            return !completed_queue.empty() || process_done;
                         });
-                        if (cancel_flag || stop_tok.stop_requested()) break;
-                        ready_queue.emplace_back(std::move(batch));
+                        if (completed_queue.empty()) {
+                            // Queue drained and producer done, or stop requested
+                            // (cancel / exceptional shutdown): either way, exit.
+                            break;
+                        }
+                        completed_batch = std::move(completed_queue.front());
+                        completed_queue.pop_front();
                     }
-                    ready_cv.notify_one();
+                    // Hand the slot freed by the pop back to a producer waiting on
+                    // the queue bound.
+                    completed_cv.notify_one();
+
+                    for (size_t idx = 0; idx < completed_batch.output_buffers.size(); ++idx) {
+                        const size_t region_idx = completed_batch.begin + idx;
+                        const auto& region = active_regions[region_idx];
+
+                        // Blend the tile into every band its output rect touches.
+                        const int64_t tile_top = static_cast<int64_t>(region.y) * scale_factor;
+                        const int64_t tile_bottom =
+                            tile_top + static_cast<int64_t>(region.height) * scale_factor;
+                        const int first_band = static_cast<int>(tile_top / band_rows);
+                        const int last_band = static_cast<int>((tile_bottom - 1) / band_rows);
+                        for (int b = first_band; b <= last_band; ++b) {
+                            BandSlot& slot = band_slots[static_cast<size_t>(b) % band_ring_slots];
+                            if (slot.band != b) {
+                                // The ring invariant: bands complete (flush) in
+                                // order, and each region spans at most
+                                // max_band_span bands, so the slot for a band not
+                                // yet flushed is never claimed by another band.
+                                if (slot.band >= 0) {
+                                    throw std::runtime_error(
+                                        "tile band ring underflow: slot reuse before flush");
+                                }
+                                slot.band = b;
+                                std::fill(slot.acc.begin(), slot.acc.end(), 0.0f);
+                                std::fill(slot.weight.begin(), slot.weight.end(), 0.0f);
+                            }
+                            blend_tile_rows_impl(
+                                completed_batch.output_buffers[idx].data(),
+                                slot.acc.data(), slot.weight.data(),
+                                output_width, output_height, model_channels,
+                                region, scale_factor, active_config.overlap,
+                                /*dst_row0=*/b * band_rows,
+                                /*dst_rows=*/std::min(band_rows, output_height - b * band_rows),
+                                x_weight_scratch, y_weight_scratch);
+                        }
+
+                        progress.completed_tiles++;
+                        progress.current_tile_x = region.x;
+                        progress.current_tile_y = region.y;
+                        if (progress_callback) progress_callback(progress);
+
+                        // Every region intersecting a band whose last intersecting
+                        // region index is ≤ the just-blended index has now been
+                        // blended (regions blend strictly in layout order), so
+                        // those bands are final: normalize them into the caller's
+                        // output and recycle their slots.
+                        while (next_band_to_flush < band_count &&
+                               band_geometry::is_final(band_last_region, next_band_to_flush,
+                                                       static_cast<int>(region_idx))) {
+                            const int b = next_band_to_flush++;
+                            BandSlot& slot =
+                                band_slots[band_geometry::slot_index(b, band_ring_slots)];
+                            if (slot.band != b) {
+                                throw std::runtime_error(
+                                    "tile band flushed before its last region");
+                            }
+                            const int row0 = b * band_rows;
+                            finalize_fn(slot.acc.data(), slot.weight.data(), row0,
+                                        std::min(band_rows, output_height - row0));
+                            slot.band = -1;
+                        }
+                    }
                 }
             } catch (const std::exception& e) {
-                std::lock_guard<std::mutex> lock(ready_mutex);
-                load_error = e.what();
+                {
+                    std::lock_guard<std::mutex> lock(completed_mutex);
+                    blend_error = e.what();
+                }
+                // The producer waits on completed_queue capacity with blend_error
+                // in its predicate; without this notify a full queue would block
+                // it forever after the blend stage died.
+                completed_cv.notify_all();
             } catch (...) {
-                std::lock_guard<std::mutex> lock(ready_mutex);
-                load_error = "unknown exception in tile-load thread";
+                {
+                    std::lock_guard<std::mutex> lock(completed_mutex);
+                    blend_error = "unknown exception in blend thread";
+                }
+                completed_cv.notify_all();
             }
-            {
-                std::lock_guard<std::mutex> lock(ready_mutex);
-                load_done = true;
-            }
-            ready_cv.notify_one();
         });
 
-        // --- Stage 2: Proc (main thread) - process batches through engine ---
-        while (!cancel_flag) {
-            std::optional<BatchWork> current_batch;
-            {
-                std::unique_lock<std::mutex> lock(ready_mutex);
-                ready_cv.wait(lock, [&]() {
-                    return !ready_queue.empty() || load_done || cancel_flag;
-                });
-                if (cancel_flag || (ready_queue.empty() && load_done)) {
-                    break;
+        auto record_engine_failure = [&](const EngineError& err, bool is_single_tile_oom) {
+            process_error = "Batch processing failed: " + err.message;
+            process_transient_gpu = err.transient_gpu;
+            process_submit_stalled = err.submit_stalled;
+            oom_at_batch1 = is_single_tile_oom;
+        };
+
+        auto run_single_tiles = [&](BatchWork& batch) -> bool {
+            for (size_t i = 0; i < batch.batch_inputs.size(); ++i) {
+                if (cancel_flag) {
+                    return false;
                 }
-                if (!ready_queue.empty()) {
-                    current_batch = std::move(ready_queue.front());
-                    ready_queue.pop_front();
+                std::vector<const float*> single_in{batch.batch_inputs[i]};
+                std::vector<float*> single_out{batch.batch_outputs[i]};
+                auto single_result = engine.process_batch(
+                    single_in,
+                    single_out,
+                    static_cast<int>(batch.width),
+                    static_cast<int>(batch.height),
+                    model_channels,
+                    cancel_flag
+                );
+                if (!single_result.has_value()) {
+                    const EngineError& err = single_result.error();
+                    const bool retryable_oom = is_oom_error(err) && !err.submit_stalled;
+                    record_engine_failure(err, retryable_oom);
+                    return false;
                 }
             }
-            ready_cv.notify_one();  // Signal load thread to fill the queue
+            return true;
+        };
 
-            if (!current_batch.has_value()) {
-                break;
-            }
-
-            auto result = engine.process_batch(
-                current_batch->batch_inputs,
-                current_batch->batch_outputs,
-                static_cast<int>(current_batch->width),
-                static_cast<int>(current_batch->height),
-                model_channels,
-                cancel_flag
-            );
-            if (!result.has_value()) {
-                process_error = "Batch processing failed: " + result.error().message;
-                process_transient_gpu = result.error().transient_gpu;
-                process_submit_stalled = result.error().submit_stalled;
-                break;
+        // Shared batch processing + bounded handoff to blend_stage for both
+        // scheduling modes (UseLoadThread and !UseLoadThread). Returns false
+        // when the proc loop should break (error, cancel, or blend stopped).
+        auto process_batch_step = [&](BatchWork& batch) -> bool {
+            const int cur_batch_limit = effective_batch_size.load(std::memory_order_relaxed);
+            if (cur_batch_limit == 1 && batch.batch_inputs.size() > 1) {
+                // Already downgraded to batch_size=1 on an earlier batch; split
+                // this prefetched multi-tile batch without incurring another OOM.
+                if (!run_single_tiles(batch)) {
+                    return false;
+                }
+            } else {
+                auto result = engine.process_batch(
+                    batch.batch_inputs,
+                    batch.batch_outputs,
+                    static_cast<int>(batch.width),
+                    static_cast<int>(batch.height),
+                    model_channels,
+                    cancel_flag
+                );
+                if (!result.has_value()) {
+                    const EngineError& err = result.error();
+                    if (is_oom_error(err) && !err.submit_stalled) {
+                        effective_batch_size.store(1, std::memory_order_relaxed);
+                        if (batch.batch_inputs.size() > 1) {
+                            LOG_WARNING("TileProcessor",
+                                "Tile batch of {} out of memory, retrying individually with batch_size=1",
+                                batch.batch_inputs.size());
+                            if (!run_single_tiles(batch)) {
+                                return false;
+                            }
+                        } else {
+                            record_engine_failure(err, /*is_single_tile_oom=*/true);
+                            return false;
+                        }
+                    } else {
+                        record_engine_failure(err, /*is_single_tile_oom=*/false);
+                        return false;
+                    }
+                }
             }
 
             CompletedBatch completed_batch;
-            completed_batch.begin = current_batch->begin;
-            completed_batch.output_buffers = std::move(current_batch->output_buffers);
+            completed_batch.begin = batch.begin;
+            completed_batch.output_buffers = std::move(batch.output_buffers);
             // Bounded handoff: wait while ≥ 2 batches are queued. Blending is
             // slower than inference per batch, and an unbounded queue here let
             // completed float batches pile up without limit on cancel-free
@@ -473,142 +581,211 @@ auto run_tiled_cpu_pipeline(
                 if (!can_push) {
                     // Blend stage stopped or the run is being cancelled: drop
                     // the batch, the shutdown below reports the cause.
-                    lock.unlock();
-                    break;
+                    return false;
                 }
                 completed_queue.emplace_back(std::move(completed_batch));
             }
             completed_cv.notify_one();
-        }
-
-        // Shutdown pipeline: wake load_stage first if it is sleeping on a
-        // full ready_queue (e.g. cancelled mid-run before draining).
-        {
-            std::lock_guard<std::mutex> lock(completed_mutex);
-            process_done = true;
-        }
-        completed_cv.notify_all();
-        load_stage.request_stop();
-        load_stage.join();
-        {
-            std::lock_guard<std::mutex> lock(ready_mutex);
-            if (!load_error.empty() && process_error.empty()) {
-                process_error = "Tile loading failed: " + load_error;
-            }
-        }
-    } else {
-        // --- Two-stage pipeline: one-ahead batch prefetch | blend ---
-        struct BatchPrefetch {
-            std::optional<BatchWork> result;
-            std::exception_ptr exc;
-            std::jthread thread;
+            return true;
         };
 
-        auto current_batch = build_batch(0);
-        while (current_batch.has_value() && !cancel_flag) {
-            BatchPrefetch next_batch;
-            if (current_batch->end < regions.size()) {
-                size_t next_start = current_batch->end;
-                next_batch.thread = std::jthread([&, next_start]() {
-                    try {
-                        next_batch.result = build_batch(next_start);
-                    } catch (...) {
-                        next_batch.exc = std::current_exception();
+        if constexpr (UseLoadThread) {
+            // --- Three-stage pipeline: Load | Proc | Save ---
+            // Load thread extracts tiles, Proc (main thread) processes via engine,
+            // blend thread blends. Bounded queues connect stages to keep all
+            // hardware busy.
+
+            // Bounded queue for Load → Proc pipeline (capacity 2: one processing, one ready)
+            constexpr size_t kReadyQueueCapacity = 2;
+            std::deque<std::optional<BatchWork>> ready_queue;
+            std::mutex ready_mutex;
+            std::condition_variable_any ready_cv;
+            bool load_done = false;
+
+            // --- Stage 1: Load thread (tile extraction) ---
+            // Stop-token-aware wait: an exception on the main thread no longer
+            // strands this thread during unwind (~jthread() requests stop and
+            // joins, and condition_variable_any wakes the bounded-queue wait).
+            std::jthread load_stage([&](std::stop_token stop_tok) {
+                size_t next_idx = 0;
+                try {
+                    while (!cancel_flag && !stop_tok.stop_requested()) {
+                        auto batch = build_batch(next_idx);
+                        if (!batch.has_value()) {
+                            break;
+                        }
+                        next_idx = batch->end;
+
+                        {
+                            std::unique_lock<std::mutex> lock(ready_mutex);
+                            ready_cv.wait(lock, stop_tok, [&]() {
+                                return ready_queue.size() < kReadyQueueCapacity || cancel_flag;
+                            });
+                            if (cancel_flag || stop_tok.stop_requested()) break;
+                            ready_queue.emplace_back(std::move(batch));
+                        }
+                        ready_cv.notify_one();
                     }
-                });
-            }
+                } catch (const std::exception& e) {
+                    std::lock_guard<std::mutex> lock(ready_mutex);
+                    load_error = e.what();
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(ready_mutex);
+                    load_error = "unknown exception in tile-load thread";
+                }
+                {
+                    std::lock_guard<std::mutex> lock(ready_mutex);
+                    load_done = true;
+                }
+                ready_cv.notify_one();
+            });
 
-            auto result = engine.process_batch(
-                current_batch->batch_inputs,
-                current_batch->batch_outputs,
-                static_cast<int>(current_batch->width),
-                static_cast<int>(current_batch->height),
-                model_channels,
-                cancel_flag
-            );
-            if (!result.has_value()) {
-                process_error = "Batch processing failed: " + result.error().message;
-                process_transient_gpu = result.error().transient_gpu;
-                process_submit_stalled = result.error().submit_stalled;
-                break;
-            }
+            // --- Stage 2: Proc (main thread) - process batches through engine ---
+            while (!cancel_flag) {
+                std::optional<BatchWork> current_batch;
+                {
+                    std::unique_lock<std::mutex> lock(ready_mutex);
+                    ready_cv.wait(lock, [&]() {
+                        return !ready_queue.empty() || load_done || cancel_flag;
+                    });
+                    if (cancel_flag || (ready_queue.empty() && load_done)) {
+                        break;
+                    }
+                    if (!ready_queue.empty()) {
+                        current_batch = std::move(ready_queue.front());
+                        ready_queue.pop_front();
+                    }
+                }
+                ready_cv.notify_one();  // Signal load thread to fill the queue
 
-            CompletedBatch completed_batch;
-            completed_batch.begin = current_batch->begin;
-            completed_batch.output_buffers = std::move(current_batch->output_buffers);
-            // Same bounded handoff as the three-stage path: blend drains and
-            // notifies, the producer never queues more than
-            // kMaxQueuedBatches completed float batches.
-            {
-                std::unique_lock<std::mutex> lock(completed_mutex);
-                completed_cv.wait(lock, [&]() {
-                    return completed_queue.size() < kMaxQueuedBatches ||
-                           blend_stage.get_stop_token().stop_requested() || cancel_flag ||
-                           !blend_error.empty();
-                });
-                const bool can_push = completed_queue.size() < kMaxQueuedBatches &&
-                                      !blend_stage.get_stop_token().stop_requested() &&
-                                      !cancel_flag && blend_error.empty();
-                if (!can_push) {
-                    lock.unlock();
+                if (!current_batch.has_value()) {
                     break;
                 }
-                completed_queue.emplace_back(std::move(completed_batch));
-            }
-            completed_cv.notify_one();
 
-            if (next_batch.thread.joinable()) {
-                next_batch.thread.join();
-                if (next_batch.exc) {
-                    std::rethrow_exception(next_batch.exc);
+                if (!process_batch_step(*current_batch)) {
+                    break;
                 }
-                current_batch = std::move(next_batch.result);
-            } else {
-                current_batch = std::nullopt;
             }
+
+            // Shutdown pipeline: wake load_stage first if it is sleeping on a
+            // full ready_queue (e.g. cancelled mid-run before draining).
+            {
+                std::lock_guard<std::mutex> lock(completed_mutex);
+                process_done = true;
+            }
+            completed_cv.notify_all();
+            load_stage.request_stop();
+            load_stage.join();
+            {
+                std::lock_guard<std::mutex> lock(ready_mutex);
+                if (!load_error.empty() && process_error.empty()) {
+                    process_error = "Tile loading failed: " + load_error;
+                }
+            }
+        } else {
+            // --- Two-stage pipeline: one-ahead batch prefetch | blend ---
+            struct BatchPrefetch {
+                std::optional<BatchWork> result;
+                std::exception_ptr exc;
+                std::jthread thread;
+            };
+
+            auto current_batch = build_batch(0);
+            while (current_batch.has_value() && !cancel_flag) {
+                BatchPrefetch next_batch;
+                if (current_batch->end < active_regions.size()) {
+                    size_t next_start = current_batch->end;
+                    next_batch.thread = std::jthread([&, next_start]() {
+                        try {
+                            next_batch.result = build_batch(next_start);
+                        } catch (...) {
+                            next_batch.exc = std::current_exception();
+                        }
+                    });
+                }
+
+                if (!process_batch_step(*current_batch)) {
+                    break;
+                }
+
+                if (next_batch.thread.joinable()) {
+                    next_batch.thread.join();
+                    if (next_batch.exc) {
+                        std::rethrow_exception(next_batch.exc);
+                    }
+                    current_batch = std::move(next_batch.result);
+                } else {
+                    current_batch = std::nullopt;
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(completed_mutex);
+                process_done = true;
+            }
+            completed_cv.notify_all();
         }
 
+        blend_stage.join();
         {
             std::lock_guard<std::mutex> lock(completed_mutex);
-            process_done = true;
+            if (!blend_error.empty() && process_error.empty()) {
+                process_error = "Blending failed: " + blend_error;
+            }
         }
-        completed_cv.notify_all();
-    }
 
-    blend_stage.join();
-    {
-        std::lock_guard<std::mutex> lock(completed_mutex);
-        if (!blend_error.empty() && process_error.empty()) {
-            process_error = "Blending failed: " + blend_error;
+        // Only restart with smaller tiles if no band has been flushed yet
+        // (`next_band_to_flush == 0`, checked after blend_stage.join() so there is
+        // no race and streaming sinks never receive duplicate rows).
+        const bool can_restart_smaller =
+            oom_at_batch1 &&
+            !cancel_flag &&
+            load_error.empty() &&
+            blend_error.empty() &&
+            next_band_to_flush == 0 &&
+            active_config.tile_size > 32;
+        if (can_restart_smaller) {
+            const int prev_tile = active_config.tile_size;
+            active_config.tile_size = std::max(32, active_config.tile_size / 2);
+            active_config.overlap =
+                std::min(active_config.overlap, active_config.tile_size / 4);
+            active_config.batch_size = 1;
+            allow_vulkan_batch_bump = false;
+            active_regions =
+                processor.compute_tile_layout(input_width, input_height, active_config);
+            LOG_WARNING("TileProcessor",
+                "Tile processing out of memory at tile_size={} (batch_size=1), restarting with tile_size={}, overlap={}",
+                prev_tile, active_config.tile_size, active_config.overlap);
+            continue;
         }
-    }
 
-    if (!process_error.empty()) {
-        return std::unexpected(TileProcessorError{1, process_error,
-                                                  process_transient_gpu,
-                                                  process_submit_stalled});
-    }
+        if (!process_error.empty()) {
+            return std::unexpected(TileProcessorError{1, process_error,
+                                                      process_transient_gpu,
+                                                      process_submit_stalled});
+        }
 
-    if (cancel_flag) {
-        return std::unexpected(TileProcessorError{2, "Processing cancelled"});
-    }
+        if (cancel_flag) {
+            return std::unexpected(TileProcessorError{2, "Processing cancelled"});
+        }
 
-    // Safety net for the degenerate no-tile case (empty layout): the blend
-    // stage never ran its flush loop, so emit the remaining bands (zero-filled
-    // accumulate + caller-side finalize) to keep the full-image finalize
-    // contract. On a normal run every band was already flushed in order.
-    while (next_band_to_flush < band_count) {
-        const int b = next_band_to_flush++;
-        BandSlot& slot = band_slots[band_geometry::slot_index(b, band_ring_slots)];
-        const int row0 = b * band_rows;
-        finalize_fn(slot.acc.data(), slot.weight.data(), row0,
-                    std::min(band_rows, output_height - row0));
-        // Release like the in-loop flush does: the run is over here, but a slot
-        // left marked as held would trip the reuse guard if this tail ever runs
-        // before the stages are joined.
-        slot.band = -1;
+        // Safety net for the degenerate no-tile case (empty layout): the blend
+        // stage never ran its flush loop, so emit the remaining bands (zero-filled
+        // accumulate + caller-side finalize) to keep the full-image finalize
+        // contract. On a normal run every band was already flushed in order.
+        while (next_band_to_flush < band_count) {
+            const int b = next_band_to_flush++;
+            BandSlot& slot = band_slots[band_geometry::slot_index(b, band_ring_slots)];
+            const int row0 = b * band_rows;
+            finalize_fn(slot.acc.data(), slot.weight.data(), row0,
+                        std::min(band_rows, output_height - row0));
+            // Release like the in-loop flush does: the run is over here, but a slot
+            // left marked as held would trip the reuse guard if this tail ever runs
+            // before the stages are joined.
+            slot.band = -1;
+        }
+        return {};
     }
-    return {};
 }
 
 // Bicubic interpolation kernel (Mitchell-Netravali, B=1/3, C=1/3)
@@ -802,6 +979,39 @@ private:
     std::vector<HTap> h_taps_;
 };
 
+// Advance the GPU-tier OOM ladder by one step: drop batch_size to 1 once
+// tile_size <= 64, then halve tile_size down to 32 (clamping overlap <=
+// tile_size / 4). Returns true if the caller should retry with the updated
+// config/regions, or false when the ladder is exhausted and should fall back
+// to host-side blending.
+auto step_gpu_oom_ladder(
+    TileProcessor& processor,
+    int input_width,
+    int input_height,
+    TileConfig& pipeline_config,
+    std::vector<TileRegion>& regions
+) -> bool {
+    if (pipeline_config.tile_size <= 64 && pipeline_config.batch_size > 1) {
+        pipeline_config.batch_size = 1;
+        LOG_WARNING("TileProcessor",
+            "GPU out of memory, retrying tile_size={} with batch_size=1",
+            pipeline_config.tile_size);
+        return true;
+    }
+    if (pipeline_config.tile_size <= 32) {
+        LOG_WARNING("TileProcessor",
+            "GPU out of memory at tile_size={}, falling back to host-side blending (inference device unchanged)",
+            pipeline_config.tile_size);
+        return false;
+    }
+    pipeline_config.tile_size = std::max(32, pipeline_config.tile_size / 2);
+    pipeline_config.overlap = std::min(pipeline_config.overlap, pipeline_config.tile_size / 4);
+    LOG_WARNING("TileProcessor",
+        "GPU out of memory, retrying with tile_size={}", pipeline_config.tile_size);
+    regions = processor.compute_tile_layout(input_width, input_height, pipeline_config);
+    return true;
+}
+
 } // namespace
 
 auto TileProcessor::process_image(const float* input_data, float* output_data,
@@ -857,7 +1067,7 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
             if (result.has_value()) {
                 return {};
             }
-            if (!is_oom_error(result.error())) {
+            if (result.error().submit_stalled || !is_oom_error(result.error())) {
                 // Propagate the recovery markers (gpu_retry.hpp): a
                 // transient-marked failure stays retryable after a stack
                 // rebuild, an unmarked one stays final.
@@ -865,16 +1075,9 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
                     "GPU tile processing failed: " + result.error().message,
                     result.error().transient_gpu, result.error().submit_stalled});
             }
-            if (pipeline_config.tile_size <= 64) {
-                LOG_WARNING("TileProcessor",
-                    "GPU out of memory at tile_size=64, falling back to host-side blending (inference device unchanged)");
+            if (!step_gpu_oom_ladder(*this, input_width, input_height, pipeline_config, regions)) {
                 break;
             }
-            pipeline_config.tile_size = std::max(64, pipeline_config.tile_size / 2);
-            pipeline_config.overlap = std::min(pipeline_config.overlap, pipeline_config.tile_size / 4);
-            LOG_WARNING("TileProcessor",
-                "GPU out of memory, retrying with tile_size={}", pipeline_config.tile_size);
-            regions = compute_tile_layout(input_width, input_height, pipeline_config);
         }
     }
 
@@ -1119,16 +1322,9 @@ auto TileProcessor::process_image_u8(
                         result.error().transient_gpu, result.error().submit_stalled});
                 }
             }
-            if (pipeline_config.tile_size <= 64) {
-                LOG_WARNING("TileProcessor",
-                    "GPU out of memory at tile_size=64, falling back to host-side blending (inference device unchanged)");
+            if (!step_gpu_oom_ladder(*this, input_width, input_height, pipeline_config, regions)) {
                 break;
             }
-            pipeline_config.tile_size = std::max(64, pipeline_config.tile_size / 2);
-            pipeline_config.overlap = std::min(pipeline_config.overlap, pipeline_config.tile_size / 4);
-            LOG_WARNING("TileProcessor",
-                "GPU out of memory, retrying with tile_size={}", pipeline_config.tile_size);
-            regions = compute_tile_layout(input_width, input_height, pipeline_config);
         }
     }
 
@@ -1339,94 +1535,12 @@ auto TileProcessor::blend_tile_rows(const float* tile_data, float* output_data,
                                      int output_width, int output_height, int channels,
                                      const TileRegion& region, int scale_factor,
                                      int overlap, int dst_row0, int dst_rows) -> void {
-    
-    const auto sf_u = static_cast<uint32_t>(scale_factor);
-    const auto out_w_u = static_cast<size_t>(output_width);
-    const auto ch_u = static_cast<size_t>(channels);
-    uint32_t out_x = region.x * sf_u;
-    uint32_t out_y = region.y * sf_u;
-    uint32_t out_w = region.width * sf_u;
-    uint32_t out_h = region.height * sf_u;
-    int scaled_overlap = overlap * scale_factor;
-    const bool has_left_neighbor = out_x > 0;
-    const bool has_top_neighbor = out_y > 0;
-    const bool has_right_neighbor = (out_x + out_w) < static_cast<uint32_t>(output_width);
-    const bool has_bottom_neighbor = (out_y + out_h) < static_cast<uint32_t>(output_height);
-
-    // Clip the tile's rows to the destination window.
-    uint32_t y_begin = 0;
-    uint32_t y_end = out_h;
-    if (dst_row0 > 0 || dst_rows < output_height) {
-        const int64_t first = std::max<int64_t>(0, static_cast<int64_t>(dst_row0) - static_cast<int64_t>(out_y));
-        const int64_t last = std::min<int64_t>(static_cast<int64_t>(out_h),
-                                               static_cast<int64_t>(dst_row0 + dst_rows) - static_cast<int64_t>(out_y));
-        if (first >= last) {
-            return;
-        }
-        y_begin = static_cast<uint32_t>(first);
-        y_end = static_cast<uint32_t>(last);
-    }
-
-    const auto dst_row0_i64 = static_cast<int64_t>(dst_row0);
-    if (scaled_overlap <= 0) {
-        for (uint32_t y = y_begin; y < y_end; ++y) {
-            const auto rel_y = static_cast<size_t>(static_cast<int64_t>(out_y + y) - dst_row0_i64);
-            for (uint32_t x = 0; x < out_w; ++x) {
-                const size_t dst_pixel = rel_y * out_w_u + out_x + x;
-                const size_t src_idx = (static_cast<size_t>(y) * out_w + x) * ch_u;
-                const size_t dst_idx = dst_pixel * ch_u;
-                for (size_t c = 0; c < ch_u; ++c) {
-                    output_data[dst_idx + c] += tile_data[src_idx + c];
-                }
-                weight_data[dst_pixel] += 1.0f;
-            }
-        }
-        return;
-    }
-
-    std::vector<float> x_weight(out_w);
-    std::vector<float> y_weight(out_h);
-    const uint32_t overlap_x = std::min<uint32_t>(static_cast<uint32_t>(std::max(0, scaled_overlap)), out_w);
-    const uint32_t overlap_y = std::min<uint32_t>(static_cast<uint32_t>(std::max(0, scaled_overlap)), out_h);
-    for (uint32_t x = 0; x < out_w; ++x) {
-        float w = 1.0f;
-        if (overlap_x > 0) {
-            if (has_left_neighbor && x < overlap_x) {
-                w = static_cast<float>(x + 1) / static_cast<float>(overlap_x);
-            } else if (has_right_neighbor && x >= out_w - overlap_x) {
-                w = static_cast<float>(out_w - x) / static_cast<float>(overlap_x);
-            }
-        }
-        x_weight[x] = w * w;
-    }
-    for (uint32_t y = 0; y < out_h; ++y) {
-        float w = 1.0f;
-        if (overlap_y > 0) {
-            if (has_top_neighbor && y < overlap_y) {
-                w = static_cast<float>(y + 1) / static_cast<float>(overlap_y);
-            } else if (has_bottom_neighbor && y >= out_h - overlap_y) {
-                w = static_cast<float>(out_h - y) / static_cast<float>(overlap_y);
-            }
-        }
-        y_weight[y] = w * w;
-    }
-    
-    for (uint32_t y = y_begin; y < y_end; ++y) {
-        const float yw = y_weight[y];
-        const auto rel_y = static_cast<size_t>(static_cast<int64_t>(out_y + y) - dst_row0_i64);
-        for (uint32_t x = 0; x < out_w; ++x) {
-            float weight = x_weight[x] * yw;
-
-            const size_t dst_pixel = rel_y * out_w_u + out_x + x;
-            const size_t dst_idx = dst_pixel * ch_u;
-            const size_t src_idx = (static_cast<size_t>(y) * out_w + x) * ch_u;
-
-            for (size_t c = 0; c < ch_u; ++c) {
-                output_data[dst_idx + c] += tile_data[src_idx + c] * weight;
-            }
-            weight_data[dst_pixel] += weight;
-        }
-    }
+    std::vector<float> x_weight;
+    std::vector<float> y_weight;
+    blend_tile_rows_impl(tile_data, output_data, weight_data,
+                         output_width, output_height, channels,
+                         region, scale_factor, overlap, dst_row0, dst_rows,
+                         x_weight, y_weight);
 }
 
 // Whole-plane convenience wrapper: the same BicubicRows kernel driven over

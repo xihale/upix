@@ -265,16 +265,20 @@ auto BatchRunner::infer_prepared_task(
     );
 
     if (!result.has_value()) {
+        const bool retryable = is_retryable_gpu_failure(result.error());
+        const bool stalled = is_stalled_gpu_failure(result.error());
+        const bool defer_error_callback = (failure != nullptr && retryable);
         if (cancel.load()) {
             LOG_WARNING("Task", "Processing cancelled by signal");
-        } else if (callbacks.on_error) {
+        } else if (callbacks.on_error && !defer_error_callback) {
             callbacks.on_error(prepared.in_path, result.error().message);
         }
         LOG_ERROR("Task", "Processing failed: {}", result.error().message);
         if (failure != nullptr) {
             // Structured recovery markers only — no message sniffing here.
-            failure->retryable = is_retryable_gpu_failure(result.error());
-            failure->stalled = is_stalled_gpu_failure(result.error());
+            failure->retryable = retryable;
+            failure->stalled = stalled;
+            failure->message = result.error().message;
         }
         // A staged streaming file is removed by the encoder destructor when
         // stream_encoder goes out of scope.
@@ -384,7 +388,6 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
     ProcessingConfig config = request.config;
     const bool recommend_tile_size = request.recommend_tile_size;
     const int jobs = request.jobs;
-    const bool jobs_explicit = request.jobs_explicit;
     const bool use_gpu = request.use_gpu;
     const bool force = request.force;
     const bool overwrite_original = request.overwrite_original;
@@ -526,18 +529,23 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         return stats;
     };
 
-    // GPU directory mode defaults to VRAM-sized multi-engine concurrency
-    // (decided inside that branch, where engine #0 reports the budget)
-    // with the same prepare/SR/save pipeline stages as -j 1, just N
-    // engines in the SR stage; an explicit -j 1 still pins the
-    // single-engine variant of that pipeline, and CPU jobs<=1 keeps the
-    // plain serial loop.
-    const bool single_engine_mode =
-        jobs <= 1 && !(use_gpu && !jobs_explicit && tasks.size() > 1);
-    if (single_engine_mode) {
+    // All GPU batches (including single-image runs and explicit -j 1) go
+    // through run_gpu_multi_engine_batch so VRAM sizing, tile-size selection,
+    // transient device-loss recovery, and stalled-engine leak handling apply
+    // uniformly. CPU jobs<=1 keeps the plain serial loop below.
+    if (use_gpu) {
+        auto succeeded = detail::run_gpu_multi_engine_batch(
+            runner, config, request, tasks, param_path, bin_path,
+            selected_model->scale_factor);
+        if (!succeeded.has_value()) {
+            return std::nullopt;
+        }
+        return finalize_stats(*succeeded);
+    }
+
+    if (jobs <= 1) {
         auto engine = upix::create_ncnn_engine();
-        auto device_type = use_gpu ? upix::DeviceType::GPU_VULKAN : upix::DeviceType::CPU;
-        auto init_result = engine->initialize(device_type);
+        auto init_result = engine->initialize(upix::DeviceType::CPU);
         if (!init_result.has_value()) {
             LOG_ERROR("Engine", "Failed to initialize engine");
             return std::nullopt;
@@ -568,11 +576,6 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
                 config.max_tile_size);
             LOG_INFO("Engine", "Auto-selected tile size: {}", config.tile_size);
         }
-        if (use_gpu && tasks.size() > 1) {
-            Engine* eng_ptr = engine.get();
-            return finalize_stats(detail::run_gpu_pipeline(
-                runner, tasks, std::span<Engine* const>(&eng_ptr, 1)));
-        }
 
         for (const auto& task : tasks) {
             if (cancel.load()) {
@@ -584,15 +587,6 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
             }
         }
         return finalize_stats(stats.succeeded);
-    }
-
-    if (use_gpu) {
-        auto succeeded = detail::run_gpu_multi_engine_batch(
-            runner, config, request, tasks, param_path, bin_path);
-        if (!succeeded.has_value()) {
-            return std::nullopt;
-        }
-        return finalize_stats(*succeeded);
     }
 
     // CPU EnginePool: fixed worker pool pulling tasks via an atomic

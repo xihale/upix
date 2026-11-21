@@ -11,8 +11,11 @@
 #include <command.h>
 #include <mat.h>
 #include <option.h>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -107,6 +110,28 @@ inline ncnn::VkMat flat_1d_vkmat_prefix(const ncnn::VkMat& src, size_t elems) {
     view.cstep = elems;
     return view;
 }
+
+// Bounded-wait wrapper around ncnn::VkCompute::submit_and_wait() honoring
+// gpu_submit_watchdog_from_env(). On timeout the worker thread is detached and
+// leaked, and the caller must likewise leak any VkCompute / VkMat / allocators
+// still referenced by the hung command before returning submit_stalled=true.
+class WatchdogSubmitter {
+public:
+    WatchdogSubmitter();
+    ~WatchdogSubmitter();
+    WatchdogSubmitter(const WatchdogSubmitter&) = delete;
+    WatchdogSubmitter& operator=(const WatchdogSubmitter&) = delete;
+
+    auto submit(ncnn::VkCompute& cmd) -> expected<int, EngineError>;
+    auto submit_async(ncnn::VkCompute& cmd) -> std::future<int>;
+    auto wait_inflight(std::future<int>& future) -> expected<int, EngineError>;
+
+private:
+    void ensure_thread_started();
+    struct State;
+    std::chrono::seconds timeout_;
+    std::unique_ptr<State> state_;
+};
 
 } // namespace detail
 #endif

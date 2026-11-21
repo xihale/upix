@@ -3,12 +3,14 @@
 // function bodies are preserved from the pre-split implementation.
 
 #include "engine.hpp"
+#include "gpu_retry.hpp"
 #include "ncnn_engine_impl.hpp"
 #include "ncnn_gpu_pipeline_internal.hpp"
 #if NCNN_VULKAN
 #include "vulkan_shaders.hpp"
 #endif
 #include "tile_types.hpp"
+#include "utils/logger.hpp"
 #include <net.h>
 #if NCNN_VULKAN
 #include <gpu.h>
@@ -17,13 +19,18 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <format>
+#include <future>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -443,5 +450,99 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
 
         return {};
     }
+
+namespace detail {
+
+struct WatchdogSubmitter::State {
+    struct Job {
+        ncnn::VkCompute* cmd = nullptr;
+        std::promise<int> result;
+    };
+    std::mutex mutex;
+    std::condition_variable_any cv;
+    std::deque<Job> jobs;
+    std::jthread thread;
+};
+
+WatchdogSubmitter::WatchdogSubmitter()
+    : timeout_(gpu_submit_watchdog_from_env()) {}
+
+WatchdogSubmitter::~WatchdogSubmitter() = default;
+
+void WatchdogSubmitter::ensure_thread_started() {
+    if (state_) {
+        return;
+    }
+    state_ = std::make_unique<State>();
+    state_->thread = std::jthread([&st = *state_](std::stop_token stop_tok) {
+        while (true) {
+            State::Job job{};
+            {
+                std::unique_lock<std::mutex> lock(st.mutex);
+                st.cv.wait(lock, stop_tok, [&] { return !st.jobs.empty(); });
+                if (stop_tok.stop_requested() || st.jobs.empty()) {
+                    // Discard any unpopped jobs on stop so a cancelled/wedged
+                    // GPU never gets a second submit; resolve promises so
+                    // wait_inflight() never trips on broken_promise.
+                    std::deque<State::Job> discarded;
+                    discarded.swap(st.jobs);
+                    lock.unlock();
+                    for (auto& dj : discarded) {
+                        dj.result.set_value(-1);
+                    }
+                    return;
+                }
+                job = std::move(st.jobs.front());
+                st.jobs.pop_front();
+            }
+            job.result.set_value(job.cmd->submit_and_wait());
+        }
+    });
+}
+
+auto WatchdogSubmitter::submit_async(ncnn::VkCompute& cmd) -> std::future<int> {
+    ensure_thread_started();
+    std::promise<int> promise;
+    std::future<int> future = promise.get_future();
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->jobs.push_back(State::Job{&cmd, std::move(promise)});
+    }
+    state_->cv.notify_one();
+    return future;
+}
+
+auto WatchdogSubmitter::wait_inflight(std::future<int>& future) -> expected<int, EngineError> {
+    if (timeout_.count() <= 0) {
+        return future.get();
+    }
+    if (future.wait_for(timeout_) == std::future_status::ready) {
+        return future.get();
+    }
+
+    LOG_ERROR("Engine",
+              "Vulkan submit stalled for {}s (watchdog) — the submit thread is "
+              "abandoned and the GPU stack must be rebuilt by restarting the process",
+              timeout_.count());
+    state_->thread.request_stop();
+    state_->thread.detach();
+    (void)state_.release();
+    return std::unexpected(EngineError{
+        kErrSubmitStalled,
+        "Vulkan submit stalled (watchdog) — GPU restart required",
+        /*transient_gpu=*/false,
+        /*submit_stalled=*/true,
+    });
+}
+
+auto WatchdogSubmitter::submit(ncnn::VkCompute& cmd) -> expected<int, EngineError> {
+    if (timeout_.count() <= 0 && !state_) {
+        return cmd.submit_and_wait();
+    }
+    std::future<int> future = submit_async(cmd);
+    return wait_inflight(future);
+}
+
+} // namespace detail
 
 } // namespace upix

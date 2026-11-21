@@ -20,6 +20,7 @@
 //
 // Built as `test_gpu_blob_budget`.
 #include "core/ncnn_engine_impl.hpp"
+#include "core/vulkan_shaders.hpp"
 
 #include <gpu.h>
 
@@ -27,10 +28,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <print>
+#include <thread>
 #include <vector>
 
 using upix::detail::BudgetedVkBlobAllocator;
+using upix::detail::VkAllocGuard;
+using upix::detail::begin_budgeted_blob_pass;
+using upix::detail::end_budgeted_blob_pass;
 using upix::detail::gpu_blob_budget_from;
+using upix::detail::is_budgeted_blob_allocator;
+using upix::detail::register_budgeted_blob_allocator;
+using upix::detail::seed_budgeted_blob_allocator;
+using upix::detail::trim_budgeted_blob_allocator;
+using upix::detail::unregister_budgeted_blob_allocator;
 
 namespace {
 
@@ -85,90 +95,253 @@ int main() {
 
     const size_t budget = 64 * kMB;
     const size_t tile16 = 16 * kMB;
-    BudgetedVkBlobAllocator alloc(dev, budget);
-    CHECK(alloc.budget_bytes() == budget);
-    CHECK(alloc.bound_bytes() == 0);
+    size_t final_bound_bytes = 0;
+    size_t final_bound_image_bytes = 0;
+    {
+        BudgetedVkBlobAllocator alloc(dev, budget);
+        CHECK(alloc.budget_bytes() == budget);
+        CHECK(alloc.bound_bytes() == 0);
 
-    // Phase A — live working set beyond the budget: the cap must never fail
-    // or refuse an allocation (it only limits the *cache*, at safe points).
-    std::vector<ncnn::VkBufferMemory*> live;
-    for (int i = 0; i < 8; ++i) {
-        ncnn::VkBufferMemory* p = alloc.fastMalloc(tile16);
-        if (p == nullptr) {
-            return check_fail("live allocation beyond budget failed", __FILE__, __LINE__);
+        // Phase A — live working set beyond the budget: the cap must never fail
+        // or refuse an allocation (it only limits the *cache*, at safe points).
+        std::vector<ncnn::VkBufferMemory*> live;
+        for (int i = 0; i < 8; ++i) {
+            ncnn::VkBufferMemory* p = alloc.fastMalloc(tile16);
+            if (p == nullptr) {
+                return check_fail("live allocation beyond budget failed", __FILE__, __LINE__);
+            }
+            live.push_back(p);
         }
-        live.push_back(p);
-    }
-    CHECK(alloc.bound_bytes() == 8 * tile16);
+        CHECK(alloc.bound_bytes() == 8 * tile16);
 
-    // Phase B — mid-pass frees: ranges return to the cache but the memory
-    // MUST stay bound (ncnn has no command-lifetime tracking for buffers, so
-    // freeing here could pull memory out from under pending submits).
-    for (ncnn::VkBufferMemory* p : live) alloc.fastFree(p);
-    live.clear();
-    CHECK(alloc.bound_bytes() == 8 * tile16);
+        // Phase B — mid-pass frees: ranges return to the cache but the memory
+        // MUST stay bound (ncnn has no command-lifetime tracking for buffers, so
+        // freeing here could pull memory out from under pending submits).
+        for (ncnn::VkBufferMemory* p : live) alloc.fastFree(p);
+        live.clear();
+        CHECK(alloc.bound_bytes() == 8 * tile16);
 
-    // Phase C — the cap, at the quiescent point (what VkAllocGuard's dtor
-    // calls): trim_to_budget() releases fully-free blocks until the bound
-    // total is at or under the budget. A stock VkBlobAllocator would hold
-    // all 128 MB forever.
-    alloc.trim_to_budget();
-    if (alloc.bound_bytes() > budget) {
-        std::println(stderr,
-                     "FAIL: bound bytes {} exceed budget {} after quiescent trim",
-                     alloc.bound_bytes(), budget);
-        return 1;
+        // Phase C — the cap, at the quiescent point (what VkAllocGuard's dtor
+        // calls): trim_to_budget() releases fully-free blocks until the bound
+        // total is at or under the budget. A stock VkBlobAllocator would hold
+        // all 128 MB forever.
+        alloc.trim_to_budget();
+        if (alloc.bound_bytes() > budget) {
+            std::println(stderr,
+                         "FAIL: bound bytes {} exceed budget {} after quiescent trim",
+                         alloc.bound_bytes(), budget);
+            return 1;
+        }
+
+        // Phase D — allocation after a trim succeeds; anything newly bound is a
+        // live request, not cache growth.
+        ncnn::VkBufferMemory* big = alloc.fastMalloc(20 * kMB);
+        if (big == nullptr) {
+            return check_fail("post-trim allocation failed", __FILE__, __LINE__);
+        }
+        if (alloc.bound_bytes() > budget + 20 * kMB) {
+            std::println(stderr,
+                         "FAIL: bound bytes {} exceed budget {} + live 20 MB",
+                         alloc.bound_bytes(), budget);
+            return 1;
+        }
+        alloc.fastFree(big);
+        alloc.trim_to_budget();
+        CHECK(alloc.bound_bytes() <= budget);
+
+        // Phase E — freed blocks are reused (no perf cliff from the cap).
+        ncnn::VkBufferMemory* r1 = alloc.fastMalloc(tile16);
+        if (r1 == nullptr) {
+            return check_fail("reuse allocation failed", __FILE__, __LINE__);
+        }
+        const VkBuffer reused_buffer = r1->buffer;
+        alloc.fastFree(r1);
+        ncnn::VkBufferMemory* r2 = alloc.fastMalloc(tile16);
+        if (r2 == nullptr) {
+            return check_fail("reuse allocation (2) failed", __FILE__, __LINE__);
+        }
+        CHECK(r2->buffer == reused_buffer);
+        alloc.fastFree(r2);
+
+        // Phase F — image path stays functional and participates in the cap.
+        ncnn::VkImageMemory* img = alloc.fastMalloc(64, 64, 4, 4, 4);
+        if (img == nullptr) {
+            return skip("device refuses storage-image allocation (fine; image path unused)");
+        }
+        CHECK(alloc.bound_image_bytes() > 0);
+        const size_t image_bound = alloc.bound_image_bytes();
+        alloc.fastFree(img);
+        img = alloc.fastMalloc(64, 64, 4, 4, 4);
+        CHECK(img != nullptr);
+        CHECK(alloc.bound_image_bytes() == image_bound); // reused, not re-bound
+        alloc.fastFree(img);
+
+        // Phase G — clear() releases every block back to the driver.
+        alloc.clear();
+        CHECK(alloc.bound_bytes() == 0);
+        CHECK(alloc.bound_image_bytes() == 0);
+        final_bound_bytes = alloc.bound_bytes();
+        final_bound_image_bytes = alloc.bound_image_bytes();
     }
 
-    // Phase D — allocation after a trim succeeds; anything newly bound is a
-    // live request, not cache growth.
-    ncnn::VkBufferMemory* big = alloc.fastMalloc(20 * kMB);
-    if (big == nullptr) {
-        return check_fail("post-trim allocation failed", __FILE__, __LINE__);
-    }
-    if (alloc.bound_bytes() > budget + 20 * kMB) {
-        std::println(stderr,
-                     "FAIL: bound bytes {} exceed budget {} + live 20 MB",
-                     alloc.bound_bytes(), budget);
-        return 1;
-    }
-    alloc.fastFree(big);
-    alloc.trim_to_budget();
-    CHECK(alloc.bound_bytes() <= budget);
+    // ── 3. Shared global cache cap + active-pass guard across queues ─────────
+    {
+        struct ScopedReg {
+            BudgetedVkBlobAllocator* a;
+            explicit ScopedReg(BudgetedVkBlobAllocator* ptr) : a(ptr) {
+                register_budgeted_blob_allocator(a);
+            }
+            ~ScopedReg() { unregister_budgeted_blob_allocator(a); }
+        };
 
-    // Phase E — freed blocks are reused (no perf cliff from the cap).
-    ncnn::VkBufferMemory* r1 = alloc.fastMalloc(tile16);
-    if (r1 == nullptr) {
-        return check_fail("reuse allocation failed", __FILE__, __LINE__);
-    }
-    const VkBuffer reused_buffer = r1->buffer;
-    alloc.fastFree(r1);
-    ncnn::VkBufferMemory* r2 = alloc.fastMalloc(tile16);
-    if (r2 == nullptr) {
-        return check_fail("reuse allocation (2) failed", __FILE__, __LINE__);
-    }
-    CHECK(r2->buffer == reused_buffer);
-    alloc.fastFree(r2);
+        auto alloc_and_free_blocks = [&](BudgetedVkBlobAllocator& a, int count) {
+            std::vector<ncnn::VkBufferMemory*> ptrs;
+            ptrs.reserve(static_cast<size_t>(count));
+            for (int i = 0; i < count; ++i) {
+                ncnn::VkBufferMemory* p = a.fastMalloc(tile16);
+                if (p == nullptr) return false;
+                ptrs.push_back(p);
+            }
+            for (ncnn::VkBufferMemory* p : ptrs) {
+                a.fastFree(p);
+            }
+            return true;
+        };
 
-    // Phase F — image path stays functional and participates in the cap.
-    ncnn::VkImageMemory* img = alloc.fastMalloc(64, 64, 4, 4, 4);
-    if (img == nullptr) {
-        return skip("device refuses storage-image allocation (fine; image path unused)");
-    }
-    CHECK(alloc.bound_image_bytes() > 0);
-    const size_t image_bound = alloc.bound_image_bytes();
-    alloc.fastFree(img);
-    img = alloc.fastMalloc(64, 64, 4, 4, 4);
-    CHECK(img != nullptr);
-    CHECK(alloc.bound_image_bytes() == image_bound); // reused, not re-bound
-    alloc.fastFree(img);
+        BudgetedVkBlobAllocator q0(dev, budget);
+        BudgetedVkBlobAllocator q1(dev, budget);
+        BudgetedVkBlobAllocator q2(dev, budget);
+        ScopedReg reg0(&q0);
+        ScopedReg reg1(&q1);
+        ScopedReg reg2(&q2);
 
-    // Phase G — clear() releases every block back to the driver.
-    alloc.clear();
-    CHECK(alloc.bound_bytes() == 0);
-    CHECK(alloc.bound_image_bytes() == 0);
+        // 3a. Other idle queue evicted BEFORE trimming the finishing queue
+        // below its own cap.
+        CHECK(alloc_and_free_blocks(q0, 3)); // 48 MB <= 64 MB
+        CHECK(alloc_and_free_blocks(q1, 3)); // 48 MB <= 64 MB; total = 96 MB > 64 MB
+        begin_budgeted_blob_pass(&q1);
+        CHECK(q1.active_passes() == 1);
+        end_budgeted_blob_pass(&q1);
+        CHECK(q1.active_passes() == 0);
+        trim_budgeted_blob_allocator(&q1);
+
+        CHECK(q0.bound_bytes() + q1.bound_bytes() <= budget);
+        CHECK(q1.bound_bytes() == 3 * tile16); // q1 kept warm; q0 took the eviction
+        CHECK(q0.bound_bytes() <= 1 * tile16);
+
+        q0.clear();
+        q1.clear();
+
+        // 3b. Active-pass protection: q0 holds an active pass with fully-free
+        // blocks mid-pass; q1 finishes and trims. q0 MUST NOT be evicted;
+        // q1 is trimmed below its own cap to satisfy the shared budget.
+        begin_budgeted_blob_pass(&q0);
+        CHECK(alloc_and_free_blocks(q0, 3)); // 48 MB, still in active pass!
+        begin_budgeted_blob_pass(&q1);
+        CHECK(alloc_and_free_blocks(q1, 3)); // 48 MB
+        end_budgeted_blob_pass(&q1);
+        trim_budgeted_blob_allocator(&q1);
+
+        CHECK(q0.bound_bytes() == 3 * tile16); // untouched while active
+        CHECK(q1.bound_bytes() <= 1 * tile16); // trimmed below own cap
+        CHECK(q0.bound_bytes() + q1.bound_bytes() <= budget);
+
+        end_budgeted_blob_pass(&q0);
+        q0.clear();
+        q1.clear();
+
+        // 3c. Mix of active queue (q0), idle other queue (q1), and finishing
+        // queue (q2): q0 protected, q1 evicted first, then q2 trimmed for the rest.
+        begin_budgeted_blob_pass(&q0);
+        CHECK(alloc_and_free_blocks(q0, 3)); // 48 MB active
+        CHECK(alloc_and_free_blocks(q1, 2)); // 32 MB idle other
+        begin_budgeted_blob_pass(&q2);
+        CHECK(alloc_and_free_blocks(q2, 2)); // 32 MB finishing; total = 112 MB
+        end_budgeted_blob_pass(&q2);
+        trim_budgeted_blob_allocator(&q2);
+
+        CHECK(q0.bound_bytes() == 3 * tile16);
+        CHECK(q1.bound_bytes() == 0);
+        CHECK(q2.bound_bytes() <= 1 * tile16);
+        CHECK(q0.bound_bytes() + q1.bound_bytes() + q2.bound_bytes() <= budget);
+
+        end_budgeted_blob_pass(&q0);
+        q0.clear();
+        q1.clear();
+        q2.clear();
+
+        // 3d. Concurrent pass/malloc/free/trim stress across 3 queues.
+        auto worker_fn = [&](BudgetedVkBlobAllocator* q) {
+            for (int iter = 0; iter < 6; ++iter) {
+                begin_budgeted_blob_pass(q);
+                std::vector<ncnn::VkBufferMemory*> live_ptrs;
+                for (int b = 0; b < 3; ++b) {
+                    if (auto* p = q->fastMalloc(tile16)) {
+                        live_ptrs.push_back(p);
+                    }
+                }
+                for (auto* p : live_ptrs) {
+                    q->fastFree(p);
+                }
+                end_budgeted_blob_pass(q);
+                trim_budgeted_blob_allocator(q);
+            }
+        };
+        std::thread t0(worker_fn, &q0);
+        std::thread t1(worker_fn, &q1);
+        std::thread t2(worker_fn, &q2);
+        t0.join();
+        t1.join();
+        t2.join();
+
+        CHECK(q0.active_passes() == 0);
+        CHECK(q1.active_passes() == 0);
+        CHECK(q2.active_passes() == 0);
+        CHECK(q0.total_bound_bytes() + q1.total_bound_bytes() + q2.total_bound_bytes() <= budget);
+    }
+
+    // ── 4. VkAllocGuard active-pass tracking on seeded device allocators ────
+    seed_budgeted_blob_allocator(dev);
+    const bool budget_enabled =
+        gpu_blob_budget_from(dev->get_heap_budget(), std::getenv("UPIX_GPU_BLOB_BUDGET_MB")) > 0;
+    if (budget_enabled) {
+        ncnn::VkAllocator* blob = dev->acquire_blob_allocator();
+        ncnn::VkAllocator* staging = dev->acquire_staging_allocator();
+        CHECK(is_budgeted_blob_allocator(blob));
+        auto* seeded = static_cast<BudgetedVkBlobAllocator*>(blob);
+        CHECK(seeded->active_passes() == 0);
+        {
+            VkAllocGuard guard{dev, blob, staging};
+            CHECK(seeded->active_passes() == 1);
+        }
+        CHECK(seeded->active_passes() == 0);
+    }
+
+    // ── 5. Re-seeding after Vulkan teardown + rebuild (deep-idle/recovery) ───
+    ncnn::destroy_gpu_instance();
+    ncnn::create_gpu_instance();
+    if (ncnn::get_gpu_count() > 0) {
+        ncnn::VulkanDevice* rebuilt_dev = ncnn::get_gpu_device(0);
+        CHECK(rebuilt_dev != nullptr);
+        seed_budgeted_blob_allocator(rebuilt_dev);
+        // Calling seed_budgeted_blob_allocator again on the same device must be idempotent.
+        seed_budgeted_blob_allocator(rebuilt_dev);
+        if (budget_enabled) {
+            ncnn::VkAllocator* blob2 = rebuilt_dev->acquire_blob_allocator();
+            ncnn::VkAllocator* staging2 = rebuilt_dev->acquire_staging_allocator();
+            CHECK(is_budgeted_blob_allocator(blob2));
+            auto* seeded2 = static_cast<BudgetedVkBlobAllocator*>(blob2);
+            CHECK(seeded2->active_passes() == 0);
+            {
+                VkAllocGuard guard{rebuilt_dev, blob2, staging2};
+                CHECK(seeded2->active_passes() == 1);
+            }
+            CHECK(seeded2->active_passes() == 0);
+        }
+    }
+    ncnn::destroy_gpu_instance();
 
     std::println("test_gpu_blob_budget: all OK (budget={}MB, final bound={}+{} bytes)",
-                 budget / kMB, alloc.bound_bytes(), alloc.bound_image_bytes());
+                 budget / kMB, final_bound_bytes, final_bound_image_bytes);
     return 0;
 }

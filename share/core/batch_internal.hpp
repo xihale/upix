@@ -79,6 +79,7 @@ enum class GpuTaskStatus { Saved, FailedRetryable, FailedStalled, FailedPermanen
 struct InferenceFailure {
     bool retryable = false;
     bool stalled = false;
+    std::string message;
 };
 
 struct BatchRunner {
@@ -121,7 +122,8 @@ auto run_gpu_pipeline(
     BatchRunner& runner,
     std::span<const std::pair<std::string, std::string>> tasks,
     std::span<Engine* const> engines,
-    std::vector<GpuTaskStatus>* outcomes = nullptr) -> size_t;
+    std::vector<GpuTaskStatus>* outcomes = nullptr,
+    std::vector<std::string>* outcome_errors = nullptr) -> size_t;
 
 // Multi-engine GPU branch: initializes primary engine #0, runs VRAM admission
 // control, initializes remaining workers, applies optional tile-size
@@ -133,6 +135,7 @@ auto run_gpu_multi_engine_batch(
     const BatchRequest& request,
     std::span<const std::pair<std::string, std::string>> tasks,
     const std::string& param_path,
-    const std::string& bin_path) -> std::optional<size_t>;
+    const std::string& bin_path,
+    int fallback_scale_factor = 0) -> std::optional<size_t>;
 
 }  // namespace upix::detail

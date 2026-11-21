@@ -391,6 +391,220 @@ void run_u8_case(const CaseConfig& cfg, bool alpha_bicubic = true) {
     CHECK(std::memcmp(output.data(), expected_output.data(), output.size()) == 0);
 }
 
+struct BatchCallRecord {
+    size_t batch_size = 0;
+    int width = 0;
+    int height = 0;
+};
+
+struct GpuU8Attempt {
+    int tile_size = 0;
+    int overlap = 0;
+    int batch_size = 0;
+};
+
+// Configurable Vulkan-like stub engine for exercising GPU OOM fallback paths:
+// supports batch-size OOM, tile-size OOM, mid-run OOM after N tiles,
+// submit_stalled errors, and the GPU u8 queue OOM ladder.
+class OomStubEngine final : public Engine {
+public:
+    OomStubEngine(int scale_factor, int model_input_channels)
+        : scale_factor_(scale_factor), model_input_channels_(model_input_channels) {}
+
+    size_t max_batch_size = 2;
+    int max_tile_dim = 1024;
+    int fail_after_tiles = -1;  // if >= 0, fail with OOM once successful_tiles >= fail_after_tiles
+    bool fail_with_stalled = false;
+    bool gpu_u8_tier = false;
+    bool fail_gpu_u8 = false;
+
+    std::vector<BatchCallRecord> batch_calls;
+    std::vector<GpuU8Attempt> gpu_u8_attempts;
+    int successful_tiles = 0;
+
+    auto initialize(DeviceType) -> expected<void, EngineError> override { return {}; }
+    auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+    auto load_model(const std::string&, const std::string&)
+        -> expected<void, EngineError> override { return {}; }
+
+    auto process(const float* input, float* output, int width, int height,
+                 int channels, const std::atomic<bool>& cancel_flag)
+        -> expected<void, EngineError> override {
+        if (cancel_flag.load(std::memory_order_relaxed)) {
+            return std::unexpected(EngineError{3, "Processing cancelled"});
+        }
+        const size_t in_count =
+            static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels);
+        const size_t out_count =
+            in_count * static_cast<size_t>(scale_factor_) * static_cast<size_t>(scale_factor_);
+        for (size_t i = 0; i < out_count; ++i) {
+            output[i] = input[i % in_count] * 2.0f + 0.25f;
+        }
+        return {};
+    }
+
+    auto process_batch(const std::vector<const float*>& inputs,
+                       const std::vector<float*>& outputs,
+                       int width, int height, int channels,
+                       const std::atomic<bool>& cancel_flag)
+        -> expected<void, EngineError> override {
+        batch_calls.push_back(BatchCallRecord{inputs.size(), width, height});
+        if (fail_with_stalled) {
+            return std::unexpected(
+                EngineError{kErrOutOfMemory, "Vulkan submit stalled", false, true});
+        }
+        if (inputs.size() > max_batch_size || width > max_tile_dim || height > max_tile_dim) {
+            return std::unexpected(
+                EngineError{kErrOutOfMemory, "Vulkan output empty (out of GPU memory)", true, false});
+        }
+        if (fail_after_tiles >= 0 && successful_tiles >= fail_after_tiles) {
+            return std::unexpected(
+                EngineError{kErrOutOfMemory, "Vulkan output empty (out of GPU memory)", true, false});
+        }
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            if (fail_after_tiles >= 0 && successful_tiles >= fail_after_tiles) {
+                return std::unexpected(
+                    EngineError{kErrOutOfMemory, "Vulkan output empty (out of GPU memory)", true, false});
+            }
+            auto r = process(inputs[i], outputs[i], width, height, channels, cancel_flag);
+            if (!r.has_value()) {
+                return r;
+            }
+            ++successful_tiles;
+        }
+        return {};
+    }
+
+    bool supports_gpu_tile_pipeline_u8() const override { return gpu_u8_tier; }
+    bool supports_gpu_tile_pipeline_u8_queue() const override { return gpu_u8_tier; }
+
+    auto process_tiles_gpu_u8_queue(const std::vector<GPUTileTaskU8>& tasks,
+                                    const std::atomic<bool>&)
+        -> expected<void, EngineError> override {
+        if (!tasks.empty()) {
+            const auto& t = tasks.front();
+            gpu_u8_attempts.push_back(
+                GpuU8Attempt{t.config.tile_size, t.config.overlap, t.config.batch_size});
+        }
+        if (fail_gpu_u8) {
+            return std::unexpected(
+                EngineError{kErrOutOfMemory, "Vulkan output empty (out of GPU memory)", true, false});
+        }
+        return {};
+    }
+
+    auto benchmark(int) -> float override { return 1.0f; }
+    void unload_model() override {}
+    auto current_device() const -> DeviceType override { return DeviceType::GPU_VULKAN; }
+    bool is_initialized() const override { return true; }
+    std::string model_name() const override { return "oom-stub"; }
+    int get_scale_factor() const override { return scale_factor_; }
+    int model_input_channels() const override { return model_input_channels_; }
+    auto get_memory_info() const -> std::pair<size_t, size_t> override { return {0, 0}; }
+
+private:
+    int scale_factor_ = 2;
+    int model_input_channels_ = 3;
+};
+
+std::vector<float> build_expected_float(const std::vector<float>& input, const CaseConfig& cfg) {
+    const int out_width = cfg.width * cfg.scale;
+    const int out_height = cfg.height * cfg.scale;
+    const bool alpha_split = cfg.channels == 4 && cfg.model_channels == 3;
+    auto regions = reference_regions(cfg);
+    CHECK(!regions.empty());
+    const int model_channels = alpha_split ? 3 : cfg.channels;
+    ReferenceMixer mixer(out_width, out_height, model_channels);
+    for (const auto& region : regions) {
+        auto tile = TileProcessor::extract_tile(input.data(), cfg.width, cfg.channels,
+                                                model_channels, region);
+        const size_t in_count =
+            static_cast<size_t>(region.width) * region.height * static_cast<size_t>(model_channels);
+        const size_t out_count =
+            in_count * static_cast<size_t>(cfg.scale) * static_cast<size_t>(cfg.scale);
+        std::vector<float> tile_out(out_count);
+        for (size_t i = 0; i < out_count; ++i) {
+            tile_out[i] = tile[i % in_count] * 2.0f + 0.25f;
+        }
+        mixer.blend(tile_out, region, cfg.scale, cfg.overlap);
+    }
+
+    std::vector<float> expected_output(
+        static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+            static_cast<size_t>(cfg.channels),
+        0.0f);
+    mixer.normalize_rows_float(expected_output.data(), cfg.channels, 0, out_height);
+    if (alpha_split) {
+        std::vector<uint8_t> alpha_in(
+            static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height));
+        for (size_t i = 0; i < alpha_in.size(); ++i) {
+            alpha_in[i] = static_cast<uint8_t>(std::lround(std::clamp(
+                input[i * static_cast<size_t>(cfg.channels) + 3], 0.0f, 1.0f) * 255.0f));
+        }
+        std::vector<uint8_t> alpha_out(
+            static_cast<size_t>(out_width) * static_cast<size_t>(out_height));
+        TileProcessor::bicubic_scale_u8(alpha_in.data(),
+                                        static_cast<uint32_t>(cfg.width),
+                                        static_cast<uint32_t>(cfg.height),
+                                        alpha_out.data(),
+                                        static_cast<uint32_t>(out_width),
+                                        static_cast<uint32_t>(out_height));
+        for (size_t p = 0; p < alpha_out.size(); ++p) {
+            expected_output[p * static_cast<size_t>(cfg.channels) + 3] =
+                static_cast<float>(alpha_out[p]) / 255.0f;
+        }
+    }
+    return expected_output;
+}
+
+std::vector<uint8_t> build_expected_u8(const std::vector<uint8_t>& input, const CaseConfig& cfg,
+                                       bool alpha_bicubic, uint8_t sentinel = 0xAB) {
+    const int out_width = cfg.width * cfg.scale;
+    const int out_height = cfg.height * cfg.scale;
+    const bool alpha_split = cfg.channels == 4 && alpha_bicubic && cfg.model_channels == 3;
+    auto regions = reference_regions(cfg);
+    const int model_channels = alpha_split ? 3 : cfg.channels;
+    ReferenceMixer mixer(out_width, out_height, model_channels);
+    for (const auto& region : regions) {
+        auto tile = TileProcessor::extract_tile_u8(input.data(), cfg.width, cfg.channels,
+                                                   model_channels, region);
+        const size_t in_count =
+            static_cast<size_t>(region.width) * region.height * static_cast<size_t>(model_channels);
+        const size_t out_count =
+            in_count * static_cast<size_t>(cfg.scale) * static_cast<size_t>(cfg.scale);
+        std::vector<float> tile_out(out_count);
+        for (size_t i = 0; i < out_count; ++i) {
+            tile_out[i] = tile[i % in_count] * 2.0f + 0.25f;
+        }
+        mixer.blend(tile_out, region, cfg.scale, cfg.overlap);
+    }
+
+    std::vector<uint8_t> expected_output(
+        static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+            static_cast<size_t>(cfg.channels),
+        sentinel);
+    mixer.normalize_rows_u8(expected_output.data(), cfg.channels, 0, out_height);
+    if (alpha_split) {
+        std::vector<uint8_t> alpha_in(
+            static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height));
+        for (size_t i = 0; i < alpha_in.size(); ++i) {
+            alpha_in[i] = input[i * static_cast<size_t>(cfg.channels) + 3];
+        }
+        std::vector<uint8_t> alpha_out(
+            static_cast<size_t>(out_width) * static_cast<size_t>(out_height));
+        TileProcessor::bicubic_scale_u8(alpha_in.data(),
+                                        static_cast<uint32_t>(cfg.width),
+                                        static_cast<uint32_t>(cfg.height),
+                                        alpha_out.data(),
+                                        static_cast<uint32_t>(out_width),
+                                        static_cast<uint32_t>(out_height));
+        for (size_t p = 0; p < alpha_out.size(); ++p) {
+            expected_output[p * static_cast<size_t>(cfg.channels) + 3] = alpha_out[p];
+        }
+    }
+    return expected_output;
+}
+
 } // namespace
 
 int main() {
@@ -563,6 +777,367 @@ int main() {
         CHECK(result.error().code == kErrOutOfMemory);
         CHECK(result.error().message.find("out of host memory") != std::string::npos);
         CHECK(engine.process_calls == 0);  // refused before any inference
+    }
+
+    // 13. Host-side OOM batch downgrade: GPU_VULKAN bumps batch_size 1 -> 2;
+    //     when batch_size > 1 OOMs, run_tiled_cpu_pipeline splits the batch into
+    //     individual tiles and drops effective_batch_size = 1 for the rest of the
+    //     image (covered for both UseLoadThread=true float and UseLoadThread=false
+    //     u8 RGBA alpha-bicubic paths).
+    {
+        CaseConfig cfg;
+        cfg.width = 76;
+        cfg.height = 52;
+        cfg.channels = 4;
+        cfg.tile_size = 32;
+        cfg.overlap = 4;
+        cfg.batch_size = 1;
+        cfg.scale = 2;
+        cfg.model_channels = 3;
+        const int out_w = cfg.width * cfg.scale;
+        const int out_h = cfg.height * cfg.scale;
+
+        // Float path (UseLoadThread=true)
+        {
+            OomStubEngine engine(cfg.scale, cfg.model_channels);
+            engine.max_batch_size = 1;
+            std::vector<float> input(
+                static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height) *
+                static_cast<size_t>(cfg.channels));
+            for (size_t i = 0; i < input.size(); ++i) {
+                input[i] = static_cast<float>(static_cast<int>(i % 251)) / 256.0f;
+            }
+            std::vector<float> output(
+                static_cast<size_t>(out_w) * static_cast<size_t>(out_h) *
+                static_cast<size_t>(cfg.channels), -1.0f);
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image(
+                input.data(), output.data(), cfg.width, cfg.height, cfg.channels, engine,
+                TileConfig{cfg.tile_size, cfg.overlap, cfg.batch_size}, {}, cancel);
+            CHECK(result.has_value());
+            auto expected = build_expected_float(input, cfg);
+            CHECK(std::memcmp(output.data(), expected.data(), output.size() * sizeof(float)) == 0);
+            CHECK(!engine.batch_calls.empty());
+            CHECK(engine.batch_calls.front().batch_size == 2);
+            size_t multi_calls = 0;
+            for (const auto& c : engine.batch_calls) {
+                if (c.batch_size > 1) ++multi_calls;
+            }
+            CHECK(multi_calls == 1);  // downgraded to 1 for the rest of the image
+        }
+
+        // u8 RGBA alpha-bicubic path (UseLoadThread=false)
+        {
+            OomStubEngine engine(cfg.scale, cfg.model_channels);
+            engine.max_batch_size = 1;
+            std::vector<uint8_t> input(
+                static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height) *
+                static_cast<size_t>(cfg.channels));
+            for (size_t i = 0; i < input.size(); ++i) {
+                input[i] = static_cast<uint8_t>((i * 31 + 7) % 256);
+            }
+            std::vector<uint8_t> output(
+                static_cast<size_t>(out_w) * static_cast<size_t>(out_h) *
+                static_cast<size_t>(cfg.channels), 0xAB);
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                input.data(), output.data(), cfg.width, cfg.height, cfg.channels, engine,
+                TileConfig{cfg.tile_size, cfg.overlap, cfg.batch_size}, {}, cancel,
+                /*enable_alpha_bicubic=*/true);
+            CHECK(result.has_value());
+            auto expected = build_expected_u8(input, cfg, /*alpha_bicubic=*/true);
+            CHECK(std::memcmp(output.data(), expected.data(), output.size()) == 0);
+            CHECK(!engine.batch_calls.empty());
+            CHECK(engine.batch_calls.front().batch_size == 2);
+            size_t multi_calls = 0;
+            for (const auto& c : engine.batch_calls) {
+                if (c.batch_size > 1) ++multi_calls;
+            }
+            CHECK(multi_calls == 1);
+        }
+    }
+
+    // 14. Host-side OOM tile-size shrink & restart (128 -> 64 -> 32) with
+    //     batch_size = 1, covering both float and u8 RowBandSink streaming.
+    {
+        CaseConfig init_cfg;
+        init_cfg.width = 100;
+        init_cfg.height = 80;
+        init_cfg.channels = 4;
+        init_cfg.tile_size = 128;
+        init_cfg.overlap = 32;
+        init_cfg.batch_size = 1;
+        init_cfg.scale = 2;
+        init_cfg.model_channels = 3;
+
+        CaseConfig final_cfg = init_cfg;
+        final_cfg.tile_size = 32;
+        final_cfg.overlap = 8;
+
+        const int out_w = init_cfg.width * init_cfg.scale;
+        const int out_h = init_cfg.height * init_cfg.scale;
+
+        // Float path restart
+        {
+            OomStubEngine engine(init_cfg.scale, init_cfg.model_channels);
+            engine.max_batch_size = 1;
+            engine.max_tile_dim = 32;
+            std::vector<float> input(
+                static_cast<size_t>(init_cfg.width) * static_cast<size_t>(init_cfg.height) *
+                static_cast<size_t>(init_cfg.channels));
+            for (size_t i = 0; i < input.size(); ++i) {
+                input[i] = static_cast<float>(static_cast<int>(i % 251)) / 256.0f;
+            }
+            std::vector<float> output(
+                static_cast<size_t>(out_w) * static_cast<size_t>(out_h) *
+                static_cast<size_t>(init_cfg.channels), -1.0f);
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image(
+                input.data(), output.data(), init_cfg.width, init_cfg.height, init_cfg.channels,
+                engine, TileConfig{init_cfg.tile_size, init_cfg.overlap, init_cfg.batch_size},
+                {}, cancel);
+            CHECK(result.has_value());
+            auto expected = build_expected_float(input, final_cfg);
+            CHECK(std::memcmp(output.data(), expected.data(), output.size() * sizeof(float)) == 0);
+            // At tile_size=32 after restart, batch_size stayed 1 (never re-bumped to 2).
+            bool saw_32 = false;
+            for (const auto& c : engine.batch_calls) {
+                if (c.width <= 32 && c.height <= 32) {
+                    saw_32 = true;
+                    CHECK(c.batch_size == 1);
+                }
+            }
+            CHECK(saw_32);
+        }
+
+        // u8 RGBA alpha-bicubic streaming RowBandSink restart (no duplicate rows)
+        {
+            OomStubEngine engine(init_cfg.scale, init_cfg.model_channels);
+            engine.max_batch_size = 1;
+            engine.max_tile_dim = 32;
+            std::vector<uint8_t> input(
+                static_cast<size_t>(init_cfg.width) * static_cast<size_t>(init_cfg.height) *
+                static_cast<size_t>(init_cfg.channels));
+            for (size_t i = 0; i < input.size(); ++i) {
+                input[i] = static_cast<uint8_t>((i * 31 + 7) % 256);
+            }
+            std::vector<uint8_t> streamed_output;
+            int expected_next_row = 0;
+            RowBandSink sink = [&](int row0, int rows, const uint8_t* rgba_rows) -> bool {
+                CHECK(row0 == expected_next_row);
+                expected_next_row += rows;
+                const size_t bytes =
+                    static_cast<size_t>(rows) * static_cast<size_t>(out_w) *
+                    static_cast<size_t>(init_cfg.channels);
+                streamed_output.insert(streamed_output.end(), rgba_rows, rgba_rows + bytes);
+                return true;
+            };
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                input.data(), /*output_data=*/nullptr, init_cfg.width, init_cfg.height,
+                init_cfg.channels, engine,
+                TileConfig{init_cfg.tile_size, init_cfg.overlap, init_cfg.batch_size},
+                {}, cancel, /*enable_alpha_bicubic=*/true, sink);
+            CHECK(result.has_value());
+            CHECK(expected_next_row == out_h);
+            auto expected = build_expected_u8(input, final_cfg, /*alpha_bicubic=*/true, 0);
+            CHECK(streamed_output.size() == expected.size());
+            CHECK(std::memcmp(streamed_output.data(), expected.data(), expected.size()) == 0);
+        }
+    }
+
+    // 15. Streaming sink guard (next_band_to_flush > 0 blocks restart) and
+    //     recovery marker propagation (transient_gpu / submit_stalled).
+    {
+        // 15a. Once band 0 has been flushed to row_band_sink, a mid-run OOM
+        //      must NOT restart with smaller tiles (which would emit duplicate
+        //      rows), and must propagate transient_gpu cleanly.
+        {
+            OomStubEngine engine(2, 3);
+            engine.max_batch_size = 1;
+            // 100x100 with tile_size=64, overlap=16 -> 2x2=4 tiles.
+            // Row 0 (tiles 0, 1) completes band 0 and flushes it; tile 2 OOMs.
+            engine.fail_after_tiles = 2;
+            std::vector<uint8_t> input(100u * 100u * 4u, 128);
+            int rows_emitted = 0;
+            RowBandSink sink = [&](int row0, int rows, const uint8_t*) -> bool {
+                CHECK(row0 == rows_emitted);
+                rows_emitted += rows;
+                return true;
+            };
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                input.data(), nullptr, 100, 100, 4, engine, TileConfig{64, 16, 1},
+                {}, cancel, /*enable_alpha_bicubic=*/true, sink);
+            CHECK(!result.has_value());
+            CHECK(rows_emitted > 0);
+            CHECK(result.error().transient_gpu);
+            CHECK(!result.error().submit_stalled);
+            for (const auto& c : engine.batch_calls) {
+                CHECK(c.width >= 36);  // never restarted at tile_size=32
+            }
+        }
+
+        // 15b. submit_stalled is never retried (even on batch_size > 1) and
+        //      propagates submit_stalled=true.
+        {
+            OomStubEngine engine(2, 3);
+            engine.fail_with_stalled = true;
+            std::vector<float> input(64u * 64u * 3u, 0.5f);
+            std::vector<float> output(128u * 128u * 3u, 0.0f);
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image(
+                input.data(), output.data(), 64, 64, 3, engine, TileConfig{32, 4, 2},
+                {}, cancel);
+            CHECK(!result.has_value());
+            CHECK(result.error().submit_stalled);
+            CHECK(!result.error().transient_gpu);
+            CHECK(engine.batch_calls.size() == 1);
+        }
+
+        // 15c. Unrecoverable OOM at tile_size=32 propagates transient_gpu=true.
+        {
+            OomStubEngine engine(2, 3);
+            engine.max_tile_dim = 16;
+            std::vector<float> input(64u * 64u * 3u, 0.5f);
+            std::vector<float> output(128u * 128u * 3u, 0.0f);
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image(
+                input.data(), output.data(), 64, 64, 3, engine, TileConfig{32, 4, 1},
+                {}, cancel);
+            CHECK(!result.has_value());
+            CHECK(result.error().transient_gpu);
+            CHECK(!result.error().submit_stalled);
+        }
+    }
+
+    // 16. process_image_u8 GPU u8 OOM ladder: drops batch_size to 1 at
+    //     tile_size <= 64 and shrinks down to tile_size=32 before breaking to
+    //     host-side blending.
+    {
+        CaseConfig init_cfg;
+        init_cfg.width = 96;
+        init_cfg.height = 72;
+        init_cfg.channels = 3;
+        init_cfg.tile_size = 128;
+        init_cfg.overlap = 16;
+        init_cfg.batch_size = 1;
+        init_cfg.scale = 2;
+        init_cfg.model_channels = 3;
+
+        CaseConfig final_cfg = init_cfg;
+        final_cfg.tile_size = 32;
+        final_cfg.overlap = 8;
+
+        OomStubEngine engine(init_cfg.scale, init_cfg.model_channels);
+        engine.gpu_u8_tier = true;
+        engine.fail_gpu_u8 = true;
+        engine.max_batch_size = 1;
+        engine.max_tile_dim = 32;
+
+        std::vector<uint8_t> input(
+            static_cast<size_t>(init_cfg.width) * static_cast<size_t>(init_cfg.height) *
+            static_cast<size_t>(init_cfg.channels));
+        for (size_t i = 0; i < input.size(); ++i) {
+            input[i] = static_cast<uint8_t>((i * 29 + 5) % 256);
+        }
+        std::vector<uint8_t> output(
+            static_cast<size_t>(init_cfg.width * init_cfg.scale) *
+                static_cast<size_t>(init_cfg.height * init_cfg.scale) *
+                static_cast<size_t>(init_cfg.channels),
+            0xAB);
+        std::atomic<bool> cancel{false};
+        TileProcessor processor;
+        auto result = processor.process_image_u8(
+            input.data(), output.data(), init_cfg.width, init_cfg.height, init_cfg.channels,
+            engine, TileConfig{init_cfg.tile_size, init_cfg.overlap, init_cfg.batch_size},
+            {}, cancel);
+        CHECK(result.has_value());
+        CHECK(engine.gpu_u8_attempts.size() == 4);
+        CHECK(engine.gpu_u8_attempts[0].tile_size == 128 &&
+              engine.gpu_u8_attempts[0].batch_size == 2);
+        CHECK(engine.gpu_u8_attempts[1].tile_size == 64 &&
+              engine.gpu_u8_attempts[1].batch_size == 2);
+        CHECK(engine.gpu_u8_attempts[2].tile_size == 64 &&
+              engine.gpu_u8_attempts[2].batch_size == 1);
+        CHECK(engine.gpu_u8_attempts[3].tile_size == 32 &&
+              engine.gpu_u8_attempts[3].batch_size == 1);
+        auto expected = build_expected_u8(input, final_cfg, /*alpha_bicubic=*/true);
+        CHECK(std::memcmp(output.data(), expected.data(), output.size()) == 0);
+    }
+
+    // 17. Multi-tile chunked band-ring scheduling + varying-edge-tile scratch
+    //     hoist parity: replay chunked layout-order batching (chunk_cap = 4..16
+    //     with band-conflict early break) over a multi-row grid, and verify
+    //     varying-size edge tiles produce bit-identical output vs full-image
+    //     reference blending.
+    {
+        CaseConfig cfg;
+        cfg.width = 43;
+        cfg.height = 37;
+        cfg.channels = 3;
+        cfg.tile_size = 16;
+        cfg.overlap = 4;
+        cfg.batch_size = 3;
+        cfg.scale = 2;
+        cfg.model_channels = 3;
+        run_float_case(cfg);
+
+        const auto regions = reference_regions(cfg);
+        const int out_h = cfg.height * cfg.scale;
+        const auto geo = band_geometry::compute(regions, cfg.scale,
+            TileConfig{cfg.tile_size, cfg.overlap, cfg.batch_size}, out_h);
+        for (size_t chunk_cap : {size_t{4}, size_t{7}, size_t{16}}) {
+            std::vector<int> slot_band(geo.ring_slots, -1);
+            int next_flush = 0;
+            size_t cursor = 0;
+            size_t chunks = 0;
+            while (cursor < regions.size()) {
+                size_t scheduled = 0;
+                while (cursor < regions.size() && scheduled < chunk_cap) {
+                    const int b0 = band_geometry::first_band(
+                        regions[cursor].y, cfg.scale, geo.band_rows);
+                    const int b1 = band_geometry::last_band(
+                        regions[cursor].y, regions[cursor].height, cfg.scale, geo.band_rows);
+                    bool conflict = false;
+                    for (int b = b0; b <= b1; ++b) {
+                        const int held = slot_band[band_geometry::slot_index(b, geo.ring_slots)];
+                        if (held >= 0 && held != b) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if (conflict) {
+                        CHECK(scheduled > 0);
+                        break;
+                    }
+                    for (int b = b0; b <= b1; ++b) {
+                        slot_band[band_geometry::slot_index(b, geo.ring_slots)] = b;
+                    }
+                    ++cursor;
+                    ++scheduled;
+                }
+                CHECK(scheduled > 0);
+                while (next_flush < geo.band_count &&
+                       band_geometry::is_final(geo.last_region, next_flush,
+                                               static_cast<int>(cursor) - 1)) {
+                    const size_t sidx = band_geometry::slot_index(next_flush, geo.ring_slots);
+                    CHECK(slot_band[sidx] == next_flush);
+                    slot_band[sidx] = -1;
+                    ++next_flush;
+                }
+                ++chunks;
+            }
+            CHECK(next_flush == geo.band_count);
+            CHECK(chunks < regions.size());
+        }
     }
 
     std::println("test_tile_band_pipeline: all OK");

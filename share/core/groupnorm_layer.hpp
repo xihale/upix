@@ -12,13 +12,11 @@
 // The CPU forward mirrors ncnn's builtin groupnorm.cpp math (two-pass
 // mean/variance per group) so CPU output stays identical to the builtin.
 //
-// Concurrency: one ncnn::Net is driven by one worker at a time (engine_pool
-// gives every worker its own engine), so the per-layer stats workspace can be
-// a plain member reused across forwards. It must outlive the recorded
-// command, which may still be executing when forward() returns under the
-// engine's pipelined submit — a local would return its block to the
-// workspace pool with the buffer bindings untracked (ncnn keeps only
-// images/clones/uploads alive until submission).
+// Concurrency: one ncnn::Net is driven by one worker at a time, and multiple
+// tiles may be recorded into a single VkCompute command buffer. The stats
+// workspace is therefore allocated per forward_inplace() call from
+// opt.blob_vkallocator rather than cached as a mutable layer member, keeping
+// back-to-back tiles free of cross-tile buffer aliasing or resize hazards.
 
 #include "core/spirv_pack.hpp"
 #include "core/vulkan_shaders.hpp"
@@ -52,8 +50,9 @@ public:
         // class as well, so Vulkan stays opt-in per net option.
 #if NCNN_VULKAN
         support_vulkan = true;
-        // Kernel owns the Adreno-safe elempack-1 word format; ncnn inserts
-        // pack/unpack conversions on both sides.
+        // Updated in load_param() once group_ and channels_ are known:
+        // pack4 is enabled whenever channels_g % 4 == 0 so every group aligns
+        // cleanly on vec4 boundaries without cross-channel packing round-trips.
         support_vulkan_packing = false;
 #endif
     }
@@ -63,6 +62,11 @@ public:
         channels_ = pd.get(1, 0);
         eps_ = pd.get(2, 0.001f);
         affine_ = pd.get(3, 1);
+#if NCNN_VULKAN
+        support_vulkan_packing =
+            (group_ > 0 && channels_ > 0 && channels_ % group_ == 0 &&
+             (channels_ / group_) % 4 == 0);
+#endif
         return 0;
     }
 
@@ -119,10 +123,16 @@ public:
 
         static std::mutex spv_mutex;
         std::vector<uint32_t> spv;
+        std::vector<uint32_t> spv_pack4;
         {
             std::lock_guard<std::mutex> lock(spv_mutex);
             if (!spirv_pack::load_or_compile_custom(CustomShader::GroupNorm, kGroupNormComp,
                                                     opt, spv)) {
+                return -1;
+            }
+            if (support_vulkan_packing &&
+                !spirv_pack::load_or_compile_custom(CustomShader::GroupNormPack4,
+                                                    kGroupNormPack4Comp, opt, spv_pack4)) {
                 return -1;
             }
         }
@@ -133,12 +143,25 @@ public:
             pipeline_ = nullptr;
             return -1;
         }
+        if (support_vulkan_packing) {
+            pipeline_pack4_ = new ncnn::Pipeline(vkdev);
+            pipeline_pack4_->set_optimal_local_size_xyz(64, 1, 1);
+            if (pipeline_pack4_->create(spv_pack4.data(), spv_pack4.size() * 4, {}) != 0) {
+                delete pipeline_pack4_;
+                pipeline_pack4_ = nullptr;
+                delete pipeline_;
+                pipeline_ = nullptr;
+                return -1;
+            }
+        }
         return 0;
     }
 
     int destroy_pipeline(const ncnn::Option& /*opt*/) override {
         delete pipeline_;
         pipeline_ = nullptr;
+        delete pipeline_pack4_;
+        pipeline_pack4_ = nullptr;
         return 0;
     }
 
@@ -159,48 +182,72 @@ public:
 
     int forward_inplace(ncnn::VkMat& bottom_top_blob, ncnn::VkCompute& cmd,
                         const ncnn::Option& opt) const override {
-        if (pipeline_ == nullptr) return -1;
+        // load_param() sets support_vulkan_packing = true when channels_g % 4 == 0,
+        // which also advertises pack8 compatibility when opt.use_shader_pack8 is active.
+        // Unpack pack8 into pack4 (or pack1 if pack4 is unavailable) before normalizing.
+        if (bottom_top_blob.elempack == 8) {
+            const int dst_pack =
+                (group_ > 0 && channels_ > 0 && channels_ % group_ == 0 &&
+                 (channels_ / group_) % 4 == 0 && pipeline_pack4_ != nullptr)
+                    ? 4
+                    : 1;
+            ncnn::VkMat unpacked;
+            vkdev->convert_packing(bottom_top_blob, unpacked, dst_pack, cmd, opt);
+            if (unpacked.data == nullptr) return -100;
+            bottom_top_blob = unpacked;
+        }
+        const int elempack = bottom_top_blob.elempack;
+        if (elempack != 1 && elempack != 4) return -100;
+        ncnn::Pipeline* pipe = (elempack == 4) ? pipeline_pack4_ : pipeline_;
+        if (pipe == nullptr) return -1;
 
         // Flatten every blob rank onto the shader's (w, h, cstep) row model.
-        uint32_t w, h, cstep, channels;
+        uint32_t w, h, cstep, packed_channels;
         if (bottom_top_blob.dims == 1) {
             w = 1;
             h = 1;
             cstep = 1;
-            channels = static_cast<uint32_t>(bottom_top_blob.w);
+            packed_channels = static_cast<uint32_t>(bottom_top_blob.w);
         } else if (bottom_top_blob.dims == 2) {
             w = static_cast<uint32_t>(bottom_top_blob.w);
             h = 1;
             cstep = static_cast<uint32_t>(bottom_top_blob.w);
-            channels = static_cast<uint32_t>(bottom_top_blob.h);
+            packed_channels = static_cast<uint32_t>(bottom_top_blob.h);
         } else {
             w = static_cast<uint32_t>(bottom_top_blob.w);
             h = static_cast<uint32_t>(bottom_top_blob.h);
             cstep = static_cast<uint32_t>(bottom_top_blob.cstep);
-            channels = static_cast<uint32_t>(bottom_top_blob.c);
+            packed_channels = static_cast<uint32_t>(bottom_top_blob.c);
         }
-        if (group_ <= 0 || channels % static_cast<uint32_t>(group_) != 0) return -100;
-        const uint32_t channels_g = channels / static_cast<uint32_t>(group_);
+        if (group_ <= 0 || packed_channels % static_cast<uint32_t>(group_) != 0) return -100;
+        const uint32_t channels_g_packed = packed_channels / static_cast<uint32_t>(group_);
+        const uint32_t channels_g_scalar = channels_g_packed * static_cast<uint32_t>(elempack);
 
-        // Partials live on the layer so the recorded command can still be
-        // in flight when forward returns (see the file comment).
-        const size_t stats_elems = 2u * static_cast<size_t>(group_) * h;
-        if (stats_.w != static_cast<int>(stats_elems)) {
-            stats_.create(static_cast<int>(stats_elems), 4u, 1, opt.workspace_vkallocator);
-        }
+        // Per-call stats workspace from opt.blob_vkallocator:
+        //   [0 .. 2*group_*h - 1]         = per-(group,row) [sum, sqsum] partials
+        //   [2*group_*h .. +2*group_ - 1] = per-group [mean, rstd]
+        const size_t group_stats_off = 2u * static_cast<size_t>(group_) * static_cast<size_t>(h);
+        const size_t stats_elems = group_stats_off + 2u * static_cast<size_t>(group_);
+        ncnn::VkAllocator* stats_alloc =
+            opt.blob_vkallocator ? opt.blob_vkallocator : opt.workspace_vkallocator;
+        ncnn::VkMat stats;
+        stats.create(static_cast<int>(stats_elems), 4u, 1, stats_alloc);
+        if (stats.data == nullptr) return -100;
 
-        std::vector<ncnn::vk_constant_type> constants(9);
+        std::vector<ncnn::vk_constant_type> constants(10);
         constants[0].i = static_cast<int>(w);
         constants[1].i = static_cast<int>(h);
         constants[2].i = static_cast<int>(cstep);
-        constants[3].i = static_cast<int>(channels_g);
-        constants[4].i = static_cast<int>(channels);
-        constants[5].i = 0;  // mode: reduce
+        constants[3].i = static_cast<int>(channels_g_packed);
+        constants[4].i = static_cast<int>(packed_channels);
+        constants[5].i = 0;  // mode: row reduce
         constants[6].i = affine_;
         constants[7].f = eps_;
-        constants[8].f = 1.0f / static_cast<float>(channels_g * w * h);
+        constants[8].f = 1.0f / static_cast<float>(channels_g_scalar * w * h);
+        constants[9].i = static_cast<int>(group_stats_off);
 
-        // Grid: one 64-wide workgroup per (group,row) for both modes.
+        // Grid: one 64-wide workgroup per (group,row) for row reduce and normalize;
+        // one 64-wide workgroup per group for group reduce when h > 1.
         ncnn::VkMat dispatcher;
         dispatcher.dims = 3;
         dispatcher.w = 2;
@@ -212,12 +259,19 @@ public:
         std::vector<ncnn::VkMat> bindings(4);
         bindings[0] = bottom_top_blob;
         bindings[1] = bottom_top_blob;
-        bindings[2] = stats_;
+        bindings[2] = stats;
         bindings[3] = weights_gpu_;
-        cmd.record_pipeline(pipeline_, bindings, constants, dispatcher);
+        cmd.record_pipeline(pipe, bindings, constants, dispatcher);
 
-        constants[5].i = 1;  // mode: normalize
-        cmd.record_pipeline(pipeline_, bindings, constants, dispatcher);
+        if (h > 1u) {
+            constants[5].i = 1;  // mode: group reduce -> [mean, rstd]
+            ncnn::VkMat reduce_dispatcher = dispatcher;
+            reduce_dispatcher.h = 1;
+            cmd.record_pipeline(pipe, bindings, constants, reduce_dispatcher);
+        }
+
+        constants[5].i = 2;  // mode: normalize
+        cmd.record_pipeline(pipe, bindings, constants, dispatcher);
         return 0;
     }
 #endif  // NCNN_VULKAN
@@ -267,7 +321,7 @@ private:
 
 #if NCNN_VULKAN
     ncnn::Pipeline* pipeline_ = nullptr;
-    mutable ncnn::VkMat stats_;
+    ncnn::Pipeline* pipeline_pack4_ = nullptr;
     ncnn::VkMat weights_gpu_;
 #endif
 

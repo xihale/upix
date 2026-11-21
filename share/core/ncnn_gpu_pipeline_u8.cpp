@@ -336,13 +336,13 @@ namespace upix {
             blend_constants[11].i = src_offset_y;
             blend_constants[12].i = static_cast<int>(out_gpu.cstep);
             blend_constants[13].i = 0;  // dst_row0 (full image)
-            blend_constants[14].i = 0;  // clip_y0
-            blend_constants[15].i = out_height;  // clip_y1
+            blend_constants[14].i = 0;  // y_start
+            blend_constants[15].i = tile_out_inner_h;  // clipped_h
 
             ncnn::VkMat blend_dispatcher;
             blend_dispatcher.w = tile_out_inner_w;
             blend_dispatcher.h = tile_out_inner_h;
-            blend_dispatcher.c = channels;
+            blend_dispatcher.c = 1;
             cmd.record_pipeline(blend_tile_pipeline_.get(), blend_bindings, blend_constants, blend_dispatcher);
             batch_keepalive.emplace_back(in_gpu_chw);
             batch_keepalive.emplace_back(std::move(out_gpu));
@@ -366,7 +366,8 @@ namespace upix {
 
             ncnn::VkMat normalize_quantize_dispatcher;
             normalize_quantize_dispatcher.w =
-                (static_cast<int>(out_total_pixels) * channels + 3) / 4;
+                (channels == 3) ? ((static_cast<int>(out_total_pixels) + 3) / 4)
+                                : ((static_cast<int>(out_total_pixels) * channels + 3) / 4);
             normalize_quantize_dispatcher.h = 1;
             normalize_quantize_dispatcher.c = 1;
             cmd.record_pipeline(normalize_quantize_output_pipeline_.get(), normalize_quantize_bindings,
@@ -716,8 +717,8 @@ namespace upix {
                         pre_constants[8].i = (model_prepadding_ > 0) ? 1 : 0;  // border replicate
 
                         ncnn::VkMat pre_dispatcher;
-                        pre_dispatcher.w = (channels * static_cast<int>(in_gpu_chw.cstep) + 1) / 2;
-                        pre_dispatcher.h = 1;
+                        pre_dispatcher.w = (pad_info.net_in_w + 1) / 2;
+                        pre_dispatcher.h = pad_info.net_in_h;
                         pre_dispatcher.c = 1;
                         cmd.record_pipeline(preproc_hwc_crop_u8_to_chw_.get(), pre_bindings, pre_constants, pre_dispatcher);
 

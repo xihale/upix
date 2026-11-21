@@ -199,7 +199,7 @@ namespace upix {
         rcst[7].i = static_cast<int>(chw2.cstep);
         rcst[8].i = 0;                            // border_replicate → mirror
         ncnn::VkMat rd;
-        rd.w = (C * static_cast<int>(chw2.cstep) + 1) / 2; rd.h = 1; rd.c = 1;
+        rd.w = (W + 1) / 2; rd.h = H; rd.c = 1;
         cmd2.record_pipeline(preproc_hwc_crop_u8_to_chw_.get(), rb, rcst, rd);
         ncnn::Mat chw2_dl;
         cmd2.record_clone(chw2, chw2_dl, opt);
@@ -331,10 +331,10 @@ namespace upix {
             bc[10].i = 0; bc[11].i = 0;             // src offsets
             bc[12].i = cs;                          // src_cstep
             bc[13].i = 0;                            // dst_row0 (full image)
-            bc[14].i = 0;                            // clip_y0
-            bc[15].i = TH;                           // clip_y1
+            bc[14].i = 0;                            // y_start
+            bc[15].i = TH;                           // clipped_h
             ncnn::VkMat bd;
-            bd.w = TW; bd.h = TH; bd.c = C;
+            bd.w = TW; bd.h = TH; bd.c = 1;
             cmd3.record_pipeline(blend_tile_pipeline_.get(), bb, bc, bd);
 
             // Part 4: normalize+quantize over the blended result.
@@ -351,7 +351,8 @@ namespace upix {
             std::vector<ncnn::vk_constant_type> nc2(2);
             nc2[0].i = TW * TH; nc2[1].i = C;
             ncnn::VkMat nd;
-            nd.w = (TW * TH * C + 3) / 4; nd.h = 1; nd.c = 1;
+            nd.w = (C == 3) ? ((TW * TH + 3) / 4) : ((TW * TH * C + 3) / 4);
+            nd.h = 1; nd.c = 1;
             cmd3.record_pipeline(normalize_quantize_output_pipeline_.get(), nb, nc2, nd);
 
             ncnn::Mat acc_dl;
@@ -546,7 +547,7 @@ namespace upix {
         }
 
         preproc_hwc_crop_to_chw_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-        preproc_hwc_crop_to_chw_->set_optimal_local_size_xyz(64, 1, 1);
+        preproc_hwc_crop_to_chw_->set_optimal_local_size_xyz(16, 16, 1);
         if (preproc_hwc_crop_to_chw_->create(spirv_crop.data(), spirv_crop.size() * 4, {}) != 0) {
             LOG_WARNING("Engine", "Failed to create Vulkan HWC crop pipeline");
             preproc_hwc_crop_to_chw_.reset();
@@ -556,7 +557,7 @@ namespace upix {
         preproc_hwc_crop_u8_to_chw_.reset();
         if (crop_u8_ready) {
             preproc_hwc_crop_u8_to_chw_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-            preproc_hwc_crop_u8_to_chw_->set_optimal_local_size_xyz(64, 1, 1);
+            preproc_hwc_crop_u8_to_chw_->set_optimal_local_size_xyz(16, 16, 1);
             if (preproc_hwc_crop_u8_to_chw_->create(spirv_crop_u8.data(), spirv_crop_u8.size() * 4, {}) != 0) {
                 LOG_WARNING("Engine", "Failed to create Vulkan HWC-u8 crop pipeline");
                 preproc_hwc_crop_u8_to_chw_.reset();
@@ -622,7 +623,7 @@ namespace upix {
         }
 
         blend_tile_pipeline_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-        blend_tile_pipeline_->set_optimal_local_size_xyz(8, 8, 1);
+        blend_tile_pipeline_->set_optimal_local_size_xyz(16, 16, 1);
         if (blend_tile_pipeline_->create(spirv_blend.data(), spirv_blend.size() * 4, {}) != 0) {
             LOG_WARNING("Engine", "Failed to create Vulkan tile blend pipeline");
             blend_tile_pipeline_.reset();
