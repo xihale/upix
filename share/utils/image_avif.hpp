@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -22,7 +23,7 @@ auto sniff_dimensions(const uint8_t* data, size_t size) -> std::pair<uint32_t, u
 // use exports avifImageSetMetadataXMP (silently unmarked otherwise).
 // `opts` carries the AVIF knobs (speed / subsampling / threads); defaults
 // reproduce the historical behavior (speed 6, YUV420, all cores).
-auto load(const std::vector<uint8_t>& buffer) -> expected<Image, ImageError>;
+auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError>;
 auto save(const Image& image, int quality, const std::string& xmp = {},
           const EncoderOptions& opts = {})
     -> expected<std::vector<uint8_t>, ImageError>;

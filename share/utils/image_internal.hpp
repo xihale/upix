@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -50,21 +51,45 @@ auto save_png_streaming(const Image& image, const std::filesystem::path& path,
                         int level, const std::string& xmp)
     -> expected<void, ImageError>;
 
-auto load_png(const std::vector<uint8_t>& buffer)
+// Multi-threaded striped streaming PNG writer shared by StreamingImageEncoder
+// and save_png_streaming: fixed-row-count stripes compressed in parallel with
+// SIMD AVG filtering + zlib raw DEFLATE (Z_SYNC_FLUSH) + libdeflate CRC32/Adler32.
+class StripedPngWriter {
+public:
+    static auto open(const std::filesystem::path& final_path,
+                     int width, int height, int channels,
+                     int level, const std::string& xmp)
+        -> expected<std::unique_ptr<StripedPngWriter>, ImageError>;
+
+    ~StripedPngWriter();
+
+    StripedPngWriter(const StripedPngWriter&) = delete;
+    StripedPngWriter& operator=(const StripedPngWriter&) = delete;
+
+    void write_rows(int y0, int rows, const uint8_t* data) noexcept;
+    auto finish() -> expected<void, ImageError>;
+
+private:
+    StripedPngWriter() = default;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+auto load_png(std::span<const uint8_t> buffer)
     -> expected<Image, ImageError>;
 
 auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp,
                          const EncoderOptions& opts)
     -> expected<std::vector<uint8_t>, ImageError>;
 
-auto load_jpeg(const std::vector<uint8_t>& buffer, int max_dim = 0)
+auto load_jpeg(std::span<const uint8_t> buffer, int max_dim = 0)
     -> expected<Image, ImageError>;
 
 auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp,
                          const EncoderOptions& opts)
     -> expected<std::vector<uint8_t>, ImageError>;
 
-auto load_webp(const std::vector<uint8_t>& buffer)
+auto load_webp(std::span<const uint8_t> buffer)
     -> expected<Image, ImageError>;
 
 } // namespace upix::detail

@@ -152,7 +152,7 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
     int scale = 1;
     int out_w = 0;
     int out_h = 0;
-    std::vector<uint8_t> out_bytes;
+    Image out_image;
     double inf_s = 0.0;
     std::string inference_error;
     // Effective model name, snapshotted under engine_mutex_: loaded_model_name_
@@ -214,7 +214,7 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
         LOG_INFO("Coordinator", "Processing locally: {}x{} model={} tile={}", width, height,
                  effective_model, tile_size);
 
-        out_bytes.resize(out_bytes_n);
+        out_image = Image(out_w, out_h, channels);
 
         TileConfig tc;
         tc.tile_size = tile_size;
@@ -229,7 +229,7 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
         const std::atomic<bool>& cancel = cancel_flag != nullptr ? *cancel_flag : local_cancel;
         const auto t_inf_start = std::chrono::steady_clock::now();
         auto res = tile_processor_->process_image_u8(
-            image_data.data(), out_bytes.data(),
+            image_data.data(), out_image.data(),
             width, height, channels,
             engine, tc,
             [this, &progress_sink](const ProcessingProgress& p) {
@@ -284,8 +284,6 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
         transport_opts.png_level = -1;
     }
     const auto t_enc_start = std::chrono::steady_clock::now();
-    Image out_image(out_w, out_h, channels);
-    std::memcpy(out_image.data(), out_bytes.data(), out_bytes.size());
     // The SR marker rides with the remote output: the phone writes these
     // bytes verbatim, so remote results are recognized on re-input the same
     // way local ones are.

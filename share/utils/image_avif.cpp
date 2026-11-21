@@ -148,7 +148,7 @@ auto sniff_dimensions(const uint8_t* data, size_t size) -> std::pair<uint32_t, u
 
 #if defined(UPIX_WITH_AVIF_DECODER)
 
-auto load(const std::vector<uint8_t>& buffer) -> expected<Image, ImageError> {
+auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     avifDecoder* decoder = avifDecoderCreate();
     avifImage* image = avifImageCreateEmpty();
     if (!decoder || !image) {
@@ -207,7 +207,7 @@ auto load(const std::vector<uint8_t>& buffer) -> expected<Image, ImageError> {
 
 #else  // !UPIX_WITH_AVIF_DECODER
 
-auto load(const std::vector<uint8_t>&) -> expected<Image, ImageError> {
+auto load(std::span<const uint8_t>) -> expected<Image, ImageError> {
     return std::unexpected(
         ImageError{24, "AVIF decode not built in (rebuild with --avif-decoder=y)"});
 }
@@ -583,7 +583,7 @@ auto load_api() -> const AvifApi& {
 
 }  // namespace
 
-auto load(const std::vector<uint8_t>& buffer) -> expected<Image, ImageError> {    const AvifApi& api = load_api();
+auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {    const AvifApi& api = load_api();
     if (!api.decode_ready()) {
         return std::unexpected(ImageError{24, missing_library_message()});
     }

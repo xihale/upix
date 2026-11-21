@@ -3,14 +3,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <print>
 #include <ranges>
@@ -29,6 +33,7 @@ extern "C" {
 #include <webp/encode.h>
 #include <webp/mux.h>
 #include <libdeflate.h>
+#include <zlib.h>
 }
 
 namespace upix::detail {
@@ -136,6 +141,286 @@ auto build_png_xmp_itxt(std::string_view xmp) -> std::vector<uint8_t> {
     return payload;
 }
 
+#if defined(__clang__) || defined(__GNUC__) || defined(_MSC_VER)
+#define UPIX_RESTRICT __restrict
+#else
+#define UPIX_RESTRICT
+#endif
+
+template <size_t kChannels>
+void avg_filter_rows_ch(const uint8_t* UPIX_RESTRICT src,
+                        const uint8_t* UPIX_RESTRICT prev_first,
+                        uint8_t* UPIX_RESTRICT filtered,
+                        size_t stride,
+                        int y_begin,
+                        int y_end) noexcept {
+    for (int y = y_begin; y < y_end; ++y) {
+        const uint8_t* UPIX_RESTRICT row = src + static_cast<size_t>(y) * stride;
+        uint8_t* UPIX_RESTRICT dst = filtered + static_cast<size_t>(y) * (stride + 1);
+        dst[0] = 3;  // PNG filter type Average (0=none 1=sub 2=up 3=avg 4=paeth)
+        uint8_t* UPIX_RESTRICT out = dst + 1;
+        const uint8_t* UPIX_RESTRICT prev = (y == 0) ? prev_first : (row - stride);
+        if (prev == nullptr) {
+            for (size_t x = 0; x < kChannels; ++x) {
+                out[x] = row[x];
+            }
+            for (size_t x = kChannels; x < stride; ++x) {
+                out[x] = static_cast<uint8_t>(row[x] - (row[x - kChannels] >> 1));
+            }
+        } else {
+            for (size_t x = 0; x < kChannels; ++x) {
+                out[x] = static_cast<uint8_t>(row[x] - (prev[x] >> 1));
+            }
+            for (size_t x = kChannels; x < stride; ++x) {
+                out[x] = static_cast<uint8_t>(
+                    row[x] - ((static_cast<unsigned>(row[x - kChannels]) +
+                               static_cast<unsigned>(prev[x])) >> 1));
+            }
+        }
+    }
+}
+
+void avg_filter_rows(const uint8_t* src,
+                     const uint8_t* prev_first,
+                     uint8_t* filtered,
+                     size_t stride,
+                     int channels,
+                     int y_begin,
+                     int y_end) noexcept {
+    switch (channels) {
+        case 1: avg_filter_rows_ch<1>(src, prev_first, filtered, stride, y_begin, y_end); break;
+        case 2: avg_filter_rows_ch<2>(src, prev_first, filtered, stride, y_begin, y_end); break;
+        case 3: avg_filter_rows_ch<3>(src, prev_first, filtered, stride, y_begin, y_end); break;
+        case 4: avg_filter_rows_ch<4>(src, prev_first, filtered, stride, y_begin, y_end); break;
+        default: break;
+    }
+}
+
+// Per-worker reusable zlib raw-DEFLATE state + scratch buffer for striped PNG
+// compression: eliminates per-stripe deflateInit2/deflateEnd (~256 KiB alloc).
+struct ZlibSlot {
+    z_stream zs{};
+    int level = -1;
+    bool initialized = false;
+    std::vector<uint8_t> filtered_scratch;
+
+    ~ZlibSlot() {
+        if (initialized) {
+            deflateEnd(&zs);
+        }
+    }
+
+    bool prepare(int target_level) noexcept {
+        if (initialized && level == target_level) {
+            return deflateReset(&zs) == Z_OK;
+        }
+        if (initialized) {
+            deflateEnd(&zs);
+            initialized = false;
+        }
+        zs = {};
+        if (deflateInit2(&zs, target_level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+            return false;
+        }
+        level = target_level;
+        initialized = true;
+        return true;
+    }
+};
+
+// Shared static worker pool for parallel PNG row filtering (save_png_libdeflate)
+// and parallel raw-DEFLATE stripe compression (StripedPngWriter). Multiple
+// concurrent callers push independent tasks onto the FIFO queue without
+// thread oversubscription or cross-task deadlocks.
+class PngWorkerPool {
+public:
+    struct Task {
+        void (*fn)(void*, ZlibSlot&) noexcept = nullptr;
+        void* ctx = nullptr;
+    };
+
+    struct ParallelForJob {
+        void (*fn)(void*, int, int) noexcept = nullptr;
+        void* ctx = nullptr;
+        int height = 0;
+        int chunk_rows = 16;
+        std::atomic<int> next_y{0};
+        std::atomic<size_t> remaining_workers{0};
+        std::mutex done_mtx;
+        std::condition_variable done_cv;
+
+        void run_slices() noexcept {
+            while (true) {
+                const int y0 = next_y.fetch_add(chunk_rows, std::memory_order_relaxed);
+                if (y0 >= height) {
+                    break;
+                }
+                const int y1 = std::min(y0 + chunk_rows, height);
+                fn(ctx, y0, y1);
+            }
+        }
+
+        static void worker_entry(void* raw, ZlibSlot&) noexcept {
+            auto* self = static_cast<ParallelForJob*>(raw);
+            self->run_slices();
+            if (self->remaining_workers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lk(self->done_mtx);
+                self->done_cv.notify_one();
+            }
+        }
+    };
+
+    static auto instance() -> PngWorkerPool& {
+        static PngWorkerPool pool;
+        return pool;
+    }
+
+    auto worker_count() const noexcept -> size_t {
+        return workers_.size();
+    }
+
+    void submit(void (*fn)(void*, ZlibSlot&) noexcept, void* ctx) noexcept {
+        if (workers_.empty()) {
+            std::lock_guard<std::mutex> lk(inline_mtx_);
+            fn(ctx, inline_slot_);
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (stopping_) {
+            std::lock_guard<std::mutex> ilk(inline_mtx_);
+            fn(ctx, inline_slot_);
+            return;
+        }
+        queue_.push_back(Task{fn, ctx});
+        cv_.notify_one();
+    }
+
+    void dispatch_parallel_for(int height, void (*fn)(void*, int, int) noexcept, void* ctx) noexcept {
+        if (workers_.empty() || height <= 1) {
+            fn(ctx, 0, height);
+            return;
+        }
+        const size_t n_workers = workers_.size();
+        const int total_threads = static_cast<int>(n_workers) + 1;
+        const int chunk_rows = std::max(8, height / (total_threads * 4));
+        ParallelForJob job{fn, ctx, height, chunk_rows, {0}, {n_workers}, {}, {}};
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (stopping_) {
+                fn(ctx, 0, height);
+                return;
+            }
+            for (size_t i = 0; i < n_workers; ++i) {
+                queue_.push_back(Task{&ParallelForJob::worker_entry, &job});
+            }
+            cv_.notify_all();
+        }
+        job.run_slices();
+        std::unique_lock<std::mutex> dlk(job.done_mtx);
+        job.done_cv.wait(dlk, [&job] {
+            return job.remaining_workers.load(std::memory_order_acquire) == 0;
+        });
+    }
+
+private:
+    PngWorkerPool() {
+        const auto hw = std::thread::hardware_concurrency();
+        const size_t total = hw > 1 ? std::min<size_t>(hw, 8u) : 1u;
+        const size_t num_workers = total > 1 ? total - 1 : 0;
+        workers_.reserve(num_workers);
+        for (size_t i = 0; i < num_workers; ++i) {
+            try {
+                workers_.emplace_back([this](std::stop_token st) { worker_loop(st); });
+            } catch (const std::system_error&) {
+                break;
+            }
+        }
+    }
+
+    ~PngWorkerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stopping_ = true;
+            for (auto& w : workers_) {
+                w.request_stop();
+            }
+            cv_.notify_all();
+        }
+        workers_.clear();
+    }
+
+    PngWorkerPool(const PngWorkerPool&) = delete;
+    PngWorkerPool& operator=(const PngWorkerPool&) = delete;
+
+    void worker_loop(std::stop_token st) noexcept {
+        ZlibSlot zslot;
+        while (true) {
+            Task task;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                cv_.wait(lk, st, [this] { return !queue_.empty() || stopping_; });
+                if (queue_.empty() && (stopping_ || st.stop_requested())) {
+                    return;
+                }
+                if (queue_.empty()) {
+                    continue;
+                }
+                task = queue_.front();
+                queue_.pop_front();
+            }
+            task.fn(task.ctx, zslot);
+        }
+    }
+
+    std::mutex mtx_;
+    std::condition_variable_any cv_;
+    std::deque<Task> queue_;
+    bool stopping_ = false;
+    std::mutex inline_mtx_;
+    ZlibSlot inline_slot_;
+    std::vector<std::jthread> workers_;  // Declared last: stopped & joined first.
+};
+
+auto write_png_chunk_to_file(std::FILE* f, const char type[4],
+                             const uint8_t* p1, size_t n1,
+                             const uint8_t* p2, size_t n2) noexcept -> bool {
+    const size_t total = n1 + n2;
+    const uint32_t len32 = static_cast<uint32_t>(total);
+    uint8_t hdr[8] = {
+        static_cast<uint8_t>(len32 >> 24),
+        static_cast<uint8_t>(len32 >> 16),
+        static_cast<uint8_t>(len32 >> 8),
+        static_cast<uint8_t>(len32),
+        static_cast<uint8_t>(type[0]),
+        static_cast<uint8_t>(type[1]),
+        static_cast<uint8_t>(type[2]),
+        static_cast<uint8_t>(type[3])
+    };
+    if (std::fwrite(hdr, 1, 8, f) != 8) {
+        return false;
+    }
+    uint32_t crc = libdeflate_crc32(0, type, 4);
+    if (n1 > 0) {
+        if (std::fwrite(p1, 1, n1, f) != n1) {
+            return false;
+        }
+        crc = libdeflate_crc32(crc, p1, n1);
+    }
+    if (n2 > 0) {
+        if (std::fwrite(p2, 1, n2, f) != n2) {
+            return false;
+        }
+        crc = libdeflate_crc32(crc, p2, n2);
+    }
+    const uint8_t crc_be[4] = {
+        static_cast<uint8_t>(crc >> 24),
+        static_cast<uint8_t>(crc >> 16),
+        static_cast<uint8_t>(crc >> 8),
+        static_cast<uint8_t>(crc)
+    };
+    return std::fwrite(crc_be, 1, 4, f) == 4;
+}
+
 // Hand-rolled PNG writer for the images this codebase produces: 8-bit,
 // 1-4 channels, non-interlaced (load strips 16-bit and expands palettes,
 // so every in-memory Image qualifies). Fixed AVG row filter (matches the
@@ -161,38 +446,24 @@ auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int leve
     const auto filter_start = std::chrono::steady_clock::now();
     const auto filtered_bytes = (stride + 1) * static_cast<size_t>(height);
     auto filtered = std::make_unique_for_overwrite<uint8_t[]>(filtered_bytes);
-    const uint8_t* src = image.data();
-    auto filter_rows = [&](int y_begin, int y_end) {
-        for (int y = y_begin; y < y_end; ++y) {
-            const uint8_t* row = src + static_cast<size_t>(y) * stride;
-            const uint8_t* prev = y > 0 ? row - stride : nullptr;
-            uint8_t* dst = filtered.get() + static_cast<size_t>(y) * (stride + 1);
-            dst[0] = 3;  // PNG filter type Average (0=none 1=sub 2=up 3=avg 4=paeth)
-            for (size_t x = 0; x < stride; ++x) {
-                const int left = x >= static_cast<size_t>(channels)
-                                     ? row[x - static_cast<size_t>(channels)]
-                                     : 0;
-                const int up = prev != nullptr ? prev[x] : 0;
-                dst[1 + x] = static_cast<uint8_t>(row[x] - ((left + up) >> 1));
-            }
-        }
-    };
-    {
-        const auto hw = std::thread::hardware_concurrency();
-        const size_t parallel_threshold = 16u << 20;  // filter cost ~bandwidth-bound
-        if (hw > 1 && filtered_bytes >= parallel_threshold) {
-            const int threads = static_cast<int>(std::min<size_t>(hw, 8u));
-            std::vector<std::jthread> pool;
-            pool.reserve(static_cast<size_t>(threads - 1));
-            for (int t = 1; t < threads; ++t) {
-                const int y_begin = static_cast<int>(1LL * height * t / threads);
-                const int y_end = static_cast<int>(1LL * height * (t + 1) / threads);
-                pool.emplace_back(filter_rows, y_begin, y_end);
-            }
-            filter_rows(0, static_cast<int>(1LL * height / threads));
-        } else {
-            filter_rows(0, height);
-        }
+    struct FilterCtx {
+        const uint8_t* src;
+        uint8_t* filtered;
+        size_t stride;
+        int channels;
+    } ctx{image.data(), filtered.get(), stride, channels};
+
+    constexpr size_t parallel_threshold = 16u << 20;  // filter cost ~bandwidth-bound
+    if (filtered_bytes >= parallel_threshold && height > 1) {
+        PngWorkerPool::instance().dispatch_parallel_for(
+            height,
+            [](void* raw_ctx, int y_begin, int y_end) noexcept {
+                const auto* c = static_cast<const FilterCtx*>(raw_ctx);
+                avg_filter_rows(c->src, nullptr, c->filtered, c->stride, c->channels, y_begin, y_end);
+            },
+            &ctx);
+    } else {
+        avg_filter_rows(ctx.src, nullptr, ctx.filtered, ctx.stride, ctx.channels, 0, height);
     }
 
     struct libdeflate_compressor* compressor = libdeflate_alloc_compressor(level);
@@ -241,18 +512,6 @@ auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int leve
     return true;
 }
 
-auto png_write_to_stream(png_structp png, png_bytep data, png_size_t length) -> void {
-    auto* file = static_cast<std::ofstream*>(png_get_io_ptr(png));
-    file->write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(length));
-    if (!*file) {
-        png_error(png, "PNG write failed");
-    }
-}
-
-auto png_flush_stream(png_structp png) -> void {
-    static_cast<std::ofstream*>(png_get_io_ptr(png))->flush();
-}
-
 // libjpeg's default error_exit calls exit() — on ANY thread that is fatal
 // to the whole process (a corrupt remote submit would take the entire
 // coordinator down mid-batch). Route hard errors through a C++ exception
@@ -273,6 +532,566 @@ struct CompressGuard {
 };
 
 } // namespace
+
+struct StripedPngWriter::Impl {
+    static constexpr size_t kMaxInFlightStripes = 24;
+
+    struct StripeTask {
+        Impl* impl = nullptr;
+        size_t stripe_id = 0;
+        int rows = 0;
+        std::vector<uint8_t> raw;
+        std::vector<uint8_t> prev;
+    };
+
+    struct CompletedSlot {
+        bool ready = false;
+        size_t filtered_len = 0;
+        uint32_t adler = 1;
+        std::vector<uint8_t> comp;
+    };
+
+    std::filesystem::path final_path;
+    std::filesystem::path tmp_path;
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    int level = 1;
+    size_t stride = 0;
+    int stripe_rows = 16;
+
+    std::FILE* file = nullptr;
+
+    // Producer-only stripe accumulator.
+    std::vector<uint8_t> accum_raw;
+    std::vector<uint8_t> prev_row;
+    int accum_rows = 0;
+    int next_y = 0;
+
+    std::mutex mtx;
+    std::condition_variable cv_space;
+    std::condition_variable cv_write;
+    std::condition_variable cv_tasks_done;
+
+    std::array<StripeTask, kMaxInFlightStripes> tasks{};
+    std::array<CompletedSlot, kMaxInFlightStripes> completed{};
+    std::vector<std::vector<uint8_t>> free_raw_pool;
+    std::vector<std::vector<uint8_t>> free_prev_pool;
+    std::vector<std::vector<uint8_t>> free_comp_pool;
+
+    size_t next_submit_id = 0;
+    size_t next_write_id = 0;
+    size_t in_flight = 0;
+    size_t active_worker_tasks = 0;
+
+    bool poisoned = false;
+    bool finished = false;
+    bool abort = false;
+    bool published = false;
+    ImageError error{0, ""};
+
+    std::jthread writer_thread;
+
+    void fail_locked(int code, const std::string& msg) {
+        if (!poisoned) {
+            poisoned = true;
+            error = ImageError{code, msg};
+        }
+    }
+
+    void close_file() noexcept {
+        if (file != nullptr) {
+            std::fclose(file);
+            file = nullptr;
+        }
+    }
+
+    bool close_file_checked() noexcept {
+        if (file == nullptr) {
+            return true;
+        }
+        bool ok = !std::ferror(file);
+        if (std::fclose(file) != 0) {
+            ok = false;
+        }
+        file = nullptr;
+        return ok;
+    }
+
+    void discard_staged_file() noexcept {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+    }
+
+    static void stripe_worker_fn(void* raw_ctx, ZlibSlot& zslot) noexcept {
+        auto* task = static_cast<StripeTask*>(raw_ctx);
+        Impl* impl = task->impl;
+        const size_t stripe_id = task->stripe_id;
+        const int rows = task->rows;
+
+        std::vector<uint8_t> comp_buf;
+        {
+            std::lock_guard<std::mutex> lk(impl->mtx);
+            if (impl->poisoned || impl->abort) {
+                if (impl->free_raw_pool.size() < kMaxInFlightStripes && !task->raw.empty()) {
+                    impl->free_raw_pool.push_back(std::move(task->raw));
+                }
+                if (impl->free_prev_pool.size() < kMaxInFlightStripes && !task->prev.empty()) {
+                    impl->free_prev_pool.push_back(std::move(task->prev));
+                }
+                if (--impl->active_worker_tasks == 0) {
+                    impl->cv_tasks_done.notify_all();
+                }
+                return;
+            }
+            if (!impl->free_comp_pool.empty()) {
+                comp_buf = std::move(impl->free_comp_pool.back());
+                impl->free_comp_pool.pop_back();
+            }
+        }
+
+        const size_t filtered_len = static_cast<size_t>(rows) * (impl->stride + 1u);
+        uint32_t adler = 1;
+        bool ok = true;
+        std::string err_msg;
+
+        try {
+            zslot.filtered_scratch.resize(filtered_len);
+            avg_filter_rows(
+                task->raw.data(),
+                task->prev.empty() ? nullptr : task->prev.data(),
+                zslot.filtered_scratch.data(),
+                impl->stride,
+                impl->channels,
+                0,
+                rows);
+            adler = libdeflate_adler32(1u, zslot.filtered_scratch.data(), filtered_len);
+
+            if (!zslot.prepare(impl->level)) {
+                ok = false;
+                err_msg = "PNG zlib deflateInit2/Reset failed";
+            } else {
+                const uLong bound =
+                    deflateBound(&zslot.zs, static_cast<uLong>(filtered_len)) + 16u;
+                comp_buf.resize(bound);
+                zslot.zs.next_in = zslot.filtered_scratch.data();
+                zslot.zs.avail_in = static_cast<uInt>(filtered_len);
+                zslot.zs.next_out = comp_buf.data();
+                zslot.zs.avail_out = static_cast<uInt>(comp_buf.size());
+
+                while (true) {
+                    const int rc = deflate(&zslot.zs, Z_SYNC_FLUSH);
+                    if (rc != Z_OK && rc != Z_BUF_ERROR) {
+                        ok = false;
+                        err_msg = "PNG zlib deflate failed";
+                        break;
+                    }
+                    if (zslot.zs.avail_in == 0 && zslot.zs.avail_out > 0) {
+                        break;
+                    }
+                    const size_t used = zslot.zs.total_out;
+                    comp_buf.resize(comp_buf.size() * 2u + 1024u);
+                    zslot.zs.next_out = comp_buf.data() + used;
+                    zslot.zs.avail_out = static_cast<uInt>(comp_buf.size() - used);
+                }
+                if (ok) {
+                    comp_buf.resize(static_cast<size_t>(zslot.zs.total_out));
+                }
+            }
+        } catch (const std::exception& e) {
+            ok = false;
+            err_msg = std::string("PNG stripe encode failed: ") + e.what();
+        } catch (...) {
+            ok = false;
+            err_msg = "PNG stripe encode failed";
+        }
+
+        std::lock_guard<std::mutex> lk(impl->mtx);
+        if (impl->free_raw_pool.size() < kMaxInFlightStripes && !task->raw.empty()) {
+            impl->free_raw_pool.push_back(std::move(task->raw));
+        }
+        if (impl->free_prev_pool.size() < kMaxInFlightStripes && !task->prev.empty()) {
+            impl->free_prev_pool.push_back(std::move(task->prev));
+        }
+        if (!ok) {
+            impl->fail_locked(20, err_msg);
+            impl->cv_write.notify_all();
+            impl->cv_space.notify_all();
+        } else if (!impl->poisoned && !impl->abort) {
+            const size_t slot = stripe_id % kMaxInFlightStripes;
+            impl->completed[slot] = CompletedSlot{true, filtered_len, adler, std::move(comp_buf)};
+            if (stripe_id == impl->next_write_id) {
+                impl->cv_write.notify_one();
+            }
+        }
+        if (--impl->active_worker_tasks == 0) {
+            impl->cv_tasks_done.notify_all();
+        }
+    }
+
+    void writer_loop() noexcept {
+        uint32_t total_adler = 1;
+        while (true) {
+            CompletedSlot slot_data;
+            size_t cur_id = 0;
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv_write.wait(lk, [this] {
+                    return poisoned || abort ||
+                           completed[next_write_id % kMaxInFlightStripes].ready ||
+                           (finished && next_write_id == next_submit_id);
+                });
+                if (poisoned || abort) {
+                    cv_space.notify_all();
+                    return;
+                }
+                const size_t idx = next_write_id % kMaxInFlightStripes;
+                if (completed[idx].ready) {
+                    cur_id = next_write_id;
+                    slot_data = std::move(completed[idx]);
+                    completed[idx].ready = false;
+                } else if (finished && next_write_id == next_submit_id) {
+                    break;
+                } else {
+                    continue;
+                }
+            }
+
+            const uint8_t* p1 = nullptr;
+            size_t n1 = 0;
+            uint8_t zlib_hdr[2] = {};
+            if (cur_id == 0) {
+                const unsigned flevel =
+                    level <= 1 ? 0u : (level <= 5 ? 1u : (level == 6 ? 2u : 3u));
+                const unsigned hdr16 = (0x78u << 8) | (flevel << 6);
+                const unsigned check = (31u - (hdr16 % 31u)) % 31u;
+                zlib_hdr[0] = 0x78;
+                zlib_hdr[1] = static_cast<uint8_t>((flevel << 6) | check);
+                p1 = zlib_hdr;
+                n1 = 2;
+            }
+            const bool ok = write_png_chunk_to_file(
+                file, "IDAT", p1, n1, slot_data.comp.data(), slot_data.comp.size());
+            if (ok) {
+                total_adler = static_cast<uint32_t>(adler32_combine(
+                    total_adler, slot_data.adler, static_cast<z_off_t>(slot_data.filtered_len)));
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                if (free_comp_pool.size() < kMaxInFlightStripes && !slot_data.comp.empty()) {
+                    free_comp_pool.push_back(std::move(slot_data.comp));
+                }
+                ++next_write_id;
+                --in_flight;
+                if (!ok) {
+                    fail_locked(4, "Failed to write file: " + final_path.string());
+                }
+                cv_space.notify_all();
+            }
+            if (!ok) {
+                return;
+            }
+        }
+
+        bool ok = true;
+        bool complete_feed = false;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            complete_feed = (next_y == height);
+        }
+        if (complete_feed) {
+            const uint8_t trailer[6] = {
+                0x03, 0x00,
+                static_cast<uint8_t>(total_adler >> 24),
+                static_cast<uint8_t>(total_adler >> 16),
+                static_cast<uint8_t>(total_adler >> 8),
+                static_cast<uint8_t>(total_adler)
+            };
+            ok = write_png_chunk_to_file(file, "IDAT", trailer, sizeof(trailer), nullptr, 0) &&
+                 write_png_chunk_to_file(file, "IEND", nullptr, 0, nullptr, 0);
+            if (!close_file_checked()) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            std::lock_guard<std::mutex> lk(mtx);
+            fail_locked(4, "Failed to write file: " + final_path.string());
+            cv_space.notify_all();
+        }
+    }
+
+    void flush_accum_stripe() noexcept {
+        if (accum_rows <= 0) {
+            return;
+        }
+        std::vector<uint8_t> next_prev;
+        try {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (!free_prev_pool.empty()) {
+                next_prev = std::move(free_prev_pool.back());
+                free_prev_pool.pop_back();
+            }
+        } catch (...) {}
+        try {
+            next_prev.resize(stride);
+            std::memcpy(
+                next_prev.data(),
+                accum_raw.data() + static_cast<size_t>(accum_rows - 1) * stride,
+                stride);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mtx);
+            fail_locked(5, "Out of memory buffering PNG row");
+            cv_write.notify_all();
+            return;
+        }
+
+        StripeTask* submitted_task = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_space.wait(lk, [this] {
+                return poisoned || abort || in_flight < kMaxInFlightStripes;
+            });
+            if (poisoned || abort) {
+                return;
+            }
+            const size_t stripe_id = next_submit_id++;
+            const size_t slot = stripe_id % kMaxInFlightStripes;
+            tasks[slot] = StripeTask{
+                this,
+                stripe_id,
+                accum_rows,
+                std::move(accum_raw),
+                std::move(prev_row)
+            };
+            completed[slot].ready = false;
+            ++in_flight;
+            ++active_worker_tasks;
+            submitted_task = &tasks[slot];
+
+            if (!free_raw_pool.empty()) {
+                accum_raw = std::move(free_raw_pool.back());
+                free_raw_pool.pop_back();
+            }
+        }
+        prev_row = std::move(next_prev);
+        accum_rows = 0;
+
+        PngWorkerPool::instance().submit(&stripe_worker_fn, submitted_task);
+    }
+};
+
+auto StripedPngWriter::open(const std::filesystem::path& final_path,
+                            int width, int height, int channels,
+                            int level, const std::string& xmp)
+    -> expected<std::unique_ptr<StripedPngWriter>, ImageError> {
+    if (width <= 0 || height <= 0) {
+        return std::unexpected(ImageError{3, "Invalid PNG dimensions"});
+    }
+    if (channels < 1 || channels > 4) {
+        return std::unexpected(ImageError{3, "Unsupported channel count for PNG: " +
+                                          std::to_string(channels)});
+    }
+
+    std::unique_ptr<StripedPngWriter> writer(new StripedPngWriter());
+    writer->impl_ = std::make_unique<Impl>();
+    Impl& impl = *writer->impl_;
+    impl.final_path = final_path;
+    impl.tmp_path = staging_path_for(final_path);
+    impl.width = width;
+    impl.height = height;
+    impl.channels = channels;
+    impl.level = level < 1 ? 1 : std::clamp(level, 1, 9);
+    impl.stride = static_cast<size_t>(width) * static_cast<size_t>(channels);
+    impl.stripe_rows = std::clamp(
+        static_cast<int>((1024u * 1024u) / (impl.stride + 1u)), 16, 256);
+
+    impl.file = std::fopen(impl.tmp_path.string().c_str(), "wb");
+    if (impl.file == nullptr) {
+        return std::unexpected(ImageError{3, "Cannot open file for writing: " +
+                                          impl.tmp_path.string()});
+    }
+    std::setvbuf(impl.file, nullptr, _IOFBF, 256 * 1024);
+
+    static constexpr uint8_t signature[8] = {137, 'P', 'N', 'G', 13, 10, 26, 10};
+    bool header_ok = std::fwrite(signature, 1, 8, impl.file) == 8;
+    if (header_ok) {
+        std::array<uint8_t, 13> ihdr{};
+        put_be_u32(ihdr, 0, static_cast<uint32_t>(width));
+        put_be_u32(ihdr, 4, static_cast<uint32_t>(height));
+        ihdr[8] = 8;
+        ihdr[9] = kPngColorTypeByChannels[channels];
+        ihdr[10] = 0;
+        ihdr[11] = 0;
+        ihdr[12] = 0;
+        header_ok = write_png_chunk_to_file(
+            impl.file, "IHDR", ihdr.data(), ihdr.size(), nullptr, 0);
+    }
+    if (header_ok && !xmp.empty()) {
+        const auto itxt = build_png_xmp_itxt(xmp);
+        header_ok = write_png_chunk_to_file(
+            impl.file, "iTXt", itxt.data(), itxt.size(), nullptr, 0);
+    }
+    if (!header_ok) {
+        impl.close_file();
+        impl.discard_staged_file();
+        return std::unexpected(ImageError{4, "Failed to write file: " + final_path.string()});
+    }
+
+    try {
+        impl.writer_thread = std::jthread([&impl] { impl.writer_loop(); });
+    } catch (const std::exception& e) {
+        impl.close_file();
+        impl.discard_staged_file();
+        return std::unexpected(ImageError{5, std::string("Failed to start PNG writer thread: ") +
+                                          e.what()});
+    }
+    return writer;
+}
+
+StripedPngWriter::~StripedPngWriter() {
+    if (!impl_) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->mtx);
+        impl_->abort = true;
+        impl_->cv_space.notify_all();
+        impl_->cv_write.notify_all();
+    }
+    {
+        std::unique_lock<std::mutex> lk(impl_->mtx);
+        impl_->cv_tasks_done.wait(lk, [this] {
+            return impl_->active_worker_tasks == 0;
+        });
+    }
+    if (impl_->writer_thread.joinable()) {
+        impl_->writer_thread.join();
+    }
+    impl_->close_file();
+    if (!impl_->published) {
+        impl_->discard_staged_file();
+    }
+}
+
+void StripedPngWriter::write_rows(int y0, int rows, const uint8_t* data) noexcept {
+    if (!impl_ || rows <= 0) {
+        return;
+    }
+    Impl& impl = *impl_;
+    {
+        std::lock_guard<std::mutex> lk(impl.mtx);
+        if (impl.poisoned || impl.finished || impl.abort) {
+            return;
+        }
+        if (data == nullptr) {
+            impl.fail_locked(3, "streaming encoder fed a null band");
+            impl.cv_write.notify_all();
+            return;
+        }
+        if (y0 != impl.next_y) {
+            impl.fail_locked(3, std::string("streaming encoder fed out of order: expected y0=") +
+                                    std::to_string(impl.next_y) + ", got " + std::to_string(y0));
+            impl.cv_write.notify_all();
+            return;
+        }
+        if (y0 + rows > impl.height) {
+            impl.fail_locked(3, "streaming encoder fed rows beyond the image height");
+            impl.cv_write.notify_all();
+            return;
+        }
+        impl.next_y = y0 + rows;
+    }
+
+    int offset_rows = 0;
+    while (offset_rows < rows) {
+        {
+            std::lock_guard<std::mutex> lk(impl.mtx);
+            if (impl.poisoned || impl.abort) {
+                return;
+            }
+        }
+        const int take = std::min(rows - offset_rows, impl.stripe_rows - impl.accum_rows);
+        try {
+            const size_t needed = static_cast<size_t>(impl.stripe_rows) * impl.stride;
+            if (impl.accum_raw.size() < needed) {
+                impl.accum_raw.resize(needed);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(impl.mtx);
+            impl.fail_locked(5, "Out of memory buffering PNG stripe");
+            impl.cv_write.notify_all();
+            return;
+        }
+        std::memcpy(
+            impl.accum_raw.data() + static_cast<size_t>(impl.accum_rows) * impl.stride,
+            data + static_cast<size_t>(offset_rows) * impl.stride,
+            static_cast<size_t>(take) * impl.stride);
+        impl.accum_rows += take;
+        offset_rows += take;
+        if (impl.accum_rows == impl.stripe_rows) {
+            impl.flush_accum_stripe();
+        }
+    }
+}
+
+auto StripedPngWriter::finish() -> expected<void, ImageError> {
+    if (!impl_) {
+        return std::unexpected(ImageError{4, "streaming encoder not initialized"});
+    }
+    Impl& impl = *impl_;
+    bool already_finished = false;
+    bool complete_and_ok = false;
+    {
+        std::lock_guard<std::mutex> lk(impl.mtx);
+        if (impl.finished) {
+            already_finished = true;
+        } else {
+            complete_and_ok = (!impl.poisoned && !impl.abort && impl.next_y == impl.height);
+        }
+    }
+    if (already_finished) {
+        return std::unexpected(ImageError{4, "streaming encoder finished twice"});
+    }
+
+    if (complete_and_ok && impl.accum_rows > 0) {
+        impl.flush_accum_stripe();
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(impl.mtx);
+        impl.finished = true;
+        impl.cv_write.notify_all();
+    }
+    {
+        std::unique_lock<std::mutex> lk(impl.mtx);
+        impl.cv_tasks_done.wait(lk, [&impl] {
+            return impl.active_worker_tasks == 0;
+        });
+    }
+    if (impl.writer_thread.joinable()) {
+        impl.writer_thread.join();
+    }
+    impl.close_file();
+    if (impl.poisoned) {
+        impl.discard_staged_file();
+        return std::unexpected(impl.error);
+    }
+    if (impl.next_y != impl.height) {
+        impl.discard_staged_file();
+        return std::unexpected(ImageError{3,
+            "streaming encoder feed incomplete: covered " +
+            std::to_string(impl.next_y) + " of " + std::to_string(impl.height) + " rows"});
+    }
+
+    auto published = publish_staged_file(impl.tmp_path, impl.final_path);
+    if (!published.has_value()) {
+        impl.discard_staged_file();
+        return std::unexpected(published.error());
+    }
+    impl.published = true;
+    return {};
+}
 
 auto png_libdeflate_level(int quality, const EncoderOptions& opts) -> int {
     const int zlib_level = png_zlib_level(quality, opts);
@@ -295,111 +1114,29 @@ auto save_png_to_memory(const Image& image, int quality, const std::string& xmp,
 }
 
 // Streaming PNG writer for very large images (see
-// kPngStreamingThresholdBytes): libpng encodes row-by-row straight to the
-// output file, so the only extra memory is the row-pointer table. Same
-// fixed AVG filter as the libdeflate path; decoded pixels are identical,
-// only the compressed byte stream differs.
+// kPngStreamingThresholdBytes): delegates to the same parallel striped
+// writer as StreamingImageEncoder so both paths produce identical output
+// with bounded O(stripes) RAM.
 auto save_png_streaming(const Image& image, const std::filesystem::path& path, int level,
                         const std::string& xmp) -> expected<void, ImageError> {
-    // Stage + rename like write_file: concurrent writers of the same path
-    // must not interleave their libpng byte streams into a file both sides
-    // report as saved.
-    const std::filesystem::path tmp = staging_path_for(path);
-    std::ofstream file(tmp, std::ios::binary);
-    if (!file.is_open()) {
-        return std::unexpected(ImageError{3, "Cannot open file for writing: " + tmp.string()});
+    auto writer = StripedPngWriter::open(
+        path, image.width(), image.height(), image.channels(), level, xmp);
+    if (!writer.has_value()) {
+        return std::unexpected(writer.error());
     }
-
-    // The color-type table has one entry per supported channel count, and
-    // the libdeflate path validates the same way. Without this the index
-    // read past the array (adjacent .rodata) and then handed libpng a color
-    // type inconsistent with the width*channels stride.
-    const int channels = image.channels();
-    if (channels < 1 || channels > 4) {
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp, rm_ec);
-        return std::unexpected(ImageError{3, "Unsupported channel count for PNG: " +
-                                          std::to_string(channels)});
+    const size_t stride =
+        static_cast<size_t>(image.width()) * static_cast<size_t>(image.channels());
+    const int band_rows = std::clamp(
+        static_cast<int>((1024u * 1024u) / (stride + 1u)), 16, 256);
+    for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
+        const int rows = std::min(band_rows, image.height() - y0);
+        (*writer)->write_rows(
+            y0, rows, image.data() + static_cast<size_t>(y0) * stride);
     }
-
-    // Row pointer table: built before the setjmp below so a libpng
-    // longjmp cannot jump past its construction (which the standard
-    // declares undefined and which leaked the table on every write error).
-    std::vector<png_bytep> rows;
-    try {
-        rows.resize(static_cast<size_t>(image.height()));
-    } catch (const std::bad_alloc&) {
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp, rm_ec);
-        return std::unexpected(ImageError{5, "Out of memory for PNG row table"});
-    }
-
-    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-    if (!png) {
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp, rm_ec);
-        return std::unexpected(ImageError{5, "Failed to create PNG write struct"});
-    }
-    png_infop info = png_create_info_struct(png);
-    if (!info) {
-        png_destroy_write_struct(&png, nullptr);
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp, rm_ec);
-        return std::unexpected(ImageError{5, "Failed to create PNG info struct"});
-    }
-
-    // volatile: this local must survive the libpng setjmp/longjmp unwinding.
-    volatile bool encode_failed = false;
-    if (setjmp(png_jmpbuf(png))) {
-        encode_failed = true;
-    }
-
-    if (!encode_failed) {
-        png_set_write_fn(png, &file, png_write_to_stream, png_flush_stream);
-        // Match the fast path's effective level floor (libdeflate has no 0).
-        png_set_compression_level(png, level < 1 ? 1 : level);
-        png_set_filter(png, 0, PNG_FILTER_AVG);
-
-        png_set_IHDR(png, info,
-                     static_cast<png_uint_32>(image.width()),
-                     static_cast<png_uint_32>(image.height()),
-                     8, kPngColorTypeByChannels[channels],
-                     PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-        if (!xmp.empty()) {
-            png_text text{};
-            text.compression = PNG_ITXT_COMPRESSION_NONE;
-            text.key = const_cast<png_charp>("XML:com.adobe.xmp");
-            // png_text::text is non-const; the packet outlives the call.
-            text.text = const_cast<png_charp>(xmp.c_str());
-            text.itxt_length = xmp.size();
-            png_set_text(png, info, &text, 1);
-        }
-        png_write_info(png, info);
-
-        const size_t stride =
-            static_cast<size_t>(image.width()) * static_cast<size_t>(channels);
-        std::ranges::transform(std::views::iota(0, image.height()), rows.begin(),
-            [&](int y) {
-                return const_cast<png_bytep>(image.data() +
-                                             static_cast<size_t>(y) * stride);
-            });
-        png_write_image(png, rows.data());
-        png_write_end(png, info);
-        png_destroy_write_struct(&png, &info);
-    } else {
-        png_destroy_write_struct(&png, &info);
-    }
-
-    file.close();
-    if (encode_failed || !file) {
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp, rm_ec);
-        return std::unexpected(ImageError{4, "Failed to write file: " + path.string()});
-    }
-    return publish_staged_file(tmp, path);
+    return (*writer)->finish();
 }
 
-auto load_png(const std::vector<uint8_t>& buffer) -> expected<Image, ImageError> {
+auto load_png(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     struct PngReadContext {
         const uint8_t* data;
         size_t size;
@@ -644,7 +1381,7 @@ auto jpeg_scale_denom(int width, int height, int max_dim) -> int {
 
 } // namespace
 
-auto load_jpeg(const std::vector<uint8_t>& buffer, int max_dim) -> expected<Image, ImageError> {
+auto load_jpeg(std::span<const uint8_t> buffer, int max_dim) -> expected<Image, ImageError> {
     jpeg_decompress_struct cinfo{};
     JpegErrorHook hook{};
 
@@ -781,7 +1518,7 @@ auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp
     return encoded;
 }
 
-auto load_webp(const std::vector<uint8_t>& buffer) -> expected<Image, ImageError> {
+auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     int width = 0, height = 0;
     if (!WebPGetInfo(buffer.data(), buffer.size(), &width, &height) || !width || !height) {
         return std::unexpected(ImageError{7, "Invalid WebP header"});

@@ -12,6 +12,7 @@
 #include "utils/exif.hpp"
 #include "utils/logger.hpp"
 #include "utils/local_socket.hpp"
+#include "utils/streaming_encoder.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -357,8 +358,15 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
         LOG_INFO("Daemon", "applied EXIF orientation {}", exif_orientation);
     }
 
+    const int in_w = image.width();
+    const int in_h = image.height();
+    const int in_ch = image.channels();
     int out_w = 0, out_h = 0;
     int used_scale = 0;
+    std::string used_model;
+    std::filesystem::path final_path;
+    std::string sr_xmp;
+    std::unique_ptr<StreamingImageEncoder> stream_encoder;
     Image out_image;
     {
         std::lock_guard<std::mutex> lk(engine_mutex_);
@@ -368,16 +376,17 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
             return;
         }
 
-        // Scale comes from the model that was just ensured under this lock.
+        // Scale and model name come from the model ensured under this lock.
         const int scale = engine_->get_scale_factor();
         used_scale = scale;
+        used_model = loaded_model_name_;
         // 64-bit math, then range-check before narrowing: an overflowed int
         // would size the output Image from a bogus (often negative → huge)
         // value. Mirrors the coordinator's/CLI's guard on the same product.
-        const int64_t out_w64 = static_cast<int64_t>(image.width()) * scale;
-        const int64_t out_h64 = static_cast<int64_t>(image.height()) * scale;
+        const int64_t out_w64 = static_cast<int64_t>(in_w) * scale;
+        const int64_t out_h64 = static_cast<int64_t>(in_h) * scale;
         const uint64_t bytes_per_pixel =
-            static_cast<uint64_t>(std::max(1, image.channels()));
+            static_cast<uint64_t>(std::max(1, in_ch));
         const bool size_overflow =
             out_w64 > 0 && out_h64 > 0 &&
             static_cast<uint64_t>(out_w64) >
@@ -388,12 +397,49 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
             out_h64 > std::numeric_limits<int>::max() || size_overflow) {
             send_serve_error(*sock, "upscaled output out of range");
             LOG_ERROR("Daemon", "Upscaled output out of range: {}x{} at {}x",
-                      image.width(), image.height(), scale);
+                      in_w, in_h, scale);
             return;
         }
         out_w = static_cast<int>(out_w64);
         out_h = static_cast<int>(out_h64);
-        out_image = Image(out_w, out_h, image.channels());
+
+        // Resolve final output path & SR marker before inference so PNG/JPEG
+        // can stream finalized bands straight to disk via StreamingImageEncoder
+        // without allocating a full-frame output buffer.
+        ProcessingConfig out_cfg;
+        out_cfg.output_format = bounded_string(req.output_format,
+                                               sizeof(req.output_format));
+        const std::filesystem::path eff_out = [&]() -> std::filesystem::path {
+            if (!output_path.empty()) return output_path;
+            std::filesystem::path in(input_path);
+            std::string ext = in.extension().string();
+            if (!is_supported_output_format(normalize_output_format(
+                    ext.empty() ? "" : ext.substr(1)))) {
+                ext = ".png";
+            }
+            return in.parent_path() /
+                   (in.stem().string() + "_" +
+                    sanitize_model_for_filename(used_model) + ext);
+        }();
+        final_path = resolve_output_path(eff_out, out_cfg);
+        if (!final_path.parent_path().empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(final_path.parent_path(), ec);
+        }
+        sr_xmp = sr_marker::build_xmp(
+            used_model, used_scale, static_cast<int64_t>(std::time(nullptr)));
+
+        const std::string out_format =
+            infer_format_from_extension(final_path.string());
+        if (out_format == "png" || out_format == "jpg" || out_format == "jpeg") {
+            stream_encoder = StreamingImageEncoder::open(
+                final_path, out_format, out_w, out_h, in_ch,
+                static_cast<int>(req.output_quality), sr_xmp,
+                from_wire(req.encoder));
+        }
+        if (!stream_encoder) {
+            out_image = Image(out_w, out_h, in_ch);
+        }
 
         TileConfig tc;
         // Wire tile/overlap are clamped to the same envelope ProcessingConfig
@@ -432,15 +478,24 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
             msg.stage = 0;
             (void)send_via(*sock, MessageType::MSG_SERVE_PROGRESS, &msg, sizeof(msg));
         };
+        RowBandSink row_band_sink;
+        if (stream_encoder) {
+            row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
+                enc->write_rows(y0, rows, data);
+            };
+        }
         auto res = processor_->process_image_u8(
-            image.data(), out_image.data(),
-            image.width(), image.height(), image.channels(),
-            *engine_, tc, progress_sink, cancel, /*enable_alpha_bicubic=*/true);
+            image.data(), stream_encoder ? nullptr : out_image.data(),
+            in_w, in_h, in_ch,
+            *engine_, tc, progress_sink, cancel, /*enable_alpha_bicubic=*/true,
+            std::move(row_band_sink));
         if (!res) {
             send_serve_error(*sock, ("inference failed: " + res.error().message).c_str());
             return;
         }
     }
+    // Release decoded input frame before waiting on tail encode / publish.
+    image = Image{};
 
     // Tell the client inference is over and the encode (which can take a
     // couple of seconds for avif) is starting, so it can label the wait.
@@ -450,51 +505,22 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
     enc_msg.stage = 1;
     (void)send_via(*sock, MessageType::MSG_SERVE_PROGRESS, &enc_msg, sizeof(enc_msg));
 
-    // Model actually used (ensure_model_loaded may have reloaded); read under
-    // the lock — it feeds both the derived output name and the response.
-    std::string used_model;
-    {
-        std::lock_guard<std::mutex> lk(engine_mutex_);
-        used_model = loaded_model_name_;
+    // ── 4. Finalize / encode + write (outside engine_mutex_).
+    expected<void, ImageError> save_res;
+    if (stream_encoder) {
+        save_res = stream_encoder->finish();
+        stream_encoder.reset();
+    } else {
+        save_res = out_image.save(final_path,
+                                  static_cast<int>(req.output_quality), sr_xmp,
+                                  from_wire(req.encoder));
     }
-
-    // ── 4. Encode + write. The output format comes from the request (which
-    // resolved --format / config file client-side); with none given, keep the
-    // input extension when it maps to a known encoder (same rule as the CLI's
-    // derive_default_output).
-    ProcessingConfig out_cfg;
-    out_cfg.output_format = bounded_string(req.output_format,
-                                           sizeof(req.output_format));
-    const std::filesystem::path eff_out = [&]() -> std::filesystem::path {
-        if (!output_path.empty()) return output_path;
-        std::filesystem::path in(input_path);
-        std::string ext = in.extension().string();
-        if (!is_supported_output_format(normalize_output_format(
-                ext.empty() ? "" : ext.substr(1)))) {
-            ext = ".png";
-        }
-        return in.parent_path() /
-               (in.stem().string() + "_" +
-                sanitize_model_for_filename(used_model) + ext);
-    }();
-    auto final_path = resolve_output_path(eff_out, out_cfg);
-    if (!final_path.parent_path().empty()) {
-        std::error_code ec;
-        std::filesystem::create_directories(final_path.parent_path(), ec);
-    }
-    // Same SR marker the inline CLI path writes, so daemon-served outputs
-    // are recognized on re-input too.
-    const auto sr_xmp = sr_marker::build_xmp(
-        used_model, used_scale, static_cast<int64_t>(std::time(nullptr)));
-    auto save_res = out_image.save(final_path,
-                                   static_cast<int>(req.output_quality), sr_xmp,
-                                   from_wire(req.encoder));
     if (!save_res) {
         send_serve_error(*sock, ("save failed: " + save_res.error().message).c_str());
         return;
     }
     LOG_INFO("Daemon", "served {}x{} -> {}x{} => {}",
-             image.width(), image.height(), out_w, out_h, final_path.string());
+             in_w, in_h, out_w, out_h, final_path.string());
 
     // ── 5. Response: [ServeResponse][output path]. No image bytes follow —
     // the daemon already wrote the file.
@@ -502,7 +528,7 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
     resp.ok = 1;
     resp.width = out_w;
     resp.height = out_h;
-    resp.channels = image.channels();
+    resp.channels = in_ch;
     const std::string out_str = final_path.string();
     resp.out_path_length = static_cast<uint32_t>(out_str.size());
     // Report the model actually used — see used_model above.

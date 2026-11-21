@@ -174,7 +174,7 @@ auto Image::load_raw(const std::filesystem::path& path)
 }
 
 auto Image::load_from_memory(const std::string& format,
-                             const std::vector<uint8_t>& data)
+                             std::span<const uint8_t> data)
     -> expected<Image, ImageError> {
     try {
         const std::string fmt = detail::normalize_image_format(format);
@@ -195,6 +195,12 @@ auto Image::load_from_memory(const std::string& format,
     } catch (const std::exception& e) {
         return std::unexpected(ImageError{9, "Exception during load: " + std::string(e.what())});
     }
+}
+
+auto Image::load_from_memory(const std::string& format,
+                             const std::vector<uint8_t>& data)
+    -> expected<Image, ImageError> {
+    return load_from_memory(format, std::span<const uint8_t>{data});
 }
 
 auto fit_within(int width, int height, int max_dim) -> std::pair<int, int> {

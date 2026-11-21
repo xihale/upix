@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <utility>
 #include "expected.hpp"
 #include "encoder_options.hpp"
@@ -43,6 +44,9 @@ public:
     // Decode an in-memory encoded file (same formats as load()). The phone
     // path uses this to decode on the PC so the phone ships compressed bytes
     // instead of raw pixels.
+    static auto load_from_memory(const std::string& format,
+                                 std::span<const uint8_t> data)
+        -> expected<Image, ImageError>;
     static auto load_from_memory(const std::string& format,
                                  const std::vector<uint8_t>& data)
         -> expected<Image, ImageError>;
