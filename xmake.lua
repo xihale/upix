@@ -136,6 +136,10 @@ if is_mode("release") then
         add_cxflags("-flto=thin")
         add_ldflags("-flto=thin")
         add_shflags("-flto=thin")
+    elseif is_plat("android") and is_arch("arm64-v8a") and get_config("thin_lto") ~= false then
+        add_cxflags("-flto=thin")
+        add_ldflags("-flto=thin", "-fuse-ld=lld")
+        add_shflags("-flto=thin", "-fuse-ld=lld")
     end
 end
 

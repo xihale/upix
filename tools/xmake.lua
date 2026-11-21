@@ -48,7 +48,7 @@ target("upix-perf-tool")
 target("upix-core")
     on_load(function (target)
         local cross = target:plat() ~= os.host() or target:arch() ~= os.arch()
-        if not target:is_plat("android") and not cross and not os.isfile(spirv_pack) then
+        if not target:is_plat("android") and not cross then
             target:add("deps", "dump-spirv")
         end
     end)
@@ -81,10 +81,7 @@ target("upix-core")
                 local dump = project.target("dump-spirv")
                 assert(dump, "dump-spirv target missing")
                 local bin = dump:targetfile()
-                if not os.isfile(bin) then
-                    os.execv(os.programfile(), {"build", "dump-spirv"})
-                    bin = dump:targetfile()
-                end
+                assert(os.isfile(bin), "dump-spirv missing: " .. tostring(bin) .. " (expected from upix-core dep)")
                 print("generating " .. spirv_pack)
                 os.execv(bin, {spirv_pack})
             end

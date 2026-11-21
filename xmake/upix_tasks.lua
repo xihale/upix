@@ -64,21 +64,23 @@ local function append_avif_flags(args)
 end
 
 local function append_compiler_flags(args, plat, toolchain)
-    if plat ~= "linux" or toolchain then
+    if plat ~= "linux" or (toolchain and toolchain ~= "gcc") then
         return
     end
     local cc = option.get("cc") or os.getenv("CC")
     local cxx = option.get("cxx") or os.getenv("CXX")
-    if not cc then
-        local tool = find_tool("gcc-14")
-        if tool and tool.program and tool.program:find("gcc-14", 1, true) then
-            cc = tool.program
+    if toolchain == "gcc" or os.getenv("CI") then
+        if not cc then
+            local tool = find_tool("gcc-14")
+            if tool and tool.program and tool.program:find("gcc-14", 1, true) then
+                cc = tool.program
+            end
         end
-    end
-    if not cxx then
-        local tool = find_tool("g++-14")
-        if tool and tool.program and tool.program:find("g++-14", 1, true) then
-            cxx = tool.program
+        if not cxx then
+            local tool = find_tool("g++-14")
+            if tool and tool.program and tool.program:find("g++-14", 1, true) then
+                cxx = tool.program
+            end
         end
     end
     if cc then
