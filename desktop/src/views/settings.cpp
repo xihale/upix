@@ -577,7 +577,8 @@ AboutSection buildAboutSection(upix::ui::flex::Container& page, const UiViewStat
         .height = flex::Auto().min(dp(44.0f)),
     });
     out.aboutTitle = out.aboutRow.slot(flex::Grow(1.0f).min(dp(40.0f)), flex::Fixed(aboutTsz.y));
-    out.aboutVer = out.aboutRow.slot(flex::Shrink(verSz.x, 1.0f).min(dp(40.0f)), flex::Fixed(verSz.y));
+    out.aboutVer = out.aboutRow.slot(flex::Shrink(std::ceil(verSz.x) + dp(1.0f), 1.0f).min(dp(40.0f)),
+                                     flex::Fixed(verSz.y));
     return out;
 }
 

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <utility>
 
 namespace upix::views::host_detail {
@@ -11,6 +12,16 @@ namespace {
 
 float gLogScroll = 0.0f;
 float gLogScrollTarget = 0.0f;
+
+std::vector<LogEntry> gCachedEntries;
+std::uint64_t gCachedLogsSeq = UINT64_MAX;
+bool gCachedWasEmpty = true;
+upix::i18n::Locale gCachedLocale = upix::i18n::Locale::En;
+ImFont* gCachedMonoFont = nullptr;
+float gCachedMonoFs = 0.0f;
+bool gCachedHasAnyTime = false;
+float gCachedMaxTagW = 0.0f;
+bool gHasLogCache = false;
 
 LogEntry parseLogEntry(const std::string& raw) {
     const auto p1 = raw.find('|');
@@ -100,63 +111,48 @@ LogSlots buildActivityLog(upix::ui::flex::Container& page, float colW,
         .width = flex::Grow(1.0f),
         .height = flex::Fixed(bodyH),
     });
-    s.list = s.viewport.col({
-        .margin = flex::Edges::only(0.0f, -s.scrollUsed, 0.0f, 0.0f),
-        .width = flex::Grow(1.0f),
-        .height = flex::Auto(),
-    });
 
-    std::vector<LogEntry> entries;
-    if (snap.host.logs.empty()) {
-        entries.push_back({"", "HOST", upix::i18n::tr(upix::i18n::Key::HostLogWaiting), "", false});
-    } else {
-        entries.reserve(snap.host.logs.size());
-        for (const std::string& raw : snap.host.logs) {
-            LogEntry e = parseLogEntry(raw);
-            e.task = (e.tag == "TASK");
-            entries.push_back(std::move(e));
+    const auto curLocale = upix::i18n::current_locale();
+    const bool emptyLogs = snap.host.logs.empty();
+    if (!gHasLogCache || gCachedLogsSeq != snap.host.logs_seq || gCachedWasEmpty != emptyLogs ||
+        gCachedLocale != curLocale || gCachedMonoFont != mono || std::fabs(gCachedMonoFs - monoFs) > 1e-3f) {
+        gCachedEntries.clear();
+        if (emptyLogs) {
+            gCachedEntries.push_back({"", "HOST", upix::i18n::tr(upix::i18n::Key::HostLogWaiting), "", false});
+        } else {
+            gCachedEntries.reserve(snap.host.logs.size());
+            for (const std::string& raw : snap.host.logs) {
+                LogEntry e = parseLogEntry(raw);
+                e.task = (e.tag == "TASK");
+                gCachedEntries.push_back(std::move(e));
+            }
         }
+        gCachedHasAnyTime = false;
+        gCachedMaxTagW = 0.0f;
+        char tagBuf[32] = {};
+        for (const LogEntry& e : gCachedEntries) {
+            if (!e.ts.empty()) gCachedHasAnyTime = true;
+            std::snprintf(tagBuf, sizeof(tagBuf), "[%s]", e.tag.c_str());
+            gCachedMaxTagW = std::max(gCachedMaxTagW, calcText(mono, monoFs, tagBuf).x);
+        }
+        gCachedLogsSeq = snap.host.logs_seq;
+        gCachedWasEmpty = emptyLogs;
+        gCachedLocale = curLocale;
+        gCachedMonoFont = mono;
+        gCachedMonoFs = monoFs;
+        gHasLogCache = true;
     }
 
-    bool hasAnyTime = false;
-    float maxTagW = 0.0f;
-    for (const LogEntry& e : entries) {
-        if (!e.ts.empty()) hasAnyTime = true;
-        const std::string bracketed = "[" + e.tag + "]";
-        maxTagW = std::max(maxTagW, calcText(mono, monoFs, bracketed.c_str()).x);
-    }
-
-    const bool showTime = (colW >= dp(460.0f)) && hasAnyTime;
+    const bool showTime = (colW >= dp(460.0f)) && gCachedHasAnyTime;
     const ImVec2 timeSampleSz = calcText(mono, monoFs, "00:00:00");
-    const float timeColW = std::ceil(timeSampleSz.x) + dp(4.0f);
-    const float tagColW = std::ceil(maxTagW) + dp(2.0f);
-
-    s.lines.reserve(entries.size());
-    for (LogEntry& entry : entries) {
-        const ImVec2 nsz = entry.note.empty() ? ImVec2(0.0f, 0.0f) : calcText(mono, monoFs, entry.note.c_str());
-        auto lr = s.list.row({
-            .gap = dp(10.0f),
-            .align = flex::Align::Center,
-            .width = flex::Grow(1.0f),
-            .height = flex::Fixed(lineH),
-        });
-        LogRowSlots row;
-        row.time = lr.slot(flex::Fixed(timeColW), flex::Fixed(std::ceil(timeSampleSz.y)),
-                           flex::AlignSelf::Center, {}, showTime);
-        row.tag = lr.slot(flex::Fixed(tagColW), flex::Fixed(monoH));
-        row.msg = lr.slot(flex::Grow(1.0f, dp(40.0f)).min(dp(40.0f)), flex::Fixed(monoH));
-        auto noteBox = lr.row({
-            .justify = flex::Justify::End,
-            .align = flex::Align::Center,
-            .alignSelf = flex::AlignSelf::Center,
-            .width = flex::Fixed(std::ceil(nsz.x) + dp(2.0f)),
-            .height = flex::Fixed(nsz.y),
-            .visible = !entry.note.empty(),
-        });
-        row.note = noteBox.slot(flex::Fixed(std::ceil(nsz.x)), flex::Fixed(nsz.y));
-        row.data = std::move(entry);
-        s.lines.push_back(std::move(row));
-    }
+    s.lineH = lineH;
+    s.boxPadY = kBoxPadY;
+    s.timeColW = std::ceil(timeSampleSz.x) + dp(4.0f);
+    s.tagColW = std::ceil(gCachedMaxTagW) + dp(2.0f);
+    s.timeSampleH = std::ceil(timeSampleSz.y);
+    s.monoH = monoH;
+    s.showTime = showTime;
+    s.totalLogH = kBoxPadY * 2.0f + static_cast<float>(gCachedEntries.size()) * lineH;
     return s;
 }
 
@@ -191,35 +187,77 @@ void drawActivityLog(ImDrawList* dl, const upix::ui::flex::Layout& fx, const Log
     const ImU32 drawerBg = dark ? t.panelBg : t.recessed;
     ctl::flatSection(dl, bodyR.p0(), bodyR.p1(), dp(geist::radius::MD), drawerBg, t.outline);
 
-    const float totalLogH = dp(24.0f) + s.list.rect().h;
+    const float totalLogH = s.totalLogH;
     const float maxLogScroll = std::max(0.0f, totalLogH - bodyR.h);
+    const float curScroll = std::clamp(gLogScroll, 0.0f, maxLogScroll);
 
     const float clipYPad = dp(4.0f);
     const float clipXPad = hairlinePx();
     dl->PushClipRect(ImVec2(bodyR.x + clipXPad, bodyR.y + clipYPad),
                      ImVec2(bodyR.right() - clipXPad, bodyR.bottom() - clipYPad), true);
-    for (const LogRowSlots& lr : s.lines) {
-        if (fx.isVisible(lr.time) && !lr.data.ts.empty()) {
-            const flex::Rect tr = fx.rect(lr.time);
-            drawTextCenteredY(dl, mono, monoFs, tr.x, tr.y, tr.bottom(), t.mute, lr.data.ts.c_str());
-        }
 
-        const bool isErr = (lr.data.tag == "ERR");
-        const bool isHost = (lr.data.tag == "HOST");
+    const float innerX = bodyR.x + dp(14.0f);
+    const float innerW = std::max(1.0f, bodyR.w - dp(28.0f));
+    const float listTop = bodyR.y + s.boxPadY - curScroll;
+    const int nEntries = static_cast<int>(gCachedEntries.size());
+    if (nEntries > 0 && s.lineH > 0.0f) {
+        const float visTopRel = curScroll - s.boxPadY;
+        const float visBotRel = curScroll + bodyR.h - s.boxPadY;
+        const int first = std::clamp(static_cast<int>(std::floor(visTopRel / s.lineH)), 0, nEntries - 1);
+        const int last = std::clamp(static_cast<int>(std::ceil(visBotRel / s.lineH)), 0, nEntries - 1);
+
+        static flex::Context rowCtx;
         const ImU32 hostTagCol = dark ? hex(0x6BA4E8) : hex(0x1D5FB8);
-        const ImU32 tagFg = lr.data.task ? t.accent : (isErr ? t.error : (isHost ? hostTagCol : t.mute));
-        const std::string tagStr = "[" + lr.data.tag + "]";
-        const flex::Rect br = fx.rect(lr.tag);
-        drawTextCenteredY(dl, mono, monoFs, br.x, br.y, br.bottom(), tagFg, tagStr.c_str());
+        for (int idx = first; idx <= last; ++idx) {
+            const LogEntry& entry = gCachedEntries[static_cast<size_t>(idx)];
+            const flex::Rect rowBounds{innerX, listTop + static_cast<float>(idx) * s.lineH, innerW, s.lineH};
+            if (rowBounds.bottom() < bodyR.y + clipYPad || rowBounds.y > bodyR.bottom() - clipYPad) {
+                continue;
+            }
+            const ImVec2 nsz = entry.note.empty() ? ImVec2(0.0f, 0.0f) : calcText(mono, monoFs, entry.note.c_str());
 
-        const flex::Rect mr = fx.rect(lr.msg);
-        ellipsisTextCentered(dl, mono, monoFs, mr.x, mr.y, mr.bottom(), mr.w,
-                             lr.data.task ? t.ink : t.body, lr.data.msg.c_str());
+            flex::Layout rfx(rowCtx);
+            auto lr = rfx.row({
+                .gap = dp(10.0f),
+                .align = flex::Align::Center,
+            });
+            const flex::Slot timeSlot = lr.slot(flex::Fixed(s.timeColW), flex::Fixed(s.timeSampleH),
+                                                flex::AlignSelf::Center, {}, s.showTime);
+            const flex::Slot tagSlot = lr.slot(flex::Fixed(s.tagColW), flex::Fixed(s.monoH));
+            const flex::Slot msgSlot = lr.slot(flex::Grow(1.0f, dp(40.0f)).min(dp(40.0f)), flex::Fixed(s.monoH));
+            auto noteBox = lr.row({
+                .justify = flex::Justify::End,
+                .align = flex::Align::Center,
+                .alignSelf = flex::AlignSelf::Center,
+                .width = flex::Fixed(std::ceil(nsz.x) + dp(2.0f)),
+                .height = flex::Fixed(nsz.y),
+                .visible = !entry.note.empty(),
+            });
+            const flex::Slot noteSlot = noteBox.slot(flex::Fixed(std::ceil(nsz.x)), flex::Fixed(nsz.y));
+            rfx.solve(rowBounds);
 
-        if (fx.isVisible(lr.note)) {
-            const flex::Rect nr = fx.rect(lr.note);
-            drawTextCenteredY(dl, mono, monoFs, nr.x, nr.y, nr.bottom(),
-                              lr.data.task ? t.accent : t.mute, lr.data.note.c_str());
+            if (rfx.isVisible(timeSlot) && !entry.ts.empty()) {
+                const flex::Rect tr = rfx.rect(timeSlot);
+                drawTextCenteredY(dl, mono, monoFs, tr.x, tr.y, tr.bottom(), t.mute, entry.ts.c_str());
+            }
+
+            const bool isErr = (entry.tag == "ERR");
+            const bool isHost = (entry.tag == "HOST");
+            const ImU32 tagFg = entry.task ? t.accent : (isErr ? t.error : (isHost ? hostTagCol : t.mute));
+            char tagBuf[32] = {};
+            std::snprintf(tagBuf, sizeof(tagBuf), "[%s]", entry.tag.c_str());
+            const flex::Rect br = rfx.rect(tagSlot);
+            drawTextCenteredY(dl, mono, monoFs, br.x, br.y, br.bottom(), tagFg, tagBuf);
+
+            const flex::Rect mr = rfx.rect(msgSlot);
+            ellipsisTextCentered(dl, mono, monoFs, mr.x, mr.y, mr.bottom(), mr.w,
+                                 entry.task ? t.ink : t.body, entry.msg.c_str());
+
+            if (rfx.isVisible(noteSlot)) {
+                const flex::Rect nr = rfx.rect(noteSlot);
+                drawTextCenteredY(dl, mono, monoFs, nr.x, nr.y, nr.bottom(),
+                                  entry.task ? t.accent : t.mute, entry.note.c_str());
+            }
         }
     }
     dl->PopClipRect();

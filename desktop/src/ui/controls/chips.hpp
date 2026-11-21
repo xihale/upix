@@ -76,15 +76,16 @@ inline void eyebrowHeader(ImDrawList* dl, ImFont* monoFont, ImVec2 pos, const ch
 }
 
 // Catalog family-group header: plain high-contrast title, no fill — label in
-// t.ink, inline member count in t.mute right after the name (not pushed to the
-// row's right edge like eyebrowHeader). Pass height > 0 to center within a
+// t.ink, member count in t.mute (inline after the name by default, or pushed
+// to the right edge when width > 0). Pass height > 0 to center within a
 // taller slot; optional titleSize / countFont / countSize separate the group
 // heading from the mono/body rows underneath. Returns the drawn width.
 inline float familyGroupChip(ImDrawList* dl, ImFont* font, ImVec2 pos, const char* label,
                              const char* count, float height = 0.0f,
                              float titleSize = dp(geist::type::BODY),
                              ImFont* countFont = nullptr,
-                             float countSize = 0.0f) {
+                             float countSize = 0.0f,
+                             float width = 0.0f) {
     const auto& t = geist::tokens();
     const char* safeLabel = label ? label : "";
     const bool hasCount = count && count[0] != '\0';
@@ -96,11 +97,20 @@ inline float familyGroupChip(ImDrawList* dl, ImFont* font, ImVec2 pos, const cha
     const ImVec2 csz = hasCount ? calcText(cFont, cfs, count) : ImVec2(0.0f, 0.0f);
     const float gap = dp(8.0f);
     const float h = height > 0.0f ? height : std::max(lsz.y, csz.y);
-    const float w = std::ceil(lsz.x + (hasCount ? gap + csz.x : 0.0f));
+    const float inlineW = std::ceil(lsz.x + (hasCount ? gap + csz.x : 0.0f));
+    const float w = (width > 0.0f) ? width : inlineW;
     if (dl) {
-        drawTextCenteredY(dl, font, fs, pos.x, pos.y, pos.y + h, t.ink, safeLabel);
-        if (hasCount) {
-            drawTextCenteredY(dl, cFont, cfs, pos.x + lsz.x + gap, pos.y, pos.y + h, t.mute, count);
+        if (width > 0.0f) {
+            const float labelMaxW = std::max(dp(16.0f), width - (hasCount ? gap + std::ceil(csz.x) : 0.0f));
+            ellipsisTextCentered(dl, font, fs, pos.x, pos.y, pos.y + h, labelMaxW, t.ink, safeLabel);
+            if (hasCount) {
+                drawTextCenteredY(dl, cFont, cfs, pos.x + width - csz.x, pos.y, pos.y + h, t.mute, count);
+            }
+        } else {
+            drawTextCenteredY(dl, font, fs, pos.x, pos.y, pos.y + h, t.ink, safeLabel);
+            if (hasCount) {
+                drawTextCenteredY(dl, cFont, cfs, pos.x + lsz.x + gap, pos.y, pos.y + h, t.mute, count);
+            }
         }
     }
     return w;

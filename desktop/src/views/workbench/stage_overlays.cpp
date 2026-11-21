@@ -663,9 +663,15 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
     const char* resetLabel = tr(Key::CommonReset);
 
     const float cardW = std::min(dp(460.0f), std::max(dp(260.0f), viewRect.w - dp(geist::space::XXXL)));
+    const float cardInnerW = std::max(1.0f, cardW - 2.0f * dp(geist::space::XXL));
+    const float snappedMonoFs = snapFontPx(monoFs);
     const ImVec2 titleSz = calcText(mediumFont, subFs, titleStr);
     const ImVec2 msgSz = calcText(sansFont, bodyFs, msgStr);
-    const ImVec2 diagSz = hasDiag ? calcText(monoFont, monoFs, diagStr) : ImVec2(0.0f, 0.0f);
+    const ImVec2 diagSz = hasDiag
+        ? (monoFont
+               ? monoFont->CalcTextSizeA(snappedMonoFs, FLT_MAX, cardInnerW, diagStr)
+               : calcText(monoFont, monoFs, diagStr))
+        : ImVec2(0.0f, 0.0f);
     const ImVec2 actSz = calcText(mediumFont, bodyFs, actLabel);
     const float errBtnH = std::max(dp(ctl::geom::BTN_H), std::ceil(actSz.y) + dp(14.0f));
     const float actW = std::max(dp(96.0f), std::ceil(actSz.x) + dp(32.0f));
@@ -731,7 +737,16 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
     drawTextFit(dl, mediumFont, subFs, titleR, t.error, titleStr, titleSz.x);
     drawTextFitCentered(dl, sansFont, bodyFs, msgR, t.ink, msgStr, msgSz.x);
     if (diagVis) {
-        drawTextFitCentered(dl, monoFont, monoFs, diagR, t.mute, diagStr, diagSz.x);
+        if (monoFont) {
+            const float wrapW = std::max(1.0f, diagR.w);
+            const ImVec2 sz = monoFont->CalcTextSizeA(snappedMonoFs, FLT_MAX, wrapW, diagStr);
+            const float textX = diagR.x + std::max(0.0f, (diagR.w - std::min(diagR.w, sz.x)) * 0.5f);
+            dl->AddText(monoFont, snappedMonoFs,
+                        snapTextPt(monoFont, snappedMonoFs, ImVec2(textX, diagR.y)),
+                        t.mute, diagStr, nullptr, wrapW);
+        } else {
+            drawTextFitCentered(dl, monoFont, monoFs, diagR, t.mute, diagStr, diagSz.x);
+        }
     }
 
     if (ctl::secondaryButton(dl, ImGui::GetID("##err_action"), actLabel, mediumFont, actR.p0(), actR.p1())) {

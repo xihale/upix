@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
     initInfo.QueueFamily = ctx.queueFamily;
     initInfo.Queue = ctx.queue;
     initInfo.PipelineCache = ctx.pipelineCache;
-    initInfo.DescriptorPoolSize = 192;
+    initInfo.DescriptorPoolSize = 512;
     initInfo.MinImageCount = offscreen ? 2u : ctx.minImageCount;
     initInfo.ImageCount = offscreen ? 2u : wd->ImageCount;
     initInfo.Allocator = ctx.allocator;
@@ -259,6 +259,18 @@ int main(int argc, char** argv) {
 #endif
     }
     upix::gui::AppState app;
+    const Uint32 wakeupEventType = offscreen ? 0u : SDL_RegisterEvents(1);
+    auto pushWakeup = [wakeupEventType]() {
+        if (wakeupEventType != 0u) {
+            SDL_Event ev{};
+            ev.type = wakeupEventType;
+            SDL_PushEvent(&ev);
+        }
+    };
+    if (!offscreen && wakeupEventType != 0u) {
+        app.setWakeupCallback(pushWakeup);
+        upix::app::setTextureWakeupCallback(pushWakeup);
+    }
 
     if (!fixtureState.empty()) {
         std::string resolvedState = fixtureState;
@@ -356,10 +368,16 @@ int main(int argc, char** argv) {
             if (redrawFrames > 0 || !shotPath.empty()) {
                 gotEvent = SDL_PollEvent(&event);
             } else {
-                gotEvent = SDL_WaitEventTimeout(&event, 100);
+                gotEvent = SDL_WaitEventTimeout(&event, 1000);
             }
 
+            std::vector<std::string> droppedPaths;
             while (gotEvent) {
+                if (wakeupEventType != 0u && event.type == wakeupEventType) {
+                    redrawFrames = std::max(redrawFrames, 2);
+                    gotEvent = SDL_PollEvent(&event);
+                    continue;
+                }
                 ImGui_ImplSDL3_ProcessEvent(&event);
                 redrawFrames = std::max(redrawFrames, 2);
 
@@ -368,7 +386,7 @@ int main(int argc, char** argv) {
                 if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window))
                     done = true;
                 if (event.type == SDL_EVENT_DROP_FILE && event.drop.data) {
-                    app.addPaths({event.drop.data});
+                    droppedPaths.emplace_back(event.drop.data);
                 }
                 if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && window &&
                     event.button.windowID == SDL_GetWindowID(window) && !ui.modalBlockingHitTest) {
@@ -469,9 +487,21 @@ int main(int argc, char** argv) {
                 }
                 gotEvent = SDL_PollEvent(&event);
             }
+            if (!droppedPaths.empty()) {
+                app.addPathsAsync(droppedPaths);
+            }
+            if (app.pollEvents()) {
+                redrawFrames = std::max(redrawFrames, 2);
+            }
+
+            if (done) break;
 
             if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
                 SDL_Delay(16);
+                continue;
+            }
+
+            if (shotPath.empty() && redrawFrames <= 0) {
                 continue;
             }
 
@@ -512,7 +542,8 @@ int main(int argc, char** argv) {
 #endif
         }
 
-        auto snap = app.snapshot();
+        auto snapPtr = app.snapshotPtr();
+        const auto& snap = *snapPtr;
         upix::ui::geist::mode() = snap.dark_mode ? upix::ui::geist::Mode::Dark : upix::ui::geist::Mode::Light;
         upix::ui::motion::reduceMotion() = snap.reduce_motion || !shotPath.empty();
         upix::ui::motion::beginMotionFrame();
@@ -538,7 +569,9 @@ int main(int argc, char** argv) {
             redrawFrames = std::max(redrawFrames, 2);
         }
 
-        upix::app::ensureStageTextures(ui, snap);
+        if (upix::app::ensureStageTextures(ui, snap, offscreen || !shotPath.empty())) {
+            redrawFrames = std::max(redrawFrames, 2);
+        }
 
         ui.windowMaximized = !offscreen && window &&
                              ((SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) != 0);
@@ -685,7 +718,6 @@ int main(int argc, char** argv) {
                 }
                 app.setDarkMode(wantDark);
                 upix::ui::geist::mode() = wantDark ? upix::ui::geist::Mode::Dark : upix::ui::geist::Mode::Light;
-                snap.dark_mode = wantDark;
                 redrawFrames = std::max(redrawFrames, 2);
             }
         }
@@ -771,11 +803,14 @@ int main(int argc, char** argv) {
     }
 
     dlgAlive->store(false, std::memory_order_release);
+    app.setWakeupCallback({});
+    upix::app::shutdownAsyncTextureWorker();
     gpuDeepIdleReaper.request_stop();
     gpuDeepIdleReaper.join();
     vkDeviceWaitIdle(ctx.device);
     upix::app::destroyVulkanTextureImmediate(ui.beforeTex);
     upix::app::destroyVulkanTextureImmediate(ui.afterTex);
+    upix::app::destroyVulkanTextureImmediate(ui.checkerTex);
     upix::app::destroyVulkanTextureImmediate(ui.themeRevealTex);
     for (auto& [_, t] : ui.thumbCache) {
         upix::app::destroyVulkanTextureImmediate(t);

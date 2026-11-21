@@ -68,7 +68,7 @@ void AppState::startJob(bool forceOverride) {
                 inp.status_kind = 3;
                 inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusMissingModel);
             }
-            dirty_.store(true);
+            publishLocked();
             return;
         }
 
@@ -88,7 +88,7 @@ void AppState::startJob(bool forceOverride) {
         snap_.inputs.front().status_kind = 1;
         snap_.inputs.front().status_text = upix::i18n::tr(upix::i18n::Key::StatusInferring);
         runSnap = snap_;
-        dirty_.store(true);
+        publishLocked();
     }
 
     job_cancel_.store(false);
@@ -212,17 +212,31 @@ void AppState::startJob(bool forceOverride) {
                 }
             });
         };
-        cb.on_progress = [this](const upix::ProcessingProgress& prog, int eta) {
+        struct ProgressCoalescer {
+            std::atomic<bool> posted{false};
+            std::atomic<int> pct{0};
+            std::atomic<int> done{0};
+            std::atomic<int> tot{0};
+            std::atomic<int> eta{0};
+        };
+        auto progCoalescer = std::make_shared<ProgressCoalescer>();
+        cb.on_progress = [this, progCoalescer](const upix::ProcessingProgress& prog, int eta) {
             if (prog.total_tiles <= 0) return;
             upix::note_gpu_activity();
-            int pct = std::min(100, static_cast<int>(prog.completed_tiles * 100 / prog.total_tiles));
-            post([this, pct, done = static_cast<int>(prog.completed_tiles),
-                  tot = static_cast<int>(prog.total_tiles), eta]() {
-                snap_.job.percent = pct;
-                snap_.job.tiles_done = done;
-                snap_.job.tiles_total = tot;
-                snap_.job.eta_sec = std::max(0, eta);
-            });
+            const int pct = std::min(100, static_cast<int>(prog.completed_tiles * 100 / prog.total_tiles));
+            progCoalescer->pct.store(pct, std::memory_order_relaxed);
+            progCoalescer->done.store(static_cast<int>(prog.completed_tiles), std::memory_order_relaxed);
+            progCoalescer->tot.store(static_cast<int>(prog.total_tiles), std::memory_order_relaxed);
+            progCoalescer->eta.store(std::max(0, eta), std::memory_order_relaxed);
+            if (!progCoalescer->posted.exchange(true, std::memory_order_acq_rel)) {
+                post([this, progCoalescer]() {
+                    progCoalescer->posted.store(false, std::memory_order_release);
+                    snap_.job.percent = progCoalescer->pct.load(std::memory_order_relaxed);
+                    snap_.job.tiles_done = progCoalescer->done.load(std::memory_order_relaxed);
+                    snap_.job.tiles_total = progCoalescer->tot.load(std::memory_order_relaxed);
+                    snap_.job.eta_sec = progCoalescer->eta.load(std::memory_order_relaxed);
+                });
+            }
         };
         cb.on_saved = [this, &cbMtx, &completedTasks, &lastActiveIdx, &pathToInputIdx, &outPathToInputIdx, &outStemToInputIdx, &startByInput, &runSnap](const std::string& finalOut) {
             size_t idxCopy = 0;
@@ -344,7 +358,7 @@ void AppState::startJob(bool forceOverride) {
             });
             return;
         }
-        if (!stats || (stats->succeeded + stats->skipped < stats->total)) {
+        if (!stats || (stats->succeeded + stats->skipped == 0)) {
             size_t failIdx = 0;
             {
                 std::lock_guard<std::mutex> lk(cbMtx);
@@ -370,14 +384,23 @@ void AppState::startJob(bool forceOverride) {
             return;
         }
 
+        const bool partialFailure = (stats->succeeded + stats->skipped < stats->total);
         double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        post([this, totalSec]() {
+        post([this, totalSec, partialFailure]() {
             snap_.job.phase = JobPhase::Done;
             snap_.job.percent = 100;
             snap_.job.elapsed_sec = totalSec;
             snap_.job.message = upix::i18n::tr(upix::i18n::Key::StatusDone);
+            if (!partialFailure) {
+                snap_.job.diag_detail.clear();
+            }
             for (auto& inp : snap_.inputs) {
-                if (inp.status_kind == 1 || inp.status_kind == 0) {
+                if (partialFailure) {
+                    if (inp.status_kind == 1 || inp.status_kind == 0) {
+                        inp.status_kind = 3;
+                        inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                    }
+                } else if (inp.status_kind == 1 || inp.status_kind == 0) {
                     inp.status_kind = 2;
                     if (inp.status_text == upix::i18n::tr(upix::i18n::Key::StatusInferring) ||
                         inp.status_text == upix::i18n::tr(upix::i18n::Key::StatusPending)) {
@@ -395,7 +418,7 @@ void AppState::cancelJob() {
     if (snap_.job.phase == JobPhase::Running) {
         snap_.job.phase = JobPhase::Cancelling;
         snap_.job.message = upix::i18n::tr(upix::i18n::Key::WbPhaseCancelling);
-        dirty_.store(true);
+        publishLocked();
     }
 }
 

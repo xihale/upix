@@ -39,6 +39,7 @@ struct VulkanTexture {
     VkDescriptorSet descNearest = VK_NULL_HANDLE;
     int width = 0;
     int height = 0;
+    bool ownsSamplers = false;
 
     bool valid() const { return desc != VK_NULL_HANDLE; }
     VkDescriptorSet descriptor(bool nearest) const noexcept {
@@ -69,11 +70,11 @@ inline void SDLCALL onFileDialog(void* userdata, const char* const* filelist, in
     }
     if (paths.empty()) return;
     if (bridge->mode == 0) {
-        bridge->app->addPaths(paths);
+        bridge->app->addPathsAsync(paths);
     } else if (bridge->mode == 1) {
         const bool rec = bridge->recursive.load(std::memory_order_acquire);
         for (const auto& p : paths) {
-            bridge->app->addFolder(p, rec);
+            bridge->app->addFolderAsync(p, rec);
         }
     } else if (bridge->mode == 2) {
         bridge->app->setCustomOutDir(paths[0]);
@@ -133,12 +134,25 @@ struct UiViewState {
 
     VulkanTexture beforeTex;
     std::string beforeTexPath;
+    std::string beforePendingPath;
+    uint64_t beforeDecodeGen = 0;
     VulkanTexture afterTex;
     std::string afterTexPath;
+    std::string afterPendingPath;
+    uint64_t afterDecodeGen = 0;
+
+    VulkanTexture checkerTex;
+    ImU32 checkerTexA = 0;
+    ImU32 checkerTexB = 0;
+
+    // Visible filmstrip window updated each frame by filmstrip_dock for O(1) thumb loading
+    int filmstripFirstVis = 0;
+    int filmstripLastVis = -1;
 
     // Small bounded LRU filmstrip thumbnail cache (keyed by input file path)
     std::unordered_map<std::string, VulkanTexture> thumbCache;
     std::vector<std::string> thumbLru;
+    std::unordered_map<std::string, bool> fileExistsCache;
 
     // Paths whose decode/upload already failed (corrupt file, OOM, no device
     // memory). Kept bounded; prevents a multi-hundred-MB re-decode per frame.
@@ -148,27 +162,54 @@ struct UiViewState {
 };
 
 inline void drawCheckerboard(ImDrawList* dl, ImVec2 p0, ImVec2 p1,
-                             float cellPx = upix::ui::dp(10.0f)) {
+                             float cellPx = upix::ui::dp(10.0f),
+                             const UiViewState* ui = nullptr) {
     using namespace upix::ui;
     const auto& t = geist::tokens();
     p0 = snapPt(p0);
     p1 = snapPt(p1);
     if (p1.x <= p0.x || p1.y <= p0.y || cellPx <= 0.0f) return;
-    dl->PushClipRect(p0, p1, true);
-    dl->AddRectFilled(p0, p1, t.checkerA);
-    const int cols = static_cast<int>(std::ceil((p1.x - p0.x) / cellPx));
-    const int rows = static_cast<int>(std::ceil((p1.y - p0.y) / cellPx));
-    for (int r = 0; r < rows; ++r) {
+
+    const ImVec2 clipMin = dl->GetClipRectMin();
+    const ImVec2 clipMax = dl->GetClipRectMax();
+    const ImVec2 q0(std::max(p0.x, clipMin.x), std::max(p0.y, clipMin.y));
+    const ImVec2 q1(std::min(p1.x, clipMax.x), std::min(p1.y, clipMax.y));
+    if (q1.x <= q0.x || q1.y <= q0.y) return;
+
+    if (ui && ui->checkerTex.valid()) {
+        const float period = cellPx * 2.0f;
+        const float u0Raw = (q0.x - p0.x) / period;
+        const float v0Raw = (q0.y - p0.y) / period;
+        const float u1Raw = (q1.x - p0.x) / period;
+        const float v1Raw = (q1.y - p0.y) / period;
+        const float uShift = std::floor(u0Raw);
+        const float vShift = std::floor(v0Raw);
+        dl->AddImage((ImTextureID)(intptr_t)ui->checkerTex.desc, q0, q1,
+                     ImVec2(u0Raw - uShift, v0Raw - vShift),
+                     ImVec2(u1Raw - uShift, v1Raw - vShift),
+                     IM_COL32_WHITE);
+        return;
+    }
+
+    dl->PushClipRect(q0, q1, true);
+    dl->AddRectFilled(q0, q1, t.checkerA);
+    const int rStart = std::max(0, static_cast<int>(std::floor((q0.y - p0.y) / cellPx)));
+    const int rEnd = static_cast<int>(std::ceil((q1.y - p0.y) / cellPx));
+    const int cStart = std::max(0, static_cast<int>(std::floor((q0.x - p0.x) / cellPx)));
+    const int cEnd = static_cast<int>(std::ceil((q1.x - p0.x) / cellPx));
+    for (int r = rStart; r < rEnd; ++r) {
         const float r_f = static_cast<float>(r);
         const float r1_f = static_cast<float>(r + 1);
-        for (int c = (r & 1); c < cols; c += 2) {
+        const int cFirst = cStart + ((cStart ^ r) & 1);
+        for (int c = cFirst; c < cEnd; c += 2) {
             const float c_f = static_cast<float>(c);
             const float c1_f = static_cast<float>(c + 1);
-            ImVec2 q0 = snapPt(p0.x + c_f * cellPx, p0.y + r_f * cellPx);
-            ImVec2 q1 = snapPt(std::min(p1.x, p0.x + c1_f * cellPx),
-                               std::min(p1.y, p0.y + r1_f * cellPx));
-            if (q1.x > q0.x && q1.y > q0.y) {
-                dl->AddRectFilled(q0, q1, t.checkerB);
+            ImVec2 b0 = snapPt(std::max(q0.x, p0.x + c_f * cellPx),
+                               std::max(q0.y, p0.y + r_f * cellPx));
+            ImVec2 b1 = snapPt(std::min(q1.x, p0.x + c1_f * cellPx),
+                               std::min(q1.y, p0.y + r1_f * cellPx));
+            if (b1.x > b0.x && b1.y > b0.y) {
+                dl->AddRectFilled(b0, b1, t.checkerB);
             }
         }
     }

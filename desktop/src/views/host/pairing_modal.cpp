@@ -199,7 +199,8 @@ void renderPairingModal(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     const flex::Rect bodyR = fx.rect(s.body);
     if (ui.fontSans) {
-        mdl->AddText(ui.fontSans, smallFs, snapPt(bodyR.p0()), t.mute, body, nullptr,
+        const float fs = snapFontPx(smallFs);
+        mdl->AddText(ui.fontSans, fs, snapTextPt(ui.fontSans, fs, bodyR.p0()), t.mute, body, nullptr,
                      std::max(1.0f, bodyR.w));
     }
 

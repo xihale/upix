@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <unordered_map>
 
 namespace upix::views::host_detail {
@@ -81,8 +82,13 @@ void drawQr(ImDrawList* dl, ImVec2 well0, ImVec2 well1, const std::string& paylo
 
     if (live && !payload.empty()) {
         try {
-            const qrcodegen::QrCode qr =
-                qrcodegen::QrCode::encodeText(payload.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
+            static std::string gCachedQrPayload;
+            static std::optional<qrcodegen::QrCode> gCachedQr;
+            if (!gCachedQr || gCachedQrPayload != payload) {
+                gCachedQr = qrcodegen::QrCode::encodeText(payload.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
+                gCachedQrPayload = payload;
+            }
+            const qrcodegen::QrCode& qr = *gCachedQr;
             const int qsz = qr.getSize();
             const float wellSz = well1.x - well0.x;
             const float kFramePad = dp(8.0f);
@@ -109,12 +115,18 @@ void drawQr(ImDrawList* dl, ImVec2 well0, ImVec2 well1, const std::string& paylo
             for (int qy = 0; qy < qsz; ++qy) {
                 const float qy_f = static_cast<float>(qy);
                 const float qy1_f = static_cast<float>(qy + 1);
-                for (int qx = 0; qx < qsz; ++qx) {
-                    if (!qr.getModule(qx, qy)) continue;
-                    const float qx_f = static_cast<float>(qx);
-                    const float qx1_f = static_cast<float>(qx + 1);
-                    const ImVec2 m0 = snapPt(ox + qx_f * mod, oy + qy_f * mod);
-                    const ImVec2 m1 = snapPt(ox + qx1_f * mod, oy + qy1_f * mod);
+                int qx = 0;
+                while (qx < qsz) {
+                    if (!qr.getModule(qx, qy)) {
+                        ++qx;
+                        continue;
+                    }
+                    const int runStart = qx;
+                    while (qx < qsz && qr.getModule(qx, qy)) {
+                        ++qx;
+                    }
+                    const ImVec2 m0 = snapPt(ox + static_cast<float>(runStart) * mod, oy + qy_f * mod);
+                    const ImVec2 m1 = snapPt(ox + static_cast<float>(qx) * mod, oy + qy1_f * mod);
                     dl->AddRectFilled(m0, m1, t.qrInk);
                 }
             }
@@ -247,12 +259,14 @@ bool portInputField(ImDrawList* dl, ImGuiID id, ImVec2 a, ImVec2 b, int port, bo
     drawTextCenteredY(dl, mono, monoFs, cr.x, a.y, b.y, t.faint, ":");
 
     const bool drewNative = buf.wasActive;
+    const float snappedMonoFs = snapFontPx(monoFs);
     const float inputW = std::max(dp(24.0f), ir.w);
+    const ImVec2 cursorPos = snapPt(ir.x, a.y);
     const float portPadY =
-        snapPx(std::max(0.0f, drawTextPosYCentered(mono, monoFs, a.y, b.y, buf.text) - a.y));
+        std::max(0.0f, drawTextPosYCentered(mono, snappedMonoFs, a.y, b.y, buf.text) - cursorPos.y);
     ImGui::PushID(static_cast<int>(id & 0x7fffffff));
-    ImGui::SetCursorScreenPos(snapPt(ir.x, a.y));
-    if (mono) ImGui::PushFont(mono, monoFs);
+    ImGui::SetCursorScreenPos(cursorPos);
+    if (mono) ImGui::PushFont(mono, snappedMonoFs);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_Text, drewNative ? t.ink : IM_COL32(0, 0, 0, 0));

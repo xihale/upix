@@ -62,12 +62,13 @@ void AppState::rebuildModelGroups() {
     if (snap_.model.empty() && !snap_.installed.empty()) {
         snap_.model = snap_.installed.front().name;
     }
+    snap_.models_seq++;
 }
 
 void AppState::clearModelsStatus() {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.models_status.clear();
-    dirty_.store(true);
+    publishLocked();
 }
 
 void AppState::setModelSource(const std::string& src) {
@@ -79,8 +80,8 @@ void AppState::setModelSource(const std::string& src) {
         if (snap_.model_source == normalized) return;
         snap_.model_source = normalized;
         auto_dl_default_attempted_ = false;
-        savePrefs();
-        dirty_.store(true);
+        scheduleSavePrefs();
+        publishLocked();
     }
     refreshModels();
 }
@@ -162,7 +163,7 @@ void AppState::importModels(const std::vector<std::string>& paths) {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         snap_.models_status = upix::i18n::tr(upix::i18n::Key::ModelsImporting);
-        dirty_.store(true);
+        publishLocked();
     }
     spawnWorker([this, paths](std::shared_ptr<std::atomic<bool>>) {
         auto res = upix::import_model_files(paths, upix::default_models_dir());
@@ -196,7 +197,7 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
         snap_.downloading = name;
         snap_.download_pct = 0;
         snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadingFmt, name);
-        dirty_.store(true);
+        publishLocked();
     }
     spawnWorker([this, name, src, prefetched = std::move(prefetched)](std::shared_ptr<std::atomic<bool>>) {
         std::optional<upix::RemoteModel> resolved = prefetched;
@@ -254,16 +255,21 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
 }
 
 void AppState::removeModel(const std::string& name) {
-    std::string dir = upix::default_models_dir();
-    std::error_code ec;
-    fs::remove(fs::path(dir) / (name + ".param"), ec);
-    fs::remove(fs::path(dir) / (name + ".bin"), ec);
     {
         std::lock_guard<std::mutex> lk(mtx_);
         snap_.models_status.clear();
-        dirty_.store(true);
+        publishLocked();
     }
-    refreshModels();
+    spawnWorker([this, name](std::shared_ptr<std::atomic<bool>> alive) {
+        std::string dir = upix::default_models_dir();
+        std::error_code ec;
+        fs::remove(fs::path(dir) / (name + ".param"), ec);
+        fs::remove(fs::path(dir) / (name + ".bin"), ec);
+        if (!alive->load(std::memory_order_acquire)) return;
+        post([this]() {
+            refreshModels();
+        });
+    });
 }
 
 } // namespace upix::gui

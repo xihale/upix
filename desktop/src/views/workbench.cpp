@@ -167,12 +167,12 @@ void renderStageCanvas(ImDrawList* dl, const upix::ui::flex::Rect& stageWellR,
     const float rSm = dp(geist::radius::SM);
     if (isCompare) {
         dl->PushClipRect(viewMin, ImVec2(splitX, viewMax.y), true);
-        drawCheckerboard(dl, img0, img1, checkerCell);
+        drawCheckerboard(dl, img0, img1, checkerCell, &ui);
         drawStageArtwork(dl, img0, img1, false, ui, stagePixelated);
         dl->PopClipRect();
 
         dl->PushClipRect(ImVec2(splitX, viewMin.y), viewMax, true);
-        drawCheckerboard(dl, img0, img1, checkerCell);
+        drawCheckerboard(dl, img0, img1, checkerCell, &ui);
         drawStageArtwork(dl, img0, img1, true, ui, stagePixelated);
         dl->PopClipRect();
 
@@ -233,7 +233,7 @@ void renderStageCanvas(ImDrawList* dl, const upix::ui::flex::Rect& stageWellR,
             dl->AddRectFilled(barR.p0(), barR.p1(), barCol, dp(1.0f));
         }
     } else {
-        drawCheckerboard(dl, img0, img1, checkerCell);
+        drawCheckerboard(dl, img0, img1, checkerCell, &ui);
         drawStageArtwork(dl, img0, img1, false, ui, stagePixelated);
         if (isRunning) {
             dl->AddRectFilled(viewMin, viewMax, withAlpha(t.bg, t.veilAlpha));
@@ -430,6 +430,9 @@ void renderWorkbench(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, upix::gui:
     if (dockVisible) {
         detail::renderFilmstripDock(dl, dockRect, ui, app, snap, window, dlgFiles, isRunning, modal,
                                     filmstripState);
+    } else {
+        ui.filmstripFirstVis = 0;
+        ui.filmstripLastVis = -1;
     }
 
     ctl::vHairline(dl, vDivR.x, vDivR.y, vDivR.bottom(), t.outline);

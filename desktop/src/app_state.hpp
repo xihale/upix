@@ -18,6 +18,8 @@
 #include "qrcodegen.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -30,6 +32,10 @@
 #include <vector>
 
 namespace upix::gui {
+
+namespace detail {
+struct PrefsData;
+} // namespace detail
 
 struct InputItem {
     std::uint64_t id = 0;
@@ -100,6 +106,7 @@ struct HostState {
     int task_percent = -1;
     std::string active_device;
     std::vector<std::string> logs;
+    std::uint64_t logs_seq = 0;
     std::string pending_device;
     std::string pending_fp;
     std::vector<TrustedDeviceItem> trusted_devices;
@@ -154,6 +161,10 @@ struct Snapshot {
 
     std::string notice;
     int notice_seq = 0;
+
+    std::uint64_t models_seq = 0;
+    std::size_t done_count = 0;
+    bool has_batch_root = false;
 };
 
 class AppState {
@@ -165,8 +176,12 @@ public:
     AppState(const AppState&) = delete;
     AppState& operator=(const AppState&) = delete;
 
-    // Thread-safe snapshot copy for rendering on the main thread
+    // Thread-safe snapshot copy / CoW shared pointer for rendering on the main thread
     Snapshot snapshot() const;
+    std::shared_ptr<const Snapshot> snapshotPtr() const;
+
+    // Register a thread-safe wakeup callback (e.g. SDL_PushEvent) fired on post/publish
+    void setWakeupCallback(std::function<void()> cb);
 
     // Drain queued main-thread tasks; returns true if state changed
     bool pollEvents();
@@ -176,7 +191,9 @@ public:
 
     // Commands
     void addPaths(const std::vector<std::string>& paths);
+    void addPathsAsync(const std::vector<std::string>& paths);
     void addFolder(const std::string& path, bool recursive);
+    void addFolderAsync(const std::string& path, bool recursive);
     bool addFromClipboardText(const std::string& text);
     bool addFromClipboardRgba(int width, int height, const std::uint8_t* rgba, std::size_t bytes);
     void clearInputs();
@@ -238,16 +255,34 @@ private:
     void startModelDownload(const std::string& name, std::optional<upix::RemoteModel> prefetched);
     void loadPrefs();
     void savePrefs();
+    void scheduleSavePrefs();
+    void publishLocked();
+    void notifyWakeup();
     std::string resolvePrefsPath() const;
 
     mutable std::mutex mtx_;
     Snapshot snap_;
+    std::shared_ptr<const Snapshot> published_ = std::make_shared<const Snapshot>();
     std::vector<std::function<void()>> queue_;
     std::atomic<bool> dirty_{true};
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     std::uint64_t next_input_id_ = 1;
     std::string prefs_path_;
     bool auto_dl_default_attempted_ = false;
+
+    std::mutex wakeup_mtx_;
+    std::function<void()> wakeup_cb_;
+
+    std::mutex prefs_mtx_;
+    std::condition_variable prefs_cv_;
+    bool prefs_dirty_ = false;
+    bool prefs_stop_ = false;
+    std::chrono::steady_clock::time_point prefs_deadline_{};
+    std::unique_ptr<detail::PrefsData> pending_prefs_;
+    std::string pending_prefs_path_;
+    std::jthread prefs_thread_;
+
+    std::mutex trust_file_mtx_;
 
     // Background job / worker / host coordination
     std::atomic<bool> job_cancel_{false};

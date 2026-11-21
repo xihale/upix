@@ -338,14 +338,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         outFont = monoFont;
         outFontPx = monoFs;
     } else {
-        bool hasBatchRoot = false;
-        for (const auto& it : snap.inputs) {
-            if (!it.batch_root.empty()) {
-                hasBatchRoot = true;
-                break;
-            }
-        }
-        if (hasBatchRoot) {
+        if (snap.has_batch_root) {
             outLabel = formatInto(outBuf, "upix_{}/", snap.model.empty() ? "out" : snap.model);
             outFont = monoFont;
             outFontPx = monoFs;
@@ -468,13 +461,15 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     });
 
     struct SwitchSlots {
+        flex::Container row;
         flex::Slot tSlot, swSlot;
     };
     const float toggleW = dp(ctl::geom::TOGGLE_W);
     const float toggleH = dp(ctl::geom::TOGGLE_H);
+    auto swCol = sec3.col({.gap = dp(2.0f)});
     auto addSwitchRow = [&](ImVec2 tSz, bool vis) -> SwitchSlots {
-        const float rowH = std::max(tSz.y, toggleH) + dp(4.0f);
-        auto swRow = sec3.row({
+        const float rowH = std::max(dp(36.0f), std::max(tSz.y, toggleH) + dp(16.0f));
+        auto swRow = swCol.row({
             .gap = spSm,
             .align = flex::Align::Center,
             .height = flex::Fixed(rowH),
@@ -482,7 +477,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         });
         const flex::Slot ts = swRow.slot(flex::Grow(1.0f).min(dp(48.0f)), flex::Fixed(tSz.y));
         const flex::Slot sw = swRow.slot(flex::Fixed(toggleW), flex::Fixed(toggleH));
-        return {ts, sw};
+        return {swRow, ts, sw};
     };
 
     const SwitchSlots ovSlots = addSwitchRow(ovTSz, true);
@@ -528,8 +523,10 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Rect dirIconR = fx.rect(dirIconSlot);
     const flex::Rect dirPathR = fx.rect(dirPathSlot);
     const flex::Rect dirResetR = fx.rect(dirResetSlot);
+    const flex::Rect ovRowR = fx.rect(ovSlots.row);
     const flex::Rect ovTitleR = fx.rect(ovSlots.tSlot);
     const flex::Rect ovSwR = fx.rect(ovSlots.swSlot);
+    const flex::Rect bkRowR = fx.rect(bkSlots.row);
     const flex::Rect bkTitleR = fx.rect(bkSlots.tSlot);
     const flex::Rect bkSwR = fx.rect(bkSlots.swSlot);
 
@@ -740,63 +737,49 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         }
     }
 
-    const float rowHoverPadX = dp(6.0f);
-    const float rowHoverPadY = dp(4.0f);
-    {
-        bool ovLblClicked = false;
-        bool ovLblHov = false;
+    const float rowHoverPadX = dp(10.0f);
+    auto drawSwitchRow = [&](const char* hitId, const char* hovId, const char* swId,
+                             const flex::Rect& rowR, const flex::Rect& titleR, const flex::Rect& swR,
+                             const char* title, float titleW, bool currentVal) -> std::pair<bool, bool> {
+        const ImVec2 r0 = snapPt(rowR.x - rowHoverPadX, rowR.y);
+        const ImVec2 r1 = snapPt(rowR.right() + rowHoverPadX, rowR.bottom());
+        bool lblClicked = false;
+        bool lblHov = false;
         if (!isRunning) {
-            ImGui::SetCursorScreenPos(snapPt(ovTitleR.p0()));
-            ovLblClicked = ImGui::InvisibleButton("##ov_lbl_hit", ovTitleR.size());
-            ovLblHov = ImGui::IsItemHovered();
-            ctl::hoverCursor(ovLblHov);
+            const float hitW = std::max(dp(16.0f), swR.x - r0.x);
+            ImGui::SetCursorScreenPos(r0);
+            lblClicked = ImGui::InvisibleButton(hitId, ImVec2(hitW, r1.y - r0.y));
+            lblHov = ImGui::IsItemHovered();
         }
-        const float ovHovT = motion::hoverFactor(ImGui::GetID("##ov_lbl_hov"),
-                                                 !isRunning && (ovLblHov || ctl::mouseIn(ovSwR.p0(), ovSwR.p1())));
-        if (ovHovT > 0.01f) {
-            const ImVec2 r0 = snapPt(ovTitleR.x - rowHoverPadX, std::min(ovTitleR.y, ovSwR.y) - rowHoverPadY);
-            const ImVec2 r1 = snapPt(ovSwR.right() + rowHoverPadX, std::max(ovTitleR.bottom(), ovSwR.bottom()) + rowHoverPadY);
-            ctl::hoverWashAlpha(dl, r0, r1, rMd, ovHovT, 0.045f);
+        const bool rowHov = !isRunning && (lblHov || ctl::mouseIn(r0, r1));
+        ctl::hoverCursor(rowHov);
+        const float hovT = motion::hoverFactor(ImGui::GetID(hovId), rowHov);
+        if (hovT > 0.01f) {
+            ctl::hoverWashAlpha(dl, r0, r1, rMd, hovT, dark ? 0.05f : 0.04f);
         }
-        drawTextFit(dl, sansFont, bodyFs, ovTitleR,
-                    !isRunning ? t.ink : t.mute, ovTitle, ovTSz.x);
-        bool nextOv = snap.overwrite_original;
-        const bool toggled = ctl::toggleSwitch(dl, ImGui::GetID("##sw_overwrite"), ovSwR.p0(), nextOv, !isRunning);
-        ensureVisibleOnFocus(ovSwR);
-        if (ovLblClicked) {
-            nextOv = !snap.overwrite_original;
+        drawTextFit(dl, sansFont, bodyFs, titleR, !isRunning ? t.ink : t.mute, title, titleW);
+        bool nextVal = currentVal;
+        const bool toggled = ctl::toggleSwitch(dl, ImGui::GetID(swId), swR.p0(), nextVal, !isRunning);
+        ensureVisibleOnFocus(swR);
+        if (lblClicked) {
+            nextVal = !currentVal;
         }
-        if ((toggled || ovLblClicked) && nextOv != snap.overwrite_original) {
-            app.setOverwriteOriginal(nextOv);
-            if (nextOv) app.setBackupOriginal(true);
-        }
+        return {toggled || lblClicked, nextVal};
+    };
+
+    if (const auto [changed, nextOv] = drawSwitchRow("##ov_lbl_hit", "##ov_lbl_hov", "##sw_overwrite",
+                                                      ovRowR, ovTitleR, ovSwR, ovTitle, ovTSz.x,
+                                                      snap.overwrite_original);
+        changed && nextOv != snap.overwrite_original) {
+        app.setOverwriteOriginal(nextOv);
+        if (nextOv) app.setBackupOriginal(true);
     }
 
     if (fx.isVisible(bkSlots.swSlot)) {
-        bool bkLblClicked = false;
-        bool bkLblHov = false;
-        if (!isRunning) {
-            ImGui::SetCursorScreenPos(snapPt(bkTitleR.p0()));
-            bkLblClicked = ImGui::InvisibleButton("##bk_lbl_hit", bkTitleR.size());
-            bkLblHov = ImGui::IsItemHovered();
-            ctl::hoverCursor(bkLblHov);
-        }
-        const float bkHovT = motion::hoverFactor(ImGui::GetID("##bk_lbl_hov"),
-                                                 !isRunning && (bkLblHov || ctl::mouseIn(bkSwR.p0(), bkSwR.p1())));
-        if (bkHovT > 0.01f) {
-            const ImVec2 r0 = snapPt(bkTitleR.x - rowHoverPadX, std::min(bkTitleR.y, bkSwR.y) - rowHoverPadY);
-            const ImVec2 r1 = snapPt(bkSwR.right() + rowHoverPadX, std::max(bkTitleR.bottom(), bkSwR.bottom()) + rowHoverPadY);
-            ctl::hoverWashAlpha(dl, r0, r1, rMd, bkHovT, 0.045f);
-        }
-        drawTextFit(dl, sansFont, bodyFs, bkTitleR,
-                    !isRunning ? t.ink : t.mute, bkTitle, bkTSz.x);
-        bool nextBk = snap.backup_original;
-        const bool toggled = ctl::toggleSwitch(dl, ImGui::GetID("##sw_backup"), bkSwR.p0(), nextBk, !isRunning);
-        ensureVisibleOnFocus(bkSwR);
-        if (bkLblClicked) {
-            nextBk = !snap.backup_original;
-        }
-        if ((toggled || bkLblClicked) && nextBk != snap.backup_original) {
+        if (const auto [changed, nextBk] = drawSwitchRow("##bk_lbl_hit", "##bk_lbl_hov", "##sw_backup",
+                                                          bkRowR, bkTitleR, bkSwR, bkTitle, bkTSz.x,
+                                                          snap.backup_original);
+            changed && nextBk != snap.backup_original) {
             app.setBackupOriginal(nextBk);
         }
     }
@@ -836,10 +819,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         priEnabled = hasOut;
         priLabel = cmpOpenLabel;
     } else {
-        size_t doneCnt = 0;
-        for (const auto& it : snap.inputs) {
-            if (it.status_kind == 2 && !it.skipped) ++doneCnt;
-        }
+        const size_t doneCnt = snap.done_count;
         const bool sameModel = activeSkipped &&
             (activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model);
         const bool needsForce = activeSkipped && sameModel && !snap.force;

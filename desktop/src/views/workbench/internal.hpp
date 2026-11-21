@@ -64,7 +64,7 @@ struct StaticTextCache {
 
 inline void drawTextFit(ImDrawList* dl, ImFont* font, float size, const upix::ui::flex::Rect& r,
                         ImU32 col, const char* text, float measuredW) {
-    if (measuredW <= r.w) {
+    if (measuredW <= r.w + 0.5f) {
         upix::ui::drawTextCenteredY(dl, font, size, r.x, r.y, r.bottom(), col, text);
     } else {
         upix::ui::ellipsisTextCentered(dl, font, size, r.x, r.y, r.bottom(), r.w, col, text);
@@ -73,7 +73,7 @@ inline void drawTextFit(ImDrawList* dl, ImFont* font, float size, const upix::ui
 
 inline void drawTextFitCentered(ImDrawList* dl, ImFont* font, float size, const upix::ui::flex::Rect& r,
                                 ImU32 col, const char* text, float measuredW) {
-    if (measuredW <= r.w) {
+    if (measuredW <= r.w + 0.5f) {
         upix::ui::drawTextCentered(dl, font, size, r.p0(), r.p1(), col, text);
     } else {
         upix::ui::ellipsisTextCentered(dl, font, size, r.x, r.y, r.bottom(), r.w, col, text);

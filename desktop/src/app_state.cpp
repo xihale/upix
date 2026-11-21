@@ -25,6 +25,32 @@ void AppState::initRuntime() {
     loadPrefs();
     upix::i18n::set_preference(snap_.language);
     snap_.daemon.label = upix::i18n::tr(upix::i18n::Key::DaemonStopped);
+    publishLocked();
+
+    if (!prefs_thread_.joinable()) {
+        prefs_thread_ = std::jthread([this](std::stop_token) {
+            while (true) {
+                std::unique_lock<std::mutex> lk(prefs_mtx_);
+                prefs_cv_.wait(lk, [this] { return prefs_stop_ || prefs_dirty_; });
+                while (!prefs_stop_ && prefs_dirty_) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= prefs_deadline_) break;
+                    prefs_cv_.wait_until(lk, prefs_deadline_);
+                }
+                if (prefs_dirty_) {
+                    prefs_dirty_ = false;
+                    auto data = std::move(pending_prefs_);
+                    std::string path = std::move(pending_prefs_path_);
+                    lk.unlock();
+                    if (data) {
+                        detail::writePrefsToDisk(*data, path);
+                    }
+                    lk.lock();
+                }
+                if (prefs_stop_ && !prefs_dirty_) break;
+            }
+        });
+    }
 
     const char* fake = std::getenv("UPIX_FAKE");
     if (fake && fake[0] != '\0') {
@@ -35,13 +61,27 @@ void AppState::initRuntime() {
     refreshModels();
     refreshDaemonStatus();
 
-    try {
-        auto id = upix::IdentityKey::load_or_create(upix::default_identity_path());
-        auto card = upix::build_connection_card(static_cast<uint16_t>(snap_.host.port), id.public_key());
-        snap_.host.fingerprint = card.fingerprint;
-        snap_.host.ips = card.addresses;
-        snap_.host.trusted_devices = detail::loadTrustedDevicesFromDisk();
-    } catch (...) {}
+    const int initPort = snap_.host.port;
+    spawnWorker([this, initPort](std::shared_ptr<std::atomic<bool>> alive) {
+        try {
+            auto id = upix::IdentityKey::load_or_create(upix::default_identity_path());
+            auto card = upix::build_connection_card(static_cast<uint16_t>(initPort), id.public_key());
+            std::vector<TrustedDeviceItem> trusted;
+            {
+                std::lock_guard<std::mutex> tlk(trust_file_mtx_);
+                trusted = detail::loadTrustedDevicesFromDisk();
+            }
+            if (!alive->load(std::memory_order_acquire)) return;
+            post([this, fp = std::move(card.fingerprint), ips = std::move(card.addresses),
+                  trusted = std::move(trusted)]() mutable {
+                if (snap_.host.fingerprint.empty()) snap_.host.fingerprint = std::move(fp);
+                if (snap_.host.ips.empty()) snap_.host.ips = std::move(ips);
+                if (snap_.host.trusted_devices.empty() && !snap_.host.running) {
+                    snap_.host.trusted_devices = std::move(trusted);
+                }
+            });
+        } catch (...) {}
+    });
 }
 
 AppState::~AppState() {
@@ -55,18 +95,60 @@ AppState::~AppState() {
         remaining.swap(workers_);
     }
     remaining.clear(); // jthreads join deterministically
+    {
+        std::lock_guard<std::mutex> lk(prefs_mtx_);
+        prefs_stop_ = true;
+    }
+    prefs_cv_.notify_one();
+    if (prefs_thread_.joinable()) prefs_thread_.join();
+    setWakeupCallback({});
+}
+
+void AppState::setWakeupCallback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(wakeup_mtx_);
+    wakeup_cb_ = std::move(cb);
+}
+
+void AppState::notifyWakeup() {
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lk(wakeup_mtx_);
+        cb = wakeup_cb_;
+    }
+    if (cb) cb();
+}
+
+void AppState::publishLocked() {
+    std::size_t doneCnt = 0;
+    bool hasBatch = false;
+    for (const auto& it : snap_.inputs) {
+        if (it.status_kind == 2 && !it.skipped) ++doneCnt;
+        if (!it.batch_root.empty()) hasBatch = true;
+    }
+    snap_.done_count = doneCnt;
+    snap_.has_batch_root = hasBatch;
+    published_ = std::make_shared<const Snapshot>(snap_);
+    dirty_.store(true, std::memory_order_release);
+    notifyWakeup();
+}
+
+std::shared_ptr<const Snapshot> AppState::snapshotPtr() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return published_;
 }
 
 Snapshot AppState::snapshot() const {
-    std::lock_guard<std::mutex> lk(mtx_);
-    return snap_;
+    return *snapshotPtr();
 }
 
 void AppState::post(std::function<void()> fn) {
     if (!alive_->load(std::memory_order_acquire)) return;
-    std::lock_guard<std::mutex> lk(mtx_);
-    queue_.push_back(std::move(fn));
-    dirty_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        queue_.push_back(std::move(fn));
+        dirty_.store(true, std::memory_order_release);
+    }
+    notifyWakeup();
 }
 
 void AppState::reapWorkers() {
@@ -111,23 +193,27 @@ bool AppState::pollEvents() {
         std::lock_guard<std::mutex> lk(mtx_);
         local.swap(queue_);
     }
-    for (auto& fn : local) {
-        fn();
+    if (!local.empty()) {
+        for (auto& fn : local) {
+            fn();
+        }
+        std::lock_guard<std::mutex> lk(mtx_);
+        publishLocked();
     }
-    return dirty_.exchange(false);
+    return dirty_.exchange(false, std::memory_order_acq_rel);
 }
 
 void AppState::setNotice(const std::string& msg) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.notice = msg;
     snap_.notice_seq++;
-    dirty_.store(true);
+    publishLocked();
 }
 
 void AppState::clearNotice() {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.notice.clear();
-    dirty_.store(true);
+    publishLocked();
 }
 
 void AppState::applyFixture(const std::string& state) {
@@ -262,7 +348,9 @@ void AppState::applyFixture(const std::string& state) {
     } else if (state == "settings") {
         // Base populated state is ideal for settings
     }
-    dirty_.store(true);
+    snap_.models_seq++;
+    snap_.host.logs_seq++;
+    publishLocked();
 }
 
 } // namespace upix::gui

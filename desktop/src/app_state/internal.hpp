@@ -69,6 +69,7 @@ std::vector<ModelFamily> buildGroups(const std::vector<ModelItem>& list, bool re
 
 std::string formatHostLog(const char* tag, const std::string& msg);
 void appendHostLog(HostState& host, std::string line);
+void writePrefsToDisk(const PrefsData& data, const std::string& path);
 std::vector<TrustedDeviceItem> trustedItemsFromInfos(
     const std::vector<upix::TrustedDeviceInfo>& infos, bool online);
 std::vector<TrustedDeviceItem> loadTrustedDevicesFromDisk();

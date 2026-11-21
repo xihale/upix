@@ -190,7 +190,24 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     const std::string qLower = toLowerTrimmed(ui.modelsSearch);
     const bool hasFilter = !qLower.empty() || (ui.modelsSceneFilter != "all" && !ui.modelsSceneFilter.empty());
-    const auto groups = buildUnifiedFilteredGroups(snap, ui.modelsSceneFilter, qLower);
+    static std::vector<MergedModelGroup> gCachedGroups;
+    static std::uint64_t gCachedModelsSeq = UINT64_MAX;
+    static std::string gCachedFilter;
+    static std::string gCachedQuery;
+    static upix::i18n::Locale gCachedLocale = upix::i18n::Locale::En;
+    static bool gHasGroupsCache = false;
+    const auto curLocale = upix::i18n::current_locale();
+    if (!gHasGroupsCache || gCachedModelsSeq != snap.models_seq ||
+        gCachedFilter != ui.modelsSceneFilter || gCachedQuery != qLower ||
+        gCachedLocale != curLocale) {
+        gCachedGroups = buildUnifiedFilteredGroups(snap, ui.modelsSceneFilter, qLower);
+        gCachedModelsSeq = snap.models_seq;
+        gCachedFilter = ui.modelsSceneFilter;
+        gCachedQuery = qLower;
+        gCachedLocale = curLocale;
+        gHasGroupsCache = true;
+    }
+    const auto& groups = gCachedGroups;
 
     const bool hasDownload = !snap.downloading.empty();
     bool downloadingRowVisible = false;
@@ -418,23 +435,36 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
             ui.modelsSceneFilter = "all";
         }
     } else {
+        const float cullTop = paneY - dp(8.0f);
+        const float cullBot = paneY + paneH + dp(8.0f);
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             const auto& g = groups[gi];
             const auto& gs = groupSlots[gi];
-            const std::string cnt = std::format("{}", g.items.size());
             const flex::Rect headR = pageFx.rect(gs.head);
-            ImVec2 titlePos = headR.p0();
-            if (gi > 0) {
-                ctl::hairlineRule(cdl, headR.x, headR.right(), headR.y, t.outline);
-                titlePos.y += kGroupRulePad;
+            if (headR.bottom() >= cullTop && headR.y <= cullBot) {
+                char cntBuf[16] = {};
+                const auto res = std::format_to_n(cntBuf, sizeof(cntBuf) - 1, "{}", g.items.size());
+                *res.out = '\0';
+                ImVec2 titlePos = headR.p0();
+                if (gi > 0) {
+                    ctl::hairlineRule(cdl, headR.x, headR.right(), headR.y, t.outline);
+                    titlePos.y += kGroupRulePad;
+                }
+                ctl::familyGroupChip(cdl, sansMed,
+                                     titlePos,
+                                     g.title.c_str(), cntBuf, groupHeadFirstH,
+                                     kGroupTitleSize, mono, monoFs, headR.w);
             }
-            ctl::familyGroupChip(cdl, sansMed,
-                                 titlePos,
-                                 g.title.c_str(), cnt.c_str(), groupHeadFirstH,
-                                 kGroupTitleSize, mono, monoFs);
 
+            if (!gs.rows.empty()) {
+                const float grpTop = pageFx.rect(gs.rows.front()).y;
+                const float grpBot = pageFx.rect(gs.rows.back()).bottom();
+                if (grpBot < cullTop || grpTop > cullBot) continue;
+            }
             for (size_t ri = 0; ri < g.items.size(); ++ri) {
-                drawModelRow(cdl, sans, sansMed, mono, pageFx.rect(gs.rows[ri]), rowOutset,
+                const flex::Rect rowR = pageFx.rect(gs.rows[ri]);
+                if (rowR.bottom() < cullTop || rowR.y > cullBot) continue;
+                drawModelRow(cdl, sans, sansMed, mono, rowR, rowOutset,
                              g.title, g.items[ri], overPage, snap, app);
             }
         }

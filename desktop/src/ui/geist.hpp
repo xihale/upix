@@ -53,6 +53,101 @@ inline ImVec2 snapPt(ImVec2 p) {
     return ImVec2(snapPx(p.x), snapPx(p.y));
 }
 
+// Snap requested font pixel size to an integer >= 1 so ImFontBaked maps 1:1
+// to physical pixels without bilinear scaling.
+inline float snapFontPx(float size) {
+    return (size > 0.0f) ? std::max(1.0f, std::round(size)) : size;
+}
+
+// Align text origin so glyph quads (whose Y0/Y1 carry fract(baked->Ascent))
+// land on exact physical pixel rows.
+inline ImVec2 snapTextPtWithBaked(ImFontBaked* baked, ImVec2 pos) {
+    const float x = snapPx(pos.x);
+    const float y = baked ? (snapPx(pos.y + baked->Ascent) - baked->Ascent) : snapPx(pos.y);
+    return ImVec2(x, y);
+}
+
+inline ImVec2 snapTextPt(ImFont* font, float size, ImVec2 pos) {
+    const float fs = snapFontPx(size);
+    ImFontBaked* baked = (font && fs > 0.0f && font->IsLoaded()) ? font->GetFontBaked(fs) : nullptr;
+    return snapTextPtWithBaked(baked, pos);
+}
+
+namespace detail {
+inline unsigned int decodeUtf8Geist(const char*& p) {
+    if (!p || !*p) return 0;
+    const unsigned char c0 = static_cast<unsigned char>(*p++);
+    if (c0 < 0x80u) return c0;
+    unsigned int cp = 0;
+    int extra = 0;
+    if ((c0 & 0xE0u) == 0xC0u) { cp = c0 & 0x1Fu; extra = 1; }
+    else if ((c0 & 0xF0u) == 0xE0u) { cp = c0 & 0x0Fu; extra = 2; }
+    else if ((c0 & 0xF8u) == 0xF0u) { cp = c0 & 0x07u; extra = 3; }
+    else return 0xFFFDu;
+    for (int i = 0; i < extra; ++i) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if ((c & 0xC0u) != 0x80u) return 0xFFFDu;
+        ++p;
+        cp = (cp << 6) | (c & 0x3Fu);
+    }
+    return cp;
+}
+
+inline float textOpticalMidWithBaked(ImFontBaked* baked, float size, const char* text) {
+    if (!baked || size <= 0.0f) return size * 0.5f;
+    const float scale = (baked->Size > 0.0f) ? (size / baked->Size) : 1.0f;
+
+    auto glyphBox = [&](unsigned int cp, float& minY, float& maxY) -> bool {
+        const ImFontGlyph* g = baked->FindGlyphNoFallback(static_cast<ImWchar>(cp));
+        if (!g) g = baked->FindGlyph(static_cast<ImWchar>(cp));
+        if (!g || !g->Visible || g->Y1 <= g->Y0) return false;
+        minY = std::min(minY, g->Y0 * scale);
+        maxY = std::max(maxY, g->Y1 * scale);
+        return true;
+    };
+
+    float cjkMinY = 1e9f, cjkMaxY = -1e9f;
+    bool hasCjk = false;
+    bool hasAscii = false;
+    if (text) {
+        const char* p = text;
+        while (*p) {
+            const unsigned char b = static_cast<unsigned char>(*p);
+            if (b < 0x80u) {
+                if (b > 0x20u) hasAscii = true;
+                ++p;
+            } else {
+                const unsigned int cp = decodeUtf8Geist(p);
+                if (cp >= 0x2E80u) {
+                    if (glyphBox(cp, cjkMinY, cjkMaxY)) hasCjk = true;
+                } else if (cp > 0x20u) {
+                    hasAscii = true;
+                }
+            }
+        }
+    }
+    float capMinY = 1e9f, capMaxY = -1e9f;
+    if (hasAscii) {
+        if (!glyphBox('H', capMinY, capMaxY)) glyphBox('0', capMinY, capMaxY);
+    }
+    if (hasCjk && capMinY <= capMaxY) {
+        return (std::min(cjkMinY, capMinY) + std::max(cjkMaxY, capMaxY)) * 0.5f;
+    }
+    if (hasCjk) return (cjkMinY + cjkMaxY) * 0.5f;
+    if (capMinY <= capMaxY) return (capMinY + capMaxY) * 0.5f;
+
+    float minY = 1e9f, maxY = -1e9f;
+    if (text) {
+        const char* p = text;
+        while (*p) {
+            const unsigned int cp = decodeUtf8Geist(p);
+            if (cp > 0x20u) glyphBox(cp, minY, maxY);
+        }
+    }
+    return (minY <= maxY) ? (minY + maxY) * 0.5f : (size * 0.5f);
+}
+} // namespace detail
+
 // 1 physical pixel thickness in physical pixel coordinates.
 inline float hairlinePx() {
     return 1.0f;

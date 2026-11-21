@@ -78,24 +78,22 @@ struct LogEntry {
     bool task = false;
 };
 
-struct LogRowSlots {
-    upix::ui::flex::Slot time;
-    upix::ui::flex::Slot tag;
-    upix::ui::flex::Slot msg;
-    upix::ui::flex::Slot note;
-    LogEntry data;
-};
-
 struct LogSlots {
     upix::ui::flex::Slot title;
     upix::ui::flex::Slot bar;
     upix::ui::flex::Slot pct;
     upix::ui::flex::Container viewport;
-    upix::ui::flex::Container list;
-    std::vector<LogRowSlots> lines;
     std::string pctLabel;
     float frac = 0.0f;
     float scrollUsed = 0.0f;
+    float lineH = 0.0f;
+    float boxPadY = 0.0f;
+    float timeColW = 0.0f;
+    float tagColW = 0.0f;
+    float timeSampleH = 0.0f;
+    float monoH = 0.0f;
+    float totalLogH = 0.0f;
+    bool showTime = false;
     bool hasTask = false;
     bool visible = false;
 };

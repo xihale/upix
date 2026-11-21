@@ -28,10 +28,7 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
     const float rMd = dp(geist::radius::MD);
     const float rSm = dp(geist::radius::SM);
 
-    size_t doneCnt = 0;
-    for (const auto& it : snap.inputs) {
-        if (it.status_kind == 2 && !it.skipped) ++doneCnt;
-    }
+    const size_t doneCnt = snap.done_count;
     char cntBuf[32] = {};
     const char* cntText = formatInto(cntBuf, "{}/{}", doneCnt, snap.inputs.size());
     const ImVec2 cntSz = calcText(monoFont, monoFs, cntText);
@@ -51,21 +48,10 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
     const float kCardGap = dp(8.0f);
     const float kAddTileW = dp(48.0f);
 
-    // 1. Measure intrinsic filmstrip width via stripFx first (hysteresis-free overflow check).
-    static flex::Context stripCtx;
-    flex::Layout stripFx(stripCtx);
-    auto stripRow = stripFx.row({
-        .gap = kCardGap,
-        .align = flex::Align::Center,
-    });
-    static std::vector<flex::Slot> cardSlots;
-    cardSlots.clear();
-    cardSlots.reserve(snap.inputs.size());
-    for (size_t i = 0; i < snap.inputs.size(); ++i) {
-        cardSlots.push_back(stripRow.slot(flex::Fixed(kCardW), flex::Fixed(kCardH)));
-    }
-    const flex::Slot addTileSlot = stripRow.slot(flex::Fixed(kAddTileW), flex::Fixed(kCardH));
-    const float stripContentW = stripFx.solveAuto(ImVec2(0.0f, 0.0f), false).w;
+    // 1. Compute intrinsic filmstrip width in O(1) arithmetic (hysteresis-free overflow check).
+    const size_t nInputs = snap.inputs.size();
+    const float stride = kCardW + kCardGap;
+    const float stripContentW = static_cast<float>(nInputs) * stride + kAddTileW;
 
     // 2. Solve outer dock row (first check strip width without persistent '+' to prevent frame oscillation).
     static flex::Context dockBarCtx;
@@ -128,18 +114,27 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
     state.scrollTarget = std::clamp(state.scrollTarget, 0.0f, maxDockScroll);
     state.scroll = std::clamp(motion::smoothScroll(ImGui::GetID("wb.dock_scroll"), state.scrollTarget), 0.0f, maxDockScroll);
 
-    stripFx.solve(flex::Rect{stripR.x - state.scroll, stripR.y, flex::kUnbounded, stripR.h});
+    int firstIdx = 0;
+    int lastIdx = -1;
+    if (nInputs > 0 && stripR.w > 0.0f && stride > 0.0f) {
+        firstIdx = std::clamp(static_cast<int>(std::floor(state.scroll / stride)), 0, static_cast<int>(nInputs) - 1);
+        lastIdx = std::clamp(static_cast<int>(std::ceil((state.scroll + stripR.w) / stride)), 0, static_cast<int>(nInputs) - 1);
+    }
+    ui.filmstripFirstVis = firstIdx;
+    ui.filmstripLastVis = lastIdx;
+    const float cardY = snapPx(stripR.y + (stripR.h - kCardH) * 0.5f);
 
     dl->PushClipRect(stripR.p0(), stripR.p1(), true);
     const bool dark = (geist::mode() == geist::Mode::Dark);
     const float thumbSz = dp(42.0f);
     const float actColW = dp(20.0f);
     static flex::Context cardCtx;
-    for (size_t i = 0; i < snap.inputs.size(); ++i) {
+    for (int idx = firstIdx; idx <= lastIdx; ++idx) {
+        const size_t i = static_cast<size_t>(idx);
         const auto& item = snap.inputs[i];
-        const flex::Rect cardR = stripFx.rect(cardSlots[i]);
-        const ImVec2 c0 = snapPt(cardR.p0());
-        const ImVec2 c1 = snapPt(cardR.p1());
+        const flex::Rect cardR{snapPx(stripR.x - state.scroll + static_cast<float>(i) * stride), cardY, kCardW, kCardH};
+        const ImVec2 c0 = cardR.p0();
+        const ImVec2 c1 = cardR.p1();
         if (c1.x < stripR.x || c0.x > stripR.right()) continue;
 
         const bool isActive = (static_cast<int>(i) == snap.active_input);
@@ -258,9 +253,10 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
 
     // Inline dashed .q-add tile
     {
-        const flex::Rect addTileR = stripFx.rect(addTileSlot);
-        const ImVec2 a0 = snapPt(addTileR.p0());
-        const ImVec2 a1 = snapPt(addTileR.p1());
+        const flex::Rect addTileR{snapPx(stripR.x - state.scroll + static_cast<float>(nInputs) * stride),
+                                  cardY, kAddTileW, kCardH};
+        const ImVec2 a0 = addTileR.p0();
+        const ImVec2 a1 = addTileR.p1();
         if (a1.x >= stripR.x && a0.x <= stripR.right()) {
             const bool inStripClip = ctl::mouseIn(stripR.p0(), stripR.p1());
             bool addHov = false;

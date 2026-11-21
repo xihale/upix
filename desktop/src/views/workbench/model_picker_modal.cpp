@@ -64,7 +64,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
 
     struct FilteredGroup {
         std::string label;
-        std::vector<const upix::gui::ModelItem*> items;
+        std::vector<upix::gui::ModelItem> items;
     };
     const std::string query(state.search);
     if (justOpened || query != lastQuery) {
@@ -76,44 +76,64 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
         lastQuery = query;
     }
 
-    std::vector<FilteredGroup> groups;
-    std::unordered_map<std::string, size_t> groupIdxByLabel;
-    std::vector<const upix::gui::ModelItem*> flatItems;
-    size_t totalHits = 0;
-
-    auto addGroupItems = [&](const std::string& grpLabel, const std::vector<upix::gui::ModelItem>& items) {
-        for (const auto& m : items) {
-            if (!containsInsensitive(m.name, query) &&
-                !containsInsensitive(m.short_name, query) &&
-                !containsInsensitive(m.scene, query) &&
-                !containsInsensitive(grpLabel, query)) {
-                continue;
-            }
-            const auto it = groupIdxByLabel.find(grpLabel);
-            if (it == groupIdxByLabel.end()) {
-                groupIdxByLabel[grpLabel] = groups.size();
-                groups.push_back(FilteredGroup{grpLabel, {&m}});
-            } else {
-                groups[it->second].items.push_back(&m);
-            }
-            ++totalHits;
-        }
-    };
+    static std::vector<FilteredGroup> gCachedGroups;
+    static std::vector<const upix::gui::ModelItem*> gCachedFlatItems;
+    static std::uint64_t gCachedModelsSeq = UINT64_MAX;
+    static std::string gCachedQuery;
+    static upix::i18n::Locale gCachedLocale = upix::i18n::Locale::En;
+    static std::uint64_t gCachedFilterVer = 0;
+    static bool gHasCache = false;
 
     using upix::i18n::Key;
     using upix::i18n::tr;
-    if (!snap.installed_groups.empty() || !snap.remote_groups.empty()) {
-        for (const auto& g : snap.installed_groups) addGroupItems(g.label, g.items);
-        for (const auto& g : snap.remote_groups) addGroupItems(g.label, g.items);
-    } else {
-        if (!snap.installed.empty()) addGroupItems(tr(Key::ModelsGroupInstalled), snap.installed);
-        if (!snap.remote.empty()) addGroupItems(tr(Key::ModelsGroupAvailable), snap.remote);
-    }
+    const auto curLocale = upix::i18n::current_locale();
+    if (!gHasCache || gCachedModelsSeq != snap.models_seq || gCachedQuery != query || gCachedLocale != curLocale) {
+        gCachedGroups.clear();
+        gCachedFlatItems.clear();
+        std::unordered_map<std::string, size_t> groupIdxByLabel;
+        size_t totalHits = 0;
 
-    flatItems.reserve(totalHits);
-    for (const auto& g : groups) {
-        for (const auto* m : g.items) flatItems.push_back(m);
+        auto addGroupItems = [&](const std::string& grpLabel, const std::vector<upix::gui::ModelItem>& items) {
+            for (const auto& m : items) {
+                if (!containsInsensitive(m.name, query) &&
+                    !containsInsensitive(m.short_name, query) &&
+                    !containsInsensitive(m.scene, query) &&
+                    !containsInsensitive(grpLabel, query)) {
+                    continue;
+                }
+                const auto it = groupIdxByLabel.find(grpLabel);
+                if (it == groupIdxByLabel.end()) {
+                    groupIdxByLabel[grpLabel] = gCachedGroups.size();
+                    gCachedGroups.push_back(FilteredGroup{grpLabel, {m}});
+                } else {
+                    gCachedGroups[it->second].items.push_back(m);
+                }
+                ++totalHits;
+            }
+        };
+
+        if (!snap.installed_groups.empty() || !snap.remote_groups.empty()) {
+            for (const auto& g : snap.installed_groups) addGroupItems(g.label, g.items);
+            for (const auto& g : snap.remote_groups) addGroupItems(g.label, g.items);
+        } else {
+            if (!snap.installed.empty()) addGroupItems(tr(Key::ModelsGroupInstalled), snap.installed);
+            if (!snap.remote.empty()) addGroupItems(tr(Key::ModelsGroupAvailable), snap.remote);
+        }
+
+        gCachedFlatItems.reserve(totalHits);
+        for (const auto& g : gCachedGroups) {
+            for (const auto& m : g.items) gCachedFlatItems.push_back(&m);
+        }
+
+        gCachedModelsSeq = snap.models_seq;
+        gCachedQuery = query;
+        gCachedLocale = curLocale;
+        ++gCachedFilterVer;
+        gHasCache = true;
     }
+    const auto& groups = gCachedGroups;
+    const auto& flatItems = gCachedFlatItems;
+    const size_t totalHits = flatItems.size();
 
     const float bodyFs = dp(geist::type::BODY);
     const float smallFs = dp(geist::type::BODY_SMALL);
@@ -249,10 +269,13 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     // ── Top search bar ──
     drawIcon(mdl, "search", searchIconR.center(), dp(17.0f), t.mute, dp(1.5f));
     if (interactive && clampedT > 0.85f) {
-        const float padY = snapPx(std::max(0.0f, (inputR.h - bodyFs) * 0.5f));
+        const float snappedBodyFs = snapFontPx(bodyFs);
+        const ImVec2 cursorPos = snapPt(inputR.x, inputR.y);
+        const float padY = std::max(0.0f, drawTextPosYCentered(sansFont, snappedBodyFs, inputR.y, inputR.bottom(),
+                                                               state.search[0] ? state.search : tr(Key::ModelsSearchHint)) - cursorPos.y);
         ImGui::PushID("##picker_modal_input");
-        ImGui::SetCursorScreenPos(snapPt(inputR.x, inputR.y));
-        if (sansFont) ImGui::PushFont(sansFont, bodyFs);
+        ImGui::SetCursorScreenPos(cursorPos);
+        if (sansFont) ImGui::PushFont(sansFont, snappedBodyFs);
         ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_Text, t.ink);
@@ -289,25 +312,38 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     ctl::hHairline(mdl, dlgRect.x + hairlinePx(), dlgRect.right() - hairlinePx(),
                    barR.bottom() - hairlinePx(), t.outline);
 
-    // ── Precompute scrollable catalog layout & item positions via Flexbox ──
+    // ── Precompute scrollable catalog layout & item positions via Flexbox (cached) ──
     static flex::Context listCtx;
-    flex::Layout listFx(listCtx);
-    static std::vector<flex::Slot> grpHdrSlots;
-    static std::vector<flex::Slot> rowSlots;
-    static std::vector<float> flatItemTop;
-    grpHdrSlots.clear();
-    rowSlots.clear();
-    flatItemTop.clear();
-    flatItemTop.reserve(totalHits);
+    static std::vector<flex::Rect> cachedHdrRects;
+    static std::vector<flex::Rect> cachedRowRects;
+    static std::vector<float> cachedFlatItemTop;
+    static float cachedListContentH = 0.0f;
+    static std::uint64_t cachedLayoutFilterVer = 0;
+    static float cachedListW = -1.0f;
+    static float cachedListH = -1.0f;
+    static float cachedDpi = -1.0f;
 
-    float listContentH = dp(96.0f);
-    if (totalHits > 0) {
+    const float frameInset = hairlinePx();
+    const float dpi = currentDpiScale();
+    if (totalHits == 0) {
+        cachedHdrRects.clear();
+        cachedRowRects.clear();
+        cachedFlatItemTop.clear();
+        cachedListContentH = dp(96.0f);
+    } else if (cachedLayoutFilterVer != gCachedFilterVer ||
+               std::fabs(cachedListW - listR.w) > 0.25f ||
+               std::fabs(cachedListH - listR.h) > 0.25f ||
+               std::fabs(cachedDpi - dpi) > 1e-4f) {
+        flex::Layout listFx(listCtx);
+        std::vector<flex::Slot> grpHdrSlots;
+        std::vector<flex::Slot> rowSlots;
+        grpHdrSlots.reserve(groups.size());
+        rowSlots.reserve(totalHits);
+
         auto listCol = listFx.col({
             .padding = flex::Edges::only(0.0f, dp(4.0f), 0.0f, dp(10.0f)),
             .gap = kGrpGap,
         });
-        grpHdrSlots.reserve(groups.size());
-        rowSlots.reserve(totalHits);
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             const auto& g = groups[gi];
             const bool cjkHdr = ctl::hasNonAsciiUtf8(g.label.c_str());
@@ -321,16 +357,33 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                 .height = flex::Fixed(kHdrH),
             });
             grpHdrSlots.push_back(hdrRow.slot(flex::Grow(1.0f), flex::Fixed(hdrBoxH)));
-            for (size_t mi = 0; mi < groups[gi].items.size(); ++mi) {
+            for (size_t mi = 0; mi < g.items.size(); ++mi) {
                 rowSlots.push_back(gCol.slot(flex::Fraction(1.0f), flex::Fixed(kRowH)));
             }
         }
-        listContentH = listFx.solveWidth(ImVec2(0.0f, 0.0f), listR.w, false).h;
+        cachedListContentH = listFx.solveWidth(ImVec2(0.0f, 0.0f), listR.w, false).h;
+        cachedFlatItemTop.clear();
+        cachedFlatItemTop.reserve(totalHits);
         for (const auto& rs : rowSlots) {
-            flatItemTop.push_back(listFx.rect(rs).y);
+            cachedFlatItemTop.push_back(listFx.rect(rs).y);
         }
+        const float maxScrollPre = std::max(0.0f, cachedListContentH - listR.h);
+        const float rowWPre = std::max(1.0f, listR.w - frameInset * 2.0f - (maxScrollPre > 0.0f ? dp(10.0f) : 0.0f));
+        listFx.solveWidth(ImVec2(0.0f, 0.0f), rowWPre);
+        cachedHdrRects.clear();
+        cachedHdrRects.reserve(grpHdrSlots.size());
+        for (const auto& hs : grpHdrSlots) cachedHdrRects.push_back(listFx.rect(hs));
+        cachedRowRects.clear();
+        cachedRowRects.reserve(rowSlots.size());
+        for (const auto& rs : rowSlots) cachedRowRects.push_back(listFx.rect(rs));
+
+        cachedLayoutFilterVer = gCachedFilterVer;
+        cachedListW = listR.w;
+        cachedListH = listR.h;
+        cachedDpi = dpi;
     }
 
+    const float listContentH = cachedListContentH;
     const float maxScroll = std::max(0.0f, listContentH - listR.h);
 
     auto pickModelRow = [&](const upix::gui::ModelItem& item) {
@@ -361,8 +414,8 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
             pickModelRow(*flatItems[static_cast<size_t>(pickIdx)]);
         }
     }
-    if (kbMoved && kbCursor >= 0 && static_cast<size_t>(kbCursor) < flatItemTop.size() && maxScroll > 0.0f) {
-        const float itemTop = flatItemTop[static_cast<size_t>(kbCursor)];
+    if (kbMoved && kbCursor >= 0 && static_cast<size_t>(kbCursor) < cachedFlatItemTop.size() && maxScroll > 0.0f) {
+        const float itemTop = cachedFlatItemTop[static_cast<size_t>(kbCursor)];
         const float itemBot = itemTop + kRowH;
         const float pad = dp(4.0f);
         if (itemTop - pad < state.scrollTarget) {
@@ -379,11 +432,8 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     state.scrollTarget = std::clamp(state.scrollTarget, 0.0f, maxScroll);
     state.scroll = std::clamp(motion::smoothScroll(ImGui::GetID("wb.picker_scroll"), state.scrollTarget), 0.0f, maxScroll);
 
-    const float frameInset = hairlinePx();
-    const float rowW = std::max(1.0f, listR.w - frameInset * 2.0f - (maxScroll > 0.0f ? dp(10.0f) : 0.0f));
-    if (totalHits > 0) {
-        listFx.solveWidth(ImVec2(listR.x + frameInset, listR.y - state.scroll), rowW);
-    }
+    const float listOrgX = listR.x + frameInset;
+    const float listOrgY = listR.y - state.scroll;
 
     const ImVec2 listClipMin(listR.x + frameInset, listR.y);
     const ImVec2 listClipMax(listR.right() - frameInset, std::max(listR.y + dp(2.0f), listR.bottom() - frameInset));
@@ -409,19 +459,24 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
         static flex::Context rowCtx;
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             const auto& g = groups[gi];
-            const flex::Rect hdrR = listFx.rect(grpHdrSlots[gi]);
+            flex::Rect hdrR = cachedHdrRects[gi];
+            hdrR.x += listOrgX;
+            hdrR.y += listOrgY;
 
             if (hdrR.bottom() >= listR.y && hdrR.y <= listR.bottom()) {
                 char cntStr[16] = {};
                 formatInto(cntStr, "{}", g.items.size());
                 const bool cjkHdr = ctl::hasNonAsciiUtf8(g.label.c_str());
                 ImFont* hdrFont = cjkHdr ? mediumFont : monoFont;
-                ctl::familyGroupChip(mdl, hdrFont, hdrR.p0(), g.label.c_str(), cntStr, hdrR.h);
+                ctl::familyGroupChip(mdl, hdrFont, hdrR.p0(), g.label.c_str(), cntStr, hdrR.h,
+                                     bodyFs, nullptr, 0.0f, hdrR.w);
             }
 
             for (size_t mi = 0; mi < g.items.size(); ++mi, ++flatIdx) {
-                const auto* m = g.items[mi];
-                const flex::Rect rowR = listFx.rect(rowSlots[static_cast<size_t>(flatIdx)]);
+                const auto* m = &g.items[mi];
+                flex::Rect rowR = cachedRowRects[static_cast<size_t>(flatIdx)];
+                rowR.x += listOrgX;
+                rowR.y += listOrgY;
 
                 if (rowR.bottom() < listR.y || rowR.y > listR.bottom()) continue;
 

@@ -686,11 +686,13 @@ inline bool qualityField(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int
     }
 
     const bool drewNative = b.wasActive;
-    const float padY = snapPx(std::max(0.0f, drawTextPosYCentered(font, monoFs,
-                                                                  inR.y, inR.bottom(), b.text) - inR.y));
-    ImGui::SetCursorScreenPos(snapPt(inR.p0()));
+    const float snappedMonoFs = snapFontPx(monoFs);
+    const ImVec2 cursorPos = snapPt(inR.p0());
+    const float padY = std::max(0.0f, drawTextPosYCentered(font, snappedMonoFs,
+                                                           inR.y, inR.bottom(), b.text) - cursorPos.y);
+    ImGui::SetCursorScreenPos(cursorPos);
     ImGui::PushID(static_cast<int>(id & 0x7fffffff));
-    if (font) ImGui::PushFont(font, monoFs);
+    if (font) ImGui::PushFont(font, snappedMonoFs);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_Text, drewNative ? t.ink : IM_COL32(0, 0, 0, 0));
@@ -855,14 +857,15 @@ inline bool searchBox(ImDrawList* dl, ImGuiID id, ImVec2 pos, float width, float
     const flex::Rect inR = fx.rect(inputSlot);
     if (dl) drawIcon(dl, "search", iconR.center(), iconSz, t.mute, dp(1.5f));
 
-    const float textPx = (height < dp(28.0f)) ? dp(geist::type::BODY_SMALL) : dp(geist::type::BODY);
+    const float textPx = snapFontPx((height < dp(28.0f)) ? dp(geist::type::BODY_SMALL) : dp(geist::type::BODY));
     const char* safePlaceholder = placeholder ? placeholder : "";
-    const float padY = snapPx(std::max(0.0f, drawTextPosYCentered(font, textPx, inR.y, inR.bottom(),
-                                                                  hasText ? buf : safePlaceholder) - inR.y));
+    const ImVec2 cursorPos = snapPt(inR.p0());
+    const float padY = std::max(0.0f, drawTextPosYCentered(font, textPx, inR.y, inR.bottom(),
+                                                           hasText ? buf : safePlaceholder) - cursorPos.y);
 
     bool changed = false;
     ImGui::PushID(static_cast<int>(id & 0x7fffffff));
-    ImGui::SetCursorScreenPos(snapPt(inR.p0()));
+    ImGui::SetCursorScreenPos(cursorPos);
     if (font) ImGui::PushFont(font, textPx);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));

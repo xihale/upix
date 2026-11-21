@@ -11,6 +11,7 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -52,6 +53,15 @@ struct VkContext {
     VkCommandBuffer uploadCmd = VK_NULL_HANDLE;
     VkFence uploadFence = VK_NULL_HANDLE;
 
+    // Shared samplers & reusable upload staging buffer
+    VkSampler linearSampler = VK_NULL_HANDLE;
+    VkSampler nearestSampler = VK_NULL_HANDLE;
+    VkSampler repeatNearestSampler = VK_NULL_HANDLE;
+    VkBuffer stagingBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+    VkDeviceSize stagingCapacity = 0;
+    void* stagingMapped = nullptr;
+
     uint64_t frameCounter = 0;
 };
 
@@ -79,7 +89,10 @@ bool captureDrawDataToTexture(ImDrawData* drawData, uint32_t w, uint32_t h, VkFo
 void destroyVulkanTextureImmediate(upix::views::VulkanTexture& tex);
 void flushDestroyQueue(bool forceAll = false);
 void queueDestroyVulkanTexture(upix::views::VulkanTexture& tex);
-void ensureStageTextures(upix::views::UiViewState& ui, const upix::gui::Snapshot& snap);
+void setTextureWakeupCallback(std::function<void()> cb);
+void shutdownAsyncTextureWorker();
+bool ensureStageTextures(upix::views::UiViewState& ui, const upix::gui::Snapshot& snap,
+                         bool syncUpload = false);
 
 // audit_runner.cpp
 bool runAuditMotion(ImGui_ImplVulkanH_Window* wd, OffscreenTarget* ot, SDL_Window* window,

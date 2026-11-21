@@ -59,6 +59,7 @@ std::string AppState::resolvePrefsPath() const {
 void AppState::setPrefsPath(const std::string& path) {
     std::lock_guard<std::mutex> lk(mtx_);
     prefs_path_ = path;
+    publishLocked();
 }
 
 void AppState::loadPrefs() {
@@ -105,29 +106,47 @@ void AppState::loadPrefs() {
     snap_.daemon.idle_secs = std::max(0, data.daemon_idle_secs);
 }
 
-void AppState::savePrefs() {
-    detail::PrefsData data;
-    data.model = snap_.model;
-    data.format = snap_.overwrite_original ? std::string{} : snap_.format;
-    data.quality = snap_.quality;
-    data.chroma = snap_.chroma;
-    data.avif_speed = snap_.avif_speed;
-    data.webp_lossless = snap_.webp_lossless;
-    data.png_level = snap_.png_level;
-    data.custom_out_dir = snap_.custom_out_dir;
-    data.overwrite_original = snap_.overwrite_original;
-    data.backup_original = snap_.backup_original;
-    data.recursive = snap_.recursive;
-    data.gpu = snap_.gpu;
-    data.tile_size = snap_.tile_size;
-    data.force = snap_.force;
-    data.dark_mode = snap_.dark_mode;
-    data.reduce_motion = snap_.reduce_motion;
-    data.language = snap_.language;
-    data.model_source = snap_.model_source;
-    data.host_port = snap_.host.port;
-    data.daemon_idle_secs = snap_.daemon.idle_secs;
+void AppState::scheduleSavePrefs() {
+    auto data = std::make_unique<detail::PrefsData>();
+    data->model = snap_.model;
+    data->format = snap_.overwrite_original ? std::string{} : snap_.format;
+    data->quality = snap_.quality;
+    data->chroma = snap_.chroma;
+    data->avif_speed = snap_.avif_speed;
+    data->webp_lossless = snap_.webp_lossless;
+    data->png_level = snap_.png_level;
+    data->custom_out_dir = snap_.custom_out_dir;
+    data->overwrite_original = snap_.overwrite_original;
+    data->backup_original = snap_.backup_original;
+    data->recursive = snap_.recursive;
+    data->gpu = snap_.gpu;
+    data->tile_size = snap_.tile_size;
+    data->force = snap_.force;
+    data->dark_mode = snap_.dark_mode;
+    data->reduce_motion = snap_.reduce_motion;
+    data->language = snap_.language;
+    data->model_source = snap_.model_source;
+    data->host_port = snap_.host.port;
+    data->daemon_idle_secs = snap_.daemon.idle_secs;
+    std::string path = resolvePrefsPath();
 
+    {
+        std::lock_guard<std::mutex> lk(prefs_mtx_);
+        pending_prefs_ = std::move(data);
+        pending_prefs_path_ = std::move(path);
+        prefs_dirty_ = true;
+        prefs_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    }
+    prefs_cv_.notify_one();
+}
+
+void AppState::savePrefs() {
+    scheduleSavePrefs();
+}
+
+namespace detail {
+
+void writePrefsToDisk(const PrefsData& data, const std::string& path) {
     upix::detail::YyjsonMutDocPtr doc(yyjson_mut_doc_new(nullptr));
     if (!doc) return;
     yyjson_mut_val* root = yyjson_mut_obj(doc.get());
@@ -142,7 +161,7 @@ void AppState::savePrefs() {
     upix::detail::YyjsonStrPtr json(yyjson_mut_write(doc.get(), 0, &len));
     if (!json) return;
 
-    const fs::path p = resolvePrefsPath();
+    const fs::path p(path);
     std::error_code ec;
     if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
     const fs::path tmp = fs::path(p.string() + ".tmp");
@@ -161,12 +180,14 @@ void AppState::savePrefs() {
     if (ec) fs::remove(tmp, ec);
 }
 
+} // namespace detail
+
 void AppState::setModel(const std::string& m) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
     snap_.model = m;
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setFormat(const std::string& f) {
@@ -177,50 +198,50 @@ void AppState::setFormat(const std::string& f) {
     } else {
         snap_.format = f;
     }
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setQuality(int q) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.quality = std::clamp(q, 1, 100);
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setChroma(int c) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.chroma = (c == 444) ? 444 : 420;
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setAvifSpeed(int s) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.avif_speed = std::clamp(s, 0, 10);
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setTileSize(int ts) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.tile_size = ts;
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setGpu(bool g) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.gpu = g;
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setForce(bool f) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.force = f;
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setOverwriteOriginal(bool ov) {
@@ -230,43 +251,43 @@ void AppState::setOverwriteOriginal(bool ov) {
     if (ov) {
         snap_.format.clear();
     }
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setBackupOriginal(bool b) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.backup_original = b;
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setRecursive(bool r) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.recursive = r;
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setCustomOutDir(const std::string& dir) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.custom_out_dir = dir;
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setDarkMode(bool dark, bool persist) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.dark_mode = dark;
-    if (persist) savePrefs();
-    dirty_.store(true);
+    if (persist) scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setReduceMotion(bool reduce) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.reduce_motion = reduce;
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setLanguage(const std::string& lang, bool persist) {
@@ -304,8 +325,8 @@ void AppState::setLanguage(const std::string& lang, bool persist) {
             }
         }
     }
-    if (persist) savePrefs();
-    dirty_.store(true);
+    if (persist) scheduleSavePrefs();
+    publishLocked();
 }
 
 } // namespace upix::gui

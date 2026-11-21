@@ -37,6 +37,7 @@ void appendHostLog(HostState& host, std::string line) {
         host.logs.erase(host.logs.begin(), host.logs.begin() + static_cast<std::ptrdiff_t>(drop));
     }
     host.logs.push_back(std::move(line));
+    host.logs_seq++;
 }
 
 std::vector<TrustedDeviceItem> trustedItemsFromInfos(
@@ -77,55 +78,72 @@ AppState::HostWorker::~HostWorker() {
 }
 
 void AppState::refreshDaemonStatus() {
-    std::string sock = upix::default_serve_socket_path();
-    auto st = upix::serve_daemon_status(sock);
-    const bool ready = st.running && (!st.socket_missing || upix::daemon_endpoint_present(sock));
-    std::lock_guard<std::mutex> lk(mtx_);
-    snap_.daemon.running = ready;
-    snap_.daemon.loading = false;
-    snap_.daemon.pid = static_cast<int>(st.pid);
-    snap_.daemon.label = upix::i18n::tr(ready ? upix::i18n::Key::DaemonReady : upix::i18n::Key::DaemonStopped);
-    dirty_.store(true);
+    spawnWorker([this](std::shared_ptr<std::atomic<bool>> alive) {
+        std::string sock = upix::default_serve_socket_path();
+        auto st = upix::serve_daemon_status(sock);
+        const bool ready = st.running && (!st.socket_missing || upix::daemon_endpoint_present(sock));
+        if (!alive->load(std::memory_order_acquire)) return;
+        post([this, ready, pid = static_cast<int>(st.pid)]() {
+            snap_.daemon.running = ready;
+            snap_.daemon.loading = false;
+            snap_.daemon.pid = pid;
+            snap_.daemon.label = upix::i18n::tr(ready ? upix::i18n::Key::DaemonReady : upix::i18n::Key::DaemonStopped);
+        });
+    });
 }
 
 void AppState::setDaemonIdleSecs(int secs) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.daemon.idle_secs = std::clamp(secs, 0, 86400);
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::toggleDaemon() {
-    const auto snap = snapshot();
-    const bool running = snap.daemon.running;
-    const int idleSecs = snap.daemon.idle_secs;
-    const std::string modelName = snap.model;
-    const bool forceCpu = !snap.gpu;
+    const auto snap = snapshotPtr();
+    const bool running = snap->daemon.running;
+    const int idleSecs = snap->daemon.idle_secs;
+    const std::string modelName = snap->model;
+    const bool forceCpu = !snap->gpu;
     std::string sock = upix::default_serve_socket_path();
     if (running) {
         {
             std::lock_guard<std::mutex> lk(mtx_);
             snap_.daemon.loading = true;
             snap_.daemon.label = upix::i18n::tr(upix::i18n::Key::DaemonStopping);
-            dirty_.store(true);
+            publishLocked();
         }
-        spawnWorker([this, sock](std::shared_ptr<std::atomic<bool>>) {
+        spawnWorker([this, sock](std::shared_ptr<std::atomic<bool>> alive) {
             upix::serve_daemon_stop(sock);
-            post([this]() { refreshDaemonStatus(); });
+            auto st = upix::serve_daemon_status(sock);
+            const bool ready = st.running && (!st.socket_missing || upix::daemon_endpoint_present(sock));
+            if (!alive->load(std::memory_order_acquire)) return;
+            post([this, ready, pid = static_cast<int>(st.pid)]() {
+                snap_.daemon.running = ready;
+                snap_.daemon.loading = false;
+                snap_.daemon.pid = pid;
+                snap_.daemon.label = upix::i18n::tr(ready ? upix::i18n::Key::DaemonReady : upix::i18n::Key::DaemonStopped);
+            });
         });
     } else {
         {
             std::lock_guard<std::mutex> lk(mtx_);
             snap_.daemon.loading = true;
             snap_.daemon.label = upix::i18n::tr(upix::i18n::Key::DaemonStarting);
-            dirty_.store(true);
+            publishLocked();
         }
-        spawnWorker([this, sock, idleSecs, modelName, forceCpu](std::shared_ptr<std::atomic<bool>>) {
+        spawnWorker([this, sock, idleSecs, modelName, forceCpu](std::shared_ptr<std::atomic<bool>> alive) {
             std::string err;
             bool ok = upix::ensure_serve_daemon_running(
                 upix::default_models_dir(), idleSecs, err, sock, modelName, forceCpu);
-            post([this, ok, err = std::move(err)]() {
-                refreshDaemonStatus();
+            auto st = upix::serve_daemon_status(sock);
+            const bool ready = st.running && (!st.socket_missing || upix::daemon_endpoint_present(sock));
+            if (!alive->load(std::memory_order_acquire)) return;
+            post([this, ok, ready, pid = static_cast<int>(st.pid), err = std::move(err)]() {
+                snap_.daemon.running = ready;
+                snap_.daemon.loading = false;
+                snap_.daemon.pid = pid;
+                snap_.daemon.label = upix::i18n::tr(ready ? upix::i18n::Key::DaemonReady : upix::i18n::Key::DaemonStopped);
                 if (!ok && !err.empty()) {
                     snap_.notice = upix::i18n::fmt(upix::i18n::Key::DaemonStartFailedFmt, err);
                     snap_.notice_seq++;
@@ -137,7 +155,7 @@ void AppState::toggleDaemon() {
 
 void AppState::hostStart() {
     if (host_worker_) return;
-    int port = snapshot().host.port;
+    int port = snapshotPtr()->host.port;
     host_worker_ = std::make_unique<HostWorker>();
     HostWorker* w = host_worker_.get();
 
@@ -145,7 +163,7 @@ void AppState::hostStart() {
         std::lock_guard<std::mutex> lk(mtx_);
         snap_.host.running = true;
         detail::appendHostLog(snap_.host, detail::formatHostLog("HOST", upix::i18n::fmt(upix::i18n::Key::HostLogStartingFmt, port)));
-        dirty_.store(true);
+        publishLocked();
     }
 
     auto aliveFlag = alive_;
@@ -281,7 +299,7 @@ void AppState::hostStop() {
         snap_.host.pending_device.clear();
         snap_.host.pending_fp.clear();
         detail::appendHostLog(snap_.host, detail::formatHostLog("HOST", upix::i18n::tr(upix::i18n::Key::HostLogStopped)));
-        dirty_.store(true);
+        publishLocked();
     }
     auto prevStop = host_stop_future_;
     auto stopDone = std::make_shared<std::promise<void>>();
@@ -299,15 +317,15 @@ void AppState::setHostPort(int port) {
     if (port <= 0 || port > 65535) return;
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.host.port = port;
-    savePrefs();
-    dirty_.store(true);
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::selectHostIp(int idx) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (idx < 0 || idx >= static_cast<int>(snap_.host.ips.size())) return;
     snap_.host.selected_ip_idx = idx;
-    dirty_.store(true);
+    publishLocked();
 }
 
 void AppState::hostDecide(bool allow) {
@@ -347,39 +365,45 @@ void AppState::hostDecide(bool allow) {
     }
     snap_.host.pending_device = nextDev;
     snap_.host.pending_fp = nextFp;
-    dirty_.store(true);
+    publishLocked();
 }
 
 void AppState::removeTrustedDevice(const std::string& fingerprint) {
     if (host_worker_) {
         host_worker_->coordinator.remove_trusted_device(fingerprint);
     } else {
-        auto ts = upix::TrustStore::load(upix::default_trust_path());
-        if (ts.remove_by_fingerprint(fingerprint)) {
-            std::error_code ec;
-            ts.save(ec);
-        }
+        spawnWorker([this, fingerprint](std::shared_ptr<std::atomic<bool>>) {
+            std::lock_guard<std::mutex> tlk(trust_file_mtx_);
+            auto ts = upix::TrustStore::load(upix::default_trust_path());
+            if (ts.remove_by_fingerprint(fingerprint)) {
+                std::error_code ec;
+                ts.save(ec);
+            }
+        });
     }
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.host.trusted_devices.erase(
         std::remove_if(snap_.host.trusted_devices.begin(), snap_.host.trusted_devices.end(),
                        [&](const TrustedDeviceItem& td) { return td.fingerprint == fingerprint; }),
         snap_.host.trusted_devices.end());
-    dirty_.store(true);
+    publishLocked();
 }
 
 void AppState::clearTrustedDevices() {
     if (host_worker_) {
         host_worker_->coordinator.clear_trusted_devices();
     } else {
-        auto ts = upix::TrustStore::load(upix::default_trust_path());
-        ts.clear();
-        std::error_code ec;
-        ts.save(ec);
+        spawnWorker([this](std::shared_ptr<std::atomic<bool>>) {
+            std::lock_guard<std::mutex> tlk(trust_file_mtx_);
+            auto ts = upix::TrustStore::load(upix::default_trust_path());
+            ts.clear();
+            std::error_code ec;
+            ts.save(ec);
+        });
     }
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.host.trusted_devices.clear();
-    dirty_.store(true);
+    publishLocked();
 }
 
 } // namespace upix::gui

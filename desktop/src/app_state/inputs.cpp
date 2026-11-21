@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace upix::gui {
@@ -51,51 +52,41 @@ std::vector<std::string> gatherSupportedImagesInDir(const fs::path& root, bool r
     return out;
 }
 
-} // namespace detail
-
-void AppState::addPaths(const std::vector<std::string>& paths) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) {
-        snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeJobRunning);
-        snap_.notice_seq++;
-        dirty_.store(true);
-        return;
-    }
-
+struct PathScanResult {
+    std::vector<InputItem> items;
     int skipped = 0;
-    const bool rec = snap_.recursive;
+    bool emptyDir = false;
+};
+
+PathScanResult scanPathsForInputs(const std::vector<std::string>& paths, bool recursive) {
+    PathScanResult res;
+    std::unordered_set<std::string> batchSeen;
     for (const auto& raw : paths) {
         fs::path p(raw);
         std::error_code ec;
         if (!fs::exists(p, ec)) {
-            ++skipped;
+            ++res.skipped;
             continue;
         }
         bool is_dir = fs::is_directory(p, ec);
-        if (!is_dir && !detail::isSupportedImage(p)) {
-            ++skipped;
+        if (!is_dir && !isSupportedImage(p)) {
+            ++res.skipped;
             continue;
         }
         std::string clean = fs::weakly_canonical(p, ec).string();
         if (clean.empty()) clean = p.lexically_normal().string();
-        bool dup = false;
-        for (const auto& it : snap_.inputs) {
-            if (it.path == clean) { dup = true; break; }
-        }
-        if (dup) continue;
+        if (!batchSeen.insert(clean).second) continue;
 
         InputItem item;
-        item.id = next_input_id_++;
         item.path = clean;
         item.name = p.filename().string();
         if (item.name.empty()) item.name = clean;
         item.is_dir = is_dir;
         if (is_dir) {
             item.batch_root = clean;
-            const int cnt = static_cast<int>(detail::gatherSupportedImagesInDir(p, rec).size());
+            const int cnt = static_cast<int>(gatherSupportedImagesInDir(p, recursive).size());
             if (cnt == 0) {
-                snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir);
-                snap_.notice_seq++;
+                res.emptyDir = true;
                 continue;
             }
             item.count = cnt;
@@ -103,6 +94,42 @@ void AppState::addPaths(const std::vector<std::string>& paths) {
         } else {
             item.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
         }
+        res.items.push_back(std::move(item));
+    }
+    return res;
+}
+
+} // namespace detail
+
+void AppState::addPaths(const std::vector<std::string>& paths) {
+    bool rec = false;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) {
+            snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeJobRunning);
+            snap_.notice_seq++;
+            publishLocked();
+            return;
+        }
+        rec = snap_.recursive;
+    }
+
+    detail::PathScanResult scanned = detail::scanPathsForInputs(paths, rec);
+
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) {
+        snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeJobRunning);
+        snap_.notice_seq++;
+        publishLocked();
+        return;
+    }
+    std::unordered_set<std::string> existing;
+    existing.reserve(snap_.inputs.size());
+    for (const auto& it : snap_.inputs) existing.insert(it.path);
+
+    for (auto& item : scanned.items) {
+        if (!existing.insert(item.path).second) continue;
+        item.id = next_input_id_++;
         snap_.inputs.push_back(std::move(item));
     }
     snap_.job = JobState{};
@@ -111,11 +138,92 @@ void AppState::addPaths(const std::vector<std::string>& paths) {
     } else {
         snap_.active_input = 0;
     }
-    if (skipped > 0) {
-        snap_.notice = upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, skipped);
+    if (scanned.skipped > 0) {
+        snap_.notice = upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, scanned.skipped);
+        snap_.notice_seq++;
+    } else if (scanned.emptyDir) {
+        snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir);
         snap_.notice_seq++;
     }
-    dirty_.store(true);
+    publishLocked();
+}
+
+void AppState::addPathsAsync(const std::vector<std::string>& paths) {
+    if (paths.empty()) return;
+    bool rec = false;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) {
+            snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeJobRunning);
+            snap_.notice_seq++;
+            publishLocked();
+            return;
+        }
+        rec = snap_.recursive;
+    }
+    spawnWorker([this, paths, rec](std::shared_ptr<std::atomic<bool>> alive) {
+        detail::PathScanResult scanned = detail::scanPathsForInputs(paths, rec);
+        if (!alive->load(std::memory_order_acquire)) return;
+
+        constexpr std::size_t kBatchSize = 64;
+        const std::size_t total = scanned.items.size();
+        if (total == 0) {
+            if (scanned.skipped > 0 || scanned.emptyDir) {
+                post([this, skipped = scanned.skipped, emptyDir = scanned.emptyDir]() {
+                    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
+                    if (skipped > 0) {
+                        snap_.notice = upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, skipped);
+                        snap_.notice_seq++;
+                    } else if (emptyDir) {
+                        snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir);
+                        snap_.notice_seq++;
+                    }
+                });
+            }
+            return;
+        }
+
+        for (std::size_t offset = 0; offset < total; offset += kBatchSize) {
+            if (!alive->load(std::memory_order_acquire)) return;
+            const std::size_t end = std::min(total, offset + kBatchSize);
+            const bool isLast = (end == total);
+            std::vector<InputItem> chunk;
+            chunk.reserve(end - offset);
+            for (std::size_t i = offset; i < end; ++i) {
+                chunk.push_back(std::move(scanned.items[i]));
+            }
+            const int skipped = isLast ? scanned.skipped : 0;
+            const bool emptyDir = isLast ? scanned.emptyDir : false;
+            post([this, chunk = std::move(chunk), skipped, emptyDir]() mutable {
+                if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) {
+                    snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeJobRunning);
+                    snap_.notice_seq++;
+                    return;
+                }
+                std::unordered_set<std::string> existing;
+                existing.reserve(snap_.inputs.size() + chunk.size());
+                for (const auto& it : snap_.inputs) existing.insert(it.path);
+                for (auto& item : chunk) {
+                    if (!existing.insert(item.path).second) continue;
+                    item.id = next_input_id_++;
+                    snap_.inputs.push_back(std::move(item));
+                }
+                snap_.job = JobState{};
+                if (!snap_.inputs.empty()) {
+                    snap_.active_input = std::clamp(snap_.active_input, 0, static_cast<int>(snap_.inputs.size()) - 1);
+                } else {
+                    snap_.active_input = 0;
+                }
+                if (skipped > 0) {
+                    snap_.notice = upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, skipped);
+                    snap_.notice_seq++;
+                } else if (emptyDir) {
+                    snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir);
+                    snap_.notice_seq++;
+                }
+            });
+        }
+    });
 }
 
 void AppState::addFolder(const std::string& path, bool recursive) {
@@ -123,8 +231,19 @@ void AppState::addFolder(const std::string& path, bool recursive) {
         std::lock_guard<std::mutex> lk(mtx_);
         if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
         snap_.recursive = recursive;
+        publishLocked();
     }
     addPaths({path});
+}
+
+void AppState::addFolderAsync(const std::string& path, bool recursive) {
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
+        snap_.recursive = recursive;
+        publishLocked();
+    }
+    addPathsAsync({path});
 }
 
 bool AppState::addFromClipboardText(const std::string& text) {
@@ -193,7 +312,7 @@ void AppState::clearInputs() {
     snap_.inputs.clear();
     snap_.active_input = 0;
     snap_.job = JobState{};
-    dirty_.store(true);
+    publishLocked();
 }
 
 void AppState::removeInput(const std::string& path) {
@@ -209,7 +328,7 @@ void AppState::removeInput(const std::string& path) {
     } else {
         snap_.active_input = std::clamp(snap_.active_input, 0, static_cast<int>(snap_.inputs.size()) - 1);
     }
-    dirty_.store(true);
+    publishLocked();
 }
 
 void AppState::setActiveInput(int idx) {
@@ -219,7 +338,7 @@ void AppState::setActiveInput(int idx) {
     } else {
         snap_.active_input = std::clamp(idx, 0, static_cast<int>(snap_.inputs.size()) - 1);
     }
-    dirty_.store(true);
+    publishLocked();
 }
 
 } // namespace upix::gui

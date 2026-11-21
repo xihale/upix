@@ -204,11 +204,11 @@ void loadUiFonts(ImGuiIO& io, UiViewState& ui) {
         ImFontConfig cfg;
         cfg.MergeMode = merge;
         cfg.FontNo = static_cast<ImU32>(fontNo);
-        cfg.PixelSnapH = true;
-        cfg.OversampleH = 1;
+        cfg.PixelSnapH = false;
+        cfg.OversampleH = merge ? 1 : 2;
         cfg.OversampleV = 1;
         cfg.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
-        cfg.RasterizerMultiply = 1.15f;
+        cfg.RasterizerMultiply = 1.08f;
         cfg.ExtraSizeScale = FontNominalSizeScale(path, static_cast<uint32_t>(fontNo));
 #ifndef _WIN32
         int fd = ::open(path, O_RDONLY);

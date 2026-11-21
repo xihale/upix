@@ -240,6 +240,24 @@ void setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain
     VkFenceCreateInfo fenceInfo = {};
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     checkVkResult(vkCreateFence(ctx.device, &fenceInfo, ctx.allocator, &ctx.uploadFence));
+
+    auto makeSampler = [&](VkFilter filter, VkSamplerMipmapMode mipMode, VkSamplerAddressMode addr) {
+        VkSamplerCreateInfo sInfo = {};
+        sInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sInfo.magFilter = filter;
+        sInfo.minFilter = filter;
+        sInfo.mipmapMode = mipMode;
+        sInfo.addressModeU = addr;
+        sInfo.addressModeV = addr;
+        sInfo.addressModeW = addr;
+        sInfo.maxAnisotropy = 1.0f;
+        VkSampler samp = VK_NULL_HANDLE;
+        checkVkResult(vkCreateSampler(ctx.device, &sInfo, ctx.allocator, &samp));
+        return samp;
+    };
+    ctx.linearSampler = makeSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    ctx.nearestSampler = makeSampler(VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    ctx.repeatNearestSampler = makeSampler(VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT);
 }
 
 void setupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface, int width, int height,
@@ -278,6 +296,31 @@ void cleanupVulkanWindow() {
 
 void cleanupVulkan() {
     auto& ctx = vk();
+    if (ctx.stagingMapped && ctx.stagingMemory) {
+        vkUnmapMemory(ctx.device, ctx.stagingMemory);
+        ctx.stagingMapped = nullptr;
+    }
+    if (ctx.stagingBuffer) {
+        vkDestroyBuffer(ctx.device, ctx.stagingBuffer, ctx.allocator);
+        ctx.stagingBuffer = VK_NULL_HANDLE;
+    }
+    if (ctx.stagingMemory) {
+        vkFreeMemory(ctx.device, ctx.stagingMemory, ctx.allocator);
+        ctx.stagingMemory = VK_NULL_HANDLE;
+    }
+    ctx.stagingCapacity = 0;
+    if (ctx.linearSampler) {
+        vkDestroySampler(ctx.device, ctx.linearSampler, ctx.allocator);
+        ctx.linearSampler = VK_NULL_HANDLE;
+    }
+    if (ctx.nearestSampler) {
+        vkDestroySampler(ctx.device, ctx.nearestSampler, ctx.allocator);
+        ctx.nearestSampler = VK_NULL_HANDLE;
+    }
+    if (ctx.repeatNearestSampler) {
+        vkDestroySampler(ctx.device, ctx.repeatNearestSampler, ctx.allocator);
+        ctx.repeatNearestSampler = VK_NULL_HANDLE;
+    }
     if (ctx.uploadFence) {
         vkDestroyFence(ctx.device, ctx.uploadFence, ctx.allocator);
         ctx.uploadFence = VK_NULL_HANDLE;
@@ -592,16 +635,9 @@ bool captureDrawDataToTexture(ImDrawData* drawData, uint32_t w, uint32_t h, VkFo
         return false;
     }
 
-    VkSamplerCreateInfo sampInfo = {};
-    sampInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    sampInfo.magFilter = VK_FILTER_LINEAR;
-    sampInfo.minFilter = VK_FILTER_LINEAR;
-    sampInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-    sampInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sampInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sampInfo.maxAnisotropy = 1.0f;
-    if (vkCreateSampler(ctx.device, &sampInfo, ctx.allocator, &tex.sampler) != VK_SUCCESS) {
+    tex.sampler = ctx.linearSampler;
+    tex.ownsSamplers = false;
+    if (tex.sampler == VK_NULL_HANDLE) {
         destroyVulkanTextureImmediate(tex);
         return false;
     }

@@ -61,7 +61,8 @@ inline void drawRegistrationMarks(ImDrawList* dl, ImVec2 boxMin, ImVec2 boxMax,
 }
 
 inline ImVec2 calcText(ImFont* font, float size, const char* text) {
-    if (!font || !text) return ImVec2(0, 0);
+    size = snapFontPx(size);
+    if (!font || size <= 0.0f || !text) return ImVec2(0, 0);
     return font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
 }
 
@@ -88,132 +89,148 @@ inline unsigned int decodeUtf8(const char*& p) {
 // Uses baked glyph ink bounds [Y0..Y1] so Latin caps, digits, and CJK full-width glyphs center
 // identically inside pills, chips, buttons, and mixed-font flex rows.
 inline float textOpticalMidOffset(ImFont* font, float size, const char* text) {
+    size = snapFontPx(size);
     if (!font || size <= 0.0f || !font->IsLoaded()) return size * 0.5f;
-    ImFontBaked* baked = font->GetFontBaked(size);
-    if (!baked) return size * 0.5f;
-    const float scale = (baked->Size > 0.0f) ? (size / baked->Size) : 1.0f;
-
-    auto glyphBox = [&](unsigned int cp, float& minY, float& maxY) -> bool {
-        const ImFontGlyph* g = baked->FindGlyphNoFallback(static_cast<ImWchar>(cp));
-        if (!g) g = baked->FindGlyph(static_cast<ImWchar>(cp));
-        if (!g || !g->Visible || g->Y1 <= g->Y0) return false;
-        minY = std::min(minY, g->Y0 * scale);
-        maxY = std::max(maxY, g->Y1 * scale);
-        return true;
-    };
-
-    float cjkMinY = 1e9f, cjkMaxY = -1e9f;
-    bool hasCjk = false;
-    bool hasAscii = false;
-    if (text) {
-        const char* p = text;
-        while (*p) {
-            const unsigned int cp = decodeUtf8(p);
-            if (cp <= 0x20u) continue;
-            if (cp >= 0x2E80u) {
-                if (glyphBox(cp, cjkMinY, cjkMaxY)) hasCjk = true;
-            } else {
-                hasAscii = true;
-            }
-        }
-    }
-    float capMinY = 1e9f, capMaxY = -1e9f;
-    if (hasAscii) {
-        if (!glyphBox('H', capMinY, capMaxY)) glyphBox('0', capMinY, capMaxY);
-    }
-    if (hasCjk && capMinY <= capMaxY) {
-        return (std::min(cjkMinY, capMinY) + std::max(cjkMaxY, capMaxY)) * 0.5f;
-    }
-    if (hasCjk) return (cjkMinY + cjkMaxY) * 0.5f;
-    if (capMinY <= capMaxY) return (capMinY + capMaxY) * 0.5f;
-
-    float minY = 1e9f, maxY = -1e9f;
-    if (text) {
-        const char* p = text;
-        while (*p) {
-            const unsigned int cp = decodeUtf8(p);
-            if (cp > 0x20u) glyphBox(cp, minY, maxY);
-        }
-    }
-    return (minY <= maxY) ? (minY + maxY) * 0.5f : (size * 0.5f);
+    return detail::textOpticalMidWithBaked(font->GetFontBaked(size), size, text);
 }
 
 inline float drawTextPosYCentered(ImFont* font, float size, float rectMinY, float rectMaxY, const char* text) {
-    return snapPx((rectMinY + rectMaxY) * 0.5f - textOpticalMidOffset(font, size, text));
+    size = snapFontPx(size);
+    ImFontBaked* baked = (font && size > 0.0f && font->IsLoaded()) ? font->GetFontBaked(size) : nullptr;
+    const float mid = baked ? detail::textOpticalMidWithBaked(baked, size, text) : (size * 0.5f);
+    const float rawY = (rectMinY + rectMaxY) * 0.5f - mid;
+    return snapTextPtWithBaked(baked, ImVec2(0.0f, rawY)).y;
 }
 
 namespace detail {
 inline void drawTrackedText(ImDrawList* dl, ImFont* font, float size, ImVec2 pos,
                             ImU32 col, const char* text, float trackingPx) {
+    size = snapFontPx(size);
     if (!dl || !font || size <= 0.0f || !text || !text[0] || (col & IM_COL32_A_MASK) == 0) return;
+    const ImVec2 aligned = snapTextPt(font, size, pos);
     if (std::fabs(trackingPx) < 0.01f) {
-        dl->AddText(font, size, snapPt(pos), col, text);
+        dl->AddText(font, size, aligned, col, text);
         return;
     }
-    float x = snapPx(pos.x);
-    const float y = snapPx(pos.y);
+    float x = aligned.x;
+    const float y = aligned.y;
     const char* p = text;
     while (*p) {
         const char* prev = p;
         (void)decodeUtf8(p);
-        dl->AddText(font, size, snapPt(x, y), col, prev, p);
+        dl->AddText(font, size, ImVec2(snapPx(x), y), col, prev, p);
         x += font->CalcTextSizeA(size, FLT_MAX, 0.0f, prev, p).x + trackingPx;
     }
 }
 } // namespace detail
 
 inline void drawText(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 col, const char* text) {
+    size = snapFontPx(size);
     if (!dl || !font || size <= 0.0f || !text || !text[0]) return;
-    dl->AddText(font, size, snapPt(pos), col, text);
+    dl->AddText(font, size, snapTextPt(font, size, pos), col, text);
 }
 
 inline void drawTextCenteredY(ImDrawList* dl, ImFont* font, float size,
                               float x, float rectMinY, float rectMaxY, ImU32 col, const char* text) {
-    if (!dl || !font || !text) return;
-    drawText(dl, font, size, ImVec2(snapPx(x), drawTextPosYCentered(font, size, rectMinY, rectMaxY, text)), col, text);
+    size = snapFontPx(size);
+    if (!dl || !font || size <= 0.0f || !text || !text[0]) return;
+    ImFontBaked* baked = font->IsLoaded() ? font->GetFontBaked(size) : nullptr;
+    const float mid = baked ? detail::textOpticalMidWithBaked(baked, size, text) : (size * 0.5f);
+    const float rawY = (rectMinY + rectMaxY) * 0.5f - mid;
+    const ImVec2 pos = snapTextPtWithBaked(baked, ImVec2(x, rawY));
+    dl->AddText(font, size, pos, col, text);
 }
 
 inline void drawTextCentered(ImDrawList* dl, ImFont* font, float size,
                              ImVec2 rectMin, ImVec2 rectMax, ImU32 col, const char* text) {
-    if (!dl || !font || !text) return;
-    const ImVec2 sz = calcText(font, size, text);
-    const ImVec2 pos(snapPx(rectMin.x + (rectMax.x - rectMin.x - sz.x) * 0.5f),
-                     drawTextPosYCentered(font, size, rectMin.y, rectMax.y, text));
-    drawText(dl, font, size, pos, col, text);
+    size = snapFontPx(size);
+    if (!dl || !font || size <= 0.0f || !text || !text[0]) return;
+    const ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+    ImFontBaked* baked = font->IsLoaded() ? font->GetFontBaked(size) : nullptr;
+    const float mid = baked ? detail::textOpticalMidWithBaked(baked, size, text) : (size * 0.5f);
+    const float rawY = (rectMin.y + rectMax.y) * 0.5f - mid;
+    const ImVec2 pos = snapTextPtWithBaked(baked, ImVec2(rectMin.x + (rectMax.x - rectMin.x - sz.x) * 0.5f, rawY));
+    dl->AddText(font, size, pos, col, text);
 }
 
 // Clip text gracefully with "..." when width exceeds `maxWidth`.
 inline std::string fitTextEllipsis(ImFont* font, float size, const char* text, float maxWidth) {
     if (!text || !text[0]) return {};
-    std::string s(text);
-    if (!font || maxWidth <= dp(8.0f)) return s;
-    if (calcText(font, size, s.c_str()).x <= maxWidth) return s;
-    const float dotsW = calcText(font, size, "...").x;
+    size = snapFontPx(size);
+    if (!font || size <= 0.0f || maxWidth <= dp(8.0f)) return std::string(text);
+    if (font->CalcTextSizeA(size, FLT_MAX, 0.0f, text).x <= maxWidth + 0.5f) return std::string(text);
+    const float dotsW = font->CalcTextSizeA(size, FLT_MAX, 0.0f, "...").x;
     if (dotsW >= maxWidth) return "...";
-    // Step back by UTF-8 codepoint boundaries.
+    const float budget = maxWidth - dotsW;
+    ImFontBaked* baked = font->IsLoaded() ? font->GetFontBaked(size) : nullptr;
+    if (baked) {
+        const float scale = (baked->Size > 0.0f) ? (size / baked->Size) : 1.0f;
+        const char* p = text;
+        const char* cut = text;
+        float accW = 0.0f;
+        while (*p) {
+            const unsigned int cp = decodeUtf8(p);
+            const ImFontGlyph* g = baked->FindGlyphNoFallback(static_cast<ImWchar>(cp));
+            if (!g) g = baked->FindGlyph(static_cast<ImWchar>(cp));
+            const float adv = g ? (g->AdvanceX * scale) : 0.0f;
+            if (accW + adv > budget + 0.01f) break;
+            accW += adv;
+            cut = p;
+        }
+        std::string out;
+        out.reserve(static_cast<size_t>(cut - text) + 3);
+        out.append(text, static_cast<size_t>(cut - text));
+        out.append("...");
+        // Guard against subtle rounding differences between glyph advance sum and CalcTextSizeA
+        while (out.size() > 3 && font->CalcTextSizeA(size, FLT_MAX, 0.0f, out.c_str()).x > maxWidth) {
+            out.erase(out.size() - 3);
+            while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) {
+                out.pop_back();
+            }
+            if (!out.empty()) out.pop_back();
+            out.append("...");
+        }
+        return out;
+    }
+    std::string s(text);
     while (!s.empty()) {
         while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80) {
             s.pop_back();
         }
         if (!s.empty()) s.pop_back();
         if (s.empty()) break;
-        std::string cand = s + "...";
-        if (calcText(font, size, cand.c_str()).x <= maxWidth) return cand;
+        s.append("...");
+        if (font->CalcTextSizeA(size, FLT_MAX, 0.0f, s.c_str()).x <= maxWidth) return s;
+        s.resize(s.size() - 3);
     }
     return "...";
 }
 
 inline void ellipsisText(ImDrawList* dl, ImFont* font, float size, ImVec2 pos,
                          float maxWidth, ImU32 col, const char* text) {
-    std::string fitted = fitTextEllipsis(font, size, text, maxWidth);
-    drawText(dl, font, size, pos, col, fitted.c_str());
+    if (!dl || !font || !text || !text[0]) return;
+    const float fs = snapFontPx(size);
+    if (fs <= 0.0f) return;
+    if (maxWidth <= dp(8.0f) || font->CalcTextSizeA(fs, FLT_MAX, 0.0f, text).x <= maxWidth + 0.5f) {
+        drawText(dl, font, fs, pos, col, text);
+        return;
+    }
+    std::string fitted = fitTextEllipsis(font, fs, text, maxWidth);
+    drawText(dl, font, fs, pos, col, fitted.c_str());
 }
 
 inline void ellipsisTextCentered(ImDrawList* dl, ImFont* font, float size,
                                  float x, float rectMinY, float rectMaxY,
                                  float maxWidth, ImU32 col, const char* text) {
-    std::string fitted = fitTextEllipsis(font, size, text, maxWidth);
-    drawTextCenteredY(dl, font, size, x, rectMinY, rectMaxY, col, fitted.c_str());
+    if (!dl || !font || !text || !text[0]) return;
+    const float fs = snapFontPx(size);
+    if (fs <= 0.0f) return;
+    if (maxWidth <= dp(8.0f) || font->CalcTextSizeA(fs, FLT_MAX, 0.0f, text).x <= maxWidth + 0.5f) {
+        drawTextCenteredY(dl, font, fs, x, rectMinY, rectMaxY, col, text);
+        return;
+    }
+    std::string fitted = fitTextEllipsis(font, fs, text, maxWidth);
+    drawTextCenteredY(dl, font, fs, x, rectMinY, rectMaxY, col, fitted.c_str());
 }
 
 inline void drawIconLabelCentered(ImDrawList* dl, ImVec2 q0, ImVec2 q1, ImFont* font, float fontSize,
