@@ -159,9 +159,10 @@ pub fn extractTileU8Alloc(
 }
 
 /// Blend one processed (scaled) tile into the float accumulator with `w * w`
-/// quadratic edge fade.
-pub fn blendTile(
-    allocator: std.mem.Allocator,
+/// quadratic edge fade, reusing caller-provided `x_weight`/`y_weight` scratch
+/// slices (must have length `>= region.width * scale_factor` and
+/// `>= region.height * scale_factor`, respectively).
+pub fn blendTileWithScratch(
     tile_data: []const f32,
     output_data: []f32,
     weight_data: []f32,
@@ -171,7 +172,9 @@ pub fn blendTile(
     region: TileRegion,
     scale_factor: i32,
     overlap: i32,
-) !void {
+    x_weight: []f32,
+    y_weight: []f32,
+) void {
     if (output_width <= 0 or output_height <= 0 or channels <= 0) return;
     const scale_i = @max(scale_factor, 1);
     const scale_u: u32 = @intCast(scale_i);
@@ -225,11 +228,6 @@ pub fn blendTile(
     const inv_ov_x: f32 = if (overlap_x > 0) 1.0 / @as(f32, @floatFromInt(overlap_x)) else 0.0;
     const inv_ov_y: f32 = if (overlap_y > 0) 1.0 / @as(f32, @floatFromInt(overlap_y)) else 0.0;
 
-    const x_weight = try allocator.alloc(f32, out_w_usize);
-    defer allocator.free(x_weight);
-    const y_weight = try allocator.alloc(f32, out_h_usize);
-    defer allocator.free(y_weight);
-
     for (0..out_w_usize) |x| {
         const xu: u32 = @intCast(x);
         var w: f32 = 1.0;
@@ -282,6 +280,55 @@ pub fn blendTile(
             }
         }
     }
+}
+
+/// Blend one processed (scaled) tile into the float accumulator with `w * w`
+/// quadratic edge fade, avoiding heap allocations for tiles up to 2048px per axis.
+pub fn blendTile(
+    allocator: std.mem.Allocator,
+    tile_data: []const f32,
+    output_data: []f32,
+    weight_data: []f32,
+    output_width: i32,
+    output_height: i32,
+    channels: i32,
+    region: TileRegion,
+    scale_factor: i32,
+    overlap: i32,
+) !void {
+    if (output_width <= 0 or output_height <= 0 or channels <= 0) return;
+    const scale_u: u32 = @intCast(@max(scale_factor, 1));
+    const out_w_usize: usize = @intCast(region.width * scale_u);
+    const out_h_usize: usize = @intCast(region.height * scale_u);
+    if (out_w_usize == 0 or out_h_usize == 0) return;
+
+    var stack_x: [2048]f32 = undefined;
+    var stack_y: [2048]f32 = undefined;
+    const x_weight = if (out_w_usize <= stack_x.len)
+        stack_x[0..out_w_usize]
+    else
+        try allocator.alloc(f32, out_w_usize);
+    defer if (out_w_usize > stack_x.len) allocator.free(x_weight);
+
+    const y_weight = if (out_h_usize <= stack_y.len)
+        stack_y[0..out_h_usize]
+    else
+        try allocator.alloc(f32, out_h_usize);
+    defer if (out_h_usize > stack_y.len) allocator.free(y_weight);
+
+    blendTileWithScratch(
+        tile_data,
+        output_data,
+        weight_data,
+        output_width,
+        output_height,
+        channels,
+        region,
+        scale_factor,
+        overlap,
+        x_weight,
+        y_weight,
+    );
 }
 
 inline fn clamp255ToU8(v: f32) u8 {

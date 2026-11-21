@@ -10,6 +10,7 @@
 #include <format>
 #include <limits>
 #include <new>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,42 @@
 
 using namespace upix;
 using namespace upix::jni;
+
+namespace {
+
+/// RAII pin guard for JNI jbyteArray read-only access (always releases with JNI_ABORT).
+class ScopedByteArrayElements {
+public:
+    ScopedByteArrayElements(JNIEnv* env, jbyteArray array) noexcept
+        : env_(env),
+          array_(array),
+          ptr_(env && array ? env->GetByteArrayElements(array, nullptr) : nullptr) {}
+
+    ~ScopedByteArrayElements() {
+        release();
+    }
+
+    ScopedByteArrayElements(const ScopedByteArrayElements&) = delete;
+    ScopedByteArrayElements& operator=(const ScopedByteArrayElements&) = delete;
+
+    const uint8_t* data() const noexcept {
+        return reinterpret_cast<const uint8_t*>(ptr_);
+    }
+
+    void release() noexcept {
+        if (ptr_ != nullptr) {
+            env_->ReleaseByteArrayElements(array_, ptr_, JNI_ABORT);
+            ptr_ = nullptr;
+        }
+    }
+
+private:
+    JNIEnv* env_;
+    jbyteArray array_;
+    jbyte* ptr_;
+};
+
+}  // namespace
 
 extern "C" {
 
@@ -255,11 +292,15 @@ Java_io_upix_nativelib_NCNNEngine_nativeDecodeImage(
             set_jni_last_error("nativeDecodeImage: empty input");
             return nullptr;
         }
-        std::vector<uint8_t> buffer(static_cast<size_t>(size));
-        env->GetByteArrayRegion(
-            encoded, 0, size, reinterpret_cast<jbyte*>(buffer.data()));
+        ScopedByteArrayElements encoded_bytes(env, encoded);
+        if (!encoded_bytes.data()) {
+            set_jni_last_error("nativeDecodeImage: failed to access input array");
+            return nullptr;
+        }
+        const std::span<const uint8_t> encoded_span(
+            encoded_bytes.data(), static_cast<size_t>(size));
 
-        auto image_result = Image::load_from_memory(*format_name, buffer);
+        auto image_result = Image::load_from_memory(*format_name, encoded_span);
         if (!image_result) {
             set_jni_last_error(std::format("nativeDecodeImage: {}", image_result.error().message));
             return nullptr;
@@ -274,10 +315,11 @@ Java_io_upix_nativelib_NCNNEngine_nativeDecodeImage(
         int orientation = 1;
         if (*format_name == "jpg" || *format_name == "jpeg") {
             orientation =
-                exif::parse_jpeg_exif_orientation(buffer.data(), buffer.size());
+                exif::parse_jpeg_exif_orientation(encoded_span.data(), encoded_span.size());
         } else if (exif_orientation >= 2 && exif_orientation <= 8) {
             orientation = static_cast<int>(exif_orientation);
         }
+        encoded_bytes.release();
         if (orientation != 1 &&
             !exif::autorotate_image(image, orientation)) {
             LOGE("nativeDecodeImage: failed to apply EXIF orientation %d", orientation);
