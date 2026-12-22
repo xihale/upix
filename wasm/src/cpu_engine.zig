@@ -2493,11 +2493,8 @@ pub const WasmCpuEngine = struct {
     allocator: std.mem.Allocator,
     initialized: bool,
     graph_data: ?ncnn.NcnnGraph,
-    owns_graph: bool,
-    graph_ptr: ?*const ncnn.NcnnGraph,
     plan: ?ExecPlan,
     workspace: Workspace,
-    scale_override: ?i32,
     last_error_buf: [256]u8,
     last_error_len: usize,
 
@@ -2506,23 +2503,11 @@ pub const WasmCpuEngine = struct {
             .allocator = allocator,
             .initialized = true,
             .graph_data = null,
-            .owns_graph = false,
-            .graph_ptr = null,
             .plan = null,
             .workspace = Workspace.init(allocator),
-            .scale_override = null,
             .last_error_buf = undefined,
             .last_error_len = 0,
         };
-    }
-
-    pub fn fromGraph(allocator: std.mem.Allocator, g: *const ncnn.NcnnGraph) !WasmCpuEngine {
-        var eng = init(allocator);
-        errdefer eng.deinit();
-        eng.graph_ptr = g;
-        eng.owns_graph = false;
-        eng.plan = try buildExecPlan(allocator, g);
-        return eng;
     }
 
     pub fn deinit(self: *WasmCpuEngine) void {
@@ -2530,13 +2515,10 @@ pub const WasmCpuEngine = struct {
             p.deinit(self.allocator);
             self.plan = null;
         }
-        if (self.owns_graph) {
-            if (self.graph_data) |*g| {
-                g.deinit(self.allocator);
-            }
+        if (self.graph_data) |*g| {
+            g.deinit(self.allocator);
+            self.graph_data = null;
         }
-        self.graph_data = null;
-        self.graph_ptr = null;
         self.workspace.deinit();
         self.* = undefined;
     }
@@ -2571,20 +2553,15 @@ pub const WasmCpuEngine = struct {
         const new_plan = try buildExecPlan(self.allocator, &parsed);
 
         if (self.plan) |*old_plan| old_plan.deinit(self.allocator);
-        if (self.owns_graph) {
-            if (self.graph_data) |*old_g| old_g.deinit(self.allocator);
-        }
+        if (self.graph_data) |*old_g| old_g.deinit(self.allocator);
         self.graph_data = parsed;
-        self.owns_graph = true;
-        self.graph_ptr = null;
         self.plan = new_plan;
-        self.scale_override = null;
         self.last_error_len = 0;
     }
 
     pub fn graph(self: *const WasmCpuEngine) ?*const ncnn.NcnnGraph {
         if (self.graph_data) |*g| return g;
-        return self.graph_ptr;
+        return null;
     }
 
     pub fn scaleFactorDetected(self: *const WasmCpuEngine) bool {
@@ -2593,18 +2570,8 @@ pub const WasmCpuEngine = struct {
     }
 
     pub fn getScaleFactor(self: *const WasmCpuEngine) i32 {
-        if (self.graph()) |g| {
-            if (g.meta.scale_detected) return g.meta.scale_factor;
-        }
-        if (self.scale_override) |ov| return ov;
         if (self.graph()) |g| return g.meta.scale_factor;
         return 2;
-    }
-
-    pub fn setScaleFactor(self: *WasmCpuEngine, scale: i32) void {
-        if (!self.scaleFactorDetected() and scale > 0) {
-            self.scale_override = scale;
-        }
     }
 
     pub fn modelInputChannels(self: *const WasmCpuEngine) i32 {

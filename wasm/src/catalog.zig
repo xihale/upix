@@ -117,10 +117,6 @@ pub const CatalogModelEntry = struct {
     recommended: bool,
 };
 
-pub fn names() []const []const u8 {
-    return &CATALOG;
-}
-
 pub fn isKnown(name: []const u8) bool {
     for (CATALOG) |entry| {
         if (std.mem.eql(u8, entry, name)) return true;
