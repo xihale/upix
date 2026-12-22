@@ -769,6 +769,7 @@ dialog.sheet {
   background: var(--ink); color: var(--on-ink);
   border: 1px solid rgb(255 255 255 / .12);
   box-shadow: 0 2px 2px rgb(0 0 0 / .06), 0 8px 16px -4px rgb(0 0 0 / .24);
+  overflow-wrap: anywhere;
   opacity: 1;
   transition: opacity 180ms ease-out, transform 240ms var(--ease);
   @starting-style {
@@ -784,7 +785,16 @@ dialog.sheet {
 .toast.is-error .toast-mark { background: var(--danger); }
 
 @media (max-width: 860px) {
-  .toasts { inset: auto auto calc(96px + env(safe-area-inset-bottom)) 50%; }
+  .toasts { inset: calc(var(--topbar-h) + var(--s3) + env(safe-area-inset-top)) auto auto 50%; }
+  .toast {
+    align-items: flex-start;
+    @starting-style {
+      @media (prefers-reduced-motion: no-preference) {
+        transform: translateY(-10px) scale(0.95);
+      }
+    }
+  }
+  .toast-mark { margin-top: 7px; }
   .queue { flex-direction: column; align-items: stretch; padding: var(--s2) var(--s3); }
   .q-actions { justify-content: space-between; }
 }
