@@ -1,5 +1,6 @@
 package io.upix.ui.components
 
+import android.content.ClipData
 import android.widget.Toast
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,16 +17,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
@@ -37,6 +39,7 @@ import io.upix.ui.theme.LogMonoStyle
 import io.upix.ui.theme.Spacing
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.launch
 
 /** 条目默认折叠行数：超过即省略，点击展开。 */
 private const val CollapsedMessageLines = 2
@@ -63,9 +66,10 @@ fun LogViewer(
         DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault())
     }
     // 依赖句柄全部提到列表外，条目内只做纯文本拼接。
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     val copiedMessage = stringResource(R.string.log_entry_copied)
     // 头部行与正文同用 LogMonoStyle（§2.1 唯一认可的日志等宽槽位）：同族字形网格，
     // 各条目头部彼此对齐、正文彼此对齐；层级差异只靠颜色弱化表达。
@@ -98,8 +102,12 @@ fun LogViewer(
                             // 长按复制单条完整日志：按需拼接字符串，避免滚动时分配复制文本。
                             val fullText = "$headerText [${logEntry.level}] ${logEntry.message}"
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            clipboard.setText(AnnotatedString(fullText))
-                            Toast.makeText(context, copiedMessage, Toast.LENGTH_SHORT).show()
+                            scope.launch {
+                                clipboard.setClipEntry(
+                                    ClipData.newPlainText("log", fullText).toClipEntry()
+                                )
+                                Toast.makeText(context, copiedMessage, Toast.LENGTH_SHORT).show()
+                            }
                         },
                         onClick = { expanded = !expanded }
                     )
