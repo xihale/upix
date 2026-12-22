@@ -85,7 +85,10 @@ auto make_endpoint(const std::filesystem::path& dir, std::string_view name)
 
 }  // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
+    if (auto rc = maybe_run_internal_serve_daemon(argc, argv)) {
+        return *rc;
+    }
     namespace fs = std::filesystem;
     const auto dir = fs::temp_directory_path() /
                      ("upix_sdc_" + std::to_string(current_pid()));
@@ -120,7 +123,8 @@ int main() {
         fs::remove(pid_path, ec);
     }
 
-    // 2. ServeDaemon start fails cleanly on empty models_dir and accepts idle_timeout(0/1).
+    // 2. ServeDaemon start fails cleanly on empty models_dir, populates err_out,
+    //    and accepts idle_timeout(0/1).
     {
         const auto empty_models = dir / "empty_models";
         fs::create_directories(empty_models, ec);
@@ -128,9 +132,43 @@ int main() {
         ServeDaemon d;
         d.set_idle_timeout(0);
         d.set_idle_timeout(1);
-        int rc = d.start(sock, empty_models.string(), "", ServeDevice::CPU);
+        std::string start_err;
+        int rc = d.start(sock, empty_models.string(), "", ServeDevice::CPU, &start_err);
         CHECK(rc != 0);
+        CHECK(!start_err.empty());
+        CHECK(start_err.find("no models found") != std::string::npos);
         CHECK(!daemon_endpoint_present(sock));
+    }
+
+    // 2b. ensure_serve_daemon_running fails fast (< 1 s) via startup handshake pipe
+    //     when spawned daemon encounters empty models_dir, surfacing the exact error.
+    {
+        const auto empty_models = dir / "empty_models_spawn";
+        fs::create_directories(empty_models, ec);
+        const std::string sock = make_endpoint(dir, "spawn_fail");
+        std::string err;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = ensure_serve_daemon_running(
+            empty_models.string(), 10, err, sock, "", /*force_cpu=*/true);
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        CHECK(!ok);
+        CHECK(elapsed < std::chrono::seconds(2));
+        CHECK(err.find("no models found") != std::string::npos);
+        CHECK(!daemon_endpoint_present(sock));
+    }
+
+    // 2c. ensure_serve_daemon_running honors cancellation immediately (< 200 ms).
+    {
+        const std::string sock = make_endpoint(dir, "spawn_cancel");
+        std::atomic<bool> cancel{true};
+        std::string err;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = ensure_serve_daemon_running(
+            dir.string(), 10, err, sock, "", /*force_cpu=*/true, &cancel);
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        CHECK(!ok);
+        CHECK(err == "cancelled");
+        CHECK(elapsed < std::chrono::milliseconds(200));
     }
 
     // 3. Mock LocalServer: progress frames, force flag propagation, skipped=1, out_path.

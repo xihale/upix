@@ -276,6 +276,7 @@ private:
     std::vector<std::function<void()>> queue_;
     std::atomic<bool> dirty_{true};
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+    std::shared_ptr<std::atomic<bool>> shutdown_cancel_ = std::make_shared<std::atomic<bool>>(false);
     std::uint64_t next_input_id_ = 1;
     std::string prefs_path_;
     bool auto_dl_default_attempted_ = false;

@@ -60,14 +60,16 @@ public:
 
     // Initialize the engine (init + load_model) and start listening on
     // socket_path. Returns 0 on success, non-zero on error (engine init or
-    // model load failure, or socket bind failure). After this returns 0 the
-    // daemon is ready to accept connections; call run() to enter the accept
-    // loop. models_dir locates .param/.bin files; model_name selects the
-    // initial model (empty = first available).
+    // model load failure, or socket bind failure). If `err_out` is non-null,
+    // it receives the exact failure reason on non-zero return. After this
+    // returns 0 the daemon is ready to accept connections; call run() to enter
+    // the accept loop. models_dir locates .param/.bin files; model_name selects
+    // the initial model (empty = first available).
     auto start(const std::string& socket_path,
                const std::string& models_dir,
                const std::string& model_name,
-               ServeDevice device) -> int;
+               ServeDevice device,
+               std::string* err_out = nullptr) -> int;
 
     // Blocking accept loop. Spawns one tracked jthread per connection. Returns
     // when stop() is called (from a signal handler or another thread) or on a

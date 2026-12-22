@@ -132,7 +132,9 @@ ServeDaemon::~ServeDaemon() {
 auto ServeDaemon::start(const std::string& socket_path,
                         const std::string& models_dir,
                         const std::string& model_name,
-                        ServeDevice device) -> int {
+                        ServeDevice device,
+                        std::string* err_out) -> int {
+    if (err_out) err_out->clear();
     device_ = device;
     socket_path_ = socket_path;
 
@@ -146,6 +148,7 @@ auto ServeDaemon::start(const std::string& socket_path,
     );
     if (!setup) {
         LOG_ERROR("Daemon", setup.error());
+        if (err_out) *err_out = setup.error();
         return 2;
     }
     loaded_model_name_ = setup->selected->name;  // read pointer before moving models
@@ -166,15 +169,17 @@ auto ServeDaemon::start(const std::string& socket_path,
     server_ = std::make_unique<LocalServer>();
     auto listen_res = server_->listen(socket_path_);
     if (!listen_res) {
-        LOG_ERROR("Daemon", "socket listen failed at {}: {}", socket_path_,
-                  listen_res.error().message);
+        const std::string listen_err =
+            "socket listen failed at " + socket_path_ + ": " + listen_res.error().message;
+        LOG_ERROR("Daemon", "{}", listen_err);
+        if (err_out) *err_out = listen_err;
         return 7;
     }
 
     LOG_INFO("Daemon", "daemon ready: socket={} model={} scale={} device={} pid={}",
              socket_path_, loaded_model_name_, engine_->get_scale_factor(),
              device == ServeDevice::GPU ? "GPU" : "CPU", current_pid());
-    LOG_INFO("Daemon", "`upix process` will now reuse this warm engine");
+    LOG_INFO("Daemon", "`upix <image>` will now reuse this warm engine");
     return 0;
 }
 

@@ -132,10 +132,13 @@ void AppState::toggleDaemon() {
             snap_.daemon.label = upix::i18n::tr(upix::i18n::Key::DaemonStarting);
             publishLocked();
         }
-        spawnWorker([this, sock, idleSecs, modelName, forceCpu](std::shared_ptr<std::atomic<bool>> alive) {
+        spawnWorker([this, sock, idleSecs, modelName, forceCpu,
+                     cancel = shutdown_cancel_](std::shared_ptr<std::atomic<bool>> alive) {
             std::string err;
             bool ok = upix::ensure_serve_daemon_running(
-                upix::default_models_dir(), idleSecs, err, sock, modelName, forceCpu);
+                upix::default_models_dir(), idleSecs, err, sock, modelName, forceCpu,
+                cancel.get());
+            if (!alive->load(std::memory_order_acquire)) return;
             auto st = upix::serve_daemon_status(sock);
             const bool ready = st.running && (!st.socket_missing || upix::daemon_endpoint_present(sock));
             if (!alive->load(std::memory_order_acquire)) return;
