@@ -141,6 +141,7 @@ enum class Key {
     WbErrUnknownMsg,
     WbErrSelectModel,
     WbErrRetry,
+    WbErrDismiss,
     WbSkippedNoticeFmt,
     WbSkippedNotice,
     DockAddImage,

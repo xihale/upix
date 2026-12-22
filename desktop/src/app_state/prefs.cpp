@@ -185,7 +185,24 @@ void writePrefsToDisk(const PrefsData& data, const std::string& path) {
 void AppState::setModel(const std::string& m) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
+    const bool modelChanged = (snap_.model != m);
     snap_.model = m;
+    if (modelChanged && !snap_.job.missing_model.empty()) {
+        snap_.job.missing_model.clear();
+        if (snap_.job.phase == JobPhase::Error) {
+            snap_.job.phase = JobPhase::Idle;
+            snap_.job.message.clear();
+            snap_.job.diag_detail.clear();
+        }
+        for (auto& inp : snap_.inputs) {
+            if (inp.status_kind == 3) {
+                inp.status_kind = 0;
+                inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
+                inp.error_message.clear();
+                inp.error_detail.clear();
+            }
+        }
+    }
     scheduleSavePrefs();
     publishLocked();
 }

@@ -365,10 +365,16 @@ void renderWorkbench(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, upix::gui:
     const bool activeHasOutput = activeItem
         ? (!activeItem->output_path.empty() || (activeItem->is_dir && !snap.job.outputs.empty()))
         : !snap.job.outputs.empty();
-    const bool isCompare = (snap.job.phase == upix::gui::JobPhase::Done) &&
+    const bool isError = activeItem
+        ? (activeItem->status_kind == 3)
+        : (snap.job.phase == upix::gui::JobPhase::Error);
+    const bool isCompare = !isRunning &&
+                           !isError &&
                            !activeSkipped &&
-                           activeHasOutput;
-    const bool isError = (snap.job.phase == upix::gui::JobPhase::Error);
+                           activeHasOutput &&
+                           (activeItem
+                                ? (activeItem->status_kind == 2)
+                                : (snap.job.phase == upix::gui::JobPhase::Done));
     const bool hasDock = hasInputs;
 
     if (ui.requestOpenFiles) {
