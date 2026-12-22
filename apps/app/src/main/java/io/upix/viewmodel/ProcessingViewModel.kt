@@ -310,14 +310,16 @@ class ProcessingViewModel(
         overwriteOriginal: Boolean,
         backupOriginal: Boolean,
         processNestedFolders: Boolean,
-        skipSrMarkedInputs: Boolean
+        skipSrMarkedInputs: Boolean,
+        modelName: String? = null
     ) = queueController.syncPendingQueueDefaults(
         distributedMode = distributedMode,
         outputDirectoryUri = outputDirectoryUri,
         overwriteOriginal = overwriteOriginal,
         backupOriginal = backupOriginal,
         processNestedFolders = processNestedFolders,
-        skipSrMarkedInputs = skipSrMarkedInputs
+        skipSrMarkedInputs = skipSrMarkedInputs,
+        modelName = modelName
     )
 
     fun pauseBatchQueue() = queueController.pauseBatchQueue()

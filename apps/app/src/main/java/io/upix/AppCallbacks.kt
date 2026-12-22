@@ -37,7 +37,8 @@ internal fun startProcessing(
         overwriteOriginal = mainUiState.overwriteOriginalImage,
         backupOriginal = mainUiState.backupOriginalImage,
         processNestedFolders = mainUiState.processNestedFolders,
-        skipSrMarkedInputs = mainUiState.skipSrMarkedInputs
+        skipSrMarkedInputs = mainUiState.skipSrMarkedInputs,
+        modelName = mainUiState.selectedModel?.name
     )
     var hasQueueItems = processingUiState.queueItems.isNotEmpty()
     if (processingUiState.queueItems.isEmpty()) {

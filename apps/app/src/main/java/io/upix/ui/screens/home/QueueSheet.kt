@@ -5,6 +5,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -61,8 +62,8 @@ import io.upix.data.repository.InputSourceSpec
 import io.upix.data.repository.PersistedQueueItemStatus
 import io.upix.ui.theme.EnterMotionSpec
 import io.upix.ui.theme.EnterSizeSpec
+import io.upix.ui.theme.LogMonoStyle
 import io.upix.ui.theme.Spacing
-import io.upix.ui.theme.ValueMono
 import io.upix.ui.theme.pressable
 import io.upix.ui.theme.rememberSmoothProgress
 import io.upix.ui.theme.valueStyleFor
@@ -364,7 +365,10 @@ private fun QueueItemCard(
             ListItem(
                 leadingContent = { QueueItemThumbnail(source = queueItem.source) },
                 supportingContent = {
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                        if (queueItem.modelName.isNotBlank()) {
+                            QueueModelBadge(modelName = queueItem.modelName)
+                        }
                         Text(
                             text = stringResource(R.string.queue_allocation_label, allocationSummary),
                             style = MaterialTheme.typography.labelSmall,
@@ -491,6 +495,30 @@ private fun QueueItemAction(
             contentDescription = stringResource(contentDescriptionRes),
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
+/** 队列批次模型徽标：中性容器色 + hairline 描边，等宽单行截断，避免占用 primary 强调色。 */
+@Composable
+private fun QueueModelBadge(modelName: String) {
+    val textStyle = if (modelName.any { it.code > 0x7F }) {
+        MaterialTheme.typography.bodySmall
+    } else {
+        LogMonoStyle
+    }
+    Surface(
+        shape = MaterialTheme.shapes.extraSmall,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Text(
+            text = modelName,
+            style = textStyle,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = Spacing.sm, vertical = 2.dp)
         )
     }
 }

@@ -203,50 +203,70 @@ internal class InputSelectionController(
     }
 
     /**
-     * 选图/选文件夹时还没有任何模型会跳过自动入队（只记 warning）。这里在
-     * 「无模型 → 有模型」跃迁的一刻把已选输入补进队列，否则列表会一直为空。
-     * 每次模型名变化由 [rememberInputSelection] 的 LaunchedEffect 调用；
-     * 模型 A→B 切换不补——沿用「切模型不重排已入队批次」的既有语义。
+     * 每次模型名变化由 [rememberInputSelection] 的 LaunchedEffect 调用：
+     * - 首次观察仅对齐当前值，避免旋转/恢复时对已入队批次重复补入队或覆盖；
+     * - 「无模型 → 有模型」跃迁：同步已有 PENDING 批次并把无模型时选中的输入补入队；
+     * - 「模型 A → 模型 B」切换：立即把所有 PENDING 批次同步到新模型（RUNNING/COMPLETED/FAILED 保持不变）。
      */
     fun onSelectedModelNameChanged() {
-        val currentModelName = mainUiState.selectedModel?.name
-        val becameAvailable = modelAvailabilityObserved &&
-            lastSeenModelName == null &&
-            currentModelName != null
+        val currentModelName = mainUiState.selectedModel?.name?.trim()?.ifBlank { null }
+        val previousModelName = lastSeenModelName
+        val wasObserved = modelAvailabilityObserved
         modelAvailabilityObserved = true
         lastSeenModelName = currentModelName
-        if (!becameAvailable) {
+        if (!wasObserved || currentModelName == null) {
             return
         }
-        val eligibleSources = pendingEnqueueSources(
-            selectedSources = mainUiState.selectedInputSources,
-            corruptedSources = mainUiState.corruptedInputSources,
-            queuedSources = processingViewModel.queuedSources()
-        )
-        if (eligibleSources.isEmpty()) {
-            return
+        if (previousModelName == null) {
+            processingViewModel.syncPendingQueueDefaults(
+                distributedMode = mainUiState.useRemote,
+                outputDirectoryUri = mainUiState.selectedOutputDirectoryUri,
+                overwriteOriginal = mainUiState.overwriteOriginalImage,
+                backupOriginal = mainUiState.backupOriginalImage,
+                processNestedFolders = mainUiState.processNestedFolders,
+                skipSrMarkedInputs = mainUiState.skipSrMarkedInputs,
+                modelName = currentModelName
+            )
+            val eligibleSources = pendingEnqueueSources(
+                selectedSources = mainUiState.selectedInputSources,
+                corruptedSources = mainUiState.corruptedInputSources,
+                queuedSources = processingViewModel.queuedSources()
+            )
+            if (eligibleSources.isEmpty()) {
+                return
+            }
+            // 与选图路径同一合并语义：N 源编码成 upix://multi: 单批次
+            // （文件夹树 URI 子源与单图子源混排同样受 InputSourceRepository 支持）。
+            val mergedBatchSource = InputSourceSpec.encode(eligibleSources)
+            if (mergedBatchSource == null) {
+                logRepository.warning("UpixApp", "No queue eligible sources to enqueue after model became available")
+                return
+            }
+            processingViewModel.enqueueBatch(
+                imagePath = mergedBatchSource,
+                modelName = currentModelName,
+                distributedMode = mainUiState.useRemote,
+                outputDirectoryUri = mainUiState.selectedOutputDirectoryUri,
+                overwriteOriginal = mainUiState.overwriteOriginalImage,
+                backupOriginal = mainUiState.backupOriginalImage,
+                processNestedFolders = mainUiState.processNestedFolders,
+                skipSrMarkedInputs = mainUiState.skipSrMarkedInputs
+            )
+            logRepository.info(
+                "UpixApp",
+                "Enqueued ${eligibleSources.size} input source(s) selected before a model was available: $currentModelName"
+            )
+        } else if (previousModelName != currentModelName) {
+            processingViewModel.syncPendingQueueDefaults(
+                distributedMode = mainUiState.useRemote,
+                outputDirectoryUri = mainUiState.selectedOutputDirectoryUri,
+                overwriteOriginal = mainUiState.overwriteOriginalImage,
+                backupOriginal = mainUiState.backupOriginalImage,
+                processNestedFolders = mainUiState.processNestedFolders,
+                skipSrMarkedInputs = mainUiState.skipSrMarkedInputs,
+                modelName = currentModelName
+            )
         }
-        // 与选图路径同一合并语义：N 源编码成 upix://multi: 单批次
-        // （文件夹树 URI 子源与单图子源混排同样受 InputSourceRepository 支持）。
-        val mergedBatchSource = InputSourceSpec.encode(eligibleSources)
-        if (mergedBatchSource == null) {
-            logRepository.warning("UpixApp", "No queue eligible sources to enqueue after model became available")
-            return
-        }
-        processingViewModel.enqueueBatch(
-            imagePath = mergedBatchSource,
-            modelName = currentModelName,
-            distributedMode = mainUiState.useRemote,
-            outputDirectoryUri = mainUiState.selectedOutputDirectoryUri,
-            overwriteOriginal = mainUiState.overwriteOriginalImage,
-            backupOriginal = mainUiState.backupOriginalImage,
-            processNestedFolders = mainUiState.processNestedFolders,
-            skipSrMarkedInputs = mainUiState.skipSrMarkedInputs
-        )
-        logRepository.info(
-            "UpixApp",
-            "Enqueued ${eligibleSources.size} input source(s) selected before a model was available: $currentModelName"
-        )
     }
 
     fun handlePickedOutputFolderUri(uri: Uri?) {
