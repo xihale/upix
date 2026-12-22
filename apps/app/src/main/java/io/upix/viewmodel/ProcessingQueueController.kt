@@ -255,7 +255,7 @@ internal class ProcessingQueueController(
         logRepository.info("ProcessingViewModel", "Paused batch queue")
     }
 
-    fun retryQueuedBatch(batchId: String) {
+    fun retryQueuedBatch(batchId: String, autoStart: Boolean = false) {
         val normalizedBatchId = normalizeBatchId(batchId) ?: return
         var updated = false
         updateItem(normalizedBatchId) { item ->
@@ -273,17 +273,22 @@ internal class ProcessingQueueController(
         }
         if (updated) {
             logRepository.info("ProcessingViewModel", "Reset queued batch for retry: $normalizedBatchId")
+            if (autoStart && !viewModel.currentUiState().isQueueRunning) {
+                viewModel.updateUiState { state -> state.copy(isQueueRunning = true) }
+            }
             if (viewModel.currentUiState().isQueueRunning) {
                 scope.launch {
                     if (!viewModel.isProcessingJobActive()) {
-                        runNextQueuedBatchIfNeeded()
+                        runNextQueuedBatchIfNeeded(
+                            preferredBatchId = if (autoStart) normalizedBatchId else null
+                        )
                     }
                 }
             }
         }
     }
 
-    fun retryQueuedBatchFailedOnly(batchId: String) {
+    fun retryQueuedBatchFailedOnly(batchId: String, autoStart: Boolean = false) {
         val normalizedBatchId = normalizeBatchId(batchId) ?: return
         val queueItem = viewModel.currentUiState().queueItems.firstOrNull { item ->
             item.id == normalizedBatchId
@@ -322,8 +327,13 @@ internal class ProcessingQueueController(
                     "ProcessingViewModel",
                     "Configured queued batch for failed-only retry: $normalizedBatchId"
                 )
+                if (autoStart && !viewModel.currentUiState().isQueueRunning) {
+                    viewModel.updateUiState { state -> state.copy(isQueueRunning = true) }
+                }
                 if (viewModel.currentUiState().isQueueRunning && !viewModel.isProcessingJobActive()) {
-                    runNextQueuedBatchIfNeeded()
+                    runNextQueuedBatchIfNeeded(
+                        preferredBatchId = if (autoStart) normalizedBatchId else null
+                    )
                 }
             }
         }
@@ -574,7 +584,30 @@ internal class ProcessingQueueController(
                     )
                 }
                 viewModel.updateUiState { state ->
-                    state.copy(isQueueRunning = false)
+                    val queueItem = state.queueItems.firstOrNull { it.id == queueItemId }
+                    val fallbackOutcome = if (
+                        normalizedStatus == ProcessingStatus.FAILED &&
+                        state.lastRunOutcome?.batchId != queueItemId &&
+                        queueItem != null
+                    ) {
+                        LastRunOutcome(
+                            taskId = state.task?.id ?: queueItemId,
+                            batchId = queueItemId,
+                            status = ProcessingStatus.FAILED,
+                            modelName = queueItem.modelName,
+                            completedItems = state.task?.completedItems ?: 0,
+                            totalItems = state.task?.totalItems ?: (queueItem.expectedItems ?: 0),
+                            failedItems = state.task?.failedItems ?: 0,
+                            outputUri = null,
+                            lastErrorMessage = failureMessage
+                        )
+                    } else {
+                        state.lastRunOutcome
+                    }
+                    state.copy(
+                        isQueueRunning = false,
+                        lastRunOutcome = fallbackOutcome
+                    )
                 }
                 logRepository.warning(
                     "ProcessingViewModel",

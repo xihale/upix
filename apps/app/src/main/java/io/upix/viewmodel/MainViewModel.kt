@@ -69,7 +69,20 @@ data class MainUiState(
     /** 正在向 PC 上传的模型名集合。 */
     val uploadingToPc: Set<String> = emptySet(),
     /** 正在从 PC 下载的模型名集合。 */
-    val downloadingFromPc: Set<String> = emptySet()
+    val downloadingFromPc: Set<String> = emptySet(),
+    /** PC 模型同步失败信息（key = 模型名，value = 错误消息）。 */
+    val pcSyncErrors: Map<String, String> = emptyMap(),
+    /** 主页选模型触发自动上传失败时的一次性提示（由 HomeScreen SnackbarHost 消费）。 */
+    val autoUploadErrorMessage: String? = null
+)
+
+// Fused snapshot of PC model sync transfer state and errors so the top-level
+// uiState combine stays within the 5-flow typed overload.
+private data class PcSyncState(
+    val uploadingToPc: Set<String> = emptySet(),
+    val downloadingFromPc: Set<String> = emptySet(),
+    val pcSyncErrors: Map<String, String> = emptyMap(),
+    val autoUploadErrorMessage: String? = null
 )
 
 // Fused snapshot of the task-level toggle flows, combined ahead of the main
@@ -104,6 +117,8 @@ class MainViewModel(
     private val _pcModels = MutableStateFlow<List<PcModel>>(emptyList())
     private val _uploadingToPc = MutableStateFlow<Set<String>>(emptySet())
     private val _downloadingFromPc = MutableStateFlow<Set<String>>(emptySet())
+    private val _pcSyncErrors = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val _autoUploadErrorMessage = MutableStateFlow<String?>(null)
     private val _selectedInputSources = MutableStateFlow<List<String>>(emptyList())
     private val _corruptedInputSources = MutableStateFlow<Set<String>>(emptySet())
     private val _selectedOutputDirectoryUri = MutableStateFlow<String?>(null)
@@ -214,13 +229,26 @@ class MainViewModel(
         )
     }
 
+    private val pcSyncState = combine(
+        _uploadingToPc,
+        _downloadingFromPc,
+        _pcSyncErrors,
+        _autoUploadErrorMessage
+    ) { uploading, downloading, syncErrors, autoUploadError ->
+        PcSyncState(
+            uploadingToPc = uploading,
+            downloadingFromPc = downloading,
+            pcSyncErrors = syncErrors,
+            autoUploadErrorMessage = autoUploadError
+        )
+    }
+
     val uiState: StateFlow<MainUiState> = combine(
         baseUiState,
         taskSettings,
         libraryFlow,
-        _uploadingToPc,
-        _downloadingFromPc
-    ) { state, settings, library, uploading, downloading ->
+        pcSyncState
+    ) { state, settings, library, pcSync ->
         state.copy(
             corruptedInputSources = settings.corruptedInputSources,
             overwriteOriginalImage = settings.overwriteOriginalImage,
@@ -235,8 +263,10 @@ class MainViewModel(
             avifEncodeCapable = settings.localAvifEncodeCapable ||
                 (state.useRemote && PeerCapabilities.avifEncode),
             library = library,
-            uploadingToPc = uploading,
-            downloadingFromPc = downloading
+            uploadingToPc = pcSync.uploadingToPc,
+            downloadingFromPc = pcSync.downloadingFromPc,
+            pcSyncErrors = pcSync.pcSyncErrors,
+            autoUploadErrorMessage = pcSync.autoUploadErrorMessage
         )
     }.stateIn(
         scope = viewModelScope,
@@ -274,6 +304,8 @@ class MainViewModel(
                         _pcModels.value = emptyList()
                         _uploadingToPc.value = emptySet()
                         _downloadingFromPc.value = emptySet()
+                        _pcSyncErrors.value = emptyMap()
+                        _autoUploadErrorMessage.value = null
                     }
                 }
             }
@@ -300,13 +332,13 @@ class MainViewModel(
         if (!coordinatorClient.isConnected()) return
         if (pcHasModel(model.name)) return
         logRepository.info("MainViewModel", "PC lacks ${model.name}, auto-uploading")
-        uploadModelToPc(model)
+        uploadModelToPcInternal(model, fromAutoUpload = true)
     }
 
     /** 拉取 PC 模型库元数据（连接后/上传下载完成后调用）。 */
     fun refreshPcModels() {
         viewModelScope.launch {
-            val remote = withContext(Dispatchers.IO) { coordinatorClient.listPCModels() }
+            val remote = withContext(ioDispatcher) { coordinatorClient.listPCModels() }
             if (remote != null) {
                 _pcModels.value = remote
                 logRepository.info("MainViewModel", "PC model library: ${remote.size} model(s)")
@@ -316,19 +348,49 @@ class MainViewModel(
         }
     }
 
+    fun clearPcSyncError(modelName: String) {
+        _pcSyncErrors.update { current ->
+            if (modelName !in current) current else current - modelName
+        }
+    }
+
+    fun clearAutoUploadError() {
+        _autoUploadErrorMessage.value = null
+    }
+
     /** 上传手机本地模型到 PC 模型库。 */
     fun uploadModelToPc(entry: ModelLibraryEntry) {
         entry.localModel?.let(::uploadModelToPc)
     }
 
     fun uploadModelToPc(model: ModelInfo) {
+        uploadModelToPcInternal(model, fromAutoUpload = false)
+    }
+
+    internal fun uploadModelToPcInternal(model: ModelInfo, fromAutoUpload: Boolean) {
         if (model.name in _uploadingToPc.value) return
+        _pcSyncErrors.update { it - model.name }
         _uploadingToPc.update { it + model.name }
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { coordinatorClient.uploadModelToPC(model) }
+            val result = withContext(ioDispatcher) { coordinatorClient.uploadModelToPC(model) }
             result
-                .onSuccess { logRepository.info("MainViewModel", "Uploaded to PC: ${model.name}") }
-                .onFailure { logRepository.error("MainViewModel", "Upload to PC failed (${model.name}): ${it.message}") }
+                .onSuccess {
+                    _pcSyncErrors.update { it - model.name }
+                    logRepository.info("MainViewModel", "Uploaded to PC: ${model.name}")
+                }
+                .onFailure { throwable ->
+                    val reason = throwable.message?.trim().orEmpty()
+                        .ifBlank { stringProvider.getString(R.string.remote_error_transfer_failed) }
+                    logRepository.error("MainViewModel", "Upload to PC failed (${model.name}): $reason")
+                    _pcSyncErrors.update { it + (model.name to reason) }
+                    if (fromAutoUpload) {
+                        _autoUploadErrorMessage.value = stringProvider.getString(
+                            R.string.home_snackbar_auto_upload_failed,
+                            model.name,
+                            reason
+                        )
+                    }
+                }
             _uploadingToPc.update { it - model.name }
             refreshPcModels()
         }
@@ -337,13 +399,14 @@ class MainViewModel(
     /** 从 PC 模型库下载模型到本地模型目录。 */
     fun downloadModelFromPc(entry: ModelLibraryEntry) {
         if (entry.name in _downloadingFromPc.value) return
+        _pcSyncErrors.update { it - entry.name }
         _downloadingFromPc.update { it + entry.name }
         viewModelScope.launch {
             // PC 下发的模型名不可信：统一过 sanitizeModelName 再拼本地路径，
             // 阻断路径穿越（与导入/发现扫描同一套命名规则）。
             val safeName = sanitizeModelName(entry.name)
             val directory = File(modelsDirectory(), safeName)
-            val result = withContext(Dispatchers.IO) {
+            val result = withContext(ioDispatcher) {
                 // 目标目录可能不存在（首次下载该模型），必须先建目录。
                 directory.mkdirs()
                 coordinatorClient.downloadModelFromPC(
@@ -354,13 +417,17 @@ class MainViewModel(
             }
             result
                 .onSuccess {
+                    _pcSyncErrors.update { it - entry.name }
                     logRepository.info("MainViewModel", "Downloaded from PC: ${entry.name}")
                     modelRepository.refreshModels()
                 }
                 .onFailure { throwable ->
-                    logRepository.error("MainViewModel", "Download from PC failed (${entry.name}): ${throwable.message}")
+                    val reason = throwable.message?.trim().orEmpty()
+                        .ifBlank { stringProvider.getString(R.string.remote_error_transfer_failed) }
+                    logRepository.error("MainViewModel", "Download from PC failed (${entry.name}): $reason")
                     // 清掉半成品文件，避免扫描出残缺模型。
                     directory.deleteRecursively()
+                    _pcSyncErrors.update { it + (entry.name to reason) }
                 }
             _downloadingFromPc.update { it - entry.name }
         }

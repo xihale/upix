@@ -1,6 +1,7 @@
 package io.upix.viewmodel
 
 import androidx.compose.runtime.Immutable
+import io.upix.data.model.ProcessingStatus
 import io.upix.data.model.ProcessingTask
 import io.upix.data.repository.BatchOutputDirectory
 import io.upix.data.repository.PersistedQueueItemStatus
@@ -11,13 +12,27 @@ import io.upix.data.repository.ResolvedImageInput
 // construction), which keeps these states skippable for Compose.
 
 @Immutable
+data class LastRunOutcome(
+    val taskId: String,
+    val batchId: String?,
+    val status: ProcessingStatus,
+    val modelName: String,
+    val completedItems: Int,
+    val totalItems: Int,
+    val failedItems: Int,
+    val outputUri: String?,
+    val lastErrorMessage: String?
+)
+
+@Immutable
 data class ProcessingUiState(
     val task: ProcessingTask? = null,
     val isProcessing: Boolean = false,
     val checkpointSummary: ProcessingCheckpointSummary? = null,
     val canRetryFailedOnly: Boolean = false,
     val queueItems: List<ProcessingQueueItemSummary> = emptyList(),
-    val isQueueRunning: Boolean = false
+    val isQueueRunning: Boolean = false,
+    val lastRunOutcome: LastRunOutcome? = null
 )
 
 @Immutable

@@ -81,6 +81,12 @@ class ProcessingViewModel(
         _remoteFallbackMessage.value = null
     }
 
+    fun dismissLastRunOutcome() {
+        _uiState.update { state ->
+            if (state.lastRunOutcome == null) state else state.copy(lastRunOutcome = null)
+        }
+    }
+
     private val runPlanner = ProcessingRunPlanner(
         inputSourceRepository = inputSourceRepository,
         batchOutputRepository = batchOutputRepository,
@@ -324,9 +330,11 @@ class ProcessingViewModel(
 
     fun pauseBatchQueue() = queueController.pauseBatchQueue()
 
-    fun retryQueuedBatch(batchId: String) = queueController.retryQueuedBatch(batchId)
+    fun retryQueuedBatch(batchId: String, autoStart: Boolean = false) =
+        queueController.retryQueuedBatch(batchId, autoStart = autoStart)
 
-    fun retryQueuedBatchFailedOnly(batchId: String) = queueController.retryQueuedBatchFailedOnly(batchId)
+    fun retryQueuedBatchFailedOnly(batchId: String, autoStart: Boolean = false) =
+        queueController.retryQueuedBatchFailedOnly(batchId, autoStart = autoStart)
 
     fun removeQueuedBatch(batchId: String) = queueController.removeQueuedBatch(batchId)
 

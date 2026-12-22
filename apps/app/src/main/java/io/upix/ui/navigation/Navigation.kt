@@ -199,8 +199,12 @@ fun UpixNavigation(
                             inputSelection.startQueueWithWritePermissionCheck(null)
                         },
                         onPauseBatchQueue = processingViewModel::pauseBatchQueue,
-                        onRetryQueuedBatch = processingViewModel::retryQueuedBatch,
-                        onRetryQueuedBatchFailedOnly = processingViewModel::retryQueuedBatchFailedOnly,
+                        onRetryQueuedBatch = { batchId ->
+                            processingViewModel.retryQueuedBatch(batchId, autoStart = true)
+                        },
+                        onRetryQueuedBatchFailedOnly = { batchId ->
+                            processingViewModel.retryQueuedBatchFailedOnly(batchId, autoStart = true)
+                        },
                         onOpenQueuedBatchOutput = { batchId ->
                             openQueuedBatchOutput(
                                 context = context,
@@ -260,7 +264,9 @@ fun UpixNavigation(
                         onResolveQueuedBatchOutputUri = processingViewModel::outputUriForQueuedBatch,
                         onOpenHelp = {
                             navController.navigate(AppScreen.Help.route)
-                        }
+                        },
+                        onDismissLastRunOutcome = processingViewModel::dismissLastRunOutcome,
+                        onClearAutoUploadError = mainViewModel::clearAutoUploadError
                     )
                 )
             }
@@ -275,6 +281,7 @@ fun UpixNavigation(
                     connectionState = connectionState,
                     connectedEndpoint = connectedEndpoint,
                     onDisconnect = deviceViewModel::disconnect,
+                    onCancelConnect = deviceViewModel::cancelConnection,
                     onShowManualConnectDialog = deviceViewModel::showManualConnectDialog,
                     onManualConnect = deviceViewModel::connectManual,
                     onConnectByQr = deviceViewModel::connectByQrPayload,
@@ -320,6 +327,8 @@ fun UpixNavigation(
                                     downloadingFromPc = mainUiState.downloadingFromPc,
                                     onUploadToPc = mainViewModel::uploadModelToPc,
                                     onDownloadFromPc = mainViewModel::downloadModelFromPc,
+                                    pcSyncErrors = mainUiState.pcSyncErrors,
+                                    onDismissPcSyncError = mainViewModel::clearPcSyncError,
                                     remoteUiState = modelsUiState,
                                     onRefreshRemoteModels = modelsViewModel::refreshRemoteModels,
                                     onDownloadRemoteModel = modelsViewModel::downloadRemoteModel,
@@ -372,6 +381,8 @@ fun UpixNavigation(
                     downloadingFromPc = mainUiState.downloadingFromPc,
                     onUploadToPc = mainViewModel::uploadModelToPc,
                     onDownloadFromPc = mainViewModel::downloadModelFromPc,
+                    pcSyncErrors = mainUiState.pcSyncErrors,
+                    onDismissPcSyncError = mainViewModel::clearPcSyncError,
                     remoteUiState = modelsUiState,
                     onRefreshRemoteModels = modelsViewModel::refreshRemoteModels,
                     onDownloadRemoteModel = modelsViewModel::downloadRemoteModel,
