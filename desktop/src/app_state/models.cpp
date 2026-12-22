@@ -241,6 +241,8 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
                         if (inp.status_kind == 3) {
                             inp.status_kind = 0;
                             inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
+                            inp.error_message.clear();
+                            inp.error_detail.clear();
                         }
                     }
                 }

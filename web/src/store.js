@@ -41,6 +41,11 @@ export const DEFAULT_SETTINGS = {
   jpegSubsampling: '420',
   pngLevel: 'auto',
   webpLossless: false,
+  outputSizeMode: 'native', // 'native' | 'scale' | 'custom'
+  outputScale: 2,
+  outputWidth: 0,
+  outputHeight: 0,
+  lockAspect: true,
   tileSize: 'auto',
   tileOverlap: 16,
   wasmThreads: 'auto',

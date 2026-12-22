@@ -410,6 +410,20 @@
 }
 .range:focus-visible { outline: var(--focus-ring); outline-offset: 2px; border-radius: var(--r-sm); }
 
+/* ── Output sizing controls ────────────────────────────────────────────── */
+.size-group { gap: var(--s2); }
+.size-custom-wrap { display: grid; gap: var(--s2); }
+.dim-row { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); }
+.dim-field { display: grid; gap: 4px; }
+.dim-label { font-size: var(--fs-xs); color: var(--ink-muted); }
+.dim-input {
+  width: 100%; height: var(--ctrl-sm, 28px); padding: 0 8px;
+  border: 1px solid var(--rule); border-radius: var(--r-sm);
+  background: var(--bg-surface); color: var(--ink); font-size: var(--fs-sm);
+}
+.dim-input:focus-visible { outline: var(--focus-ring); outline-offset: 1px; border-color: var(--ink-muted); }
+.field-meta.is-error { color: var(--danger, #e5484d); }
+
 /* ── Determinate progress rule (Vercel blue) ───────────────────────────── */
 .bar { position: relative; height: 3px; border-radius: var(--r-full); background: var(--rule); overflow: hidden; }
 .bar-fill {
@@ -620,10 +634,12 @@
   display: grid; grid-template-columns: 36px 22px; align-items: end; justify-items: center; gap: 4px;
   padding: 5px;
 }
+.q-item:has(.q-retry:not([hidden])) .q-select { grid-template-columns: 36px 46px; }
 .q-item > .bar { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 0; }
 .q-thumb { width: 36px; height: 36px; flex: none; object-fit: cover; border-radius: var(--r-xs); background: var(--bg-well); }
 .q-select .status-dot { width: 7px; height: 7px; margin-bottom: 3px; }
 .q-select .status-dot.is-active { box-shadow: 0 0 0 2px var(--accent-soft); }
+.q-retry { position: absolute; top: 3px; right: 29px; width: 22px; height: 22px; color: var(--ink-secondary); }
 .q-rm { position: absolute; top: 3px; right: 5px; width: 22px; height: 22px; }
 .q-add {
   flex: none; display: grid; place-items: center; width: 36px; min-height: 48px; border-radius: var(--r-sm);
@@ -769,6 +785,7 @@ dialog.sheet {
   background: var(--ink); color: var(--on-ink);
   border: 1px solid rgb(255 255 255 / .12);
   box-shadow: 0 2px 2px rgb(0 0 0 / .06), 0 8px 16px -4px rgb(0 0 0 / .24);
+  overflow-wrap: anywhere;
   opacity: 1;
   transition: opacity 180ms ease-out, transform 240ms var(--ease);
   @starting-style {
@@ -784,7 +801,16 @@ dialog.sheet {
 .toast.is-error .toast-mark { background: var(--danger); }
 
 @media (max-width: 860px) {
-  .toasts { inset: auto auto calc(96px + env(safe-area-inset-bottom)) 50%; }
+  .toasts { inset: calc(var(--topbar-h) + var(--s3) + env(safe-area-inset-top)) auto auto 50%; }
+  .toast {
+    align-items: flex-start;
+    @starting-style {
+      @media (prefers-reduced-motion: no-preference) {
+        transform: translateY(-10px) scale(0.95);
+      }
+    }
+  }
+  .toast-mark { margin-top: 7px; }
   .queue { flex-direction: column; align-items: stretch; padding: var(--s2) var(--s3); }
   .q-actions { justify-content: space-between; }
 }
@@ -803,7 +829,9 @@ dialog.sheet {
 @media (max-width: 640px) {
   .seg-sm .seg-btn { padding: 0 10px; }
   .q-select { grid-template-columns: 40px 24px; padding: 5px; }
+  .q-item:has(.q-retry:not([hidden])) .q-select { grid-template-columns: 40px 50px; }
   .q-thumb { width: 40px; height: 40px; }
+  .q-retry { top: 4px; right: 31px; width: 24px; height: 24px; }
   .q-rm { top: 4px; right: 5px; width: 24px; height: 24px; }
   .q-add { min-height: 52px; }
   .curtain-handle { width: 24px; height: 44px; }

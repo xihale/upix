@@ -26,10 +26,14 @@
 //      falls back to the whole-frame path instead of failing the image.
 //   f. Inference failing mid-run after the encoder opened leaves no staged
 //      file behind (the encoder destructor is the cleanup path).
+//   h. Mixed-format directory batch with empty config.output_format preserves
+//      per-file extensions (even when a larger .jpg sorts before a smaller
+//      same-stem RGBA .png); an explicit config.output_format still converts
+//      formats and catches same-stem output collisions.
 //
-// Sections a–d need a real model and SKIP loudly without one (same protocol
+// Sections a–d, h need a real model and SKIP loudly without one (same protocol
 // as test_gpu_band_pipeline: UPIX_TEST_MODELS_DIR, default ./models, and
-// UPIX_TEST_MODEL). Sections e–f drive BatchRunner with a stub engine and
+// UPIX_TEST_MODEL). Sections e–g drive BatchRunner with a stub engine and
 // always run.
 //
 // Built as `test_batch_streaming`.
@@ -683,6 +687,127 @@ int main() {
         (void)original_bytes;
         std::println("d. overwrite_original backed up the true original and "
                      "overwrote in place");
+    }
+
+    // ── h. Mixed-format batch preserves per-file extensions; explicit override
+    //       still converts formats and catches same-stem collisions ───────────
+    {
+        const fs::path h_in = tmp / "h_in";
+        fs::create_directories(h_in);
+
+        const Image large_rgb = make_pattern_image(48, 36, 3);
+        const fs::path in_jpg = h_in / "same.jpg";
+        CHECK(large_rgb.save(in_jpg, 100).has_value());
+
+        Image small_rgba(8, 6, 4);
+        for (size_t i = 0; i < small_rgba.size(); i += 4) {
+            small_rgba.data()[i + 0] = 40;
+            small_rgba.data()[i + 1] = 120;
+            small_rgba.data()[i + 2] = 200;
+            small_rgba.data()[i + 3] = 128;
+        }
+        const fs::path in_rgba_png = h_in / "same.png";
+        CHECK(write_image_png(in_rgba_png, small_rgba));
+        // Ensure LPT sorting places same.jpg at tasks[0] ahead of same.png.
+        CHECK(fs::file_size(in_jpg) > fs::file_size(in_rgba_png));
+
+        if (model_channels == 3) {
+            reset_events();
+            const fs::path out_mixed = tmp / "h_mixed_out";
+            std::atomic<bool> cancel{false};
+            BatchRequest req;
+            req.tasks = {
+                {in_rgba_png.string(), (out_mixed / "same.png").string()},
+                {in_jpg.string(), (out_mixed / "same.jpg").string()},
+            };
+            req.models_dir = models_dir;
+            req.model_name = model_used;
+            req.config = cfg;  // output_format is empty
+            req.force = true;
+            req.use_gpu = false;
+            req.jobs = 1;
+            req.jobs_explicit = true;
+            auto stats = run_batch(req, ev.callbacks(), cancel);
+            CHECK(stats.has_value());
+            CHECK(stats->succeeded == 2 && stats->failed() == 0);
+            CHECK(ev.errors.empty());
+            CHECK(ev.saved.size() == 2);
+
+            const fs::path out_jpg = out_mixed / "same.jpg";
+            const fs::path out_png = out_mixed / "same.png";
+            CHECK(fs::exists(out_jpg));
+            CHECK(fs::exists(out_png));
+            CHECK(entry_count(out_mixed) == 2);
+
+            auto saved_jpg = Image::load(out_jpg);
+            CHECK(saved_jpg.has_value());
+            CHECK(saved_jpg->width() == large_rgb.width() * scale);
+            CHECK(saved_jpg->height() == large_rgb.height() * scale);
+            CHECK(saved_jpg->channels() == 3);
+
+            auto saved_png = Image::load(out_png);
+            CHECK(saved_png.has_value());
+            CHECK(saved_png->width() == small_rgba.width() * scale);
+            CHECK(saved_png->height() == small_rgba.height() * scale);
+            CHECK(saved_png->channels() == 4);
+        } else {
+            std::println("SKIP: h (mixed .jpg + RGBA .png) needs 3-channel model, "
+                         "got {}", model_channels);
+        }
+
+        // Explicit config.output_format still converts formats...
+        {
+            reset_events();
+            const fs::path out_conv = tmp / "h_conv_out";
+            std::atomic<bool> cancel{false};
+            ProcessingConfig explicit_cfg = cfg;
+            explicit_cfg.output_format = "png";
+            BatchRequest req;
+            req.tasks = {{in_jpg.string(), (out_conv / "same.jpg").string()}};
+            req.models_dir = models_dir;
+            req.model_name = model_used;
+            req.config = explicit_cfg;
+            req.force = true;
+            req.use_gpu = false;
+            req.jobs = 1;
+            req.jobs_explicit = true;
+            auto stats = run_batch(req, ev.callbacks(), cancel);
+            CHECK(stats.has_value());
+            CHECK(stats->succeeded == 1 && stats->failed() == 0);
+            CHECK(ev.errors.empty());
+            CHECK(fs::exists(out_conv / "same.png"));
+            CHECK(!fs::exists(out_conv / "same.jpg"));
+            auto converted = Image::load(out_conv / "same.png");
+            CHECK(converted.has_value());
+            CHECK(converted->width() == large_rgb.width() * scale);
+            CHECK(converted->height() == large_rgb.height() * scale);
+        }
+
+        // ...and still catches same-stem output collisions.
+        {
+            reset_events();
+            const fs::path out_coll = tmp / "h_coll_out";
+            std::atomic<bool> cancel{false};
+            ProcessingConfig explicit_cfg = cfg;
+            explicit_cfg.output_format = "png";
+            BatchRequest req;
+            req.tasks = {
+                {in_jpg.string(), (out_coll / "same.jpg").string()},
+                {in_rgba_png.string(), (out_coll / "same.png").string()},
+            };
+            req.models_dir = models_dir;
+            req.model_name = model_used;
+            req.config = explicit_cfg;
+            req.force = true;
+            req.use_gpu = false;
+            req.jobs = 1;
+            req.jobs_explicit = true;
+            auto stats = run_batch(req, ev.callbacks(), cancel);
+            CHECK(!stats.has_value());
+        }
+
+        std::println("h. mixed-format batch preserved per-file extensions, and "
+                     "explicit output_format still converts and detects collisions");
     }
 
     fs::remove_all(tmp);

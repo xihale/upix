@@ -13,6 +13,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.core.net.toUri
 
 data class BatchOutputDirectory(
@@ -25,11 +27,26 @@ data class BatchOutputDirectory(
     val processNestedFolders: Boolean = true
 )
 
-class BatchOutputRepository(
-    private val context: Context
+class BatchOutputRepository internal constructor(
+    private val context: Context,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val maxCachedDirectories: Int = DEFAULT_MAX_CACHED_DIRECTORIES,
+    private val cacheIdleTtlMs: Long = DEFAULT_CACHE_IDLE_TTL_MS
 ) : BatchOutputStore {
+    constructor(context: Context) : this(
+        context = context,
+        clockMs = { System.nanoTime() / 1_000_000L },
+        maxCachedDirectories = DEFAULT_MAX_CACHED_DIRECTORIES,
+        cacheIdleTtlMs = DEFAULT_CACHE_IDLE_TTL_MS
+    )
+
     private val appContext = context.applicationContext
     private val contentResolver = appContext.contentResolver
+    private val safDirectoryIndex = SafDirectoryIndex(
+        clockMs = clockMs,
+        maxCachedDirectories = maxCachedDirectories.coerceAtLeast(1),
+        cacheIdleTtlMs = cacheIdleTtlMs
+    )
     private val publicRootOutputDir by lazy {
         File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
@@ -60,6 +77,14 @@ class BatchOutputRepository(
 
     override fun setWriteAvif(enabled: Boolean) {
         writeAvif = enabled
+    }
+
+    override fun beginDirectoryIndexScope(): AutoCloseable {
+        return safDirectoryIndex.beginScope()
+    }
+
+    override fun invalidateDirectoryIndex() {
+        safDirectoryIndex.invalidateAll()
     }
 
     override fun prepareOutputDirectory(
@@ -274,7 +299,7 @@ class BatchOutputRepository(
     /** A backup located by [findBackupMatch]: a plain file or a SAF document. */
     private sealed interface BackupMatch {
         data class FileSystem(val file: File) : BackupMatch
-        data class Document(val uri: Uri) : BackupMatch
+        data class Document(val uri: Uri, val parentDirUri: Uri) : BackupMatch
     }
 
     /**
@@ -319,17 +344,15 @@ class BatchOutputRepository(
             displayName = BACKUP_DIR_NAME,
             expectDirectory = true
         ) ?: return null
-        findChildDocumentUri(
-            parentDocumentUri = bakDirUri,
+        val bakEntry = safDirectoryIndex.getOrLoad(bakDirUri, ::listChildDocuments) ?: return null
+        bakEntry.findChildUri(
             displayName = displayName,
             expectDirectory = false
-        )?.let { return BackupMatch.Document(it) }
+        )?.let { return BackupMatch.Document(uri = it, parentDirUri = bakDirUri) }
 
         val alternatePattern = backupAlternateNamePattern(displayName) ?: return null
-        return listChildDocuments(bakDirUri)
-            ?.filter { child -> !child.isDirectory && alternatePattern.matches(child.displayName) }
-            ?.minByOrNull { child -> child.lastModifiedMs }
-            ?.let { BackupMatch.Document(it.uri) }
+        return bakEntry.findEarliestMatchingFile(alternatePattern)
+            ?.let { BackupMatch.Document(uri = it.uri, parentDirUri = bakDirUri) }
     }
 
     /**
@@ -438,15 +461,38 @@ class BatchOutputRepository(
                     }
                 }
                 is BackupMatch.Document -> {
+                    val docTarget = target as BackupTarget.Documents
+                    var activeMatch = match
+                    var sourceStream = runCatching {
+                        contentResolver.openInputStream(activeMatch.uri)
+                    }.getOrNull()
+                    if (sourceStream == null) {
+                        // Cached backup entry may have been removed or replaced externally:
+                        // invalidate parent directory index and re-resolve once from SAF.
+                        safDirectoryIndex.invalidate(activeMatch.parentDirUri)
+                        activeMatch = findDocumentBackup(docTarget, input.displayName)
+                            ?: throw IOException("No backup found for ${input.displayName}")
+                        sourceStream = contentResolver.openInputStream(activeMatch.uri)
+                            ?: throw IOException("Failed to read backup file")
+                    }
+
                     // Copy backup over original
-                    contentResolver.openInputStream(match.uri)?.use { sourceStream ->
+                    sourceStream.use { stream ->
                         contentResolver.openOutputStream(input.uri, "wt")?.use { sinkStream ->
-                            sourceStream.copyTo(sinkStream)
+                            stream.copyTo(sinkStream)
                         } ?: throw IOException("Failed to write to original file")
-                    } ?: throw IOException("Failed to read backup file")
+                    }
 
                     // Delete backup after restore
-                    DocumentsContract.deleteDocument(contentResolver, match.uri)
+                    val deleted = DocumentsContract.deleteDocument(contentResolver, activeMatch.uri)
+                    if (deleted) {
+                        safDirectoryIndex.recordDeleted(
+                            parentDocumentUri = activeMatch.parentDirUri,
+                            childUri = activeMatch.uri
+                        )
+                    } else {
+                        safDirectoryIndex.invalidate(activeMatch.parentDirUri)
+                    }
 
                     // Directory cleanup is harder with SAF without extra queries, skip for now
                 }
@@ -796,16 +842,31 @@ class BatchOutputRepository(
         outputFile: File
     ): Result<String> {
         return runCatching {
-            val outputDocumentUri = findOrCreateChildDocumentUri(
+            val mimeType = mimeTypeForOutputName(outputName)
+            val resolved = findOrCreateChildDocument(
                 parentDocumentUri = parentDirectoryUri,
                 displayName = outputName,
-                mimeType = mimeTypeForOutputName(outputName),
+                mimeType = mimeType,
                 expectDirectory = false
             )
-
-            copyThenSync(src = outputFile) {
+            var outputDocumentUri = resolved.uri
+            val outputStream = try {
+                openDocumentOutputStream(outputDocumentUri)
+            } catch (openFailure: Throwable) {
+                if (!resolved.fromCache) {
+                    throw openFailure
+                }
+                safDirectoryIndex.invalidate(parentDirectoryUri)
+                outputDocumentUri = findOrCreateChildDocument(
+                    parentDocumentUri = parentDirectoryUri,
+                    displayName = outputName,
+                    mimeType = mimeType,
+                    expectDirectory = false
+                ).uri
                 openDocumentOutputStream(outputDocumentUri)
             }
+
+            copyThenSync(src = outputFile) { outputStream }
 
             outputFile.delete()
             outputDocumentUri.toString()
@@ -861,7 +922,7 @@ class BatchOutputRepository(
             }
             is BackupTarget.Documents -> {
                 // For SAF (like tree selections)
-                val bakDirUri = findOrCreateChildDocumentUri(
+                var bakDir = findOrCreateChildDocument(
                     parentDocumentUri = target.parentUri,
                     displayName = BACKUP_DIR_NAME,
                     mimeType = DocumentsContract.Document.MIME_TYPE_DIR,
@@ -869,20 +930,56 @@ class BatchOutputRepository(
                     allowAlternateNameOnConflict = false
                 )
                 val mimeType = contentResolver.getType(input.uri) ?: "application/octet-stream"
-                val backupUri = findOrCreateChildDocumentUri(
-                    parentDocumentUri = bakDirUri,
-                    displayName = input.displayName,
-                    mimeType = mimeType,
-                    expectDirectory = false,
-                    allowAlternateNameOnConflict = true
-                )
+                var backupDoc = try {
+                    findOrCreateChildDocument(
+                        parentDocumentUri = bakDir.uri,
+                        displayName = input.displayName,
+                        mimeType = mimeType,
+                        expectDirectory = false,
+                        allowAlternateNameOnConflict = true
+                    )
+                } catch (createFailure: Throwable) {
+                    if (!bakDir.fromCache) {
+                        throw createFailure
+                    }
+                    safDirectoryIndex.invalidate(target.parentUri)
+                    safDirectoryIndex.invalidate(bakDir.uri)
+                    bakDir = findOrCreateChildDocument(
+                        parentDocumentUri = target.parentUri,
+                        displayName = BACKUP_DIR_NAME,
+                        mimeType = DocumentsContract.Document.MIME_TYPE_DIR,
+                        expectDirectory = true,
+                        allowAlternateNameOnConflict = false
+                    )
+                    findOrCreateChildDocument(
+                        parentDocumentUri = bakDir.uri,
+                        displayName = input.displayName,
+                        mimeType = mimeType,
+                        expectDirectory = false,
+                        allowAlternateNameOnConflict = true
+                    )
+                }
                 val source = contentResolver.openInputStream(input.uri)
                     ?: throw IOException("Unable to read original file for backup: ${input.uri}")
-                val sink = contentResolver.openOutputStream(backupUri)
-                    ?: throw IOException("Unable to open backup file for writing: $backupUri")
-                source.use { input ->
-                    sink.use { output ->
-                        input.copyTo(output)
+                source.use { inputStream ->
+                    var sink = runCatching {
+                        contentResolver.openOutputStream(backupDoc.uri)
+                    }.getOrNull()
+                    if (sink == null && backupDoc.fromCache) {
+                        safDirectoryIndex.invalidate(bakDir.uri)
+                        backupDoc = findOrCreateChildDocument(
+                            parentDocumentUri = bakDir.uri,
+                            displayName = input.displayName,
+                            mimeType = mimeType,
+                            expectDirectory = false,
+                            allowAlternateNameOnConflict = true
+                        )
+                        sink = contentResolver.openOutputStream(backupDoc.uri)
+                    }
+                    val resolvedSink = sink
+                        ?: throw IOException("Unable to open backup file for writing: ${backupDoc.uri}")
+                    resolvedSink.use { output ->
+                        inputStream.copyTo(output)
                     }
                 }
             }
@@ -1016,19 +1113,38 @@ class BatchOutputRepository(
         return File(targetDirectory, outputNameWithRetrySuffix(outputName, MAX_CREATE_DOCUMENT_RETRIES + 1))
     }
 
+    private data class ResolvedChildDocument(
+        val uri: Uri,
+        val fromCache: Boolean
+    )
+
     private fun findOrCreateChildDocumentUri(
         parentDocumentUri: Uri,
         displayName: String,
         mimeType: String,
         expectDirectory: Boolean,
         allowAlternateNameOnConflict: Boolean = true
-    ): Uri {
+    ): Uri = findOrCreateChildDocument(
+        parentDocumentUri = parentDocumentUri,
+        displayName = displayName,
+        mimeType = mimeType,
+        expectDirectory = expectDirectory,
+        allowAlternateNameOnConflict = allowAlternateNameOnConflict
+    ).uri
+
+    private fun findOrCreateChildDocument(
+        parentDocumentUri: Uri,
+        displayName: String,
+        mimeType: String,
+        expectDirectory: Boolean,
+        allowAlternateNameOnConflict: Boolean = true
+    ): ResolvedChildDocument {
         findChildDocumentUri(
             parentDocumentUri = parentDocumentUri,
             displayName = displayName,
             expectDirectory = expectDirectory
         )?.let { existingUri ->
-            return existingUri
+            return ResolvedChildDocument(uri = existingUri, fromCache = true)
         }
 
         var createFailure: Throwable? = null
@@ -1044,15 +1160,25 @@ class BatchOutputRepository(
         }.getOrNull()
 
         if (createdUri != null) {
-            return createdUri
+            safDirectoryIndex.recordCreated(
+                parentDocumentUri = parentDocumentUri,
+                child = ChildDocument(
+                    uri = createdUri,
+                    displayName = displayName,
+                    lastModifiedMs = System.currentTimeMillis(),
+                    isDirectory = expectDirectory
+                )
+            )
+            return ResolvedChildDocument(uri = createdUri, fromCache = false)
         }
 
-        findChildDocumentUri(
-            parentDocumentUri = parentDocumentUri,
+        // Creation failed (e.g. external conflict / stale cache): invalidate and refresh once from SAF.
+        val refreshedEntry = safDirectoryIndex.refresh(parentDocumentUri, ::listChildDocuments)
+        refreshedEntry?.findChildUri(
             displayName = displayName,
             expectDirectory = expectDirectory
         )?.let { existingUri ->
-            return existingUri
+            return ResolvedChildDocument(uri = existingUri, fromCache = false)
         }
 
         val conflictByName = createFailure?.message?.let { message ->
@@ -1067,7 +1193,7 @@ class BatchOutputRepository(
                     displayName = candidateName,
                     expectDirectory = false
                 )?.let { existingUri ->
-                    return existingUri
+                    return ResolvedChildDocument(uri = existingUri, fromCache = true)
                 }
                 val candidateUri = runCatching {
                     DocumentsContract.createDocument(
@@ -1078,7 +1204,16 @@ class BatchOutputRepository(
                     )
                 }.getOrNull()
                 if (candidateUri != null) {
-                    return candidateUri
+                    safDirectoryIndex.recordCreated(
+                        parentDocumentUri = parentDocumentUri,
+                        child = ChildDocument(
+                            uri = candidateUri,
+                            displayName = candidateName,
+                            lastModifiedMs = System.currentTimeMillis(),
+                            isDirectory = false
+                        )
+                    )
+                    return ResolvedChildDocument(uri = candidateUri, fromCache = false)
                 }
             }
         }
@@ -1123,41 +1258,252 @@ class BatchOutputRepository(
         displayName: String,
         expectDirectory: Boolean
     ): Uri? {
-        return runCatching {
-            val parentDocumentId = DocumentsContract.getDocumentId(parentDocumentUri)
-            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
-                parentDocumentUri,
-                parentDocumentId
-            )
-            val projection = arrayOf(
-                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE
-            )
+        val entry = safDirectoryIndex.getOrLoad(parentDocumentUri, ::listChildDocuments) ?: return null
+        return entry.findChildUri(
+            displayName = displayName,
+            expectDirectory = expectDirectory
+        )
+    }
 
-            contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                val idIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val nameIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                val typeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                while (cursor.moveToNext()) {
-                    if (idIndex == -1 || nameIndex == -1 || typeIndex == -1) {
-                        continue
-                    }
-                    val childId = cursor.getString(idIndex) ?: continue
-                    val childName = cursor.getString(nameIndex) ?: continue
-                    val childMime = cursor.getString(typeIndex)
-                    if (childName != displayName) {
-                        continue
-                    }
-                    val isDirectory = childMime == DocumentsContract.Document.MIME_TYPE_DIR
-                    if (expectDirectory != isDirectory) {
-                        continue
-                    }
-                    return DocumentsContract.buildDocumentUriUsingTree(parentDocumentUri, childId)
+    /**
+     * Thread-safe, bounded LRU + idle-TTL in-memory index of SAF directory children,
+     * keyed by parent directory URI string.
+     *
+     * Lock hierarchy (strictly ordered to prevent deadlocks):
+     *   per-directory lock (dirLocks) -> cacheLock -> DirectoryIndexEntry monitor
+     */
+    private class SafDirectoryIndex(
+        private val clockMs: () -> Long,
+        private val maxCachedDirectories: Int,
+        private val cacheIdleTtlMs: Long
+    ) {
+        private val cacheLock = Any()
+        private val dirLocks = ConcurrentHashMap<String, Any>()
+        private val entries = object : LinkedHashMap<String, DirectoryIndexEntry>(16, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, DirectoryIndexEntry>
+            ): Boolean = size > maxCachedDirectories
+        }
+        private var activeScopeCount = 0
+        private var clearGeneration = 0L
+
+        fun beginScope(): AutoCloseable {
+            synchronized(cacheLock) {
+                if (activeScopeCount == 0) {
+                    entries.clear()
+                    clearGeneration++
                 }
-                null
+                activeScopeCount++
             }
-        }.getOrNull()
+            val closed = AtomicBoolean(false)
+            return AutoCloseable {
+                if (closed.compareAndSet(false, true)) {
+                    synchronized(cacheLock) {
+                        if (activeScopeCount > 0) {
+                            activeScopeCount--
+                        }
+                        if (activeScopeCount == 0) {
+                            entries.clear()
+                            clearGeneration++
+                        }
+                    }
+                }
+            }
+        }
+
+        fun invalidateAll() {
+            synchronized(cacheLock) {
+                entries.clear()
+                clearGeneration++
+            }
+        }
+
+        fun invalidate(parentDocumentUri: Uri) {
+            val parentKey = parentDocumentUri.toString()
+            val dirLock = dirLocks.computeIfAbsent(parentKey) { Any() }
+            synchronized(dirLock) {
+                synchronized(cacheLock) {
+                    entries.remove(parentKey)
+                }
+            }
+        }
+
+        fun getOrLoad(
+            parentDocumentUri: Uri,
+            loader: (Uri) -> List<ChildDocument>?
+        ): DirectoryIndexEntry? {
+            val parentKey = parentDocumentUri.toString()
+            val now = clockMs()
+            synchronized(cacheLock) {
+                val existing = entries[parentKey]
+                if (existing != null) {
+                    if (!isExpired(existing, now)) {
+                        existing.lastAccessedMs = now
+                        return existing
+                    }
+                    entries.remove(parentKey)
+                }
+            }
+
+            val dirLock = dirLocks.computeIfAbsent(parentKey) { Any() }
+            synchronized(dirLock) {
+                val nowAfterLock = clockMs()
+                val genBeforeLoad: Long
+                synchronized(cacheLock) {
+                    val existing = entries[parentKey]
+                    if (existing != null) {
+                        if (!isExpired(existing, nowAfterLock)) {
+                            existing.lastAccessedMs = nowAfterLock
+                            return existing
+                        }
+                        entries.remove(parentKey)
+                    }
+                    genBeforeLoad = clearGeneration
+                }
+                val children = loader(parentDocumentUri) ?: return null
+                val loadedAt = clockMs()
+                val newEntry = DirectoryIndexEntry.from(children, loadedAt)
+                synchronized(cacheLock) {
+                    if (clearGeneration == genBeforeLoad) {
+                        entries[parentKey] = newEntry
+                    }
+                }
+                return newEntry
+            }
+        }
+
+        fun refresh(
+            parentDocumentUri: Uri,
+            loader: (Uri) -> List<ChildDocument>?
+        ): DirectoryIndexEntry? {
+            val parentKey = parentDocumentUri.toString()
+            val dirLock = dirLocks.computeIfAbsent(parentKey) { Any() }
+            synchronized(dirLock) {
+                val genBeforeLoad: Long
+                synchronized(cacheLock) {
+                    entries.remove(parentKey)
+                    genBeforeLoad = clearGeneration
+                }
+                val children = loader(parentDocumentUri) ?: return null
+                val loadedAt = clockMs()
+                val newEntry = DirectoryIndexEntry.from(children, loadedAt)
+                synchronized(cacheLock) {
+                    if (clearGeneration == genBeforeLoad) {
+                        entries[parentKey] = newEntry
+                    }
+                }
+                return newEntry
+            }
+        }
+
+        fun recordCreated(parentDocumentUri: Uri, child: ChildDocument) {
+            val parentKey = parentDocumentUri.toString()
+            val now = clockMs()
+            val entry = synchronized(cacheLock) {
+                val existing = entries[parentKey]
+                if (existing != null && !isExpired(existing, now)) {
+                    existing.lastAccessedMs = now
+                    existing
+                } else {
+                    null
+                }
+            }
+            entry?.putChild(child)
+        }
+
+        fun recordDeleted(parentDocumentUri: Uri, childUri: Uri) {
+            val parentKey = parentDocumentUri.toString()
+            val now = clockMs()
+            val entry = synchronized(cacheLock) {
+                val existing = entries[parentKey]
+                if (existing != null && !isExpired(existing, now)) {
+                    existing.lastAccessedMs = now
+                    existing
+                } else {
+                    null
+                }
+            }
+            entry?.removeByUri(childUri)
+        }
+
+        private fun isExpired(entry: DirectoryIndexEntry, nowMs: Long): Boolean {
+            return cacheIdleTtlMs > 0L && (nowMs - entry.lastAccessedMs) > cacheIdleTtlMs
+        }
+    }
+
+    private class DirectoryIndexEntry(
+        var lastAccessedMs: Long
+    ) {
+        private val filesByName = HashMap<String, MutableList<ChildDocument>>()
+        private val dirsByName = HashMap<String, MutableList<ChildDocument>>()
+
+        @Synchronized
+        fun findChildUri(displayName: String, expectDirectory: Boolean): Uri? {
+            val map = if (expectDirectory) dirsByName else filesByName
+            return map[displayName]?.firstOrNull()?.uri
+        }
+
+        @Synchronized
+        fun findEarliestMatchingFile(pattern: Regex): ChildDocument? {
+            var earliest: ChildDocument? = null
+            for (bucket in filesByName.values) {
+                for (child in bucket) {
+                    if (!pattern.matches(child.displayName)) {
+                        continue
+                    }
+                    if (earliest == null || child.lastModifiedMs < earliest.lastModifiedMs) {
+                        earliest = child
+                    }
+                }
+            }
+            return earliest
+        }
+
+        @Synchronized
+        fun putChild(child: ChildDocument) {
+            val map = if (child.isDirectory) dirsByName else filesByName
+            val bucket = map.getOrPut(child.displayName) { mutableListOf() }
+            val existingIndex = bucket.indexOfFirst { it.uri == child.uri }
+            if (existingIndex >= 0) {
+                bucket[existingIndex] = child
+            } else {
+                bucket.add(child)
+            }
+        }
+
+        @Synchronized
+        fun removeByUri(uri: Uri): Boolean {
+            return removeFromMap(filesByName, uri) || removeFromMap(dirsByName, uri)
+        }
+
+        private fun removeFromMap(
+            map: HashMap<String, MutableList<ChildDocument>>,
+            uri: Uri
+        ): Boolean {
+            val iterator = map.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                val bucket = entry.value
+                val removed = bucket.removeAll { it.uri == uri }
+                if (removed) {
+                    if (bucket.isEmpty()) {
+                        iterator.remove()
+                    }
+                    return true
+                }
+            }
+            return false
+        }
+
+        companion object {
+            fun from(children: List<ChildDocument>, loadedAtMs: Long): DirectoryIndexEntry {
+                val entry = DirectoryIndexEntry(lastAccessedMs = loadedAtMs)
+                for (child in children) {
+                    entry.putChild(child)
+                }
+                return entry
+            }
+        }
     }
 
     private fun parseUri(rawValue: String): Uri? {
@@ -1204,5 +1550,7 @@ class BatchOutputRepository(
         private const val AVIF_MIME_TYPE = "image/avif"
         private const val CONTENT_SCHEME_PREFIX = "content://"
         private const val MAX_CREATE_DOCUMENT_RETRIES = 99
+        private const val DEFAULT_MAX_CACHED_DIRECTORIES = 64
+        private const val DEFAULT_CACHE_IDLE_TTL_MS = 30_000L
     }
 }

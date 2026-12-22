@@ -255,12 +255,6 @@ inline bool quietButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* f
     return h.clicked;
 }
 
-inline bool dangerQuietButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* font,
-                              ImVec2 p0, ImVec2 p1, const char* icon = nullptr,
-                              bool enabled = true, float fontSize = dp(geist::type::BODY_SMALL)) {
-    return quietButton(dl, id, label, font, p0, p1, icon, enabled, true, fontSize);
-}
-
 // Pure-icon control. Default borderless (.icon-btn): transparent at rest,
 // t.container on hover. Pass bordered=true for Raised face + hairline.
 // Press spring 0.94, tooltip from `tip` (500ms / focus immediate / Esc).
@@ -305,13 +299,6 @@ inline bool iconAction(ImDrawList* dl, ImGuiID id, ImVec2 p0, float box, const c
     }
     if (enabled) tooltip(dl, detail::salt(id, 4), p0, p1, tip, font, h.hovered, h.focused);
     return h.clicked;
-}
-
-inline bool iconButton(ImDrawList* dl, ImGuiID id, ImVec2 p0, float box, const char* icon,
-                       const char* tip, ImFont* font, float iconPx = dp(geom::ICON),
-                       float radius = dp(geist::radius::MD), bool enabled = true,
-                       bool bordered = false) {
-    return iconAction(dl, id, p0, box, icon, tip, font, iconPx, radius, enabled, bordered);
 }
 
 // Two-step inline confirmation for destructive actions.

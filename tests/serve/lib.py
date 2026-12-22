@@ -30,11 +30,12 @@ def encoder_wire(png_level=-1, jpeg_sub=420, webp_method=-1, webp_lossless=0,
 
 
 def serve_request(model=b"", fmt=b"", tile=0, overlap=16, quality=90,
-                  inp=b"", outp=b"", encoder=None):
-    """ServeRequest payload: 64s model + 16s format + ints + paths."""
+                  inp=b"", outp=b"", encoder=None, force=0):
+    """ServeRequest payload: 64s model + 16s format + ints + encoder + 8B tail + paths."""
     payload = struct.pack("<64s16siiiII", model, fmt, tile, overlap, quality,
                           len(inp), len(outp))
     payload += encoder if encoder is not None else encoder_wire()
+    payload += struct.pack("<B7x", force)
     return payload + inp + outp
 
 
@@ -62,10 +63,13 @@ def split_frames(buf):
 
 def parse_response(payload):
     ok, w, h, ch, plen = struct.unpack_from("<iiiii", payload, 0)
-    return dict(ok=ok, w=w, h=h, ch=ch,
+    # ServeResponse grew an 8-byte (skipped, reserved0) tail at offset 212.
+    path_off = 220 if len(payload) >= 220 + plen else 212
+    skipped = struct.unpack_from("<i", payload, 212)[0] if path_off == 220 else 0
+    return dict(ok=ok, w=w, h=h, ch=ch, skipped=skipped,
                 error=payload[20:148].split(b"\0")[0].decode(errors="replace"),
                 model=payload[148:212].split(b"\0")[0].decode(errors="replace"),
-                path=payload[212:212 + plen].decode(errors="replace"))
+                path=payload[path_off:path_off + plen].decode(errors="replace"))
 
 
 def send_request(sock_path, payload, timeout=180.0):

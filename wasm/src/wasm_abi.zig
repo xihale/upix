@@ -437,11 +437,6 @@ pub export fn upix_build_sr_xmp(
     return setResultBytesOwned(xmp);
 }
 
-pub export fn upix_parse_jpeg_orientation(bytes_ptr: ?[*]const u8, bytes_len: usize) u32 {
-    const bytes = sliceFromRaw(bytes_ptr, bytes_len);
-    return @as(u32, codec.parseJpegExifOrientation(bytes));
-}
-
 pub export fn upix_encode_png(
     px_ptr: ?[*]const u8,
     px_len: usize,

@@ -60,14 +60,8 @@ enum class Key {
     // Settings
     SettingsSecEngine,
     SettingsComputeDevice,
-    SettingsComputeDesc,
     SettingsTileSize,
     SettingsDaemonTitle,
-    SettingsDaemonStarting,
-    SettingsDaemonReady,
-    SettingsDaemonReadyPid,
-    SettingsDaemonOff,
-    SettingsDaemonDesc,
     SettingsIdleTime,
     SettingsIdle5m,
     SettingsIdle15m,
@@ -76,8 +70,6 @@ enum class Key {
     SettingsSecEncoding,
     SettingsDefaultFmt,
     SettingsDefaultQuality,
-    SettingsQualityLossyOnly,
-    SettingsQualityLossless,
     SettingsChroma,
     SettingsEncodeSpeed,
     SettingsSpeedFine,
@@ -85,7 +77,6 @@ enum class Key {
     SettingsSpeedFast,
     SettingsRecursive,
     SettingsForce,
-    SettingsForceDesc,
     SettingsSecAppearance,
     SettingsLanguage,
     SettingsLangAuto,
@@ -101,7 +92,6 @@ enum class Key {
     // Models
     ModelsTitle,
     ModelsImport,
-    ModelsMirror,
     ModelsRefresh,
     ModelsSourceLabel,
     ModelsSearchHint,
@@ -141,6 +131,7 @@ enum class Key {
     WbErrUnknownMsg,
     WbErrSelectModel,
     WbErrRetry,
+    WbErrDismiss,
     WbSkippedNoticeFmt,
     WbSkippedNotice,
     DockAddImage,
@@ -153,6 +144,13 @@ enum class Key {
     PickerCloseEsc,
     InspectorSecModel,
     InspectorSecOutput,
+    InspectorOutputSize,
+    InspectorSizeNative,
+    InspectorSizeScale,
+    InspectorSizeCustom,
+    InspectorWidth,
+    InspectorHeight,
+    InspectorLockAspect,
     InspectorQuality,
     InspectorFollowOrigDir,
     InspectorOverwriteInPlace,
@@ -169,8 +167,6 @@ enum class Key {
 
     // Host / Remote
     HostFingerprint,
-    HostAddress,
-    HostPort,
     HostEndpoint,
     HostQrIdleHint,
     HostStopped,
@@ -180,7 +176,6 @@ enum class Key {
     HostCopyFp,
     HostPortLockedTip,
     HostTrustedTitle,
-    HostNoTrusted,
     HostNoTrustedHint,
     HostTrustedBadge,
     HostRemoveDevice,
@@ -214,14 +209,11 @@ enum class Key {
     JobErrInferFailed,
     JobErrInferDetail,
     ModelsImporting,
-    ModelsImportDone,
     ModelsImportFailed,
     ModelsDownloadingFmt,
     ModelsNotFoundRemoteFmt,
     ModelsDownloadPctFmt,
-    ModelsInstalledFmt,
     ModelsDownloadFailedFmt,
-    ModelsRemovedFmt,
     DaemonReady,
     DaemonStopped,
     DaemonStopping,
@@ -273,7 +265,6 @@ Locale resolve_locale(LangPref pref) noexcept;
 void set_preference(LangPref pref) noexcept;
 void set_preference(std::string_view pref_id) noexcept;
 LangPref preference() noexcept;
-void set_locale(Locale loc) noexcept;
 Locale current_locale() noexcept;
 
 // Lookup static UTF-8 translation pointer for current or specified locale.
@@ -284,11 +275,6 @@ const char* tr_for(Locale loc, Key key) noexcept;
 template <typename... Args>
 inline std::string fmt(Key key, Args&&... args) {
     return std::vformat(tr(key), std::make_format_args(args...));
-}
-
-template <typename... Args>
-inline std::string fmt_for(Locale loc, Key key, Args&&... args) {
-    return std::vformat(tr_for(loc, key), std::make_format_args(args...));
 }
 
 } // namespace upix::i18n

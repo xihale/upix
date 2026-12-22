@@ -591,51 +591,6 @@ inline bool slider(ImDrawList* dl, ImGuiID id, ImVec2 pos, float width,
     return qualitySlider(dl, id, pos, width, value, minVal, maxVal, enabled);
 }
 
-// Labeled slider row with right-aligned mono readout. Returns true when value changes.
-inline bool sliderRow(ImDrawList* dl, ImGuiID id, const char* label, ImFont* sans, ImFont* mono,
-                      ImVec2 pos, float width, int& value, int minVal, int maxVal,
-                      const char* suffix = nullptr, bool enabled = true) {
-    if (!(width > 1.0f)) return false;
-    pos = snapPt(pos);
-    const auto& t = geist::tokens();
-    const char* safeLabel = label ? label : "";
-    char valBuf[32];
-    std::snprintf(valBuf, sizeof(valBuf), "%d%s", value, suffix ? suffix : "");
-    const float bodyFs = dp(geist::type::BODY);
-    const float smallFs = dp(geist::type::BODY_SMALL);
-    const ImVec2 lsz = calcText(sans, bodyFs, safeLabel);
-    const ImVec2 vsz = calcText(mono, smallFs, valBuf);
-    const float headH = std::max(lsz.y, vsz.y);
-
-    static flex::Context ctx;
-    flex::Layout fx(ctx);
-    auto col = fx.col({
-        .gap = dp(6.0f),
-        .width = flex::Fixed(width),
-        .height = flex::Auto(),
-    });
-    auto headRow = col.row({
-        .gap = dp(8.0f),
-        .align = flex::Align::Center,
-        .width = flex::Grow(1.0f),
-        .height = flex::Fixed(headH),
-    });
-    const flex::Slot lblSlot = headRow.slot(flex::Grow(1.0f).min(dp(16.0f)), flex::Fixed(lsz.y));
-    const flex::Slot valSlot = headRow.slot(flex::Fixed(std::ceil(vsz.x)), flex::Fixed(vsz.y));
-    const flex::Slot sliderSlot = col.slot(flex::Grow(1.0f), flex::Fixed(dp(geom::SLIDER_H)));
-    fx.solveWidth(pos, width);
-
-    const flex::Rect lr = fx.rect(lblSlot);
-    const flex::Rect vr = fx.rect(valSlot);
-    const flex::Rect sr = fx.rect(sliderSlot);
-
-    ellipsisTextCentered(dl, sans, bodyFs, lr.x, lr.y, lr.bottom(), lr.w,
-                         enabled ? t.body : t.faint, safeLabel);
-    drawTextCenteredY(dl, mono, smallFs, vr.x, vr.y, vr.bottom(),
-                      enabled ? t.ink : t.faint, valBuf);
-    return qualitySlider(dl, id, sr.p0(), sr.w, value, minVal, maxVal, enabled);
-}
-
 // 56×26 recessed field, mono-ish digits. Live-clamps into [min,max] on commit
 // (deactivate); in-range edits write through immediately. Returns true when
 // `value` changes.

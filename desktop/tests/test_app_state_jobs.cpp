@@ -2,11 +2,14 @@
 #include "app_state/internal.hpp"
 #include "i18n.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <print>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define CHECK(expr)                                                                 \
@@ -43,6 +46,40 @@ void unsetEnvVar(const char* name) {
 #else
     unsetenv(name);
 #endif
+}
+
+double drainAsyncBatchMs(upix::gui::AppState& app,
+                         const std::vector<std::string>& paths,
+                         std::size_t expectedAdded,
+                         std::size_t expectedChunks) {
+    const std::size_t startCount = app.snapshot().inputs.size();
+    const std::size_t targetCount = startCount + expectedAdded;
+    std::atomic<std::size_t> wakeups{0};
+    app.setWakeupCallback([&]() {
+        wakeups.fetch_add(1, std::memory_order_release);
+    });
+
+    app.addPathsAsync(paths);
+
+    const auto waitStart = std::chrono::steady_clock::now();
+    while (wakeups.load(std::memory_order_acquire) < expectedChunks) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(std::chrono::steady_clock::now() - waitStart < std::chrono::seconds(60));
+    }
+
+    double totalMs = 0.0;
+    const auto drainStart = std::chrono::steady_clock::now();
+    while (true) {
+        const auto t0 = std::chrono::steady_clock::now();
+        app.pollEvents();
+        const auto t1 = std::chrono::steady_clock::now();
+        totalMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (app.snapshot().inputs.size() >= targetCount) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(std::chrono::steady_clock::now() - drainStart < std::chrono::seconds(60));
+    }
+    app.setWakeupCallback({});
+    return totalMs;
 }
 
 } // namespace
@@ -162,11 +199,73 @@ int main() {
         CHECK(upix::i18n::current_locale() == upix::i18n::Locale::En);
         app.setLanguage("zh-CN");
 
-        // 6. Missing model check on startJob
+        // 6. Missing model check on startJob + per-item error population + setModel clears stale error
         app.startJob();
         auto errSnap = app.snapshot();
         CHECK(errSnap.job.phase == upix::gui::JobPhase::Error);
         CHECK(errSnap.job.missing_model == "UltraSharp-x4");
+        CHECK(errSnap.inputs.size() == 2);
+        for (const auto& inp : errSnap.inputs) {
+            CHECK(inp.status_kind == 3);
+            CHECK(!inp.error_message.empty());
+            CHECK(!inp.error_detail.empty());
+        }
+
+        // Switching to another model clears missing_model, JobPhase::Error, and failed item badges
+        app.setModel("AnimeSharp-x4");
+        auto switchedSnap = app.snapshot();
+        CHECK(switchedSnap.model == "AnimeSharp-x4");
+        CHECK(switchedSnap.job.phase == upix::gui::JobPhase::Idle);
+        CHECK(switchedSnap.job.missing_model.empty());
+        CHECK(switchedSnap.inputs.size() == 2);
+        for (const auto& inp : switchedSnap.inputs) {
+            CHECK(inp.status_kind == 0);
+            CHECK(inp.error_message.empty());
+            CHECK(inp.error_detail.empty());
+        }
+
+        // Restore UltraSharp-x4 so step 8 prefs persistence check still sees it
+        app.setModel("UltraSharp-x4");
+
+        // 6b. Non-destructive dismissError on single-image missing-model fixture preserves queue
+        app.applyFixture("error-missing-model");
+        CHECK(app.snapshot().inputs.size() == 1);
+        CHECK(app.snapshot().job.phase == upix::gui::JobPhase::Error);
+        CHECK(app.snapshot().job.missing_model == "BSRGAN-x4");
+        CHECK(!app.snapshot().inputs[0].error_message.empty());
+        app.dismissError();
+        auto singleDismissed = app.snapshot();
+        CHECK(singleDismissed.inputs.size() == 1);
+        CHECK(singleDismissed.job.phase == upix::gui::JobPhase::Idle);
+        CHECK(singleDismissed.job.missing_model.empty());
+        CHECK(singleDismissed.inputs[0].status_kind == 0);
+        CHECK(singleDismissed.inputs[0].error_message.empty());
+        CHECK(singleDismissed.inputs[0].error_detail.empty());
+
+        // 6c. Non-destructive dismissError on multi-image error fixture preserves queue & completed outputs
+        app.applyFixture("error");
+        auto multiErr = app.snapshot();
+        CHECK(multiErr.inputs.size() == 5);
+        CHECK(multiErr.inputs[0].status_kind == 2);
+        CHECK(multiErr.inputs[0].output_path == "shot_01_out.png");
+        CHECK(multiErr.inputs[1].status_kind == 2);
+        CHECK(multiErr.inputs[1].output_path == "shot_02_out.png");
+        CHECK(multiErr.inputs[2].status_kind == 3);
+        CHECK(!multiErr.inputs[2].error_message.empty());
+        CHECK(multiErr.inputs[2].error_detail == "VK_ERROR_OUT_OF_DEVICE_MEMORY · tile 512px");
+        app.dismissError();
+        auto multiDismissed = app.snapshot();
+        CHECK(multiDismissed.inputs.size() == 5);
+        CHECK(multiDismissed.job.phase == upix::gui::JobPhase::Idle);
+        CHECK(multiDismissed.inputs[0].status_kind == 2);
+        CHECK(multiDismissed.inputs[0].output_path == "shot_01_out.png");
+        CHECK(multiDismissed.inputs[1].status_kind == 2);
+        CHECK(multiDismissed.inputs[1].output_path == "shot_02_out.png");
+        CHECK(multiDismissed.inputs[2].status_kind == 0);
+        CHECK(multiDismissed.inputs[2].error_message.empty());
+        CHECK(multiDismissed.inputs[2].error_detail.empty());
+        CHECK(multiDismissed.inputs[3].status_kind == 0);
+        CHECK(multiDismissed.inputs[4].status_kind == 0);
 
         // 7. Running state blocks queue mutations & transitions Running -> Cancelling
         app.applyFixture("running");
@@ -177,6 +276,122 @@ int main() {
         CHECK(app.snapshot().inputs.size() == runningCount);
         app.cancelJob();
         CHECK(app.snapshot().job.phase == upix::gui::JobPhase::Cancelling);
+
+        // 7b. Persistent input_paths_ deduplication across add/remove/clear/fixture/async
+        app.applyFixture("empty");
+        CHECK(app.snapshot().inputs.empty());
+
+        const std::string pathA = (inputDir / "a.png").string();
+        const std::string pathB = (inputDir / "b.jpg").string();
+        app.addPaths({pathA, pathB});
+        auto dedupSnap1 = app.snapshot();
+        CHECK(dedupSnap1.inputs.size() == 2);
+        const std::string canonA = dedupSnap1.inputs[0].path;
+        const std::string canonB = dedupSnap1.inputs[1].path;
+        const std::uint64_t idA1 = dedupSnap1.inputs[0].id;
+        const std::uint64_t idB1 = dedupSnap1.inputs[1].id;
+        CHECK(idA1 < idB1);
+
+        // Duplicate paths in a subsequent call are ignored
+        app.addPaths({pathA, pathB});
+        auto dedupSnap2 = app.snapshot();
+        CHECK(dedupSnap2.inputs.size() == 2);
+        CHECK(dedupSnap2.inputs[0].id == idA1);
+        CHECK(dedupSnap2.inputs[1].id == idB1);
+
+        // Removing a path allows re-adding it while keeping remaining paths deduplicated
+        app.removeInput(canonA);
+        CHECK(app.snapshot().inputs.size() == 1);
+        CHECK(app.snapshot().inputs[0].path == canonB);
+        app.addPaths({pathA, pathB});
+        auto dedupSnap3 = app.snapshot();
+        CHECK(dedupSnap3.inputs.size() == 2);
+        CHECK(dedupSnap3.inputs[0].path == canonB);
+        CHECK(dedupSnap3.inputs[1].path == canonA);
+        CHECK(dedupSnap3.inputs[1].id > idB1);
+
+        // Clearing inputs allows re-adding previously seen paths
+        app.clearInputs();
+        CHECK(app.snapshot().inputs.empty());
+        app.addPaths({pathA, pathB});
+        CHECK(app.snapshot().inputs.size() == 2);
+
+        // Fixture resets synchronize input_paths_ (stale entries do not block future imports)
+        app.applyFixture("default");
+        CHECK(app.snapshot().inputs.size() == 3);
+        app.addPaths({pathA});
+        CHECK(app.snapshot().inputs.size() == 4);
+        app.applyFixture("empty");
+        CHECK(app.snapshot().inputs.empty());
+        app.addPaths({pathA});
+        CHECK(app.snapshot().inputs.size() == 1);
+
+        // Async chunk draining through pollEvents(): ordering, notice, dedup, and remove+re-add
+        const fs::path asyncDir = tmpRoot / "async_batch";
+        std::vector<std::string> asyncBatch;
+        asyncBatch.reserve(152);
+        for (int i = 0; i < 150; ++i) {
+            const fs::path f = asyncDir / ("item_" + std::to_string(i) + ".png");
+            writeDummyFile(f, "x");
+            asyncBatch.push_back(f.string());
+        }
+        asyncBatch.push_back((asyncDir / "item_0.png").string()); // duplicate
+        asyncBatch.push_back((inputDir / "notes.txt").string());  // unsupported -> notice
+
+        app.clearInputs();
+        const int noticeSeqBefore = app.snapshot().notice_seq;
+        drainAsyncBatchMs(app, asyncBatch, 150, (150 + 63) / 64);
+        auto asyncSnap = app.snapshot();
+        CHECK(asyncSnap.inputs.size() == 150);
+        CHECK(asyncSnap.inputs.front().name == "item_0.png");
+        CHECK(asyncSnap.inputs.back().name == "item_149.png");
+        CHECK(asyncSnap.notice_seq > noticeSeqBefore);
+        CHECK(!asyncSnap.notice.empty());
+
+        // Re-running the same async batch rejects all 150 duplicates
+        drainAsyncBatchMs(app, asyncBatch, 0, (150 + 63) / 64);
+        CHECK(app.snapshot().inputs.size() == 150);
+
+        // Removing a middle item allows addPathsAsync to re-add it cleanly
+        const std::string removedMid = asyncSnap.inputs[75].path;
+        app.removeInput(removedMid);
+        CHECK(app.snapshot().inputs.size() == 149);
+        drainAsyncBatchMs(app, {removedMid}, 1, 1);
+        auto readdSnap = app.snapshot();
+        CHECK(readdSnap.inputs.size() == 150);
+        CHECK(readdSnap.inputs.back().path == removedMid);
+
+        // 7c. Main-thread pollEvents() drain benchmark & linear-scaling regression check
+        const fs::path benchDir = tmpRoot / "bench_paths";
+        std::vector<std::string> paths20k;
+        paths20k.reserve(20000);
+        for (std::size_t i = 0; i < 20000; ++i) {
+            const fs::path f = benchDir / ("b_" + std::to_string(i) + ".png");
+            writeDummyFile(f, "x");
+            paths20k.push_back(f.string());
+        }
+        std::vector<std::string> paths5k(paths20k.begin(), paths20k.begin() + 5000);
+
+        app.clearInputs();
+        const double ms5k = drainAsyncBatchMs(app, paths5k, 5000, (5000 + 63) / 64);
+        CHECK(app.snapshot().inputs.size() == 5000);
+        CHECK(app.snapshot().inputs.front().name == "b_0.png");
+        CHECK(app.snapshot().inputs.back().name == "b_4999.png");
+
+        app.clearInputs();
+        const double ms20k = drainAsyncBatchMs(app, paths20k, 20000, (20000 + 63) / 64);
+        CHECK(app.snapshot().inputs.size() == 20000);
+        CHECK(app.snapshot().inputs.front().name == "b_0.png");
+        CHECK(app.snapshot().inputs.back().name == "b_19999.png");
+
+        const double ratio = ms5k > 0.0 ? (ms20k / ms5k) : 0.0;
+        std::println("test_app_state_jobs: pollEvents drain 5000={:.2f}ms 20000={:.2f}ms ratio={:.2f}x",
+                     ms5k, ms20k, ratio);
+        // With O(N) persistent set, 4x input count scales linearly (~4-5x) rather than quadratically (~16x).
+        CHECK(ms20k < 2000.0);
+        if (ms5k >= 1.0) {
+            CHECK(ms20k < ms5k * 10.0);
+        }
     }
 
     // 8. Prefs persistence across AppState instances

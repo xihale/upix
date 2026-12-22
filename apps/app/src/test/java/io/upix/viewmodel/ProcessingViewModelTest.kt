@@ -809,6 +809,277 @@ class ProcessingViewModelTest {
         queueFile.delete()
     }
 
+    @Test
+    fun syncPendingQueueDefaultsUpdatesModelNameOnPendingOnlyAndRunsNewModel() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val modelA = testModel()
+            val modelB = ModelInfo(
+                name = "realesrgan-x4plus",
+                scaleFactor = 4,
+                totalSize = 2048L,
+                paramPath = "/models/realesrgan-x4plus.param",
+                binPath = "/models/realesrgan-x4plus.bin"
+            )
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register("content://source/pending", listOf("content://images/pending.jpg"))
+            }
+            val imageProcessingStore = FakeImageProcessingStore()
+            val queueStore = FakeQueueStore(
+                ProcessingQueueSnapshot(
+                    items = listOf(
+                        PersistedQueueItem(
+                            id = "completed-1",
+                            source = "content://source/completed",
+                            modelName = modelA.name,
+                            distributedMode = false,
+                            createdAtEpochMs = 1L,
+                            status = PersistedQueueItemStatus.COMPLETED
+                        ),
+                        PersistedQueueItem(
+                            id = "failed-1",
+                            source = "content://source/failed",
+                            modelName = modelA.name,
+                            distributedMode = false,
+                            createdAtEpochMs = 2L,
+                            status = PersistedQueueItemStatus.FAILED,
+                            lastErrorMessage = "boom"
+                        ),
+                        PersistedQueueItem(
+                            id = "pending-1",
+                            source = "content://source/pending",
+                            modelName = modelA.name,
+                            distributedMode = false,
+                            createdAtEpochMs = 3L,
+                            status = PersistedQueueItemStatus.PENDING
+                        )
+                    )
+                )
+            )
+            val viewModel = makeViewModel(
+                modelRepository = FakeModelProvider(modelA, modelB),
+                inputSourceRepository = inputSourceResolver,
+                queueRepository = queueStore,
+                nativeImageProcessingRepository = imageProcessingStore
+            )
+
+            advanceUntilIdle()
+
+            // Blank/null modelName should preserve existing modelName.
+            viewModel.syncPendingQueueDefaults(
+                distributedMode = false,
+                outputDirectoryUri = null,
+                overwriteOriginal = false,
+                backupOriginal = true,
+                processNestedFolders = true,
+                skipSrMarkedInputs = true,
+                modelName = "   "
+            )
+            assertEquals(
+                modelA.name,
+                viewModel.uiState.value.queueItems.first { it.id == "pending-1" }.modelName
+            )
+
+            // Non-blank modelName updates only PENDING items.
+            viewModel.syncPendingQueueDefaults(
+                distributedMode = false,
+                outputDirectoryUri = null,
+                overwriteOriginal = false,
+                backupOriginal = true,
+                processNestedFolders = true,
+                skipSrMarkedInputs = true,
+                modelName = "  ${modelB.name}  "
+            )
+            advanceUntilIdle()
+
+            val itemsById = viewModel.uiState.value.queueItems.associateBy { it.id }
+            assertEquals(modelA.name, itemsById.getValue("completed-1").modelName)
+            assertEquals(modelA.name, itemsById.getValue("failed-1").modelName)
+            assertEquals(modelB.name, itemsById.getValue("pending-1").modelName)
+
+            val persistedById = queueStore.loadQueue().items.associateBy { it.id }
+            assertEquals(modelA.name, persistedById.getValue("completed-1").modelName)
+            assertEquals(modelA.name, persistedById.getValue("failed-1").modelName)
+            assertEquals(modelB.name, persistedById.getValue("pending-1").modelName)
+
+            viewModel.startBatchQueue()
+            advanceUntilIdle()
+
+            assertEquals(listOf(modelB.name), imageProcessingStore.openedModelNames)
+            assertEquals(
+                PersistedQueueItemStatus.COMPLETED,
+                viewModel.uiState.value.queueItems.first { it.id == "pending-1" }.status
+            )
+        }
+
+    @Test
+    fun syncPendingQueueDefaultsLeavesRunningItemUntouched() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val modelA = testModel()
+            val modelB = ModelInfo(
+                name = "realesrgan-x4plus",
+                scaleFactor = 4,
+                totalSize = 2048L,
+                paramPath = "/models/realesrgan-x4plus.param",
+                binPath = "/models/realesrgan-x4plus.bin"
+            )
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register("content://source/running", listOf("content://images/running.jpg"))
+                register("content://source/pending", listOf("content://images/pending.jpg"))
+            }
+            val enteredLatch = java.util.concurrent.CountDownLatch(1)
+            val releaseLatch = java.util.concurrent.CountDownLatch(1)
+            val imageProcessingStore = FakeImageProcessingStore().apply {
+                processBlocker = {
+                    enteredLatch.countDown()
+                    releaseLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+            val viewModel = makeViewModel(
+                modelRepository = FakeModelProvider(modelA, modelB),
+                inputSourceRepository = inputSourceResolver,
+                nativeImageProcessingRepository = imageProcessingStore,
+                defaultDispatcher = Dispatchers.Default
+            )
+
+            advanceUntilIdle()
+            val runningId = requireNotNull(
+                viewModel.enqueueBatch(
+                    imagePath = "content://source/running",
+                    modelName = modelA.name,
+                    distributedMode = false,
+                    outputDirectoryUri = null
+                )
+            )
+            val pendingId = requireNotNull(
+                viewModel.enqueueBatch(
+                    imagePath = "content://source/pending",
+                    modelName = modelA.name,
+                    distributedMode = false,
+                    outputDirectoryUri = null
+                )
+            )
+            advanceUntilIdle()
+
+            viewModel.startBatchQueue()
+            advanceUntilIdle()
+            assertTrue(enteredLatch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(
+                PersistedQueueItemStatus.RUNNING,
+                viewModel.uiState.value.queueItems.first { it.id == runningId }.status
+            )
+
+            viewModel.syncPendingQueueDefaults(
+                distributedMode = false,
+                outputDirectoryUri = null,
+                overwriteOriginal = false,
+                backupOriginal = true,
+                processNestedFolders = true,
+                skipSrMarkedInputs = true,
+                modelName = modelB.name
+            )
+
+            val itemsById = viewModel.uiState.value.queueItems.associateBy { it.id }
+            assertEquals(modelA.name, itemsById.getValue(runningId).modelName)
+            assertEquals(modelB.name, itemsById.getValue(pendingId).modelName)
+
+            imageProcessingStore.processBlocker = null
+            releaseLatch.countDown()
+            waitForTrue(pump = { advanceUntilIdle() }) {
+                viewModel.uiState.value.queueItems.all { it.status == PersistedQueueItemStatus.COMPLETED }
+            }
+            assertEquals(listOf(modelA.name, modelB.name), imageProcessingStore.openedModelNames)
+        }
+
+    @Test
+    fun syncPendingQueueDefaultsDeduplicatesCollidingPendingItemsAndPreservesCheckpointCheck() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val modelA = testModel()
+            val modelB = ModelInfo(
+                name = "realesrgan-x4plus",
+                scaleFactor = 4,
+                totalSize = 2048L,
+                paramPath = "/models/realesrgan-x4plus.param",
+                binPath = "/models/realesrgan-x4plus.bin"
+            )
+            val source = "content://source/shared"
+            val checkpointStore = FakeCheckpointStore(
+                ProcessingCheckpoint(
+                    taskId = "task-cp-model-a",
+                    source = source,
+                    modelName = modelA.name,
+                    distributedMode = false,
+                    totalItems = 1,
+                    completedItems = 0,
+                    outputDirectory = "/tmp/out",
+                    outputDirectoryUri = null,
+                    createdAtEpochMs = 1L,
+                    updatedAtEpochMs = 1L,
+                    pendingItems = listOf(
+                        ProcessingPendingItem(
+                            uri = "content://images/shared.jpg",
+                            displayName = "shared.jpg",
+                            attempts = 1
+                        )
+                    ),
+                    queueItemId = "pending-a"
+                )
+            )
+            val queueStore = FakeQueueStore(
+                ProcessingQueueSnapshot(
+                    items = listOf(
+                        PersistedQueueItem(
+                            id = "pending-a",
+                            source = source,
+                            modelName = modelA.name,
+                            distributedMode = false,
+                            createdAtEpochMs = 1L,
+                            status = PersistedQueueItemStatus.PENDING
+                        ),
+                        PersistedQueueItem(
+                            id = "pending-b",
+                            source = source,
+                            modelName = modelB.name,
+                            distributedMode = false,
+                            createdAtEpochMs = 2L,
+                            status = PersistedQueueItemStatus.PENDING
+                        )
+                    )
+                )
+            )
+            val viewModel = makeViewModel(
+                modelRepository = FakeModelProvider(modelA, modelB),
+                checkpointRepository = checkpointStore,
+                queueRepository = queueStore
+            )
+
+            advanceUntilIdle()
+
+            viewModel.syncPendingQueueDefaults(
+                distributedMode = false,
+                outputDirectoryUri = null,
+                overwriteOriginal = false,
+                backupOriginal = true,
+                processNestedFolders = true,
+                skipSrMarkedInputs = true,
+                modelName = modelB.name
+            )
+            advanceUntilIdle()
+
+            // Duplicate pending item with identical config is collapsed; first item's ID is kept.
+            assertEquals(1, viewModel.uiState.value.queueItems.size)
+            val surviving = viewModel.uiState.value.queueItems.single()
+            assertEquals("pending-a", surviving.id)
+            assertEquals(modelB.name, surviving.modelName)
+
+            // Resuming the old model-A checkpoint must NOT falsely complete the model-B pending item.
+            viewModel.resumeLastProcessing()
+            advanceUntilIdle()
+            assertEquals(
+                PersistedQueueItemStatus.PENDING,
+                viewModel.uiState.value.queueItems.single().status
+            )
+        }
+
     // Blocks the test thread until condition holds; repository writes run on
     // Dispatchers.IO (a real thread pool under Robolectric), invisible to the
     // TestDispatcher that advanceUntilIdle drains. The chain estimate → state
@@ -866,30 +1137,26 @@ class ProcessingViewModelTest {
     )
 
     private class FakeModelProvider(
-        private val modelInfo: ModelInfo
+        private vararg val modelInfos: ModelInfo
     ) : ModelProvider {
-        private val _models = MutableStateFlow(listOf(modelInfo))
+        private val _models = MutableStateFlow(modelInfos.toList())
         override val models: StateFlow<List<ModelInfo>> = _models.asStateFlow()
 
         override fun getModelByName(name: String): ModelInfo? {
-            return if (modelInfo.name == name) {
-                modelInfo
-            } else {
-                null
-            }
+            return modelInfos.firstOrNull { it.name == name }
         }
 
         override fun modelDirectoryPath(): String = "/models"
 
         override suspend fun refreshModels() {
-            _models.value = listOf(modelInfo)
+            _models.value = modelInfos.toList()
         }
 
         override suspend fun importModels(inputUris: List<Uri>): ModelImportResult =
             ModelImportResult()
 
         override suspend fun deleteModel(modelInfo: ModelInfo) {
-            _models.value = emptyList()
+            _models.value = _models.value.filterNot { it.name == modelInfo.name }
         }
     }
 
@@ -1041,6 +1308,7 @@ class ProcessingViewModelTest {
 
     private class FakeImageProcessingStore : ImageProcessingStore {
         val processedUris = mutableListOf<String>()
+        val openedModelNames = mutableListOf<String>()
         val failingUris = mutableSetOf<String>()
 
         // 取消测试用：处理阻塞在闩上制造可取消的“运行中”窗口。
@@ -1055,6 +1323,7 @@ class ProcessingViewModelTest {
             modelBasePath: String,
             preferGpu: Boolean
         ): ImageProcessingSession {
+            openedModelNames += modelName
             return object : ImageProcessingSession {
                 override fun process(
                     input: ResolvedImageInput,

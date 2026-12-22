@@ -29,6 +29,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace upix::gui {
@@ -52,6 +53,8 @@ struct InputItem {
     bool skipped = false;
     std::string sr_model;
     int sr_scale = 0;
+    std::string error_message;
+    std::string error_detail;
 };
 
 struct ModelItem {
@@ -133,6 +136,11 @@ struct Snapshot {
     int avif_speed = 6;               // 4 (精细), 6 (均衡), 8 (快速)
     bool webp_lossless = false;
     int png_level = 6;
+    std::string output_size_mode = "native"; // "native" | "scale" | "custom"
+    double output_scale = 2.0;               // used when output_size_mode == "scale"
+    int output_width = 0;                    // used when output_size_mode == "custom" (0 = auto)
+    int output_height = 0;                   // used when output_size_mode == "custom" (0 = auto)
+    bool lock_aspect = true;
     std::string custom_out_dir = "";  // "" = 原图同目录
     bool overwrite_original = false;
     bool backup_original = true;
@@ -201,12 +209,18 @@ public:
     void setActiveInput(int idx);
     void startJob(bool forceOverride = false);
     void cancelJob();
+    void dismissError();
 
     void setModel(const std::string& m);
     void setFormat(const std::string& f);
     void setQuality(int q);
     void setChroma(int c);
     void setAvifSpeed(int s);
+    void setOutputSizeMode(const std::string& mode);
+    void setOutputScale(double scale);
+    void setOutputWidth(int width);
+    void setOutputHeight(int height);
+    void setLockAspect(bool lock);
     void setTileSize(int ts);
     void setGpu(bool g);
     void setForce(bool f);
@@ -262,10 +276,12 @@ private:
 
     mutable std::mutex mtx_;
     Snapshot snap_;
+    std::unordered_set<std::string> input_paths_;
     std::shared_ptr<const Snapshot> published_ = std::make_shared<const Snapshot>();
     std::vector<std::function<void()>> queue_;
     std::atomic<bool> dirty_{true};
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+    std::shared_ptr<std::atomic<bool>> shutdown_cancel_ = std::make_shared<std::atomic<bool>>(false);
     std::uint64_t next_input_id_ = 1;
     std::string prefs_path_;
     bool auto_dl_default_attempted_ = false;

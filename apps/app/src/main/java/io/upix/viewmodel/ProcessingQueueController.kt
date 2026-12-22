@@ -186,31 +186,56 @@ internal class ProcessingQueueController(
         overwriteOriginal: Boolean,
         backupOriginal: Boolean,
         processNestedFolders: Boolean,
-        skipSrMarkedInputs: Boolean
+        skipSrMarkedInputs: Boolean,
+        modelName: String? = null
     ) {
         val normalizedOutputDirectoryUri = outputDirectoryUri?.trim()?.ifBlank { null }
+        val normalizedModelName = modelName?.trim()?.ifBlank { null }
         var updatedCount = 0
         viewModel.updateUiState { state ->
-            state.copy(
-                queueItems = state.queueItems.map { item ->
+            val seenPending = mutableListOf<ProcessingQueueItemSummary>()
+            val updatedQueueItems = buildList(state.queueItems.size) {
+                state.queueItems.forEach { item ->
                     if (item.status != PersistedQueueItemStatus.PENDING) {
-                        item
+                        add(item)
                     } else {
+                        val effectiveModelName = normalizedModelName ?: item.modelName
+                        val modelChanged = effectiveModelName != item.modelName
                         val updatedItem = item.copy(
+                            modelName = effectiveModelName,
                             distributedMode = distributedMode,
+                            retryFailedOnly = if (modelChanged) false else item.retryFailedOnly,
                             outputDirectoryUri = normalizedOutputDirectoryUri,
                             overwriteOriginal = overwriteOriginal,
                             backupOriginal = backupOriginal,
                             processNestedFolders = processNestedFolders,
                             skipSrMarkedInputs = skipSrMarkedInputs
                         )
-                        if (updatedItem != item) {
-                            updatedCount += 1
+                        val isDuplicatePending = seenPending.any { existing ->
+                            existing.matchesBatchConfiguration(
+                                source = updatedItem.source,
+                                modelName = updatedItem.modelName,
+                                distributedMode = updatedItem.distributedMode,
+                                outputDirectoryUri = updatedItem.outputDirectoryUri,
+                                overwriteOriginal = updatedItem.overwriteOriginal,
+                                backupOriginal = updatedItem.backupOriginal,
+                                processNestedFolders = updatedItem.processNestedFolders,
+                                skipSrMarkedInputs = updatedItem.skipSrMarkedInputs
+                            )
                         }
-                        updatedItem
+                        if (isDuplicatePending) {
+                            updatedCount += 1
+                        } else {
+                            if (updatedItem != item) {
+                                updatedCount += 1
+                            }
+                            seenPending += updatedItem
+                            add(updatedItem)
+                        }
                     }
                 }
-            )
+            }
+            state.copy(queueItems = updatedQueueItems)
         }
         if (updatedCount > 0) {
             logRepository.info(

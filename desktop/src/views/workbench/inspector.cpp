@@ -136,11 +136,13 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const bool activeSkipped = activeItem && activeItem->skipped;
     const bool doneReady = isCompare || (isDone && activeSkipped);
     const std::string curParamSig = std::format(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:.4f}|{}|{}",
         snap.model, snap.format, snap.quality, snap.chroma, snap.avif_speed,
         snap.webp_lossless ? 1 : 0, snap.tile_size,
         snap.gpu ? 1 : 0, snap.force ? 1 : 0,
-        snap.overwrite_original ? 1 : 0);
+        snap.overwrite_original ? 1 : 0,
+        snap.output_size_mode, snap.output_scale,
+        snap.output_width, snap.output_height);
     if (doneReady) {
         if (state.prevJobPhase != upix::gui::JobPhase::Done ||
             state.prevDoneOutputs != snap.job.outputs ||
@@ -167,7 +169,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     CtaMode ctaMode = CtaMode::StartOrResume;
     if (isRunning) {
         ctaMode = CtaMode::CancelRunning;
-    } else if (isError && !snap.job.missing_model.empty()) {
+    } else if (isError && !snap.job.missing_model.empty() && snap.job.missing_model == snap.model) {
         ctaMode = CtaMode::DownloadMissingModel;
     } else if (snap.inputs.empty() || snap.model.empty()) {
         ctaMode = CtaMode::DisabledPrereq;
@@ -271,6 +273,29 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
 
     const OutputFormatSpec fmtSpec = resolveOutputFormat(snap, activeItem);
 
+    const bool sizeModeScale = (snap.output_size_mode == "scale");
+    const bool sizeModeCustom = (snap.output_size_mode == "custom");
+    char sizeResBuf[96] = {};
+    const char* sizeResLabel = nullptr;
+    const bool hasActiveDims = activeItem && activeItem->width > 0 && activeItem->height > 0;
+    if (hasActiveDims) {
+        upix::ProcessingConfig previewCfg;
+        if (sizeModeScale && snap.output_scale > 0.0) {
+            previewCfg.output_scale = snap.output_scale;
+        } else if (sizeModeCustom) {
+            previewCfg.output_width = snap.output_width;
+            previewCfg.output_height = snap.output_height;
+        }
+        auto resolved = upix::resolve_output_dimensions(
+            activeItem->width, activeItem->height, mod.scale, previewCfg);
+        if (resolved.has_value()) {
+            sizeResLabel = formatInto(
+                sizeResBuf, "{}×{} → {}×{}",
+                activeItem->width, activeItem->height,
+                resolved->width, resolved->height);
+        }
+    }
+
     const bool dirLocked = snap.overwrite_original;
     const bool hasCustom = !snap.custom_out_dir.empty();
 
@@ -289,12 +314,19 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const ImVec2 modNameSz = calcText(mediumFont, bodyFs, mod.displayShort);
 
     static StaticTextCache hdr1Cache, hdr2Cache, qlCache, clCache, slCache;
+    static StaticTextCache sizeLblCache, wLblCache, hLblCache, lockLblCache;
     static StaticTextCache resetCache, skipTCache, ovTCache, bkTCache, outStaticCache;
     const ImVec2 hdr1Sz = hdr1Cache.get(mediumFont, smallFs, tr(Key::InspectorSecModel));
     const ImVec2 hdr2Sz = hdr2Cache.get(mediumFont, smallFs, tr(Key::InspectorSecOutput));
     const float hdr1RightH = modHeadRight ? calcText(mediumFont, smallFs, modHeadRight).y : 0.0f;
     const float hdr1H = std::max({smallFs, hdr1Sz.y, hdr1RightH});
     const float hdr2H = std::max(smallFs, hdr2Sz.y);
+
+    const ImVec2 sizeLblSz = sizeLblCache.get(sansFont, bodyFs, tr(Key::InspectorOutputSize));
+    const ImVec2 sizeResSz = sizeResLabel ? calcText(monoFont, monoFs, sizeResLabel) : ImVec2{};
+    const ImVec2 wLblSz = sizeModeCustom ? wLblCache.get(sansFont, smallFs, tr(Key::InspectorWidth)) : ImVec2{};
+    const ImVec2 hLblSz = sizeModeCustom ? hLblCache.get(sansFont, smallFs, tr(Key::InspectorHeight)) : ImVec2{};
+    const ImVec2 lockLblSz = sizeModeCustom ? lockLblCache.get(sansFont, smallFs, tr(Key::InspectorLockAspect)) : ImVec2{};
 
     const ImVec2 qlSz = fmtSpec.showQuality ? qlCache.get(sansFont, bodyFs, tr(Key::InspectorQuality)) : ImVec2{};
     const ImVec2 clSz = fmtSpec.showChroma ? clCache.get(sansFont, bodyFs, tr(Key::SettingsChroma)) : ImVec2{};
@@ -410,6 +442,44 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Slot hdr2Slot = sec2.slot(flex::Auto(), flex::Fixed(hdr2H));
     const flex::Slot fmtSegSlot = sec2.slot(flex::Auto(), flex::Fixed(segHCompact));
 
+    // Output sizing group: Native / Scale / Custom + live target resolution readout.
+    auto sizeGroup = sec2.col({.gap = dp(8.0f)});
+    auto sizeHeadRow = sizeGroup.row({
+        .gap = spSm,
+        .align = flex::Align::Center,
+    });
+    const flex::Slot sizeLblSlot = sizeHeadRow.slot(flex::Grow(1.0f), flex::Fixed(sizeLblSz.y));
+    const flex::Slot sizeResSlot = sizeHeadRow.slot({
+        .width = flex::Fixed(sizeResSz.x),
+        .height = flex::Fixed(std::max(sizeResSz.y, monoFs)),
+        .visible = (sizeResLabel != nullptr),
+    });
+    const flex::Slot sizeModeSegSlot = sizeGroup.slot(flex::Auto(), flex::Fixed(segHCompact));
+    const flex::Slot sizeScaleSegSlot = sizeGroup.slot({
+        .width = flex::Auto(),
+        .height = flex::Fixed(segHCompact),
+        .visible = sizeModeScale,
+    });
+    auto sizeCustomCol = sizeGroup.col({
+        .gap = dp(8.0f),
+        .visible = sizeModeCustom,
+    });
+    auto sizeDimsRow = sizeCustomCol.row({
+        .gap = spSm,
+        .align = flex::Align::Center,
+    });
+    const flex::Slot wLblSlot = sizeDimsRow.slot(flex::Fixed(wLblSz.x), flex::Fixed(wLblSz.y));
+    const flex::Slot wInSlot = sizeDimsRow.slot(flex::Grow(1.0f).min(dp(56.0f)), flex::Fixed(dp(26.0f)));
+    const flex::Slot hLblSlot = sizeDimsRow.slot(flex::Fixed(hLblSz.x), flex::Fixed(hLblSz.y));
+    const flex::Slot hInSlot = sizeDimsRow.slot(flex::Grow(1.0f).min(dp(56.0f)), flex::Fixed(dp(26.0f)));
+    auto lockRow = sizeCustomCol.row({
+        .gap = spSm,
+        .align = flex::Align::Center,
+    });
+    const flex::Slot lockLblSlot = lockRow.slot(flex::Grow(1.0f), flex::Fixed(lockLblSz.y));
+    const flex::Slot lockSwSlot = lockRow.slot(
+        flex::Fixed(dp(ctl::geom::TOGGLE_W)), flex::Fixed(dp(ctl::geom::TOGGLE_H)));
+
     auto qGroup = sec2.col({
         .gap = dp(8.0f),
         .visible = fmtSpec.showQuality,
@@ -513,6 +583,16 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
 
     const flex::Rect hdr2R = fx.rect(hdr2Slot);
     const flex::Rect fmtSegR = fx.rect(fmtSegSlot);
+    const flex::Rect sizeLblR = fx.rect(sizeLblSlot);
+    const flex::Rect sizeResR = fx.rect(sizeResSlot);
+    const flex::Rect sizeModeSegR = fx.rect(sizeModeSegSlot);
+    const flex::Rect sizeScaleSegR = fx.rect(sizeScaleSegSlot);
+    const flex::Rect wLblR = fx.rect(wLblSlot);
+    const flex::Rect wInR = fx.rect(wInSlot);
+    const flex::Rect hLblR = fx.rect(hLblSlot);
+    const flex::Rect hInR = fx.rect(hInSlot);
+    const flex::Rect lockLblR = fx.rect(lockLblSlot);
+    const flex::Rect lockSwR = fx.rect(lockSwSlot);
     const flex::Rect qLblR = fx.rect(qLblSlot);
     const flex::Rect qInR = fx.rect(qInSlot);
     const flex::Rect qSliderR = fx.rect(qSliderSlot);
@@ -647,6 +727,91 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     }
     if (fmtChanged && !snap.overwrite_original) {
         app.setFormat(fmtVals[fmtIdx]);
+    }
+
+    // Output sizing controls (Native / Scale / Custom + live target dimensions).
+    drawTextCenteredY(dl, sansFont, bodyFs, sizeLblR.x, sizeLblR.y, sizeLblR.bottom(),
+                      t.body, tr(Key::InspectorOutputSize));
+    if (sizeResLabel && fx.isVisible(sizeResSlot)) {
+        drawTextCenteredY(dl, monoFont, monoFs, sizeResR.x, sizeResR.y, sizeResR.bottom(),
+                          t.mute, sizeResLabel);
+    }
+    {
+        const char* sizeModeLabels[3] = {
+            tr(Key::InspectorSizeNative),
+            tr(Key::InspectorSizeScale),
+            tr(Key::InspectorSizeCustom),
+        };
+        const char* sizeModeVals[3] = {"native", "scale", "custom"};
+        int sizeModeIdx = sizeModeScale ? 1 : (sizeModeCustom ? 2 : 0);
+        if (ctl::segmented(dl, ImGui::GetID("##size_mode"), sizeModeSegR.p0(), sizeModeSegR.size(),
+                           sizeModeLabels, 3, sizeModeIdx, sansFont, smallFs, isRunning, true)) {
+            app.setOutputSizeMode(sizeModeVals[sizeModeIdx]);
+            if (sizeModeIdx == 2 && hasActiveDims && snap.output_width == 0 && snap.output_height == 0) {
+                app.setOutputWidth(std::clamp(activeItem->width * mod.scale, 1, upix::kOutputDimMax));
+                app.setOutputHeight(std::clamp(activeItem->height * mod.scale, 1, upix::kOutputDimMax));
+            }
+        }
+    }
+    if (fx.isVisible(sizeScaleSegSlot)) {
+        static constexpr const char* kScaleLabels[5] = {"1×", "1.5×", "2×", "3×", "4×"};
+        static constexpr double kScaleVals[5] = {1.0, 1.5, 2.0, 3.0, 4.0};
+        int scaleIdx = 2;
+        double bestDiff = 1e9;
+        for (int i = 0; i < 5; ++i) {
+            const double diff = std::abs(snap.output_scale - kScaleVals[i]);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                scaleIdx = i;
+            }
+        }
+        if (ctl::segmented(dl, ImGui::GetID("##size_scale"), sizeScaleSegR.p0(), sizeScaleSegR.size(),
+                           kScaleLabels, 5, scaleIdx, monoFont, smallFs, isRunning, true)) {
+            app.setOutputScale(kScaleVals[scaleIdx]);
+        }
+    }
+    if (fx.isVisible(sizeCustomCol.handle())) {
+        drawTextCenteredY(dl, sansFont, smallFs, wLblR.x, wLblR.y, wLblR.bottom(),
+                          t.mute, tr(Key::InspectorWidth));
+        int wVal = snap.output_width;
+        if (ctl::qualityInput(dl, ImGui::GetID("##out_w_input"), wInR.p0(), wVal, 0, upix::kOutputDimMax,
+                              monoFont, !isRunning)) {
+            app.setOutputWidth(wVal);
+            if (snap.lock_aspect && hasActiveDims && wVal > 0) {
+                const int linkedH = std::clamp(
+                    static_cast<int>(std::llround(
+                        static_cast<double>(activeItem->height) * wVal /
+                        static_cast<double>(activeItem->width))),
+                    1, upix::kOutputDimMax);
+                app.setOutputHeight(linkedH);
+            }
+        }
+        ensureVisibleOnFocus(wInR);
+
+        drawTextCenteredY(dl, sansFont, smallFs, hLblR.x, hLblR.y, hLblR.bottom(),
+                          t.mute, tr(Key::InspectorHeight));
+        int hVal = snap.output_height;
+        if (ctl::qualityInput(dl, ImGui::GetID("##out_h_input"), hInR.p0(), hVal, 0, upix::kOutputDimMax,
+                              monoFont, !isRunning)) {
+            app.setOutputHeight(hVal);
+            if (snap.lock_aspect && hasActiveDims && hVal > 0) {
+                const int linkedW = std::clamp(
+                    static_cast<int>(std::llround(
+                        static_cast<double>(activeItem->width) * hVal /
+                        static_cast<double>(activeItem->height))),
+                    1, upix::kOutputDimMax);
+                app.setOutputWidth(linkedW);
+            }
+        }
+        ensureVisibleOnFocus(hInR);
+
+        drawTextCenteredY(dl, sansFont, smallFs, lockLblR.x, lockLblR.y, lockLblR.bottom(),
+                          t.body, tr(Key::InspectorLockAspect));
+        bool nextLock = snap.lock_aspect;
+        if (ctl::toggleSwitch(dl, ImGui::GetID("##sw_lock_aspect"), lockSwR.p0(), nextLock, !isRunning)) {
+            app.setLockAspect(nextLock);
+        }
+        ensureVisibleOnFocus(lockSwR);
     }
 
     if (fx.isVisible(qGroup.handle())) {

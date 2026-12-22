@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <ctime>
 #include <exception>
@@ -39,11 +40,42 @@ namespace detail {
 
 auto sniff_image_dimensions(const fs::path& path)
     -> std::pair<uint32_t, uint32_t> {
-    if (auto dims = Image::probe_dimensions(path)) {
+    if (auto dims = Image::probe_dimensions(path, /*allow_full_decode=*/false)) {
         return {static_cast<uint32_t>(dims->first),
                 static_cast<uint32_t>(dims->second)};
     }
     return {0, 0};
+}
+
+void sort_tasks_largest_first(
+    std::vector<std::pair<std::string, std::string>>& tasks) {
+    if (tasks.size() <= 1) {
+        return;
+    }
+    struct TaskSortKey {
+        std::uintmax_t size;
+        size_t index;
+    };
+    std::vector<TaskSortKey> keys;
+    keys.reserve(tasks.size());
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        std::error_code ec;
+        const auto sz = fs::file_size(tasks[i].first, ec);
+        keys.push_back({ec ? std::uintmax_t{0} : sz, i});
+    }
+    std::sort(keys.begin(), keys.end(),
+              [&tasks](const TaskSortKey& a, const TaskSortKey& b) {
+                  if (a.size != b.size) {
+                      return a.size > b.size;
+                  }
+                  return tasks[a.index].first > tasks[b.index].first;
+              });
+    std::vector<std::pair<std::string, std::string>> sorted;
+    sorted.reserve(tasks.size());
+    for (const auto& k : keys) {
+        sorted.push_back(std::move(tasks[k.index]));
+    }
+    tasks = std::move(sorted);
 }
 
 auto BatchRunner::prepare_task(const std::string& in_path,
@@ -155,6 +187,16 @@ auto BatchRunner::infer_prepared_task(
     // (TileConfig/Image/ServeResponse) carries — not a memory policy,
     // so previously-working large inputs keep working.
     const int scale_factor = eng.get_scale_factor();
+    const auto resolved_res = resolve_output_dimensions(
+        prepared.width, prepared.height, scale_factor, config);
+    if (!resolved_res.has_value()) {
+        LOG_ERROR("Task", "Invalid output dimensions for {}: {}",
+                  prepared.in_path, resolved_res.error());
+        if (callbacks.on_error) callbacks.on_error(prepared.in_path, resolved_res.error());
+        return std::nullopt;
+    }
+    const ResolvedOutputSize resolved_size = resolved_res.value();
+
     const int64_t out_w64 = static_cast<int64_t>(prepared.width) * scale_factor;
     const int64_t out_h64 = static_cast<int64_t>(prepared.height) * scale_factor;
     const uint64_t bytes_per_pixel = static_cast<uint64_t>(
@@ -172,21 +214,21 @@ auto BatchRunner::infer_prepared_task(
         if (callbacks.on_error) callbacks.on_error(prepared.in_path, "upscaled output dimensions out of range");
         return std::nullopt;
     }
-    const int out_width = static_cast<int>(out_w64);
-    const int out_height = static_cast<int>(out_h64);
+    const int native_width = static_cast<int>(out_w64);
+    const int native_height = static_cast<int>(out_h64);
+    const int effective_marker_scale = std::max(
+        1, static_cast<int>(std::lround(resolved_size.effective_scale)));
 
-    // Line-encodable formats (PNG/JPEG) stream: the final output path is
-    // resolved and the backup taken BEFORE inference, the StreamingImageEncoder
-    // opens on it, and finalized bands go straight from the tile pipeline into
-    // the encoder — no whole-frame output buffer is allocated. RGBA inputs fed
-    // to an RGB model stream too: the host bicubic alpha is merged into each
-    // band in flush order. WebP/AVIF/unknown formats keep the whole-frame path,
-    // as does an encoder that fails to open (JPEG has no 4-channel row
-    // encoder, so an RGBA JPEG lands here) — the whole-frame save then reports
-    // the same restriction.
+    // Line-encodable formats (PNG/JPEG) stream when output stays at native
+    // model scale: the final output path is resolved and the backup taken
+    // BEFORE inference, the StreamingImageEncoder opens on it, and finalized
+    // bands go straight from the tile pipeline into the encoder — no
+    // whole-frame output buffer is allocated. When post-upscale resizing is
+    // active, inference writes to a whole-frame buffer so the resampler can
+    // produce the exact target dimensions before encoding.
     std::unique_ptr<StreamingImageEncoder> stream_encoder;
     std::filesystem::path stream_final_path;
-    {
+    if (!resolved_size.needs_resize) {
         const std::filesystem::path out_path_obj(prepared.out_path);
         const std::filesystem::path final_out_path = overwrite_original
             ? fs::path(prepared.in_path)
@@ -219,10 +261,10 @@ auto BatchRunner::infer_prepared_task(
             // SR marker embeds while the bands arrive (same as the single-image
             // path); the whole-frame path rebuilds it at save time.
             const auto sr_xmp = sr_marker::build_xmp(
-                model_name_used, eng.get_scale_factor(),
+                model_name_used, effective_marker_scale,
                 static_cast<int64_t>(std::time(nullptr)));
             stream_encoder = StreamingImageEncoder::open(
-                final_out_path, out_format, out_width, out_height,
+                final_out_path, out_format, native_width, native_height,
                 prepared.channels, config.output_quality, sr_xmp, config.encoder);
             if (stream_encoder) {
                 stream_final_path = final_out_path;
@@ -232,7 +274,7 @@ auto BatchRunner::infer_prepared_task(
 
     Image output_image;
     if (!stream_encoder) {
-        output_image = Image(out_width, out_height, prepared.channels);
+        output_image = Image(native_width, native_height, prepared.channels);
     }
 
     TileProcessor processor;
@@ -285,14 +327,30 @@ auto BatchRunner::infer_prepared_task(
         return std::nullopt;
     }
 
+    if (resolved_size.needs_resize) {
+        LOG_INFO("Task", "Resizing output from {}x{} to {}x{} ({})",
+                 native_width, native_height,
+                 resolved_size.width, resolved_size.height,
+                 config.resize_filter.empty() ? "lanczos" : config.resize_filter);
+        auto resized = resize_image(
+            output_image, resolved_size.width, resolved_size.height,
+            parse_resize_filter(config.resize_filter));
+        if (!resized.has_value()) {
+            LOG_ERROR("Task", "Post-upscale resize failed: {}", resized.error().message);
+            if (callbacks.on_error) callbacks.on_error(prepared.in_path, resized.error().message);
+            return std::nullopt;
+        }
+        output_image = std::move(resized.value());
+    }
+
     ProcessedTask processed;
     processed.in_path = prepared.in_path;
     processed.out_path = prepared.out_path;
     processed.task_index = prepared.task_index;
-    processed.out_width = out_width;
-    processed.out_height = out_height;
+    processed.out_width = resolved_size.width;
+    processed.out_height = resolved_size.height;
     processed.channels = prepared.channels;
-    processed.scale = eng.get_scale_factor();
+    processed.scale = effective_marker_scale;
     if (stream_encoder) {
         processed.pixel_bytes = 0;  // no whole-frame buffer held (queue byte caps)
         processed.final_out_path = stream_final_path.string();
@@ -411,12 +469,7 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
     // Largest-first (LPT) scheduling: the biggest image dominates the
     // critical path, so it must start first when workers run in
     // parallel; for a single worker the order does not change the total.
-    std::sort(tasks.begin(), tasks.end(), [](const auto& a, const auto& b) {
-        std::error_code ea, eb;
-        const auto sa = fs::file_size(a.first, ea);
-        const auto sb = fs::file_size(b.first, eb);
-        return std::make_pair(sa, a.first) > std::make_pair(sb, b.first);
-    });
+    detail::sort_tasks_largest_first(tasks);
 
     // Model selection
     upix::ModelManager manager(request.models_dir);
@@ -454,22 +507,12 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
     LOG_INFO("Engine", "Using model: {} ({}x)", model_name_used,
              selected_model->scale_factor);
 
-    // Preserve a configured output format; infer from the first target only
-    // when neither the config file, CLI, nor overwrite_original selected one.
-    if (!overwrite_original && config.output_format.empty() && !tasks.empty()) {
-        std::string inferred = infer_format_from_extension(tasks[0].second);
-        if (!inferred.empty()) {
-            config.output_format = upix::normalize_output_format(inferred);
-            LOG_INFO("Config", "Auto-detected output format: {}", inferred);
-        }
-    }
-
-    // One resolved output format is applied to the whole batch, so two
-    // inputs can map to the SAME output file — `a.png` + `a.jpg` in one
-    // directory, or two symlinks to one target. Both would be processed,
-    // both counted as successes, and one result silently overwritten by
-    // the other (nondeterministically, since saves run in parallel).
-    // Refuse the batch up front instead of losing a file.
+    // An explicit `config.output_format` override or duplicate target paths
+    // (e.g., `a.png` + `a.jpg` with `--output-format png`, or two inputs
+    // targeting the same output file) can map two inputs to the SAME output
+    // path. Both would be processed, both counted as successes, and one result
+    // silently overwritten by the other (nondeterministically, since saves run
+    // in parallel). Refuse the batch up front instead of losing a file.
     {
         std::unordered_map<std::string, std::string> outputs;
         for (const auto& [in_file, out_file] : tasks) {

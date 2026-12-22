@@ -365,11 +365,6 @@ inline ImVec4 groupCard(ImDrawList* dl, ImVec2 p0, ImVec2 p1) {
     return finish(dl, p0, p1, Finish::Card, dp(geom::CARD_R));
 }
 
-// Horizontal hairline divider inside a card with optional horizontal inset.
-inline void cardDivider(ImDrawList* dl, float x0, float x1, float y, float inset = dp(geom::ROW_PX)) {
-    hHairline(dl, x0 + inset, x1 - inset, y);
-}
-
 // Row chrome inside a groupCard (44px+ min height, title + optional subtitle).
 // Returns {rowBottomY, rightAnchorX, centerY, hovered, clicked} via CardRowResult.
 struct CardRowResult {

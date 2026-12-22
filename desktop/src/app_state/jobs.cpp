@@ -67,6 +67,8 @@ void AppState::startJob(bool forceOverride) {
             for (auto& inp : snap_.inputs) {
                 inp.status_kind = 3;
                 inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusMissingModel);
+                inp.error_message = snap_.job.message;
+                inp.error_detail = snap_.job.diag_detail;
             }
             publishLocked();
             return;
@@ -84,6 +86,8 @@ void AppState::startJob(bool forceOverride) {
             inp.skipped = false;
             inp.sr_model.clear();
             inp.sr_scale = 0;
+            inp.error_message.clear();
+            inp.error_detail.clear();
         }
         snap_.inputs.front().status_kind = 1;
         snap_.inputs.front().status_text = upix::i18n::tr(upix::i18n::Key::StatusInferring);
@@ -123,6 +127,12 @@ void AppState::startJob(bool forceOverride) {
         req.config.encoder.avif_speed = runSnap.avif_speed;
         req.config.encoder.webp_lossless = runSnap.webp_lossless;
         req.config.encoder.png_level = runSnap.png_level;
+        if (runSnap.output_size_mode == "scale" && runSnap.output_scale > 0.0) {
+            req.config.output_scale = runSnap.output_scale;
+        } else if (runSnap.output_size_mode == "custom") {
+            req.config.output_width = std::clamp(runSnap.output_width, 0, upix::kOutputDimMax);
+            req.config.output_height = std::clamp(runSnap.output_height, 0, upix::kOutputDimMax);
+        }
 
         std::unordered_set<std::string> reservedOutputs;
         std::unordered_map<std::string, size_t> pathToInputIdx;
@@ -160,6 +170,8 @@ void AppState::startJob(bool forceOverride) {
                             if (idx < snap_.inputs.size()) {
                                 snap_.inputs[idx].status_kind = 3;
                                 snap_.inputs[idx].status_text = upix::i18n::tr(upix::i18n::Key::StatusError);
+                                snap_.inputs[idx].error_message = snap_.job.message;
+                                snap_.inputs[idx].error_detail = err;
                             }
                         });
                         return;
@@ -284,6 +296,8 @@ void AppState::startJob(bool forceOverride) {
                 if (idxCopy < snap_.inputs.size()) {
                     snap_.inputs[idxCopy].output_path = finalOut;
                     snap_.inputs[idxCopy].skipped = false;
+                    snap_.inputs[idxCopy].error_message.clear();
+                    snap_.inputs[idxCopy].error_detail.clear();
                     if (inDims) {
                         snap_.inputs[idxCopy].width = inDims->first;
                         snap_.inputs[idxCopy].height = inDims->second;
@@ -318,6 +332,8 @@ void AppState::startJob(bool forceOverride) {
                 if (idxCopy < snap_.inputs.size() && !snap_.inputs[idxCopy].is_dir) {
                     snap_.inputs[idxCopy].status_kind = 2;
                     snap_.inputs[idxCopy].skipped = true;
+                    snap_.inputs[idxCopy].error_message.clear();
+                    snap_.inputs[idxCopy].error_detail.clear();
                     snap_.inputs[idxCopy].sr_model = srModel;
                     snap_.inputs[idxCopy].sr_scale = srScale;
                     snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusSkipped);
@@ -335,6 +351,10 @@ void AppState::startJob(bool forceOverride) {
                 if (idxCopy < snap_.inputs.size()) {
                     snap_.inputs[idxCopy].status_kind = 3;
                     snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                    snap_.inputs[idxCopy].error_message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
+                    snap_.inputs[idxCopy].error_detail = reason.empty()
+                        ? upix::i18n::tr(upix::i18n::Key::JobErrInferDetail)
+                        : reason;
                 }
                 if (!reason.empty()) snap_.job.diag_detail = reason;
             });
@@ -374,11 +394,15 @@ void AppState::startJob(bool forceOverride) {
                     if (inp.status_kind == 1) {
                         inp.status_kind = 3;
                         inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                        if (inp.error_message.empty()) inp.error_message = snap_.job.message;
+                        if (inp.error_detail.empty()) inp.error_detail = snap_.job.diag_detail;
                     }
                 }
                 if (failIdx < snap_.inputs.size() && snap_.inputs[failIdx].status_kind == 0) {
                     snap_.inputs[failIdx].status_kind = 3;
                     snap_.inputs[failIdx].status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                    if (snap_.inputs[failIdx].error_message.empty()) snap_.inputs[failIdx].error_message = snap_.job.message;
+                    if (snap_.inputs[failIdx].error_detail.empty()) snap_.inputs[failIdx].error_detail = snap_.job.diag_detail;
                 }
             });
             return;
@@ -399,6 +423,14 @@ void AppState::startJob(bool forceOverride) {
                     if (inp.status_kind == 1 || inp.status_kind == 0) {
                         inp.status_kind = 3;
                         inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                        if (inp.error_message.empty()) {
+                            inp.error_message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
+                        }
+                        if (inp.error_detail.empty()) {
+                            inp.error_detail = snap_.job.diag_detail.empty()
+                                ? upix::i18n::tr(upix::i18n::Key::JobErrInferDetail)
+                                : snap_.job.diag_detail;
+                        }
                     }
                 } else if (inp.status_kind == 1 || inp.status_kind == 0) {
                     inp.status_kind = 2;
@@ -420,6 +452,26 @@ void AppState::cancelJob() {
         snap_.job.message = upix::i18n::tr(upix::i18n::Key::WbPhaseCancelling);
         publishLocked();
     }
+}
+
+void AppState::dismissError() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
+    if (snap_.job.phase == JobPhase::Error) {
+        snap_.job.phase = JobPhase::Idle;
+    }
+    snap_.job.message.clear();
+    snap_.job.diag_detail.clear();
+    snap_.job.missing_model.clear();
+    for (auto& inp : snap_.inputs) {
+        if (inp.status_kind == 3) {
+            inp.status_kind = 0;
+            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
+            inp.error_message.clear();
+            inp.error_detail.clear();
+        }
+    }
+    publishLocked();
 }
 
 } // namespace upix::gui

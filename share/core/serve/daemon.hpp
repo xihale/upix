@@ -36,6 +36,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "utils/platform.hpp"
@@ -60,14 +61,16 @@ public:
 
     // Initialize the engine (init + load_model) and start listening on
     // socket_path. Returns 0 on success, non-zero on error (engine init or
-    // model load failure, or socket bind failure). After this returns 0 the
-    // daemon is ready to accept connections; call run() to enter the accept
-    // loop. models_dir locates .param/.bin files; model_name selects the
-    // initial model (empty = first available).
+    // model load failure, or socket bind failure). If `err_out` is non-null,
+    // it receives the exact failure reason on non-zero return. After this
+    // returns 0 the daemon is ready to accept connections; call run() to enter
+    // the accept loop. models_dir locates .param/.bin files; model_name selects
+    // the initial model (empty = first available).
     auto start(const std::string& socket_path,
                const std::string& models_dir,
                const std::string& model_name,
-               ServeDevice device) -> int;
+               ServeDevice device,
+               std::string* err_out = nullptr) -> int;
 
     // Blocking accept loop. Spawns one tracked jthread per connection. Returns
     // when stop() is called (from a signal handler or another thread) or on a
@@ -100,6 +103,10 @@ private:
     // Ensure engine has `model_name` loaded; reload if it differs. Serialized
     // by engine_mutex_. Returns the param/bin resolution error if lookup fails.
     auto ensure_model_loaded(const std::string& model_name) -> int;
+
+    // Snapshot the currently loaded model name and scale without contending on
+    // engine_mutex_ during inference.
+    auto current_loaded_model_meta() const -> std::pair<std::string, int>;
 
     // Join every connection thread. Interrupts blocked socket reads first (via
     // ::shutdown on a per-connection watch fd) so a client that connected but
@@ -143,6 +150,9 @@ private:
     int idle_timeout_s_ = 0;
     std::string socket_path_;
     std::string loaded_model_name_;
+    mutable std::mutex model_meta_mutex_;
+    std::string cached_model_name_;
+    int cached_model_scale_ = 0;
     ServeDevice device_ = ServeDevice::GPU;
 };
 

@@ -6,27 +6,251 @@
 #include "engine.hpp"
 #include "tile_types.hpp"
 #include <platform.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <optional>
+#include <thread>
+#include <utility>
+#include <vector>
 #if NCNN_VULKAN
 #include <gpu.h>
 #include <command.h>
 #include <mat.h>
 #include <option.h>
 #include <chrono>
-#include <cstddef>
-#include <cstdint>
 #include <future>
 #include <memory>
-#include <optional>
 #include <string_view>
-#include <vector>
+
+namespace ncnn {
+class Net;
+class Pipeline;
+} // namespace ncnn
 #endif
 
 namespace upix {
 
 class NCNNEngineImpl;
 
-#if NCNN_VULKAN
 namespace detail {
+
+struct TilePadInfo {
+    int in_w = 0;
+    int in_h = 0;
+    int pad_left = 0;
+    int pad_top = 0;
+    int pad_right = 0;
+    int pad_bottom = 0;
+    int tile_x = 0;
+    int tile_y = 0;
+    // Net input rect (blend-space tile grown by model_prepadding_ on
+    // every side): what actually goes into the model. Its internal
+    // border crops shrink the output back to in_w x in_h, so every
+    // blend / shape check below keeps using the fields above.
+    int net_in_w = 0;
+    int net_in_h = 0;
+    int net_tile_x = 0;
+    int net_tile_y = 0;
+};
+
+TilePadInfo compute_tile_pad(const TileRegion& region,
+                             int input_width,
+                             int input_height,
+                             int overlap,
+                             int scale_factor,
+                             int model_prepadding);
+
+// Extract a net-input HWC tile from an interleaved host image, replicating
+// (clamping) at the image border when `replicate` is true (pre-padding models)
+// or mirroring otherwise.
+template <typename T>
+std::vector<T> extract_tile_hwc(const T* input_data,
+                                int input_width,
+                                int input_height,
+                                int channels,
+                                const TilePadInfo& pad_info,
+                                bool replicate) {
+    std::vector<T> tile_input(
+        static_cast<size_t>(pad_info.net_in_w) *
+        static_cast<size_t>(pad_info.net_in_h) * static_cast<size_t>(channels));
+    for (int y = 0; y < pad_info.net_in_h; ++y) {
+        int src_y = pad_info.net_tile_y + y;
+        src_y = replicate
+            ? std::clamp(src_y, 0, input_height - 1)
+            : (input_height - 1) - std::abs(std::abs(src_y) - (input_height - 1));
+        for (int x = 0; x < pad_info.net_in_w; ++x) {
+            int src_x = pad_info.net_tile_x + x;
+            src_x = replicate
+                ? std::clamp(src_x, 0, input_width - 1)
+                : (input_width - 1) - std::abs(std::abs(src_x) - (input_width - 1));
+            const size_t src_idx =
+                (static_cast<size_t>(src_y) * static_cast<size_t>(input_width) +
+                 static_cast<size_t>(src_x)) *
+                static_cast<size_t>(channels);
+            const size_t dst_idx =
+                (static_cast<size_t>(y) * static_cast<size_t>(pad_info.net_in_w) +
+                 static_cast<size_t>(x)) *
+                static_cast<size_t>(channels);
+            std::memcpy(
+                tile_input.data() + dst_idx,
+                input_data + src_idx,
+                static_cast<size_t>(channels) * sizeof(T));
+        }
+    }
+    return tile_input;
+}
+
+template <typename T>
+struct BatchWork {
+    size_t begin = 0;
+    size_t end = 0;
+    std::vector<std::vector<T>> input_buffers;
+};
+
+template <typename T>
+auto build_tile_batch(const T* input_data,
+                      int input_width,
+                      int input_height,
+                      int channels,
+                      const std::vector<TileRegion>& regions,
+                      size_t start_idx,
+                      size_t tiles_per_cmd,
+                      int overlap,
+                      int scale_factor,
+                      int model_prepadding,
+                      const std::atomic<bool>& cancel_flag)
+    -> std::optional<BatchWork<T>> {
+    if (start_idx >= regions.size() || cancel_flag) {
+        return std::nullopt;
+    }
+
+    BatchWork<T> batch;
+    batch.begin = start_idx;
+    batch.end = std::min(regions.size(), start_idx + tiles_per_cmd);
+    batch.input_buffers.reserve(batch.end - batch.begin);
+
+    const bool replicate = model_prepadding > 0;
+    for (size_t i = batch.begin; i < batch.end; ++i) {
+        const auto& region = regions[i];
+        const TilePadInfo pad_info = compute_tile_pad(
+            region, input_width, input_height, overlap, scale_factor, model_prepadding);
+        const size_t tile_in_total =
+            static_cast<size_t>(pad_info.in_w) * static_cast<size_t>(pad_info.in_h) *
+            static_cast<size_t>(channels);
+        if (tile_in_total == 0) {
+            return std::nullopt;
+        }
+        batch.input_buffers.emplace_back(
+            extract_tile_hwc(input_data, input_width, input_height, channels,
+                             pad_info, replicate));
+    }
+
+    return batch;
+}
+
+template <typename T>
+struct BatchPrefetch {
+    std::optional<BatchWork<T>> result;
+    std::exception_ptr exc;
+    std::jthread thread;
+
+    template <typename Builder>
+    void start(Builder&& build_fn) {
+        thread = std::jthread([this, fn = std::forward<Builder>(build_fn)]() {
+            try {
+                result = fn();
+            } catch (...) {
+                exc = std::current_exception();
+            }
+        });
+    }
+
+    auto finish() -> std::optional<BatchWork<T>> {
+        if (thread.joinable()) {
+            thread.join();
+            if (exc) {
+                std::rethrow_exception(exc);
+            }
+            return std::move(result);
+        }
+        return std::nullopt;
+    }
+};
+
+#if NCNN_VULKAN
+struct NetIoIndexes {
+    int input_idx = -1;
+    int output_idx = -1;
+};
+
+NetIoIndexes resolve_net_io_indexes(const ncnn::Net& net);
+
+auto extract_and_unpack_tile(ncnn::Net& net,
+                             ncnn::VulkanDevice* vkdev,
+                             ncnn::VkCompute& cmd,
+                             ncnn::VkAllocator* blob_vkallocator,
+                             ncnn::VkAllocator* staging_vkallocator,
+                             const ncnn::Option& opt,
+                             const NetIoIndexes& io,
+                             const ncnn::VkMat& in_gpu_chw,
+                             int expected_w,
+                             int expected_h,
+                             int expected_c) -> expected<ncnn::VkMat, EngineError>;
+
+void record_clear_acc_weight(ncnn::VkCompute& cmd,
+                             const ncnn::Pipeline* clear_pipeline,
+                             const ncnn::VkMat& acc,
+                             int acc_elems,
+                             const ncnn::VkMat& weight,
+                             int weight_elems);
+
+void record_crop_to_chw(ncnn::VkCompute& cmd,
+                        const ncnn::Pipeline* crop_pipeline,
+                        const ncnn::VkMat& in_gpu_full,
+                        const ncnn::VkMat& in_gpu_chw,
+                        int input_width,
+                        int input_height,
+                        int channels,
+                        const TilePadInfo& pad_info,
+                        bool border_replicate);
+
+void record_hwc_to_chw(ncnn::VkCompute& cmd,
+                       const ncnn::Pipeline* hwc_to_chw_pipeline,
+                       const ncnn::VkMat& in_gpu_hwc,
+                       const ncnn::VkMat& in_gpu_chw,
+                       int width,
+                       int height,
+                       int channels);
+
+struct BlendTileParams {
+    int tile_out_inner_w = 0;
+    int tile_out_inner_h = 0;
+    int channels = 0;
+    int out_width = 0;
+    int out_height = 0;
+    int out_x = 0;
+    int out_y = 0;
+    int overlap_scaled = 0;
+    int tile_out_full_w = 0;
+    int tile_out_full_h = 0;
+    int src_offset_x = 0;
+    int src_offset_y = 0;
+    int dst_row0 = 0;
+    int clip_y0 = 0;
+    int clip_y1 = 0;
+};
+
+void record_blend_tile(ncnn::VkCompute& cmd,
+                       const ncnn::Pipeline* blend_pipeline,
+                       const ncnn::VkMat& out_gpu,
+                       const ncnn::VkMat& acc,
+                       const ncnn::VkMat& weight,
+                       const BlendTileParams& params);
 
 bool stage_raw_input(ncnn::VkCompute& cmd,
                      ncnn::VkAllocator* staging_vkallocator,
@@ -133,7 +357,7 @@ private:
     std::unique_ptr<State> state_;
 };
 
-} // namespace detail
 #endif
+} // namespace detail
 
 } // namespace upix

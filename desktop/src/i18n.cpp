@@ -72,14 +72,8 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     // Settings
     {Key::SettingsSecEngine, "Inference Engine", "推理引擎"},
     {Key::SettingsComputeDevice, "Compute Device", "计算设备"},
-    {Key::SettingsComputeDesc, "GPU is faster, CPU is steadier", "GPU 更快，CPU 更稳"},
     {Key::SettingsTileSize, "Tile Size", "分块尺寸"},
     {Key::SettingsDaemonTitle, "Resident Engine", "常驻热引擎"},
-    {Key::SettingsDaemonStarting, "Starting…", "正在启动…"},
-    {Key::SettingsDaemonReady, "Ready", "已就绪"},
-    {Key::SettingsDaemonReadyPid, "Ready · PID {}", "已就绪 · PID {}"},
-    {Key::SettingsDaemonOff, "Off", "未开启"},
-    {Key::SettingsDaemonDesc, "Keeps the model warm for faster repeat upscales", "后台保活模型，加速连续超分"},
     {Key::SettingsIdleTime, "Idle Timeout", "常驻时间"},
     {Key::SettingsIdle5m, "5 min", "5分钟"},
     {Key::SettingsIdle15m, "15 min", "15分钟"},
@@ -88,8 +82,6 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::SettingsSecEncoding, "Default Encoding & Batch", "默认编码与批处理"},
     {Key::SettingsDefaultFmt, "Default Format", "默认输出格式"},
     {Key::SettingsDefaultQuality, "Default Quality", "默认质量"},
-    {Key::SettingsQualityLossyOnly, "Applies to lossy formats only", "仅对有损格式生效"},
-    {Key::SettingsQualityLossless, "PNG is lossless — quality is unused", "PNG 为无损格式，质量不生效"},
     {Key::SettingsChroma, "Chroma Subsampling", "色度抽样"},
     {Key::SettingsEncodeSpeed, "Encoding Speed", "编码速度"},
     {Key::SettingsSpeedFine, "Best", "精细"},
@@ -97,7 +89,6 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::SettingsSpeedFast, "Fast", "快速"},
     {Key::SettingsRecursive, "Include Subfolders", "文件夹包含子目录"},
     {Key::SettingsForce, "Skip upscaled images", "跳过已超分图片"},
-    {Key::SettingsForceDesc, "Skip images that were already upscaled by Upix", "跳过已由 Upix 超分的图片"},
     {Key::SettingsSecAppearance, "Appearance & Behavior", "交互与外观"},
     {Key::SettingsLanguage, "Language", "界面语言"},
     {Key::SettingsLangAuto, "Follow System", "跟随系统"},
@@ -113,7 +104,6 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     // Models
     {Key::ModelsTitle, "Models", "模型库"},
     {Key::ModelsImport, "Import", "导入模型"},
-    {Key::ModelsMirror, "Mirror", "镜像源"},
     {Key::ModelsRefresh, "Refresh", "刷新列表"},
     {Key::ModelsSourceLabel, "Source", "下载源"},
     {Key::ModelsSearchHint, "Search models...", "搜索模型..."},
@@ -153,6 +143,7 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::WbErrUnknownMsg, "Unknown inference error", "推理发生未知错误"},
     {Key::WbErrSelectModel, "Select Model", "选择模型"},
     {Key::WbErrRetry, "Retry", "重试"},
+    {Key::WbErrDismiss, "Dismiss", "忽略"},
     {Key::WbSkippedNoticeFmt, "Skipped · already upscaled with {}", "已跳过 · 已由 {} 超分"},
     {Key::WbSkippedNotice, "Skipped · already upscaled with this model", "已跳过 · 已由当前模型超分"},
     {Key::DockAddImage, "Add Images", "添加图像"},
@@ -165,6 +156,13 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::PickerCloseEsc, "Close (Esc)", "关闭 (Esc)"},
     {Key::InspectorSecModel, "Model", "模型"},
     {Key::InspectorSecOutput, "Output", "输出"},
+    {Key::InspectorOutputSize, "Output size", "输出尺寸"},
+    {Key::InspectorSizeNative, "Native", "原生"},
+    {Key::InspectorSizeScale, "Scale", "倍率"},
+    {Key::InspectorSizeCustom, "Custom", "自定义"},
+    {Key::InspectorWidth, "Width", "宽度"},
+    {Key::InspectorHeight, "Height", "高度"},
+    {Key::InspectorLockAspect, "Lock aspect ratio", "锁定宽高比"},
     {Key::InspectorQuality, "Quality", "质量"},
     {Key::InspectorFollowOrigDir, "Follow original", "跟随原图"},
     {Key::InspectorOverwriteInPlace, "Overwrite in place", "原位覆盖"},
@@ -181,8 +179,6 @@ constexpr std::array<Entry, key_count()> kEntries = {{
 
     // Host / Remote
     {Key::HostFingerprint, "Fingerprint", "指纹"},
-    {Key::HostAddress, "Address", "地址"},
-    {Key::HostPort, "Port", "端口"},
     {Key::HostEndpoint, "Endpoint", "监听端点"},
     {Key::HostQrIdleHint, "Start to generate QR", "启动后生成配对码"},
     {Key::HostStopped, "Service stopped", "服务未启动"},
@@ -192,7 +188,6 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::HostCopyFp, "Copy Fingerprint", "复制指纹"},
     {Key::HostPortLockedTip, "Port is locked while running; stop service to edit", "服务运行中端口已锁定，停止服务后可修改"},
     {Key::HostTrustedTitle, "Trusted Devices", "已信任设备"},
-    {Key::HostNoTrusted, "No trusted devices", "暂无已信任设备"},
     {Key::HostNoTrustedHint, "Scan QR after starting to pair", "启动服务并扫码配对后显示"},
     {Key::HostTrustedBadge, "Trusted", "已信任"},
     {Key::HostRemoveDevice, "Remove Device", "移除设备"},
@@ -226,14 +221,11 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::JobErrInferFailed, "Inference failed", "推理执行失败"},
     {Key::JobErrInferDetail, "Check model files or compute device status", "请检查模型文件或计算设备状态"},
     {Key::ModelsImporting, "Importing models…", "正在导入模型…"},
-    {Key::ModelsImportDone, "Models imported", "模型导入完成"},
     {Key::ModelsImportFailed, "Import failed", "导入失败"},
     {Key::ModelsDownloadingFmt, "Downloading {}…", "正在下载 {}…"},
     {Key::ModelsNotFoundRemoteFmt, "Not found in remote manifest: {}", "未在远端清单中找到: {}"},
     {Key::ModelsDownloadPctFmt, "Downloading {} · {}%", "正在下载 {} · {}%"},
-    {Key::ModelsInstalledFmt, "Installed {}", "已安装 {}"},
     {Key::ModelsDownloadFailedFmt, "Download failed: {}", "下载失败: {}"},
-    {Key::ModelsRemovedFmt, "Removed model: {}", "已移除模型: {}"},
     {Key::DaemonReady, "Engine ready", "热引擎已就绪"},
     {Key::DaemonStopped, "Engine stopped", "热引擎未启动"},
     {Key::DaemonStopping, "Stopping engine…", "正在停止热引擎…"},
@@ -495,10 +487,6 @@ void set_preference(std::string_view pref_id) noexcept {
 
 LangPref preference() noexcept {
     return static_cast<LangPref>(pref_atomic().load(std::memory_order_relaxed));
-}
-
-void set_locale(Locale loc) noexcept {
-    locale_atomic().store(static_cast<int>(loc), std::memory_order_relaxed);
 }
 
 Locale current_locale() noexcept {

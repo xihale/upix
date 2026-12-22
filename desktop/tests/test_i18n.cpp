@@ -180,11 +180,13 @@ int main() {
     CHECK(preference() == LangPref::En);
     CHECK(current_locale() == Locale::En);
     CHECK(std::string_view(tr(Key::TabSettings)) == "Settings");
+    CHECK(std::string_view(tr(Key::WbErrDismiss)) == "Dismiss");
 
     set_preference("zh-CN");
     CHECK(preference() == LangPref::ZhCn);
     CHECK(current_locale() == Locale::ZhCn);
     CHECK(std::string_view(tr(Key::TabSettings)) == "设置");
+    CHECK(std::string_view(tr(Key::WbErrDismiss)) == "忽略");
 
     set_preference("auto");
     CHECK(preference() == LangPref::Auto);

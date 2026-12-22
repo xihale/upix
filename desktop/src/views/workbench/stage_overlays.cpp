@@ -653,14 +653,20 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
 
     using upix::i18n::Key;
     using upix::i18n::tr;
-    const bool missingModel = !snap.job.missing_model.empty();
+    const bool missingModel = !snap.job.missing_model.empty() && snap.job.missing_model == snap.model;
     const bool noModel = snap.model.empty();
     const char* titleStr = tr(missingModel ? Key::WbErrMissingModelTitle : Key::WbErrFailedTitle);
-    const char* msgStr = snap.job.message.empty() ? tr(Key::WbErrUnknownMsg) : snap.job.message.c_str();
-    const bool hasDiag = !snap.job.diag_detail.empty();
-    const char* diagStr = snap.job.diag_detail.c_str();
+    const std::string& itemMsg = (activeItem && !activeItem->error_message.empty())
+        ? activeItem->error_message
+        : snap.job.message;
+    const std::string& itemDiag = (activeItem && !activeItem->error_detail.empty())
+        ? activeItem->error_detail
+        : snap.job.diag_detail;
+    const char* msgStr = itemMsg.empty() ? tr(Key::WbErrUnknownMsg) : itemMsg.c_str();
+    const bool hasDiag = !itemDiag.empty();
+    const char* diagStr = itemDiag.c_str();
     const char* actLabel = tr(missingModel ? Key::ModelsDownload : (noModel ? Key::WbErrSelectModel : Key::WbErrRetry));
-    const char* resetLabel = tr(Key::CommonReset);
+    const char* dismissLabel = tr(Key::WbErrDismiss);
 
     const float cardW = std::min(dp(460.0f), std::max(dp(260.0f), viewRect.w - dp(geist::space::XXXL)));
     const float cardInnerW = std::max(1.0f, cardW - 2.0f * dp(geist::space::XXL));
@@ -675,7 +681,7 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
     const ImVec2 actSz = calcText(mediumFont, bodyFs, actLabel);
     const float errBtnH = std::max(dp(ctl::geom::BTN_H), std::ceil(actSz.y) + dp(14.0f));
     const float actW = std::max(dp(96.0f), std::ceil(actSz.x) + dp(32.0f));
-    const float resetW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, resetLabel).x) + dp(32.0f));
+    const float dismissW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, dismissLabel).x) + dp(32.0f));
 
     static flex::Context errCtx;
     flex::Layout fx(errCtx);
@@ -720,7 +726,7 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
         .wrap = flex::Wrap::Wrap,
     });
     const flex::Slot actSlot = btnRow.slot(flex::Fixed(actW), flex::Fixed(errBtnH));
-    const flex::Slot resetSlot = btnRow.slot(flex::Fixed(resetW), flex::Fixed(errBtnH));
+    const flex::Slot dismissSlot = btnRow.slot(flex::Fixed(dismissW), flex::Fixed(errBtnH));
 
     fx.solve(viewRect);
     const flex::Rect cardR = fx.rect(card);
@@ -730,7 +736,7 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
     const flex::Rect diagR = fx.rect(diagSlot);
     const bool diagVis = fx.isVisible(diagSlot);
     const flex::Rect actR = fx.rect(actSlot);
-    const flex::Rect resetR = fx.rect(resetSlot);
+    const flex::Rect dismissR = fx.rect(dismissSlot);
 
     ctl::finish(dl, cardR.p0(), cardR.p1(), ctl::Finish::Menu, dp(geist::radius::LG));
     drawIcon(dl, "alert-circle", iconR.center(), dp(20.0f), t.error, dp(1.7f));
@@ -761,12 +767,8 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
             app.startJob();
         }
     }
-    if (ctl::secondaryButton(dl, ImGui::GetID("##err_reset"), resetLabel, sansFont, resetR.p0(), resetR.p1())) {
-        if (snap.inputs.size() <= 1) {
-            app.clearInputs();
-        } else if (activeItem) {
-            app.removeInput(activeItem->path);
-        }
+    if (ctl::secondaryButton(dl, ImGui::GetID("##err_dismiss"), dismissLabel, sansFont, dismissR.p0(), dismissR.p1())) {
+        app.dismissError();
     }
 }
 

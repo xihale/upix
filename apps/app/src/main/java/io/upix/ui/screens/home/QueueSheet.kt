@@ -5,6 +5,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
@@ -61,8 +63,8 @@ import io.upix.data.repository.InputSourceSpec
 import io.upix.data.repository.PersistedQueueItemStatus
 import io.upix.ui.theme.EnterMotionSpec
 import io.upix.ui.theme.EnterSizeSpec
+import io.upix.ui.theme.LogMonoStyle
 import io.upix.ui.theme.Spacing
-import io.upix.ui.theme.ValueMono
 import io.upix.ui.theme.pressable
 import io.upix.ui.theme.rememberSmoothProgress
 import io.upix.ui.theme.valueStyleFor
@@ -94,6 +96,7 @@ internal fun QueueBottomSheetContent(
     onRetryQueuedBatchFailedOnly: (String) -> Unit,
     onPreviewQueuedBatchOutput: (String) -> Unit,
     onOpenQueuedBatchOutput: (String) -> Unit,
+    onShareQueuedBatchOutput: (String) -> Unit = {},
     onRemoveQueuedBatch: (String) -> Unit,
     onClearBatchQueue: () -> Unit,
     onDismiss: () -> Unit
@@ -223,6 +226,7 @@ internal fun QueueBottomSheetContent(
                         onRetryQueuedBatchFailedOnly = onRetryQueuedBatchFailedOnly,
                         onPreviewQueuedBatchOutput = onPreviewQueuedBatchOutput,
                         onOpenQueuedBatchOutput = onOpenQueuedBatchOutput,
+                        onShareQueuedBatchOutput = onShareQueuedBatchOutput,
                         onRemoveQueuedBatch = onRemoveQueuedBatch
                     )
                 }
@@ -269,25 +273,22 @@ private fun DismissibleQueueItem(
     onRetryQueuedBatchFailedOnly: (String) -> Unit,
     onPreviewQueuedBatchOutput: (String) -> Unit,
     onOpenQueuedBatchOutput: (String) -> Unit,
+    onShareQueuedBatchOutput: (String) -> Unit,
     onRemoveQueuedBatch: (String) -> Unit
 ) {
     val canRemove = queueItem.status != PersistedQueueItemStatus.RUNNING
-    val dismissState = rememberSwipeToDismissBoxState(
-        confirmValueChange = { value ->
-            if (value == SwipeToDismissBoxValue.EndToStart && canRemove) {
-                onRemoveQueuedBatch(queueItem.id)
-                true
-            } else {
-                false
-            }
-        }
-    )
+    val dismissState = rememberSwipeToDismissBoxState()
 
     SwipeToDismissBox(
         state = dismissState,
         modifier = modifier,
         enableDismissFromStartToEnd = false,
         enableDismissFromEndToStart = canRemove,
+        onDismiss = { direction ->
+            if (direction == SwipeToDismissBoxValue.EndToStart && canRemove) {
+                onRemoveQueuedBatch(queueItem.id)
+            }
+        },
         backgroundContent = {
             Box(
                 modifier = Modifier
@@ -316,7 +317,8 @@ private fun DismissibleQueueItem(
             onRetryQueuedBatch = onRetryQueuedBatch,
             onRetryQueuedBatchFailedOnly = onRetryQueuedBatchFailedOnly,
             onPreviewQueuedBatchOutput = onPreviewQueuedBatchOutput,
-            onOpenQueuedBatchOutput = onOpenQueuedBatchOutput
+            onOpenQueuedBatchOutput = onOpenQueuedBatchOutput,
+            onShareQueuedBatchOutput = onShareQueuedBatchOutput
         )
     }
 }
@@ -331,7 +333,8 @@ private fun QueueItemCard(
     onRetryQueuedBatch: (String) -> Unit,
     onRetryQueuedBatchFailedOnly: (String) -> Unit,
     onPreviewQueuedBatchOutput: (String) -> Unit,
-    onOpenQueuedBatchOutput: (String) -> Unit
+    onOpenQueuedBatchOutput: (String) -> Unit,
+    onShareQueuedBatchOutput: (String) -> Unit
 ) {
     val canOpenOutput = queueItem.status == PersistedQueueItemStatus.COMPLETED &&
         !queueItem.lastOutputUri.isNullOrBlank()
@@ -364,7 +367,10 @@ private fun QueueItemCard(
             ListItem(
                 leadingContent = { QueueItemThumbnail(source = queueItem.source) },
                 supportingContent = {
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                        if (queueItem.modelName.isNotBlank()) {
+                            QueueModelBadge(modelName = queueItem.modelName)
+                        }
                         Text(
                             text = stringResource(R.string.queue_allocation_label, allocationSummary),
                             style = MaterialTheme.typography.labelSmall,
@@ -423,6 +429,11 @@ private fun QueueItemCard(
                         )
                     }
                     if (canOpenOutput) {
+                        QueueItemAction(
+                            iconVector = Icons.Outlined.Share,
+                            contentDescriptionRes = R.string.queue_share_output,
+                            onClick = { onShareQueuedBatchOutput(queueItem.id) }
+                        )
                         QueueItemAction(
                             iconVector = Icons.Outlined.FolderOpen,
                             contentDescriptionRes = R.string.queue_open_output,
@@ -491,6 +502,30 @@ private fun QueueItemAction(
             contentDescription = stringResource(contentDescriptionRes),
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
+/** 队列批次模型徽标：中性容器色 + hairline 描边，等宽单行截断，避免占用 primary 强调色。 */
+@Composable
+private fun QueueModelBadge(modelName: String) {
+    val textStyle = if (modelName.any { it.code > 0x7F }) {
+        MaterialTheme.typography.bodySmall
+    } else {
+        LogMonoStyle
+    }
+    Surface(
+        shape = MaterialTheme.shapes.extraSmall,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Text(
+            text = modelName,
+            style = textStyle,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = Spacing.sm, vertical = 2.dp)
         )
     }
 }

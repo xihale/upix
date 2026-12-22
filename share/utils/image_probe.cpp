@@ -138,7 +138,84 @@ auto Image::probe_header_dimensions(const uint8_t* data, size_t size)
     return std::nullopt;
 }
 
-auto Image::probe_dimensions(const std::filesystem::path& path)
+namespace {
+
+auto probe_jpeg_stream_dimensions(std::ifstream& f)
+    -> std::optional<std::pair<int, int>> {
+    f.clear();
+    f.seekg(2, std::ios::beg);
+    if (!f) {
+        return std::nullopt;
+    }
+
+    constexpr size_t kMaxSteps = 65536;
+    for (size_t step = 0; step < kMaxSteps; ++step) {
+        const int prefix = f.get();
+        if (prefix == std::char_traits<char>::eof() || prefix != 0xFF) {
+            break;
+        }
+        int m = f.get();
+        while (m == 0xFF && step < kMaxSteps) {
+            ++step;
+            m = f.get();
+        }
+        if (m == std::char_traits<char>::eof() || m == 0xFF) {
+            break;
+        }
+        const auto marker = static_cast<uint8_t>(m);
+        // Byte-stuffed 0x00 and standalone lengthless markers (TEM, RSTn, SOI).
+        if (marker == 0x00 || marker == 0x01 ||
+            (marker >= 0xD0 && marker <= 0xD8)) {
+            continue;
+        }
+        if (marker == 0xD9 || marker == 0xDA) {
+            break;  // EOI or SOS
+        }
+        std::array<uint8_t, 2> len_buf{};
+        f.read(reinterpret_cast<char*>(len_buf.data()), 2);
+        if (f.gcount() != 2) {
+            break;
+        }
+        const size_t seg_len = (static_cast<size_t>(len_buf[0]) << 8) |
+                               static_cast<size_t>(len_buf[1]);
+        if (seg_len < 2) {
+            break;  // malformed length — never seek backwards
+        }
+        const size_t payload = seg_len - 2;
+        const bool is_sof = marker >= 0xC0 && marker <= 0xCF &&
+                            marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
+        if (is_sof) {
+            if (payload < 5) {
+                break;
+            }
+            std::array<uint8_t, 5> sof_buf{};
+            f.read(reinterpret_cast<char*>(sof_buf.data()), 5);
+            if (f.gcount() != 5) {
+                break;
+            }
+            const int h = static_cast<int>(
+                (static_cast<unsigned>(sof_buf[1]) << 8) |
+                static_cast<unsigned>(sof_buf[2]));
+            const int w = static_cast<int>(
+                (static_cast<unsigned>(sof_buf[3]) << 8) |
+                static_cast<unsigned>(sof_buf[4]));
+            if (w > 0 && h > 0) {
+                return std::pair<int, int>{w, h};
+            }
+            break;
+        }
+        f.seekg(static_cast<std::streamoff>(payload), std::ios::cur);
+        if (!f) {
+            break;
+        }
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+auto Image::probe_dimensions(const std::filesystem::path& path,
+                             bool allow_full_decode)
     -> std::optional<std::pair<int, int>> {
     constexpr size_t kProbeHeaderBytes = 64u * 1024u;
     constexpr size_t kAvifHeaderBytes = 256u * 1024u;
@@ -151,6 +228,13 @@ auto Image::probe_dimensions(const std::filesystem::path& path)
         const auto got = static_cast<size_t>(f.gcount());
         if (auto dims = probe_header_dimensions(head.data(), got)) {
             return dims;
+        }
+        // JPEGs with >64 KiB of EXIF/ICC/XMP APPn segments before SOF: seek
+        // past non-SOF segments on the already-open stream without decoding.
+        if (got == kProbeHeaderBytes && head[0] == 0xFF && head[1] == 0xD8) {
+            if (auto dims = probe_jpeg_stream_dimensions(f)) {
+                return dims;
+            }
         }
         if (got >= 12 && head[4] == 'f' && head[5] == 't' &&
             head[6] == 'y' && head[7] == 'p') {
@@ -167,6 +251,10 @@ auto Image::probe_dimensions(const std::filesystem::path& path)
                 return std::pair<int, int>{static_cast<int>(w), static_cast<int>(h)};
             }
         }
+    }
+
+    if (!allow_full_decode) {
+        return std::nullopt;
     }
 
     auto decoded = Image::load(path);

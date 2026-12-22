@@ -14,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.navigation.compose.rememberNavController
 import io.upix.ui.components.AdaptiveNavigationRail
@@ -36,13 +37,19 @@ private const val ExpandedWidthBreakpointDp = 840
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3AdaptiveApi::class)
 @Composable
-fun UpixApp(container: AppContainer) {
+fun UpixApp(
+    container: AppContainer,
+    incomingShareBatch: IncomingShareBatch? = null,
+    onIncomingShareConsumed: (Long) -> Unit = {}
+) {
     val navController = rememberNavController()
     val windowSizeClass = currentWindowAdaptiveInfo().windowSizeClass
     // isWidthAtLeastBreakpoint 参数为 dp 整数值。
     val isMedium = windowSizeClass.isWidthAtLeastBreakpoint(MediumWidthBreakpointDp)
     val isExpanded = windowSizeClass.isWidthAtLeastBreakpoint(ExpandedWidthBreakpointDp)
     val scannerActive = ScannerMode.isActive
+    val incomingShareBatchState = rememberUpdatedState(incomingShareBatch)
+    val onIncomingShareConsumedState = rememberUpdatedState(onIncomingShareConsumed)
     // 扫码页自管系统栏沉浸；rail/drawer 模式（无 bottomBar）由外层消费导航栏 insets。
     val navigationModifier = if (scannerActive) {
         Modifier
@@ -58,7 +65,13 @@ fun UpixApp(container: AppContainer) {
     // ScannerMode 也不会因销毁侧 onDispose->exit() 抖动。
     val appNav = remember {
         movableContentOf { modifier: Modifier ->
-            UpixNavigation(container = container, navController = navController, modifier = modifier)
+            UpixNavigation(
+                container = container,
+                navController = navController,
+                incomingShareBatch = incomingShareBatchState.value,
+                onIncomingShareConsumed = { batchId -> onIncomingShareConsumedState.value(batchId) },
+                modifier = modifier
+            )
         }
     }
 

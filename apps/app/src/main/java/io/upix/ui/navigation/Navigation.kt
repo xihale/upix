@@ -21,12 +21,16 @@ import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import io.upix.AppContainer
+import io.upix.IncomingShareBatch
 import io.upix.clearBatchQueue
 import io.upix.openQueuedBatchOutput
 import io.upix.removeQueuedBatch
 import io.upix.restoreBackup
+import io.upix.shareImageSource
+import io.upix.shareQueuedBatchOutput
 import io.upix.startProcessing
 import io.upix.ui.input.rememberInputSelection
+import io.upix.ui.components.RemoteModelsSheet
 import io.upix.ui.components.SecondaryScreenScaffold
 import io.upix.ui.screens.ConnectionScreen
 import io.upix.ui.screens.EncoderSettingsPane
@@ -56,6 +60,8 @@ import io.upix.viewmodel.ProcessingViewModel
 fun UpixNavigation(
     container: AppContainer,
     navController: NavHostController,
+    incomingShareBatch: IncomingShareBatch? = null,
+    onIncomingShareConsumed: (Long) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -83,6 +89,21 @@ fun UpixNavigation(
         mainUiState = mainUiState,
         logRepository = logRepository
     )
+
+    LaunchedEffect(incomingShareBatch?.id) {
+        val batch = incomingShareBatch ?: return@LaunchedEffect
+        if (navController.currentDestination?.route != AppScreen.Home.route) {
+            navController.navigate(AppScreen.Home.route) {
+                popUpTo(AppScreen.Home.route) { inclusive = false }
+                launchSingleTop = true
+            }
+        }
+        inputSelection.handlePickedImageUris(
+            uris = batch.uris,
+            pickerName = "share intent"
+        )
+        onIncomingShareConsumed(batch.id)
+    }
 
     NavHost(
         navController = navController,
@@ -154,14 +175,15 @@ fun UpixNavigation(
                         onRefreshRemoteModels = modelsViewModel::refreshRemoteModels,
                         onDownloadRemoteModel = modelsViewModel::downloadRemoteModel,
                         onDismissDownloadError = modelsViewModel::dismissDownloadError,
-                        onStartProcessing = {
+                        onStartProcessing = { onOpenModelDownload ->
                             startProcessing(
                                 context = context,
                                 mainUiState = mainUiState,
                                 processingUiState = processingUiState,
                                 processingViewModel = processingViewModel,
                                 logRepository = logRepository,
-                                startQueueWithWritePermissionCheck = inputSelection::startQueueWithWritePermissionCheck
+                                startQueueWithWritePermissionCheck = inputSelection::startQueueWithWritePermissionCheck,
+                                onOpenModelDownload = onOpenModelDownload
                             )
                         },
                         onStartBatchQueue = {
@@ -171,7 +193,8 @@ fun UpixNavigation(
                                 overwriteOriginal = mainUiState.overwriteOriginalImage,
                                 backupOriginal = mainUiState.backupOriginalImage,
                                 processNestedFolders = mainUiState.processNestedFolders,
-                                skipSrMarkedInputs = mainUiState.skipSrMarkedInputs
+                                skipSrMarkedInputs = mainUiState.skipSrMarkedInputs,
+                                modelName = mainUiState.selectedModel?.name
                             )
                             inputSelection.startQueueWithWritePermissionCheck(null)
                         },
@@ -183,6 +206,23 @@ fun UpixNavigation(
                                 context = context,
                                 batchId = batchId,
                                 processingViewModel = processingViewModel,
+                                logRepository = logRepository,
+                                scope = scope
+                            )
+                        },
+                        onShareQueuedBatchOutput = { batchId ->
+                            shareQueuedBatchOutput(
+                                context = context,
+                                batchId = batchId,
+                                processingViewModel = processingViewModel,
+                                logRepository = logRepository,
+                                scope = scope
+                            )
+                        },
+                        onShareImageSource = { source ->
+                            shareImageSource(
+                                context = context,
+                                rawSource = source,
                                 logRepository = logRepository,
                                 scope = scope
                             )
@@ -294,7 +334,10 @@ fun UpixNavigation(
                                     onClearLogs = logRepository::clear
                                 )
                             }
-                            SettingsDetail.HELP -> HelpScreen()
+                            SettingsDetail.HELP -> HelpRouteContent(
+                                mainUiState = mainUiState,
+                                modelsViewModel = modelsViewModel
+                            )
                             SettingsDetail.ENCODER -> {
                                 val encoderSettings by mainViewModel.encoderSettings.collectAsStateWithLifecycle()
                                 EncoderSettingsPane(
@@ -367,9 +410,49 @@ fun UpixNavigation(
                 titleRes = AppScreen.Help.titleRes,
                 onBack = { navController.popBackStack() }
             ) {
-                HelpScreen()
+                HelpRouteContent(
+                    mainUiState = mainUiState,
+                    modelsViewModel = modelsViewModel
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun HelpRouteContent(
+    mainUiState: io.upix.viewmodel.MainUiState,
+    modelsViewModel: ModelsViewModel
+) {
+    var showRemoteModelsSheet by rememberSaveable { mutableStateOf(false) }
+    val modelsUiState by modelsViewModel.uiState.collectAsStateWithLifecycle()
+
+    LaunchedEffect(showRemoteModelsSheet) {
+        if (showRemoteModelsSheet && modelsUiState.remoteModels.isEmpty()) {
+            modelsViewModel.refreshRemoteModels()
+        }
+    }
+
+    HelpScreen(
+        onDownloadModels = { showRemoteModelsSheet = true }
+    )
+
+    if (showRemoteModelsSheet) {
+        val installedModelNames = remember(mainUiState.models) {
+            mainUiState.models.mapTo(HashSet(mainUiState.models.size)) { it.name }
+        }
+        RemoteModelsSheet(
+            remoteModels = modelsUiState.remoteModels,
+            installedModelNames = installedModelNames,
+            downloads = modelsUiState.downloads,
+            isLoading = modelsUiState.isLoadingRemote,
+            errorMessage = modelsUiState.remoteError,
+            onRefresh = modelsViewModel::refreshRemoteModels,
+            onDownload = modelsViewModel::downloadRemoteModel,
+            onDismiss = { showRemoteModelsSheet = false },
+            onDismissError = modelsViewModel::dismissDownloadError,
+            onCancelDownload = modelsViewModel::cancelDownload
+        )
     }
 }
 

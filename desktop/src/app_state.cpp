@@ -86,6 +86,7 @@ void AppState::initRuntime() {
 
 AppState::~AppState() {
     alive_->store(false, std::memory_order_release);
+    shutdown_cancel_->store(true, std::memory_order_release);
     job_cancel_.store(true, std::memory_order_release);
     if (job_thread_.joinable()) job_thread_.join();
     host_worker_.reset();
@@ -253,20 +254,20 @@ void AppState::applyFixture(const std::string& state) {
 
     if (state == "default" || state == "picked") {
         snap_.inputs = {
-            {1, "scene.png", "scene.png", "", "", false, 1, 640, 427, upix::i18n::tr(upix::i18n::Key::StatusPending), 0, false, "", 0},
-            {2, "portrait_02.jpg", "portrait_02.jpg", "", "", false, 1, 1280, 720, upix::i18n::tr(upix::i18n::Key::StatusPending), 0, false, "", 0},
-            {3, "wallpaper_03.webp", "wallpaper_03.webp", "", "", false, 1, 1920, 1080, upix::i18n::tr(upix::i18n::Key::StatusPending), 0, false, "", 0},
+            {1, "scene.png", "scene.png", "", "", false, 1, 640, 427, upix::i18n::tr(upix::i18n::Key::StatusPending), 0, false, "", 0, "", ""},
+            {2, "portrait_02.jpg", "portrait_02.jpg", "", "", false, 1, 1280, 720, upix::i18n::tr(upix::i18n::Key::StatusPending), 0, false, "", 0, "", ""},
+            {3, "wallpaper_03.webp", "wallpaper_03.webp", "", "", false, 1, 1920, 1080, upix::i18n::tr(upix::i18n::Key::StatusPending), 0, false, "", 0, "", ""},
         };
     } else if (state == "running") {
         snap_.format = "avif";
         snap_.quality = 88;
         snap_.custom_out_dir = "~/Pictures/Exports";
         snap_.inputs = {
-            {1, "shot_01.png", "shot_01.png", "", "shot_01_out.avif", false, 1, 640, 427, "4× · 0.8s", 2, false, "", 0},
-            {2, "shot_02.png", "shot_02.png", "", "shot_02_out.avif", false, 1, 640, 427, "4× · 0.9s", 2, false, "", 0},
-            {3, "shot_03.png", "shot_03.png", "", "", false, 1, 640, 427, "75% · 18/24", 1, false, "", 0},
-            {4, "shot_04.png", "shot_04.png", "", "", false, 1, 640, 427, "640×427", 0, false, "", 0},
-            {5, "shot_05.png", "shot_05.png", "", "", false, 1, 640, 427, "640×427", 0, false, "", 0},
+            {1, "shot_01.png", "shot_01.png", "", "shot_01_out.avif", false, 1, 640, 427, "4× · 0.8s", 2, false, "", 0, "", ""},
+            {2, "shot_02.png", "shot_02.png", "", "shot_02_out.avif", false, 1, 640, 427, "4× · 0.9s", 2, false, "", 0, "", ""},
+            {3, "shot_03.png", "shot_03.png", "", "", false, 1, 640, 427, "75% · 18/24", 1, false, "", 0, "", ""},
+            {4, "shot_04.png", "shot_04.png", "", "", false, 1, 640, 427, "640×427", 0, false, "", 0, "", ""},
+            {5, "shot_05.png", "shot_05.png", "", "", false, 1, 640, 427, "640×427", 0, false, "", 0, "", ""},
         };
         snap_.active_input = 2;
         snap_.job.phase = JobPhase::Running;
@@ -279,7 +280,7 @@ void AppState::applyFixture(const std::string& state) {
         snap_.job.current_file = "shot_03.png";
     } else if (state == "done") {
         snap_.inputs = {
-            {1, "__fixture_before__", "scene.png", "", "__fixture_after__", false, 1, 640, 427, "4× · 0.84s", 2, false, "", 0},
+            {1, "__fixture_before__", "scene.png", "", "__fixture_after__", false, 1, 640, 427, "4× · 0.84s", 2, false, "", 0, "", ""},
         };
         snap_.job.phase = JobPhase::Done;
         snap_.job.index = 1;
@@ -294,11 +295,12 @@ void AppState::applyFixture(const std::string& state) {
         snap_.job.outputs = {"__fixture_after__"};
     } else if (state == "error") {
         snap_.inputs = {
-            {1, "shot_01.png", "shot_01.png", "", "shot_01_out.png", false, 1, 640, 427, "4× · 0.8s", 2, false, "", 0},
-            {2, "shot_02.png", "shot_02.png", "", "shot_02_out.png", false, 1, 640, 427, "4× · 0.9s", 2, false, "", 0},
-            {3, "shot_03.png", "shot_03.png", "", "", false, 1, 640, 427, upix::i18n::tr(upix::i18n::Key::FixtureErrOutOfVram), 3, false, "", 0},
-            {4, "shot_04.png", "shot_04.png", "", "", false, 1, 640, 427, "640×427", 0, false, "", 0},
-            {5, "shot_05.png", "shot_05.png", "", "", false, 1, 640, 427, "640×427", 0, false, "", 0},
+            {1, "shot_01.png", "shot_01.png", "", "shot_01_out.png", false, 1, 640, 427, "4× · 0.8s", 2, false, "", 0, "", ""},
+            {2, "shot_02.png", "shot_02.png", "", "shot_02_out.png", false, 1, 640, 427, "4× · 0.9s", 2, false, "", 0, "", ""},
+            {3, "shot_03.png", "shot_03.png", "", "", false, 1, 640, 427, upix::i18n::tr(upix::i18n::Key::FixtureErrOutOfVram), 3, false, "", 0,
+             upix::i18n::tr(upix::i18n::Key::FixtureErrVramAlloc), "VK_ERROR_OUT_OF_DEVICE_MEMORY · tile 512px"},
+            {4, "shot_04.png", "shot_04.png", "", "", false, 1, 640, 427, "640×427", 0, false, "", 0, "", ""},
+            {5, "shot_05.png", "shot_05.png", "", "", false, 1, 640, 427, "640×427", 0, false, "", 0, "", ""},
         };
         snap_.active_input = 2;
         snap_.job.phase = JobPhase::Error;
@@ -308,22 +310,25 @@ void AppState::applyFixture(const std::string& state) {
         snap_.job.diag_detail = "VK_ERROR_OUT_OF_DEVICE_MEMORY · tile 512px";
     } else if (state == "error-missing-model" || state == "error_missing_model") {
         snap_.model = "BSRGAN-x4";
+        const std::string missMsg = upix::i18n::fmt(upix::i18n::Key::JobErrMissingModelFmt, std::string_view("BSRGAN-x4"));
+        const std::string missDetail = upix::i18n::tr(upix::i18n::Key::FixtureMissingModelHint);
         snap_.inputs = {
-            {1, "shot_01.png", "shot_01.png", "", "", false, 1, 640, 427, upix::i18n::tr(upix::i18n::Key::StatusMissingModel), 3, false, "", 0},
+            {1, "shot_01.png", "shot_01.png", "", "", false, 1, 640, 427, upix::i18n::tr(upix::i18n::Key::StatusMissingModel), 3, false, "", 0,
+             missMsg, missDetail},
         };
         snap_.job.phase = JobPhase::Error;
         snap_.job.index = 1;
         snap_.job.total = 1;
         snap_.job.missing_model = "BSRGAN-x4";
-        snap_.job.message = upix::i18n::fmt(upix::i18n::Key::JobErrMissingModelFmt, std::string_view("BSRGAN-x4"));
-        snap_.job.diag_detail = upix::i18n::tr(upix::i18n::Key::FixtureMissingModelHint);
+        snap_.job.message = missMsg;
+        snap_.job.diag_detail = missDetail;
     } else if (state == "models") {
         snap_.downloading = "BSRGAN-x4";
         snap_.download_pct = 60;
         snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadPctFmt, std::string_view("BSRGAN-x4"), 60);
     } else if (state == "picker") {
         snap_.inputs = {
-            {1, "scene.png", "scene.png", "", "", false, 1, 640, 427, upix::i18n::tr(upix::i18n::Key::StatusPending), 0, false, "", 0},
+            {1, "scene.png", "scene.png", "", "", false, 1, 640, 427, upix::i18n::tr(upix::i18n::Key::StatusPending), 0, false, "", 0, "", ""},
         };
     } else if (state == "host" || state == "pairing") {
         snap_.host.running = true;
@@ -347,6 +352,11 @@ void AppState::applyFixture(const std::string& state) {
         snap_.host.logs.clear();
     } else if (state == "settings") {
         // Base populated state is ideal for settings
+    }
+    input_paths_.clear();
+    input_paths_.reserve(snap_.inputs.size());
+    for (const auto& it : snap_.inputs) {
+        input_paths_.insert(it.path);
     }
     snap_.models_seq++;
     snap_.host.logs_seq++;

@@ -15,6 +15,32 @@ pub const WeightSpan = struct {
     len: usize = 0,
 };
 
+pub const ConvParams = struct {
+    num_output: usize,
+    num_input: usize,
+    kernel_w: usize,
+    kernel_h: usize,
+    dilation_w: usize,
+    dilation_h: usize,
+    stride_w: usize,
+    stride_h: usize,
+    pad_left: i32,
+    pad_right: i32,
+    pad_top: i32,
+    pad_bottom: i32,
+    pad_value: f32 = 0.0,
+    output_pad_right: i32 = 0,
+    output_pad_bottom: i32 = 0,
+    output_w: i32 = 0,
+    output_h: i32 = 0,
+    group: usize,
+    bias_term: bool,
+    activation_type: i32,
+    activation_params: []const f32,
+    weight: WeightSpan,
+    bias: WeightSpan,
+};
+
 pub const LayerOp = union(enum) {
     input: struct {
         w: i32,
@@ -29,51 +55,8 @@ pub const LayerOp = union(enum) {
         data: WeightSpan,
     },
     split: void,
-    convolution: struct {
-        num_output: usize,
-        num_input: usize,
-        kernel_w: usize,
-        kernel_h: usize,
-        dilation_w: usize,
-        dilation_h: usize,
-        stride_w: usize,
-        stride_h: usize,
-        pad_left: i32,
-        pad_right: i32,
-        pad_top: i32,
-        pad_bottom: i32,
-        pad_value: f32,
-        group: usize,
-        bias_term: bool,
-        activation_type: i32,
-        activation_params: []const f32,
-        weight: WeightSpan,
-        bias: WeightSpan,
-    },
-    deconvolution: struct {
-        num_output: usize,
-        num_input: usize,
-        kernel_w: usize,
-        kernel_h: usize,
-        dilation_w: usize,
-        dilation_h: usize,
-        stride_w: usize,
-        stride_h: usize,
-        pad_left: i32,
-        pad_right: i32,
-        pad_top: i32,
-        pad_bottom: i32,
-        output_pad_right: i32,
-        output_pad_bottom: i32,
-        output_w: i32,
-        output_h: i32,
-        group: usize,
-        bias_term: bool,
-        activation_type: i32,
-        activation_params: []const f32,
-        weight: WeightSpan,
-        bias: WeightSpan,
-    },
+    convolution: ConvParams,
+    deconvolution: ConvParams,
     inner_product: struct {
         num_output: usize,
         num_input: usize,
@@ -176,8 +159,7 @@ pub const LayerOp = union(enum) {
 
     pub fn deinit(self: *const LayerOp, allocator: std.mem.Allocator) void {
         switch (self.*) {
-            .convolution => |c| if (c.activation_params.len > 0) allocator.free(c.activation_params),
-            .deconvolution => |d| if (d.activation_params.len > 0) allocator.free(d.activation_params),
+            .convolution, .deconvolution => |c| if (c.activation_params.len > 0) allocator.free(c.activation_params),
             .inner_product => |ip| if (ip.activation_params.len > 0) allocator.free(ip.activation_params),
             .eltwise => |e| if (e.coeffs.len > 0) allocator.free(e.coeffs),
             .slice => |s| {
@@ -394,6 +376,56 @@ fn writeI32SliceJson(ws: *std.json.Stringify, name: []const u8, vals: []const i3
     try ws.endArray();
 }
 
+fn writeConvParamsJson(ws: *std.json.Stringify, v: ConvParams, is_deconv: bool) !void {
+    try ws.write(if (is_deconv) "deconvolution" else "convolution");
+    try ws.objectField("num_output");
+    try ws.write(v.num_output);
+    try ws.objectField("num_input");
+    try ws.write(v.num_input);
+    try ws.objectField("kernel_w");
+    try ws.write(v.kernel_w);
+    try ws.objectField("kernel_h");
+    try ws.write(v.kernel_h);
+    try ws.objectField("dilation_w");
+    try ws.write(v.dilation_w);
+    try ws.objectField("dilation_h");
+    try ws.write(v.dilation_h);
+    try ws.objectField("stride_w");
+    try ws.write(v.stride_w);
+    try ws.objectField("stride_h");
+    try ws.write(v.stride_h);
+    try ws.objectField("pad_left");
+    try ws.write(v.pad_left);
+    try ws.objectField("pad_right");
+    try ws.write(v.pad_right);
+    try ws.objectField("pad_top");
+    try ws.write(v.pad_top);
+    try ws.objectField("pad_bottom");
+    try ws.write(v.pad_bottom);
+    if (is_deconv) {
+        try ws.objectField("output_pad_right");
+        try ws.write(v.output_pad_right);
+        try ws.objectField("output_pad_bottom");
+        try ws.write(v.output_pad_bottom);
+        try ws.objectField("output_w");
+        try ws.write(v.output_w);
+        try ws.objectField("output_h");
+        try ws.write(v.output_h);
+    } else {
+        try ws.objectField("pad_value");
+        try writeJsonF32(ws, v.pad_value);
+    }
+    try ws.objectField("group");
+    try ws.write(v.group);
+    try ws.objectField("bias_term");
+    try ws.write(v.bias_term);
+    try ws.objectField("activation_type");
+    try ws.write(v.activation_type);
+    try writeF32SliceJson(ws, "activation_params", v.activation_params);
+    try writeWeightSpanJson(ws, "weight", v.weight);
+    try writeWeightSpanJson(ws, "bias", v.bias);
+}
+
 fn writeLayerOpJson(ws: *std.json.Stringify, op: LayerOp) !void {
     try ws.beginObject();
     try ws.objectField("op");
@@ -422,88 +454,8 @@ fn writeLayerOpJson(ws: *std.json.Stringify, op: LayerOp) !void {
         .split => {
             try ws.write("split");
         },
-        .convolution => |v| {
-            try ws.write("convolution");
-            try ws.objectField("num_output");
-            try ws.write(v.num_output);
-            try ws.objectField("num_input");
-            try ws.write(v.num_input);
-            try ws.objectField("kernel_w");
-            try ws.write(v.kernel_w);
-            try ws.objectField("kernel_h");
-            try ws.write(v.kernel_h);
-            try ws.objectField("dilation_w");
-            try ws.write(v.dilation_w);
-            try ws.objectField("dilation_h");
-            try ws.write(v.dilation_h);
-            try ws.objectField("stride_w");
-            try ws.write(v.stride_w);
-            try ws.objectField("stride_h");
-            try ws.write(v.stride_h);
-            try ws.objectField("pad_left");
-            try ws.write(v.pad_left);
-            try ws.objectField("pad_right");
-            try ws.write(v.pad_right);
-            try ws.objectField("pad_top");
-            try ws.write(v.pad_top);
-            try ws.objectField("pad_bottom");
-            try ws.write(v.pad_bottom);
-            try ws.objectField("pad_value");
-            try writeJsonF32(ws, v.pad_value);
-            try ws.objectField("group");
-            try ws.write(v.group);
-            try ws.objectField("bias_term");
-            try ws.write(v.bias_term);
-            try ws.objectField("activation_type");
-            try ws.write(v.activation_type);
-            try writeF32SliceJson(ws, "activation_params", v.activation_params);
-            try writeWeightSpanJson(ws, "weight", v.weight);
-            try writeWeightSpanJson(ws, "bias", v.bias);
-        },
-        .deconvolution => |v| {
-            try ws.write("deconvolution");
-            try ws.objectField("num_output");
-            try ws.write(v.num_output);
-            try ws.objectField("num_input");
-            try ws.write(v.num_input);
-            try ws.objectField("kernel_w");
-            try ws.write(v.kernel_w);
-            try ws.objectField("kernel_h");
-            try ws.write(v.kernel_h);
-            try ws.objectField("dilation_w");
-            try ws.write(v.dilation_w);
-            try ws.objectField("dilation_h");
-            try ws.write(v.dilation_h);
-            try ws.objectField("stride_w");
-            try ws.write(v.stride_w);
-            try ws.objectField("stride_h");
-            try ws.write(v.stride_h);
-            try ws.objectField("pad_left");
-            try ws.write(v.pad_left);
-            try ws.objectField("pad_right");
-            try ws.write(v.pad_right);
-            try ws.objectField("pad_top");
-            try ws.write(v.pad_top);
-            try ws.objectField("pad_bottom");
-            try ws.write(v.pad_bottom);
-            try ws.objectField("output_pad_right");
-            try ws.write(v.output_pad_right);
-            try ws.objectField("output_pad_bottom");
-            try ws.write(v.output_pad_bottom);
-            try ws.objectField("output_w");
-            try ws.write(v.output_w);
-            try ws.objectField("output_h");
-            try ws.write(v.output_h);
-            try ws.objectField("group");
-            try ws.write(v.group);
-            try ws.objectField("bias_term");
-            try ws.write(v.bias_term);
-            try ws.objectField("activation_type");
-            try ws.write(v.activation_type);
-            try writeF32SliceJson(ws, "activation_params", v.activation_params);
-            try writeWeightSpanJson(ws, "weight", v.weight);
-            try writeWeightSpanJson(ws, "bias", v.bias);
-        },
+        .convolution => |v| try writeConvParamsJson(ws, v, false),
+        .deconvolution => |v| try writeConvParamsJson(ws, v, true),
         .inner_product => |v| {
             try ws.write("inner_product");
             try ws.objectField("num_output");
@@ -1214,6 +1166,78 @@ fn nonNegUsize(v: i32) usize {
     return if (v > 0) @intCast(v) else 0;
 }
 
+fn parseConvLayer(
+    allocator: std.mem.Allocator,
+    pd: *const ParamDict,
+    reader: *BinReader,
+    weights: *std.ArrayList(f32),
+    is_deconv: bool,
+    is_depthwise: bool,
+) ParseError!ConvParams {
+    const num_output = nonNegUsize(pd.i(0, 0));
+    const kernel_w = nonNegUsize(pd.i(1, 0));
+    const kernel_h = nonNegUsize(pd.i(11, @intCast(kernel_w)));
+    const dilation_w = nonNegUsize(@max(pd.i(2, 1), 1));
+    const dilation_h = nonNegUsize(@max(pd.i(12, @intCast(dilation_w)), 1));
+    const stride_w = nonNegUsize(@max(pd.i(3, 1), 1));
+    const stride_h = nonNegUsize(@max(pd.i(13, @intCast(stride_w)), 1));
+    const pad_left = pd.i(4, 0);
+    const pad_top = pd.i(14, pad_left);
+    const pad_right = pd.i(15, pad_left);
+    const pad_bottom = pd.i(16, pad_top);
+    const pad_value: f32 = if (!is_deconv) pd.f(18, 0.0) else 0.0;
+    const output_pad_right: i32 = if (is_deconv) pd.i(18, 0) else 0;
+    const output_pad_bottom: i32 = if (is_deconv) pd.i(19, output_pad_right) else 0;
+    const output_w: i32 = if (is_deconv) pd.i(20, 0) else 0;
+    const output_h: i32 = if (is_deconv) pd.i(21, output_w) else 0;
+    const bias_term = pd.i(5, 0) != 0;
+    const weight_data_size = nonNegUsize(pd.i(6, 0));
+    const group: usize = if (is_depthwise)
+        nonNegUsize(@max(pd.i(7, 1), 1))
+    else
+        1;
+    const activation_type = pd.i(9, 0);
+    const activation_params = try pd.arrF(allocator, 10);
+    errdefer if (activation_params.len > 0) allocator.free(activation_params);
+
+    const maxk = kernel_w * kernel_h;
+    if (num_output == 0 or maxk == 0 or weight_data_size == 0) {
+        return ParseError.InvalidLayerParams;
+    }
+    const num_input = (weight_data_size / num_output / maxk) * group;
+    const weight = try reader.loadTagged(allocator, weight_data_size, weights);
+    const bias = if (bias_term)
+        try reader.loadF32Raw(allocator, num_output, weights)
+    else
+        WeightSpan{};
+
+    return .{
+        .num_output = num_output,
+        .num_input = num_input,
+        .kernel_w = kernel_w,
+        .kernel_h = kernel_h,
+        .dilation_w = dilation_w,
+        .dilation_h = dilation_h,
+        .stride_w = stride_w,
+        .stride_h = stride_h,
+        .pad_left = pad_left,
+        .pad_right = pad_right,
+        .pad_top = pad_top,
+        .pad_bottom = pad_bottom,
+        .pad_value = pad_value,
+        .output_pad_right = output_pad_right,
+        .output_pad_bottom = output_pad_bottom,
+        .output_w = output_w,
+        .output_h = output_h,
+        .group = group,
+        .bias_term = bias_term,
+        .activation_type = activation_type,
+        .activation_params = activation_params,
+        .weight = weight,
+        .bias = bias,
+    };
+}
+
 /// Parse an ncnn `.param` text + `.bin` weight buffer into an `NcnnGraph`
 /// containing metadata, layer IR, and contiguous `f32` weights.
 pub fn parseNcnnModel(
@@ -1326,121 +1350,23 @@ pub fn parseNcnnModel(
         } else if (std.mem.eql(u8, op_type, "Split")) blk: {
             break :blk .split;
         } else if (std.mem.eql(u8, op_type, "Convolution") or std.mem.eql(u8, op_type, "ConvolutionDepthWise")) blk: {
-            const num_output = nonNegUsize(pd.i(0, 0));
-            const kernel_w = nonNegUsize(pd.i(1, 0));
-            const kernel_h = nonNegUsize(pd.i(11, @intCast(kernel_w)));
-            const dilation_w = nonNegUsize(@max(pd.i(2, 1), 1));
-            const dilation_h = nonNegUsize(@max(pd.i(12, @intCast(dilation_w)), 1));
-            const stride_w = nonNegUsize(@max(pd.i(3, 1), 1));
-            const stride_h = nonNegUsize(@max(pd.i(13, @intCast(stride_w)), 1));
-            const pad_left = pd.i(4, 0);
-            const pad_top = pd.i(14, pad_left);
-            const pad_right = pd.i(15, pad_left);
-            const pad_bottom = pd.i(16, pad_top);
-            const pad_value = pd.f(18, 0.0);
-            const bias_term = pd.i(5, 0) != 0;
-            const weight_data_size = nonNegUsize(pd.i(6, 0));
-            const group: usize = if (std.mem.eql(u8, op_type, "ConvolutionDepthWise"))
-                nonNegUsize(@max(pd.i(7, 1), 1))
-            else
-                1;
-            const activation_type = pd.i(9, 0);
-            const activation_params = try pd.arrF(allocator, 10);
-            errdefer if (activation_params.len > 0) allocator.free(activation_params);
-
-            const maxk = kernel_w * kernel_h;
-            if (num_output == 0 or maxk == 0 or weight_data_size == 0) {
-                return ParseError.InvalidLayerParams;
-            }
-            const num_input = (weight_data_size / num_output / maxk) * group;
-            const weight = try reader.loadTagged(allocator, weight_data_size, &weights);
-            const bias = if (bias_term)
-                try reader.loadF32Raw(allocator, num_output, &weights)
-            else
-                WeightSpan{};
-
-            break :blk .{ .convolution = .{
-                .num_output = num_output,
-                .num_input = num_input,
-                .kernel_w = kernel_w,
-                .kernel_h = kernel_h,
-                .dilation_w = dilation_w,
-                .dilation_h = dilation_h,
-                .stride_w = stride_w,
-                .stride_h = stride_h,
-                .pad_left = pad_left,
-                .pad_right = pad_right,
-                .pad_top = pad_top,
-                .pad_bottom = pad_bottom,
-                .pad_value = pad_value,
-                .group = group,
-                .bias_term = bias_term,
-                .activation_type = activation_type,
-                .activation_params = activation_params,
-                .weight = weight,
-                .bias = bias,
-            } };
+            break :blk .{ .convolution = try parseConvLayer(
+                allocator,
+                &pd,
+                &reader,
+                &weights,
+                false,
+                std.mem.eql(u8, op_type, "ConvolutionDepthWise"),
+            ) };
         } else if (std.mem.eql(u8, op_type, "Deconvolution") or std.mem.eql(u8, op_type, "DeconvolutionDepthWise")) blk: {
-            const num_output = nonNegUsize(pd.i(0, 0));
-            const kernel_w = nonNegUsize(pd.i(1, 0));
-            const kernel_h = nonNegUsize(pd.i(11, @intCast(kernel_w)));
-            const dilation_w = nonNegUsize(@max(pd.i(2, 1), 1));
-            const dilation_h = nonNegUsize(@max(pd.i(12, @intCast(dilation_w)), 1));
-            const stride_w = nonNegUsize(@max(pd.i(3, 1), 1));
-            const stride_h = nonNegUsize(@max(pd.i(13, @intCast(stride_w)), 1));
-            const pad_left = pd.i(4, 0);
-            const pad_top = pd.i(14, pad_left);
-            const pad_right = pd.i(15, pad_left);
-            const pad_bottom = pd.i(16, pad_top);
-            const output_pad_right = pd.i(18, 0);
-            const output_pad_bottom = pd.i(19, output_pad_right);
-            const output_w = pd.i(20, 0);
-            const output_h = pd.i(21, output_w);
-            const bias_term = pd.i(5, 0) != 0;
-            const weight_data_size = nonNegUsize(pd.i(6, 0));
-            const group: usize = if (std.mem.eql(u8, op_type, "DeconvolutionDepthWise"))
-                nonNegUsize(@max(pd.i(7, 1), 1))
-            else
-                1;
-            const activation_type = pd.i(9, 0);
-            const activation_params = try pd.arrF(allocator, 10);
-            errdefer if (activation_params.len > 0) allocator.free(activation_params);
-
-            const maxk = kernel_w * kernel_h;
-            if (num_output == 0 or maxk == 0 or weight_data_size == 0) {
-                return ParseError.InvalidLayerParams;
-            }
-            const num_input = (weight_data_size / num_output / maxk) * group;
-            const weight = try reader.loadTagged(allocator, weight_data_size, &weights);
-            const bias = if (bias_term)
-                try reader.loadF32Raw(allocator, num_output, &weights)
-            else
-                WeightSpan{};
-
-            break :blk .{ .deconvolution = .{
-                .num_output = num_output,
-                .num_input = num_input,
-                .kernel_w = kernel_w,
-                .kernel_h = kernel_h,
-                .dilation_w = dilation_w,
-                .dilation_h = dilation_h,
-                .stride_w = stride_w,
-                .stride_h = stride_h,
-                .pad_left = pad_left,
-                .pad_right = pad_right,
-                .pad_top = pad_top,
-                .pad_bottom = pad_bottom,
-                .output_pad_right = output_pad_right,
-                .output_pad_bottom = output_pad_bottom,
-                .output_w = output_w,
-                .output_h = output_h,
-                .group = group,
-                .bias_term = bias_term,
-                .activation_type = activation_type,
-                .activation_params = activation_params,
-                .weight = weight,
-                .bias = bias,
-            } };
+            break :blk .{ .deconvolution = try parseConvLayer(
+                allocator,
+                &pd,
+                &reader,
+                &weights,
+                true,
+                std.mem.eql(u8, op_type, "DeconvolutionDepthWise"),
+            ) };
         } else if (std.mem.eql(u8, op_type, "InnerProduct")) blk: {
             const num_output = nonNegUsize(pd.i(0, 0));
             const bias_term = pd.i(1, 0) != 0;
@@ -1867,6 +1793,125 @@ test "parseNcnnModel parses synthetic fp32, fp16, int8 weights and meta JSON" {
     try testing.expect(std.mem.indexOf(u8, json, "\"op\":\"convolution\"") != null);
     try testing.expect(std.mem.indexOf(u8, json, "\"op\":\"re_lu\"") != null);
     try testing.expect(std.mem.indexOf(u8, json, "\"activation_params\":[0,6]") != null);
+}
+
+test "parseNcnnModel parses synthetic Deconvolution and DeconvolutionDepthWise" {
+    const testing = std.testing;
+    const param =
+        \\7767517
+        \\3 3
+        \\Input data 0 1 data 0=0 1=0 2=1
+        \\Deconvolution deconv1 1 1 data d1 0=2 1=2 11=2 3=2 13=2 4=1 14=0 15=1 16=0 5=1 6=8 9=3 -23310=2,0.0,6.0 18=1 19=2 20=8 21=10
+        \\DeconvolutionDepthWise dwdeconv 1 1 d1 out 0=2 1=1 11=1 3=1 13=1 5=0 6=2 7=2 18=0 20=0
+    ;
+
+    var bin: std.ArrayList(u8) = .empty;
+    defer bin.deinit(testing.allocator);
+
+    // Layer 1 (deconv1): fp16 tag 0x01306B47 + 8 fp16 weights (1.0 .. 8.0) + 2 raw f32 biases (0.25, -0.75)
+    var tag_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &tag_buf, 0x0130_6B47, .little);
+    try bin.appendSlice(testing.allocator, &tag_buf);
+
+    const fp16_vals = [_]u16{
+        0x3C00, // 1.0
+        0x4000, // 2.0
+        0x4200, // 3.0
+        0x4400, // 4.0
+        0x4500, // 5.0
+        0x4600, // 6.0
+        0x4700, // 7.0
+        0x4800, // 8.0
+    };
+    for (fp16_vals) |h| {
+        var b: [2]u8 = undefined;
+        std.mem.writeInt(u16, &b, h, .little);
+        try bin.appendSlice(testing.allocator, &b);
+    }
+    const biases = [_]f32{ 0.25, -0.75 };
+    for (biases) |bv| {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, @bitCast(bv), .little);
+        try bin.appendSlice(testing.allocator, &b);
+    }
+
+    // Layer 2 (dwdeconv): fp32 tag 0x00000000 + 2 f32 weights (1.5, -2.5), no bias
+    std.mem.writeInt(u32, &tag_buf, 0x0000_0000, .little);
+    try bin.appendSlice(testing.allocator, &tag_buf);
+    const dw_weights = [_]f32{ 1.5, -2.5 };
+    for (dw_weights) |wv| {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, @bitCast(wv), .little);
+        try bin.appendSlice(testing.allocator, &b);
+    }
+
+    var graph = try parseNcnnModel(testing.allocator, "SyntheticDeconv-x2", param, bin.items);
+    defer graph.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 3), graph.meta.layers.len);
+    try testing.expectEqual(@as(usize, 12), graph.weights.len);
+
+    // Check Deconvolution layer fields and weights/biases
+    const d1 = graph.meta.layers[1].op.deconvolution;
+    try testing.expectEqual(@as(usize, 2), d1.num_output);
+    try testing.expectEqual(@as(usize, 1), d1.num_input);
+    try testing.expectEqual(@as(usize, 2), d1.kernel_w);
+    try testing.expectEqual(@as(usize, 2), d1.kernel_h);
+    try testing.expectEqual(@as(usize, 1), d1.dilation_w);
+    try testing.expectEqual(@as(usize, 1), d1.dilation_h);
+    try testing.expectEqual(@as(usize, 2), d1.stride_w);
+    try testing.expectEqual(@as(usize, 2), d1.stride_h);
+    try testing.expectEqual(@as(i32, 1), d1.pad_left);
+    try testing.expectEqual(@as(i32, 1), d1.pad_right);
+    try testing.expectEqual(@as(i32, 0), d1.pad_top);
+    try testing.expectEqual(@as(i32, 0), d1.pad_bottom);
+    try testing.expectEqual(@as(f32, 0.0), d1.pad_value);
+    try testing.expectEqual(@as(i32, 1), d1.output_pad_right);
+    try testing.expectEqual(@as(i32, 2), d1.output_pad_bottom);
+    try testing.expectEqual(@as(i32, 8), d1.output_w);
+    try testing.expectEqual(@as(i32, 10), d1.output_h);
+    try testing.expectEqual(@as(usize, 1), d1.group);
+    try testing.expect(d1.bias_term);
+    try testing.expectEqual(@as(i32, 3), d1.activation_type);
+    try testing.expectEqualSlices(f32, &.{ 0.0, 6.0 }, d1.activation_params);
+    try testing.expectEqualSlices(f32, &.{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 }, graph.slice(d1.weight));
+    try testing.expectEqualSlices(f32, &.{ 0.25, -0.75 }, graph.slice(d1.bias));
+
+    // Check DeconvolutionDepthWise layer fields and weights
+    const dw = graph.meta.layers[2].op.deconvolution;
+    try testing.expectEqual(@as(usize, 2), dw.num_output);
+    try testing.expectEqual(@as(usize, 2), dw.num_input);
+    try testing.expectEqual(@as(usize, 2), dw.group);
+    try testing.expect(!dw.bias_term);
+    try testing.expectEqual(@as(usize, 0), dw.bias.len);
+    try testing.expectEqualSlices(f32, &.{ 1.5, -2.5 }, graph.slice(dw.weight));
+
+    // Check exported JSON metadata keys, order, and values
+    const json = try graph.exportMetaJson(testing.allocator);
+    defer testing.allocator.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    try testing.expect(std.mem.indexOf(u8, json, "\"op\":\"deconvolution\"") != null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        json,
+        "\"pad_bottom\":0,\"output_pad_right\":1,\"output_pad_bottom\":2,\"output_w\":8,\"output_h\":10,\"group\":1,\"bias_term\":true,\"activation_type\":3,\"activation_params\":[0,6]",
+    ) != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"group\":2,\"bias_term\":false") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"pad_value\"") == null);
+
+    // Invalid Deconvolution params must return InvalidLayerParams without leaking activation_params
+    const bad_param =
+        \\7767517
+        \\2 2
+        \\Input data 0 1 data 0=0 1=0 2=1
+        \\Deconvolution bad 1 1 data out 0=0 1=2 6=8 9=3 -23310=2,0.0,6.0
+    ;
+    try testing.expectError(
+        ParseError.InvalidLayerParams,
+        parseNcnnModel(testing.allocator, "BadDeconv", bad_param, &.{}),
+    );
 }
 
 test "parseNcnnModel parses real models on disk if present" {

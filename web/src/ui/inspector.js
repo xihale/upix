@@ -11,6 +11,7 @@ import {
 } from './controls.js';
 import { mountModelPicker } from './modelPicker.js';
 import { t } from '../i18n/index.js';
+import { MAX_WEB_EDGE, resolveOutputDimensions } from '../runtime/resize.js';
 
 export function mountInspector({ host, store, actions }) {
   host.classList.add('inspector');
@@ -40,6 +41,124 @@ export function mountInspector({ host, store, actions }) {
     options: getOutputFormats(),
     onChange: v => set({ outputFormat: v }),
   });
+
+  // Output sizing controls: Native / Scale / Custom + live target resolution readout.
+  const sizeReadout = h('span', { class: 'field-meta mono', hidden: true });
+  const sizeModeSeg = segmented({
+    label: t('inspector.outputSize'),
+    fill: true,
+    size: 'sm',
+    value: store.get().settings.outputSizeMode,
+    options: [
+      { value: 'native', label: t('inspector.sizeNative') },
+      { value: 'scale', label: t('inspector.sizeScale') },
+      { value: 'custom', label: t('inspector.sizeCustom') },
+    ],
+    onChange: v => {
+      const patch = { outputSizeMode: v };
+      if (v === 'custom') {
+        const s = store.get();
+        const active = s.queue.find(i => i.id === s.activeId);
+        const m = s.models.find(mod => mod.name === s.settings.modelName);
+        if (active?.probe && !s.settings.outputWidth && !s.settings.outputHeight) {
+          const natScale = m?.scale || 2;
+          patch.outputWidth = Math.min(MAX_WEB_EDGE, active.probe.width * natScale);
+          patch.outputHeight = Math.min(MAX_WEB_EDGE, active.probe.height * natScale);
+        }
+      }
+      set(patch);
+    },
+  });
+  const sizeScaleSeg = segmented({
+    label: t('inspector.sizeScale'),
+    fill: true,
+    size: 'sm',
+    value: String(store.get().settings.outputScale),
+    options: [1, 1.5, 2, 3, 4].map(v => ({ value: String(v), label: `${v}×` })),
+    onChange: v => set({ outputScale: Number(v) }),
+  });
+
+  const makeDimInput = (labelText, onVal) => {
+    const labelEl = h('span', { class: 'dim-label' }, labelText);
+    const input = h('input', {
+      type: 'number',
+      class: 'dim-input mono',
+      min: 1,
+      max: MAX_WEB_EDGE,
+      step: 1,
+      placeholder: t('inspector.sizeAutoPlaceholder'),
+      'aria-label': labelText,
+    });
+    input.addEventListener('change', () => {
+      const raw = input.value.trim();
+      if (!raw) {
+        onVal(0);
+        return;
+      }
+      const n = Math.floor(Number(raw));
+      if (Number.isFinite(n) && n > 0) {
+        onVal(Math.min(MAX_WEB_EDGE, n));
+      } else {
+        onVal(0);
+      }
+    });
+    return {
+      el: h('label', { class: 'dim-field' }, labelEl, input),
+      input,
+      labelEl,
+      set(v) {
+        const next = v > 0 ? String(v) : '';
+        if (document.activeElement !== input && input.value !== next) input.value = next;
+      },
+      setLabel(nextLabel) {
+        text(labelEl, nextLabel);
+        input.setAttribute('aria-label', nextLabel);
+        input.placeholder = t('inspector.sizeAutoPlaceholder');
+      },
+    };
+  };
+
+  const widthInput = makeDimInput(t('inspector.sizeWidth'), w => {
+    const s = store.get();
+    const active = s.queue.find(i => i.id === s.activeId);
+    if (s.settings.lockAspect && active?.probe?.width > 0 && w > 0) {
+      const linkedH = Math.min(
+        MAX_WEB_EDGE,
+        Math.max(1, Math.round((active.probe.height * w) / active.probe.width)),
+      );
+      set({ outputWidth: w, outputHeight: linkedH });
+    } else {
+      set({ outputWidth: w });
+    }
+  });
+  const heightInput = makeDimInput(t('inspector.sizeHeight'), hVal => {
+    const s = store.get();
+    const active = s.queue.find(i => i.id === s.activeId);
+    if (s.settings.lockAspect && active?.probe?.height > 0 && hVal > 0) {
+      const linkedW = Math.min(
+        MAX_WEB_EDGE,
+        Math.max(1, Math.round((active.probe.width * hVal) / active.probe.height)),
+      );
+      set({ outputWidth: linkedW, outputHeight: hVal });
+    } else {
+      set({ outputHeight: hVal });
+    }
+  });
+  const lockAspect = switchRow({
+    label: t('inspector.lockAspect'),
+    checked: store.get().settings.lockAspect,
+    onChange: v => set({ lockAspect: v }),
+  });
+  const customDimsWrap = h('div', { class: 'size-custom-wrap' },
+    h('div', { class: 'dim-row' }, widthInput.el, heightInput.el),
+    lockAspect.el);
+
+  const sizeLabelEl = h('span', { class: 'field-label' }, t('inspector.outputSize'));
+  const sizeField = h('div', { class: 'field-stack size-group' },
+    h('div', { class: 'field-head' }, sizeLabelEl, sizeReadout),
+    sizeModeSeg.el,
+    sizeScaleSeg.el,
+    customDimsWrap);
   const quality = rangeRow({
     label: t('inspector.quality'), min: 1, max: 100, value: store.get().settings.quality,
     onChange: v => set({ quality: v }),
@@ -125,14 +244,19 @@ export function mountInspector({ host, store, actions }) {
     type: 'button', class: 'btn btn-secondary', hidden: true,
     onclick: () => actions.downloadZip(),
   }, t('inspector.zipAll'));
-  const dock = h('div', { class: 'cta-dock' }, cta, saveBtn, zipBtn, ctaHint);
+  const reupscaleBtn = h('button', {
+    type: 'button', class: 'btn btn-secondary', hidden: true,
+    title: t('inspector.reUpscaleTitle'),
+    onclick: () => actions.startProcessing(),
+  }, t('inspector.reUpscale'));
+  const dock = h('div', { class: 'cta-dock' }, cta, saveBtn, zipBtn, reupscaleBtn, ctaHint);
 
   // No section titles in the workbench inspector: the model trigger and the
   // labelled format control identify themselves. The model head keeps only the
   // download state; selecting an uninstalled model auto-downloads it.
   const modelSec = section(null, modelHeadEnd, modelTrigger, modelBar.el);
   // Keep lossless above quality so toggling it hides quality below without shifting the switch.
-  const outputSec = section(null, null, format.el, lossless.el, quality.el, subsampling, pngLevel, skipUpscaled.el);
+  const outputSec = section(null, null, format.el, sizeField, lossless.el, quality.el, subsampling, pngLevel, skipUpscaled.el);
   const scroll = h('div', { class: 'inspector-scroll' }, modelSec, outputSec, advSection.el);
   host.append(scroll, dock);
 
@@ -154,6 +278,17 @@ export function mountInspector({ host, store, actions }) {
     modelBar.setLabel(t('common.downloadProgress'));
     format.setLabel(t('inspector.outputFormat'));
     format.setOptions(getOutputFormats());
+    text(sizeLabelEl, t('inspector.outputSize'));
+    sizeModeSeg.setLabel(t('inspector.outputSize'));
+    sizeModeSeg.setOptions([
+      { value: 'native', label: t('inspector.sizeNative') },
+      { value: 'scale', label: t('inspector.sizeScale') },
+      { value: 'custom', label: t('inspector.sizeCustom') },
+    ]);
+    sizeScaleSeg.setLabel(t('inspector.sizeScale'));
+    widthInput.setLabel(t('inspector.sizeWidth'));
+    heightInput.setLabel(t('inspector.sizeHeight'));
+    lockAspect.setText({ label: t('inspector.lockAspect') });
     quality.setLabel(t('inspector.quality'));
     lossless.setText({ label: t('inspector.lossless') });
     subsamplingSeg.setLabel(t('inspector.jpegChromaLabel'));
@@ -180,6 +315,8 @@ export function mountInspector({ host, store, actions }) {
     skipUpscaled.setText({ label: t('inspector.skipUpscaled'), hint: t('inspector.skipUpscaledHint') });
     advSection.setTitle(t('inspector.secAdvanced'));
     text(saveBtn, t('inspector.saveImage'));
+    text(reupscaleBtn, t('inspector.reUpscale'));
+    reupscaleBtn.title = t('inspector.reUpscaleTitle');
   });
 
   store.subscribe(['models', 'settings', 'downloads', 'modelsLoading', 'locale'], s => {
@@ -239,14 +376,47 @@ export function mountInspector({ host, store, actions }) {
     advSection.setSummary(summaryParts.join(' · '));
   });
 
-  store.subscribe(['settings', 'queue', 'activeId', 'locale'], ({ settings: s, queue, activeId }) => {
+  store.subscribe(['settings', 'queue', 'activeId', 'models', 'locale'], ({ settings: s, queue, activeId, models }) => {
     format.set(s.outputFormat);
     const follow = isFollowOutputFormat(s.outputFormat);
     const active = queue.find(i => i.id === activeId) ?? null;
+    const activeModel = models.find(m => m.name === s.modelName) ?? null;
     const srcFmt = follow ? inferInputFormat(active) : '';
     const effectiveFmt = follow
       ? (srcFmt ? normalizeOutputFormat(srcFmt) : '')
       : normalizeOutputFormat(s.outputFormat);
+
+    // Output sizing state + live target resolution readout.
+    sizeModeSeg.set(s.outputSizeMode);
+    sizeScaleSeg.el.hidden = s.outputSizeMode !== 'scale';
+    sizeScaleSeg.set(String(s.outputScale));
+    customDimsWrap.hidden = s.outputSizeMode !== 'custom';
+    widthInput.set(s.outputWidth);
+    heightInput.set(s.outputHeight);
+    lockAspect.set(s.lockAspect);
+
+    if (active?.probe?.width > 0 && active?.probe?.height > 0) {
+      const nativeScale = activeModel?.scale || 2;
+      try {
+        const res = resolveOutputDimensions({
+          inW: active.probe.width,
+          inH: active.probe.height,
+          nativeScale,
+          outputScale: s.outputSizeMode === 'scale' ? s.outputScale : 0,
+          outputWidth: s.outputSizeMode === 'custom' ? s.outputWidth : 0,
+          outputHeight: s.outputSizeMode === 'custom' ? s.outputHeight : 0,
+        });
+        text(sizeReadout, `${active.probe.width}×${active.probe.height} → ${res.width}×${res.height}`);
+        sizeReadout.classList.remove('is-error');
+        sizeReadout.hidden = false;
+      } catch (err) {
+        text(sizeReadout, err.message);
+        sizeReadout.classList.add('is-error');
+        sizeReadout.hidden = false;
+      }
+    } else {
+      sizeReadout.hidden = true;
+    }
 
 
     const lossy = effectiveFmt === 'jpeg' || (effectiveFmt === 'webp' && !s.webpLossless);
@@ -271,6 +441,10 @@ export function mountInspector({ host, store, actions }) {
     const doneCount = s.queue.filter(i => i.status === 'done').length;
     const pending = s.queue.filter(i => i.status !== 'done' && i.status !== 'probing');
     const allDone = s.queue.length > 0 && pending.length === 0;
+    const backend = s.caps?.[s.settings.backend];
+    const blocked = s.settings.backend === 'auto'
+      ? (!!s.caps && !s.caps.webgpu?.available && !s.caps.webnn?.available && !s.caps.wasm?.available)
+      : !!(backend && !backend.available);
 
     // While a run is active the dock is the cancel control.
     if (s.running) {
@@ -278,37 +452,44 @@ export function mountInspector({ host, store, actions }) {
       cta.classList.add('is-cancel');
       cta.classList.remove('is-disabled');
       cta.removeAttribute('aria-disabled');
+      cta.removeAttribute('aria-label');
       cta.title = t('inspector.cancelTitle');
       text(ctaLabel, t('common.cancel'));
       ctaHint.hidden = true;
       saveBtn.hidden = true;
       zipBtn.hidden = true;
+      reupscaleBtn.hidden = true;
       return;
     }
     cta.classList.remove('is-cancel');
 
-    // Batch complete: the next intent is export, not another run.
+    // Partial or full batch ZIP export whenever idle, not downloading, and ≥2 done.
+    zipBtn.hidden = downloading || doneCount < 2;
+    if (!zipBtn.hidden) {
+      zipBtn.title = t('inspector.zipTitle', { count: doneCount });
+      text(zipBtn, t('inspector.zipAllCount', { count: doneCount }));
+    }
+
+    // Batch complete: keep Save image primary and offer Re-upscale as secondary.
     if (allDone) {
       ctaMode = 'save';
       cta.classList.remove('is-disabled');
       cta.removeAttribute('aria-disabled');
+      cta.removeAttribute('aria-label');
       cta.title = t('inspector.saveTitle', { name: s.queue.find(i => i.id === s.activeId)?.name ?? '' });
       text(ctaLabel, t('inspector.saveImage'));
       ctaHint.hidden = true;
       saveBtn.hidden = true;
-      zipBtn.hidden = doneCount < 2;
-      if (!zipBtn.hidden) {
-        zipBtn.title = t('inspector.zipTitle', { count: doneCount });
-        text(zipBtn, t('inspector.zipAllCount', { count: doneCount }));
-      }
+      reupscaleBtn.hidden = false;
+      reupscaleBtn.disabled = !m || downloading || blocked;
+      reupscaleBtn.title = t('inspector.reUpscaleTitle');
+      text(reupscaleBtn, t('inspector.reUpscale'));
       return;
     }
 
     // Otherwise the dock is the run control.
     ctaMode = 'run';
-    zipBtn.hidden = true;
-    const backend = s.caps?.[s.settings.backend];
-    const blocked = backend && !backend.available;
+    reupscaleBtn.hidden = true;
     const resuming = doneCount > 0 && pending.length > 0;
     const action = resuming ? t('inspector.ctaResume') : t('inspector.ctaStart');
     const buttonText = downloading ? (dl.phase === 'verify' ? t('inspector.ctaVerifyingModel') : t('inspector.ctaDownloadingModel'))
