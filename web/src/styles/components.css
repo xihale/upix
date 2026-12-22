@@ -772,6 +772,101 @@ dialog.sheet {
   .sheet-foot { padding-bottom: calc(var(--s3) + env(safe-area-inset-bottom)); }
 }
 
+/* ── Persistent Boot Error Banner (inline below topbar) ────────────────── */
+.boot-banner {
+  background: var(--danger-bg);
+  border-bottom: 1px solid color-mix(in srgb, var(--danger) 20%, var(--rule));
+  border-left: 4px solid var(--danger);
+}
+.boot-banner[hidden] { display: none; }
+.boot-banner-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s4);
+  padding: 10px max(var(--s5), env(safe-area-inset-right)) 10px max(var(--s5), env(safe-area-inset-left));
+}
+.boot-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.boot-banner-icon {
+  flex: none;
+  color: var(--danger);
+}
+.boot-banner-msg {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--ink-secondary);
+  min-width: 0;
+}
+.boot-banner-title {
+  font-weight: 600;
+  color: var(--ink);
+}
+.boot-banner-sep {
+  margin: 0 6px;
+  color: var(--rule-strong);
+}
+.boot-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex: none;
+}
+.boot-banner-link {
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  border-radius: var(--r-xs);
+  padding: 2px 4px;
+  transition: color var(--dur-instant);
+}
+.boot-banner-link:hover {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.boot-banner-link:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+.boot-banner-retry {
+  min-height: 28px;
+  padding: 0 12px;
+  font-size: var(--fs-sm);
+}
+.boot-banner-details {
+  padding: 8px max(var(--s5), env(safe-area-inset-right)) 10px calc(max(var(--s5), env(safe-area-inset-left)) + 26px);
+  border-top: 1px solid color-mix(in srgb, var(--danger) 14%, var(--rule));
+}
+.boot-banner-details[hidden] { display: none; }
+.boot-banner-detail {
+  display: block;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 860px) {
+  .boot-banner-bar {
+    flex-wrap: wrap;
+    gap: var(--s2) var(--s3);
+    padding: 10px max(var(--s3), env(safe-area-inset-right)) 10px max(var(--s3), env(safe-area-inset-left));
+  }
+  .boot-banner-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .boot-banner-details {
+    padding: 8px max(var(--s3), env(safe-area-inset-right)) 10px max(var(--s3), env(safe-area-inset-left));
+  }
+}
+
 /* ── Toasts: inverted ink surface (Geist toast) ────────────────────────── */
 .toasts {
   position: fixed; inset: auto auto var(--s5) 50%; transform: translateX(-50%); z-index: 200;

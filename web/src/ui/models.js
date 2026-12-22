@@ -308,7 +308,7 @@ export function mountModels({ root, store, actions }) {
   }
 
   function render() {
-    const { models } = store.get();
+    const { models, bootError } = store.get();
     const match = m => {
       if (filter === 'rec' && !isCuratedPick(m)) return false;
       if (['anime', 'photo', 'general', 'restore'].includes(filter) && !matchesSceneFilter(m.scene, filter)) return false;
@@ -316,6 +316,7 @@ export function mountModels({ root, store, actions }) {
     };
     const nodes = groupModelsByFamily(models.filter(match));
     empty.hidden = nodes.length > 0;
+    text(empty, bootError && models.length === 0 ? t('models.runtimeUnavailable') : t('models.empty'));
     reconcile(list, nodes, n => n.key, createItem, cache);
   }
 
@@ -349,18 +350,16 @@ export function mountModels({ root, store, actions }) {
     render();
   });
 
-  store.subscribe(['models', 'downloads', 'settings', 'storageUsedBytes'], () => {
+  store.subscribe(['models', 'downloads', 'settings', 'storageUsedBytes', 'bootError'], () => {
     paintStorage();
     render();
   });
-  store.subscribe(['remoteError', 'remoteErrorKind', 'mirrorBaseUrl', 'locale'], ({ remoteError, remoteErrorKind, mirrorBaseUrl }) => {
+  store.subscribe(['remoteError', 'remoteErrorKind', 'mirrorBaseUrl', 'models', 'bootError', 'locale'], ({ remoteError, remoteErrorKind, mirrorBaseUrl, models, bootError }) => {
     sourceSeg.set(resolveWebModelSource(mirrorBaseUrl));
     text(moreSourceText, sourceShortLabel(mirrorBaseUrl));
-    if (remoteError && remoteErrorKind !== 'hf') {
+    if (!bootError && models.length > 0 && remoteError && remoteErrorKind !== 'hf') {
       remoteNote.hidden = false;
-      text(remoteNote, remoteError
-        ? t('models.remoteErrorLocalOnly', { error: remoteError })
-        : t('models.remoteUnavailLocalOnly'));
+      text(remoteNote, t('models.remoteErrorLocalOnly', { error: remoteError }));
     } else {
       remoteNote.hidden = true;
     }
