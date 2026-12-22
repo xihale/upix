@@ -96,8 +96,8 @@
   background: var(--bg-panel);
   border-top: var(--border-hairline);
 }
-.cta-dock .btn-cta { flex: 1; }
-.cta-dock .btn:not(.btn-cta) { flex: none; min-height: 38px; }
+.cta-dock .btn-cta { flex: 1 1 100%; }
+.cta-dock .btn:not(.btn-cta) { flex: 1 1 auto; min-height: 38px; }
 /* Blocker / download status line dropped under the CTA (see inspector.js). */
 .cta-hint {
   flex: 1 1 100%;
