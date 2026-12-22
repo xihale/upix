@@ -88,7 +88,7 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::SettingsSpeedBalanced, "Balanced", "均衡"},
     {Key::SettingsSpeedFast, "Fast", "快速"},
     {Key::SettingsRecursive, "Include Subfolders", "文件夹包含子目录"},
-    {Key::SettingsForce, "Force Re-run (Ignore Marker)", "忽略超分标记强制重跑"},
+    {Key::SettingsForce, "Skip upscaled images", "跳过已超分图片"},
     {Key::SettingsSecAppearance, "Appearance & Behavior", "交互与外观"},
     {Key::SettingsLanguage, "Language", "界面语言"},
     {Key::SettingsLangAuto, "Follow System", "跟随系统"},

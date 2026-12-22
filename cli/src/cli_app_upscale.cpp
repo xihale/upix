@@ -62,9 +62,9 @@ void add_upscale_command(CLI::App& app) {
     cpu_opt->excludes(gpu_opt);
     app.add_flag("--no-daemon", proc_args.no_daemon,
                   "Never use the warm-engine daemon (process inline)");
-    app.add_flag("-f,--force", proc_args.force,
-                  "Re-process inputs that already carry an SR marker "
-                  "(such inputs are skipped by default)");
+    app.add_flag("--reupscale,-f,--force", proc_args.force,
+                  "Re-upscale inputs already processed by Upix "
+                  "(skipped by default; existing output files are always overwritten)");
     app.add_option("--output-quality", proc_args.output_quality,
                     "Output quality 0-100, shared by the lossy encoders (default: 90)")
         ->check(CLI::Range(0, 100));

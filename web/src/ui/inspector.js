@@ -186,6 +186,11 @@ export function mountInspector({ host, store, actions }) {
   });
   const pngLevel = stackField(t('inspector.compressionLevel'), pngSelect.el, null, t('inspector.lossless'));
 
+  const skipUpscaled = switchRow({
+    label: t('inspector.skipUpscaled'), hint: t('inspector.skipUpscaledHint'),
+    checked: !store.get().settings.force, onChange: v => set({ force: !v }),
+  });
+
   // ── 3. Advanced (collapsed by default) ──────────────────────────────────
   const tileSelect = selectControl({
     label: t('inspector.tileSize'),
@@ -212,16 +217,11 @@ export function mountInspector({ host, store, actions }) {
     label: t('inspector.preferFp16'), checked: store.get().settings.preferFp16,
     onChange: v => set({ preferFp16: v }),
   });
-  const force = switchRow({
-    label: t('inspector.forceUpscale'), hint: t('inspector.forceHint'),
-    checked: store.get().settings.force, onChange: v => set({ force: v }),
-  });
   const advSection = accordion(t('inspector.secAdvanced'),
     tileField,
     overlapField,
     threadsField,
-    fp16.el,
-    force.el);
+    fp16.el);
 
   // ── CTA Dock ─────────────────────────────────────────────────────────────
   const ctaLabel = h('span', { class: 'cta-label' });
@@ -256,7 +256,7 @@ export function mountInspector({ host, store, actions }) {
   // download state; selecting an uninstalled model auto-downloads it.
   const modelSec = section(null, modelHeadEnd, modelTrigger, modelBar.el);
   // Keep lossless above quality so toggling it hides quality below without shifting the switch.
-  const outputSec = section(null, null, format.el, sizeField, lossless.el, quality.el, subsampling, pngLevel);
+  const outputSec = section(null, null, format.el, sizeField, lossless.el, quality.el, subsampling, pngLevel, skipUpscaled.el);
   const scroll = h('div', { class: 'inspector-scroll' }, modelSec, outputSec, advSection.el);
   host.append(scroll, dock);
 
@@ -312,7 +312,7 @@ export function mountInspector({ host, store, actions }) {
     threadsSelect.setLabel(t('inspector.cpuThreads'));
     text(threadsField.querySelector('.field-label'), t('inspector.cpuThreads'));
     fp16.setText({ label: t('inspector.preferFp16') });
-    force.setText({ label: t('inspector.forceUpscale'), hint: t('inspector.forceHint') });
+    skipUpscaled.setText({ label: t('inspector.skipUpscaled'), hint: t('inspector.skipUpscaledHint') });
     advSection.setTitle(t('inspector.secAdvanced'));
     text(saveBtn, t('inspector.saveImage'));
     text(reupscaleBtn, t('inspector.reUpscale'));
@@ -379,7 +379,6 @@ export function mountInspector({ host, store, actions }) {
     } else if (showFp16) {
       summaryParts.push(settings.preferFp16 ? 'FP16' : 'FP32');
     }
-    if (settings.force) summaryParts.push(t('inspector.summaryForce'));
     advSection.setSummary(summaryParts.join(' · '));
   });
 
@@ -438,7 +437,7 @@ export function mountInspector({ host, store, actions }) {
     tileSelect.set(String(s.tileSize));
     overlapSeg.set(String(s.tileOverlap));
     fp16.set(s.preferFp16);
-    force.set(s.force);
+    skipUpscaled.set(!s.force);
   });
 
   store.subscribe(['queue', 'models', 'settings', 'caps', 'running', 'downloads', 'activeId', 'locale'], s => {

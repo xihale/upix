@@ -186,8 +186,8 @@ int cmd_process(const args::Process& a) {
                 }
                 if (outcome.skipped) {
                     LOG_INFO("Engine",
-                             "Skipped (already super-resolved by this tool): {}; "
-                             "re-run with --force to process anyway",
+                             "Skipped (already upscaled by Upix): {}; "
+                             "re-run with --reupscale to process anyway",
                              input_path);
                     return 0;
                 }
@@ -278,8 +278,8 @@ int cmd_process(const args::Process& a) {
                                                      input_bytes.size())) {
                 if (upix::sr_marker::matches_model(*marker, target_model)) {
                     LOG_INFO("Engine",
-                             "Skipped (already super-resolved by this tool): {} "
-                             "[model={} scale={}x ts={}]; re-run with --force to process anyway",
+                             "Skipped (already upscaled by Upix): {} "
+                             "[model={} scale={}x ts={}]; re-run with --reupscale to process anyway",
                              input_path, marker->model, marker->scale, marker->ts);
                     return 0;
                 }
