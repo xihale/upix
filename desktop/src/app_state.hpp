@@ -74,6 +74,8 @@ struct ModelFamily {
 
 enum class JobPhase { Idle, Running, Cancelling, Done, Error, Cancelled };
 
+enum class NoticeSeverity { Info, Warning, Error };
+
 struct JobState {
     JobPhase phase = JobPhase::Idle;
     std::string message;
@@ -168,6 +170,7 @@ struct Snapshot {
     DaemonState daemon;
 
     std::string notice;
+    NoticeSeverity notice_severity = NoticeSeverity::Info;
     int notice_seq = 0;
 
     std::uint64_t models_seq = 0;
@@ -251,7 +254,7 @@ public:
     void removeTrustedDevice(const std::string& fingerprint);
     void clearTrustedDevices();
 
-    void setNotice(const std::string& msg);
+    void setNotice(const std::string& msg, NoticeSeverity severity = NoticeSeverity::Info);
     void clearNotice();
     void setPrefsPath(const std::string& path);
 
@@ -270,6 +273,7 @@ private:
     void loadPrefs();
     void savePrefs();
     void scheduleSavePrefs();
+    void assignNotice(std::string msg, NoticeSeverity severity);
     void publishLocked();
     void notifyWakeup();
     std::string resolvePrefsPath() const;

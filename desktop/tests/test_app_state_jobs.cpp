@@ -270,10 +270,17 @@ int main() {
         // 7. Running state blocks queue mutations & transitions Running -> Cancelling
         app.applyFixture("running");
         const size_t runningCount = app.snapshot().inputs.size();
+        const int seqBeforeRunningWarn = app.snapshot().notice_seq;
         app.removeInput("shot_01.png");
         app.clearInputs();
         app.addPaths({(inputDir / "a.png").string()});
-        CHECK(app.snapshot().inputs.size() == runningCount);
+        {
+            auto warnSnap = app.snapshot();
+            CHECK(warnSnap.inputs.size() == runningCount);
+            CHECK(!warnSnap.notice.empty());
+            CHECK(warnSnap.notice_severity == upix::gui::NoticeSeverity::Warning);
+            CHECK(warnSnap.notice_seq == seqBeforeRunningWarn + 1);
+        }
         app.cancelJob();
         CHECK(app.snapshot().job.phase == upix::gui::JobPhase::Cancelling);
 
@@ -391,6 +398,51 @@ int main() {
         CHECK(ms20k < 2000.0);
         if (ms5k >= 1.0) {
             CHECK(ms20k < ms5k * 10.0);
+        }
+
+        // 7d. Notice severity, sequence increments & clearNotice
+        app.setNotice("info msg");
+        {
+            auto ns = app.snapshot();
+            CHECK(ns.notice == "info msg");
+            CHECK(ns.notice_severity == upix::gui::NoticeSeverity::Info);
+        }
+        const int seqAfterInfo = app.snapshot().notice_seq;
+        app.setNotice("warn msg", upix::gui::NoticeSeverity::Warning);
+        {
+            auto ns = app.snapshot();
+            CHECK(ns.notice == "warn msg");
+            CHECK(ns.notice_severity == upix::gui::NoticeSeverity::Warning);
+            CHECK(ns.notice_seq == seqAfterInfo + 1);
+        }
+        app.setNotice("err msg", upix::gui::NoticeSeverity::Error);
+        {
+            auto ns = app.snapshot();
+            CHECK(ns.notice == "err msg");
+            CHECK(ns.notice_severity == upix::gui::NoticeSeverity::Error);
+            CHECK(ns.notice_seq == seqAfterInfo + 2);
+        }
+        app.clearNotice();
+        CHECK(app.snapshot().notice.empty());
+
+        // 7e. Catalog error recovery fixture states
+        app.applyFixture("models-error");
+        {
+            auto ms = app.snapshot();
+            CHECK(ms.installed.empty());
+            CHECK(ms.remote.empty());
+            CHECK(!ms.remote_error.empty());
+            CHECK(!ms.notice.empty());
+            CHECK(ms.notice_severity == upix::gui::NoticeSeverity::Warning);
+        }
+        app.applyFixture("models-error-banner");
+        {
+            auto ms = app.snapshot();
+            CHECK(!ms.installed.empty());
+            CHECK(ms.remote.empty());
+            CHECK(!ms.remote_error.empty());
+            CHECK(!ms.notice.empty());
+            CHECK(ms.notice_severity == upix::gui::NoticeSeverity::Error);
         }
     }
 

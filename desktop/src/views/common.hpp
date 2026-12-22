@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -127,6 +128,15 @@ struct UiViewState {
     TopbarHitRegion topbarTabsRect;
     TopbarHitRegion topbarRightRect;
     bool modalBlockingHitTest = false;
+
+    // Floating notice toast overlay state (managed by main.cpp)
+    int noticeToastSeq = 0;
+    bool noticeToastVisible = false;
+    bool noticeToastHovered = false;
+    bool noticeToastTimerActive = false;
+    bool noticeToastFading = false;
+    double noticeToastElapsedSec = 0.0;
+    std::chrono::steady_clock::time_point noticeToastLastTick{};
 
     ImFont* fontSans = nullptr;
     ImFont* fontSansMedium = nullptr;

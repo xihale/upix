@@ -148,8 +148,8 @@ void AppState::toggleDaemon() {
                 snap_.daemon.pid = pid;
                 snap_.daemon.label = upix::i18n::tr(ready ? upix::i18n::Key::DaemonReady : upix::i18n::Key::DaemonStopped);
                 if (!ok && !err.empty()) {
-                    snap_.notice = upix::i18n::fmt(upix::i18n::Key::DaemonStartFailedFmt, err);
-                    snap_.notice_seq++;
+                    assignNotice(upix::i18n::fmt(upix::i18n::Key::DaemonStartFailedFmt, err),
+                                 NoticeSeverity::Error);
                 }
             });
         });
@@ -197,8 +197,8 @@ void AppState::hostStart() {
                     if (!hostAlive->load(std::memory_order_acquire)) return;
                     snap_.host.running = false;
                     snap_.host.qr_payload.clear();
-                    snap_.notice = upix::i18n::fmt(upix::i18n::Key::HostStartFailedFmt, msg);
-                    snap_.notice_seq++;
+                    assignNotice(upix::i18n::fmt(upix::i18n::Key::HostStartFailedFmt, msg),
+                                 NoticeSeverity::Error);
                     detail::appendHostLog(snap_.host, detail::formatHostLog("ERR", msg));
                     host_worker_.reset();
                 });
@@ -263,8 +263,8 @@ void AppState::hostStart() {
                 if (!hostAlive->load(std::memory_order_acquire)) return;
                 snap_.host.running = false;
                 snap_.host.qr_payload.clear();
-                snap_.notice = upix::i18n::fmt(upix::i18n::Key::HostErrRuntimeFmt, msg);
-                snap_.notice_seq++;
+                assignNotice(upix::i18n::fmt(upix::i18n::Key::HostErrRuntimeFmt, msg),
+                             NoticeSeverity::Error);
                 detail::appendHostLog(snap_.host, detail::formatHostLog("ERR", msg));
                 host_worker_.reset();
             });
@@ -273,8 +273,8 @@ void AppState::hostStart() {
                 if (!hostAlive->load(std::memory_order_acquire)) return;
                 snap_.host.running = false;
                 snap_.host.qr_payload.clear();
-                snap_.notice = upix::i18n::tr(upix::i18n::Key::HostErrStartException);
-                snap_.notice_seq++;
+                assignNotice(upix::i18n::tr(upix::i18n::Key::HostErrStartException),
+                             NoticeSeverity::Error);
                 host_worker_.reset();
             });
         }

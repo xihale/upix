@@ -175,8 +175,7 @@ void AppState::importModels(const std::vector<std::string>& paths) {
                 snap_.models_status = res.error.empty()
                     ? upix::i18n::tr(upix::i18n::Key::ModelsImportFailed)
                     : res.error;
-                snap_.notice = snap_.models_status;
-                snap_.notice_seq++;
+                assignNotice(snap_.models_status, NoticeSeverity::Error);
             }
         });
     });
@@ -215,8 +214,7 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
                 snap_.downloading.clear();
                 snap_.download_pct = -1;
                 snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsNotFoundRemoteFmt, name);
-                snap_.notice = snap_.models_status;
-                snap_.notice_seq++;
+                assignNotice(snap_.models_status, NoticeSeverity::Error);
             });
             return;
         }
@@ -249,8 +247,7 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
                 refreshModels();
             } else {
                 snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadFailedFmt, name);
-                snap_.notice = snap_.models_status;
-                snap_.notice_seq++;
+                assignNotice(snap_.models_status, NoticeSeverity::Error);
             }
         });
     });
