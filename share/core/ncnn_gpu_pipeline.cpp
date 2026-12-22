@@ -36,8 +36,254 @@
 
 namespace upix {
 
-#if NCNN_VULKAN
 namespace detail {
+
+TilePadInfo compute_tile_pad(const TileRegion& region,
+                             int input_width,
+                             int input_height,
+                             int overlap,
+                             int scale_factor,
+                             int model_prepadding) {
+    TilePadInfo info;
+    const int rx = static_cast<int>(region.x);
+    const int ry = static_cast<int>(region.y);
+    const int rw = static_cast<int>(region.width);
+    const int rh = static_cast<int>(region.height);
+    const int pad = std::max(0, overlap);
+    const int align = (scale_factor == 2 || scale_factor == 4) ? 2 : 4;
+
+    info.pad_left = (rx == 0) ? pad : 0;
+    info.pad_top = (ry == 0) ? pad : 0;
+    info.pad_right = (rx + rw >= input_width) ? pad : 0;
+    info.pad_bottom = (ry + rh >= input_height) ? pad : 0;
+
+    int tile_in_w = rw + info.pad_left + info.pad_right;
+    int tile_in_h = rh + info.pad_top + info.pad_bottom;
+
+    if (align > 1) {
+        const int aligned_w = (tile_in_w + align - 1) / align * align;
+        const int aligned_h = (tile_in_h + align - 1) / align * align;
+        info.pad_right += aligned_w - tile_in_w;
+        info.pad_bottom += aligned_h - tile_in_h;
+        tile_in_w = aligned_w;
+        tile_in_h = aligned_h;
+    }
+
+    info.in_w = tile_in_w;
+    info.in_h = tile_in_h;
+    info.tile_x = rx - info.pad_left;
+    info.tile_y = ry - info.pad_top;
+    // Pre-padding models: the net needs a replicate-border margin.
+    // Growing the crop rect into real neighboring pixels provides it
+    // in the interior; the shader clamps (replicates) at the image
+    // border. The 2*prepad the internal crops remove brings the
+    // output back to in_w*scale, so blend math is unaffected.
+    const int prepad = model_prepadding;
+    info.net_in_w = tile_in_w + 2 * prepad;
+    info.net_in_h = tile_in_h + 2 * prepad;
+    info.net_tile_x = info.tile_x - prepad;
+    info.net_tile_y = info.tile_y - prepad;
+    return info;
+}
+
+#if NCNN_VULKAN
+NetIoIndexes resolve_net_io_indexes(const ncnn::Net& net) {
+    NetIoIndexes io;
+    if (!net.input_indexes().empty()) {
+        io.input_idx = net.input_indexes()[0];
+    }
+    if (!net.output_indexes().empty()) {
+        io.output_idx = net.output_indexes()[0];
+    }
+    return io;
+}
+
+auto extract_and_unpack_tile(ncnn::Net& net,
+                             ncnn::VulkanDevice* vkdev,
+                             ncnn::VkCompute& cmd,
+                             ncnn::VkAllocator* blob_vkallocator,
+                             ncnn::VkAllocator* staging_vkallocator,
+                             const ncnn::Option& opt,
+                             const NetIoIndexes& io,
+                             const ncnn::VkMat& in_gpu_chw,
+                             int expected_w,
+                             int expected_h,
+                             int expected_c) -> expected<ncnn::VkMat, EngineError> {
+    ncnn::Extractor ex = net.create_extractor();
+    ex.set_light_mode(true);
+    ex.set_blob_vkallocator(blob_vkallocator);
+    ex.set_workspace_vkallocator(blob_vkallocator);
+    ex.set_staging_vkallocator(staging_vkallocator);
+
+    int ret = 0;
+    if (io.input_idx >= 0) {
+        ret = ex.input(io.input_idx, in_gpu_chw);
+    } else {
+        ret = ex.input("data", in_gpu_chw);
+    }
+    if (ret != 0) {
+        return std::unexpected(EngineError{207, std::format("Failed to set Vulkan input (error {})", ret)});
+    }
+
+    ncnn::VkMat out_gpu;
+    if (io.output_idx >= 0) {
+        ret = ex.extract(io.output_idx, out_gpu, cmd);
+    } else {
+        ret = ex.extract("output", out_gpu, cmd);
+        if (ret != 0) {
+            ret = ex.extract("out", out_gpu, cmd);
+            if (ret != 0) {
+                return std::unexpected(EngineError{208, std::format("Failed to extract Vulkan output (error {})", ret)});
+            }
+        }
+    }
+
+    if (out_gpu.elempack != 1) {
+        ncnn::VkMat out_unpacked;
+        vkdev->convert_packing(out_gpu, out_unpacked, 1, cmd, opt);
+        if (out_unpacked.data == nullptr) {
+            // The packing utility shader can fail (allocation refused,
+            // unsupported pack). Without this check the successfully
+            // extracted blob was overwritten by the empty destination,
+            // and the shape check below then reported a bogus "out of
+            // GPU memory" for a failure that is not OOM.
+            return std::unexpected(EngineError{211, "Vulkan output unpacking failed"});
+        }
+        out_gpu = out_unpacked;
+    }
+
+    if (out_gpu.w != expected_w || out_gpu.h != expected_h || out_gpu.c != expected_c) {
+        if (auto oom = empty_gpu_output_error(out_gpu.w, out_gpu.h, out_gpu.c)) {
+            return std::unexpected(*oom);
+        }
+        return std::unexpected(EngineError{209,
+            std::format("Vulkan output shape mismatch (got {}x{}x{}, want {}x{}x{})",
+                        out_gpu.w, out_gpu.h, out_gpu.c, expected_w, expected_h, expected_c)});
+    }
+
+    return out_gpu;
+}
+
+void record_clear_acc_weight(ncnn::VkCompute& cmd,
+                             const ncnn::Pipeline* clear_pipeline,
+                             const ncnn::VkMat& acc,
+                             int acc_elems,
+                             const ncnn::VkMat& weight,
+                             int weight_elems) {
+    std::vector<ncnn::VkMat> bindings(1);
+    std::vector<ncnn::vk_constant_type> constants(1);
+    ncnn::VkMat dispatcher{};
+    dispatcher.h = 1;
+    dispatcher.c = 1;
+
+    bindings[0] = acc;
+    constants[0].i = acc_elems;
+    dispatcher.w = acc_elems;
+    cmd.record_pipeline(clear_pipeline, bindings, constants, dispatcher);
+
+    bindings[0] = weight;
+    constants[0].i = weight_elems;
+    dispatcher.w = weight_elems;
+    cmd.record_pipeline(clear_pipeline, bindings, constants, dispatcher);
+}
+
+void record_crop_to_chw(ncnn::VkCompute& cmd,
+                        const ncnn::Pipeline* crop_pipeline,
+                        const ncnn::VkMat& in_gpu_full,
+                        const ncnn::VkMat& in_gpu_chw,
+                        int input_width,
+                        int input_height,
+                        int channels,
+                        const TilePadInfo& pad_info,
+                        bool border_replicate) {
+    std::vector<ncnn::VkMat> pre_bindings(2);
+    pre_bindings[0] = in_gpu_full;
+    pre_bindings[1] = in_gpu_chw;
+
+    std::vector<ncnn::vk_constant_type> pre_constants(9);
+    pre_constants[0].i = input_width;
+    pre_constants[1].i = input_height;
+    pre_constants[2].i = channels;
+    pre_constants[3].i = pad_info.net_tile_x;
+    pre_constants[4].i = pad_info.net_tile_y;
+    pre_constants[5].i = pad_info.net_in_w;
+    pre_constants[6].i = pad_info.net_in_h;
+    pre_constants[7].i = static_cast<int>(in_gpu_chw.cstep);
+    pre_constants[8].i = border_replicate ? 1 : 0;
+
+    ncnn::VkMat pre_dispatcher;
+    pre_dispatcher.w = (pad_info.net_in_w + 1) / 2;
+    pre_dispatcher.h = pad_info.net_in_h;
+    pre_dispatcher.c = 1;
+    cmd.record_pipeline(crop_pipeline, pre_bindings, pre_constants, pre_dispatcher);
+}
+
+void record_hwc_to_chw(ncnn::VkCompute& cmd,
+                       const ncnn::Pipeline* hwc_to_chw_pipeline,
+                       const ncnn::VkMat& in_gpu_hwc,
+                       const ncnn::VkMat& in_gpu_chw,
+                       int width,
+                       int height,
+                       int channels) {
+    std::vector<ncnn::VkMat> pre_bindings(2);
+    pre_bindings[0] = in_gpu_hwc;
+    pre_bindings[1] = in_gpu_chw;
+
+    std::vector<ncnn::vk_constant_type> pre_constants(4);
+    pre_constants[0].i = width;
+    pre_constants[1].i = height;
+    pre_constants[2].i = channels;
+    pre_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
+
+    ncnn::VkMat pre_dispatcher;
+    pre_dispatcher.w = (channels * static_cast<int>(in_gpu_chw.cstep) + 1) / 2;
+    pre_dispatcher.h = 1;
+    pre_dispatcher.c = 1;
+    cmd.record_pipeline(hwc_to_chw_pipeline, pre_bindings, pre_constants, pre_dispatcher);
+}
+
+void record_blend_tile(ncnn::VkCompute& cmd,
+                       const ncnn::Pipeline* blend_pipeline,
+                       const ncnn::VkMat& out_gpu,
+                       const ncnn::VkMat& acc,
+                       const ncnn::VkMat& weight,
+                       const BlendTileParams& params) {
+    const int y_start = std::max(0, params.clip_y0 - params.out_y);
+    const int y_end = std::min(params.tile_out_inner_h, params.clip_y1 - params.out_y);
+    const int clipped_h = y_end - y_start;
+    if (clipped_h <= 0) {
+        return;
+    }
+
+    std::vector<ncnn::VkMat> blend_bindings(3);
+    blend_bindings[0] = out_gpu;
+    blend_bindings[1] = acc;
+    blend_bindings[2] = weight;
+
+    std::vector<ncnn::vk_constant_type> blend_constants(16);
+    blend_constants[0].i = params.tile_out_inner_w;
+    blend_constants[1].i = params.tile_out_inner_h;
+    blend_constants[2].i = params.channels;
+    blend_constants[3].i = params.out_width;
+    blend_constants[4].i = params.out_height;
+    blend_constants[5].i = params.out_x;
+    blend_constants[6].i = params.out_y;
+    blend_constants[7].i = params.overlap_scaled;
+    blend_constants[8].i = params.tile_out_full_w;
+    blend_constants[9].i = params.tile_out_full_h;
+    blend_constants[10].i = params.src_offset_x;
+    blend_constants[11].i = params.src_offset_y;
+    blend_constants[12].i = static_cast<int>(out_gpu.cstep);
+    blend_constants[13].i = params.dst_row0;
+    blend_constants[14].i = y_start;
+    blend_constants[15].i = clipped_h;
+
+    ncnn::VkMat blend_dispatcher;
+    blend_dispatcher.w = params.tile_out_inner_w;
+    blend_dispatcher.h = clipped_h;
+    blend_dispatcher.c = 1;
+    cmd.record_pipeline(blend_pipeline, blend_bindings, blend_constants, blend_dispatcher);
+}
 
 // Raw upload, bypassing VkCompute::record_upload entirely. record_upload's
 // delivered element type is device-dependent: discrete GPUs CPU-cast fp32 to
@@ -151,8 +397,8 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
     return EngineError{kErrOutOfMemory, "out of GPU memory allocating " + std::string(what)};
 }
 
-} // namespace detail
 #endif
+} // namespace detail
 
     namespace {
 
@@ -313,21 +559,8 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
             return std::unexpected(*oom);
         }
 
-        std::vector<ncnn::VkMat> pre_bindings(2);
-        pre_bindings[0] = in_gpu_hwc;
-        pre_bindings[1] = in_gpu_chw;
-
-        std::vector<ncnn::vk_constant_type> pre_constants(4);
-        pre_constants[0].i = width;
-        pre_constants[1].i = height;
-        pre_constants[2].i = channels;
-        pre_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
-
-        ncnn::VkMat pre_dispatcher;
-        pre_dispatcher.w = (channels * static_cast<int>(in_gpu_chw.cstep) + 1) / 2;
-        pre_dispatcher.h = 1;
-        pre_dispatcher.c = 1;
-        cmd.record_pipeline(preproc_hwc_to_chw_.get(), pre_bindings, pre_constants, pre_dispatcher);
+        detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(),
+                                  in_gpu_hwc, in_gpu_chw, width, height, channels);
 
         if (cancel_flag) {
             return std::unexpected(EngineError{3, "Processing cancelled"});
