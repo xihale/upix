@@ -32,7 +32,7 @@ function friendlyCreateContextError(err, deviceType = 'gpu') {
 }
 
 function tensorDesc(dims, dataType = 'float32') {
-  return { dataType, shape: dims, dimensions: dims };
+  return { dataType, shape: dims };
 }
 
 function resolveConvPads(inW, inH, kextW, kextH, sw, sh, pl, pr, pt, pb) {
@@ -869,52 +869,41 @@ export class WebNnBackend {
     const outDims = [1, finalOut.c, finalOut.h, finalOut.w];
     const inTensorDims = useHwcIo ? [1, feedH, feedW, channels] : inDims;
     const outTensorDims = useHwcIo ? [1, finalOut.h, finalOut.w, finalOut.c] : outDims;
-    let slots = null;
-    if (typeof context.createTensor === 'function' && typeof context.dispatch === 'function') {
-      const makeOpts = (dims, writable, readable) => {
-        const base = {
-          dataType: 'float32',
-          shape: dims,
-          dimensions: dims,
-          writable,
-          readable,
-        };
-        if (typeof MLTensorUsage !== 'undefined') {
-          base.usage = (writable ? MLTensorUsage.WRITE : 0) | (readable ? MLTensorUsage.READ : 0);
-        }
-        return base;
-      };
-      const allocSlot = async () => {
-        const slot = { inTensor: null, outTensor: null };
-        try {
-          slot.inTensor = await context.createTensor(makeOpts(inTensorDims, true, false));
-          slot.outTensor = await context.createTensor(makeOpts(outTensorDims, false, true));
-          return slot;
-        } catch (err) {
-          destroyMlTensor(slot.inTensor);
-          destroyMlTensor(slot.outTensor);
-          throw err;
-        }
-      };
+    if (typeof context.createTensor !== 'function' || typeof context.dispatch !== 'function') {
+      throw new Error(t('runtime.webnnDispatchUnsupported'));
+    }
+    const makeOpts = (dims, writable, readable) => ({
+      dataType: 'float32',
+      shape: dims,
+      writable,
+      readable,
+    });
+    const allocSlot = async () => {
+      const slot = { inTensor: null, outTensor: null };
       try {
-        // Ping-pong pair: tile i+1 is written + dispatched on slot (i+1)&1
-        // while tile i still executes on slot i&1, so runTiles can overlap
-        // Chromium GPU IPC + kernel execution with the next tile's prep.
-        slots = [];
-        slots.push(await allocSlot());
-        slots.push(await allocSlot());
-      } catch {
-        for (const slot of slots || []) {
-          destroyMlTensor(slot.inTensor);
-          destroyMlTensor(slot.outTensor);
-        }
-        try {
-          // Degrade to a single serialized slot pair before giving up.
-          slots = [await allocSlot()];
-        } catch {
-          slots = null; // no persistent MLTensors -> legacy context.compute path
-        }
+        slot.inTensor = await context.createTensor(makeOpts(inTensorDims, true, false));
+        slot.outTensor = await context.createTensor(makeOpts(outTensorDims, false, true));
+        return slot;
+      } catch (err) {
+        destroyMlTensor(slot.inTensor);
+        destroyMlTensor(slot.outTensor);
+        throw err;
       }
+    };
+    let slots = [];
+    try {
+      // Ping-pong pair: tile i+1 is written + dispatched on slot (i+1)&1
+      // while tile i still executes on slot i&1, so runTiles can overlap
+      // Chromium GPU IPC + kernel execution with the next tile's prep.
+      slots.push(await allocSlot());
+      slots.push(await allocSlot());
+    } catch {
+      for (const slot of slots) {
+        destroyMlTensor(slot.inTensor);
+        destroyMlTensor(slot.outTensor);
+      }
+      // Degrade to a single serialized slot pair before giving up.
+      slots = [await allocSlot()];
     }
 
     const compiled = {
@@ -926,8 +915,8 @@ export class WebNnBackend {
       outTensorDims,
       slots,
       // Slot-0 aliases kept for external cache eviction (`bench-webnn.mjs`).
-      inTensor: slots ? slots[0].inTensor : null,
-      outTensor: slots ? slots[0].outTensor : null,
+      inTensor: slots[0].inTensor,
+      outTensor: slots[0].outTensor,
       inChwBuf: useHwcIo ? null : new Float32Array(channels * feedH * feedW),
       inHwcBuf: useHwcIo ? new Float32Array(channels * feedH * feedW) : null,
       outHwcBuffers: [null, null],
@@ -948,18 +937,6 @@ export class WebNnBackend {
       context.dispatch(compiled.graph, { input: slot.inTensor }, { output: slot.outTensor });
       const outBuffer = await context.readTensor(slot.outTensor);
       return new Float32Array(outBuffer);
-    }
-
-    // Legacy `context.compute` fallback
-    if (typeof context.compute === 'function') {
-      const outLen = compiled.outTensorDims.reduce((a, b) => a * b, 1);
-      const outArr = new Float32Array(outLen);
-      const res = await context.compute(
-        compiled.graph,
-        { input: inputData },
-        { output: outArr },
-      );
-      return res.outputs?.output || outArr;
     }
 
     throw new Error(t('runtime.webnnDispatchUnsupported'));

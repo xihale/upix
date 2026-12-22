@@ -14,7 +14,6 @@ export default [
         GPUShaderStage: 'readonly',
         GPUMapMode: 'readonly',
         MLGraphBuilder: 'readonly',
-        MLTensorUsage: 'readonly',
       },
     },
   },
