@@ -1,5 +1,6 @@
 package io.upix.ui.screens
 
+import android.content.ClipData
 import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
@@ -31,14 +32,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import io.upix.R
 import io.upix.data.model.LogEntry
@@ -46,6 +48,7 @@ import io.upix.data.model.LogLevel
 import io.upix.ui.components.LogViewer
 import io.upix.ui.theme.LocalScreenMargin
 import io.upix.ui.theme.Spacing
+import kotlinx.coroutines.launch
 
 /**
  * 日志屏：单列三段式——搜索框、筛选/工具行、日志面板。
@@ -66,8 +69,9 @@ fun LogsScreen(
     // 清空日志不可恢复：先弹确认框再执行。
     var showClearConfirm by remember { mutableStateOf(false) }
     val minLevel = selectedLevel
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     // logs 本身按 id 升序：过滤后 asReversed 得到最新在前，免去整表排序。
     val filteredLogs = remember(logs, minLevel, query) {
@@ -155,8 +159,12 @@ fun LogsScreen(
                     val text = filteredLogs.joinToString(separator = "\n") { entry ->
                         "${entry.level} [${entry.tag}] ${entry.message}"
                     }
-                    clipboard.setText(AnnotatedString(text))
-                    Toast.makeText(context, copiedCountMessage, Toast.LENGTH_SHORT).show()
+                    scope.launch {
+                        clipboard.setClipEntry(
+                            ClipData.newPlainText("logs", text).toClipEntry()
+                        )
+                        Toast.makeText(context, copiedCountMessage, Toast.LENGTH_SHORT).show()
+                    }
                 },
                 enabled = filteredLogs.isNotEmpty(),
                 colors = IconButtonDefaults.iconButtonColors(
