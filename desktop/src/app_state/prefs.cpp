@@ -23,6 +23,11 @@ struct JsonMeta<upix::gui::detail::PrefsData> {
         JsonField{"avif_speed", &P::avif_speed},
         JsonField{"webp_lossless", &P::webp_lossless},
         JsonField{"png_level", &P::png_level},
+        JsonField{"output_size_mode", &P::output_size_mode},
+        JsonField{"output_scale", &P::output_scale},
+        JsonField{"output_width", &P::output_width},
+        JsonField{"output_height", &P::output_height},
+        JsonField{"lock_aspect", &P::lock_aspect},
         JsonField{"custom_out_dir", &P::custom_out_dir},
         JsonField{"overwrite_original", &P::overwrite_original},
         JsonField{"backup_original", &P::backup_original},
@@ -87,6 +92,15 @@ void AppState::loadPrefs() {
     snap_.avif_speed = std::clamp(data.avif_speed, 0, 10);
     snap_.webp_lossless = data.webp_lossless;
     snap_.png_level = std::clamp(data.png_level, 0, 9);
+    snap_.output_size_mode = (data.output_size_mode == "scale" || data.output_size_mode == "custom")
+        ? data.output_size_mode
+        : std::string("native");
+    snap_.output_scale = (data.output_scale > 0.0 && data.output_scale <= upix::kOutputScaleMax)
+        ? data.output_scale
+        : 2.0;
+    snap_.output_width = std::clamp(data.output_width, 0, upix::kOutputDimMax);
+    snap_.output_height = std::clamp(data.output_height, 0, upix::kOutputDimMax);
+    snap_.lock_aspect = data.lock_aspect;
     snap_.custom_out_dir = data.custom_out_dir;
     snap_.backup_original = data.backup_original;
     snap_.recursive = data.recursive;
@@ -115,6 +129,11 @@ void AppState::scheduleSavePrefs() {
     data->avif_speed = snap_.avif_speed;
     data->webp_lossless = snap_.webp_lossless;
     data->png_level = snap_.png_level;
+    data->output_size_mode = snap_.output_size_mode;
+    data->output_scale = snap_.output_scale;
+    data->output_width = snap_.output_width;
+    data->output_height = snap_.output_height;
+    data->lock_aspect = snap_.lock_aspect;
     data->custom_out_dir = snap_.custom_out_dir;
     data->overwrite_original = snap_.overwrite_original;
     data->backup_original = snap_.backup_original;
@@ -219,6 +238,47 @@ void AppState::setChroma(int c) {
 void AppState::setAvifSpeed(int s) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.avif_speed = std::clamp(s, 0, 10);
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setOutputSizeMode(const std::string& mode) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
+    snap_.output_size_mode = (mode == "scale" || mode == "custom") ? mode : std::string("native");
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setOutputScale(double scale) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
+    if (scale > 0.0) {
+        snap_.output_scale = std::clamp(scale, 0.01, upix::kOutputScaleMax);
+    }
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setOutputWidth(int width) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
+    snap_.output_width = std::clamp(width, 0, upix::kOutputDimMax);
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setOutputHeight(int height) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
+    snap_.output_height = std::clamp(height, 0, upix::kOutputDimMax);
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setLockAspect(bool lock) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.lock_aspect = lock;
     scheduleSavePrefs();
     publishLocked();
 }

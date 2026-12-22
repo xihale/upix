@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -119,7 +120,8 @@ int cmd_process(const args::Process& a) {
     // daemon reads the file, checks the SR marker (`force`), runs inference,
     // and writes the output itself, keeping the CLI's memory near zero.
     const bool daemon_supports_config =
-        !config.auto_tile_size && config.batch_size == upix::kDefaultBatchSize &&
+        !config.auto_tile_size && !config.has_custom_output_size() &&
+        config.batch_size == upix::kDefaultBatchSize &&
         (!effective.recommend_tile_size ||
          (config.min_tile_size == upix::kDefaultMinTileSize &&
           config.max_tile_size == upix::kDefaultMaxTileSize));
@@ -402,6 +404,14 @@ int cmd_process(const args::Process& a) {
     tile_config.overlap = config.tile_overlap;
     tile_config.batch_size = config.batch_size;
 
+    const auto resolved_res = upix::resolve_output_dimensions(
+        image.width(), image.height(), scale, config);
+    if (!resolved_res.has_value()) {
+        LOG_ERROR("Engine", "Invalid output dimensions: {}", resolved_res.error());
+        return 1;
+    }
+    const upix::ResolvedOutputSize resolved_size = resolved_res.value();
+
     // 64-bit math, then range-check BEFORE the narrowing cast (same rule as the
     // batch path): an overflowed int would size the output Image from a bogus
     // value instead of failing loudly.
@@ -421,8 +431,12 @@ int cmd_process(const args::Process& a) {
                   image.width(), image.height(), scale);
         return 1;
     }
-    const int out_width = static_cast<int>(out_w64);
-    const int out_height = static_cast<int>(out_h64);
+    const int native_width = static_cast<int>(out_w64);
+    const int native_height = static_cast<int>(out_h64);
+    const int out_width = resolved_size.width;
+    const int out_height = resolved_size.height;
+    const int effective_marker_scale = std::max(
+        1, static_cast<int>(std::lround(resolved_size.effective_scale)));
 
     // Output path + SR marker are needed before processing now: streaming
     // formats embed the marker while the bands arrive.
@@ -434,26 +448,25 @@ int cmd_process(const args::Process& a) {
         std::filesystem::create_directories(final_output_path.parent_path(), mk_ec);
     }
     const auto sr_xmp = upix::sr_marker::build_xmp(
-        model_name_resolved, scale, static_cast<int64_t>(std::time(nullptr)));
+        model_name_resolved, effective_marker_scale,
+        static_cast<int64_t>(std::time(nullptr)));
 
-    // Line-encodable formats (PNG/JPEG) stream: finalized bands go straight
-    // from the tile pipeline into the encoder, so no whole-frame output
-    // buffer is allocated. RGBA inputs fed to an RGB model stream too — the
-    // host bicubic alpha is merged into each band in flush order. WebP/AVIF/
-    // unknown formats keep the whole-frame path, as does a format the encoder
-    // declines (JPEG has no 4-channel row encoder, so an RGBA JPEG lands
-    // there).
-    // Opened fresh on every retry attempt (the previous attempt's staged
-    // file is removed by the encoder destructor, so a retry publishes only
-    // its own complete encode).
+    // Line-encodable formats (PNG/JPEG) stream when output stays at native
+    // model scale: finalized bands go straight from the tile pipeline into the
+    // encoder, so no whole-frame output buffer is allocated. When post-upscale
+    // resizing is active, inference writes to a whole-frame buffer so the
+    // resampler can produce the exact target dimensions before encoding.
     auto open_stream_encoder = [&]() -> std::unique_ptr<upix::StreamingImageEncoder> {
+        if (resolved_size.needs_resize) {
+            return nullptr;
+        }
         const std::string out_format =
             infer_format_from_extension(final_output_path.string());
         if (out_format != "png" && out_format != "jpg" && out_format != "jpeg") {
             return nullptr;
         }
         return upix::StreamingImageEncoder::open(
-            final_output_path, out_format, out_width, out_height,
+            final_output_path, out_format, native_width, native_height,
             image.channels(), config.output_quality, sr_xmp, config.encoder);
     };
 
@@ -485,7 +498,7 @@ int cmd_process(const args::Process& a) {
         const bool streaming = stream_encoder != nullptr;
         upix::Image output_image;
         if (!streaming) {
-            output_image = upix::Image(out_width, out_height, image.channels());
+            output_image = upix::Image(native_width, native_height, image.channels());
         }
         upix::RowBandSink row_band_sink;
         if (streaming) {
@@ -527,6 +540,20 @@ int cmd_process(const args::Process& a) {
                     return 1;
                 }
             } else {
+                if (resolved_size.needs_resize) {
+                    LOG_INFO("Engine", "Resizing output from {}x{} to {}x{} ({})",
+                             native_width, native_height, out_width, out_height,
+                             config.resize_filter.empty() ? "lanczos" : config.resize_filter);
+                    auto resized = upix::resize_image(
+                        output_image, out_width, out_height,
+                        upix::parse_resize_filter(config.resize_filter));
+                    if (!resized.has_value()) {
+                        LOG_ERROR("Engine", "Post-upscale resize failed: {}",
+                                  resized.error().message);
+                        return 1;
+                    }
+                    output_image = std::move(resized.value());
+                }
                 auto save_result = output_image.save(final_output_path, config.output_quality, sr_xmp, config.encoder);
                 if (!save_result.has_value()) {
                     LOG_ERROR("Engine", "Failed to save output {}: {}",

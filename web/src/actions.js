@@ -256,6 +256,12 @@ export function createActions({ runtime, store, toast }) {
       force: s.force || item.force,
       signal,
     };
+    if (s.outputSizeMode === 'scale' && s.outputScale > 0) {
+      options.outputScale = Number(s.outputScale);
+    } else if (s.outputSizeMode === 'custom') {
+      if (s.outputWidth > 0) options.outputWidth = Math.floor(Number(s.outputWidth));
+      if (s.outputHeight > 0) options.outputHeight = Math.floor(Number(s.outputHeight));
+    }
     if (s.tileSize !== 'auto') options.tileSize = Number(s.tileSize);
     if (s.wasmThreads !== 'auto') options.wasmThreads = Number(s.wasmThreads);
     return options;

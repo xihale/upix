@@ -8,6 +8,7 @@
 #include "cli_app.hpp"  // cmd_process
 #include "cli_app_internal.hpp"
 #include "common.hpp"  // default_models_dir
+#include "core/config.hpp"
 
 // ── upscale (implicit root verb) ─────────────────────────────────────────
 // Bare `upix img.png [out.png]` is the upscale path; a first token
@@ -70,6 +71,21 @@ void add_upscale_command(CLI::App& app) {
     app.add_option("--output-format", proc_args.output_format,
                     "Output format (default: auto from extension)")
         ->check(CLI::IsMember({"png", "jpg", "jpeg", "webp", "avif"}));
+    auto* scale_opt =
+        app.add_option("--scale", proc_args.output_scale,
+                        "Custom output scale factor relative to input (0.01-16, default: native model scale)")
+            ->check(CLI::Range(0.01, upix::kOutputScaleMax));
+    auto* width_opt =
+        app.add_option("--width", proc_args.output_width,
+                        "Target output width in pixels (1-16384; preserves aspect ratio if --height is omitted)")
+            ->check(CLI::Range(1, upix::kOutputDimMax));
+    auto* height_opt =
+        app.add_option("--height", proc_args.output_height,
+                        "Target output height in pixels (1-16384; preserves aspect ratio if --width is omitted)")
+            ->check(CLI::Range(1, upix::kOutputDimMax));
+    scale_opt->excludes(width_opt, height_opt);
+    width_opt->excludes(scale_opt);
+    height_opt->excludes(scale_opt);
 
     // ── per-format encoder knobs ────────────────────────────────────────────
     // Sentinel defaults (-1 / 0 = auto) would print misleadingly via
@@ -108,7 +124,8 @@ void add_upscale_command(CLI::App& app) {
             ->check(CLI::Range(0, 64));
     app.add_option("--config", proc_args.config_file, "Config file path");
     app.callback([input_opt, tile_size_opt, tile_overlap_opt, batch_size_opt,
-                   auto_tile_opt, min_tile_opt, max_tile_opt, jobs_opt, png_level_opt,
+                   auto_tile_opt, min_tile_opt, max_tile_opt, jobs_opt,
+                   scale_opt, width_opt, height_opt, png_level_opt,
                    jpeg_subsampling_opt, webp_method_opt, webp_lossless_opt,
                    avif_speed_opt, avif_subsampling_opt, avif_threads_opt] {
         proc_args.tile_size_explicit = tile_size_opt->count() > 0;
@@ -118,6 +135,9 @@ void add_upscale_command(CLI::App& app) {
         proc_args.min_tile_explicit = min_tile_opt->count() > 0;
         proc_args.max_tile_explicit = max_tile_opt->count() > 0;
         proc_args.jobs_explicit = jobs_opt->count() > 0;
+        proc_args.output_scale_explicit = scale_opt->count() > 0;
+        proc_args.output_width_explicit = width_opt->count() > 0;
+        proc_args.output_height_explicit = height_opt->count() > 0;
         proc_args.png_level_explicit = png_level_opt->count() > 0;
         proc_args.jpeg_subsampling_explicit = jpeg_subsampling_opt->count() > 0;
         proc_args.webp_method_explicit = webp_method_opt->count() > 0;

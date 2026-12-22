@@ -85,6 +85,15 @@ auto resolve_processing_config(const args::Process& a) -> EffectiveProcessingCon
     if (!a.output_format.empty()) {
         config.output_format = upix::normalize_output_format(a.output_format);
     }
+    if (a.output_scale_explicit) {
+        config.output_scale = a.output_scale;
+        config.output_width = 0;
+        config.output_height = 0;
+    } else if (a.output_width_explicit || a.output_height_explicit) {
+        config.output_scale = 0.0;
+        if (a.output_width_explicit) config.output_width = a.output_width;
+        if (a.output_height_explicit) config.output_height = a.output_height;
+    }
     if (a.png_level_explicit) config.encoder.png_level = a.png_level;
     if (a.jpeg_subsampling_explicit) config.encoder.jpeg_subsampling = a.jpeg_subsampling;
     if (a.webp_method_explicit) config.encoder.webp_method = a.webp_method;

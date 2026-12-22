@@ -38,6 +38,12 @@ struct Process {
     // capture_default_str and help text spells the default out.
     int output_quality = -1;
     std::string output_format;      // empty = auto from extension
+    double output_scale = 0.0;      // 0 = native model scale
+    bool output_scale_explicit = false;
+    int output_width = 0;           // 0 = auto
+    bool output_width_explicit = false;
+    int output_height = 0;          // 0 = auto
+    bool output_height_explicit = false;
     // Per-format encoder knobs (see upix::EncoderOptions). Same override
     // semantics as output_quality: *_explicit is set by cli_app.cpp when the
     // flag was given, and only explicit flags override the config file.

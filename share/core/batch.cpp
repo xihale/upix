@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <ctime>
 #include <exception>
@@ -155,6 +156,16 @@ auto BatchRunner::infer_prepared_task(
     // (TileConfig/Image/ServeResponse) carries — not a memory policy,
     // so previously-working large inputs keep working.
     const int scale_factor = eng.get_scale_factor();
+    const auto resolved_res = resolve_output_dimensions(
+        prepared.width, prepared.height, scale_factor, config);
+    if (!resolved_res.has_value()) {
+        LOG_ERROR("Task", "Invalid output dimensions for {}: {}",
+                  prepared.in_path, resolved_res.error());
+        if (callbacks.on_error) callbacks.on_error(prepared.in_path, resolved_res.error());
+        return std::nullopt;
+    }
+    const ResolvedOutputSize resolved_size = resolved_res.value();
+
     const int64_t out_w64 = static_cast<int64_t>(prepared.width) * scale_factor;
     const int64_t out_h64 = static_cast<int64_t>(prepared.height) * scale_factor;
     const uint64_t bytes_per_pixel = static_cast<uint64_t>(
@@ -172,21 +183,21 @@ auto BatchRunner::infer_prepared_task(
         if (callbacks.on_error) callbacks.on_error(prepared.in_path, "upscaled output dimensions out of range");
         return std::nullopt;
     }
-    const int out_width = static_cast<int>(out_w64);
-    const int out_height = static_cast<int>(out_h64);
+    const int native_width = static_cast<int>(out_w64);
+    const int native_height = static_cast<int>(out_h64);
+    const int effective_marker_scale = std::max(
+        1, static_cast<int>(std::lround(resolved_size.effective_scale)));
 
-    // Line-encodable formats (PNG/JPEG) stream: the final output path is
-    // resolved and the backup taken BEFORE inference, the StreamingImageEncoder
-    // opens on it, and finalized bands go straight from the tile pipeline into
-    // the encoder — no whole-frame output buffer is allocated. RGBA inputs fed
-    // to an RGB model stream too: the host bicubic alpha is merged into each
-    // band in flush order. WebP/AVIF/unknown formats keep the whole-frame path,
-    // as does an encoder that fails to open (JPEG has no 4-channel row
-    // encoder, so an RGBA JPEG lands here) — the whole-frame save then reports
-    // the same restriction.
+    // Line-encodable formats (PNG/JPEG) stream when output stays at native
+    // model scale: the final output path is resolved and the backup taken
+    // BEFORE inference, the StreamingImageEncoder opens on it, and finalized
+    // bands go straight from the tile pipeline into the encoder — no
+    // whole-frame output buffer is allocated. When post-upscale resizing is
+    // active, inference writes to a whole-frame buffer so the resampler can
+    // produce the exact target dimensions before encoding.
     std::unique_ptr<StreamingImageEncoder> stream_encoder;
     std::filesystem::path stream_final_path;
-    {
+    if (!resolved_size.needs_resize) {
         const std::filesystem::path out_path_obj(prepared.out_path);
         const std::filesystem::path final_out_path = overwrite_original
             ? fs::path(prepared.in_path)
@@ -219,10 +230,10 @@ auto BatchRunner::infer_prepared_task(
             // SR marker embeds while the bands arrive (same as the single-image
             // path); the whole-frame path rebuilds it at save time.
             const auto sr_xmp = sr_marker::build_xmp(
-                model_name_used, eng.get_scale_factor(),
+                model_name_used, effective_marker_scale,
                 static_cast<int64_t>(std::time(nullptr)));
             stream_encoder = StreamingImageEncoder::open(
-                final_out_path, out_format, out_width, out_height,
+                final_out_path, out_format, native_width, native_height,
                 prepared.channels, config.output_quality, sr_xmp, config.encoder);
             if (stream_encoder) {
                 stream_final_path = final_out_path;
@@ -232,7 +243,7 @@ auto BatchRunner::infer_prepared_task(
 
     Image output_image;
     if (!stream_encoder) {
-        output_image = Image(out_width, out_height, prepared.channels);
+        output_image = Image(native_width, native_height, prepared.channels);
     }
 
     TileProcessor processor;
@@ -285,14 +296,30 @@ auto BatchRunner::infer_prepared_task(
         return std::nullopt;
     }
 
+    if (resolved_size.needs_resize) {
+        LOG_INFO("Task", "Resizing output from {}x{} to {}x{} ({})",
+                 native_width, native_height,
+                 resolved_size.width, resolved_size.height,
+                 config.resize_filter.empty() ? "lanczos" : config.resize_filter);
+        auto resized = resize_image(
+            output_image, resolved_size.width, resolved_size.height,
+            parse_resize_filter(config.resize_filter));
+        if (!resized.has_value()) {
+            LOG_ERROR("Task", "Post-upscale resize failed: {}", resized.error().message);
+            if (callbacks.on_error) callbacks.on_error(prepared.in_path, resized.error().message);
+            return std::nullopt;
+        }
+        output_image = std::move(resized.value());
+    }
+
     ProcessedTask processed;
     processed.in_path = prepared.in_path;
     processed.out_path = prepared.out_path;
     processed.task_index = prepared.task_index;
-    processed.out_width = out_width;
-    processed.out_height = out_height;
+    processed.out_width = resolved_size.width;
+    processed.out_height = resolved_size.height;
     processed.channels = prepared.channels;
-    processed.scale = eng.get_scale_factor();
+    processed.scale = effective_marker_scale;
     if (stream_encoder) {
         processed.pixel_bytes = 0;  // no whole-frame buffer held (queue byte caps)
         processed.final_out_path = stream_final_path.string();

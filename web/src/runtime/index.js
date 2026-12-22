@@ -14,6 +14,7 @@ import { WasmCpuBackend, MAX_WASM_WORKERS, defaultThreadCount, systemThreadMax }
 import { WebGpuBackend } from './backends/webgpu.js';
 import { WebNnBackend } from './backends/webnn.js';
 import { decodeInputImage, encodeOutputImage, formatOutputFilename } from './image-io.js';
+import { resizeImageU8, resolveOutputDimensions } from './resize.js';
 import { isFollowOutputFormat, normalizeOutputFormat } from '../ui/format.js';
 import { createZipBlob } from './zip-utils.js';
 import { getSyntheticBenchmarkModel, SYNTH_BENCHMARK_MODEL_NAME } from './synth-model.js';
@@ -339,6 +340,10 @@ export class UpixRuntime {
       jpegSubsampling: rawJpegSubsampling = 420,
       pngLevel: rawPngLevel = 'auto',
       webpLossless = false,
+      outputScale = 0,
+      outputWidth = 0,
+      outputHeight = 0,
+      resizeFilter = 'lanczos3',
       force = false,
       signal,
       onProgress,
@@ -442,6 +447,18 @@ export class UpixRuntime {
 
     const outW = inW * scale;
     const outH = inH * scale;
+    const resolvedSize = resolveOutputDimensions({
+      inW,
+      inH,
+      nativeScale: scale,
+      outputScale,
+      outputWidth,
+      outputHeight,
+    });
+    const targetW = resolvedSize.width;
+    const targetH = resolvedSize.height;
+    const effectiveScale = resolvedSize.effectiveScale;
+    const effectiveMarkerScale = Math.max(1, Math.round(effectiveScale));
     const resolvedFormat = isFollowOutputFormat(outputFormat)
       ? normalizeOutputFormat(inputFormat)
       : normalizeOutputFormat(outputFormat);
@@ -597,6 +614,17 @@ export class UpixRuntime {
 
           finalPixelsU8 = blendSession.finalizeToU8(alphaScaled);
           blendSession.dispose();
+          if (resolvedSize.needsResize) {
+            finalPixelsU8 = resizeImageU8(
+              finalPixelsU8,
+              outW,
+              outH,
+              targetW,
+              targetH,
+              outChannels,
+              resizeFilter,
+            );
+          }
           break;
         } catch (err) {
           blendSession.dispose();
@@ -641,12 +669,12 @@ export class UpixRuntime {
       tileSizeUsed: currentTileSize,
     });
 
-    const xmp = this.wasm.buildSrXmp(modelPayload.name, scale);
+    const xmp = this.wasm.buildSrXmp(modelPayload.name, effectiveMarkerScale);
     const encoded = await encodeOutputImage(
       this.wasm,
       finalPixelsU8,
-      outW,
-      outH,
+      targetW,
+      targetH,
       outChannels,
       { outputFormat: resolvedFormat, quality, jpegSubsampling, pngLevel, webpLossless },
       xmp,
@@ -655,7 +683,7 @@ export class UpixRuntime {
     const filename = formatOutputFilename(
       fileOrBlob.name || 'image',
       modelPayload.name,
-      scale,
+      effectiveMarkerScale,
       encoded.ext,
     );
     const elapsedMs = performance.now() - tStart;
@@ -679,9 +707,9 @@ export class UpixRuntime {
       filename,
       inputWidth: inW,
       inputHeight: inH,
-      outputWidth: outW,
-      outputHeight: outH,
-      scale,
+      outputWidth: targetW,
+      outputHeight: targetH,
+      scale: effectiveScale,
       backendUsed,
       deviceName,
       elapsedMs,

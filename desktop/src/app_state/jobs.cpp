@@ -123,6 +123,12 @@ void AppState::startJob(bool forceOverride) {
         req.config.encoder.avif_speed = runSnap.avif_speed;
         req.config.encoder.webp_lossless = runSnap.webp_lossless;
         req.config.encoder.png_level = runSnap.png_level;
+        if (runSnap.output_size_mode == "scale" && runSnap.output_scale > 0.0) {
+            req.config.output_scale = runSnap.output_scale;
+        } else if (runSnap.output_size_mode == "custom") {
+            req.config.output_width = std::clamp(runSnap.output_width, 0, upix::kOutputDimMax);
+            req.config.output_height = std::clamp(runSnap.output_height, 0, upix::kOutputDimMax);
+        }
 
         std::unordered_set<std::string> reservedOutputs;
         std::unordered_map<std::string, size_t> pathToInputIdx;

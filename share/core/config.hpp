@@ -26,10 +26,20 @@ inline constexpr int kTileSizeMin = 16;
 inline constexpr int kTileSizeMax = 2048;
 inline constexpr int kBatchSizeMin = 1;
 inline constexpr int kBatchSizeMax = 64;
+inline constexpr double kOutputScaleMax = 16.0;
+inline constexpr int kOutputDimMax = 16384;
 
 // Supported normalized output formats.
 inline constexpr std::array<std::string_view, 5> kSupportedOutputFormats{
     "png", "jpg", "jpeg", "webp", "avif"};
+
+// Resolved post-upscale target dimensions for a single image.
+struct ResolvedOutputSize {
+    int width = 0;
+    int height = 0;
+    double effective_scale = 1.0;
+    bool needs_resize = false;
+};
 
 // 处理配置
 struct ProcessingConfig {
@@ -54,6 +64,16 @@ struct ProcessingConfig {
     std::string output_format;
     EncoderOptions encoder;
 
+    // 输出尺寸设置（0 = 使用模型原生倍率，不执行后处理缩放）
+    double output_scale = 0.0;
+    int output_width = 0;
+    int output_height = 0;
+    std::string resize_filter = "lanczos";
+
+    constexpr auto has_custom_output_size() const noexcept -> bool {
+        return output_scale > 0.0 || output_width > 0 || output_height > 0;
+    }
+
     // 从 JSON 文件加载
     static auto load(const std::filesystem::path& path)
         -> expected<ProcessingConfig, std::string>;
@@ -61,6 +81,16 @@ struct ProcessingConfig {
     // 验证配置
     auto validate() const -> std::vector<std::string>;
 };
+
+// Resolve target output dimensions from input size, native model scale, and
+// ProcessingConfig sizing fields. When resolved dimensions match the native
+// model output, `needs_resize` is false so streaming encoders stay active.
+auto resolve_output_dimensions(
+    int input_width,
+    int input_height,
+    int native_scale,
+    const ProcessingConfig& config
+) -> expected<ResolvedOutputSize, std::string>;
 
 // Output format helpers shared by CLI / Android.
 auto normalize_output_format(std::string_view format) -> std::string;

@@ -125,6 +125,23 @@ auto fit_within(int width, int height, int max_dim) -> std::pair<int, int>;
 // degenerate one) leaves it untouched.
 auto downscale_image(Image& image, int max_dim) -> bool;
 
+enum class ResizeFilter {
+    Lanczos3,
+    Bicubic,
+};
+
+// Parse a resize filter name ("lanczos", "lanczos3", "bicubic"); defaults to
+// ResizeFilter::Lanczos3 for empty or unrecognized values.
+auto parse_resize_filter(std::string_view name) -> ResizeFilter;
+
+// Separable high-quality resampler (Lanczos-3 or Catmull-Rom bicubic)
+// supporting 1 to 4 channels and arbitrary target dimensions. Uses anti-aliased
+// kernel support scaling when downscaling and premultiplied alpha for 2- and
+// 4-channel images to prevent fringe halos along transparent edges.
+auto resize_image(const Image& source, int dst_width, int dst_height,
+                  ResizeFilter filter = ResizeFilter::Lanczos3)
+    -> expected<Image, ImageError>;
+
 // Channel-planar conversion: gray(±alpha) ↔ RGB(±alpha), alpha composited
 // onto black only when actually dropping it. Returns nullopt for unsupported
 // channel counts (outside 1..4 on either side).
