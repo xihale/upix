@@ -40,7 +40,6 @@ struct Rect {
     constexpr ImVec2 center() const { return ImVec2(x + w * 0.5f, y + h * 0.5f); }
     constexpr float right() const { return x + w; }
     constexpr float bottom() const { return y + h; }
-    constexpr float midX() const { return x + w * 0.5f; }
     constexpr float midY() const { return y + h * 0.5f; }
     constexpr ImVec4 vec4() const { return ImVec4(x, y, x + w, y + h); }
     constexpr bool empty() const { return w <= 0.0f || h <= 0.0f; }

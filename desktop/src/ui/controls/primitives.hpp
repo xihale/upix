@@ -21,19 +21,6 @@
 
 namespace upix::ui {
 
-inline void drawBox(ImDrawList* dl, ImVec2 p0, ImVec2 p1, ImU32 fill, ImU32 border,
-                    float radius = dp(8.0f), ImDrawFlags flags = 0) {
-    if (!dl) return;
-    p0 = snapPt(p0);
-    p1 = snapPt(p1);
-    if ((fill >> IM_COL32_A_SHIFT) > 0) {
-        dl->AddRectFilled(p0, p1, fill, radius, flags);
-    }
-    if ((border >> IM_COL32_A_SHIFT) > 0) {
-        dl->AddRect(p0, p1, border, radius, flags, hairlinePx());
-    }
-}
-
 inline void drawRegistrationMarks(ImDrawList* dl, ImVec2 boxMin, ImVec2 boxMax,
                                   float inset, float armLen, float thickness, ImU32 color) {
     if (!dl) return;
@@ -83,15 +70,6 @@ inline unsigned int decodeUtf8(const char*& p) {
         cp = (cp << 6) | (c & 0x3Fu);
     }
     return cp;
-}
-
-// Distance from DrawText origin.y to the optical vertical center of `text` at `size`.
-// Uses baked glyph ink bounds [Y0..Y1] so Latin caps, digits, and CJK full-width glyphs center
-// identically inside pills, chips, buttons, and mixed-font flex rows.
-inline float textOpticalMidOffset(ImFont* font, float size, const char* text) {
-    size = snapFontPx(size);
-    if (!font || size <= 0.0f || !font->IsLoaded()) return size * 0.5f;
-    return detail::textOpticalMidWithBaked(font->GetFontBaked(size), size, text);
 }
 
 inline float drawTextPosYCentered(ImFont* font, float size, float rectMinY, float rectMaxY, const char* text) {
@@ -462,18 +440,6 @@ inline void scaled(ImVec2 p0, ImVec2 p1, float scale, ImVec2& o0, ImVec2& o1) {
     o1 = snapPt(c.x + hx, c.y + hy);
 }
 
-inline const char* nextUtf8(const char* p) {
-    if (!p || !*p) return p;
-    const unsigned char c = static_cast<unsigned char>(*p++);
-    if ((c & 0x80u) == 0) return p;
-    int extra = 0;
-    if ((c & 0xE0u) == 0xC0u) extra = 1;
-    else if ((c & 0xF0u) == 0xE0u) extra = 2;
-    else if ((c & 0xF8u) == 0xF0u) extra = 3;
-    while (extra-- > 0 && *p && (static_cast<unsigned char>(*p) & 0xC0u) == 0x80u) ++p;
-    return p;
-}
-
 inline void asciiUpperCopy(const char* src, char* dst, size_t cap) {
     if (!dst || cap == 0) return;
     if (!src) {
@@ -526,14 +492,6 @@ inline void hoverWashAlpha(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius, f
     dl->AddRectFilled(p0, p1, detail::washOverlay(coverage * std::clamp(factor, 0.0f, 1.0f)), radius);
 }
 
-// Instant or factor-driven hover wash. coverage 0.08 is the nav/row wash; segmented
-// uses geom::SEG_WASH (0.06).
-inline void hoverWash(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius, bool hovered,
-                      float coverage = geom::HOVER_WASH) {
-    if (!hovered) return;
-    hoverWashAlpha(dl, p0, p1, radius, 1.0f, coverage);
-}
-
 // 1 physical-pixel horizontal hairline.
 inline void hHairline(ImDrawList* dl, float x0, float x1, float y, ImU32 col = 0) {
     if (!dl) return;
@@ -583,20 +541,6 @@ inline void busyArc(ImDrawList* dl, ImVec2 center, float radius, ImU32 col, floa
     dl->PathClear();
     dl->PathArcTo(center, radius, a0, a0 + 1.9f, 18);
     dl->PathStroke(col, 0, stroke);
-}
-
-// Scene dot color, shared by model rows and the picker (ui.rs scene_dot_color).
-// 动漫 → blue (scene general), 照片 → amber, 修复 → magenta, else violet.
-inline ImU32 sceneDotColor(const char* scene) {
-    const auto& t = geist::tokens();
-    if (!scene || !scene[0]) return t.sceneGeneral; // empty / 通用 reads as 综合
-    if (std::strstr(scene, "动漫") || std::strstr(scene, "Anime")) return t.sceneAnime;
-    if ((std::strstr(scene, "照片") && !std::strstr(scene, "修复")) ||
-        (std::strstr(scene, "Photo") && !std::strstr(scene, "Restore"))) {
-        return t.scenePhoto;
-    }
-    if (std::strstr(scene, "修复") || std::strstr(scene, "Restore")) return t.sceneRestore;
-    return t.sceneGeneral;
 }
 
 // Localize canonical scene strings ("动漫", "照片", "修复", "视频", "游戏", "通用"/"综合"/"").
