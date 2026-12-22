@@ -89,7 +89,7 @@ export function sleep(ms, signal) {
   });
 }
 
-export function abortError() {
+function abortError() {
   return new DOMException(t('common.cancelled'), 'AbortError');
 }
 

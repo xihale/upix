@@ -3,7 +3,7 @@
 
 import { t } from '../i18n/index.js';
 
-export function detectImageFormat(bytes, fallbackMime = '', fileName = '') {
+function detectImageFormat(bytes, fallbackMime = '', fileName = '') {
   if (bytes && bytes.byteLength >= 12) {
     if (
       bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47

@@ -25,7 +25,7 @@ const PHASES = [
   [/encode|write|编码/, 'stage.phases.encode'],
 ];
 
-export function phaseLabel(p) {
+function phaseLabel(p) {
   const phase = String(p?.phase ?? '').toLowerCase();
   if (/infer|tile|run|推理/.test(phase)) {
     return p.totalTiles

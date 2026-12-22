@@ -6,7 +6,7 @@ import { confirmButton, progressBar } from './controls.js';
 import { pickImages } from './stage.js';
 import { t } from '../i18n/index.js';
 
-export const STATUS = {
+const STATUS = {
   probing: { key: 'queue.status.probing', kind: 'wait' },
   queued: { key: 'queue.status.queued', kind: 'wait' },
   processing: { key: 'queue.status.processing', kind: 'active' },
