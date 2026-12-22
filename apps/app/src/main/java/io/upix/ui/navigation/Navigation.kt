@@ -21,10 +21,13 @@ import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import io.upix.AppContainer
+import io.upix.IncomingShareBatch
 import io.upix.clearBatchQueue
 import io.upix.openQueuedBatchOutput
 import io.upix.removeQueuedBatch
 import io.upix.restoreBackup
+import io.upix.shareImageSource
+import io.upix.shareQueuedBatchOutput
 import io.upix.startProcessing
 import io.upix.ui.input.rememberInputSelection
 import io.upix.ui.components.SecondaryScreenScaffold
@@ -56,6 +59,8 @@ import io.upix.viewmodel.ProcessingViewModel
 fun UpixNavigation(
     container: AppContainer,
     navController: NavHostController,
+    incomingShareBatch: IncomingShareBatch? = null,
+    onIncomingShareConsumed: (Long) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -83,6 +88,21 @@ fun UpixNavigation(
         mainUiState = mainUiState,
         logRepository = logRepository
     )
+
+    LaunchedEffect(incomingShareBatch?.id) {
+        val batch = incomingShareBatch ?: return@LaunchedEffect
+        if (navController.currentDestination?.route != AppScreen.Home.route) {
+            navController.navigate(AppScreen.Home.route) {
+                popUpTo(AppScreen.Home.route) { inclusive = false }
+                launchSingleTop = true
+            }
+        }
+        inputSelection.handlePickedImageUris(
+            uris = batch.uris,
+            pickerName = "share intent"
+        )
+        onIncomingShareConsumed(batch.id)
+    }
 
     NavHost(
         navController = navController,
@@ -183,6 +203,23 @@ fun UpixNavigation(
                                 context = context,
                                 batchId = batchId,
                                 processingViewModel = processingViewModel,
+                                logRepository = logRepository,
+                                scope = scope
+                            )
+                        },
+                        onShareQueuedBatchOutput = { batchId ->
+                            shareQueuedBatchOutput(
+                                context = context,
+                                batchId = batchId,
+                                processingViewModel = processingViewModel,
+                                logRepository = logRepository,
+                                scope = scope
+                            )
+                        },
+                        onShareImageSource = { source ->
+                            shareImageSource(
+                                context = context,
+                                rawSource = source,
                                 logRepository = logRepository,
                                 scope = scope
                             )

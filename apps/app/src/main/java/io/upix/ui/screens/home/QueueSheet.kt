@@ -29,6 +29,7 @@ import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
@@ -94,6 +95,7 @@ internal fun QueueBottomSheetContent(
     onRetryQueuedBatchFailedOnly: (String) -> Unit,
     onPreviewQueuedBatchOutput: (String) -> Unit,
     onOpenQueuedBatchOutput: (String) -> Unit,
+    onShareQueuedBatchOutput: (String) -> Unit = {},
     onRemoveQueuedBatch: (String) -> Unit,
     onClearBatchQueue: () -> Unit,
     onDismiss: () -> Unit
@@ -223,6 +225,7 @@ internal fun QueueBottomSheetContent(
                         onRetryQueuedBatchFailedOnly = onRetryQueuedBatchFailedOnly,
                         onPreviewQueuedBatchOutput = onPreviewQueuedBatchOutput,
                         onOpenQueuedBatchOutput = onOpenQueuedBatchOutput,
+                        onShareQueuedBatchOutput = onShareQueuedBatchOutput,
                         onRemoveQueuedBatch = onRemoveQueuedBatch
                     )
                 }
@@ -269,6 +272,7 @@ private fun DismissibleQueueItem(
     onRetryQueuedBatchFailedOnly: (String) -> Unit,
     onPreviewQueuedBatchOutput: (String) -> Unit,
     onOpenQueuedBatchOutput: (String) -> Unit,
+    onShareQueuedBatchOutput: (String) -> Unit,
     onRemoveQueuedBatch: (String) -> Unit
 ) {
     val canRemove = queueItem.status != PersistedQueueItemStatus.RUNNING
@@ -316,7 +320,8 @@ private fun DismissibleQueueItem(
             onRetryQueuedBatch = onRetryQueuedBatch,
             onRetryQueuedBatchFailedOnly = onRetryQueuedBatchFailedOnly,
             onPreviewQueuedBatchOutput = onPreviewQueuedBatchOutput,
-            onOpenQueuedBatchOutput = onOpenQueuedBatchOutput
+            onOpenQueuedBatchOutput = onOpenQueuedBatchOutput,
+            onShareQueuedBatchOutput = onShareQueuedBatchOutput
         )
     }
 }
@@ -331,7 +336,8 @@ private fun QueueItemCard(
     onRetryQueuedBatch: (String) -> Unit,
     onRetryQueuedBatchFailedOnly: (String) -> Unit,
     onPreviewQueuedBatchOutput: (String) -> Unit,
-    onOpenQueuedBatchOutput: (String) -> Unit
+    onOpenQueuedBatchOutput: (String) -> Unit,
+    onShareQueuedBatchOutput: (String) -> Unit
 ) {
     val canOpenOutput = queueItem.status == PersistedQueueItemStatus.COMPLETED &&
         !queueItem.lastOutputUri.isNullOrBlank()
@@ -423,6 +429,11 @@ private fun QueueItemCard(
                         )
                     }
                     if (canOpenOutput) {
+                        QueueItemAction(
+                            iconVector = Icons.Outlined.Share,
+                            contentDescriptionRes = R.string.queue_share_output,
+                            onClick = { onShareQueuedBatchOutput(queueItem.id) }
+                        )
                         QueueItemAction(
                             iconVector = Icons.Outlined.FolderOpen,
                             contentDescriptionRes = R.string.queue_open_output,

@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
@@ -558,6 +559,7 @@ private fun StageActionTile(
 internal fun PreviewBottomSheet(
     source: String,
     isCorrupted: Boolean,
+    onShare: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -763,6 +765,7 @@ internal fun PreviewBottomSheet(
                     )
                 }
             }
+            val isFolderSource = FolderInputInfo.isFolderSource(source)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -773,7 +776,6 @@ internal fun PreviewBottomSheet(
                 Column(modifier = Modifier.weight(1f)) {
                     // 文件夹源：信息栏明示「文件夹 · N 张图片」（封面图只是首图），
                     // 不再展示首图文件名与尺寸造成「只选了一张」的误读。
-                    val isFolderSource = FolderInputInfo.isFolderSource(source)
                     val folderCount by produceFolderImageCount(source)
                     val infoText = if (isFolderSource) {
                         folderCount?.let { count ->
@@ -794,6 +796,14 @@ internal fun PreviewBottomSheet(
                             text = "${bitmap.width} \u00d7 ${bitmap.height}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (!isFolderSource && !isCorrupted && onShare != null) {
+                    IconButton(onClick = { onShare(source) }) {
+                        Icon(
+                            imageVector = Icons.Outlined.Share,
+                            contentDescription = stringResource(R.string.common_share)
                         )
                     }
                 }

@@ -24,6 +24,7 @@ import io.upix.R
 import io.upix.data.model.ModelImportResult
 import io.upix.data.repository.InputSourceSpec
 import io.upix.data.repository.LogRepository
+import io.upix.util.copyUriToIntakeCache
 import io.upix.util.isImageSourceDecodable
 import io.upix.util.needsLegacyWritePermission
 import io.upix.util.persistUriPermission
@@ -106,16 +107,54 @@ internal class InputSelectionController(
         val skipSrMarkedInputs = mainUiState.skipSrMarkedInputs
 
         scope.launch {
-            val inputSources = uris.map { uri -> uri.toString() }
-            // 授权持久化 ×N 与逐图解码探测都是磁盘/Provider IO：搬到 IO 线程，
-            // 不再阻塞 picker 回调所在的主线程。
-            val corruptedSources = withContext(Dispatchers.IO) {
+            // 授权持久化 ×N、临时授权拷贝缓存与逐图解码探测都是磁盘/Provider IO：
+            // 搬到 IO 线程，不再阻塞 picker/share 回调所在的主线程。
+            val (inputSources, corruptedSources) = withContext(Dispatchers.IO) {
+                val resolvedSources = mutableListOf<String>()
                 uris.forEach { uri ->
-                    persistUriPermission(context = context, uri = uri, read = true, write = true)
+                    when (uri.scheme?.lowercase()) {
+                        "content" -> {
+                            val persisted = persistUriPermission(
+                                context = context,
+                                uri = uri,
+                                read = true,
+                                write = true
+                            )
+                            if (persisted) {
+                                resolvedSources.add(uri.toString())
+                            } else {
+                                val cachedFile = copyUriToIntakeCache(
+                                    context = context,
+                                    uri = uri,
+                                    logRepository = logRepository
+                                )
+                                if (cachedFile != null) {
+                                    resolvedSources.add(cachedFile.absolutePath)
+                                }
+                            }
+                        }
+                        "file" -> {
+                            val path = uri.path
+                            if (!path.isNullOrBlank()) {
+                                resolvedSources.add(path)
+                            } else {
+                                logRepository.warning("UpixApp", "Ignored invalid file URI from $pickerName: $uri")
+                            }
+                        }
+                        else -> {
+                            logRepository.warning("UpixApp", "Ignored unsupported URI from $pickerName: $uri")
+                        }
+                    }
                 }
-                inputSources.filterTo(mutableSetOf()) { source ->
+                val corrupted = resolvedSources.filterTo(mutableSetOf()) { source ->
                     !isImageSourceDecodable(context = context, rawSource = source)
                 }
+                resolvedSources to corrupted
+            }
+
+            if (inputSources.isEmpty()) {
+                logRepository.warning("UpixApp", "$pickerName yielded no readable images")
+                return@launch
             }
 
             // 回到主线程（scope 是主线程域）更新选中状态并入队。
