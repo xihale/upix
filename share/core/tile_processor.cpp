@@ -9,6 +9,8 @@
 #include <exception>
 #include <format>
 #include <functional>
+#include <limits>
+#include <new>
 #include <optional>
 #include <cstring>
 #include <deque>
@@ -1217,10 +1219,81 @@ auto TileProcessor::process_image_u8(
     pipeline_config.batch_size = std::max(1, pipeline_config.batch_size);
 
     auto regions = compute_tile_layout(input_width, input_height, pipeline_config);
-    if (engine.supports_gpu_tile_pipeline_u8() &&
-        !(channels == 4 && enable_alpha_bicubic && engine.model_input_channels() == 3)) {
+
+    const int scale_factor = engine.get_scale_factor();
+    const int output_width = input_width * scale_factor;
+    const int output_height = input_height * scale_factor;
+
+    // Alpha channel bypass for RGBA images: the 3-channel model must not be
+    // handed a 4th channel it never emits back (process()'s output-shape check
+    // would reject every tile), so the tiles handed to the engine are RGB and
+    // alpha is scaled here on the host and merged into the output's 4th
+    // channel band by band, in flush order.
+    // `enable_alpha_bicubic=false` keeps alpha on the network input path, which
+    // only a 4-channel model can consume.
+    const bool alpha_bicubic = channels == 4 && enable_alpha_bicubic &&
+                               engine.model_input_channels() == 3;
+    const int model_channels = alpha_bicubic ? 3 : channels;
+
+    // Only the horizontal tap table is held here (4 floats + 4 indices per
+    // output column, built once); the alpha rows are produced on demand from
+    // the interleaved input plane, so neither a whole-plane alpha buffer nor a
+    // whole-frame output buffer is required for the alpha bypass. Constructed
+    // once above the GPU branch so both the GPU adapter and the host fallback
+    // reuse it.
+    std::optional<BicubicRows> alpha_scaler;
+    if (alpha_bicubic && scale_factor > 0) {
+        alpha_scaler.emplace(input_data,
+                             static_cast<uint32_t>(input_width),
+                             static_cast<uint32_t>(input_height),
+                             static_cast<uint32_t>(output_width),
+                             static_cast<uint32_t>(output_height),
+                             static_cast<uint32_t>(channels),
+                             /*src_offset=*/3u);
+        LOG_INFO("TileProcessor", "Alpha channel bypassed neural network (bicubic)");
+    }
+
+    const bool can_run_gpu_u8 =
+        engine.supports_gpu_tile_pipeline_u8() &&
+        (!row_band_sink || engine.supports_gpu_tile_pipeline_u8_queue()) &&
+        (!alpha_bicubic || (scale_factor > 0 && alpha_scaler.has_value()));
+    if (can_run_gpu_u8) {
         if (engine.current_device() == DeviceType::GPU_VULKAN && pipeline_config.batch_size == 1) {
             pipeline_config.batch_size = 2;
+        }
+
+        // Scoped to the GPU branch so any fallback to the host pipeline frees
+        // these buffers before host-side accumulators are allocated.
+        std::vector<uint8_t> rgb_input;
+        std::vector<uint8_t> rgb_output;
+        std::vector<uint8_t> gpu_band_rgba_staging;
+        bool gpu_input_ready = true;
+        constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+        if (alpha_bicubic) {
+            const size_t w_sz = static_cast<size_t>(input_width);
+            const size_t h_sz = static_cast<size_t>(input_height);
+            if (w_sz > kMaxSize / h_sz || (w_sz * h_sz) > kMaxSize / 3u) {
+                LOG_WARNING("TileProcessor",
+                    "Input dimensions overflow 3-channel GPU staging buffer, falling back to host-side banded pipeline");
+                gpu_input_ready = false;
+            } else {
+                const size_t pixel_count = w_sz * h_sz;
+                try {
+                    rgb_input.resize(pixel_count * 3u);
+                    for (size_t i = 0; i < pixel_count; ++i) {
+                        const uint8_t* src = input_data + i * 4u;
+                        uint8_t* dst = rgb_input.data() + i * 3u;
+                        dst[0] = src[0];
+                        dst[1] = src[1];
+                        dst[2] = src[2];
+                    }
+                } catch (const std::bad_alloc&) {
+                    LOG_WARNING("TileProcessor",
+                        "Failed to allocate 3-channel GPU staging buffer, falling back to host-side banded pipeline");
+                    rgb_input.clear();
+                    gpu_input_ready = false;
+                }
+            }
         }
 
         // GPU tier: prefer the banded queue pipeline — row-band accumulators
@@ -1242,18 +1315,66 @@ auto TileProcessor::process_image_u8(
         // unchanged — this is not a CPU fallback). An OOM keeps the ladder on
         // the banded tier: its working set is the smaller one, so shrinking is
         // what helps; switching tiers would allocate more, not less.
-        while (true) {
+        while (gpu_input_ready) {
             if (use_queue_tier) {
+                bool emitted_to_caller_sink = false;
                 GPUTileTaskU8 task;
-                task.input_data = input_data;
-                task.output_data = output_data;
+                task.input_data = alpha_bicubic ? rgb_input.data() : input_data;
+                task.output_data = alpha_bicubic ? nullptr : output_data;
                 task.input_width = input_width;
                 task.input_height = input_height;
-                task.channels = channels;
+                task.channels = model_channels;
                 task.regions = &regions;
                 task.config = pipeline_config;
                 task.progress_callback = progress_callback;
-                task.row_band_sink = row_band_sink;
+                if (alpha_bicubic) {
+                    task.row_band_sink = [&](int row0, int rows, const uint8_t* rgb_band) {
+                        if (rows <= 0 || rgb_band == nullptr ||
+                            row0 < 0 || row0 >= output_height) {
+                            return;
+                        }
+                        const int clamped_rows = std::min(rows, output_height - row0);
+                        const size_t band_width = static_cast<size_t>(output_width);
+                        const size_t band_pixels =
+                            static_cast<size_t>(clamped_rows) * band_width;
+                        uint8_t* dst_band = nullptr;
+                        if (row_band_sink) {
+                            const size_t need = band_pixels * 4u;
+                            if (gpu_band_rgba_staging.size() < need) {
+                                gpu_band_rgba_staging.resize(need);
+                            }
+                            dst_band = gpu_band_rgba_staging.data();
+                        } else {
+                            dst_band = output_data +
+                                       static_cast<size_t>(row0) * band_width * 4u;
+                        }
+                        for (size_t i = 0; i < band_pixels; ++i) {
+                            const uint8_t* s = rgb_band + i * 3u;
+                            uint8_t* d = dst_band + i * 4u;
+                            d[0] = s[0];
+                            d[1] = s[1];
+                            d[2] = s[2];
+                        }
+                        alpha_scaler->scale_rows(
+                            dst_band + 3u,
+                            band_width * 4u,
+                            4u,
+                            static_cast<uint32_t>(row0),
+                            static_cast<uint32_t>(clamped_rows));
+                        if (row0 + clamped_rows >= output_height) {
+                            LOG_INFO("TileProcessor", "Merged bicubic alpha into output");
+                        }
+                        if (row_band_sink) {
+                            emitted_to_caller_sink = true;
+                            row_band_sink(row0, clamped_rows, dst_band);
+                        }
+                    };
+                } else if (row_band_sink) {
+                    task.row_band_sink = [&](int row0, int rows, const uint8_t* band_data) {
+                        emitted_to_caller_sink = true;
+                        row_band_sink(row0, rows, band_data);
+                    };
+                }
                 auto queue_result = engine.process_tiles_gpu_u8_queue({task}, cancel_flag);
                 if (queue_result.has_value()) {
                     return {};
@@ -1264,6 +1385,19 @@ auto TileProcessor::process_image_u8(
                     // thread and every further submit on it could wedge or
                     // fault. Return immediately — no tier fallback, no
                     // shrink ladder, no host-side pipeline.
+                    return std::unexpected(TileProcessorError{
+                        queue_result.error().code, queue_result.error().message,
+                        queue_result.error().transient_gpu,
+                        queue_result.error().submit_stalled});
+                }
+                if (emitted_to_caller_sink) {
+                    // At least one band was already delivered to the caller's
+                    // streaming sink: neither a tile-shrink retry nor a
+                    // fallback may run, because either would emit rows from 0
+                    // a second time.
+                    if (cancel_flag) {
+                        return std::unexpected(TileProcessorError{2, "Processing cancelled"});
+                    }
                     return std::unexpected(TileProcessorError{
                         queue_result.error().code, queue_result.error().message,
                         queue_result.error().transient_gpu,
@@ -1295,18 +1429,63 @@ auto TileProcessor::process_image_u8(
                     continue;
                 }
             } else {
+                if (row_band_sink) {
+                    // The legacy whole-image tier cannot stream.
+                    break;
+                }
+                uint8_t* legacy_dst = output_data;
+                if (alpha_bicubic) {
+                    const size_t ow_sz = static_cast<size_t>(output_width);
+                    const size_t oh_sz = static_cast<size_t>(output_height);
+                    if (output_width <= 0 || output_height <= 0 ||
+                        ow_sz > kMaxSize / oh_sz || (ow_sz * oh_sz) > kMaxSize / 3u) {
+                        LOG_WARNING("TileProcessor",
+                            "Output dimensions overflow 3-channel legacy GPU staging buffer, falling back to host-side banded pipeline");
+                        break;
+                    }
+                    const size_t need = ow_sz * oh_sz * 3u;
+                    if (rgb_output.size() < need) {
+                        try {
+                            rgb_output.resize(need);
+                        } catch (const std::bad_alloc&) {
+                            LOG_WARNING("TileProcessor",
+                                "Failed to allocate 3-channel legacy GPU output buffer, falling back to host-side banded pipeline");
+                            break;
+                        }
+                    }
+                    legacy_dst = rgb_output.data();
+                }
                 auto result = engine.process_tiles_gpu_u8(
-                    input_data,
-                    output_data,
+                    alpha_bicubic ? rgb_input.data() : input_data,
+                    legacy_dst,
                     input_width,
                     input_height,
-                    channels,
+                    model_channels,
                     regions,
                     pipeline_config,
                     progress_callback,
                     cancel_flag
                 );
                 if (result.has_value()) {
+                    if (alpha_bicubic) {
+                        const size_t ow_sz = static_cast<size_t>(output_width);
+                        const size_t oh_sz = static_cast<size_t>(output_height);
+                        const size_t out_pixels = ow_sz * oh_sz;
+                        for (size_t i = 0; i < out_pixels; ++i) {
+                            const uint8_t* s = rgb_output.data() + i * 3u;
+                            uint8_t* d = output_data + i * 4u;
+                            d[0] = s[0];
+                            d[1] = s[1];
+                            d[2] = s[2];
+                        }
+                        alpha_scaler->scale_rows(
+                            output_data + 3u,
+                            ow_sz * 4u,
+                            4u,
+                            0u,
+                            static_cast<uint32_t>(output_height));
+                        LOG_INFO("TileProcessor", "Merged bicubic alpha into output");
+                    }
                     return {};
                 }
                 if (result.error().submit_stalled) {
@@ -1330,36 +1509,9 @@ auto TileProcessor::process_image_u8(
 
     // Per-tile host path: extract from u8, convert to float per-tile, process, blend.
     // This avoids the full-image u8→float copy, saving O(W*H*C) float allocation.
-    const int scale_factor = engine.get_scale_factor();
-    const int output_width = input_width * scale_factor;
-    const int output_height = input_height * scale_factor;
-
-    // Alpha channel bypass for RGBA images: the 3-channel model must not be
-    // handed a 4th channel it never emits back (process()'s output-shape check
-    // would reject every tile), so the tiles handed to the engine are RGB and
-    // alpha is scaled here on the host and merged into the output's 4th
-    // channel band by band, in flush order (see the finalize below).
-    // `enable_alpha_bicubic=false` keeps alpha on the network input path, which
-    // only a 4-channel model can consume.
-    const bool alpha_bicubic = channels == 4 && enable_alpha_bicubic &&
-                               engine.model_input_channels() == 3;
-    const int model_channels = alpha_bicubic ? 3 : channels;
-
-    // Only the horizontal tap table is held here (4 floats + 4 indices per
-    // output column, built once); the alpha rows are produced on demand from
-    // the interleaved input plane, so neither a whole-plane alpha buffer nor a
-    // whole-frame output buffer is required for the alpha bypass.
-    std::optional<BicubicRows> alpha_scaler;
-    if (alpha_bicubic) {
-        alpha_scaler.emplace(input_data,
-                             static_cast<uint32_t>(input_width),
-                             static_cast<uint32_t>(input_height),
-                             static_cast<uint32_t>(output_width),
-                             static_cast<uint32_t>(output_height),
-                             static_cast<uint32_t>(channels),
-                             /*src_offset=*/3u);
-        LOG_INFO("TileProcessor", "Alpha channel bypassed neural network (bicubic)");
-    }
+    // `scale_factor`, `output_width`, `output_height`, `alpha_bicubic`,
+    // `model_channels`, and `alpha_scaler` were computed above before the GPU
+    // branch and are reused here.
 
     // Host-side u8 path: one-ahead batch prefetch (per-tile u8→float extraction keeps
     // the memory footprint low), u8 normalize/quantize on the way out.
