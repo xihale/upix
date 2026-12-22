@@ -12,10 +12,22 @@
 //   single-pass command-buffer coalescing + persistent `MAP_READ` staging + CPU/GPU tile overlap)
 
 import { formatNumber, t } from '../../i18n/index.js';
+import { resolveConvPads, resolveCropBounds, resolveSliceChannels } from './ops-utils.js';
+
+export { resolveCropBounds };
 
 const UNIFORM_STRIDE = 256;
 const UNIFORM_SIZE = 64; // 16 x u32/f32
 const MAX_CACHED_PLANS = 4;
+
+const WGSL_WEIGHTED_BINDINGS = /* wgsl */ `
+struct Params { u: array<u32, 16> };
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> inp: array<Elem>;
+@group(0) @binding(2) var<storage, read> weight: array<Elem>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<Elem>;
+`;
 
 const WGSL_ACTIVATION_FN = /* wgsl */ `
 fn apply_act(v: f32, act_type: u32, p0: f32, p1: f32) -> f32 {
@@ -41,6 +53,18 @@ fn apply_act(v: f32, act_type: u32, p0: f32, p1: f32) -> f32 {
   }
 }
 
+fn load_bias_slope(oc: u32, has_bias: u32, act_type: u32) -> vec2<f32> {
+  var b_val: f32 = 0.0;
+  var s_val: f32 = 0.0;
+  if (act_type == 7u) {
+    b_val = bias[oc * 2u];
+    s_val = bias[oc * 2u + 1u];
+  } else if (has_bias != 0u) {
+    b_val = bias[oc];
+  }
+  return vec2<f32>(b_val, s_val);
+}
+
 fn finish_channel_val(
   raw: f32,
   oc: u32,
@@ -62,6 +86,95 @@ fn finish_channel_val(
   return apply_act(v, act_type, p0, p1);
 }
 `;
+
+const WGSL_CONV_PARAMS_UNPACK = /* wgsl */ `
+  let in_w = params.u[0];
+  let in_h = params.u[1];
+  let out_w = params.u[2];
+  let out_h = params.u[3];
+  let in_g = params.u[4];
+  let out_g = params.u[5];
+  let kw = params.u[6];
+  let kh = params.u[7];
+  let stride_w = params.u[8] & 0xffffu;
+  let stride_h = params.u[8] >> 16u;
+  let dil_w = params.u[9] & 0xffffu;
+  let dil_h = params.u[9] >> 16u;
+  let pad_left = bitcast<i32>(params.u[10]);
+  let pad_top = bitcast<i32>(params.u[11]);
+  let pad_value = bitcast<f32>(params.u[12]);
+  let flags = params.u[13];
+  let has_bias = flags & 0xffu;
+  let act_type = (flags >> 8u) & 0xffu;
+  let m_tiles = flags >> 16u;
+
+  let g = wid.z;
+  let wg_m = wid.y % m_tiles;
+  let wg_n = wid.x + (wid.y / m_tiles) * nwg.x;`;
+
+function wgslTiledLoadTileA(kDimVar) {
+  return /* wgsl */ `
+    let ka = t + ka_local;
+    let ka_valid = ka < ${kDimVar};
+    for (var s = 0u; s < 4u; s = s + 1u) {
+      let r_loc = a_row_base + s * 16u;
+      let m_idx = m_wg_base + r_loc;
+      var wv: f32 = 0.0;
+      if (ka_valid && m_idx < out_g) {
+        wv = f32(weight[(g_out_base + m_idx) * ${kDimVar} + ka]);
+      }
+      tileA[ka_local * 65u + r_loc] = wv;
+    }`;
+}
+
+const WGSL_TILED_GEMM_FMA_AND_STORE = /* wgsl */ `
+    workgroupBarrier();
+
+    for (var k = 0u; k < 16u; k = k + 1u) {
+      let a_off = k * 65u + ly * 4u;
+      let b_off = k * 65u + lx;
+      let bv = vec4<f32>(
+        tileB[b_off],
+        tileB[b_off + 16u],
+        tileB[b_off + 32u],
+        tileB[b_off + 48u]
+      );
+      acc0 = fma(vec4<f32>(tileA[a_off]), bv, acc0);
+      acc1 = fma(vec4<f32>(tileA[a_off + 1u]), bv, acc1);
+      acc2 = fma(vec4<f32>(tileA[a_off + 2u]), bv, acc2);
+      acc3 = fma(vec4<f32>(tileA[a_off + 3u]), bv, acc3);
+    }
+
+    workgroupBarrier();
+    t = t + 16u;
+  }
+
+  let p0 = bitcast<f32>(params.u[14]);
+  let p1 = bitcast<f32>(params.u[15]);
+  let m_thread_base = m_wg_base + ly * 4u;
+
+  for (var r = 0u; r < 4u; r = r + 1u) {
+    let m_idx = m_thread_base + r;
+    if (m_idx < out_g) {
+      let oc = g_out_base + m_idx;
+      let bs = load_bias_slope(oc, has_bias, act_type);
+      var row_vec: vec4<f32>;
+      switch (r) {
+        case 0u: { row_vec = acc0; }
+        case 1u: { row_vec = acc1; }
+        case 2u: { row_vec = acc2; }
+        default: { row_vec = acc3; }
+      }
+      let out_row_base = oc * out_plane;
+      for (var c = 0u; c < 4u; c = c + 1u) {
+        let n_idx = n_wg_base + lx + c * 16u;
+        if (n_idx < out_plane) {
+          let val = finish_channel_val(row_vec[c], oc, has_bias, act_type, p0, p1, bs.x, bs.y);
+          out[out_row_base + n_idx] = Elem(val);
+        }
+      }
+    }
+  }`;
 
 const SHADER_BODIES = {
   // u = [in_w, in_h, feed_w, feed_h, channels, prepad, total_elems, 0...]
@@ -132,13 +245,7 @@ fn main(
 
   // Dedicated 64x64 (`4x4` per thread) 1x1 Pointwise Convolution (pure tiled GEMM, zero `/` or `%`)
   conv_1x1: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> inp: array<Elem>;
-@group(0) @binding(2) var<storage, read> weight: array<Elem>;
-@group(0) @binding(3) var<storage, read> bias: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out: array<Elem>;
-
+${WGSL_WEIGHTED_BINDINGS}
 var<workgroup> tileA: array<f32, 1040>;
 var<workgroup> tileB: array<f32, 1040>;
 
@@ -191,18 +298,7 @@ fn main(
   var t: u32 = 0u;
   loop {
     if (t >= in_g) { break; }
-
-    let ka = t + ka_local;
-    let ka_valid = ka < in_g;
-    for (var s = 0u; s < 4u; s = s + 1u) {
-      let r_loc = a_row_base + s * 16u;
-      let m_idx = m_wg_base + r_loc;
-      var wv: f32 = 0.0;
-      if (ka_valid && m_idx < out_g) {
-        wv = f32(weight[(g_out_base + m_idx) * in_g + ka]);
-      }
-      tileA[ka_local * 65u + r_loc] = wv;
-    }
+${wgslTiledLoadTileA('in_g')}
 
     for (var s = 0u; s < 4u; s = s + 1u) {
       let kb_loc = kb_base + s * 4u;
@@ -213,73 +309,13 @@ fn main(
       }
       tileB[kb_loc * 65u + b_col_local] = iv;
     }
-
-    workgroupBarrier();
-
-    for (var k = 0u; k < 16u; k = k + 1u) {
-      let a_off = k * 65u + ly * 4u;
-      let b_off = k * 65u + lx;
-      let bv = vec4<f32>(
-        tileB[b_off],
-        tileB[b_off + 16u],
-        tileB[b_off + 32u],
-        tileB[b_off + 48u]
-      );
-      acc0 = fma(vec4<f32>(tileA[a_off]), bv, acc0);
-      acc1 = fma(vec4<f32>(tileA[a_off + 1u]), bv, acc1);
-      acc2 = fma(vec4<f32>(tileA[a_off + 2u]), bv, acc2);
-      acc3 = fma(vec4<f32>(tileA[a_off + 3u]), bv, acc3);
-    }
-
-    workgroupBarrier();
-    t = t + 16u;
-  }
-
-  let p0 = bitcast<f32>(params.u[14]);
-  let p1 = bitcast<f32>(params.u[15]);
-  let m_thread_base = m_wg_base + ly * 4u;
-
-  for (var r = 0u; r < 4u; r = r + 1u) {
-    let m_idx = m_thread_base + r;
-    if (m_idx < out_g) {
-      let oc = g_out_base + m_idx;
-      var b_val: f32 = 0.0;
-      var s_val: f32 = 0.0;
-      if (act_type == 7u) {
-        b_val = bias[oc * 2u];
-        s_val = bias[oc * 2u + 1u];
-      } else if (has_bias != 0u) {
-        b_val = bias[oc];
-      }
-      var row_vec: vec4<f32>;
-      switch (r) {
-        case 0u: { row_vec = acc0; }
-        case 1u: { row_vec = acc1; }
-        case 2u: { row_vec = acc2; }
-        default: { row_vec = acc3; }
-      }
-      let out_row_base = oc * out_plane;
-      for (var c = 0u; c < 4u; c = c + 1u) {
-        let n_idx = n_wg_base + lx + c * 16u;
-        if (n_idx < out_plane) {
-          let val = finish_channel_val(row_vec[c], oc, has_bias, act_type, p0, p1, b_val, s_val);
-          out[out_row_base + n_idx] = Elem(val);
-        }
-      }
-    }
-  }
+${WGSL_TILED_GEMM_FMA_AND_STORE}
 }
 `,
 
   // Register-blocked 64x64 (`4x4` per thread) Tiled Implicit-im2col Convolution (`out_g > 16`)
   conv_tiled: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> inp: array<Elem>;
-@group(0) @binding(2) var<storage, read> weight: array<Elem>;
-@group(0) @binding(3) var<storage, read> bias: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out: array<Elem>;
-
+${WGSL_WEIGHTED_BINDINGS}
 var<workgroup> tileA: array<f32, 1040>;
 var<workgroup> tileB: array<f32, 1040>;
 
@@ -291,29 +327,7 @@ fn main(
   @builtin(num_workgroups) nwg: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-  let in_w = params.u[0];
-  let in_h = params.u[1];
-  let out_w = params.u[2];
-  let out_h = params.u[3];
-  let in_g = params.u[4];
-  let out_g = params.u[5];
-  let kw = params.u[6];
-  let kh = params.u[7];
-  let stride_w = params.u[8] & 0xffffu;
-  let stride_h = params.u[8] >> 16u;
-  let dil_w = params.u[9] & 0xffffu;
-  let dil_h = params.u[9] >> 16u;
-  let pad_left = bitcast<i32>(params.u[10]);
-  let pad_top = bitcast<i32>(params.u[11]);
-  let pad_value = bitcast<f32>(params.u[12]);
-  let flags = params.u[13];
-  let has_bias = flags & 0xffu;
-  let act_type = (flags >> 8u) & 0xffu;
-  let m_tiles = flags >> 16u;
-
-  let g = wid.z;
-  let wg_m = wid.y % m_tiles;
-  let wg_n = wid.x + (wid.y / m_tiles) * nwg.x;
+${WGSL_CONV_PARAMS_UNPACK}
 
   let lx = lid.x;
   let ly = lid.y;
@@ -346,18 +360,7 @@ fn main(
   var t: u32 = 0u;
   loop {
     if (t >= k_dim) { break; }
-
-    let ka = t + ka_local;
-    let ka_valid = ka < k_dim;
-    for (var s = 0u; s < 4u; s = s + 1u) {
-      let r_loc = a_row_base + s * 16u;
-      let m_idx = m_wg_base + r_loc;
-      var wv: f32 = 0.0;
-      if (ka_valid && m_idx < out_g) {
-        wv = f32(weight[(g_out_base + m_idx) * k_dim + ka]);
-      }
-      tileA[ka_local * 65u + r_loc] = wv;
-    }
+${wgslTiledLoadTileA('k_dim')}
 
     for (var s = 0u; s < 4u; s = s + 1u) {
       let kb_loc = kb_base + s * 4u;
@@ -378,73 +381,13 @@ fn main(
       }
       tileB[kb_loc * 65u + b_col_local] = iv;
     }
-
-    workgroupBarrier();
-
-    for (var k = 0u; k < 16u; k = k + 1u) {
-      let a_off = k * 65u + ly * 4u;
-      let b_off = k * 65u + lx;
-      let bv = vec4<f32>(
-        tileB[b_off],
-        tileB[b_off + 16u],
-        tileB[b_off + 32u],
-        tileB[b_off + 48u]
-      );
-      acc0 = fma(vec4<f32>(tileA[a_off]), bv, acc0);
-      acc1 = fma(vec4<f32>(tileA[a_off + 1u]), bv, acc1);
-      acc2 = fma(vec4<f32>(tileA[a_off + 2u]), bv, acc2);
-      acc3 = fma(vec4<f32>(tileA[a_off + 3u]), bv, acc3);
-    }
-
-    workgroupBarrier();
-    t = t + 16u;
-  }
-
-  let p0 = bitcast<f32>(params.u[14]);
-  let p1 = bitcast<f32>(params.u[15]);
-  let m_thread_base = m_wg_base + ly * 4u;
-
-  for (var r = 0u; r < 4u; r = r + 1u) {
-    let m_idx = m_thread_base + r;
-    if (m_idx < out_g) {
-      let oc = g_out_base + m_idx;
-      var b_val: f32 = 0.0;
-      var s_val: f32 = 0.0;
-      if (act_type == 7u) {
-        b_val = bias[oc * 2u];
-        s_val = bias[oc * 2u + 1u];
-      } else if (has_bias != 0u) {
-        b_val = bias[oc];
-      }
-      var row_vec: vec4<f32>;
-      switch (r) {
-        case 0u: { row_vec = acc0; }
-        case 1u: { row_vec = acc1; }
-        case 2u: { row_vec = acc2; }
-        default: { row_vec = acc3; }
-      }
-      let out_row_base = oc * out_plane;
-      for (var c = 0u; c < 4u; c = c + 1u) {
-        let n_idx = n_wg_base + lx + c * 16u;
-        if (n_idx < out_plane) {
-          let val = finish_channel_val(row_vec[c], oc, has_bias, act_type, p0, p1, b_val, s_val);
-          out[out_row_base + n_idx] = Elem(val);
-        }
-      }
-    }
-  }
+${WGSL_TILED_GEMM_FMA_AND_STORE}
 }
 `,
 
   // Compact 16x16 tiled convolution for narrow output heads (`out_g <= 16`, e.g. 3ch RGB / 12ch PixelShuffle)
   conv_small: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> inp: array<Elem>;
-@group(0) @binding(2) var<storage, read> weight: array<Elem>;
-@group(0) @binding(3) var<storage, read> bias: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out: array<Elem>;
-
+${WGSL_WEIGHTED_BINDINGS}
 var<workgroup> tileA: array<f32, 272>;
 var<workgroup> tileB: array<f32, 272>;
 
@@ -456,29 +399,7 @@ fn main(
   @builtin(num_workgroups) nwg: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-  let in_w = params.u[0];
-  let in_h = params.u[1];
-  let out_w = params.u[2];
-  let out_h = params.u[3];
-  let in_g = params.u[4];
-  let out_g = params.u[5];
-  let kw = params.u[6];
-  let kh = params.u[7];
-  let stride_w = params.u[8] & 0xffffu;
-  let stride_h = params.u[8] >> 16u;
-  let dil_w = params.u[9] & 0xffffu;
-  let dil_h = params.u[9] >> 16u;
-  let pad_left = bitcast<i32>(params.u[10]);
-  let pad_top = bitcast<i32>(params.u[11]);
-  let pad_value = bitcast<f32>(params.u[12]);
-  let flags = params.u[13];
-  let has_bias = flags & 0xffu;
-  let act_type = (flags >> 8u) & 0xffu;
-  let m_tiles = flags >> 16u;
-
-  let g = wid.z;
-  let wg_m = wid.y % m_tiles;
-  let wg_n = wid.x + (wid.y / m_tiles) * nwg.x;
+${WGSL_CONV_PARAMS_UNPACK}
 
   let ly = lid.y;
   let lx = lid.x;
@@ -537,17 +458,10 @@ fn main(
 
   if (m < out_g && n < out_plane) {
     let oc = g * out_g + m;
-    var b_val: f32 = 0.0;
-    var s_val: f32 = 0.0;
-    if (act_type == 7u) {
-      b_val = bias[oc * 2u];
-      s_val = bias[oc * 2u + 1u];
-    } else if (has_bias != 0u) {
-      b_val = bias[oc];
-    }
+    let bs = load_bias_slope(oc, has_bias, act_type);
     let p0 = bitcast<f32>(params.u[14]);
     let p1 = bitcast<f32>(params.u[15]);
-    out[oc * out_plane + n] = Elem(finish_channel_val(acc, oc, has_bias, act_type, p0, p1, b_val, s_val));
+    out[oc * out_plane + n] = Elem(finish_channel_val(acc, oc, has_bias, act_type, p0, p1, bs.x, bs.y));
   }
 }
 `,
@@ -560,13 +474,7 @@ fn main(
   // thread streams `in_g * kh * kw` FMA per channel purely from shared memory instead of
   // re-reading global memory per tap (~30x less global traffic than `conv_small` / `conv_tiled`).
   conv_large_halo: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> inp: array<Elem>;
-@group(0) @binding(2) var<storage, read> weight: array<Elem>;
-@group(0) @binding(3) var<storage, read> bias: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out: array<Elem>;
-
+${WGSL_WEIGHTED_BINDINGS}
 var<workgroup> inHalo: array<f32, 1156>; // 34 x 34: 16px tile + <=19px kernel halo, fixed 34 stride
 var<workgroup> wCache: array<f32, 1444>; // 4 output channels x 19 x 19 weights (maxk stride)
 
@@ -695,15 +603,8 @@ fn main(
     for (var j = 0u; j < 4u; j = j + 1u) {
       let oc = g_out_base + oc_base + j;
       if (oc < oc_end) {
-        var b_val: f32 = 0.0;
-        var s_val: f32 = 0.0;
-        if (act_type == 7u) {
-          b_val = bias[oc * 2u];
-          s_val = bias[oc * 2u + 1u];
-        } else if (has_bias != 0u) {
-          b_val = bias[oc];
-        }
-        out[oc * out_plane + n_idx] = Elem(finish_channel_val(accs[j], oc, has_bias, act_type, p0, p1, b_val, s_val));
+        let bs = load_bias_slope(oc, has_bias, act_type);
+        out[oc * out_plane + n_idx] = Elem(finish_channel_val(accs[j], oc, has_bias, act_type, p0, p1, bs.x, bs.y));
       }
     }
   }
@@ -712,13 +613,7 @@ fn main(
 
   // Depthwise Convolution (`group == num_input == num_output`)
   conv_depthwise: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> inp: array<Elem>;
-@group(0) @binding(2) var<storage, read> weight: array<Elem>;
-@group(0) @binding(3) var<storage, read> bias: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out: array<Elem>;
-
+${WGSL_WEIGHTED_BINDINGS}
 ${WGSL_ACTIVATION_FN}
 
 @compute @workgroup_size(256)
@@ -772,15 +667,8 @@ fn main(
     }
   }
 
-  var b_val: f32 = 0.0;
-  var s_val: f32 = 0.0;
-  if (act_type == 7u) {
-    b_val = bias[c * 2u];
-    s_val = bias[c * 2u + 1u];
-  } else if (has_bias != 0u) {
-    b_val = bias[c];
-  }
-  let res = finish_channel_val(sum, c, has_bias, act_type, bitcast<f32>(params.u[14]), bitcast<f32>(params.u[15]), b_val, s_val);
+  let bs = load_bias_slope(c, has_bias, act_type);
+  let res = finish_channel_val(sum, c, has_bias, act_type, bitcast<f32>(params.u[14]), bitcast<f32>(params.u[15]), bs.x, bs.y);
   out[idx] = Elem(res);
 }
 `,
@@ -793,13 +681,7 @@ fn main(
   // `ky = max(fy % stride_h, fy - (in_h - 1) * stride_h) .. min(kh - 1, fy)` step `stride_h`
   // (same for `kx`), so the loops run with zero `%` re-checks and zero skipped iterations.
   deconv_gather: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> inp: array<Elem>;
-@group(0) @binding(2) var<storage, read> weight: array<Elem>;
-@group(0) @binding(3) var<storage, read> bias: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out: array<Elem>;
-
+${WGSL_WEIGHTED_BINDINGS}
 ${WGSL_ACTIVATION_FN}
 
 @compute @workgroup_size(256)
@@ -923,15 +805,8 @@ fn main(
   for (var j = 0u; j < 4u; j = j + 1u) {
     let oc_all_j = oc_all[j];
     if (oc_all_j < grp_end) {
-      var b_val: f32 = 0.0;
-      var s_val: f32 = 0.0;
-      if (act_type == 7u) {
-        b_val = bias[oc_all_j * 2u];
-        s_val = bias[oc_all_j * 2u + 1u];
-      } else if (has_bias != 0u) {
-        b_val = bias[oc_all_j];
-      }
-      out[oc_all_j * out_plane + px] = Elem(finish_channel_val(sums[j], oc_all_j, has_bias, act_type, p0, p1, b_val, s_val));
+      let bs = load_bias_slope(oc_all_j, has_bias, act_type);
+      out[oc_all_j * out_plane + px] = Elem(finish_channel_val(sums[j], oc_all_j, has_bias, act_type, p0, p1, bs.x, bs.y));
     }
   }
 }
@@ -939,13 +814,7 @@ fn main(
 
   // InnerProduct: u = [num_input, num_output, has_bias, act_type, p0, p1]
   inner_product: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> inp: array<Elem>;
-@group(0) @binding(2) var<storage, read> weight: array<Elem>;
-@group(0) @binding(3) var<storage, read> bias: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out: array<Elem>;
-
+${WGSL_WEIGHTED_BINDINGS}
 ${WGSL_ACTIVATION_FN}
 
 @compute @workgroup_size(64)
@@ -962,15 +831,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   for (var i = 0u; i < num_in; i = i + 1u) {
     sum = fma(f32(weight[base + i]), f32(inp[i]), sum);
   }
-  var b_val: f32 = 0.0;
-  var s_val: f32 = 0.0;
-  if (act_type == 7u) {
-    b_val = bias[oc * 2u];
-    s_val = bias[oc * 2u + 1u];
-  } else if (has_bias != 0u) {
-    b_val = bias[oc];
-  }
-  let res = finish_channel_val(sum, oc, has_bias, act_type, bitcast<f32>(params.u[4]), bitcast<f32>(params.u[5]), b_val, s_val);
+  let bs = load_bias_slope(oc, has_bias, act_type);
+  let res = finish_channel_val(sum, oc, has_bias, act_type, bitcast<f32>(params.u[4]), bitcast<f32>(params.u[5]), bs.x, bs.y);
   out[oc] = Elem(res);
 }
 `,
@@ -1634,59 +1496,6 @@ function grid2dForCount(totalThreads, wgSize = 256) {
   const gx = 32768;
   const gy = Math.ceil(groups / gx);
   return [gx, gy, 1];
-}
-
-function resolveConvPads(inW, inH, kextW, kextH, sw, sh, pl, pr, pt, pb) {
-  let outPl = Math.max(0, pl);
-  let outPr = Math.max(0, pr);
-  if (pl === -233 || pl === -234) {
-    const wpad = Math.max(0, kextW + Math.floor((inW - 1) / sw) * sw - inW);
-    outPl = pl === -233 ? Math.floor(wpad / 2) : wpad - Math.floor(wpad / 2);
-    outPr = wpad - outPl;
-  }
-  let outPt = Math.max(0, pt);
-  let outPb = Math.max(0, pb);
-  if (pt === -233 || pt === -234) {
-    const hpad = Math.max(0, kextH + Math.floor((inH - 1) / sh) * sh - inH);
-    outPt = pt === -233 ? Math.floor(hpad / 2) : hpad - Math.floor(hpad / 2);
-    outPb = hpad - outPt;
-  }
-  return [outPl, outPr, outPt, outPb];
-}
-
-export function resolveCropBounds(inC, inH, inW, op) {
-  const { starts = [], ends = [], axes = [] } = op;
-  if (starts.length > 0 && starts.length === ends.length) {
-    let cs = 0; let ce = inC;
-    let hs = 0; let he = inH;
-    let ws = 0; let we = inW;
-    const resolve = (val, dim, isEnd) => {
-      if (isEnd && (val === -233 || val >= 0x7fffffff)) return dim;
-      const r = val < 0 ? dim + val : val;
-      return Math.max(0, Math.min(dim, r));
-    };
-    for (let i = 0; i < starts.length; i += 1) {
-      const rawAxis = axes[i] !== undefined ? axes[i] : i;
-      const norm = rawAxis < 0 ? 3 + rawAxis : rawAxis;
-      if (norm === 0) { cs = resolve(starts[i], inC, false); ce = resolve(ends[i], inC, true); }
-      else if (norm === 1) { hs = resolve(starts[i], inH, false); he = resolve(ends[i], inH, true); }
-      else if (norm === 2) { ws = resolve(starts[i], inW, false); we = resolve(ends[i], inW, true); }
-    }
-    return [cs, Math.max(cs, ce), hs, Math.max(hs, he), ws, Math.max(ws, we)];
-  }
-  const cs = Math.max(0, op.coffset || 0);
-  const ce = (op.outc === -233 || op.outc <= 0)
-    ? Math.max(cs, inC - Math.max(0, op.coffset2 || 0))
-    : Math.min(inC, cs + op.outc);
-  const hs = Math.max(0, op.hoffset || 0);
-  const he = (op.outh === -233 || op.outh <= 0)
-    ? Math.max(hs, inH - Math.max(0, op.hoffset2 || 0))
-    : Math.min(inH, hs + op.outh);
-  const ws = Math.max(0, op.woffset || 0);
-  const we = (op.outw === -233 || op.outw <= 0)
-    ? Math.max(ws, inW - Math.max(0, op.woffset2 || 0))
-    : Math.min(inW, ws + op.outw);
-  return [cs, ce, hs, he, ws, we];
 }
 
 /**
@@ -2532,28 +2341,7 @@ export class WebGpuBackend {
         } else if (op.op === 'slice') {
           const inp = blobs[layer.bottoms[0]];
           const nTops = layer.tops.length;
-          const sizes = [];
-          if (op.indices && op.indices.length > 0) {
-            let prev = 0;
-            for (const rawIdx of op.indices) {
-              const pos = rawIdx < 0 ? Math.max(0, inp.c + rawIdx) : Math.min(inp.c, rawIdx);
-              sizes.push(Math.max(0, pos - prev));
-              prev = pos;
-            }
-            sizes.push(Math.max(0, inp.c - prev));
-          } else if (op.slices && op.slices.length > 0) {
-            let known = 0; let autoCnt = 0;
-            for (const s of op.slices) {
-              if (s > 0) known += s; else autoCnt += 1;
-            }
-            const autoSz = Math.floor(Math.max(0, inp.c - known) / Math.max(1, autoCnt));
-            for (let i = 0; i < nTops; i += 1) {
-              sizes.push(op.slices[i] > 0 ? op.slices[i] : autoSz);
-            }
-          } else {
-            const each = Math.floor(inp.c / Math.max(1, nTops));
-            for (let i = 0; i < nTops; i += 1) sizes.push(each);
-          }
+          const sizes = resolveSliceChannels(inp.c, nTops, op);
 
           let chOff = 0;
           const planeElems = inp.w * inp.h;

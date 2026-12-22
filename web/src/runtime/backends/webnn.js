@@ -2,7 +2,7 @@
 // Lowers Upix ncnn graphs into native hardware graphs (`gpu` / `npu` / `cpu` MLContext)
 // using strictly <=4D intermediate shapes for maximum DirectML / CoreML / XNNPACK / LiteRT compatibility.
 
-import { resolveCropBounds } from './webgpu.js';
+import { resolveConvPads, resolveCropBounds, resolveSliceChannels } from './ops-utils.js';
 import { t } from '../../i18n/index.js';
 
 const DEVICE_LABELS = { gpu: 'GPU', npu: 'NPU', cpu: 'CPU' };
@@ -33,24 +33,6 @@ function friendlyCreateContextError(err, deviceType = 'gpu') {
 
 function tensorDesc(dims, dataType = 'float32') {
   return { dataType, shape: dims };
-}
-
-function resolveConvPads(inW, inH, kextW, kextH, sw, sh, pl, pr, pt, pb) {
-  let outPl = Math.max(0, pl);
-  let outPr = Math.max(0, pr);
-  if (pl === -233 || pl === -234) {
-    const wpad = Math.max(0, kextW + Math.floor((inW - 1) / sw) * sw - inW);
-    outPl = pl === -233 ? Math.floor(wpad / 2) : wpad - Math.floor(wpad / 2);
-    outPr = wpad - outPl;
-  }
-  let outPt = Math.max(0, pt);
-  let outPb = Math.max(0, pb);
-  if (pt === -233 || pt === -234) {
-    const hpad = Math.max(0, kextH + Math.floor((inH - 1) / sh) * sh - inH);
-    outPt = pt === -233 ? Math.floor(hpad / 2) : hpad - Math.floor(hpad / 2);
-    outPb = hpad - outPt;
-  }
-  return [outPl, outPr, outPt, outPb];
 }
 
 function transposeDeconvWeightsOihwToIohw(src, numOutput, numInput, kh, kw, group) {
@@ -656,28 +638,7 @@ export class WebNnBackend {
       } else if (op.op === 'slice') {
         const inp = blobs[layer.bottoms[0]];
         const nTops = layer.tops.length;
-        const sizes = [];
-        if (op.indices && op.indices.length > 0) {
-          let prev = 0;
-          for (const rawIdx of op.indices) {
-            const pos = rawIdx < 0 ? Math.max(0, inp.c + rawIdx) : Math.min(inp.c, rawIdx);
-            sizes.push(Math.max(0, pos - prev));
-            prev = pos;
-          }
-          sizes.push(Math.max(0, inp.c - prev));
-        } else if (op.slices && op.slices.length > 0) {
-          let known = 0; let autoCnt = 0;
-          for (const s of op.slices) {
-            if (s > 0) known += s; else autoCnt += 1;
-          }
-          const autoSz = Math.floor(Math.max(0, inp.c - known) / Math.max(1, autoCnt));
-          for (let i = 0; i < nTops; i += 1) {
-            sizes.push(op.slices[i] > 0 ? op.slices[i] : autoSz);
-          }
-        } else {
-          const each = Math.floor(inp.c / Math.max(1, nTops));
-          for (let i = 0; i < nTops; i += 1) sizes.push(each);
-        }
+        const sizes = resolveSliceChannels(inp.c, nTops, op);
 
         if (typeof builder.split === 'function') {
           const parts = builder.split(inp.op, sizes, { axis: 1 });
