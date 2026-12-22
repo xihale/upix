@@ -276,22 +276,18 @@ private fun DismissibleQueueItem(
     onRemoveQueuedBatch: (String) -> Unit
 ) {
     val canRemove = queueItem.status != PersistedQueueItemStatus.RUNNING
-    val dismissState = rememberSwipeToDismissBoxState(
-        confirmValueChange = { value ->
-            if (value == SwipeToDismissBoxValue.EndToStart && canRemove) {
-                onRemoveQueuedBatch(queueItem.id)
-                true
-            } else {
-                false
-            }
-        }
-    )
+    val dismissState = rememberSwipeToDismissBoxState()
 
     SwipeToDismissBox(
         state = dismissState,
         modifier = modifier,
         enableDismissFromStartToEnd = false,
         enableDismissFromEndToStart = canRemove,
+        onDismiss = { direction ->
+            if (direction == SwipeToDismissBoxValue.EndToStart && canRemove) {
+                onRemoveQueuedBatch(queueItem.id)
+            }
+        },
         backgroundContent = {
             Box(
                 modifier = Modifier
