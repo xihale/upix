@@ -186,6 +186,8 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
         }
 
         viewModel.launchRun(queueItemId) {
+            val directoryIndexScope = batchOutputRepository.beginDirectoryIndexScope()
+            try {
             // 规划阶段（整棵目录遍历 + 逐图解码探测 + 逐图 SAF 查询 + 输出目录
             // 准备）可能很慢，移到 run 协程内用 IO 调度器执行，绝不阻塞主线程。
             val setup = withContext(ioDispatcher) {
@@ -1085,6 +1087,9 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         )
                     }
                 }
+            }
+            } finally {
+                directoryIndexScope.close()
             }
         }
         return true

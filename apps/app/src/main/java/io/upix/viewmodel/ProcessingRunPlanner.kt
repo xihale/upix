@@ -37,6 +37,7 @@ class ProcessingRunPlanner(
         retryFailedOnly: Boolean,
         resumePendingUris: Set<String>?
     ): ProcessingRunSetup? {
+        batchOutputRepository.invalidateDirectoryIndex()
         val outputDirectory = batchOutputRepository.prepareOutputDirectory(
             source = imagePath,
             modelName = modelName,

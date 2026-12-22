@@ -107,6 +107,18 @@ interface BatchOutputStore {
     ): Result<String>
 
     fun discardOutputFile(outputFile: File)
+
+    /**
+     * Begins a scoped SAF directory-index session (e.g. a batch run or backup workflow).
+     * Closing the returned handle releases the scope and clears cached entries once no
+     * active scopes remain.
+     */
+    fun beginDirectoryIndexScope(): AutoCloseable = AutoCloseable {}
+
+    /**
+     * Clears any cached SAF directory index entries so subsequent lookups refresh from SAF.
+     */
+    fun invalidateDirectoryIndex() {}
 }
 
 interface ProcessingCheckpointStore {

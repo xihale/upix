@@ -509,8 +509,10 @@ class ProcessingViewModel(
     }
 
     suspend fun hasBackupFor(imagePath: String, nested: Boolean): Boolean = withContext(ioDispatcher) {
-        inputSourceRepository.resolveImageInputs(source = imagePath, nested = nested)
-            .any { input -> batchOutputRepository.hasBackup(input) }
+        batchOutputRepository.beginDirectoryIndexScope().use {
+            inputSourceRepository.resolveImageInputs(source = imagePath, nested = nested)
+                .any { input -> batchOutputRepository.hasBackup(input) }
+        }
     }
 
     fun restoreBackup(imagePath: String, nested: Boolean, onComplete: (Int, Int) -> Unit) {
@@ -518,16 +520,18 @@ class ProcessingViewModel(
             var restored = 0
             var failed = 0
             withContext(ioDispatcher) {
-                val inputs = inputSourceRepository.resolveImageInputs(source = imagePath, nested = nested)
-                for (input in inputs) {
-                    if (batchOutputRepository.hasBackup(input)) {
-                        batchOutputRepository.restoreBackup(input).fold(
-                            onSuccess = { restored++ },
-                            onFailure = {
-                                failed++
-                                logRepository.error("ProcessingViewModel", "Failed to restore backup for ${input.displayName}: ${it.message}")
-                            }
-                        )
+                batchOutputRepository.beginDirectoryIndexScope().use {
+                    val inputs = inputSourceRepository.resolveImageInputs(source = imagePath, nested = nested)
+                    for (input in inputs) {
+                        if (batchOutputRepository.hasBackup(input)) {
+                            batchOutputRepository.restoreBackup(input).fold(
+                                onSuccess = { restored++ },
+                                onFailure = {
+                                    failed++
+                                    logRepository.error("ProcessingViewModel", "Failed to restore backup for ${input.displayName}: ${it.message}")
+                                }
+                            )
+                        }
                     }
                 }
             }
