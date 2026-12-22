@@ -31,6 +31,7 @@
     <string name="home_snackbar_connected">已连接 PC，将使用 PC 处理</string>
     <string name="home_snackbar_pc_unreachable_local">PC 不可达，本次使用本地处理</string>
     <string name="home_model_select">选择模型</string>
+    <string name="home_model_download_prompt">下载模型以开始</string>
     <string name="home_backup_original">备份原图</string>
     <string name="home_include_subdirectories">包含子目录</string>
     <string name="home_skip_sr_marked">跳过已超分图片</string>
@@ -109,7 +110,10 @@
     <string name="models_import">导入模型</string>
     <string name="models_download">下载模型</string>
     <string name="models_import_rules">.param 与 .bin 需同名成对，支持 zip</string>
+    <string name="models_empty_catalog_hint">可从内置目录下载模型，或手动导入同名成对的 .param 与 .bin（支持 zip）。</string>
     <string name="models_empty_hint">未发现模型</string>
+    <string name="model_picker_empty_title">尚未安装模型</string>
+    <string name="model_picker_empty_description">应用未内置模型。请从内置目录下载一个模型以开始超分。</string>
     <string name="models_action_upload">上传到电脑</string>
     <string name="models_action_download">从电脑下载</string>
     <string name="models_delete">删除</string>
@@ -315,6 +319,8 @@
     <!-- Confirmations / feedback (audit contract keys) -->
     <string name="common_confirm">确定</string>
     <string name="start_need_image_and_model">请先选择图片与模型</string>
+    <string name="start_need_image">请先选择图片</string>
+    <string name="start_need_model">请先选择模型</string>
     <string name="queue_no_pending_items">队列中没有待处理任务</string>
     <string name="queue_open_output_failed">打开结果失败，文件可能已被移动或删除</string>
     <string name="queue_share_output_failed">分享结果失败，文件可能已被移动或删除</string>

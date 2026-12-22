@@ -109,7 +109,7 @@ data class HomeCallbacks(
     val onRefreshRemoteModels: () -> Unit,
     val onDownloadRemoteModel: (RemoteModel) -> Unit,
     val onDismissDownloadError: (String) -> Unit,
-    val onStartProcessing: () -> Unit,
+    val onStartProcessing: (onOpenModelDownload: () -> Unit) -> Unit,
     val onStartBatchQueue: () -> Unit,
     val onPauseBatchQueue: () -> Unit,
     val onRetryQueuedBatch: (String) -> Unit,
@@ -217,8 +217,16 @@ fun HomeScreen(
     var showModelSheet by rememberSaveable { mutableStateOf(false) }
     var showFormatSheet by rememberSaveable { mutableStateOf(false) }
     var showRemoteModelsSheet by rememberSaveable { mutableStateOf(false) }
+    var returnToModelPickerOnRemoteDismiss by rememberSaveable { mutableStateOf(false) }
     var queueSheetVisible by rememberSaveable { mutableStateOf(false) }
     var previewSource by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // 仅在用户主动打开远程目录且列表为空时拉取，启动主页时不主动联网。
+    LaunchedEffect(showRemoteModelsSheet) {
+        if (showRemoteModelsSheet && remoteUiState.remoteModels.isEmpty()) {
+            onRefreshRemoteModels()
+        }
+    }
     val context = LocalContext.current
     val openOutputFailedMessage = stringResource(R.string.queue_open_output_failed)
 
@@ -316,6 +324,7 @@ fun HomeScreen(
             val followFormatLabel = stringResource(R.string.config_output_format_follow)
             ParameterCard(
                 selectedModel = state.selectedModel,
+                hasLocalModels = state.models.isNotEmpty(),
                 selectModelLabel = selectModelLabel,
                 outputDirectoryLabel = state.selectedOutputDirectoryUri?.let { prettyOutputPath(it) }
                     ?: DefaultOutputPathLabel,
@@ -365,7 +374,13 @@ fun HomeScreen(
                 onShowQueue = {
                     queueSheetVisible = true
                 },
-                onStart = onStartProcessing,
+                onStart = {
+                    onStartProcessing {
+                        returnToModelPickerOnRemoteDismiss = false
+                        showModelSheet = false
+                        showRemoteModelsSheet = true
+                    }
+                },
                 onStop = onCancelProcessing,
                 onRestore = onRestoreBackup
             )
@@ -392,8 +407,9 @@ fun HomeScreen(
             onDismiss = { showModelSheet = false },
             onSelectModel = onSelectModel,
             // 打开下载 sheet 前先收起选择 sheet：两个 ModalBottomSheet 不叠放；
-            // 下载 sheet 关闭时回到选择 sheet（Home 里下载唯一入口在此）。
+            // 从选择 sheet 进入时，下载 sheet 关闭后回到选择 sheet。
             onOpenDownload = {
+                returnToModelPickerOnRemoteDismiss = true
                 showModelSheet = false
                 showRemoteModelsSheet = true
             },
@@ -507,8 +523,11 @@ fun HomeScreen(
             onDownload = onDownloadRemoteModel,
             onDismiss = {
                 showRemoteModelsSheet = false
-                // 下载完/取消后回到选择 sheet，选刚下好的模型不用再点开一层。
-                showModelSheet = true
+                if (returnToModelPickerOnRemoteDismiss) {
+                    returnToModelPickerOnRemoteDismiss = false
+                    // 从模型选择 sheet 进入时，关闭下载 sheet 后回到选择 sheet。
+                    showModelSheet = true
+                }
             },
             onDismissError = onDismissDownloadError,
             onCancelDownload = onCancelDownload

@@ -31,6 +31,7 @@
     <string name="home_snackbar_connected">Connected to PC; tasks will run on PC</string>
     <string name="home_snackbar_pc_unreachable_local">PC unreachable; processing locally</string>
     <string name="home_model_select">Select model</string>
+    <string name="home_model_download_prompt">Download a model to start</string>
     <string name="home_backup_original">Back up originals</string>
     <string name="home_include_subdirectories">Include subfolders</string>
     <string name="home_skip_sr_marked">Skip upscaled images</string>
@@ -109,7 +110,10 @@
     <string name="models_import">Import</string>
     <string name="models_download">Download</string>
     <string name="models_import_rules">Matching .param &amp; .bin pairs or .zip</string>
+    <string name="models_empty_catalog_hint">Download models from the built-in catalog, or import matching .param &amp; .bin pairs or .zip files.</string>
     <string name="models_empty_hint">No models found</string>
+    <string name="model_picker_empty_title">No models installed yet</string>
+    <string name="model_picker_empty_description">Models are not bundled with the app. Download one from the built-in catalog to start upscaling.</string>
     <string name="models_action_upload">Upload to PC</string>
     <string name="models_action_download">Download from PC</string>
     <string name="models_delete">Delete</string>
@@ -313,6 +317,8 @@
     <!-- Confirmations / feedback (audit contract keys) -->
     <string name="common_confirm">Confirm</string>
     <string name="start_need_image_and_model">Select images and a model first</string>
+    <string name="start_need_image">Select images first</string>
+    <string name="start_need_model">Select a model first</string>
     <string name="queue_no_pending_items">No pending tasks in queue</string>
     <string name="queue_open_output_failed">Failed to open output; the file may have been moved or deleted</string>
     <string name="queue_share_output_failed">Failed to share output; the file may have been moved or deleted</string>
