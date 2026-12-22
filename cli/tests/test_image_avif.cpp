@@ -118,5 +118,36 @@ int main() {
         std::println(stderr, "SKIP avif 444 round-trip: {}",
                      encoded444.error().message);
     }
+
+    // Transparent 4-channel RGBA AVIF round-trip: alpha must be preserved
+    // (returned as 4-channel Image) in both static and dynamic libavif builds.
+    Image rgba(16, 16, 4);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * 16 + static_cast<size_t>(x)) * 4;
+            rgba.data()[idx + 0] = 200;
+            rgba.data()[idx + 1] = 80;
+            rgba.data()[idx + 2] = 40;
+            rgba.data()[idx + 3] = x < 8 ? 0 : (y < 8 ? 128 : 255);
+        }
+    }
+    auto encoded_rgba = rgba.save_to_memory("avif", 95, {}, opts);
+    if (encoded_rgba) {
+        auto loaded_rgba = avif_codec::load(*encoded_rgba);
+        CHECK(loaded_rgba.has_value());
+        CHECK(loaded_rgba->width() == 16);
+        CHECK(loaded_rgba->height() == 16);
+        CHECK(loaded_rgba->channels() == 4);
+        int max_alpha_delta = 0;
+        for (int i = 0; i < 16 * 16; ++i) {
+            const int d = std::abs(static_cast<int>(rgba.data()[i * 4 + 3]) -
+                                   static_cast<int>(loaded_rgba->data()[i * 4 + 3]));
+            max_alpha_delta = std::max(max_alpha_delta, d);
+        }
+        CHECK(max_alpha_delta < 20);
+        std::println(stderr, "OK avif RGBA round-trip (max alpha delta {})", max_alpha_delta);
+    } else {
+        std::println(stderr, "SKIP avif RGBA round-trip: {}", encoded_rgba.error().message);
+    }
     return 0;
 }

@@ -3,6 +3,7 @@
 #include <jpeglib.h>
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -69,6 +70,8 @@ struct StreamingImageEncoder::Impl {
     jpeg_compress_struct cinfo{};
     JpegErrorHook hook{};
     bool jpeg_created = false;
+    std::array<uint8_t, 3> jpeg_matte_rgb = {255, 255, 255};
+    std::vector<uint8_t> jpeg_rgb_scratch;
     std::vector<JSAMPROW> jpeg_row_ptrs;
 
     // Declared last so it joins before mutexes/condvars are destroyed if
@@ -134,10 +137,12 @@ struct StreamingImageEncoder::Impl {
     }
 
     bool start_jpeg(int quality, const std::string& xmp, const EncoderOptions& opts) {
-        if (channels != 1 && channels != 3) {
-            fail_locked(15, "JPEG only supports 1 or 3 channels");
+        if (channels != 1 && channels != 3 && channels != 4) {
+            fail_locked(15, "JPEG only supports 1, 3, or 4 channels");
             return false;
         }
+        const int out_channels = channels == 1 ? 1 : 3;
+        jpeg_matte_rgb = opts.jpeg_matte_rgb;
         try {
             cinfo.err = &hook.pub;
             jpeg_std_error(&hook.pub);
@@ -154,12 +159,12 @@ struct StreamingImageEncoder::Impl {
 
             cinfo.image_width = static_cast<JDIMENSION>(width);
             cinfo.image_height = static_cast<JDIMENSION>(height);
-            cinfo.input_components = channels;
-            cinfo.in_color_space = channels == 1 ? JCS_GRAYSCALE : JCS_RGB;
+            cinfo.input_components = out_channels;
+            cinfo.in_color_space = out_channels == 1 ? JCS_GRAYSCALE : JCS_RGB;
             jpeg_set_defaults(&cinfo);
             // Same chroma subsampling factors as save_jpeg_to_memory
             // (420 default, 422/444 widen chroma).
-            if (channels == 3) {
+            if (out_channels == 3) {
                 int subsampling = opts.jpeg_subsampling;
                 if (subsampling != 422 && subsampling != 444) {
                     subsampling = 420;
@@ -195,10 +200,25 @@ struct StreamingImageEncoder::Impl {
     bool write_jpeg_rows_unlocked(int rows, const uint8_t* data) noexcept {
         try {
             jpeg_row_ptrs.resize(static_cast<size_t>(rows));
-            const size_t stride = static_cast<size_t>(width) * static_cast<size_t>(channels);
-            for (int i = 0; i < rows; ++i) {
-                jpeg_row_ptrs[static_cast<size_t>(i)] =
-                    const_cast<JSAMPROW>(data + static_cast<size_t>(i) * stride);
+            if (channels == 4) {
+                const size_t src_stride = static_cast<size_t>(width) * 4;
+                const size_t dst_stride = static_cast<size_t>(width) * 3;
+                jpeg_rgb_scratch.resize(static_cast<size_t>(rows) * dst_stride);
+                for (int i = 0; i < rows; ++i) {
+                    uint8_t* dst_row =
+                        jpeg_rgb_scratch.data() + static_cast<size_t>(i) * dst_stride;
+                    detail::composite_rgba_to_rgb_row(
+                        data + static_cast<size_t>(i) * src_stride,
+                        dst_row, width, jpeg_matte_rgb);
+                    jpeg_row_ptrs[static_cast<size_t>(i)] = dst_row;
+                }
+            } else {
+                const size_t stride =
+                    static_cast<size_t>(width) * static_cast<size_t>(channels);
+                for (int i = 0; i < rows; ++i) {
+                    jpeg_row_ptrs[static_cast<size_t>(i)] =
+                        const_cast<JSAMPROW>(data + static_cast<size_t>(i) * stride);
+                }
             }
             JDIMENSION remaining = static_cast<JDIMENSION>(rows);
             while (remaining > 0) {
@@ -322,8 +342,8 @@ auto StreamingImageEncoder::open(const std::filesystem::path& path,
         fmt = Impl::Format::Png;
     } else if (normalized == "jpg" || normalized == "jpeg") {
         fmt = Impl::Format::Jpeg;
-        if (channels != 1 && channels != 3) {
-            return nullptr;  // same restriction as save_jpeg_to_memory
+        if (channels != 1 && channels != 3 && channels != 4) {
+            return nullptr;  // 2-channel GA falls back to save_jpeg_to_memory
         }
     } else {
         return nullptr;  // WebP/AVIF/unknown: whole-frame path stays in charge

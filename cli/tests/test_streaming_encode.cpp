@@ -366,6 +366,57 @@ void test_jpeg_band_parity(const std::filesystem::path& dir) {
     CHECK(psnr >= 40.0);
 }
 
+void test_jpeg_rgba_band_parity(const std::filesystem::path& dir) {
+    const int width = 32;
+    const int height = 24;
+    Image rgba(width, height, 4);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const size_t idx =
+                (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4;
+            rgba.data()[idx + 0] = 200;
+            rgba.data()[idx + 1] = 40;
+            rgba.data()[idx + 2] = 80;
+            rgba.data()[idx + 3] = x < width / 2 ? 0 : (y < height / 2 ? 128 : 255);
+        }
+    }
+
+    auto check_matte = [&](const char* name, const EncoderOptions& opts) {
+        const int quality = 95;
+        auto ref_mem = detail::save_jpeg_to_memory(rgba, quality, kXmp, opts);
+        CHECK(ref_mem.has_value());
+
+        const auto stream_path = dir / name;
+        auto enc = StreamingImageEncoder::open(stream_path, "jpg", width, height, 4,
+                                               quality, kXmp, opts);
+        CHECK(enc != nullptr);
+        constexpr int kBandRows = 5;
+        for (int y0 = 0; y0 < height; y0 += kBandRows) {
+            const int rows = std::min(kBandRows, height - y0);
+            enc->write_rows(y0, rows,
+                            rgba.data() + static_cast<size_t>(y0) * static_cast<size_t>(width) * 4);
+        }
+        auto finished = enc->finish();
+        CHECK(finished.has_value());
+
+        auto banded_img = Image::load(stream_path);
+        CHECK(banded_img.has_value());
+        CHECK(banded_img->channels() == 3);
+        auto ref_img = Image::load_from_memory("jpg", ref_mem.value());
+        CHECK(ref_img.has_value());
+        const double psnr = psnr_db(
+            std::vector<uint8_t>(banded_img->data(), banded_img->data() + banded_img->size()),
+            std::vector<uint8_t>(ref_img->data(), ref_img->data() + ref_img->size()));
+        std::println("jpeg rgba ({}) banded vs whole-frame psnr = {:.1f} dB", name, psnr);
+        CHECK(psnr >= 40.0);
+    };
+
+    check_matte("banded_rgba_white.jpg", EncoderOptions{});
+    EncoderOptions custom;
+    custom.jpeg_matte_rgb = {20, 120, 220};
+    check_matte("banded_rgba_custom.jpg", custom);
+}
+
 void test_encoder_rejects_bad_feeds(const std::filesystem::path& dir) {
     const SyntheticImage img = SyntheticImage::make(16, 12, 3);
 
@@ -546,6 +597,7 @@ int main() {
     const auto dir = test_dir();
     test_png_band_parity(dir);
     test_jpeg_band_parity(dir);
+    test_jpeg_rgba_band_parity(dir);
     test_encoder_rejects_bad_feeds(dir);
 
     // ── 4. GPU queue tier sink (skips without a device) ─────────────────────

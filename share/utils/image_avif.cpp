@@ -174,9 +174,13 @@ auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
         return std::unexpected(ImageError{25, "AVIF decode produced empty image"});
     }
 
+    const bool has_alpha = image->alphaPlane != nullptr;
+    const int channels = has_alpha ? 4 : 3;
+
     avifRGBImage rgb;
     avifRGBImageSetDefaults(&rgb, image);
-    rgb.format = AVIF_RGB_FORMAT_RGB;
+    rgb.format = has_alpha ? AVIF_RGB_FORMAT_RGBA : AVIF_RGB_FORMAT_RGB;
+    rgb.ignoreAlpha = AVIF_FALSE;
     rgb.depth = 8;
     rgb.maxThreads = codec_threads();
     if (avifRGBImageAllocatePixels(&rgb) != AVIF_RESULT_OK || rgb.pixels == nullptr ||
@@ -190,8 +194,8 @@ auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
         return std::unexpected(ImageError{25, "AVIF YUV to RGB failed"});
     }
 
-    Image out(static_cast<int>(rgb.width), static_cast<int>(rgb.height), 3);
-    const size_t row_bytes = static_cast<size_t>(rgb.width) * 3;
+    Image out(static_cast<int>(rgb.width), static_cast<int>(rgb.height), channels);
+    const size_t row_bytes = static_cast<size_t>(rgb.width) * static_cast<size_t>(channels);
     const size_t src_stride = rgb.rowBytes != 0 ? rgb.rowBytes : row_bytes;
     for (uint32_t y = 0; y < rgb.height; ++y) {
         std::memcpy(
@@ -616,9 +620,12 @@ auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {    c
         return std::unexpected(ImageError{25, "AVIF decode produced empty image"});
     }
 
+    // Decode to RGBA without inspecting unverified avifImage offsets (ABI-safe
+    // across libavif 1.x). Opaque images are compacted to 3-channel RGB below.
     AvifRGBImage rgb{};
     api.rgb_set_defaults(&rgb, image);
-    rgb.format = kAvifRgbFormatRgb;
+    rgb.format = kAvifRgbFormatRgba;
+    rgb.ignore_alpha = 0;
     rgb.depth = 8;
     rgb.max_threads = codec_threads();  // parallel YUV→RGB when libyuv steps aside
     const avifResult alloc_result = api.rgb_allocate_pixels(&rgb);
@@ -636,15 +643,44 @@ auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {    c
         );
     }
 
-    Image out(static_cast<int>(rgb.width), static_cast<int>(rgb.height), 3);
-    const size_t row_bytes = static_cast<size_t>(rgb.width) * 3;
-    const size_t src_stride = rgb.row_bytes != 0 ? rgb.row_bytes : row_bytes;
-    for (uint32_t y = 0; y < rgb.height; ++y) {
-        std::memcpy(
-            out.data() + static_cast<size_t>(y) * row_bytes,
-            rgb.pixels + static_cast<size_t>(y) * src_stride,
-            row_bytes
-        );
+    const size_t rgba_row_bytes = static_cast<size_t>(rgb.width) * 4;
+    const size_t src_stride =
+        rgb.row_bytes != 0 ? static_cast<size_t>(rgb.row_bytes) : rgba_row_bytes;
+
+    bool has_transparency = false;
+    for (uint32_t y = 0; y < rgb.height && !has_transparency; ++y) {
+        const uint8_t* src_row = rgb.pixels + static_cast<size_t>(y) * src_stride;
+        for (uint32_t x = 0; x < rgb.width; ++x) {
+            if (src_row[static_cast<size_t>(x) * 4 + 3] < 255) {
+                has_transparency = true;
+                break;
+            }
+        }
+    }
+
+    Image out(static_cast<int>(rgb.width), static_cast<int>(rgb.height),
+              has_transparency ? 4 : 3);
+    if (has_transparency) {
+        for (uint32_t y = 0; y < rgb.height; ++y) {
+            std::memcpy(
+                out.data() + static_cast<size_t>(y) * rgba_row_bytes,
+                rgb.pixels + static_cast<size_t>(y) * src_stride,
+                rgba_row_bytes
+            );
+        }
+    } else {
+        const size_t rgb_row_bytes = static_cast<size_t>(rgb.width) * 3;
+        for (uint32_t y = 0; y < rgb.height; ++y) {
+            const uint8_t* src_row = rgb.pixels + static_cast<size_t>(y) * src_stride;
+            uint8_t* dst_row = out.data() + static_cast<size_t>(y) * rgb_row_bytes;
+            for (uint32_t x = 0; x < rgb.width; ++x) {
+                const size_t s = static_cast<size_t>(x) * 4;
+                const size_t d = static_cast<size_t>(x) * 3;
+                dst_row[d + 0] = src_row[s + 0];
+                dst_row[d + 1] = src_row[s + 1];
+                dst_row[d + 2] = src_row[s + 2];
+            }
+        }
     }
 
     api.rgb_free_pixels(&rgb);

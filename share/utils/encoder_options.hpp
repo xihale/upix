@@ -1,5 +1,8 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
+
 namespace upix {
 
 // Per-format advanced encoder parameters. A default-constructed struct
@@ -14,6 +17,7 @@ struct EncoderOptions {
     int avif_speed = 6;           // 0-10; 6 = still-image sweet spot
     int avif_subsampling = 420;   // 420 / 444
     int avif_threads = 0;         // 0 = hardware concurrency
+    std::array<uint8_t, 3> jpeg_matte_rgb = {255, 255, 255};  // RGBA->JPEG matte background
 };
 
 } // namespace upix
