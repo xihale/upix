@@ -123,12 +123,14 @@ void AppState::addPaths(const std::vector<std::string>& paths) {
         publishLocked();
         return;
     }
-    std::unordered_set<std::string> existing;
-    existing.reserve(snap_.inputs.size());
-    for (const auto& it : snap_.inputs) existing.insert(it.path);
+    input_paths_.reserve(input_paths_.size() + scanned.items.size());
+    const std::size_t needed = snap_.inputs.size() + scanned.items.size();
+    if (needed > snap_.inputs.capacity()) {
+        snap_.inputs.reserve(std::max(snap_.inputs.capacity() * 2, needed));
+    }
 
     for (auto& item : scanned.items) {
-        if (!existing.insert(item.path).second) continue;
+        if (!input_paths_.insert(item.path).second) continue;
         item.id = next_input_id_++;
         snap_.inputs.push_back(std::move(item));
     }
@@ -200,11 +202,13 @@ void AppState::addPathsAsync(const std::vector<std::string>& paths) {
                     snap_.notice_seq++;
                     return;
                 }
-                std::unordered_set<std::string> existing;
-                existing.reserve(snap_.inputs.size() + chunk.size());
-                for (const auto& it : snap_.inputs) existing.insert(it.path);
+                input_paths_.reserve(input_paths_.size() + chunk.size());
+                const std::size_t needed = snap_.inputs.size() + chunk.size();
+                if (needed > snap_.inputs.capacity()) {
+                    snap_.inputs.reserve(std::max(snap_.inputs.capacity() * 2, needed));
+                }
                 for (auto& item : chunk) {
-                    if (!existing.insert(item.path).second) continue;
+                    if (!input_paths_.insert(item.path).second) continue;
                     item.id = next_input_id_++;
                     snap_.inputs.push_back(std::move(item));
                 }
@@ -310,6 +314,7 @@ void AppState::clearInputs() {
     std::lock_guard<std::mutex> lk(mtx_);
     if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
     snap_.inputs.clear();
+    input_paths_.clear();
     snap_.active_input = 0;
     snap_.job = JobState{};
     publishLocked();
@@ -322,6 +327,7 @@ void AppState::removeInput(const std::string& path) {
         std::remove_if(snap_.inputs.begin(), snap_.inputs.end(),
                        [&](const InputItem& i) { return i.path == path; }),
         snap_.inputs.end());
+    input_paths_.erase(path);
     if (snap_.inputs.empty()) {
         snap_.active_input = 0;
         snap_.job = JobState{};

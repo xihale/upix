@@ -348,6 +348,11 @@ void AppState::applyFixture(const std::string& state) {
     } else if (state == "settings") {
         // Base populated state is ideal for settings
     }
+    input_paths_.clear();
+    input_paths_.reserve(snap_.inputs.size());
+    for (const auto& it : snap_.inputs) {
+        input_paths_.insert(it.path);
+    }
     snap_.models_seq++;
     snap_.host.logs_seq++;
     publishLocked();

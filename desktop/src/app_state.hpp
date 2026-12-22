@@ -29,6 +29,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace upix::gui {
@@ -262,6 +263,7 @@ private:
 
     mutable std::mutex mtx_;
     Snapshot snap_;
+    std::unordered_set<std::string> input_paths_;
     std::shared_ptr<const Snapshot> published_ = std::make_shared<const Snapshot>();
     std::vector<std::function<void()>> queue_;
     std::atomic<bool> dirty_{true};
