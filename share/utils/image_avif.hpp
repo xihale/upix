@@ -25,7 +25,8 @@ auto sniff_dimensions(const uint8_t* data, size_t size) -> std::pair<uint32_t, u
 // reproduce the historical behavior (speed 6, YUV420, all cores).
 auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError>;
 auto save(const Image& image, int quality, const std::string& xmp = {},
-          const EncoderOptions& opts = {})
+          const EncoderOptions& opts = {},
+          const ImageMetadata& metadata = {})
     -> expected<std::vector<uint8_t>, ImageError>;
 
 // Quiet, cached probes: does the system libavif load with usable decode /

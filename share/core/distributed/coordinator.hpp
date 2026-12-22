@@ -9,6 +9,7 @@
 #include "core/tile_processor.hpp"
 #include "core/config.hpp"
 #include "utils/expected.hpp"
+#include "utils/image.hpp"
 #include <array>
 #include <deque>
 #include <optional>
@@ -110,7 +111,8 @@ public:
         int output_quality,
         const EncoderOptions& encoder_opts = {},
         std::function<void(float)> progress_sink = nullptr,
-        const std::atomic<bool>* cancel_flag = nullptr
+        const std::atomic<bool>* cancel_flag = nullptr,
+        const ImageMetadata& metadata = {}
     ) -> expected<std::vector<uint8_t>, CoordinatorError>;
 
     auto& on_task_progress() { return on_task_progress_; }
@@ -226,6 +228,7 @@ private:
         bool ok = false;
         std::string error;                 // reply_error text on !ok
         std::vector<uint8_t> pixels;       // normalized u8 image on ok
+        ImageMetadata metadata;
         int width = 0;
         int height = 0;
         int channels = 0;
@@ -254,7 +257,8 @@ private:
         std::vector<uint8_t>& pixels_out,
         int& width_out,
         int& height_out,
-        int& channels_out) -> std::optional<std::string>;
+        int& channels_out,
+        ImageMetadata& metadata_out) -> std::optional<std::string>;
 
     // Spawn the prefetch decoder for a fully-available head entry (its
     // AheadDecode must already be assigned). The jthread is owned by the

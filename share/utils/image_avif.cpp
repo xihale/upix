@@ -1,4 +1,6 @@
 #include "image_avif.hpp"
+#include "image_internal.hpp"
+#include "exif.hpp"
 #include "logger.hpp"
 
 #include <algorithm>
@@ -204,6 +206,20 @@ auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
             row_bytes);
     }
 
+    ImageMetadata meta;
+    if (image->exif.data != nullptr && image->exif.size > 0 &&
+        image->exif.size <= detail::kMaxExifBytes) {
+        const auto tiff = exif::strip_exif_header({image->exif.data, image->exif.size});
+        if (!tiff.empty()) {
+            meta.exif.assign(tiff.begin(), tiff.end());
+        }
+    }
+    if (image->icc.data != nullptr && image->icc.size > 0 &&
+        image->icc.size <= detail::kMaxIccBytes) {
+        meta.icc.assign(image->icc.data, image->icc.data + image->icc.size);
+    }
+    out.set_metadata(std::move(meta));
+
     avifRGBImageFreePixels(&rgb);
     avifImageDestroy(image);
     return out;
@@ -221,7 +237,7 @@ auto load(std::span<const uint8_t>) -> expected<Image, ImageError> {
 #if defined(UPIX_WITH_AVIF_ENCODER)
 
 auto save(const Image& image, int quality, const std::string& xmp,
-          const EncoderOptions& opts)
+          const EncoderOptions& opts, const ImageMetadata& metadata)
     -> expected<std::vector<uint8_t>, ImageError> {
     if (image.channels() != 3 && image.channels() != 4) {
         return std::unexpected(ImageError{18, "AVIF save requires 3 or 4 channels"});
@@ -248,6 +264,19 @@ auto save(const Image& image, int quality, const std::string& xmp,
                 xmp.size()) != AVIF_RESULT_OK) {
             avifImageDestroy(avif_image);
             return std::unexpected(ImageError{26, "AVIF XMP metadata attach failed"});
+        }
+    }
+    if (!metadata.exif.empty()) {
+        const auto tiff = exif::strip_exif_header(metadata.exif);
+        if (!tiff.empty() &&
+            avifImageSetMetadataExif(avif_image, tiff.data(), tiff.size()) != AVIF_RESULT_OK) {
+            LOG_WARNING("Image", "AVIF EXIF metadata attach failed; writing without EXIF");
+        }
+    }
+    if (!metadata.icc.empty()) {
+        if (avifImageSetProfileICC(
+                avif_image, metadata.icc.data(), metadata.icc.size()) != AVIF_RESULT_OK) {
+            LOG_WARNING("Image", "AVIF ICC profile attach failed; writing without ICC");
         }
     }
 
@@ -299,7 +328,8 @@ auto save(const Image& image, int quality, const std::string& xmp,
 
 #else  // !UPIX_WITH_AVIF_ENCODER
 
-auto save(const Image&, int, const std::string&, const EncoderOptions&)
+auto save(const Image&, int, const std::string&, const EncoderOptions&,
+          const ImageMetadata&)
     -> expected<std::vector<uint8_t>, ImageError> {
     return std::unexpected(
         ImageError{27, "AVIF encode not built in (rebuild with --avif-encoder=y)"});
@@ -383,10 +413,44 @@ struct AvifEncoderOverlay {
 static_assert(offsetof(AvifEncoderOverlay, timescale) == 16);
 static_assert(offsetof(AvifEncoderOverlay, quality) == 32);
 
-struct AvifImageHead {
+// Frozen libavif 1.0.0 layout of avifImage (up to the "Version 1.0.0 ends
+// here" ABI boundary in avif/avif.h). We never allocate this; libavif owns the
+// struct and we only read width/height/icc/exif through it after decode.
+struct AvifImageOverlay {
     uint32_t width;
     uint32_t height;
     uint32_t depth;
+
+    int yuv_format;
+    int yuv_range;
+    int yuv_chroma_sample_position;
+    uint8_t* yuv_planes[3];
+    uint32_t yuv_row_bytes[3];
+    int image_owns_yuv_planes;
+
+    uint8_t* alpha_plane;
+    uint32_t alpha_row_bytes;
+    int image_owns_alpha_plane;
+    int alpha_premultiplied;
+
+    AvifRWData icc;
+
+    uint16_t color_primaries;
+    uint16_t transfer_characteristics;
+    uint16_t matrix_coefficients;
+
+    uint16_t clli_max_cll;
+    uint16_t clli_max_pall;
+
+    uint32_t transform_flags;
+    uint32_t pasp_h_spacing;
+    uint32_t pasp_v_spacing;
+    uint32_t clap[8];
+    uint8_t irot_angle;
+    uint8_t imir_axis;
+
+    AvifRWData exif;
+    AvifRWData xmp;
 };
 
 using FnVersion = const char* (*)();
@@ -406,9 +470,11 @@ using FnEncoderCreate = AvifEncoder* (*)();
 using FnEncoderDestroy = void (*)(AvifEncoder*);
 using FnEncoderWrite = avifResult (*)(AvifEncoder*, const AvifImage*, AvifRWData*);
 using FnRwDataFree = void (*)(AvifRWData*);
-// Optional since 1.0: absent only on pre-release/patched builds; the XMP
-// marker is silently omitted when the symbol is missing.
+// Optional since 1.0: absent only on pre-release/patched builds; metadata
+// attachment degrades safely when any symbol is missing.
 using FnImageSetMetadataXmp = avifResult (*)(AvifImage*, const uint8_t*, size_t);
+using FnImageSetMetadataExif = avifResult (*)(AvifImage*, const uint8_t*, size_t);
+using FnImageSetProfileIcc = avifResult (*)(AvifImage*, const uint8_t*, size_t);
 
 struct AvifApi {
     void* lib = nullptr;
@@ -430,6 +496,8 @@ struct AvifApi {
     FnEncoderWrite encoder_write = nullptr;
     FnRwDataFree rw_data_free = nullptr;
     FnImageSetMetadataXmp image_set_metadata_xmp = nullptr;
+    FnImageSetMetadataExif image_set_metadata_exif = nullptr;
+    FnImageSetProfileIcc image_set_profile_icc = nullptr;
 
     auto decode_ready() const -> bool {
         return lib && decoder_create && decoder_destroy && decoder_read_memory &&
@@ -546,6 +614,10 @@ auto bind_symbols(LibHandle handle) -> AvifApi {
     api.rw_data_free = reinterpret_cast<FnRwDataFree>(bind("avifRWDataFree"));
     api.image_set_metadata_xmp =
         reinterpret_cast<FnImageSetMetadataXmp>(bind("avifImageSetMetadataXMP"));
+    api.image_set_metadata_exif =
+        reinterpret_cast<FnImageSetMetadataExif>(bind("avifImageSetMetadataExif"));
+    api.image_set_profile_icc =
+        reinterpret_cast<FnImageSetProfileIcc>(bind("avifImageSetProfileICC"));
     return api;
 }
 
@@ -614,7 +686,7 @@ auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {    c
         );
     }
 
-    const auto* head = reinterpret_cast<const AvifImageHead*>(image);
+    const auto* head = reinterpret_cast<const AvifImageOverlay*>(image);
     if (head->width == 0 || head->height == 0) {
         api.image_destroy(image);
         return std::unexpected(ImageError{25, "AVIF decode produced empty image"});
@@ -683,13 +755,27 @@ auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {    c
         }
     }
 
+    ImageMetadata meta;
+    if (head->exif.data != nullptr && head->exif.size > 0 &&
+        head->exif.size <= detail::kMaxExifBytes) {
+        const auto tiff = exif::strip_exif_header({head->exif.data, head->exif.size});
+        if (!tiff.empty()) {
+            meta.exif.assign(tiff.begin(), tiff.end());
+        }
+    }
+    if (head->icc.data != nullptr && head->icc.size > 0 &&
+        head->icc.size <= detail::kMaxIccBytes) {
+        meta.icc.assign(head->icc.data, head->icc.data + head->icc.size);
+    }
+    out.set_metadata(std::move(meta));
+
     api.rgb_free_pixels(&rgb);
     api.image_destroy(image);
     return out;
 }
 
 auto save(const Image& image, int quality, const std::string& xmp,
-          const EncoderOptions& opts)
+          const EncoderOptions& opts, const ImageMetadata& metadata)
     -> expected<std::vector<uint8_t>, ImageError> {
     if (image.channels() != 3 && image.channels() != 4) {
         return std::unexpected(ImageError{18, "AVIF save requires 3 or 4 channels"});
@@ -718,12 +804,22 @@ auto save(const Image& image, int quality, const std::string& xmp,
         return std::unexpected(ImageError{26, "AVIF image allocation failed"});
     }
 
-    // The XMP payload rides along as an AVIF XMP item (encoder_write picks
-    // it up from the image). Best-effort: an older libavif without the
-    // symbol encodes unmarked.
+    // The XMP, EXIF, and ICC payloads ride along as AVIF items (encoder_write
+    // picks them up from the image). Best-effort: an older libavif without any
+    // optional symbol degrades safely.
     if (!xmp.empty() && api.image_set_metadata_xmp) {
         api.image_set_metadata_xmp(
             avif_image, reinterpret_cast<const uint8_t*>(xmp.data()), xmp.size());
+    }
+    if (!metadata.exif.empty() && api.image_set_metadata_exif) {
+        const auto tiff = exif::strip_exif_header(metadata.exif);
+        if (!tiff.empty()) {
+            api.image_set_metadata_exif(avif_image, tiff.data(), tiff.size());
+        }
+    }
+    if (!metadata.icc.empty() && api.image_set_profile_icc) {
+        api.image_set_profile_icc(
+            avif_image, metadata.icc.data(), metadata.icc.size());
     }
 
     AvifRGBImage rgb{};

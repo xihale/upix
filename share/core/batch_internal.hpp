@@ -55,6 +55,7 @@ struct ProcessedTask {
                              // 0 when streamed (no whole-frame buffer is held,
                              // so the processed-queue byte cap sees it as free)
     Image output_image;
+    ImageMetadata metadata;
     size_t task_index = 0;   // see PreparedTask::task_index
 
     // Streaming save state (PNG/JPEG, non-alpha-bypass): when set, the bands

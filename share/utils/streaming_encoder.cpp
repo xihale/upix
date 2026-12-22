@@ -136,7 +136,8 @@ struct StreamingImageEncoder::Impl {
         return true;
     }
 
-    bool start_jpeg(int quality, const std::string& xmp, const EncoderOptions& opts) {
+    bool start_jpeg(int quality, const std::string& xmp, const EncoderOptions& opts,
+                    const ImageMetadata& metadata) {
         if (channels != 1 && channels != 3 && channels != 4) {
             fail_locked(15, "JPEG only supports 1, 3, or 4 channels");
             return false;
@@ -179,17 +180,7 @@ struct StreamingImageEncoder::Impl {
             jpeg_set_quality(&cinfo, std::clamp(quality, 1, 100), TRUE);
             jpeg_start_compress(&cinfo, TRUE);
 
-            if (!xmp.empty()) {
-                static constexpr std::string_view kJpegXmpNamespace =
-                    "http://ns.adobe.com/xap/1.0/\0";
-                std::vector<uint8_t> app1;
-                app1.reserve(kJpegXmpNamespace.size() + xmp.size());
-                app1.insert(app1.end(), kJpegXmpNamespace.begin(),
-                            kJpegXmpNamespace.end());  // includes the NUL
-                app1.insert(app1.end(), xmp.begin(), xmp.end());
-                jpeg_write_marker(&cinfo, JPEG_APP0 + 1, app1.data(),
-                                  static_cast<unsigned int>(app1.size()));
-            }
+            detail::write_jpeg_metadata_markers(&cinfo, xmp, metadata);
             return true;
         } catch (const std::exception& e) {
             fail_locked(21, std::string("JPEG encode failed: ") + e.what());
@@ -321,7 +312,8 @@ auto StreamingImageEncoder::open(const std::filesystem::path& path,
                                  int width, int height, int channels,
                                  int quality,
                                  const std::string& xmp,
-                                 const EncoderOptions& opts)
+                                 const EncoderOptions& opts,
+                                 const ImageMetadata& metadata)
     -> std::unique_ptr<StreamingImageEncoder> {
     if (width <= 0 || height <= 0) {
         return nullptr;
@@ -360,7 +352,7 @@ auto StreamingImageEncoder::open(const std::filesystem::path& path,
     if (fmt == Impl::Format::Png) {
         const int level = detail::png_libdeflate_level(quality, opts);
         auto writer = detail::StripedPngWriter::open(
-            path, width, height, channels, level, xmp);
+            path, width, height, channels, level, xmp, metadata);
         if (!writer.has_value()) {
             return nullptr;
         }
@@ -370,7 +362,7 @@ auto StreamingImageEncoder::open(const std::filesystem::path& path,
     if (!impl.open_staged_file()) {
         return nullptr;
     }
-    if (!impl.start_jpeg(quality, xmp, opts) || !impl.start_writer()) {
+    if (!impl.start_jpeg(quality, xmp, opts, metadata) || !impl.start_writer()) {
         impl.cleanup();
         impl.discard_staged_file();
         return nullptr;

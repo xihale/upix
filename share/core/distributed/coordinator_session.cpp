@@ -271,7 +271,8 @@ auto Coordinator::prepare_task_input(
     std::vector<uint8_t>& pixels_out,
     int& width_out,
     int& height_out,
-    int& channels_out) -> std::optional<std::string> {
+    int& channels_out,
+    ImageMetadata& metadata_out) -> std::optional<std::string> {
     // Sniff EXIF orientation from the encoded bytes before they are freed:
     // portrait JPEGs (orientation 5-8) decode unrotated, and the bake-in
     // below keeps the remote path upright like the phone's local path.
@@ -300,10 +301,12 @@ auto Coordinator::prepare_task_input(
     width_out = decoded->width();
     height_out = decoded->height();
     channels_out = decoded->channels();
+    metadata_out = std::move(decoded->metadata());
     pixels_out.assign(decoded->data(), decoded->data() + decoded->size());
     if (exif_orientation != 1 &&
         exif::apply_exif_orientation_u8(pixels_out, width_out, height_out,
                                         channels_out, exif_orientation)) {
+        exif::normalize_exif_orientation(metadata_out.exif);
         LOG_INFO("Coordinator", "applied EXIF orientation {}", exif_orientation);
     }
     return std::nullopt;
@@ -334,8 +337,10 @@ void Coordinator::start_ahead_decode(CapturedSubmit& cap) {
     state->worker = std::make_unique<std::jthread>(
         [this, state, task, bytes](std::stop_token) {
             std::vector<uint8_t> pixels;
+            ImageMetadata metadata;
             int w = 0, h = 0, c = 0;
-            const auto err = prepare_task_input(task, *bytes, pixels, w, h, c);
+            const auto err = prepare_task_input(
+                task, *bytes, pixels, w, h, c, metadata);
             {
                 std::lock_guard<std::mutex> lk(state->mtx);
                 if (err) {
@@ -344,6 +349,7 @@ void Coordinator::start_ahead_decode(CapturedSubmit& cap) {
                 } else {
                     state->ok = true;
                     state->pixels = std::move(pixels);
+                    state->metadata = std::move(metadata);
                     state->width = w;
                     state->height = h;
                     state->channels = c;
@@ -783,6 +789,7 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
         int img_height = 0;
         int channels = 0;
         std::vector<uint8_t> image_data;
+        ImageMetadata input_metadata;
         if (predecoded) {
             std::unique_lock<std::mutex> lk(predecoded->mtx);
             predecoded->cv.wait(lk, [&] { return predecoded->ready; });
@@ -791,13 +798,14 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
                 return;
             }
             image_data = std::move(predecoded->pixels);
+            input_metadata = std::move(predecoded->metadata);
             img_width = predecoded->width;
             img_height = predecoded->height;
             channels = predecoded->channels;
         } else {
             const auto prep_error = prepare_task_input(
                 task, compressed_input, image_data,
-                img_width, img_height, channels);
+                img_width, img_height, channels, input_metadata);
             compressed_input.clear();
             compressed_input.shrink_to_fit();
             if (prep_error) {
@@ -853,7 +861,8 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
             output_quality,
             encoder_opts,
             progress_sink,
-            &run.cancel
+            &run.cancel,
+            input_metadata
         );
         // Whatever the engine reported, a cancel-flagged task answers
         // "canceled" — that is the string the phone keys its cancel path on.

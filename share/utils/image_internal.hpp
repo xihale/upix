@@ -12,7 +12,17 @@
 #include <string_view>
 #include <vector>
 
+struct jpeg_compress_struct;
+
 namespace upix::detail {
+
+// Caps on extracted metadata payloads so hostile or truncated containers
+// degrade gracefully without unbounded allocations.
+inline constexpr size_t kMaxExifBytes = 4u << 20;          // 4 MiB
+inline constexpr size_t kMaxIccBytes = 16u << 20;          // 16 MiB
+inline constexpr size_t kMaxPngTextChunkBytes = 4u << 20;  // 4 MiB
+inline constexpr size_t kMaxTotalPngTextBytes = 16u << 20; // 16 MiB
+inline constexpr size_t kMaxPngTextChunks = 128u;
 
 // The libdeflate fast path materializes the AVG-filtered frame plus a
 // worst-case compress_bound output — ~2x raw bytes on top of the image
@@ -45,11 +55,13 @@ auto write_file(const std::filesystem::path& path, std::span<const uint8_t> data
 auto png_libdeflate_level(int quality, const EncoderOptions& opts) -> int;
 
 auto save_png_to_memory(const Image& image, int quality, const std::string& xmp,
-                        const EncoderOptions& opts)
+                        const EncoderOptions& opts,
+                        const ImageMetadata& metadata = {})
     -> expected<std::vector<uint8_t>, ImageError>;
 
 auto save_png_streaming(const Image& image, const std::filesystem::path& path,
-                        int level, const std::string& xmp)
+                        int level, const std::string& xmp,
+                        const ImageMetadata& metadata = {})
     -> expected<void, ImageError>;
 
 // Multi-threaded striped streaming PNG writer shared by StreamingImageEncoder
@@ -59,7 +71,8 @@ class StripedPngWriter {
 public:
     static auto open(const std::filesystem::path& final_path,
                      int width, int height, int channels,
-                     int level, const std::string& xmp)
+                     int level, const std::string& xmp,
+                     const ImageMetadata& metadata = {})
         -> expected<std::unique_ptr<StripedPngWriter>, ImageError>;
 
     ~StripedPngWriter();
@@ -79,8 +92,15 @@ private:
 auto load_png(std::span<const uint8_t> buffer)
     -> expected<Image, ImageError>;
 
+// Shared by save_jpeg_to_memory and StreamingImageEncoder: writes EXIF APP1,
+// XMP APP1, and chunked ICC_PROFILE APP2 markers right after jpeg_start_compress.
+void write_jpeg_metadata_markers(jpeg_compress_struct* cinfo,
+                                 const std::string& xmp,
+                                 const ImageMetadata& metadata);
+
 auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp,
-                         const EncoderOptions& opts)
+                         const EncoderOptions& opts,
+                         const ImageMetadata& metadata = {})
     -> expected<std::vector<uint8_t>, ImageError>;
 
 // Straight-alpha row compositing over an RGB matte color for JPEG export.
@@ -134,7 +154,8 @@ auto load_jpeg(std::span<const uint8_t> buffer, int max_dim = 0)
     -> expected<Image, ImageError>;
 
 auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp,
-                         const EncoderOptions& opts)
+                         const EncoderOptions& opts,
+                         const ImageMetadata& metadata = {})
     -> expected<std::vector<uint8_t>, ImageError>;
 
 auto load_webp(std::span<const uint8_t> buffer)

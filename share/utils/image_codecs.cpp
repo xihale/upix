@@ -1,5 +1,7 @@
 #include "image_internal.hpp"
+#include "exif.hpp"
 #include "logger.hpp"
+#include "sr_marker.hpp"
 
 #include <algorithm>
 #include <array>
@@ -41,19 +43,33 @@ namespace upix::detail {
 namespace {
 
 // Wrap the encoded WebP into the extended (VP8X) container and attach
-// the XMP payload as its "XMP " chunk. libwebpmux post-pass — the
-// Picture/encode API cannot carry metadata. Returns false (encoded
-// untouched) on mux errors; callers degrade to an unmarked file.
-auto webp_attach_xmp(std::vector<uint8_t>& encoded, const std::string& xmp) -> bool {
+// ICCP, EXIF, and XMP chunks via libwebpmux post-pass — the Picture/encode API
+// cannot carry metadata. Returns false (encoded untouched) on mux errors;
+// callers degrade gracefully.
+auto webp_attach_metadata(std::vector<uint8_t>& encoded, const std::string& xmp,
+                          const ImageMetadata& metadata) -> bool {
     WebPMux* mux = WebPMuxNew();
     if (mux == nullptr) {
         return false;
     }
     const WebPData image{encoded.data(), encoded.size()};
-    const WebPData chunk{
-        reinterpret_cast<const uint8_t*>(xmp.data()), xmp.size()};
-    bool ok = WebPMuxSetImage(mux, &image, 1) == WEBP_MUX_OK &&
-              WebPMuxSetChunk(mux, "XMP ", &chunk, 1) == WEBP_MUX_OK;
+    bool ok = WebPMuxSetImage(mux, &image, 1) == WEBP_MUX_OK;
+    if (ok && !metadata.icc.empty()) {
+        const WebPData icc_chunk{metadata.icc.data(), metadata.icc.size()};
+        ok = WebPMuxSetChunk(mux, "ICCP", &icc_chunk, 1) == WEBP_MUX_OK;
+    }
+    if (ok && !metadata.exif.empty()) {
+        const auto tiff = exif::strip_exif_header(metadata.exif);
+        if (!tiff.empty()) {
+            const WebPData exif_chunk{tiff.data(), tiff.size()};
+            ok = WebPMuxSetChunk(mux, "EXIF", &exif_chunk, 1) == WEBP_MUX_OK;
+        }
+    }
+    if (ok && !xmp.empty()) {
+        const WebPData xmp_chunk{
+            reinterpret_cast<const uint8_t*>(xmp.data()), xmp.size()};
+        ok = WebPMuxSetChunk(mux, "XMP ", &xmp_chunk, 1) == WEBP_MUX_OK;
+    }
     WebPData assembled{nullptr, 0};
     if (ok && WebPMuxAssemble(mux, &assembled) == WEBP_MUX_OK) {
         encoded.assign(assembled.bytes, assembled.bytes + assembled.size);
@@ -63,6 +79,313 @@ auto webp_attach_xmp(std::vector<uint8_t>& encoded, const std::string& xmp) -> b
     WebPDataClear(&assembled);
     WebPMuxDelete(mux);
     return ok;
+}
+
+auto be16(const uint8_t* p) -> uint16_t {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+auto be32(const uint8_t* p) -> uint32_t {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+auto contains_upix_sr_marker(std::span<const uint8_t> data) -> bool {
+    const std::string_view sv(
+        reinterpret_cast<const char*>(data.data()), data.size());
+    return sv.find(sr_marker::kNamespaceUrn) != std::string_view::npos;
+}
+
+auto is_allowed_png_text_type(const std::array<char, 4>& type) -> bool {
+    return std::memcmp(type.data(), "tEXt", 4) == 0 ||
+           std::memcmp(type.data(), "zTXt", 4) == 0 ||
+           std::memcmp(type.data(), "iTXt", 4) == 0;
+}
+
+auto zlib_inflate_bounded(std::span<const uint8_t> src, size_t max_out)
+    -> std::vector<uint8_t> {
+    if (src.empty() || max_out == 0) {
+        return {};
+    }
+    z_stream zs{};
+    if (inflateInit(&zs) != Z_OK) {
+        return {};
+    }
+    struct InflateGuard {
+        z_stream* p;
+        ~InflateGuard() { inflateEnd(p); }
+    } guard{&zs};
+
+    std::vector<uint8_t> out;
+    size_t in_off = 0;
+    uint8_t chunk[16384];
+    while (true) {
+        if (zs.avail_in == 0 && in_off < src.size()) {
+            const size_t feed = std::min<size_t>(
+                src.size() - in_off, std::numeric_limits<uInt>::max());
+            zs.next_in = const_cast<Bytef*>(src.data() + in_off);
+            zs.avail_in = static_cast<uInt>(feed);
+            in_off += feed;
+        }
+        zs.next_out = chunk;
+        zs.avail_out = static_cast<uInt>(sizeof(chunk));
+        const int rc = inflate(&zs, Z_NO_FLUSH);
+        const size_t produced = sizeof(chunk) - zs.avail_out;
+        if (produced > 0) {
+            if (produced > max_out - out.size()) {
+                return {};
+            }
+            out.insert(out.end(), chunk, chunk + produced);
+        }
+        if (rc == Z_STREAM_END) {
+            return out;
+        }
+        if (rc != Z_OK) {
+            return {};
+        }
+    }
+}
+
+auto build_png_iccp_payload(std::span<const uint8_t> icc) -> std::vector<uint8_t> {
+    if (icc.empty() || icc.size() > kMaxIccBytes) {
+        return {};
+    }
+    struct libdeflate_compressor* comp = libdeflate_alloc_compressor(6);
+    if (comp == nullptr) {
+        return {};
+    }
+    const size_t bound = libdeflate_zlib_compress_bound(comp, icc.size());
+    static constexpr std::string_view kProfileName = "ICC Profile";
+    std::vector<uint8_t> payload;
+    payload.resize(kProfileName.size() + 2 + bound);
+    std::memcpy(payload.data(), kProfileName.data(), kProfileName.size());
+    payload[kProfileName.size()] = 0;      // NUL terminator
+    payload[kProfileName.size() + 1] = 0;  // compression method: zlib deflate
+    const size_t comp_size = libdeflate_zlib_compress(
+        comp, icc.data(), icc.size(),
+        payload.data() + kProfileName.size() + 2, bound);
+    libdeflate_free_compressor(comp);
+    if (comp_size == 0) {
+        return {};
+    }
+    payload.resize(kProfileName.size() + 2 + comp_size);
+    return payload;
+}
+
+auto build_png_phys_payload(const PngPhys& phys) -> std::array<uint8_t, 9> {
+    return {
+        static_cast<uint8_t>(phys.pixels_per_unit_x >> 24),
+        static_cast<uint8_t>(phys.pixels_per_unit_x >> 16),
+        static_cast<uint8_t>(phys.pixels_per_unit_x >> 8),
+        static_cast<uint8_t>(phys.pixels_per_unit_x),
+        static_cast<uint8_t>(phys.pixels_per_unit_y >> 24),
+        static_cast<uint8_t>(phys.pixels_per_unit_y >> 16),
+        static_cast<uint8_t>(phys.pixels_per_unit_y >> 8),
+        static_cast<uint8_t>(phys.pixels_per_unit_y),
+        phys.unit_specifier,
+    };
+}
+
+auto extract_png_metadata(std::span<const uint8_t> buffer) -> ImageMetadata {
+    ImageMetadata meta;
+    static constexpr uint8_t kPngSig[8] = {137, 'P', 'N', 'G', 13, 10, 26, 10};
+    if (buffer.size() < 8 || std::memcmp(buffer.data(), kPngSig, 8) != 0) {
+        return meta;
+    }
+    size_t pos = 8;
+    size_t total_text_bytes = 0;
+    while (pos + 12 <= buffer.size()) {
+        const uint32_t len = be32(buffer.data() + pos);
+        const uint8_t* type = buffer.data() + pos + 4;
+        if (static_cast<size_t>(len) > buffer.size() - (pos + 12)) {
+            break;
+        }
+        const auto payload = buffer.subspan(pos + 8, len);
+        pos += 12 + static_cast<size_t>(len);
+
+        if (std::memcmp(type, "IEND", 4) == 0) {
+            break;
+        }
+        if (std::memcmp(type, "eXIf", 4) == 0) {
+            if (meta.exif.empty() && payload.size() <= kMaxExifBytes) {
+                const auto tiff = exif::strip_exif_header(payload);
+                if (!tiff.empty()) {
+                    meta.exif.assign(tiff.begin(), tiff.end());
+                }
+            }
+        } else if (std::memcmp(type, "iCCP", 4) == 0) {
+            if (meta.icc.empty() && payload.size() >= 3) {
+                const size_t max_name = std::min<size_t>(payload.size(), 80);
+                size_t nul = 0;
+                while (nul < max_name && payload[nul] != 0) {
+                    ++nul;
+                }
+                if (nul >= 1 && nul + 2 < payload.size() && payload[nul] == 0 &&
+                    payload[nul + 1] == 0) {
+                    auto inflated = zlib_inflate_bounded(
+                        payload.subspan(nul + 2), kMaxIccBytes);
+                    if (!inflated.empty()) {
+                        meta.icc = std::move(inflated);
+                    }
+                }
+            }
+        } else if (std::memcmp(type, "pHYs", 4) == 0) {
+            if (!meta.png_phys.has_value() && payload.size() == 9 &&
+                payload[8] <= 1) {
+                meta.png_phys = PngPhys{
+                    be32(payload.data()),
+                    be32(payload.data() + 4),
+                    payload[8],
+                };
+            }
+        } else if (std::memcmp(type, "tEXt", 4) == 0 ||
+                   std::memcmp(type, "zTXt", 4) == 0 ||
+                   std::memcmp(type, "iTXt", 4) == 0) {
+            if (std::memcmp(type, "iTXt", 4) == 0 &&
+                contains_upix_sr_marker(payload)) {
+                continue;
+            }
+            if (payload.size() <= kMaxPngTextChunkBytes &&
+                meta.png_text_chunks.size() < kMaxPngTextChunks &&
+                payload.size() <= kMaxTotalPngTextBytes - total_text_bytes) {
+                PngTextChunk chunk;
+                std::memcpy(chunk.type.data(), type, 4);
+                chunk.data.assign(payload.begin(), payload.end());
+                total_text_bytes += payload.size();
+                meta.png_text_chunks.push_back(std::move(chunk));
+            }
+        }
+    }
+    return meta;
+}
+
+auto extract_jpeg_metadata(std::span<const uint8_t> buffer) -> ImageMetadata {
+    ImageMetadata meta;
+    const uint8_t* data = buffer.data();
+    const size_t len = buffer.size();
+    if (data == nullptr || len < 4 || data[0] != 0xFF || data[1] != 0xD8) {
+        return meta;
+    }
+
+    uint8_t icc_total = 0;
+    std::vector<std::vector<uint8_t>> icc_chunks;
+    std::vector<bool> icc_seen;
+    size_t icc_accum_bytes = 0;
+    bool icc_corrupt = false;
+
+    size_t pos = 2;
+    while (pos + 4 <= len) {
+        if (data[pos] != 0xFF) {
+            break;
+        }
+        size_t m = pos + 1;
+        while (m < len && data[m] == 0xFF) {
+            ++m;
+        }
+        if (m >= len) {
+            break;
+        }
+        const uint8_t marker = data[m];
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) {
+            pos = m + 1;
+            continue;
+        }
+        if (marker == 0xDA || marker == 0xD9) {
+            break;
+        }
+        if (len - m < 3) {
+            break;
+        }
+        const size_t seg_len = be16(data + m + 1);
+        if (seg_len < 2) {
+            break;
+        }
+        const size_t payload_len = seg_len - 2;
+        const size_t seg_start = m + 3;
+        if (payload_len > len - seg_start) {
+            break;
+        }
+        const auto payload = buffer.subspan(seg_start, payload_len);
+        if (marker == 0xE1 && meta.exif.empty() && payload.size() >= 6 &&
+            std::memcmp(payload.data(), "Exif\0\0", 6) == 0 &&
+            payload.size() - 6 <= kMaxExifBytes) {
+            const auto tiff = exif::strip_exif_header(payload.subspan(6));
+            if (!tiff.empty()) {
+                meta.exif.assign(tiff.begin(), tiff.end());
+            }
+        } else if (marker == 0xE2 && !icc_corrupt && payload.size() >= 14 &&
+                   std::memcmp(payload.data(), "ICC_PROFILE\0", 12) == 0) {
+            const uint8_t seq = payload[12];
+            const uint8_t total = payload[13];
+            if (seq >= 1 && total >= 1 && seq <= total) {
+                if (icc_total == 0) {
+                    icc_total = total;
+                    icc_chunks.resize(total);
+                    icc_seen.assign(total, false);
+                }
+                if (total != icc_total) {
+                    icc_corrupt = true;
+                } else if (!icc_seen[seq - 1]) {
+                    const size_t part_len = payload.size() - 14;
+                    if (part_len > kMaxIccBytes - icc_accum_bytes) {
+                        icc_corrupt = true;
+                    } else {
+                        icc_chunks[seq - 1].assign(
+                            payload.begin() + 14, payload.end());
+                        icc_seen[seq - 1] = true;
+                        icc_accum_bytes += part_len;
+                    }
+                }
+            }
+        }
+        pos = seg_start + payload_len;
+    }
+
+    if (!icc_corrupt && icc_total > 0 && icc_accum_bytes > 0) {
+        bool complete = true;
+        for (bool seen : icc_seen) {
+            if (!seen) {
+                complete = false;
+                break;
+            }
+        }
+        if (complete) {
+            meta.icc.reserve(icc_accum_bytes);
+            for (const auto& chunk : icc_chunks) {
+                meta.icc.insert(meta.icc.end(), chunk.begin(), chunk.end());
+            }
+        }
+    }
+    return meta;
+}
+
+auto extract_webp_metadata(std::span<const uint8_t> buffer) -> ImageMetadata {
+    ImageMetadata meta;
+    if (buffer.empty()) {
+        return meta;
+    }
+    const WebPData wp{buffer.data(), buffer.size()};
+    WebPMux* mux = WebPMuxCreate(&wp, 0);
+    if (mux == nullptr) {
+        return meta;
+    }
+    WebPData chunk{nullptr, 0};
+    if (WebPMuxGetChunk(mux, "EXIF", &chunk) == WEBP_MUX_OK &&
+        chunk.bytes != nullptr && chunk.size > 0 && chunk.size <= kMaxExifBytes) {
+        const auto tiff = exif::strip_exif_header({chunk.bytes, chunk.size});
+        if (!tiff.empty()) {
+            meta.exif.assign(tiff.begin(), tiff.end());
+        }
+    }
+    chunk = WebPData{nullptr, 0};
+    if (WebPMuxGetChunk(mux, "ICCP", &chunk) == WEBP_MUX_OK &&
+        chunk.bytes != nullptr && chunk.size > 0 && chunk.size <= kMaxIccBytes) {
+        meta.icc.assign(chunk.bytes, chunk.bytes + chunk.size);
+    }
+    WebPMuxDelete(mux);
+    return meta;
 }
 
 // WebPPicture writer that appends into a std::vector (WebPEncode calls it
@@ -428,7 +751,8 @@ auto write_png_chunk_to_file(std::FILE* f, const char type[4],
 // CRC32. Returns false only on invalid dimensions or compressor
 // allocation/compress failure (OOM-class).
 auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int level,
-                         const std::string& xmp) -> bool {
+                         const std::string& xmp,
+                         const ImageMetadata& metadata) -> bool {
     const int width = image.width();
     const int height = image.height();
     const int channels = image.channels();
@@ -489,8 +813,12 @@ auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int leve
         return false;
     }
 
+    size_t meta_reserve = 256 + xmp.size() + metadata.exif.size() + metadata.icc.size();
+    for (const auto& tc : metadata.png_text_chunks) {
+        meta_reserve += tc.data.size() + 12;
+    }
     out.clear();
-    out.reserve(compressed_size + 128);
+    out.reserve(compressed_size + meta_reserve);
     static constexpr uint8_t signature[8] = {137, 'P', 'N', 'G', 13, 10, 26, 10};
     out.insert(out.end(), signature, signature + 8);
 
@@ -503,9 +831,35 @@ auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int leve
     ihdr[11] = 0;  // filter: adaptive (per-row bytes carry the actual type)
     ihdr[12] = 0;  // interlace: none
     write_png_chunk(out, "IHDR", ihdr);
+    if (!metadata.icc.empty()) {
+        const auto iccp = build_png_iccp_payload(metadata.icc);
+        if (!iccp.empty()) {
+            write_png_chunk(out, "iCCP", iccp);
+        }
+    }
+    if (metadata.png_phys.has_value()) {
+        const auto phys = build_png_phys_payload(*metadata.png_phys);
+        write_png_chunk(out, "pHYs", phys);
+    }
+    if (!metadata.exif.empty()) {
+        const auto tiff = exif::strip_exif_header(metadata.exif);
+        if (!tiff.empty()) {
+            write_png_chunk(out, "eXIf", tiff);
+        }
+    }
     if (!xmp.empty()) {
         const auto itxt = build_png_xmp_itxt(xmp);
         write_png_chunk(out, "iTXt", itxt);
+    }
+    for (const auto& tc : metadata.png_text_chunks) {
+        if (!is_allowed_png_text_type(tc.type)) {
+            continue;
+        }
+        if (std::memcmp(tc.type.data(), "iTXt", 4) == 0 &&
+            contains_upix_sr_marker(tc.data)) {
+            continue;
+        }
+        write_png_chunk(out, std::string_view(tc.type.data(), 4), tc.data);
     }
     write_png_chunk(out, "IDAT", {compressed.get(), compressed_size});
     write_png_chunk(out, "IEND", {});
@@ -883,7 +1237,8 @@ struct StripedPngWriter::Impl {
 
 auto StripedPngWriter::open(const std::filesystem::path& final_path,
                             int width, int height, int channels,
-                            int level, const std::string& xmp)
+                            int level, const std::string& xmp,
+                            const ImageMetadata& metadata)
     -> expected<std::unique_ptr<StripedPngWriter>, ImageError> {
     if (width <= 0 || height <= 0) {
         return std::unexpected(ImageError{3, "Invalid PNG dimensions"});
@@ -927,10 +1282,46 @@ auto StripedPngWriter::open(const std::filesystem::path& final_path,
         header_ok = write_png_chunk_to_file(
             impl.file, "IHDR", ihdr.data(), ihdr.size(), nullptr, 0);
     }
+    if (header_ok && !metadata.icc.empty()) {
+        const auto iccp = build_png_iccp_payload(metadata.icc);
+        if (!iccp.empty()) {
+            header_ok = write_png_chunk_to_file(
+                impl.file, "iCCP", iccp.data(), iccp.size(), nullptr, 0);
+        }
+    }
+    if (header_ok && metadata.png_phys.has_value()) {
+        const auto phys = build_png_phys_payload(*metadata.png_phys);
+        header_ok = write_png_chunk_to_file(
+            impl.file, "pHYs", phys.data(), phys.size(), nullptr, 0);
+    }
+    if (header_ok && !metadata.exif.empty()) {
+        const auto tiff = exif::strip_exif_header(metadata.exif);
+        if (!tiff.empty()) {
+            header_ok = write_png_chunk_to_file(
+                impl.file, "eXIf", tiff.data(), tiff.size(), nullptr, 0);
+        }
+    }
     if (header_ok && !xmp.empty()) {
         const auto itxt = build_png_xmp_itxt(xmp);
         header_ok = write_png_chunk_to_file(
             impl.file, "iTXt", itxt.data(), itxt.size(), nullptr, 0);
+    }
+    if (header_ok) {
+        for (const auto& tc : metadata.png_text_chunks) {
+            if (!is_allowed_png_text_type(tc.type)) {
+                continue;
+            }
+            if (std::memcmp(tc.type.data(), "iTXt", 4) == 0 &&
+                contains_upix_sr_marker(tc.data)) {
+                continue;
+            }
+            if (!write_png_chunk_to_file(
+                    impl.file, tc.type.data(), tc.data.data(), tc.data.size(),
+                    nullptr, 0)) {
+                header_ok = false;
+                break;
+            }
+        }
     }
     if (!header_ok) {
         impl.close_file();
@@ -1099,7 +1490,8 @@ auto png_libdeflate_level(int quality, const EncoderOptions& opts) -> int {
 }
 
 auto save_png_to_memory(const Image& image, int quality, const std::string& xmp,
-                        const EncoderOptions& opts)
+                        const EncoderOptions& opts,
+                        const ImageMetadata& metadata)
     -> expected<std::vector<uint8_t>, ImageError> {
     // libdeflate-backed writer for the 8-bit 1-4 channel images this
     // codebase produces (2.6x faster than libpng+zlib, ~8% smaller
@@ -1107,7 +1499,7 @@ auto save_png_to_memory(const Image& image, int quality, const std::string& xmp,
     // (OOM-class); return the error instead of falling back.
     std::vector<uint8_t> encoded;
     if (!save_png_libdeflate(
-            image, encoded, png_libdeflate_level(quality, opts), xmp)) {
+            image, encoded, png_libdeflate_level(quality, opts), xmp, metadata)) {
         return std::unexpected(ImageError{20, "PNG encode failed (libdeflate)"});
     }
     return encoded;
@@ -1118,9 +1510,10 @@ auto save_png_to_memory(const Image& image, int quality, const std::string& xmp,
 // writer as StreamingImageEncoder so both paths produce identical output
 // with bounded O(stripes) RAM.
 auto save_png_streaming(const Image& image, const std::filesystem::path& path, int level,
-                        const std::string& xmp) -> expected<void, ImageError> {
+                        const std::string& xmp,
+                        const ImageMetadata& metadata) -> expected<void, ImageError> {
     auto writer = StripedPngWriter::open(
-        path, image.width(), image.height(), image.channels(), level, xmp);
+        path, image.width(), image.height(), image.channels(), level, xmp, metadata);
     if (!writer.has_value()) {
         return std::unexpected(writer.error());
     }
@@ -1247,12 +1640,79 @@ auto load_png(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     
     png_read_image(png, state->rows.data());
     png_read_end(png, nullptr);
-    
+
+    state->image.set_metadata(extract_png_metadata(buffer));
     return std::move(state->image);
 }
 
+void write_jpeg_metadata_markers(jpeg_compress_struct* cinfo,
+                                 const std::string& xmp,
+                                 const ImageMetadata& metadata) {
+    if (!metadata.exif.empty()) {
+        const auto tiff = exif::strip_exif_header(metadata.exif);
+        // JPEG APP1 payload max is 65533 bytes (65535 - 2-byte length field).
+        if (!tiff.empty() && tiff.size() <= 65533u - 6u) {
+            std::vector<uint8_t> app1;
+            app1.reserve(6 + tiff.size());
+            static constexpr uint8_t kExifPrefix[6] = {'E', 'x', 'i', 'f', 0, 0};
+            app1.insert(app1.end(), kExifPrefix, kExifPrefix + 6);
+            app1.insert(app1.end(), tiff.begin(), tiff.end());
+            jpeg_write_marker(cinfo, JPEG_APP0 + 1, app1.data(),
+                              static_cast<unsigned int>(app1.size()));
+        } else if (!tiff.empty()) {
+            LOG_WARNING("Image", "EXIF payload ({} bytes) exceeds JPEG APP1 limit; skipping",
+                        tiff.size());
+        }
+    }
+    if (!xmp.empty()) {
+        // APP1 with the standard XMP namespace URI prefix.
+        static constexpr std::string_view kJpegXmpNamespace =
+            "http://ns.adobe.com/xap/1.0/\0";
+        if (kJpegXmpNamespace.size() + xmp.size() <= 65533u) {
+            std::vector<uint8_t> app1;
+            app1.reserve(kJpegXmpNamespace.size() + xmp.size());
+            app1.insert(app1.end(), kJpegXmpNamespace.begin(),
+                        kJpegXmpNamespace.end());  // includes the NUL
+            app1.insert(app1.end(), xmp.begin(), xmp.end());
+            jpeg_write_marker(cinfo, JPEG_APP0 + 1, app1.data(),
+                              static_cast<unsigned int>(app1.size()));
+        }
+    }
+    if (!metadata.icc.empty()) {
+        // Standard ICC-in-JPEG APP2 chunking: 12-byte "ICC_PROFILE\0" +
+        // 1-byte sequence number (1..N) + 1-byte total count (1..255),
+        // leaving 65533 - 14 = 65519 bytes per segment.
+        static constexpr size_t kIccHeaderLen = 14;
+        static constexpr size_t kMaxIccChunk = 65519;
+        const size_t total_chunks = (metadata.icc.size() + kMaxIccChunk - 1) / kMaxIccChunk;
+        if (total_chunks <= 255) {
+            std::vector<uint8_t> app2;
+            for (size_t i = 0; i < total_chunks; ++i) {
+                const size_t offset = i * kMaxIccChunk;
+                const size_t chunk_len = std::min(kMaxIccChunk, metadata.icc.size() - offset);
+                app2.clear();
+                app2.reserve(kIccHeaderLen + chunk_len);
+                static constexpr char kIccPrefix[12] = {
+                    'I', 'C', 'C', '_', 'P', 'R', 'O', 'F', 'I', 'L', 'E', '\0'};
+                app2.insert(app2.end(), kIccPrefix, kIccPrefix + 12);
+                app2.push_back(static_cast<uint8_t>(i + 1));
+                app2.push_back(static_cast<uint8_t>(total_chunks));
+                app2.insert(app2.end(),
+                            metadata.icc.data() + offset,
+                            metadata.icc.data() + offset + chunk_len);
+                jpeg_write_marker(cinfo, JPEG_APP0 + 2, app2.data(),
+                                  static_cast<unsigned int>(app2.size()));
+            }
+        } else {
+            LOG_WARNING("Image", "ICC profile ({} bytes) exceeds JPEG 255-chunk limit; skipping",
+                        metadata.icc.size());
+        }
+    }
+}
+
 auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp,
-                         const EncoderOptions& opts)
+                         const EncoderOptions& opts,
+                         const ImageMetadata& metadata)
     -> expected<std::vector<uint8_t>, ImageError> {
     const int channels = image.channels();
     if (channels < 1 || channels > 4) {
@@ -1309,18 +1769,7 @@ auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp
     jpeg_set_quality(&cinfo, clamped_quality, TRUE);
     jpeg_start_compress(&cinfo, TRUE);
 
-    if (!xmp.empty()) {
-        // APP1 with the standard XMP namespace URI prefix.
-        static constexpr std::string_view kJpegXmpNamespace =
-            "http://ns.adobe.com/xap/1.0/\0";
-        std::vector<uint8_t> app1;
-        app1.reserve(kJpegXmpNamespace.size() + xmp.size());
-        app1.insert(app1.end(), kJpegXmpNamespace.begin(),
-                    kJpegXmpNamespace.end());  // includes the NUL
-        app1.insert(app1.end(), xmp.begin(), xmp.end());
-        jpeg_write_marker(&cinfo, JPEG_APP0 + 1, app1.data(),
-                          static_cast<unsigned int>(app1.size()));
-    }
+    write_jpeg_metadata_markers(&cinfo, xmp, metadata);
 
     const size_t src_row_stride =
         static_cast<size_t>(width) * static_cast<size_t>(channels);
@@ -1461,6 +1910,7 @@ auto load_jpeg(std::span<const uint8_t> buffer, int max_dim) -> expected<Image, 
 
         jpeg_finish_decompress(&cinfo);
 
+        img.set_metadata(extract_jpeg_metadata(buffer));
         return img;
     } catch (const std::exception& e) {
         const std::string detail =
@@ -1471,7 +1921,8 @@ auto load_jpeg(std::span<const uint8_t> buffer, int max_dim) -> expected<Image, 
 }
 
 auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp,
-                         const EncoderOptions& opts)
+                         const EncoderOptions& opts,
+                         const ImageMetadata& metadata)
     -> expected<std::vector<uint8_t>, ImageError> {
     const int width = image.width();
     const int height = image.height();
@@ -1534,8 +1985,10 @@ auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp
     if (!ok) {
         return std::unexpected(ImageError{19, "WebP encode failed"});
     }
-    if (!xmp.empty() && !webp_attach_xmp(encoded, xmp)) {
-        LOG_WARNING("Image", "WebP XMP mux failed; writing without marker");
+    const bool has_webp_meta =
+        !xmp.empty() || !metadata.exif.empty() || !metadata.icc.empty();
+    if (has_webp_meta && !webp_attach_metadata(encoded, xmp, metadata)) {
+        LOG_WARNING("Image", "WebP metadata mux failed; writing without metadata");
     }
     return encoded;
 }
@@ -1571,6 +2024,7 @@ auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     if (WebPDecode(buffer.data(), buffer.size(), &cfg) != VP8_STATUS_OK) {
         return std::unexpected(ImageError{7, "WebP decode failed"});
     }
+    img.set_metadata(extract_webp_metadata(buffer));
     return img;
 }
 

@@ -465,6 +465,7 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
         exif::autorotate_image(image, exif_orientation)) {
         LOG_INFO("Daemon", "applied EXIF orientation {}", exif_orientation);
     }
+    ImageMetadata input_metadata = std::move(image.metadata());
 
     const int in_w = image.width();
     const int in_h = image.height();
@@ -536,7 +537,7 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
             stream_encoder = StreamingImageEncoder::open(
                 final_path, out_format, out_w, out_h, in_ch,
                 static_cast<int>(req.output_quality), sr_xmp,
-                from_wire(req.encoder));
+                from_wire(req.encoder), input_metadata);
         }
         if (!stream_encoder) {
             out_image = Image(out_w, out_h, in_ch);
@@ -672,7 +673,7 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
     } else {
         save_res = out_image.save(final_path,
                                   static_cast<int>(req.output_quality), sr_xmp,
-                                  from_wire(req.encoder));
+                                  from_wire(req.encoder), input_metadata);
     }
     if (!save_res) {
         send_serve_error(*sock, ("save failed: " + save_res.error().message).c_str());

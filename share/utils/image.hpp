@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -15,6 +16,31 @@ namespace upix {
 struct ImageError {
     int code;
     std::string message;
+};
+
+struct PngPhys {
+    uint32_t pixels_per_unit_x = 0;
+    uint32_t pixels_per_unit_y = 0;
+    uint8_t unit_specifier = 0;  // 0 = unknown, 1 = meters
+};
+
+struct PngTextChunk {
+    std::array<char, 4> type{};  // "tEXt", "zTXt", or "iTXt"
+    std::vector<uint8_t> data;   // raw chunk payload
+};
+
+// Lightweight container for raw image metadata carried across decode → upscale
+// → encode without external metadata libraries.
+struct ImageMetadata {
+    std::vector<uint8_t> exif;  // raw EXIF TIFF bytes (no "Exif\0\0" prefix)
+    std::vector<uint8_t> icc;   // raw uncompressed ICC profile bytes
+    std::optional<PngPhys> png_phys;
+    std::vector<PngTextChunk> png_text_chunks;  // non-Upix tEXt/zTXt/iTXt
+
+    bool empty() const noexcept {
+        return exif.empty() && icc.empty() && !png_phys.has_value() &&
+               png_text_chunks.empty();
+    }
 };
 
 class Image {
@@ -83,13 +109,17 @@ public:
     // `xmp`: optional XMP payload embedded as a metadata marker (PNG iTXt,
     // JPEG APP1, WebP "XMP " chunk, AVIF XMP item). Empty = no marker.
     // `opts`: per-format advanced encoder knobs; default = historical behavior.
+    // `metadata`: optional raw EXIF/ICC/PNG metadata pass-through; when empty,
+    // falls back to this image's own `metadata()`.
     auto save(const std::filesystem::path& path, int quality = 90,
-              const std::string& xmp = {}, const EncoderOptions& opts = {}) const
+              const std::string& xmp = {}, const EncoderOptions& opts = {},
+              const ImageMetadata& metadata = {}) const
         -> expected<void, ImageError>;
 
     auto save_to_memory(const std::string& format = "png", int quality = 90,
                         const std::string& xmp = {},
-                        const EncoderOptions& opts = {}) const
+                        const EncoderOptions& opts = {},
+                        const ImageMetadata& metadata = {}) const
         -> expected<std::vector<uint8_t>, ImageError>;
 
     // Get pixel data
@@ -109,11 +139,17 @@ public:
     // Check if valid
     bool valid() const { return !data_.empty() && width_ > 0 && height_ > 0; }
 
+    // Extracted or attached raw container metadata (EXIF, ICC, PNG pHYs/text).
+    const ImageMetadata& metadata() const noexcept { return metadata_; }
+    ImageMetadata& metadata() noexcept { return metadata_; }
+    void set_metadata(ImageMetadata meta) noexcept { metadata_ = std::move(meta); }
+
 private:
     std::vector<uint8_t> data_;
     int width_ = 0;
     int height_ = 0;
     int channels_ = 3;  // Default RGB
+    ImageMetadata metadata_;
 };
 
 // Largest-edge fit: `max_dim` cap preserving the aspect ratio, integer,

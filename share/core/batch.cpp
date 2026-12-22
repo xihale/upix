@@ -265,7 +265,8 @@ auto BatchRunner::infer_prepared_task(
                 static_cast<int64_t>(std::time(nullptr)));
             stream_encoder = StreamingImageEncoder::open(
                 final_out_path, out_format, native_width, native_height,
-                prepared.channels, config.output_quality, sr_xmp, config.encoder);
+                prepared.channels, config.output_quality, sr_xmp, config.encoder,
+                prepared.input_image.metadata());
             if (stream_encoder) {
                 stream_final_path = final_out_path;
             }
@@ -358,6 +359,7 @@ auto BatchRunner::infer_prepared_task(
     } else {
         processed.pixel_bytes = output_image.size();
         processed.output_image = std::move(output_image);
+        processed.metadata = std::move(prepared.input_image.metadata());
     }
     return processed;
 }
@@ -409,7 +411,9 @@ auto BatchRunner::save_processed_task(ProcessedTask&& processed) const -> bool {
     const auto sr_xmp = sr_marker::build_xmp(
         model_name_used, processed.scale,
         static_cast<int64_t>(std::time(nullptr)));
-    auto save_res = processed.output_image.save(final_out_path, config.output_quality, sr_xmp, config.encoder);
+    auto save_res = processed.output_image.save(
+        final_out_path, config.output_quality, sr_xmp, config.encoder,
+        processed.metadata);
     if (!save_res.has_value()) {
         LOG_ERROR("Task", "Failed to save output: {} -> {}",
                   save_res.error().message, final_out_path.string());

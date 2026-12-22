@@ -487,7 +487,8 @@ int cmd_process(const args::Process& a) {
         }
         return upix::StreamingImageEncoder::open(
             final_output_path, out_format, native_width, native_height,
-            image.channels(), config.output_quality, sr_xmp, config.encoder);
+            image.channels(), config.output_quality, sr_xmp, config.encoder,
+            image.metadata());
     };
 
     // GPU device-loss recovery (phenotype A): a transient-marked inference
@@ -574,7 +575,9 @@ int cmd_process(const args::Process& a) {
                     }
                     output_image = std::move(resized.value());
                 }
-                auto save_result = output_image.save(final_output_path, config.output_quality, sr_xmp, config.encoder);
+                auto save_result = output_image.save(
+                    final_output_path, config.output_quality, sr_xmp,
+                    config.encoder, image.metadata());
                 if (!save_result.has_value()) {
                     LOG_ERROR("Engine", "Failed to save output {}: {}",
                               final_output_path.string(), save_result.error().message);
