@@ -655,6 +655,10 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
     using upix::i18n::tr;
     const bool missingModel = !snap.job.missing_model.empty() && snap.job.missing_model == snap.model;
     const bool noModel = snap.model.empty();
+    const bool activeFailed = activeItem && (activeItem->status_kind == 3);
+    const bool canRetrySingle = !missingModel && !noModel && activeFailed;
+    const bool showRetryAll = canRetrySingle && (snap.failed_count > 1);
+
     const char* titleStr = tr(missingModel ? Key::WbErrMissingModelTitle : Key::WbErrFailedTitle);
     const std::string& itemMsg = (activeItem && !activeItem->error_message.empty())
         ? activeItem->error_message
@@ -665,8 +669,17 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
     const char* msgStr = itemMsg.empty() ? tr(Key::WbErrUnknownMsg) : itemMsg.c_str();
     const bool hasDiag = !itemDiag.empty();
     const char* diagStr = itemDiag.c_str();
-    const char* actLabel = tr(missingModel ? Key::ModelsDownload : (noModel ? Key::WbErrSelectModel : Key::WbErrRetry));
+    const char* actLabel = tr(missingModel
+                                  ? Key::ModelsDownload
+                                  : (noModel
+                                         ? Key::WbErrSelectModel
+                                         : (showRetryAll ? Key::WbErrRetryItem : Key::WbErrRetry)));
+    char retryAllBuf[64] = {};
+    const char* retryAllLabel = showRetryAll
+        ? formatKeyInto(retryAllBuf, Key::WbErrRetryFailedFmt, snap.failed_count)
+        : "";
     const char* dismissLabel = tr(Key::WbErrDismiss);
+    const char* resetLabel = tr(Key::CommonReset);
 
     const float cardW = std::min(dp(460.0f), std::max(dp(260.0f), viewRect.w - dp(geist::space::XXXL)));
     const float cardInnerW = std::max(1.0f, cardW - 2.0f * dp(geist::space::XXL));
@@ -682,6 +695,10 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
     const float errBtnH = std::max(dp(ctl::geom::BTN_H), std::ceil(actSz.y) + dp(14.0f));
     const float actW = std::max(dp(96.0f), std::ceil(actSz.x) + dp(32.0f));
     const float dismissW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, dismissLabel).x) + dp(32.0f));
+    const float retryAllW = showRetryAll
+        ? std::max(dp(112.0f), std::ceil(calcText(mediumFont, bodyFs, retryAllLabel).x) + dp(32.0f))
+        : 0.0f;
+    const float resetW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, resetLabel).x) + dp(32.0f));
 
     static flex::Context errCtx;
     flex::Layout fx(errCtx);
@@ -727,6 +744,12 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
     });
     const flex::Slot actSlot = btnRow.slot(flex::Fixed(actW), flex::Fixed(errBtnH));
     const flex::Slot dismissSlot = btnRow.slot(flex::Fixed(dismissW), flex::Fixed(errBtnH));
+    const flex::Slot retryAllSlot = btnRow.slot({
+        .width = flex::Fixed(retryAllW),
+        .height = flex::Fixed(errBtnH),
+        .visible = showRetryAll,
+    });
+    const flex::Slot resetSlot = btnRow.slot(flex::Fixed(resetW), flex::Fixed(errBtnH));
 
     fx.solve(viewRect);
     const flex::Rect cardR = fx.rect(card);
@@ -737,6 +760,9 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
     const bool diagVis = fx.isVisible(diagSlot);
     const flex::Rect actR = fx.rect(actSlot);
     const flex::Rect dismissR = fx.rect(dismissSlot);
+    const flex::Rect retryAllR = fx.rect(retryAllSlot);
+    const bool retryAllVis = fx.isVisible(retryAllSlot);
+    const flex::Rect resetR = fx.rect(resetSlot);
 
     ctl::finish(dl, cardR.p0(), cardR.p1(), ctl::Finish::Menu, dp(geist::radius::LG));
     drawIcon(dl, "alert-circle", iconR.center(), dp(20.0f), t.error, dp(1.7f));
@@ -763,12 +789,28 @@ void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
             ui.modelPickerOriginRect = {actR.x, actR.y, actR.right(), actR.bottom()};
             ui.modelPickerHasOrigin = true;
             ui.showModelPicker = true;
+        } else if (canRetrySingle) {
+            app.retryItem(activeItem->id);
+        } else if (snap.failed_count > 0) {
+            app.retryFailedItems();
         } else {
             app.startJob();
         }
     }
     if (ctl::secondaryButton(dl, ImGui::GetID("##err_dismiss"), dismissLabel, sansFont, dismissR.p0(), dismissR.p1())) {
         app.dismissError();
+    }
+    if (retryAllVis &&
+        ctl::secondaryButton(dl, ImGui::GetID("##err_retry_all"), retryAllLabel, mediumFont,
+                             retryAllR.p0(), retryAllR.p1())) {
+        app.retryFailedItems();
+    }
+    if (ctl::secondaryButton(dl, ImGui::GetID("##err_reset"), resetLabel, sansFont, resetR.p0(), resetR.p1())) {
+        if (snap.inputs.size() <= 1) {
+            app.clearInputs();
+        } else if (activeItem) {
+            app.removeInput(activeItem->path);
+        }
     }
 }
 

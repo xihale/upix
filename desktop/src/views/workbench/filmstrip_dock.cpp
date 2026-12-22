@@ -10,6 +10,42 @@
 namespace upix::views::detail {
 inline namespace wb {
 
+namespace {
+
+std::string formatErrorPreview(std::string_view raw, size_t maxBytes = 84) {
+    std::string clean;
+    clean.reserve(std::min(raw.size(), maxBytes + 4));
+    bool prevSpace = false;
+    for (char ch : raw) {
+        if (ch == '\r' || ch == '\n' || ch == '\t') {
+            if (!clean.empty() && !prevSpace) {
+                clean.push_back(' ');
+                prevSpace = true;
+            }
+            continue;
+        }
+        if (ch == ' ') {
+            if (clean.empty() || prevSpace) continue;
+            prevSpace = true;
+        } else {
+            prevSpace = false;
+        }
+        clean.push_back(ch);
+    }
+    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+    if (clean.size() <= maxBytes) return clean;
+    size_t cut = maxBytes;
+    while (cut > 0 && (static_cast<unsigned char>(clean[cut]) & 0xC0u) == 0x80u) {
+        --cut;
+    }
+    while (cut > 0 && clean[cut - 1] == ' ') --cut;
+    clean.resize(cut);
+    clean += "…";
+    return clean;
+}
+
+} // namespace
+
 void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, UiViewState& ui,
                          upix::gui::AppState& app, const upix::gui::Snapshot& snap,
                          SDL_Window* window, DialogBridge* dlgFiles, bool isRunning, bool modal,
@@ -28,13 +64,16 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
     const float rMd = dp(geist::radius::MD);
     const float rSm = dp(geist::radius::SM);
 
-    const size_t doneCnt = snap.done_count;
-    char cntBuf[32] = {};
-    const char* cntText = formatInto(cntBuf, "{}/{}", doneCnt, snap.inputs.size());
-    const ImVec2 cntSz = calcText(monoFont, monoFs, cntText);
-
     using upix::i18n::Key;
     using upix::i18n::tr;
+    const size_t doneCnt = snap.done_count;
+    const size_t failCnt = snap.failed_count;
+    char cntBuf[64] = {};
+    const char* cntText = (failCnt > 0)
+        ? formatKeyInto(cntBuf, Key::DockSummaryFailedFmt, doneCnt, snap.inputs.size(), failCnt)
+        : formatInto(cntBuf, "{}/{}", doneCnt, snap.inputs.size());
+    const ImVec2 cntSz = calcText(monoFont, monoFs, cntText);
+
     const ImGuiIO& io = ImGui::GetIO();
     const ImGuiID clearId = ImGui::GetID("##dock_clear");
     const bool clearArmed = ctl::isConfirmArmed(clearId);
@@ -100,7 +139,7 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
             SDL_ShowOpenFileDialog(onFileDialog, dlgFiles, window, nullptr, 0, nullptr, true);
         }
     }
-    drawTextCenteredY(dl, monoFont, monoFs, cntR.x, cntR.y, cntR.bottom(), t.mute, cntText);
+    drawTextCenteredY(dl, monoFont, monoFs, cntR.x, cntR.y, cntR.bottom(), failCnt > 0 ? t.error : t.mute, cntText);
     if (ctl::confirmButton(dl, clearId, tr(Key::CommonClear), tr(Key::CommonConfirmClearQ), sansFont,
                            clearR.p0(), clearR.p1(), !isRunning,
                            nullptr, nullptr, dp(15.0f), 3.0f, true, false)) {
@@ -178,10 +217,20 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
             dotCol = t.error;
             stStr = item.status_text.empty() ? tr(Key::DockFailed) : item.status_text.c_str();
         }
-        char tipBuf[256] = {};
-        const char* tipText = item.name.empty()
-            ? stStr
-            : formatInto(tipBuf, "{} · {}", item.name, stStr);
+        char tipBuf[320] = {};
+        const char* tipText = stStr;
+        if (item.status_kind == 3 && !item.error_detail.empty()) {
+            const std::string errPreview = formatErrorPreview(item.error_detail);
+            if (!errPreview.empty()) {
+                tipText = item.name.empty()
+                    ? formatInto(tipBuf, "{}: {}", stStr, errPreview)
+                    : formatInto(tipBuf, "{} · {}: {}", item.name, stStr, errPreview);
+            } else if (!item.name.empty()) {
+                tipText = formatInto(tipBuf, "{} · {}", item.name, stStr);
+            }
+        } else if (!item.name.empty()) {
+            tipText = formatInto(tipBuf, "{} · {}", item.name, stStr);
+        }
 
         const bool inStripClip = ctl::mouseIn(stripR.p0(), stripR.p1());
         const bool overRm = !modal && !isRunning && inStripClip && ctl::mouseIn(rmR.p0(), rmR.p1());

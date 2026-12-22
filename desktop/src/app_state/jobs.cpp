@@ -48,23 +48,65 @@ std::string uniqueOutputPath(const std::string& candidate, std::unordered_set<st
 } // namespace detail
 
 void AppState::startJob(bool forceOverride) {
+    launchJob(JobRunMode::All, 0, forceOverride);
+}
+
+void AppState::retryFailedItems(bool forceOverride) {
+    launchJob(JobRunMode::FailedOnly, 0, forceOverride);
+}
+
+void AppState::retryItem(std::uint64_t id, bool forceOverride) {
+    launchJob(JobRunMode::SingleItem, id, forceOverride);
+}
+
+void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool forceOverride) {
     Snapshot runSnap;
+    std::vector<size_t> targetIndices;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
         if (snap_.inputs.empty() || snap_.model.empty()) return;
+
+        if (mode == JobRunMode::All) {
+            targetIndices.reserve(snap_.inputs.size());
+            for (size_t i = 0; i < snap_.inputs.size(); ++i) {
+                targetIndices.push_back(i);
+            }
+        } else if (mode == JobRunMode::FailedOnly) {
+            for (size_t i = 0; i < snap_.inputs.size(); ++i) {
+                if (snap_.inputs[i].status_kind == 3) {
+                    targetIndices.push_back(i);
+                }
+            }
+        } else {
+            for (size_t i = 0; i < snap_.inputs.size(); ++i) {
+                if (snap_.inputs[i].id == targetItemId && snap_.inputs[i].status_kind == 3) {
+                    targetIndices.push_back(i);
+                    break;
+                }
+            }
+        }
+        if (targetIndices.empty()) return;
 
         // Check whether chosen model actually exists before spawning inference.
         const std::string modelsDir = upix::default_models_dir();
         const bool paramExists = fs::exists(fs::path(modelsDir) / (snap_.model + ".param"));
         const bool binExists = fs::exists(fs::path(modelsDir) / (snap_.model + ".bin"));
         if (!paramExists || !binExists) {
+            std::vector<std::string> prevOutputs;
+            if (mode != JobRunMode::All) {
+                prevOutputs = std::move(snap_.job.outputs);
+            }
             snap_.job = JobState{};
+            if (mode != JobRunMode::All) {
+                snap_.job.outputs = std::move(prevOutputs);
+            }
             snap_.job.phase = JobPhase::Error;
             snap_.job.missing_model = snap_.model;
             snap_.job.message = upix::i18n::fmt(upix::i18n::Key::JobErrMissingModelFmt, snap_.model);
             snap_.job.diag_detail = upix::i18n::tr(upix::i18n::Key::JobErrMissingModelDetail);
-            for (auto& inp : snap_.inputs) {
+            for (size_t idx : targetIndices) {
+                auto& inp = snap_.inputs[idx];
                 inp.status_kind = 3;
                 inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusMissingModel);
                 inp.error_message = snap_.job.message;
@@ -74,12 +116,20 @@ void AppState::startJob(bool forceOverride) {
             return;
         }
 
+        std::vector<std::string> prevOutputs;
+        if (mode != JobRunMode::All) {
+            prevOutputs = std::move(snap_.job.outputs);
+        }
         snap_.job = JobState{};
+        if (mode != JobRunMode::All) {
+            snap_.job.outputs = std::move(prevOutputs);
+        }
         snap_.job.phase = JobPhase::Running;
-        snap_.job.total = static_cast<int>(snap_.inputs.size());
+        snap_.job.total = static_cast<int>(targetIndices.size());
         snap_.job.index = 1;
-        snap_.job.current_file = snap_.inputs.front().name;
-        for (auto& inp : snap_.inputs) {
+        snap_.job.current_file = snap_.inputs[targetIndices.front()].name;
+        for (size_t idx : targetIndices) {
+            auto& inp = snap_.inputs[idx];
             inp.status_kind = 0;
             inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
             inp.output_path.clear();
@@ -89,8 +139,8 @@ void AppState::startJob(bool forceOverride) {
             inp.error_message.clear();
             inp.error_detail.clear();
         }
-        snap_.inputs.front().status_kind = 1;
-        snap_.inputs.front().status_text = upix::i18n::tr(upix::i18n::Key::StatusInferring);
+        snap_.inputs[targetIndices.front()].status_kind = 1;
+        snap_.inputs[targetIndices.front()].status_text = upix::i18n::tr(upix::i18n::Key::StatusInferring);
         runSnap = snap_;
         publishLocked();
     }
@@ -99,7 +149,7 @@ void AppState::startJob(bool forceOverride) {
     if (job_thread_.joinable()) job_thread_.join();
 
     auto aliveFlag = alive_;
-    job_thread_ = std::jthread([this, aliveFlag, runSnap, forceOverride](std::stop_token) {
+    job_thread_ = std::jthread([this, aliveFlag, runSnap, targetIndices, forceOverride](std::stop_token) {
         if (!aliveFlag->load(std::memory_order_acquire)) return;
         const auto t0 = std::chrono::steady_clock::now();
         // Keep the deep-idle release away while this batch runs (engine
@@ -135,6 +185,14 @@ void AppState::startJob(bool forceOverride) {
         }
 
         std::unordered_set<std::string> reservedOutputs;
+        for (const auto& out : runSnap.job.outputs) {
+            if (!out.empty()) reservedOutputs.insert(out);
+        }
+        for (const auto& inp : runSnap.inputs) {
+            if (inp.status_kind == 2 && !inp.output_path.empty()) {
+                reservedOutputs.insert(inp.output_path);
+            }
+        }
         std::unordered_map<std::string, size_t> pathToInputIdx;
         std::unordered_map<std::string, size_t> outPathToInputIdx;
         std::unordered_map<std::string, size_t> outStemToInputIdx;
@@ -147,7 +205,9 @@ void AppState::startJob(bool forceOverride) {
             req.tasks.emplace_back(std::move(inPath), std::move(outPath));
         };
 
-        for (size_t idx = 0; idx < runSnap.inputs.size(); ++idx) {
+        bool hadGatherError = false;
+        std::string lastGatherErr;
+        for (size_t idx : targetIndices) {
             const auto& inp = runSnap.inputs[idx];
             if (inp.is_dir) {
                 if (runSnap.overwrite_original) {
@@ -163,18 +223,20 @@ void AppState::startJob(bool forceOverride) {
                         : runSnap.custom_out_dir;
                     auto tasks = upix::gather_directory_tasks(inp.path, outDir, err, runSnap.recursive);
                     if (!tasks) {
+                        hadGatherError = true;
+                        lastGatherErr = err;
                         post([this, idx, err]() {
-                            snap_.job.phase = JobPhase::Error;
-                            snap_.job.message = upix::i18n::tr(upix::i18n::Key::JobErrReadDir);
-                            snap_.job.diag_detail = err;
                             if (idx < snap_.inputs.size()) {
                                 snap_.inputs[idx].status_kind = 3;
                                 snap_.inputs[idx].status_text = upix::i18n::tr(upix::i18n::Key::StatusError);
-                                snap_.inputs[idx].error_message = snap_.job.message;
-                                snap_.inputs[idx].error_detail = err;
+                                snap_.inputs[idx].error_message = upix::i18n::tr(upix::i18n::Key::JobErrReadDir);
+                                snap_.inputs[idx].error_detail = err.empty()
+                                    ? upix::i18n::tr(upix::i18n::Key::JobErrReadDir)
+                                    : err;
                             }
+                            if (!err.empty()) snap_.job.diag_detail = err;
                         });
-                        return;
+                        continue;
                     }
                     for (auto& pair : *tasks) {
                         pair.second = detail::uniqueOutputPath(pair.second, reservedOutputs);
@@ -192,6 +254,46 @@ void AppState::startJob(bool forceOverride) {
             }
         }
 
+        if (req.tasks.empty()) {
+            double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            post([this, targetIndices, hadGatherError, lastGatherErr, totalSec]() {
+                for (size_t idx : targetIndices) {
+                    if (idx < snap_.inputs.size() &&
+                        (snap_.inputs[idx].status_kind == 0 || snap_.inputs[idx].status_kind == 1)) {
+                        snap_.inputs[idx].status_kind = 3;
+                        snap_.inputs[idx].status_text = upix::i18n::tr(upix::i18n::Key::StatusError);
+                        if (snap_.inputs[idx].error_detail.empty()) {
+                            snap_.inputs[idx].error_detail = !lastGatherErr.empty()
+                                ? lastGatherErr
+                                : upix::i18n::tr(hadGatherError ? upix::i18n::Key::JobErrReadDir
+                                                                : upix::i18n::Key::JobErrInferFailed);
+                        }
+                    }
+                }
+                std::size_t totalSucceeded = 0;
+                std::size_t totalFailed = 0;
+                for (const auto& inp : snap_.inputs) {
+                    if (inp.status_kind == 2) ++totalSucceeded;
+                    else if (inp.status_kind == 3) ++totalFailed;
+                }
+                snap_.job.elapsed_sec = totalSec;
+                if (totalSucceeded > 0 && totalFailed > 0) {
+                    snap_.job.phase = JobPhase::PartialFailure;
+                    snap_.job.percent = 100;
+                    snap_.job.message = upix::i18n::fmt(upix::i18n::Key::JobPartialFailureSummaryFmt,
+                                                        totalSucceeded, totalFailed);
+                } else {
+                    snap_.job.phase = JobPhase::Error;
+                    snap_.job.message = upix::i18n::tr(hadGatherError ? upix::i18n::Key::JobErrReadDir
+                                                                      : upix::i18n::Key::JobErrInferFailed);
+                }
+                if (!lastGatherErr.empty()) {
+                    snap_.job.diag_detail = lastGatherErr;
+                }
+            });
+            return;
+        }
+
         const int totalTasks = static_cast<int>(req.tasks.size());
         post([this, totalTasks]() {
             snap_.job.total = std::max(1, totalTasks);
@@ -199,7 +301,7 @@ void AppState::startJob(bool forceOverride) {
 
         std::mutex cbMtx;
         int completedTasks = 0;
-        size_t lastActiveIdx = 0;
+        size_t lastActiveIdx = targetIndices.front();
         std::unordered_map<size_t, std::chrono::steady_clock::time_point> startByInput;
 
         upix::BatchCallbacks cb;
@@ -219,8 +321,12 @@ void AppState::startJob(bool forceOverride) {
                 snap_.job.current_file = fs::path(file).filename().string();
                 snap_.job.percent = 0;
                 if (idxCopy < snap_.inputs.size()) {
-                    snap_.inputs[idxCopy].status_kind = 1;
-                    snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusInferring);
+                    if (!snap_.inputs[idxCopy].is_dir || snap_.inputs[idxCopy].status_kind != 3) {
+                        snap_.inputs[idxCopy].status_kind = 1;
+                        snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusInferring);
+                        snap_.inputs[idxCopy].error_message.clear();
+                        snap_.inputs[idxCopy].error_detail.clear();
+                    }
                 }
             });
         };
@@ -283,7 +389,9 @@ void AppState::startJob(bool forceOverride) {
                 inDims = upix::Image::probe_dimensions(runSnap.inputs[idxCopy].path);
             }
             post([this, finalOut, szStr, idxCopy, itemSec, outDims, inDims]() {
-                snap_.job.outputs.push_back(finalOut);
+                if (std::find(snap_.job.outputs.begin(), snap_.job.outputs.end(), finalOut) == snap_.job.outputs.end()) {
+                    snap_.job.outputs.push_back(finalOut);
+                }
                 if (!szStr.empty()) snap_.job.out_size_str = szStr;
                 if (outDims) {
                     snap_.job.out_w = outDims->first;
@@ -305,7 +413,7 @@ void AppState::startJob(bool forceOverride) {
                     if (!snap_.inputs[idxCopy].is_dir) {
                         snap_.inputs[idxCopy].status_kind = 2;
                         snap_.inputs[idxCopy].status_text = upix::i18n::fmt(upix::i18n::Key::StatusDoneFmt, itemSec);
-                    } else {
+                    } else if (snap_.inputs[idxCopy].status_kind != 3) {
                         snap_.inputs[idxCopy].status_kind = 2;
                         snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusBatchDone);
                     }
@@ -352,9 +460,11 @@ void AppState::startJob(bool forceOverride) {
                     snap_.inputs[idxCopy].status_kind = 3;
                     snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
                     snap_.inputs[idxCopy].error_message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
-                    snap_.inputs[idxCopy].error_detail = reason.empty()
-                        ? upix::i18n::tr(upix::i18n::Key::JobErrInferDetail)
-                        : reason;
+                    if (!reason.empty()) {
+                        snap_.inputs[idxCopy].error_detail = reason;
+                    } else if (snap_.inputs[idxCopy].error_detail.empty()) {
+                        snap_.inputs[idxCopy].error_detail = upix::i18n::tr(upix::i18n::Key::JobErrInferDetail);
+                    }
                 }
                 if (!reason.empty()) snap_.job.diag_detail = reason;
             });
@@ -366,78 +476,113 @@ void AppState::startJob(bool forceOverride) {
         upix::trim_process_memory();
         upix::note_gpu_activity();
         if (job_cancel_.load(std::memory_order_acquire)) {
-            post([this]() {
+            post([this, targetIndices]() {
                 snap_.job.phase = JobPhase::Cancelled;
                 snap_.job.message = upix::i18n::tr(upix::i18n::Key::StatusCancelled);
-                for (auto& inp : snap_.inputs) {
-                    if (inp.status_kind == 1 || inp.status_kind == 0) {
-                        inp.status_kind = 0;
-                        inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusCancelled);
+                for (size_t idx : targetIndices) {
+                    if (idx < snap_.inputs.size() &&
+                        (snap_.inputs[idx].status_kind == 1 || snap_.inputs[idx].status_kind == 0)) {
+                        snap_.inputs[idx].status_kind = 0;
+                        snap_.inputs[idx].status_text = upix::i18n::tr(upix::i18n::Key::StatusCancelled);
                     }
-                }
-            });
-            return;
-        }
-        if (!stats || (stats->succeeded + stats->skipped == 0)) {
-            size_t failIdx = 0;
-            {
-                std::lock_guard<std::mutex> lk(cbMtx);
-                failIdx = lastActiveIdx;
-            }
-            post([this, failIdx]() {
-                snap_.job.phase = JobPhase::Error;
-                snap_.job.message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
-                if (snap_.job.diag_detail.empty()) {
-                    snap_.job.diag_detail = upix::i18n::tr(upix::i18n::Key::JobErrInferDetail);
-                }
-                for (auto& inp : snap_.inputs) {
-                    if (inp.status_kind == 1) {
-                        inp.status_kind = 3;
-                        inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
-                        if (inp.error_message.empty()) inp.error_message = snap_.job.message;
-                        if (inp.error_detail.empty()) inp.error_detail = snap_.job.diag_detail;
-                    }
-                }
-                if (failIdx < snap_.inputs.size() && snap_.inputs[failIdx].status_kind == 0) {
-                    snap_.inputs[failIdx].status_kind = 3;
-                    snap_.inputs[failIdx].status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
-                    if (snap_.inputs[failIdx].error_message.empty()) snap_.inputs[failIdx].error_message = snap_.job.message;
-                    if (snap_.inputs[failIdx].error_detail.empty()) snap_.inputs[failIdx].error_detail = snap_.job.diag_detail;
                 }
             });
             return;
         }
 
-        const bool partialFailure = (stats->succeeded + stats->skipped < stats->total);
+        const bool batchFailedAll = !stats || (stats->succeeded + stats->skipped == 0);
+        const bool batchPartialFailure = !batchFailedAll && (stats->succeeded + stats->skipped < stats->total);
+        const std::size_t runSucceeded = stats ? (stats->succeeded + stats->skipped) : 0;
+        const std::size_t runFailed = stats ? stats->failed() : targetIndices.size();
+        size_t failIdx = targetIndices.front();
+        {
+            std::lock_guard<std::mutex> lk(cbMtx);
+            failIdx = lastActiveIdx;
+        }
         double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        post([this, totalSec, partialFailure]() {
-            snap_.job.phase = JobPhase::Done;
-            snap_.job.percent = 100;
-            snap_.job.elapsed_sec = totalSec;
-            snap_.job.message = upix::i18n::tr(upix::i18n::Key::StatusDone);
-            if (!partialFailure) {
-                snap_.job.diag_detail.clear();
+        post([this, targetIndices, failIdx, totalSec, batchFailedAll, batchPartialFailure, runSucceeded, runFailed]() {
+            if (batchFailedAll) {
+                if (snap_.job.diag_detail.empty()) {
+                    snap_.job.diag_detail = upix::i18n::tr(upix::i18n::Key::JobErrInferDetail);
+                }
+                for (size_t idx : targetIndices) {
+                    if (idx < snap_.inputs.size() &&
+                        (snap_.inputs[idx].status_kind == 1 || snap_.inputs[idx].status_kind == 0)) {
+                        snap_.inputs[idx].status_kind = 3;
+                        snap_.inputs[idx].status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                        if (snap_.inputs[idx].error_message.empty()) {
+                            snap_.inputs[idx].error_message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
+                        }
+                        if (snap_.inputs[idx].error_detail.empty()) {
+                            snap_.inputs[idx].error_detail = snap_.job.diag_detail;
+                        }
+                    }
+                }
+                if (failIdx < snap_.inputs.size() && snap_.inputs[failIdx].status_kind == 0) {
+                    snap_.inputs[failIdx].status_kind = 3;
+                    snap_.inputs[failIdx].status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                    if (snap_.inputs[failIdx].error_message.empty()) {
+                        snap_.inputs[failIdx].error_message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
+                    }
+                    if (snap_.inputs[failIdx].error_detail.empty()) {
+                        snap_.inputs[failIdx].error_detail = snap_.job.diag_detail;
+                    }
+                }
+            } else {
+                for (size_t idx : targetIndices) {
+                    if (idx >= snap_.inputs.size()) continue;
+                    auto& inp = snap_.inputs[idx];
+                    if (batchPartialFailure) {
+                        if (inp.status_kind == 1 || inp.status_kind == 0) {
+                            inp.status_kind = 3;
+                            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                            if (inp.error_message.empty()) {
+                                inp.error_message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
+                            }
+                            if (inp.error_detail.empty()) {
+                                inp.error_detail = snap_.job.diag_detail.empty()
+                                    ? upix::i18n::tr(upix::i18n::Key::JobErrInferDetail)
+                                    : snap_.job.diag_detail;
+                            }
+                        }
+                    } else if (inp.status_kind == 1 || inp.status_kind == 0) {
+                        inp.status_kind = 2;
+                        inp.error_detail.clear();
+                        if (inp.status_text == upix::i18n::tr(upix::i18n::Key::StatusInferring) ||
+                            inp.status_text == upix::i18n::tr(upix::i18n::Key::StatusPending)) {
+                            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusDone);
+                        }
+                    }
+                }
             }
-            for (auto& inp : snap_.inputs) {
-                if (partialFailure) {
-                    if (inp.status_kind == 1 || inp.status_kind == 0) {
-                        inp.status_kind = 3;
-                        inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
-                        if (inp.error_message.empty()) {
-                            inp.error_message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
-                        }
-                        if (inp.error_detail.empty()) {
-                            inp.error_detail = snap_.job.diag_detail.empty()
-                                ? upix::i18n::tr(upix::i18n::Key::JobErrInferDetail)
-                                : snap_.job.diag_detail;
-                        }
-                    }
-                } else if (inp.status_kind == 1 || inp.status_kind == 0) {
-                    inp.status_kind = 2;
-                    if (inp.status_text == upix::i18n::tr(upix::i18n::Key::StatusInferring) ||
-                        inp.status_text == upix::i18n::tr(upix::i18n::Key::StatusPending)) {
-                        inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusDone);
-                    }
+
+            std::size_t totalSucceeded = 0;
+            std::size_t totalFailed = 0;
+            for (const auto& inp : snap_.inputs) {
+                if (inp.status_kind == 2) ++totalSucceeded;
+                else if (inp.status_kind == 3) ++totalFailed;
+            }
+            const bool hasSucceeded = (totalSucceeded > 0) || (runSucceeded > 0);
+            const bool hasFailed = (totalFailed > 0) || (batchPartialFailure && runFailed > 0);
+
+            snap_.job.elapsed_sec = totalSec;
+            if (!hasFailed) {
+                snap_.job.phase = JobPhase::Done;
+                snap_.job.percent = 100;
+                snap_.job.message = upix::i18n::tr(upix::i18n::Key::StatusDone);
+                snap_.job.diag_detail.clear();
+            } else if (hasSucceeded) {
+                const std::size_t summaryOk = (totalSucceeded > 0) ? totalSucceeded : runSucceeded;
+                const std::size_t summaryFail = (totalFailed > 0) ? totalFailed : runFailed;
+                snap_.job.phase = JobPhase::PartialFailure;
+                snap_.job.percent = 100;
+                snap_.job.message = upix::i18n::fmt(upix::i18n::Key::JobPartialFailureSummaryFmt,
+                                                    summaryOk, summaryFail);
+            } else {
+                snap_.job.phase = JobPhase::Error;
+                snap_.job.message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
+                if (snap_.job.diag_detail.empty()) {
+                    snap_.job.diag_detail = upix::i18n::tr(upix::i18n::Key::JobErrInferDetail);
                 }
             }
         });
