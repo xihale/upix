@@ -368,13 +368,14 @@ void renderWorkbench(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, upix::gui:
     const bool isError = activeItem
         ? (activeItem->status_kind == 3)
         : (snap.job.phase == upix::gui::JobPhase::Error);
+    const bool isPartialFailure = (snap.job.phase == upix::gui::JobPhase::PartialFailure);
     const bool isCompare = !isRunning &&
                            !isError &&
                            !activeSkipped &&
                            activeHasOutput &&
                            (activeItem
                                 ? (activeItem->status_kind == 2)
-                                : (snap.job.phase == upix::gui::JobPhase::Done));
+                                : (snap.job.phase == upix::gui::JobPhase::Done || isPartialFailure));
     const bool hasDock = hasInputs;
 
     if (ui.requestOpenFiles) {

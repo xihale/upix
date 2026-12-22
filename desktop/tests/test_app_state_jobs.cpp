@@ -444,6 +444,97 @@ int main() {
             CHECK(!ms.notice.empty());
             CHECK(ms.notice_severity == upix::gui::NoticeSeverity::Error);
         }
+
+        // 7f. PartialFailure state, per-item error_detail, failed_count, and retry guards
+        app.applyFixture("partial-failure");
+        auto pfSnap = app.snapshot();
+        CHECK(pfSnap.job.phase == upix::gui::JobPhase::PartialFailure);
+        CHECK(pfSnap.done_count == 3);
+        CHECK(pfSnap.failed_count == 2);
+        CHECK(pfSnap.inputs.size() == 5);
+        CHECK(pfSnap.inputs[0].status_kind == 2);
+        CHECK(pfSnap.inputs[0].error_detail.empty());
+        CHECK(pfSnap.inputs[2].status_kind == 3);
+        CHECK(!pfSnap.inputs[2].error_detail.empty());
+        CHECK(pfSnap.inputs[4].status_kind == 3);
+        CHECK(!pfSnap.inputs[4].error_detail.empty());
+        CHECK(pfSnap.inputs[2].error_detail != pfSnap.inputs[4].error_detail);
+
+        // Retrying a succeeded item must be a no-op and preserve PartialFailure & outputs
+        const std::string savedOut0 = pfSnap.inputs[0].output_path;
+        const auto savedOutputs = pfSnap.job.outputs;
+        app.retryItem(pfSnap.inputs[0].id);
+        auto afterNoopRetry = app.snapshot();
+        CHECK(afterNoopRetry.job.phase == upix::gui::JobPhase::PartialFailure);
+        CHECK(afterNoopRetry.inputs[0].status_kind == 2);
+        CHECK(afterNoopRetry.inputs[0].output_path == savedOut0);
+        CHECK(afterNoopRetry.job.outputs == savedOutputs);
+
+        // Retrying a single failed item when model is missing only updates that failed item
+        // and preserves succeeded items and other failed items' error_detail.
+        const std::string otherErr = pfSnap.inputs[4].error_detail;
+        app.retryItem(pfSnap.inputs[2].id);
+        auto afterSingleRetryMissing = app.snapshot();
+        CHECK(afterSingleRetryMissing.job.phase == upix::gui::JobPhase::Error);
+        CHECK(afterSingleRetryMissing.job.missing_model == "AnimeSharp-x4");
+        CHECK(afterSingleRetryMissing.inputs[0].status_kind == 2);
+        CHECK(afterSingleRetryMissing.inputs[0].output_path == savedOut0);
+        CHECK(afterSingleRetryMissing.inputs[1].status_kind == 2);
+        CHECK(afterSingleRetryMissing.inputs[3].status_kind == 2);
+        CHECK(afterSingleRetryMissing.inputs[4].status_kind == 3);
+        CHECK(afterSingleRetryMissing.inputs[4].error_detail == otherErr);
+        CHECK(afterSingleRetryMissing.job.outputs == savedOutputs);
+
+        // Retrying all failed items when model is missing preserves succeeded items & outputs
+        app.applyFixture("partial-failure");
+        app.retryFailedItems();
+        auto afterRetryAllMissing = app.snapshot();
+        CHECK(afterRetryAllMissing.job.phase == upix::gui::JobPhase::Error);
+        CHECK(afterRetryAllMissing.job.missing_model == "AnimeSharp-x4");
+        CHECK(afterRetryAllMissing.done_count == 3);
+        CHECK(afterRetryAllMissing.failed_count == 2);
+        CHECK(afterRetryAllMissing.inputs[0].status_kind == 2);
+        CHECK(afterRetryAllMissing.inputs[0].output_path == "__fixture_after__");
+        CHECK(afterRetryAllMissing.job.outputs == savedOutputs);
+
+        // Removing failed items in PartialFailure reconciles failed_count and transitions to Done
+        app.applyFixture("partial-failure");
+        app.removeInput("shot_03.png");
+        auto afterRm1 = app.snapshot();
+        CHECK(afterRm1.job.phase == upix::gui::JobPhase::PartialFailure);
+        CHECK(afterRm1.failed_count == 1);
+        app.removeInput("shot_05.png");
+        auto afterRm2 = app.snapshot();
+        CHECK(afterRm2.job.phase == upix::gui::JobPhase::Done);
+        CHECK(afterRm2.failed_count == 0);
+        CHECK(afterRm2.done_count == 3);
+
+        // Retrying failed items when none are failed is a no-op
+        app.retryFailedItems();
+        CHECK(app.snapshot().job.phase == upix::gui::JobPhase::Done);
+
+        // Seeded reservedOutputs prevents filename collisions for retried items
+        {
+            std::unordered_set<std::string> reserved = {"/tmp/out/a_x4.png"};
+            const std::string p1 = upix::gui::detail::uniqueOutputPath("/tmp/out/a_x4.png", reserved);
+            CHECK(p1 == "/tmp/out/a_x4_2.png");
+            const std::string p2 = upix::gui::detail::uniqueOutputPath("/tmp/out/a_x4.png", reserved);
+            CHECK(p2 == "/tmp/out/a_x4_3.png");
+        }
+
+        // Restore preferences expected by persistence checks below
+        app.applyFixture("empty");
+        app.setFormat("webp");
+        app.setQuality(85);
+        app.setHostPort(9600);
+        app.setGpu(false);
+        app.setTileSize(256);
+        app.setDarkMode(false);
+        app.setReduceMotion(true);
+        app.setDaemonIdleSecs(900);
+        app.setModel("UltraSharp-x4");
+        app.setBackupOriginal(false);
+        app.setLanguage("zh-CN");
     }
 
     // 8. Prefs persistence across AppState instances

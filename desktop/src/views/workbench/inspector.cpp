@@ -93,6 +93,7 @@ enum class CtaMode {
     DisabledPrereq,
     CompareChanged,
     CompareReady,
+    RetryFailed,
     StartOrResume,
 };
 
@@ -131,10 +132,16 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
 
     dl->AddRectFilled(inspRect.p0(), inspRect.p1(), t.panelBg);
 
-    // Track parameter signature while in Done/Compare phase to flip CTA to "重新超分" on edits.
+    // Track parameter signature while in Done/Compare or retryable failure phase to flip CTA to "重新超分" on edits.
     const bool isDone = (snap.job.phase == upix::gui::JobPhase::Done);
+    const bool isPartialFailure = (snap.job.phase == upix::gui::JobPhase::PartialFailure);
+    const bool hasRetryableFailures =
+        (isPartialFailure || snap.job.phase == upix::gui::JobPhase::Error) &&
+        snap.job.missing_model.empty() &&
+        snap.failed_count > 0;
     const bool activeSkipped = activeItem && activeItem->skipped;
     const bool doneReady = isCompare || (isDone && activeSkipped);
+    const bool trackParams = doneReady || hasRetryableFailures;
     const std::string curParamSig = std::format(
         "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:.4f}|{}|{}",
         snap.model, snap.format, snap.quality, snap.chroma, snap.avif_speed,
@@ -143,8 +150,8 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         snap.overwrite_original ? 1 : 0,
         snap.output_size_mode, snap.output_scale,
         snap.output_width, snap.output_height);
-    if (doneReady) {
-        if (state.prevJobPhase != upix::gui::JobPhase::Done ||
+    if (trackParams) {
+        if (state.prevJobPhase != snap.job.phase ||
             state.prevDoneOutputs != snap.job.outputs ||
             state.doneParamSig.empty()) {
             state.doneParamSig = curParamSig;
@@ -155,7 +162,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         state.prevDoneOutputs.clear();
     }
     state.prevJobPhase = snap.job.phase;
-    const bool doneParamsChanged = doneReady && (curParamSig != state.doneParamSig);
+    const bool doneParamsChanged = trackParams && (curParamSig != state.doneParamSig);
 
     static const std::string kEmptyStr;
     const std::string& outPath = (activeItem && !activeItem->is_dir)
@@ -169,12 +176,18 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     CtaMode ctaMode = CtaMode::StartOrResume;
     if (isRunning) {
         ctaMode = CtaMode::CancelRunning;
-    } else if (isError && !snap.job.missing_model.empty() && snap.job.missing_model == snap.model) {
+    } else if (!snap.job.missing_model.empty() &&
+               (snap.job.phase == upix::gui::JobPhase::Error || isError) &&
+               snap.job.missing_model == snap.model) {
         ctaMode = CtaMode::DownloadMissingModel;
     } else if (snap.inputs.empty() || snap.model.empty()) {
         ctaMode = CtaMode::DisabledPrereq;
+    } else if (doneParamsChanged) {
+        ctaMode = CtaMode::CompareChanged;
+    } else if (hasRetryableFailures) {
+        ctaMode = CtaMode::RetryFailed;
     } else if (doneReady) {
-        ctaMode = doneParamsChanged ? CtaMode::CompareChanged : CtaMode::CompareReady;
+        ctaMode = CtaMode::CompareReady;
     }
 
     const float bodyFs = dp(geist::type::BODY);
@@ -200,6 +213,15 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const float rerunPriMinW = std::ceil(calcText(mediumFont, bodyFs, rerunLabel).x) + dp(28.0f);
     const char* cmpOpenLabel = (activeItem && activeItem->is_dir) ? tr(Key::CommonOpenDir) : tr(Key::CommonOpenImage);
     const float cmpOpenMinW = std::ceil(calcText(mediumFont, bodyFs, cmpOpenLabel).x) + dp(28.0f);
+    char retryFailedBuf[64] = {};
+    const char* retryFailedLabel = hasRetryableFailures
+        ? formatKeyInto(retryFailedBuf, Key::InspectorCtaRetryFailedFmt, snap.failed_count)
+        : "";
+    const float retryFailedMinW = hasRetryableFailures
+        ? (std::ceil(calcText(mediumFont, bodyFs, retryFailedLabel).x) + dp(28.0f))
+        : 0.0f;
+    const bool retryNeedsTwoRows = (ctaMode == CtaMode::RetryFailed) && hasOut &&
+        (dockInnerW < retryFailedMinW + openImgBtnW + ctaPriH + spSm * 2.0f);
     const bool doneNeedsTwoRows = doneReady && (doneParamsChanged
         ? (dockInnerW < rerunPriMinW + spSm + openImgBtnW)
         : (dockInnerW < cmpOpenMinW + revealBtnW + ctaPriH + spSm * 2.0f));
@@ -241,6 +263,22 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
             auto row = ctaDock.row({.gap = spSm, .align = flex::Align::Center});
             ctaPrimarySlot = row.slot(flex::Grow(1.0f), flex::Fixed(ctaPriH));
             ctaSecondarySlot = row.slot(flex::Fixed(revealBtnW), flex::Fixed(ctaPriH));
+            ctaIconSlot = row.slot(flex::Fixed(ctaPriH), flex::Fixed(ctaPriH));
+        }
+    } else if (ctaMode == CtaMode::RetryFailed) {
+        if (!hasOut) {
+            auto row = ctaDock.row({.gap = spSm, .align = flex::Align::Center});
+            ctaPrimarySlot = row.slot(flex::Grow(1.0f), flex::Fixed(ctaPriH));
+            ctaIconSlot = row.slot(flex::Fixed(ctaPriH), flex::Fixed(ctaPriH));
+        } else if (retryNeedsTwoRows) {
+            ctaPrimarySlot = ctaDock.slot(flex::Auto(), flex::Fixed(ctaPriH));
+            auto subRow = ctaDock.row({.gap = spSm, .align = flex::Align::Center});
+            ctaSecondarySlot = subRow.slot(flex::Grow(1.0f), flex::Fixed(ctaSecH));
+            ctaIconSlot = subRow.slot(flex::Fixed(ctaSecH), flex::Fixed(ctaSecH));
+        } else {
+            auto row = ctaDock.row({.gap = spSm, .align = flex::Align::Center});
+            ctaPrimarySlot = row.slot(flex::Grow(1.0f), flex::Fixed(ctaPriH));
+            ctaSecondarySlot = row.slot(flex::Fixed(openImgBtnW), flex::Fixed(ctaPriH));
             ctaIconSlot = row.slot(flex::Fixed(ctaPriH), flex::Fixed(ctaPriH));
         }
     } else if (ctaMode == CtaMode::StartOrResume && hasActiveDone) {
@@ -983,6 +1021,8 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     } else if (ctaMode == CtaMode::CompareReady) {
         priEnabled = hasOut;
         priLabel = cmpOpenLabel;
+    } else if (ctaMode == CtaMode::RetryFailed) {
+        priLabel = retryFailedLabel;
     } else {
         const size_t doneCnt = snap.done_count;
         const bool sameModel = activeSkipped &&
@@ -1110,6 +1150,23 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
             revealFileParentInSystem(outPath);
         }
         if (ctl::iconAction(dl, ImGui::GetID("##cta_rerun_icon"), icoR.p0(), icoR.w,
+                            "refresh", rerunLabel, sansFont, dp(17.0f), rMd, true, true)) {
+            state.doneParamSig.clear();
+            state.prevDoneOutputs.clear();
+            app.startJob(skipNeedsForce);
+        }
+        break;
+    case CtaMode::RetryFailed:
+        if (priClicked) {
+            state.doneParamSig.clear();
+            state.prevDoneOutputs.clear();
+            app.retryFailedItems();
+        }
+        if (hasOut && ctl::secondaryButton(dl, ImGui::GetID("##cta_retry_open_img"), tr(Key::CommonOpenImage), sansFont,
+                                           secR.p0(), secR.p1(), nullptr, true)) {
+            openFileInSystem(outPath);
+        }
+        if (ctl::iconAction(dl, ImGui::GetID("##cta_retry_rerun_icon"), icoR.p0(), icoR.w,
                             "refresh", rerunLabel, sansFont, dp(17.0f), rMd, true, true)) {
             state.doneParamSig.clear();
             state.prevDoneOutputs.clear();

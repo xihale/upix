@@ -121,12 +121,15 @@ void AppState::notifyWakeup() {
 
 void AppState::publishLocked() {
     std::size_t doneCnt = 0;
+    std::size_t failedCnt = 0;
     bool hasBatch = false;
     for (const auto& it : snap_.inputs) {
         if (it.status_kind == 2 && !it.skipped) ++doneCnt;
+        if (it.status_kind == 3) ++failedCnt;
         if (!it.batch_root.empty()) hasBatch = true;
     }
     snap_.done_count = doneCnt;
+    snap_.failed_count = failedCnt;
     snap_.has_batch_root = hasBatch;
     published_ = std::make_shared<const Snapshot>(snap_);
     dirty_.store(true, std::memory_order_release);
@@ -298,6 +301,27 @@ void AppState::applyFixture(const std::string& state) {
         snap_.job.out_h = 1708;
         snap_.job.out_size_str = "14.2 MB";
         snap_.job.outputs = {"__fixture_after__"};
+    } else if (state == "partial-failure" || state == "partial_failure") {
+        snap_.inputs = {
+            {1, "__fixture_before__", "shot_01.png", "", "__fixture_after__", false, 1, 640, 427, "4× · 0.8s", 2, false, "", 0, "", ""},
+            {2, "shot_02.png", "shot_02.png", "", "shot_02_out.png", false, 1, 640, 427, "4× · 0.9s", 2, false, "", 0, "", ""},
+            {3, "shot_03.png", "shot_03.png", "", "", false, 1, 640, 427, upix::i18n::tr(upix::i18n::Key::StatusFailed), 3, false, "", 0, upix::i18n::tr(upix::i18n::Key::JobErrInferFailed), "Unsupported or corrupted image data"},
+            {4, "shot_04.png", "shot_04.png", "", "shot_04_out.png", false, 1, 640, 427, "4× · 0.7s", 2, false, "", 0, "", ""},
+            {5, "shot_05.png", "shot_05.png", "", "", false, 1, 640, 427, upix::i18n::tr(upix::i18n::Key::StatusFailed), 3, false, "", 0, upix::i18n::tr(upix::i18n::Key::JobErrInferFailed), "No space left on device while saving output"},
+        };
+        snap_.active_input = 2;
+        snap_.job.phase = JobPhase::PartialFailure;
+        snap_.job.index = 5;
+        snap_.job.total = 5;
+        snap_.job.percent = 100;
+        snap_.job.elapsed_sec = 2.4;
+        snap_.job.in_w = 640;
+        snap_.job.in_h = 427;
+        snap_.job.out_w = 2560;
+        snap_.job.out_h = 1708;
+        snap_.job.outputs = {"__fixture_after__", "shot_02_out.png", "shot_04_out.png"};
+        snap_.job.message = upix::i18n::fmt(upix::i18n::Key::JobPartialFailureSummaryFmt, 3, 2);
+        snap_.job.diag_detail = "No space left on device while saving output";
     } else if (state == "error") {
         snap_.inputs = {
             {1, "shot_01.png", "shot_01.png", "", "shot_01_out.png", false, 1, 640, 427, "4× · 0.8s", 2, false, "", 0, "", ""},

@@ -328,6 +328,21 @@ void AppState::removeInput(const std::string& path) {
         snap_.job = JobState{};
     } else {
         snap_.active_input = std::clamp(snap_.active_input, 0, static_cast<int>(snap_.inputs.size()) - 1);
+        if (snap_.job.phase == JobPhase::PartialFailure) {
+            std::size_t remDone = 0;
+            std::size_t remFail = 0;
+            for (const auto& inp : snap_.inputs) {
+                if (inp.status_kind == 2) ++remDone;
+                else if (inp.status_kind == 3) ++remFail;
+            }
+            if (remFail == 0) {
+                snap_.job.phase = (remDone > 0) ? JobPhase::Done : JobPhase::Idle;
+                snap_.job.message = (remDone > 0) ? upix::i18n::tr(upix::i18n::Key::StatusDone) : "";
+                snap_.job.diag_detail.clear();
+            } else {
+                snap_.job.message = upix::i18n::fmt(upix::i18n::Key::JobPartialFailureSummaryFmt, remDone, remFail);
+            }
+        }
     }
     publishLocked();
 }

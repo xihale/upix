@@ -72,7 +72,7 @@ struct ModelFamily {
     std::vector<ModelItem> items;
 };
 
-enum class JobPhase { Idle, Running, Cancelling, Done, Error, Cancelled };
+enum class JobPhase { Idle, Running, Cancelling, Done, PartialFailure, Error, Cancelled };
 
 enum class NoticeSeverity { Info, Warning, Error };
 
@@ -175,6 +175,7 @@ struct Snapshot {
 
     std::uint64_t models_seq = 0;
     std::size_t done_count = 0;
+    std::size_t failed_count = 0;
     bool has_batch_root = false;
 };
 
@@ -211,6 +212,8 @@ public:
     void removeInput(const std::string& path);
     void setActiveInput(int idx);
     void startJob(bool forceOverride = false);
+    void retryFailedItems(bool forceOverride = false);
+    void retryItem(std::uint64_t id, bool forceOverride = false);
     void cancelJob();
     void dismissError();
 
@@ -264,7 +267,10 @@ private:
         std::jthread thread;
     };
 
+    enum class JobRunMode { All, FailedOnly, SingleItem };
+
     void initRuntime();
+    void launchJob(JobRunMode mode, std::uint64_t targetItemId, bool forceOverride);
     void post(std::function<void()> fn);
     void spawnWorker(std::function<void(std::shared_ptr<std::atomic<bool>> alive)> fn);
     void reapWorkers();
