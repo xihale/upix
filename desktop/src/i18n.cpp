@@ -143,6 +143,7 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::WbErrUnknownMsg, "Unknown inference error", "推理发生未知错误"},
     {Key::WbErrSelectModel, "Select Model", "选择模型"},
     {Key::WbErrRetry, "Retry", "重试"},
+    {Key::WbErrDismiss, "Dismiss", "忽略"},
     {Key::WbSkippedNoticeFmt, "Skipped · already upscaled with {}", "已跳过 · 已由 {} 超分"},
     {Key::WbSkippedNotice, "Skipped · already upscaled with this model", "已跳过 · 已由当前模型超分"},
     {Key::DockAddImage, "Add Images", "添加图像"},

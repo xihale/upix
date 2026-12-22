@@ -199,11 +199,73 @@ int main() {
         CHECK(upix::i18n::current_locale() == upix::i18n::Locale::En);
         app.setLanguage("zh-CN");
 
-        // 6. Missing model check on startJob
+        // 6. Missing model check on startJob + per-item error population + setModel clears stale error
         app.startJob();
         auto errSnap = app.snapshot();
         CHECK(errSnap.job.phase == upix::gui::JobPhase::Error);
         CHECK(errSnap.job.missing_model == "UltraSharp-x4");
+        CHECK(errSnap.inputs.size() == 2);
+        for (const auto& inp : errSnap.inputs) {
+            CHECK(inp.status_kind == 3);
+            CHECK(!inp.error_message.empty());
+            CHECK(!inp.error_detail.empty());
+        }
+
+        // Switching to another model clears missing_model, JobPhase::Error, and failed item badges
+        app.setModel("AnimeSharp-x4");
+        auto switchedSnap = app.snapshot();
+        CHECK(switchedSnap.model == "AnimeSharp-x4");
+        CHECK(switchedSnap.job.phase == upix::gui::JobPhase::Idle);
+        CHECK(switchedSnap.job.missing_model.empty());
+        CHECK(switchedSnap.inputs.size() == 2);
+        for (const auto& inp : switchedSnap.inputs) {
+            CHECK(inp.status_kind == 0);
+            CHECK(inp.error_message.empty());
+            CHECK(inp.error_detail.empty());
+        }
+
+        // Restore UltraSharp-x4 so step 8 prefs persistence check still sees it
+        app.setModel("UltraSharp-x4");
+
+        // 6b. Non-destructive dismissError on single-image missing-model fixture preserves queue
+        app.applyFixture("error-missing-model");
+        CHECK(app.snapshot().inputs.size() == 1);
+        CHECK(app.snapshot().job.phase == upix::gui::JobPhase::Error);
+        CHECK(app.snapshot().job.missing_model == "BSRGAN-x4");
+        CHECK(!app.snapshot().inputs[0].error_message.empty());
+        app.dismissError();
+        auto singleDismissed = app.snapshot();
+        CHECK(singleDismissed.inputs.size() == 1);
+        CHECK(singleDismissed.job.phase == upix::gui::JobPhase::Idle);
+        CHECK(singleDismissed.job.missing_model.empty());
+        CHECK(singleDismissed.inputs[0].status_kind == 0);
+        CHECK(singleDismissed.inputs[0].error_message.empty());
+        CHECK(singleDismissed.inputs[0].error_detail.empty());
+
+        // 6c. Non-destructive dismissError on multi-image error fixture preserves queue & completed outputs
+        app.applyFixture("error");
+        auto multiErr = app.snapshot();
+        CHECK(multiErr.inputs.size() == 5);
+        CHECK(multiErr.inputs[0].status_kind == 2);
+        CHECK(multiErr.inputs[0].output_path == "shot_01_out.png");
+        CHECK(multiErr.inputs[1].status_kind == 2);
+        CHECK(multiErr.inputs[1].output_path == "shot_02_out.png");
+        CHECK(multiErr.inputs[2].status_kind == 3);
+        CHECK(!multiErr.inputs[2].error_message.empty());
+        CHECK(multiErr.inputs[2].error_detail == "VK_ERROR_OUT_OF_DEVICE_MEMORY · tile 512px");
+        app.dismissError();
+        auto multiDismissed = app.snapshot();
+        CHECK(multiDismissed.inputs.size() == 5);
+        CHECK(multiDismissed.job.phase == upix::gui::JobPhase::Idle);
+        CHECK(multiDismissed.inputs[0].status_kind == 2);
+        CHECK(multiDismissed.inputs[0].output_path == "shot_01_out.png");
+        CHECK(multiDismissed.inputs[1].status_kind == 2);
+        CHECK(multiDismissed.inputs[1].output_path == "shot_02_out.png");
+        CHECK(multiDismissed.inputs[2].status_kind == 0);
+        CHECK(multiDismissed.inputs[2].error_message.empty());
+        CHECK(multiDismissed.inputs[2].error_detail.empty());
+        CHECK(multiDismissed.inputs[3].status_kind == 0);
+        CHECK(multiDismissed.inputs[4].status_kind == 0);
 
         // 7. Running state blocks queue mutations & transitions Running -> Cancelling
         app.applyFixture("running");

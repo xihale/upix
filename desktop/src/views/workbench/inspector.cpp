@@ -169,7 +169,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     CtaMode ctaMode = CtaMode::StartOrResume;
     if (isRunning) {
         ctaMode = CtaMode::CancelRunning;
-    } else if (isError && !snap.job.missing_model.empty()) {
+    } else if (isError && !snap.job.missing_model.empty() && snap.job.missing_model == snap.model) {
         ctaMode = CtaMode::DownloadMissingModel;
     } else if (snap.inputs.empty() || snap.model.empty()) {
         ctaMode = CtaMode::DisabledPrereq;

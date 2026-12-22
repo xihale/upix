@@ -53,6 +53,8 @@ struct InputItem {
     bool skipped = false;
     std::string sr_model;
     int sr_scale = 0;
+    std::string error_message;
+    std::string error_detail;
 };
 
 struct ModelItem {
@@ -207,6 +209,7 @@ public:
     void setActiveInput(int idx);
     void startJob(bool forceOverride = false);
     void cancelJob();
+    void dismissError();
 
     void setModel(const std::string& m);
     void setFormat(const std::string& f);
