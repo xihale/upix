@@ -67,25 +67,6 @@ namespace upix {
         opt.workspace_vkallocator = blob_vkallocator;
         opt.staging_vkallocator = staging_vkallocator;
 
-        struct TilePadInfo {
-            int in_w = 0;
-            int in_h = 0;
-            int pad_left = 0;
-            int pad_top = 0;
-            int pad_right = 0;
-            int pad_bottom = 0;
-            int tile_x = 0;
-            int tile_y = 0;
-            // Net input rect (blend-space tile grown by model_prepadding_ on
-            // every side): what actually goes into the model. Its internal
-            // border crops shrink the output back to in_w x in_h, so every
-            // blend / shape check below keeps using the fields above.
-            int net_in_w = 0;
-            int net_in_h = 0;
-            int net_tile_x = 0;
-            int net_tile_y = 0;
-        };
-
         struct QueueTaskState {
             const GPUTileTaskU8* task = nullptr;
             size_t task_index = 0;
@@ -118,51 +99,9 @@ namespace upix {
             ProcessingProgress progress;
         };
 
-        auto compute_pad = [&](const GPUTileTaskU8& task, const TileRegion& region) -> TilePadInfo {
-            TilePadInfo info;
-            const int rx = static_cast<int>(region.x);
-            const int ry = static_cast<int>(region.y);
-            const int rw = static_cast<int>(region.width);
-            const int rh = static_cast<int>(region.height);
-            const int pad = std::max(0, task.config.overlap);
-            const int align = (scale_factor_ == 2 || scale_factor_ == 4) ? 2 : 4;
-
-            info.pad_left = (rx == 0) ? pad : 0;
-            info.pad_top = (ry == 0) ? pad : 0;
-            info.pad_right = (rx + rw >= task.input_width) ? pad : 0;
-            info.pad_bottom = (ry + rh >= task.input_height) ? pad : 0;
-
-            int tile_in_w = rw + info.pad_left + info.pad_right;
-            int tile_in_h = rh + info.pad_top + info.pad_bottom;
-            if (align > 1) {
-                const int aligned_w = (tile_in_w + align - 1) / align * align;
-                const int aligned_h = (tile_in_h + align - 1) / align * align;
-                info.pad_right += aligned_w - tile_in_w;
-                info.pad_bottom += aligned_h - tile_in_h;
-                tile_in_w = aligned_w;
-                tile_in_h = aligned_h;
-            }
-
-            info.in_w = tile_in_w;
-            info.in_h = tile_in_h;
-            info.tile_x = rx - info.pad_left;
-            info.tile_y = ry - info.pad_top;
-            // Pre-padding models: the net needs a replicate-border margin.
-            // Growing the crop rect into real neighboring pixels provides it
-            // in the interior; the shader clamps (replicates) at the image
-            // border. The 2*prepad the internal crops remove brings the
-            // output back to in_w*scale, so blend math is unaffected.
-            const int prepad = model_prepadding_;
-            info.net_in_w = tile_in_w + 2 * prepad;
-            info.net_in_h = tile_in_h + 2 * prepad;
-            info.net_tile_x = info.tile_x - prepad;
-            info.net_tile_y = info.tile_y - prepad;
-            return info;
-        };
-
         std::vector<QueueTaskState> states;
         states.reserve(tasks.size());
-        std::vector<std::vector<TilePadInfo>> task_pad_infos;
+        std::vector<std::vector<detail::TilePadInfo>> task_pad_infos;
         task_pad_infos.reserve(tasks.size());
         size_t total_tiles = 0;
         size_t total_need_bytes = 0;
@@ -207,10 +146,12 @@ namespace upix {
             states.emplace_back(std::move(state));
 
             total_tiles += task.regions->size();
-            std::vector<TilePadInfo> pad_infos;
+            std::vector<detail::TilePadInfo> pad_infos;
             pad_infos.reserve(task.regions->size());
             for (const auto& region : *task.regions) {
-                pad_infos.emplace_back(compute_pad(task, region));
+                pad_infos.emplace_back(detail::compute_tile_pad(
+                    region, task.input_width, task.input_height,
+                    task.config.overlap, scale_factor_, model_prepadding_));
             }
             task_pad_infos.emplace_back(std::move(pad_infos));
         }
@@ -401,23 +342,12 @@ namespace upix {
         // into a single dedicated pre-submit before any tile command buffer.
         {
             auto init_cmd = std::make_unique<ncnn::VkCompute>(vkdev_);
-            std::vector<ncnn::VkMat> clear_bindings(1);
-            std::vector<ncnn::vk_constant_type> clear_constants(1);
-            ncnn::VkMat clear_dispatcher{};
-            clear_dispatcher.h = 1;
-            clear_dispatcher.c = 1;
             for (auto& state : states) {
                 for (auto& slot : state.band_slots) {
-                    clear_bindings[0] = slot.acc;
-                    clear_constants[0].i = state.band_acc_elems;
-                    clear_dispatcher.w = state.band_acc_elems;
-                    init_cmd->record_pipeline(clear_output_pipeline_.get(), clear_bindings,
-                                              clear_constants, clear_dispatcher);
-                    clear_bindings[0] = slot.weight;
-                    clear_constants[0].i = state.band_weight_elems;
-                    clear_dispatcher.w = state.band_weight_elems;
-                    init_cmd->record_pipeline(clear_output_pipeline_.get(), clear_bindings,
-                                              clear_constants, clear_dispatcher);
+                    detail::record_clear_acc_weight(
+                        *init_cmd, clear_output_pipeline_.get(),
+                        slot.acc, state.band_acc_elems,
+                        slot.weight, state.band_weight_elems);
                     slot.needs_clear = false;
                 }
             }
@@ -482,21 +412,12 @@ namespace upix {
         const size_t submit_budget = std::max<size_t>(
             adaptive_cap, std::min<size_t>(states.size(), 16));
 
-        int input_idx = -1;
-        int output_idx = -1;
-        if (!net_->input_indexes().empty()) {
-            input_idx = net_->input_indexes()[0];
-        }
-        if (!net_->output_indexes().empty()) {
-            output_idx = net_->output_indexes()[0];
-        }
+        const detail::NetIoIndexes net_io = detail::resolve_net_io_indexes(*net_);
 
-        std::vector<ncnn::VkMat> blend_bindings(3);
-        std::vector<ncnn::vk_constant_type> blend_constants(16);
         auto record_tile_outputs = [&](ncnn::VkCompute& cmd,
                                        QueueTaskState& state,
                                        const TileRegion& region,
-                                       const TilePadInfo& pad_info,
+                                       const detail::TilePadInfo& pad_info,
                                        ncnn::VkMat& in_gpu_chw,
                                        std::vector<ncnn::VkMat>& batch_output_keepalive,
                                        int tile_in_w,
@@ -512,60 +433,31 @@ namespace upix {
                 return std::unexpected(EngineError{206, "Invalid tile dimensions"});
             }
 
-            ncnn::Extractor ex = net_->create_extractor();
-            ex.set_light_mode(true);
-            ex.set_blob_vkallocator(blob_vkallocator);
-            ex.set_workspace_vkallocator(blob_vkallocator);
-            ex.set_staging_vkallocator(staging_vkallocator);
-
-            int ret = 0;
-            if (input_idx >= 0) {
-                ret = ex.input(input_idx, in_gpu_chw);
-            } else {
-                ret = ex.input("data", in_gpu_chw);
+            auto out_res = detail::extract_and_unpack_tile(
+                *net_, vkdev_, cmd, blob_vkallocator, staging_vkallocator,
+                opt, net_io, in_gpu_chw, tile_out_full_w, tile_out_full_h, channels);
+            if (!out_res.has_value()) {
+                return std::unexpected(out_res.error());
             }
-            if (ret != 0) {
-                return std::unexpected(EngineError{207, std::format("Failed to set Vulkan input (error {})", ret)});
-            }
-
-            ncnn::VkMat out_gpu;
-            if (output_idx >= 0) {
-                ret = ex.extract(output_idx, out_gpu, cmd);
-            } else {
-                ret = ex.extract("output", out_gpu, cmd);
-                if (ret != 0) {
-                    ret = ex.extract("out", out_gpu, cmd);
-                    if (ret != 0) {
-                        return std::unexpected(EngineError{208, std::format("Failed to extract Vulkan output (error {})", ret)});
-                    }
-                }
-            }
-
-            if (out_gpu.elempack != 1) {
-                ncnn::VkMat out_unpacked;
-                vkdev_->convert_packing(out_gpu, out_unpacked, 1, cmd, opt);
-                if (out_unpacked.data == nullptr) {
-                    // The packing utility shader can fail (allocation refused,
-                    // unsupported pack). Without this check the successfully
-                    // extracted blob was overwritten by the empty destination,
-                    // and the shape check below then reported a bogus "out of
-                    // GPU memory" for a failure that is not OOM.
-                    return std::unexpected(EngineError{211, "Vulkan output unpacking failed"});
-                }
-                out_gpu = out_unpacked;
-            }
-
-            if (out_gpu.w != tile_out_full_w || out_gpu.h != tile_out_full_h || out_gpu.c != channels) {
-                if (auto oom = empty_gpu_output_error(out_gpu.w, out_gpu.h, out_gpu.c)) {
-                    return std::unexpected(*oom);
-                }
-                return std::unexpected(EngineError{209, std::format("Vulkan output shape mismatch (got {}x{}x{}, want {}x{}x{})", out_gpu.w, out_gpu.h, out_gpu.c, tile_out_full_w, tile_out_full_h, channels)});
-            }
+            ncnn::VkMat out_gpu = std::move(out_res.value());
 
             // Blend into every band the tile's output rect intersects. The
             // shader's out_x/out_y/out_w/out_h stay absolute (they drive the
             // weight ramps); dst_row0/y_start/clipped_h clip to the band window.
-            const int out_y = static_cast<int>(region.y) * scale_factor_;
+            detail::BlendTileParams blend_params;
+            blend_params.tile_out_inner_w = tile_out_inner_w;
+            blend_params.tile_out_inner_h = tile_out_inner_h;
+            blend_params.channels = channels;
+            blend_params.out_width = state.out_width;
+            blend_params.out_height = state.out_height;
+            blend_params.out_x = static_cast<int>(region.x) * scale_factor_;
+            blend_params.out_y = static_cast<int>(region.y) * scale_factor_;
+            blend_params.overlap_scaled = state.task->config.overlap * scale_factor_;
+            blend_params.tile_out_full_w = tile_out_full_w;
+            blend_params.tile_out_full_h = tile_out_full_h;
+            blend_params.src_offset_x = src_offset_x;
+            blend_params.src_offset_y = src_offset_y;
+
             const int first_band =
                 band_geometry::first_band(region.y, scale_factor_, state.band_rows);
             const int last_band =
@@ -579,41 +471,11 @@ namespace upix {
                 }
 
                 const int clip_y0 = b * state.band_rows;
-                const int clip_y1 = std::min((b + 1) * state.band_rows, state.out_height);
-                const int y_start = std::max(0, clip_y0 - out_y);
-                const int y_end = std::min(tile_out_inner_h, clip_y1 - out_y);
-                const int clipped_h = y_end - y_start;
-                if (clipped_h <= 0) {
-                    continue;
-                }
-
-                blend_bindings[0] = out_gpu;
-                blend_bindings[1] = slot.acc;
-                blend_bindings[2] = slot.weight;
-
-                blend_constants[0].i = tile_out_inner_w;
-                blend_constants[1].i = tile_out_inner_h;
-                blend_constants[2].i = channels;
-                blend_constants[3].i = state.out_width;
-                blend_constants[4].i = state.out_height;
-                blend_constants[5].i = static_cast<int>(region.x) * scale_factor_;
-                blend_constants[6].i = out_y;
-                blend_constants[7].i = state.task->config.overlap * scale_factor_;
-                blend_constants[8].i = tile_out_full_w;
-                blend_constants[9].i = tile_out_full_h;
-                blend_constants[10].i = src_offset_x;
-                blend_constants[11].i = src_offset_y;
-                blend_constants[12].i = static_cast<int>(out_gpu.cstep);
-                blend_constants[13].i = clip_y0;
-                blend_constants[14].i = y_start;
-                blend_constants[15].i = clipped_h;
-
-                ncnn::VkMat blend_dispatcher;
-                blend_dispatcher.w = tile_out_inner_w;
-                blend_dispatcher.h = clipped_h;
-                blend_dispatcher.c = 1;
-                cmd.record_pipeline(blend_tile_pipeline_.get(), blend_bindings,
-                                    blend_constants, blend_dispatcher);
+                blend_params.dst_row0 = clip_y0;
+                blend_params.clip_y0 = clip_y0;
+                blend_params.clip_y1 = std::min((b + 1) * state.band_rows, state.out_height);
+                detail::record_blend_tile(cmd, blend_tile_pipeline_.get(), out_gpu,
+                                          slot.acc, slot.weight, blend_params);
             }
 
             batch_output_keepalive.emplace_back(std::move(out_gpu));
@@ -622,12 +484,65 @@ namespace upix {
 
         size_t rr_cursor = 0;
         bool outputs_downloaded = false;
-        std::vector<ncnn::VkMat> clear_bindings(1);
-        std::vector<ncnn::vk_constant_type> clear_constants(1);
-        std::vector<ncnn::VkMat> pre_bindings(2);
-        std::vector<ncnn::vk_constant_type> pre_constants(9);
         std::vector<ncnn::VkMat> normalize_quantize_bindings(3);
         std::vector<ncnn::vk_constant_type> normalize_quantize_constants(2);
+
+        auto flush_queue_band = [&](ncnn::VkCompute& cmd,
+                                    QueueTaskState& state,
+                                    int b,
+                                    std::vector<BandFlushCopy>& copies,
+                                    const char* mismatch_msg) -> expected<void, EngineError> {
+            QueueTaskState::BandSlot& slot =
+                state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
+            if (slot.band != b) {
+                return std::unexpected(EngineError{206, mismatch_msg});
+            }
+            const int row0 = b * state.band_rows;
+            const int rows = std::min(state.band_rows, state.out_height - row0);
+            const int band_pixels = rows * state.out_width;
+
+            normalize_quantize_bindings[0] = slot.acc;
+            normalize_quantize_bindings[1] = slot.weight;
+            normalize_quantize_bindings[2] = slot.u8;
+
+            normalize_quantize_constants[0].i = band_pixels;
+            normalize_quantize_constants[1].i = state.task->channels;
+
+            ncnn::VkMat normalize_quantize_dispatcher;
+            normalize_quantize_dispatcher.w =
+                (state.task->channels == 3)
+                    ? ((band_pixels + 3) / 4)
+                    : ((band_pixels * state.task->channels + 3) / 4);
+            normalize_quantize_dispatcher.h = 1;
+            normalize_quantize_dispatcher.c = 1;
+            cmd.record_pipeline(normalize_quantize_output_pipeline_.get(),
+                                normalize_quantize_bindings,
+                                normalize_quantize_constants,
+                                normalize_quantize_dispatcher);
+
+            ncnn::Mat band_scratch = detail::record_u8_download(cmd, slot.u8, opt);
+            if (band_scratch.data == nullptr) {
+                return std::unexpected(EngineError{kErrOutOfMemory,
+                    "out of host memory for u8 download scratch"});
+            }
+            BandFlushCopy copy;
+            copy.scratch = std::move(band_scratch);
+            if (state.task->row_band_sink) {
+                copy.sink_task = state.task;
+                copy.sink_row0 = row0;
+                copy.sink_rows = rows;
+            } else {
+                copy.dst = state.task->output_data +
+                           static_cast<size_t>(row0) * static_cast<size_t>(state.out_width) *
+                               static_cast<size_t>(state.task->channels);
+            }
+            copy.bytes = static_cast<size_t>(rows) * static_cast<size_t>(state.out_width) *
+                         static_cast<size_t>(state.task->channels);
+            copies.push_back(std::move(copy));
+            slot.band = -1;  // released: the ring may reuse it
+            slot.needs_clear = true;
+            return {};
+        };
 
         for (auto& cs : chunk_slots) {
             cs.keepalive.reserve(submit_budget);
@@ -831,21 +746,10 @@ namespace upix {
                             state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
                         if (bslot.band != b) {
                             if (bslot.needs_clear) {
-                                ncnn::VkMat clear_dispatcher{};
-                                clear_dispatcher.h = 1;
-                                clear_dispatcher.c = 1;
-                                clear_bindings[0] = bslot.acc;
-                                clear_constants[0].i = state.band_acc_elems;
-                                clear_dispatcher.w = state.band_acc_elems;
-                                cmd.record_pipeline(clear_output_pipeline_.get(),
-                                                    clear_bindings, clear_constants,
-                                                    clear_dispatcher);
-                                clear_bindings[0] = bslot.weight;
-                                clear_constants[0].i = state.band_weight_elems;
-                                clear_dispatcher.w = state.band_weight_elems;
-                                cmd.record_pipeline(clear_output_pipeline_.get(),
-                                                    clear_bindings, clear_constants,
-                                                    clear_dispatcher);
+                                detail::record_clear_acc_weight(
+                                    cmd, clear_output_pipeline_.get(),
+                                    bslot.acc, state.band_acc_elems,
+                                    bslot.weight, state.band_weight_elems);
                                 bslot.needs_clear = false;
                             }
                             bslot.band = b;
@@ -859,24 +763,11 @@ namespace upix {
                     }
                     ncnn::VkMat in_gpu_chw = std::move(in_chw_res.value());
 
-                    pre_bindings[0] = state.in_gpu_full;
-                    pre_bindings[1] = in_gpu_chw;
-
-                    pre_constants[0].i = state.task->input_width;
-                    pre_constants[1].i = state.task->input_height;
-                    pre_constants[2].i = state.task->channels;
-                    pre_constants[3].i = pad_info.net_tile_x;
-                    pre_constants[4].i = pad_info.net_tile_y;
-                    pre_constants[5].i = pad_info.net_in_w;
-                    pre_constants[6].i = pad_info.net_in_h;
-                    pre_constants[7].i = static_cast<int>(in_gpu_chw.cstep);
-                    pre_constants[8].i = (model_prepadding_ > 0) ? 1 : 0;  // border replicate
-
-                    ncnn::VkMat pre_dispatcher;
-                    pre_dispatcher.w = (pad_info.net_in_w + 1) / 2;
-                    pre_dispatcher.h = pad_info.net_in_h;
-                    pre_dispatcher.c = 1;
-                    cmd.record_pipeline(preproc_hwc_crop_u8_to_chw_.get(), pre_bindings, pre_constants, pre_dispatcher);
+                    detail::record_crop_to_chw(
+                        cmd, preproc_hwc_crop_u8_to_chw_.get(),
+                        state.in_gpu_full, in_gpu_chw,
+                        state.task->input_width, state.task->input_height,
+                        state.task->channels, pad_info, model_prepadding_ > 0);
 
                     auto record_result = record_tile_outputs(cmd, state, region, pad_info, in_gpu_chw,
                                                              cs.keepalive, tile_in_w, tile_in_h);
@@ -919,56 +810,12 @@ namespace upix {
                                                state.next_band_to_flush,
                                                static_cast<int>(state.region_cursor) - 1)) {
                     const int b = state.next_band_to_flush++;
-                    QueueTaskState::BandSlot& slot =
-                        state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
-                    if (slot.band != b) {
-                        return fail_with_drain(
-                            EngineError{206, "u8 queue band flush before its last region"});
+                    if (auto flushed = flush_queue_band(
+                            cmd, state, b, cs.band_flush_copies,
+                            "u8 queue band flush before its last region");
+                        !flushed.has_value()) {
+                        return fail_with_drain(flushed.error());
                     }
-                    const int row0 = b * state.band_rows;
-                    const int rows = std::min(state.band_rows, state.out_height - row0);
-                    const int band_pixels = rows * state.out_width;
-
-                    normalize_quantize_bindings[0] = slot.acc;
-                    normalize_quantize_bindings[1] = slot.weight;
-                    normalize_quantize_bindings[2] = slot.u8;
-
-                    normalize_quantize_constants[0].i = band_pixels;
-                    normalize_quantize_constants[1].i = state.task->channels;
-
-                    ncnn::VkMat normalize_quantize_dispatcher;
-                    normalize_quantize_dispatcher.w =
-                        (state.task->channels == 3)
-                            ? ((band_pixels + 3) / 4)
-                            : ((band_pixels * state.task->channels + 3) / 4);
-                    normalize_quantize_dispatcher.h = 1;
-                    normalize_quantize_dispatcher.c = 1;
-                    cmd.record_pipeline(normalize_quantize_output_pipeline_.get(),
-                                        normalize_quantize_bindings,
-                                        normalize_quantize_constants,
-                                        normalize_quantize_dispatcher);
-
-                    ncnn::Mat band_scratch = detail::record_u8_download(cmd, slot.u8, opt);
-                    if (band_scratch.data == nullptr) {
-                        return fail_with_drain(EngineError{kErrOutOfMemory,
-                            "out of host memory for u8 download scratch"});
-                    }
-                    BandFlushCopy copy;
-                    copy.scratch = std::move(band_scratch);
-                    if (state.task->row_band_sink) {
-                        copy.sink_task = state.task;
-                        copy.sink_row0 = row0;
-                        copy.sink_rows = rows;
-                    } else {
-                        copy.dst = state.task->output_data +
-                                   static_cast<size_t>(row0) * static_cast<size_t>(state.out_width) *
-                                       static_cast<size_t>(state.task->channels);
-                    }
-                    copy.bytes = static_cast<size_t>(rows) * static_cast<size_t>(state.out_width) *
-                                 static_cast<size_t>(state.task->channels);
-                    cs.band_flush_copies.push_back(std::move(copy));
-                    slot.band = -1;  // released: the ring may reuse it
-                    slot.needs_clear = true;
                 }
             }
 
@@ -1004,56 +851,12 @@ namespace upix {
             for (auto& state : states) {
                 while (state.next_band_to_flush < state.band_count) {
                     const int b = state.next_band_to_flush++;
-                    QueueTaskState::BandSlot& slot =
-                        state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
-                    if (slot.band != b) {
-                        return std::unexpected(
-                            EngineError{206, "u8 queue band tail flush before its last region"});
+                    if (auto flushed = flush_queue_band(
+                            *cmd, state, b, tail_copies,
+                            "u8 queue band tail flush before its last region");
+                        !flushed.has_value()) {
+                        return std::unexpected(flushed.error());
                     }
-                    const int row0 = b * state.band_rows;
-                    const int rows = std::min(state.band_rows, state.out_height - row0);
-                    const int band_pixels = rows * state.out_width;
-
-                    normalize_quantize_bindings[0] = slot.acc;
-                    normalize_quantize_bindings[1] = slot.weight;
-                    normalize_quantize_bindings[2] = slot.u8;
-
-                    normalize_quantize_constants[0].i = band_pixels;
-                    normalize_quantize_constants[1].i = state.task->channels;
-
-                    ncnn::VkMat normalize_quantize_dispatcher;
-                    normalize_quantize_dispatcher.w =
-                        (state.task->channels == 3)
-                            ? ((band_pixels + 3) / 4)
-                            : ((band_pixels * state.task->channels + 3) / 4);
-                    normalize_quantize_dispatcher.h = 1;
-                    normalize_quantize_dispatcher.c = 1;
-                    cmd->record_pipeline(normalize_quantize_output_pipeline_.get(),
-                                         normalize_quantize_bindings,
-                                         normalize_quantize_constants,
-                                         normalize_quantize_dispatcher);
-
-                    ncnn::Mat band_scratch = detail::record_u8_download(*cmd, slot.u8, opt);
-                    if (band_scratch.data == nullptr) {
-                        return std::unexpected(EngineError{kErrOutOfMemory,
-                            "out of host memory for u8 download scratch"});
-                    }
-                    BandFlushCopy copy;
-                    copy.scratch = std::move(band_scratch);
-                    if (state.task->row_band_sink) {
-                        copy.sink_task = state.task;
-                        copy.sink_row0 = row0;
-                        copy.sink_rows = rows;
-                    } else {
-                        copy.dst = state.task->output_data +
-                                   static_cast<size_t>(row0) * static_cast<size_t>(state.out_width) *
-                                       static_cast<size_t>(state.task->channels);
-                    }
-                    copy.bytes = static_cast<size_t>(rows) * static_cast<size_t>(state.out_width) *
-                                 static_cast<size_t>(state.task->channels);
-                    tail_copies.push_back(std::move(copy));
-                    slot.band = -1;  // released: the ring may reuse it
-                    slot.needs_clear = true;
                 }
             }
 
