@@ -1,9 +1,11 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -111,6 +113,47 @@ struct BatchRunner {
 
 auto sniff_image_dimensions(const std::filesystem::path& path)
     -> std::pair<uint32_t, uint32_t>;
+
+// Largest-first (LPT) task ordering: queries fs::file_size once per task
+// (mapping errors to 0) and sorts by (size, in_path) descending.
+void sort_tasks_largest_first(
+    std::vector<std::pair<std::string, std::string>>& tasks);
+
+inline constexpr size_t kMaxProbeTasks = 32;
+inline constexpr size_t kMaxProbeAttempts = 64;
+
+struct GpuVramProbeConfig {
+    size_t budget_mb = 0;
+    size_t worker_overhead_mb = 0;
+    int scale = 1;
+    int est_tile_size = 256;
+    int est_overlap = 16;
+    bool banded_queue = true;
+};
+
+struct GpuVramProbeResult {
+    size_t fit = 1;
+    size_t ceiling_mb = 0;
+    size_t peak_mb = 0;
+    size_t fit_peak_mb = 0;
+    std::array<size_t, 4> peak_by_workers{};
+    size_t largest_task_mb = 0;
+    size_t probed_count = 0;
+    size_t valid_probes = 0;
+};
+
+using DimensionSniffer =
+    std::function<std::pair<uint32_t, uint32_t>(const std::filesystem::path&)>;
+
+// Bounded GPU VRAM admission probe over tasks (assumed sorted largest-first).
+// Collects at most kMaxProbeTasks valid probes while inspecting at most
+// kMaxProbeAttempts leading entries, then sizes the 1..4 worker pool against
+// 70% of budget_mb using the top 4 task footprints.
+auto probe_gpu_vram_admission(
+    std::span<const std::pair<std::string, std::string>> tasks,
+    const GpuVramProbeConfig& cfg,
+    const DimensionSniffer& sniffer = sniff_image_dimensions)
+    -> GpuVramProbeResult;
 
 // Unified prepare/SR/save bounded-queue pipeline used by both single-engine
 // (1 engine) and multi-engine (N engines) GPU batch execution. Returns the

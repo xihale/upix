@@ -39,11 +39,42 @@ namespace detail {
 
 auto sniff_image_dimensions(const fs::path& path)
     -> std::pair<uint32_t, uint32_t> {
-    if (auto dims = Image::probe_dimensions(path)) {
+    if (auto dims = Image::probe_dimensions(path, /*allow_full_decode=*/false)) {
         return {static_cast<uint32_t>(dims->first),
                 static_cast<uint32_t>(dims->second)};
     }
     return {0, 0};
+}
+
+void sort_tasks_largest_first(
+    std::vector<std::pair<std::string, std::string>>& tasks) {
+    if (tasks.size() <= 1) {
+        return;
+    }
+    struct TaskSortKey {
+        std::uintmax_t size;
+        size_t index;
+    };
+    std::vector<TaskSortKey> keys;
+    keys.reserve(tasks.size());
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        std::error_code ec;
+        const auto sz = fs::file_size(tasks[i].first, ec);
+        keys.push_back({ec ? std::uintmax_t{0} : sz, i});
+    }
+    std::sort(keys.begin(), keys.end(),
+              [&tasks](const TaskSortKey& a, const TaskSortKey& b) {
+                  if (a.size != b.size) {
+                      return a.size > b.size;
+                  }
+                  return tasks[a.index].first > tasks[b.index].first;
+              });
+    std::vector<std::pair<std::string, std::string>> sorted;
+    sorted.reserve(tasks.size());
+    for (const auto& k : keys) {
+        sorted.push_back(std::move(tasks[k.index]));
+    }
+    tasks = std::move(sorted);
 }
 
 auto BatchRunner::prepare_task(const std::string& in_path,
@@ -411,12 +442,7 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
     // Largest-first (LPT) scheduling: the biggest image dominates the
     // critical path, so it must start first when workers run in
     // parallel; for a single worker the order does not change the total.
-    std::sort(tasks.begin(), tasks.end(), [](const auto& a, const auto& b) {
-        std::error_code ea, eb;
-        const auto sa = fs::file_size(a.first, ea);
-        const auto sb = fs::file_size(b.first, eb);
-        return std::make_pair(sa, a.first) > std::make_pair(sb, b.first);
-    });
+    detail::sort_tasks_largest_first(tasks);
 
     // Model selection
     upix::ModelManager manager(request.models_dir);
