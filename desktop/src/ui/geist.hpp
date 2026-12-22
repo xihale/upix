@@ -153,12 +153,6 @@ inline float hairlinePx() {
     return 1.0f;
 }
 
-inline float easeOutExpo(float t) {
-    if (t <= 0.0f) return 0.0f;
-    if (t >= 1.0f) return 1.0f;
-    return 1.0f - std::pow(2.0f, -10.0f * t);
-}
-
 namespace geist {
 
 enum class Mode { Light, Dark };
@@ -259,11 +253,6 @@ struct Tokens {
     ImU32 errorBadgeFg;
     ImU32 warning;        // star gold
     ImU32 pick;           // curated top-pick bare text tint
-    // scene dots (Geist accents, tiny circles only)
-    ImU32 sceneAnime;
-    ImU32 scenePhoto;
-    ImU32 sceneGeneral;
-    ImU32 sceneRestore;
     // misc & controls
     ImU32 scrim;
     ImU32 popupBg;
@@ -338,10 +327,6 @@ inline const Tokens& tokens() {
         /*errorBadgeFg*/    hex(0xFF6169),
         /*warning*/         hex(0xF5A623),
         /*pick*/            hex(0xD4A04A),
-        /*sceneAnime*/      hex(0xA579E8),
-        /*scenePhoto*/      hex(0xF7B955),
-        /*sceneGeneral*/    hex(0x3291FF),
-        /*sceneRestore*/    hex(0xF06FA3),
         /*scrim*/           hex(0x000000),
         /*popupBg*/         hex(0x18181C),
         /*wellBg*/          hex(0x060608),
@@ -411,10 +396,6 @@ inline const Tokens& tokens() {
         /*errorBadgeFg*/    hex(0xEE0000),
         /*warning*/         hex(0xF5A623),
         /*pick*/            hex(0xA16207),
-        /*sceneAnime*/      hex(0x7928CA),
-        /*scenePhoto*/      hex(0xF5A623),
-        /*sceneGeneral*/    hex(0x0070F3),
-        /*sceneRestore*/    hex(0xEB367F),
         /*scrim*/           hex(0x000000),
         /*popupBg*/         hex(0xFFFFFF),
         /*wellBg*/          hex(0xFAFAFA),

@@ -36,10 +36,7 @@
 # components. One `r4-exempt: <name>: <reason>` line each; keep reasons real.
 # r4-exempt: asciiUpperCopy: text measure helper
 # r4-exempt: busyArc: visual primitive (busy spinner)
-# r4-exempt: cardDivider: visual primitive
-# r4-exempt: dangerQuietButton: alias of quietButton (danger variant)
 # r4-exempt: decodeUtf8: text helper
-# r4-exempt: drawBox: draw primitive
 # r4-exempt: drawIconLabelCentered: draw primitive
 # r4-exempt: drawInner: draw primitive
 # r4-exempt: drawOuter: draw primitive
@@ -60,9 +57,7 @@
 # r4-exempt: groupCard: display-only container (no interaction surface)
 # r4-exempt: hairlineRule: visual primitive
 # r4-exempt: hHairline: visual primitive
-# r4-exempt: hoverWash: draw primitive
 # r4-exempt: hoverWashAlpha: draw primitive constant
-# r4-exempt: iconButton: alias of iconAction
 # r4-exempt: inputFocusHalo: draw primitive
 # r4-exempt: metaChipWidth: text measure helper
 # r4-exempt: mouseIn: geometry query primitive
@@ -73,16 +68,13 @@
 # r4-exempt: recChipWidth: text measure helper
 # r4-exempt: salt: id helper
 # r4-exempt: scaled: dpi helper
-# r4-exempt: sceneDotColor: color helper
 # r4-exempt: segmentedLocked: locked preset of segmented
 # r4-exempt: selectionSpring: motion helper
 # r4-exempt: shade: color helper
 # r4-exempt: shadowBlack: color helper
 # r4-exempt: shadowWhite: color helper
-# r4-exempt: sliderRow: composite row (slider driven via qualitySlider row)
 # r4-exempt: snapSliderFrac: motion helper
 # r4-exempt: switchKnob: draw primitive
-# r4-exempt: textOpticalMidOffset: text measure helper
 # r4-exempt: toggleSwitch: alias of toggle
 # r4-exempt: vHairline: visual primitive
 # r4-exempt: washOverlay: draw primitive

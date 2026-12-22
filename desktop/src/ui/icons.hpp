@@ -13,12 +13,6 @@
 
 namespace upix::ui {
 
-// Text is optically centered at box midpoint via glyph ink bounds, so paired
-// inline icons share the exact vertical midpoint without an ad-hoc offset.
-inline float cjkIconCenterY(ImVec2 boxMin, ImVec2 boxMax) {
-    return (boxMin.y + boxMax.y) * 0.5f;
-}
-
 // Unified brand mark matching Android ic_launcher_foreground / ic_launcher_monochrome:
 // 24dp glyph bounds [2, 22.75] x [1.25, 22] mapped full-bleed into [0, size]^2 in t.ink.
 inline void drawBrandMark(ImDrawList* dl, ImVec2 p0, float size) {
