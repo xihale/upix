@@ -254,6 +254,72 @@ auto run_gpu_pipeline(
     return save_success_count.load();
 }
 
+auto probe_gpu_vram_admission(
+    std::span<const std::pair<std::string, std::string>> tasks,
+    const GpuVramProbeConfig& cfg,
+    const DimensionSniffer& sniffer) -> GpuVramProbeResult {
+    constexpr double kMiB = 1024.0 * 1024.0;
+    const int scale = std::max(1, cfg.scale);
+    const int est_tile_size = std::max(1, cfg.est_tile_size);
+    const int est_overlap = std::clamp(cfg.est_overlap, 0, est_tile_size - 1);
+    const int step_rows = std::max(1, est_tile_size - est_overlap);
+    const double band_rows = static_cast<double>(
+        std::max(scale, scale * step_rows));
+    const int max_band_span_cap = std::max(
+        1, (est_tile_size + step_rows - 1) / step_rows);
+
+    GpuVramProbeResult result;
+    result.ceiling_mb = cfg.budget_mb * 7 / 10;
+
+    std::vector<size_t> needs_mb;
+    needs_mb.reserve(std::min(tasks.size(), kMaxProbeTasks));
+    const auto& active_sniffer =
+        sniffer ? sniffer : DimensionSniffer{sniff_image_dimensions};
+    for (const auto& t : tasks) {
+        if (result.valid_probes >= kMaxProbeTasks ||
+            result.probed_count >= kMaxProbeAttempts) {
+            break;
+        }
+        ++result.probed_count;
+        const auto [w, h] = active_sniffer(t.first);
+        if (w == 0 || h == 0) continue;
+        ++result.valid_probes;
+        const double out_w = static_cast<double>(w) * scale;
+        const double out_h = static_cast<double>(h) * scale;
+        double task_bytes = 0.0;
+        if (cfg.banded_queue) {
+            const int band_count = static_cast<int>(std::ceil(out_h / band_rows));
+            const int ring_slots = std::min(band_count, max_band_span_cap) + 1;
+            const double max_band_rows = std::min(band_rows, out_h);
+            task_bytes = static_cast<double>(ring_slots) * max_band_rows * out_w * 21.0 +
+                         static_cast<double>(w) * static_cast<double>(h) * 4.0;
+        } else {
+            // Legacy whole-image accumulator: ~20 B per output pixel + 5% headroom.
+            task_bytes = out_w * out_h * 21.0;
+        }
+        needs_mb.push_back(std::max<size_t>(
+            1, static_cast<size_t>(std::ceil(task_bytes / kMiB))));
+    }
+    std::sort(needs_mb.rbegin(), needs_mb.rend());
+
+    if (!needs_mb.empty()) {
+        result.largest_task_mb = needs_mb[0];
+    }
+
+    for (size_t w = 0; w < needs_mb.size() && w < 4; ++w) {
+        result.peak_mb += cfg.worker_overhead_mb + needs_mb[w];
+        result.peak_by_workers[w] = result.peak_mb;
+        if (w == 0) {
+            result.fit_peak_mb = result.peak_mb;
+            continue;
+        }
+        if (result.peak_mb > result.ceiling_mb) break;
+        result.fit = w + 1;
+        result.fit_peak_mb = result.peak_mb;
+    }
+    return result;
+}
+
 auto run_gpu_multi_engine_batch(
     BatchRunner& runner,
     ProcessingConfig& config,
@@ -309,7 +375,7 @@ auto run_gpu_multi_engine_batch(
     const size_t budget_mb = primary.engine->get_device_memory_budget_mb();
     const int scale = std::max(1, primary.engine->get_scale_factor());
     const bool banded_queue = primary.engine->supports_gpu_tile_pipeline_u8_queue();
-    if (budget_mb > 0) {
+    if (budget_mb > 0 && !(request.jobs_explicit && requested_workers == 1)) {
         constexpr double kMiB = 1024.0 * 1024.0;
         std::error_code bin_ec;
         const auto raw_bin_bytes = std::filesystem::file_size(bin_path, bin_ec);
@@ -339,51 +405,21 @@ auto run_gpu_multi_engine_batch(
         const size_t worker_overhead_mb = static_cast<size_t>(
             std::ceil(worker_overhead_bytes / kMiB));
 
-        const int step_rows = std::max(1, est_tile_size - est_overlap);
-        const double band_rows = static_cast<double>(
-            std::max(scale, scale * step_rows));
-        const int max_band_span_cap = std::max(
-            1, (est_tile_size + step_rows - 1) / step_rows);
+        const GpuVramProbeConfig probe_cfg{
+            .budget_mb = budget_mb,
+            .worker_overhead_mb = worker_overhead_mb,
+            .scale = scale,
+            .est_tile_size = est_tile_size,
+            .est_overlap = est_overlap,
+            .banded_queue = banded_queue,
+        };
+        const GpuVramProbeResult probe = probe_gpu_vram_admission(tasks, probe_cfg);
+        const size_t ceiling_mb = probe.ceiling_mb;
+        const size_t peak_mb = probe.peak_mb;
+        const size_t fit_peak_mb = probe.fit_peak_mb;
+        const auto& peak_by_workers = probe.peak_by_workers;
+        const size_t fit = probe.fit;
 
-        std::vector<size_t> needs_mb;
-        needs_mb.reserve(tasks.size());
-        for (const auto& t : tasks) {
-            const auto [w, h] = sniff_image_dimensions(t.first);
-            if (w == 0 || h == 0) continue;
-            const double out_w = static_cast<double>(w) * scale;
-            const double out_h = static_cast<double>(h) * scale;
-            double task_bytes = 0.0;
-            if (banded_queue) {
-                const int band_count = static_cast<int>(std::ceil(out_h / band_rows));
-                const int ring_slots = std::min(band_count, max_band_span_cap) + 1;
-                const double max_band_rows = std::min(band_rows, out_h);
-                task_bytes = static_cast<double>(ring_slots) * max_band_rows * out_w * 21.0 +
-                             static_cast<double>(w) * static_cast<double>(h) * 4.0;
-            } else {
-                // Legacy whole-image accumulator: ~20 B per output pixel + 5% headroom.
-                task_bytes = out_w * out_h * 21.0;
-            }
-            needs_mb.push_back(std::max<size_t>(
-                1, static_cast<size_t>(std::ceil(task_bytes / kMiB))));
-        }
-        std::sort(needs_mb.rbegin(), needs_mb.rend());
-
-        const size_t ceiling_mb = budget_mb * 7 / 10;
-        size_t peak_mb = 0;
-        size_t fit_peak_mb = 0;
-        size_t peak_by_workers[4] = {};
-        size_t fit = 1;
-        for (size_t w = 0; w < needs_mb.size() && w < 4; ++w) {
-            peak_mb += worker_overhead_mb + needs_mb[w];
-            peak_by_workers[w] = peak_mb;
-            if (w == 0) {
-                fit_peak_mb = peak_mb;
-                continue;
-            }
-            if (peak_mb > ceiling_mb) break;
-            fit = w + 1;
-            fit_peak_mb = peak_mb;
-        }
         if (!request.jobs_explicit) {
             size_t auto_fit = fit;
             if (banded_queue) {
@@ -394,7 +430,7 @@ auto run_gpu_multi_engine_batch(
                 const bool single_worker_saturates =
                     (worker_overhead_mb >= budget_mb / 4) ||
                     (param_bytes >= size_t{64} * 1024) ||
-                    (est_tile_size >= 256 && !needs_mb.empty() && needs_mb[0] >= 200);
+                    (est_tile_size >= 256 && probe.largest_task_mb >= 200);
                 auto_fit = single_worker_saturates
                     ? size_t{1}
                     : std::min<size_t>(fit, 2);

@@ -2,18 +2,22 @@
 // header-only dimension probing (including malformed JPEG vectors), and
 // separable bicubic alpha scaling checks. Built as `test_batch_paths`.
 #include "core/batch.hpp"
+#include "core/batch_internal.hpp"
 #include "core/config.hpp"
 #include "core/tile_processor.hpp"
 #include "utils/image.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <print>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -120,8 +124,243 @@ void test_probe_dimensions_on_disk(const fs::path& tmp) {
         auto d = Image::probe_dimensions(p);
         CHECK(d.has_value());
         CHECK(d->first == 29 && d->second == 13);
+        auto d_hdr = Image::probe_dimensions(p, /*allow_full_decode=*/false);
+        CHECK(d_hdr.has_value());
+        CHECK(d_hdr->first == 29 && d_hdr->second == 13);
     }
     CHECK(!Image::probe_dimensions(tmp / "does_not_exist.png").has_value());
+    CHECK(!Image::probe_dimensions(tmp / "does_not_exist.png", false).has_value());
+}
+
+auto make_minimal_png_header(uint32_t w, uint32_t h, size_t extra_pad = 0)
+    -> std::string {
+    std::string out(24 + extra_pad, '\0');
+    const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    std::memcpy(out.data(), sig, 8);
+    // IHDR chunk length = 13, type = "IHDR"
+    out[11] = 13;
+    out[12] = 'I';
+    out[13] = 'H';
+    out[14] = 'D';
+    out[15] = 'R';
+    out[16] = static_cast<char>((w >> 24) & 0xFF);
+    out[17] = static_cast<char>((w >> 16) & 0xFF);
+    out[18] = static_cast<char>((w >> 8) & 0xFF);
+    out[19] = static_cast<char>(w & 0xFF);
+    out[20] = static_cast<char>((h >> 24) & 0xFF);
+    out[21] = static_cast<char>((h >> 16) & 0xFF);
+    out[22] = static_cast<char>((h >> 8) & 0xFF);
+    out[23] = static_cast<char>(h & 0xFF);
+    return out;
+}
+
+void test_probe_jpeg_large_exif_header_only(const fs::path& tmp) {
+    // Construct a JPEG with 96 KiB of APP1 EXIF segments (two 48 KiB segments)
+    // before SOF0 (1920x1080), without valid decodable scan data so Image::load
+    // cannot mask a header-probing miss.
+    std::string jpeg;
+    jpeg.reserve(100u * 1024u);
+    jpeg.push_back(static_cast<char>(0xFF));
+    jpeg.push_back(static_cast<char>(0xD8));  // SOI
+
+    constexpr uint16_t kApp1SegLen = 49154u;  // 2 length bytes + 49152 payload
+    for (int i = 0; i < 2; ++i) {
+        jpeg.push_back(static_cast<char>(0xFF));
+        jpeg.push_back(static_cast<char>(0xE1));  // APP1
+        jpeg.push_back(static_cast<char>((kApp1SegLen >> 8) & 0xFF));
+        jpeg.push_back(static_cast<char>(kApp1SegLen & 0xFF));
+        jpeg.append(static_cast<size_t>(kApp1SegLen - 2u), 'E');
+    }
+    // SOF0: length=11, precision=8, height=1080 (0x0438), width=1920 (0x0780)
+    const uint8_t sof0[] = {
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x04, 0x38, 0x07, 0x80,
+        0x03, 0x01, 0x11, 0x00,
+        0xFF, 0xDA, 0x00, 0x02,  // minimal SOS
+        0xFF, 0xD9               // EOI
+    };
+    jpeg.append(reinterpret_cast<const char*>(sof0), sizeof(sof0));
+
+    const fs::path big_exif_jpg = tmp / "big_exif_96k.jpg";
+    write_bytes(big_exif_jpg, jpeg);
+
+    auto dims = Image::probe_dimensions(big_exif_jpg, /*allow_full_decode=*/false);
+    CHECK(dims.has_value());
+    CHECK(dims->first == 1920 && dims->second == 1080);
+
+    const auto [sw, sh] = detail::sniff_image_dimensions(big_exif_jpg);
+    CHECK(sw == 1920u && sh == 1080u);
+
+    // Corrupt / non-image file must return nullopt when allow_full_decode=false.
+    const fs::path corrupt = tmp / "corrupt_header.jpg";
+    write_bytes(corrupt, "not a valid image payload");
+    CHECK(!Image::probe_dimensions(corrupt, false).has_value());
+    const auto [cw, ch] = detail::sniff_image_dimensions(corrupt);
+    CHECK(cw == 0u && ch == 0u);
+
+    // Hostile JPEG with >64 KiB APP1 followed by seg_len == 0 must return nullopt cleanly.
+    std::string hostile;
+    hostile.push_back(static_cast<char>(0xFF));
+    hostile.push_back(static_cast<char>(0xD8));
+    for (int i = 0; i < 2; ++i) {
+        hostile.push_back(static_cast<char>(0xFF));
+        hostile.push_back(static_cast<char>(0xE1));
+        hostile.push_back(static_cast<char>((kApp1SegLen >> 8) & 0xFF));
+        hostile.push_back(static_cast<char>(kApp1SegLen & 0xFF));
+        hostile.append(static_cast<size_t>(kApp1SegLen - 2u), 'X');
+    }
+    const uint8_t bad_seg[] = {0xFF, 0xE0, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B,
+                               0x08, 0x00, 0x20, 0x00, 0x40, 0x03, 0x01, 0x11, 0x00};
+    hostile.append(reinterpret_cast<const char*>(bad_seg), sizeof(bad_seg));
+    const fs::path hostile_jpg = tmp / "hostile_96k.jpg";
+    write_bytes(hostile_jpg, hostile);
+    CHECK(!Image::probe_dimensions(hostile_jpg, false).has_value());
+}
+
+void test_sort_tasks_largest_first(const fs::path& tmp) {
+    // Empty and single-element lists.
+    std::vector<std::pair<std::string, std::string>> empty_tasks;
+    detail::sort_tasks_largest_first(empty_tasks);
+    CHECK(empty_tasks.empty());
+
+    const fs::path dir = tmp / "sort_test";
+    const fs::path f_small = dir / "small.png";
+    const fs::path f_med_a = dir / "med_a.png";
+    const fs::path f_med_z = dir / "med_z.png";
+    const fs::path f_large = dir / "large.png";
+    const fs::path f_missing = dir / "missing.png";
+
+    write_bytes(f_small, std::string(10, 's'));
+    write_bytes(f_med_a, std::string(200, 'a'));
+    write_bytes(f_med_z, std::string(200, 'z'));
+    write_bytes(f_large, std::string(500, 'L'));
+
+    std::vector<std::pair<std::string, std::string>> tasks = {
+        {f_small.string(), "out_small"},
+        {f_missing.string(), "out_missing"},
+        {f_med_a.string(), "out_med_a"},
+        {f_large.string(), "out_large"},
+        {f_med_z.string(), "out_med_z"},
+    };
+    detail::sort_tasks_largest_first(tasks);
+
+    CHECK(tasks.size() == 5);
+    CHECK(tasks[0].first == f_large.string() && tasks[0].second == "out_large");
+    CHECK(tasks[1].first == f_med_z.string() && tasks[1].second == "out_med_z");
+    CHECK(tasks[2].first == f_med_a.string() && tasks[2].second == "out_med_a");
+    CHECK(tasks[3].first == f_small.string() && tasks[3].second == "out_small");
+    CHECK(tasks[4].first == f_missing.string() && tasks[4].second == "out_missing");
+}
+
+void test_bounded_gpu_vram_probing() {
+    // Top-4 VRAM admission calculation with legacy (non-banded) formula:
+    // 1000x1000 @ scale=2 -> 2000x2000 * 21 B = 84,000,000 B -> ceil(80.11 MiB) = 81 MiB.
+    // With worker_overhead_mb = 200 and budget_mb = 1000 (ceiling = 700):
+    //   w=0: 281 <= 700 (fit=1)
+    //   w=1: 562 <= 700 (fit=2)
+    //   w=2: 843 > 700  -> stop, fit=2.
+    std::vector<std::pair<std::string, std::string>> tasks;
+    for (int i = 0; i < 10; ++i) {
+        tasks.emplace_back(std::format("img_{:02d}.png", i),
+                           std::format("out_{:02d}.png", i));
+    }
+    detail::GpuVramProbeConfig cfg;
+    cfg.budget_mb = 1000;
+    cfg.worker_overhead_mb = 200;
+    cfg.scale = 2;
+    cfg.est_tile_size = 256;
+    cfg.est_overlap = 16;
+    cfg.banded_queue = false;
+
+    const auto res = detail::probe_gpu_vram_admission(
+        tasks, cfg, [](const fs::path&) -> std::pair<uint32_t, uint32_t> {
+            return {1000u, 1000u};
+        });
+    CHECK(res.probed_count == 10);
+    CHECK(res.valid_probes == 10);
+    CHECK(res.ceiling_mb == 700);
+    CHECK(res.largest_task_mb == 81);
+    CHECK(res.fit == 2);
+    CHECK(res.fit_peak_mb == 562);
+    CHECK(res.peak_by_workers[0] == 281);
+    CHECK(res.peak_by_workers[1] == 562);
+    CHECK(res.peak_by_workers[2] == 843);
+
+    // Corrupt files at the front must not starve the top 4 slots:
+    // 10 corrupt + 40 valid -> collects 32 valid probes in 42 attempts (<= 64).
+    std::vector<std::pair<std::string, std::string>> mixed_tasks;
+    for (int i = 0; i < 50; ++i) {
+        mixed_tasks.emplace_back(std::format("mixed_{:03d}.png", i), "out.png");
+    }
+    size_t mixed_calls = 0;
+    const auto mixed_res = detail::probe_gpu_vram_admission(
+        mixed_tasks, cfg, [&](const fs::path&) -> std::pair<uint32_t, uint32_t> {
+            const size_t idx = mixed_calls++;
+            if (idx < 10) return {0u, 0u};
+            return {1000u, 1000u};
+        });
+    CHECK(mixed_calls == 42);
+    CHECK(mixed_res.probed_count == 42);
+    CHECK(mixed_res.valid_probes == detail::kMaxProbeTasks);
+    CHECK(mixed_res.fit == 2);
+    CHECK(mixed_res.largest_task_mb == 81);
+
+    // All corrupt files stop at kMaxProbeAttempts (64) and safely default fit=1.
+    std::vector<std::pair<std::string, std::string>> corrupt_tasks;
+    for (int i = 0; i < 100; ++i) {
+        corrupt_tasks.emplace_back(std::format("bad_{:03d}.png", i), "out.png");
+    }
+    size_t corrupt_calls = 0;
+    const auto corrupt_res = detail::probe_gpu_vram_admission(
+        corrupt_tasks, cfg, [&](const fs::path&) -> std::pair<uint32_t, uint32_t> {
+            ++corrupt_calls;
+            return {0u, 0u};
+        });
+    CHECK(corrupt_calls == detail::kMaxProbeAttempts);
+    CHECK(corrupt_res.probed_count == detail::kMaxProbeAttempts);
+    CHECK(corrupt_res.valid_probes == 0);
+    CHECK(corrupt_res.fit == 1);
+    CHECK(corrupt_res.largest_task_mb == 0);
+}
+
+void test_bounded_probe_1000_files(const fs::path& tmp) {
+    const fs::path in_dir = tmp / "dir_1000";
+    const fs::path out_dir = tmp / "dir_1000_out";
+    fs::create_directories(in_dir);
+
+    for (size_t i = 0; i < 1000; ++i) {
+        const uint32_t w = static_cast<uint32_t>(64 + (i % 64));
+        const uint32_t h = static_cast<uint32_t>(64 + (i % 32));
+        const fs::path p = in_dir / std::format("img_{:04d}.png", i);
+        write_bytes(p, make_minimal_png_header(w, h, i % 128));
+    }
+
+    std::string err;
+    auto tasks = gather_directory_tasks(in_dir.string(), out_dir.string(), err, true);
+    CHECK(tasks.has_value());
+    CHECK(tasks->size() == 1000);
+
+    detail::sort_tasks_largest_first(*tasks);
+
+    detail::GpuVramProbeConfig cfg;
+    cfg.budget_mb = 8192;
+    cfg.worker_overhead_mb = 256;
+    cfg.scale = 4;
+    cfg.est_tile_size = 256;
+    cfg.est_overlap = 16;
+    cfg.banded_queue = true;
+
+    size_t probed_files = 0;
+    const auto res = detail::probe_gpu_vram_admission(
+        *tasks, cfg, [&](const fs::path& path) {
+            ++probed_files;
+            return detail::sniff_image_dimensions(path);
+        });
+    CHECK(probed_files <= detail::kMaxProbeTasks);
+    CHECK(probed_files == detail::kMaxProbeTasks);
+    CHECK(res.probed_count == detail::kMaxProbeTasks);
+    CHECK(res.valid_probes == detail::kMaxProbeTasks);
+    CHECK(res.largest_task_mb > 0);
+    CHECK(res.fit >= 1 && res.fit <= 4);
 }
 
 void test_gather_and_paths(const fs::path& tmp) {
@@ -246,6 +485,10 @@ int main() {
 
     test_probe_header_vectors();
     test_probe_dimensions_on_disk(tmp);
+    test_probe_jpeg_large_exif_header_only(tmp);
+    test_sort_tasks_largest_first(tmp);
+    test_bounded_gpu_vram_probing();
+    test_bounded_probe_1000_files(tmp);
     test_gather_and_paths(tmp);
     test_backup_original_once(tmp);
     test_bicubic_separable();

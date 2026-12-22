@@ -73,9 +73,11 @@ public:
         -> std::optional<std::pair<int, int>>;
 
     // Probe image dimensions from file headers (first 64 KiB for PNG/JPEG/WebP,
-    // up to 256 KiB for AVIF `ispe`), falling back to Image::load() only if
-    // header probing cannot answer.
-    static auto probe_dimensions(const std::filesystem::path& path)
+    // seeking past oversized JPEG APPn segments, and up to 256 KiB for AVIF
+    // `ispe`), falling back to Image::load() only when `allow_full_decode` is
+    // true and header probing cannot answer.
+    static auto probe_dimensions(const std::filesystem::path& path,
+                                 bool allow_full_decode = true)
         -> std::optional<std::pair<int, int>>;
 
     // `xmp`: optional XMP payload embedded as a metadata marker (PNG iTXt,
