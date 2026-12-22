@@ -6,7 +6,7 @@ import { BACKEND_IDS, getBackends, hasAnyBackend } from './format.js';
 import { brandMark, icon } from './icons.js';
 import { segmented, stackField, statusDot } from './controls.js';
 import { animateTabEnter, closeDialogMorph, closeTopLayer, openDialogMorph } from './motion.js';
-import { resolveLocale, t } from '../i18n/index.js';
+import { loadLocale, resolveLocale, t } from '../i18n/index.js';
 
 export const TABS = [
   { value: 'workbench', key: 'nav.workbench' },
@@ -60,10 +60,14 @@ function createLangSwitcher({ store }) {
     });
   }
 
-  function choose(pref) {
+  let chooseSeq = 0;
+  async function choose(pref) {
+    const seq = ++chooseSeq;
     const nextLocale = resolveLocale(pref);
-    store.set({ localePref: pref, locale: nextLocale });
     close(true);
+    await loadLocale(nextLocale);
+    if (seq !== chooseSeq) return;
+    store.set({ localePref: pref, locale: nextLocale });
   }
 
   function open() {

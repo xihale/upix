@@ -1,23 +1,36 @@
-// Motion utilities: backed by `motion` (Framer Motion's vanilla JS engine)
-// for snappy physical springs, non-blocking top-layer close morphs, and
-// native Web Platform helpers for top-layer exits.
+// Motion utilities: native Web Animations API (WAAPI) with spring-approximating
+// CSS `linear()` easing (falling back to snappy cubic-bezier), non-blocking
+// top-layer close morphs, and native Web Platform helpers for top-layer exits.
 
-import { animate, stagger } from 'motion';
 import { clamp } from './dom.js';
 
 let supportsDisplayTransition;
-const activeControls = new WeakMap();
+let supportsLinearEasing;
+const activeAnimations = new WeakMap();
 const activeGhostCleanups = new WeakMap();
+
+// Precomputed critically-damped spring curve (~stiffness 900, damping 44, mass 0.58).
+const SPRING_LINEAR_EASING = 'linear(0, 0.129, 0.341, 0.547, 0.713, 0.832, 0.909, 0.955, 0.98, 0.994, 0.999, 1)';
+const SPRING_FALLBACK_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
+
+function springEasing() {
+  if (supportsLinearEasing === undefined) {
+    supportsLinearEasing = window.CSS?.supports?.('animation-timing-function', 'linear(0, 1)') === true;
+  }
+  return supportsLinearEasing ? SPRING_LINEAR_EASING : SPRING_FALLBACK_EASING;
+}
 
 export function prefersReducedMotion() {
   return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
 }
 
 function stopActive(el) {
-  const prev = activeControls.get(el);
+  const prev = activeAnimations.get(el);
   if (prev) {
-    try { prev.cancel(); } catch { /* ignore */ }
-    activeControls.delete(el);
+    for (const anim of prev) {
+      try { anim.cancel(); } catch { /* ignore */ }
+    }
+    activeAnimations.delete(el);
   }
   if (el?.getAnimations) {
     for (const anim of el.getAnimations()) anim.cancel();
@@ -32,10 +45,30 @@ function cleanupGhost(dialog) {
   }
 }
 
-function trackControl(el, ctrl) {
-  if (!el || !ctrl) return ctrl;
-  activeControls.set(el, ctrl);
-  return ctrl;
+function trackAnim(el, anim) {
+  if (!el || !anim) return anim;
+  let list = activeAnimations.get(el);
+  if (!list) {
+    list = new Set();
+    activeAnimations.set(el, list);
+  }
+  list.add(anim);
+  anim.finished?.catch(() => {}).finally(() => {
+    list.delete(anim);
+    if (list.size === 0 && activeAnimations.get(el) === list) {
+      activeAnimations.delete(el);
+    }
+  });
+  return anim;
+}
+
+function runWaapi(el, keyframes, options) {
+  if (typeof el?.animate !== 'function') return null;
+  try {
+    return trackAnim(el, el.animate(keyframes, options));
+  } catch {
+    return null;
+  }
 }
 
 function clearTransformStyles(el) {
@@ -93,7 +126,7 @@ function liveRect(el) {
 }
 
 /**
- * Open a modal `<dialog>` with a fast physics-spring shared-element morph
+ * Open a modal `<dialog>` with a fast spring-approximated shared-element morph
  * expanding smoothly from `anchor` into its centered top-layer box.
  */
 export function openDialogMorph({ dialog, anchor, contentEls = [], onOpened }) {
@@ -124,52 +157,50 @@ export function openDialogMorph({ dialog, anchor, contentEls = [], onOpened }) {
     const sx = clamp(from.width / to.width, 0.14, 1.5);
     const sy = clamp(from.height / to.height, 0.08, 1.5);
 
-    trackControl(dialog, animate(
+    runWaapi(
       dialog,
-      {
-        x: [dx, 0],
-        y: [dy, 0],
-        scaleX: [sx, 1],
-        scaleY: [sy, 1],
-        opacity: [0.8, 1],
-      },
-      {
-        type: 'spring',
-        stiffness: 900,
-        damping: 44,
-        mass: 0.58,
-        opacity: { duration: 0.12, ease: 'easeOut' },
-      },
-    ));
+      [
+        { transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})` },
+        { transform: 'translate(0px, 0px) scale(1, 1)' },
+      ],
+      { duration: 220, easing: springEasing() },
+    );
+    runWaapi(
+      dialog,
+      [{ opacity: 0.8 }, { opacity: 1 }],
+      { duration: 120, easing: 'ease-out' },
+    );
   } else {
-    trackControl(dialog, animate(
+    runWaapi(
       dialog,
-      {
-        scale: [0.94, 1],
-        y: [8, 0],
-        opacity: [0, 1],
-      },
-      {
-        type: 'spring',
-        stiffness: 920,
-        damping: 44,
-        mass: 0.55,
-        opacity: { duration: 0.11, ease: 'easeOut' },
-      },
-    ));
+      [
+        { transform: 'translateY(8px) scale(0.94)' },
+        { transform: 'translateY(0px) scale(1)' },
+      ],
+      { duration: 200, easing: springEasing() },
+    );
+    runWaapi(
+      dialog,
+      [{ opacity: 0 }, { opacity: 1 }],
+      { duration: 110, easing: 'ease-out' },
+    );
   }
 
   for (const el of contentEls) {
     if (!el) continue;
-    trackControl(el, animate(
+    runWaapi(
       el,
-      { opacity: [0, 1], y: [-3, 0] },
+      [
+        { opacity: 0, transform: 'translateY(-3px)' },
+        { opacity: 1, transform: 'translateY(0px)' },
+      ],
       {
-        duration: 0.14,
-        delay: from ? 0.035 : 0.01,
-        ease: [0.22, 1, 0.36, 1],
+        duration: 140,
+        delay: from ? 35 : 10,
+        easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+        fill: 'backwards',
       },
-    ));
+    );
   }
 
   onOpened?.();
@@ -245,48 +276,65 @@ export function closeDialogMorph({
   };
   activeGhostCleanups.set(dialog, cleanup);
 
-  const scrimAnim = animate(
+  const tracked = [];
+  const scrimAnim = runWaapi(
     scrim,
-    { opacity: [1, 0] },
-    { duration: 0.14, ease: 'easeOut' },
+    [{ opacity: 1 }, { opacity: 0 }],
+    { duration: 140, easing: 'ease-out', fill: 'forwards' },
   );
+  if (scrimAnim?.finished) tracked.push(scrimAnim.finished);
 
   for (const child of ghost.children) {
-    animate(child, { opacity: 0, y: -3 }, { duration: 0.08, ease: 'easeIn' });
+    runWaapi(
+      child,
+      [
+        { opacity: 1, transform: 'translateY(0px)' },
+        { opacity: 0, transform: 'translateY(-3px)' },
+      ],
+      { duration: 80, easing: 'ease-in', fill: 'forwards' },
+    );
   }
 
-  let ghostAnim;
   if (from) {
     const dx = (from.left + from.width / 2) - (to.left + to.width / 2);
     const dy = (from.top + from.height / 2) - (to.top + to.height / 2);
     const sx = clamp(from.width / to.width, 0.14, 1.5);
     const sy = clamp(from.height / to.height, 0.08, 1.5);
 
-    ghostAnim = animate(
+    const ghostMove = runWaapi(
       ghost,
-      {
-        x: [0, dx],
-        y: [0, dy],
-        scaleX: [1, sx],
-        scaleY: [1, sy],
-        opacity: [1, 0],
-      },
-      {
-        duration: 0.16,
-        ease: [0.22, 1, 0.36, 1],
-        opacity: { duration: 0.16, ease: [0.4, 0, 1, 1] },
-      },
+      [
+        { transform: 'translate(0px, 0px) scale(1, 1)' },
+        { transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})` },
+      ],
+      { duration: 160, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' },
     );
+    const ghostFade = runWaapi(
+      ghost,
+      [{ opacity: 1 }, { opacity: 0 }],
+      { duration: 160, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' },
+    );
+    if (ghostMove?.finished) tracked.push(ghostMove.finished);
+    if (ghostFade?.finished) tracked.push(ghostFade.finished);
   } else {
-    ghostAnim = animate(
+    const ghostAnim = runWaapi(
       ghost,
-      { scale: [1, 0.94], y: [0, 6], opacity: [1, 0] },
-      { duration: 0.14, ease: [0.32, 0, 0.2, 1] },
+      [
+        { transform: 'translateY(0px) scale(1)', opacity: 1 },
+        { transform: 'translateY(6px) scale(0.94)', opacity: 0 },
+      ],
+      { duration: 140, easing: 'cubic-bezier(0.32, 0, 0.2, 1)', fill: 'forwards' },
     );
+    if (ghostAnim?.finished) tracked.push(ghostAnim.finished);
+  }
+
+  if (tracked.length === 0) {
+    cleanup();
+    return;
   }
 
   Promise.race([
-    Promise.allSettled([Promise.resolve(scrimAnim), Promise.resolve(ghostAnim)]),
+    Promise.allSettled(tracked),
     new Promise(r => setTimeout(r, 240)),
   ]).finally(cleanup);
 }
@@ -298,37 +346,18 @@ export function animateTabEnter(el, direction) {
   if (!el || prefersReducedMotion() || !direction) return;
   stopActive(el);
   clearTransformStyles(el);
-  trackControl(el, animate(
+  runWaapi(
     el,
-    { x: [direction * 12, 0], opacity: [0, 1] },
-    {
-      type: 'spring',
-      stiffness: 920,
-      damping: 46,
-      mass: 0.55,
-      opacity: { duration: 0.12, ease: 'easeOut' },
-    },
-  ));
-}
-
-/**
- * Subtle staggered spring cascade for filtered list rows.
- */
-export function animateStaggerRows(container, selector) {
-  if (!container || prefersReducedMotion()) return;
-  const items = [...container.querySelectorAll(selector)].slice(0, 8);
-  if (!items.length) return;
-  animate(
-    items,
-    { opacity: [0, 1], y: [4, 0] },
-    {
-      delay: stagger(0.01),
-      type: 'spring',
-      stiffness: 900,
-      damping: 44,
-      mass: 0.55,
-      opacity: { duration: 0.12, ease: 'easeOut' },
-    },
+    [
+      { transform: `translateX(${direction * 12}px)` },
+      { transform: 'translateX(0px)' },
+    ],
+    { duration: 200, easing: springEasing() },
+  );
+  runWaapi(
+    el,
+    [{ opacity: 0 }, { opacity: 1 }],
+    { duration: 120, easing: 'ease-out' },
   );
 }
 
@@ -341,10 +370,20 @@ export function animateToastExit(item, onDone) {
     onDone?.();
     return;
   }
-  const ctrl = animate(
+  const anim = runWaapi(
     item,
-    { opacity: 0, y: 6, scale: 0.96 },
-    { duration: 0.12, ease: 'easeIn' },
+    [
+      { opacity: 1, transform: 'translateY(0px) scale(1)' },
+      { opacity: 0, transform: 'translateY(6px) scale(0.96)' },
+    ],
+    { duration: 120, easing: 'ease-in', fill: 'forwards' },
   );
-  Promise.resolve(ctrl).finally(() => onDone?.());
+  if (!anim?.finished) {
+    onDone?.();
+    return;
+  }
+  Promise.race([
+    anim.finished.catch(() => {}),
+    new Promise(r => setTimeout(r, 200)),
+  ]).finally(() => onDone?.());
 }

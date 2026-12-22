@@ -13,6 +13,7 @@
 
 import { formatNumber, t } from '../../i18n/index.js';
 import { resolveConvPads, resolveCropBounds, resolveSliceChannels } from './ops-utils.js';
+import { formatGpuDeviceName, probeWebGpu } from './probe.js';
 
 export { resolveCropBounds };
 
@@ -1411,29 +1412,6 @@ function buildShaderSource(key, useFp16) {
   return header + SHADER_BODIES[key];
 }
 
-function formatGpuDeviceName(info = {}) {
-  const desc = (info.description || info.device || '').trim();
-  if (desc && !/^0x[0-9a-f]+$/i.test(desc)) {
-    return desc;
-  }
-  const rawVendor = (info.vendor || '').trim();
-  const rawArch = (info.architecture || '').trim();
-  const vendorMap = {
-    nvidia: 'NVIDIA',
-    amd: 'AMD',
-    intel: 'Intel',
-    apple: 'Apple',
-    qualcomm: 'Qualcomm',
-    arm: 'ARM',
-    google: 'Google',
-    mesa: 'Mesa',
-  };
-  const vendor = vendorMap[rawVendor.toLowerCase()]
-    || (rawVendor ? rawVendor.charAt(0).toUpperCase() + rawVendor.slice(1) : '');
-  if (vendor && rawArch) return `${vendor} (${rawArch})`;
-  return vendor || rawArch || 'WebGPU GPU';
-}
-
 const F32_SCRATCH = new Float32Array(1);
 const U32_SCRATCH = new Uint32Array(F32_SCRATCH.buffer);
 
@@ -1611,50 +1589,7 @@ export class WebGpuBackend {
   }
 
   static async probe() {
-    if (typeof navigator === 'undefined' || !navigator.gpu) {
-      return {
-        id: 'webgpu',
-        available: false,
-        label: 'WebGPU',
-        deviceName: t('common.unavailable'),
-        reason: t('runtime.webgpuUnsupportedProbe'),
-      };
-    }
-    try {
-      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-      if (!adapter) {
-        return {
-          id: 'webgpu',
-          available: false,
-          label: 'WebGPU',
-          deviceName: t('runtime.noGpuAdapter'),
-          reason: t('runtime.noGpuAdapterReason'),
-        };
-      }
-      const info = adapter.info || (typeof adapter.requestAdapterInfo === 'function' ? await adapter.requestAdapterInfo().catch(() => ({})) : {});
-      const deviceName = formatGpuDeviceName(info);
-      const fp16 = adapter.features ? adapter.features.has('shader-f16') : false;
-      const limits = adapter.limits || {};
-      return {
-        id: 'webgpu',
-        available: true,
-        label: 'WebGPU',
-        deviceName,
-        features: {
-          fp16,
-          maxBufferSize: limits.maxBufferSize || 268435456,
-          maxStorageBufferBindingSize: limits.maxStorageBufferBindingSize || 134217728,
-        },
-      };
-    } catch (err) {
-      return {
-        id: 'webgpu',
-        available: false,
-        label: 'WebGPU',
-        deviceName: t('runtime.initFailed'),
-        reason: err instanceof Error ? err.message : String(err),
-      };
-    }
+    return probeWebGpu();
   }
 
   async init() {

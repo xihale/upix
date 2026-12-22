@@ -1,0 +1,188 @@
+// Lightweight capability probe helpers for WebGPU, WebNN, and WASM CPU.
+// Kept separate from full backend implementations so startup capability checks
+// do not pull WGSL shaders, WebNN graph lowering, or Worker pools into the entry chunk.
+
+import { supportsWasmSimd128 } from '../wasm-bridge.js';
+import { t } from '../../i18n/index.js';
+
+export const MAX_WASM_WORKERS = 16;
+
+export function defaultThreadCount() {
+  const hw = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+  return Math.max(1, Math.min(hw, 12));
+}
+
+/** Hard ceiling for worker count on this device: cores, never above 16. */
+export function systemThreadMax() {
+  const hw = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+  return Math.max(1, Math.min(hw, MAX_WASM_WORKERS));
+}
+
+export function formatWasmDeviceName({
+  simd128 = supportsWasmSimd128(),
+  workersSupported = typeof Worker !== 'undefined',
+  threads = defaultThreadCount(),
+} = {}) {
+  const simdTag = simd128 ? 'SIMD128' : 'Scalar';
+  const workerTag = workersSupported && threads > 1 ? `${threads} Workers` : '1 Worker';
+  return `WASM ${simdTag} · ${workerTag}`;
+}
+
+export function formatGpuDeviceName(info = {}) {
+  const desc = (info.description || info.device || '').trim();
+  if (desc && !/^0x[0-9a-f]+$/i.test(desc)) {
+    return desc;
+  }
+  const rawVendor = (info.vendor || '').trim();
+  const rawArch = (info.architecture || '').trim();
+  const vendorMap = {
+    nvidia: 'NVIDIA',
+    amd: 'AMD',
+    intel: 'Intel',
+    apple: 'Apple',
+    qualcomm: 'Qualcomm',
+    arm: 'ARM',
+    google: 'Google',
+    mesa: 'Mesa',
+  };
+  const vendor = vendorMap[rawVendor.toLowerCase()]
+    || (rawVendor ? rawVendor.charAt(0).toUpperCase() + rawVendor.slice(1) : '');
+  if (vendor && rawArch) return `${vendor} (${rawArch})`;
+  return vendor || rawArch || 'WebGPU GPU';
+}
+
+export async function probeWebGpu() {
+  if (typeof navigator === 'undefined' || !navigator.gpu) {
+    return {
+      id: 'webgpu',
+      available: false,
+      label: 'WebGPU',
+      deviceName: t('common.unavailable'),
+      reason: t('runtime.webgpuUnsupportedProbe'),
+    };
+  }
+  try {
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) {
+      return {
+        id: 'webgpu',
+        available: false,
+        label: 'WebGPU',
+        deviceName: t('runtime.noGpuAdapter'),
+        reason: t('runtime.noGpuAdapterReason'),
+      };
+    }
+    const info = adapter.info || (typeof adapter.requestAdapterInfo === 'function' ? await adapter.requestAdapterInfo().catch(() => ({})) : {});
+    const deviceName = formatGpuDeviceName(info);
+    const fp16 = adapter.features ? adapter.features.has('shader-f16') : false;
+    const limits = adapter.limits || {};
+    return {
+      id: 'webgpu',
+      available: true,
+      label: 'WebGPU',
+      deviceName,
+      features: {
+        fp16,
+        maxBufferSize: limits.maxBufferSize || 268435456,
+        maxStorageBufferBindingSize: limits.maxStorageBufferBindingSize || 134217728,
+      },
+    };
+  } catch (err) {
+    return {
+      id: 'webgpu',
+      available: false,
+      label: 'WebGPU',
+      deviceName: t('runtime.initFailed'),
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+const WEBNN_DEVICE_LABELS = { gpu: 'GPU', npu: 'NPU', cpu: 'CPU' };
+
+/**
+ * Maps raw `navigator.ml.createContext` failures (browser DOMException text such as
+ * "Failed to execute 'createContext' on 'ML': WebNN is not supported on this platform.")
+ * to localized user-facing hints. The raw browser text never reaches the UI directly.
+ */
+export function friendlyWebNnContextError(err, deviceType = 'gpu') {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const lower = raw.toLowerCase();
+  if (lower.includes('not supported') || lower.includes('unsupported') || lower.includes('not available')) {
+    return t('runtime.webnnErrNotSupported');
+  }
+  if (lower.includes('permission') || lower.includes('denied') || lower.includes('blocked')) {
+    return t('runtime.webnnErrBlocked');
+  }
+  if (lower.includes('out of memory') || lower.includes('allocation') || lower.includes('resource')) {
+    return t('runtime.webnnErrOom');
+  }
+  const label = WEBNN_DEVICE_LABELS[deviceType] ?? String(deviceType).toUpperCase();
+  if (lower.includes('device') || lower.includes('adapter')) {
+    return t('runtime.webnnErrDevice', { device: label });
+  }
+  return raw ? t('runtime.webnnErrInitDetail', { detail: raw }) : t('runtime.webnnErrInit');
+}
+
+export async function probeWebNnDevice(deviceType = 'gpu', powerPreference = 'default') {
+  if (typeof navigator === 'undefined' || !navigator.ml || typeof MLGraphBuilder === 'undefined') {
+    return {
+      available: false,
+      reason: t('runtime.webnnNotEnabled'),
+    };
+  }
+  try {
+    const ctx = await navigator.ml.createContext({ deviceType, powerPreference });
+    if (ctx && typeof ctx.destroy === 'function') {
+      ctx.destroy();
+    }
+    return { available: true };
+  } catch (err) {
+    return {
+      available: false,
+      reason: friendlyWebNnContextError(err, deviceType),
+    };
+  }
+}
+
+export async function probeWebNn() {
+  if (typeof navigator === 'undefined' || !navigator.ml || typeof MLGraphBuilder === 'undefined') {
+    return {
+      id: 'webnn',
+      available: false,
+      experimental: true,
+      label: 'WebNN',
+      deviceName: t('common.disabled'),
+      reason: t('runtime.webnnNotEnabled'),
+      features: { webnnDevices: { gpu: false, npu: false, cpu: false } },
+    };
+  }
+
+  const [gpu, npu, cpu] = await Promise.all([
+    probeWebNnDevice('gpu'),
+    probeWebNnDevice('npu'),
+    probeWebNnDevice('cpu'),
+  ]);
+  const anyAvailable = gpu.available || npu.available || cpu.available;
+  const supportedList = [
+    gpu.available ? 'GPU' : null,
+    npu.available ? 'NPU' : null,
+    cpu.available ? 'CPU' : null,
+  ].filter(Boolean);
+
+  return {
+    id: 'webnn',
+    available: anyAvailable,
+    experimental: true,
+    label: 'WebNN',
+    deviceName: anyAvailable ? `WebNN (${supportedList.join(' / ')})` : t('runtime.webnnNoDevices'),
+    reason: anyAvailable ? undefined : (gpu.reason || cpu.reason || t('runtime.webnnNoDevicesReason')),
+    features: {
+      webnnDevices: {
+        gpu: gpu.available,
+        npu: npu.available,
+        cpu: cpu.available,
+      },
+    },
+  };
+}
