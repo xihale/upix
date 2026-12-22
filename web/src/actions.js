@@ -2,7 +2,9 @@
 // views stay declarative (read store, call an action).
 
 import { downloadBlob, isAbort } from './ui/dom.js';
-import { benchRows, errorMessage, getBackends, isImageFile, isModelFile, stripExt } from './ui/format.js';
+import {
+  benchRows, errorMessage, getBackends, hasAnyBackend, isImageFile, isModelFile, stripExt,
+} from './ui/format.js';
 import { createSampleImage } from './sample.js';
 import {
   clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems, putWorkspaceItem,
@@ -98,6 +100,7 @@ export function createActions({ runtime, store, toast }) {
   function reconcileBackend() {
     const { caps, settings } = get();
     if (!caps) return;
+    if (settings.backend === 'auto') return;
     const current = caps[settings.backend];
     // Unavailable backend (e.g. persisted WebNN on a machine without it): fall back.
     if (current?.available) return;
@@ -282,6 +285,7 @@ export function createActions({ runtime, store, toast }) {
     let done = 0;
     let skipped = 0;
     let failed = 0;
+    let notifiedFallback = false;
     const started = performance.now();
     try {
       for (const [index, item] of items.entries()) {
@@ -300,6 +304,13 @@ export function createActions({ runtime, store, toast }) {
             ...buildOptions(live, controller.signal),
             batchSizeHint: items.length,
             onProgress: p => pushProgress({ ...p, itemId: item.id, queueIndex: index, queueTotal: items.length }),
+            onFallback: ({ from, to }) => {
+              if (to === 'wasm' && !notifiedFallback) {
+                notifiedFallback = true;
+                const fromLabel = getBackends()[from]?.label ?? from;
+                toast(t('actions.fallbackToWasm', { from: fromLabel }), 'warn');
+              }
+            },
           });
           if (!findItem(item.id)) continue;
           if (res.skipped) {
@@ -343,7 +354,7 @@ export function createActions({ runtime, store, toast }) {
   function ensureBackend() {
     const { caps, settings } = get();
     if (settings.backend === 'auto') {
-      if (!caps?.webgpu?.available && !caps?.webnn?.available && !caps?.wasm?.available) {
+      if (!hasAnyBackend(caps)) {
         toast(t('actions.noBackendAvailable'), 'error');
         return false;
       }
@@ -379,6 +390,25 @@ export function createActions({ runtime, store, toast }) {
     const live = findItem(id);
     if (!live || live.status !== 'failed' || get().running) return;
     await processItems([live]);
+  }
+
+  async function retryOnWasm(id = get().activeId) {
+    const { running, caps } = get();
+    if (running) return;
+    if (!caps?.wasm?.available) {
+      const label = getBackends().wasm?.label ?? 'WASM';
+      toast(t('actions.backendUnavailable', { label }), 'error');
+      return;
+    }
+    setSettings({ backend: 'wasm' });
+    if (!(await ensureModel())) return;
+    const item = id != null ? findItem(id) : null;
+    if (item && item.status !== 'probing') {
+      await processItems([item]);
+      return;
+    }
+    const failed = get().queue.filter(i => i.status === 'failed');
+    if (failed.length) await processItems(failed);
   }
 
   function cancelRun() {
@@ -555,7 +585,7 @@ export function createActions({ runtime, store, toast }) {
 
   return {
     init, refreshCaps, refreshModels, setSettings, addFiles, removeItem, clearQueue, selectItem, setItemForce,
-    startProcessing, retryItem, cancelRun, downloadModel, cancelDownload, dismissDownloadError, deleteModel, clearCache,
+    startProcessing, retryItem, retryOnWasm, cancelRun, downloadModel, cancelDownload, dismissDownloadError, deleteModel, clearCache,
     importModels, selectModel, setMirror, downloadItem, downloadZip, loadSample, probeWebNn, probeAllWebNn,
     runBenchmark, dispose,
   };

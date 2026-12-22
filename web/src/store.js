@@ -33,7 +33,7 @@ const MIRROR_KEY = 'upix.web.mirror';
 
 export const DEFAULT_SETTINGS = {
   modelName: '',
-  backend: 'webgpu',
+  backend: 'auto',
   webnnDevice: 'gpu',
   webnnPower: 'default',
   outputFormat: 'follow',

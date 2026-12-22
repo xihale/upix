@@ -4,7 +4,7 @@
 import { h, text } from './dom.js';
 import { icon } from './icons.js';
 import {
-getOutputFormats, inferInputFormat, isFollowOutputFormat, normalizeOutputFormat,
+  getOutputFormats, hasAnyBackend, inferInputFormat, isFollowOutputFormat, normalizeOutputFormat,
 } from './format.js';
 import {
   accordion, progressBar, rangeRow, recBadge, scaleBadge, sceneBadges, section, segmented, selectControl, stackField, switchRow,
@@ -346,7 +346,9 @@ export function mountInspector({ host, store, actions }) {
     const hc = navigator.hardwareConcurrency ?? 4;
     const maxThreads = Math.max(1, caps?.wasm?.features?.threads ?? hc);
     const autoThreads = caps?.wasm?.features?.autoThreads;
-    threadsField.hidden = settings.backend !== 'wasm';
+    const showThreads = settings.backend === 'wasm'
+      || (settings.backend === 'auto' && Boolean(caps?.wasm?.available));
+    threadsField.hidden = !showThreads;
     threadsSelect.setOptions([
       { value: 'auto', label: autoThreads ? t('inspector.threadsAuto', { threads: autoThreads }) : t('common.auto') },
       ...[1, 2, 4, 8, 12, 16].filter(n => n <= maxThreads).map(n => ({
@@ -357,20 +359,24 @@ export function mountInspector({ host, store, actions }) {
     threadsSelect.set(String(settings.wasmThreads));
     // A manual count saved on a stronger device can exceed this one's system
     // max; snap it back to auto instead of showing an unselectable value.
-    if (settings.backend === 'wasm' && settings.wasmThreads !== 'auto'
+    if (showThreads && settings.wasmThreads !== 'auto'
       && Number(settings.wasmThreads) > maxThreads) set({ wasmThreads: 'auto' });
     const hasFp16 = !!caps?.webgpu?.features?.fp16;
-    fp16.el.hidden = !(settings.backend === 'webgpu' && hasFp16);
+    const showFp16 = hasFp16
+      && (settings.backend === 'webgpu'
+        || (settings.backend === 'auto' && Boolean(caps?.webgpu?.available)));
+    fp16.el.hidden = !showFp16;
 
     const tileText = settings.tileSize === 'auto'
       ? t('inspector.summaryTileAuto')
       : t('inspector.summaryTilePx', { size: settings.tileSize });
     const overlapText = t('inspector.summaryOverlapPx', { overlap: settings.tileOverlap });
     const summaryParts = [tileText, overlapText];
-    if (settings.backend === 'wasm') {
+    if (settings.backend === 'wasm'
+      || (settings.backend === 'auto' && !caps?.webgpu?.available && Boolean(caps?.wasm?.available))) {
       const n = settings.wasmThreads === 'auto' ? (autoThreads ?? maxThreads) : settings.wasmThreads;
       summaryParts.push(t('inspector.threadsCount', { threads: Number(n) }));
-    } else if (settings.backend === 'webgpu' && hasFp16) {
+    } else if (showFp16) {
       summaryParts.push(settings.preferFp16 ? 'FP16' : 'FP32');
     }
     if (settings.force) summaryParts.push(t('inspector.summaryForce'));
@@ -442,10 +448,11 @@ export function mountInspector({ host, store, actions }) {
     const doneCount = s.queue.filter(i => i.status === 'done').length;
     const pending = s.queue.filter(i => i.status !== 'done' && i.status !== 'probing');
     const allDone = s.queue.length > 0 && pending.length === 0;
-    const backend = s.caps?.[s.settings.backend];
-    const blocked = s.settings.backend === 'auto'
-      ? (!!s.caps && !s.caps.webgpu?.available && !s.caps.webnn?.available && !s.caps.wasm?.available)
-      : !!(backend && !backend.available);
+    const blocked = s.caps
+      ? (s.settings.backend === 'auto'
+        ? !hasAnyBackend(s.caps)
+        : !s.caps[s.settings.backend]?.available)
+      : false;
 
     // While a run is active the dock is the cancel control.
     if (s.running) {

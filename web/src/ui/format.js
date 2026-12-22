@@ -37,10 +37,20 @@ export function stripExt(name) {
   return name.replace(/\.[^./\\]+$/, '');
 }
 
-export const BACKEND_IDS = ['webgpu', 'wasm', 'webnn'];
+export const BACKEND_IDS = ['auto', 'webgpu', 'wasm', 'webnn'];
+
+export function hasAnyBackend(caps) {
+  return Boolean(caps?.webgpu?.available || caps?.webnn?.available || caps?.wasm?.available);
+}
 
 export function getBackends() {
   return {
+    auto: {
+      id: 'auto',
+      label: t('backends.auto.label'),
+      short: t('backends.auto.short'),
+      shortFail: t('backends.auto.shortFail'),
+    },
     webgpu: {
       id: 'webgpu',
       label: t('backends.webgpu.label'),

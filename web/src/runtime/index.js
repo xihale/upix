@@ -347,6 +347,7 @@ export class UpixRuntime {
       force = false,
       signal,
       onProgress,
+      onFallback,
     } = options;
 
     const powerPref = webnnPower || webnnPowerPreference || 'high-performance';
@@ -362,6 +363,16 @@ export class UpixRuntime {
     const emitProgress = (patch) => {
       if (typeof onProgress === 'function') {
         onProgress(patch);
+      }
+    };
+
+    const emitFallback = (from, to, err) => {
+      if (typeof onFallback === 'function') {
+        onFallback({
+          from,
+          to,
+          reason: err instanceof Error ? err.message : String(err || ''),
+        });
       }
     };
 
@@ -485,6 +496,7 @@ export class UpixRuntime {
     let finalPixelsU8;
     let deviceName;
     let tilesTotal = 0;
+    let fallbackFrom = '';
 
     try {
       while (true) {
@@ -641,13 +653,21 @@ export class UpixRuntime {
           if (reqBackend === 'auto' && backendUsed === 'webnn') {
             // Auto only: cleanly degrade `webnn -> webgpu -> wasm` when WebNN fails.
             this.webnnAutoDisabled = true;
+            const prevBackend = backendUsed;
             backendUsed = caps.webgpu?.available ? 'webgpu' : 'wasm';
             currentTileSize = tileSize > 0 ? tileSize : chooseAutoTileSize(backendUsed, modelPayload.name);
+            if (backendUsed === 'wasm') {
+              fallbackFrom = prevBackend;
+              emitFallback(prevBackend, 'wasm', err);
+            }
             continue;
           }
           if (reqBackend === 'auto' && backendUsed === 'webgpu') {
+            const prevBackend = backendUsed;
             backendUsed = 'wasm';
             currentTileSize = tileSize > 0 ? tileSize : chooseAutoTileSize('wasm', modelPayload.name);
+            fallbackFrom = prevBackend;
+            emitFallback(prevBackend, 'wasm', err);
             continue;
           }
           throw err;
@@ -711,6 +731,7 @@ export class UpixRuntime {
       outputHeight: targetH,
       scale: effectiveScale,
       backendUsed,
+      ...(fallbackFrom ? { fallbackFrom } : {}),
       deviceName,
       elapsedMs,
       tilesTotal,

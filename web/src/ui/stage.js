@@ -118,6 +118,10 @@ export function mountStage({ host, dropTarget, store, actions }) {
 
   const failTitle = h('p', { class: 'fail-title' }, t('stage.failTitle'));
   const failText = h('p', { class: 'fail-text mono' });
+  const retryWasmBtn = h('button', {
+    type: 'button', class: 'btn btn-primary btn-sm', hidden: true,
+    onclick: () => actions.retryOnWasm(store.get().activeId),
+  }, t('stage.retryOnWasm'));
   const retryBtn = h('button', { type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => actions.startProcessing() }, t('common.retry'));
   const removeBtn = h('button', {
     type: 'button', class: 'btn btn-quiet btn-sm',
@@ -126,7 +130,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
   const failure = h('div', { class: 'failure', role: 'alert', hidden: true },
     failTitle,
     failText,
-    h('div', { class: 'fail-actions' }, retryBtn, removeBtn));
+    h('div', { class: 'fail-actions' }, retryWasmBtn, retryBtn, removeBtn));
 
   const well = h('div', { class: 'well' }, viewport, zoomGroup, telemetry, failure);
   const view = h('div', { class: 'stage-view' }, notice, well);
@@ -297,7 +301,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
 
   // ── render from store ────────────────────────────────────────────────────
   function render() {
-    const { settings } = store.get();
+    const { settings, caps } = store.get();
     const item = activeItem();
     host.dataset.state = item ? 'image' : 'empty';
     pixelBtn.setAttribute('aria-pressed', String(settings.pixelated));
@@ -361,8 +365,12 @@ export function mountStage({ host, dropTarget, store, actions }) {
     }
 
     // failure
-    failure.hidden = item.status !== 'failed';
-    if (item.status === 'failed') text(failText, item.error || t('common.unknownError'));
+    const isFailed = item.status === 'failed';
+    failure.hidden = !isFailed;
+    if (isFailed) {
+      text(failText, item.error || t('common.unknownError'));
+      retryWasmBtn.hidden = settings.backend === 'wasm' || !caps?.wasm?.available;
+    }
 
     well.dataset.busy = String(item.status === 'processing');
   }
@@ -381,11 +389,11 @@ export function mountStage({ host, dropTarget, store, actions }) {
     teleQueue.hidden = !showQueue;
     if (showQueue) text(teleQueue, `${p.queueIndex + 1}/${p.queueTotal}`);
     const backends = getBackends();
-    const backend = backends[p?.backendUsed ?? store.get().settings.backend];
+    const backend = backends[p?.backendUsed ?? store.get().settings.backend] ?? backends.auto;
     const parts = [];
     if (p?.totalTiles) parts.push(t('stage.tilesCount', { completed: p.completedTiles, total: p.totalTiles }));
     if (p?.tileMs) parts.push(`${formatNum(p.tileMs)} ${t('stage.tileMsUnit')}`, `${formatNum(p.tilesPerSec)} ${t('stage.tilesPerSecUnit')}`);
-    parts.push(backend.short);
+    if (backend?.short) parts.push(backend.short);
     if (p?.tileSizeUsed) parts.push(`${p.tileSizeUsed}px`);
     text(teleStats, parts.join(' · '));
   }
@@ -406,12 +414,13 @@ export function mountStage({ host, dropTarget, store, actions }) {
     zoomGroup.setAttribute('aria-label', t('stage.zoomGroupLabel'));
     teleBar.setLabel(t('common.processingProgress'));
     text(failTitle, t('stage.failTitle'));
+    text(retryWasmBtn, t('stage.retryOnWasm'));
     text(retryBtn, t('common.retry'));
     text(removeBtn, t('common.remove'));
     text(veilLabel, t('stage.dropToAdd'));
   });
 
-  store.subscribe(['queue', 'activeId', 'settings', 'locale'], render);
+  store.subscribe(['queue', 'activeId', 'settings', 'caps', 'locale'], render);
   store.subscribe(['queue', 'activeId', 'progress', 'settings', 'locale'], renderTelemetry);
   setSplit(0.5);
 

@@ -2,7 +2,7 @@
 // language switcher, theme cycle) and the main view host. Zero transition theatre.
 
 import { h, text } from './dom.js';
-import { BACKEND_IDS, getBackends } from './format.js';
+import { BACKEND_IDS, getBackends, hasAnyBackend } from './format.js';
 import { brandMark, icon } from './icons.js';
 import { segmented, stackField, statusDot } from './controls.js';
 import { animateTabEnter, closeDialogMorph, closeTopLayer, openDialogMorph } from './motion.js';
@@ -395,20 +395,24 @@ export function mountShell({ root, store, actions, toastHost }) {
   store.subscribe(['caps', 'capsLoading', 'settings', 'progress', 'locale'], ({ caps, capsLoading, settings, progress, locale }) => {
     const backends = getBackends();
     const id = progress?.backendUsed ?? settings.backend;
-    const meta = backends[id];
-    const cap = caps?.[id];
-    const kind = capsLoading && !caps ? 'wait' : cap?.available ? 'ok' : 'off';
-    const sig = `${locale}|${id}|${kind}|${cap?.reason ?? ''}`;
+    const meta = backends[id] ?? backends.auto;
+    const isAuto = id === 'auto';
+    const anyAvailable = hasAnyBackend(caps);
+    const cap = isAuto ? null : caps?.[id];
+    const available = isAuto ? anyAvailable : Boolean(cap?.available);
+    const kind = capsLoading && !caps ? 'wait' : available ? 'ok' : 'off';
+    const reason = isAuto ? '' : (cap?.reason ?? '');
+    const sig = `${locale}|${id}|${kind}|${reason}`;
     if (sig === lastTopStatusSig) return;
     lastTopStatusSig = sig;
     text(statusName, meta.short);
     statusDotHost.replaceChildren(statusDot(kind));
     const state = kind === 'wait'
       ? t('common.checkingEllipsis')
-      : cap?.available
+      : available
         ? t('common.available')
-        : (cap?.reason
-          ? t('sheet.statusUnavailableReason', { reason: cap.reason })
+        : (reason
+          ? t('sheet.statusUnavailableReason', { reason })
           : t('sheet.statusUnavailable'));
     statusBtn.title = `${meta.label} · ${state}`;
     statusBtn.setAttribute('aria-label', t('sheet.statusAria', { label: meta.label, state }));
@@ -416,9 +420,18 @@ export function mountShell({ root, store, actions, toastHost }) {
 
   store.subscribe(['caps', 'capsLoading', 'settings', 'locale'], ({ caps, capsLoading, settings }) => {
     const backends = getBackends();
-    const meta = backends[settings.backend];
+    const meta = backends[settings.backend] ?? backends.auto;
+    const anyAvailable = hasAnyBackend(caps);
     // Backend sheet mirrors hardware capabilities & user settings.
     sheetSeg.setOptions(BACKEND_IDS.map(bid => {
+      if (bid === 'auto') {
+        return {
+          value: bid,
+          label: backends.auto.short,
+          disabled: !anyAvailable && !capsLoading,
+          title: anyAvailable ? t('sheet.autoTitle') : backends.auto.shortFail,
+        };
+      }
       const c = caps?.[bid];
       return {
         value: bid,
@@ -428,13 +441,30 @@ export function mountShell({ root, store, actions, toastHost }) {
       };
     }));
     sheetSeg.set(settings.backend);
-    const activeCap = caps?.[settings.backend];
-    if (capsLoading && !activeCap) text(sheetNote, t('common.checkingEllipsis'));
-    else if (activeCap?.available) {
-      text(sheetNote, settings.backend === 'wasm'
-        ? t('sheet.wasmReady', { threads: activeCap.features?.autoThreads ?? 1 })
-        : activeCap.deviceName || t('sheet.backendReady', { label: meta.label }));
-    } else text(sheetNote, activeCap?.reason || backends[settings.backend].shortFail || t('common.unavailable'));
+    if (settings.backend === 'auto') {
+      if (capsLoading && !caps) {
+        text(sheetNote, t('common.checkingEllipsis'));
+      } else if (anyAvailable) {
+        const preferred = caps?.webgpu?.available
+          ? backends.webgpu.label
+          : caps?.webnn?.available
+            ? backends.webnn.label
+            : null;
+        text(sheetNote, preferred
+          ? t('sheet.autoReady', { backend: preferred })
+          : t('sheet.wasmReady', { threads: caps?.wasm?.features?.autoThreads ?? 1 }));
+      } else {
+        text(sheetNote, backends.auto.shortFail || t('common.unavailable'));
+      }
+    } else {
+      const activeCap = caps?.[settings.backend];
+      if (capsLoading && !activeCap) text(sheetNote, t('common.checkingEllipsis'));
+      else if (activeCap?.available) {
+        text(sheetNote, settings.backend === 'wasm'
+          ? t('sheet.wasmReady', { threads: activeCap.features?.autoThreads ?? 1 })
+          : activeCap.deviceName || t('sheet.backendReady', { label: meta.label }));
+      } else text(sheetNote, activeCap?.reason || meta.shortFail || t('common.unavailable'));
+    }
     const isNn = settings.backend === 'webnn';
     webnnRows.hidden = !isNn;
     if (isNn) {
