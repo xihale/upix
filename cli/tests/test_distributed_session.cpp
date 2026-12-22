@@ -662,6 +662,62 @@ int main() {
         std::println("OK legacy single-frame submit after a chunked one");
     }
 
+    // ── Chunked >4 MB prefetch regression: maybe_launch_head_prefetch must
+    //    launch start_ahead_decode on complete chunked uploads (payload ==
+    //    sizeof(ClientTaskSubmit), staged_data.size() >= want) rather than
+    //    bailing on payload.size() <= sizeof(ClientTaskSubmit). ──────────────
+    {
+        const auto over_4mb = make_noise_jpeg(2100, 1700, 98);
+        constexpr size_t kFourMB = 4ull * 1024ull * 1024ull;
+        CHECK(over_4mb.size() > kFourMB);
+
+        const auto prefetch_log = dir / "chunked_prefetch_capture.log";
+        std::fflush(stdout);
+        const int saved_stdout = dup_stdout_fd();
+        CHECK(saved_stdout >= 0);
+        const std::string prefetch_log_str = prefetch_log.string();
+        CHECK(std::freopen(prefetch_log_str.c_str(), "w", stdout) != nullptr);
+
+        auto resp = submit_chunked_and_await(
+            sock, session, over_4mb, "no-such-model", "jpg", 64);
+
+        std::fflush(stdout);
+        restore_stdout_fd(saved_stdout);
+        CHECK(resp.has_value());
+        CHECK(resp->first.success == 0);
+
+        std::string captured;
+        {
+            std::ifstream in(prefetch_log);
+            std::string line;
+            while (std::getline(in, line)) {
+                captured += line + '\n';
+            }
+        }
+        CHECK(captured.find("Submit-ahead prefetch decode started for") !=
+              std::string::npos);
+        CHECK(captured.find("(chunked)") != std::string::npos);
+        std::println("OK chunked >4 MB prefetch started ({:.2f} MB)",
+                     static_cast<double>(over_4mb.size()) / (1024.0 * 1024.0));
+
+        // Corrupted >4 MB chunked upload must surface the same per-task decode
+        // error via the background prefetch path and keep the session usable.
+        auto broken_over_4mb = over_4mb;
+        broken_over_4mb[0] = 0xDE;
+        broken_over_4mb[1] = 0xAD;
+        auto broken_resp = submit_chunked_and_await(
+            sock, session, broken_over_4mb, "no-such-model", "jpg", 64);
+        CHECK(broken_resp.has_value());
+        CHECK(broken_resp->first.success == 0);
+        const std::string broken_err(broken_resp->first.error_message);
+        CHECK(broken_err.find("input decode failed") != std::string::npos);
+        auto after_broken = submit_chunked_and_await(
+            sock, session, over_4mb, "no-such-model", "jpg", 64);
+        CHECK(after_broken.has_value());
+        CHECK(after_broken->first.success == 0);
+        std::println("OK chunked >4 MB prefetch decode failure propagated per-task");
+    }
+
     // ── Malformed chunked submit: struct promises N bytes but a non-DATA
     //    frame arrives instead. Must be a per-task error (session alive), so
     //    a version-mismatched phone can fall back to the legacy format. ────
@@ -1319,11 +1375,22 @@ int main() {
         //    continuation lands across later poll ticks — then drain both
         //    responses in order. Regression for "a DATA frame arriving
         //    mid-task used to count as a protocol violation and dropped the
-        //    whole session". The staged output must also be pixel-equal to a
-        //    serial resubmit of the same input. ─────────────────────────────
+        //    whole session" and for "chunked prefetch size guard skipped
+        //    start_ahead_decode on >4 MB chunked uploads". The staged output
+        //    must also be pixel-equal to a serial resubmit of the same input. ─
         {
             const auto slow = make_noise_jpeg(2600, 2000, 98);
             const auto pipelined = make_noise_jpeg(2400, 2200, 97);
+            constexpr size_t kFourMB = 4ull * 1024ull * 1024ull;
+            CHECK(slow.size() > kFourMB);
+            CHECK(pipelined.size() > kFourMB);
+
+            const auto staged_log = dir / "staged_chunked_prefetch.log";
+            std::fflush(stdout);
+            const int staged_saved_stdout = dup_stdout_fd();
+            CHECK(staged_saved_stdout >= 0);
+            const std::string staged_log_str = staged_log.string();
+            CHECK(std::freopen(staged_log_str.c_str(), "w", stdout) != nullptr);
 
             // Task A fully uploaded first — reassembly is eager, so its
             // worker is computing while task B travels.
@@ -1358,15 +1425,33 @@ int main() {
             CHECK(resp_b.has_value());
             CHECK(resp_b->first.success == 1);
 
+            std::fflush(stdout);
+            restore_stdout_fd(staged_saved_stdout);
+
+            size_t chunked_prefetch_count = 0;
+            {
+                std::ifstream in(staged_log);
+                std::string line;
+                while (std::getline(in, line)) {
+                    if (line.find("Submit-ahead prefetch decode started for") !=
+                            std::string::npos &&
+                        line.find("(chunked)") != std::string::npos) {
+                        ++chunked_prefetch_count;
+                    }
+                }
+            }
+            CHECK(chunked_prefetch_count >= 2);
+
             auto serial_b = submit_chunked_and_await(
                 rsock, *rsession, pipelined, model_name_env, "jpg", 0);
             CHECK(serial_b.has_value());
             CHECK(serial_b->first.success == 1);
             CHECK(outputs_equivalent(resp_b->second, serial_b->second));
             std::println("OK submit-ahead staging: {:.2f} MB+{:.2f} MB pipelined, "
-                         "responses in order, pixels identical to serial",
+                         "{} chunked prefetch(es), responses in order, pixels identical to serial",
                          static_cast<double>(slow.size()) / (1024.0 * 1024.0),
-                         static_cast<double>(pipelined.size()) / (1024.0 * 1024.0));
+                         static_cast<double>(pipelined.size()) / (1024.0 * 1024.0),
+                         chunked_prefetch_count);
         }
 
         // ── Submit-ahead prefetch DECODE failure: the head staged entry now
@@ -1419,6 +1504,62 @@ int main() {
             std::println("OK submit-ahead prefetch failure: '{}' propagated "
                          "per-task, session survived",
                          err);
+        }
+
+        // ── Queue-head promotion prefetch: send 5 >4 MB chunked submits so
+        //    inflight saturates at kMaxInflightTasks (3) and multiple complete
+        //    captures sit in captures. Popping capture #4 must immediately
+        //    trigger prefetch for capture #5 when it becomes the new head. ──
+        {
+            const auto over_4mb = make_noise_jpeg(2100, 1700, 98);
+            constexpr size_t kFourMB = 4ull * 1024ull * 1024ull;
+            CHECK(over_4mb.size() > kFourMB);
+            constexpr size_t kPromoBatch = 5;
+
+            const auto promo_log = dir / "queue_head_promo_prefetch.log";
+            std::fflush(stdout);
+            const int promo_saved_stdout = dup_stdout_fd();
+            CHECK(promo_saved_stdout >= 0);
+            const std::string promo_log_str = promo_log.string();
+            CHECK(std::freopen(promo_log_str.c_str(), "w", stdout) != nullptr);
+
+            for (size_t i = 0; i < kPromoBatch; ++i) {
+                ClientTaskSubmit t = make_task(over_4mb, model_name_env, "jpg", 512);
+                CHECK(send_sealed(rsock, *rsession,
+                                  MessageType::MSG_CLIENT_SUBMIT, &t, sizeof(t)));
+                for (size_t off = 0; off < over_4mb.size(); off += CLIENT_DATA_CHUNK_BYTES) {
+                    const size_t n =
+                        std::min<size_t>(CLIENT_DATA_CHUNK_BYTES, over_4mb.size() - off);
+                    CHECK(send_sealed(rsock, *rsession,
+                                      MessageType::MSG_CLIENT_DATA,
+                                      over_4mb.data() + off, n));
+                }
+            }
+            for (size_t i = 0; i < kPromoBatch; ++i) {
+                auto resp = drain_until_response(rsock, *rsession, nullptr);
+                CHECK(resp.has_value());
+                CHECK(resp->first.success == 1);
+            }
+
+            std::fflush(stdout);
+            restore_stdout_fd(promo_saved_stdout);
+
+            size_t promo_prefetch_count = 0;
+            {
+                std::ifstream in(promo_log);
+                std::string line;
+                while (std::getline(in, line)) {
+                    if (line.find("Submit-ahead prefetch decode started for") !=
+                            std::string::npos &&
+                        line.find("(chunked)") != std::string::npos) {
+                        ++promo_prefetch_count;
+                    }
+                }
+            }
+            CHECK(promo_prefetch_count == kPromoBatch);
+            std::println("OK queue-head promotion prefetch: {}/{} >4 MB chunked "
+                         "submits prefetched",
+                         promo_prefetch_count, kPromoBatch);
         }
 
         // ── Big input, chunked vs single-frame upload. The same noise JPEG
