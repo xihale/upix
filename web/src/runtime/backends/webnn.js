@@ -3,33 +3,8 @@
 // using strictly <=4D intermediate shapes for maximum DirectML / CoreML / XNNPACK / LiteRT compatibility.
 
 import { resolveConvPads, resolveCropBounds, resolveSliceChannels } from './ops-utils.js';
+import { friendlyWebNnContextError, probeWebNn, probeWebNnDevice } from './probe.js';
 import { t } from '../../i18n/index.js';
-
-const DEVICE_LABELS = { gpu: 'GPU', npu: 'NPU', cpu: 'CPU' };
-
-/**
- * Maps raw `navigator.ml.createContext` failures (browser DOMException text such as
- * "Failed to execute 'createContext' on 'ML': WebNN is not supported on this platform.")
- * to localized user-facing hints. The raw browser text never reaches the UI directly.
- */
-function friendlyCreateContextError(err, deviceType = 'gpu') {
-  const raw = err instanceof Error ? err.message : String(err ?? '');
-  const lower = raw.toLowerCase();
-  if (lower.includes('not supported') || lower.includes('unsupported') || lower.includes('not available')) {
-    return t('runtime.webnnErrNotSupported');
-  }
-  if (lower.includes('permission') || lower.includes('denied') || lower.includes('blocked')) {
-    return t('runtime.webnnErrBlocked');
-  }
-  if (lower.includes('out of memory') || lower.includes('allocation') || lower.includes('resource')) {
-    return t('runtime.webnnErrOom');
-  }
-  const label = DEVICE_LABELS[deviceType] ?? String(deviceType).toUpperCase();
-  if (lower.includes('device') || lower.includes('adapter')) {
-    return t('runtime.webnnErrDevice', { device: label });
-  }
-  return raw ? t('runtime.webnnErrInitDetail', { detail: raw }) : t('runtime.webnnErrInit');
-}
 
 function tensorDesc(dims, dataType = 'float32') {
   return { dataType, shape: dims };
@@ -284,66 +259,11 @@ export class WebNnBackend {
   }
 
   static async probeDevice(deviceType = 'gpu', powerPreference = 'default') {
-    if (typeof navigator === 'undefined' || !navigator.ml || typeof MLGraphBuilder === 'undefined') {
-      return {
-        available: false,
-        reason: t('runtime.webnnNotEnabled'),
-      };
-    }
-    try {
-      const ctx = await navigator.ml.createContext({ deviceType, powerPreference });
-      if (ctx && typeof ctx.destroy === 'function') {
-        ctx.destroy();
-      }
-      return { available: true };
-    } catch (err) {
-      return {
-        available: false,
-        reason: friendlyCreateContextError(err, deviceType),
-      };
-    }
+    return probeWebNnDevice(deviceType, powerPreference);
   }
 
   static async probe() {
-    if (typeof navigator === 'undefined' || !navigator.ml || typeof MLGraphBuilder === 'undefined') {
-      return {
-        id: 'webnn',
-        available: false,
-        experimental: true,
-        label: 'WebNN',
-        deviceName: t('common.disabled'),
-        reason: t('runtime.webnnNotEnabled'),
-        features: { webnnDevices: { gpu: false, npu: false, cpu: false } },
-      };
-    }
-
-    const [gpu, npu, cpu] = await Promise.all([
-      WebNnBackend.probeDevice('gpu'),
-      WebNnBackend.probeDevice('npu'),
-      WebNnBackend.probeDevice('cpu'),
-    ]);
-    const anyAvailable = gpu.available || npu.available || cpu.available;
-    const supportedList = [
-      gpu.available ? 'GPU' : null,
-      npu.available ? 'NPU' : null,
-      cpu.available ? 'CPU' : null,
-    ].filter(Boolean);
-
-    return {
-      id: 'webnn',
-      available: anyAvailable,
-      experimental: true,
-      label: 'WebNN',
-      deviceName: anyAvailable ? `WebNN (${supportedList.join(' / ')})` : t('runtime.webnnNoDevices'),
-      reason: anyAvailable ? undefined : (gpu.reason || cpu.reason || t('runtime.webnnNoDevicesReason')),
-      features: {
-        webnnDevices: {
-          gpu: gpu.available,
-          npu: npu.available,
-          cpu: cpu.available,
-        },
-      },
-    };
+    return probeWebNn();
   }
 
   async getContext(deviceType = 'gpu', powerPreference = 'high-performance') {
@@ -358,7 +278,7 @@ export class WebNnBackend {
     try {
       ctx = await navigator.ml.createContext({ deviceType, powerPreference });
     } catch (err) {
-      throw new Error(`${friendlyCreateContextError(err, deviceType)} · ${t('runtime.webnnFlagHint')}`, { cause: err });
+      throw new Error(`${friendlyWebNnContextError(err, deviceType)} · ${t('runtime.webnnFlagHint')}`, { cause: err });
     }
     this.contexts.set(key, ctx);
     return { context: ctx, key };

@@ -1,7 +1,7 @@
 // Dedicated Web Worker executing WASM SIMD128 ncnn tile inference (`crates/upix-wasm`).
 
 import { UpixWasmBridge } from './wasm-bridge.js';
-import { setActiveLocale, t } from '../i18n/index.js';
+import { loadLocale, setActiveLocale, t } from '../i18n/index.js';
 
 let bridge = null;
 let loadedModel = null; // { name, handle, meta }
@@ -12,6 +12,7 @@ self.onmessage = async (event) => {
 
   try {
     if (msg.locale) {
+      await loadLocale(msg.locale);
       setActiveLocale(msg.locale);
     }
     if (msg.type === 'init') {

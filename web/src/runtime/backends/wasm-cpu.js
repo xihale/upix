@@ -2,19 +2,14 @@
 
 import { supportsWasmSimd128 } from '../wasm-bridge.js';
 import { getLocale, t } from '../../i18n/index.js';
+import {
+  MAX_WASM_WORKERS,
+  defaultThreadCount,
+  formatWasmDeviceName,
+  systemThreadMax,
+} from './probe.js';
 
-export const MAX_WASM_WORKERS = 16;
-
-export function defaultThreadCount() {
-  const hw = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
-  return Math.max(1, Math.min(hw, 12));
-}
-
-/** Hard ceiling for worker count on this device: cores, never above 16. */
-export function systemThreadMax() {
-  const hw = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
-  return Math.max(1, Math.min(hw, MAX_WASM_WORKERS));
-}
+export { MAX_WASM_WORKERS, defaultThreadCount, systemThreadMax };
 
 class WorkerSlot {
   constructor(worker) {
@@ -72,9 +67,11 @@ export class WasmCpuBackend {
   }
 
   getDeviceName(threads = defaultThreadCount()) {
-    const simdTag = this.simd128 ? 'SIMD128' : 'Scalar';
-    const workerTag = this.workersSupported && threads > 1 ? `${threads} Workers` : '1 Worker';
-    return `WASM ${simdTag} · ${workerTag}`;
+    return formatWasmDeviceName({
+      simd128: this.simd128,
+      workersSupported: this.workersSupported,
+      threads,
+    });
   }
 
   async ensurePool(desiredThreads) {

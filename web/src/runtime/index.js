@@ -10,15 +10,21 @@
 
 import { UpixWasmBridge, supportsWasmSimd128 } from './wasm-bridge.js';
 import { UpixModelStore } from './model-store.js';
-import { WasmCpuBackend, MAX_WASM_WORKERS, defaultThreadCount, systemThreadMax } from './backends/wasm-cpu.js';
-import { WebGpuBackend } from './backends/webgpu.js';
-import { WebNnBackend } from './backends/webnn.js';
+import {
+  MAX_WASM_WORKERS,
+  defaultThreadCount,
+  formatWasmDeviceName,
+  probeWebGpu,
+  probeWebNn,
+  probeWebNnDevice,
+  systemThreadMax,
+} from './backends/probe.js';
 import { decodeInputImage, encodeOutputImage, formatOutputFilename } from './image-io.js';
 import { resizeImageU8, resolveOutputDimensions } from './resize.js';
 import { isFollowOutputFormat, normalizeOutputFormat } from '../ui/format.js';
-import { createZipBlob } from './zip-utils.js';
-import { getSyntheticBenchmarkModel, SYNTH_BENCHMARK_MODEL_NAME } from './synth-model.js';
 import { t } from '../i18n/index.js';
+
+export const SYNTH_BENCHMARK_MODEL_NAME = 'upix-bench-srvgg-x2';
 
 const TILE_SHRINK_LADDER = [512, 384, 256, 192, 128, 96, 64];
 
@@ -162,11 +168,63 @@ export class UpixRuntime {
     this.wasm = null;
     this.modelStore = null;
     this.cpuBackend = null;
-    this.webgpuBackend = new WebGpuBackend();
-    this.webnnBackend = new WebNnBackend();
+    this.webgpuBackend = null;
+    this.webnnBackend = null;
+    this._cpuBackendPromise = null;
+    this._webgpuBackendPromise = null;
+    this._webnnBackendPromise = null;
     this.webnnAutoDisabled = false; // latched when auto-routed WebNN fails; degrades to WebGPU/WASM
     this.cachedCapabilities = null;
     this.modelMetaCache = new Map(); // modelName -> { scale, modelChannels, binLen }
+  }
+
+  async getWebGpuBackend() {
+    if (this.webgpuBackend) return this.webgpuBackend;
+    if (!this._webgpuBackendPromise) {
+      this._webgpuBackendPromise = import('./backends/webgpu.js')
+        .then(({ WebGpuBackend }) => {
+          this.webgpuBackend = new WebGpuBackend();
+          return this.webgpuBackend;
+        })
+        .catch((err) => {
+          this._webgpuBackendPromise = null;
+          throw err;
+        });
+    }
+    return this._webgpuBackendPromise;
+  }
+
+  async getWebNnBackend() {
+    if (this.webnnBackend) return this.webnnBackend;
+    if (!this._webnnBackendPromise) {
+      this._webnnBackendPromise = import('./backends/webnn.js')
+        .then(({ WebNnBackend }) => {
+          this.webnnBackend = new WebNnBackend();
+          return this.webnnBackend;
+        })
+        .catch((err) => {
+          this._webnnBackendPromise = null;
+          throw err;
+        });
+    }
+    return this._webnnBackendPromise;
+  }
+
+  async getCpuBackend() {
+    await this.init();
+    if (this.cpuBackend) return this.cpuBackend;
+    if (!this._cpuBackendPromise) {
+      this._cpuBackendPromise = import('./backends/wasm-cpu.js')
+        .then(({ WasmCpuBackend }) => {
+          this.cpuBackend = new WasmCpuBackend(this.wasm);
+          return this.cpuBackend;
+        })
+        .catch((err) => {
+          this._cpuBackendPromise = null;
+          throw err;
+        });
+    }
+    return this._cpuBackendPromise;
   }
 
   async init() {
@@ -175,7 +233,6 @@ export class UpixRuntime {
       this.initPromise = (async () => {
         this.wasm = await UpixWasmBridge.create(this.config.wasmUrl);
         this.modelStore = new UpixModelStore(this.wasm);
-        this.cpuBackend = new WasmCpuBackend(this.wasm);
         this.cachedCapabilities = null;
         return this;
       })().catch((err) => {
@@ -225,27 +282,30 @@ export class UpixRuntime {
     }
 
     const [webgpu, webnn] = await Promise.all([
-      WebGpuBackend.probe(),
-      WebNnBackend.probe(),
+      probeWebGpu(),
+      probeWebNn(),
     ]);
 
     const hwThreads = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
     const threads = Math.max(1, Math.min(hwThreads, MAX_WASM_WORKERS));
     const simd128 = supportsWasmSimd128();
     const isolated = globalThis.crossOriginIsolated === true;
+    const autoThreads = defaultThreadCount();
     const wasm = {
       id: 'wasm',
       available: wasmAvailable,
       label: 'WASM (CPU)',
       deviceName: wasmAvailable
-        ? this.cpuBackend.getDeviceName(defaultThreadCount())
+        ? (this.cpuBackend
+          ? this.cpuBackend.getDeviceName(autoThreads)
+          : formatWasmDeviceName({ simd128, threads: autoThreads }))
         : t('common.unavailable'),
       reason: wasmReason,
       features: {
         simd128,
         threads,
         // What '自动' resolves to for the next run — surfaced in the UI.
-        autoThreads: defaultThreadCount(),
+        autoThreads,
         crossOriginIsolated: isolated,
       },
     };
@@ -255,7 +315,7 @@ export class UpixRuntime {
   }
 
   async probeWebNnDevice(deviceType = 'gpu', powerPreference = 'default') {
-    return WebNnBackend.probeDevice(deviceType, powerPreference);
+    return probeWebNnDevice(deviceType, powerPreference);
   }
 
   async listModels(options = {}) {
@@ -294,6 +354,7 @@ export class UpixRuntime {
 
   async resolveModelPayload(modelName) {
     if (!modelName || modelName === SYNTH_BENCHMARK_MODEL_NAME) {
+      const { getSyntheticBenchmarkModel } = await import('./synth-model.js');
       return getSyntheticBenchmarkModel();
     }
     try {
@@ -552,7 +613,8 @@ export class UpixRuntime {
 
         try {
           if (backendUsed === 'webgpu') {
-            const res = await this.webgpuBackend.runTiles({
+            const webgpuBackend = await this.getWebGpuBackend();
+            const res = await webgpuBackend.runTiles({
               wasmBridge: this.wasm,
               modelPayload,
               regions,
@@ -575,7 +637,8 @@ export class UpixRuntime {
             });
             deviceName = res.deviceName;
           } else if (backendUsed === 'webnn') {
-            const res = await this.webnnBackend.runTiles({
+            const webnnBackend = await this.getWebNnBackend();
+            const res = await webnnBackend.runTiles({
               wasmBridge: this.wasm,
               modelPayload,
               regions,
@@ -599,7 +662,8 @@ export class UpixRuntime {
             });
             deviceName = res.deviceName;
           } else {
-            const res = await this.cpuBackend.runTiles({
+            const cpuBackend = await this.getCpuBackend();
+            const res = await cpuBackend.runTiles({
               modelPayload,
               regions,
               extractTile: (r, ch) => pinnedInput.extractTile(r, ch),
@@ -769,6 +833,7 @@ export class UpixRuntime {
       }
     }
     if (!modelPayload) {
+      const { getSyntheticBenchmarkModel } = await import('./synth-model.js');
       modelPayload = getSyntheticBenchmarkModel();
     }
 
@@ -776,7 +841,8 @@ export class UpixRuntime {
 
     let res;
     if (resolvedBackend === 'webgpu') {
-      res = await this.webgpuBackend.benchmarkTile({
+      const webgpuBackend = await this.getWebGpuBackend();
+      res = await webgpuBackend.benchmarkTile({
         wasmBridge: this.wasm,
         modelPayload,
         tileSize,
@@ -784,7 +850,8 @@ export class UpixRuntime {
         preferFp16,
       });
     } else if (resolvedBackend === 'webnn') {
-      res = await this.webnnBackend.benchmarkTile({
+      const webnnBackend = await this.getWebNnBackend();
+      res = await webnnBackend.benchmarkTile({
         wasmBridge: this.wasm,
         modelPayload,
         tileSize,
@@ -796,7 +863,8 @@ export class UpixRuntime {
       const threads = wasmThreads === 'auto' || wasmThreads === 0
         ? 0
         : Math.min(normalizePositiveInt(wasmThreads) || 1, systemThreadMax());
-      res = await this.cpuBackend.benchmarkTile({
+      const cpuBackend = await this.getCpuBackend();
+      res = await cpuBackend.benchmarkTile({
         modelPayload,
         tileSize,
         channels,
@@ -821,6 +889,7 @@ export class UpixRuntime {
   }
 
   async buildZipArchive(entries) {
+    const { createZipBlob } = await import('./zip-utils.js');
     return createZipBlob(entries);
   }
 
@@ -834,5 +903,3 @@ export class UpixRuntime {
 export function createUpixRuntime(config = {}) {
   return new UpixRuntime(config);
 }
-
-export { SYNTH_BENCHMARK_MODEL_NAME };

@@ -1,12 +1,34 @@
 import { readStoredLocalePref, resolveLocale, SUPPORTED_LOCALES } from './locale.js';
-import zhCN from './locales/zh-CN.js';
-import en from './locales/en.js';
 
 export * from './locale.js';
 
-const CATALOGS = { 'zh-CN': zhCN, en };
+const LOCALE_LOADERS = {
+  'zh-CN': () => import('./locales/zh-CN.js'),
+  en: () => import('./locales/en.js'),
+};
+
+const CATALOGS = {};
+const localeLoadPromises = new Map();
 
 let activeLocale = resolveLocale(readStoredLocalePref());
+
+export async function loadLocale(locale = activeLocale) {
+  const normalized = SUPPORTED_LOCALES.includes(locale) ? locale : 'en';
+  if (CATALOGS[normalized]) return CATALOGS[normalized];
+  let pending = localeLoadPromises.get(normalized);
+  if (!pending) {
+    pending = LOCALE_LOADERS[normalized]()
+      .then((mod) => {
+        CATALOGS[normalized] = mod.default;
+        return mod.default;
+      })
+      .finally(() => {
+        localeLoadPromises.delete(normalized);
+      });
+    localeLoadPromises.set(normalized, pending);
+  }
+  return pending;
+}
 
 const pluralCache = new Map();
 const numberFmtCache = new Map();
@@ -166,9 +188,9 @@ function interpolate(template, params, locale) {
 }
 
 export function t(key, params, locale = activeLocale) {
-  const dict = CATALOGS[locale] ?? CATALOGS.en;
-  let entry = lookup(dict, key);
-  if (entry === undefined && locale !== 'en') {
+  const dict = CATALOGS[locale] ?? CATALOGS[activeLocale] ?? CATALOGS.en;
+  let entry = dict ? lookup(dict, key) : undefined;
+  if (entry === undefined && locale !== 'en' && CATALOGS.en) {
     entry = lookup(CATALOGS.en, key);
   }
   if (entry === undefined) return key;

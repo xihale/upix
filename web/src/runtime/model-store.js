@@ -1,7 +1,6 @@
 // IndexedDB model store + GitHub Release `manifest.json` client + local `.param`/`.bin`/`.zip` importer.
 // Verifies SHA-256 digests (`crypto.subtle` with WASM `upix_sha256_hex` fallback for LAN HTTP contexts).
 
-import { extractZipEntries } from './zip-utils.js';
 import { t } from '../i18n/index.js';
 
 const DB_NAME = 'upix-models-v1';
@@ -548,6 +547,7 @@ export class UpixModelStore {
       onProgress({ loaded: zipBytes.byteLength, total: zipBytes.byteLength, phase: 'verify' });
     }
 
+    const { extractZipEntries } = await import('./zip-utils.js');
     const entries = await extractZipEntries(zipBytes);
     const paramBytes = entries.get(`${name}.param`)
       || [...entries.entries()].find(([k]) => k.endsWith('.param'))?.[1];
@@ -590,6 +590,7 @@ export class UpixModelStore {
         const ab = await file.arrayBuffer();
         const zipBytes = new Uint8Array(ab);
         const sha = await computeSha256Hex(zipBytes, this.wasm);
+        const { extractZipEntries } = await import('./zip-utils.js');
         const entries = await extractZipEntries(zipBytes);
         const zipParams = new Map();
         const zipBins = new Map();
