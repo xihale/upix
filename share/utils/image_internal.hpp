@@ -2,6 +2,7 @@
 
 #include "image.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -81,6 +82,53 @@ auto load_png(std::span<const uint8_t> buffer)
 auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp,
                          const EncoderOptions& opts)
     -> expected<std::vector<uint8_t>, ImageError>;
+
+// Straight-alpha row compositing over an RGB matte color for JPEG export.
+inline void composite_rgba_to_rgb_row(const uint8_t* src, uint8_t* dst, int width,
+                                      std::array<uint8_t, 3> matte) noexcept {
+    const unsigned int bg_r = matte[0];
+    const unsigned int bg_g = matte[1];
+    const unsigned int bg_b = matte[2];
+    for (int x = 0; x < width; ++x) {
+        const size_t s = static_cast<size_t>(x) * 4;
+        const size_t d = static_cast<size_t>(x) * 3;
+        const unsigned int a = src[s + 3];
+        if (a == 255u) {
+            dst[d + 0] = src[s + 0];
+            dst[d + 1] = src[s + 1];
+            dst[d + 2] = src[s + 2];
+        } else if (a == 0u) {
+            dst[d + 0] = matte[0];
+            dst[d + 1] = matte[1];
+            dst[d + 2] = matte[2];
+        } else {
+            const unsigned int inv_a = 255u - a;
+            dst[d + 0] = static_cast<uint8_t>((src[s + 0] * a + bg_r * inv_a + 127u) / 255u);
+            dst[d + 1] = static_cast<uint8_t>((src[s + 1] * a + bg_g * inv_a + 127u) / 255u);
+            dst[d + 2] = static_cast<uint8_t>((src[s + 2] * a + bg_b * inv_a + 127u) / 255u);
+        }
+    }
+}
+
+inline void composite_ga_to_gray_row(const uint8_t* src, uint8_t* dst, int width,
+                                     std::array<uint8_t, 3> matte) noexcept {
+    const unsigned int bg =
+        (77u * matte[0] + 150u * matte[1] + 29u * matte[2] + 128u) >> 8;
+    const uint8_t bg_u8 = static_cast<uint8_t>(bg);
+    for (int x = 0; x < width; ++x) {
+        const size_t s = static_cast<size_t>(x) * 2;
+        const unsigned int a = src[s + 1];
+        if (a == 255u) {
+            dst[static_cast<size_t>(x)] = src[s + 0];
+        } else if (a == 0u) {
+            dst[static_cast<size_t>(x)] = bg_u8;
+        } else {
+            const unsigned int inv_a = 255u - a;
+            dst[static_cast<size_t>(x)] =
+                static_cast<uint8_t>((src[s + 0] * a + bg * inv_a + 127u) / 255u);
+        }
+    }
+}
 
 auto load_jpeg(std::span<const uint8_t> buffer, int max_dim = 0)
     -> expected<Image, ImageError>;

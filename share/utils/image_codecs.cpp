@@ -1255,10 +1255,11 @@ auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp
                          const EncoderOptions& opts)
     -> expected<std::vector<uint8_t>, ImageError> {
     const int channels = image.channels();
-    if (channels != 1 && channels != 3) {
-        return std::unexpected(ImageError{15, "JPEG only supports 1 or 3 channels"});
+    if (channels < 1 || channels > 4) {
+        return std::unexpected(ImageError{15, "JPEG only supports 1 to 4 channels"});
     }
 
+    const int out_channels = (channels == 1 || channels == 2) ? 1 : 3;
     const int width = image.width();
     const int height = image.height();
     const int clamped_quality = std::clamp(quality, 1, 100);
@@ -1285,15 +1286,15 @@ auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp
 
     cinfo.image_width = static_cast<JDIMENSION>(width);
     cinfo.image_height = static_cast<JDIMENSION>(height);
-    cinfo.input_components = channels;
-    cinfo.in_color_space = channels == 1 ? JCS_GRAYSCALE : JCS_RGB;
+    cinfo.input_components = out_channels;
+    cinfo.in_color_space = out_channels == 1 ? JCS_GRAYSCALE : JCS_RGB;
 
     jpeg_set_defaults(&cinfo);
     // Chroma subsampling via sampling factors (libjpeg default is
     // Y=2x2, Cb/Cr=1x1 = 4:2:0). 422/444 widen the chroma resolution
     // at the cost of file size; values outside {420,422,444} degrade
     // to the 4:2:0 default (validate() rejects them at config level).
-    if (channels == 3) {
+    if (out_channels == 3) {
         int subsampling = opts.jpeg_subsampling;
         if (subsampling != 422 && subsampling != 444) {
             subsampling = 420;
@@ -1321,18 +1322,39 @@ auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp
                           static_cast<unsigned int>(app1.size()));
     }
 
-    std::vector<JSAMPROW> row_pointers(static_cast<size_t>(height));
-    const size_t row_stride = static_cast<size_t>(width) * static_cast<size_t>(channels);
+    const size_t src_row_stride =
+        static_cast<size_t>(width) * static_cast<size_t>(channels);
     const uint8_t* data = image.data();
-    for (const int y : std::views::iota(0, height)) {
-        row_pointers[static_cast<size_t>(y)] =
-            const_cast<JSAMPROW>(&data[static_cast<size_t>(y) * row_stride]);
-    }
 
     try {
-        while (cinfo.next_scanline < cinfo.image_height) {
-            JDIMENSION num_lines = cinfo.image_height - cinfo.next_scanline;
-            jpeg_write_scanlines(&cinfo, &row_pointers[cinfo.next_scanline], num_lines);
+        if (channels == 1 || channels == 3) {
+            std::vector<JSAMPROW> row_pointers(static_cast<size_t>(height));
+            for (const int y : std::views::iota(0, height)) {
+                row_pointers[static_cast<size_t>(y)] =
+                    const_cast<JSAMPROW>(&data[static_cast<size_t>(y) * src_row_stride]);
+            }
+            while (cinfo.next_scanline < cinfo.image_height) {
+                JDIMENSION num_lines = cinfo.image_height - cinfo.next_scanline;
+                jpeg_write_scanlines(&cinfo, &row_pointers[cinfo.next_scanline], num_lines);
+            }
+        } else {
+            // Composite alpha over the configured matte color row-by-row using
+            // a single reusable scanline scratch buffer (O(width) extra RAM).
+            std::vector<uint8_t> row_buf(
+                static_cast<size_t>(width) * static_cast<size_t>(out_channels));
+            while (cinfo.next_scanline < cinfo.image_height) {
+                const uint8_t* src_row =
+                    data + static_cast<size_t>(cinfo.next_scanline) * src_row_stride;
+                if (channels == 4) {
+                    composite_rgba_to_rgb_row(src_row, row_buf.data(), width,
+                                              opts.jpeg_matte_rgb);
+                } else {
+                    composite_ga_to_gray_row(src_row, row_buf.data(), width,
+                                             opts.jpeg_matte_rgb);
+                }
+                JSAMPROW row_ptr = row_buf.data();
+                jpeg_write_scanlines(&cinfo, &row_ptr, 1);
+            }
         }
 
         jpeg_finish_compress(&cinfo);
@@ -1519,12 +1541,17 @@ auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp
 }
 
 auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
-    int width = 0, height = 0;
-    if (!WebPGetInfo(buffer.data(), buffer.size(), &width, &height) || !width || !height) {
+    WebPBitstreamFeatures features{};
+    if (WebPGetFeatures(buffer.data(), buffer.size(), &features) != VP8_STATUS_OK ||
+        features.width <= 0 || features.height <= 0) {
         return std::unexpected(ImageError{7, "Invalid WebP header"});
     }
 
-    // Decoder config instead of the one-shot WebPDecodeRGB: enables
+    const int width = features.width;
+    const int height = features.height;
+    const int channels = features.has_alpha ? 4 : 3;
+
+    // Decoder config instead of the one-shot WebPDecodeRGB*: enables
     // multithreaded decode and decodes straight into the Image buffer
     // (the simple API forces an extra full-size copy).
     WebPDecoderConfig cfg;
@@ -1533,12 +1560,13 @@ auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     }
     cfg.options.use_threads = static_cast<int>(std::thread::hardware_concurrency());
 
-    Image img(width, height, 3);
-    cfg.output.colorspace = MODE_RGB;
+    Image img(width, height, channels);
+    cfg.output.colorspace = channels == 4 ? MODE_RGBA : MODE_RGB;
     cfg.output.is_external_memory = 1;
     cfg.output.u.RGBA.rgba = img.data();
-    cfg.output.u.RGBA.stride = width * 3;
-    cfg.output.u.RGBA.size = static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
+    cfg.output.u.RGBA.stride = width * channels;
+    cfg.output.u.RGBA.size =
+        static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels);
 
     if (WebPDecode(buffer.data(), buffer.size(), &cfg) != VP8_STATUS_OK) {
         return std::unexpected(ImageError{7, "WebP decode failed"});
