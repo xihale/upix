@@ -214,10 +214,30 @@ int cmd_process(const args::Process& a) {
             LOG_INFO("Engine", "starting warm engine daemon...");
             if (upix::ensure_serve_daemon_running(
                     models_dir, args::Daemon{}.idle_timeout_s, spawn_err, {},
-                    model_name, false)) {
+                    model_name, false, &g_cancel_requested)) {
                 LOG_INFO("Engine", "delegating to warm engine daemon...");
                 if (auto rc = try_delegate()) {
                     return *rc;
+                }
+            } else {
+                if (g_cancel_requested.load(std::memory_order_acquire)) {
+                    LOG_WARNING("Engine", "Processing cancelled");
+                    return 1;
+                }
+                const bool missing_model =
+                    spawn_err.find("no models found") != std::string::npos ||
+                    spawn_err.find("model not found") != std::string::npos ||
+                    spawn_err.find("model scan failed") != std::string::npos;
+                if (missing_model) {
+                    LOG_ERROR("Engine", "{}", spawn_err);
+                    log_missing_model_hint();
+                    return 1;
+                }
+                if (!spawn_err.empty()) {
+                    LOG_WARNING("Engine",
+                                "warm engine daemon failed to start ({}); "
+                                "falling back to inline processing",
+                                spawn_err);
                 }
             }
         }

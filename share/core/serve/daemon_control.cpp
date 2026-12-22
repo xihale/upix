@@ -24,6 +24,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -86,6 +87,249 @@ void sleep_ms(int ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 #endif
+
+constexpr size_t kMaxStartupPipeBytes = 4096;
+constexpr int kStartupPollSliceMs = 25;
+constexpr int kStartupTimeoutMs = 30000;
+
+// Child-side RAII writer for the daemon startup handshake pipe.
+// Sends a single '\n'-terminated status line ("READY\n" or "ERROR:<msg>\n")
+// and immediately closes the write end so the parent unblocks. Even if the
+// child returns early or crashes, closing the write end delivers EOF.
+class StartupPipeWriter {
+public:
+    explicit StartupPipeWriter(intptr_t handle) : handle_(handle) {}
+    ~StartupPipeWriter() { close(); }
+
+    StartupPipeWriter(const StartupPipeWriter&) = delete;
+    StartupPipeWriter& operator=(const StartupPipeWriter&) = delete;
+
+    auto valid() const -> bool {
+#ifdef _WIN32
+        return handle_ != -1 && handle_ != 0 &&
+               reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle_)) != INVALID_HANDLE_VALUE;
+#else
+        return handle_ >= 0;
+#endif
+    }
+
+    auto send_ready() -> void {
+        send_line("READY");
+    }
+
+    auto send_error(std::string_view message) -> void {
+        std::string line = "ERROR:";
+        line.reserve(6 + std::min<size_t>(message.size(), kMaxStartupPipeBytes - 8));
+        for (char c : message) {
+            if (line.size() >= kMaxStartupPipeBytes - 1) break;
+            line.push_back((c == '\n' || c == '\r') ? ' ' : c);
+        }
+        send_line(line);
+    }
+
+    auto close() -> void {
+        if (!valid()) return;
+#ifdef _WIN32
+        ::CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle_)));
+#else
+        ::close(static_cast<int>(handle_));
+#endif
+        handle_ = -1;
+    }
+
+private:
+    auto send_line(std::string_view line) -> void {
+        if (!valid()) return;
+        std::string payload(line);
+        payload.push_back('\n');
+#ifdef _WIN32
+        HANDLE h = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle_));
+        size_t off = 0;
+        while (off < payload.size()) {
+            DWORD written = 0;
+            const DWORD chunk = static_cast<DWORD>(
+                std::min<size_t>(payload.size() - off, 0x7fffffffu));
+            if (!::WriteFile(h, payload.data() + off, chunk, &written, nullptr) ||
+                written == 0) {
+                break;
+            }
+            off += written;
+        }
+#else
+        const int fd = static_cast<int>(handle_);
+        size_t off = 0;
+        while (off < payload.size()) {
+            const ssize_t n = ::write(fd, payload.data() + off, payload.size() - off);
+            if (n > 0) {
+                off += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+#endif
+        close();
+    }
+
+    intptr_t handle_ = -1;
+};
+
+// Parent-side RAII reader for the daemon startup handshake pipe.
+class StartupPipeReader {
+public:
+    explicit StartupPipeReader(intptr_t handle = -1) : handle_(handle) {}
+    ~StartupPipeReader() { close(); }
+
+    StartupPipeReader(const StartupPipeReader&) = delete;
+    StartupPipeReader& operator=(const StartupPipeReader&) = delete;
+
+    enum class Result { Ready, Error, Eof, Cancelled, Timeout };
+
+    auto wait(int timeout_ms,
+              const std::atomic<bool>* cancel,
+              std::string& out_message) -> Result {
+        out_message.clear();
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        std::string buf;
+
+#ifdef _WIN32
+        HANDLE h = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle_));
+        bool eof = false;
+        while (true) {
+            if (cancel && cancel->load(std::memory_order_acquire)) {
+                return Result::Cancelled;
+            }
+            DWORD avail = 0;
+            if (!::PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) {
+                eof = true;
+                break;
+            }
+            if (avail > 0) {
+                char tmp[256];
+                DWORD nread = 0;
+                const DWORD to_read = static_cast<DWORD>(
+                    std::min<DWORD>(avail, static_cast<DWORD>(sizeof(tmp))));
+                if (!::ReadFile(h, tmp, to_read, &nread, nullptr) || nread == 0) {
+                    eof = true;
+                    break;
+                }
+                const size_t take = std::min<size_t>(
+                    nread, kMaxStartupPipeBytes - buf.size());
+                buf.append(tmp, take);
+                if (buf.find('\n') != std::string::npos ||
+                    buf.size() >= kMaxStartupPipeBytes) {
+                    break;
+                }
+                continue;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return Result::Timeout;
+            }
+            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now).count();
+            sleep_ms(static_cast<int>(
+                std::min<int64_t>(kStartupPollSliceMs, std::max<int64_t>(1, rem))));
+        }
+        (void)eof;
+#else
+        const int fd = static_cast<int>(handle_);
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) {
+            (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+        while (true) {
+            if (cancel && cancel->load(std::memory_order_acquire)) {
+                return Result::Cancelled;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return Result::Timeout;
+            }
+            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now).count();
+            const int slice = static_cast<int>(
+                std::min<int64_t>(kStartupPollSliceMs, std::max<int64_t>(1, rem)));
+
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            const int prc = ::poll(&pfd, 1, slice);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (prc == 0) {
+                continue;
+            }
+            if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+                bool done = false;
+                char tmp[256];
+                for (;;) {
+                    const ssize_t n = ::read(fd, tmp, sizeof(tmp));
+                    if (n > 0) {
+                        const size_t take = std::min<size_t>(
+                            static_cast<size_t>(n), kMaxStartupPipeBytes - buf.size());
+                        buf.append(tmp, take);
+                        if (buf.find('\n') != std::string::npos ||
+                            buf.size() >= kMaxStartupPipeBytes) {
+                            done = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (n == 0) {
+                        done = true;
+                        break;
+                    }
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        if (pfd.revents & (POLLHUP | POLLERR)) done = true;
+                        break;
+                    }
+                    done = true;
+                    break;
+                }
+                if (done) break;
+            }
+        }
+#endif
+
+        // Trim at first newline / CR.
+        if (const auto nl = buf.find('\n'); nl != std::string::npos) {
+            buf.resize(nl);
+        }
+        while (!buf.empty() && (buf.back() == '\r' || buf.back() == '\n')) {
+            buf.pop_back();
+        }
+        if (buf == "READY") {
+            return Result::Ready;
+        }
+        if (buf.starts_with("ERROR:")) {
+            out_message = buf.substr(6);
+            return Result::Error;
+        }
+        return Result::Eof;
+    }
+
+    auto close() -> void {
+#ifdef _WIN32
+        if (handle_ != -1 && handle_ != 0 &&
+            reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle_)) != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle_)));
+        }
+#else
+        if (handle_ >= 0) {
+            ::close(static_cast<int>(handle_));
+        }
+#endif
+        handle_ = -1;
+    }
+
+private:
+    intptr_t handle_ = -1;
+};
 
 }  // namespace
 
@@ -231,13 +475,22 @@ auto serve_daemon_stop(const std::string& socket_path) -> bool {
 }
 
 auto run_serve_daemon(const ServeDaemonOptions& options) -> int {
+#ifndef _WIN32
+    // Avoid SIGPIPE killing the daemon if a parent cancels and closes the
+    // startup handshake pipe (or if a client disconnects mid-response).
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    StartupPipeWriter startup_pipe(options.startup_pipe_fd);
+
     std::string socket_path = options.socket_path;
     if (socket_path.empty()) {
         socket_path = default_serve_socket_path();
     }
     if (socket_path.empty()) {
-        LOG_ERROR("Daemon",
-                  "no default endpoint available (set XDG_CACHE_HOME or HOME)");
+        const char* msg =
+            "no default endpoint available (set XDG_CACHE_HOME or HOME)";
+        LOG_ERROR("Daemon", "{}", msg);
+        startup_pipe.send_error(msg);
         return 1;
     }
     const std::string pid_path = serve_pid_file_path(socket_path);
@@ -262,7 +515,10 @@ auto run_serve_daemon(const ServeDaemonOptions& options) -> int {
             pid_t existing = 0;
             pf >> existing;
             if (pid_is_upix_daemon(existing)) {
-                LOG_ERROR("Daemon", "daemon already running (pid {})", existing);
+                const std::string msg =
+                    std::format("daemon already running (pid {})", existing);
+                LOG_ERROR("Daemon", "{}", msg);
+                startup_pipe.send_error(msg);
                 return 1;
             }
             // pid file present but process dead → stale, overwritten below.
@@ -271,9 +527,15 @@ auto run_serve_daemon(const ServeDaemonOptions& options) -> int {
 
     ServeDaemon daemon;
     daemon.set_idle_timeout(options.idle_timeout_s);
+    std::string start_err;
     int rc = daemon.start(socket_path, options.models_dir, options.model_name,
-                          options.force_cpu ? ServeDevice::CPU : ServeDevice::GPU);
+                          options.force_cpu ? ServeDevice::CPU : ServeDevice::GPU,
+                          &start_err);
     if (rc != 0) {
+        startup_pipe.send_error(
+            start_err.empty()
+                ? std::format("daemon failed to start (code {})", rc)
+                : start_err);
         // We never wrote the pid file on a failed start, so whatever sits
         // there belongs to someone else. Remove it only when it describes no
         // live upix daemon: a lost start race (bind refused because another
@@ -288,15 +550,21 @@ auto run_serve_daemon(const ServeDaemonOptions& options) -> int {
         return rc;
     }
 
-    // Write pid file after successful start (so stop can find us).
+    // Write pid file after successful start (so stop and status callers see
+    // the live pid as soon as READY arrives over the startup pipe).
+    {
 #ifdef _WIN32
-    std::ofstream(pid_path) << static_cast<unsigned long>(::GetCurrentProcessId());
+        std::ofstream(pid_path) << static_cast<unsigned long>(::GetCurrentProcessId());
 #else
-    std::ofstream(pid_path) << ::getpid();
+        std::ofstream(pid_path) << ::getpid();
 #endif
+    }
 
     g_control_daemon = &daemon;
     install_shutdown_handlers();
+
+    // Signal readiness and close the handshake pipe before entering the loop.
+    startup_pipe.send_ready();
 
     daemon.run();  // returns when stop_requested_ is set (via signal) or idle timeout
 
@@ -420,9 +688,13 @@ auto daemon_endpoint_present(const std::string& socket_path) -> bool {
     return local_endpoint_exists(resolved);
 }
 
-auto spawn_serve_daemon(const ServeDaemonOptions& options,
-                        std::string& err) -> bool {
+namespace {
+
+auto spawn_serve_daemon_impl(const ServeDaemonOptions& options,
+                             std::string& err,
+                             intptr_t* out_read_handle) -> bool {
     err.clear();
+    if (out_read_handle) *out_read_handle = -1;
     const std::string sock = resolve_socket_or_default(options.socket_path);
     if (sock.empty()) {
         err = "no default daemon socket path available";
@@ -441,6 +713,25 @@ auto spawn_serve_daemon(const ServeDaemonOptions& options,
         options.idle_timeout_s > 0 ? options.idle_timeout_s : 0);
 
 #ifdef _WIN32
+    HANDLE read_h = nullptr;
+    HANDLE write_h = nullptr;
+    if (out_read_handle) {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        if (!::CreatePipe(&read_h, &write_h, &sa, 0)) {
+            err = std::format("CreatePipe failed ({})", ::GetLastError());
+            return false;
+        }
+        if (!::SetHandleInformation(read_h, HANDLE_FLAG_INHERIT, 0)) {
+            const DWORD gle = ::GetLastError();
+            ::CloseHandle(read_h);
+            ::CloseHandle(write_h);
+            err = std::format("SetHandleInformation failed ({})", gle);
+            return false;
+        }
+    }
+
     std::wstring cmdline;
     append_quoted_win32_arg(cmdline, exe->wstring());
     append_quoted_win32_arg(cmdline, L"--upix-internal-daemon");
@@ -449,28 +740,109 @@ auto spawn_serve_daemon(const ServeDaemonOptions& options,
     append_quoted_win32_arg(cmdline, utf8_to_wide(options.model_name));
     append_quoted_win32_arg(cmdline, utf8_to_wide(device));
     append_quoted_win32_arg(cmdline, utf8_to_wide(idle));
+    if (out_read_handle) {
+        const auto hval = reinterpret_cast<uintptr_t>(write_h);
+        append_quoted_win32_arg(
+            cmdline, utf8_to_wide("--startup-pipe=" + std::to_string(hval)));
+    }
 
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    if (!::CreateProcessW(
+    if (out_read_handle) {
+        SIZE_T attr_size = 0;
+        ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+        std::vector<uint8_t> attr_buf(attr_size);
+        auto* attr_list =
+            reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+        if (!::InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+            const DWORD gle = ::GetLastError();
+            ::CloseHandle(read_h);
+            ::CloseHandle(write_h);
+            err = std::format("InitializeProcThreadAttributeList failed ({})", gle);
+            return false;
+        }
+        HANDLE inherit_handles[1] = {write_h};
+        if (!::UpdateProcThreadAttribute(
+                attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherit_handles, sizeof(inherit_handles), nullptr, nullptr)) {
+            const DWORD gle = ::GetLastError();
+            ::DeleteProcThreadAttributeList(attr_list);
+            ::CloseHandle(read_h);
+            ::CloseHandle(write_h);
+            err = std::format("UpdateProcThreadAttribute failed ({})", gle);
+            return false;
+        }
+        STARTUPINFOEXW si{};
+        si.StartupInfo.cb = sizeof(si);
+        si.lpAttributeList = attr_list;
+        const BOOL created = ::CreateProcessW(
             exe->c_str(),
             cmdline.data(),
             nullptr,
             nullptr,
-            FALSE,
-            DETACHED_PROCESS | CREATE_NO_WINDOW,
+            TRUE,
+            DETACHED_PROCESS | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
             nullptr,
             nullptr,
-            &si,
-            &pi)) {
-        err = std::format("CreateProcessW failed ({})", ::GetLastError());
-        return false;
+            &si.StartupInfo,
+            &pi);
+        const DWORD gle = created ? 0 : ::GetLastError();
+        ::DeleteProcThreadAttributeList(attr_list);
+        ::CloseHandle(write_h);
+        if (!created) {
+            ::CloseHandle(read_h);
+            err = std::format("CreateProcessW failed ({})", gle);
+            return false;
+        }
+        *out_read_handle = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(read_h));
+    } else {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        if (!::CreateProcessW(
+                exe->c_str(),
+                cmdline.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                DETACHED_PROCESS | CREATE_NO_WINDOW,
+                nullptr,
+                nullptr,
+                &si,
+                &pi)) {
+            err = std::format("CreateProcessW failed ({})", ::GetLastError());
+            return false;
+        }
     }
     ::CloseHandle(pi.hThread);
     ::CloseHandle(pi.hProcess);
     return true;
 #else
+    int pipe_read_fd = -1;
+    int pipe_write_fd = -1;
+    if (out_read_handle) {
+        int fds[2] = {-1, -1};
+        if (::pipe(fds) < 0) {
+            err = std::format("pipe failed: {}", std::strerror(errno));
+            return false;
+        }
+        pipe_read_fd = fds[0];
+        pipe_write_fd = fds[1];
+        // Parent's read end must never leak into exec'd children.
+        (void)::fcntl(pipe_read_fd, F_SETFD, FD_CLOEXEC);
+        // Ensure write end is above STDERR_FILENO so dup2(/dev/null, 0/1/2)
+        // in the grandchild cannot clobber it.
+        if (pipe_write_fd <= STDERR_FILENO) {
+            const int moved = ::fcntl(pipe_write_fd, F_DUPFD, STDERR_FILENO + 1);
+            if (moved < 0) {
+                err = std::format("fcntl(F_DUPFD) failed: {}", std::strerror(errno));
+                ::close(pipe_read_fd);
+                ::close(pipe_write_fd);
+                return false;
+            }
+            ::close(pipe_write_fd);
+            pipe_write_fd = moved;
+        }
+    }
+
     // Pre-build all strings and argv BEFORE fork(): post-fork child/grandchild
     // may only invoke async-signal-safe syscalls in multi-threaded processes.
     std::string exe_str = exe->string();
@@ -480,7 +852,8 @@ auto spawn_serve_daemon(const ServeDaemonOptions& options,
     std::string model_arg = options.model_name;
     std::string dev_arg = device;
     std::string idle_arg = idle;
-    char* const child_argv[] = {
+    std::string pipe_arg;
+    std::vector<char*> child_argv = {
         exe_str.data(),
         flag.data(),
         sock_arg.data(),
@@ -488,20 +861,28 @@ auto spawn_serve_daemon(const ServeDaemonOptions& options,
         model_arg.data(),
         dev_arg.data(),
         idle_arg.data(),
-        nullptr,
     };
+    if (pipe_write_fd >= 0) {
+        pipe_arg = "--startup-pipe=" + std::to_string(pipe_write_fd);
+        child_argv.push_back(pipe_arg.data());
+    }
+    child_argv.push_back(nullptr);
 
     // Double-fork so the intermediate trampoline exits immediately and can be
     // reaped without leaving zombies in long-lived parents (Desktop GUI).
     const ::pid_t mid = ::fork();
     if (mid < 0) {
         err = std::format("fork failed: {}", std::strerror(errno));
+        if (pipe_read_fd >= 0) ::close(pipe_read_fd);
+        if (pipe_write_fd >= 0) ::close(pipe_write_fd);
         return false;
     }
     if (mid == 0) {
+        if (pipe_read_fd >= 0) ::close(pipe_read_fd);
         (void)::setsid();
         const ::pid_t grand = ::fork();
         if (grand != 0) {
+            if (pipe_write_fd >= 0) ::close(pipe_write_fd);
             ::_exit(grand < 0 ? 127 : 0);
         }
         const int devnull = ::open("/dev/null", O_RDWR);
@@ -511,13 +892,30 @@ auto spawn_serve_daemon(const ServeDaemonOptions& options,
             ::dup2(devnull, STDERR_FILENO);
             if (devnull > STDERR_FILENO) ::close(devnull);
         }
-        ::execv(exe_str.c_str(), child_argv);
+        ::execv(exe_str.c_str(), child_argv.data());
+        if (pipe_write_fd >= 0) ::close(pipe_write_fd);
         ::_exit(127);
     }
+    if (pipe_write_fd >= 0) ::close(pipe_write_fd);
     int status = 0;
     while (::waitpid(mid, &status, 0) < 0 && errno == EINTR) {}
+    if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+        if (pipe_read_fd >= 0) ::close(pipe_read_fd);
+        err = "daemon double-fork failed";
+        return false;
+    }
+    if (out_read_handle) {
+        *out_read_handle = static_cast<intptr_t>(pipe_read_fd);
+    }
     return true;
 #endif
+}
+
+}  // namespace
+
+auto spawn_serve_daemon(const ServeDaemonOptions& options,
+                        std::string& err) -> bool {
+    return spawn_serve_daemon_impl(options, err, nullptr);
 }
 
 auto maybe_run_internal_serve_daemon(int argc, char* argv[])
@@ -560,6 +958,25 @@ auto maybe_run_internal_serve_daemon(int argc, char* argv[])
             parse_idle(arg.substr(15), opts.idle_timeout_s);
             continue;
         }
+        if (arg.starts_with("--startup-pipe=")) {
+            const std::string_view val = arg.substr(15);
+            const char* const begin = val.data();
+            const char* const end = begin + val.size();
+#ifdef _WIN32
+            uintptr_t parsed = 0;
+            auto [ptr, ec] = std::from_chars(begin, end, parsed);
+            if (ec == std::errc{} && ptr == end && parsed != 0) {
+                opts.startup_pipe_fd = static_cast<intptr_t>(parsed);
+            }
+#else
+            int parsed = -1;
+            auto [ptr, ec] = std::from_chars(begin, end, parsed);
+            if (ec == std::errc{} && ptr == end && parsed >= 0) {
+                opts.startup_pipe_fd = static_cast<intptr_t>(parsed);
+            }
+#endif
+            continue;
+        }
         switch (pos++) {
             case 0:
                 if (!arg.empty()) opts.socket_path = std::string(arg);
@@ -589,8 +1006,13 @@ auto ensure_serve_daemon_running(
     std::string& err,
     const std::string& socket_path,
     const std::string& model_name,
-    bool force_cpu) -> bool {
+    bool force_cpu,
+    const std::atomic<bool>* cancel) -> bool {
     err.clear();
+    if (cancel && cancel->load(std::memory_order_acquire)) {
+        err = "cancelled";
+        return false;
+    }
     const std::string sock = resolve_socket_or_default(socket_path);
     if (sock.empty()) {
         err = "no default daemon socket path available";
@@ -606,15 +1028,61 @@ auto ensure_serve_daemon_running(
         opts.model_name = model_name;
         opts.force_cpu = force_cpu;
         opts.idle_timeout_s = idle_secs >= 0 ? idle_secs : 600;
-        if (!spawn_serve_daemon(opts, err)) {
+        intptr_t read_handle = -1;
+        if (!spawn_serve_daemon_impl(opts, err, &read_handle)) {
             return false;
         }
+        StartupPipeReader reader(read_handle);
+        std::string pipe_msg;
+        const auto res = reader.wait(kStartupTimeoutMs, cancel, pipe_msg);
+        switch (res) {
+            case StartupPipeReader::Result::Ready:
+                return true;
+            case StartupPipeReader::Result::Cancelled:
+                err = "cancelled";
+                return false;
+            case StartupPipeReader::Result::Error:
+                // Concurrent startup race: if another daemon bound the socket
+                // while ours lost the race, the endpoint is healthy.
+                if (probe_daemon_connect(sock)) {
+                    return true;
+                }
+                err = pipe_msg.empty()
+                    ? "warm engine daemon failed to start"
+                    : std::move(pipe_msg);
+                return false;
+            case StartupPipeReader::Result::Eof:
+                if (probe_daemon_connect(sock)) {
+                    return true;
+                }
+                err = "warm engine daemon exited unexpectedly during startup";
+                return false;
+            case StartupPipeReader::Result::Timeout:
+                err = std::format("warm engine daemon did not become ready at {}", sock);
+                return false;
+        }
     }
-    for (int i = 0; i < 300; ++i) {  // 30 s @ 100 ms
+
+    // Another daemon process is already starting up; wait for its endpoint
+    // while checking cancellation and process liveness.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kStartupTimeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (cancel && cancel->load(std::memory_order_acquire)) {
+            err = "cancelled";
+            return false;
+        }
         if (probe_daemon_connect(sock)) {
             return true;
         }
-        sleep_ms(100);
+        if (!serve_daemon_status(sock).running) {
+            if (probe_daemon_connect(sock)) {
+                return true;
+            }
+            err = "warm engine daemon exited before becoming ready";
+            return false;
+        }
+        sleep_ms(kStartupPollSliceMs);
     }
     err = std::format("warm engine daemon did not become ready at {}", sock);
     return false;

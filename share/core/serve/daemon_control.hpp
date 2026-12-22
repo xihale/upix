@@ -58,6 +58,9 @@ struct ServeDaemonOptions {
     std::string model_name;     // empty → first scanned model
     bool force_cpu = false;
     int idle_timeout_s = 600;   // 0 = never exit
+    // Optional OS pipe write-end (POSIX fd or Windows HANDLE cast to intptr_t)
+    // used to report "READY\n" or "ERROR:<message>\n" back to the spawner.
+    intptr_t startup_pipe_fd = -1;
 };
 
 // Start, write the pid file, run the serve loop until stop()/idle timeout,
@@ -89,14 +92,16 @@ auto maybe_run_internal_serve_daemon(int argc, char* argv[]) -> std::optional<in
 
 // Ensure a warm serve daemon is running and accepting connections at
 // `socket_path` (empty = default_serve_socket_path()). If none is running,
-// spawns a detached daemon and waits up to 30 s for readiness.
+// spawns a detached daemon with a readiness handshake pipe and waits up to
+// 30 s for READY / ERROR / EOF (or prompt abort if `cancel` becomes true).
 auto ensure_serve_daemon_running(
     const std::string& models_dir,
     int idle_secs,
     std::string& err,
     const std::string& socket_path = {},
     const std::string& model_name = {},
-    bool force_cpu = false) -> bool;
+    bool force_cpu = false,
+    const std::atomic<bool>* cancel = nullptr) -> bool;
 
 // Client-side single-image RPC parameters.
 struct ServeRequestArgs {
