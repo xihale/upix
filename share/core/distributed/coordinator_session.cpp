@@ -385,8 +385,7 @@ void Coordinator::maybe_launch_head_prefetch(
         want = p.input_data_length;
         have = head.payload.size() - sizeof(ClientTaskSubmit);
     }
-    if (want == 0 || have < want ||
-        head.payload.size() <= sizeof(ClientTaskSubmit)) {
+    if (want == 0 || want > MAX_NETWORK_PAYLOAD || have < want) {
         return;
     }
     start_ahead_decode(head);
@@ -548,6 +547,10 @@ bool Coordinator::pump_session_submits(
                 });
             inflight.push_back(std::move(live));
         }
+
+        // If another complete capture was promoted to the queue head while all
+        // worker slots are occupied, start its prefetch decode immediately.
+        maybe_launch_head_prefetch(captures);
 
         // Reap finished tasks and exit once nothing is left to serve.
         for (auto it = inflight.begin(); it != inflight.end();) {
