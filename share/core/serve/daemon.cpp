@@ -30,6 +30,7 @@
 #endif
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "utils/sr_marker.hpp"
@@ -118,6 +119,93 @@ public:
     [[nodiscard]] auto handle() const -> intptr_t { return LocalSocket::handle(); }
 };
 
+// Scoped per-request progress pump: inference publishes latest tile counters
+// through lock-free atomics (matching Coordinator::ClientTaskRun) while a
+// dedicated jthread sends MSG_SERVE_PROGRESS frames independently of
+// engine_mutex_. Declared outside the engine_mutex_ lock guard so the lock is
+// always released before joining the pump, and joined before stage-1 / error /
+// terminal ServeResponse frames to preserve strict wire ordering.
+class ProgressPump {
+public:
+    ProgressPump(LocalSocket& sock, const std::atomic<bool>& cancel)
+        : sock_(sock), cancel_(cancel) {
+        thread_ = std::jthread([this]() { run(); });
+    }
+
+    ~ProgressPump() { stop_and_join(); }
+
+    ProgressPump(const ProgressPump&) = delete;
+    ProgressPump& operator=(const ProgressPump&) = delete;
+
+    void publish(uint32_t completed, uint32_t total) noexcept {
+        completed_tiles_.store(completed, std::memory_order_relaxed);
+        total_tiles_.store(total, std::memory_order_relaxed);
+        progress_seq_.fetch_add(1, std::memory_order_release);
+        wake_seq_.fetch_add(1, std::memory_order_release);
+        wake_seq_.notify_one();
+    }
+
+    void stop_and_join() noexcept {
+        if (!thread_.joinable()) return;
+        done_.store(true, std::memory_order_release);
+        wake_seq_.fetch_add(1, std::memory_order_release);
+        wake_seq_.notify_one();
+        thread_.join();
+    }
+
+private:
+    void run() {
+        uint64_t sent_pseq = 0;
+        uint64_t seen_wake = 0;
+        while (true) {
+            uint64_t cur_wake = wake_seq_.load(std::memory_order_acquire);
+            while (cur_wake == seen_wake &&
+                   progress_seq_.load(std::memory_order_acquire) == sent_pseq &&
+                   !done_.load(std::memory_order_acquire) &&
+                   !cancel_.load(std::memory_order_acquire)) {
+                wake_seq_.wait(cur_wake, std::memory_order_acquire);
+                cur_wake = wake_seq_.load(std::memory_order_acquire);
+            }
+            seen_wake = cur_wake;
+
+            if (cancel_.load(std::memory_order_acquire)) {
+                break;
+            }
+
+            const uint64_t cur_pseq = progress_seq_.load(std::memory_order_acquire);
+            if (cur_pseq != sent_pseq) {
+                sent_pseq = cur_pseq;
+                ServeProgress msg{};
+                msg.completed_tiles =
+                    completed_tiles_.load(std::memory_order_relaxed);
+                msg.total_tiles =
+                    total_tiles_.load(std::memory_order_relaxed);
+                msg.stage = 0;
+                if (!send_via(sock_, MessageType::MSG_SERVE_PROGRESS,
+                              &msg, sizeof(msg))) {
+                    // Socket write failed (timeout, peer closed, or shutdown
+                    // wake): stop pumping further progress frames.
+                    break;
+                }
+                continue;
+            }
+
+            if (done_.load(std::memory_order_acquire)) {
+                break;
+            }
+        }
+    }
+
+    LocalSocket& sock_;
+    const std::atomic<bool>& cancel_;
+    std::atomic<uint32_t> completed_tiles_{0};
+    std::atomic<uint32_t> total_tiles_{0};
+    std::atomic<uint64_t> progress_seq_{0};
+    std::atomic<uint64_t> wake_seq_{0};
+    std::atomic<bool> done_{false};
+    std::jthread thread_;
+};
+
 } // namespace
 
 ServeDaemon::ServeDaemon() = default;
@@ -152,6 +240,11 @@ auto ServeDaemon::start(const std::string& socket_path,
     engine_ = std::move(setup->engine);
     models_ = std::make_unique<ModelManager>(std::move(setup->models));
     processor_ = std::make_unique<TileProcessor>();
+    {
+        std::lock_guard<std::mutex> meta_lk(model_meta_mutex_);
+        cached_model_name_ = loaded_model_name_;
+        cached_model_scale_ = engine_->get_scale_factor();
+    }
 
     // ── Bind the socket ─────────────────────────────────────────────────────
     // Create the parent directory first (e.g. ~/.cache/upix/); LocalServer
@@ -180,7 +273,19 @@ auto ServeDaemon::start(const std::string& socket_path,
 
 auto ServeDaemon::ensure_model_loaded(const std::string& model_name) -> int {
     // Caller already holds engine_mutex_.
-    return switch_model(*engine_, *models_, loaded_model_name_, model_name, "Daemon") ? 0 : 1;
+    if (!switch_model(*engine_, *models_, loaded_model_name_, model_name, "Daemon")) {
+        return 1;
+    }
+    std::lock_guard<std::mutex> meta_lk(model_meta_mutex_);
+    cached_model_name_ = loaded_model_name_;
+    cached_model_scale_ = engine_->get_scale_factor();
+    return 0;
+}
+
+auto ServeDaemon::current_loaded_model_meta() const
+    -> std::pair<std::string, int> {
+    std::lock_guard<std::mutex> meta_lk(model_meta_mutex_);
+    return {cached_model_name_, cached_model_scale_};
 }
 
 auto ServeDaemon::handle_client(std::unique_ptr<LocalSocket> sock,
@@ -208,9 +313,9 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
     // Bound every read AND write on this connection. Without this, a client
     // that connects and sends nothing parks its thread in receive_all()
     // forever (the idle timeout then never fires), and a client that stops
-    // draining freezes a send_all() — which happens while engine_mutex_ is
-    // held during inference, stalling every other connection. 30 s is far
-    // beyond any legitimate request/response gap on a local socket.
+    // draining would park its per-connection progress pump / response write
+    // indefinitely. 30 s is far beyond any legitimate request/response gap on
+    // a local socket.
     constexpr int kServeIoTimeoutMs = 30 * 1000;
     sock->set_timeout(kServeIoTimeoutMs);
 
@@ -275,15 +380,15 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
     // A client-named output format must be validated BEFORE the (possibly
     // minutes-long) inference: an unsupported value would otherwise burn a
     // full upscale and then die in the encoder. Empty = derive from paths.
-    {
-        const std::string req_fmt = bounded_string(req.output_format,
-                                                   sizeof(req.output_format));
-        if (!req_fmt.empty() &&
-            !is_supported_output_format(normalize_output_format(req_fmt))) {
-            send_serve_error(*sock,
-                             ("unsupported output format: " + req_fmt).c_str());
-            return;
-        }
+    const std::string req_model = bounded_string(req.model_name,
+                                                 sizeof(req.model_name));
+    const std::string req_fmt = bounded_string(req.output_format,
+                                               sizeof(req.output_format));
+    if (!req_fmt.empty() &&
+        !is_supported_output_format(normalize_output_format(req_fmt))) {
+        send_serve_error(*sock,
+                         ("unsupported output format: " + req_fmt).c_str());
+        return;
     }
 
 #ifndef _WIN32
@@ -318,11 +423,9 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
     // protocol client (desktop now, whatever next) gets the CLI's idempotent
     // re-run semantics. raw is already in hand — the check costs nothing.
     if (!req.force) {
-        std::string target_model = bounded_string(req.model_name,
-                                                  sizeof(req.model_name));
+        std::string target_model = req_model;
         if (target_model.empty()) {
-            std::lock_guard<std::mutex> lk(engine_mutex_);
-            target_model = loaded_model_name_;
+            target_model = current_loaded_model_meta().first;
         }
         if (auto marker = sr_marker::probe(raw->data(), raw->size())) {
             if (sr_marker::matches_model(*marker, target_model)) {
@@ -368,18 +471,16 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
     std::string sr_xmp;
     std::unique_ptr<StreamingImageEncoder> stream_encoder;
     Image out_image;
-    {
-        std::lock_guard<std::mutex> lk(engine_mutex_);
-        if (ensure_model_loaded(bounded_string(req.model_name,
-                                               sizeof(req.model_name))) != 0) {
-            send_serve_error(*sock, "model load failed");
-            return;
-        }
 
-        // Scale and model name come from the model ensured under this lock.
-        const int scale = engine_->get_scale_factor();
-        used_scale = scale;
-        used_model = loaded_model_name_;
+    // Resolve output path, create directories, build XMP, and open the
+    // streaming encoder (or allocate the fallback Image) outside engine_mutex_
+    // so disk I/O and buffer allocation never block waiting clients.
+    ProcessingConfig out_cfg;
+    out_cfg.output_format = req_fmt;
+    std::string prepared_model;
+    int prepared_scale = 0;
+
+    auto prepare_output = [&](const std::string& model_name, int scale) -> std::string {
         // 64-bit math, then range-check before narrowing: an overflowed int
         // would size the output Image from a bogus (often negative → huge)
         // value. Mirrors the coordinator's/CLI's guard on the same product.
@@ -395,20 +496,13 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
         if (out_w64 <= 0 || out_h64 <= 0 ||
             out_w64 > std::numeric_limits<int>::max() ||
             out_h64 > std::numeric_limits<int>::max() || size_overflow) {
-            send_serve_error(*sock, "upscaled output out of range");
             LOG_ERROR("Daemon", "Upscaled output out of range: {}x{} at {}x",
                       in_w, in_h, scale);
-            return;
+            return "upscaled output out of range";
         }
         out_w = static_cast<int>(out_w64);
         out_h = static_cast<int>(out_h64);
 
-        // Resolve final output path & SR marker before inference so PNG/JPEG
-        // can stream finalized bands straight to disk via StreamingImageEncoder
-        // without allocating a full-frame output buffer.
-        ProcessingConfig out_cfg;
-        out_cfg.output_format = bounded_string(req.output_format,
-                                               sizeof(req.output_format));
         const std::filesystem::path eff_out = [&]() -> std::filesystem::path {
             if (!output_path.empty()) return output_path;
             std::filesystem::path in(input_path);
@@ -419,7 +513,7 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
             }
             return in.parent_path() /
                    (in.stem().string() + "_" +
-                    sanitize_model_for_filename(used_model) + ext);
+                    sanitize_model_for_filename(model_name) + ext);
         }();
         final_path = resolve_output_path(eff_out, out_cfg);
         if (!final_path.parent_path().empty()) {
@@ -427,8 +521,10 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
             std::filesystem::create_directories(final_path.parent_path(), ec);
         }
         sr_xmp = sr_marker::build_xmp(
-            used_model, used_scale, static_cast<int64_t>(std::time(nullptr)));
+            model_name, scale, static_cast<int64_t>(std::time(nullptr)));
 
+        stream_encoder.reset();
+        out_image = Image{};
         const std::string out_format =
             infer_format_from_extension(final_path.string());
         if (out_format == "png" || out_format == "jpg" || out_format == "jpeg") {
@@ -440,59 +536,117 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
         if (!stream_encoder) {
             out_image = Image(out_w, out_h, in_ch);
         }
+        prepared_model = model_name;
+        prepared_scale = scale;
+        return {};
+    };
 
-        TileConfig tc;
-        // Wire tile/overlap are clamped to the same envelope ProcessingConfig
-        //::validate enforces on CLI configs (tile ≤ 2048, overlap ≤ tile/2).
-        // A hostile overlap ≥ tile would degenerate the grid to step=1 — tens
-        // of thousands of full-size tiles on one request (hours of engine
-        // time); a huge tile turns a large input into a single giant forward.
-        if (req.tile_size > 0) {
-            tc.tile_size = std::clamp(req.tile_size, 1, 2048);
-        } else {
-            // tile_size 0 = "auto": the client didn't pin a size, so apply the
-            // same engine recommendation the inline path uses (cmd_process's
-            // `!tile_size_explicit && !auto_tile` branch) — keeps daemon-delegated
-            // and inline output byte-identical without the client needing its own
-            // engine to ask.
-            tc.tile_size = engine_->get_recommended_tile_size();
+    std::string predicted_model;
+    int predicted_scale = 0;
+    if (!req_model.empty()) {
+        if (auto info = models_->get_model(req_model)) {
+            predicted_model = req_model;
+            predicted_scale = info->scale_factor;
         }
-        tc.overlap = std::clamp(
-            static_cast<int32_t>(req.tile_overlap), 0, tc.tile_size / 2);
-        tc.batch_size = 1;
-
-        // Stream tile progress to the client so it can render the same live
-        // progress line the inline path shows. Throttled to whole-percent
-        // changes; a failed progress send is non-fatal (the terminal response
-        // reports real errors). `cancel` is owned by this connection's
-        // ConnThread: drain_connections() sets it at shutdown so the remaining
-        // tiles are skipped instead of holding teardown for minutes.
-        int last_sent_pct = -1;
-        auto progress_sink = [&](const ProcessingProgress& prog) {
-            const int pct = static_cast<int>(prog.percentage());
-            if (pct == last_sent_pct) return;
-            last_sent_pct = pct;
-            ServeProgress msg{};
-            msg.completed_tiles = static_cast<uint32_t>(prog.completed_tiles);
-            msg.total_tiles = static_cast<uint32_t>(prog.total_tiles);
-            msg.stage = 0;
-            (void)send_via(*sock, MessageType::MSG_SERVE_PROGRESS, &msg, sizeof(msg));
-        };
-        RowBandSink row_band_sink;
-        if (stream_encoder) {
-            row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
-                enc->write_rows(y0, rows, data);
-            };
-        }
-        auto res = processor_->process_image_u8(
-            image.data(), stream_encoder ? nullptr : out_image.data(),
-            in_w, in_h, in_ch,
-            *engine_, tc, progress_sink, cancel, /*enable_alpha_bicubic=*/true,
-            std::move(row_band_sink));
-        if (!res) {
-            send_serve_error(*sock, ("inference failed: " + res.error().message).c_str());
+    } else {
+        std::tie(predicted_model, predicted_scale) = current_loaded_model_meta();
+    }
+    if (!predicted_model.empty() && predicted_scale > 0) {
+        std::string prep_err = prepare_output(predicted_model, predicted_scale);
+        if (!prep_err.empty()) {
+            send_serve_error(*sock, prep_err.c_str());
             return;
         }
+    }
+
+    std::string engine_error;
+    // Declared outside engine_mutex_ so inference releases the lock before the
+    // connection thread signals and joins the progress pump.
+    ProgressPump progress_pump(*sock, cancel);
+    {
+        std::unique_lock<std::mutex> lk(engine_mutex_);
+        std::string target_req_model = req_model;
+        while (true) {
+            if (ensure_model_loaded(target_req_model) != 0) {
+                engine_error = "model load failed";
+                break;
+            }
+            used_scale = engine_->get_scale_factor();
+            used_model = loaded_model_name_;
+            if (used_model == prepared_model && used_scale == prepared_scale) {
+                break;
+            }
+            // A concurrent model switch changed the loaded model/scale (or
+            // pre-lock metadata was unavailable): unlock before running disk
+            // setup / encoder open, then re-lock and verify.
+            const std::string needed_model = used_model;
+            const int needed_scale = used_scale;
+            lk.unlock();
+            std::string prep_err = prepare_output(needed_model, needed_scale);
+            if (!prep_err.empty()) {
+                engine_error = std::move(prep_err);
+                break;
+            }
+            target_req_model = needed_model;
+            lk.lock();
+        }
+
+        if (engine_error.empty()) {
+            TileConfig tc;
+            // Wire tile/overlap are clamped to the same envelope ProcessingConfig
+            //::validate enforces on CLI configs (tile ≤ 2048, overlap ≤ tile/2).
+            // A hostile overlap ≥ tile would degenerate the grid to step=1 — tens
+            // of thousands of full-size tiles on one request (hours of engine
+            // time); a huge tile turns a large input into a single giant forward.
+            if (req.tile_size > 0) {
+                tc.tile_size = std::clamp(req.tile_size, 1, 2048);
+            } else {
+                // tile_size 0 = "auto": the client didn't pin a size, so apply the
+                // same engine recommendation the inline path uses (cmd_process's
+                // `!tile_size_explicit && !auto_tile` branch) — keeps daemon-delegated
+                // and inline output byte-identical without the client needing its own
+                // engine to ask.
+                tc.tile_size = engine_->get_recommended_tile_size();
+            }
+            tc.overlap = std::clamp(
+                static_cast<int32_t>(req.tile_overlap), 0, tc.tile_size / 2);
+            tc.batch_size = 1;
+
+            // Publish whole-percent tile progress through lock-free atomics;
+            // progress_pump writes MSG_SERVE_PROGRESS off the engine lock so a
+            // stalled reader cannot block waiting clients.
+            int last_published_pct = -1;
+            auto progress_sink = [&](const ProcessingProgress& prog) {
+                const int pct = static_cast<int>(prog.percentage());
+                if (pct == last_published_pct) return;
+                last_published_pct = pct;
+                progress_pump.publish(
+                    static_cast<uint32_t>(prog.completed_tiles),
+                    static_cast<uint32_t>(prog.total_tiles));
+            };
+            RowBandSink row_band_sink;
+            if (stream_encoder) {
+                row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
+                    enc->write_rows(y0, rows, data);
+                };
+            }
+            auto res = processor_->process_image_u8(
+                image.data(), stream_encoder ? nullptr : out_image.data(),
+                in_w, in_h, in_ch,
+                *engine_, tc, progress_sink, cancel, /*enable_alpha_bicubic=*/true,
+                std::move(row_band_sink));
+            if (!res) {
+                engine_error = "inference failed: " + res.error().message;
+            }
+        }
+    }
+    // Join the progress pump after releasing engine_mutex_ and before sending
+    // any error, stage-1 progress, or terminal ServeResponse frame.
+    progress_pump.stop_and_join();
+
+    if (!engine_error.empty()) {
+        send_serve_error(*sock, engine_error.c_str());
+        return;
     }
     // Release decoded input frame before waiting on tail encode / publish.
     image = Image{};
