@@ -204,10 +204,15 @@ bool AppState::pollEvents() {
     return dirty_.exchange(false, std::memory_order_acq_rel);
 }
 
-void AppState::setNotice(const std::string& msg) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    snap_.notice = msg;
+void AppState::assignNotice(std::string msg, NoticeSeverity severity) {
+    snap_.notice = std::move(msg);
+    snap_.notice_severity = severity;
     snap_.notice_seq++;
+}
+
+void AppState::setNotice(const std::string& msg, NoticeSeverity severity) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    assignNotice(msg, severity);
     publishLocked();
 }
 
@@ -326,6 +331,20 @@ void AppState::applyFixture(const std::string& state) {
         snap_.downloading = "BSRGAN-x4";
         snap_.download_pct = 60;
         snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadPctFmt, std::string_view("BSRGAN-x4"), 60);
+    } else if (state == "models-error" || state == "models_error") {
+        snap_.installed.clear();
+        snap_.remote.clear();
+        snap_.model_source = "hf-mirror";
+        snap_.remote_error = "Connection timed out while contacting HF-Mirror";
+        rebuildModelGroups();
+        assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeClipboardEmpty), NoticeSeverity::Warning);
+    } else if (state == "models-error-banner" || state == "models_error_banner") {
+        snap_.remote.clear();
+        snap_.model_source = "hf-mirror";
+        snap_.remote_error = "Connection timed out while contacting HF-Mirror";
+        rebuildModelGroups();
+        assignNotice(upix::i18n::fmt(upix::i18n::Key::HostStartFailedFmt, std::string_view("Address already in use")),
+                     NoticeSeverity::Error);
     } else if (state == "picker") {
         snap_.inputs = {
             {1, "scene.png", "scene.png", "", "", false, 1, 640, 427, upix::i18n::tr(upix::i18n::Key::StatusPending), 0, false, "", 0, "", ""},

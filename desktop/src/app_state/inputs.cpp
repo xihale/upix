@@ -106,8 +106,7 @@ void AppState::addPaths(const std::vector<std::string>& paths) {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) {
-            snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeJobRunning);
-            snap_.notice_seq++;
+            assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeJobRunning), NoticeSeverity::Warning);
             publishLocked();
             return;
         }
@@ -118,8 +117,7 @@ void AppState::addPaths(const std::vector<std::string>& paths) {
 
     std::lock_guard<std::mutex> lk(mtx_);
     if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) {
-        snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeJobRunning);
-        snap_.notice_seq++;
+        assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeJobRunning), NoticeSeverity::Warning);
         publishLocked();
         return;
     }
@@ -141,11 +139,10 @@ void AppState::addPaths(const std::vector<std::string>& paths) {
         snap_.active_input = 0;
     }
     if (scanned.skipped > 0) {
-        snap_.notice = upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, scanned.skipped);
-        snap_.notice_seq++;
+        assignNotice(upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, scanned.skipped),
+                     NoticeSeverity::Warning);
     } else if (scanned.emptyDir) {
-        snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir);
-        snap_.notice_seq++;
+        assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir), NoticeSeverity::Warning);
     }
     publishLocked();
 }
@@ -156,8 +153,7 @@ void AppState::addPathsAsync(const std::vector<std::string>& paths) {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) {
-            snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeJobRunning);
-            snap_.notice_seq++;
+            assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeJobRunning), NoticeSeverity::Warning);
             publishLocked();
             return;
         }
@@ -174,11 +170,11 @@ void AppState::addPathsAsync(const std::vector<std::string>& paths) {
                 post([this, skipped = scanned.skipped, emptyDir = scanned.emptyDir]() {
                     if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
                     if (skipped > 0) {
-                        snap_.notice = upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, skipped);
-                        snap_.notice_seq++;
+                        assignNotice(upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, skipped),
+                                     NoticeSeverity::Warning);
                     } else if (emptyDir) {
-                        snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir);
-                        snap_.notice_seq++;
+                        assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir),
+                                     NoticeSeverity::Warning);
                     }
                 });
             }
@@ -198,8 +194,7 @@ void AppState::addPathsAsync(const std::vector<std::string>& paths) {
             const bool emptyDir = isLast ? scanned.emptyDir : false;
             post([this, chunk = std::move(chunk), skipped, emptyDir]() mutable {
                 if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) {
-                    snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeJobRunning);
-                    snap_.notice_seq++;
+                    assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeJobRunning), NoticeSeverity::Warning);
                     return;
                 }
                 input_paths_.reserve(input_paths_.size() + chunk.size());
@@ -219,11 +214,11 @@ void AppState::addPathsAsync(const std::vector<std::string>& paths) {
                     snap_.active_input = 0;
                 }
                 if (skipped > 0) {
-                    snap_.notice = upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, skipped);
-                    snap_.notice_seq++;
+                    assignNotice(upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, skipped),
+                                 NoticeSeverity::Warning);
                 } else if (emptyDir) {
-                    snap_.notice = upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir);
-                    snap_.notice_seq++;
+                    assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir),
+                                 NoticeSeverity::Warning);
                 }
             });
         }

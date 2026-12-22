@@ -27,6 +27,7 @@ float gScroll = 0.0f;
 float gScrollTarget = 0.0f;
 float gContentH = 0.0f;
 std::string gDismissedBannerStatus;
+std::string gDismissedRemoteError;
 bool gOptionsOpen = false;
 
 struct EmptyStateSlots {
@@ -34,6 +35,85 @@ struct EmptyStateSlots {
     upix::ui::flex::Slot title;
     upix::ui::flex::Slot button;
 };
+
+struct CatalogErrorCardSlots {
+    upix::ui::flex::Container card;
+    upix::ui::flex::Slot icon;
+    upix::ui::flex::Slot title;
+    upix::ui::flex::Slot detail;
+    upix::ui::flex::Slot sourceSeg;
+    upix::ui::flex::Slot retryBtn;
+    upix::ui::flex::Slot importBtn;
+};
+
+CatalogErrorCardSlots addCatalogErrorCard(upix::ui::flex::Container& parent, ImFont* sans, ImFont* sansMed,
+                                          float colW, float sourceSegW, const char* errorMsg, bool visible) {
+    using namespace upix::ui;
+    using upix::i18n::Key;
+    using upix::i18n::tr;
+
+    const float bodyFs = dp(geist::type::BODY);
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float snappedSmallFs = snapFontPx(smallFs);
+    const float cardW = std::min(dp(460.0f), colW);
+    const float padX = dp(28.0f);
+    const float padY = dp(28.0f);
+    const float innerW = std::max(dp(160.0f), cardW - padX * 2.0f);
+
+    const char* titleStr = tr(Key::ModelsCatalogErrTitle);
+    const char* detailStr = (errorMsg && errorMsg[0]) ? errorMsg : "";
+    const char* retryStr = tr(Key::ModelsRetry);
+    const char* importStr = tr(Key::ModelsImportLocal);
+
+    const ImVec2 titleSz = calcText(sansMed, bodyFs, titleStr);
+    const ImVec2 detailSz = (sans && detailStr[0])
+        ? sans->CalcTextSizeA(snappedSmallFs, FLT_MAX, innerW, detailStr)
+        : ImVec2(0.0f, 0.0f);
+    const float btnH = std::max(dp(34.0f), std::ceil(calcText(sansMed, smallFs, retryStr).y) + dp(14.0f));
+    const float retryW = std::max(dp(84.0f), std::ceil(calcText(sansMed, smallFs, retryStr).x) + dp(32.0f));
+    const float importW = std::max(dp(120.0f), std::ceil(calcText(sansMed, smallFs, importStr).x) + dp(28.0f));
+    const float segW = std::min(innerW, sourceSegW);
+    const float segH = dp(ctl::geom::SEG_H_COMPACT);
+
+    auto wrap = parent.col({
+        .padding = flex::Edges::xy(0.0f, dp(geist::space::XXL)),
+        .justify = flex::Justify::Center,
+        .align = flex::Align::Center,
+        .width = flex::Fixed(colW),
+        .visible = visible,
+    });
+    auto card = wrap.col({
+        .padding = flex::Edges::xy(padX, padY),
+        .gap = dp(geist::space::SM),
+        .justify = flex::Justify::Center,
+        .align = flex::Align::Center,
+        .width = flex::Fixed(cardW),
+    });
+    const auto iconSlot = card.slot(flex::Fixed(dp(40.0f)), flex::Fixed(dp(40.0f)),
+                                    flex::AlignSelf::Center,
+                                    flex::Edges::only(0.0f, 0.0f, 0.0f, dp(geist::space::XS)));
+    const auto titleSlot = card.slot(flex::Fixed(innerW), flex::Fixed(std::ceil(titleSz.y) + dp(2.0f)));
+    const auto detailSlot = card.slot(flex::Fixed(innerW),
+                                      flex::Fixed(detailStr[0] ? (std::ceil(detailSz.y) + dp(2.0f)) : 0.0f),
+                                      flex::AlignSelf::Center,
+                                      flex::Edges::only(0.0f, 0.0f, 0.0f, dp(geist::space::SM)),
+                                      detailStr[0] != '\0');
+    const auto sourceSegSlot = card.slot(flex::Fixed(segW), flex::Fixed(segH),
+                                         flex::AlignSelf::Center,
+                                         flex::Edges::only(0.0f, 0.0f, 0.0f, dp(geist::space::SM)));
+    auto btnRow = card.row({
+        .gap = dp(geist::space::SM),
+        .rowGap = dp(geist::space::SM),
+        .justify = flex::Justify::Center,
+        .align = flex::Align::Center,
+        .wrap = flex::Wrap::Wrap,
+        .width = flex::Fixed(innerW),
+    });
+    const auto retrySlot = btnRow.slot(flex::Fixed(retryW), flex::Fixed(btnH));
+    const auto importSlot = btnRow.slot(flex::Fixed(importW), flex::Fixed(btnH));
+
+    return {card, iconSlot, titleSlot, detailSlot, sourceSegSlot, retrySlot, importSlot};
+}
 
 EmptyStateSlots addEmptyState(upix::ui::flex::Container& parent, ImFont* sans, ImFont* sansMed,
                               float colW, const char* title, bool withClearFilter, bool visible) {
@@ -226,6 +306,12 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     if (snap.models_status.empty()) gDismissedBannerStatus.clear();
     const bool showBanner = (!hasDownload && hasStatus) || (hasDownload && !downloadingRowVisible);
 
+    if (snap.remote_error.empty()) gDismissedRemoteError.clear();
+    const bool showCatalogErrorCard = groups.empty() && !snap.remote_error.empty() &&
+                                      (!hasFilter || snap.installed.empty());
+    const bool showCatalogErrorBanner = !showCatalogErrorCard && !snap.remote_error.empty() &&
+                                        snap.remote_error != gDismissedRemoteError;
+
     const std::string bannerMsg = hasDownload
         ? upix::i18n::fmt(Key::ModelsDownloadingBanner, snap.downloading)
         : snap.models_status;
@@ -235,6 +321,15 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
         : std::string();
     const ImVec2 psz = (showBanner && hasDownload) ? calcText(mono, monoFs, pctStr.c_str()) : ImVec2(0.0f, 0.0f);
     const float pctW = (showBanner && hasDownload) ? (std::ceil(calcText(mono, monoFs, "100%").x) + dp(2.0f)) : 0.0f;
+
+    const std::string errBannerText = showCatalogErrorBanner
+        ? std::format("{} · {}", tr(Key::ModelsCatalogErrBannerTitle), snap.remote_error)
+        : std::string();
+    const ImVec2 errBannerMsgSz = showCatalogErrorBanner ? calcText(sans, smallFs, errBannerText.c_str()) : ImVec2(0.0f, 0.0f);
+    const float errBannerBtnH = std::max(dp(28.0f), std::ceil(calcText(sansMed, labelFs, tr(Key::ModelsRetry)).y) + dp(10.0f));
+    const float errRetryBtnW = std::max(dp(64.0f), std::ceil(calcText(sansMed, labelFs, tr(Key::ModelsRetry)).x) + dp(22.0f));
+    const float errSourceBtnW = std::max(dp(96.0f), std::ceil(calcText(sansMed, labelFs, tr(Key::ModelsSwitchSource)).x) + dp(22.0f));
+    const float errBannerH = std::max(dp(44.0f), std::ceil(std::max(errBannerMsgSz.y, errBannerBtnH)) + dp(14.0f));
 
     const char* emptyTitle = tr(hasFilter ? Key::ModelsEmptyFiltered : Key::ModelsEmptyCatalog);
     const float bannerH = std::max(dp(40.0f), std::ceil(std::max(msz.y, psz.y)) + dp(16.0f));
@@ -305,9 +400,27 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     const auto pctTextSlot = pctBox.slot(flex::Fixed(std::ceil(psz.x)), flex::Fixed(psz.y));
     const auto closeSlot = banner.slot(flex::Fixed(closeSz), flex::Fixed(closeSz));
 
-    // 4. EmptyState or Model Family Groups & Rows
+    // 3b. Conditional Inline Remote Catalog Error Banner (when installed models exist)
+    auto errBanner = page.row({
+        .padding = flex::Edges::only(dp(12.0f), dp(6.0f), dp(8.0f), dp(6.0f)),
+        .gap = dp(10.0f),
+        .align = flex::Align::Center,
+        .width = flex::Fixed(colW),
+        .height = flex::Fixed(errBannerH),
+        .visible = showCatalogErrorBanner,
+    });
+    const auto errIconSlot = errBanner.slot(flex::Fixed(dp(16.0f)), flex::Fixed(dp(16.0f)));
+    const auto errMsgSlot = errBanner.slot(flex::Grow(1.0f, dp(60.0f)).min(dp(60.0f)),
+                                           flex::Fixed(std::max(smallFs, errBannerMsgSz.y)));
+    const auto errRetrySlot = errBanner.slot(flex::Fixed(errRetryBtnW), flex::Fixed(errBannerBtnH));
+    const auto errSourceSlot = errBanner.slot(flex::Fixed(errSourceBtnW), flex::Fixed(errBannerBtnH));
+    const auto errCloseSlot = errBanner.slot(flex::Fixed(closeSz), flex::Fixed(closeSz));
+
+    // 4. EmptyState, Catalog Error Recovery Card, or Model Family Groups & Rows
+    const CatalogErrorCardSlots errCardSlots = addCatalogErrorCard(
+        page, sans, sansMed, colW, sourceSegW, snap.remote_error.c_str(), showCatalogErrorCard);
     const EmptyStateSlots emptySlots = addEmptyState(page, sans, sansMed, colW, emptyTitle,
-                                                     hasFilter, groups.empty());
+                                                     hasFilter, groups.empty() && !showCatalogErrorCard);
     std::vector<GroupSlots> groupSlots;
     const float kGroupTitleSize = dp(17.0f);
     const float kGroupRulePad = dp(14.0f);
@@ -427,8 +540,76 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
         }
     }
 
-    // Draw EmptyState or Model Family Groups & Rows
-    if (groups.empty()) {
+    bool optionsOpenedThisFrame = false;
+    // Draw Inline Remote Catalog Error Banner
+    if (showCatalogErrorBanner) {
+        const flex::Rect ebR = errBanner.rect();
+        ctl::flatSection(cdl, ebR.p0(), ebR.p1(), rMd, t.errorSoft, t.errorBorder);
+        drawIcon(cdl, "alert-circle", pageFx.rect(errIconSlot).center(), dp(15.0f), t.error, dp(1.6f));
+
+        const flex::Rect emR = pageFx.rect(errMsgSlot);
+        ellipsisTextCentered(cdl, sans, smallFs, emR.x, emR.y, emR.bottom(),
+                             emR.w, t.ink, errBannerText.c_str());
+
+        if (ctl::secondaryButton(cdl, ImGui::GetID("models.err_banner.retry"), tr(Key::ModelsRetry), sansMed,
+                                 pageFx.p0(errRetrySlot), pageFx.p1(errRetrySlot), nullptr, true, false, labelFs)) {
+            gDismissedRemoteError.clear();
+            app.refreshModels();
+        }
+        if (ctl::secondaryButton(cdl, ImGui::GetID("models.err_banner.source"), tr(Key::ModelsSwitchSource), sansMed,
+                                 pageFx.p0(errSourceSlot), pageFx.p1(errSourceSlot), nullptr, true, false, labelFs)) {
+            gOptionsOpen = true;
+            optionsOpenedThisFrame = true;
+        }
+        if (ctl::iconAction(cdl, ImGui::GetID("models.err_banner.dismiss"), pageFx.p0(errCloseSlot), closeSz,
+                            "x", tr(Key::ModelsCloseBanner), sans, dp(11.5f), rMd, true, false)) {
+            gDismissedRemoteError = snap.remote_error;
+        }
+    }
+
+    // Draw Catalog Error Card, EmptyState, or Model Family Groups & Rows
+    if (showCatalogErrorCard) {
+        const flex::Rect cardR = errCardSlots.card.rect();
+        ctl::flatSection(cdl, cardR.p0(), cardR.p1(), rLg, t.surface, t.errorBorder);
+
+        const flex::Rect iconR = pageFx.rect(errCardSlots.icon);
+        const float iconRad = dp(geist::radius::MD);
+        ctl::flatSection(cdl, iconR.p0(), iconR.p1(), iconRad, t.errorSoft, t.errorBorder);
+        drawIcon(cdl, "alert-circle", iconR.center(), dp(20.0f), t.error, dp(1.7f));
+
+        drawTextCentered(cdl, sansMed, bodyFs, pageFx.p0(errCardSlots.title), pageFx.p1(errCardSlots.title),
+                         t.ink, tr(Key::ModelsCatalogErrTitle));
+
+        if (pageFx.isVisible(errCardSlots.detail) && sans) {
+            const flex::Rect detR = pageFx.rect(errCardSlots.detail);
+            const float snappedSmallFs = snapFontPx(smallFs);
+            const float wrapW = std::max(1.0f, detR.w);
+            const ImVec2 sz = sans->CalcTextSizeA(snappedSmallFs, FLT_MAX, wrapW, snap.remote_error.c_str());
+            const float tx = detR.x + std::max(0.0f, (detR.w - std::min(detR.w, sz.x)) * 0.5f);
+            cdl->AddText(sans, snappedSmallFs,
+                         snapTextPt(sans, snappedSmallFs, ImVec2(tx, detR.y)),
+                         t.body, snap.remote_error.c_str(), nullptr, wrapW);
+        }
+
+        const flex::Rect segR = pageFx.rect(errCardSlots.sourceSeg);
+        int cardSourceIdx = sourceIdx;
+        if (ctl::segmented(cdl, ImGui::GetID("models.err_card.source"), segR.p0(), segR.size(),
+                           kSourceLabels, 3, cardSourceIdx, sans, labelFs, false, true)) {
+            gDismissedRemoteError.clear();
+            app.setModelSource(kSourceValues[cardSourceIdx]);
+        }
+
+        if (ctl::primaryButton(cdl, ImGui::GetID("models.err_card.retry"), tr(Key::ModelsRetry), sansMed,
+                               pageFx.p0(errCardSlots.retryBtn), pageFx.p1(errCardSlots.retryBtn), true)) {
+            gDismissedRemoteError.clear();
+            app.refreshModels();
+        }
+        if (ctl::secondaryButton(cdl, ImGui::GetID("models.err_card.import"), tr(Key::ModelsImportLocal), sansMed,
+                                 pageFx.p0(errCardSlots.importBtn), pageFx.p1(errCardSlots.importBtn),
+                                 nullptr, true, false, smallFs)) {
+            SDL_ShowOpenFileDialog(onFileDialog, dlgImport, window, nullptr, 0, nullptr, true);
+        }
+    } else if (groups.empty()) {
         if (drawEmptyState(cdl, pageFx, emptySlots, sans, sansMed, ImGui::GetID("models.clear_empty"),
                            emptyTitle, hasFilter)) {
             ui.modelsSearch[0] = '\0';
@@ -508,7 +689,8 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
             const ImVec2 m0 = popRect.p0();
             const ImVec2 m1 = popRect.p1();
 
-            if (ctl::modalDismiss(ImGui::GetID("models.options_pop"), m0, m1,
+            if (!optionsOpenedThisFrame &&
+                ctl::modalDismiss(ImGui::GetID("models.options_pop"), m0, m1,
                                   {.onClickOutside = true, .exclude0 = optsP0, .exclude1 = optsP1})) {
                 gOptionsOpen = false;
             } else {
