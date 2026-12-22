@@ -261,6 +261,7 @@ export default {
   },
   lab: {
     title: '推理引擎',
+    backTo: '返回{target}',
     recheck: '重新检测',
     betaTag: '实验',
     howToEnable: '启用方式',

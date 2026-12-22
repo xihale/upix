@@ -5,7 +5,7 @@ import { loadLocale, resolveLocale } from './i18n/index.js';
 import { createActions } from './actions.js';
 import { h } from './ui/dom.js';
 import { createToaster } from './ui/controls.js';
-import { mountShell, TABS } from './ui/shell.js';
+import { mountShell, VIEWS } from './ui/shell.js';
 import { mountWorkbench } from './ui/workbench.js';
 
 const LAZY_TAB_LOADERS = {
@@ -20,7 +20,7 @@ async function boot() {
   applyLocale(store.get().locale);
 
   const initialTab = location.hash.slice(1);
-  if (TABS.some(entry => entry.value === initialTab)) {
+  if (VIEWS.includes(initialTab)) {
     store.set({ tab: initialTab });
   }
 

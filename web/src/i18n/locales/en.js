@@ -261,6 +261,7 @@ export default {
   },
   lab: {
     title: 'Engine',
+    backTo: 'Back to {target}',
     recheck: 'Re-check',
     betaTag: 'Beta',
     howToEnable: 'How to enable',

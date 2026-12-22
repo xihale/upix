@@ -11,7 +11,11 @@ import { loadLocale, resolveLocale, t } from '../i18n/index.js';
 export const TABS = [
   { value: 'workbench', key: 'nav.workbench' },
   { value: 'models', key: 'nav.models' },
-  { value: 'runtime', key: 'nav.runtime' },
+];
+
+export const VIEWS = [
+  ...TABS.map(tab => tab.value),
+  'runtime',
 ];
 
 const THEMES = {
@@ -215,7 +219,7 @@ export function mountShell({ root, store, actions, toastHost }) {
   const statusDotHost = h('span', { class: 'status-dot-host' });
   const statusName = h('span', { class: 'status-name mono' });
 
-  // ── Backend sheet: the capsule owns backend switching; specs stay in the Engine tab ──
+  // ── Backend sheet: the capsule owns backend switching; specs open the secondary Engine view ──
   const sheetSeg = segmented({
     label: t('sheet.title'), fill: true, size: 'sm', value: store.get().settings.backend,
     options: [],
@@ -340,9 +344,14 @@ export function mountShell({ root, store, actions, toastHost }) {
       navEl),
     h('div', { class: 'topbar-end' }, statusBtn, langSwitcher.btn, langSwitcher.menu, themeBtn));
 
-  const views = Object.fromEntries(TABS.map(tab => [tab.value, h('section', {
-    class: `view view-${tab.value}`, id: `view-${tab.value}`, role: 'tabpanel', 'aria-labelledby': `tab-${tab.value}`,
-  })]));
+  const views = {
+    ...Object.fromEntries(TABS.map(tab => [tab.value, h('section', {
+      class: `view view-${tab.value}`, id: `view-${tab.value}`, role: 'tabpanel', 'aria-labelledby': `tab-${tab.value}`,
+    })])),
+    runtime: h('section', {
+      class: 'view view-runtime', id: 'view-runtime', role: 'region', 'aria-labelledby': 'lab-title',
+    }),
+  };
   const main = h('main', { class: 'view-host', id: 'main', tabindex: '-1' }, ...Object.values(views));
   root.append(header, main, toastHost);
 
@@ -350,8 +359,8 @@ export function mountShell({ root, store, actions, toastHost }) {
   store.subscribe(['tab'], ({ tab }) => {
     for (const [name, el] of Object.entries(views)) el.hidden = name !== tab;
     if (tab !== lastTab) {
-      const prevIdx = TABS.findIndex(entry => entry.value === lastTab);
-      const nextIdx = TABS.findIndex(entry => entry.value === tab);
+      const prevIdx = VIEWS.indexOf(lastTab);
+      const nextIdx = VIEWS.indexOf(tab);
       lastTab = tab;
       if (prevIdx >= 0 && nextIdx >= 0 && prevIdx !== nextIdx) {
         animateTabEnter(views[tab], nextIdx > prevIdx ? 1 : -1);
@@ -486,7 +495,7 @@ export function mountShell({ root, store, actions, toastHost }) {
 
   const fromHash = () => {
     const tab = location.hash.slice(1);
-    if (TABS.some(entry => entry.value === tab)) store.set({ tab });
+    if (VIEWS.includes(tab)) store.set({ tab });
   };
   fromHash();
   window.addEventListener('hashchange', fromHash);

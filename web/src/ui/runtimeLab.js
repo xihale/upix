@@ -5,6 +5,7 @@ import { h, reconcile, replace, text } from './dom.js';
 import { icon } from './icons.js';
 import { benchRows, formatBytes, formatNum } from './format.js';
 import { segmented, statusDot } from './controls.js';
+import { TABS } from './shell.js';
 import { formatNumber, t } from '../i18n/index.js';
 
 const FLAG_URL = 'chrome://flags/#web-machine-learning-neural-network';
@@ -93,13 +94,28 @@ export function mountRuntimeLab({ root, store, actions }) {
       h('div', { class: 'bench-controls' }, tileSeg.el, runBtn)),
     benchRowsHost);
 
-  const pageTitle = h('h1', {}, t('lab.title'));
+  let returnTab = TABS[0].value;
+  const backLabel = h('span');
+  const backBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-quiet btn-sm page-back-btn',
+    onclick: () => store.set({ tab: returnTab }),
+  }, icon('arrow-left', 14), backLabel);
+
+  function syncBackLabel() {
+    const entry = TABS.find(tab => tab.value === returnTab) ?? TABS[0];
+    text(backLabel, t('lab.backTo', { target: t(entry.key) }));
+  }
+  syncBackLabel();
+
+  const pageTitle = h('h1', { id: 'lab-title' }, t('lab.title'));
   const recheckBtn = h('button', {
     type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => actions.refreshCaps(),
   }, t('lab.recheck'));
 
   root.append(
     h('header', { class: 'page-head' },
+      backBtn,
       h('div', { class: 'page-head-row' },
         h('div', { class: 'page-titles' }, pageTitle),
         recheckBtn)),
@@ -219,6 +235,7 @@ export function mountRuntimeLab({ root, store, actions }) {
   }
 
   store.subscribe(['locale'], () => {
+    syncBackLabel();
     text(pageTitle, t('lab.title'));
     text(recheckBtn, t('lab.recheck'));
     if (nn.tag) text(nn.tag, t('lab.betaTag'));
@@ -233,9 +250,14 @@ export function mountRuntimeLab({ root, store, actions }) {
   store.subscribe(['caps', 'capsLoading', 'lab', 'locale'], renderCaps);
   store.subscribe(['caps', 'lab', 'settings', 'locale'], renderBench);
 
-  // Auto-probe WebNN devices once, on first visit to the Engine tab.
+  // Track the last active primary tab for the Back button, and auto-probe
+  // WebNN devices once on first visit to the Engine view.
   let deviceProbed = false;
   store.subscribe(['tab'], ({ tab }) => {
+    if (TABS.some(entry => entry.value === tab)) {
+      returnTab = tab;
+      syncBackLabel();
+    }
     if (tab !== 'runtime' || deviceProbed) return;
     deviceProbed = true;
     actions.probeAllWebNn();
