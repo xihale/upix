@@ -36,6 +36,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "utils/platform.hpp"
@@ -103,6 +104,10 @@ private:
     // by engine_mutex_. Returns the param/bin resolution error if lookup fails.
     auto ensure_model_loaded(const std::string& model_name) -> int;
 
+    // Snapshot the currently loaded model name and scale without contending on
+    // engine_mutex_ during inference.
+    auto current_loaded_model_meta() const -> std::pair<std::string, int>;
+
     // Join every connection thread. Interrupts blocked socket reads first (via
     // ::shutdown on a per-connection watch fd) so a client that connected but
     // never sent bytes cannot hang teardown forever.
@@ -145,6 +150,9 @@ private:
     int idle_timeout_s_ = 0;
     std::string socket_path_;
     std::string loaded_model_name_;
+    mutable std::mutex model_meta_mutex_;
+    std::string cached_model_name_;
+    int cached_model_scale_ = 0;
     ServeDevice device_ = ServeDevice::GPU;
 };
 

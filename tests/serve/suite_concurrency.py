@@ -3,13 +3,49 @@ same-path collision (atomic publish regression), model hot-switching (blob
 discipline), and inline+daemon sharing one GPU."""
 
 import os
+import socket
+import struct
 import threading
+import time
 
 import numpy as np
 
-from lib import Checks, send_request, serve_request, pixels
+from lib import (
+    Checks,
+    HEADER,
+    MAGIC,
+    MSG_SERVE_PROGRESS,
+    MSG_SERVE_REQUEST,
+    MSG_SERVE_RESPONSE,
+    _recv_exact,
+    frame,
+    parse_response,
+    pixels,
+    send_request,
+    serve_request,
+)
 
 MODEL_A = b"NomosUni-SPAN-x2"
+
+
+def _send_request_with_progress(sock_path, payload, timeout=180.0):
+    """Send one ServeRequest and return (response_dict, [(completed, total, stage), ...])."""
+    progress = []
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(sock_path)
+        s.sendall(frame(MSG_SERVE_REQUEST, payload))
+        while True:
+            magic, mtype, plen = HEADER.unpack(_recv_exact(s, 14)[:10])
+            if magic != MAGIC:
+                raise ValueError("daemon sent bad magic")
+            data = _recv_exact(s, plen) if plen else b""
+            if mtype == MSG_SERVE_PROGRESS:
+                if len(data) != 12:
+                    raise ValueError(f"bad progress payload length: {len(data)}")
+                progress.append(struct.unpack("<III", data))
+            elif mtype == MSG_SERVE_RESPONSE:
+                return parse_response(data), progress
 
 
 def run(daemon, corpus, work_dir, checks: Checks, model_b=MODEL_A):
@@ -184,6 +220,81 @@ def run(daemon, corpus, work_dir, checks: Checks, model_b=MODEL_A):
         checks.check("C4 cross-path pixels sane (PSNR>=24, maxdiff<=96)",
                      psnr >= 24.0 and abs(a - b).max() <= 96,
                      f"PSNR={psnr:.1f}dB maxdiff={abs(a - b).max():.0f}")
+
+    # ── C5: stalled reader does not block a concurrent healthy client ───────
+    # A slow reader submits a many-tile request (tile=24, overlap=0 on 256x256
+    # -> 121 tiles -> 101 whole-percent MSG_SERVE_PROGRESS frames, exceeding
+    # the ~70-frame AF_UNIX kernel send buffer) and never drains its socket.
+    # Because progress writes are decoupled from engine_mutex_, the healthy
+    # client must complete in normal inference time instead of stalling behind
+    # the slow reader's 30-second socket write timeout.
+    c5_base_out = os.path.join(out, "c5_baseline.png")
+    t_base0 = time.monotonic()
+    base_resp, base_prog = _send_request_with_progress(
+        sock,
+        serve_request(MODEL_A, b"png", 64, 16, 90, str(inp).encode(),
+                      c5_base_out.encode()),
+        timeout=120,
+    )
+    baseline_s = time.monotonic() - t_base0
+    checks.check("C5 baseline healthy request ok", base_resp["ok"] == 1,
+                 str(base_resp))
+    base_stage0 = [p for p in base_prog if p[2] == 0]
+    base_stage1 = [p for p in base_prog if p[2] == 1]
+    checks.check("C5 baseline received live progress frames",
+                 len(base_stage0) >= 2 and len(base_stage1) == 1,
+                 f"stage0={len(base_stage0)} stage1={len(base_stage1)}")
+
+    stalled = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stalled.settimeout(10)
+    stalled.connect(sock)
+    stalled_out = os.path.join(out, "c5_stalled.png")
+    stalled.sendall(frame(MSG_SERVE_REQUEST, serve_request(
+        MODEL_A, b"png", 24, 0, 90, str(inp).encode(), stalled_out.encode())))
+    # Let the stalled request acquire engine_mutex_ and begin emitting progress.
+    time.sleep(0.05)
+
+    c5_healthy_out = os.path.join(out, "c5_healthy.png")
+    t_h0 = time.monotonic()
+    healthy_err = ""
+    healthy_resp = None
+    healthy_prog = []
+    try:
+        # 20s timeout is well below the 30s kServeIoTimeoutMs stall on an
+        # unfixed daemon, while giving plenty of headroom for two CPU images.
+        healthy_resp, healthy_prog = _send_request_with_progress(
+            sock,
+            serve_request(MODEL_A, b"png", 64, 16, 90, str(inp).encode(),
+                          c5_healthy_out.encode()),
+            timeout=20.0,
+        )
+    except Exception as e:  # noqa: BLE001 — timeout/failure reported as check
+        healthy_err = f"{type(e).__name__}: {e}"
+    healthy_s = time.monotonic() - t_h0
+    stalled.close()
+
+    checks.info(
+        f"C5 latency: baseline={baseline_s:.2f}s, "
+        f"healthy_under_stalled={healthy_s:.2f}s"
+    )
+    checks.check("C5 healthy client ok under stalled reader",
+                 healthy_resp is not None and healthy_resp["ok"] == 1,
+                 healthy_err or str(healthy_resp))
+    # Threshold must be strictly below the 30s kServeIoTimeoutMs write stall.
+    max_allowed_s = min(15.0, max(8.0, baseline_s * 8.0))
+    checks.check(
+        f"C5 healthy client not stalled (<{max_allowed_s:.1f}s vs 30s timeout)",
+        not healthy_err and healthy_s < max_allowed_s,
+        f"healthy={healthy_s:.2f}s baseline={baseline_s:.2f}s err={healthy_err}",
+    )
+    if healthy_resp and healthy_resp["ok"] == 1:
+        h_stage0 = [p for p in healthy_prog if p[2] == 0]
+        h_stage1 = [p for p in healthy_prog if p[2] == 1]
+        checks.check("C5 healthy client received live progress frames",
+                     len(h_stage0) >= 2 and len(h_stage1) == 1,
+                     f"stage0={len(h_stage0)} stage1={len(h_stage1)}")
+        checks.check("C5 healthy output pixel-identical to baseline",
+                     (pixels(c5_healthy_out) == pixels(c5_base_out)).all())
 
 
 def subprocess_run(daemon, args):

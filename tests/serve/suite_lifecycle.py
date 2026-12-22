@@ -172,3 +172,33 @@ def run(binary, corpus, work_dir, checks: Checks, models_dir, model,
     with open(d.sock) as f:
         checks.check("L8 junk file preserved", f.read() == junk)
     os.unlink(d.sock)
+
+    # ── L9: SIGTERM while a stalled reader blocks progress writes ───────────
+    # A client that submits a many-tile request and stops reading fills the
+    # AF_UNIX send buffer (~70 progress frames). Daemon teardown must wake the
+    # socket, stop the progress pump, and exit well below the 30s I/O timeout.
+    d = spawn("l9")
+    stalled = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stalled.settimeout(10)
+    stalled.connect(d.sock)
+    stalled.sendall(frame(MSG_SERVE_REQUEST, serve_request(
+        MODEL_NAME, b"png", 24, 0, 90, str(inp).encode(),
+        os.path.join(out, "l9_stalled.png").encode())))
+    # Give the daemon a moment to enter inference and fill the send buffer.
+    time.sleep(0.3)
+    t0 = time.monotonic()
+    os.kill(d.pid(), signal.SIGTERM)
+    exited = False
+    try:
+        d.proc.wait(timeout=15)
+        exited = True
+    except subprocess.TimeoutExpired:
+        d.proc.kill()
+        d.proc.wait()
+    teardown_s = time.monotonic() - t0
+    stalled.close()
+    checks.check("L9 daemon exits promptly with stalled reader (<10s)",
+                 exited and teardown_s < 10.0,
+                 f"exited={exited} teardown={teardown_s:.2f}s")
+    checks.check("L9 daemon process gone", not d.alive())
+    d.cleanup_files()
