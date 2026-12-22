@@ -122,7 +122,7 @@ fun ModelsScreen(
 
         if (library.isEmpty()) {
             item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
-                ModelsEmptyState()
+                ModelsEmptyState(onOpenRemoteModels = { showRemoteDialog = true })
             }
         } else {
             items(items = library, key = { it.name }) { entry ->
@@ -209,9 +209,9 @@ private fun ModelsHeader(
 }
 
 /**
- * 操作行（按钮语言收口在 §9.3 闭集）：导入 = 本屏唯一主动作（实底 Filled），
- * 远程下载 = 次级确认动作（FilledTonal，每屏至多一个），刷新 = 幽灵图标钮 ——
- * 维护动作不与任务动作争夺视觉权重，三个动作标签宽度也不再挤压。
+ * 操作行（按钮语言收口在 §9.3 闭集）：远程下载 = 本屏唯一主动作（实底 Filled），
+ * 手动导入 = 次级确认动作（FilledTonal，每屏至多一个），刷新 = 幽灵图标钮 ——
+ * 首次安装无内置模型，优先引导用户从内置目录下载。
  */
 @Composable
 private fun ModelsActionsRow(
@@ -225,19 +225,6 @@ private fun ModelsActionsRow(
         horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
     ) {
         Button(
-            onClick = onImportModels,
-            modifier = Modifier.weight(1f)
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.SaveAlt,
-                contentDescription = null,
-                modifier = Modifier
-                    .padding(end = Spacing.xs)
-                    .size(22.dp)
-            )
-            Text(text = stringResource(R.string.models_import), maxLines = 1)
-        }
-        FilledTonalButton(
             onClick = onOpenRemoteModels,
             modifier = Modifier.weight(1f)
         ) {
@@ -250,6 +237,19 @@ private fun ModelsActionsRow(
             )
             Text(text = stringResource(R.string.models_download), maxLines = 1)
         }
+        FilledTonalButton(
+            onClick = onImportModels,
+            modifier = Modifier.weight(1f)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.SaveAlt,
+                contentDescription = null,
+                modifier = Modifier
+                    .padding(end = Spacing.xs)
+                    .size(22.dp)
+            )
+            Text(text = stringResource(R.string.models_import), maxLines = 1)
+        }
         IconButton(onClick = onRefreshModels) {
             Icon(
                 imageVector = Icons.Outlined.Refresh,
@@ -261,11 +261,10 @@ private fun ModelsActionsRow(
 }
 
 /**
- * 空态引导卡：居中图标徽章 + 提示标题 + 导入规则说明；
- * 导入入口复用上方操作行的「导入模型」，不再重复放按钮。
+ * 空态引导卡：居中图标徽章 + 提示标题 + 目录下载/手动导入说明 + 直接下载按钮。
  */
 @Composable
-private fun ModelsEmptyState() {
+private fun ModelsEmptyState(onOpenRemoteModels: () -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         // §10.2 半径迁移：列表空态面板归 shapes.medium（16dp），与卡片族同一半径语言。
@@ -300,11 +299,24 @@ private fun ModelsEmptyState() {
                 style = MaterialTheme.typography.titleMedium
             )
             Text(
-                text = stringResource(R.string.models_import_rules),
+                text = stringResource(R.string.models_empty_catalog_hint),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
             )
+            Button(
+                onClick = onOpenRemoteModels,
+                modifier = Modifier.padding(top = Spacing.sm)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.CloudDownload,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .padding(end = Spacing.xs)
+                        .size(20.dp)
+                )
+                Text(text = stringResource(R.string.models_remote_title))
+            }
         }
     }
 }

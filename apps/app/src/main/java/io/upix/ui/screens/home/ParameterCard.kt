@@ -17,6 +17,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Image
@@ -68,6 +69,7 @@ import io.upix.ui.theme.valueStyleFor
 @Composable
 internal fun ParameterCard(
     selectedModel: ModelInfo?,
+    hasLocalModels: Boolean = true,
     selectModelLabel: String,
     outputDirectoryLabel: String,
     overwriteOriginal: Boolean,
@@ -112,6 +114,15 @@ internal fun ParameterCard(
             // 单行自述：选中显模型名，未选显「选择模型」（CTA 弱色）——
             // 内容即标签，不再叠加「超分模型」标题。
             Column(modifier = Modifier.fillMaxWidth()) {
+                val showDownloadPrompt = needsModelSetup(
+                    selectedModel = selectedModel,
+                    hasLocalModels = hasLocalModels
+                )
+                val modelLabel = when {
+                    selectedModel != null -> selectedModel.name
+                    showDownloadPrompt -> stringResource(R.string.home_model_download_prompt)
+                    else -> selectModelLabel
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -119,25 +130,32 @@ internal fun ParameterCard(
                         .semantics(mergeDescendants = true) {}
                         .pressable(
                             role = Role.Button,
-                            onClickLabel = selectModelLabel,
+                            onClickLabel = modelLabel,
                             onClick = onPickModel
                         )
                         .padding(horizontal = Spacing.lg, vertical = Spacing.md),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.Memory,
+                        imageVector = if (showDownloadPrompt) {
+                            Icons.Outlined.CloudDownload
+                        } else {
+                            Icons.Outlined.Memory
+                        },
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = if (showDownloadPrompt) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
-                    val modelLabel = selectedModel?.name ?: selectModelLabel
                     Text(
                         text = modelLabel,
                         style = valueStyleFor(modelLabel),
-                        color = if (selectedModel == null) {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        } else {
-                            Color.Unspecified
+                        color = when {
+                            showDownloadPrompt -> MaterialTheme.colorScheme.primary
+                            selectedModel == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                            else -> Color.Unspecified
                         },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -148,7 +166,11 @@ internal fun ParameterCard(
                     Icon(
                         imageVector = Icons.Outlined.ChevronRight,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = if (showDownloadPrompt) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                         modifier = Modifier
                             .padding(start = Spacing.sm)
                             .size(20.dp)
@@ -403,3 +425,9 @@ internal fun overwriteSwitchEnabled(
     outputFormatFollowsOriginal: Boolean,
     overwriteOriginal: Boolean
 ): Boolean = outputFormatFollowsOriginal || overwriteOriginal
+
+/** 无本地模型且未选中模型时，参数卡模型行转为明确下载引导。 */
+internal fun needsModelSetup(
+    selectedModel: ModelInfo?,
+    hasLocalModels: Boolean
+): Boolean = selectedModel == null && !hasLocalModels

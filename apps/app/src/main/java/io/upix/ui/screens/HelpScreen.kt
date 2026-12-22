@@ -7,10 +7,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -18,6 +20,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -73,10 +79,13 @@ private val HelpFamilyEntries = listOf(
  * 帮助屏：快速上手步骤的竖向 stepper + 模型指南（场景速查 / 使用提示 /
  * 家族一览）。内容卡统一「标题 + 正文」配方（surfaceContainerLow）；步骤
  * 徽章间以 outlineVariant 细线相连；宽屏下内容限宽 [MaxContentWidth] 居中。
- * 纯展示屏，无交互与行为。
+ * 提供 [onDownloadModels] 时展示「下载模型」主按钮，从模型选择面板进入指南后
+ * 可直接拉起下载目录无需折返。
  */
 @Composable
-fun HelpScreen() {
+fun HelpScreen(
+    onDownloadModels: (() -> Unit)? = null
+) {
     Box(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
@@ -106,6 +115,24 @@ fun HelpScreen() {
                         description = stringResource(descRes),
                         showConnector = index != steps.lastIndex
                     )
+                }
+            }
+
+            if (onDownloadModels != null) {
+                Button(
+                    onClick = onDownloadModels,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = Spacing.sm)
+                        .heightIn(min = 48.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.CloudDownload,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(Spacing.sm))
+                    Text(text = stringResource(R.string.models_remote_title))
                 }
             }
 

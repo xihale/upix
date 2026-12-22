@@ -23,13 +23,34 @@ import kotlinx.coroutines.withContext
 
 // ---- queue 区块 ----
 
+internal enum class StartPrecondition {
+    READY,
+    OPEN_MODEL_DOWNLOAD,
+    NEED_IMAGE_AND_MODEL,
+    NEED_MODEL,
+    NEED_IMAGE
+}
+
+internal fun resolveStartPrecondition(mainUiState: MainUiState): StartPrecondition {
+    val selectedModelName = mainUiState.selectedModel?.name
+    val imagePath = mainUiState.selectedImagePath
+    return when {
+        selectedModelName == null && mainUiState.models.isEmpty() -> StartPrecondition.OPEN_MODEL_DOWNLOAD
+        selectedModelName == null && imagePath == null -> StartPrecondition.NEED_IMAGE_AND_MODEL
+        selectedModelName == null -> StartPrecondition.NEED_MODEL
+        imagePath == null -> StartPrecondition.NEED_IMAGE
+        else -> StartPrecondition.READY
+    }
+}
+
 internal fun startProcessing(
     context: Context,
     mainUiState: MainUiState,
     processingUiState: ProcessingUiState,
     processingViewModel: ProcessingViewModel,
     logRepository: LogRepository,
-    startQueueWithWritePermissionCheck: (String?) -> Unit
+    startQueueWithWritePermissionCheck: (String?) -> Unit,
+    onOpenModelDownload: () -> Unit = {}
 ) {
     processingViewModel.syncPendingQueueDefaults(
         distributedMode = mainUiState.useRemote,
@@ -41,28 +62,55 @@ internal fun startProcessing(
     )
     var hasQueueItems = processingUiState.queueItems.isNotEmpty()
     if (processingUiState.queueItems.isEmpty()) {
-        val selectedModelName = mainUiState.selectedModel?.name
-        val imagePath = mainUiState.selectedImagePath
-        if (selectedModelName == null || imagePath == null) {
-            logRepository.warning("UpixApp", "Select image and model before processing")
-            // 前置条件不满足必须给用户可见反馈，不能只写日志。
-            Toast.makeText(
-                context,
-                context.getString(R.string.start_need_image_and_model),
-                Toast.LENGTH_SHORT
-            ).show()
-        } else {
-            processingViewModel.enqueueBatch(
-                imagePath = imagePath,
-                modelName = selectedModelName,
-                distributedMode = mainUiState.useRemote,
-                outputDirectoryUri = mainUiState.selectedOutputDirectoryUri,
-                overwriteOriginal = mainUiState.overwriteOriginalImage,
-                backupOriginal = mainUiState.backupOriginalImage,
-                processNestedFolders = mainUiState.processNestedFolders,
-                skipSrMarkedInputs = mainUiState.skipSrMarkedInputs
-            )
-            hasQueueItems = true
+        when (resolveStartPrecondition(mainUiState)) {
+            StartPrecondition.OPEN_MODEL_DOWNLOAD -> {
+                logRepository.info("UpixApp", "No local models installed; opening model download catalog")
+                onOpenModelDownload()
+            }
+
+            StartPrecondition.NEED_IMAGE_AND_MODEL -> {
+                logRepository.warning("UpixApp", "Select image and model before processing")
+                // 前置条件不满足必须给用户可见反馈，不能只写日志。
+                Toast.makeText(
+                    context,
+                    context.getString(R.string.start_need_image_and_model),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+
+            StartPrecondition.NEED_MODEL -> {
+                logRepository.warning("UpixApp", "Select model before processing")
+                Toast.makeText(
+                    context,
+                    context.getString(R.string.start_need_model),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+
+            StartPrecondition.NEED_IMAGE -> {
+                logRepository.warning("UpixApp", "Select image before processing")
+                Toast.makeText(
+                    context,
+                    context.getString(R.string.start_need_image),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+
+            StartPrecondition.READY -> {
+                val selectedModelName = requireNotNull(mainUiState.selectedModel?.name)
+                val imagePath = requireNotNull(mainUiState.selectedImagePath)
+                processingViewModel.enqueueBatch(
+                    imagePath = imagePath,
+                    modelName = selectedModelName,
+                    distributedMode = mainUiState.useRemote,
+                    outputDirectoryUri = mainUiState.selectedOutputDirectoryUri,
+                    overwriteOriginal = mainUiState.overwriteOriginalImage,
+                    backupOriginal = mainUiState.backupOriginalImage,
+                    processNestedFolders = mainUiState.processNestedFolders,
+                    skipSrMarkedInputs = mainUiState.skipSrMarkedInputs
+                )
+                hasQueueItems = true
+            }
         }
     }
     if (hasQueueItems) {

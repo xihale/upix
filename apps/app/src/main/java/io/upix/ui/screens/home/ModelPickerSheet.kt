@@ -4,16 +4,19 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
@@ -80,13 +83,15 @@ internal fun ModelPickerSheet(
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.padding(vertical = Spacing.sm)
             )
-            // 右上角下载入口：与设置页相同的远程模型下载 sheet。
-            IconButton(onClick = onOpenDownload) {
+            // 右上角下载入口：带文案的 Download 操作，直达远程模型下载 sheet。
+            TextButton(onClick = onOpenDownload) {
                 Icon(
                     imageVector = Icons.Outlined.CloudDownload,
-                    contentDescription = stringResource(R.string.models_download),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
                 )
+                Spacer(modifier = Modifier.width(Spacing.xs))
+                Text(text = stringResource(R.string.models_download))
             }
         }
         // 分组列表限高约七成窗口：内容再多 sheet 也不吞满全屏，组内滚动可达。
@@ -106,7 +111,12 @@ internal fun ModelPickerSheet(
         ) {
             if (groups.isEmpty()) {
                 item(key = "empty") {
-                    ModelFamilyEmptyCard(text = stringResource(R.string.models_empty_hint))
+                    ModelFamilyEmptyCard(
+                        text = stringResource(R.string.model_picker_empty_title),
+                        description = stringResource(R.string.model_picker_empty_description),
+                        actionLabel = stringResource(R.string.models_remote_title),
+                        onAction = onOpenDownload
+                    )
                 }
             } else {
                 items(
@@ -152,6 +162,9 @@ internal fun ModelPickerSheet(
         // 底部固定的指南入口：列表再长也始终可见，目录涨到 27 个后的选型兜底。
         TextButton(
             onClick = onOpenHelp,
+            colors = ButtonDefaults.textButtonColors(
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+            ),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = Spacing.xl)
