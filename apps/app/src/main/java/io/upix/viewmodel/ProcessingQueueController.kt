@@ -154,7 +154,7 @@ internal class ProcessingQueueController(
     ) {
         scope.launch {
             val expectedItems = withContext(ioDispatcher) {
-                inputSourceRepository.resolveImageInputs(source = source, nested = processNestedFolders).size
+                inputSourceRepository.enumerateImageInputs(source = source, nested = processNestedFolders).size
             }
             updateItem(queueItemId) { item ->
                 item.copy(expectedItems = expectedItems)

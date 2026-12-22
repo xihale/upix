@@ -1220,6 +1220,146 @@ class ProcessingViewModelTest {
         }
     }
 
+    @Test
+    fun hasBackupForAndRestoreBackupUseLightweightEnumerationWithoutResolveScan() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://images/folder"
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(source, listOf("content://images/1.png", "content://images/2.png"))
+            }
+            val batchOutputStore = FakeBatchOutputStore(hasBackupForUris = setOf("content://images/2.png"))
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                batchOutputRepository = batchOutputStore
+            )
+            advanceUntilIdle()
+
+            val hasBackup = viewModel.hasBackupFor(source, nested = true)
+            assertTrue(hasBackup)
+            assertEquals(1, inputSourceResolver.enumerateCallCount)
+            assertEquals(0, inputSourceResolver.resolveCallCount)
+
+            var restoredCount = -1
+            var failedCount = -1
+            viewModel.restoreBackup(source, nested = true) { restored, failed ->
+                restoredCount = restored
+                failedCount = failed
+            }
+            advanceUntilIdle()
+
+            assertEquals(1, restoredCount)
+            assertEquals(0, failedCount)
+            assertEquals(2, inputSourceResolver.enumerateCallCount)
+            assertEquals(0, inputSourceResolver.resolveCallCount)
+        }
+
+    @Test
+    fun enqueueBatchUsesLightweightEnumerationForExpectedItems() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://images/queue-folder"
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(
+                    source,
+                    listOf("content://images/a.png", "content://images/b.jpg", "content://images/c.webp")
+                )
+            }
+            val viewModel = makeViewModel(inputSourceRepository = inputSourceResolver)
+            advanceUntilIdle()
+
+            val batchId = viewModel.enqueueBatch(
+                imagePath = source,
+                modelName = testModel().name,
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            advanceUntilIdle()
+
+            assertNotNull(batchId)
+            val summary = viewModel.uiState.value.queueItems.single { it.id == batchId }
+            assertEquals(3, summary.expectedItems)
+            assertEquals(1, inputSourceResolver.enumerateCallCount)
+            assertEquals(0, inputSourceResolver.resolveCallCount)
+        }
+
+    @Test
+    fun filterSrMarkedBoundsConcurrencyAndPreservesDeterministicOrder() = kotlinx.coroutines.runBlocking {
+        val source = "content://images/concurrent-folder"
+        val uris = (1..16).map { index -> "content://images/img_%02d.png".format(index) }
+        val inputSourceResolver = FakeInputSourceResolver().apply {
+            register(source, uris)
+        }
+        val logRepository = LogRepository()
+        val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val maxConcurrent = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val planner = ProcessingRunPlanner(
+            inputSourceRepository = inputSourceResolver,
+            batchOutputRepository = FakeBatchOutputStore(),
+            checkpointRepository = FakeCheckpointStore(null),
+            logRepository = logRepository,
+            probeSrMarker = { input ->
+                val active = inFlight.incrementAndGet()
+                maxConcurrent.accumulateAndGet(active, ::maxOf)
+                try {
+                    Thread.sleep(15L)
+                    val number = input.displayName.removePrefix("img_").removeSuffix(".png").toInt()
+                    if (number % 3 == 0) {
+                        io.upix.data.repository.SrMarkerInfo(
+                            model = "Real-ESRGANv3-anime-x2",
+                            scale = 2,
+                            timestampSec = 1_700_000_000L + number
+                        )
+                    } else {
+                        null
+                    }
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            }
+        )
+
+        val setup = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            planner.buildRunSetup(
+                imagePath = source,
+                modelName = testModel().name,
+                requestedOutputDirectoryUri = null,
+                overwriteOriginal = false,
+                backupOriginal = true,
+                processNestedFolders = true,
+                skipSrMarkedInputs = true,
+                resumeCheckpoint = null,
+                retryFailedOnly = false,
+                resumePendingUris = null
+            )
+        }
+
+        assertNotNull(setup)
+        requireNotNull(setup)
+        assertTrue(
+            "Expected bounded concurrency <= ${ProcessingRunPlanner.SR_MARKER_PROBE_CONCURRENCY}, got ${maxConcurrent.get()}",
+            maxConcurrent.get() <= ProcessingRunPlanner.SR_MARKER_PROBE_CONCURRENCY
+        )
+        assertTrue(
+            "Expected concurrent probing (> 1 worker), got ${maxConcurrent.get()}",
+            maxConcurrent.get() > 1
+        )
+        assertEquals(5, setup.skippedItems)
+        assertEquals(11, setup.pendingImages.size)
+        assertEquals(
+            (1..16).filter { it % 3 != 0 }.map { "img_%02d.png".format(it) },
+            setup.pendingImages.map { it.displayName }
+        )
+        val skipLogs = logRepository.logs.value
+            .map { it.message }
+            .filter { it.startsWith("Skipped already-upscaled input:") }
+        assertEquals(
+            listOf(3, 6, 9, 12, 15).map { number ->
+                "Skipped already-upscaled input: img_%02d.png (model=Real-ESRGANv3-anime-x2 scale=2x ts=${1_700_000_000L + number})".format(number)
+            },
+            skipLogs
+        )
+    }
+
     private fun dumpQueueFile(): String {
         val context = RuntimeEnvironment.getApplication()
         val queueFile = File(context.filesDir, "processing_queue.json")
@@ -1237,6 +1377,7 @@ class ProcessingViewModelTest {
     private fun makeViewModel(
         modelRepository: ModelProvider = FakeModelProvider(testModel()),
         inputSourceRepository: InputSourceResolver = FakeInputSourceResolver(),
+        batchOutputRepository: BatchOutputStore = FakeBatchOutputStore(),
         checkpointRepository: ProcessingCheckpointStore = FakeCheckpointStore(null),
         queueRepository: ProcessingQueueStore = FakeQueueStore(),
         nativeImageProcessingRepository: ImageProcessingStore = FakeImageProcessingStore(),
@@ -1246,7 +1387,7 @@ class ProcessingViewModelTest {
         logRepository = LogRepository(),
         modelRepository = modelRepository,
         inputSourceRepository = inputSourceRepository,
-        batchOutputRepository = FakeBatchOutputStore(),
+        batchOutputRepository = batchOutputRepository,
         checkpointRepository = checkpointRepository,
         queueRepository = queueRepository,
         nativeImageProcessingRepository = nativeImageProcessingRepository,
@@ -1285,6 +1426,8 @@ class ProcessingViewModelTest {
         private val sourceMap = mutableMapOf<String, List<ResolvedImageInput>>()
         var resolveCallCount: Int = 0
             private set
+        var enumerateCallCount: Int = 0
+            private set
 
         fun register(source: String, uris: List<String>) {
             sourceMap[source] = uris.map { uri ->
@@ -1303,12 +1446,23 @@ class ProcessingViewModelTest {
             return sourceMap[source].orEmpty()
         }
 
+        override fun enumerateImageInputs(
+            source: String,
+            nested: Boolean
+        ): List<ResolvedImageInput> {
+            enumerateCallCount += 1
+            return sourceMap[source].orEmpty()
+        }
+
         fun resetCallCount() {
             resolveCallCount = 0
+            enumerateCallCount = 0
         }
     }
 
-    private class FakeBatchOutputStore : BatchOutputStore {
+    private class FakeBatchOutputStore(
+        private val hasBackupForUris: Set<String> = emptySet()
+    ) : BatchOutputStore {
         private val outputRoot = File("build/test-outputs/viewmodel").also { root ->
             if (!root.exists()) {
                 root.mkdirs()
@@ -1361,7 +1515,8 @@ class ProcessingViewModelTest {
             inputs: List<ResolvedImageInput>
         ): String? = inputs.firstOrNull()?.let { "content://outputs/${it.displayName}" }
 
-        override fun hasBackup(input: ResolvedImageInput): Boolean = false
+        override fun hasBackup(input: ResolvedImageInput): Boolean =
+            input.uri.toString() in hasBackupForUris
 
         override fun restoreBackup(input: ResolvedImageInput): Result<Unit> = Result.success(Unit)
 

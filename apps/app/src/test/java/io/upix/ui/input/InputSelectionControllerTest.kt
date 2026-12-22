@@ -223,6 +223,8 @@ class InputSelectionControllerTest {
 
     private class FakeInputSourceResolver : InputSourceResolver {
         override fun resolveImageInputs(source: String, nested: Boolean): List<ResolvedImageInput> = emptyList()
+
+        override fun enumerateImageInputs(source: String, nested: Boolean): List<ResolvedImageInput> = emptyList()
     }
 
     private class FakeBatchOutputStore : BatchOutputStore {

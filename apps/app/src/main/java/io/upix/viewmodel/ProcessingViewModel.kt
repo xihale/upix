@@ -520,7 +520,7 @@ class ProcessingViewModel(
 
     suspend fun hasBackupFor(imagePath: String, nested: Boolean): Boolean = withContext(ioDispatcher) {
         batchOutputRepository.beginDirectoryIndexScope().use {
-            inputSourceRepository.resolveImageInputs(source = imagePath, nested = nested)
+            inputSourceRepository.enumerateImageInputs(source = imagePath, nested = nested)
                 .any { input -> batchOutputRepository.hasBackup(input) }
         }
     }
@@ -531,7 +531,7 @@ class ProcessingViewModel(
             var failed = 0
             withContext(ioDispatcher) {
                 batchOutputRepository.beginDirectoryIndexScope().use {
-                    val inputs = inputSourceRepository.resolveImageInputs(source = imagePath, nested = nested)
+                    val inputs = inputSourceRepository.enumerateImageInputs(source = imagePath, nested = nested)
                     for (input in inputs) {
                         if (batchOutputRepository.hasBackup(input)) {
                             batchOutputRepository.restoreBackup(input).fold(

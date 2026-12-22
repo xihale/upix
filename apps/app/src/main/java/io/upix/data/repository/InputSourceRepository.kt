@@ -26,6 +26,19 @@ class InputSourceRepository(
         return resolveImageInputsInternal(
             source = source,
             nested = nested,
+            validateDecodable = true,
+            visitedSources = mutableSetOf()
+        )
+    }
+
+    override fun enumerateImageInputs(
+        source: String,
+        nested: Boolean
+    ): List<ResolvedImageInput> {
+        return resolveImageInputsInternal(
+            source = source,
+            nested = nested,
+            validateDecodable = false,
             visitedSources = mutableSetOf()
         )
     }
@@ -33,6 +46,7 @@ class InputSourceRepository(
     private fun resolveImageInputsInternal(
         source: String,
         nested: Boolean,
+        validateDecodable: Boolean,
         visitedSources: MutableSet<String>
     ): List<ResolvedImageInput> {
         if (source.isBlank()) {
@@ -49,6 +63,7 @@ class InputSourceRepository(
                 resolveImageInputsInternal(
                     source = subSource,
                     nested = nested,
+                    validateDecodable = validateDecodable,
                     visitedSources = visitedSources
                 ).forEach { input ->
                     mergedInputs.putIfAbsent(input.uri.toString(), input)
@@ -59,7 +74,11 @@ class InputSourceRepository(
 
         val parsedUri = runCatching { source.toUri() }.getOrNull()
         if (parsedUri != null && !parsedUri.scheme.isNullOrBlank()) {
-            return resolveUriSource(uri = parsedUri, nested = nested)
+            return resolveUriSource(
+                uri = parsedUri,
+                nested = nested,
+                validateDecodable = validateDecodable
+            )
         }
 
         val file = File(source)
@@ -72,7 +91,7 @@ class InputSourceRepository(
                 return emptyList()
             }
             val fileUri = Uri.fromFile(file)
-            if (!isDecodableImage(uri = fileUri, displayName = file.name)) {
+            if (validateDecodable && !isDecodableImage(uri = fileUri, displayName = file.name)) {
                 logRepository.warning("InputSourceRepository", "Corrupted image skipped: ${file.absolutePath}")
                 return emptyList()
             }
@@ -99,7 +118,7 @@ class InputSourceRepository(
             .filter { isImageMimeOrName(mimeType = null, name = it.name) }
             .map { path ->
                 val fileUri = Uri.fromFile(path)
-                if (!isDecodableImage(uri = fileUri, displayName = path.name)) {
+                if (validateDecodable && !isDecodableImage(uri = fileUri, displayName = path.name)) {
                     logRepository.warning("InputSourceRepository", "Corrupted image skipped: ${path.absolutePath}")
                     null
                 } else {
@@ -114,21 +133,32 @@ class InputSourceRepository(
             .toList()
     }
 
-    private fun resolveUriSource(uri: Uri, nested: Boolean): List<ResolvedImageInput> {
+    private fun resolveUriSource(
+        uri: Uri,
+        nested: Boolean,
+        validateDecodable: Boolean
+    ): List<ResolvedImageInput> {
         if (DocumentsContract.isTreeUri(uri)) {
-            return resolveTreeImages(treeUri = uri, nested = nested)
+            return resolveTreeImages(
+                treeUri = uri,
+                nested = nested,
+                validateDecodable = validateDecodable
+            )
         }
-        return resolveSingleUriImage(uri = uri)
+        return resolveSingleUriImage(uri = uri, validateDecodable = validateDecodable)
     }
 
-    private fun resolveSingleUriImage(uri: Uri): List<ResolvedImageInput> {
+    private fun resolveSingleUriImage(
+        uri: Uri,
+        validateDecodable: Boolean
+    ): List<ResolvedImageInput> {
         val contentResolver = context.contentResolver
         val mimeType = contentResolver.getType(uri)
         val displayName = queryDisplayName(uri) ?: uri.lastPathSegment ?: uri.toString()
         if (!isImageMimeOrName(mimeType = mimeType, name = displayName)) {
             return emptyList()
         }
-        if (!isDecodableImage(uri = uri, displayName = displayName)) {
+        if (validateDecodable && !isDecodableImage(uri = uri, displayName = displayName)) {
             logRepository.warning("InputSourceRepository", "Corrupted image skipped: $displayName")
             return emptyList()
         }
@@ -140,7 +170,11 @@ class InputSourceRepository(
         )
     }
 
-    private fun resolveTreeImages(treeUri: Uri, nested: Boolean): List<ResolvedImageInput> {
+    private fun resolveTreeImages(
+        treeUri: Uri,
+        nested: Boolean,
+        validateDecodable: Boolean
+    ): List<ResolvedImageInput> {
         val documentId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
             ?: return emptyList()
         val pendingDocumentIds = ArrayDeque<String>()
@@ -184,7 +218,7 @@ class InputSourceRepository(
                             continue
                         }
                         val imageUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocumentId)
-                        if (!isDecodableImage(uri = imageUri, displayName = displayName)) {
+                        if (validateDecodable && !isDecodableImage(uri = imageUri, displayName = displayName)) {
                             logRepository.warning("InputSourceRepository", "Corrupted image skipped: $displayName")
                             continue
                         }

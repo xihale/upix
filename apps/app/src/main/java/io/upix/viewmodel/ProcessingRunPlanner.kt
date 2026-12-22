@@ -11,6 +11,10 @@ import io.upix.data.repository.ProcessingPendingItem
 import io.upix.data.repository.ResolvedImageInput
 import io.upix.data.repository.SrMarkerInfo
 import androidx.core.net.toUri
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 
 // Run planning and checkpoint bookkeeping extracted from ProcessingViewModel.
 // The planner owns no state: every function is a computation over its arguments
@@ -25,7 +29,7 @@ class ProcessingRunPlanner(
     // planner stays testable without a ContentResolver.
     private val probeSrMarker: (ResolvedImageInput) -> SrMarkerInfo?
 ) {
-    internal fun buildRunSetup(
+    internal suspend fun buildRunSetup(
         imagePath: String,
         modelName: String,
         requestedOutputDirectoryUri: String?,
@@ -67,15 +71,40 @@ class ProcessingRunPlanner(
         // Drops inputs carrying this tool's own SR marker (already
         // super-resolved), logging each skip. Probe runs after the cheaper
         // output-existence check, so only still-pending inputs are read.
-        fun filterSrMarked(
+        // Uses up to SR_MARKER_PROBE_CONCURRENCY concurrent workers while
+        // preserving deterministic input order for remaining items and logs.
+        suspend fun filterSrMarked(
             inputs: List<ResolvedImageInput>
         ): Pair<List<ResolvedImageInput>, Int> {
-            if (!skipMarkedInputs) {
+            if (!skipMarkedInputs || inputs.isEmpty()) {
                 return inputs to 0
             }
+            val markers = arrayOfNulls<SrMarkerInfo>(inputs.size)
+            if (inputs.size == 1) {
+                markers[0] = probeSrMarker(inputs[0])
+            } else {
+                val nextIndex = AtomicInteger(0)
+                val workerCount = minOf(inputs.size, SR_MARKER_PROBE_CONCURRENCY)
+                coroutineScope {
+                    repeat(workerCount) {
+                        launch {
+                            while (true) {
+                                ensureActive()
+                                val index = nextIndex.getAndIncrement()
+                                if (index >= inputs.size) {
+                                    break
+                                }
+                                markers[index] = probeSrMarker(inputs[index])
+                            }
+                        }
+                    }
+                }
+            }
             var skippedCount = 0
-            val remaining = inputs.filterNot { input ->
-                val marker = probeSrMarker(input)
+            val remaining = ArrayList<ResolvedImageInput>(inputs.size)
+            for (index in inputs.indices) {
+                val input = inputs[index]
+                val marker = markers[index]
                 if (marker != null) {
                     skippedCount++
                     logRepository.info(
@@ -83,9 +112,8 @@ class ProcessingRunPlanner(
                         "Skipped already-upscaled input: ${input.displayName} " +
                             "(model=${marker.model} scale=${marker.scale}x ts=${marker.timestampSec})"
                     )
-                    true
                 } else {
-                    false
+                    remaining.add(input)
                 }
             }
             return remaining to skippedCount
@@ -314,5 +342,6 @@ class ProcessingRunPlanner(
 
     companion object {
         private const val PARAM_FILE_SUFFIX = ".param"
+        internal const val SR_MARKER_PROBE_CONCURRENCY = 4
     }
 }
