@@ -193,7 +193,8 @@ fun UpixNavigation(
                                 overwriteOriginal = mainUiState.overwriteOriginalImage,
                                 backupOriginal = mainUiState.backupOriginalImage,
                                 processNestedFolders = mainUiState.processNestedFolders,
-                                skipSrMarkedInputs = mainUiState.skipSrMarkedInputs
+                                skipSrMarkedInputs = mainUiState.skipSrMarkedInputs,
+                                modelName = mainUiState.selectedModel?.name
                             )
                             inputSelection.startQueueWithWritePermissionCheck(null)
                         },
