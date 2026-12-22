@@ -612,7 +612,7 @@
 }
 .fail-title { font-size: var(--fs-base); font-weight: 500; color: var(--danger); }
 .fail-text { max-width: 420px; font-size: var(--fs-xs); color: var(--ink-secondary); overflow-wrap: anywhere; }
-.fail-actions { display: flex; gap: var(--s2); margin-top: var(--s2); }
+.fail-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--s2); margin-top: var(--s2); }
 
 /* ── Batch filmstrip (flush bottom strip) ──────────────────────────────── */
 .queue {
