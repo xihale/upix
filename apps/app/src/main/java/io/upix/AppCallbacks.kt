@@ -5,6 +5,7 @@ import android.widget.Toast
 import io.upix.data.repository.LogRepository
 import io.upix.data.repository.PersistedQueueItemStatus
 import io.upix.util.openImageOutput
+import io.upix.util.shareImageOutput
 import io.upix.viewmodel.MainUiState
 import io.upix.viewmodel.MainViewModel
 import io.upix.viewmodel.ProcessingUiState
@@ -113,6 +114,61 @@ private fun notifyOpenOutputFailed(context: Context) {
     Toast.makeText(
         context,
         context.getString(R.string.queue_open_output_failed),
+        Toast.LENGTH_SHORT
+    ).show()
+}
+
+internal fun shareQueuedBatchOutput(
+    context: Context,
+    batchId: String,
+    processingViewModel: ProcessingViewModel,
+    logRepository: LogRepository,
+    scope: CoroutineScope
+) {
+    val outputUri = processingViewModel.outputUriForQueuedBatch(batchId)
+    if (outputUri.isNullOrBlank()) {
+        logRepository.warning("UpixApp", "No completed output found to share for batch=$batchId")
+        notifyShareOutputFailed(context)
+    } else {
+        shareImageSource(
+            context = context,
+            rawSource = outputUri,
+            logRepository = logRepository,
+            scope = scope
+        )
+    }
+}
+
+internal fun shareImageSource(
+    context: Context,
+    rawSource: String,
+    logRepository: LogRepository,
+    scope: CoroutineScope
+) {
+    val normalizedSource = rawSource.trim()
+    if (normalizedSource.isBlank()) {
+        logRepository.warning("UpixApp", "Cannot share blank image source")
+        notifyShareOutputFailed(context)
+        return
+    }
+    scope.launch {
+        val shared = withContext(Dispatchers.IO) {
+            shareImageOutput(
+                context = context,
+                rawOutput = normalizedSource,
+                logRepository = logRepository
+            )
+        }
+        if (!shared) {
+            notifyShareOutputFailed(context)
+        }
+    }
+}
+
+private fun notifyShareOutputFailed(context: Context) {
+    Toast.makeText(
+        context,
+        context.getString(R.string.queue_share_output_failed),
         Toast.LENGTH_SHORT
     ).show()
 }

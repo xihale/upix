@@ -4,6 +4,7 @@
     <!-- Shared across screens -->
     <string name="common_cancel">取消</string>
     <string name="common_close">关闭</string>
+    <string name="common_share">分享</string>
     <string name="common_retry">重试</string>
     <string name="common_settings">设置</string>
     <string name="common_help">帮助</string>
@@ -79,6 +80,8 @@
     <string name="queue_status_pending">未开始</string>
     <string name="queue_retry_failed_only">重试失败项</string>
     <string name="queue_open_output">打开结果</string>
+    <string name="queue_share_output">分享结果</string>
+    <string name="share_image_chooser_title">分享图片</string>
     <string name="queue_remove">移除</string>
     <string name="queue_no_image">无预览</string>
     <string name="queue_allocation_label">%1$s</string>
@@ -314,6 +317,7 @@
     <string name="start_need_image_and_model">请先选择图片与模型</string>
     <string name="queue_no_pending_items">队列中没有待处理任务</string>
     <string name="queue_open_output_failed">打开结果失败，文件可能已被移动或删除</string>
+    <string name="queue_share_output_failed">分享结果失败，文件可能已被移动或删除</string>
     <string name="storage_write_permission_denied">未授予存储权限，队列未启动</string>
     <string name="queue_clear_confirm_title">清空队列</string>
     <string name="queue_clear_confirm_body">将移除全部 %1$d 个队列条目，并清空已选图片。</string>

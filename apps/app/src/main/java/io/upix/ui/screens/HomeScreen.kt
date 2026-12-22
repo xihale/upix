@@ -115,6 +115,8 @@ data class HomeCallbacks(
     val onRetryQueuedBatch: (String) -> Unit,
     val onRetryQueuedBatchFailedOnly: (String) -> Unit,
     val onOpenQueuedBatchOutput: (String) -> Unit,
+    val onShareQueuedBatchOutput: (String) -> Unit = {},
+    val onShareImageSource: (String) -> Unit = {},
     val onRemoveQueuedBatch: (String) -> Unit,
     val onClearBatchQueue: () -> Unit,
     val onCancelProcessing: () -> Unit,
@@ -165,6 +167,8 @@ fun HomeScreen(
         onRetryQueuedBatch,
         onRetryQueuedBatchFailedOnly,
         onOpenQueuedBatchOutput,
+        onShareQueuedBatchOutput,
+        onShareImageSource,
         onRemoveQueuedBatch,
         onClearBatchQueue,
         onCancelProcessing,
@@ -471,6 +475,7 @@ fun HomeScreen(
                     }
                 },
                 onOpenQueuedBatchOutput = onOpenQueuedBatchOutput,
+                onShareQueuedBatchOutput = onShareQueuedBatchOutput,
                 onRemoveQueuedBatch = onRemoveQueuedBatch,
                 onClearBatchQueue = onClearBatchQueue,
                 onDismiss = { queueSheetVisible = false }
@@ -483,6 +488,7 @@ fun HomeScreen(
         PreviewBottomSheet(
             source = source,
             isCorrupted = source in corruptedSources,
+            onShare = onShareImageSource,
             onDismiss = { previewSource = null }
         )
     }
