@@ -41,7 +41,8 @@ public:
                      int width, int height, int channels,
                      int quality,
                      const std::string& xmp,
-                     const EncoderOptions& opts)
+                     const EncoderOptions& opts,
+                     const ImageMetadata& metadata = {})
         -> std::unique_ptr<StreamingImageEncoder>;
 
     // Removes the staged file unless finish() already published it.

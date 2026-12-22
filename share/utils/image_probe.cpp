@@ -339,6 +339,7 @@ auto convert_image_channels(const Image& source, int target_channels)
                 break;
         }
     }
+    converted.set_metadata(source.metadata());
     return converted;
 }
 

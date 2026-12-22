@@ -134,7 +134,8 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
                                   int output_quality,
                                   const EncoderOptions& encoder_opts,
                                   std::function<void(float)> progress_sink,
-                                  const std::atomic<bool>* cancel_flag)
+                                  const std::atomic<bool>* cancel_flag,
+                                  const ImageMetadata& metadata)
     -> expected<std::vector<uint8_t>, CoordinatorError> {
 
     const auto canceled = [cancel_flag] {
@@ -289,7 +290,8 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
     // way local ones are.
     const auto sr_xmp = sr_marker::build_xmp(
         effective_model, scale, static_cast<int64_t>(std::time(nullptr)));
-    auto encoded = out_image.save_to_memory(output_format, transport_quality, sr_xmp, transport_opts);
+    auto encoded = out_image.save_to_memory(
+        output_format, transport_quality, sr_xmp, transport_opts, metadata);
     const auto t_enc_end = std::chrono::steady_clock::now();
     if (!encoded) {
         return std::unexpected(CoordinatorError{5, std::format("output encode failed: {}", encoded.error().message)});

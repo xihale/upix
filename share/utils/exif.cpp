@@ -153,6 +153,89 @@ auto transpose_transform(const uint8_t* src, uint8_t* dst, int w, int h,
 
 }  // namespace
 
+auto strip_exif_header(std::span<const uint8_t> raw) -> std::span<const uint8_t> {
+    if (raw.size() >= 6 && std::memcmp(raw.data(), "Exif\0\0", 6) == 0) {
+        raw = raw.subspan(6);
+    }
+    if (raw.size() < 8) {
+        return {};
+    }
+    const bool is_le = (raw[0] == 'I' && raw[1] == 'I' && le16(raw.data() + 2) == 42);
+    const bool is_be = (raw[0] == 'M' && raw[1] == 'M' && be16(raw.data() + 2) == 42);
+    if (!is_le && !is_be) {
+        return {};
+    }
+    return raw;
+}
+
+auto parse_tiff_exif_orientation(const uint8_t* tiff, size_t len) -> int {
+    if (tiff == nullptr) {
+        return 1;
+    }
+    return orientation_from_tiff(tiff, len);
+}
+
+auto normalize_exif_orientation(std::vector<uint8_t>& tiff) -> bool {
+    if (tiff.size() < 8) {
+        return false;
+    }
+    uint8_t* const base = tiff.data();
+    const size_t tiff_len = tiff.size();
+    bool little = false;
+    if (base[0] == 'I' && base[1] == 'I') {
+        little = true;
+    } else if (base[0] == 'M' && base[1] == 'M') {
+        little = false;
+    } else {
+        return false;
+    }
+    const auto rd16 = [&](const uint8_t* p) {
+        return little ? le16(p) : be16(p);
+    };
+    const auto rd32 = [&](const uint8_t* p) -> uint32_t {
+        if (little) {
+            return static_cast<uint32_t>(p[0]) |
+                   (static_cast<uint32_t>(p[1]) << 8) |
+                   (static_cast<uint32_t>(p[2]) << 16) |
+                   (static_cast<uint32_t>(p[3]) << 24);
+        }
+        return (static_cast<uint32_t>(p[0]) << 24) |
+               (static_cast<uint32_t>(p[1]) << 16) |
+               (static_cast<uint32_t>(p[2]) << 8) |
+               static_cast<uint32_t>(p[3]);
+    };
+    if (rd16(base + 2) != 42) {
+        return false;
+    }
+    const uint32_t ifd_off = rd32(base + 4);
+    if (static_cast<size_t>(ifd_off) + 2 > tiff_len) {
+        return false;
+    }
+    const uint16_t entries = rd16(base + ifd_off);
+    if (static_cast<size_t>(ifd_off) + 2 + 12ull * entries > tiff_len) {
+        return false;
+    }
+    for (uint16_t i = 0; i < entries; ++i) {
+        uint8_t* e = base + ifd_off + 2 + 12ull * i;
+        if (rd16(e) != 0x0112) continue;  // Orientation
+        if (rd16(e + 2) != 3) continue;   // SHORT
+        if (rd32(e + 4) < 1) continue;    // count
+        const uint16_t cur = rd16(e + 8);
+        if (cur == 1) {
+            return false;
+        }
+        if (little) {
+            e[8] = 0x01;
+            e[9] = 0x00;
+        } else {
+            e[8] = 0x00;
+            e[9] = 0x01;
+        }
+        return true;
+    }
+    return false;
+}
+
 auto parse_jpeg_exif_orientation(const uint8_t* data, size_t len) -> int {
     if (data == nullptr || len < 4) {
         return 1;
@@ -258,12 +341,15 @@ auto autorotate_image(Image& image, int orientation) -> bool {
             case 3: rotate_180(image.data(), w, h, c); break;
             default: mirror_vertical(image.data(), w, h, c); break;
         }
+        normalize_exif_orientation(image.metadata().exif);
         return true;
     }
     // 5-8 transpose: build a fresh frame (Image's constructor adds the +16
     // upload slack the Vulkan path reads) and move it in — one pixel copy.
     Image rotated(h, w, c);
     transpose_transform(image.data(), rotated.data(), w, h, c, orientation);
+    rotated.set_metadata(std::move(image.metadata()));
+    normalize_exif_orientation(rotated.metadata().exif);
     image = std::move(rotated);
     return true;
 }

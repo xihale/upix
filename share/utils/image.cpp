@@ -135,7 +135,8 @@ Image::Image(Image&& other) noexcept
     : data_(std::move(other.data_))
     , width_(other.width_)
     , height_(other.height_)
-    , channels_(other.channels_) {
+    , channels_(other.channels_)
+    , metadata_(std::move(other.metadata_)) {
     other.width_ = 0;
     other.height_ = 0;
 }
@@ -146,6 +147,7 @@ Image& Image::operator=(Image&& other) noexcept {
         width_ = other.width_;
         height_ = other.height_;
         channels_ = other.channels_;
+        metadata_ = std::move(other.metadata_);
         other.width_ = 0;
         other.height_ = 0;
     }
@@ -276,6 +278,7 @@ auto downscale_image(Image& image, int max_dim) -> bool {
             }
         }
     }
+    out.set_metadata(std::move(image.metadata()));
     image = std::move(out);
     return true;
 }
@@ -557,18 +560,21 @@ auto Image::load_from_memory_scaled(const std::string& format,
 }
 
 auto Image::save(const std::filesystem::path& path, int quality,
-                 const std::string& xmp, const EncoderOptions& opts) const
+                 const std::string& xmp, const EncoderOptions& opts,
+                 const ImageMetadata& metadata) const
     -> expected<void, ImageError> {
+    const ImageMetadata& effective_meta = metadata.empty() ? metadata_ : metadata;
     // Very large PNG outputs go straight to disk row-by-row instead of
     // materializing the whole compressed file (plus the fast path's ~2x raw
     // transient) in RAM.
     const std::string fmt = detail::normalize_image_format(path.extension().string());
     if ((fmt.empty() || fmt == "png") && size() >= detail::kPngStreamingThresholdBytes) {
         return detail::save_png_streaming(*this, path,
-                                          detail::png_libdeflate_level(quality, opts), xmp);
+                                          detail::png_libdeflate_level(quality, opts), xmp,
+                                          effective_meta);
     }
 
-    auto encoded = save_to_memory(path.extension().string(), quality, xmp, opts);
+    auto encoded = save_to_memory(path.extension().string(), quality, xmp, opts, effective_meta);
     if (!encoded.has_value()) {
         return std::unexpected(encoded.error());
     }
@@ -576,8 +582,10 @@ auto Image::save(const std::filesystem::path& path, int quality,
 }
 
 auto Image::save_to_memory(const std::string& format, int quality,
-                           const std::string& xmp, const EncoderOptions& opts) const
+                           const std::string& xmp, const EncoderOptions& opts,
+                           const ImageMetadata& metadata) const
     -> expected<std::vector<uint8_t>, ImageError> {
+    const ImageMetadata& effective_meta = metadata.empty() ? metadata_ : metadata;
     const std::string normalized_format = detail::normalize_image_format(format);
     const std::string output_format = normalized_format.empty() ? "png" : normalized_format;
     // volatile: this value must survive libpng/libjpeg setjmp/longjmp error unwinding.
@@ -585,19 +593,19 @@ auto Image::save_to_memory(const std::string& format, int quality,
 
     try {
         if (output_format == "png") {
-            return detail::save_png_to_memory(*this, clamped_quality, xmp, opts);
+            return detail::save_png_to_memory(*this, clamped_quality, xmp, opts, effective_meta);
         }
 
         if (output_format == "jpg" || output_format == "jpeg") {
-            return detail::save_jpeg_to_memory(*this, clamped_quality, xmp, opts);
+            return detail::save_jpeg_to_memory(*this, clamped_quality, xmp, opts, effective_meta);
         }
 
         if (output_format == "avif") {
-            return avif_codec::save(*this, clamped_quality, xmp, opts);
+            return avif_codec::save(*this, clamped_quality, xmp, opts, effective_meta);
         }
 
         if (output_format == "webp") {
-            return detail::save_webp_to_memory(*this, clamped_quality, xmp, opts);
+            return detail::save_webp_to_memory(*this, clamped_quality, xmp, opts, effective_meta);
         }
 
         return std::unexpected(ImageError{22, "Unsupported save format: " + output_format});
