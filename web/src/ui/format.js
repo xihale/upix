@@ -17,16 +17,6 @@ export function formatDims(w, h) {
   return `${w}×${h}`;
 }
 
-export function formatMs(ms) {
-  if (!Number.isFinite(ms)) return '—';
-  if (ms < 1000) {
-    const digits = ms < 10 ? 1 : 0;
-    return `${formatNumber(ms, { minimumFractionDigits: digits, maximumFractionDigits: digits })} ms`;
-  }
-  const digits = ms < 10_000 ? 2 : 1;
-  return `${formatNumber(ms / 1000, { minimumFractionDigits: digits, maximumFractionDigits: digits })} s`;
-}
-
 export function formatNum(value, digits = 1) {
   return Number.isFinite(value)
     ? formatNumber(value, { minimumFractionDigits: digits, maximumFractionDigits: digits })
@@ -121,7 +111,7 @@ function splitSceneTokens(scene) {
     .filter(Boolean);
 }
 
-export function sceneKeys(scene) {
+function sceneKeys(scene) {
   const tokens = splitSceneTokens(scene);
   if (!tokens.length) return ['general'];
   const keys = [];
@@ -130,11 +120,6 @@ export function sceneKeys(scene) {
     if (key && !keys.includes(key)) keys.push(key);
   }
   return keys.length ? keys : ['general'];
-}
-
-export function sceneKey(scene) {
-  const keys = sceneKeys(scene);
-  return keys.includes('restore') ? 'restore' : keys[0];
 }
 
 export function matchesSceneFilter(scene, filter) {
@@ -154,7 +139,7 @@ export function sceneLabels(scene) {
   return labels.length ? labels : [t('scenes.general')];
 }
 
-export function sceneLabel(scene) {
+function sceneLabel(scene) {
   return sceneLabels(scene).join(', ');
 }
 
@@ -170,7 +155,7 @@ function familyAliasKey(family) {
   return FAMILY_ALIASES[raw.toLowerCase()] ?? FAMILY_ALIASES[raw] ?? null;
 }
 
-export function familyLabel(family) {
+function familyLabel(family) {
   const raw = String(family ?? '').trim();
   const key = familyAliasKey(raw);
   return key ? t(`families.${key}`) : raw;
@@ -248,12 +233,6 @@ export function getOutputFormats() {
   ];
 }
 
-export const OUTPUT_FORMAT_LABELS = {
-  png: 'PNG',
-  jpeg: 'JPEG',
-  webp: 'WebP',
-};
-
 export function isFollowOutputFormat(format) {
   const f = String(format ?? '').toLowerCase().trim();
   return !f || f === 'follow' || f === 'auto';
@@ -281,8 +260,8 @@ export function inferInputFormat(item) {
   return '';
 }
 
-export const IMAGE_EXT = /\.(png|jpe?g|webp|avif)$/i;
-export const MODEL_EXT = /\.(param|bin|zip)$/i;
+const IMAGE_EXT = /\.(png|jpe?g|webp|avif)$/i;
+const MODEL_EXT = /\.(param|bin|zip)$/i;
 
 export function isImageFile(file) {
   return file.type.startsWith('image/') || IMAGE_EXT.test(file.name);

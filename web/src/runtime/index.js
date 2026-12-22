@@ -138,7 +138,7 @@ function hasWarmWebNnGpuGraph(webnnBackend, modelName) {
  * }} opts
  * @returns {{ backend: 'webgpu' | 'webnn' | 'wasm', webnnDevice: 'gpu' | 'npu' | 'cpu' }}
  */
-export function resolveAutoBackend({ caps, modelName = '', batchSizeHint = 1, webnnBackend = null } = {}) {
+function resolveAutoBackend({ caps, modelName = '', batchSizeHint = 1, webnnBackend = null } = {}) {
   const webgpuOk = Boolean(caps?.webgpu?.available);
   const webnnOk = Boolean(caps?.webnn?.available);
   const devices = caps?.webnn?.features?.webnnDevices || {};
@@ -162,7 +162,7 @@ export function resolveAutoBackend({ caps, modelName = '', batchSizeHint = 1, we
   return { backend: webgpuOk ? 'webgpu' : 'wasm', webnnDevice: 'gpu' };
 }
 
-export class UpixRuntime {
+class UpixRuntime {
   constructor(config = {}) {
     this.config = config;
     this.initPromise = null;

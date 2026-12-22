@@ -75,7 +75,7 @@ function sanitizeErrorDetail(err) {
 
 let cachedCompiledModulePromise = null;
 
-export async function compileUpixWasmModule(customUrl) {
+async function compileUpixWasmModule(customUrl) {
   if (!customUrl && cachedCompiledModulePromise) {
     return cachedCompiledModulePromise;
   }

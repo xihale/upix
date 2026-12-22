@@ -32,8 +32,6 @@ export async function loadLocale(locale = activeLocale) {
 
 const pluralCache = new Map();
 const numberFmtCache = new Map();
-const listFmtCache = new Map();
-const dateFmtCache = new Map();
 
 function getPluralRules(locale) {
   let pr = pluralCache.get(locale);
@@ -70,32 +68,7 @@ export function formatPercent(ratioOrValue, { isRatio = false, maximumFractionDi
   return formatNumber(ratio, { style: 'percent', maximumFractionDigits }, locale);
 }
 
-export function formatList(items, options = { style: 'short', type: 'conjunction' }, locale = activeLocale) {
-  const list = items.filter(Boolean).map(String);
-  if (!list.length) return '';
-  if (list.length === 1) return list[0];
-  const key = `${locale}|${options.style ?? ''}|${options.type ?? ''}`;
-  let fmt = listFmtCache.get(key);
-  if (!fmt) {
-    fmt = new Intl.ListFormat(locale, options);
-    listFmtCache.set(key, fmt);
-  }
-  return fmt.format(list);
-}
-
-export function formatDateTime(value, options, locale = activeLocale) {
-  const date = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(date.getTime())) return '—';
-  const key = `${locale}|${options ? JSON.stringify(options) : ''}`;
-  let fmt = dateFmtCache.get(key);
-  if (!fmt) {
-    fmt = new Intl.DateTimeFormat(locale, options);
-    dateFmtCache.set(key, fmt);
-  }
-  return fmt.format(date);
-}
-
-export function pluralSelect(count, locale = activeLocale) {
+function pluralSelect(count, locale = activeLocale) {
   return getPluralRules(locale).select(Number(count) || 0);
 }
 

@@ -20,7 +20,7 @@ function springEasing() {
   return supportsLinearEasing ? SPRING_LINEAR_EASING : SPRING_FALLBACK_EASING;
 }
 
-export function prefersReducedMotion() {
+function prefersReducedMotion() {
   return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
 }
 
@@ -94,7 +94,7 @@ function canTransitionDisplay() {
   return supportsDisplayTransition;
 }
 
-export function supportsTopLayerExit() {
+function supportsTopLayerExit() {
   return window.CSS?.supports?.('overlay', 'auto') && canTransitionDisplay();
 }
 

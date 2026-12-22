@@ -3,7 +3,7 @@
 
 import { clamp, h, text } from './dom.js';
 import { icon } from './icons.js';
-import { sceneLabel, sceneLabels } from './format.js';
+import { sceneLabels } from './format.js';
 import { closeTopLayer, animateToastExit } from './motion.js';
 import { formatNumber, t } from '../i18n/index.js';
 
@@ -370,13 +370,6 @@ export function selectControl({ label, options, value, onChange }) {
   };
 }
 
-/** Single-line key/control Swiss row. */
-export function rowField(label, control) {
-  return h('div', { class: 'field-inline' },
-    h('span', { class: 'field-label' }, label),
-    control);
-}
-
 /** Full-width stacked field. */
 export function stackField(label, control, hint, meta) {
   return h('div', { class: 'field-stack' },
@@ -438,10 +431,6 @@ export function scaleBadge(scale) {
 
 export function sceneBadges(scene) {
   return sceneLabels(scene).map(label => h('span', { class: 'tag-meta' }, label));
-}
-
-export function sceneBadge(scene) {
-  return h('span', { class: 'tag-meta' }, sceneLabel(scene));
 }
 
 export function recBadge() {

@@ -1,8 +1,7 @@
 // BCP-47 locale negotiation and preference persistence (`auto` | `zh-CN` | `en`).
 
 export const SUPPORTED_LOCALES = ['zh-CN', 'en'];
-export const LOCALE_PREFS = ['auto', 'zh-CN', 'en'];
-export const LOCALE_STORAGE_KEY = 'upix.web.locale';
+const LOCALE_STORAGE_KEY = 'upix.web.locale';
 
 /**
  * Negotiate a single BCP-47 language tag to one of `zh-CN`, `en`, or `null`
@@ -12,7 +11,7 @@ export const LOCALE_STORAGE_KEY = 'upix.web.locale';
  * or regions `TW`/`HK`/`MO`) -> `zh-CN`; maps Traditional Chinese and `en*`
  * -> `en`.
  */
-export function matchSupportedLocale(tag) {
+function matchSupportedLocale(tag) {
   if (!tag || typeof tag !== 'string') return null;
   const trimmed = tag.trim();
   if (!trimmed) return null;
@@ -43,7 +42,7 @@ export function matchSupportedLocale(tag) {
   }
 }
 
-export function detectBrowserLocale(nav = typeof navigator !== 'undefined' ? navigator : null) {
+function detectBrowserLocale(nav = typeof navigator !== 'undefined' ? navigator : null) {
   const candidates = Array.isArray(nav?.languages) && nav.languages.length
     ? nav.languages
     : (nav?.language ? [nav.language] : []);
@@ -55,7 +54,7 @@ export function detectBrowserLocale(nav = typeof navigator !== 'undefined' ? nav
   return 'en';
 }
 
-export function normalizeLocalePref(pref) {
+function normalizeLocalePref(pref) {
   if (typeof pref !== 'string') return 'auto';
   const lower = pref.trim().toLowerCase();
   if (lower === 'zh-cn') return 'zh-CN';

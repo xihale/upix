@@ -8,11 +8,10 @@ const DB_VERSION = 1;
 const STORE_MODELS = 'models';
 const STORE_META = 'meta';
 
-export const HF_MIRROR_BASE = 'https://hf-mirror.com/xihale/upix-models/resolve/main';
-export const HF_RELEASE_BASE = 'https://huggingface.co/xihale/upix-models/resolve/main';
-export const DEFAULT_RELEASE_BASE = 'https://github.com/xihale/upix/releases/download/models';
+const HF_MIRROR_BASE = 'https://hf-mirror.com/xihale/upix-models/resolve/main';
+const HF_RELEASE_BASE = 'https://huggingface.co/xihale/upix-models/resolve/main';
 
-export function isMainlandChinaLocale() {
+function isMainlandChinaLocale() {
   try {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
     if (tz === 'Asia/Shanghai' || tz === 'Asia/Chongqing' || tz === 'Asia/Harbin' || tz === 'Asia/Urumqi') {
@@ -27,7 +26,7 @@ export function isMainlandChinaLocale() {
   }
 }
 
-export function getDefaultModelSource() {
+function getDefaultModelSource() {
   return isMainlandChinaLocale() ? 'hf-mirror' : 'hf';
 }
 
@@ -39,7 +38,7 @@ export function resolveWebModelSource(pref) {
   return getDefaultModelSource();
 }
 
-export function getSourceBaseUrl(sourceId) {
+function getSourceBaseUrl(sourceId) {
   return resolveWebModelSource(sourceId) === 'hf-mirror' ? HF_MIRROR_BASE : HF_RELEASE_BASE;
 }
 

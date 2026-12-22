@@ -31,7 +31,7 @@ const STORAGE_KEY = 'upix.web.settings.v1';
 const THEME_KEY = 'upix.web.theme';
 const MIRROR_KEY = 'upix.web.mirror';
 
-export const DEFAULT_SETTINGS = {
+const DEFAULT_SETTINGS = {
   modelName: '',
   backend: 'auto',
   webnnDevice: 'gpu',
@@ -89,7 +89,7 @@ export function applyLocale(locale) {
   return resolved;
 }
 
-export function loadPersisted() {
+function loadPersisted() {
   let settings = { ...DEFAULT_SETTINGS };
   try {
     const saved = JSON.parse(read(STORAGE_KEY) ?? '{}');
