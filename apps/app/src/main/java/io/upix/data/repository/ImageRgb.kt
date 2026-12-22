@@ -14,8 +14,12 @@ import io.upix.nativelib.NativeCapabilities
 import io.upix.util.AppLocale
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.channels.SeekableByteChannel
 
 /** Decoded RGB888 image payload handed to the native layer. */
 data class DecodedRgbImage(
@@ -380,6 +384,15 @@ internal fun isExistsConflict(throwable: Throwable): Boolean {
 
 // ── SR 标记探测（planner 跳过已超分输入用）─────────────────────────
 
+/** Bounded header/tail slice size (64 KiB) for SR marker probing. */
+internal const val SR_MARKER_PROBE_WINDOW_BYTES: Int = 64 * 1024
+
+/**
+ * Sliding-window overlap (1 KiB) for non-seekable stream SR marker probing.
+ * Exceeds kNamespaceUrn.size() (13) + kAttributeWindowBytes (512) in sr_marker.cpp.
+ */
+internal const val SR_MARKER_STREAM_OVERLAP_BYTES: Int = 1024
+
 /** Parsed fields of a super-resolution marker found on an input image. */
 data class SrMarkerInfo(
     val model: String,
@@ -388,26 +401,235 @@ data class SrMarkerInfo(
 )
 
 /**
- * Probes [uri] for this tool's own SR marker. Reads the full encoded bytes:
- * in WebP/AVIF the XMP chunk sits after the image data, so a header-only
- * read cannot see it. Returns null when the input is not one of our outputs
- * or cannot be read (both mean "process normally"); [onError] gets a
- * diagnostic only for read failures.
+ * Probes [uri] for this tool's own SR marker using bounded reads:
+ *  - Rejects inputs whose declared or actual size exceeds [MAX_ENCODED_INPUT_BYTES].
+ *  - For seekable local (`file://`) and SAF (`content://`) files, reads at most
+ *    64 KiB from the head (PNG iTXt / JPEG APP1 / AVIF meta) and, if no marker
+ *    is found and the file is larger than 64 KiB, seeks to the last 64 KiB
+ *    (WebP trailing XMP chunk / trailing AVIF meta).
+ *  - For non-seekable streams (or when `openFileDescriptor` is unavailable),
+ *    streams 64 KiB chunks with a 1 KiB sliding overlap and stops on the first
+ *    match or at [MAX_ENCODED_INPUT_BYTES].
+ *
+ * Returns null when the input is not one of our outputs or cannot be read
+ * (both mean "process normally"); [onError] gets a diagnostic only for read
+ * or size-limit failures.
  */
 internal fun probeSrMarker(
     resolver: ContentResolver,
     uri: Uri,
     displayName: String,
     onError: (String) -> Unit
+): SrMarkerInfo? = probeSrMarker(
+    resolver = resolver,
+    uri = uri,
+    displayName = displayName,
+    probeBytes = { bytes -> runCatching { NCNNEngine.nativeProbeSrMarker(bytes) }.getOrNull() },
+    onError = onError
+)
+
+internal fun probeSrMarker(
+    resolver: ContentResolver,
+    uri: Uri,
+    displayName: String,
+    maxBytes: Long = MAX_ENCODED_INPUT_BYTES,
+    probeBytes: (ByteArray) -> String?,
+    onError: (String) -> Unit
 ): SrMarkerInfo? {
-    val bytes = runCatching {
-        resolver.openInputStream(uri)?.use { stream -> stream.readBytes() }
+    val declaredSize = queryInputSizeBytes(resolver, uri)
+    if (declaredSize != null && declaredSize > maxBytes) {
+        onError(
+            "Input exceeds ${maxBytes / (1024L * 1024)} MB limit " +
+                "($declaredSize bytes): $displayName"
+        )
+        return null
+    }
+
+    if (uri.scheme.equals("file", ignoreCase = true)) {
+        val path = uri.path
+        if (path != null) {
+            return runCatching {
+                RandomAccessFile(File(path), "r").use { raf ->
+                    probeSrMarkerFromChannel(
+                        channel = raf.channel,
+                        displayName = displayName,
+                        maxBytes = maxBytes,
+                        probeBytes = probeBytes,
+                        onError = onError
+                    )
+                }
+            }.onFailure { throwable ->
+                onError("Failed to read $displayName for SR marker probe: ${throwable.message}")
+            }.getOrNull()
+        }
+    }
+
+    val pfd = runCatching { resolver.openFileDescriptor(uri, "r") }.getOrNull()
+    if (pfd != null) {
+        return runCatching {
+            pfd.use { descriptor ->
+                FileInputStream(descriptor.fileDescriptor).use { fis ->
+                    val channel = fis.channel
+                    val isSeekable = runCatching {
+                        channel.size()
+                        channel.position(0L)
+                        true
+                    }.getOrDefault(false)
+                    if (isSeekable) {
+                        probeSrMarkerFromChannel(
+                            channel = channel,
+                            displayName = displayName,
+                            maxBytes = maxBytes,
+                            probeBytes = probeBytes,
+                            onError = onError
+                        )
+                    } else {
+                        probeSrMarkerFromStream(
+                            stream = fis,
+                            displayName = displayName,
+                            maxBytes = maxBytes,
+                            probeBytes = probeBytes,
+                            onError = onError
+                        )
+                    }
+                }
+            }
+        }.onFailure { throwable ->
+            onError("Failed to read $displayName for SR marker probe: ${throwable.message}")
+        }.getOrNull()
+    }
+
+    return runCatching {
+        resolver.openInputStream(uri)?.use { stream ->
+            probeSrMarkerFromStream(
+                stream = stream,
+                displayName = displayName,
+                maxBytes = maxBytes,
+                probeBytes = probeBytes,
+                onError = onError
+            )
+        }
     }.onFailure { throwable ->
         onError("Failed to read $displayName for SR marker probe: ${throwable.message}")
-    }.getOrNull() ?: return null
-    if (bytes.isEmpty()) return null
-    val raw = runCatching { NCNNEngine.nativeProbeSrMarker(bytes) }.getOrNull()
-        ?: return null
+    }.getOrNull()
+}
+
+internal fun probeSrMarkerFromChannel(
+    channel: SeekableByteChannel,
+    displayName: String,
+    maxBytes: Long = MAX_ENCODED_INPUT_BYTES,
+    probeBytes: (ByteArray) -> String?,
+    onError: (String) -> Unit
+): SrMarkerInfo? {
+    val size = channel.size()
+    if (size > maxBytes) {
+        onError(
+            "Input exceeds ${maxBytes / (1024L * 1024)} MB limit " +
+                "($size bytes): $displayName"
+        )
+        return null
+    }
+    if (size <= 0L) {
+        return null
+    }
+
+    val headerLen = minOf(size, SR_MARKER_PROBE_WINDOW_BYTES.toLong()).toInt()
+    val headerBytes = readChannelSlice(channel, offset = 0L, length = headerLen)
+    if (headerBytes.isEmpty()) {
+        return null
+    }
+    parseSrMarker(probeBytes(headerBytes))?.let { return it }
+
+    if (size <= SR_MARKER_PROBE_WINDOW_BYTES.toLong()) {
+        return null
+    }
+
+    val tailOffset = size - SR_MARKER_PROBE_WINDOW_BYTES.toLong()
+    val tailBytes = readChannelSlice(
+        channel = channel,
+        offset = tailOffset,
+        length = SR_MARKER_PROBE_WINDOW_BYTES
+    )
+    if (tailBytes.isEmpty()) {
+        return null
+    }
+    return parseSrMarker(probeBytes(tailBytes))
+}
+
+internal fun probeSrMarkerFromStream(
+    stream: InputStream,
+    displayName: String,
+    maxBytes: Long = MAX_ENCODED_INPUT_BYTES,
+    probeBytes: (ByteArray) -> String?,
+    onError: (String) -> Unit
+): SrMarkerInfo? {
+    val buffer = ByteArray(SR_MARKER_STREAM_OVERLAP_BYTES + SR_MARKER_PROBE_WINDOW_BYTES)
+    var carryLen = 0
+    var totalBytesRead = 0L
+
+    while (true) {
+        var chunkRead = 0
+        var eof = false
+        while (chunkRead < SR_MARKER_PROBE_WINDOW_BYTES) {
+            val n = stream.read(
+                buffer,
+                carryLen + chunkRead,
+                SR_MARKER_PROBE_WINDOW_BYTES - chunkRead
+            )
+            if (n <= 0) {
+                eof = true
+                break
+            }
+            totalBytesRead += n
+            if (totalBytesRead > maxBytes) {
+                onError(
+                    "Input exceeds ${maxBytes / (1024L * 1024)} MB limit " +
+                        "($totalBytesRead bytes): $displayName"
+                )
+                return null
+            }
+            chunkRead += n
+        }
+
+        if (chunkRead == 0) {
+            return null
+        }
+
+        val windowLen = carryLen + chunkRead
+        val probeSlice = if (windowLen == buffer.size) buffer else buffer.copyOf(windowLen)
+        parseSrMarker(probeBytes(probeSlice))?.let { return it }
+
+        if (eof) {
+            return null
+        }
+
+        val nextCarry = minOf(windowLen, SR_MARKER_STREAM_OVERLAP_BYTES)
+        System.arraycopy(buffer, windowLen - nextCarry, buffer, 0, nextCarry)
+        carryLen = nextCarry
+    }
+}
+
+private fun readChannelSlice(
+    channel: SeekableByteChannel,
+    offset: Long,
+    length: Int
+): ByteArray {
+    if (length <= 0) return ByteArray(0)
+    channel.position(offset)
+    val bytes = ByteArray(length)
+    val buffer = ByteBuffer.wrap(bytes)
+    while (buffer.hasRemaining()) {
+        val read = channel.read(buffer)
+        if (read <= 0) {
+            break
+        }
+    }
+    val actual = buffer.position()
+    return if (actual == length) bytes else bytes.copyOf(actual)
+}
+
+private fun parseSrMarker(raw: String?): SrMarkerInfo? {
+    if (raw == null) return null
     val parts = raw.split('|')
     if (parts.size != 3) return null
     val scale = parts[1].toIntOrNull() ?: return null

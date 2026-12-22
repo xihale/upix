@@ -26,6 +26,15 @@ interface InputSourceResolver {
         source: String,
         nested: Boolean
     ): List<ResolvedImageInput>
+
+    /**
+     * Lightweight enumeration using MIME type / filename extension only,
+     * without opening streams or running BitmapFactory bounds decoding.
+     */
+    fun enumerateImageInputs(
+        source: String,
+        nested: Boolean
+    ): List<ResolvedImageInput>
 }
 
 /**
