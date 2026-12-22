@@ -193,6 +193,97 @@ int main() {
                     std::to_string(worst) + ") - band ring corruption");
     }
 
+    // RGBA + 3-channel model on the banded GPU u8 pipeline: verify run-to-run
+    // byte identity, exact RGB agreement with the 3-channel path, exact
+    // BicubicRows alpha output, and streaming row_band_sink parity.
+    if (engine.model_input_channels() == 3) {
+        const size_t rgba_in_pixels = static_cast<size_t>(kWidth) * static_cast<size_t>(kHeight);
+        const size_t rgba_out_pixels = static_cast<size_t>(out_w) * static_cast<size_t>(out_h);
+        std::vector<uint8_t> rgba_input(rgba_in_pixels * 4u);
+        std::vector<uint8_t> alpha_in(rgba_in_pixels);
+        for (int y = 0; y < kHeight; ++y) {
+            for (int x = 0; x < kWidth; ++x) {
+                const size_t p = static_cast<size_t>(y) * kWidth + static_cast<size_t>(x);
+                rgba_input[p * 4u + 0u] = input[p * 3u + 0u];
+                rgba_input[p * 4u + 1u] = input[p * 3u + 1u];
+                rgba_input[p * 4u + 2u] = input[p * 3u + 2u];
+                const uint8_t a = static_cast<uint8_t>((x * 7 + y * 13 + 29) & 0xFF);
+                rgba_input[p * 4u + 3u] = a;
+                alpha_in[p] = a;
+            }
+        }
+        std::vector<uint8_t> expected_alpha(rgba_out_pixels, 0);
+        TileProcessor::bicubic_scale_u8(alpha_in.data(),
+                                        static_cast<uint32_t>(kWidth),
+                                        static_cast<uint32_t>(kHeight),
+                                        expected_alpha.data(),
+                                        static_cast<uint32_t>(out_w),
+                                        static_cast<uint32_t>(out_h));
+
+        std::vector<std::vector<uint8_t>> rgba_runs;
+        for (int run = 0; run < 2; ++run) {
+            std::vector<uint8_t> output(rgba_out_pixels * 4u, 0xEE);
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                rgba_input.data(), output.data(), kWidth, kHeight, 4,
+                engine, config, {}, cancel, /*enable_alpha_bicubic=*/true);
+            if (!result.has_value()) {
+                return fail("RGBA process_image_u8 failed on run " + std::to_string(run) +
+                            ": code=" + std::to_string(result.error().code) + " " +
+                            result.error().message);
+            }
+            rgba_runs.push_back(std::move(output));
+        }
+
+        if (rgba_runs[0] != rgba_runs[1]) {
+            size_t first = 0;
+            while (first < rgba_runs[0].size() && rgba_runs[0][first] == rgba_runs[1][first]) {
+                ++first;
+            }
+            return fail("RGBA banded GPU output is not run-to-run stable (first differing byte " +
+                        std::to_string(first) + " of " + std::to_string(rgba_runs[0].size()) + ")");
+        }
+
+        for (size_t p = 0; p < rgba_out_pixels; ++p) {
+            for (size_t c = 0; c < 3u; ++c) {
+                if (rgba_runs[0][p * 4u + c] != runs[0][p * 3u + c]) {
+                    return fail("RGBA GPU output RGB channel disagrees with 3-channel GPU output "
+                                "at pixel " + std::to_string(p) + " channel " + std::to_string(c));
+                }
+            }
+            if (rgba_runs[0][p * 4u + 3u] != expected_alpha[p]) {
+                return fail("RGBA GPU output alpha disagrees with BicubicRows at pixel " +
+                            std::to_string(p));
+            }
+        }
+
+        std::vector<uint8_t> streamed_rgba;
+        streamed_rgba.reserve(rgba_out_pixels * 4u);
+        int expected_row = 0;
+        RowBandSink sink = [&](int y0, int rows, const uint8_t* data) {
+            if (y0 != expected_row) {
+                expected_row = -1;
+                return;
+            }
+            expected_row += rows;
+            const size_t bytes =
+                static_cast<size_t>(rows) * static_cast<size_t>(out_w) * 4u;
+            streamed_rgba.insert(streamed_rgba.end(), data, data + bytes);
+        };
+        TileProcessor stream_processor;
+        auto stream_result = stream_processor.process_image_u8(
+            rgba_input.data(), /*output_data=*/nullptr, kWidth, kHeight, 4,
+            engine, config, {}, cancel, /*enable_alpha_bicubic=*/true, sink);
+        if (!stream_result.has_value()) {
+            return fail("RGBA streaming process_image_u8 failed: code=" +
+                        std::to_string(stream_result.error().code) + " " +
+                        stream_result.error().message);
+        }
+        if (expected_row != out_h || streamed_rgba != rgba_runs[0]) {
+            return fail("RGBA streaming row_band_sink output disagrees with full-frame RGBA output");
+        }
+    }
+
     std::println("test_gpu_band_pipeline: all OK ({}x{} -> {}x{}, scale={}, tier={}, cross-tier psnr={:.1f}dB)",
                  kWidth, kHeight, out_w, out_h, scale, banded_tier ? "banded-queue" : "legacy", psnr);
     return 0;

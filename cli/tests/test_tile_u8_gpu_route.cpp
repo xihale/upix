@@ -64,14 +64,29 @@ public:
     bool queue_error_stalled = false;
     bool legacy_error_transient = false;
     bool legacy_error_stalled = false;
+    int model_channels = 3;
+    // When true, the queue stub synthesizes multi-band RGB output (split into
+    // two bands) and invokes task.row_band_sink when present. When
+    // fail_after_first_band is also true, the first failure happens AFTER band
+    // 0 has been emitted to task.row_band_sink (simulating a mid-run OOM).
+    bool emit_sink_bands = false;
+    bool fail_after_first_band = false;
+    int host_process_calls = 0;
 
     auto initialize(DeviceType) -> expected<void, EngineError> override { return {}; }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
     auto load_model(const std::string&, const std::string&)
         -> expected<void, EngineError> override { return {}; }
-    auto process(const float*, float*, int, int, int, const std::atomic<bool>&)
+    auto process(const float* in, float* out, int w, int h, int c, const std::atomic<bool>&)
         -> expected<void, EngineError> override {
-        return std::unexpected(EngineError{219, "stub: float process not expected here"});
+        host_process_calls++;
+        (void)in;
+        if (out != nullptr) {
+            const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h) *
+                             static_cast<size_t>(scale_ * scale_ * c);
+            std::fill_n(out, n, 0.25f);
+        }
+        return {};
     }
     auto benchmark(int) -> float override { return 1.0f; }
     void unload_model() override {}
@@ -79,7 +94,7 @@ public:
     bool is_initialized() const override { return true; }
     std::string model_name() const override { return "gpu-stub"; }
     int get_scale_factor() const override { return scale_; }
-    int model_input_channels() const override { return 3; }
+    int model_input_channels() const override { return model_channels; }
     auto get_memory_info() const -> std::pair<size_t, size_t> override { return {0, 0}; }
 
     bool supports_gpu_tile_pipeline_u8() const override { return true; }
@@ -102,6 +117,14 @@ public:
             queue_in_w = task.input_width;
             queue_in_h = task.input_height;
             queue_channels = task.channels;
+            queue_had_sink = static_cast<bool>(task.row_band_sink);
+            if (task.input_data != nullptr && task.input_width > 0 &&
+                task.input_height > 0 && task.channels > 0) {
+                const size_t in_bytes = static_cast<size_t>(task.input_width) *
+                                        static_cast<size_t>(task.input_height) *
+                                        static_cast<size_t>(task.channels);
+                queue_captured_input.assign(task.input_data, task.input_data + in_bytes);
+            }
             queue_regions_size = task.regions != nullptr ? task.regions->size() : 0;
             queue_regions_null = task.regions == nullptr;
             if (task.regions != nullptr && !task.regions->empty()) {
@@ -115,7 +138,39 @@ public:
             queue_tile_sizes.push_back(task.config.tile_size);
             queue_overlaps.push_back(task.config.overlap);
             queue_batch_sizes.push_back(task.config.batch_size);
-            if (task.output_data != nullptr && succeeded) {
+            if (emit_sink_bands && task.row_band_sink) {
+                const int out_w = task.input_width * scale_;
+                const int out_h = task.input_height * scale_;
+                const int band0_rows = std::max(1, out_h / 2);
+                auto make_band = [&](int y0, int rows) {
+                    std::vector<uint8_t> buf(
+                        static_cast<size_t>(rows) * static_cast<size_t>(out_w) *
+                        static_cast<size_t>(task.channels));
+                    for (int y = 0; y < rows; ++y) {
+                        for (int x = 0; x < out_w; ++x) {
+                            const size_t idx =
+                                (static_cast<size_t>(y) * static_cast<size_t>(out_w) +
+                                 static_cast<size_t>(x)) * static_cast<size_t>(task.channels);
+                            for (int c = 0; c < task.channels; ++c) {
+                                buf[idx + static_cast<size_t>(c)] = static_cast<uint8_t>(
+                                    ((y0 + y) * 19 + x * 7 + c * 53 + 17) & 0xFF);
+                            }
+                        }
+                    }
+                    return buf;
+                };
+                if (!succeeded && fail_after_first_band) {
+                    auto b0 = make_band(0, band0_rows);
+                    task.row_band_sink(0, band0_rows, b0.data());
+                } else if (succeeded) {
+                    auto b0 = make_band(0, band0_rows);
+                    task.row_band_sink(0, band0_rows, b0.data());
+                    if (out_h > band0_rows) {
+                        auto b1 = make_band(band0_rows, out_h - band0_rows);
+                        task.row_band_sink(band0_rows, out_h - band0_rows, b1.data());
+                    }
+                }
+            } else if (task.output_data != nullptr && succeeded) {
                 const size_t out_bytes = static_cast<size_t>(task.input_width) *
                                          static_cast<size_t>(task.input_height) *
                                          static_cast<size_t>(scale_ * scale_ * task.channels);
@@ -124,7 +179,9 @@ public:
         }
         if (!succeeded) {
             if (queue_error_is_oom_) {
-                return std::unexpected(EngineError{kErrOutOfMemory, "stub: out of GPU memory"});
+                return std::unexpected(EngineError{kErrOutOfMemory, "stub: out of GPU memory",
+                                                   queue_error_transient,
+                                                   queue_error_stalled});
             }
             return std::unexpected(EngineError{211, "stub: queue tier unavailable",
                                                queue_error_transient,
@@ -146,6 +203,12 @@ public:
         legacy_in_w = width;
         legacy_in_h = height;
         legacy_channels = channels;
+        if (input != nullptr && width > 0 && height > 0 && channels > 0) {
+            const size_t in_bytes = static_cast<size_t>(width) *
+                                    static_cast<size_t>(height) *
+                                    static_cast<size_t>(channels);
+            legacy_captured_input.assign(input, input + in_bytes);
+        }
         legacy_regions_size = regions.size();
         legacy_tile_sizes.push_back(config.tile_size);
         if (fail_legacy_times_ > 0) {
@@ -155,9 +218,25 @@ public:
                                                legacy_error_stalled});
         }
         if (output != nullptr) {
-            const size_t out_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) *
-                                     static_cast<size_t>(scale_ * scale_ * channels);
-            std::memset(output, kLegacyMarker, out_bytes);
+            if (emit_sink_bands) {
+                const int out_w = width * scale_;
+                const int out_h = height * scale_;
+                for (int y = 0; y < out_h; ++y) {
+                    for (int x = 0; x < out_w; ++x) {
+                        const size_t idx =
+                            (static_cast<size_t>(y) * static_cast<size_t>(out_w) +
+                             static_cast<size_t>(x)) * static_cast<size_t>(channels);
+                        for (int c = 0; c < channels; ++c) {
+                            output[idx + static_cast<size_t>(c)] = static_cast<uint8_t>(
+                                (y * 19 + x * 7 + c * 53 + 17) & 0xFF);
+                        }
+                    }
+                }
+            } else {
+                const size_t out_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) *
+                                         static_cast<size_t>(scale_ * scale_ * channels);
+                std::memset(output, kLegacyMarker, out_bytes);
+            }
         }
         return {};
     }
@@ -171,6 +250,8 @@ public:
     int queue_in_w = 0;
     int queue_in_h = 0;
     int queue_channels = 0;
+    bool queue_had_sink = false;
+    std::vector<uint8_t> queue_captured_input;
     size_t queue_regions_size = 0;
     size_t queue_region_sum = 0;
     bool queue_regions_null = true;
@@ -183,6 +264,7 @@ public:
     int legacy_in_w = 0;
     int legacy_in_h = 0;
     int legacy_channels = 0;
+    std::vector<uint8_t> legacy_captured_input;
     size_t legacy_regions_size = 0;
     std::vector<int> legacy_tile_sizes;
 
@@ -406,6 +488,287 @@ int main() {
         CHECK(result.error().submit_stalled);
         CHECK(!result.error().transient_gpu);
         CHECK(engine.legacy_calls == 1);
+    }
+
+    // 10. RGBA + 3-channel model routes through process_tiles_gpu_u8_queue with
+    //     stripped 3-channel input, null output_data, and a band-merge adapter
+    //     that interleaves RGB and BicubicRows alpha into full-frame output.
+    {
+        constexpr int kW = 11;
+        constexpr int kH = 9;
+        constexpr int kOutW = kW * 2;
+        constexpr int kOutH = kH * 2;
+        std::vector<uint8_t> rgba_in(static_cast<size_t>(kW) * kH * 4u);
+        std::vector<uint8_t> expected_rgb_in(static_cast<size_t>(kW) * kH * 3u);
+        std::vector<uint8_t> alpha_in(static_cast<size_t>(kW) * kH);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const size_t p = static_cast<size_t>(y) * kW + static_cast<size_t>(x);
+                const uint8_t r = static_cast<uint8_t>((x * 23 + y * 5) & 0xFF);
+                const uint8_t g = static_cast<uint8_t>((x * 11 + y * 29) & 0xFF);
+                const uint8_t b = static_cast<uint8_t>((x * 3 + y * 41 + 7) & 0xFF);
+                const uint8_t a = static_cast<uint8_t>((x * 17 + y * 31 + 13) & 0xFF);
+                rgba_in[p * 4u + 0u] = r;
+                rgba_in[p * 4u + 1u] = g;
+                rgba_in[p * 4u + 2u] = b;
+                rgba_in[p * 4u + 3u] = a;
+                expected_rgb_in[p * 3u + 0u] = r;
+                expected_rgb_in[p * 3u + 1u] = g;
+                expected_rgb_in[p * 3u + 2u] = b;
+                alpha_in[p] = a;
+            }
+        }
+        std::vector<uint8_t> expected_alpha(static_cast<size_t>(kOutW) * kOutH, 0);
+        TileProcessor::bicubic_scale_u8(alpha_in.data(), kW, kH,
+                                        expected_alpha.data(), kOutW, kOutH);
+
+        auto build_expected_rgba = [&]() {
+            std::vector<uint8_t> exp(static_cast<size_t>(kOutW) * kOutH * 4u);
+            for (int y = 0; y < kOutH; ++y) {
+                for (int x = 0; x < kOutW; ++x) {
+                    const size_t p = static_cast<size_t>(y) * kOutW + static_cast<size_t>(x);
+                    exp[p * 4u + 0u] = static_cast<uint8_t>((y * 19 + x * 7 + 0 * 53 + 17) & 0xFF);
+                    exp[p * 4u + 1u] = static_cast<uint8_t>((y * 19 + x * 7 + 1 * 53 + 17) & 0xFF);
+                    exp[p * 4u + 2u] = static_cast<uint8_t>((y * 19 + x * 7 + 2 * 53 + 17) & 0xFF);
+                    exp[p * 4u + 3u] = expected_alpha[p];
+                }
+            }
+            return exp;
+        };
+        const std::vector<uint8_t> expected_rgba = build_expected_rgba();
+
+        // 10a. Full-frame RGBA via GPU u8 queue tier.
+        {
+            GpuStubEngine engine(/*queue_tier=*/true);
+            engine.emit_sink_bands = true;
+            std::vector<uint8_t> rgba_out(expected_rgba.size(), 0xEE);
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                rgba_in.data(), rgba_out.data(), kW, kH, 4, engine,
+                TileConfig{64, 8, 1}, {}, cancel, /*enable_alpha_bicubic=*/true);
+            CHECK(result.has_value());
+            CHECK(engine.queue_calls == 1);
+            CHECK(engine.legacy_calls == 0);
+            CHECK(engine.host_process_calls == 0);
+            CHECK(engine.queue_channels == 3);
+            CHECK(engine.queue_output_ptr == nullptr);
+            CHECK(engine.queue_had_sink);
+            CHECK(engine.queue_input_ptr != rgba_in.data());
+            CHECK(engine.queue_captured_input == expected_rgb_in);
+            CHECK(rgba_out == expected_rgba);
+        }
+
+        // 10b. Streaming row_band_sink RGBA via GPU u8 queue tier (output_data == nullptr)
+        //      is byte-identical to full-frame RGBA.
+        {
+            GpuStubEngine engine(/*queue_tier=*/true);
+            engine.emit_sink_bands = true;
+            std::vector<uint8_t> streamed;
+            int next_row = 0;
+            RowBandSink sink = [&](int y0, int rows, const uint8_t* data) {
+                CHECK(y0 == next_row);
+                next_row += rows;
+                const size_t bytes =
+                    static_cast<size_t>(rows) * static_cast<size_t>(kOutW) * 4u;
+                streamed.insert(streamed.end(), data, data + bytes);
+            };
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                rgba_in.data(), /*output_data=*/nullptr, kW, kH, 4, engine,
+                TileConfig{64, 8, 1}, {}, cancel, /*enable_alpha_bicubic=*/true, sink);
+            CHECK(result.has_value());
+            CHECK(engine.queue_calls == 1);
+            CHECK(engine.legacy_calls == 0);
+            CHECK(engine.host_process_calls == 0);
+            CHECK(engine.queue_channels == 3);
+            CHECK(engine.queue_output_ptr == nullptr);
+            CHECK(next_row == kOutH);
+            CHECK(streamed == expected_rgba);
+        }
+
+        // 10c. Legacy GPU u8 fallback (queue_tier=false, full-frame mode):
+        //      allocates temporary 3-channel output, runs legacy tier, and
+        //      interleaves RGB + bicubic alpha into caller's output_data.
+        {
+            GpuStubEngine engine(/*queue_tier=*/false);
+            engine.emit_sink_bands = true;
+            std::vector<uint8_t> rgba_out(expected_rgba.size(), 0xEE);
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                rgba_in.data(), rgba_out.data(), kW, kH, 4, engine,
+                TileConfig{64, 8, 1}, {}, cancel, /*enable_alpha_bicubic=*/true);
+            CHECK(result.has_value());
+            CHECK(engine.queue_calls == 0);
+            CHECK(engine.legacy_calls == 1);
+            CHECK(engine.host_process_calls == 0);
+            CHECK(engine.legacy_channels == 3);
+            CHECK(engine.legacy_input_ptr != rgba_in.data());
+            CHECK(engine.legacy_output_ptr != rgba_out.data());
+            CHECK(engine.legacy_captured_input == expected_rgb_in);
+            CHECK(rgba_out == expected_rgba);
+        }
+
+        // 10d. Non-OOM failure on queue tier falls back to legacy tier for RGBA
+        //      full-frame mode with the same geometry and exact alpha merge.
+        {
+            GpuStubEngine engine(/*queue_tier=*/true, /*fail_queue_times=*/1,
+                                 /*queue_error_is_oom=*/false);
+            engine.emit_sink_bands = true;
+            std::vector<uint8_t> rgba_out(expected_rgba.size(), 0xEE);
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                rgba_in.data(), rgba_out.data(), kW, kH, 4, engine,
+                TileConfig{4, 1, 1}, {}, cancel, /*enable_alpha_bicubic=*/true);
+            CHECK(result.has_value());
+            CHECK(engine.queue_calls == 1);
+            CHECK(engine.legacy_calls == 1);
+            CHECK(engine.legacy_channels == 3);
+            CHECK(engine.legacy_tile_sizes.size() == 1);
+            CHECK(engine.legacy_tile_sizes[0] == 4);
+            CHECK(rgba_out == expected_rgba);
+        }
+
+        // 10e. Streaming sink on engine without queue tier skips legacy tier
+        //      and falls back to the host banded pipeline.
+        {
+            GpuStubEngine engine(/*queue_tier=*/false);
+            int next_row = 0;
+            RowBandSink sink = [&](int y0, int rows, const uint8_t*) {
+                CHECK(y0 == next_row);
+                next_row += rows;
+            };
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                rgba_in.data(), /*output_data=*/nullptr, kW, kH, 4, engine,
+                TileConfig{64, 8, 1}, {}, cancel, /*enable_alpha_bicubic=*/true, sink);
+            CHECK(result.has_value());
+            CHECK(engine.queue_calls == 0);
+            CHECK(engine.legacy_calls == 0);
+            CHECK(engine.host_process_calls > 0);
+            CHECK(next_row == kOutH);
+        }
+
+        // 11. Mid-run OOM after band 0 was emitted to caller's row_band_sink
+        //     must return the error immediately without retrying smaller tiles
+        //     or falling back to legacy/host (no duplicate rows).
+        {
+            GpuStubEngine engine(/*queue_tier=*/true, /*fail_queue_times=*/1,
+                                 /*queue_error_is_oom=*/true);
+            engine.emit_sink_bands = true;
+            engine.fail_after_first_band = true;
+            engine.queue_error_transient = true;
+            int bands_emitted = 0;
+            int rows_emitted = 0;
+            RowBandSink sink = [&](int y0, int rows, const uint8_t*) {
+                CHECK(y0 == rows_emitted);
+                rows_emitted += rows;
+                bands_emitted++;
+            };
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                rgba_in.data(), /*output_data=*/nullptr, kW, kH, 4, engine,
+                TileConfig{128, 16, 1}, {}, cancel, /*enable_alpha_bicubic=*/true, sink);
+            CHECK(!result.has_value());
+            CHECK(result.error().code == kErrOutOfMemory);
+            CHECK(result.error().transient_gpu);
+            CHECK(!result.error().submit_stalled);
+            CHECK(bands_emitted == 1);
+            CHECK(rows_emitted > 0 && rows_emitted < kOutH);
+            CHECK(engine.queue_calls == 1);
+            CHECK(engine.legacy_calls == 0);
+            CHECK(engine.host_process_calls == 0);
+        }
+
+        // 11b. Pre-first-band OOM with row_band_sink (no band emitted yet)
+        //      still walks the OOM ladder and delivers exact streamed output.
+        {
+            GpuStubEngine engine(/*queue_tier=*/true, /*fail_queue_times=*/1,
+                                 /*queue_error_is_oom=*/true);
+            engine.emit_sink_bands = true;
+            engine.fail_after_first_band = false;
+            std::vector<uint8_t> streamed;
+            int next_row = 0;
+            RowBandSink sink = [&](int y0, int rows, const uint8_t* data) {
+                CHECK(y0 == next_row);
+                next_row += rows;
+                const size_t bytes =
+                    static_cast<size_t>(rows) * static_cast<size_t>(kOutW) * 4u;
+                streamed.insert(streamed.end(), data, data + bytes);
+            };
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                rgba_in.data(), /*output_data=*/nullptr, kW, kH, 4, engine,
+                TileConfig{128, 16, 1}, {}, cancel, /*enable_alpha_bicubic=*/true, sink);
+            CHECK(result.has_value());
+            CHECK(engine.queue_calls == 2);
+            CHECK(engine.queue_tile_sizes.size() == 2);
+            CHECK(engine.queue_tile_sizes[0] == 128);
+            CHECK(engine.queue_tile_sizes[1] == 64);
+            CHECK(next_row == kOutH);
+            CHECK(streamed == expected_rgba);
+        }
+
+        // 11c. Full-frame RGBA mid-run OOM (no caller row_band_sink) still
+        //      retries on the OOM ladder and overwrites output_data cleanly.
+        {
+            GpuStubEngine engine(/*queue_tier=*/true, /*fail_queue_times=*/1,
+                                 /*queue_error_is_oom=*/true);
+            engine.emit_sink_bands = true;
+            engine.fail_after_first_band = true;
+            std::vector<uint8_t> rgba_out(expected_rgba.size(), 0xEE);
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                rgba_in.data(), rgba_out.data(), kW, kH, 4, engine,
+                TileConfig{128, 16, 1}, {}, cancel, /*enable_alpha_bicubic=*/true);
+            CHECK(result.has_value());
+            CHECK(engine.queue_calls == 2);
+            CHECK(engine.queue_tile_sizes.size() == 2);
+            CHECK(engine.queue_tile_sizes[0] == 128);
+            CHECK(engine.queue_tile_sizes[1] == 64);
+            CHECK(rgba_out == expected_rgba);
+        }
+
+        // 12. Non-bypass RGBA paths keep direct 4-channel routing untouched:
+        //     enable_alpha_bicubic=false and 4-channel models.
+        {
+            GpuStubEngine engine(/*queue_tier=*/true);
+            std::vector<uint8_t> rgba_out(expected_rgba.size(), 0xEE);
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                rgba_in.data(), rgba_out.data(), kW, kH, 4, engine,
+                TileConfig{64, 8, 1}, {}, cancel, /*enable_alpha_bicubic=*/false);
+            CHECK(result.has_value());
+            CHECK(engine.queue_calls == 1);
+            CHECK(engine.queue_channels == 4);
+            CHECK(engine.queue_input_ptr == rgba_in.data());
+            CHECK(engine.queue_output_ptr == rgba_out.data());
+            CHECK(!engine.queue_had_sink);
+        }
+        {
+            GpuStubEngine engine(/*queue_tier=*/true);
+            engine.model_channels = 4;
+            std::vector<uint8_t> rgba_out(expected_rgba.size(), 0xEE);
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto result = processor.process_image_u8(
+                rgba_in.data(), rgba_out.data(), kW, kH, 4, engine,
+                TileConfig{64, 8, 1}, {}, cancel, /*enable_alpha_bicubic=*/true);
+            CHECK(result.has_value());
+            CHECK(engine.queue_calls == 1);
+            CHECK(engine.queue_channels == 4);
+            CHECK(engine.queue_input_ptr == rgba_in.data());
+            CHECK(engine.queue_output_ptr == rgba_out.data());
+            CHECK(!engine.queue_had_sink);
+        }
     }
 
     std::println("test_tile_u8_gpu_route: all OK");
