@@ -116,10 +116,11 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                 R.string.processing_error_model_not_found, modelName
             )
             logRepository.error("ProcessingViewModel", errorMessage)
+            val failedTaskId = resumeCheckpoint?.taskId ?: UUID.randomUUID().toString()
             viewModel.updateUiState { state ->
                 state.copy(
                     task = ProcessingTask(
-                        id = resumeCheckpoint?.taskId ?: UUID.randomUUID().toString(),
+                        id = failedTaskId,
                         imagePath = imagePath,
                         modelName = modelName,
                         distributedMode = effectiveDistributedMode,
@@ -131,7 +132,18 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         status = ProcessingStatus.FAILED,
                         lastErrorMessage = errorMessage
                     ),
-                    isProcessing = false
+                    isProcessing = false,
+                    lastRunOutcome = LastRunOutcome(
+                        taskId = failedTaskId,
+                        batchId = queueItemId,
+                        status = ProcessingStatus.FAILED,
+                        modelName = modelName,
+                        completedItems = 0,
+                        totalItems = 0,
+                        failedItems = 0,
+                        outputUri = null,
+                        lastErrorMessage = errorMessage
+                    )
                 )
             }
             return false
@@ -142,10 +154,11 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
         ) {
             val errorMessage = stringProvider.getString(R.string.processing_error_local_avif)
             logRepository.error("ProcessingViewModel", errorMessage)
+            val failedTaskId = resumeCheckpoint?.taskId ?: UUID.randomUUID().toString()
             viewModel.updateUiState { state ->
                 state.copy(
                     task = ProcessingTask(
-                        id = resumeCheckpoint?.taskId ?: UUID.randomUUID().toString(),
+                        id = failedTaskId,
                         imagePath = imagePath,
                         modelName = modelName,
                         distributedMode = effectiveDistributedMode,
@@ -157,7 +170,18 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         status = ProcessingStatus.FAILED,
                         lastErrorMessage = errorMessage
                     ),
-                    isProcessing = false
+                    isProcessing = false,
+                    lastRunOutcome = LastRunOutcome(
+                        taskId = failedTaskId,
+                        batchId = queueItemId,
+                        status = ProcessingStatus.FAILED,
+                        modelName = modelName,
+                        completedItems = 0,
+                        totalItems = 0,
+                        failedItems = 0,
+                        outputUri = null,
+                        lastErrorMessage = errorMessage
+                    )
                 )
             }
             return false
@@ -181,7 +205,8 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     progress = 0.0f,
                     status = ProcessingStatus.RUNNING
                 ),
-                isProcessing = true
+                isProcessing = true,
+                lastRunOutcome = null
             )
         }
 
@@ -206,6 +231,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
             }
             if (setup == null) {
                 logRepository.warning("ProcessingViewModel", "Unable to prepare processing inputs: $imagePath")
+                val errorMessage = stringProvider.getString(R.string.queue_cannot_start_batch)
                 viewModel.updateUiState { state ->
                     val currentTask = state.task
                     state.copy(
@@ -219,9 +245,20 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         )).copy(
                             status = ProcessingStatus.FAILED,
                             currentItemName = null,
-                            lastErrorMessage = stringProvider.getString(R.string.queue_cannot_start_batch)
+                            lastErrorMessage = errorMessage
                         ),
-                        isProcessing = false
+                        isProcessing = false,
+                        lastRunOutcome = LastRunOutcome(
+                            taskId = taskId,
+                            batchId = queueItemId,
+                            status = ProcessingStatus.FAILED,
+                            modelName = modelName,
+                            completedItems = 0,
+                            totalItems = 0,
+                            failedItems = 0,
+                            outputUri = null,
+                            lastErrorMessage = errorMessage
+                        )
                     )
                 }
                 return@launchRun
@@ -246,25 +283,23 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     )
                 }
                 checkpointRepository.clearCheckpoint()
-                if (!queueItemId.isNullOrBlank()) {
-                    val existingOutputUri = withContext(ioDispatcher) {
-                        batchOutputRepository.firstReadyOutputUri(
-                            outputDirectory = outputDirectory,
-                            inputs = allImages
-                        )
-                    }
-                    if (!existingOutputUri.isNullOrBlank()) {
-                        viewModel.updateUiState { state ->
-                            state.copy(
-                                queueItems = state.queueItems.map { item ->
-                                    if (item.id == queueItemId) {
-                                        item.copy(lastOutputUri = existingOutputUri)
-                                    } else {
-                                        item
-                                    }
+                val existingOutputUri = withContext(ioDispatcher) {
+                    batchOutputRepository.firstReadyOutputUri(
+                        outputDirectory = outputDirectory,
+                        inputs = allImages
+                    )
+                }
+                if (!queueItemId.isNullOrBlank() && !existingOutputUri.isNullOrBlank()) {
+                    viewModel.updateUiState { state ->
+                        state.copy(
+                            queueItems = state.queueItems.map { item ->
+                                if (item.id == queueItemId) {
+                                    item.copy(lastOutputUri = existingOutputUri)
+                                } else {
+                                    item
                                 }
-                            )
-                        }
+                            }
+                        )
                     }
                 }
                 viewModel.updateUiState { state ->
@@ -285,7 +320,18 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             progress = 1.0f,
                             status = ProcessingStatus.COMPLETED
                         ),
-                        isProcessing = false
+                        isProcessing = false,
+                        lastRunOutcome = LastRunOutcome(
+                            taskId = taskId,
+                            batchId = queueItemId,
+                            status = ProcessingStatus.COMPLETED,
+                            modelName = modelName,
+                            completedItems = totalItems,
+                            totalItems = totalItems,
+                            failedItems = 0,
+                            outputUri = existingOutputUri,
+                            lastErrorMessage = null
+                        )
                     )
                 }
                 logRepository.info(
@@ -551,7 +597,18 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                     failureDetails = orderedFailures,
                                     lastErrorMessage = errorMessage
                                 ),
-                                isProcessing = false
+                                isProcessing = false,
+                                lastRunOutcome = LastRunOutcome(
+                                    taskId = taskId,
+                                    batchId = queueItemId,
+                                    status = ProcessingStatus.FAILED,
+                                    modelName = modelName,
+                                    completedItems = successfulCount,
+                                    totalItems = totalItems,
+                                    failedItems = orderedFailures.size,
+                                    outputUri = null,
+                                    lastErrorMessage = errorMessage
+                                )
                             )
                         }
                         return@launchRun
@@ -923,27 +980,25 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
 
                 if (pendingByUri.isEmpty()) {
                     checkpointRepository.clearCheckpoint()
-                    // Record the first ready output so the queue sheet can open
-                    // the result with the system image viewer on tap.
-                    if (!queueItemId.isNullOrBlank()) {
-                        val outputUri = withContext(ioDispatcher) {
-                            batchOutputRepository.firstReadyOutputUri(
-                                outputDirectory = outputDirectory,
-                                inputs = allImages
-                            )
-                        }
-                        if (outputUri != null) {
-                            viewModel.updateUiState { state ->
-                                state.copy(
-                                    queueItems = state.queueItems.map { item ->
-                                        if (item.id == queueItemId) {
-                                            item.copy(lastOutputUri = outputUri)
-                                        } else {
-                                            item
-                                        }
+                    // Record the first ready output so the outcome card and queue
+                    // sheet can preview/open the result immediately.
+                    val outputUri = withContext(ioDispatcher) {
+                        batchOutputRepository.firstReadyOutputUri(
+                            outputDirectory = outputDirectory,
+                            inputs = allImages
+                        )
+                    }
+                    if (!queueItemId.isNullOrBlank() && outputUri != null) {
+                        viewModel.updateUiState { state ->
+                            state.copy(
+                                queueItems = state.queueItems.map { item ->
+                                    if (item.id == queueItemId) {
+                                        item.copy(lastOutputUri = outputUri)
+                                    } else {
+                                        item
                                     }
-                                )
-                            }
+                                }
+                            )
                         }
                     }
                     viewModel.updateUiState { state ->
@@ -962,7 +1017,18 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 remoteItemProgress = null,
                                 remoteItemEtaSeconds = null
                             ),
-                            isProcessing = false
+                            isProcessing = false,
+                            lastRunOutcome = LastRunOutcome(
+                                taskId = taskId,
+                                batchId = queueItemId,
+                                status = ProcessingStatus.COMPLETED,
+                                modelName = modelName,
+                                completedItems = totalItems,
+                                totalItems = totalItems,
+                                failedItems = 0,
+                                outputUri = outputUri,
+                                lastErrorMessage = null
+                            )
                         )
                     }
                     logRepository.info(
@@ -993,7 +1059,22 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 remoteItemProgress = null,
                                 remoteItemEtaSeconds = null
                             ),
-                            isProcessing = false
+                            isProcessing = false,
+                            lastRunOutcome = if (hasFailedPending) {
+                                LastRunOutcome(
+                                    taskId = taskId,
+                                    batchId = queueItemId,
+                                    status = ProcessingStatus.FAILED,
+                                    modelName = modelName,
+                                    completedItems = successfulCount,
+                                    totalItems = totalItems,
+                                    failedItems = orderedFailures.size,
+                                    outputUri = null,
+                                    lastErrorMessage = lastError
+                                )
+                            } else {
+                                state.lastRunOutcome
+                            }
                         )
                     }
                     if (hasFailedPending) {
@@ -1053,7 +1134,18 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             remoteItemProgress = null,
                             remoteItemEtaSeconds = null
                         ),
-                        isProcessing = false
+                        isProcessing = false,
+                        lastRunOutcome = LastRunOutcome(
+                            taskId = taskId,
+                            batchId = queueItemId,
+                            status = ProcessingStatus.FAILED,
+                            modelName = modelName,
+                            completedItems = successfulCount,
+                            totalItems = totalItems,
+                            failedItems = orderedFailures.size,
+                            outputUri = null,
+                            lastErrorMessage = errorMessage
+                        )
                     )
                 }
                 logRepository.error(

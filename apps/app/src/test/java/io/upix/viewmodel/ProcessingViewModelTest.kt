@@ -810,6 +810,126 @@ class ProcessingViewModelTest {
     }
 
     @Test
+    fun completedQueuedBatchPopulatesLastRunOutcomeAndDismissPreservesQueue() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://source/outcome-complete"
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(source, listOf("content://images/a.png", "content://images/b.png"))
+            }
+            val imageProcessingStore = FakeImageProcessingStore()
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                nativeImageProcessingRepository = imageProcessingStore
+            )
+
+            advanceUntilIdle()
+            val batchId = viewModel.enqueueBatch(
+                imagePath = source,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            assertNotNull(batchId)
+            viewModel.startBatchQueue()
+            advanceUntilIdle()
+
+            val state = viewModel.uiState.value
+            val outcome = state.lastRunOutcome
+            assertNotNull(outcome)
+            assertEquals(batchId, outcome?.batchId)
+            assertEquals(ProcessingStatus.COMPLETED, outcome?.status)
+            assertEquals("Real-ESRGANv3-anime-x2", outcome?.modelName)
+            assertEquals(2, outcome?.completedItems)
+            assertEquals(2, outcome?.totalItems)
+            assertEquals(0, outcome?.failedItems)
+            assertEquals("content://outputs/a.png", outcome?.outputUri)
+            assertNull(outcome?.lastErrorMessage)
+            assertEquals("content://outputs/a.png", viewModel.outputUriForQueuedBatch(batchId!!))
+
+            viewModel.dismissLastRunOutcome()
+            assertNull(viewModel.uiState.value.lastRunOutcome)
+            assertEquals(1, viewModel.uiState.value.queueItems.size)
+            assertEquals(PersistedQueueItemStatus.COMPLETED, viewModel.uiState.value.queueItems.first().status)
+        }
+
+    @Test
+    fun failedQueuedBatchPopulatesLastRunOutcomeAndAutoStartRetrySucceeds() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://source/outcome-fail"
+            val okUri = "content://images/ok.png"
+            val failUri = "content://images/fail.png"
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(source, listOf(okUri, failUri))
+            }
+            val imageProcessingStore = FakeImageProcessingStore().apply {
+                failingUris += failUri
+            }
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                nativeImageProcessingRepository = imageProcessingStore
+            )
+
+            advanceUntilIdle()
+            val batchId = viewModel.enqueueBatch(
+                imagePath = source,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            assertNotNull(batchId)
+            viewModel.startBatchQueue()
+            advanceUntilIdle()
+
+            val failedOutcome = viewModel.uiState.value.lastRunOutcome
+            assertNotNull(failedOutcome)
+            assertEquals(batchId, failedOutcome?.batchId)
+            assertEquals(ProcessingStatus.FAILED, failedOutcome?.status)
+            assertEquals(1, failedOutcome?.completedItems)
+            assertEquals(2, failedOutcome?.totalItems)
+            assertEquals(1, failedOutcome?.failedItems)
+            assertTrue(failedOutcome?.lastErrorMessage?.contains("mock failure") == true)
+            assertTrue(viewModel.uiState.value.canRetryFailedOnly)
+
+            // Retry failed items with autoStart = true (as wired from HomeScreen):
+            // clears stale failure outcome and completes the batch.
+            imageProcessingStore.failingUris.clear()
+            viewModel.retryQueuedBatchFailedOnly(batchId!!, autoStart = true)
+            advanceUntilIdle()
+
+            val retriedOutcome = viewModel.uiState.value.lastRunOutcome
+            assertNotNull(retriedOutcome)
+            assertEquals(ProcessingStatus.COMPLETED, retriedOutcome?.status)
+            assertEquals(2, retriedOutcome?.completedItems)
+            assertEquals(2, retriedOutcome?.totalItems)
+            assertEquals(0, retriedOutcome?.failedItems)
+            assertNull(retriedOutcome?.lastErrorMessage)
+        }
+
+    @Test
+    fun preflightModelNotFoundFailurePopulatesLastRunOutcome() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val viewModel = makeViewModel(
+                stringProvider = StringProvider { _, args ->
+                    "Model not found: ${args.joinToString()}"
+                }
+            )
+            advanceUntilIdle()
+
+            viewModel.startProcessing(
+                imagePath = "content://images/missing-model.png",
+                modelName = "NonExistent-Model-x4",
+                distributedMode = false
+            )
+            advanceUntilIdle()
+
+            val outcome = viewModel.uiState.value.lastRunOutcome
+            assertNotNull(outcome)
+            assertEquals(ProcessingStatus.FAILED, outcome?.status)
+            assertEquals("NonExistent-Model-x4", outcome?.modelName)
+            assertTrue(outcome?.lastErrorMessage?.contains("NonExistent-Model-x4") == true)
+        }
+
+    @Test
     fun syncPendingQueueDefaultsUpdatesModelNameOnPendingOnlyAndRunsNewModel() =
         runTest(mainDispatcherRule.testDispatcher) {
             val modelA = testModel()
@@ -1120,7 +1240,8 @@ class ProcessingViewModelTest {
         checkpointRepository: ProcessingCheckpointStore = FakeCheckpointStore(null),
         queueRepository: ProcessingQueueStore = FakeQueueStore(),
         nativeImageProcessingRepository: ImageProcessingStore = FakeImageProcessingStore(),
-        defaultDispatcher: CoroutineDispatcher = mainDispatcherRule.testDispatcher
+        defaultDispatcher: CoroutineDispatcher = mainDispatcherRule.testDispatcher,
+        stringProvider: StringProvider = StringProvider { _, _ -> "" }
     ): ProcessingViewModel = ProcessingViewModel(
         logRepository = LogRepository(),
         modelRepository = modelRepository,
@@ -1131,7 +1252,7 @@ class ProcessingViewModelTest {
         nativeImageProcessingRepository = nativeImageProcessingRepository,
         ioDispatcher = mainDispatcherRule.testDispatcher,
         defaultDispatcher = defaultDispatcher,
-        stringProvider = StringProvider { _, _ -> "" },
+        stringProvider = stringProvider,
         // 默认不跳过：单测不携带真实标记字节，探测恒为 null。
         probeSrMarker = { null }
     )

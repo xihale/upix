@@ -77,6 +77,8 @@ fun ModelsScreen(
     downloadingFromPc: Set<String>,
     onUploadToPc: (ModelLibraryEntry) -> Unit,
     onDownloadFromPc: (ModelLibraryEntry) -> Unit,
+    pcSyncErrors: Map<String, String> = emptyMap(),
+    onDismissPcSyncError: (String) -> Unit = {},
     remoteUiState: ModelsUiState,
     onRefreshRemoteModels: () -> Unit,
     onDownloadRemoteModel: (RemoteModel) -> Unit,
@@ -139,7 +141,9 @@ fun ModelsScreen(
                             { deleteTarget = entry }
                         } else {
                             null
-                        }
+                        },
+                        syncError = pcSyncErrors[entry.name],
+                        onDismissSyncError = { onDismissPcSyncError(entry.name) }
                     )
                 }
             }

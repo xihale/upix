@@ -67,6 +67,7 @@ fun ConnectionScreen(
     connectionState: ConnectionState,
     connectedEndpoint: RemoteEndpoint?,
     onDisconnect: () -> Unit,
+    onCancelConnect: () -> Unit = {},
     onShowManualConnectDialog: (Boolean) -> Unit,
     onManualConnect: (String, String) -> Unit,
     onConnectByQr: (String) -> Unit,
@@ -122,7 +123,9 @@ fun ConnectionScreen(
                             endpoint = connectedEndpoint,
                             onDisconnect = onDisconnect
                         )
-                        ConnectionState.CONNECTING -> ConnectingCard()
+                        ConnectionState.CONNECTING -> ConnectingCard(
+                            onCancel = onCancelConnect
+                        )
                         ConnectionState.DISCONNECTED -> DisconnectedActions(
                             onScanQr = { showQrScanner.value = true },
                             onManual = { onShowManualConnectDialog(true) }
@@ -288,7 +291,9 @@ private fun ConnectedStatusCard(
 }
 
 @Composable
-private fun ConnectingCard() {
+private fun ConnectingCard(
+    onCancel: () -> Unit
+) {
     StatusCard {
         CircularProgressIndicator(
             modifier = Modifier.size(28.dp),
@@ -299,6 +304,12 @@ private fun ConnectingCard() {
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        TextButton(
+            onClick = onCancel,
+            modifier = Modifier.padding(top = Spacing.xs)
+        ) {
+            Text(stringResource(R.string.common_cancel))
+        }
     }
 }
 

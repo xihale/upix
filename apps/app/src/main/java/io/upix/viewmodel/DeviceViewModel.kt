@@ -18,12 +18,16 @@ import io.upix.data.repository.TrustedPC
 import io.upix.network.CoordinatorClient
 import io.upix.network.JoinInviteParser
 import io.upix.util.StringProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.security.MessageDigest
@@ -57,8 +61,12 @@ class DeviceViewModel(
     private val pairingRepository: PairingRepository,
     private val coordinatorClient: CoordinatorClient,
     private val logRepository: LogRepository,
-    private val stringProvider: StringProvider
+    private val stringProvider: StringProvider,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
+
+    private var connectionJob: Job? = null
+    private var connectionGeneration = 0L
 
     // ---- CONTRACT: observable connection state (consumed by UI via collectAsState) ----
 
@@ -75,26 +83,41 @@ class DeviceViewModel(
      * no PC has ever been paired.
      */
     fun tryAutoReconnect() {
-        viewModelScope.launch {
-            // 信任表（Keystore 密封）首次构建 + 读取都在 IO 线程，不碰主线程。
-            val pc = withContext(Dispatchers.IO) { pairingRepository.getLastPairedPC() }
-            if (pc == null) {
-                logRepository.info("DeviceViewModel", "No last paired PC, staying disconnected")
-                return@launch
-            }
-            deviceRepository.setConnecting()
-            val learned = performConnection(pc.host, pc.port, pc.identityPubKey)
-            if (learned != null) {
-                establishTrustedConnection(pc.host, pc.port, learned)
-                logRepository.info(
-                    "DeviceViewModel",
-                    "Auto-reconnected to last PC ${pc.host}:${pc.port}"
-                )
-            } else {
-                onConnectionFailure(
-                    pc.host, pc.port,
-                    stringProvider.getString(R.string.connection_error_auto_reconnect_failed)
-                )
+        connectionJob?.cancel()
+        val generation = ++connectionGeneration
+        connectionJob = viewModelScope.launch {
+            try {
+                // 信任表（Keystore 密封）首次构建 + 读取都在 IO 线程，不碰主线程。
+                val pc = withContext(ioDispatcher) { pairingRepository.getLastPairedPC() }
+                if (pc == null) {
+                    logRepository.info("DeviceViewModel", "No last paired PC, staying disconnected")
+                    return@launch
+                }
+                if (generation != connectionGeneration || !isActive) return@launch
+                deviceRepository.setConnecting()
+                val learned = performConnection(pc.host, pc.port, pc.identityPubKey)
+                if (generation != connectionGeneration || !isActive) {
+                    if (learned != null) coordinatorClient.disconnect()
+                    return@launch
+                }
+                if (learned != null) {
+                    establishTrustedConnection(pc.host, pc.port, learned)
+                    logRepository.info(
+                        "DeviceViewModel",
+                        "Auto-reconnected to last PC ${pc.host}:${pc.port}"
+                    )
+                } else {
+                    onConnectionFailure(
+                        pc.host, pc.port,
+                        stringProvider.getString(R.string.connection_error_auto_reconnect_failed)
+                    )
+                }
+            } catch (cancellationException: CancellationException) {
+                throw cancellationException
+            } finally {
+                if (generation == connectionGeneration) {
+                    connectionJob = null
+                }
             }
         }
     }
@@ -116,25 +139,57 @@ class DeviceViewModel(
             return
         }
         val knownKey = peerPubKeyB64?.trim().orEmpty()
+        connectionJob?.cancel()
+        val generation = ++connectionGeneration
         deviceRepository.setConnecting()
-        viewModelScope.launch {
-            val learned = performConnection(normalizedHost, port, knownKey)
-            if (learned == null) {
-                onConnectionFailure(
-                    normalizedHost, port,
-                    stringProvider.getString(R.string.connection_error_connect_failed)
-                )
-                return@launch
-            }
-            if (knownKey.isBlank()) {
-                surfaceFingerprintConfirm(normalizedHost, port, learned)
-            } else {
-                establishTrustedConnection(normalizedHost, port, learned)
+        connectionJob = viewModelScope.launch {
+            try {
+                val learned = performConnection(normalizedHost, port, knownKey)
+                if (generation != connectionGeneration || !isActive) {
+                    if (learned != null) coordinatorClient.disconnect()
+                    return@launch
+                }
+                if (learned == null) {
+                    onConnectionFailure(
+                        normalizedHost, port,
+                        stringProvider.getString(R.string.connection_error_connect_failed)
+                    )
+                    return@launch
+                }
+                if (knownKey.isBlank()) {
+                    surfaceFingerprintConfirm(normalizedHost, port, learned)
+                } else {
+                    establishTrustedConnection(normalizedHost, port, learned)
+                }
+            } catch (cancellationException: CancellationException) {
+                throw cancellationException
+            } finally {
+                if (generation == connectionGeneration) {
+                    connectionJob = null
+                }
             }
         }
     }
 
+    /**
+     * Abort an in-flight connection attempt, drop any partial socket/endpoint,
+     * and return UI state to DISCONNECTED.
+     */
+    fun cancelConnection() {
+        connectionGeneration += 1
+        connectionJob?.cancel()
+        connectionJob = null
+        _pendingFingerprintConfirm.value = null
+        _connectionError.value = null
+        coordinatorClient.disconnect()
+        deviceRepository.setDisconnected()
+        logRepository.info("DeviceViewModel", "Connection attempt canceled by user")
+    }
+
     fun disconnect() {
+        connectionGeneration += 1
+        connectionJob?.cancel()
+        connectionJob = null
         val endpoint = connectedEndpoint.value
         coordinatorClient.disconnect()
         deviceRepository.setDisconnected()
@@ -172,11 +227,14 @@ class DeviceViewModel(
             return
         }
         val normalizedHost = host.trim()
-        viewModelScope.launch {
+        connectionJob?.cancel()
+        val generation = ++connectionGeneration
+        connectionJob = viewModelScope.launch {
             // 信任表读取（Keystore 密封存储）在 IO 线程执行。
-            val trusted = withContext(Dispatchers.IO) {
+            val trusted = withContext(ioDispatcher) {
                 pairingRepository.getTrustedPC(normalizedHost, port)
             }
+            if (generation != connectionGeneration || !isActive) return@launch
             requestConnection(
                 host = normalizedHost,
                 port = port,
@@ -316,7 +374,7 @@ class DeviceViewModel(
         port: Int,
         peerPubKeyB64: String
     ): String? {
-        return withContext(Dispatchers.IO) {
+        return withContext(ioDispatcher) {
             coordinatorClient.requestConnection(host, port, peerPubKeyB64)
         }
     }
@@ -329,7 +387,7 @@ class DeviceViewModel(
         fingerprint: String = computeFingerprint(learnedPubKeyB64)
     ) {
         // 信任表写入（Keystore 密封存储）在 IO 线程执行。
-        withContext(Dispatchers.IO) {
+        withContext(ioDispatcher) {
             pairingRepository.saveTrustedPC(host, port, TrustedPC(learnedPubKeyB64, fingerprint))
             pairingRepository.saveLastPairedPC(host, port, learnedPubKeyB64, fingerprint)
         }

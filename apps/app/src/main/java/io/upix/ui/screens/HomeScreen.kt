@@ -72,6 +72,7 @@ import io.upix.ui.screens.home.BottomActionDock
 import io.upix.ui.screens.home.CheckpointSection
 import io.upix.ui.screens.home.DockCtaHeight
 import io.upix.ui.screens.home.ImageStage
+import io.upix.ui.screens.home.LastRunOutcomeCard
 import io.upix.ui.screens.home.ModelPickerSheet
 import io.upix.ui.screens.home.ParameterCard
 import io.upix.ui.screens.home.PreviewBottomSheet
@@ -128,7 +129,9 @@ data class HomeCallbacks(
     val onRestoreBackup: () -> Unit = {},
     val onCancelDownload: (String) -> Unit = {},
     val onResolveQueuedBatchOutputUri: (String) -> String? = { null },
-    val onOpenHelp: () -> Unit = {}
+    val onOpenHelp: () -> Unit = {},
+    val onDismissLastRunOutcome: () -> Unit = {},
+    val onClearAutoUploadError: () -> Unit = {}
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -180,7 +183,9 @@ fun HomeScreen(
         onRestoreBackup,
         onCancelDownload,
         onResolveQueuedBatchOutputUri,
-        onOpenHelp
+        onOpenHelp,
+        onDismissLastRunOutcome,
+        onClearAutoUploadError
     ) = callbacks
     val selectModelLabel = stringResource(R.string.home_model_select)
     val snackbarConnectingMessage = stringResource(R.string.home_snackbar_connecting)
@@ -263,6 +268,15 @@ fun HomeScreen(
         }
     }
 
+    // 主页选模型触发自动上传 PC 失败时，通过 SnackbarHost 提示失败原因。
+    LaunchedEffect(state.autoUploadErrorMessage) {
+        val message = state.autoUploadErrorMessage
+        if (!message.isNullOrBlank()) {
+            onClearAutoUploadError()
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
     // 滚动时顶栏随内容收放（enterAlways）：大图舞台向上滚动让位给参数区。
     val scrollBehavior = TopAppBarDefaults.enterAlwaysScrollBehavior()
 
@@ -320,6 +334,49 @@ fun HomeScreen(
                     )
                 }
             )
+
+            // 最近一次前台运行的完成/失败摘要卡：位于图片舞台与参数卡之间，
+            // 处理中自动隐藏，结束后持久展示直至忽略或启动新任务。
+            val lastRunOutcome = processingUiState.lastRunOutcome
+            AnimatedVisibility(
+                visible = !isProcessing && lastRunOutcome != null,
+                enter = fadeIn(EnterMotionSpec) + expandVertically(EnterSizeSpec),
+                exit = shrinkVertically(EnterSizeSpec) + fadeOut(EnterMotionSpec)
+            ) {
+                lastRunOutcome?.let { outcome ->
+                    val hasPartialFailures = outcome.completedItems > 0 &&
+                        outcome.failedItems > 0 &&
+                        processingUiState.canRetryFailedOnly
+                    LastRunOutcomeCard(
+                        outcome = outcome,
+                        onPreview = {
+                            val uri = outcome.batchId?.let(onResolveQueuedBatchOutputUri)
+                                ?: outcome.outputUri
+                            if (uri.isNullOrBlank()) {
+                                Toast.makeText(context, openOutputFailedMessage, Toast.LENGTH_SHORT).show()
+                            } else {
+                                previewSource = uri
+                            }
+                        },
+                        onOpenOutput = {
+                            outcome.batchId?.let(onOpenQueuedBatchOutput)
+                        },
+                        onRetry = {
+                            val batchId = outcome.batchId
+                            if (batchId != null) {
+                                if (hasPartialFailures) {
+                                    onRetryQueuedBatchFailedOnly(batchId)
+                                } else {
+                                    onRetryQueuedBatch(batchId)
+                                }
+                            } else {
+                                onRetryFailedItems()
+                            }
+                        },
+                        onDismiss = onDismissLastRunOutcome
+                    )
+                }
+            }
 
             val followFormatLabel = stringResource(R.string.config_output_format_follow)
             ParameterCard(

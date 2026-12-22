@@ -4,9 +4,10 @@
     <!-- Shared across screens -->
     <string name="common_cancel">Cancel</string>
     <string name="common_close">Close</string>
-    <string name="common_share">Share</string>
+    <string name="common_dismiss">Dismiss</string>
     <string name="common_retry">Retry</string>
     <string name="common_settings">Settings</string>
+    <string name="common_share">Share</string>
     <string name="common_help">Help</string>
     <string name="common_logs">Logs</string>
     <string name="common_model_management">Models</string>
@@ -30,6 +31,9 @@
     <string name="home_snackbar_connecting">Connecting to PC…</string>
     <string name="home_snackbar_connected">Connected to PC; tasks will run on PC</string>
     <string name="home_snackbar_pc_unreachable_local">PC unreachable; processing locally</string>
+    <string name="home_snackbar_auto_upload_failed">Failed to sync %1$s to PC: %2$s</string>
+    <string name="home_outcome_completed_summary">Processed %1$d/%2$d · %3$s</string>
+    <string name="home_outcome_failed_counts">Completed %1$d/%2$d · Failed %3$d</string>
     <string name="home_model_select">Select model</string>
     <string name="home_model_download_prompt">Download a model to start</string>
     <string name="home_backup_original">Back up originals</string>
