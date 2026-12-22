@@ -134,6 +134,130 @@ int main() {
         return fail("ProcessingConfig::load should reject wrong field type");
     }
 
+    // Output sizing JSON parsing, CLI precedence, validation, and dimension resolution.
+    {
+        std::ofstream size_file(config_path);
+        size_file << R"({
+            "output_scale": 2.0,
+            "resize_filter": "bicubic"
+        })";
+        if (!size_file) {
+            std::filesystem::remove(config_path);
+            return fail("could not write sizing config file");
+        }
+    }
+    {
+        args::Process size_args;
+        size_args.config_file = config_path.string();
+        auto from_size_json = resolve_processing_config(size_args);
+        if (from_size_json.config.output_scale != 2.0 ||
+            from_size_json.config.resize_filter != "bicubic" ||
+            !from_size_json.config.has_custom_output_size()) {
+            std::filesystem::remove(config_path);
+            return fail("output_scale / resize_filter did not load from JSON");
+        }
+
+        // Explicit CLI --width overrides JSON output_scale and clears conflict.
+        size_args.output_width = 3840;
+        size_args.output_width_explicit = true;
+        auto cli_width = resolve_processing_config(size_args);
+        if (cli_width.config.output_scale != 0.0 ||
+            cli_width.config.output_width != 3840 ||
+            !cli_width.config.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("explicit CLI --width did not override JSON output_scale");
+        }
+    }
+
+    // Validation bounds & conflict checks.
+    {
+        upix::ProcessingConfig bad_scale;
+        bad_scale.output_scale = -1.5;
+        if (bad_scale.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("validate() should reject negative output_scale");
+        }
+
+        upix::ProcessingConfig conflict;
+        conflict.output_scale = 2.0;
+        conflict.output_width = 1920;
+        if (conflict.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("validate() should reject output_scale combined with output_width");
+        }
+
+        upix::ProcessingConfig over_dim;
+        over_dim.output_width = upix::kOutputDimMax + 1;
+        if (over_dim.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("validate() should reject output_width above kOutputDimMax");
+        }
+
+        upix::ProcessingConfig bad_filter;
+        bad_filter.resize_filter = "nearest";
+        if (bad_filter.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("validate() should reject unknown resize_filter");
+        }
+    }
+
+    // resolve_output_dimensions checks.
+    {
+        upix::ProcessingConfig native_cfg;
+        auto nat = upix::resolve_output_dimensions(1000, 500, 4, native_cfg);
+        if (!nat || nat->width != 4000 || nat->height != 2000 ||
+            nat->needs_resize || nat->effective_scale != 4.0) {
+            std::filesystem::remove(config_path);
+            return fail("native resolve_output_dimensions mismatch");
+        }
+
+        upix::ProcessingConfig scale2_cfg;
+        scale2_cfg.output_scale = 2.0;
+        auto s2 = upix::resolve_output_dimensions(1000, 500, 4, scale2_cfg);
+        if (!s2 || s2->width != 2000 || s2->height != 1000 ||
+            !s2->needs_resize || s2->effective_scale != 2.0) {
+            std::filesystem::remove(config_path);
+            return fail("2x scale on 4x model resolve_output_dimensions mismatch");
+        }
+
+        // Custom scale equal to native scale bypasses resize stage.
+        upix::ProcessingConfig scale4_cfg;
+        scale4_cfg.output_scale = 4.0;
+        auto s4 = upix::resolve_output_dimensions(1000, 500, 4, scale4_cfg);
+        if (!s4 || s4->width != 4000 || s4->height != 2000 || s4->needs_resize) {
+            std::filesystem::remove(config_path);
+            return fail("scale matching native output should bypass resize");
+        }
+
+        // Exact 4K width preserves 16:9 aspect ratio.
+        upix::ProcessingConfig w4k_cfg;
+        w4k_cfg.output_width = 3840;
+        auto w4k = upix::resolve_output_dimensions(1920, 1080, 4, w4k_cfg);
+        if (!w4k || w4k->width != 3840 || w4k->height != 2160 ||
+            !w4k->needs_resize || w4k->effective_scale != 2.0) {
+            std::filesystem::remove(config_path);
+            return fail("--width 3840 proportional height calculation mismatch");
+        }
+
+        // Exact height preserves aspect ratio.
+        upix::ProcessingConfig h_cfg;
+        h_cfg.output_height = 720;
+        auto h720 = upix::resolve_output_dimensions(1920, 1080, 2, h_cfg);
+        if (!h720 || h720->width != 1280 || h720->height != 720 || !h720->needs_resize) {
+            std::filesystem::remove(config_path);
+            return fail("--height 720 proportional width calculation mismatch");
+        }
+
+        // Edge limit enforcement.
+        upix::ProcessingConfig huge_cfg;
+        huge_cfg.output_scale = 16.0;
+        auto huge = upix::resolve_output_dimensions(2000, 1000, 4, huge_cfg);
+        if (huge.has_value()) {
+            std::filesystem::remove(config_path);
+            return fail("resolve_output_dimensions should reject >16384 px edge");
+        }
+    }
+
     std::filesystem::remove(config_path);
     return 0;
 }

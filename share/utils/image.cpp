@@ -280,6 +280,245 @@ auto downscale_image(Image& image, int max_dim) -> bool {
     return true;
 }
 
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+auto sinc(double x) -> double {
+    if (std::abs(x) < 1e-8) {
+        return 1.0;
+    }
+    const double pix = kPi * x;
+    return std::sin(pix) / pix;
+}
+
+auto lanczos3_weight(double x) -> double {
+    const double ax = std::abs(x);
+    if (ax >= 3.0) {
+        return 0.0;
+    }
+    return sinc(ax) * sinc(ax / 3.0);
+}
+
+// Catmull-Rom bicubic (a = -0.5, support radius = 2).
+auto bicubic_weight(double x) -> double {
+    const double ax = std::abs(x);
+    if (ax < 1.0) {
+        return (1.5 * ax - 2.5) * ax * ax + 1.0;
+    }
+    if (ax < 2.0) {
+        return ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0;
+    }
+    return 0.0;
+}
+
+struct TapPlan {
+    struct Entry {
+        int start = 0;
+        int count = 0;
+        size_t offset = 0;
+    };
+    std::vector<Entry> entries;
+    std::vector<float> weights;
+};
+
+auto build_tap_plan(int src_dim, int dst_dim, ResizeFilter filter) -> TapPlan {
+    TapPlan plan;
+    plan.entries.resize(static_cast<size_t>(dst_dim));
+
+    const double radius = (filter == ResizeFilter::Lanczos3) ? 3.0 : 2.0;
+    const double scale = static_cast<double>(src_dim) / static_cast<double>(dst_dim);
+    const double filter_scale = std::max(1.0, scale);
+    const double support = radius * filter_scale;
+
+    const size_t approx_taps = static_cast<size_t>(std::ceil(support * 2.0)) + 2u;
+    plan.weights.reserve(static_cast<size_t>(dst_dim) * approx_taps);
+
+    for (int dst = 0; dst < dst_dim; ++dst) {
+        const double center = (static_cast<double>(dst) + 0.5) * scale - 0.5;
+        int first = static_cast<int>(std::floor(center - support));
+        int last = static_cast<int>(std::ceil(center + support));
+        first = std::clamp(first, 0, src_dim - 1);
+        last = std::clamp(last, 0, src_dim - 1);
+
+        const size_t offset = plan.weights.size();
+        double sum = 0.0;
+        for (int s = first; s <= last; ++s) {
+            const double dist = (static_cast<double>(s) - center) / filter_scale;
+            const double w = (filter == ResizeFilter::Lanczos3)
+                                 ? lanczos3_weight(dist)
+                                 : bicubic_weight(dist);
+            plan.weights.push_back(static_cast<float>(w));
+            sum += w;
+        }
+
+        const int count = last - first + 1;
+        if (std::abs(sum) > 1e-12) {
+            const double inv_sum = 1.0 / sum;
+            for (int k = 0; k < count; ++k) {
+                plan.weights[offset + static_cast<size_t>(k)] =
+                    static_cast<float>(plan.weights[offset + static_cast<size_t>(k)] * inv_sum);
+            }
+        } else {
+            plan.weights.resize(offset);
+            const int nearest = std::clamp(static_cast<int>(std::llround(center)), 0, src_dim - 1);
+            plan.weights.push_back(1.0f);
+            first = nearest;
+            plan.entries[static_cast<size_t>(dst)] = {first, 1, offset};
+            continue;
+        }
+
+        plan.entries[static_cast<size_t>(dst)] = {first, count, offset};
+    }
+    return plan;
+}
+
+inline auto clamp_u8(float v) -> uint8_t {
+    if (v <= 0.0f) return 0;
+    if (v >= 255.0f) return 255;
+    return static_cast<uint8_t>(v + 0.5f);
+}
+
+}  // namespace
+
+auto parse_resize_filter(std::string_view name) -> ResizeFilter {
+    const std::string norm = detail::normalize_image_format(name);
+    if (norm == "bicubic") {
+        return ResizeFilter::Bicubic;
+    }
+    return ResizeFilter::Lanczos3;
+}
+
+auto resize_image(const Image& source, int dst_width, int dst_height,
+                  ResizeFilter filter) -> expected<Image, ImageError> {
+    if (!source.valid()) {
+        return std::unexpected(ImageError{30, "Cannot resize invalid source image"});
+    }
+    if (dst_width <= 0 || dst_height <= 0) {
+        return std::unexpected(ImageError{31, "Target resize dimensions must be positive"});
+    }
+    const int src_w = source.width();
+    const int src_h = source.height();
+    const int channels = source.channels();
+    if (channels < 1 || channels > 4) {
+        return std::unexpected(ImageError{32, "Unsupported channel count for resize"});
+    }
+
+    if (dst_width == src_w && dst_height == src_h) {
+        Image copy(dst_width, dst_height, channels);
+        std::copy_n(source.data(), source.size(), copy.data());
+        return copy;
+    }
+
+    const bool has_alpha = (channels == 2 || channels == 4);
+    const int alpha_ch = channels - 1;
+
+    const TapPlan plan_x = build_tap_plan(src_w, dst_width, filter);
+    const TapPlan plan_y = build_tap_plan(src_h, dst_height, filter);
+
+    // Pass 1 (horizontal): src_w x src_h -> dst_w x src_h in float.
+    std::vector<float> tmp;
+    try {
+        tmp.resize(static_cast<size_t>(dst_width) * static_cast<size_t>(src_h) *
+                   static_cast<size_t>(channels));
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(ImageError{33, "Out of memory allocating resize buffer"});
+    }
+
+    const uint8_t* src_data = source.data();
+    for (int y = 0; y < src_h; ++y) {
+        const uint8_t* src_row = src_data + static_cast<size_t>(y) *
+                                                static_cast<size_t>(src_w) *
+                                                static_cast<size_t>(channels);
+        float* tmp_row = tmp.data() + static_cast<size_t>(y) *
+                                          static_cast<size_t>(dst_width) *
+                                          static_cast<size_t>(channels);
+        for (int x = 0; x < dst_width; ++x) {
+            const auto& tap = plan_x.entries[static_cast<size_t>(x)];
+            const float* w_ptr = plan_x.weights.data() + tap.offset;
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (has_alpha) {
+                for (int k = 0; k < tap.count; ++k) {
+                    const float w = w_ptr[k];
+                    const uint8_t* px =
+                        src_row + static_cast<size_t>(tap.start + k) *
+                                      static_cast<size_t>(channels);
+                    const float a = static_cast<float>(px[alpha_ch]) * (1.0f / 255.0f);
+                    const float wa = w * a;
+                    for (int c = 0; c < alpha_ch; ++c) {
+                        acc[c] += static_cast<float>(px[c]) * wa;
+                    }
+                    acc[alpha_ch] += static_cast<float>(px[alpha_ch]) * w;
+                }
+            } else {
+                for (int k = 0; k < tap.count; ++k) {
+                    const float w = w_ptr[k];
+                    const uint8_t* px =
+                        src_row + static_cast<size_t>(tap.start + k) *
+                                      static_cast<size_t>(channels);
+                    for (int c = 0; c < channels; ++c) {
+                        acc[c] += static_cast<float>(px[c]) * w;
+                    }
+                }
+            }
+            float* dst_px = tmp_row + static_cast<size_t>(x) * static_cast<size_t>(channels);
+            for (int c = 0; c < channels; ++c) {
+                dst_px[c] = acc[c];
+            }
+        }
+    }
+
+    // Pass 2 (vertical): dst_w x src_h -> dst_w x dst_h into uint8 Image.
+    Image out;
+    try {
+        out = Image(dst_width, dst_height, channels);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(ImageError{33, "Out of memory allocating resized image"});
+    }
+
+    const size_t tmp_stride = static_cast<size_t>(dst_width) * static_cast<size_t>(channels);
+    uint8_t* out_data = out.data();
+    for (int y = 0; y < dst_height; ++y) {
+        const auto& tap = plan_y.entries[static_cast<size_t>(y)];
+        const float* w_ptr = plan_y.weights.data() + tap.offset;
+        uint8_t* out_row = out_data + static_cast<size_t>(y) * tmp_stride;
+        for (int x = 0; x < dst_width; ++x) {
+            const size_t x_off = static_cast<size_t>(x) * static_cast<size_t>(channels);
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int k = 0; k < tap.count; ++k) {
+                const float w = w_ptr[k];
+                const float* px =
+                    tmp.data() + static_cast<size_t>(tap.start + k) * tmp_stride + x_off;
+                for (int c = 0; c < channels; ++c) {
+                    acc[c] += px[c] * w;
+                }
+            }
+            uint8_t* dst_px = out_row + x_off;
+            if (has_alpha) {
+                const float alpha_clamped = std::clamp(acc[alpha_ch], 0.0f, 255.0f);
+                const uint8_t a_u8 = clamp_u8(alpha_clamped);
+                if (alpha_clamped > 1e-3f) {
+                    const float inv_a = 255.0f / alpha_clamped;
+                    for (int c = 0; c < alpha_ch; ++c) {
+                        dst_px[c] = clamp_u8(acc[c] * inv_a);
+                    }
+                } else {
+                    for (int c = 0; c < alpha_ch; ++c) {
+                        dst_px[c] = 0;
+                    }
+                }
+                dst_px[alpha_ch] = a_u8;
+            } else {
+                for (int c = 0; c < channels; ++c) {
+                    dst_px[c] = clamp_u8(acc[c]);
+                }
+            }
+        }
+    }
+
+    return out;
+}
+
 auto Image::load_scaled(const std::filesystem::path& path, int max_dim)
     -> expected<Image, ImageError> {
     auto file_data = load_raw(path);

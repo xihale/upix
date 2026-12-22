@@ -42,6 +42,11 @@ struct PrefsData {
     int avif_speed = 6;
     bool webp_lossless = false;
     int png_level = 6;
+    std::string output_size_mode = "native";
+    double output_scale = 2.0;
+    int output_width = 0;
+    int output_height = 0;
+    bool lock_aspect = true;
     std::string custom_out_dir = "";
     bool overwrite_original = false;
     bool backup_original = true;

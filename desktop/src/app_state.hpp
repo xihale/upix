@@ -133,6 +133,11 @@ struct Snapshot {
     int avif_speed = 6;               // 4 (精细), 6 (均衡), 8 (快速)
     bool webp_lossless = false;
     int png_level = 6;
+    std::string output_size_mode = "native"; // "native" | "scale" | "custom"
+    double output_scale = 2.0;               // used when output_size_mode == "scale"
+    int output_width = 0;                    // used when output_size_mode == "custom" (0 = auto)
+    int output_height = 0;                   // used when output_size_mode == "custom" (0 = auto)
+    bool lock_aspect = true;
     std::string custom_out_dir = "";  // "" = 原图同目录
     bool overwrite_original = false;
     bool backup_original = true;
@@ -207,6 +212,11 @@ public:
     void setQuality(int q);
     void setChroma(int c);
     void setAvifSpeed(int s);
+    void setOutputSizeMode(const std::string& mode);
+    void setOutputScale(double scale);
+    void setOutputWidth(int width);
+    void setOutputHeight(int height);
+    void setLockAspect(bool lock);
     void setTileSize(int ts);
     void setGpu(bool g);
     void setForce(bool f);

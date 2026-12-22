@@ -4,6 +4,9 @@
 #include <fstream>
 #include <sstream>
 #include <cctype>
+#include <cmath>
+#include <format>
+#include <limits>
 
 namespace upix::detail {
 
@@ -34,6 +37,10 @@ struct JsonMeta<ProcessingConfig> {
         JsonField{"output_format", &ProcessingConfig::output_format},
         JsonField{"output_quality", &ProcessingConfig::output_quality},
         JsonField{"encoder", &ProcessingConfig::encoder},
+        JsonField{"output_scale", &ProcessingConfig::output_scale},
+        JsonField{"output_width", &ProcessingConfig::output_width},
+        JsonField{"output_height", &ProcessingConfig::output_height},
+        JsonField{"resize_filter", &ProcessingConfig::resize_filter},
     };
 };
 
@@ -169,7 +176,111 @@ auto ProcessingConfig::validate() const -> std::vector<std::string> {
         errors.push_back("encoder.avif_threads must be between 0 (auto) and 64");
     }
 
+    if (!std::isfinite(output_scale) || output_scale < 0.0 ||
+        output_scale > kOutputScaleMax) {
+        errors.push_back("output_scale must be 0 (native) or between (0, 16]");
+    }
+    if (output_width < 0 || output_width > kOutputDimMax) {
+        errors.push_back("output_width must be between 0 (auto) and 16384");
+    }
+    if (output_height < 0 || output_height > kOutputDimMax) {
+        errors.push_back("output_height must be between 0 (auto) and 16384");
+    }
+    if (output_scale > 0.0 && (output_width > 0 || output_height > 0)) {
+        errors.push_back("output_scale cannot be combined with output_width or output_height");
+    }
+    if (!resize_filter.empty()) {
+        std::string norm_filter;
+        norm_filter.reserve(resize_filter.size());
+        for (char c : resize_filter) {
+            norm_filter += ascii_tolower(static_cast<unsigned char>(c));
+        }
+        if (norm_filter != "lanczos" && norm_filter != "lanczos3" &&
+            norm_filter != "bicubic") {
+            errors.push_back("resize_filter must be one of: lanczos, lanczos3, bicubic");
+        }
+    }
+
     return errors;
+}
+
+auto resolve_output_dimensions(
+    int input_width,
+    int input_height,
+    int native_scale,
+    const ProcessingConfig& config
+) -> expected<ResolvedOutputSize, std::string> {
+    if (input_width <= 0 || input_height <= 0 || native_scale <= 0) {
+        return std::unexpected("invalid input dimensions or model scale factor");
+    }
+    const auto cfg_errors = config.validate();
+    if (!cfg_errors.empty()) {
+        return std::unexpected(cfg_errors.front());
+    }
+
+    const int64_t native_w64 = static_cast<int64_t>(input_width) * native_scale;
+    const int64_t native_h64 = static_cast<int64_t>(input_height) * native_scale;
+    if (native_w64 <= 0 || native_h64 <= 0 ||
+        native_w64 > std::numeric_limits<int>::max() ||
+        native_h64 > std::numeric_limits<int>::max()) {
+        return std::unexpected("native upscaled dimensions exceed integer range");
+    }
+
+    if (!config.has_custom_output_size()) {
+        return ResolvedOutputSize{
+            .width = static_cast<int>(native_w64),
+            .height = static_cast<int>(native_h64),
+            .effective_scale = static_cast<double>(native_scale),
+            .needs_resize = false,
+        };
+    }
+
+    int64_t dst_w64 = 0;
+    int64_t dst_h64 = 0;
+    double effective_scale = static_cast<double>(native_scale);
+
+    if (config.output_scale > 0.0) {
+        dst_w64 = std::max<int64_t>(
+            1, std::llround(static_cast<double>(input_width) * config.output_scale));
+        dst_h64 = std::max<int64_t>(
+            1, std::llround(static_cast<double>(input_height) * config.output_scale));
+        effective_scale = config.output_scale;
+    } else if (config.output_width > 0 && config.output_height > 0) {
+        dst_w64 = config.output_width;
+        dst_h64 = config.output_height;
+        effective_scale = std::sqrt(
+            (static_cast<double>(dst_w64) * static_cast<double>(dst_h64)) /
+            (static_cast<double>(input_width) * static_cast<double>(input_height)));
+    } else if (config.output_width > 0) {
+        dst_w64 = config.output_width;
+        dst_h64 = std::max<int64_t>(
+            1, std::llround(static_cast<double>(input_height) *
+                            static_cast<double>(config.output_width) /
+                            static_cast<double>(input_width)));
+        effective_scale = static_cast<double>(dst_w64) / static_cast<double>(input_width);
+    } else {
+        dst_h64 = config.output_height;
+        dst_w64 = std::max<int64_t>(
+            1, std::llround(static_cast<double>(input_width) *
+                            static_cast<double>(config.output_height) /
+                            static_cast<double>(input_height)));
+        effective_scale = static_cast<double>(dst_h64) / static_cast<double>(input_height);
+    }
+
+    if (dst_w64 <= 0 || dst_h64 <= 0 ||
+        dst_w64 > kOutputDimMax || dst_h64 > kOutputDimMax) {
+        return std::unexpected(std::format(
+            "resolved output dimensions {}x{} exceed maximum edge limit ({} px)",
+            dst_w64, dst_h64, kOutputDimMax));
+    }
+
+    const bool needs_resize = (dst_w64 != native_w64 || dst_h64 != native_h64);
+    return ResolvedOutputSize{
+        .width = static_cast<int>(dst_w64),
+        .height = static_cast<int>(dst_h64),
+        .effective_scale = effective_scale,
+        .needs_resize = needs_resize,
+    };
 }
 
 auto sanitize_model_for_filename(std::string_view model) -> std::string {
