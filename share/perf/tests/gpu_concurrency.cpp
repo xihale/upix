@@ -1,6 +1,7 @@
 #include "perf/test.hpp"
 #include "perf/probes.hpp"
 #include "perf/reporter.hpp"
+#include "perf/tests/gpu_harness.hpp"
 #include "perf/workload.hpp"
 
 #include "core/engine.hpp"
@@ -10,36 +11,18 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cmath>
-#include <condition_variable>
 #include <cstdio>
+#include <functional>
 #include <memory>
-#include <mutex>
 #include <print>
-#include <stop_token>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace upix::perf {
 
 namespace {
-
-// Percentile on a sorted copy of v. pct in [0,100]. (Same helper as
-// gpu_efficiency.cpp; copied rather than shared to keep the perf layer's tests
-// independent — adding a shared math header for two callers is premature.)
-auto percentile(std::vector<double> v, double pct) -> double {
-    if (v.empty()) return 0.0;
-    std::sort(v.begin(), v.end());
-    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * static_cast<double>(v.size() - 1)));
-    return v[idx];
-}
-
-auto percentile_u(std::vector<unsigned> v, double pct) -> double {
-    if (v.empty()) return 0.0;
-    std::sort(v.begin(), v.end());
-    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * static_cast<double>(v.size() - 1)));
-    return static_cast<double>(v[idx]);
-}
 
 // Per-thread tile-latency samples + aggregate probe samples collected by a
 // background sampler thread (one sampler for the whole run, shared across all
@@ -50,57 +33,6 @@ struct ConcurrencyResult {
     double wall_ms = 0.0;
     int total_iterations = 0;
 };
-
-// One worker: loops process() on its own engine + own tile until the global
-// stop flag is set. Records per-tile latency. Each engine has its own ncnn::Net
-// + VkCompute, so submit_and_wait() targets that thread's own compute — this is
-// the only safe way to put two concurrent submitters on ncnn's single Vulkan
-// queue (same-Net concurrent create_extractor is unsafe, see engine.hpp).
-struct WorkerStats {
-    std::vector<double> tile_ms;
-    int iterations = 0;
-    bool failed = false;
-};
-
-auto worker(std::stop_token stop, Engine& engine, const TestConfig& cfg,
-            Workload& wl, WorkerStats& stats) -> void {
-    // Each thread owns its own tile buffers (process reads/writes them).
-    auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
-    std::atomic<bool> cancel{false};
-
-    TimerProbe tile_timer;
-    tile_timer.start();
-
-    while (!stop.stop_requested()) {
-        tile_timer.tic();
-        auto res = engine.process(tp.input.get(), tp.output.get(),
-                                  cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
-        double ms = tile_timer.toc();
-        if (!res) {
-            LOG_ERROR("Perf", "concurrent process failed: {}", res.error().message);
-            stats.failed = true;
-            return;
-        }
-        stats.tile_ms.push_back(ms);
-        ++stats.iterations;
-    }
-}
-
-// Background NVML sampler. Same pattern as gpu_efficiency's run_phase sampler.
-auto sampler_loop(std::stop_token st, NvmlProbe& nvml, std::vector<Sample>& out,
-                  int sample_ms) -> void {
-    using namespace std::chrono;
-    auto next = steady_clock::now();
-    const auto interval = milliseconds(sample_ms);
-    std::mutex m;
-    std::condition_variable_any cv;
-    std::unique_lock lk(m);
-    while (!st.stop_requested()) {
-        out.push_back(nvml.sample());
-        next += interval;
-        cv.wait_until(lk, st, next, [] { return false; });
-    }
-}
 
 auto summarize_concurrent(const ConcurrencyResult& r, const std::vector<WorkerStats>& workers,
                           int concurrency, Reporter& rep) -> double {
@@ -124,39 +56,7 @@ auto summarize_concurrent(const ConcurrencyResult& r, const std::vector<WorkerSt
     }
 
     // GPU metrics from the shared NVML sampler.
-    double gpu_util_avg = 0.0, gpu_util_p50 = 0.0, gpu_util_p99 = 0.0, gpu_util_peak = 0.0;
-    double active_ratio = 0.0;
-    double mem_avg = 0.0, power_avg = 0.0, power_peak = 0.0;
-    if (!r.samples.empty()) {
-        std::vector<unsigned> utils, mems, powers;
-        for (const auto& s : r.samples) {
-            if (s.gpu_util_pct) utils.push_back(*s.gpu_util_pct);
-            if (s.mem_used_mb) mems.push_back(*s.mem_used_mb);
-            if (s.power_w) powers.push_back(*s.power_w);
-        }
-        if (!utils.empty()) {
-            double sum = 0.0;
-            for (auto u : utils) sum += u;
-            gpu_util_avg = sum / static_cast<double>(utils.size());
-            gpu_util_p50 = percentile_u(utils, 50.0);
-            gpu_util_p99 = percentile_u(utils, 99.0);
-            gpu_util_peak = static_cast<double>(*std::max_element(utils.begin(), utils.end()));
-            int active = 0;
-            for (auto u : utils) if (u >= 10) ++active;
-            active_ratio = static_cast<double>(active) / static_cast<double>(utils.size()) * 100.0;
-        }
-        if (!mems.empty()) {
-            double sum = 0.0;
-            for (auto m : mems) sum += m;
-            mem_avg = sum / static_cast<double>(mems.size());
-        }
-        if (!powers.empty()) {
-            double sum = 0.0;
-            for (auto p : powers) sum += p;
-            power_avg = sum / static_cast<double>(powers.size());
-            power_peak = static_cast<double>(*std::max_element(powers.begin(), powers.end()));
-        }
-    }
+    const NvmlSummary nvml_stats = summarize_nvml(r.samples);
 
     // Summary JSONL — same shape as gpu-efficiency plus concurrency + per-thread.
     std::string per_thread;
@@ -184,8 +84,10 @@ auto summarize_concurrent(const ConcurrencyResult& r, const std::vector<WorkerSt
         "\"active_ratio\":%.2f,\"mem_avg_mb\":%.2f,\"power_avg_w\":%.2f,\"power_peak_w\":%.2f,"
         "\"per_thread\":[%s]",
         concurrency, r.total_iterations, tiles_per_s, ms_avg, ms_p50, ms_p99,
-        gpu_util_avg, gpu_util_p50, gpu_util_p99, gpu_util_peak,
-        active_ratio, mem_avg, power_avg, power_peak, per_thread.c_str());
+        nvml_stats.gpu_util_avg, nvml_stats.gpu_util_p50,
+        nvml_stats.gpu_util_p99, nvml_stats.gpu_util_peak,
+        nvml_stats.active_ratio, nvml_stats.mem_avg_mb,
+        nvml_stats.power_avg_w, nvml_stats.power_peak_w, per_thread.c_str());
     if (n > 0) {
         rep.emit_summary(std::string_view(buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1)));
     }
@@ -199,10 +101,12 @@ auto summarize_concurrent(const ConcurrencyResult& r, const std::vector<WorkerSt
                ms_avg, ms_p50, ms_p99);
     if (!r.samples.empty()) {
         std::print("│ GPU util     : avg {:.1f}% | p50 {:.1f}% | p99 {:.1f}% | peak {:.1f}%\n",
-                   gpu_util_avg, gpu_util_p50, gpu_util_p99, gpu_util_peak);
-        std::print("│ active_ratio : {:.1f}%  (samples with util ≥ 10%)\n", active_ratio);
-        std::print("│ GPU memory   : avg {:.0f} MB\n", mem_avg);
-        std::print("│ GPU power    : avg {:.1f} W | peak {:.1f} W\n", power_avg, power_peak);
+                   nvml_stats.gpu_util_avg, nvml_stats.gpu_util_p50,
+                   nvml_stats.gpu_util_p99, nvml_stats.gpu_util_peak);
+        std::print("│ active_ratio : {:.1f}%  (samples with util ≥ 10%)\n", nvml_stats.active_ratio);
+        std::print("│ GPU memory   : avg {:.0f} MB\n", nvml_stats.mem_avg_mb);
+        std::print("│ GPU power    : avg {:.1f} W | peak {:.1f} W\n",
+                   nvml_stats.power_avg_w, nvml_stats.power_peak_w);
     }
     std::print("│ per-thread   :\n");
     for (size_t i = 0; i < workers.size(); ++i) {
@@ -237,36 +141,16 @@ auto GpuConcurrencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     // Model load is serialized by g_vulkan_model_load_mutex inside ncnn_engine
     // anyway, so we load all N up front (single-threaded) and only then spawn
     // workers — the workers only call process().
-    std::vector<std::unique_ptr<Engine>> engines;
-    engines.reserve(static_cast<size_t>(concurrency));
-    for (int i = 0; i < concurrency; ++i) {
-        auto e = create_ncnn_engine();
-        auto init_res = e->initialize(DeviceType::GPU_VULKAN);
-        if (!init_res) {
-            LOG_ERROR("Perf", "GPU init failed (engine {}): {}", i,
-                      init_res.error().message);
-            nvml.stop();
-            return 2;
-        }
-        auto load_res = e->load_model(cfg.model_param, cfg.model_bin);
-        if (!load_res) {
-            LOG_ERROR("Perf", "model load failed (engine {}): {}", i,
-                      load_res.error().message);
-            nvml.stop();
-            return 3;
-        }
-        engines.push_back(std::move(e));
+    auto init = init_vulkan_engines(concurrency, cfg);
+    if (init.exit_code != 0) {
+        nvml.stop();
+        return init.exit_code;
     }
+    auto& engines = init.engines;
 
     // Meta event. Reuse engine 0 for device identity / memory info.
     Engine& e0 = *engines.front();
-    std::string gpu_name = "unknown";
-    if (has_nvml) gpu_name = nvml.device_name();
-    if (gpu_name.empty()) {
-        for (const auto& d : e0.list_devices()) {
-            if (d.type == DeviceType::GPU_VULKAN) { gpu_name = d.name; break; }
-        }
-    }
+    const std::string gpu_name = resolve_gpu_name(nvml, has_nvml, e0);
     auto mem = e0.get_memory_info();
 
     char meta[512];
@@ -321,15 +205,15 @@ auto GpuConcurrencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     r.per_thread_tile_ms.resize(static_cast<size_t>(concurrency));
     std::vector<WorkerStats> workers(static_cast<size_t>(concurrency));
 
-    std::jthread sampler(sampler_loop, std::ref(nvml), std::ref(r.samples),
-                         cfg.sample_ms);
+    NvmlSampler sampler(nvml, r.samples, cfg.sample_ms);
 
     // Spawn workers, each bound to its own engine.
     std::vector<std::jthread> threads;
     threads.reserve(static_cast<size_t>(concurrency));
     for (size_t i = 0; i < static_cast<size_t>(concurrency); ++i) {
-        threads.emplace_back(worker, std::ref(*engines[i]), std::ref(cfg), std::ref(wl),
-                             std::ref(workers[i]));
+        threads.emplace_back(run_engine_worker, std::ref(*engines[i]), std::ref(cfg),
+                             std::ref(wl), std::ref(workers[i]),
+                             std::string_view("concurrent process failed"));
     }
 
     // Let them run for the configured duration, then signal stop.
@@ -343,8 +227,7 @@ auto GpuConcurrencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
         r.total_iterations += w.iterations;
     }
 
-    sampler.request_stop();
-    sampler.join();
+    sampler.stop();
 
     // Emit per-tile events. The tile index space is global; we emit each
     // thread's tiles in order. (We did NOT emit these inline from workers to

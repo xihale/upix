@@ -1,6 +1,7 @@
 #include "perf/test.hpp"
 #include "perf/probes.hpp"
 #include "perf/reporter.hpp"
+#include "perf/tests/gpu_harness.hpp"
 #include "perf/workload.hpp"
 
 #include "core/engine.hpp"
@@ -9,34 +10,15 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <cmath>
-#include <condition_variable>
 #include <cstdio>
-#include <mutex>
 #include <print>
-#include <stop_token>
-#include <thread>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace upix::perf {
 
 namespace {
-
-// Percentile on a sorted copy of v. pct in [0,100].
-auto percentile(std::vector<double> v, double pct) -> double {
-    if (v.empty()) return 0.0;
-    std::sort(v.begin(), v.end());
-    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * static_cast<double>(v.size() - 1)));
-    return v[idx];
-}
-
-auto percentile_u(std::vector<unsigned> v, double pct) -> double {
-    if (v.empty()) return 0.0;
-    std::sort(v.begin(), v.end());
-    size_t idx = static_cast<size_t>(std::floor((pct / 100.0) * static_cast<double>(v.size() - 1)));
-    return static_cast<double>(v[idx]);
-}
 
 // Run one backend (CPU or GPU) under load, sampling the probe in a background
 // thread. Returns the per-tile timing samples and the probe samples collected.
@@ -54,19 +36,7 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
     std::vector<Sample>& samples = r.samples;
 
     // Background sampler. Independent of timing so it never perturbs it.
-    std::jthread sampler([&](std::stop_token st) {
-        using namespace std::chrono;
-        auto next = steady_clock::now();
-        const auto interval = milliseconds(cfg.sample_ms);
-        std::mutex m;
-        std::condition_variable_any cv;
-        std::unique_lock lk(m);
-        while (!st.stop_requested()) {
-            samples.push_back(nvml.sample());
-            next += interval;
-            cv.wait_until(lk, st, next, [] { return false; });
-        }
-    });
+    NvmlSampler sampler(nvml, samples, cfg.sample_ms);
 
     Timer wall;
     TimerProbe tile_timer;
@@ -111,8 +81,7 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
     r.wall_ms = phase_timer.elapsed_ms();
     r.iterations = i;
 
-    sampler.request_stop();
-    sampler.join();
+    sampler.stop();
 
     // Emit samples for this phase.
     for (const auto& s : samples) {
@@ -138,40 +107,7 @@ auto summarize(const PhaseResult& r, std::string_view device_label, Reporter& re
     }
 
     // GPU metrics (only present if NVML was sampling — i.e. GPU phase).
-    double gpu_util_avg = 0.0, gpu_util_p50 = 0.0, gpu_util_p99 = 0.0, gpu_util_peak = 0.0;
-    double active_ratio = 0.0;
-    double mem_avg = 0.0, power_avg = 0.0, power_peak = 0.0;
-    if (!r.samples.empty()) {
-        std::vector<unsigned> utils, mems, powers;
-        for (const auto& s : r.samples) {
-            if (s.gpu_util_pct) utils.push_back(*s.gpu_util_pct);
-            if (s.mem_used_mb) mems.push_back(*s.mem_used_mb);
-            if (s.power_w) powers.push_back(*s.power_w);
-        }
-        if (!utils.empty()) {
-            double sum = 0.0;
-            for (auto u : utils) sum += u;
-            gpu_util_avg = sum / static_cast<double>(utils.size());
-            gpu_util_p50 = percentile_u(utils, 50.0);
-            gpu_util_p99 = percentile_u(utils, 99.0);
-            gpu_util_peak = static_cast<double>(*std::max_element(utils.begin(), utils.end()));
-            // active_ratio = fraction of samples where util >= 10% (GPU awake).
-            int active = 0;
-            for (auto u : utils) if (u >= 10) ++active;
-            active_ratio = static_cast<double>(active) / static_cast<double>(utils.size()) * 100.0;
-        }
-        if (!mems.empty()) {
-            double sum = 0.0;
-            for (auto m : mems) sum += m;
-            mem_avg = sum / static_cast<double>(mems.size());
-        }
-        if (!powers.empty()) {
-            double sum = 0.0;
-            for (auto p : powers) sum += p;
-            power_avg = sum / static_cast<double>(powers.size());
-            power_peak = static_cast<double>(*std::max_element(powers.begin(), powers.end()));
-        }
-    }
+    const NvmlSummary nvml_stats = summarize_nvml(r.samples);
 
     // Summary JSONL.
     char buf[512];
@@ -182,8 +118,10 @@ auto summarize(const PhaseResult& r, std::string_view device_label, Reporter& re
         "\"active_ratio\":%.2f,\"mem_avg_mb\":%.2f,\"power_avg_w\":%.2f,\"power_peak_w\":%.2f",
         static_cast<int>(device_label.size()), device_label.data(),
         r.iterations, tiles_per_s, ms_avg, ms_p50, ms_p99,
-        gpu_util_avg, gpu_util_p50, gpu_util_p99, gpu_util_peak,
-        active_ratio, mem_avg, power_avg, power_peak);
+        nvml_stats.gpu_util_avg, nvml_stats.gpu_util_p50,
+        nvml_stats.gpu_util_p99, nvml_stats.gpu_util_peak,
+        nvml_stats.active_ratio, nvml_stats.mem_avg_mb,
+        nvml_stats.power_avg_w, nvml_stats.power_peak_w);
     if (n > 0) {
         rep.emit_summary(std::string_view(buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1)));
     }
@@ -197,10 +135,12 @@ auto summarize(const PhaseResult& r, std::string_view device_label, Reporter& re
                ms_avg, ms_p50, ms_p99);
     if (!r.samples.empty()) {
         std::print("│ GPU util     : avg {:.1f}% | p50 {:.1f}% | p99 {:.1f}% | peak {:.1f}%\n",
-                   gpu_util_avg, gpu_util_p50, gpu_util_p99, gpu_util_peak);
-        std::print("│ active_ratio : {:.1f}%  (samples with util ≥ 10%)\n", active_ratio);
-        std::print("│ GPU memory   : avg {:.0f} MB\n", mem_avg);
-        std::print("│ GPU power    : avg {:.1f} W | peak {:.1f} W\n", power_avg, power_peak);
+                   nvml_stats.gpu_util_avg, nvml_stats.gpu_util_p50,
+                   nvml_stats.gpu_util_p99, nvml_stats.gpu_util_peak);
+        std::print("│ active_ratio : {:.1f}%  (samples with util ≥ 10%)\n", nvml_stats.active_ratio);
+        std::print("│ GPU memory   : avg {:.0f} MB\n", nvml_stats.mem_avg_mb);
+        std::print("│ GPU power    : avg {:.1f} W | peak {:.1f} W\n",
+                   nvml_stats.power_avg_w, nvml_stats.power_peak_w);
     }
     std::print("└─────────────────────────────────────────\n");
 
@@ -220,34 +160,19 @@ auto GpuEfficiencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     }
 
     // Meta event: device + config context.
-    auto engine = create_ncnn_engine();
-    auto init_res = engine->initialize(DeviceType::GPU_VULKAN);
-    if (!init_res) {
-        LOG_ERROR("Perf", "GPU init failed: {}", init_res.error().message);
+    auto init = init_vulkan_engines(1, cfg);
+    if (init.exit_code != 0) {
         nvml.stop();
-        return 2;
+        return init.exit_code;
     }
-    auto load_res = engine->load_model(cfg.model_param, cfg.model_bin);
-    if (!load_res) {
-        LOG_ERROR("Perf", "model load failed: {}", load_res.error().message);
-        nvml.stop();
-        return 3;
-    }
+    auto& engine = init.engines.front();
     // Output-shape expectations must match the resolved model's scale
     // (cmd_process does the same after load_model).
     engine->set_scale_factor(cfg.scale);
 
     // Capture GPU identity for the meta event. Prefer NVML's marketing name
     // (accurate); fall back to the engine's generic "Vulkan GPU-N" label.
-    std::string gpu_name = "unknown";
-    if (has_nvml) {
-        gpu_name = nvml.device_name();
-    }
-    if (gpu_name.empty()) {
-        for (const auto& d : engine->list_devices()) {
-            if (d.type == DeviceType::GPU_VULKAN) { gpu_name = d.name; break; }
-        }
-    }
+    const std::string gpu_name = resolve_gpu_name(nvml, has_nvml, *engine);
     auto mem = engine->get_memory_info();
 
     char meta[512];
