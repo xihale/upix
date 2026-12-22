@@ -481,22 +481,12 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
     LOG_INFO("Engine", "Using model: {} ({}x)", model_name_used,
              selected_model->scale_factor);
 
-    // Preserve a configured output format; infer from the first target only
-    // when neither the config file, CLI, nor overwrite_original selected one.
-    if (!overwrite_original && config.output_format.empty() && !tasks.empty()) {
-        std::string inferred = infer_format_from_extension(tasks[0].second);
-        if (!inferred.empty()) {
-            config.output_format = upix::normalize_output_format(inferred);
-            LOG_INFO("Config", "Auto-detected output format: {}", inferred);
-        }
-    }
-
-    // One resolved output format is applied to the whole batch, so two
-    // inputs can map to the SAME output file — `a.png` + `a.jpg` in one
-    // directory, or two symlinks to one target. Both would be processed,
-    // both counted as successes, and one result silently overwritten by
-    // the other (nondeterministically, since saves run in parallel).
-    // Refuse the batch up front instead of losing a file.
+    // An explicit `config.output_format` override or duplicate target paths
+    // (e.g., `a.png` + `a.jpg` with `--output-format png`, or two inputs
+    // targeting the same output file) can map two inputs to the SAME output
+    // path. Both would be processed, both counted as successes, and one result
+    // silently overwritten by the other (nondeterministically, since saves run
+    // in parallel). Refuse the batch up front instead of losing a file.
     {
         std::unordered_map<std::string, std::string> outputs;
         for (const auto& [in_file, out_file] : tasks) {
