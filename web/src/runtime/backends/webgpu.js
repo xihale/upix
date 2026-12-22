@@ -1777,6 +1777,13 @@ function buildFusedGraph(meta) {
 
 function destroyPlan(plan) {
   if (!plan) return;
+  if (plan.readbackBuffers) {
+    for (const rb of plan.readbackBuffers) {
+      try {
+        if (rb && rb.mapState !== 'unmapped') rb.unmap();
+      } catch { /* ignore */ }
+    }
+  }
   for (const buf of plan.ownedBuffers) {
     try { buf.destroy(); } catch { /* ignore */ }
   }
@@ -2073,12 +2080,21 @@ export class WebGpuBackend {
   getOrCreateTilePlan(model, width, height, channels) {
     const planKey = `${width}x${height}x${channels}`;
     if (model.planCache.has(planKey)) {
-      return model.planCache.get(planKey);
+      const cached = model.planCache.get(planKey);
+      // Refresh LRU order so actively used tile plans are evicted last.
+      model.planCache.delete(planKey);
+      model.planCache.set(planKey, cached);
+      return cached;
     }
     if (model.planCache.size >= MAX_CACHED_PLANS) {
-      const oldestKey = model.planCache.keys().next().value;
-      destroyPlan(model.planCache.get(oldestKey));
-      model.planCache.delete(oldestKey);
+      // Never evict a plan while a `mapAsync` readback on that plan is still pending.
+      for (const [key, candidate] of model.planCache.entries()) {
+        if (model.planCache.size < MAX_CACHED_PLANS) break;
+        if ((candidate.inFlightReads || 0) === 0) {
+          destroyPlan(candidate);
+          model.planCache.delete(key);
+        }
+      }
     }
 
     const { meta, layerWeights, useFp16 } = model;
@@ -2740,11 +2756,23 @@ export class WebGpuBackend {
         uniformStaging.subarray(0, (dispatchIndex * UNIFORM_STRIDE) / 4),
       );
 
-      const readbackBuf = this.device.createBuffer({
+      const readbackBuf0 = this.device.createBuffer({
         size: outByteLen,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       });
-      ownedBuffers.push(readbackBuf);
+      ownedBuffers.push(readbackBuf0);
+      const readbackBuffers = [readbackBuf0];
+      try {
+        // Ping-pong staging buffer so tile i+1 can be submitted while tile i maps & copies.
+        const readbackBuf1 = this.device.createBuffer({
+          size: outByteLen,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        ownedBuffers.push(readbackBuf1);
+        readbackBuffers.push(readbackBuf1);
+      } catch {
+        // Degrade cleanly to a single serialized readback staging slot on OOM.
+      }
 
       // Group dispatches into command-buffer chunks (up to 192 steps/chunk for TDR safety on heavy RRDBs)
       // and coalesce consecutive `compute` steps into single `beginComputePass` scopes!
@@ -2771,12 +2799,16 @@ export class WebGpuBackend {
       }
 
       const plan = {
+        planKey,
         inByteLen,
         outTotalFloats,
         outByteLen,
         rawInBuf: rawInEntry.buf,
         rawOutBuf: rawOutEntry.buf,
-        readbackBuf,
+        readbackBuf: readbackBuffers[0],
+        readbackBuffers,
+        readbackToggle: 0,
+        inFlightReads: 0,
         chunks,
         ownedBuffers,
         outBuffers: [
@@ -2796,10 +2828,15 @@ export class WebGpuBackend {
   }
 
   /**
-   * Execute a cached GPU tile plan and read back the scaled HWC `Float32Array`.
+   * Synchronously upload a tile, submit its cached GPU execution plan, and arm
+   * `mapAsync` on the plan's next ping-pong readback staging slot.
    */
-  async inferTileGpu(model, inputF32, width, height, channels) {
+  submitTileGpu(model, inputF32, width, height, channels) {
     const plan = this.getOrCreateTilePlan(model, width, height, channels);
+    const slotIdx = plan.readbackToggle;
+    plan.readbackToggle = plan.readbackBuffers.length > 1 ? (slotIdx ^ 1) : 0;
+    const readbackBuf = plan.readbackBuffers[slotIdx];
+
     this.device.queue.writeBuffer(plan.rawInBuf, 0, inputF32);
 
     for (let cIdx = 0; cIdx < plan.chunks.length; cIdx += 1) {
@@ -2825,17 +2862,67 @@ export class WebGpuBackend {
         }
       }
       if (chunk.isLast) {
-        encoder.copyBufferToBuffer(plan.rawOutBuf, 0, plan.readbackBuf, 0, plan.outByteLen);
+        encoder.copyBufferToBuffer(plan.rawOutBuf, 0, readbackBuf, 0, plan.outByteLen);
       }
       this.device.queue.submit([encoder.finish()]);
     }
 
-    await plan.readbackBuf.mapAsync(GPUMapMode.READ);
-    const dst = plan.outBuffers[plan.bufToggle];
-    plan.bufToggle ^= 1;
-    dst.set(new Float32Array(plan.readbackBuf.getMappedRange(0, plan.outByteLen)));
-    plan.readbackBuf.unmap();
-    return dst;
+    plan.inFlightReads += 1;
+    const mapPromise = readbackBuf.mapAsync(GPUMapMode.READ);
+    // Suppress unhandled rejection warnings if aborted or errored before `readbackTileGpu` awaits it.
+    mapPromise.catch(() => {});
+
+    return {
+      plan,
+      slotIdx,
+      readbackBuf,
+      mapPromise,
+      released: false,
+    };
+  }
+
+  /**
+   * Idempotently unmap a submitted tile's readback buffer (synchronously aborting
+   * any pending `mapAsync`) and release its plan in-flight reference.
+   */
+  releaseTileSubmission(submission) {
+    if (!submission || submission.released) return;
+    submission.released = true;
+    const { plan, readbackBuf } = submission;
+    try {
+      if (readbackBuf && readbackBuf.mapState !== 'unmapped') {
+        readbackBuf.unmap();
+      }
+    } catch { /* ignore */ }
+    plan.inFlightReads = Math.max(0, (plan.inFlightReads || 1) - 1);
+  }
+
+  /**
+   * Await a previously submitted tile's `mapAsync` readback and copy the scaled
+   * HWC `Float32Array` into the plan's CPU double buffer.
+   */
+  async readbackTileGpu(submission) {
+    const { plan, readbackBuf, mapPromise } = submission;
+    try {
+      await mapPromise;
+      if (submission.released) {
+        throw new DOMException(t('common.cancelled'), 'AbortError');
+      }
+      const dst = plan.outBuffers[plan.bufToggle];
+      plan.bufToggle ^= 1;
+      dst.set(new Float32Array(readbackBuf.getMappedRange(0, plan.outByteLen)));
+      return dst;
+    } finally {
+      this.releaseTileSubmission(submission);
+    }
+  }
+
+  /**
+   * Execute a cached GPU tile plan and read back the scaled HWC `Float32Array`.
+   */
+  async inferTileGpu(model, inputF32, width, height, channels) {
+    const submission = this.submitTileGpu(model, inputF32, width, height, channels);
+    return this.readbackTileGpu(submission);
   }
 
   async runTiles({
@@ -2855,34 +2942,98 @@ export class WebGpuBackend {
     }
     if (onCompiled) onCompiled();
 
-    let nextTileIn = regions.length > 0 ? extractTile(regions[0], channels) : null;
+    if (regions.length === 0) {
+      return { deviceName: this.deviceName };
+    }
+
+    let inFlight = null;
+    let nextInFlight = null;
     let pendingDone = null;
 
-    for (let i = 0; i < regions.length; i += 1) {
-      if (signal && signal.aborted) {
+    const onAbort = () => {
+      this.releaseTileSubmission(inFlight?.submission);
+      this.releaseTileSubmission(nextInFlight?.submission);
+    };
+    if (signal) {
+      if (signal.aborted) {
         throw new DOMException(t('common.cancelled'), 'AbortError');
       }
-      const region = regions[i];
-      const tileIn = nextTileIn;
-      const t0 = performance.now();
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
-      // `inferTileGpu` synchronously submits GPU command buffers before its `await mapAsync`,
-      // so the GPU executes tile `i` while CPU blends tile `i-1` and extracts tile `i+1`!
-      const gpuPromise = this.inferTileGpu(model, tileIn, region.width, region.height, channels);
+    const launch = (idx) => {
+      const region = regions[idx];
+      const tileIn = extractTile(region, channels);
+      const t0 = performance.now();
+      const submission = this.submitTileGpu(model, tileIn, region.width, region.height, channels);
+      return { idx, region, t0, submission };
+    };
+
+    try {
+      inFlight = launch(0);
+
+      for (let i = 0; i < regions.length; i += 1) {
+        if (signal && signal.aborted) {
+          throw new DOMException(t('common.cancelled'), 'AbortError');
+        }
+
+        if (pendingDone) {
+          onTileDone(pendingDone.idx, pendingDone.region, pendingDone.tileOut, pendingDone.elapsedMs);
+          pendingDone = null;
+        }
+
+        if (signal && signal.aborted) {
+          throw new DOMException(t('common.cancelled'), 'AbortError');
+        }
+
+        const canOverlap = inFlight.submission.plan.readbackBuffers.length >= 2;
+        // Submit tile i+1 BEFORE awaiting tile i's mapAsync readback when two
+        // staging slots are available, keeping the WebGPU command queue fed.
+        if (canOverlap && i + 1 < regions.length) {
+          nextInFlight = launch(i + 1);
+        }
+
+        const tileOut = await this.readbackTileGpu(inFlight.submission);
+        const elapsedMs = performance.now() - inFlight.t0;
+
+        if (signal && signal.aborted) {
+          throw new DOMException(t('common.cancelled'), 'AbortError');
+        }
+
+        pendingDone = {
+          idx: inFlight.idx,
+          region: inFlight.region,
+          tileOut,
+          elapsedMs,
+        };
+        inFlight = null;
+
+        if (!canOverlap && i + 1 < regions.length) {
+          // Single-slot OOM fallback: only submit tile i+1 after tile i unmapped.
+          nextInFlight = launch(i + 1);
+        }
+
+        inFlight = nextInFlight;
+        nextInFlight = null;
+      }
 
       if (pendingDone) {
         onTileDone(pendingDone.idx, pendingDone.region, pendingDone.tileOut, pendingDone.elapsedMs);
+        pendingDone = null;
       }
-      nextTileIn = (i + 1 < regions.length) ? extractTile(regions[i + 1], channels) : null;
-
-      const tileOut = await gpuPromise;
-      const elapsedMs = performance.now() - t0;
-      pendingDone = { idx: i, region, tileOut, elapsedMs };
+    } catch (err) {
+      if (signal && signal.aborted) {
+        throw new DOMException(t('common.cancelled'), 'AbortError');
+      }
+      throw err;
+    } finally {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      this.releaseTileSubmission(inFlight?.submission);
+      this.releaseTileSubmission(nextInFlight?.submission);
     }
 
-    if (pendingDone) {
-      onTileDone(pendingDone.idx, pendingDone.region, pendingDone.tileOut, pendingDone.elapsedMs);
-    }
     return { deviceName: this.deviceName };
   }
 
