@@ -126,6 +126,8 @@ export function createInitialState() {
     caps: null,
     capsLoading: true,
     bootError: '',
+    bootErrorDetail: '',
+    bootRetrying: false,
 
     models: [],
     modelsLoading: true,

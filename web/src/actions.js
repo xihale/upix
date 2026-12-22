@@ -9,6 +9,7 @@ import { createSampleImage } from './sample.js';
 import {
   clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems, putWorkspaceItem,
 } from './runtime/workspace-store.js';
+import { WasmBootError } from './runtime/wasm-bridge.js';
 import { formatNumber, t } from './i18n/index.js';
 
 export function createActions({ runtime, store, toast }) {
@@ -121,14 +122,25 @@ export function createActions({ runtime, store, toast }) {
     setSettings({ modelName: pick.name });
   }
 
-  async function refreshCaps({ silent = false } = {}) {
+  const isBootFailure = error => error instanceof WasmBootError || error?.name === 'WasmBootError';
+  const bootErrorPatch = error => ({
+    bootError: errorMessage(error),
+    bootErrorDetail: typeof error?.detail === 'string' ? error.detail : '',
+    bootRetrying: false,
+  });
+
+  async function refreshCaps({ silent = false, refresh = false } = {}) {
     if (!silent) store.set({ capsLoading: true });
     try {
-      const caps = await runtime.getCapabilities();
-      store.set({ caps, capsLoading: false });
+      const caps = await runtime.getCapabilities({ refresh });
+      store.set(s => ({
+        caps,
+        capsLoading: false,
+        ...(caps.wasm?.available && s.bootError ? { bootError: '', bootErrorDetail: '', bootRetrying: false } : {}),
+      }));
       reconcileBackend();
     } catch (error) {
-      store.set({ capsLoading: false, bootError: errorMessage(error) });
+      store.set({ capsLoading: false, ...bootErrorPatch(error) });
     }
   }
 
@@ -146,19 +158,46 @@ export function createActions({ runtime, store, toast }) {
       });
       reconcileModel();
     } catch (error) {
-      store.set({ modelsLoading: false, remoteError: errorMessage(error), remoteErrorKind: 'remote' });
+      if (isBootFailure(error) || get().bootError) {
+        const patch = bootErrorPatch(error);
+        store.set(s => ({
+          models: [],
+          modelsLoading: false,
+          remoteError: '',
+          remoteErrorKind: '',
+          bootError: s.bootError || patch.bootError,
+          bootErrorDetail: s.bootErrorDetail || patch.bootErrorDetail,
+        }));
+      } else {
+        store.set({ modelsLoading: false, remoteError: errorMessage(error), remoteErrorKind: 'remote' });
+      }
     }
   }
 
   async function init() {
     try {
       await runtime.init();
+      store.set({ bootError: '', bootErrorDetail: '', bootRetrying: false });
     } catch (error) {
-      store.set({ bootError: errorMessage(error) });
-      toast(t('actions.initFailed', { error: errorMessage(error) }), 'error');
+      store.set(bootErrorPatch(error));
     }
     await restoreWorkspace();
     await Promise.all([refreshCaps(), refreshModels()]);
+  }
+
+  async function retryInit() {
+    if (get().bootRetrying) return false;
+    store.set({ bootRetrying: true });
+    try {
+      await runtime.init();
+      store.set({ bootError: '', bootErrorDetail: '', bootRetrying: false });
+      await Promise.all([refreshCaps({ refresh: true }), refreshModels()]);
+      return true;
+    } catch (error) {
+      store.set(bootErrorPatch(error));
+      await Promise.all([refreshCaps({ silent: true, refresh: true }), refreshModels()]);
+      return false;
+    }
   }
 
   // ── queue ────────────────────────────────────────────────────────────────
@@ -584,7 +623,7 @@ export function createActions({ runtime, store, toast }) {
   }
 
   return {
-    init, refreshCaps, refreshModels, setSettings, addFiles, removeItem, clearQueue, selectItem, setItemForce,
+    init, retryInit, refreshCaps, refreshModels, setSettings, addFiles, removeItem, clearQueue, selectItem, setItemForce,
     startProcessing, retryItem, retryOnWasm, cancelRun, downloadModel, cancelDownload, dismissDownloadError, deleteModel, clearCache,
     importModels, selectModel, setMirror, downloadItem, downloadZip, loadSample, probeWebNn, probeAllWebNn,
     runBenchmark, dispose,

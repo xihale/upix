@@ -344,6 +344,55 @@ export function mountShell({ root, store, actions, toastHost }) {
       navEl),
     h('div', { class: 'topbar-end' }, statusBtn, langSwitcher.btn, langSwitcher.menu, themeBtn));
 
+  let bootDetailsOpen = false;
+  const bootTitle = h('span', { class: 'boot-banner-title' });
+  const bootText = h('span', { class: 'boot-banner-text' });
+  const bootDetailCode = h('code', { class: 'boot-banner-detail mono' });
+  const bootDetailsPanel = h('div', {
+    id: 'boot-error-details',
+    class: 'boot-banner-details',
+    hidden: true,
+  }, bootDetailCode);
+  const bootDetailsBtn = h('button', {
+    type: 'button',
+    class: 'boot-banner-link',
+    'aria-expanded': 'false',
+    'aria-controls': 'boot-error-details',
+    onclick: () => {
+      bootDetailsOpen = !bootDetailsOpen;
+      bootDetailsPanel.hidden = !bootDetailsOpen;
+      bootDetailsBtn.setAttribute('aria-expanded', String(bootDetailsOpen));
+      text(bootDetailsBtn, bootDetailsOpen ? t('boot.hideDetails') : t('boot.details'));
+    },
+  });
+  const bootEngineBtn = h('button', {
+    type: 'button',
+    class: 'boot-banner-link',
+    onclick: () => store.set({ tab: 'runtime' }),
+  });
+  const bootRetryBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-primary btn-sm boot-banner-retry',
+    onclick: () => actions.retryInit(),
+  });
+  const bootBanner = h('section', {
+    class: 'boot-banner',
+    role: 'alert',
+    hidden: true,
+  },
+  h('div', { class: 'boot-banner-bar' },
+    h('div', { class: 'boot-banner-main' },
+      icon('alert', 16, 'boot-banner-icon'),
+      h('p', { class: 'boot-banner-msg' },
+        bootTitle,
+        h('span', { class: 'boot-banner-sep', 'aria-hidden': 'true' }, '—'),
+        bootText)),
+    h('div', { class: 'boot-banner-actions' },
+      bootDetailsBtn,
+      bootEngineBtn,
+      bootRetryBtn)),
+  bootDetailsPanel);
+
   const views = {
     ...Object.fromEntries(TABS.map(tab => [tab.value, h('section', {
       class: `view view-${tab.value}`, id: `view-${tab.value}`, role: 'tabpanel', 'aria-labelledby': `tab-${tab.value}`,
@@ -353,7 +402,31 @@ export function mountShell({ root, store, actions, toastHost }) {
     }),
   };
   const main = h('main', { class: 'view-host', id: 'main', tabindex: '-1' }, ...Object.values(views));
-  root.append(header, main, toastHost);
+  root.append(header, bootBanner, main, toastHost);
+
+  store.subscribe(['bootError', 'bootErrorDetail', 'bootRetrying', 'locale'], ({ bootError, bootErrorDetail, bootRetrying }) => {
+    if (!bootError) {
+      bootBanner.hidden = true;
+      bootDetailsOpen = false;
+      bootDetailsPanel.hidden = true;
+      bootDetailsBtn.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    bootBanner.hidden = false;
+    text(bootTitle, t('boot.title'));
+    text(bootText, bootError);
+    const hasDetail = Boolean(bootErrorDetail);
+    bootDetailsBtn.hidden = !hasDetail;
+    if (!hasDetail) bootDetailsOpen = false;
+    bootDetailsPanel.hidden = !hasDetail || !bootDetailsOpen;
+    bootDetailsBtn.setAttribute('aria-expanded', String(hasDetail && bootDetailsOpen));
+    text(bootDetailsBtn, bootDetailsOpen ? t('boot.hideDetails') : t('boot.details'));
+    text(bootDetailCode, bootErrorDetail || '');
+    text(bootEngineBtn, t('boot.engineStatus'));
+    bootRetryBtn.disabled = !!bootRetrying;
+    bootRetryBtn.setAttribute('aria-busy', String(!!bootRetrying));
+    text(bootRetryBtn, bootRetrying ? t('boot.retrying') : t('boot.retry'));
+  });
 
   let lastTab = store.get().tab;
   store.subscribe(['tab'], ({ tab }) => {

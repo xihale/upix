@@ -4,13 +4,14 @@
 
 .app {
   display: grid;
-  grid-template-rows: var(--topbar-h) minmax(0, 1fr);
+  grid-template-rows: var(--topbar-h) auto minmax(0, 1fr);
   height: 100dvh;
   background: var(--bg);
 }
 
 /* ── Top bar ───────────────────────────────────────────────────────────── */
 .topbar {
+  grid-row: 1;
   display: flex;
   align-items: stretch;
   justify-content: space-between;
@@ -48,7 +49,8 @@
 .topbar-nav::-webkit-scrollbar { display: none; }
 .topbar-end { display: flex; align-items: center; gap: var(--s2); flex: none; }
 
-.view-host { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.boot-banner { grid-row: 2; }
+.view-host { grid-row: 3; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .view { min-height: 100%; }
 .view-workbench { height: 100%; }
 
@@ -133,7 +135,7 @@
 
 /* ── Narrow screens (≤ 860px) ──────────────────────────────────────────── */
 @media (max-width: 860px) {
-  .app { grid-template-rows: auto minmax(0, 1fr); }
+  .app { grid-template-rows: auto auto minmax(0, 1fr); }
   .topbar {
     padding: env(safe-area-inset-top) max(var(--s3), env(safe-area-inset-right)) 0 max(var(--s3), env(safe-area-inset-left));
     gap: var(--s2);

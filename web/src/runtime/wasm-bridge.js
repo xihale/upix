@@ -35,6 +35,44 @@ function defaultWasmUrl(simd) {
   return `${normalized}${file}`;
 }
 
+const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d];
+
+export class WasmBootError extends Error {
+  constructor(code, message, detail = '', options = undefined) {
+    super(message, options);
+    this.name = 'WasmBootError';
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
+function normalizeMime(contentType) {
+  return String(contentType || '').split(';')[0].trim().toLowerCase();
+}
+
+function isAllowedWasmMime(mime) {
+  return !mime || mime === 'application/wasm' || mime === 'application/octet-stream';
+}
+
+function hasWasmMagic(bytes) {
+  return bytes.byteLength >= 4
+    && bytes[0] === WASM_MAGIC[0]
+    && bytes[1] === WASM_MAGIC[1]
+    && bytes[2] === WASM_MAGIC[2]
+    && bytes[3] === WASM_MAGIC[3];
+}
+
+function formatHeaderHex(bytes) {
+  const head = bytes.subarray(0, Math.min(4, bytes.byteLength));
+  if (!head.length) return 'empty payload';
+  return [...head].map(b => `0x${b.toString(16).padStart(2, '0')}`).join(' ');
+}
+
+function sanitizeErrorDetail(err) {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  return raw.split('\n')[0].trim();
+}
+
 let cachedCompiledModulePromise = null;
 
 export async function compileUpixWasmModule(customUrl) {
@@ -43,23 +81,69 @@ export async function compileUpixWasmModule(customUrl) {
   }
   const load = async () => {
     const simd = supportsWasmSimd128();
-    const primaryUrl = customUrl || defaultWasmUrl(simd);
-    let resp = await fetch(primaryUrl);
-    if (!resp.ok && !simd && !customUrl) {
-      resp = await fetch(defaultWasmUrl(true));
+    let targetUrl = customUrl || defaultWasmUrl(simd);
+    let resp;
+    try {
+      resp = await fetch(targetUrl);
+      if (!resp.ok && !simd && !customUrl) {
+        targetUrl = defaultWasmUrl(true);
+        resp = await fetch(targetUrl);
+      }
+    } catch (err) {
+      throw new WasmBootError(
+        'WASM_FETCH_FAILED',
+        t('runtime.wasmFetchFailed'),
+        `${targetUrl}: ${sanitizeErrorDetail(err)}`,
+        { cause: err },
+      );
     }
+
     if (!resp.ok) {
-      throw new Error(t('runtime.wasmLoadFailed', { status: resp.status, url: primaryUrl }));
+      const statusLine = `HTTP ${resp.status}${resp.statusText ? ` ${resp.statusText}` : ''}`;
+      throw new WasmBootError(
+        'WASM_HTTP_ERROR',
+        t('runtime.wasmHttpError', { status: resp.status }),
+        `${statusLine} (${targetUrl})`,
+      );
     }
-    if (typeof WebAssembly.compileStreaming === 'function') {
+
+    const contentType = (resp.headers?.get?.('content-type') || '').trim();
+    const mime = normalizeMime(contentType);
+    if (!isAllowedWasmMime(mime)) {
+      throw new WasmBootError(
+        'WASM_INVALID_MIME',
+        t('runtime.wasmInvalidPayload'),
+        `Content-Type: ${contentType} (${targetUrl})`,
+      );
+    }
+
+    if (mime === 'application/wasm' && typeof WebAssembly.compileStreaming === 'function') {
       try {
         return await WebAssembly.compileStreaming(resp.clone());
       } catch {
-        // Fallback when server omits `application/wasm` MIME header.
+        // Fall through to byte validation so invalid payloads produce a typed error.
       }
     }
-    const bytes = await resp.arrayBuffer();
-    return WebAssembly.compile(bytes);
+
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    if (!hasWasmMagic(bytes)) {
+      throw new WasmBootError(
+        'WASM_INVALID_MAGIC',
+        t('runtime.wasmInvalidPayload'),
+        `Unexpected header (${formatHeaderHex(bytes)}, ${bytes.byteLength} B) for ${targetUrl}; expected WASM magic 00 61 73 6d`,
+      );
+    }
+
+    try {
+      return await WebAssembly.compile(bytes);
+    } catch (err) {
+      throw new WasmBootError(
+        'WASM_COMPILE_FAILED',
+        t('runtime.wasmCompileFailed'),
+        `${sanitizeErrorDetail(err)} (${targetUrl})`,
+        { cause: err },
+      );
+    }
   };
 
   if (!customUrl) {
