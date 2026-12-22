@@ -41,6 +41,11 @@ export function mountQueue({ host, store, actions }) {
     const thumb = h('img', { class: 'q-thumb', alt: '', draggable: false, loading: 'lazy' });
     const dot = h('i', { class: 'status-dot' });
     const bar = progressBar(t('common.processingProgress'));
+    const retry = h('button', {
+      type: 'button', class: 'icon-btn icon-btn-sm q-retry', hidden: true,
+      'aria-label': t('queue.retryImageAria', { name: item.name }), title: t('queue.retryImage'),
+      onclick: () => actions.retryItem(item.id),
+    }, icon('refresh', 13));
     const rm = h('button', {
       type: 'button', class: 'icon-btn icon-btn-sm q-rm',
       'aria-label': t('queue.removeImage'), title: t('queue.removeImage'),
@@ -49,22 +54,26 @@ export function mountQueue({ host, store, actions }) {
     const select = h('button', {
       type: 'button', class: 'q-select', role: 'option', onclick: () => actions.selectItem(item.id),
     }, thumb, dot);
-    const el = h('li', { class: 'q-item' }, select, rm, bar.el);
+    const el = h('li', { class: 'q-item' }, select, retry, rm, bar.el);
     return {
       el,
       bar,
       update(next) {
+        const { activeId, running } = store.get();
         const st = STATUS[next.status] ?? STATUS.queued;
         const stLabel = t(st.key);
         const thumbSrc = next.result?.url ?? next.url;
         if (thumb.dataset.src !== thumbSrc) { thumb.dataset.src = thumbSrc; thumb.src = thumbSrc; }
         dot.className = `status-dot is-${st.kind}`;
         el.dataset.status = next.status;
-        select.setAttribute('aria-selected', String(next.id === store.get().activeId));
+        select.setAttribute('aria-selected', String(next.id === activeId));
         select.setAttribute('aria-label', t('queue.itemAria', { name: next.name, status: stLabel }));
-        el.classList.toggle('is-active', next.id === store.get().activeId);
+        el.classList.toggle('is-active', next.id === activeId);
         bar.el.hidden = next.status !== 'processing';
         bar.setLabel(t('common.processingProgress'));
+        retry.hidden = next.status !== 'failed' || running;
+        retry.title = t('queue.retryImage');
+        retry.setAttribute('aria-label', t('queue.retryImageAria', { name: next.name }));
         rm.title = t('queue.removeImage');
         rm.setAttribute('aria-label', t('queue.removeImage'));
         select.title = next.status === 'failed'
@@ -82,7 +91,7 @@ export function mountQueue({ host, store, actions }) {
   });
 
   let lastActive = null;
-  store.subscribe(['queue', 'activeId', 'locale'], ({ queue, activeId }) => {
+  store.subscribe(['queue', 'activeId', 'running', 'locale'], ({ queue, activeId }) => {
     host.hidden = queue.length === 0;
     reconcile(list, queue, i => i.id, createRow, cache);
     const done = queue.filter(i => i.status === 'done').length;

@@ -334,28 +334,45 @@ export function createActions({ runtime, store, toast }) {
     toast(t('actions.batchSummary', { parts: parts.join(' · '), seconds }), failed ? 'warn' : 'success');
   }
 
-  async function startProcessing() {
-    const { queue, running, caps, settings } = get();
-    if (running || !queue.length) return;
+  function ensureBackend() {
+    const { caps, settings } = get();
     if (settings.backend === 'auto') {
       if (!caps?.webgpu?.available && !caps?.webnn?.available && !caps?.wasm?.available) {
         toast(t('actions.noBackendAvailable'), 'error');
-        return;
+        return false;
       }
-    } else {
-      const backend = caps?.[settings.backend];
-      if (!backend?.available) {
-        const label = getBackends()[settings.backend]?.label ?? settings.backend;
-        toast(t('actions.backendUnavailable', { label }), 'error');
-        return;
-      }
+      return true;
     }
+    const backend = caps?.[settings.backend];
+    if (!backend?.available) {
+      const label = getBackends()[settings.backend]?.label ?? settings.backend;
+      toast(t('actions.backendUnavailable', { label }), 'error');
+      return false;
+    }
+    return true;
+  }
+
+  async function startProcessing() {
+    const { queue, running } = get();
+    if (running || !queue.length) return;
+    if (!ensureBackend()) return;
     if (!(await ensureModel())) return;
     const ready = get().queue.filter(i => i.status !== 'probing');
     let targets = ready.filter(i => i.status !== 'done');
     if (!targets.length) targets = ready; // everything is done: re-run with current settings
     if (!targets.length) return;
     await processItems(targets);
+  }
+
+  async function retryItem(id) {
+    if (get().running) return;
+    const item = findItem(id);
+    if (!item || item.status !== 'failed') return;
+    if (!ensureBackend()) return;
+    if (!(await ensureModel())) return;
+    const live = findItem(id);
+    if (!live || live.status !== 'failed' || get().running) return;
+    await processItems([live]);
   }
 
   function cancelRun() {
@@ -532,7 +549,7 @@ export function createActions({ runtime, store, toast }) {
 
   return {
     init, refreshCaps, refreshModels, setSettings, addFiles, removeItem, clearQueue, selectItem, setItemForce,
-    startProcessing, cancelRun, downloadModel, cancelDownload, dismissDownloadError, deleteModel, clearCache,
+    startProcessing, retryItem, cancelRun, downloadModel, cancelDownload, dismissDownloadError, deleteModel, clearCache,
     importModels, selectModel, setMirror, downloadItem, downloadZip, loadSample, probeWebNn, probeAllWebNn,
     runBenchmark, dispose,
   };

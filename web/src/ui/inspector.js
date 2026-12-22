@@ -125,7 +125,12 @@ export function mountInspector({ host, store, actions }) {
     type: 'button', class: 'btn btn-secondary', hidden: true,
     onclick: () => actions.downloadZip(),
   }, t('inspector.zipAll'));
-  const dock = h('div', { class: 'cta-dock' }, cta, saveBtn, zipBtn, ctaHint);
+  const reupscaleBtn = h('button', {
+    type: 'button', class: 'btn btn-secondary', hidden: true,
+    title: t('inspector.reUpscaleTitle'),
+    onclick: () => actions.startProcessing(),
+  }, t('inspector.reUpscale'));
+  const dock = h('div', { class: 'cta-dock' }, cta, saveBtn, zipBtn, reupscaleBtn, ctaHint);
 
   // No section titles in the workbench inspector: the model trigger and the
   // labelled format control identify themselves. The model head keeps only the
@@ -180,6 +185,8 @@ export function mountInspector({ host, store, actions }) {
     force.setText({ label: t('inspector.forceUpscale'), hint: t('inspector.forceHint') });
     advSection.setTitle(t('inspector.secAdvanced'));
     text(saveBtn, t('inspector.saveImage'));
+    text(reupscaleBtn, t('inspector.reUpscale'));
+    reupscaleBtn.title = t('inspector.reUpscaleTitle');
   });
 
   store.subscribe(['models', 'settings', 'downloads', 'modelsLoading', 'locale'], s => {
@@ -272,6 +279,10 @@ export function mountInspector({ host, store, actions }) {
     const doneCount = s.queue.filter(i => i.status === 'done').length;
     const pending = s.queue.filter(i => i.status !== 'done' && i.status !== 'probing');
     const allDone = s.queue.length > 0 && pending.length === 0;
+    const backend = s.caps?.[s.settings.backend];
+    const blocked = s.settings.backend === 'auto'
+      ? (!!s.caps && !s.caps.webgpu?.available && !s.caps.webnn?.available && !s.caps.wasm?.available)
+      : !!(backend && !backend.available);
 
     // While a run is active the dock is the cancel control.
     if (s.running) {
@@ -279,37 +290,44 @@ export function mountInspector({ host, store, actions }) {
       cta.classList.add('is-cancel');
       cta.classList.remove('is-disabled');
       cta.removeAttribute('aria-disabled');
+      cta.removeAttribute('aria-label');
       cta.title = t('inspector.cancelTitle');
       text(ctaLabel, t('common.cancel'));
       ctaHint.hidden = true;
       saveBtn.hidden = true;
       zipBtn.hidden = true;
+      reupscaleBtn.hidden = true;
       return;
     }
     cta.classList.remove('is-cancel');
 
-    // Batch complete: the next intent is export, not another run.
+    // Partial or full batch ZIP export whenever idle, not downloading, and ≥2 done.
+    zipBtn.hidden = downloading || doneCount < 2;
+    if (!zipBtn.hidden) {
+      zipBtn.title = t('inspector.zipTitle', { count: doneCount });
+      text(zipBtn, t('inspector.zipAllCount', { count: doneCount }));
+    }
+
+    // Batch complete: keep Save image primary and offer Re-upscale as secondary.
     if (allDone) {
       ctaMode = 'save';
       cta.classList.remove('is-disabled');
       cta.removeAttribute('aria-disabled');
+      cta.removeAttribute('aria-label');
       cta.title = t('inspector.saveTitle', { name: s.queue.find(i => i.id === s.activeId)?.name ?? '' });
       text(ctaLabel, t('inspector.saveImage'));
       ctaHint.hidden = true;
       saveBtn.hidden = true;
-      zipBtn.hidden = doneCount < 2;
-      if (!zipBtn.hidden) {
-        zipBtn.title = t('inspector.zipTitle', { count: doneCount });
-        text(zipBtn, t('inspector.zipAllCount', { count: doneCount }));
-      }
+      reupscaleBtn.hidden = false;
+      reupscaleBtn.disabled = !m || downloading || blocked;
+      reupscaleBtn.title = t('inspector.reUpscaleTitle');
+      text(reupscaleBtn, t('inspector.reUpscale'));
       return;
     }
 
     // Otherwise the dock is the run control.
     ctaMode = 'run';
-    zipBtn.hidden = true;
-    const backend = s.caps?.[s.settings.backend];
-    const blocked = backend && !backend.available;
+    reupscaleBtn.hidden = true;
     const resuming = doneCount > 0 && pending.length > 0;
     const action = resuming ? t('inspector.ctaResume') : t('inspector.ctaStart');
     const buttonText = downloading ? (dl.phase === 'verify' ? t('inspector.ctaVerifyingModel') : t('inspector.ctaDownloadingModel'))
