@@ -21,6 +21,7 @@ import {
 } from './backends/probe.js';
 import { decodeInputImage, encodeOutputImage, formatOutputFilename } from './image-io.js';
 import { resizeImageU8, resolveOutputDimensions } from './resize.js';
+import { EncodeWorkerManager } from './encode-worker.js';
 import { isFollowOutputFormat, normalizeOutputFormat } from '../ui/format.js';
 import { t } from '../i18n/index.js';
 
@@ -173,6 +174,7 @@ export class UpixRuntime {
     this._cpuBackendPromise = null;
     this._webgpuBackendPromise = null;
     this._webnnBackendPromise = null;
+    this.encodeWorker = null;
     this.webnnAutoDisabled = false; // latched when auto-routed WebNN fails; degrades to WebGPU/WASM
     this.cachedCapabilities = null;
     this.modelMetaCache = new Map(); // modelName -> { scale, modelChannels, binLen }
@@ -233,6 +235,7 @@ export class UpixRuntime {
       this.initPromise = (async () => {
         this.wasm = await UpixWasmBridge.create(this.config.wasmUrl);
         this.modelStore = new UpixModelStore(this.wasm);
+        this.encodeWorker = new EncodeWorkerManager(this.wasm);
         this.cachedCapabilities = null;
         return this;
       })().catch((err) => {
@@ -760,7 +763,15 @@ export class UpixRuntime {
       targetW,
       targetH,
       outChannels,
-      { outputFormat: resolvedFormat, quality, jpegSubsampling, pngLevel, webpLossless },
+      {
+        outputFormat: resolvedFormat,
+        quality,
+        jpegSubsampling,
+        pngLevel,
+        webpLossless,
+        signal,
+        encodeWorker: this.encodeWorker,
+      },
       xmp,
     );
 
@@ -894,6 +905,7 @@ export class UpixRuntime {
   }
 
   dispose() {
+    if (this.encodeWorker) this.encodeWorker.dispose();
     if (this.cpuBackend) this.cpuBackend.dispose();
     if (this.webgpuBackend) this.webgpuBackend.dispose();
     if (this.webnnBackend) this.webnnBackend.dispose();

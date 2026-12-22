@@ -402,12 +402,40 @@ export async function encodeOutputImage(
     jpegSubsampling = 420,
     pngLevel = -1,
     webpLossless = false,
+    signal,
+    encodeWorker = null,
   } = {},
   xmp = '',
 ) {
+  if (signal && signal.aborted) {
+    throw new DOMException(t('common.cancelled'), 'AbortError');
+  }
+
   const fmt = (outputFormat || 'png').toLowerCase().replace(/^\./, '');
 
   if (fmt === 'jpg' || fmt === 'jpeg') {
+    if (encodeWorker) {
+      const workerBytes = await encodeWorker.encodeJpeg(
+        pixelsU8,
+        width,
+        height,
+        channels,
+        quality,
+        jpegSubsampling,
+        xmp,
+        signal,
+      );
+      if (workerBytes) {
+        return {
+          blob: new Blob([workerBytes], { type: 'image/jpeg' }),
+          mimeType: 'image/jpeg',
+          ext: 'jpg',
+        };
+      }
+    }
+    if (signal && signal.aborted) {
+      throw new DOMException(t('common.cancelled'), 'AbortError');
+    }
     // `encodeJpeg` returns a transient view into WASM linear memory; wrapping
     // it in a Blob synchronously hands the bytes to blob storage without a
     // retained JS-heap copy.
@@ -463,6 +491,28 @@ export async function encodeOutputImage(
   }
 
   // Default / PNG
+  if (encodeWorker) {
+    const workerBytes = await encodeWorker.encodePng(
+      pixelsU8,
+      width,
+      height,
+      channels,
+      quality,
+      pngLevel,
+      xmp,
+      signal,
+    );
+    if (workerBytes) {
+      return {
+        blob: new Blob([workerBytes], { type: 'image/png' }),
+        mimeType: 'image/png',
+        ext: 'png',
+      };
+    }
+  }
+  if (signal && signal.aborted) {
+    throw new DOMException(t('common.cancelled'), 'AbortError');
+  }
   const bytes = wasmBridge.encodePng(
     pixelsU8,
     width,
