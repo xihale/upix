@@ -27,6 +27,11 @@ auto current_event(const std::string& file) -> std::string {
 auto saved_event(const std::string& path) -> std::string {
     return std::format(R"({{"t":"saved","path":"{}"}})", json_escape(path));
 }
+auto skipped_event(const std::string& path) -> std::string {
+    const std::string name = fs::path(path).filename().string();
+    return std::format(R"({{"t":"skipped","file":"{}","reason":"already_upscaled"}})",
+                       json_escape(name.empty() ? path : name));
+}
 }  // namespace
 
 int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
@@ -85,7 +90,11 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
             LOG_INFO("Engine", "Saved: {}", path);
         }
     };
-    callbacks.on_skipped = {};  // CLI keeps the historical log-only summary
+    callbacks.on_skipped = [machine](const std::string& path) {
+        if (machine) {
+            emit_json_line(skipped_event(path));
+        }
+    };
     // The original batch path passed ONE batch-start clock to every progress
     // report; keep that basis so the stderr ETA drifts exactly as before.
     const auto batch_start = std::chrono::steady_clock::now();

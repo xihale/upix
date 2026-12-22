@@ -289,7 +289,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const ImVec2 modNameSz = calcText(mediumFont, bodyFs, mod.displayShort);
 
     static StaticTextCache hdr1Cache, hdr2Cache, qlCache, clCache, slCache;
-    static StaticTextCache resetCache, ovTCache, bkTCache, outStaticCache;
+    static StaticTextCache resetCache, skipTCache, ovTCache, bkTCache, outStaticCache;
     const ImVec2 hdr1Sz = hdr1Cache.get(mediumFont, smallFs, tr(Key::InspectorSecModel));
     const ImVec2 hdr2Sz = hdr2Cache.get(mediumFont, smallFs, tr(Key::InspectorSecOutput));
     const float hdr1RightH = modHeadRight ? calcText(mediumFont, smallFs, modHeadRight).y : 0.0f;
@@ -350,8 +350,10 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         ? outStaticCache.get(outFont, outFontPx, outLabel)
         : calcText(outFont, outFontPx, outLabel);
 
+    const char* skipTitle = tr(Key::SettingsForce);
     const char* ovTitle = tr(Key::InspectorOverwriteOrig);
     const char* bkTitle = tr(Key::InspectorBackupOrig);
+    const ImVec2 skipTSz = skipTCache.get(sansFont, bodyFs, skipTitle);
     const ImVec2 ovTSz = ovTCache.get(sansFont, bodyFs, ovTitle);
     const ImVec2 bkTSz = snap.overwrite_original ? bkTCache.get(sansFont, bodyFs, bkTitle) : ImVec2{};
 
@@ -480,6 +482,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         return {swRow, ts, sw};
     };
 
+    const SwitchSlots skipSlots = addSwitchRow(skipTSz, true);
     const SwitchSlots ovSlots = addSwitchRow(ovTSz, true);
     const SwitchSlots bkSlots = addSwitchRow(bkTSz, snap.overwrite_original);
 
@@ -523,6 +526,9 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Rect dirIconR = fx.rect(dirIconSlot);
     const flex::Rect dirPathR = fx.rect(dirPathSlot);
     const flex::Rect dirResetR = fx.rect(dirResetSlot);
+    const flex::Rect skipRowR = fx.rect(skipSlots.row);
+    const flex::Rect skipTitleR = fx.rect(skipSlots.tSlot);
+    const flex::Rect skipSwR = fx.rect(skipSlots.swSlot);
     const flex::Rect ovRowR = fx.rect(ovSlots.row);
     const flex::Rect ovTitleR = fx.rect(ovSlots.tSlot);
     const flex::Rect ovSwR = fx.rect(ovSlots.swSlot);
@@ -766,6 +772,13 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         }
         return {toggled || lblClicked, nextVal};
     };
+
+    if (const auto [changed, nextSkip] = drawSwitchRow("##skip_lbl_hit", "##skip_lbl_hov", "##sw_skip_upscaled",
+                                                        skipRowR, skipTitleR, skipSwR, skipTitle, skipTSz.x,
+                                                        !snap.force);
+        changed && nextSkip != !snap.force) {
+        app.setForce(!nextSkip);
+    }
 
     if (const auto [changed, nextOv] = drawSwitchRow("##ov_lbl_hit", "##ov_lbl_hov", "##sw_overwrite",
                                                       ovRowR, ovTitleR, ovSwR, ovTitle, ovTSz.x,

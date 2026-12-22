@@ -415,9 +415,9 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
 
     drawRowHover(dl, fx, s.force.row, "row-force", sc);
     drawTitleSub(dl, sansMed, subFont, fx, s.force.text, tr(Key::SettingsForce), nullptr);
-    bool force = snap.force;
-    if (ctl::toggleSwitch(dl, ImGui::GetID("sw-force"), fx.p0(s.force.control), force)) {
-        app.setForce(force);
+    bool skipUpscaled = !snap.force;
+    if (ctl::toggleSwitch(dl, ImGui::GetID("sw-force"), fx.p0(s.force.control), skipUpscaled)) {
+        app.setForce(!skipUpscaled);
     }
     keepNavFocusInView(fx.rect(s.force.control), sc);
 }
