@@ -106,12 +106,12 @@ public:
 
     virtual auto initialize(DeviceType preferred = DeviceType::GPU_VULKAN)
         -> expected<void, EngineError> = 0;
-    
+
     virtual auto list_devices() -> std::vector<DeviceCapability> = 0;
-    
+
     virtual auto load_model(const std::string& param_path, const std::string& bin_path)
         -> expected<void, EngineError> = 0;
-    
+
     virtual auto process(
         const float* input,
         float* output,
@@ -208,13 +208,13 @@ public:
     }
 
     virtual auto benchmark(int test_tile_size = 256) -> float = 0;
-    
+
     virtual void unload_model() = 0;
-    
+
     virtual DeviceType current_device() const = 0;
     virtual bool is_initialized() const = 0;
     virtual std::string model_name() const = 0;
-    
+
     virtual int get_scale_factor() const { return 2; }
 
     // True when the engine inferred the scale from the param graph itself
