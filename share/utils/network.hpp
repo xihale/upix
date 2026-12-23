@@ -57,6 +57,22 @@ public:
     // merely stalled for a moment).
     void set_recv_timeout(int timeout_ms);
 
+#ifndef _WIN32
+    enum class WaitResult {
+        Readable,  // Socket has data, EOF, or an error condition
+        Wakeup,    // wake_fd became readable (e.g. eventfd cancellation signal)
+        Timeout,   // timeout_ms elapsed with no event
+        Error,     // Socket is closed or poll() failed
+    };
+
+    // Block in poll() until this socket is readable (data, EOF, or error),
+    // `wake_fd` becomes readable (if >= 0), or `timeout_ms` expires (< 0 waits
+    // indefinitely, 0 polls without blocking). Retries EINTR while adjusting
+    // the remaining timeout. Acquires rx_mutex_ only, leaving tx_mutex_ free
+    // for concurrent sends.
+    auto wait_readable(int wake_fd, int timeout_ms) -> WaitResult;
+#endif
+
     // Close connection
     void close();
 

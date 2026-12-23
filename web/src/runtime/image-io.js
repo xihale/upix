@@ -217,6 +217,15 @@ function probeBinaryHeader(bytes, rawFormat) {
 
 let sharedDecodeSurface = null;
 
+export function releaseSharedDecodeSurface() {
+  if (!sharedDecodeSurface) return;
+  try {
+    sharedDecodeSurface.canvas.width = 0;
+    sharedDecodeSurface.canvas.height = 0;
+  } catch { /* ignore */ }
+  sharedDecodeSurface = null;
+}
+
 function getSharedDecodeCtx(width, height) {
   if (sharedDecodeSurface) {
     sharedDecodeSurface.canvas.width = width;

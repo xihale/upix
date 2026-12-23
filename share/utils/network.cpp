@@ -25,9 +25,11 @@
 #include <ifaddrs.h>
 #include <poll.h>
 #endif
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <chrono>
+#include <limits>
 #include <mutex>
 #include <zlib.h>
 
@@ -420,6 +422,68 @@ void TCPSocket::set_recv_timeout(int timeout_ms) {
     setsockopt(static_cast<int>(sock_), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 #endif
 }
+
+#ifndef _WIN32
+auto TCPSocket::wait_readable(int wake_fd, int timeout_ms) -> WaitResult {
+    std::lock_guard<std::recursive_mutex> lock(rx_mutex_);
+    if (sock_ < 0) {
+        return WaitResult::Error;
+    }
+
+    pollfd fds[2]{};
+    fds[0].fd = static_cast<int>(sock_);
+    fds[0].events = POLLIN;
+    nfds_t nfds = 1;
+    if (wake_fd >= 0) {
+        fds[1].fd = wake_fd;
+        fds[1].events = POLLIN;
+        nfds = 2;
+    }
+
+    const bool has_deadline = timeout_ms > 0;
+    const auto deadline = has_deadline
+        ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+        : std::chrono::steady_clock::time_point{};
+    int poll_timeout = timeout_ms < 0 ? -1 : timeout_ms;
+
+    for (;;) {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        const int pr = ::poll(fds, nfds, poll_timeout);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                if (has_deadline) {
+                    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now()).count();
+                    if (remaining <= 0) {
+                        return WaitResult::Timeout;
+                    }
+                    poll_timeout = static_cast<int>(
+                        std::min<int64_t>(remaining, std::numeric_limits<int>::max()));
+                }
+                continue;
+            }
+            return WaitResult::Error;
+        }
+        if (pr == 0) {
+            return WaitResult::Timeout;
+        }
+        if (nfds == 2 && (fds[1].revents & POLLNVAL) != 0) {
+            return WaitResult::Error;
+        }
+        if (nfds == 2 && (fds[1].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
+            return WaitResult::Wakeup;
+        }
+        if ((fds[0].revents & POLLNVAL) != 0) {
+            return WaitResult::Error;
+        }
+        if ((fds[0].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
+            return WaitResult::Readable;
+        }
+        return WaitResult::Error;
+    }
+}
+#endif
 
 void TCPSocket::close() {
     close_fd();

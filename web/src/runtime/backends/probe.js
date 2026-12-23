@@ -51,14 +51,29 @@ export function formatGpuDeviceName(info = {}) {
   return vendor || rawArch || 'WebGPU GPU';
 }
 
-export async function probeWebGpu() {
+export async function probeWebGpu({ eager = true } = {}) {
   if (typeof navigator === 'undefined' || !navigator.gpu) {
     return {
       id: 'webgpu',
       available: false,
+      probed: true,
       label: 'WebGPU',
       deviceName: t('common.unavailable'),
       reason: t('runtime.webgpuUnsupportedProbe'),
+    };
+  }
+  if (!eager) {
+    return {
+      id: 'webgpu',
+      available: true,
+      probed: false,
+      label: 'WebGPU',
+      deviceName: 'WebGPU',
+      features: {
+        fp16: false,
+        maxBufferSize: 0,
+        maxStorageBufferBindingSize: 0,
+      },
     };
   }
   try {
@@ -67,6 +82,7 @@ export async function probeWebGpu() {
       return {
         id: 'webgpu',
         available: false,
+        probed: true,
         label: 'WebGPU',
         deviceName: t('runtime.noGpuAdapter'),
         reason: t('runtime.noGpuAdapterReason'),
@@ -79,6 +95,7 @@ export async function probeWebGpu() {
     return {
       id: 'webgpu',
       available: true,
+      probed: true,
       label: 'WebGPU',
       deviceName,
       features: {
@@ -91,6 +108,7 @@ export async function probeWebGpu() {
     return {
       id: 'webgpu',
       available: false,
+      probed: true,
       label: 'WebGPU',
       deviceName: t('runtime.initFailed'),
       reason: err instanceof Error ? err.message : String(err),
