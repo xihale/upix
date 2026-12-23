@@ -147,7 +147,7 @@ jobs:
     # run engine paths on CPU there; GPU-only test sections skip themselves
     # when current_device() reports CPU.
     env:
-      UPIX_FORCE_CPU: ${{ runner.os == 'macOS' && '1' || '' }}
+      UPIX_FORCE_CPU: ${{ startsWith(matrix.os, 'macos') && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
