@@ -319,12 +319,19 @@ export function mountInspector({ host, store, actions }) {
     reupscaleBtn.title = t('inspector.reUpscaleTitle');
   });
 
+  let lastBadgeKey = null;
   store.subscribe(['models', 'settings', 'downloads', 'modelsLoading', 'locale'], s => {
     const m = modelOf(s);
     const dl = m && s.downloads[m.name];
     text(modelName, m ? (m.shortName || m.name) : s.modelsLoading ? t('common.loading') : t('inspector.selectModel'));
     modelName.title = m?.name ?? '';
-    modelTags.replaceChildren(...(m ? [scaleBadge(m.scale), ...sceneBadges(m.scene), ...(m.recommended ? [recBadge()] : [])] : []));
+    const badgeKey = m
+      ? `${s.locale}|${m.name}|${m.scale}|${Array.isArray(m.scene) ? m.scene.join(',') : (m.scene ?? '')}|${m.recommended ? 1 : 0}`
+      : '';
+    if (badgeKey !== lastBadgeKey) {
+      lastBadgeKey = badgeKey;
+      modelTags.replaceChildren(...(m ? [scaleBadge(m.scale), ...sceneBadges(m.scene), ...(m.recommended ? [recBadge()] : [])] : []));
+    }
     modelBar.el.hidden = !(dl && !dl.error);
     if (!m) {
       text(modelState, '');
@@ -440,10 +447,23 @@ export function mountInspector({ host, store, actions }) {
     skipUpscaled.set(!s.force);
   });
 
-  store.subscribe(['queue', 'models', 'settings', 'caps', 'running', 'downloads', 'activeId', 'locale'], s => {
+  let lastCtaDlKey = null;
+  store.subscribe(['queue', 'models', 'settings', 'caps', 'running', 'downloads', 'activeId', 'locale'], (s, prev) => {
     const m = modelOf(s);
     const dl = m && s.downloads[m.name];
     const downloading = !!dl && !dl.error;
+    const ctaDlKey = downloading ? `1:${dl.phase ?? ''}` : '0';
+    const onlyDownloadsChanged = s !== prev
+      && s.downloads !== prev.downloads
+      && s.queue === prev.queue
+      && s.models === prev.models
+      && s.settings === prev.settings
+      && s.caps === prev.caps
+      && s.running === prev.running
+      && s.activeId === prev.activeId
+      && s.locale === prev.locale;
+    if (onlyDownloadsChanged && ctaDlKey === lastCtaDlKey) return;
+    lastCtaDlKey = ctaDlKey;
     const doneCount = s.queue.filter(i => i.status === 'done').length;
     const pending = s.queue.filter(i => i.status !== 'done' && i.status !== 'probing');
     const allDone = s.queue.length > 0 && pending.length === 0;
