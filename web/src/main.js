@@ -93,6 +93,9 @@ async function boot() {
   // A file dropped outside a drop target must never navigate away from the app.
   for (const type of ['dragover', 'drop']) window.addEventListener(type, e => e.preventDefault());
 
+  document.addEventListener('visibilitychange', () => {
+    actions.handleVisibilityChange(document.hidden);
+  });
   window.addEventListener('pagehide', () => actions.dispose());
   actions.init();
 }

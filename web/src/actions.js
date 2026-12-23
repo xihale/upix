@@ -129,10 +129,10 @@ export function createActions({ runtime, store, toast }) {
     bootRetrying: false,
   });
 
-  async function refreshCaps({ silent = false, refresh = false } = {}) {
+  async function refreshCaps({ silent = false, refresh = false, probeGpu = false } = {}) {
     if (!silent) store.set({ capsLoading: true });
     try {
-      const caps = await runtime.getCapabilities({ refresh });
+      const caps = await runtime.getCapabilities({ refresh, probeGpu });
       store.set(s => ({
         caps,
         capsLoading: false,
@@ -615,6 +615,10 @@ export function createActions({ runtime, store, toast }) {
     setBench({ running: false });
   }
 
+  function handleVisibilityChange(hidden) {
+    runtime.handleVisibilityChange(hidden);
+  }
+
   function dispose() {
     runAbort?.abort();
     downloadAborts.forEach(c => c.abort());
@@ -626,6 +630,6 @@ export function createActions({ runtime, store, toast }) {
     init, retryInit, refreshCaps, refreshModels, setSettings, addFiles, removeItem, clearQueue, selectItem, setItemForce,
     startProcessing, retryItem, retryOnWasm, cancelRun, downloadModel, cancelDownload, dismissDownloadError, deleteModel, clearCache,
     importModels, selectModel, setMirror, downloadItem, downloadZip, loadSample, probeWebNn, probeAllWebNn,
-    runBenchmark, dispose,
+    runBenchmark, handleVisibilityChange, dispose,
   };
 }

@@ -251,11 +251,26 @@ function destroyCompiledWebNn(compiled) {
   compiled.outTensor = null;
 }
 
+export const DEFAULT_WEBNN_GRAPH_CACHE_LIMIT = 8;
+
 export class WebNnBackend {
-  constructor() {
+  constructor({ maxGraphCacheEntries = DEFAULT_WEBNN_GRAPH_CACHE_LIMIT } = {}) {
     this.contexts = new Map(); // `${deviceType}:${powerPreference}` -> MLContext
     this.graphCache = new Map(); // `${modelName}:${ctxKey}:${feedW}x${feedH}x${c}` -> { graph, inTensor, outTensor, ... }
+    this.maxGraphCacheEntries = Math.max(1, Math.floor(Number(maxGraphCacheEntries) || DEFAULT_WEBNN_GRAPH_CACHE_LIMIT));
     this.parsedCache = null; // { name, meta, weights: Float32Array }
+  }
+
+  evictGraphCacheIfNeeded(protectKey = null) {
+    const maxEntries = this.maxGraphCacheEntries;
+    if (!(maxEntries > 0) || this.graphCache.size <= maxEntries) return;
+    for (const [key, compiled] of this.graphCache) {
+      if (this.graphCache.size <= maxEntries) break;
+      if (key === protectKey) continue;
+      if (compiled && compiled.inFlightCount > 0) continue;
+      this.graphCache.delete(key);
+      destroyCompiledWebNn(compiled);
+    }
   }
 
   static async probeDevice(deviceType = 'gpu', powerPreference = 'default') {
@@ -312,7 +327,11 @@ export class WebNnBackend {
   async compileGraphForShape(context, ctxKey, parsedModel, feedW, feedH, channels) {
     const cacheKey = `${parsedModel.name}:${ctxKey}:${feedW}x${feedH}x${channels}`;
     if (this.graphCache.has(cacheKey)) {
-      return this.graphCache.get(cacheKey);
+      const hit = this.graphCache.get(cacheKey);
+      // Refresh LRU order on cache hit.
+      this.graphCache.delete(cacheKey);
+      this.graphCache.set(cacheKey, hit);
+      return hit;
     }
 
     const { meta, weights } = parsedModel;
@@ -802,8 +821,10 @@ export class WebNnBackend {
       inHwcBuf: useHwcIo ? new Float32Array(channels * feedH * feedW) : null,
       outHwcBuffers: [null, null],
       bufToggle: 0,
+      inFlightCount: 0,
     };
     this.graphCache.set(cacheKey, compiled);
+    this.evictGraphCacheIfNeeded(cacheKey);
     return compiled;
   }
 
@@ -814,10 +835,18 @@ export class WebNnBackend {
     const slots = compiled.slots;
     if (slots && slots.length > 0) {
       const slot = slots[((slotIndex % slots.length) + slots.length) % slots.length];
-      context.writeTensor(slot.inTensor, inputData);
-      context.dispatch(compiled.graph, { input: slot.inTensor }, { output: slot.outTensor });
-      const outBuffer = await context.readTensor(slot.outTensor);
-      return new Float32Array(outBuffer);
+      compiled.inFlightCount = (compiled.inFlightCount || 0) + 1;
+      try {
+        context.writeTensor(slot.inTensor, inputData);
+        context.dispatch(compiled.graph, { input: slot.inTensor }, { output: slot.outTensor });
+        const outBuffer = await context.readTensor(slot.outTensor);
+        return new Float32Array(outBuffer);
+      } finally {
+        compiled.inFlightCount = Math.max(0, (compiled.inFlightCount || 1) - 1);
+        if (compiled.inFlightCount === 0 && this.graphCache.size > this.maxGraphCacheEntries) {
+          this.evictGraphCacheIfNeeded();
+        }
+      }
     }
 
     throw new Error(t('runtime.webnnDispatchUnsupported'));
