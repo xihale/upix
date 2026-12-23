@@ -1,12 +1,40 @@
 name: CI host
 
-# Manual only. Build and test are separate jobs; the test job has no compiler.
+# Runs on push/PR to main (host/CLI/desktop paths) and workflow_dispatch. Build and test are separate jobs; the test job has no compiler.
 on:
+  push:
+    branches: [main]
+    paths:
+      - "share/**"
+      - "cli/**"
+      - "desktop/**"
+      - "tools/**"
+      - "packages/**"
+      - "tests/**"
+      - "xmake/**"
+      - "xmake.lua"
+      - ".github/actions/setup-xmake/**"
+      - ".github/actions/spirv-pack/**"
+      - ".github/workflows/ci-host.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "share/**"
+      - "cli/**"
+      - "desktop/**"
+      - "tools/**"
+      - "packages/**"
+      - "tests/**"
+      - "xmake/**"
+      - "xmake.lua"
+      - ".github/actions/setup-xmake/**"
+      - ".github/actions/spirv-pack/**"
+      - ".github/workflows/ci-host.yml"
   workflow_dispatch:
 
 concurrency:
   group: ci-host-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

@@ -1,12 +1,54 @@
 name: CI android-apk
 
-# Manual only. Cross-compile android-arm64-v8a debug APK; inspect separately.
+# Runs on push/PR to main (Android native/Gradle/resource paths) and workflow_dispatch. Cross-compile android-arm64-v8a debug APK; inspect separately.
 on:
+  push:
+    branches: [main]
+    paths:
+      - "share/**"
+      - "packages/**"
+      - "xmake/**"
+      - "xmake.lua"
+      - "apps/xmake.lua"
+      - "apps/app/src/main/cpp/**"
+      - "apps/app/src/main/res/**"
+      - "apps/app/src/main/AndroidManifest.xml"
+      - "apps/app/build.gradle.kts"
+      - "apps/app/proguard-rules.pro"
+      - "apps/gradle/**"
+      - "apps/settings.gradle.kts"
+      - "apps/gradle.properties"
+      - "apps/build.gradle.kts"
+      - ".github/actions/setup-xmake/**"
+      - ".github/actions/setup-android/**"
+      - ".github/actions/spirv-pack/**"
+      - ".github/workflows/ci-android-apk.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "share/**"
+      - "packages/**"
+      - "xmake/**"
+      - "xmake.lua"
+      - "apps/xmake.lua"
+      - "apps/app/src/main/cpp/**"
+      - "apps/app/src/main/res/**"
+      - "apps/app/src/main/AndroidManifest.xml"
+      - "apps/app/build.gradle.kts"
+      - "apps/app/proguard-rules.pro"
+      - "apps/gradle/**"
+      - "apps/settings.gradle.kts"
+      - "apps/gradle.properties"
+      - "apps/build.gradle.kts"
+      - ".github/actions/setup-xmake/**"
+      - ".github/actions/setup-android/**"
+      - ".github/actions/spirv-pack/**"
+      - ".github/workflows/ci-android-apk.yml"
   workflow_dispatch:
 
 concurrency:
   group: ci-android-apk-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
