@@ -122,3 +122,20 @@ target("test_local_socket")
     elseif is_plat("windows", "mingw") then
         add_syslinks("ws2_32", "iphlpapi")
     end
+
+target("test_tcp_socket_wait")
+    set_kind("binary")
+    set_default(false)
+    add_tests("default", {rundir = "$(projectdir)"})
+    add_includedirs(".", {public = true})
+    add_files(
+        "tests/test_tcp_socket_wait.cpp",
+        "utils/stream_socket.cpp",
+        "utils/network.cpp"
+    )
+    add_packages("libpng")
+    if is_plat("linux", "bsd") then
+        add_syslinks("pthread")
+    elseif is_plat("windows", "mingw") then
+        add_syslinks("ws2_32", "iphlpapi")
+    end

@@ -105,15 +105,6 @@ auto recv_encrypted_frame(
     upix::EncryptedSession& session
 ) -> upix::expected<DecryptedFrame, std::string>;
 
-// Polled variant of recv_encrypted_frame for the distributed receive loop:
-// waits at most poll_ms for the first byte of a frame (returning std::nullopt
-// on poll timeout), then finishes the frame under IO_TIMEOUT_MS.
-auto recv_encrypted_frame_poll(
-    upix::TCPSocket& socket,
-    upix::EncryptedSession& session,
-    int poll_ms
-) -> upix::expected<std::optional<DecryptedFrame>, std::string>;
-
 struct PairedLink {
     upix::TCPSocket socket;
     upix::EncryptedSession session;

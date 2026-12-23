@@ -137,9 +137,9 @@ object NCNNEngine {
      * 阻塞等待当前任务结果，期间把 PC 的进度帧转发给 [progressListener]
      * （可空）。返回编码后的输出字节；null=失败（nativeGetLastError，
      * "Distributed task failed:" 前缀表示 PC 侧任务错误、会话仍可用）。
-     * 内部以 ~200ms 轮询接收：[nativeCancelDistributedTask] 置位后，接收线程
-     * 自己向 PC 发 MSG_TASK_CANCEL，并在 PC 回出终止响应（"canceled"）后尽快
-     * 返回 "Distributed task canceled..." 错误。
+     * 内部通过 poll + eventfd 阻塞等待：[nativeCancelDistributedTask] 置位并
+     * 触发 eventfd 后，接收线程会立即唤醒并向 PC 发 MSG_TASK_CANCEL，在 PC
+     * 回出终止响应（"canceled"）或耗尽排空超时后返回 "Distributed task canceled..." 错误。
      */
     external fun nativeReceiveDistributedResult(
         handle: Long,
@@ -147,9 +147,9 @@ object NCNNEngine {
     ): ByteArray?
 
     /**
-     * 请求取消该会话上在途的远程任务（线程安全、非阻塞）：仅置取消标志，
-     * 由阻塞中的 [nativeReceiveDistributedResult] 在一个轮询周期内发出
-     * MSG_TASK_CANCEL 并尽快以"已取消"返回。无在途任务时为空操作。
+     * 请求取消该会话上在途的远程任务（线程安全、非阻塞）：置取消标志并向
+     * 会话的 eventfd 写入唤醒信号，使阻塞中的 [nativeReceiveDistributedResult]
+     * 立即唤醒发出 MSG_TASK_CANCEL 并尽快以"已取消"返回。无在途任务时为空操作。
      */
     external fun nativeCancelDistributedTask(handle: Long): Boolean
 
