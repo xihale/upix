@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,12 @@ extern upix::ServeDaemon* g_daemon;
 // ── Signal handlers ─────────────────────────────────────────────────────────
 void signal_handler(int);
 void daemon_signal_handler(int);
+
+// Install SIGINT/SIGTERM handlers bridged to a process-wide std::stop_source
+// (via an async-signal-safe self-pipe relay on POSIX or SetConsoleCtrlHandler
+// on Windows) and return its stop_token for zero-polling cancellation waits.
+void install_cli_signal_handlers();
+auto cli_cancel_stop_token() -> std::stop_token;
 
 // ── Defaults ────────────────────────────────────────────────────────────────
 // The one models-dir policy lives in share (core/model_manager.hpp) — the

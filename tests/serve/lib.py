@@ -2,11 +2,13 @@
 process management (pidfile is ground truth — the daemonized process re-execs
 with argv[0] "upix" so pgrep can't see it), and check collection."""
 
+import ctypes
 import os
 import signal
 import socket
 import struct
 import subprocess
+import sys
 import time
 import zlib
 
@@ -192,10 +194,24 @@ class Daemon:
             return False
         # kill(0) also passes for zombies and recycled pids — mirror the
         # CLI's pid_is_upix_daemon: require our binary's exe.
-        try:
-            exe = os.readlink(f"/proc/{pid}/exe")
-        except OSError:
-            return False
+        if sys.platform == "darwin":
+            # No procfs on macOS: proc_pidpath is what the CLI itself uses
+            # (daemon_control.cpp); zombies fail here too.
+            try:
+                lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                buf = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+                if lib.proc_pidpath(ctypes.c_int(pid), buf, len(buf)) <= 0:
+                    return False
+                exe = buf.value.decode("utf-8", "replace")
+            except (OSError, AttributeError):
+                return False
+        elif sys.platform.startswith("linux"):
+            try:
+                exe = os.readlink(f"/proc/{pid}/exe")
+            except OSError:
+                return False
+        else:
+            return True  # no executable probe on this platform: keep kill(0) semantics
         return "upix" in exe
 
     def kill9(self):

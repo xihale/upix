@@ -7,14 +7,15 @@ how the thresholds were chosen.
 
 Nothing here may depend on a random API whose stream is not guaranteed stable
 across library versions: the input is built from an explicit LCG plus fixed
-integer patterns, so `input.sha256` in golden/meta.json only changes when
-someone edits this file on purpose.
+integer patterns, so `input.sha256` (the decoded-pixel hash) in
+golden/meta.json only changes when someone edits this file on purpose.
 """
 
 import hashlib
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 INPUT_SIZE = 64
 INPUT_SEED = 20261014
@@ -83,4 +84,9 @@ def make_input(size: int = INPUT_SIZE) -> np.ndarray:
 
 
 def input_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    # Hash the decoded pixels, not the encoded PNG bytes: Pillow's
+    # libpng/zlib build — and therefore the compressed byte stream — differs
+    # between Linux and macOS for identical pixels, which would fail the
+    # golden-input match on macOS runners while every output still matches.
+    pixels = np.asarray(Image.open(path).convert("RGB"))
+    return hashlib.sha256(np.ascontiguousarray(pixels).tobytes()).hexdigest()
