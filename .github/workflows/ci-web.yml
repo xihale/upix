@@ -1,0 +1,98 @@
+name: CI web
+
+# Staged Web & Zig WASM checks: fast runtime-isolated checks first, then full
+# WASM + Vite bundle verification.
+on:
+  pull_request:
+    paths:
+      - "web/**"
+      - "wasm/**"
+      - ".github/workflows/ci-web.yml"
+      - ".github/actions/setup-zig/**"
+  push:
+    branches:
+      - main
+    paths:
+      - "web/**"
+      - "wasm/**"
+      - ".github/workflows/ci-web.yml"
+      - ".github/actions/setup-zig/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-web-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  web-checks:
+    name: web checks (lint + test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4 (v4.4.0)
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Lint web sources
+        working-directory: web
+        run: npm run lint
+
+      - name: Run web unit tests
+        working-directory: web
+        run: npm test
+
+  wasm-tests:
+    name: wasm tests (zig)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
+
+      - uses: ./.github/actions/setup-zig
+
+      - name: Run Zig unit and parity tests
+        working-directory: wasm
+        run: zig build test
+
+  web-bundle:
+    name: web bundle (wasm + vite + check)
+    needs: [web-checks, wasm-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4 (v4.4.0)
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - uses: ./.github/actions/setup-zig
+
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Build WASM binaries
+        working-directory: web
+        run: npm run build:wasm
+
+      - name: Build static web bundle
+        working-directory: web
+        run: npm run build
+
+      - name: Check bundle budgets and split chunks
+        working-directory: web
+        run: npm run check:bundle

@@ -85,28 +85,22 @@ jobs:
           cache: "npm"
           cache-dependency-path: web/package-lock.json
 
-      - name: Install Zig 0.17.0
-        env:
-          ZIG_VERSION: "0.17.0"
-          ZIG_SHA256: "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
-        run: |
-          set -euo pipefail
-          ZIG_TARBALL="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}" -o "/tmp/${ZIG_TARBALL}"
-          echo "${ZIG_SHA256}  /tmp/${ZIG_TARBALL}" | sha256sum -c -
-          mkdir -p /tmp/zig-install
-          tar -xf "/tmp/${ZIG_TARBALL}" -C /tmp/zig-install --strip-components=1
-          rm -f "/tmp/${ZIG_TARBALL}"
-          echo "/tmp/zig-install" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/setup-zig
 
-      - name: Install dependencies, lint, and build
+      - name: Run Zig unit and parity tests
+        working-directory: wasm
+        run: zig build test
+
+      - name: Install dependencies, test, lint, build, and check bundle
         working-directory: web
         run: |
           set -euo pipefail
           npm ci
           npm run lint
+          npm test
           npm run build:wasm
           npm run build
+          npm run check:bundle
 
       - name: Package release archive
         env:
