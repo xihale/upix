@@ -545,7 +545,7 @@ ncnn::VkImageMemory* BudgetedVkBlobAllocator::fastMalloc(int w, int h, int c, si
 
     const size_t size = memoryRequirements.size;
     const size_t alignment =
-        std::max(memoryRequirements.alignment, bind_memory_offset_alignment_);
+        std::max<VkDeviceSize>(memoryRequirements.alignment, bind_memory_offset_alignment_);
     const size_t aligned_size = ncnn::alignSize(size, static_cast<int>(alignment));
 
     // Bind into spare space of existing image memory blocks.
@@ -774,6 +774,16 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
 
     auto NCNNEngineImpl::initialize(DeviceType preferred)
         -> expected<void, EngineError> {
+
+        // CI/headless escape hatch: UPIX_FORCE_CPU=1 skips Vulkan probing
+        // entirely (macOS hosted runners segfault inside MoltenVK's
+        // create_gpu_instance during host tests). Report CPU so GPU-only
+        // test sections skip themselves.
+        if (const char* force_cpu = std::getenv("UPIX_FORCE_CPU");
+            force_cpu != nullptr && force_cpu[0] != '\0' &&
+            !(force_cpu[0] == '0' && force_cpu[1] == '\0')) {
+            preferred = DeviceType::CPU;
+        }
 
         if (preferred == DeviceType::GPU_VULKAN) {
             if (try_init_vulkan()) {

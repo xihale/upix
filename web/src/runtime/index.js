@@ -19,13 +19,20 @@ import {
   probeWebNnDevice,
   systemThreadMax,
 } from './backends/probe.js';
-import { decodeInputImage, encodeOutputImage, formatOutputFilename } from './image-io.js';
+import {
+  decodeInputImage,
+  encodeOutputImage,
+  formatOutputFilename,
+  releaseSharedDecodeSurface,
+} from './image-io.js';
 import { resizeImageU8, resolveOutputDimensions } from './resize.js';
 import { EncodeWorkerManager } from './encode-worker.js';
 import { isFollowOutputFormat, normalizeOutputFormat } from '../ui/format.js';
 import { t } from '../i18n/index.js';
 
 export const SYNTH_BENCHMARK_MODEL_NAME = 'upix-bench-srvgg-x2';
+export const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
+export const DEFAULT_HIDDEN_TIMEOUT_MS = 15_000;
 
 const TILE_SHRINK_LADDER = [512, 384, 256, 192, 128, 96, 64];
 
@@ -178,6 +185,63 @@ class UpixRuntime {
     this.webnnAutoDisabled = false; // latched when auto-routed WebNN fails; degrades to WebGPU/WASM
     this.cachedCapabilities = null;
     this.modelMetaCache = new Map(); // modelName -> { scale, modelChannels, binLen }
+    this.idleTimeoutMs = config.idleTimeoutMs === undefined ? DEFAULT_IDLE_TIMEOUT_MS : config.idleTimeoutMs;
+    this.hiddenTimeoutMs = config.hiddenTimeoutMs === undefined ? DEFAULT_HIDDEN_TIMEOUT_MS : config.hiddenTimeoutMs;
+    this._activeJobs = 0;
+    this._idleTimer = null;
+    this._documentHidden = false;
+  }
+
+  _clearIdleTimer() {
+    if (this._idleTimer !== null) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+  }
+
+  _scheduleIdleReap(delayMs) {
+    this._clearIdleTimer();
+    if (this._activeJobs > 0) return;
+    if (!Number.isFinite(delayMs) || delayMs < 0) return;
+    this._idleTimer = setTimeout(() => {
+      this._idleTimer = null;
+      this.releaseIdleResources();
+    }, delayMs);
+    if (this._idleTimer && typeof this._idleTimer.unref === 'function') {
+      this._idleTimer.unref();
+    }
+  }
+
+  _beginActivity() {
+    this._activeJobs += 1;
+    this._clearIdleTimer();
+  }
+
+  _endActivity() {
+    this._activeJobs = Math.max(0, this._activeJobs - 1);
+    if (this._activeJobs === 0) {
+      this._scheduleIdleReap(this._documentHidden ? this.hiddenTimeoutMs : this.idleTimeoutMs);
+    }
+  }
+
+  async _runTracked(fn) {
+    this._beginActivity();
+    try {
+      return await fn();
+    } finally {
+      this._endActivity();
+    }
+  }
+
+  handleVisibilityChange(hidden = typeof document !== 'undefined' ? document.hidden : false) {
+    this._documentHidden = Boolean(hidden);
+    if (this._documentHidden) {
+      if (this._activeJobs === 0) {
+        this._scheduleIdleReap(this.hiddenTimeoutMs);
+      }
+    } else {
+      this._clearIdleTimer();
+    }
   }
 
   async getWebGpuBackend() {
@@ -270,8 +334,12 @@ class UpixRuntime {
     }
   }
 
-  async getCapabilities({ refresh = false } = {}) {
+  async getCapabilities({ refresh = false, probeGpu = false } = {}) {
     if (this.cachedCapabilities && !refresh) {
+      if (probeGpu && this.cachedCapabilities.webgpu?.probed === false) {
+        const webgpu = await probeWebGpu({ eager: true });
+        this.cachedCapabilities = { ...this.cachedCapabilities, webgpu };
+      }
       return this.cachedCapabilities;
     }
 
@@ -285,7 +353,7 @@ class UpixRuntime {
     }
 
     const [webgpu, webnn] = await Promise.all([
-      probeWebGpu(),
+      probeWebGpu({ eager: probeGpu }),
       probeWebNn(),
     ]);
 
@@ -351,8 +419,10 @@ class UpixRuntime {
   }
 
   async probeImage(fileOrBlob) {
-    await this.init();
-    return decodeInputImage(fileOrBlob, this.wasm, { metadataOnly: true });
+    return this._runTracked(async () => {
+      await this.init();
+      return decodeInputImage(fileOrBlob, this.wasm, { metadataOnly: true });
+    });
   }
 
   async resolveModelPayload(modelName) {
@@ -379,12 +449,16 @@ class UpixRuntime {
     if (req === 'webgpu' || req === 'wasm' || req === 'webnn') {
       return req;
     }
-    const caps = await this.getCapabilities();
+    const caps = await this.getCapabilities({ probeGpu: true });
     if (caps.webgpu.available) return 'webgpu';
     return 'wasm';
   }
 
   async processImage(fileOrBlob, options = {}) {
+    return this._runTracked(() => this._processImageImpl(fileOrBlob, options));
+  }
+
+  async _processImageImpl(fileOrBlob, options = {}) {
     await this.init();
     const tStart = performance.now();
 
@@ -446,7 +520,7 @@ class UpixRuntime {
 
     const reqBackend = (backend || 'auto').toLowerCase();
     const explicitBackend = reqBackend === 'webgpu' || reqBackend === 'webnn' || reqBackend === 'wasm';
-    const caps = await this.getCapabilities();
+    const caps = await this.getCapabilities({ probeGpu: reqBackend !== 'wasm' });
     let backendUsed;
     if (explicitBackend) {
       // Explicit `backend: 'webgpu' | 'webnn' | 'wasm'` (e.g. bench-webnn.mjs): never rerouted.
@@ -814,7 +888,11 @@ class UpixRuntime {
     };
   }
 
-  async benchmark({
+  async benchmark(options = {}) {
+    return this._runTracked(() => this._benchmarkImpl(options));
+  }
+
+  async _benchmarkImpl({
     backend = 'webgpu',
     modelName = '',
     tileSize = 128,
@@ -904,11 +982,24 @@ class UpixRuntime {
     return createZipBlob(entries);
   }
 
-  dispose() {
+  releaseIdleResources() {
+    if (this._activeJobs > 0) return false;
+    this._clearIdleTimer();
     if (this.encodeWorker) this.encodeWorker.dispose();
     if (this.cpuBackend) this.cpuBackend.dispose();
     if (this.webgpuBackend) this.webgpuBackend.dispose();
     if (this.webnnBackend) this.webnnBackend.dispose();
+    releaseSharedDecodeSurface();
+    return true;
+  }
+
+  dispose() {
+    this._clearIdleTimer();
+    if (this.encodeWorker) this.encodeWorker.dispose();
+    if (this.cpuBackend) this.cpuBackend.dispose();
+    if (this.webgpuBackend) this.webgpuBackend.dispose();
+    if (this.webnnBackend) this.webnnBackend.dispose();
+    releaseSharedDecodeSurface();
   }
 }
 

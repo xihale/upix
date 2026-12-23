@@ -169,8 +169,14 @@ def run(daemon, corpus, work_dir, checks: Checks, model_b=MODEL_A):
 
     def inline():
         for i in range(2):
+            # Pin the model and models dir: without --model the inline CLI
+            # picks "first available" in models_dir, which is not MODEL_A
+            # when several models are installed (CI downloads 7, including
+            # scale-1 Archivist-Medium-Compact-x1 → wrong output size).
             r = subprocess_run(daemon, ["--no-daemon", str(inp),
                                         os.path.join(out, f"c4_{i}.png"),
+                                        "--model", daemon.model,
+                                        "--models", daemon.models_dir,
                                         "--tile-size", str(C4_TILE)])
             if r.returncode != 0:
                 ierrs.append(f"#{i} rc={r.returncode}")
@@ -210,6 +216,8 @@ def run(daemon, corpus, work_dir, checks: Checks, model_b=MODEL_A):
         checks.check("C4 serial daemon rc ok", r["ok"] == 1, str(r))
         r2 = subprocess_run(daemon, ["--no-daemon", str(inp),
                                      os.path.join(out, "c4_serial.png"),
+                                     "--model", daemon.model,
+                                     "--models", daemon.models_dir,
                                      "--tile-size", str(C4_TILE)])
         checks.check("C4 serial inline rc=0", r2.returncode == 0,
                      f"rc={r2.returncode}")

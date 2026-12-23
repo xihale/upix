@@ -1,3 +1,4 @@
+#include "app/event_wait_policy.hpp"
 #include "app/internal.hpp"
 #include "app_state.hpp"
 #include "core/gpu_deep_idle.hpp"
@@ -496,6 +497,7 @@ int main(int argc, char** argv) {
 
     bool done = false;
     bool shotOk = true;
+    bool wasMinimized = false;
     int redrawFrames = 4;
     int renderedCount = 0;
     const int benchWarmup = 10;
@@ -533,17 +535,25 @@ int main(int argc, char** argv) {
         if (!offscreen) {
             SDL_Event event;
             bool gotEvent = false;
-            if (redrawFrames > 0 || !shotPath.empty()) {
+            const bool minimizedBeforeWait =
+                window && ((SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0);
+            double toastRemainingSec = 0.0;
+            if (!minimizedBeforeWait && ui.noticeToastTimerActive) {
+                const double elapsed = ui.noticeToastElapsedSec +
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - ui.noticeToastLastTick).count();
+                toastRemainingSec = std::max(0.0, kNoticeAutoDismissSec - elapsed);
+            }
+            const auto waitDecision = upix::app::decideEventWait({
+                .redrawFrames = redrawFrames,
+                .hasShotPath = !shotPath.empty(),
+                .minimized = minimizedBeforeWait,
+                .noticeToastTimerActive = ui.noticeToastTimerActive,
+                .noticeToastRemainingSec = toastRemainingSec,
+            });
+            if (waitDecision.mode == upix::app::EventWaitMode::Poll) {
                 gotEvent = SDL_PollEvent(&event);
             } else {
-                Sint32 waitMs = 1000;
-                if (ui.noticeToastTimerActive) {
-                    const double elapsed = ui.noticeToastElapsedSec +
-                        std::chrono::duration<double>(std::chrono::steady_clock::now() - ui.noticeToastLastTick).count();
-                    const double remSec = std::max(0.0, kNoticeAutoDismissSec - elapsed);
-                    waitMs = std::clamp(static_cast<Sint32>(std::ceil(remSec * 1000.0)), 16, 100);
-                }
-                gotEvent = SDL_WaitEventTimeout(&event, waitMs);
+                gotEvent = SDL_WaitEventTimeout(&event, waitDecision.timeoutMs);
             }
 
             std::vector<std::string> droppedPaths;
@@ -676,8 +686,9 @@ int main(int argc, char** argv) {
 
             if (done) break;
 
-            if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
-                SDL_Delay(16);
+            const bool isMinimized =
+                window && ((SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0);
+            if (upix::app::updateMinimizedState(isMinimized, wasMinimized, redrawFrames)) {
                 continue;
             }
 
