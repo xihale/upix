@@ -51,13 +51,13 @@ xmake spirv                   # 若 share/core/spirv_pack.bin 缺失则生成（
 
 ```bash
 cd web
-npm install                   # 首次安装开发依赖（Vite / ESLint）
+npm install                   # 首次安装开发依赖（Vite / ESLint）；CI 中使用 npm ci
+npm run lint                  # ESLint 检查
+npm test                      # Node 单元测试（web/tests/*.test.mjs）
 npm run build:wasm            # 编译 wasm/ 输出 upix_wasm.wasm 与 upix_wasm_scalar.wasm 到 web/public/wasm/
 npm run dev                   # 启动 Vite 开发服务器（带 COOP/COEP 头以启用 SharedArrayBuffer）
-npm run lint                  # ESLint 检查
-npm test                      # Node 单元测试（tests/*.test.mjs）
 npm run build                 # 构建静态发布包到 web/dist/
-npm run check:bundle          # 校验主入口 gzip 体积上限与异步分包约束（需先执行 npm run build）
+npm run check:bundle          # 校验主入口 gzip 体积上限、异步分包与禁用依赖标记（需先执行 npm run build）
 ```
 
 ## 4. 提交前检查与测试
@@ -86,10 +86,10 @@ zig fmt --check wasm/
 # Android JVM 单元测试（不触发 NDK 编译）
 cd apps && ./gradlew testDebugUnitTest -x xmakeNative --no-daemon
 
-# Web 静态检查、单元测试与产物分包校验
+# Web 静态检查、单元测试、WASM + Vite 构建与产物分包校验
 npm --prefix web run lint
 npm --prefix web test
-npm --prefix web run build && npm --prefix web run check:bundle
+npm --prefix web run build:wasm && npm --prefix web run build && npm --prefix web run check:bundle
 
 # 常驻热引擎 E2E、高压测试与模型效果回归（需先下载对应测试模型）
 python3 tests/serve/run.py

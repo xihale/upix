@@ -28,8 +28,10 @@ Before committing or opening a pull request, run the checks corresponding to eve
 | Native C++ (Core / CLI / Desktop) | `share/`, `cli/`, `desktop/`, `xmake.lua` | `xmake tests` (or `xmake tests -m debug`) |
 | Desktop UI Contracts | `desktop/` | `bash desktop/tests/lint_ui.sh` |
 | Android JVM Unit Tests | `apps/` | `cd apps && ./gradlew testDebugUnitTest -x xmakeNative --no-daemon` |
-| Web (ESLint, Unit Tests, Bundle Budget) | `web/` | `npm --prefix web run lint`<br>`npm --prefix web test`<br>`npm --prefix web run build && npm --prefix web run check:bundle` |
+| Web (ESLint, Unit Tests, WASM + Vite Build, Bundle Budget) | `web/` | `npm --prefix web run lint`<br>`npm --prefix web test`<br>`npm --prefix web run build:wasm && npm --prefix web run build && npm --prefix web run check:bundle` |
 | Zig WASM | `wasm/` | `cd wasm && zig build test`<br>`zig fmt --check wasm/` |
+
+> **Web & WASM CI parity**: `.github/workflows/ci-web.yml` and `.github/workflows/release-web.yml` run these checks with Node.js 22+ (`npm ci` in `web/`) and Zig `0.17.0`.
 
 ### Optional E2E & Oracle Suites (Requires Downloaded Test Models)
 

@@ -1,0 +1,53 @@
+name: setup-zig
+description: Install pinned Zig with SHA-256 verification and actions/cache reuse.
+
+inputs:
+  version:
+    description: "Zig release version to install"
+    required: false
+    default: "0.17.0"
+  sha256:
+    description: "Expected SHA-256 checksum for zig-x86_64-linux-<version>.tar.xz"
+    required: false
+    default: "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
+
+runs:
+  using: composite
+  steps:
+    - name: Cache Zig toolchain
+      id: zig-cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4 (v4.3.0)
+      with:
+        path: ~/.cache/zig-${{ inputs.version }}
+        key: zig-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ inputs.sha256 }}
+
+    - name: Download and verify Zig
+      if: steps.zig-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        ZIG_VERSION: ${{ inputs.version }}
+        ZIG_SHA256: ${{ inputs.sha256 }}
+      run: |
+        set -euo pipefail
+        if [[ "${RUNNER_OS}" != "Linux" || "${RUNNER_ARCH}" != "X64" ]]; then
+          echo "setup-zig supports Linux X64 only (got ${RUNNER_OS}/${RUNNER_ARCH})" >&2
+          exit 1
+        fi
+        ZIG_DIR="${HOME}/.cache/zig-${ZIG_VERSION}"
+        ZIG_TARBALL="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+        curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}" -o "/tmp/${ZIG_TARBALL}"
+        echo "${ZIG_SHA256}  /tmp/${ZIG_TARBALL}" | sha256sum -c -
+        rm -rf "${ZIG_DIR}"
+        mkdir -p "${ZIG_DIR}"
+        tar -xf "/tmp/${ZIG_TARBALL}" -C "${ZIG_DIR}" --strip-components=1
+        rm -f "/tmp/${ZIG_TARBALL}"
+
+    - name: Add Zig to PATH
+      shell: bash
+      env:
+        ZIG_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        ZIG_DIR="${HOME}/.cache/zig-${ZIG_VERSION}"
+        echo "${ZIG_DIR}" >> "$GITHUB_PATH"
+        "${ZIG_DIR}/zig" version
