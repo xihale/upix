@@ -1,12 +1,43 @@
 name: CI android-unit
 
-# Manual only. Compile and test are separate jobs. No NDK / xmake.
+# Runs on pull requests and pushes to main (path-filtered), plus manual dispatch.
+# Compile and test are separate jobs. No NDK / xmake.
 on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/app/src/main/java/**"
+      - "apps/app/src/main/res/**"
+      - "apps/app/src/main/AndroidManifest.xml"
+      - "apps/app/src/test/**"
+      - "apps/app/build.gradle.kts"
+      - "apps/app/lint.xml"
+      - "apps/gradle/**"
+      - "apps/settings.gradle.kts"
+      - "apps/gradle.properties"
+      - "apps/build.gradle.kts"
+      - ".github/actions/setup-android/**"
+      - ".github/workflows/ci-android-unit.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/app/src/main/java/**"
+      - "apps/app/src/main/res/**"
+      - "apps/app/src/main/AndroidManifest.xml"
+      - "apps/app/src/test/**"
+      - "apps/app/build.gradle.kts"
+      - "apps/app/lint.xml"
+      - "apps/gradle/**"
+      - "apps/settings.gradle.kts"
+      - "apps/gradle.properties"
+      - "apps/build.gradle.kts"
+      - ".github/actions/setup-android/**"
+      - ".github/workflows/ci-android-unit.yml"
   workflow_dispatch:
 
 concurrency:
   group: ci-android-unit-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
