@@ -1,8 +1,12 @@
 #include "jni_common.hpp"
 
+#include <sys/eventfd.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <exception>
@@ -32,28 +36,46 @@ struct DistributedSession {
     std::optional<upix::EncryptedSession> session;
     // Cross-thread task cancel. cancel_requested is set from ANY thread
     // (nativeCancelDistributedTask, e.g. the main thread when the user hits
-    // cancel); the blocking receive loop polls it between frames and sends
-    // the MSG_TASK_CANCEL frame ITSELF from the receiving thread. That keeps
-    // the send on the socket's io owner-of-the-moment: the socket lock is
-    // only held during individual receive calls (each bounded by the short
-    // poll timeout), so there is always a gap for the loop's own send — a
-    // naive "another thread sends while receive is blocked" design would
-    // deadlock on StreamSocket's single recursive io_mutex.
+    // cancel), which then signals cancel_wake_fd (eventfd) to immediately wake
+    // the receive thread out of TCPSocket::wait_readable(). The receive thread
+    // then sends the MSG_TASK_CANCEL frame itself and keeps draining until the
+    // PC's terminal "canceled" response (or CANCEL_DRAIN_TIMEOUT_MS).
     std::atomic<bool> cancel_requested{false};
     // Set once the CANCEL frame went out for the current task; the loop then
     // keeps draining until the PC's terminal "canceled" response (or a
-    // bounded deadline) instead of treating poll timeouts as PC-gone.
+    // bounded deadline).
     std::atomic<bool> cancel_sent{false};
+    int cancel_wake_fd = -1;
+
+    DistributedSession() = default;
+    ~DistributedSession() {
+        if (cancel_wake_fd >= 0) {
+            ::close(cancel_wake_fd);
+            cancel_wake_fd = -1;
+        }
+    }
+    DistributedSession(const DistributedSession&) = delete;
+    DistributedSession& operator=(const DistributedSession&) = delete;
 };
 
-// Receive-side poll cadence while a task is in flight: how often the blocked
-// nativeReceiveDistributedResult re-checks cancel_requested. Also the upper
-// bound for how long a cancel takes to reach the wire.
-constexpr int RECEIVE_POLL_MS = 200;
 // After MSG_TASK_CANCEL was sent, keep waiting this long for the terminal
 // "canceled" response: the PC aborts at the next tile boundary, which for
 // huge tiles / contended GPUs can be several seconds, but never minutes.
 constexpr int CANCEL_DRAIN_TIMEOUT_MS = 90 * 1000;
+
+void drain_eventfd(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    uint64_t val = 0;
+    for (;;) {
+        const ssize_t n = ::read(fd, &val, sizeof(val));
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+}
 
 // Sealed submit payload = ClientTaskSubmit struct + input + 24B nonce + 16B
 // MAC on top of the raw file bytes; the PC rejects frames whose payload
@@ -152,13 +174,14 @@ auto send_distributed_submit(
 
 // Drain MSG_TASK_PROGRESS frames (each forwarded to progress_cb) until the
 // terminal MSG_CLIENT_RESPONSE (+ MSG_CLIENT_DATA continuations) assembles
-// the full encoded result. Runs as a poll loop (RECEIVE_POLL_MS) instead of
-// a blocking receive so a cross-thread nativeCancelDistributedTask is
-// honored within one tick: the loop then sends MSG_TASK_CANCEL itself and
-// keeps draining for the PC's "canceled" response. Returns the result bytes
-// without the ClientTaskResponse header, or an error string. Cancel-related
-// failures report "Distributed task canceled..." so the Kotlin layer can
-// distinguish them from both task errors and PC-gone.
+// the full encoded result. Blocks in TCPSocket::wait_readable() on the socket
+// and cancel_wake_fd (eventfd) with zero periodic wakeups: a cross-thread
+// nativeCancelDistributedTask wakes poll() immediately so this thread sends
+// MSG_TASK_CANCEL itself and keeps draining until the PC's "canceled" response
+// or CANCEL_DRAIN_TIMEOUT_MS. Returns the result bytes without the
+// ClientTaskResponse header, or an error string. Cancel-related failures
+// report "Distributed task canceled..." so the Kotlin layer can distinguish
+// them from both task errors and PC-gone.
 auto receive_distributed_result(
     DistributedSession& session_state,
     const std::function<void(uint32_t stage, uint32_t percent, uint32_t eta)>& progress_cb
@@ -172,14 +195,9 @@ auto receive_distributed_result(
     // flags at all. A stale flag from an aborted batch cannot leak — cancel
     // always ends that batch with closeSession(), and a fresh session object
     // starts zeroed.
-    session_state.cancel_requested.store(false);
-    session_state.cancel_sent.store(false);
-
-    // Leave the receive timeout in its normal (long) state on every exit.
-    struct RecvTimeoutGuard {
-        upix::TCPSocket& socket;
-        ~RecvTimeoutGuard() { socket.set_recv_timeout(IO_TIMEOUT_MS); }
-    } timeout_guard{socket};
+    session_state.cancel_requested.store(false, std::memory_order_release);
+    session_state.cancel_sent.store(false, std::memory_order_release);
+    drain_eventfd(session_state.cancel_wake_fd);
 
     std::vector<uint8_t> result_payload;
     size_t expected_total = 0;
@@ -187,11 +205,10 @@ auto receive_distributed_result(
     auto cancel_deadline = std::chrono::steady_clock::time_point::max();
     while (true) {
         // Honor a cross-thread cancel request: send the CANCEL frame from
-        // THIS thread (the only thread that can safely interleave a send
-        // with the polled receive), then keep waiting for the terminal
-        // response so the session is left in a clean state.
-        if (session_state.cancel_requested.load() &&
-            !session_state.cancel_sent.exchange(true)) {
+        // THIS thread, then keep waiting for the terminal response so the
+        // session is left in a clean state.
+        if (session_state.cancel_requested.load(std::memory_order_acquire) &&
+            !session_state.cancel_sent.exchange(true, std::memory_order_acq_rel)) {
             upix::MessageHeader cancel_hdr{};
             cancel_hdr.type = upix::MessageType::MSG_TASK_CANCEL;
             cancel_hdr.payload_length = 0;
@@ -204,9 +221,44 @@ auto receive_distributed_result(
             cancel_deadline = std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(CANCEL_DRAIN_TIMEOUT_MS);
         }
-        auto frame_res = recv_encrypted_frame_poll(socket, session, RECEIVE_POLL_MS);
+
+        const bool draining_cancel =
+            session_state.cancel_sent.load(std::memory_order_acquire);
+        int wait_timeout_ms = -1;
+        if (draining_cancel) {
+            const auto remaining_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    cancel_deadline - std::chrono::steady_clock::now()).count();
+            if (remaining_ms <= 0) {
+                return std::unexpected("Distributed task canceled (no response from PC)");
+            }
+            wait_timeout_ms = static_cast<int>(
+                std::min<int64_t>(remaining_ms, std::numeric_limits<int>::max()));
+        }
+
+        const auto wait_res = socket.wait_readable(
+            draining_cancel ? -1 : session_state.cancel_wake_fd,
+            wait_timeout_ms);
+        if (wait_res == upix::TCPSocket::WaitResult::Wakeup) {
+            drain_eventfd(session_state.cancel_wake_fd);
+            continue;
+        }
+        if (wait_res == upix::TCPSocket::WaitResult::Timeout) {
+            if (std::chrono::steady_clock::now() >= cancel_deadline) {
+                return std::unexpected("Distributed task canceled (no response from PC)");
+            }
+            continue;
+        }
+        if (wait_res == upix::TCPSocket::WaitResult::Error) {
+            if (session_state.cancel_sent.load(std::memory_order_acquire)) {
+                return std::unexpected("Distributed task canceled (connection lost)");
+            }
+            return std::unexpected("Distributed response wait failed");
+        }
+
+        auto frame_res = recv_encrypted_frame(socket, session);
         if (!frame_res) {
-            if (session_state.cancel_sent.load()) {
+            if (session_state.cancel_sent.load(std::memory_order_acquire)) {
                 // Old PC (no CANCEL support) dropped the connection, or the
                 // link died right after we canceled: the user asked for a
                 // cancel, not a PC failure.
@@ -214,13 +266,7 @@ auto receive_distributed_result(
             }
             return std::unexpected(std::format("Distributed {}", frame_res.error()));
         }
-        if (!frame_res->has_value()) {
-            if (std::chrono::steady_clock::now() >= cancel_deadline) {
-                return std::unexpected("Distributed task canceled (no response from PC)");
-            }
-            continue;  // ordinary poll tick / still draining after cancel
-        }
-        auto& frame = **frame_res;
+        auto& frame = *frame_res;
         if (frame.first.type == upix::MessageType::MSG_TASK_PROGRESS &&
             frame.second.size() >= sizeof(upix::TaskProgress)) {
             upix::TaskProgress prog{};
@@ -336,6 +382,14 @@ Java_io_upix_nativelib_NCNNEngine_nativeOpenDistributedSession(
         }
 
         auto* session_state = new DistributedSession();
+        session_state->cancel_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (session_state->cancel_wake_fd < 0) {
+            const int err = errno;
+            delete session_state;
+            set_jni_last_error(std::format(
+                "Distributed session failed to create cancel eventfd: errno={}", err));
+            return 0;
+        }
         if (!session_state->socket.connect_with_timeout(
                 *host_str, static_cast<uint16_t>(port), CONNECT_TIMEOUT_MS)) {
             delete session_state;
@@ -556,12 +610,12 @@ Java_io_upix_nativelib_NCNNEngine_nativeReceiveDistributedResult(
 }
 
 // Request cancellation of the task currently in flight on this session.
-// Thread-safe and non-blocking: it only flips the per-session cancel flag;
-// the blocking nativeReceiveDistributedResult (on its IO thread) notices
-// within one poll tick (RECEIVE_POLL_MS), sends MSG_TASK_CANCEL itself, and
-// returns promptly with a "Distributed task canceled..." error once the PC's
-// terminal response (or the drain deadline) arrives. No-op when no task is
-// in flight — the flag is reset by the next nativeReceiveDistributedResult.
+// Thread-safe and non-blocking: flips the per-session cancel flag and writes
+// to cancel_wake_fd (eventfd) so a blocked nativeReceiveDistributedResult
+// wakes immediately from poll(), sends MSG_TASK_CANCEL itself, and returns
+// promptly with a "Distributed task canceled..." error once the PC's terminal
+// response (or the drain deadline) arrives. No-op when no task is in flight —
+// the flag and eventfd are reset by the next nativeReceiveDistributedResult.
 JNIEXPORT jboolean JNICALL
 Java_io_upix_nativelib_NCNNEngine_nativeCancelDistributedTask(
     JNIEnv* env,
@@ -577,7 +631,14 @@ Java_io_upix_nativelib_NCNNEngine_nativeCancelDistributedTask(
     if (!session_state->session.has_value()) {
         return JNI_TRUE;
     }
-    session_state->cancel_requested.store(true);
+    session_state->cancel_requested.store(true, std::memory_order_release);
+    if (session_state->cancel_wake_fd >= 0) {
+        const uint64_t one = 1;
+        ssize_t n;
+        do {
+            n = ::write(session_state->cancel_wake_fd, &one, sizeof(one));
+        } while (n < 0 && errno == EINTR);
+    }
     return JNI_TRUE;
 }
 

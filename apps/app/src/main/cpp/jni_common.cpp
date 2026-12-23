@@ -1,7 +1,5 @@
 #include "jni_common.hpp"
 
-#include <errno.h>
-
 #include <algorithm>
 #include <cstring>
 #include <exception>
@@ -308,37 +306,6 @@ auto recv_encrypted_frame(
         return std::unexpected("response header receive failed");
     }
     return finish_encrypted_frame(socket, session, hdr_buf, "response");
-}
-
-auto recv_encrypted_frame_poll(
-    upix::TCPSocket& socket,
-    upix::EncryptedSession& session,
-    int poll_ms
-) -> upix::expected<std::optional<DecryptedFrame>, std::string> {
-    socket.set_recv_timeout(poll_ms);
-    std::vector<uint8_t> hdr_buf(upix::Protocol::HEADER_SIZE);
-    size_t got = 0;
-    while (got < upix::Protocol::HEADER_SIZE) {
-        auto chunk = socket.receive(hdr_buf.data() + got,
-                                    upix::Protocol::HEADER_SIZE - got);
-        if (!chunk.has_value()) {
-            const int code = chunk.error().code;
-            if (got == 0 && (code == EAGAIN || code == EWOULDBLOCK)) {
-                return std::optional<DecryptedFrame>{std::nullopt};
-            }
-            return std::unexpected("response header receive failed");
-        }
-        got += chunk.value();
-        if (got > 0) {
-            // Bytes are in: finish this frame patiently, not on the poll clock.
-            socket.set_recv_timeout(IO_TIMEOUT_MS);
-        }
-    }
-    auto frame = finish_encrypted_frame(socket, session, hdr_buf, "response");
-    if (!frame) {
-        return std::unexpected(std::move(frame.error()));
-    }
-    return std::optional<DecryptedFrame>{std::move(*frame)};
 }
 
 auto open_paired_link(
