@@ -81,6 +81,9 @@
 # r4-exempt: withAlpha: color helper
 set -u
 
+command -v rg >/dev/null 2>&1 \
+    || { echo "test_ui_lint: FAIL (rg not found)"; exit 2; }
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 if [ "$#" -ge 1 ]; then
     ROOT="$(cd "$1" 2>/dev/null && pwd)" \

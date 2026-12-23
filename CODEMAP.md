@@ -44,6 +44,6 @@ Native targets (**CLI**, **Desktop**, **Android**) share one C++23 core (`share/
 - **Pre-commit hooks**: `pre-commit install` · `pre-commit run --all-files`.
 - **Native build**: `xmake cli` · `xmake gui --build` · `xmake native` · `xmake apk` (from repo root; isolated in `.xmake/{host,android}`).
 - **Native tests & UI lint**: `xmake tests` (C++ unit tests) · `bash desktop/tests/lint_ui.sh` (Desktop `ctl::` contract lint).
-- **Android JVM unit tests**: `cd apps && ./gradlew testDebugUnitTest -x xmakeNative --no-daemon`.
+- **Android JVM unit tests & lint**: `cd apps && ./gradlew testDebugUnitTest -x xmakeNative --no-daemon` · `cd apps && ./gradlew :app:lintDebug -x xmakeNative --no-daemon`.
 - **Web & WASM**: `cd web && npm run lint && npm test && npm run build && npm run check:bundle` (`npm run build:wasm` rebuilds `wasm/` via Zig; `cd wasm && zig build test` runs Zig tests).
 - **E2E / Oracle**: `python3 tests/serve/run.py` · `python3 tests/serve_stress/run.py --quick` · `python3 tests/model_oracle/run.py`.

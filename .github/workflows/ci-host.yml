@@ -41,6 +41,21 @@ permissions:
   contents: read
 
 jobs:
+  ui-lint:
+    name: ui lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
+      - name: Ensure ripgrep is installed
+        run: |
+          if ! command -v rg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ripgrep
+          fi
+      - name: Run desktop UI contract lint
+        run: bash desktop/tests/lint_ui.sh
+
   spirv:
     name: spirv pack (linux)
     runs-on: ubuntu-latest
