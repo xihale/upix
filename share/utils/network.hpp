@@ -94,18 +94,18 @@ class TCPServer {
 public:
     TCPServer();
     ~TCPServer();
-    
+
     // No copy
     TCPServer(const TCPServer&) = delete;
     TCPServer& operator=(const TCPServer&) = delete;
-    
+
     // Start listening on port
     auto listen(uint16_t port, int backlog = 10)
         -> expected<void, NetworkError>;
-    
+
     auto accept()
         -> expected<std::unique_ptr<TCPSocket>, NetworkError>;
-    
+
     // Stop server
     void stop();
 

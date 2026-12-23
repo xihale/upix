@@ -57,10 +57,10 @@ class ModelManager {
 public:
     ModelManager() = default;
     explicit ModelManager(const std::filesystem::path& models_dir);
-    
+
     auto set_models_directory(const std::filesystem::path& dir) -> void;
     auto scan_models() -> expected<std::vector<ModelInfo>, ModelManagerError>;
-    
+
     auto get_model(const std::string& name) const -> std::optional<ModelInfo>;
 
     // Tolerant lookup shared by get_model and engine_setup: case- and
@@ -74,7 +74,7 @@ public:
     auto available_models() const -> const std::vector<ModelInfo>& { return models_; }
 
 private:
-    auto parse_param_file(const std::filesystem::path& path) 
+    auto parse_param_file(const std::filesystem::path& path)
         -> expected<ModelInfo, ModelManagerError>;
 
     std::filesystem::path models_dir_;

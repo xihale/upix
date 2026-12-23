@@ -98,4 +98,3 @@ target("upix-core")
             print("bumping " .. spirv_pack_s .. " for regenerated SPIR-V pack")
         end
     end)
-

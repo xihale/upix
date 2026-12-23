@@ -49,14 +49,14 @@ void ModelManager::set_models_directory(const std::filesystem::path& dir) {
 
 auto ModelManager::scan_models() -> expected<std::vector<ModelInfo>, ModelManagerError> {
     models_.clear();
-    
+
     std::error_code exists_ec;
     const bool dir_exists = std::filesystem::exists(models_dir_, exists_ec);
     if (exists_ec || !dir_exists) {
         LOG_WARNING("ModelManager", "Models directory does not exist: {}", models_dir_.string());
         return models_;
     }
-    
+
     std::vector<std::filesystem::path> param_files;
     // Recursively search for .param files, following directory symlinks (models
     // are routinely symlinked in from another drive). The scan must never
@@ -103,7 +103,7 @@ auto ModelManager::scan_models() -> expected<std::vector<ModelInfo>, ModelManage
         LOG_WARNING("ModelManager", "Model scan failed on {}: {}", models_dir_.string(),
                     e.what());
     }
-    
+
     // Directory order is filesystem-dependent; sort so the catalog — and in
     // particular the "first available" default model an empty -m selects —
     // is reproducible across machines and filesystems.
@@ -115,7 +115,7 @@ auto ModelManager::scan_models() -> expected<std::vector<ModelInfo>, ModelManage
             models_.push_back(result.value());
         }
     }
-    
+
     return models_;
 }
 
@@ -155,12 +155,12 @@ auto ModelManager::get_model(const std::string& name) const -> std::optional<Mod
 
 auto ModelManager::parse_param_file(const std::filesystem::path& path)
     -> expected<ModelInfo, ModelManagerError> {
-    
+
     std::ifstream file(path);
     if (!file) {
         return std::unexpected(ModelManagerError{2, "Cannot open param file"});
     }
-    
+
     ModelInfo info;
     // Construct model name. If the param file sits directly in the models
     // directory (e.g. models/Real-ESRGANv3-anime-x2.param), the name is just
@@ -186,7 +186,7 @@ auto ModelManager::parse_param_file(const std::filesystem::path& path)
     const bool in_models_root = same_directory(path.parent_path(), models_dir_);
     info.name = in_models_root ? param_stem : (parent_name + "-" + param_stem);
     info.param_path = path;
-    
+
     // Infer scale factor from the param stem. Nested layouts name the file
     // "x4.param"; flat layouts carry the full model name where the trailing
     // "x4" may be followed by more characters ("Real-ESRGAN-x4plus"). The
@@ -401,7 +401,7 @@ auto ModelManager::parse_param_file(const std::filesystem::path& path)
         }
         inferred_input_channels = true;
     }
-    
+
     // Derive the weights path from the path itself. Replacing the first
     // ".param" substring (the previous implementation) threw out_of_range when
     // the param path did not end in ".param", and rewrote a *parent* component
@@ -434,7 +434,7 @@ auto ModelManager::parse_param_file(const std::filesystem::path& path)
             info.total_size += bin_size;
         }
     }
-    
+
     return info;
 }
 

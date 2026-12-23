@@ -774,7 +774,7 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
 
     auto NCNNEngineImpl::initialize(DeviceType preferred)
         -> expected<void, EngineError> {
-        
+
         if (preferred == DeviceType::GPU_VULKAN) {
             if (try_init_vulkan()) {
                 current_device_ = DeviceType::GPU_VULKAN;
@@ -784,16 +784,16 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
             }
             LOG_WARNING("Engine", "Vulkan not available, falling back to CPU");
         }
-        
+
         current_device_ = DeviceType::CPU;
         initialized_ = true;
         LOG_INFO("Engine", "Initialized with CPU");
         return {};
     }
-    
+
     auto NCNNEngineImpl::list_devices() -> std::vector<DeviceCapability> {
         std::vector<DeviceCapability> devices;
-        
+
         DeviceCapability cpu;
         cpu.type = DeviceType::CPU;
         cpu.name = "CPU";
@@ -801,7 +801,7 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
         cpu.memory_mb = 0;
         cpu.benchmark_score = 1.0f;
         devices.push_back(cpu);
-        
+
 #if NCNN_VULKAN
         int gpu_count = ncnn::get_gpu_count();
         for (int i = 0; i < gpu_count; ++i) {
@@ -814,13 +814,13 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
             devices.push_back(gpu);
         }
 #endif
-        
+
         return devices;
     }
-    
+
     auto NCNNEngineImpl::load_model(const std::string& param_path, const std::string& bin_path)
         -> expected<void, EngineError> {
-        
+
         if (!initialized_) {
             return std::unexpected(EngineError{1, "Engine not initialized"});
         }
@@ -835,9 +835,9 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
         unload_model();
 
         LOG_INFO("Engine", "Loading model: {}", param_path);
-        
+
         model_loaded_ = false;
-        
+
         // Set Vulkan device if using GPU
 #if NCNN_VULKAN
         // fp16 is a ~2x throughput win on most mobile/integrated GPUs and the
@@ -944,7 +944,7 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
             net_->opt.num_threads = inference_threads_;
         }
 #endif
-        
+
 #if NCNN_VULKAN
         const uint32_t frozen_key = option_key(net_->opt);
         const bool expect_frozen_key = current_device_ == DeviceType::GPU_VULKAN &&
@@ -987,7 +987,7 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
             }
         }
 #endif
-        
+
         // Load model weights
         ret = net_->load_model(bin_path.c_str());
         if (ret != 0) {
@@ -1052,28 +1052,28 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
             gpu_tile_pipeline_ready_ = false;
         }
 #endif
-        
+
         // Detect model info from param file
         detect_model_info(param_path);
-        
+
         model_name_ = std::filesystem::path(param_path).stem().string();
         model_loaded_ = true;
-        
+
         LOG_INFO("Engine", "Model loaded successfully (scale: {})", scale_factor_);
         return {};
     }
-    
+
     auto NCNNEngineImpl::process(const float* input, float* output, int width, int height, int channels,
                  const std::atomic<bool>& cancel_flag)
         -> expected<void, EngineError> {
-        
+
         if (!initialized_) {
             return std::unexpected(EngineError{1, "Engine not initialized"});
         }
         if (!model_loaded_) {
             return std::unexpected(EngineError{2, "No model loaded"});
         }
-        
+
         if (cancel_flag) {
             return std::unexpected(EngineError{3, "Processing cancelled"});
         }
@@ -1112,17 +1112,17 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
                 ", falling back to the generic extractor path (device unchanged)");
         }
 #endif
-        
+
         const int expected_out_width = width * scale_factor_;
         const int expected_out_height = height * scale_factor_;
-        
+
         // Create input Mat from float array (interleaved RGB -> planar)
         // ncnn expects planar format: RRR...GGG...BBB...
         ncnn::Mat in(width, height, channels);
         if (in.empty()) {
             return std::unexpected(EngineError{5, "Failed to create input Mat"});
         }
-        
+
         // Convert interleaved float RGB to planar format
         const auto width_u = static_cast<size_t>(width);
         const auto channels_u = static_cast<size_t>(channels);
@@ -1162,11 +1162,11 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
                 model_prepadding_, model_prepadding_, model_prepadding_, pad_right,
                 ncnn::BORDER_REPLICATE, 0.f);
         }
-        
+
         // Create extractor
         ncnn::Extractor ex = net_->create_extractor();
         ex.set_light_mode(true);
-        
+
         // Determine input and output using indices when available (more robust)
         int input_idx = -1;
         int output_idx = -1;
@@ -1176,7 +1176,7 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
         if (!net_->output_indexes().empty()) {
             output_idx = net_->output_indexes()[0];
         }
-        
+
         // Set input
         int ret;
         const ncnn::Mat& feed = (model_prepadding_ > 0 && !in_feed.empty()) ? in_feed : in;
@@ -1189,11 +1189,11 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
         if (ret != 0) {
             return std::unexpected(EngineError{6, std::format("Failed to set input (error {})", ret)});
         }
-        
+
         if (cancel_flag) {
             return std::unexpected(EngineError{3, "Processing cancelled"});
         }
-        
+
         // Extract output
         ncnn::Mat out;
         if (output_idx >= 0) {
@@ -1208,11 +1208,11 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
                 }
             }
         }
-        
+
         if (cancel_flag) {
             return std::unexpected(EngineError{3, "Processing cancelled"});
         }
-        
+
         // Pre-padding runs may emit up to (align-1)*scale extra columns/rows
         // from the alignment extension; the valid frame is the top-left one.
         if (out.c != channels || out.w < expected_out_width || out.h < expected_out_height) {
@@ -1241,7 +1241,7 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
                 }
             }
         }
-        
+
         return {};
     }
 
@@ -2055,22 +2055,22 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
 
     auto NCNNEngineImpl::benchmark(int test_tile_size) -> float {
         if (!initialized_ || !model_loaded_) return 0.0f;
-        
+
         const auto tile_u = static_cast<size_t>(test_tile_size);
         const auto sf_u = static_cast<size_t>(scale_factor_);
         std::vector<float> input(tile_u * tile_u * 3, 0.5f);
         std::vector<float> output(tile_u * tile_u * 3 * sf_u * sf_u);
-        
+
         auto result = upix::benchmark("tile_process", [&]() {
             std::atomic<bool> cancel = false;
             // fire-and-forget: benchmark measures timing only; a failure here
             // means the model is misconfigured and benchmark() returns 0.0 below.
             (void)process(input.data(), output.data(), test_tile_size, test_tile_size, 3, cancel);
         }, 5, 2);
-        
+
         return 1000.0f / static_cast<float>(result.avg_time_ms);
     }
-    
+
     void NCNNEngineImpl::unload_model() {
         if (net_) {
             net_->clear();
@@ -2096,7 +2096,7 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
         model_loaded_ = false;
         model_name_.clear();
     }
-    
+
     DeviceType NCNNEngineImpl::current_device() const { return current_device_; }
     bool NCNNEngineImpl::is_initialized() const { return initialized_; }
     std::string NCNNEngineImpl::model_name() const { return model_name_; }
