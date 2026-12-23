@@ -37,6 +37,27 @@ auto Coordinator::pop_pending_approval() -> std::optional<PendingApproval> {
     return std::nullopt;
 }
 
+auto Coordinator::wait_pending_approval(std::stop_token st)
+    -> std::optional<PendingApproval> {
+    std::unique_lock<std::mutex> lock(approval_mtx_);
+    for (;;) {
+        while (!pending_approvals_.empty()) {
+            PendingApproval req = std::move(pending_approvals_.front());
+            pending_approvals_.pop();
+            // Disconnected or already-resolved requests must not re-enter the UI.
+            if (approval_futures_.contains(req.id)) {
+                return req;
+            }
+        }
+        if (!running_ || st.stop_requested()) {
+            return std::nullopt;
+        }
+        approval_cv_.wait(lock, st, [this] {
+            return !pending_approvals_.empty() || !running_;
+        });
+    }
+}
+
 void Coordinator::resolve_approval(uint64_t id, bool approved) {
     std::lock_guard<std::mutex> lock(approval_mtx_);
     auto it = approval_futures_.find(id);
@@ -164,6 +185,7 @@ void Coordinator::stop() {
         approval_futures_.clear();
         pending_approvals_ = {};
     }
+    approval_cv_.notify_all();
 
     // Shutdown ordering matters:
     //   1. Request the accept loop's stop FIRST, before anything touches the
@@ -193,6 +215,9 @@ void Coordinator::stop() {
     //      immediately. Pending pairing waits were already rejected above.
     if (accept_thread_.joinable()) {
         accept_thread_.request_stop();
+        if (server_) {
+            server_->wake();
+        }
         accept_thread_.join();
     }
 
@@ -237,15 +262,15 @@ bool Coordinator::is_running() const {
 }
 
 void Coordinator::accept_loop(std::stop_token st) {
-    // The stop token is checked on every iteration; TCPServer::accept() polls
-    // with a 500 ms timeout so this loop re-runs at least every 500 ms even
-    // with no incoming connections.
+    // The stop token is checked on every iteration; TCPServer::accept() blocks
+    // on the listener and its wake primitive until a client connects or stop()
+    // calls server_->wake().
     while (!st.stop_requested()) {
         reap_finished_clients();
         auto client = server_->accept();
         if (!client.has_value()) {
-            // EAGAIN/ETIMEDOUT is the normal poll-timeout wake-up: loop back
-            // and re-check the stop token. Only log genuinely unexpected errors.
+            // EAGAIN/ETIMEDOUT is the normal wake-up return: loop back and
+            // re-check the stop token. Only log genuinely unexpected errors.
             const int code = client.error().code;
             if (!st.stop_requested() && code != EAGAIN && code != ETIMEDOUT) {
                 LOG_ERROR("Coordinator", "Accept failed: {}", client.error().message);

@@ -60,6 +60,7 @@ bool Coordinator::ensure_engine_ready_locked(const std::string& model_name) {
         // Fresh creation (first submit, or a re-create after an idle release).
         // The model has to be loaded again — loaded_model_name_ was cleared
         // when the previous engine was destroyed.
+        engine_reaper_cv_.notify_one();
         LOG_INFO("Coordinator", "Local engine ready on " +
                  std::string(engine.current_device() == DeviceType::GPU_VULKAN ? "GPU" : "CPU"));
     }
@@ -93,27 +94,35 @@ bool Coordinator::release_engine_if_idle() {
 }
 
 void Coordinator::engine_reaper_loop(std::stop_token st) {
-    // Read the policy under engine_mutex_: set_engine_idle_timeout() mutates it,
-    // and it is that same lock the release path takes.
-    std::chrono::milliseconds interval;
-    {
-        std::lock_guard<std::mutex> lk(engine_mutex_);
-        interval = engine_slot_.policy().sweep_interval();
-        LOG_INFO("Coordinator",
-                 "Engine idle reaper started (release after {}s idle, sweep every "
-                 "{} ms)",
-                 engine_slot_.policy().idle_timeout().count(), interval.count());
-    }
-    if (interval.count() <= 0) {
+    std::unique_lock<std::mutex> lk(engine_mutex_);
+    if (engine_slot_.policy().sweep_interval().count() <= 0) {
         return;  // policy disabled after the reaper was armed
     }
-    std::mutex m;
-    std::condition_variable_any cv;
-    std::unique_lock lk(m);
+    LOG_INFO("Coordinator",
+             "Engine idle reaper started (release after {}s idle, sweep every "
+             "{} ms)",
+             engine_slot_.policy().idle_timeout().count(),
+             engine_slot_.policy().sweep_interval().count());
+
     while (!st.stop_requested()) {
-        // wait_for with a stop_token returns early on request_stop(); the
-        // always-false predicate makes it a plain timed wait.
-        cv.wait_for(lk, st, interval, [] { return false; });
+        // Park indefinitely with zero periodic wakeups while no engine is
+        // loaded; ensure_engine_ready_locked() notifies engine_reaper_cv_ when
+        // an engine becomes active, and stop_token wakes us immediately on stop().
+        if (!engine_slot_.has_engine()) {
+            engine_reaper_cv_.wait(lk, st, [this] {
+                return engine_slot_.has_engine();
+            });
+            if (st.stop_requested()) {
+                break;
+            }
+        }
+        const auto interval = engine_slot_.policy().sweep_interval();
+        if (interval.count() <= 0) {
+            break;
+        }
+        // Sleep for one sweep interval (or until stop_requested()) while
+        // engine_mutex_ is released so inference is never blocked.
+        engine_reaper_cv_.wait_for(lk, st, interval, [] { return false; });
         if (st.stop_requested()) {
             break;
         }
@@ -121,6 +130,7 @@ void Coordinator::engine_reaper_loop(std::stop_token st) {
         release_engine_if_idle();
         lk.lock();
     }
+    lk.unlock();
     LOG_INFO("Coordinator", "Engine idle reaper stopped");
 }
 

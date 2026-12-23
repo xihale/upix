@@ -10,8 +10,11 @@
 #include <poll.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <cerrno>
+#include <limits>
 
 namespace upix {
 
@@ -212,27 +215,75 @@ auto LocalServer::listen(const std::string& path, int backlog)
         return std::unexpected(NetworkError{e, "Listen failed"});
     }
 
+    int pipe_fds[2] = {-1, -1};
+    if (::pipe(pipe_fds) != 0) {
+        int e = errno;
+        stop();
+        return std::unexpected(NetworkError{e, "Failed to create wake pipe"});
+    }
+    for (int pfd : pipe_fds) {
+        const int fd_flags = ::fcntl(pfd, F_GETFD);
+        if (fd_flags >= 0) {
+            (void)::fcntl(pfd, F_SETFD, fd_flags | FD_CLOEXEC);
+        }
+        const int fl_flags = ::fcntl(pfd, F_GETFL);
+        if (fl_flags >= 0) {
+            (void)::fcntl(pfd, F_SETFL, fl_flags | O_NONBLOCK);
+        }
+    }
+    wake_read_fd_ = pipe_fds[0];
+    wake_write_fd_.store(pipe_fds[1], std::memory_order_release);
+
     path_ = path;
     return {};
 }
 
-auto LocalServer::accept() -> expected<std::unique_ptr<LocalSocket>, NetworkError> {
+auto LocalServer::accept(int timeout_ms) -> expected<std::unique_ptr<LocalSocket>, NetworkError> {
     if (server_socket_ < 0) {
         return std::unexpected(NetworkError{EBADF, "Server not listening"});
     }
-    // Poll with a short timeout so the accept loop can observe a shutdown.
-    pollfd pfd{};
-    pfd.fd = server_socket_;
-    pfd.events = POLLIN;
+    pollfd pfds[2]{};
+    pfds[0].fd = server_socket_;
+    pfds[0].events = POLLIN;
+    pfds[1].fd = wake_read_fd_;
+    pfds[1].events = POLLIN;
+    const nfds_t nfds = wake_read_fd_ >= 0 ? 2 : 1;
+
+    const bool has_deadline = timeout_ms > 0;
+    const auto deadline = has_deadline
+        ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+        : std::chrono::steady_clock::time_point{};
+
     for (;;) {
-        const int pr = ::poll(&pfd, 1, 500);
+        int wait_ms = timeout_ms;
+        if (has_deadline) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                wait_ms = 0;
+            } else {
+                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - now).count();
+                wait_ms = static_cast<int>(std::min<int64_t>(
+                    rem, std::numeric_limits<int>::max()));
+            }
+        }
+        const int pr = ::poll(pfds, nfds, wait_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
             return std::unexpected(NetworkError{errno, "Poll failed"});
         }
         if (pr == 0) {
-            // Timeout: signal caller (EAGAIN) so it can re-check running flag.
             return std::unexpected(NetworkError{EAGAIN, "Accept timed out"});
+        }
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+            // Drain all buffered bytes so the wake pipe never stays readable
+            // and causes a busy spin on subsequent accept() calls.
+            uint8_t drain[64];
+            while (::read(wake_read_fd_, drain, sizeof(drain)) > 0) {}
+            return std::unexpected(NetworkError{ECANCELED, "Accept woken"});
+        }
+        if ((pfds[0].revents & POLLIN) == 0) {
+            return std::unexpected(NetworkError{ECONNABORTED, "Listen socket no longer usable"});
         }
         break;
     }
@@ -252,7 +303,28 @@ auto LocalServer::accept() -> expected<std::unique_ptr<LocalSocket>, NetworkErro
     return sock;
 }
 
+void LocalServer::wake() noexcept {
+    // Async-signal-safe: lock-free atomic load + non-blocking write(2).
+    const int fd = wake_write_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const uint8_t b = 1;
+        const ssize_t n = ::write(fd, &b, 1);
+        (void)n;
+    }
+}
+
 void LocalServer::stop() {
+    const int write_fd = wake_write_fd_.exchange(-1, std::memory_order_acq_rel);
+    if (write_fd >= 0) {
+        const uint8_t b = 1;
+        const ssize_t n = ::write(write_fd, &b, 1);
+        (void)n;
+        ::close(write_fd);
+    }
+    if (wake_read_fd_ >= 0) {
+        ::close(wake_read_fd_);
+        wake_read_fd_ = -1;
+    }
     if (server_socket_ >= 0) {
         ::close(server_socket_);
         server_socket_ = -1;

@@ -1057,6 +1057,7 @@ void Coordinator::handle_client(std::stop_token st,
                         approval_futures_[pa.id] = pa.verdict;
                         pending_approvals_.push(pa);
                     }
+                    approval_cv_.notify_one();
                     LOG_INFO("Coordinator", "Pairing request queued from " +
                              req_device_name + " (" + req_fingerprint +
                              ") — waiting for PC approval");

@@ -96,15 +96,18 @@ auto steady_now_ms() -> int64_t {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// RAII: one live connection. Decrements active_conns_ and refreshes
-// last_active_ms_ when handle_client returns, so a finished request never
-// counts its own runtime toward the idle timeout.
+// RAII: one live connection. Refreshes last_active_ms_, decrements
+// active_conns_, and wakes the accept loop when active_conns_ drops to zero
+// so ServeDaemon::run() switches from infinite wait to the idle-exit deadline.
 struct ConnGuard {
     std::atomic<int>& conns;
     std::atomic<int64_t>& last_active;
+    LocalServer* server;
     ~ConnGuard() {
-        conns.fetch_sub(1);
         last_active.store(steady_now_ms());
+        if (conns.fetch_sub(1) == 1 && server != nullptr) {
+            server->wake();
+        }
     }
 };
 
@@ -297,7 +300,7 @@ auto ServeDaemon::handle_client(std::unique_ptr<LocalSocket> sock,
                                 const std::atomic<bool>& cancel) -> void {
     // sock owns the fd; closed exactly once on return. The guard keeps the
     // idle-timeout accounting truthful for this connection's whole lifetime.
-    ConnGuard conn{active_conns_, last_active_ms_};
+    ConnGuard conn{active_conns_, last_active_ms_, server_.get()};
     try {
         handle_client_inner(sock, cancel);
     } catch (const std::exception& e) {
@@ -744,20 +747,25 @@ auto ServeDaemon::run() -> void {
     last_active_ms_.store(steady_now_ms());
     while (!st.stop_requested()) {
         reap_finished_connections();
-        auto client = server_->accept();
+        // Block indefinitely when idle exit is disabled or a request is in
+        // flight (ConnGuard wakes accept() when active_conns_ drops to zero).
+        // Otherwise sleep until the exact remaining idle-timeout deadline.
+        int timeout_ms = -1;
+        if (idle_timeout_s_ > 0 && active_conns_.load() == 0) {
+            const int64_t idle_limit_ms = static_cast<int64_t>(idle_timeout_s_) * 1000;
+            const int64_t idle_ms = steady_now_ms() - last_active_ms_.load();
+            if (idle_ms >= idle_limit_ms) {
+                LOG_INFO("Daemon", "idle for {}s, exiting", idle_ms / 1000);
+                break;
+            }
+            const int64_t remaining_ms = idle_limit_ms - idle_ms;
+            timeout_ms = static_cast<int>(std::min<int64_t>(
+                remaining_ms, std::numeric_limits<int>::max()));
+        }
+        auto client = server_->accept(timeout_ms);
         if (!client) {
-            if (client.error().code == EAGAIN) {
-                // Poll-timeout tick: exit when idle. A connection in flight
-                // (active_conns_ > 0) always suppresses this, and ConnGuard
-                // refreshes last_active_ms_ on completion, so a long request
-                // never counts its own runtime as idle time.
-                if (idle_timeout_s_ > 0 && active_conns_.load() == 0) {
-                    auto idle_ms = steady_now_ms() - last_active_ms_.load();
-                    if (idle_ms / 1000 >= idle_timeout_s_) {
-                        LOG_INFO("Daemon", "idle for {}s, exiting", idle_ms / 1000);
-                        break;
-                    }
-                }
+            const int code = client.error().code;
+            if (code == EAGAIN || code == ECANCELED) {
                 continue;
             }
             if (!st.stop_requested()) {
@@ -808,6 +816,9 @@ auto ServeDaemon::run() -> void {
 
 auto ServeDaemon::stop() -> void {
     stop_src_.request_stop();
+    if (server_) {
+        server_->wake();
+    }
 }
 
 auto ServeDaemon::set_idle_timeout(int seconds) -> void {
