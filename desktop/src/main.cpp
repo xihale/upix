@@ -1,3 +1,4 @@
+#include "app/idle_wait.hpp"
 #include "app/internal.hpp"
 #include "app_state.hpp"
 #include "core/gpu_deep_idle.hpp"
@@ -62,8 +63,8 @@ bool ParseSizeArg(const char* s, int& outW, int& outH) {
     return true;
 }
 
-constexpr double kNoticeAutoDismissSec = 4.0;
-constexpr double kNoticeFadeOutSec = 0.20;
+constexpr double kNoticeAutoDismissSec = upix::app::kNoticeAutoDismissSec;
+constexpr double kNoticeFadeOutSec = upix::app::kNoticeFadeOutSec;
 
 void renderNoticeToast(ImDrawList* rootDl, ImVec2 winSize, UiViewState& ui,
                        upix::gui::AppState& app, const upix::gui::Snapshot& snap,
@@ -94,9 +95,7 @@ void renderNoticeToast(ImDrawList* rootDl, ImVec2 winSize, UiViewState& ui,
 
     if (autoDismiss && !ui.noticeToastHovered && !pairingOpen) {
         const double dt = std::chrono::duration<double>(now - ui.noticeToastLastTick).count();
-        if (dt > 0.0 && dt < 5.0) {
-            ui.noticeToastElapsedSec += dt;
-        }
+        ui.noticeToastElapsedSec += upix::app::clampNoticeToastDt(dt);
     }
     ui.noticeToastLastTick = now;
 
@@ -512,19 +511,23 @@ int main(int argc, char** argv) {
     // the process-global Vulkan stack — driver user-space + pipeline caches,
     // ~130 MB RSS that engine teardowns never touch. The next job pays the
     // full re-init on its own thread, so the UI never blocks on it.
-    std::jthread gpuDeepIdleReaper([](std::stop_token st) {
-        constexpr auto kMinNap = std::chrono::seconds{5};
-        while (!st.stop_requested()) {
-            const auto interval = upix::gpu_deep_idle_policy().sweep_interval();
-            const auto nap = interval > kMinNap ? interval : kMinNap;
-            const auto deadline = std::chrono::steady_clock::now() + nap;
-            while (!st.stop_requested() && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds{200});
+    std::jthread gpuDeepIdleReaper;
+    if (upix::gpu_deep_idle_policy().enabled()) {
+        gpuDeepIdleReaper = std::jthread([](std::stop_token st) {
+            constexpr auto kMinNap = std::chrono::milliseconds{5000};
+            while (!st.stop_requested()) {
+                const auto interval = upix::gpu_deep_idle_policy().sweep_interval();
+                if (interval.count() <= 0) {
+                    return;
+                }
+                const auto nap = interval > kMinNap ? interval : kMinNap;
+                if (!upix::app::waitStoppableInterval(st, nap)) {
+                    return;
+                }
+                (void)upix::deep_idle_release_gpu_if_expired();
             }
-            if (st.stop_requested()) return;
-            (void)upix::deep_idle_release_gpu_if_expired();
-        }
-    });
+        });
+    }
 
     while (!done) {
         bool stateChanged = app.pollEvents();
@@ -535,15 +538,16 @@ int main(int argc, char** argv) {
             bool gotEvent = false;
             if (redrawFrames > 0 || !shotPath.empty()) {
                 gotEvent = SDL_PollEvent(&event);
-            } else {
-                Sint32 waitMs = 1000;
-                if (ui.noticeToastTimerActive) {
-                    const double elapsed = ui.noticeToastElapsedSec +
-                        std::chrono::duration<double>(std::chrono::steady_clock::now() - ui.noticeToastLastTick).count();
-                    const double remSec = std::max(0.0, kNoticeAutoDismissSec - elapsed);
-                    waitMs = std::clamp(static_cast<Sint32>(std::ceil(remSec * 1000.0)), 16, 100);
-                }
+            } else if (ui.noticeToastTimerActive) {
+                const double sinceLastTick =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - ui.noticeToastLastTick).count();
+                const Sint32 waitMs = upix::app::computeNoticeToastWaitMs(
+                    ui.noticeToastElapsedSec, sinceLastTick, ui.noticeToastFading);
                 gotEvent = SDL_WaitEventTimeout(&event, waitMs);
+            } else if (wakeupEventType != 0u) {
+                gotEvent = SDL_WaitEvent(&event);
+            } else {
+                gotEvent = SDL_WaitEventTimeout(&event, 1000);
             }
 
             std::vector<std::string> droppedPaths;
@@ -994,8 +998,10 @@ int main(int argc, char** argv) {
     dlgAlive->store(false, std::memory_order_release);
     app.setWakeupCallback({});
     upix::app::shutdownAsyncTextureWorker();
-    gpuDeepIdleReaper.request_stop();
-    gpuDeepIdleReaper.join();
+    if (gpuDeepIdleReaper.joinable()) {
+        gpuDeepIdleReaper.request_stop();
+        gpuDeepIdleReaper.join();
+    }
     vkDeviceWaitIdle(ctx.device);
     upix::app::destroyVulkanTextureImmediate(ui.beforeTex);
     upix::app::destroyVulkanTextureImmediate(ui.afterTex);

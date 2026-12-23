@@ -4,6 +4,7 @@
 #include "app_state.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -20,10 +21,14 @@ struct AppState::HostWorker {
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
     std::atomic<bool> stopping{false};
     std::atomic<int> task_pct{-1};
+    std::mutex poll_mtx;
+    std::condition_variable_any poll_cv;
+    bool poll_dirty = false;
     std::mutex pending_mtx;
     std::deque<upix::PendingApproval> pending_queue;
     upix::Coordinator coordinator;
 
+    void notify();
     ~HostWorker();
 };
 

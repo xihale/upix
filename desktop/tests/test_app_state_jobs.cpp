@@ -1,12 +1,23 @@
+#include "app/idle_wait.hpp"
 #include "app_state.hpp"
 #include "app_state/internal.hpp"
+#include "core/distributed/coordinator.hpp"
+#include "core/distributed/crypto_session.hpp"
+#include "core/distributed/identity.hpp"
+#include "core/distributed/protocol.hpp"
 #include "i18n.hpp"
+#include "utils/crypto_sodium.hpp"
+#include "utils/network.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <optional>
 #include <print>
 #include <string>
 #include <thread>
@@ -80,6 +91,95 @@ double drainAsyncBatchMs(upix::gui::AppState& app,
     }
     app.setWakeupCallback({});
     return totalMs;
+}
+
+auto runClientHandshake(upix::TCPSocket& sock,
+                        const upix::IdentityKey& serverIdentity,
+                        const upix::IdentityKey& clientIdentity)
+    -> std::optional<upix::EncryptedSession> {
+    auto eph = upix::sodium::x25519_keygen();
+    upix::KeyHelloMessage cHello{};
+    std::memcpy(cHello.eph_pub, eph.public_key.data(), 32);
+    std::memcpy(cHello.id_pub, clientIdentity.public_key().data(), 32);
+    {
+        upix::MessageHeader hh{};
+        hh.type = upix::MessageType::MSG_KEY_HELLO;
+        hh.payload_length = sizeof(cHello);
+        auto wire = upix::Protocol::serialize(hh, &cHello);
+        if (!sock.send_all(wire.data(), wire.size()).has_value()) return std::nullopt;
+    }
+
+    upix::KeyHelloMessage sHello{};
+    {
+        std::vector<uint8_t> hdr(upix::Protocol::HEADER_SIZE);
+        if (!sock.receive_all(hdr.data(), hdr.size()).has_value()) return std::nullopt;
+        auto parsed = upix::Protocol::parse_header(hdr);
+        if (!parsed || parsed->type != upix::MessageType::MSG_KEY_HELLO ||
+            parsed->payload_length != sizeof(sHello)) {
+            return std::nullopt;
+        }
+        std::vector<uint8_t> payload(parsed->payload_length);
+        if (!sock.receive_all(payload.data(), payload.size()).has_value()) return std::nullopt;
+        std::memcpy(&sHello, payload.data(), sizeof(sHello));
+    }
+
+    std::array<uint8_t, 128> transcript{};
+    std::memcpy(transcript.data() + 0, cHello.eph_pub, 32);
+    std::memcpy(transcript.data() + 32, cHello.id_pub, 32);
+    std::memcpy(transcript.data() + 64, sHello.eph_pub, 32);
+    std::memcpy(transcript.data() + 96, sHello.id_pub, 32);
+    std::array<uint8_t, 32> sIdPub{};
+    std::memcpy(sIdPub.data(), sHello.id_pub, 32);
+    if (sIdPub != serverIdentity.public_key()) return std::nullopt;
+    std::array<uint8_t, 64> sSig{};
+    std::memcpy(sSig.data(), sHello.sig, 64);
+    if (!upix::sodium::ed25519_verify(sIdPub, sSig, transcript.data(), transcript.size())) {
+        return std::nullopt;
+    }
+
+    upix::EncryptedSession session;
+    {
+        std::array<uint8_t, 32> sEphPub{};
+        std::memcpy(sEphPub.data(), sHello.eph_pub, 32);
+        session.activate(upix::sodium::x25519_shared(eph.private_key, sEphPub));
+    }
+    {
+        auto cSig = clientIdentity.sign(transcript.data(), transcript.size());
+        upix::AuthProofMessage proof{};
+        std::memcpy(proof.sig, cSig.data(), 64);
+        upix::MessageHeader ph{};
+        ph.type = upix::MessageType::MSG_AUTH_PROOF;
+        ph.payload_length = sizeof(proof);
+        auto wire = session.seal(ph, &proof);
+        if (!sock.send_all(wire.data(), wire.size()).has_value()) return std::nullopt;
+    }
+
+    {
+        std::vector<uint8_t> hdr(upix::Protocol::HEADER_SIZE);
+        if (!sock.receive_all(hdr.data(), hdr.size()).has_value()) return std::nullopt;
+        auto parsed = upix::Protocol::parse_header(hdr);
+        if (!parsed || parsed->payload_length > upix::MAX_NETWORK_PAYLOAD) return std::nullopt;
+        std::vector<uint8_t> wire(upix::Protocol::HEADER_SIZE + parsed->payload_length);
+        std::memcpy(wire.data(), hdr.data(), upix::Protocol::HEADER_SIZE);
+        if (!sock.receive_all(wire.data() + upix::Protocol::HEADER_SIZE, parsed->payload_length).has_value()) {
+            return std::nullopt;
+        }
+        auto opened = session.open(wire.data(), wire.size());
+        if (!opened || opened->first.type != upix::MessageType::MSG_AUTH_RESPONSE) {
+            return std::nullopt;
+        }
+    }
+    return session;
+}
+
+uint16_t pickFreeLoopbackPort(uint16_t startPort) {
+    for (uint16_t p = startPort; p < startPort + 100; ++p) {
+        upix::TCPServer probe;
+        if (probe.listen(p).has_value()) {
+            return p;
+        }
+    }
+    return 0;
 }
 
 } // namespace
@@ -580,6 +680,219 @@ int main() {
         CHECK(s4.host.port == 9527);
         CHECK(s4.daemon.idle_secs == 0);
         CHECK(s4.model_source == "github");
+    }
+
+    // 11. Notice toast wait duration & delayed-wakeup dt clamping
+    {
+        // Full countdown wait without the old 100 ms polling cap
+        CHECK(upix::app::computeNoticeToastWaitMs(0.0, 0.0, false) == 4000);
+        CHECK(upix::app::computeNoticeToastWaitMs(1.25, 0.25, false) == 2500);
+        CHECK(upix::app::computeNoticeToastWaitMs(3.999, 0.0, false) == 1);
+        CHECK(upix::app::computeNoticeToastWaitMs(4.0, 0.1, false) == 0);
+        // Active fade-out uses 16 ms frame pacing
+        CHECK(upix::app::computeNoticeToastWaitMs(2.0, 0.0, true) == 16);
+        // Clamped positive dt preserves delayed wakeups (>= 5 s) instead of discarding them
+        CHECK(upix::app::clampNoticeToastDt(0.5) == 0.5);
+        CHECK(upix::app::clampNoticeToastDt(4.05) == 4.05);
+        CHECK(upix::app::clampNoticeToastDt(6.5) ==
+              upix::app::kNoticeAutoDismissSec + upix::app::kNoticeFadeOutSec);
+        CHECK(upix::app::clampNoticeToastDt(0.0) == 0.0);
+        CHECK(upix::app::clampNoticeToastDt(-1.0) == 0.0);
+    }
+
+    // 12. Event-driven HostWorker approval & progress delivery
+    {
+        upix::sodium::init();
+        const char* prevHome = std::getenv("HOME");
+        const std::optional<std::string> savedHome =
+            prevHome ? std::optional<std::string>(prevHome) : std::nullopt;
+        const fs::path hostHome = tmpRoot / "host_home";
+        fs::create_directories(hostHome, ec);
+        setEnvVar("HOME", hostHome.string().c_str());
+
+        // 12a. Coordinator::on_pending_approval fires outside approval_mtx_ (pop inside callback does not deadlock)
+        {
+            auto serverId = upix::IdentityKey::load_or_create(hostHome / "coord_server_id");
+            auto clientId = upix::IdentityKey::load_or_create(hostHome / "coord_client_id");
+            upix::Coordinator coord;
+            coord.set_trust_store_path(hostHome / "coord_trust");
+
+            std::mutex cbMtx;
+            std::condition_variable cbCv;
+            bool cbFired = false;
+            std::string poppedDev;
+            uint64_t poppedId = 0;
+
+            coord.on_pending_approval() = [&]() {
+                // Calling pop_pending_approval() here verifies approval_mtx_ is not held.
+                if (auto pa = coord.pop_pending_approval()) {
+                    {
+                        std::lock_guard<std::mutex> lk(cbMtx);
+                        cbFired = true;
+                        poppedDev = pa->device_name;
+                        poppedId = pa->id;
+                    }
+                    cbCv.notify_all();
+                }
+            };
+
+            const uint16_t port = pickFreeLoopbackPort(19600);
+            CHECK(port != 0);
+            CHECK(coord.start(port, serverId).has_value());
+
+            upix::TCPSocket sock;
+            CHECK(sock.connect_with_timeout("127.0.0.1", port, 3000));
+            sock.set_timeout(5000);
+            auto sess = runClientHandshake(sock, serverId, clientId);
+            CHECK(sess.has_value());
+
+            upix::ClientConnectRequest creq{};
+            std::strncpy(creq.device_name, "CallbackPhone", sizeof(creq.device_name) - 1);
+            upix::MessageHeader hdr{};
+            hdr.type = upix::MessageType::MSG_CLIENT_CONNECT_REQUEST;
+            hdr.payload_length = sizeof(creq);
+            auto wire = sess->seal(hdr, &creq);
+            CHECK(sock.send_all(wire.data(), wire.size()).has_value());
+
+            {
+                std::unique_lock<std::mutex> lk(cbMtx);
+                CHECK(cbCv.wait_for(lk, std::chrono::seconds(3), [&] { return cbFired; }));
+                CHECK(poppedDev == "CallbackPhone");
+                CHECK(poppedId != 0);
+            }
+            coord.resolve_approval(poppedId, false);
+            coord.stop();
+        }
+
+        // 12b. AppState::hostStart delivers pairing request via event-driven HostWorker wakeup
+        {
+            // Pre-create identity on disk before constructing AppState so its
+            // startup probe and HostWorker both load the same key.
+            auto serverId = upix::IdentityKey::load_or_create(upix::default_identity_path());
+            const uint16_t hostPort = pickFreeLoopbackPort(19700);
+            CHECK(hostPort != 0);
+
+            upix::gui::AppState hostApp((hostHome / "host_prefs.json").string());
+            hostApp.setHostPort(static_cast<int>(hostPort));
+
+            std::mutex wakeMtx;
+            std::condition_variable wakeCv;
+            std::atomic<int> wakeCount{0};
+            hostApp.setWakeupCallback([&]() {
+                wakeCount.fetch_add(1, std::memory_order_release);
+                wakeCv.notify_all();
+            });
+
+            hostApp.hostStart();
+            const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (hostApp.snapshot().host.qr_payload.empty()) {
+                hostApp.pollEvents();
+                if (!hostApp.snapshot().host.qr_payload.empty()) break;
+                std::unique_lock<std::mutex> lk(wakeMtx);
+                wakeCv.wait_for(lk, std::chrono::milliseconds(20));
+                CHECK(std::chrono::steady_clock::now() < startDeadline);
+            }
+
+            auto clientId = upix::IdentityKey::load_or_create(hostHome / "app_client_id");
+            upix::TCPSocket sock;
+            CHECK(sock.connect_with_timeout("127.0.0.1", hostPort, 3000));
+            sock.set_timeout(5000);
+            auto sess = runClientHandshake(sock, serverId, clientId);
+            CHECK(sess.has_value());
+
+            upix::ClientConnectRequest creq{};
+            std::strncpy(creq.device_name, "EventDrivenPhone", sizeof(creq.device_name) - 1);
+            upix::MessageHeader hdr{};
+            hdr.type = upix::MessageType::MSG_CLIENT_CONNECT_REQUEST;
+            hdr.payload_length = sizeof(creq);
+            auto wire = sess->seal(hdr, &creq);
+            CHECK(sock.send_all(wire.data(), wire.size()).has_value());
+
+            const auto pairDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (hostApp.snapshot().host.pending_device != "EventDrivenPhone") {
+                hostApp.pollEvents();
+                if (hostApp.snapshot().host.pending_device == "EventDrivenPhone") break;
+                std::unique_lock<std::mutex> lk(wakeMtx);
+                wakeCv.wait_for(lk, std::chrono::milliseconds(10));
+                CHECK(std::chrono::steady_clock::now() < pairDeadline);
+            }
+            CHECK(hostApp.snapshot().host.pending_device == "EventDrivenPhone");
+
+            hostApp.hostDecide(false);
+            CHECK(hostApp.snapshot().host.pending_device.empty());
+            hostApp.hostStop();
+            CHECK(!hostApp.snapshot().host.running);
+            hostApp.setWakeupCallback({});
+        }
+
+        // 12c. Event-driven progress notification wakes HostWorker wait pattern without lost updates
+        {
+            upix::Coordinator coord;
+            std::mutex pollMtx;
+            std::condition_variable_any pollCv;
+            bool pollDirty = false;
+            std::atomic<int> taskPct{-1};
+            std::atomic<int> observedPct{-1};
+            std::atomic<int> wakeups{0};
+
+            auto notify = [&]() {
+                {
+                    std::lock_guard<std::mutex> lk(pollMtx);
+                    pollDirty = true;
+                }
+                pollCv.notify_all();
+            };
+
+            coord.on_task_progress() = [&](float prog) {
+                taskPct.store(prog < 0 ? -1 : static_cast<int>(prog * 100), std::memory_order_release);
+                notify();
+            };
+
+            std::jthread consumer([&](std::stop_token st) {
+                int lastPct = -1;
+                while (!st.stop_requested()) {
+                    {
+                        std::lock_guard<std::mutex> lk(pollMtx);
+                        pollDirty = false;
+                    }
+                    const int pct = taskPct.load(std::memory_order_acquire);
+                    if (pct != lastPct) {
+                        lastPct = pct;
+                        observedPct.store(pct, std::memory_order_release);
+                        wakeups.fetch_add(1, std::memory_order_release);
+                    }
+                    std::unique_lock<std::mutex> lk(pollMtx);
+                    pollCv.wait(lk, st, [&] { return pollDirty; });
+                }
+            });
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            CHECK(wakeups.load(std::memory_order_acquire) == 0);
+
+            coord.on_task_progress()(0.42f);
+            const auto progDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (observedPct.load(std::memory_order_acquire) != 42) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                CHECK(std::chrono::steady_clock::now() < progDeadline);
+            }
+            CHECK(wakeups.load(std::memory_order_acquire) == 1);
+
+            coord.on_task_progress()(-1.0f);
+            while (observedPct.load(std::memory_order_acquire) != -1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                CHECK(std::chrono::steady_clock::now() < progDeadline);
+            }
+            CHECK(wakeups.load(std::memory_order_acquire) == 2);
+
+            const auto stopAt = std::chrono::steady_clock::now();
+            consumer.request_stop();
+            notify();
+            consumer.join();
+            CHECK(std::chrono::steady_clock::now() - stopAt < std::chrono::milliseconds(500));
+        }
+
+        if (savedHome.has_value()) setEnvVar("HOME", savedHome->c_str());
+        else unsetEnvVar("HOME");
     }
 
     fs::remove_all(tmpRoot, ec);
