@@ -697,10 +697,10 @@ class CoordinatorClient(
     }
 
     /**
-     * 请求取消在途的远程任务（取消按钮接线）：向会话发 MSG_TASK_CANCEL 的
-     * 请求标志。阻塞中的 awaitResult 会在一个轮询周期内发出取消帧，并在 PC
+     * 请求取消在途的远程任务（取消按钮接线）：向会话置取消标志并触发 eventfd
+     * 唤醒信号。阻塞中的 awaitResult 会立即被唤醒并发出 MSG_TASK_CANCEL，在 PC
      * 停止推理、回出 "canceled" 终止应答后以 CancellationException 返回。
-     * 无会话/无在途任务时为空操作（标志在新一次等待开始时清零）。
+     * 无会话/无在途任务时为空操作（标志与唤醒信号在新一次等待开始时清零）。
      */
     fun cancelRemoteTask() {
         // 句柄快照与 native 调用同在门闩内：发前上传可能正持锁上传，取消等
@@ -709,8 +709,8 @@ class CoordinatorClient(
         synchronized(sessionOpGate) {
             // 取消落在「用户正等的那次接收」上：优先当前会话句柄（若它正在
             // 接收），否则取最新的在途接收句柄——掉线/断连已把 nativeSessionHandle
-            // 摘掉、阻塞中的 nativeReceiveDistributedResult 还在轮询时，取消必须
-            // 落到那个句柄上，否则接收永远等不到取消标志。没有接收在途时才是
+            // 摘掉、阻塞中的 nativeReceiveDistributedResult 还在等待时，取消必须
+            // 落到那个句柄上，否则接收永远等不到取消信号。没有接收在途时才是
             // 当前会话句柄（发/收间隙，标志由下一次接收开始时清零）。
             val current = nativeSessionHandle
             val handle = when {
