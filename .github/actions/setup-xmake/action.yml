@@ -20,7 +20,15 @@ runs:
             echo "CXX=g++-14" >> "$GITHUB_ENV"
             ;;
           macOS)
-            brew install libdeflate ccache
+            # Homebrew no longer bottles Intel macOS: `ccache` drags in 24
+            # formulae built from source (cmake, openssl@4, …) that overrun the
+            # job before xmake even runs. ccache is optional — xmake disables
+            # its compiler wrapper when the tool is missing — so only install
+            # it where bottles exist.
+            brew install libdeflate
+            if [[ "${RUNNER_ARCH}" != "X64" ]]; then
+              brew install ccache
+            fi
             ;;
           *)
             echo "unsupported RUNNER_OS=${RUNNER_OS}" >&2
@@ -32,13 +40,26 @@ runs:
       with:
         xmake-version: "3.1.0"
 
-    - name: Cache xmake packages
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4 (v4.3.0)
+    # Restore + save split (instead of one actions/cache step with
+    # save-always, which actions/cache documents as not working as intended):
+    # persist package builds even when a later step fails or the job hits its
+    # timeout, so a cold macos-x86_64 build resumes instead of dying in the
+    # same place forever.
+    - name: Restore xmake packages cache
+      id: xmake-packages-cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4 (v4.3.0)
       with:
         path: ~/.xmake/packages
         key: xmake-${{ inputs.cache-kind }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('xmake.lua', 'share/xmake.lua', 'share/perf/xmake.lua', 'cli/xmake.lua', 'desktop/xmake.lua', 'apps/xmake.lua', 'tools/xmake.lua', 'packages/**') }}
         restore-keys: |
           xmake-${{ inputs.cache-kind }}-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Save xmake packages cache
+      if: always() && steps.xmake-packages-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4 (v4.3.0)
+      with:
+        path: ~/.xmake/packages
+        key: ${{ steps.xmake-packages-cache.outputs.cache-primary-key }}
 
     - name: Cache ccache
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4 (v4.3.0)
@@ -59,4 +80,6 @@ runs:
         export CCACHE_MAXSIZE=1G
         echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
         echo "CCACHE_MAXSIZE=$CCACHE_MAXSIZE" >> "$GITHUB_ENV"
-        ccache -z
+        if command -v ccache >/dev/null 2>&1; then
+          ccache -z
+        fi

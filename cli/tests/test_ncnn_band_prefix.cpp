@@ -33,6 +33,7 @@
 #include <gpu.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <print>
@@ -179,6 +180,14 @@ int main() {
     }
 
     // ── 2. Real device ──────────────────────────────────────────────────
+    // macOS hosted runners segfault inside MoltenVK's create_gpu_instance —
+    // the same crash NCNNEngineImpl::initialize dodges via UPIX_FORCE_CPU.
+    // Honor the escape hatch here so CI hosts skip the real-device section.
+    if (const char* force_cpu = std::getenv("UPIX_FORCE_CPU");
+        force_cpu != nullptr && force_cpu[0] != '\0' &&
+        !(force_cpu[0] == '0' && force_cpu[1] == '\0')) {
+        return skip("UPIX_FORCE_CPU set; skipping real-device section");
+    }
     ncnn::create_gpu_instance();
     if (ncnn::get_gpu_count() == 0) {
         return skip("no Vulkan device present");

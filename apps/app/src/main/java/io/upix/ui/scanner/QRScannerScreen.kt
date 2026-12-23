@@ -12,11 +12,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCase
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
@@ -73,14 +75,20 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.google.common.util.concurrent.ListenableFuture
 import io.upix.R
 import io.upix.ui.theme.Spacing
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "UPIXScanner"
 private const val REPORT_FRAMES = 30
+internal const val ANALYSIS_TARGET_WIDTH = 1280
+internal const val ANALYSIS_TARGET_HEIGHT = 720
+internal const val MIN_DECODE_INTERVAL_NS = 120_000_000L
 
 @Composable
 fun QRScannerScreen(
@@ -182,27 +190,19 @@ fun QRScannerScreen(
         val disposed = AtomicBoolean(false)
         // 分析线程串行回调内的统计（单线程 executor，无需原子量）。
         val decoderSession = QrPayloadDecoder.Session()
+        val frameThrottle = FrameThrottle(MIN_DECODE_INTERVAL_NS)
         var firstFrame = true
         var framesSinceReport = 0
         var decodeNanosSinceReport = 0L
         val analysis = ImageAnalysis.Builder()
             // 默认分析流仅 640×480：二维码稍远时单模块像素不足，ZXing 解不出。
-            // 目标 1080p，取最接近可用分辨率。
-            .setResolutionSelector(
-                ResolutionSelector.Builder()
-                    .setResolutionStrategy(
-                        ResolutionStrategy(
-                            android.util.Size(1920, 1080),
-                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                        )
-                    )
-                    .build()
-            )
+            // 目标 720p，在远距识别与单帧亮度处理开销间取得平衡。
+            .setResolutionSelector(createAnalysisResolutionSelector())
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .build()
             .apply {
                 setAnalyzer(cameraExecutor) { imageProxy ->
-                    if (hasScanned.get()) {
+                    if (disposed.get() || hasScanned.get()) {
                         imageProxy.close()
                         return@setAnalyzer
                     }
@@ -211,6 +211,9 @@ fun QRScannerScreen(
                         return@setAnalyzer
                     }
                     try {
+                        if (!frameThrottle.shouldProcess()) {
+                            return@setAnalyzer
+                        }
                         if (firstFrame) {
                             firstFrame = false
                             Log.i(
@@ -245,7 +248,11 @@ fun QRScannerScreen(
                         val message = throwable.message
                             ?.let { raw -> resources.getString(R.string.scanner_scan_failed_detail, raw) }
                             ?: scanFailedMessage
-                        mainExecutor.execute { scanError = message }
+                        mainExecutor.execute {
+                            if (!disposed.get()) {
+                                scanError = message
+                            }
+                        }
                     } finally {
                         processingFrame.set(false)
                         imageProxy.close()
@@ -253,45 +260,46 @@ fun QRScannerScreen(
                 }
             }
 
-        val listener = Runnable {
-            try {
-                val cameraProvider = cameraProviderFuture.get()
-                cameraProvider.unbindAll()
-                val camera = cameraProvider.bindToLifecycle(
-                    lifecycleOwner,
-                    CameraSelector.DEFAULT_BACK_CAMERA,
-                    preview,
-                    analysis
-                )
+        val cameraBinder = ScannerCameraBinder<Camera>(
+            disposed = disposed,
+            lifecycleOwner = lifecycleOwner,
+            cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA,
+            useCases = listOf(preview, analysis),
+            onClearAnalyzer = { analysis.clearAnalyzer() }
+        )
+        cameraBinder.attach(
+            providerFuture = cameraProviderFuture,
+            adapter = { ProcessCameraProviderHandle(it) },
+            executor = mainExecutor,
+            onBound = { camera ->
                 // 近距二维码容易让连续对焦拉风箱：绑定成功后触发一次中心
                 // AF/AE 收敛，之后回落常规连续对焦。
-                previewView.post {
-                    val cx = previewView.width / 2f
-                    val cy = previewView.height / 2f
-                    if (cx > 0f && cy > 0f) {
-                        camera.cameraControl.startFocusAndMetering(
-                            FocusMeteringAction.Builder(
-                                previewView.meteringPointFactory.createPoint(cx, cy)
-                            ).build()
-                        )
+                if (!disposed.get()) {
+                    previewView.post {
+                        if (disposed.get()) {
+                            return@post
+                        }
+                        val cx = previewView.width / 2f
+                        val cy = previewView.height / 2f
+                        if (cx > 0f && cy > 0f) {
+                            camera.cameraControl.startFocusAndMetering(
+                                FocusMeteringAction.Builder(
+                                    previewView.meteringPointFactory.createPoint(cx, cy)
+                                ).build()
+                            )
+                        }
                     }
                 }
-            } catch (throwable: Throwable) {
+            },
+            onError = { throwable ->
                 scanError = throwable.message
                     ?.let { raw -> resources.getString(R.string.scanner_camera_failed_detail, raw) }
                     ?: cameraFailedMessage
             }
-        }
-        cameraProviderFuture.addListener(listener, mainExecutor)
+        )
 
         onDispose {
-            disposed.set(true)
-            analysis.clearAnalyzer()
-            if (cameraProviderFuture.isDone) {
-                runCatching {
-                    cameraProviderFuture.get().unbindAll()
-                }
-            }
+            cameraBinder.dispose()
         }
     }
 
@@ -468,6 +476,137 @@ private fun decodeQrPayload(
         pixelStride = plane.pixelStride,
         rotationDegrees = imageProxy.imageInfo.rotationDegrees
     )
+}
+
+internal fun createAnalysisResolutionSelector(): ResolutionSelector =
+    ResolutionSelector.Builder()
+        .setResolutionStrategy(
+            ResolutionStrategy(
+                android.util.Size(ANALYSIS_TARGET_WIDTH, ANALYSIS_TARGET_HEIGHT),
+                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+            )
+        )
+        .build()
+
+internal class FrameThrottle(
+    private val minIntervalNs: Long = MIN_DECODE_INTERVAL_NS,
+    private val clockNs: () -> Long = System::nanoTime
+) {
+    private var hasAttempted = false
+    private var lastAttemptNs = 0L
+
+    fun shouldProcess(): Boolean {
+        val now = clockNs()
+        if (hasAttempted && (now - lastAttemptNs) < minIntervalNs) {
+            return false
+        }
+        hasAttempted = true
+        lastAttemptNs = now
+        return true
+    }
+}
+
+internal interface CameraProviderHandle<C> {
+    fun bindToLifecycle(
+        lifecycleOwner: LifecycleOwner,
+        cameraSelector: CameraSelector,
+        vararg useCases: UseCase
+    ): C
+
+    fun unbind(vararg useCases: UseCase)
+}
+
+private class ProcessCameraProviderHandle(
+    private val provider: ProcessCameraProvider
+) : CameraProviderHandle<Camera> {
+    override fun bindToLifecycle(
+        lifecycleOwner: LifecycleOwner,
+        cameraSelector: CameraSelector,
+        vararg useCases: UseCase
+    ): Camera = provider.bindToLifecycle(lifecycleOwner, cameraSelector, *useCases)
+
+    override fun unbind(vararg useCases: UseCase) {
+        provider.unbind(*useCases)
+    }
+}
+
+internal class ScannerCameraBinder<C>(
+    private val disposed: AtomicBoolean,
+    private val lifecycleOwner: LifecycleOwner,
+    private val cameraSelector: CameraSelector,
+    private val useCases: List<UseCase>,
+    private val onClearAnalyzer: () -> Unit = {}
+) {
+    private var boundProvider: CameraProviderHandle<C>? = null
+    private var boundUseCases: List<UseCase> = emptyList()
+    private var pendingUnbindOnDispose: (() -> Unit)? = null
+
+    fun <P> attach(
+        providerFuture: ListenableFuture<P>,
+        adapter: (P) -> CameraProviderHandle<C>,
+        executor: Executor,
+        onBound: (C) -> Unit,
+        onError: (Throwable) -> Unit
+    ) {
+        val useCaseArray = useCases.toTypedArray()
+        pendingUnbindOnDispose = {
+            if (providerFuture.isDone) {
+                runCatching {
+                    adapter(providerFuture.get()).unbind(*useCaseArray)
+                }
+            }
+        }
+        val listener = Runnable {
+            try {
+                val provider = adapter(providerFuture.get())
+                if (disposed.get()) {
+                    provider.unbind(*useCaseArray)
+                    return@Runnable
+                }
+                provider.unbind(*useCaseArray)
+                val camera = provider.bindToLifecycle(
+                    lifecycleOwner,
+                    cameraSelector,
+                    *useCaseArray
+                )
+                boundProvider = provider
+                boundUseCases = useCases
+                if (disposed.get()) {
+                    unbindTracked()
+                    return@Runnable
+                }
+                onBound(camera)
+            } catch (throwable: Throwable) {
+                if (!disposed.get()) {
+                    onError(throwable)
+                }
+            }
+        }
+        providerFuture.addListener(listener, executor)
+    }
+
+    fun dispose() {
+        disposed.set(true)
+        onClearAnalyzer()
+        if (boundProvider != null) {
+            unbindTracked()
+        } else {
+            pendingUnbindOnDispose?.invoke()
+        }
+        pendingUnbindOnDispose = null
+    }
+
+    private fun unbindTracked() {
+        val provider = boundProvider ?: return
+        val toUnbind = boundUseCases
+        boundProvider = null
+        boundUseCases = emptyList()
+        if (toUnbind.isNotEmpty()) {
+            runCatching {
+                provider.unbind(*toUnbind.toTypedArray())
+            }
+        }
+    }
 }
 
 /**

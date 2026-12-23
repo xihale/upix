@@ -27,6 +27,22 @@ runs:
       with:
         packages: platform-tools
 
+    # apps/app/build.gradle.kts pins the debug signing config to
+    # ~/.android/debug.keystore; a clean runner has none, so
+    # :app:validateSigningDebug fails before assembleDebug. Generate the
+    # standard debug key (AGP's default alias/passwords) when absent.
+    - name: Ensure debug keystore
+      shell: bash
+      run: |
+        ks="$HOME/.android/debug.keystore"
+        if [[ ! -f "$ks" ]]; then
+          mkdir -p "$HOME/.android"
+          keytool -genkeypair -keystore "$ks" \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+        fi
+
     - name: Install pinned NDK
       if: inputs.install-ndk == 'true'
       shell: bash
