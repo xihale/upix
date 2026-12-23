@@ -138,6 +138,10 @@ public:
     // resolve_approval(id, approved). Disconnect or stop cancels the request;
     // resolving a canceled request is harmless. Trusted peers never appear here.
     auto pop_pending_approval() -> std::optional<PendingApproval>;
+    // Blocking variant for CLI/headless loops: waits until a pairing request
+    // is queued, the coordinator stops, or `st` is requested to stop.
+    auto wait_pending_approval(std::stop_token st = {})
+        -> std::optional<PendingApproval>;
     void resolve_approval(uint64_t id, bool approved);
 
 private:
@@ -442,8 +446,11 @@ private:
     // Mirror of the engine's loaded model. Cleared whenever the engine is
     // destroyed, so the recreated engine loads the model again.
     std::string loaded_model_name_;
-    // Sleeper that enforces the idle policy while no session is running.
+    // Sleeper that enforces the idle policy while an engine is loaded, and
+    // parks indefinitely on engine_reaper_cv_ while engine_slot_.has_engine()
+    // is false.
     std::jthread engine_reaper_;
+    std::condition_variable_any engine_reaper_cv_;
     // Guards/replaces engine_reaper_ (set_engine_idle_timeout may run before
     // start(); the reaper is (re)started there with the current policy).
     std::mutex engine_reaper_mtx_;
@@ -479,6 +486,7 @@ private:
 
     // ── Phone pairing approval state ────────────────────────────────────────
     std::mutex approval_mtx_;
+    std::condition_variable_any approval_cv_;
     // Guards registration, resolution, and shutdown; the registry owns every
     // unresolved promise, whether queued or already popped by the UI.
     std::queue<PendingApproval> pending_approvals_;

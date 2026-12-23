@@ -1103,6 +1103,82 @@ int main() {
         std::println("OK stop rejects queued and popped approvals; late resolution is safe");
     }
 
+    // ── Event-driven wakeups: wait_pending_approval(), immediate stop(),
+    //    and parked engine_reaper_loop() wakeup. ─────────────────────────────
+    {
+        Coordinator ev_coord;
+        ev_coord.set_models_directory(models_dir);
+        ev_coord.set_engine_idle_timeout(std::chrono::seconds(1));
+        const uint16_t ev_port = reserve_test_port(
+            ev_coord, server_identity, dir / "event_wake_trust");
+
+        // 1. wait_pending_approval(stop_token) wakes immediately on stop_token.
+        {
+            std::stop_source ss;
+            std::atomic<int64_t> cancel_ms{-1};
+            std::optional<PendingApproval> res;
+            std::jthread waiter([&] {
+                const auto t0 = std::chrono::steady_clock::now();
+                res = ev_coord.wait_pending_approval(ss.get_token());
+                cancel_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            ss.request_stop();
+            waiter.join();
+            CHECK(!res.has_value());
+            CHECK(cancel_ms.load() < 300);
+        }
+
+        // 2. wait_pending_approval() wakes immediately when a pairing request arrives.
+        {
+            std::optional<PendingApproval> got;
+            std::atomic<int64_t> wake_ms{-1};
+            std::jthread waiter([&] {
+                const auto t0 = std::chrono::steady_clock::now();
+                got = ev_coord.wait_pending_approval();
+                wake_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            TCPSocket pair_sock;
+            auto pair_session = request_pairing(pair_sock, ev_port,
+                                                server_identity, client_identity);
+            CHECK(pair_session.has_value());
+            waiter.join();
+            CHECK(got.has_value());
+            CHECK(wake_ms.load() < 1000);
+            ev_coord.resolve_approval(got->id, true);
+            auto cresp = recv_connect_response(pair_sock, *pair_session);
+            CHECK(cresp.has_value() && cresp->approved == 1);
+
+            // Trigger ensure_engine_ready_locked() with a missing model so the
+            // engine slot acquires an engine and wakes the parked reaper thread.
+            auto sresp = submit_and_await(pair_sock, *pair_session, png_bytes,
+                                          "definitely-missing-model");
+            CHECK(sresp.has_value());
+            pair_sock.close();
+        }
+
+        // 3. Coordinator::stop() wakes TCPServer::accept(), approval_cv_, and
+        //    engine_reaper_cv_ promptly (well below the old 500 ms poll tick).
+        {
+            std::optional<PendingApproval> stop_res;
+            std::jthread stop_waiter([&] {
+                stop_res = ev_coord.wait_pending_approval();
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            const auto t0 = std::chrono::steady_clock::now();
+            ev_coord.stop();
+            const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            stop_waiter.join();
+            CHECK(!stop_res.has_value());
+            CHECK(stop_ms < 400);
+        }
+        std::println("OK event-driven pairing wait, stop wake, and reaper wake");
+    }
+
     // ── stop() with silent sessions. One peer connects and never sends its
     //    first frame (its handler is parked in the 10 s handshake window), the
     //    other completes the handshake + gate and then goes quiet (parked in

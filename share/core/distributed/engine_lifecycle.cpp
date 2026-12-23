@@ -30,6 +30,22 @@ bool EngineIdlePolicy::expired(std::chrono::steady_clock::time_point now) const 
     return now - last_used_ >= idle_timeout_;
 }
 
+std::optional<std::chrono::milliseconds> EngineIdlePolicy::remaining(
+    std::chrono::steady_clock::time_point now) const {
+    if (!enabled() || !used_) {
+        return std::nullopt;
+    }
+    // `now` may precede last_used_ in tests that feed synthetic times; the
+    // full window is still ahead then.
+    const auto left = idle_timeout_ - (now - last_used_);
+    if (left <= std::chrono::seconds::zero()) {
+        return std::chrono::milliseconds{0};
+    }
+    // Round up so an event-driven sleeper never wakes a sub-millisecond early
+    // and busy-loops until the deadline.
+    return std::chrono::ceil<std::chrono::milliseconds>(left);
+}
+
 std::chrono::milliseconds EngineIdlePolicy::sweep_interval() const {
     if (!enabled()) {
         return std::chrono::milliseconds{0};

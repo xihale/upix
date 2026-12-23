@@ -3,8 +3,10 @@
 // daemon/client rely on — runnable headlessly, and buildable as a WIN32
 // binary (mingw/wine) to pin the Windows backend without a GUI.
 #include "utils/local_socket.hpp"
+#include "utils/network.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -182,17 +184,20 @@ int main() {
         server.stop();
     }
 
-    // 5. accept() ticks: no client → EAGAIN loop exit, then a client works.
+    // 5. accept(timeout_ms): finite deadline expires promptly with EAGAIN,
+    //    then a client connects and is accepted.
     {
         const std::string ep = endpoint_for("tick");
         LocalServer server;
-        check(server.listen(ep).has_value(), "listen for the tick test");
+        check(server.listen(ep).has_value(), "listen for the timeout test");
         int ticks = 0;
         std::unique_ptr<LocalSocket> accepted;
         std::jthread client_thread;
+        const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 200 && !accepted; ++i) {
-            auto c = server.accept();
+            auto c = server.accept(50);
             if (!c) {
+                check(c.error().code == EAGAIN, "timeout accept returns EAGAIN");
                 ++ticks;
                 if (ticks == 2 && !client_thread.joinable()) {
                     // Second timeout: dial from a client thread.
@@ -206,10 +211,89 @@ int main() {
             }
             accepted = std::move(*c);
         }
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
         check(accepted != nullptr, "accept yields a client after timeouts");
-        check(ticks >= 1, "accept times out (EAGAIN tick) when idle");
+        check(ticks >= 2, "accept times out (EAGAIN) on finite deadline");
+        check(elapsed_ms < 1000, "finite 50 ms timeouts expire promptly");
         if (client_thread.joinable()) client_thread.join();
         server.stop();
+    }
+
+    // 5b. LocalServer::wake() immediately cancels an infinite accept(-1) and
+    //     drains the wake primitive so a subsequent accept(60) does not spin.
+    {
+        const std::string ep = endpoint_for("wake-accept");
+        LocalServer server;
+        check(server.listen(ep).has_value(), "listen for LocalServer::wake test");
+        std::atomic<int> wake_err{0};
+        std::atomic<int64_t> wake_elapsed_ms{-1};
+        std::jthread srv([&] {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto c = server.accept(-1);
+            wake_elapsed_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+            wake_err.store(c ? 0 : c.error().code);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        server.wake();
+        srv.join();
+        check(wake_err.load() == ECANCELED, "LocalServer::wake() cancels blocking accept with ECANCELED");
+        check(wake_elapsed_ms.load() < 300, "LocalServer::wake() interrupts accept immediately");
+
+        // Drain check: a subsequent timed accept must sleep for its full timeout
+        // instead of returning immediately on stale wake bytes.
+        const auto t1 = std::chrono::steady_clock::now();
+        auto again = server.accept(60);
+        const auto drain_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t1).count();
+        check(!again.has_value() && again.error().code == EAGAIN,
+              "LocalServer::accept after wake drains pipe and times out cleanly");
+        check(drain_ms >= 40, "LocalServer::accept after wake does not spin");
+        server.stop();
+    }
+
+    // 5c. TCPServer::wake() immediately cancels a blocking accept() and drains
+    //     the wake primitive so a second accept() stays parked until woken again.
+    {
+        TCPServer tcp;
+        uint16_t bound_port = 0;
+        for (uint16_t port = 39700; port < 39750; ++port) {
+            if (tcp.listen(port).has_value()) {
+                bound_port = port;
+                break;
+            }
+        }
+        check(bound_port != 0, "TCPServer listens on a test port");
+        if (bound_port != 0) {
+            std::atomic<int> err1{0};
+            std::atomic<int> err2{0};
+            std::atomic<int64_t> first_ms{-1};
+            std::atomic<int64_t> second_ms{-1};
+            std::jthread srv([&] {
+                auto t0 = std::chrono::steady_clock::now();
+                auto r1 = tcp.accept();
+                first_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+                err1.store(r1 ? 0 : r1.error().code);
+
+                auto t1 = std::chrono::steady_clock::now();
+                auto r2 = tcp.accept();
+                second_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t1).count());
+                err2.store(r2 ? 0 : r2.error().code);
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            tcp.wake();
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            tcp.wake();
+            srv.join();
+            check(err1.load() == EAGAIN && first_ms.load() < 300,
+                  "TCPServer::wake() cancels blocking accept promptly");
+            check(err2.load() == EAGAIN && second_ms.load() >= 40,
+                  "TCPServer::accept() after wake drains pipe and does not spin");
+            tcp.stop();
+        }
     }
 
     // 6. watch_dup/watch_kill interrupts a serving thread's blocked read —

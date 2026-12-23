@@ -257,10 +257,11 @@ auto LocalServer::listen(const std::string& path, int backlog)
     }
     const std::wstring name = pipe_name(path);
 
-    stop_event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!stop_event_) {
+    HANDLE stop_ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!stop_ev) {
         return std::unexpected(NetworkError{EIO, "Event creation failed"});
     }
+    stop_event_.store(stop_ev, std::memory_order_release);
 
     // FILE_FLAG_FIRST_PIPE_INSTANCE fails with ERROR_ACCESS_DENIED when
     // another live server already owns the name — the bind-first guard's
@@ -289,31 +290,34 @@ auto LocalServer::listen(const std::string& path, int backlog)
     return {};
 }
 
-auto LocalServer::accept()
+auto LocalServer::accept(int timeout_ms)
     -> expected<std::unique_ptr<LocalSocket>, NetworkError> {
     if (server_handle_ < 0) {
         return std::unexpected(NetworkError{EBADF, "Server not listening"});
     }
     HANDLE h = reinterpret_cast<HANDLE>(server_handle_);
+    HANDLE stop_ev = stop_event_.load(std::memory_order_acquire);
 
     OVERLAPPED ov{};
     ov.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!ov.hEvent) {
         return std::unexpected(NetworkError{EIO, "Event creation failed"});
     }
-    // ConnectNamedPipe completes when a client connects; the overlapped wait
-    // gives the accept loop its 500 ms poll tick (stop() sets the event and
-    // closes the server handle, which aborts the pending connect).
+    // ConnectNamedPipe completes when a client connects; wait on ov.hEvent and
+    // stop_ev with the caller's exact timeout (or INFINITE when timeout_ms < 0).
     const BOOL connected = ::ConnectNamedPipe(h, &ov);
     int werr = last_error_code();
     if (!connected && werr == ERROR_PIPE_CONNECTED) {
         // A client connected between CreateNamedPipe and ConnectNamedPipe.
     } else if (!connected && werr == ERROR_IO_PENDING) {
-        HANDLE waits[2] = {ov.hEvent, stop_event_};
-        const DWORD w = ::WaitForMultipleObjects(2, waits, FALSE, 500);
+        const DWORD wait_ms =
+            timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms);
+        HANDLE waits[2] = {ov.hEvent, stop_ev};
+        const DWORD count = stop_ev ? 2 : 1;
+        const DWORD w = ::WaitForMultipleObjects(count, waits, FALSE, wait_ms);
         if (w == WAIT_TIMEOUT) {
-            // Tick: release the loop. Cancel the pending connect, then absorb
-            // its completion — if a client raced in during the cancel, the
+            // Deadline hit: cancel the pending connect, then absorb its
+            // completion — if a client raced in during the cancel, the
             // overlapped result SUCCEEDS and the connection is good; dropping
             // a just-connected client would leave it hanging until timeout.
             ::CancelIoEx(h, &ov);
@@ -325,12 +329,20 @@ auto LocalServer::accept()
                 return std::unexpected(NetworkError{EAGAIN, "Accept timed out"});
             }
         } else if (w != WAIT_OBJECT_0) {
-            // stop_event_ fired (or the wait errored): absorb and unwind.
+            // stop_event_ fired (or the wait errored): reset the manual-reset
+            // event so a non-shutdown wake (e.g. active_conns_ -> 0) does not
+            // spin the next accept(), then absorb the pending connect.
+            if (w == WAIT_OBJECT_0 + 1 && stop_ev) {
+                (void)::ResetEvent(stop_ev);
+            }
             ::CancelIoEx(h, &ov);
             DWORD ignored = 0;
-            ::GetOverlappedResult(h, &ov, &ignored, TRUE);
-            ::CloseHandle(ov.hEvent);
-            return std::unexpected(NetworkError{ECANCELED, "Accept cancelled"});
+            if (::GetOverlappedResult(h, &ov, &ignored, TRUE)) {
+                // fallthrough: a client raced in during cancel
+            } else {
+                ::CloseHandle(ov.hEvent);
+                return std::unexpected(NetworkError{ECANCELED, "Accept cancelled"});
+            }
         }
     } else if (!connected) {
         ::CloseHandle(ov.hEvent);
@@ -365,17 +377,26 @@ auto LocalServer::accept()
     return sock;
 }
 
+void LocalServer::wake() noexcept {
+    HANDLE stop_ev = stop_event_.load(std::memory_order_acquire);
+    if (stop_ev) {
+        (void)::SetEvent(stop_ev);
+    }
+}
+
 void LocalServer::stop() {
+    HANDLE stop_ev = stop_event_.exchange(nullptr, std::memory_order_acq_rel);
+    if (stop_ev) {
+        (void)::SetEvent(stop_ev);
+    }
     if (server_handle_ >= 0) {
-        if (stop_event_) ::SetEvent(stop_event_);
         ::CloseHandle(reinterpret_cast<HANDLE>(server_handle_));
         server_handle_ = -1;
         // Pending ConnectNamedPipe operations abort with ERROR_OPERATION_
         // ABORTED; their client sockets die with the closed server handle.
     }
-    if (stop_event_) {
-        ::CloseHandle(stop_event_);
-        stop_event_ = nullptr;
+    if (stop_ev) {
+        ::CloseHandle(stop_ev);
     }
     // No filesystem cleanup: pipe names vanish with the last handle.
     path_.clear();

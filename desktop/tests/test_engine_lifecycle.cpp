@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <print>
 #include <string>
 #include <deque>
@@ -102,6 +103,7 @@ int main() {
     {
         Harness h(0s);
         CHECK(!h.slot.policy().enabled());
+        CHECK(!h.slot.policy().remaining(t0).has_value());
         CHECK(h.slot.acquire(t0).has_value());
         CHECK(h.slot.has_engine());
         CHECK(*h.live == 1);
@@ -116,7 +118,14 @@ int main() {
     // engine object (its weights) really gets destroyed.
     {
         Harness h(120s);
+        // remaining() reports the exact deadline for event-driven waiters and
+        // stays empty for a never-used/disabled policy.
+        CHECK(!upix::EngineIdlePolicy(120s).remaining(t0).has_value());
         CHECK(h.slot.acquire(t0).has_value());
+        CHECK(h.slot.policy().remaining(t0) == std::chrono::milliseconds{120000});
+        CHECK(h.slot.policy().remaining(t0 + 30s) == std::chrono::milliseconds{90000});
+        CHECK(h.slot.policy().remaining(t0 + 120s) == std::chrono::milliseconds{0});
+        CHECK(h.slot.policy().remaining(t0 + 500s) == std::chrono::milliseconds{0});
         CHECK(!h.slot.release_if_idle(t0 + 119s));
         CHECK(h.slot.has_engine());
         CHECK(*h.live == 1);

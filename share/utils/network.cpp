@@ -544,63 +544,148 @@ auto TCPServer::listen(uint16_t port, int backlog)
         return std::unexpected(NetworkError{e, "Listen failed"});
     }
 
+#ifdef _WIN32
+    WSAEVENT accept_ev = ::WSACreateEvent();
+    WSAEVENT wake_ev = ::WSACreateEvent();
+    if (accept_ev == WSA_INVALID_EVENT || wake_ev == WSA_INVALID_EVENT ||
+        ::WSAEventSelect(fd, accept_ev, FD_ACCEPT | FD_CLOSE) == SOCKET_ERROR) {
+        const int e = sock_err();
+        if (accept_ev != WSA_INVALID_EVENT) ::WSACloseEvent(accept_ev);
+        if (wake_ev != WSA_INVALID_EVENT) ::WSACloseEvent(wake_ev);
+        sock_close(fd);
+        return std::unexpected(NetworkError{e, "Failed to initialize server wake events"});
+    }
     {
-        std::lock_guard<std::mutex> lk(fd_mutex_);
+        std::lock_guard<std::mutex> fd_lk(fd_mutex_);
+        std::lock_guard<std::mutex> wake_lk(wake_mutex_);
         server_socket_ = static_cast<intptr_t>(fd);
         port_ = port;
+        accept_event_ = accept_ev;
+        wake_event_ = wake_ev;
     }
+#else
+    int pipe_fds[2] = {-1, -1};
+    if (::pipe(pipe_fds) != 0) {
+        const int e = errno;
+        sock_close(fd);
+        return std::unexpected(NetworkError{e, "Failed to create wake pipe"});
+    }
+    for (int pfd : pipe_fds) {
+        const int fd_flags = ::fcntl(pfd, F_GETFD);
+        if (fd_flags >= 0) {
+            (void)::fcntl(pfd, F_SETFD, fd_flags | FD_CLOEXEC);
+        }
+        const int fl_flags = ::fcntl(pfd, F_GETFL);
+        if (fl_flags >= 0) {
+            (void)::fcntl(pfd, F_SETFL, fl_flags | O_NONBLOCK);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> fd_lk(fd_mutex_);
+        std::lock_guard<std::mutex> wake_lk(wake_mutex_);
+        server_socket_ = static_cast<intptr_t>(fd);
+        port_ = port;
+        wake_pipe_[0] = pipe_fds[0];
+        wake_pipe_[1] = pipe_fds[1];
+    }
+#endif
     return {};
 }
 
 auto TCPServer::accept()
     -> expected<std::unique_ptr<TCPSocket>, NetworkError> {
-    // Held across poll+accept: a concurrent stop() from another thread must
+    // Held across wait+accept: a concurrent stop() from another thread must
     // not close the descriptor while it is in (or about to enter) a syscall —
     // the fd number could then be reused by an unrelated open() and accepted
-    // as if it were this listener.
+    // as if it were this listener. wake() does not acquire fd_mutex_, so a
+    // shutdown caller can interrupt this wait immediately.
     std::lock_guard<std::mutex> fd_lock(fd_mutex_);
     if (server_socket_ < 0) {
         return std::unexpected(NetworkError{EBADF, "Server not listening"});
     }
     const sock_t listener = static_cast<sock_t>(server_socket_);
 
-    // Poll with a 500ms timeout so the accept loop can wake up periodically
-    // and observe a shutdown (running_ == false). A bare ::accept() would
-    // block forever and close() from another thread does not reliably wake
-    // it, hanging the process on Ctrl+C.
-    pollfd pfd{};
-    pfd.fd = listener;
-    pfd.events = POLLIN;
+    sockaddr_in client_addr{};
+    socklen_t addr_len = sizeof(client_addr);
+    sock_t client_socket = kInvalidSock;
+
+#ifdef _WIN32
+    WSAEVENT events[2] = {
+        reinterpret_cast<WSAEVENT>(accept_event_),
+        reinterpret_cast<WSAEVENT>(wake_event_),
+    };
     for (;;) {
-        const int pr = sock_poll(&pfd, 1, 500);
+        const DWORD w = ::WSAWaitForMultipleEvents(2, events, FALSE, WSA_INFINITE, FALSE);
+        if (w == WSA_WAIT_FAILED) {
+            return std::unexpected(NetworkError{sock_err(), "WSAWaitForMultipleEvents failed"});
+        }
+        if (w == WSA_WAIT_EVENT_0 + 1) {
+            (void)::WSAResetEvent(events[1]);
+            return std::unexpected(NetworkError{EAGAIN, "Accept woken"});
+        }
+        if (w != WSA_WAIT_EVENT_0) {
+            return std::unexpected(NetworkError{EIO, "Unexpected wait result"});
+        }
+        WSANETWORKEVENTS ne{};
+        if (::WSAEnumNetworkEvents(listener, events[0], &ne) == SOCKET_ERROR) {
+            return std::unexpected(NetworkError{sock_err(), "WSAEnumNetworkEvents failed"});
+        }
+        if ((ne.lNetworkEvents & FD_CLOSE) != 0 && (ne.lNetworkEvents & FD_ACCEPT) == 0) {
+            return std::unexpected(NetworkError{ECONNABORTED, "Listen socket no longer usable"});
+        }
+        addr_len = sizeof(client_addr);
+        client_socket = ::accept(listener,
+                                 reinterpret_cast<sockaddr*>(&client_addr),
+                                 &addr_len);
+        if (client_socket == kInvalidSock) {
+            if (::WSAGetLastError() == WSAEWOULDBLOCK) {
+                continue;
+            }
+            return std::unexpected(NetworkError{sock_err(), "Accept failed"});
+        }
+        // WSAEventSelect puts the listener in non-blocking mode, which
+        // accepted sockets inherit on Windows; restore blocking mode.
+        u_long blocking = 0;
+        (void)::ioctlsocket(client_socket, FIONBIO, &blocking);
+        break;
+    }
+#else
+    pollfd pfds[2]{};
+    pfds[0].fd = listener;
+    pfds[0].events = POLLIN;
+    pfds[1].fd = wake_pipe_[0];
+    pfds[1].events = POLLIN;
+    const nfds_t nfds = wake_pipe_[0] >= 0 ? 2 : 1;
+    for (;;) {
+        const int pr = sock_poll(pfds, static_cast<int>(nfds), -1);
         if (pr < 0) {
             if (sock_err() == EINTR) continue;
             return std::unexpected(NetworkError{sock_err(), "Poll failed"});
         }
-        if (pr == 0) {
-            // Timeout: no client. Signal the caller via EAGAIN so it can
-            // re-check the running flag and loop back if still alive.
-            return std::unexpected(NetworkError{EAGAIN, "Accept timed out"});
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+            // Drain all buffered wake bytes so the pipe never stays readable
+            // and spins on a subsequent accept().
+            uint8_t drain[64];
+            while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
+            return std::unexpected(NetworkError{EAGAIN, "Accept woken"});
         }
         // The listener is only readable when a connection is pending; anything
         // else (POLLNVAL after an external close, POLLERR/POLLHUP) means the
         // descriptor is gone and accept must not be called on it.
-        if ((pfd.revents & POLLIN) == 0) {
+        if ((pfds[0].revents & POLLIN) == 0) {
             return std::unexpected(
                 NetworkError{ECONNABORTED, "Listen socket no longer usable"});
         }
         break;
     }
 
-    sockaddr_in client_addr{};
-    socklen_t addr_len = sizeof(client_addr);
-
-    sock_t client_socket = ::accept(listener,
-                                    reinterpret_cast<sockaddr*>(&client_addr),
-                                    &addr_len);
+    client_socket = ::accept(listener,
+                             reinterpret_cast<sockaddr*>(&client_addr),
+                             &addr_len);
     if (client_socket == kInvalidSock) {
         return std::unexpected(NetworkError{sock_err(), "Accept failed"});
     }
+#endif
 
     auto socket = std::make_unique<TCPSocket>();
     socket->sock_ = static_cast<intptr_t>(client_socket);
@@ -615,12 +700,49 @@ auto TCPServer::accept()
     return socket;
 }
 
+void TCPServer::wake() {
+    std::lock_guard<std::mutex> wake_lk(wake_mutex_);
+#ifdef _WIN32
+    if (wake_event_ != nullptr) {
+        (void)::WSASetEvent(reinterpret_cast<WSAEVENT>(wake_event_));
+    }
+#else
+    if (wake_pipe_[1] >= 0) {
+        const uint8_t b = 1;
+        const ssize_t n = ::write(wake_pipe_[1], &b, 1);
+        (void)n;
+    }
+#endif
+}
+
 void TCPServer::stop() {
-    std::lock_guard<std::mutex> lk(fd_mutex_);
+    // Wake any thread currently parked in accept() before taking fd_mutex_.
+    wake();
+    std::lock_guard<std::mutex> fd_lk(fd_mutex_);
+    std::lock_guard<std::mutex> wake_lk(wake_mutex_);
     if (server_socket_ >= 0) {
         sock_close(static_cast<sock_t>(server_socket_));
         server_socket_ = -1;
     }
+#ifdef _WIN32
+    if (accept_event_ != nullptr) {
+        ::WSACloseEvent(reinterpret_cast<WSAEVENT>(accept_event_));
+        accept_event_ = nullptr;
+    }
+    if (wake_event_ != nullptr) {
+        ::WSACloseEvent(reinterpret_cast<WSAEVENT>(wake_event_));
+        wake_event_ = nullptr;
+    }
+#else
+    if (wake_pipe_[0] >= 0) {
+        ::close(wake_pipe_[0]);
+        wake_pipe_[0] = -1;
+    }
+    if (wake_pipe_[1] >= 0) {
+        ::close(wake_pipe_[1]);
+        wake_pipe_[1] = -1;
+    }
+#endif
     port_ = 0;
 }
 

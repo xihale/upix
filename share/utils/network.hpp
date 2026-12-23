@@ -122,6 +122,10 @@ public:
     auto accept()
         -> expected<std::unique_ptr<TCPSocket>, NetworkError>;
 
+    // Wake a thread blocked in accept() without closing the listener socket.
+    // Safe to call concurrently with accept().
+    void wake();
+
     // Stop server
     void stop();
 
@@ -129,14 +133,22 @@ private:
     // SOCKET on Windows (HANDLE-width), fd on POSIX — -1 = closed.
     intptr_t server_socket_ = -1;
     uint16_t port_ = 0;
+#ifdef _WIN32
+    void* accept_event_ = nullptr;
+    void* wake_event_ = nullptr;
+#else
+    int wake_pipe_[2] = {-1, -1};
+#endif
     // Guards server_socket_ across listen()/accept()/stop(). It exists so a
-    // stop()/destructor close can never land between accept()'s poll() and its
+    // stop()/destructor close can never land between accept()'s wait and its
     // ::accept(), where the descriptor would be closed — and its number reused
-    // by an unrelated open() — mid-call. accept() holds it for at most one
-    // 500 ms poll tick. A shutdown path that must not wait for that tick
-    // requests the accept loop's stop token first and only closes the listener
-    // once the loop has exited (see Coordinator::stop).
+    // by an unrelated open() — mid-call. accept() holds it while waiting on
+    // the listener and wake primitive; wake() uses wake_mutex_ instead so it
+    // can unblock accept() immediately without contending on fd_mutex_.
     mutable std::mutex fd_mutex_;
+    // Guards the wake write-end / event across wake(), listen(), and stop().
+    // Lock order when both are needed (listen/stop): fd_mutex_ -> wake_mutex_.
+    mutable std::mutex wake_mutex_;
 };
 
 // Network utilities

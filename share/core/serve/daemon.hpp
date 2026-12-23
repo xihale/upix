@@ -80,12 +80,13 @@ public:
     // set_idle_timeout). On return all connection threads have been joined.
     auto run() -> void;
 
-    // Request shutdown from any thread. Wakes the accept loop within ~500 ms.
+    // Request shutdown from any thread or POSIX signal handler. Wakes the
+    // accept loop immediately.
     auto stop() -> void;
 
     // Exit run() after `seconds` with no in-flight connection and no new one.
-    // The poll-tick granularity of the accept loop bounds how promptly this is
-    // noticed. 0 (the default) disables the idle exit; the positive default for
+    // The accept loop sleeps until the exact remaining deadline rather than
+    // polling. 0 (the default) disables the idle exit; the positive default for
     // the CLI is set by cmd_daemon (600 s).
     auto set_idle_timeout(int seconds) -> void;
 

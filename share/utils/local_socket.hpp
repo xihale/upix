@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <memory>
 #include <cstdint>
@@ -87,9 +88,14 @@ public:
     auto listen(const std::string& path, int backlog = 16)
         -> expected<void, NetworkError>;
 
-    // Blocks up to ~500 ms so the accept loop can wake to observe a shutdown
-    // request (returns EAGAIN on the timeout, like the TCP server poll).
-    auto accept() -> expected<std::unique_ptr<LocalSocket>, NetworkError>;
+    // Block until a client connects, wake() is called (returns ECANCELED), or
+    // timeout_ms elapses (returns EAGAIN). A negative timeout_ms blocks
+    // indefinitely with zero periodic wakeups.
+    auto accept(int timeout_ms = -1) -> expected<std::unique_ptr<LocalSocket>, NetworkError>;
+
+    // Wake a thread blocked in accept(). Async-signal-safe on POSIX (writes
+    // to a non-blocking self-pipe without taking a mutex).
+    void wake() noexcept;
 
     void stop();
     const std::string& path() const { return path_; }
@@ -97,10 +103,12 @@ public:
 private:
 #ifdef _WIN32
     intptr_t server_handle_ = -1;
-    // Signalled by stop(): aborts a pending overlapped ConnectNamedPipe.
-    void* stop_event_ = nullptr;
+    // Signalled by wake()/stop(): aborts a pending overlapped ConnectNamedPipe.
+    std::atomic<void*> stop_event_{nullptr};
 #else
     int server_socket_ = -1;
+    int wake_read_fd_ = -1;
+    std::atomic<int> wake_write_fd_{-1};
 #endif
     std::string path_;
 };
