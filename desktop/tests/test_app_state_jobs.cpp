@@ -269,21 +269,48 @@ int main() {
         CHECK(multiDismissed.inputs[4].status_kind == 0);
 
         // 7. Running state blocks queue mutations & transitions Running -> Cancelling
-        app.applyFixture("running");
-        const size_t runningCount = app.snapshot().inputs.size();
-        const int seqBeforeRunningWarn = app.snapshot().notice_seq;
-        app.removeInput("shot_01.png");
-        app.clearInputs();
-        app.addPaths({(inputDir / "a.png").string()});
+        //    and fires wakeup callbacks for job lifecycle transitions.
         {
-            auto warnSnap = app.snapshot();
-            CHECK(warnSnap.inputs.size() == runningCount);
-            CHECK(!warnSnap.notice.empty());
-            CHECK(warnSnap.notice_severity == upix::gui::NoticeSeverity::Warning);
-            CHECK(warnSnap.notice_seq == seqBeforeRunningWarn + 1);
+            std::atomic<int> jobWakeups{0};
+            app.setWakeupCallback([&]() { jobWakeups.fetch_add(1, std::memory_order_release); });
+
+            app.applyFixture("running");
+            const int wakeAfterFixture = jobWakeups.load(std::memory_order_acquire);
+            CHECK(wakeAfterFixture >= 1);
+
+            const size_t runningCount = app.snapshot().inputs.size();
+            const int seqBeforeRunningWarn = app.snapshot().notice_seq;
+            app.removeInput("shot_01.png");
+            app.clearInputs();
+            app.addPaths({(inputDir / "a.png").string()});
+            {
+                auto warnSnap = app.snapshot();
+                CHECK(warnSnap.inputs.size() == runningCount);
+                CHECK(!warnSnap.notice.empty());
+                CHECK(warnSnap.notice_severity == upix::gui::NoticeSeverity::Warning);
+                CHECK(warnSnap.notice_seq == seqBeforeRunningWarn + 1);
+            }
+
+            const int wakeBeforeCancel = jobWakeups.load(std::memory_order_acquire);
+            app.cancelJob();
+            CHECK(app.snapshot().job.phase == upix::gui::JobPhase::Cancelling);
+            CHECK(jobWakeups.load(std::memory_order_acquire) > wakeBeforeCancel);
+
+            // Missing-model startJob and dismissError also fire wakeup callbacks.
+            app.applyFixture("default");
+            app.setModel("NonExistentWakeupModel-x4");
+            const int wakeBeforeStartErr = jobWakeups.load(std::memory_order_acquire);
+            app.startJob();
+            CHECK(app.snapshot().job.phase == upix::gui::JobPhase::Error);
+            CHECK(jobWakeups.load(std::memory_order_acquire) > wakeBeforeStartErr);
+
+            const int wakeBeforeDismiss = jobWakeups.load(std::memory_order_acquire);
+            app.dismissError();
+            CHECK(app.snapshot().job.phase == upix::gui::JobPhase::Idle);
+            CHECK(jobWakeups.load(std::memory_order_acquire) > wakeBeforeDismiss);
+
+            app.setWakeupCallback({});
         }
-        app.cancelJob();
-        CHECK(app.snapshot().job.phase == upix::gui::JobPhase::Cancelling);
 
         // 7b. Persistent input_paths_ deduplication across add/remove/clear/fixture/async
         app.applyFixture("empty");

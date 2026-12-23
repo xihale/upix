@@ -764,10 +764,6 @@ int main(int argc, char** argv) {
         const auto& gt = upix::ui::geist::tokens();
         dl->AddRectFilled(ImVec2(0, 0), winSize, gt.bg);
 
-        if (snap.job.phase == upix::gui::JobPhase::Running || snap.job.phase == upix::gui::JobPhase::Cancelling) {
-            redrawFrames = std::max(redrawFrames, 2);
-        }
-
         if (upix::app::ensureStageTextures(ui, snap, offscreen || !shotPath.empty())) {
             redrawFrames = std::max(redrawFrames, 2);
         }
