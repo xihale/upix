@@ -109,6 +109,10 @@ public:
     const EngineIdlePolicy& policy() const { return policy_; }
     // Re-arm the idle policy (owner serializes; used before start()).
     void set_policy(EngineIdlePolicy policy) { policy_ = policy; }
+    // Replace the engine creation factory (owner serializes; used before start()).
+    void set_factory(Factory factory) { factory_ = std::move(factory); }
+    // Explicitly destroy any held engine (e.g. on failed startup cleanup).
+    void reset() { engine_.reset(); }
     // Creation attempts that succeeded, for logging/tests.
     size_t created() const { return created_; }
 

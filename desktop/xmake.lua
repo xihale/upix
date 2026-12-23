@@ -276,7 +276,7 @@ target("test_gpu_deep_idle")
     set_default(false)
     add_tests("default", {rundir = "$(projectdir)"})
     add_deps("upix-core")
-    add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "libdeflate")
+    add_packages("ncnn~runtime", "libsodium", "libwebp", "libpng", "libjpeg", "libdeflate")
     if is_plat("macosx") then
         add_frameworks("CoreFoundation")
     end

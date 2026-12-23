@@ -2,8 +2,11 @@
 // Uses mock LocalServer instances so no GPU or model files are needed.
 
 #include "core/distributed/protocol.hpp"
+#include "core/engine.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "core/serve/daemon.hpp"
 #include "core/serve/daemon_control.hpp"
+#include "utils/image.hpp"
 #include "utils/local_socket.hpp"
 
 #include <atomic>
@@ -81,6 +84,45 @@ auto make_endpoint(const std::filesystem::path& dir, std::string_view name)
 #else
     return (dir / (std::string(name) + ".sock")).string();
 #endif
+}
+
+class FakeServeEngine final : public Engine {
+public:
+    auto initialize(DeviceType preferred) -> expected<void, EngineError> override {
+        device_ = preferred;
+        return {};
+    }
+    auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+    auto load_model(const std::string&, const std::string&)
+        -> expected<void, EngineError> override {
+        return {};
+    }
+    auto process(const float*, float* output, int width, int height, int channels,
+                 const std::atomic<bool>&) -> expected<void, EngineError> override {
+        const size_t n = static_cast<size_t>(width) * 2 * static_cast<size_t>(height) * 2 *
+                         static_cast<size_t>(channels);
+        std::fill_n(output, n, 0.5f);
+        return {};
+    }
+    auto benchmark(int) -> float override { return 1.0f; }
+    void unload_model() override {}
+    DeviceType current_device() const override { return device_; }
+    bool is_initialized() const override { return true; }
+    std::string model_name() const override { return "fake-serve-x2"; }
+    int get_scale_factor() const override { return 2; }
+
+private:
+    DeviceType device_ = DeviceType::CPU;
+};
+
+template <typename Pred>
+bool wait_until(Pred&& pred, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    return pred();
 }
 
 }  // namespace
@@ -378,6 +420,123 @@ int main(int argc, char* argv[]) {
         CHECK(out.ok);
         CHECK(!out.skipped);
         CHECK(out.out_path == "/tmp/legacy.png");
+    }
+
+    // 7. ServeDaemon idle engine unload (including --idle-secs=0),
+    //    g_engines_alive -> 0, current_loaded_model_meta() preserved,
+    //    GpuDeepIdleReaper handle lifecycle, and lazy recreation on next request.
+    {
+#ifndef _WIN32
+        setenv("UPIX_GPU_DEEP_IDLE_SECS", "1", 1);
+        setenv("UPIX_COORDINATOR_ENGINE_IDLE_SECS", "120", 1);
+        reload_gpu_deep_idle_policy_from_env();
+#endif
+        const auto fake_models = dir / "fake_models";
+        fs::create_directories(fake_models, ec);
+        {
+            std::ofstream(fake_models / "fake-serve-x2.param") << "7767517\n0 0\n";
+            std::ofstream(fake_models / "fake-serve-x2.bin") << "0";
+        }
+        const auto in_png = dir / "tiny_in.png";
+        const auto out_png = dir / "tiny_out.png";
+        {
+            Image img(16, 16, 3);
+            std::fill(img.data(), img.data() + img.size(), static_cast<uint8_t>(120));
+            CHECK(img.save(in_png, 90).has_value());
+        }
+
+        const std::string sock_path = make_endpoint(dir, "idle_recreate");
+        std::atomic<int> create_count{0};
+        ServeDaemon daemon;
+        daemon.set_idle_timeout(0);  // --idle-secs=0: never exit, still unload engine
+        daemon.set_engine_idle_timeout(std::chrono::seconds{1});
+        daemon.set_engine_factory(
+            [&]() -> expected<std::unique_ptr<Engine>, std::string> {
+                create_count.fetch_add(1, std::memory_order_relaxed);
+                return std::make_unique<FakeServeEngine>();
+            });
+
+        std::string start_err;
+        CHECK(daemon.start(sock_path, fake_models.string(), "fake-serve-x2",
+                           ServeDevice::CPU, &start_err) == 0);
+        CHECK(daemon.has_engine());
+        CHECK(create_count.load() == 1);
+        CHECK(live_engine_count() == 1);
+        CHECK(GpuDeepIdleReaper::active_handles() == 1);
+        CHECK(GpuDeepIdleReaper::is_running());
+
+        auto meta_before = daemon.current_loaded_model_meta();
+        CHECK(meta_before.first == "fake-serve-x2");
+        CHECK(meta_before.second == 2);
+
+        std::jthread run_thread([&]() { daemon.run(); });
+
+        // Quiet period with active_conns_ == 0 unloads the engine & clears
+        // g_engines_alive to 0 while keeping the socket and model metadata intact.
+        CHECK(wait_until(
+            [&] { return !daemon.has_engine() && live_engine_count() == 0; },
+            std::chrono::milliseconds{3500}));
+        CHECK(daemon_endpoint_present(sock_path));
+        auto meta_while_idle = daemon.current_loaded_model_meta();
+        CHECK(meta_while_idle.first == "fake-serve-x2");
+        CHECK(meta_while_idle.second == 2);
+
+        // With g_engines_alive == 0, deep_idle_release_gpu_if_expired() is
+        // unblocked and GpuDeepIdleReaper continues sweeping.
+        const uint64_t sweeps_before = GpuDeepIdleReaper::sweep_count();
+        CHECK(wait_until(
+            [&] { return GpuDeepIdleReaper::sweep_count() > sweeps_before; },
+            std::chrono::milliseconds{2500}));
+
+        // Next request with empty model_name transparently recreates the engine,
+        // reloads the cached model, and completes normally.
+        ServeRequestArgs args;
+        args.input_path = in_png.string();
+        args.output_path = out_png.string();
+        args.model_name = "";
+        args.output_format = "png";
+        args.force = true;
+        ServeOutcome out = serve_request(args, sock_path);
+        CHECK(out.ok);
+        CHECK(out.exit_code == 0);
+        CHECK(out.width == 32);
+        CHECK(out.height == 32);
+        CHECK(out.model_name == "fake-serve-x2");
+        CHECK(fs::exists(out_png));
+        CHECK(daemon.has_engine());
+        CHECK(create_count.load() == 2);
+        CHECK(live_engine_count() == 1);
+
+        daemon.stop();
+        run_thread.join();
+        CHECK(GpuDeepIdleReaper::active_handles() == 0);
+        CHECK(!GpuDeepIdleReaper::is_running());
+
+#ifndef _WIN32
+        // UPIX_GPU_DEEP_IDLE_SECS=0 disables the deep-idle reaper for ServeDaemon too.
+        setenv("UPIX_GPU_DEEP_IDLE_SECS", "0", 1);
+        reload_gpu_deep_idle_policy_from_env();
+        {
+            const std::string sock_off = make_endpoint(dir, "idle_reaper_off");
+            ServeDaemon daemon_off;
+            daemon_off.set_idle_timeout(0);
+            daemon_off.set_engine_idle_timeout(std::chrono::seconds{1});
+            daemon_off.set_engine_factory(
+                []() -> expected<std::unique_ptr<Engine>, std::string> {
+                    return std::make_unique<FakeServeEngine>();
+                });
+            CHECK(daemon_off.start(sock_off, fake_models.string(), "fake-serve-x2",
+                                   ServeDevice::CPU, &start_err) == 0);
+            CHECK(GpuDeepIdleReaper::active_handles() == 1);
+            CHECK(!GpuDeepIdleReaper::is_running());
+            daemon_off.stop();
+        }
+        CHECK(GpuDeepIdleReaper::active_handles() == 0);
+
+        unsetenv("UPIX_GPU_DEEP_IDLE_SECS");
+        unsetenv("UPIX_COORDINATOR_ENGINE_IDLE_SECS");
+        reload_gpu_deep_idle_policy_from_env();
+#endif
     }
 
     fs::remove_all(dir, ec);
