@@ -94,6 +94,11 @@ auto Coordinator::start(uint16_t port, IdentityKey& identity)
         }
     }
 
+    // Process-wide GPU deep-idle reaper: tears down ncnn's global Vulkan stack
+    // once the local engine has been unloaded and the deep-idle window expires.
+    // Shares a single background thread with the desktop app if embedded.
+    gpu_reaper_handle_ = GpuDeepIdleReaper::acquire();
+
     LOG_INFO("Coordinator", "Server started on port {}", port_);
     return {};
 }
@@ -228,6 +233,7 @@ void Coordinator::stop() {
             engine_reaper_.join();
         }
     }
+    gpu_reaper_handle_.reset();
 
     LOG_INFO("Coordinator", "Coordinator stopped");
 }

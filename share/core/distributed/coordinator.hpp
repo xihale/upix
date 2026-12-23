@@ -5,6 +5,7 @@
 #include "identity.hpp"
 #include "engine_lifecycle.hpp"
 #include "core/engine.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "core/model_manager.hpp"
 #include "core/tile_processor.hpp"
 #include "core/config.hpp"
@@ -93,6 +94,8 @@ public:
     // start() — the reaper thread is sized from the policy at start().
     void set_engine_idle_timeout(std::chrono::seconds idle_timeout);
     auto engine_idle_timeout() const -> std::chrono::seconds;
+    void set_engine_factory(IdleEngineSlot::Factory factory);
+    bool has_engine() const;
 
     // Upscale a submitted image on the PC's local engine. `image_data` is raw
     // u8 pixels (width*height*channels). Replaces the old multi-worker
@@ -445,6 +448,9 @@ private:
     // Guards/replaces engine_reaper_ (set_engine_idle_timeout may run before
     // start(); the reaper is (re)started there with the current policy).
     std::mutex engine_reaper_mtx_;
+    // Reference-counted handle to the process-wide GPU deep-idle reaper,
+    // acquired in start() and released in stop().
+    GpuDeepIdleReaper::Handle gpu_reaper_handle_;
 
     ModelManager model_manager_;
     // Guards model_manager_ scans/mutations against concurrent model-library

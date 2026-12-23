@@ -10,6 +10,8 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
+#include <stop_token>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -1092,9 +1094,14 @@ auto serve_request(
     const ServeRequestArgs& args,
     const std::string& socket_path,
     const std::atomic<bool>* cancel,
-    ServeProgressCallback on_progress) -> ServeOutcome {
+    ServeProgressCallback on_progress,
+    std::stop_token stop_token) -> ServeOutcome {
     ServeOutcome out;
-    if (cancel && cancel->load()) {
+    auto is_cancelled = [&]() -> bool {
+        return (cancel && cancel->load(std::memory_order_acquire)) ||
+               stop_token.stop_requested();
+    };
+    if (is_cancelled()) {
         out.cancelled = true;
         out.message = "Cancelled";
         return out;
@@ -1179,8 +1186,21 @@ auto serve_request(
         return out;
     }
 
-    // Optional cancellation watcher: calling shutdown_wake() from a background
-    // watcher wakes receive_all() immediately without holding rx_mutex_.
+    // Optional cancellation watcher: calling shutdown_wake() wakes
+    // receive_all() immediately without holding rx_mutex_. When stop_token is
+    // stop-possible, use std::stop_callback (declared after `sock` so callback
+    // deregistration completes before `sock` is destroyed) instead of spawning
+    // a polling thread.
+    struct SockWakeCallback {
+        LocalSocket* sock;
+        void operator()() const noexcept { sock->shutdown_wake(); }
+    };
+    const bool use_stop_token = stop_token.stop_possible();
+    std::optional<std::stop_callback<SockWakeCallback>> stop_cb;
+    if (use_stop_token) {
+        stop_cb.emplace(stop_token, SockWakeCallback{&sock});
+    }
+
     struct CancelWatch {
         std::atomic<bool> done{false};
         std::jthread thread;
@@ -1199,17 +1219,17 @@ auto serve_request(
         ~CancelWatch() {
             done.store(true, std::memory_order_release);
         }
-    } cancel_watch(cancel, &sock);
+    } cancel_watch(use_stop_token ? nullptr : cancel, &sock);
 
     std::vector<uint8_t> rhdr(Protocol::HEADER_SIZE);
     while (true) {
-        if (cancel && cancel->load()) {
+        if (is_cancelled()) {
             out.cancelled = true;
             out.message = "Cancelled";
             return out;
         }
         if (!sock.receive_all(rhdr.data(), rhdr.size())) {
-            if (cancel && cancel->load()) {
+            if (is_cancelled()) {
                 out.cancelled = true;
                 out.message = "Cancelled";
             } else {
@@ -1235,7 +1255,7 @@ auto serve_request(
             }
             std::vector<uint8_t> pbuf(parsed->payload_length);
             if (!sock.receive_all(pbuf.data(), pbuf.size())) {
-                if (cancel && cancel->load()) {
+                if (is_cancelled()) {
                     out.cancelled = true;
                     out.message = "Cancelled";
                 } else {
@@ -1258,7 +1278,7 @@ auto serve_request(
         if (parsed->type == MessageType::MSG_SERVE_DATA) {
             std::vector<uint8_t> dbuf(parsed->payload_length);
             if (!dbuf.empty() && !sock.receive_all(dbuf.data(), dbuf.size())) {
-                if (cancel && cancel->load()) {
+                if (is_cancelled()) {
                     out.cancelled = true;
                     out.message = "Cancelled";
                 } else {
@@ -1281,7 +1301,7 @@ auto serve_request(
 
         std::vector<uint8_t> rhead(parsed->payload_length);
         if (!sock.receive_all(rhead.data(), rhead.size())) {
-            if (cancel && cancel->load()) {
+            if (is_cancelled()) {
                 out.cancelled = true;
                 out.message = "Cancelled";
             } else {
@@ -1308,7 +1328,7 @@ auto serve_request(
         if (!resp.ok) {
             out.message = bounded_cstr(resp.error, sizeof(resp.error));
             if (out.message.empty()) out.message = "daemon processing failed";
-            if (cancel && cancel->load()) out.cancelled = true;
+            if (is_cancelled()) out.cancelled = true;
             return out;
         }
         const size_t avail_path = rhead.size() > resp_bytes ? rhead.size() - resp_bytes : 0;

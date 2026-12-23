@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <utility>
 #include <vector>
@@ -89,6 +90,7 @@ struct BatchRunner {
     const ProcessingConfig& config;
     const BatchCallbacks& callbacks;
     const std::atomic<bool>& cancel;
+    std::stop_token stop_token{};
     const std::string& model_name_used;
     size_t model_total_size = 0;
     int model_input_channels = 3;
@@ -97,6 +99,10 @@ struct BatchRunner {
     bool backup_original = true;
     std::chrono::steady_clock::time_point batch_start_time;
     std::atomic<size_t> skip_count{0};
+
+    auto is_cancelled() const -> bool {
+        return cancel.load(std::memory_order_acquire) || stop_token.stop_requested();
+    }
 
     auto prepare_task(const std::string& in_path,
                       const std::string& out_path) -> PrepareOutcome;

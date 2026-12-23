@@ -39,6 +39,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/distributed/engine_lifecycle.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "utils/platform.hpp"
 
 namespace upix {
@@ -87,6 +89,28 @@ public:
     // the CLI is set by cmd_daemon (600 s).
     auto set_idle_timeout(int seconds) -> void;
 
+    // Idle window after which the daemon's engine and tile processor are
+    // destroyed (and recreated lazily on the next request) while keeping the
+    // socket open. Defaults to UPIX_COORDINATOR_ENGINE_IDLE_SECS or 120s;
+    // 0 disables idle engine release.
+    void set_engine_idle_timeout(std::chrono::seconds idle_timeout);
+    auto engine_idle_timeout() const -> std::chrono::seconds;
+
+    // Override the engine creation factory (for unit tests; call before start()).
+    void set_engine_factory(IdleEngineSlot::Factory factory);
+
+    // Destroy the idle engine and processor when active_conns_ is zero and the
+    // engine idle policy has expired. Returns true if released.
+    bool release_engine_if_idle();
+
+    // True when an engine instance is currently live in the slot.
+    bool has_engine() const;
+
+    // Snapshot the currently loaded model name and scale without contending on
+    // engine_mutex_ during inference. Preserved while the engine is unloaded
+    // during idle periods so SR-marker checks and output prep keep working.
+    auto current_loaded_model_meta() const -> std::pair<std::string, int>;
+
 private:
     // Handle one client connection on its own thread. Takes ownership of the
     // socket; the fd is closed exactly once when sock is destroyed on return.
@@ -103,10 +127,6 @@ private:
     // Ensure engine has `model_name` loaded; reload if it differs. Serialized
     // by engine_mutex_. Returns the param/bin resolution error if lookup fails.
     auto ensure_model_loaded(const std::string& model_name) -> int;
-
-    // Snapshot the currently loaded model name and scale without contending on
-    // engine_mutex_ during inference.
-    auto current_loaded_model_meta() const -> std::pair<std::string, int>;
 
     // Join every connection thread. Interrupts blocked socket reads first (via
     // ::shutdown on a per-connection watch fd) so a client that connected but
@@ -133,11 +153,15 @@ private:
         std::atomic<bool> cancel{false};
     };
 
-    std::unique_ptr<Engine> engine_;
+    IdleEngineSlot engine_slot_;
+    bool custom_engine_factory_ = false;
     std::unique_ptr<ModelManager> models_;
     std::unique_ptr<LocalServer> server_;
     std::unique_ptr<TileProcessor> processor_;
-    std::mutex engine_mutex_;     // serializes engine access (Vulkan constraint)
+    mutable std::mutex engine_mutex_;  // serializes engine access (Vulkan constraint)
+    // Reference-counted handle to the process-wide GPU deep-idle reaper,
+    // acquired in start() and released on shutdown.
+    GpuDeepIdleReaper::Handle gpu_reaper_handle_;
     // Single shutdown source of truth: stop() requests it, run()'s accept loop
     // and drain_connections() poll the derived token.
     std::stop_source stop_src_;

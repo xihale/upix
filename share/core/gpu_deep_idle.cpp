@@ -2,8 +2,12 @@
 
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdlib>
 #include <mutex>
+#include <stop_token>
+#include <thread>
+#include <utility>
 
 #include "core/distributed/engine_lifecycle.hpp"
 #include "core/ncnn_engine_impl.hpp"
@@ -211,6 +215,134 @@ void trim_process_memory() {
 #if defined(__GLIBC__)
     malloc_trim(0);
 #endif
+}
+
+int live_engine_count() {
+    return g_engines_alive.load(std::memory_order_acquire);
+}
+
+bool is_gpu_stack_torn_down() {
+    std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+    return g_stack_torn_down;
+}
+
+void reload_gpu_deep_idle_policy_from_env() {
+    std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+    gpu_deep_idle_policy() = GpuDeepIdlePolicy{GpuDeepIdlePolicy::idle_timeout_from_env()};
+}
+
+namespace {
+
+struct ReaperState {
+    std::mutex mutex;
+    size_t active_handles = 0;
+    std::jthread thread;
+    std::atomic<uint64_t> thread_starts{0};
+    std::atomic<uint64_t> sweeps{0};
+};
+
+ReaperState& reaper_state() {
+    static ReaperState state;
+    return state;
+}
+
+void reaper_loop(std::stop_token st) {
+    auto& state = reaper_state();
+    std::mutex sleep_mtx;
+    std::condition_variable_any sleep_cv;
+    std::unique_lock<std::mutex> lk(sleep_mtx);
+    while (!st.stop_requested()) {
+        std::chrono::milliseconds interval{0};
+        {
+            std::lock_guard<std::mutex> policy_lk(g_deep_idle_mutex);
+            interval = gpu_deep_idle_policy().sweep_interval();
+        }
+        if (interval.count() <= 0) {
+            break;
+        }
+        sleep_cv.wait_for(lk, st, interval, [] { return false; });
+        if (st.stop_requested()) {
+            break;
+        }
+        lk.unlock();
+        (void)deep_idle_release_gpu_if_expired();
+        state.sweeps.fetch_add(1, std::memory_order_release);
+        lk.lock();
+    }
+}
+
+void release_reaper_handle() noexcept {
+    auto& state = reaper_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.active_handles == 0) {
+        return;
+    }
+    --state.active_handles;
+    if (state.active_handles == 0 && state.thread.joinable()) {
+        state.thread.request_stop();
+        state.thread.join();
+    }
+}
+
+} // namespace
+
+GpuDeepIdleReaper::Handle::~Handle() {
+    reset();
+}
+
+GpuDeepIdleReaper::Handle::Handle(Handle&& other) noexcept
+    : active_(std::exchange(other.active_, false)) {}
+
+GpuDeepIdleReaper::Handle& GpuDeepIdleReaper::Handle::operator=(Handle&& other) noexcept {
+    if (this != &other) {
+        reset();
+        active_ = std::exchange(other.active_, false);
+    }
+    return *this;
+}
+
+void GpuDeepIdleReaper::Handle::reset() noexcept {
+    if (std::exchange(active_, false)) {
+        release_reaper_handle();
+    }
+}
+
+GpuDeepIdleReaper::Handle GpuDeepIdleReaper::acquire() {
+    auto& state = reaper_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    ++state.active_handles;
+    if (state.active_handles == 1 && !state.thread.joinable()) {
+        bool enabled = false;
+        {
+            std::lock_guard<std::mutex> policy_lk(g_deep_idle_mutex);
+            enabled = gpu_deep_idle_policy().enabled();
+        }
+        if (enabled) {
+            state.thread_starts.fetch_add(1, std::memory_order_relaxed);
+            state.thread = std::jthread([](std::stop_token st) { reaper_loop(st); });
+        }
+    }
+    return Handle{true};
+}
+
+size_t GpuDeepIdleReaper::active_handles() {
+    auto& state = reaper_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.active_handles;
+}
+
+bool GpuDeepIdleReaper::is_running() {
+    auto& state = reaper_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.thread.joinable();
+}
+
+uint64_t GpuDeepIdleReaper::thread_start_count() {
+    return reaper_state().thread_starts.load(std::memory_order_acquire);
+}
+
+uint64_t GpuDeepIdleReaper::sweep_count() {
+    return reaper_state().sweeps.load(std::memory_order_acquire);
 }
 
 } // namespace upix
