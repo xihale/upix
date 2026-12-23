@@ -65,7 +65,6 @@ const Workspace = struct {
     free_buffers: std.ArrayList([]f32),
     col_buf: []f32,
     b_pack: []f32,
-    weight_perm_buf: []f32,
 
     fn init(allocator: std.mem.Allocator) Workspace {
         return .{
@@ -73,7 +72,6 @@ const Workspace = struct {
             .free_buffers = .empty,
             .col_buf = &.{},
             .b_pack = &.{},
-            .weight_perm_buf = &.{},
         };
     }
 
@@ -84,7 +82,6 @@ const Workspace = struct {
         self.free_buffers.deinit(self.allocator);
         if (self.col_buf.len > 0) self.allocator.free(self.col_buf);
         if (self.b_pack.len > 0) self.allocator.free(self.b_pack);
-        if (self.weight_perm_buf.len > 0) self.allocator.free(self.weight_perm_buf);
         self.* = undefined;
     }
 
@@ -540,6 +537,205 @@ fn packBPanels(
     return b_pack;
 }
 
+const Im2ColPackSpec = struct {
+    inp_base: [*]const f32,
+    inp_w: usize,
+    inp_h: usize,
+    in_plane: usize,
+    g_in_off: usize,
+    out_w: usize,
+    kernel_w: usize,
+    kernel_h: usize,
+    maxk: usize,
+    dilation_w: usize,
+    dilation_h: usize,
+    stride_w: usize,
+    stride_h: usize,
+    pl: usize,
+    pt: usize,
+    pad_value: f32,
+};
+
+fn packIm2ColPanels(
+    ws: *Workspace,
+    spec: Im2ColPackSpec,
+    kc0: usize,
+    kc_len: usize,
+    jc0: usize,
+    nc_len: usize,
+) ![]f32 {
+    const num_panels = std.math.divCeil(usize, nc_len, GEMM_NR) catch unreachable;
+    const needed = num_panels * kc_len * GEMM_NR;
+    const b_pack = try ws.ensureScratch(&ws.b_pack, needed);
+    const full_panels = nc_len / GEMM_NR;
+
+    const inp_w_i: isize = @intCast(spec.inp_w);
+    const inp_h_i: isize = @intCast(spec.inp_h);
+    const pl_i: isize = @intCast(spec.pl);
+    const pt_i: isize = @intCast(spec.pt);
+    const dil_w_i: isize = @intCast(spec.dilation_w);
+    const dil_h_i: isize = @intCast(spec.dilation_h);
+    const pad_val = spec.pad_value;
+    const vpad: Vec4 = @splat(pad_val);
+
+    const ic0 = kc0 / spec.maxk;
+    const k_rem0 = kc0 % spec.maxk;
+    const ky0 = k_rem0 / spec.kernel_w;
+    const kx0 = k_rem0 % spec.kernel_w;
+    const src_ch0 = spec.inp_base + (spec.g_in_off + ic0) * spec.in_plane;
+
+    var dst_ptr = b_pack.ptr;
+    for (0..full_panels) |p| {
+        const j0 = jc0 + p * GEMM_NR;
+        const oy0 = j0 / spec.out_w;
+        const ox0 = j0 % spec.out_w;
+
+        var ky = ky0;
+        var kx = kx0;
+        var src_ch = src_ch0;
+
+        if (spec.stride_w == 1 and ox0 + GEMM_NR <= spec.out_w) {
+            const oy0_sh: isize = @as(isize, @intCast(oy0 * spec.stride_h)) - pt_i;
+            const ox0_base: isize = @as(isize, @intCast(ox0)) - pl_i;
+            var sy = oy0_sh + @as(isize, @intCast(ky)) * dil_h_i;
+            var sx0 = ox0_base + @as(isize, @intCast(kx)) * dil_w_i;
+
+            for (0..kc_len) |_| {
+                if (sy >= 0 and sy < inp_h_i) {
+                    const row_ptr = src_ch + @as(usize, @intCast(sy)) * spec.inp_w;
+                    if (sx0 >= 0 and sx0 + @as(isize, GEMM_NR) <= inp_w_i) {
+                        const sp = row_ptr + @as(usize, @intCast(sx0));
+                        storeVec4(dst_ptr, loadVec4(sp));
+                        storeVec4(dst_ptr + 4, loadVec4(sp + 4));
+                    } else {
+                        inline for (0..GEMM_NR) |lane| {
+                            const sx = sx0 + @as(isize, lane);
+                            dst_ptr[lane] = if (sx >= 0 and sx < inp_w_i)
+                                row_ptr[@intCast(sx)]
+                            else
+                                pad_val;
+                        }
+                    }
+                } else {
+                    storeVec4(dst_ptr, vpad);
+                    storeVec4(dst_ptr + 4, vpad);
+                }
+                dst_ptr += GEMM_NR;
+
+                kx += 1;
+                sx0 += dil_w_i;
+                if (kx == spec.kernel_w) {
+                    kx = 0;
+                    sx0 = ox0_base;
+                    ky += 1;
+                    sy += dil_h_i;
+                    if (ky == spec.kernel_h) {
+                        ky = 0;
+                        sy = oy0_sh;
+                        src_ch += spec.in_plane;
+                    }
+                }
+            }
+        } else {
+            var lane_oy_sh: [GEMM_NR]isize = undefined;
+            var lane_ox_sw: [GEMM_NR]isize = undefined;
+            var oy_l = oy0;
+            var ox_l = ox0;
+            for (0..GEMM_NR) |lane| {
+                lane_oy_sh[lane] = @as(isize, @intCast(oy_l * spec.stride_h)) - pt_i;
+                lane_ox_sw[lane] = @as(isize, @intCast(ox_l * spec.stride_w)) - pl_i;
+                ox_l += 1;
+                if (ox_l == spec.out_w) {
+                    ox_l = 0;
+                    oy_l += 1;
+                }
+            }
+
+            var ky_dil: isize = @as(isize, @intCast(ky)) * dil_h_i;
+            var kx_dil: isize = @as(isize, @intCast(kx)) * dil_w_i;
+            for (0..kc_len) |_| {
+                inline for (0..GEMM_NR) |lane| {
+                    const sy = lane_oy_sh[lane] + ky_dil;
+                    const sx = lane_ox_sw[lane] + kx_dil;
+                    dst_ptr[lane] = if (sy >= 0 and sy < inp_h_i and sx >= 0 and sx < inp_w_i)
+                        src_ch[@as(usize, @intCast(sy)) * spec.inp_w + @as(usize, @intCast(sx))]
+                    else
+                        pad_val;
+                }
+                dst_ptr += GEMM_NR;
+
+                kx += 1;
+                kx_dil += dil_w_i;
+                if (kx == spec.kernel_w) {
+                    kx = 0;
+                    kx_dil = 0;
+                    ky += 1;
+                    ky_dil += dil_h_i;
+                    if (ky == spec.kernel_h) {
+                        ky = 0;
+                        ky_dil = 0;
+                        src_ch += spec.in_plane;
+                    }
+                }
+            }
+        }
+    }
+
+    const rem = nc_len - full_panels * GEMM_NR;
+    if (rem > 0) {
+        const j0 = jc0 + full_panels * GEMM_NR;
+        var oy_l = j0 / spec.out_w;
+        var ox_l = j0 % spec.out_w;
+        var lane_oy_sh: [GEMM_NR]isize = undefined;
+        var lane_ox_sw: [GEMM_NR]isize = undefined;
+        for (0..rem) |lane| {
+            lane_oy_sh[lane] = @as(isize, @intCast(oy_l * spec.stride_h)) - pt_i;
+            lane_ox_sw[lane] = @as(isize, @intCast(ox_l * spec.stride_w)) - pl_i;
+            ox_l += 1;
+            if (ox_l == spec.out_w) {
+                ox_l = 0;
+                oy_l += 1;
+            }
+        }
+
+        var ky = ky0;
+        var kx = kx0;
+        var src_ch = src_ch0;
+        var ky_dil: isize = @as(isize, @intCast(ky)) * dil_h_i;
+        var kx_dil: isize = @as(isize, @intCast(kx)) * dil_w_i;
+        for (0..kc_len) |_| {
+            for (0..rem) |lane| {
+                const sy = lane_oy_sh[lane] + ky_dil;
+                const sx = lane_ox_sw[lane] + kx_dil;
+                dst_ptr[lane] = if (sy >= 0 and sy < inp_h_i and sx >= 0 and sx < inp_w_i)
+                    src_ch[@as(usize, @intCast(sy)) * spec.inp_w + @as(usize, @intCast(sx))]
+                else
+                    pad_val;
+            }
+            for (rem..GEMM_NR) |lane| {
+                dst_ptr[lane] = 0.0;
+            }
+            dst_ptr += GEMM_NR;
+
+            kx += 1;
+            kx_dil += dil_w_i;
+            if (kx == spec.kernel_w) {
+                kx = 0;
+                kx_dil = 0;
+                ky += 1;
+                ky_dil += dil_h_i;
+                if (ky == spec.kernel_h) {
+                    ky = 0;
+                    ky_dil = 0;
+                    src_ch += spec.in_plane;
+                }
+            }
+        }
+    }
+
+    return b_pack;
+}
+
 inline fn gemmUkernel6x8(
     kc_len: usize,
     a_ptr: [*]const f32,
@@ -683,13 +879,18 @@ inline fn gemmUkernel1x8(
     storeVec4(c_ptr + 4, acc1);
 }
 
-fn gemmRcr(
+const BSource = union(enum) {
+    dense: []const f32,
+    im2col: Im2ColPackSpec,
+};
+
+fn gemmRcrCore(
     ws: *Workspace,
     m_dim: usize,
     n_dim: usize,
     k_dim: usize,
     a: []const f32,
-    b: []const f32,
+    b_source: BSource,
     bias: ?[]const f32,
     c: []f32,
     epi: Epi,
@@ -717,7 +918,10 @@ fn gemmRcr(
             const kc_len = @min(k_dim - kc0, GEMM_KC);
             const first_kc = kc0 == 0;
             const kc_last = kc0 + kc_len == k_dim;
-            const b_pack = try packBPanels(ws, b, n_dim, kc0, kc_len, jc0, nc_len);
+            const b_pack = switch (b_source) {
+                .dense => |b| try packBPanels(ws, b, n_dim, kc0, kc_len, jc0, nc_len),
+                .im2col => |spec| try packIm2ColPanels(ws, spec, kc0, kc_len, jc0, nc_len),
+            };
 
             const bp_base = b_pack.ptr;
             const a_base = a.ptr;
@@ -824,6 +1028,34 @@ fn gemmRcr(
         }
         jc0 += nc_len;
     }
+}
+
+fn gemmRcr(
+    ws: *Workspace,
+    m_dim: usize,
+    n_dim: usize,
+    k_dim: usize,
+    a: []const f32,
+    b: []const f32,
+    bias: ?[]const f32,
+    c: []f32,
+    epi: Epi,
+) !void {
+    try gemmRcrCore(ws, m_dim, n_dim, k_dim, a, .{ .dense = b }, bias, c, epi);
+}
+
+fn gemmRcrIm2Col(
+    ws: *Workspace,
+    m_dim: usize,
+    n_dim: usize,
+    k_dim: usize,
+    a: []const f32,
+    spec: Im2ColPackSpec,
+    bias: ?[]const f32,
+    c: []f32,
+    epi: Epi,
+) !void {
+    try gemmRcrCore(ws, m_dim, n_dim, k_dim, a, .{ .im2col = spec }, bias, c, epi);
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,59 +1233,14 @@ fn forwardConv(
         return out;
     }
 
-    // General / grouped convolution: im2col + GEMM.
+    // General / grouped convolution: implicit-im2col packed GEMM.
     const in_g = num_input / group;
     const out_g = num_output / group;
     const maxk = kernel_w * kernel_h;
     const k_dim = in_g * maxk;
-    const col_len = k_dim * out_plane;
-    const col = try ws.ensureScratch(&ws.col_buf, col_len);
     const epi_cap = Epi.handles(act);
 
     for (0..group) |g| {
-        for (0..in_g) |ic| {
-            const src = inp.channel(g * in_g + ic);
-            for (0..kernel_h) |ky| {
-                const sy_base: isize = @as(isize, @intCast(ky * dilation_h)) - @as(isize, @intCast(pt));
-                for (0..kernel_w) |kx| {
-                    const sx_base: isize = @as(isize, @intCast(kx * dilation_w)) - @as(isize, @intCast(pl));
-                    const col_row_idx = (ic * maxk) + ky * kernel_w + kx;
-                    const col_row = col[col_row_idx * out_plane .. (col_row_idx + 1) * out_plane];
-
-                    for (0..out_h) |oy| {
-                        const sy = sy_base + @as(isize, @intCast(oy * stride_h));
-                        const dst_seg = col_row[oy * out_w .. (oy + 1) * out_w];
-                        if (sy < 0 or sy >= @as(isize, @intCast(inp.h))) {
-                            @memset(dst_seg, pad_value);
-                            continue;
-                        }
-                        const sy_u: usize = @intCast(sy);
-                        const src_row = src[sy_u * inp.w .. (sy_u + 1) * inp.w];
-                        if (stride_w == 1) {
-                            const out_w_i: isize = @intCast(out_w);
-                            const ox_start: usize = @intCast(std.math.clamp(-sx_base, 0, out_w_i));
-                            const ox_end: usize = @intCast(std.math.clamp(@as(isize, @intCast(inp.w)) - sx_base, 0, out_w_i));
-                            if (ox_start > 0) @memset(dst_seg[0..ox_start], pad_value);
-                            if (ox_start < ox_end) {
-                                const s_off: usize = @intCast(sx_base + @as(isize, @intCast(ox_start)));
-                                const seg_len = ox_end - ox_start;
-                                @memcpy(dst_seg[ox_start..ox_end], src_row[s_off .. s_off + seg_len]);
-                            }
-                            if (ox_end < out_w) @memset(dst_seg[ox_end..], pad_value);
-                        } else {
-                            for (dst_seg, 0..) |*slot, ox| {
-                                const sx = sx_base + @as(isize, @intCast(ox * stride_w));
-                                slot.* = if (sx >= 0 and sx < @as(isize, @intCast(inp.w)))
-                                    src_row[@intCast(sx)]
-                                else
-                                    pad_value;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         const a = weights[g * out_g * k_dim .. (g + 1) * out_g * k_dim];
         const bs: ?[]const f32 = if (bias) |b_slice| b_slice[g * out_g .. (g + 1) * out_g] else null;
         const c = out.backing[g * out_g * out_plane .. (g + 1) * out_g * out_plane];
@@ -1061,7 +1248,25 @@ fn forwardConv(
             .prelu_chan => .{ .prelu = slopeGroup(act.slopes, g, out_g) },
             else => Epi.fromSpec(act),
         } else .{ .none = {} };
-        try gemmRcr(ws, out_g, out_plane, k_dim, a, col, bs, c, epi);
+        const pack_spec: Im2ColPackSpec = .{
+            .inp_base = inp.backing.ptr,
+            .inp_w = inp.w,
+            .inp_h = inp.h,
+            .in_plane = in_plane,
+            .g_in_off = g * in_g,
+            .out_w = out_w,
+            .kernel_w = kernel_w,
+            .kernel_h = kernel_h,
+            .maxk = maxk,
+            .dilation_w = dilation_w,
+            .dilation_h = dilation_h,
+            .stride_w = stride_w,
+            .stride_h = stride_h,
+            .pl = pl,
+            .pt = pt,
+            .pad_value = pad_value,
+        };
+        try gemmRcrIm2Col(ws, out_g, out_plane, k_dim, a, pack_spec, bs, c, epi);
     }
 
     if (!epi_cap) {
@@ -1090,7 +1295,7 @@ fn forwardDeconv(
     output_w_param: i32,
     output_h_param: i32,
     group: usize,
-    weights: []const f32,
+    weights_perm: []const f32,
     bias: ?[]const f32,
     act: ActSpec,
 ) !Tensor {
@@ -1135,21 +1340,12 @@ fn forwardDeconv(
 
     const m_dim = out_g * maxk;
     const perm_len = m_dim * in_g;
+    if (weights_perm.len < group * perm_len) return error.InvalidGraph;
     const col_len = m_dim * in_plane;
-    const w_perm = try ws.ensureScratch(&ws.weight_perm_buf, perm_len);
     const col = try ws.ensureScratch(&ws.col_buf, col_len);
 
     for (0..group) |g| {
-        const w_src = weights[g * out_g * in_g * maxk .. (g + 1) * out_g * in_g * maxk];
-        for (0..out_g) |oc| {
-            for (0..in_g) |ic| {
-                const src_k = w_src[(oc * in_g + ic) * maxk .. (oc * in_g + ic + 1) * maxk];
-                for (src_k, 0..) |wv, k| {
-                    w_perm[(oc * maxk + k) * in_g + ic] = wv;
-                }
-            }
-        }
-
+        const w_perm = weights_perm[g * perm_len .. (g + 1) * perm_len];
         const b_in = inp.backing[g * in_g * in_plane .. (g + 1) * in_g * in_plane];
         try gemmRcr(ws, m_dim, in_plane, in_g, w_perm, b_in, null, col, .{ .none = {} });
 
@@ -1353,8 +1549,8 @@ fn forwardInterp(
             defer alloc.free(x_tab);
             const y_tab = try alloc.alloc(CubicTap, out_h);
             defer alloc.free(y_tab);
-            const row_buf = try alloc.alloc([4]f32, out_w);
-            defer alloc.free(row_buf);
+            const row_cache = try alloc.alloc(f32, out_w * 4);
+            defer alloc.free(row_cache);
 
             for (0..out_w) |dx| {
                 const fx = if (align_corner)
@@ -1376,24 +1572,48 @@ fn forwardInterp(
             for (0..inp.c) |c| {
                 const src = inp.channel(c);
                 const dst = out.channelMut(c);
+                var cached_cy = [_]?usize{ null, null, null, null };
+
                 for (y_tab, 0..) |yt, dy| {
-                    const r0 = src[yt.idx[0] * inp.w .. (yt.idx[0] + 1) * inp.w];
-                    const r1 = src[yt.idx[1] * inp.w .. (yt.idx[1] + 1) * inp.w];
-                    const r2 = src[yt.idx[2] * inp.w .. (yt.idx[2] + 1) * inp.w];
-                    const r3 = src[yt.idx[3] * inp.w .. (yt.idx[3] + 1) * inp.w];
-                    for (x_tab, 0..) |xt, dx| {
-                        const sx = xt.idx;
-                        const wx = xt.w;
-                        row_buf[dx][0] = r0[sx[0]] * wx[0] + r0[sx[1]] * wx[1] + r0[sx[2]] * wx[2] + r0[sx[3]] * wx[3];
-                        row_buf[dx][1] = r1[sx[0]] * wx[0] + r1[sx[1]] * wx[1] + r1[sx[2]] * wx[2] + r1[sx[3]] * wx[3];
-                        row_buf[dx][2] = r2[sx[0]] * wx[0] + r2[sx[1]] * wx[1] + r2[sx[2]] * wx[2] + r2[sx[3]] * wx[3];
-                        row_buf[dx][3] = r3[sx[0]] * wx[0] + r3[sx[1]] * wx[1] + r3[sx[2]] * wx[2] + r3[sx[3]] * wx[3];
+                    for (yt.idx) |cy| {
+                        const slot = cy & 3;
+                        if (cached_cy[slot] != cy) {
+                            const srow = src[cy * inp.w .. (cy + 1) * inp.w];
+                            const cbuf = row_cache[slot * out_w .. (slot + 1) * out_w];
+                            for (cbuf, x_tab) |*out_x, xt| {
+                                const sx = xt.idx;
+                                const wx = xt.w;
+                                out_x.* = srow[sx[0]] * wx[0] + srow[sx[1]] * wx[1] + srow[sx[2]] * wx[2] + srow[sx[3]] * wx[3];
+                            }
+                            cached_cy[slot] = cy;
+                        }
                     }
+
+                    const s0 = yt.idx[0] & 3;
+                    const s1 = yt.idx[1] & 3;
+                    const s2 = yt.idx[2] & 3;
+                    const s3 = yt.idx[3] & 3;
+                    const r0 = row_cache[s0 * out_w .. (s0 + 1) * out_w];
+                    const r1 = row_cache[s1 * out_w .. (s1 + 1) * out_w];
+                    const r2 = row_cache[s2 * out_w .. (s2 + 1) * out_w];
+                    const r3 = row_cache[s3 * out_w .. (s3 + 1) * out_w];
+
                     const drow = dst[dy * out_w .. (dy + 1) * out_w];
                     const wy = yt.w;
-                    for (drow, 0..) |*slot, dx| {
-                        const rb = row_buf[dx];
-                        slot.* = rb[0] * wy[0] + rb[1] * wy[1] + rb[2] * wy[2] + rb[3] * wy[3];
+                    const vw0: Vec4 = @splat(wy[0]);
+                    const vw1: Vec4 = @splat(wy[1]);
+                    const vw2: Vec4 = @splat(wy[2]);
+                    const vw3: Vec4 = @splat(wy[3]);
+                    var dx: usize = 0;
+                    while (dx + 4 <= out_w) : (dx += 4) {
+                        const v = loadVec4(r0.ptr + dx) * vw0 +
+                            loadVec4(r1.ptr + dx) * vw1 +
+                            loadVec4(r2.ptr + dx) * vw2 +
+                            loadVec4(r3.ptr + dx) * vw3;
+                        storeVec4(drow.ptr + dx, v);
+                    }
+                    while (dx < out_w) : (dx += 1) {
+                        drow[dx] = r0[dx] * wy[0] + r1[dx] * wy[1] + r2[dx] * wy[2] + r3[dx] * wy[3];
                     }
                 }
             }
@@ -1620,6 +1840,7 @@ const ExecPlan = struct {
     bottoms2: [][]usize,
     tops2: [][]usize,
     remaining2: []usize,
+    deconv_weights: []?[]f32,
     input_blob: usize,
     output_blob: usize,
 
@@ -1631,6 +1852,10 @@ const ExecPlan = struct {
         for (self.tops2) |t| allocator.free(t);
         allocator.free(self.tops2);
         allocator.free(self.remaining2);
+        for (self.deconv_weights) |maybe_w| {
+            if (maybe_w) |w| allocator.free(w);
+        }
+        allocator.free(self.deconv_weights);
         self.* = undefined;
     }
 };
@@ -1745,10 +1970,51 @@ fn buildExecPlan(allocator: std.mem.Allocator, graph: *const ncnn.NcnnGraph) !Ex
     const output_blob = resolveChain(canon, meta.output_blob);
 
     const remaining2 = try allocator.alloc(usize, meta.blob_count);
+    errdefer allocator.free(remaining2);
     @memset(remaining2, 0);
     for (bottoms2, 0..) |bs, l| {
         if (skip[l]) continue;
         for (bs) |b| remaining2[b] += 1;
+    }
+
+    const deconv_weights = try allocator.alloc(?[]f32, n);
+    @memset(deconv_weights, null);
+    errdefer {
+        for (deconv_weights) |maybe_w| {
+            if (maybe_w) |w| allocator.free(w);
+        }
+        allocator.free(deconv_weights);
+    }
+
+    for (meta.layers, 0..) |layer, li| {
+        switch (layer.op) {
+            .deconvolution => |d| {
+                if (d.group == 0) return error.InvalidGraph;
+                const in_g = d.num_input / d.group;
+                const out_g = d.num_output / d.group;
+                const maxk = d.kernel_w * d.kernel_h;
+                const group_len = out_g * maxk * in_g;
+                const total_len = d.group * group_len;
+                const weights = graph.slice(d.weight);
+                if (weights.len < total_len) return error.InvalidGraph;
+
+                const perm = try allocator.alloc(f32, total_len);
+                for (0..d.group) |g| {
+                    const w_src = weights[g * group_len .. (g + 1) * group_len];
+                    const w_dst = perm[g * group_len .. (g + 1) * group_len];
+                    for (0..out_g) |oc| {
+                        for (0..in_g) |ic| {
+                            const src_k = w_src[(oc * in_g + ic) * maxk .. (oc * in_g + ic + 1) * maxk];
+                            for (src_k, 0..) |wv, k| {
+                                w_dst[(oc * maxk + k) * in_g + ic] = wv;
+                            }
+                        }
+                    }
+                }
+                deconv_weights[li] = perm;
+            },
+            else => {},
+        }
     }
 
     return .{
@@ -1757,6 +2023,7 @@ fn buildExecPlan(allocator: std.mem.Allocator, graph: *const ncnn.NcnnGraph) !Ex
         .bottoms2 = bottoms2,
         .tops2 = tops2,
         .remaining2 = remaining2,
+        .deconv_weights = deconv_weights,
         .input_blob = input_blob,
         .output_blob = output_blob,
     };
@@ -1879,6 +2146,7 @@ fn runGraphPlanar(
                 else
                     ActSpec.fromNcnn(d.activation_type, d.activation_params);
 
+                const weights_perm = plan.deconv_weights[layer_idx] orelse return error.InvalidGraph;
                 const out = try forwardDeconv(
                     ws,
                     inp,
@@ -1899,7 +2167,7 @@ fn runGraphPlanar(
                     d.output_w,
                     d.output_h,
                     d.group,
-                    graph.slice(d.weight),
+                    weights_perm,
                     if (d.bias_term) graph.slice(d.bias) else null,
                     act,
                 );
@@ -3512,4 +3780,364 @@ test "processImageU8Single is leak-free and reuse-safe with overlap blending" {
     const out_fresh = try processImageU8Single(alloc, img, @intCast(W), @intCast(H), @intCast(CH), &eng_fresh, 8, 2, false);
     defer alloc.free(out_fresh);
     try std.testing.expectEqualSlices(u8, out1, out_fresh);
+}
+
+fn refConvGeneral(
+    allocator: std.mem.Allocator,
+    inp: []const f32,
+    w: usize,
+    h: usize,
+    cin: usize,
+    weights: []const f32,
+    bias: []const f32,
+    cout: usize,
+    kw: usize,
+    kh: usize,
+    dil_w: usize,
+    dil_h: usize,
+    stride_w: usize,
+    stride_h: usize,
+    pl: usize,
+    pr: usize,
+    pt: usize,
+    pb: usize,
+    pad_value: f32,
+    group: usize,
+    prelu_slopes: ?[]const f32,
+) ![]f32 {
+    const kext_w = dil_w * (kw - 1) + 1;
+    const kext_h = dil_h * (kh - 1) + 1;
+    const ow = (w + pl + pr - kext_w) / stride_w + 1;
+    const oh = (h + pt + pb - kext_h) / stride_h + 1;
+    const in_g = cin / group;
+    const out_g = cout / group;
+    const maxk = kw * kh;
+
+    const out = try allocator.alloc(f32, cout * oh * ow);
+    for (0..group) |g| {
+        for (0..out_g) |og| {
+            const oc = g * out_g + og;
+            for (0..oh) |oy| {
+                for (0..ow) |ox| {
+                    var s = bias[oc];
+                    for (0..in_g) |ig| {
+                        const ic = g * in_g + ig;
+                        for (0..kh) |ky| {
+                            const sy: isize = @as(isize, @intCast(oy * stride_h + ky * dil_h)) - @as(isize, @intCast(pt));
+                            for (0..kw) |kx| {
+                                const sx: isize = @as(isize, @intCast(ox * stride_w + kx * dil_w)) - @as(isize, @intCast(pl));
+                                const iv = if (sy >= 0 and sx >= 0 and sy < @as(isize, @intCast(h)) and sx < @as(isize, @intCast(w)))
+                                    inp[ic * h * w + @as(usize, @intCast(sy)) * w + @as(usize, @intCast(sx))]
+                                else
+                                    pad_value;
+                                const w_idx = ((g * out_g + og) * in_g + ig) * maxk + ky * kw + kx;
+                                s += weights[w_idx] * iv;
+                            }
+                        }
+                    }
+                    if (prelu_slopes) |slopes| {
+                        if (s < 0.0) s *= slopes[oc];
+                    }
+                    out[oc * oh * ow + oy * ow + ox] = s;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+test "implicit im2col conv covers stride, dilation, asymmetric padding, pad_value, and groups" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        w: usize,
+        h: usize,
+        cin: usize,
+        cout: usize,
+        kw: usize,
+        kh: usize,
+        dil_w: usize,
+        dil_h: usize,
+        sw: usize,
+        sh: usize,
+        pl: usize,
+        pr: usize,
+        pt: usize,
+        pb: usize,
+        pad_value: f32,
+        group: usize,
+        with_prelu: bool,
+    };
+
+    const cases = [_]Case{
+        // Unit stride, asymmetric padding, non-zero pad_value, ragged width.
+        .{ .w = 13, .h = 11, .cin = 4, .cout = 7, .kw = 3, .kh = 3, .dil_w = 1, .dil_h = 1, .sw = 1, .sh = 1, .pl = 0, .pr = 2, .pt = 1, .pb = 3, .pad_value = -0.35, .group = 1, .with_prelu = false },
+        // Non-unit strides, non-square kernel, dilation, asymmetric padding, non-zero pad_value.
+        .{ .w = 15, .h = 14, .cin = 5, .cout = 8, .kw = 3, .kh = 2, .dil_w = 2, .dil_h = 2, .sw = 2, .sh = 3, .pl = 1, .pr = 2, .pt = 0, .pb = 1, .pad_value = 0.75, .group = 1, .with_prelu = false },
+        // Grouped convolution with dilation, mixed stride, non-zero pad_value, and fused PReLU.
+        .{ .w = 11, .h = 10, .cin = 6, .cout = 9, .kw = 3, .kh = 3, .dil_w = 2, .dil_h = 1, .sw = 1, .sh = 2, .pl = 2, .pr = 1, .pt = 1, .pb = 0, .pad_value = 0.25, .group = 3, .with_prelu = true },
+        // Multi-NC (> 512) and multi-KC (> 128) with partial tail (out_plane % 8 != 0) and both 6x8 & 1x8 microkernels.
+        .{ .w = 29, .h = 21, .cin = 18, .cout = 13, .kw = 3, .kh = 3, .dil_w = 1, .dil_h = 1, .sw = 1, .sh = 1, .pl = 1, .pr = 1, .pt = 1, .pb = 1, .pad_value = 0.0, .group = 1, .with_prelu = true },
+    };
+
+    for (cases, 0..) |tc, ci| {
+        const inp = try testInputChw(alloc, tc.w, tc.h, tc.cin);
+        defer alloc.free(inp);
+
+        const in_g = tc.cin / tc.group;
+        const w_len = tc.cout * in_g * tc.kw * tc.kh;
+        const weights = try alloc.alloc(f32, w_len);
+        defer alloc.free(weights);
+        for (weights, 0..) |*v, i| v.* = testPrng(0x3141 +% ci * 97 +% i, i, -0.6, 0.6);
+
+        const bias = try alloc.alloc(f32, tc.cout);
+        defer alloc.free(bias);
+        for (bias, 0..) |*v, i| v.* = testPrng(0x2718 +% ci, i, -0.2, 0.2);
+
+        const slopes = try alloc.alloc(f32, tc.cout);
+        defer alloc.free(slopes);
+        for (slopes, 0..) |*v, i| v.* = 0.05 + 0.03 * @as(f32, @floatFromInt(i % 5));
+
+        var bb = BinBuilder.init(alloc);
+        defer bb.deinit();
+        try bb.tagged(weights);
+        try bb.raw(bias);
+        if (tc.with_prelu) try bb.raw(slopes);
+        const bin = try bb.finish();
+        defer alloc.free(bin);
+
+        const op_name = if (tc.group > 1) "ConvolutionDepthWise" else "Convolution";
+        const param = if (tc.with_prelu)
+            try std.fmt.allocPrint(
+                alloc,
+                "7767517\n3 3\nInput in0 0 1 in0 0={d} 1={d} 2={d}\n{s} conv0 1 1 in0 c1 0={d} 1={d} 11={d} 2={d} 12={d} 3={d} 13={d} 4={d} 14={d} 15={d} 16={d} 18={d:.4} 5=1 6={d} 7={d}\nPReLU act 1 1 c1 c2 0={d}\n",
+                .{ tc.w, tc.h, tc.cin, op_name, tc.cout, tc.kw, tc.kh, tc.dil_w, tc.dil_h, tc.sw, tc.sh, tc.pl, tc.pt, tc.pr, tc.pb, tc.pad_value, w_len, tc.group, tc.cout },
+            )
+        else
+            try std.fmt.allocPrint(
+                alloc,
+                "7767517\n2 2\nInput in0 0 1 in0 0={d} 1={d} 2={d}\n{s} conv0 1 1 in0 c1 0={d} 1={d} 11={d} 2={d} 12={d} 3={d} 13={d} 4={d} 14={d} 15={d} 16={d} 18={d:.4} 5=1 6={d} 7={d}\n",
+                .{ tc.w, tc.h, tc.cin, op_name, tc.cout, tc.kw, tc.kh, tc.dil_w, tc.dil_h, tc.sw, tc.sh, tc.pl, tc.pt, tc.pr, tc.pb, tc.pad_value, w_len, tc.group },
+            );
+        defer alloc.free(param);
+
+        var eng = WasmCpuEngine.init(alloc);
+        defer eng.deinit();
+        try eng.loadModelBytes("implicit_im2col", param, bin);
+
+        const actual = try runGraphDirect(alloc, &eng, inp, tc.w, tc.h, tc.cin);
+        defer alloc.free(actual);
+
+        // General/grouped conv must never allocate ws.col_buf.
+        try std.testing.expectEqual(@as(usize, 0), eng.workspace.col_buf.len);
+        try std.testing.expect(eng.workspace.b_pack.len > 0);
+
+        const expect = try refConvGeneral(
+            alloc,
+            inp,
+            tc.w,
+            tc.h,
+            tc.cin,
+            weights,
+            bias,
+            tc.cout,
+            tc.kw,
+            tc.kh,
+            tc.dil_w,
+            tc.dil_h,
+            tc.sw,
+            tc.sh,
+            tc.pl,
+            tc.pr,
+            tc.pt,
+            tc.pb,
+            tc.pad_value,
+            tc.group,
+            if (tc.with_prelu) slopes else null,
+        );
+        defer alloc.free(expect);
+
+        try assertClose(actual, expect, 1e-5);
+    }
+}
+
+test "deconv uses ExecPlan pre-permuted weights across groups and repeated tiles" {
+    const alloc = std.testing.allocator;
+    const W1: usize = 7;
+    const H1: usize = 5;
+    const W2: usize = 5;
+    const H2: usize = 4;
+    const CIN: usize = 6;
+    const COUT: usize = 8;
+    const GROUP: usize = 2;
+    const K: usize = 3;
+    const STRIDE: usize = 2;
+    const PAD: usize = 1;
+    const in_g = CIN / GROUP;
+    const out_g = COUT / GROUP;
+    const maxk = K * K;
+
+    const weights = try alloc.alloc(f32, COUT * in_g * maxk);
+    defer alloc.free(weights);
+    for (weights, 0..) |*v, i| v.* = testPrng(0x9001 +% i, i, -0.6, 0.6);
+
+    const bias = try alloc.alloc(f32, COUT);
+    defer alloc.free(bias);
+    for (bias, 0..) |*v, i| v.* = testPrng(0x42, i, -0.2, 0.2);
+
+    var bb = BinBuilder.init(alloc);
+    defer bb.deinit();
+    try bb.tagged(weights);
+    try bb.raw(bias);
+    const bin = try bb.finish();
+    defer alloc.free(bin);
+
+    const param = try std.fmt.allocPrint(
+        alloc,
+        "7767517\n3 3\nInput in0 0 1 in0 0={d} 1={d} 2={d}\nDeconvolutionDepthWise deconv0 1 1 in0 c1 0={d} 1=3 11=3 3=2 13=2 4=1 14=1 15=1 16=1 5=1 6={d} 7={d}\nReLU act 1 1 c1 c2 0=0\n",
+        .{ W1, H1, CIN, COUT, weights.len, GROUP },
+    );
+    defer alloc.free(param);
+
+    var eng = WasmCpuEngine.init(alloc);
+    defer eng.deinit();
+    try eng.loadModelBytes("deconv_grouped", param, bin);
+
+    // Pre-permuted weights live on ExecPlan (layer index 1 is deconv0).
+    const plan_w = eng.plan.?.deconv_weights[1] orelse return error.MissingDeconvWeights;
+    try std.testing.expectEqual(weights.len, plan_w.len);
+
+    const inp1 = try testInputChw(alloc, W1, H1, CIN);
+    defer alloc.free(inp1);
+    const inp2 = try testInputChw(alloc, W2, H2, CIN);
+    defer alloc.free(inp2);
+
+    const run1 = try runGraphDirect(alloc, &eng, inp1, W1, H1, CIN);
+    defer alloc.free(run1);
+    const run2 = try runGraphDirect(alloc, &eng, inp2, W2, H2, CIN);
+    defer alloc.free(run2);
+    const run3 = try runGraphDirect(alloc, &eng, inp1, W1, H1, CIN);
+    defer alloc.free(run3);
+
+    try std.testing.expectEqualSlices(f32, run1, run3);
+
+    // Direct scalar reference for inp1.
+    const ow = (W1 - 1) * STRIDE + K - 2 * PAD;
+    const oh = (H1 - 1) * STRIDE + K - 2 * PAD;
+    const expect = try alloc.alloc(f32, COUT * oh * ow);
+    defer alloc.free(expect);
+    for (0..COUT) |oc| {
+        @memset(expect[oc * oh * ow .. (oc + 1) * oh * ow], bias[oc]);
+    }
+    for (0..GROUP) |g| {
+        for (0..out_g) |og| {
+            const oc = g * out_g + og;
+            for (0..in_g) |ig| {
+                const ic = g * in_g + ig;
+                for (0..K) |ky| {
+                    for (0..K) |kx| {
+                        const wv = weights[((g * out_g + og) * in_g + ig) * maxk + ky * K + kx];
+                        for (0..H1) |iy| {
+                            const fy = iy * STRIDE + ky;
+                            if (fy < PAD or fy >= PAD + oh) continue;
+                            const oy = fy - PAD;
+                            for (0..W1) |ix| {
+                                const fx = ix * STRIDE + kx;
+                                if (fx < PAD or fx >= PAD + ow) continue;
+                                const ox = fx - PAD;
+                                expect[oc * oh * ow + oy * ow + ox] += wv * inp1[ic * H1 * W1 + iy * W1 + ix];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (expect) |*v| v.* = @max(v.*, 0.0);
+
+    try assertClose(run1, expect, 1e-5);
+}
+
+test "bicubic forwardInterp 4-row ring cache matches 2d reference" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        in_w: usize,
+        in_h: usize,
+        out_w: usize,
+        out_h: usize,
+        c: usize,
+        align_corner: bool,
+    };
+
+    const cases = [_]Case{
+        // Upscale, half-pixel (align_corner = false).
+        .{ .in_w = 11, .in_h = 9, .out_w = 25, .out_h = 21, .c = 3, .align_corner = false },
+        // Upscale, align_corner = true.
+        .{ .in_w = 9, .in_h = 7, .out_w = 19, .out_h = 15, .c = 2, .align_corner = true },
+        // Downscale > 4x (exercises full ring cache eviction every row).
+        .{ .in_w = 25, .in_h = 21, .out_w = 5, .out_h = 4, .c = 3, .align_corner = false },
+        // Degenerate height = 1 (all 4 taps clamp to row 0).
+        .{ .in_w = 7, .in_h = 1, .out_w = 15, .out_h = 5, .c = 2, .align_corner = false },
+    };
+
+    for (cases) |tc| {
+        const inp = try testInputChw(alloc, tc.in_w, tc.in_h, tc.c);
+        defer alloc.free(inp);
+
+        const param = try std.fmt.allocPrint(
+            alloc,
+            "7767517\n2 2\nInput in0 0 1 in0 0={d} 1={d} 2={d}\nInterp bc 1 1 in0 out 0=3 3={d} 4={d} 6={d}\n",
+            .{ tc.in_w, tc.in_h, tc.c, tc.out_h, tc.out_w, @as(i32, if (tc.align_corner) 1 else 0) },
+        );
+        defer alloc.free(param);
+
+        var eng = WasmCpuEngine.init(alloc);
+        defer eng.deinit();
+        try eng.loadModelBytes("bicubic_interp", param, &.{});
+
+        const actual = try runGraphDirect(alloc, &eng, inp, tc.in_w, tc.in_h, tc.c);
+        defer alloc.free(actual);
+
+        // Direct 2D reference using cubicWeights.
+        const expect = try alloc.alloc(f32, tc.c * tc.out_h * tc.out_w);
+        defer alloc.free(expect);
+        const scale_x: f32 = if (tc.align_corner)
+            (if (tc.out_w > 1) @as(f32, @floatFromInt(tc.in_w - 1)) / @as(f32, @floatFromInt(tc.out_w - 1)) else 0.0)
+        else
+            @as(f32, @floatFromInt(tc.in_w)) / @as(f32, @floatFromInt(tc.out_w));
+        const scale_y: f32 = if (tc.align_corner)
+            (if (tc.out_h > 1) @as(f32, @floatFromInt(tc.in_h - 1)) / @as(f32, @floatFromInt(tc.out_h - 1)) else 0.0)
+        else
+            @as(f32, @floatFromInt(tc.in_h)) / @as(f32, @floatFromInt(tc.out_h));
+
+        for (0..tc.c) |ch| {
+            const src = inp[ch * tc.in_h * tc.in_w .. (ch + 1) * tc.in_h * tc.in_w];
+            const dst = expect[ch * tc.out_h * tc.out_w .. (ch + 1) * tc.out_h * tc.out_w];
+            for (0..tc.out_h) |dy| {
+                const fy = if (tc.align_corner)
+                    @as(f32, @floatFromInt(dy)) * scale_y
+                else
+                    (@as(f32, @floatFromInt(dy)) + 0.5) * scale_y - 0.5;
+                const cwy = cubicWeights(fy, tc.in_h);
+                for (0..tc.out_w) |dx| {
+                    const fx = if (tc.align_corner)
+                        @as(f32, @floatFromInt(dx)) * scale_x
+                    else
+                        (@as(f32, @floatFromInt(dx)) + 0.5) * scale_x - 0.5;
+                    const cwx = cubicWeights(fx, tc.in_w);
+                    var sum: f32 = 0.0;
+                    for (0..4) |m| {
+                        var hsum: f32 = 0.0;
+                        const ry = cwy[0][m];
+                        for (0..4) |n| {
+                            hsum += src[ry * tc.in_w + cwx[0][n]] * cwx[1][n];
+                        }
+                        sum += hsum * cwy[1][m];
+                    }
+                    dst[dy * tc.out_w + dx] = sum;
+                }
+            }
+        }
+
+        try assertClose(actual, expect, 1e-5);
+    }
 }
