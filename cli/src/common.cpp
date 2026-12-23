@@ -10,10 +10,13 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <print>
 #include <ranges>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <cstdio>
@@ -28,8 +31,8 @@
 #endif
 #include <windows.h>
 #include <iostream>
-#include <thread>
 #else
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <unistd.h>
@@ -51,9 +54,151 @@ std::atomic<bool> g_cancel_requested{false};
 upix::ServeDaemon* g_daemon = nullptr;
 
 // ── Signal handlers ─────────────────────────────────────────────────────────
+namespace {
+
+#ifndef _WIN32
+static_assert(std::atomic<int>::is_always_lock_free,
+              "signal_handler requires lock-free atomic<int> for self-pipe fd");
+std::atomic<int> g_signal_pipe_write_fd{-1};
+#endif
+
+class CliCancelSignalRelay {
+public:
+    static auto instance() -> CliCancelSignalRelay& {
+        static CliCancelSignalRelay relay;
+        return relay;
+    }
+
+    void ensure_started() {
+        std::call_once(init_once_, [this]() { start_impl(); });
+        if (g_cancel_requested.load(std::memory_order_acquire)) {
+            stop_source_.request_stop();
+        }
+    }
+
+    auto stop_token() -> std::stop_token {
+        ensure_started();
+        return stop_source_.get_token();
+    }
+
+    void request_stop() {
+        stop_source_.request_stop();
+    }
+
+    ~CliCancelSignalRelay() {
+#ifdef _WIN32
+        if (console_handler_installed_) {
+            ::SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
+        }
+#else
+        const int wfd = g_signal_pipe_write_fd.exchange(-1, std::memory_order_acq_rel);
+        if (wfd >= 0) {
+            const uint8_t b = 0;
+            const ssize_t ignored = ::write(wfd, &b, 1);
+            (void)ignored;
+            ::close(wfd);
+        }
+        if (relay_thread_.joinable()) {
+            relay_thread_.join();
+        }
+        if (pipe_read_fd_ >= 0) {
+            ::close(pipe_read_fd_);
+            pipe_read_fd_ = -1;
+        }
+#endif
+    }
+
+private:
+    CliCancelSignalRelay() = default;
+
+#ifdef _WIN32
+    static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+        switch (ctrl_type) {
+            case CTRL_C_EVENT:
+            case CTRL_BREAK_EVENT:
+            case CTRL_CLOSE_EVENT:
+                g_running.store(false, std::memory_order_relaxed);
+                g_cancel_requested.store(true, std::memory_order_release);
+                instance().request_stop();
+                return TRUE;
+            default:
+                return FALSE;
+        }
+    }
+#endif
+
+    void start_impl() {
+#ifdef _WIN32
+        if (::SetConsoleCtrlHandler(console_ctrl_handler, TRUE)) {
+            console_handler_installed_ = true;
+            stop_source_ = std::stop_source{};
+        }
+#else
+        int fds[2]{-1, -1};
+        if (::pipe(fds) != 0) {
+            return;
+        }
+        (void)::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+        (void)::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+        const int flags = ::fcntl(fds[1], F_GETFL, 0);
+        if (flags >= 0) {
+            (void)::fcntl(fds[1], F_SETFL, flags | O_NONBLOCK);
+        }
+        stop_source_ = std::stop_source{};
+        pipe_read_fd_ = fds[0];
+        g_signal_pipe_write_fd.store(fds[1], std::memory_order_release);
+        relay_thread_ = std::jthread([this]() {
+            uint8_t byte = 0;
+            while (true) {
+                const ssize_t n = ::read(pipe_read_fd_, &byte, 1);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (n == 0 || byte == 0) {
+                    break;
+                }
+                stop_source_.request_stop();
+            }
+        });
+#endif
+    }
+
+    std::once_flag init_once_;
+    std::stop_source stop_source_{std::nostopstate};
+#ifdef _WIN32
+    bool console_handler_installed_ = false;
+#else
+    int pipe_read_fd_ = -1;
+    std::jthread relay_thread_;
+#endif
+};
+
+}  // namespace
+
 void signal_handler(int) {
-    g_running = false;
-    g_cancel_requested = true;
+    g_running.store(false, std::memory_order_relaxed);
+    g_cancel_requested.store(true, std::memory_order_release);
+#ifndef _WIN32
+    const int saved_errno = errno;
+    const int fd = g_signal_pipe_write_fd.load(std::memory_order_relaxed);
+    if (fd >= 0) {
+        const uint8_t b = 1;
+        const ssize_t ignored = ::write(fd, &b, 1);
+        (void)ignored;
+    }
+    errno = saved_errno;
+#endif
+}
+
+void install_cli_signal_handlers() {
+    CliCancelSignalRelay::instance().ensure_started();
+    std::signal(SIGINT, signal_handler);
+    std::signal(SIGTERM, signal_handler);
+}
+
+auto cli_cancel_stop_token() -> std::stop_token {
+    return CliCancelSignalRelay::instance().stop_token();
 }
 
 auto resolve_processing_config(const args::Process& a) -> EffectiveProcessingConfig {

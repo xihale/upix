@@ -149,7 +149,7 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
     if (job_thread_.joinable()) job_thread_.join();
 
     auto aliveFlag = alive_;
-    job_thread_ = std::jthread([this, aliveFlag, runSnap, targetIndices, forceOverride](std::stop_token) {
+    job_thread_ = std::jthread([this, aliveFlag, runSnap, targetIndices, forceOverride](std::stop_token stopToken) {
         if (!aliveFlag->load(std::memory_order_acquire)) return;
         const auto t0 = std::chrono::steady_clock::now();
         // Keep the deep-idle release away while this batch runs (engine
@@ -470,7 +470,7 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
             });
         };
 
-        auto stats = upix::run_batch(req, cb, job_cancel_);
+        auto stats = upix::run_batch(req, cb, job_cancel_, stopToken);
         // Engines are stack-local to run_batch and die above; hand the heap
         // fragments back and re-arm the deep-idle clock from this job's end.
         upix::trim_process_memory();
@@ -591,6 +591,7 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
 
 void AppState::cancelJob() {
     job_cancel_.store(true, std::memory_order_release);
+    job_thread_.request_stop();
     std::lock_guard<std::mutex> lk(mtx_);
     if (snap_.job.phase == JobPhase::Running) {
         snap_.job.phase = JobPhase::Cancelling;

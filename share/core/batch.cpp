@@ -17,6 +17,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -80,7 +81,7 @@ void sort_tasks_largest_first(
 
 auto BatchRunner::prepare_task(const std::string& in_path,
                                const std::string& out_path) -> PrepareOutcome {
-    if (cancel.load()) {
+    if (is_cancelled()) {
         return {PrepareStatus::Failed, std::nullopt};
     }
     // Read once: the SR-marker check needs the raw bytes and the
@@ -311,7 +312,7 @@ auto BatchRunner::infer_prepared_task(
         const bool retryable = is_retryable_gpu_failure(result.error());
         const bool stalled = is_stalled_gpu_failure(result.error());
         const bool defer_error_callback = (failure != nullptr && retryable);
-        if (cancel.load()) {
+        if (is_cancelled()) {
             LOG_WARNING("Task", "Processing cancelled by signal");
         } else if (callbacks.on_error && !defer_error_callback) {
             callbacks.on_error(prepared.in_path, result.error().message);
@@ -446,7 +447,8 @@ auto BatchRunner::process_one(const std::string& in_path,
 }  // namespace detail
 
 auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
-               const std::atomic<bool>& cancel) -> std::optional<BatchStats> {
+               const std::atomic<bool>& cancel,
+               std::stop_token stop_token) -> std::optional<BatchStats> {
     ProcessingConfig config = request.config;
     const bool recommend_tile_size = request.recommend_tile_size;
     const int jobs = request.jobs;
@@ -459,7 +461,7 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
     if (tasks.empty()) {
         LOG_WARNING("CLI", "No image files found in input directory");
         BatchStats empty_stats;
-        empty_stats.cancelled = cancel.load();
+        empty_stats.cancelled = cancel.load() || stop_token.stop_requested();
         return empty_stats;
     }
     LOG_INFO("CLI", "Found {} images to process", tasks.size());
@@ -552,6 +554,7 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         .config = config,
         .callbacks = callbacks,
         .cancel = cancel,
+        .stop_token = std::move(stop_token),
         .model_name_used = model_name_used,
         .model_total_size = model_total_size,
         .model_input_channels = model_input_channels,
@@ -566,7 +569,7 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
     auto finalize_stats = [&](size_t succeeded) -> BatchStats {
         stats.succeeded = succeeded;
         stats.skipped = runner.skip_count.load();
-        stats.cancelled = cancel.load();
+        stats.cancelled = runner.is_cancelled();
         LOG_INFO("CLI", "Processing summary: {}/{} succeeded{}{}",
                  stats.succeeded, tasks.size(),
                  stats.skipped > 0 ? std::format(", {} skipped (already super-resolved)",
@@ -625,7 +628,7 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         }
 
         for (const auto& task : tasks) {
-            if (cancel.load()) {
+            if (runner.is_cancelled()) {
                 break;
             }
             if (runner.process_one(task.first, task.second, *engine) ==
@@ -679,7 +682,7 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
 
         for (size_t i = 0; i < worker_count; ++i) {
             workers.emplace_back([&]() {
-                while (!cancel.load()) {
+                while (!runner.is_cancelled()) {
                     size_t idx = next_task.fetch_add(1);
                     if (idx >= tasks.size()) {
                         break;

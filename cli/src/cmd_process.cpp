@@ -70,8 +70,7 @@ void log_missing_model_hint() {
 }  // namespace
 
 int cmd_process(const args::Process& a) {
-    std::signal(SIGINT, signal_handler);
-    std::signal(SIGTERM, signal_handler);
+    install_cli_signal_handlers();
 
     // Machine event mode (UPIX_PROGRESS=json): must be on before the first
     // LOG_* so stdout stays a clean event stream. `=1` keeps the human path.
@@ -169,7 +168,8 @@ int cmd_process(const args::Process& a) {
                     }
                 };
                 auto outcome = upix::serve_request(
-                    req_args, {}, &g_cancel_requested, progress_cb);
+                    req_args, {}, &g_cancel_requested, progress_cb,
+                    cli_cancel_stop_token());
                 if (outcome.transport_fallback) {
                     return std::nullopt;
                 }

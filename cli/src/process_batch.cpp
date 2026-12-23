@@ -102,7 +102,8 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
         report_progress(prog, batch_start);
     };
 
-    auto stats = upix::run_batch(request, callbacks, g_cancel_requested);
+    auto stats = upix::run_batch(request, callbacks, g_cancel_requested,
+                                 cli_cancel_stop_token());
     if (!stats.has_value()) {
         LOG_ERROR("Engine",
                   "Install a model with `upix model download <name>` "
