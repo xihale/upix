@@ -27,6 +27,13 @@ constexpr auto kMaxSweepInterval = std::chrono::seconds{15};
 constexpr long long kMaxIdleSecs = 86400;
 
 std::mutex g_deep_idle_mutex;
+// True once the ncnn GPU instance has actually been created through the
+// engine init path (try_init_vulkan -> note_gpu_stack_present), cleared on a
+// successful teardown. Teardown must never probe ncnn without this flag:
+// ncnn::get_gpu_count() lazily creates the Vulkan instance on first call,
+// which loads MoltenVK on a host that never initialized the GPU stack (fake
+// engines / CPU-only runs) and crashes Intel macOS CI runners.
+bool g_stack_present = false;
 bool g_stack_torn_down = false;
 bool g_warm_coordinator_disable_logged = false;
 std::atomic<int> g_engines_alive{0};
@@ -108,6 +115,7 @@ void note_gpu_stack_present() {
     // Callers hold g_vulkan_init_mutex; lock ordering everywhere is
     // init -> deep_idle, never the reverse.
     std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+    g_stack_present = true;
     g_stack_torn_down = false;
 }
 
@@ -115,12 +123,24 @@ void note_gpu_stack_present() {
 // g_engines_alive / torn-down checks under g_deep_idle_mutex.
 static bool teardown_vulkan_stack_locked(const char* why) {
 #if NCNN_VULKAN
+    {
+        std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+        if (!g_stack_present) {
+            return false; // never created, CPU-only, or already released
+        }
+    }
     if (ncnn::get_gpu_count() == 0) {
-        return false; // never created, CPU-only, or already released
+        // The stack was recorded present but ncnn no longer sees a device
+        // (e.g. created/destroyed outside the engine path). Do not tear down
+        // something that is already gone; stop probing it.
+        std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+        g_stack_present = false;
+        return false;
     }
     ncnn::destroy_gpu_instance();
     {
         std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+        g_stack_present = false;
         g_stack_torn_down = true;
     }
     LOG_INFO("Engine",
