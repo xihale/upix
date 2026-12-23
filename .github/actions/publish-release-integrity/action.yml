@@ -1,0 +1,65 @@
+name: publish-release-integrity
+description: Generate sorted SHA256SUMS and signed GitHub build provenance attestations for release artifacts.
+
+inputs:
+  working-directory:
+    description: "Directory containing the release artifacts (SHA256SUMS is written here)."
+    required: false
+    default: "."
+  files:
+    description: "Newline-separated list of artifact glob patterns relative to working-directory."
+    required: true
+
+outputs:
+  checksums-path:
+    description: "Absolute path to the generated SHA256SUMS file."
+    value: ${{ steps.checksums.outputs.checksums-path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Generate SHA256SUMS
+      id: checksums
+      shell: bash
+      env:
+        INPUT_WORKDIR: ${{ inputs.working-directory }}
+        INPUT_FILES: ${{ inputs.files }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+
+        cd "$INPUT_WORKDIR"
+
+        files=()
+        while IFS= read -r pattern || [[ -n "$pattern" ]]; do
+          pattern="${pattern#"${pattern%%[![:space:]]*}"}"
+          pattern="${pattern%"${pattern##*[![:space:]]}"}"
+          [[ -z "$pattern" ]] && continue
+
+          matched_any=0
+          for f in $pattern; do
+            if [[ -f "$f" && "$f" != "SHA256SUMS" ]]; then
+              files+=("$f")
+              matched_any=1
+            fi
+          done
+
+          if (( ! matched_any )); then
+            echo "No release artifacts matched pattern: ${pattern}" >&2
+            exit 1
+          fi
+        done <<< "$INPUT_FILES"
+
+        if (( ${#files[@]} == 0 )); then
+          echo "No release artifacts matched in ${INPUT_WORKDIR}" >&2
+          exit 1
+        fi
+
+        mapfile -d '' -t sorted < <(printf '%s\0' "${files[@]}" | LC_ALL=C sort -zu)
+        sha256sum -- "${sorted[@]}" | tee SHA256SUMS
+        printf 'checksums-path=%s/SHA256SUMS\n' "$(pwd)" >> "$GITHUB_OUTPUT"
+
+    - name: Attest build provenance
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4 (v4.2.2)
+      with:
+        subject-checksums: ${{ steps.checksums.outputs.checksums-path }}
