@@ -82,9 +82,23 @@ auto run_gpu_pipeline(
     std::deque<ProcessedTask> processed_queue;
     std::mutex prepared_mutex;
     std::mutex processed_mutex;
-    std::condition_variable prepared_cv;
-    std::condition_variable processed_cv;
+    std::condition_variable_any prepared_cv;
+    std::condition_variable_any processed_cv;
     constexpr auto kCancelPoll = std::chrono::milliseconds(50);
+    const bool use_stop_token = runner.stop_token.stop_possible();
+    auto wait_cancelable = [&](std::condition_variable_any& cv,
+                               std::unique_lock<std::mutex>& lock,
+                               auto&& pred) {
+        if (use_stop_token) {
+            cv.wait(lock, runner.stop_token, [&]() {
+                return pred() || runner.is_cancelled();
+            });
+        } else {
+            while (!pred() && !runner.is_cancelled()) {
+                cv.wait_for(lock, kCancelPoll);
+            }
+        }
+    };
     bool prepare_done = false;
     bool process_done = false;
     std::atomic<size_t> save_success_count{0};
@@ -97,7 +111,7 @@ auto run_gpu_pipeline(
     for (size_t i = 0; i < kPrepareWorkers; ++i) {
         prepare_threads.emplace_back([&]() {
             while (true) {
-                if (runner.cancel.load()) {
+                if (runner.is_cancelled()) {
                     break;
                 }
                 size_t idx = next_prepare.fetch_add(1);
@@ -116,13 +130,12 @@ auto run_gpu_pipeline(
                 prepared.task->task_index = idx;
                 const size_t task_bytes = prepared.task.value().pixel_bytes;
                 std::unique_lock<std::mutex> lock(prepared_mutex);
-                while ((prepared_queue.size() >= prepared_queue_limit ||
-                        (prepared_queue_bytes > 0 &&
-                         prepared_queue_bytes + task_bytes > kPreparedQueueByteCap)) &&
-                       !runner.cancel.load()) {
-                    prepared_cv.wait_for(lock, kCancelPoll);
-                }
-                if (runner.cancel.load()) {
+                wait_cancelable(prepared_cv, lock, [&]() {
+                    return prepared_queue.size() < prepared_queue_limit &&
+                           (prepared_queue_bytes == 0 ||
+                            prepared_queue_bytes + task_bytes <= kPreparedQueueByteCap);
+                });
+                if (runner.is_cancelled()) {
                     break;
                 }
                 prepared_queue_bytes += task_bytes;
@@ -144,16 +157,16 @@ auto run_gpu_pipeline(
         engine_threads.emplace_back([&, engine_ptr]() {
             Engine& eng = *engine_ptr;
             while (true) {
-                if (runner.cancel.load()) {
+                if (runner.is_cancelled()) {
                     break;
                 }
                 std::optional<PreparedTask> prepared;
                 {
                     std::unique_lock<std::mutex> lock(prepared_mutex);
-                    while (prepared_queue.empty() && !prepare_done && !runner.cancel.load()) {
-                        prepared_cv.wait_for(lock, kCancelPoll);
-                    }
-                    if ((prepared_queue.empty() && prepare_done) || runner.cancel.load()) {
+                    wait_cancelable(prepared_cv, lock, [&]() {
+                        return !prepared_queue.empty() || prepare_done;
+                    });
+                    if ((prepared_queue.empty() && prepare_done) || runner.is_cancelled()) {
                         break;
                     }
                     // Batch sizing + fill wait were tied to the (now-removed)
@@ -186,13 +199,12 @@ auto run_gpu_pipeline(
                 const size_t task_bytes = processed.value().pixel_bytes;
                 {
                     std::unique_lock<std::mutex> lock(processed_mutex);
-                    while ((processed_queue.size() >= processed_queue_limit ||
-                            (processed_queue_bytes > 0 &&
-                             processed_queue_bytes + task_bytes > kProcessedQueueByteCap)) &&
-                           !runner.cancel.load()) {
-                        processed_cv.wait_for(lock, kCancelPoll);
-                    }
-                    if (runner.cancel.load()) {
+                    wait_cancelable(processed_cv, lock, [&]() {
+                        return processed_queue.size() < processed_queue_limit &&
+                               (processed_queue_bytes == 0 ||
+                                processed_queue_bytes + task_bytes <= kProcessedQueueByteCap);
+                    });
+                    if (runner.is_cancelled()) {
                         break;
                     }
                     processed_queue_bytes += task_bytes;
@@ -218,10 +230,10 @@ auto run_gpu_pipeline(
                 std::optional<ProcessedTask> processed;
                 {
                     std::unique_lock<std::mutex> lock(processed_mutex);
-                    while (processed_queue.empty() && !process_done && !runner.cancel.load()) {
-                        processed_cv.wait_for(lock, kCancelPoll);
-                    }
-                    if ((processed_queue.empty() && process_done) || runner.cancel.load()) {
+                    wait_cancelable(processed_cv, lock, [&]() {
+                        return !processed_queue.empty() || process_done;
+                    });
+                    if ((processed_queue.empty() && process_done) || runner.is_cancelled()) {
                         break;
                     }
                     processed_queue_bytes -= processed_queue.front().pixel_bytes;
@@ -553,7 +565,7 @@ auto run_gpu_multi_engine_batch(
         }
 
         auto emit_deferred_errors = [&]() {
-            if (runner.cancel.load() || !runner.callbacks.on_error) {
+            if (runner.is_cancelled() || !runner.callbacks.on_error) {
                 return;
             }
             for (size_t i = 0; i < outcomes.size(); ++i) {
@@ -563,7 +575,7 @@ auto run_gpu_multi_engine_batch(
             }
         };
 
-        if (retryable.empty() || any_stalled || runner.cancel.load() ||
+        if (retryable.empty() || any_stalled || runner.is_cancelled() ||
             attempt >= retry_budget) {
             emit_deferred_errors();
             break;

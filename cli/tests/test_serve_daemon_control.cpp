@@ -332,6 +332,78 @@ int main(int argc, char* argv[]) {
         CHECK(elapsed < std::chrono::seconds(2));
     }
 
+    // 4b. Mid-request cancellation via std::stop_token wakes blocked serve_request
+    //     via std::stop_callback without spawning CancelWatch.
+    {
+        const std::string sock_path = make_endpoint(dir, "mock_cancel_stop_token");
+        LocalServer server;
+        CHECK(server.listen(sock_path).has_value());
+
+        std::jthread srv([&](std::stop_token stop_server) {
+            auto acc = server.accept();
+            CHECK(acc.has_value());
+            auto sock = std::move(*acc);
+            ServeRequest req{};
+            std::string in_p, out_p;
+            CHECK(recv_serve_request(*sock, req, in_p, out_p));
+            ServeProgress p1{1, 10, 0};
+            auto f1 = make_frame(MessageType::MSG_SERVE_PROGRESS, &p1, sizeof(p1));
+            CHECK(sock->send_all(f1.data(), f1.size()).has_value());
+            while (!stop_server.stop_requested()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        });
+
+        ServeRequestArgs args;
+        args.input_path = "/tmp/in.png";
+        std::stop_source stop_source;
+        std::atomic<bool> saw_progress{false};
+        std::jthread canceller([&]() {
+            while (!saw_progress.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            // Allow serve_request to block in receive_all() before stopping.
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            stop_source.request_stop();
+        });
+
+        const auto t0 = std::chrono::steady_clock::now();
+        ServeOutcome out = serve_request(
+            args, sock_path, nullptr,
+            [&](uint32_t, uint32_t, uint32_t) {
+                saw_progress.store(true, std::memory_order_release);
+            },
+            stop_source.get_token());
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        canceller.join();
+        srv.request_stop();
+        srv.join();
+        server.stop();
+
+        CHECK(!out.ok);
+        CHECK(out.cancelled);
+        CHECK(elapsed < std::chrono::seconds(2));
+    }
+
+    // 4c. Pre-stopped std::stop_token returns cancelled immediately without connecting.
+    {
+        ServeRequestArgs args;
+        args.input_path = "/tmp/in.png";
+        std::stop_source pre_stopped;
+        pre_stopped.request_stop();
+
+        const auto t0 = std::chrono::steady_clock::now();
+        ServeOutcome out = serve_request(
+            args, make_endpoint(dir, "never_listened"), nullptr, nullptr,
+            pre_stopped.get_token());
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+
+        CHECK(!out.ok);
+        CHECK(out.cancelled);
+        CHECK(!out.transport_fallback);
+        CHECK(elapsed < std::chrono::milliseconds(200));
+    }
+
     // 5. Hostile oversized payload_length and bad checksum are rejected cleanly.
     for (int mode = 0; mode < 2; ++mode) {
         const std::string sock_path =
