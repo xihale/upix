@@ -318,7 +318,12 @@ auto Coordinator::prepare_task_input(
 // cross-thread channel.
 void Coordinator::start_ahead_decode(CapturedSubmit& cap) {
     cap.ahead = std::make_shared<AheadDecode>();
-    const auto state = cap.ahead;
+    // Capture a raw pointer rather than a shared_ptr: AheadDecode owns
+    // `worker` as its last member, so ~AheadDecode() always joins `worker`
+    // before any other member is destroyed. Capturing shared_ptr here creates
+    // a reference cycle where the worker can drop the last reference on exit
+    // and try to join itself (std::system_error: Resource deadlock avoided).
+    AheadDecode* state = cap.ahead.get();
     ClientTaskSubmit task{};
     std::memcpy(&task, cap.payload.data(), sizeof(task));
     // Source snapshot: staged chunks for chunked submits, the payload tail
