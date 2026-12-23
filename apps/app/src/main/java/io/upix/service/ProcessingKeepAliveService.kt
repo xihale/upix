@@ -15,6 +15,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.StringRes
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import io.upix.MainActivity
@@ -53,8 +54,17 @@ class ProcessingKeepAliveService : Service() {
 
     // PARTIAL_WAKE_LOCK 只保 CPU 不保 Wi-Fi：屏灭后 Wi-Fi 进省电态，厂商电源
     // 管理（HarmonyOS/MIUI）会直接掐掉 TCP——远程批处理“Connection lost while
-    // task(s) were running”的根因。与 WakeLock 同生命周期持有低延迟 WifiLock。
+    // task(s) were running”的根因。仅在远程批处理（remoteMode=true）期间持有
+    // 低延迟 WifiLock，本地批处理或服务停止时释放。
     private var wifiLock: WifiManager.WifiLock? = null
+
+    @VisibleForTesting
+    internal val isWakeLockHeld: Boolean
+        get() = wakeLock?.isHeld == true
+
+    @VisibleForTesting
+    internal val isWifiLockHeld: Boolean
+        get() = wifiLock?.isHeld == true
 
     // 通知节流：≥1s 才重发一次进度通知；换文件/换批次/active 翻转立即重发。
     private var lastProgressNotifyAtMs = 0L
@@ -72,6 +82,7 @@ class ProcessingKeepAliveService : Service() {
             coordinator.state.collect { snapshot ->
                 if (snapshot.active) {
                     acquireWakeLock()
+                    syncWifiLock(snapshot.remoteMode)
                     notifyProgress(snapshot)
                 } else {
                     stopKeepAlive()
@@ -103,6 +114,7 @@ class ProcessingKeepAliveService : Service() {
         )
         if (snapshot.active) {
             acquireWakeLock()
+            syncWifiLock(snapshot.remoteMode)
         } else {
             stopKeepAlive()
         }
@@ -155,7 +167,6 @@ class ProcessingKeepAliveService : Service() {
         // 与批处理时长对齐（不受 lint 建议的 10 分钟上限约束）。
         lock.acquire()
         wakeLock = lock
-        acquireWifiLock()
     }
 
     private fun releaseWakeLock() {
@@ -166,6 +177,14 @@ class ProcessingKeepAliveService : Service() {
         }
         wakeLock = null
         releaseWifiLock()
+    }
+
+    private fun syncWifiLock(remoteMode: Boolean) {
+        if (remoteMode) {
+            acquireWifiLock()
+        } else {
+            releaseWifiLock()
+        }
     }
 
     private fun acquireWifiLock() {
