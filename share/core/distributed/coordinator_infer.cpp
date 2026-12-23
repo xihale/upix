@@ -39,6 +39,16 @@ auto Coordinator::engine_idle_timeout() const -> std::chrono::seconds {
     return engine_slot_.policy().idle_timeout();
 }
 
+void Coordinator::set_engine_factory(IdleEngineSlot::Factory factory) {
+    std::lock_guard<std::mutex> lk(engine_mutex_);
+    engine_slot_.set_factory(std::move(factory));
+}
+
+bool Coordinator::has_engine() const {
+    std::lock_guard<std::mutex> lk(engine_mutex_);
+    return engine_slot_.has_engine();
+}
+
 // Lazily create + initialize the local engine (GPU → CPU fallback) and ensure
 // `model_name` is loaded. Idempotent. Mirrors share/core/serve/daemon.cpp.
 // Caller holds engine_mutex_ (see the header): creation is serialized with

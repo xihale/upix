@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "core/engine.hpp"
@@ -54,6 +55,12 @@ public:
     // True when the engine may be destroyed now: the policy is enabled and at
     // least `idle_timeout()` has passed since the last recorded activity.
     bool expired(std::chrono::steady_clock::time_point now) const;
+
+    // Time left until `expired(now)` turns true: the exact deadline for an
+    // event-driven caller to sleep until instead of polling. nullopt when
+    // disabled or never used; 0ms once the window has already elapsed.
+    auto remaining(std::chrono::steady_clock::time_point now) const
+        -> std::optional<std::chrono::milliseconds>;
 
     // Wake interval for the thread that drives expired(): a quarter of the
     // timeout clamped to [1s, 15s] — close enough to the deadline to bound the
@@ -109,6 +116,10 @@ public:
     const EngineIdlePolicy& policy() const { return policy_; }
     // Re-arm the idle policy (owner serializes; used before start()).
     void set_policy(EngineIdlePolicy policy) { policy_ = policy; }
+    // Replace the engine creation factory (owner serializes; used before start()).
+    void set_factory(Factory factory) { factory_ = std::move(factory); }
+    // Explicitly destroy any held engine (e.g. on failed startup cleanup).
+    void reset() { engine_.reset(); }
     // Creation attempts that succeeded, for logging/tests.
     size_t created() const { return created_; }
 

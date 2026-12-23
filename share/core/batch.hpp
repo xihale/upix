@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <utility>
 #include <vector>
@@ -111,6 +112,7 @@ struct BatchStats {
 // the reason is logged (utils/logger). Per-file failures count into
 // BatchStats and carry on.
 auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
-               const std::atomic<bool>& cancel) -> std::optional<BatchStats>;
+               const std::atomic<bool>& cancel,
+               std::stop_token stop_token = {}) -> std::optional<BatchStats>;
 
 }  // namespace upix

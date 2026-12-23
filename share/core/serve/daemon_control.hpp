@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <stop_token>
 #include <string>
 
 #ifdef _WIN32
@@ -146,6 +147,7 @@ auto serve_request(
     const ServeRequestArgs& args,
     const std::string& socket_path = {},
     const std::atomic<bool>* cancel = nullptr,
-    ServeProgressCallback on_progress = nullptr) -> ServeOutcome;
+    ServeProgressCallback on_progress = nullptr,
+    std::stop_token stop_token = {}) -> ServeOutcome;
 
 }  // namespace upix

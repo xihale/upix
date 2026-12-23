@@ -88,6 +88,7 @@ AppState::~AppState() {
     alive_->store(false, std::memory_order_release);
     shutdown_cancel_->store(true, std::memory_order_release);
     job_cancel_.store(true, std::memory_order_release);
+    job_thread_.request_stop();
     if (job_thread_.joinable()) job_thread_.join();
     host_worker_.reset();
     std::vector<TrackedWorker> remaining;

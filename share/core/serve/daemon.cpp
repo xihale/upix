@@ -4,6 +4,7 @@
 #include "core/engine.hpp"
 #include "core/config.hpp"
 #include "core/engine_setup.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "core/model_manager.hpp"
 #include "core/tile_processor.hpp"
 #include "core/tile_types.hpp"
@@ -20,6 +21,7 @@
 #include <ctime>
 #include <filesystem>
 #include <limits>
+#include <optional>
 #ifdef __linux__
 #include <malloc.h>
 #endif
@@ -211,13 +213,69 @@ private:
 
 } // namespace
 
-ServeDaemon::ServeDaemon() = default;
+ServeDaemon::ServeDaemon()
+    : engine_slot_(
+          []() { return initialize_engine(SetupDevice::GPU); },
+          EngineIdlePolicy(EngineIdlePolicy::idle_timeout_from_env())) {}
+
 ServeDaemon::~ServeDaemon() {
     stop();
     if (server_) server_->stop();
-    // Join connection threads before engine_/processor_ (members below) are
-    // destroyed, so no thread can touch them after teardown.
+    // Join connection threads before engine_slot_/processor_ (members below)
+    // are destroyed, so no thread can touch them after teardown.
     drain_connections();
+    gpu_reaper_handle_.reset();
+}
+
+void ServeDaemon::set_engine_idle_timeout(std::chrono::seconds idle_timeout) {
+    {
+        std::lock_guard<std::mutex> lk(engine_mutex_);
+        engine_slot_.set_policy(EngineIdlePolicy(idle_timeout));
+    }
+    if (idle_timeout.count() > 0) {
+        LOG_INFO("Daemon", "Engine idle release enabled ({}s of inactivity)",
+                 idle_timeout.count());
+    } else {
+        LOG_INFO("Daemon",
+                 "Engine idle release disabled: the local engine stays warm for "
+                 "the daemon lifetime");
+    }
+}
+
+auto ServeDaemon::engine_idle_timeout() const -> std::chrono::seconds {
+    std::lock_guard<std::mutex> lk(engine_mutex_);
+    return engine_slot_.policy().idle_timeout();
+}
+
+void ServeDaemon::set_engine_factory(IdleEngineSlot::Factory factory) {
+    std::lock_guard<std::mutex> lk(engine_mutex_);
+    engine_slot_.set_factory(std::move(factory));
+    custom_engine_factory_ = true;
+}
+
+bool ServeDaemon::has_engine() const {
+    std::lock_guard<std::mutex> lk(engine_mutex_);
+    return engine_slot_.has_engine();
+}
+
+bool ServeDaemon::release_engine_if_idle() {
+    std::lock_guard<std::mutex> lk(engine_mutex_);
+    if (active_conns_.load() != 0) {
+        return false;
+    }
+    if (!engine_slot_.release_if_idle(std::chrono::steady_clock::now())) {
+        return false;
+    }
+    const std::string previous_model = loaded_model_name_;
+    loaded_model_name_.clear();
+    processor_.reset();
+    trim_process_memory();
+    LOG_INFO("Daemon",
+             "Released idle local engine: model '{}' unloaded after {}s without a "
+             "request ({} instantiation(s) so far); the next request re-creates it",
+             previous_model.empty() ? "(none)" : previous_model,
+             engine_slot_.policy().idle_timeout().count(), engine_slot_.created());
+    return true;
 }
 
 auto ServeDaemon::start(const std::string& socket_path,
@@ -229,27 +287,77 @@ auto ServeDaemon::start(const std::string& socket_path,
     device_ = device;
     socket_path_ = socket_path;
 
-    // ── Engine init + model load (create→init→scan→select→load recipe) ──────
-    // Collapses the previous 2/3/4/5/6 distinct failure codes to a single 2;
-    // the only caller (cmd_serve) checks `!= 0` and does not branch on the code.
-    auto setup = setup_engine(
-        device == ServeDevice::GPU ? SetupDevice::GPU : SetupDevice::CPU,
-        models_dir,
-        model_name
-    );
-    if (!setup) {
-        LOG_ERROR("Daemon", setup.error());
-        if (err_out) *err_out = setup.error();
+    // ── Model scan + selection before engine init ───────────────────────────
+    const std::string resolved_models_dir =
+        models_dir.empty() ? std::string("./models") : models_dir;
+    auto models = std::make_unique<ModelManager>();
+    models->set_models_directory(resolved_models_dir);
+    auto scan = models->scan_models();
+    if (!scan) {
+        const std::string err = "model scan failed: " + scan.error().message;
+        LOG_ERROR("Daemon", "{}", err);
+        if (err_out) *err_out = err;
         return 2;
     }
-    loaded_model_name_ = setup->selected->name;  // read pointer before moving models
-    engine_ = std::move(setup->engine);
-    models_ = std::make_unique<ModelManager>(std::move(setup->models));
-    processor_ = std::make_unique<TileProcessor>();
+    if (scan->empty()) {
+        const std::string err = "no models found in: " + resolved_models_dir;
+        LOG_ERROR("Daemon", "{}", err);
+        if (err_out) *err_out = err;
+        return 2;
+    }
+    const auto& scanned = models->available_models();
+    const ModelInfo* selected = nullptr;
+    if (model_name.empty()) {
+        selected = &scanned.front();
+    } else {
+        selected = ModelManager::find_model(scanned, model_name);
+        if (!selected) {
+            const std::string err = "model not found: " + model_name;
+            LOG_ERROR("Daemon", "{}", err);
+            if (err_out) *err_out = err;
+            return 2;
+        }
+    }
+
+    // ── Engine init + initial model load via IdleEngineSlot ─────────────────
+    const SetupDevice setup_dev =
+        device == ServeDevice::GPU ? SetupDevice::GPU : SetupDevice::CPU;
+    int initial_scale = 0;
     {
-        std::lock_guard<std::mutex> meta_lk(model_meta_mutex_);
-        cached_model_name_ = loaded_model_name_;
-        cached_model_scale_ = engine_->get_scale_factor();
+        std::lock_guard<std::mutex> lk(engine_mutex_);
+        if (!custom_engine_factory_) {
+            engine_slot_.set_factory([setup_dev]() {
+                return initialize_engine(setup_dev);
+            });
+        }
+        auto acquired = engine_slot_.acquire(std::chrono::steady_clock::now());
+        if (!acquired) {
+            LOG_ERROR("Daemon", "{}", acquired.error());
+            if (err_out) *err_out = acquired.error();
+            return 2;
+        }
+        Engine& engine = **acquired;
+        auto load = engine.load_model(
+            selected->param_path.string(),
+            selected->bin_path.string()
+        );
+        if (!load) {
+            const std::string err = "model load failed: " + load.error().message;
+            LOG_ERROR("Daemon", "{}", err);
+            engine_slot_.reset();
+            if (err_out) *err_out = err;
+            return 2;
+        }
+        loaded_model_name_ = selected->name;
+        models_ = std::move(models);
+        processor_ = std::make_unique<TileProcessor>();
+        initial_scale = engine.get_scale_factor();
+        {
+            std::lock_guard<std::mutex> meta_lk(model_meta_mutex_);
+            cached_model_name_ = loaded_model_name_;
+            cached_model_scale_ = initial_scale;
+        }
+        note_gpu_activity();
     }
 
     // ── Bind the socket ─────────────────────────────────────────────────────
@@ -265,6 +373,12 @@ auto ServeDaemon::start(const std::string& socket_path,
     server_ = std::make_unique<LocalServer>();
     auto listen_res = server_->listen(socket_path_);
     if (!listen_res) {
+        {
+            std::lock_guard<std::mutex> lk(engine_mutex_);
+            engine_slot_.reset();
+            processor_.reset();
+            loaded_model_name_.clear();
+        }
         const std::string listen_err =
             "socket listen failed at " + socket_path_ + ": " + listen_res.error().message;
         LOG_ERROR("Daemon", "{}", listen_err);
@@ -272,8 +386,10 @@ auto ServeDaemon::start(const std::string& socket_path,
         return 7;
     }
 
+    gpu_reaper_handle_ = GpuDeepIdleReaper::acquire();
+
     LOG_INFO("Daemon", "daemon ready: socket={} model={} scale={} device={} pid={}",
-             socket_path_, loaded_model_name_, engine_->get_scale_factor(),
+             socket_path_, loaded_model_name_, initial_scale,
              device == ServeDevice::GPU ? "GPU" : "CPU", current_pid());
     LOG_INFO("Daemon", "`upix <image>` will now reuse this warm engine");
     return 0;
@@ -281,12 +397,32 @@ auto ServeDaemon::start(const std::string& socket_path,
 
 auto ServeDaemon::ensure_model_loaded(const std::string& model_name) -> int {
     // Caller already holds engine_mutex_.
-    if (!switch_model(*engine_, *models_, loaded_model_name_, model_name, "Daemon")) {
+    const bool had_engine = engine_slot_.has_engine();
+    note_gpu_activity();
+    auto acquired = engine_slot_.acquire(std::chrono::steady_clock::now());
+    if (!acquired) {
+        LOG_ERROR("Daemon", "{}", acquired.error());
+        return 1;
+    }
+    Engine& engine = **acquired;
+    if (!processor_) {
+        processor_ = std::make_unique<TileProcessor>();
+    }
+    if (!had_engine) {
+        LOG_INFO("Daemon", "Local engine ready on {}",
+                 engine.current_device() == DeviceType::GPU_VULKAN ? "GPU" : "CPU");
+    }
+    std::string target = model_name;
+    if (target.empty() && loaded_model_name_.empty()) {
+        std::lock_guard<std::mutex> meta_lk(model_meta_mutex_);
+        target = cached_model_name_;
+    }
+    if (!switch_model(engine, *models_, loaded_model_name_, target, "Daemon")) {
         return 1;
     }
     std::lock_guard<std::mutex> meta_lk(model_meta_mutex_);
     cached_model_name_ = loaded_model_name_;
-    cached_model_scale_ = engine_->get_scale_factor();
+    cached_model_scale_ = engine.get_scale_factor();
     return 0;
 }
 
@@ -580,7 +716,8 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
                 engine_error = "model load failed";
                 break;
             }
-            used_scale = engine_->get_scale_factor();
+            Engine* engine = engine_slot_.engine();
+            used_scale = engine->get_scale_factor();
             used_model = loaded_model_name_;
             if (used_model == prepared_model && used_scale == prepared_scale) {
                 break;
@@ -601,6 +738,7 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
         }
 
         if (engine_error.empty()) {
+            Engine& engine = *engine_slot_.engine();
             TileConfig tc;
             // Wire tile/overlap are clamped to the same envelope ProcessingConfig
             //::validate enforces on CLI configs (tile ≤ 2048, overlap ≤ tile/2).
@@ -615,7 +753,7 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
                 // `!tile_size_explicit && !auto_tile` branch) — keeps daemon-delegated
                 // and inline output byte-identical without the client needing its own
                 // engine to ask.
-                tc.tile_size = engine_->get_recommended_tile_size();
+                tc.tile_size = engine.get_recommended_tile_size();
             }
             tc.overlap = std::clamp(
                 static_cast<int32_t>(req.tile_overlap), 0, tc.tile_size / 2);
@@ -642,8 +780,10 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
             auto res = processor_->process_image_u8(
                 image.data(), stream_encoder ? nullptr : out_image.data(),
                 in_w, in_h, in_ch,
-                *engine_, tc, progress_sink, cancel, /*enable_alpha_bicubic=*/true,
+                engine, tc, progress_sink, cancel, /*enable_alpha_bicubic=*/true,
                 std::move(row_band_sink));
+            engine_slot_.touch(std::chrono::steady_clock::now());
+            note_gpu_activity();
             if (!res) {
                 engine_error = "inference failed: " + res.error().message;
             }
@@ -747,25 +887,53 @@ auto ServeDaemon::run() -> void {
     last_active_ms_.store(steady_now_ms());
     while (!st.stop_requested()) {
         reap_finished_connections();
-        // Block indefinitely when idle exit is disabled or a request is in
-        // flight (ConnGuard wakes accept() when active_conns_ drops to zero).
-        // Otherwise sleep until the exact remaining idle-timeout deadline.
+        // Block until a connection, the daemon idle-exit deadline, or the
+        // engine idle-release deadline (ConnGuard wakes accept() when
+        // active_conns_ drops to zero). Both deadlines are exact, so the loop
+        // never polls.
         int timeout_ms = -1;
-        if (idle_timeout_s_ > 0 && active_conns_.load() == 0) {
-            const int64_t idle_limit_ms = static_cast<int64_t>(idle_timeout_s_) * 1000;
-            const int64_t idle_ms = steady_now_ms() - last_active_ms_.load();
-            if (idle_ms >= idle_limit_ms) {
-                LOG_INFO("Daemon", "idle for {}s, exiting", idle_ms / 1000);
-                break;
+        auto tighten = [&timeout_ms](int64_t ms) {
+            if (ms < 0) ms = 0;
+            const int clamped = static_cast<int>(
+                std::min<int64_t>(ms, std::numeric_limits<int>::max()));
+            timeout_ms = timeout_ms < 0 ? clamped : std::min(timeout_ms, clamped);
+        };
+        if (active_conns_.load() == 0) {
+            if (idle_timeout_s_ > 0) {
+                const int64_t idle_limit_ms = static_cast<int64_t>(idle_timeout_s_) * 1000;
+                const int64_t idle_ms = steady_now_ms() - last_active_ms_.load();
+                if (idle_ms >= idle_limit_ms) {
+                    LOG_INFO("Daemon", "idle for {}s, exiting", idle_ms / 1000);
+                    break;
+                }
+                tighten(idle_limit_ms - idle_ms);
             }
-            const int64_t remaining_ms = idle_limit_ms - idle_ms;
-            timeout_ms = static_cast<int>(std::min<int64_t>(
-                remaining_ms, std::numeric_limits<int>::max()));
+            // Engine idle release (UPIX_COORDINATOR_ENGINE_IDLE_SECS): drop the
+            // engine weights after a quiet window while the socket stays open
+            // (even when idle_timeout_s_ == 0). Bound the accept() sleep by the
+            // remaining engine-idle deadline instead of polling; a connection
+            // in flight (active_conns_ > 0) always suppresses both release and
+            // daemon idle exit, and ConnGuard refreshes last_active_ms_ on
+            // completion, so a long request never counts its own runtime as
+            // idle time.
+            if (!release_engine_if_idle()) {
+                std::optional<std::chrono::milliseconds> engine_wait;
+                {
+                    std::lock_guard<std::mutex> lk(engine_mutex_);
+                    if (engine_slot_.has_engine()) {
+                        engine_wait = engine_slot_.policy().remaining(
+                            std::chrono::steady_clock::now());
+                    }
+                }
+                if (engine_wait) tighten(engine_wait->count());
+            }
         }
         auto client = server_->accept(timeout_ms);
         if (!client) {
             const int code = client.error().code;
             if (code == EAGAIN || code == ECANCELED) {
+                // Timeout at one of the deadlines above (or woken by stop):
+                // loop back to re-evaluate idle exit and engine release.
                 continue;
             }
             if (!st.stop_requested()) {
@@ -812,6 +980,7 @@ auto ServeDaemon::run() -> void {
     }
     // Same teardown path for stop(), fatal error, and idle exit.
     drain_connections();
+    gpu_reaper_handle_.reset();
 }
 
 auto ServeDaemon::stop() -> void {
