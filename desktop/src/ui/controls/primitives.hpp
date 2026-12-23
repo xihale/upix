@@ -536,8 +536,9 @@ inline float progressSpring(ImGuiID id, float fraction01, float width) {
 // Continuous "working" arc — not an entrance. `turnsPerSec` ~ 0.8.
 inline void busyArc(ImDrawList* dl, ImVec2 center, float radius, ImU32 col, float stroke = dp(1.8f)) {
     if (!dl) return;
-    if (!motion::reduceMotion() && ImGui::GetCurrentContext()) motion::markMotionActive();
-    const float a0 = static_cast<float>(ImGui::GetTime()) * 5.0f;
+    const bool animating = ImGui::GetCurrentContext() && !motion::reduceMotion();
+    const float a0 = animating ? static_cast<float>(ImGui::GetTime()) * 5.0f : 0.0f;
+    if (animating) motion::markMotionActive();
     dl->PathClear();
     dl->PathArcTo(center, radius, a0, a0 + 1.9f, 18);
     dl->PathStroke(col, 0, stroke);

@@ -1199,6 +1199,119 @@ int main() {
         ImGui::DestroyContext(dismissCtx);
     }
 
+    // 13. Event-driven inference redraw gating: inference springs settle to
+    //     hasActiveMotion() == false, and reduceMotion suppresses all motion
+    //     activity for springs, spinner icons, and busyArc.
+    {
+        motion::beginHeadlessMotion(1);
+        motion::reduceMotion() = false;
+
+        constexpr ImGuiID kProgId = 41001;
+        constexpr ImGuiID kTeleEnterId = 41002;
+        constexpr ImGuiID kCtaCancelId = 41003;
+        constexpr float kBarW = 240.0f;
+
+        // First mount: progressSpring seeds at target (0%), telemetry pill enters
+        // from 0 -> 1, CTA cancel spring transitions 0 -> 1.
+        motion::beginMotionFrame();
+        CHECK(std::fabs(ctl::progressSpring(kProgId, 0.0f, kBarW)) < 1e-4f);
+        (void)motion::springTo(kTeleEnterId, 1.0f, motion::fitted(155.0f, 0.88f), 0.0f);
+        (void)motion::springTo(kCtaCancelId, 1.0f, motion::fitted(145.0f, 0.88f), 0.0f);
+        CHECK(motion::hasActiveMotion());
+
+        // Step frames until entry/CTA springs settle; render loop must then sleep.
+        bool settled = false;
+        for (int f = 0; f < 120; ++f) {
+            motion::stepMotionFrame(1.0f / 60.0f);
+            motion::beginMotionFrame();
+            (void)ctl::progressSpring(kProgId, 0.0f, kBarW);
+            (void)motion::springTo(kTeleEnterId, 1.0f, motion::fitted(155.0f, 0.88f), 0.0f);
+            (void)motion::springTo(kCtaCancelId, 1.0f, motion::fitted(145.0f, 0.88f), 0.0f);
+            if (!motion::hasActiveMotion()) {
+                settled = true;
+                break;
+            }
+        }
+        CHECK(settled);
+
+        // Unchanged progress stays idle (hasActiveMotion() == false).
+        for (int f = 0; f < 5; ++f) {
+            motion::stepMotionFrame(1.0f / 60.0f);
+            motion::beginMotionFrame();
+            CHECK(std::fabs(ctl::progressSpring(kProgId, 0.0f, kBarW)) < 1e-4f);
+            CHECK(!motion::hasActiveMotion());
+        }
+
+        // Tile progress update (0% -> 50%): wakes VSync while converging, then sleeps.
+        motion::stepMotionFrame(1.0f / 60.0f);
+        motion::beginMotionFrame();
+        const float firstStep = ctl::progressSpring(kProgId, 0.50f, kBarW);
+        CHECK(firstStep > 0.0f && firstStep < kBarW * 0.50f);
+        CHECK(motion::hasActiveMotion());
+
+        settled = false;
+        float finalW = firstStep;
+        for (int f = 0; f < 120; ++f) {
+            motion::stepMotionFrame(1.0f / 60.0f);
+            motion::beginMotionFrame();
+            finalW = ctl::progressSpring(kProgId, 0.50f, kBarW);
+            if (!motion::hasActiveMotion()) {
+                settled = true;
+                break;
+            }
+        }
+        CHECK(settled);
+        CHECK(std::fabs(finalW - kBarW * 0.50f) < 1e-3f);
+
+        // With reduceMotion enabled, progress/entry/CTA springs snap on frame 1
+        // with zero active motion frames.
+        motion::reduceMotion() = true;
+        motion::resetMotionState();
+        motion::stepMotionFrame(1.0f / 60.0f);
+        motion::beginMotionFrame();
+        CHECK(std::fabs(ctl::progressSpring(kProgId, 0.75f, kBarW) - kBarW * 0.75f) < 1e-4f);
+        CHECK(std::fabs(motion::springTo(kTeleEnterId, 1.0f, motion::fitted(155.0f, 0.88f), 0.0f) - 1.0f) < 1e-4f);
+        CHECK(std::fabs(motion::springTo(kCtaCancelId, 1.0f, motion::fitted(145.0f, 0.88f), 0.0f) - 1.0f) < 1e-4f);
+        CHECK(!motion::hasActiveMotion());
+
+        motion::reduceMotion() = false;
+        motion::endHeadlessMotion();
+
+        // Spinner icon and busyArc gate markMotionActive() on !reduceMotion().
+        ImGuiContext* spinCtx = ImGui::CreateContext();
+        ImGuiIO& spinIo = ImGui::GetIO();
+        spinIo.DisplaySize = ImVec2(200.0f, 200.0f);
+        spinIo.DeltaTime = 1.0f / 60.0f;
+        spinIo.Fonts->AddFontDefault();
+        spinIo.Fonts->Build();
+
+        ImGui::NewFrame();
+        ImGui::Begin("##spin_probe");
+        ImDrawList* spinDl = ImGui::GetWindowDrawList();
+
+        motion::reduceMotion() = true;
+        motion::beginMotionFrame();
+        drawIcon(spinDl, "spinner", ImVec2(40.0f, 40.0f), 16.0f, hex(0xFFFFFF));
+        CHECK(!motion::hasActiveMotion());
+
+        motion::beginMotionFrame();
+        ctl::busyArc(spinDl, ImVec2(80.0f, 40.0f), 8.0f, hex(0xFFFFFF));
+        CHECK(!motion::hasActiveMotion());
+
+        motion::reduceMotion() = false;
+        motion::beginMotionFrame();
+        drawIcon(spinDl, "spinner", ImVec2(40.0f, 40.0f), 16.0f, hex(0xFFFFFF));
+        CHECK(motion::hasActiveMotion());
+
+        motion::beginMotionFrame();
+        ctl::busyArc(spinDl, ImVec2(80.0f, 40.0f), 8.0f, hex(0xFFFFFF));
+        CHECK(motion::hasActiveMotion());
+
+        ImGui::End();
+        ImGui::EndFrame();
+        ImGui::DestroyContext(spinCtx);
+    }
+
     std::println("test_gui_math_and_motion: PASS");
     return 0;
 }
