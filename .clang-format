@@ -1,0 +1,14 @@
+Language: Cpp
+BasedOnStyle: LLVM
+Standard: Latest
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+PointerAlignment: Left
+BreakBeforeBraces: Attach
+ColumnLimit: 120
+NamespaceIndentation: None
+AccessModifierOffset: -4
+AllowShortIfStatementsOnASingleLine: WithoutElse
+SortIncludes: Never
+FixNamespaceComments: true

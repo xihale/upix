@@ -742,7 +742,7 @@ class BatchOutputRepository internal constructor(
         outputFile: File
     ): Result<String> {
         var targetUri = input.uri
-        
+
         // Check for read-only URIs first (like Photo Picker)
         if (isPhotoPickerUri(targetUri)) {
             val realUri = resolveRealUriFromPicker(targetUri)
@@ -796,9 +796,9 @@ class BatchOutputRepository internal constructor(
                 }
             }
         }
-        
+
         if (realPath.isNullOrBlank()) return null
-        
+
         // Try to map back to a real MediaStore URI
         runCatching {
             val projection = arrayOf(MediaStore.Images.Media._ID)
@@ -814,14 +814,14 @@ class BatchOutputRepository internal constructor(
                 }
             }
         }
-        
+
         // Fallback to a File URI if we got a valid path but couldn't find it in MediaStore
         return Uri.fromFile(File(realPath))
     }
 
     private fun isPhotoPickerUri(uri: Uri): Boolean {
         // Photo Picker authority is often "com.android.providers.media.photopicker".
-        // However, on some systems (like MIUI/HyperOS), the authority might be "media" 
+        // However, on some systems (like MIUI/HyperOS), the authority might be "media"
         // while the path contains "photopicker" or starts with "/picker".
         val authority = uri.authority
         val path = uri.path
@@ -877,7 +877,7 @@ class BatchOutputRepository internal constructor(
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
-        
+
         try {
             contentResolver.update(uri, values, null, null)
         } catch (e: Exception) {
@@ -1010,12 +1010,12 @@ class BatchOutputRepository internal constructor(
             if (!documentId.contains(':')) return null
             val root = documentId.substringBefore(':')
             val path = documentId.substringAfter(':')
-            
+
             // If it's directly in the root, the parent is the root
             if (!path.contains('/')) {
                 return DocumentsContract.buildDocumentUriUsingTree(childUri, "$root:")
             }
-            
+
             val parentPath = path.substringBeforeLast('/')
             val parentDocumentId = "$root:$parentPath"
             return DocumentsContract.buildDocumentUriUsingTree(childUri, parentDocumentId)

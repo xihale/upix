@@ -54,7 +54,7 @@ public:
         (void)bin_path;
         return {};
     }
-    auto process(const float*, float*, int, int, int, const std::atomic<bool>&) 
+    auto process(const float*, float*, int, int, int, const std::atomic<bool>&)
         -> upix::expected<void, upix::EngineError> override {
         return {};
     }

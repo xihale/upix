@@ -83,4 +83,3 @@ internal class AtomicSnapshotFile(private val file: File) {
         }
     }
 }
-
