@@ -18,6 +18,8 @@
 //   UPIX_TEST_MODELS_DIR  models directory (default ./models)
 //   UPIX_TEST_MODEL       model name inside it (default: first available)
 
+#include "core/distributed/coordinator.hpp"
+#include "core/distributed/identity.hpp"
 #include "core/engine_setup.hpp"
 #include "core/gpu_deep_idle.hpp"
 #include "core/tile_processor.hpp"
@@ -27,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <print>
 #include <string>
 #include <thread>
@@ -178,6 +181,198 @@ void test_policy_unit() {
            std::chrono::milliseconds{10000});
 }
 
+class FakeLifecycleEngine final : public Engine {
+public:
+    auto initialize(DeviceType preferred) -> expected<void, EngineError> override {
+        device_ = preferred;
+        return {};
+    }
+    auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+    auto load_model(const std::string&, const std::string&)
+        -> expected<void, EngineError> override {
+        return {};
+    }
+    auto process(const float*, float* output, int width, int height, int channels,
+                 const std::atomic<bool>&) -> expected<void, EngineError> override {
+        const size_t n = static_cast<size_t>(width) * 2 * static_cast<size_t>(height) * 2 *
+                         static_cast<size_t>(channels);
+        std::fill_n(output, n, 0.5f);
+        return {};
+    }
+    auto benchmark(int) -> float override { return 1.0f; }
+    void unload_model() override {}
+    DeviceType current_device() const override { return device_; }
+    bool is_initialized() const override { return true; }
+    std::string model_name() const override { return "fake-model-x2"; }
+    int get_scale_factor() const override { return 2; }
+
+private:
+    DeviceType device_ = DeviceType::CPU;
+};
+
+template <typename Pred>
+bool wait_until(Pred&& pred, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    return pred();
+}
+
+// ── Part A2: shared GpuDeepIdleReaper service & standalone Coordinator ──────
+void test_reaper_service_unit() {
+    set_env("UPIX_GPU_DEEP_IDLE_SECS", "1");
+    set_env("UPIX_COORDINATOR_ENGINE_IDLE_SECS", "120");
+    reload_gpu_deep_idle_policy_from_env();
+
+    EXPECT(GpuDeepIdleReaper::active_handles() == 0);
+    EXPECT(!GpuDeepIdleReaper::is_running());
+
+    const uint64_t starts_before = GpuDeepIdleReaper::thread_start_count();
+    const uint64_t sweeps_before = GpuDeepIdleReaper::sweep_count();
+
+    {
+        auto h1 = GpuDeepIdleReaper::acquire();
+        EXPECT(static_cast<bool>(h1));
+        EXPECT(GpuDeepIdleReaper::active_handles() == 1);
+        EXPECT(GpuDeepIdleReaper::is_running());
+        EXPECT(GpuDeepIdleReaper::thread_start_count() == starts_before + 1);
+
+        // Second handle (e.g. desktop + embedded Coordinator) shares the same
+        // single background thread.
+        auto h2 = GpuDeepIdleReaper::acquire();
+        EXPECT(static_cast<bool>(h2));
+        EXPECT(GpuDeepIdleReaper::active_handles() == 2);
+        EXPECT(GpuDeepIdleReaper::is_running());
+        EXPECT(GpuDeepIdleReaper::thread_start_count() == starts_before + 1);
+
+        // Move semantics preserve refcount without restarting the thread.
+        auto h3 = std::move(h2);
+        EXPECT(!h2);
+        EXPECT(static_cast<bool>(h3));
+        EXPECT(GpuDeepIdleReaper::active_handles() == 2);
+        EXPECT(GpuDeepIdleReaper::thread_start_count() == starts_before + 1);
+
+        h1.reset();
+        EXPECT(!h1);
+        EXPECT(GpuDeepIdleReaper::active_handles() == 1);
+        EXPECT(GpuDeepIdleReaper::is_running());
+
+        EXPECT(wait_until(
+            [&] { return GpuDeepIdleReaper::sweep_count() > sweeps_before; },
+            std::chrono::milliseconds{2500}));
+
+        h3.reset();
+        EXPECT(GpuDeepIdleReaper::active_handles() == 0);
+        EXPECT(!GpuDeepIdleReaper::is_running());
+    }
+
+    // Re-acquiring after clean stop starts a new thread and stops cleanly.
+    {
+        auto h = GpuDeepIdleReaper::acquire();
+        EXPECT(GpuDeepIdleReaper::active_handles() == 1);
+        EXPECT(GpuDeepIdleReaper::is_running());
+        EXPECT(GpuDeepIdleReaper::thread_start_count() == starts_before + 2);
+    }
+    EXPECT(GpuDeepIdleReaper::active_handles() == 0);
+    EXPECT(!GpuDeepIdleReaper::is_running());
+
+    // Standalone Coordinator acquires a GpuDeepIdleReaper handle on start(),
+    // unloads its engine after EngineIdlePolicy expires, lets GpuDeepIdleReaper
+    // sweep after GpuDeepIdlePolicy expires, and releases the handle on stop().
+    {
+        const auto tmp_models =
+            fs::temp_directory_path() / "upix_test_coord_deep_idle_models";
+        std::error_code ec;
+        fs::remove_all(tmp_models, ec);
+        fs::create_directories(tmp_models, ec);
+        {
+            std::ofstream(tmp_models / "fake-model-x2.param") << "7767517\n0 0\n";
+            std::ofstream(tmp_models / "fake-model-x2.bin") << "0";
+        }
+
+        auto identity = IdentityKey::load_or_create(tmp_models / "test_identity.key");
+        Coordinator coordinator;
+        coordinator.set_models_directory(tmp_models);
+        coordinator.set_engine_idle_timeout(std::chrono::seconds{1});
+        coordinator.set_engine_factory(
+            []() -> expected<std::unique_ptr<Engine>, std::string> {
+                return std::make_unique<FakeLifecycleEngine>();
+            });
+
+        // Pick an ephemeral high port; retry a few ports if busy.
+        bool started = false;
+        for (uint16_t port = 39410; port < 39430; ++port) {
+            if (coordinator.start(port, identity).has_value()) {
+                started = true;
+                break;
+            }
+        }
+        EXPECT(started);
+        if (started) {
+            EXPECT(GpuDeepIdleReaper::active_handles() == 1);
+            EXPECT(GpuDeepIdleReaper::is_running());
+
+            // Sharing with a second handle (desktop GUI + embedded Coordinator)
+            // still runs only one background reaper thread.
+            const uint64_t starts_with_coord = GpuDeepIdleReaper::thread_start_count();
+            {
+                auto desktop_handle = GpuDeepIdleReaper::acquire();
+                EXPECT(GpuDeepIdleReaper::active_handles() == 2);
+                EXPECT(GpuDeepIdleReaper::thread_start_count() == starts_with_coord);
+            }
+            EXPECT(GpuDeepIdleReaper::active_handles() == 1);
+
+            // Run one local inference so the engine is lazily created.
+            std::vector<uint8_t> pixels(16 * 16 * 3, 128);
+            ProcessingConfig cfg;
+            cfg.tile_size = 64;
+            cfg.tile_overlap = 4;
+            auto res = coordinator.process_locally(
+                pixels, 16, 16, 3, "fake-model-x2", cfg, "png", 90);
+            EXPECT(res.has_value());
+            EXPECT(coordinator.has_engine());
+            EXPECT(live_engine_count() == 1);
+
+            // EngineIdlePolicy (1s) unloads the engine -> live_engine_count() == 0.
+            EXPECT(wait_until(
+                [&] { return !coordinator.has_engine() && live_engine_count() == 0; },
+                std::chrono::milliseconds{3500}));
+
+            // GpuDeepIdleReaper continues sweeping after engine unload.
+            const uint64_t sweeps_after_unload = GpuDeepIdleReaper::sweep_count();
+            EXPECT(wait_until(
+                [&] { return GpuDeepIdleReaper::sweep_count() > sweeps_after_unload; },
+                std::chrono::milliseconds{2500}));
+
+            coordinator.stop();
+            EXPECT(GpuDeepIdleReaper::active_handles() == 0);
+            EXPECT(!GpuDeepIdleReaper::is_running());
+        }
+        fs::remove_all(tmp_models, ec);
+    }
+
+    // UPIX_GPU_DEEP_IDLE_SECS=0 disables the reaper across all modes.
+    {
+        set_env("UPIX_GPU_DEEP_IDLE_SECS", "0");
+        reload_gpu_deep_idle_policy_from_env();
+        const uint64_t starts_off = GpuDeepIdleReaper::thread_start_count();
+        auto h = GpuDeepIdleReaper::acquire();
+        EXPECT(GpuDeepIdleReaper::active_handles() == 1);
+        EXPECT(!GpuDeepIdleReaper::is_running());
+        EXPECT(GpuDeepIdleReaper::thread_start_count() == starts_off);
+        note_gpu_activity();
+        EXPECT(!deep_idle_release_gpu_if_expired());
+        h.reset();
+        EXPECT(GpuDeepIdleReaper::active_handles() == 0);
+    }
+
+    unset_env("UPIX_GPU_DEEP_IDLE_SECS");
+    unset_env("UPIX_COORDINATOR_ENGINE_IDLE_SECS");
+    reload_gpu_deep_idle_policy_from_env();
+}
+
 // ── Part B: process-global lifecycle (real GPU + models) ────────────────────
 int test_gpu_lifecycle() {
     const std::string models_dir = env_or("UPIX_TEST_MODELS_DIR", "./models");
@@ -207,6 +402,7 @@ int test_gpu_lifecycle() {
     // A real Vulkan stack is required for teardown to be observable.
     set_env("UPIX_GPU_DEEP_IDLE_SECS", "1");
     set_env("UPIX_COORDINATOR_ENGINE_IDLE_SECS", "120");
+    reload_gpu_deep_idle_policy_from_env();
 
     std::println("rss at test start: {}", human_mb(rss_kb()));
 
@@ -299,7 +495,60 @@ int test_gpu_lifecycle() {
     EXPECT(!deep_idle_release_gpu_if_expired());
     set_env("UPIX_COORDINATOR_ENGINE_IDLE_SECS", "120");
 
+    // Standalone Coordinator with real GPU: once EngineIdlePolicy (1s) and
+    // GpuDeepIdlePolicy (1s) both expire, the Coordinator's GpuDeepIdleReaper
+    // handle tears down the global Vulkan stack automatically.
+    {
+        const auto tmp_key =
+            fs::temp_directory_path() / "upix_test_gpu_deep_idle_identity.key";
+        std::error_code ec;
+        fs::remove(tmp_key, ec);
+        auto identity = IdentityKey::load_or_create(tmp_key);
+        Coordinator coordinator;
+        coordinator.set_models_directory(models_dir);
+        coordinator.set_engine_idle_timeout(std::chrono::seconds{1});
+        bool started = false;
+        for (uint16_t port = 39440; port < 39460; ++port) {
+            if (coordinator.start(port, identity).has_value()) {
+                started = true;
+                break;
+            }
+        }
+        EXPECT(started);
+        if (started) {
+            ProcessingConfig cfg;
+            cfg.tile_size = 64;
+            cfg.tile_overlap = 8;
+            auto out = coordinator.process_locally(
+                input, kWidth, kHeight, kChannels,
+                fs::path(param).stem().string(), cfg, "png", 90);
+            EXPECT(out.has_value());
+            EXPECT(coordinator.has_engine());
+            EXPECT(!is_gpu_stack_torn_down());
+            EXPECT(wait_until(
+                [&] { return !coordinator.has_engine() && is_gpu_stack_torn_down(); },
+                std::chrono::milliseconds{6000}));
+            coordinator.stop();
+        }
+        fs::remove(tmp_key, ec);
+    }
+
+    // UPIX_GPU_DEEP_IDLE_SECS=0 keeps the Vulkan stack alive even when idle.
+    {
+        set_env("UPIX_GPU_DEEP_IDLE_SECS", "0");
+        reload_gpu_deep_idle_policy_from_env();
+        auto alive_check = initialize_engine(SetupDevice::GPU);
+        EXPECT(alive_check.has_value());
+        note_gpu_activity();
+        alive_check->reset();
+        EXPECT(!is_gpu_stack_torn_down());
+        std::this_thread::sleep_for(std::chrono::milliseconds{1300});
+        EXPECT(!deep_idle_release_gpu_if_expired());
+        EXPECT(!is_gpu_stack_torn_down());
+    }
+
     unset_env("UPIX_GPU_DEEP_IDLE_SECS");
+    reload_gpu_deep_idle_policy_from_env();
     return failures == 0 ? 0 : 1;
 }
 
@@ -307,9 +556,10 @@ int test_gpu_lifecycle() {
 
 int main() {
     test_policy_unit();
+    test_reaper_service_unit();
 
     if (failures > 0) {
-        std::println(stderr, "FAIL: {} assertion(s) failed (policy unit part)", failures);
+        std::println(stderr, "FAIL: {} assertion(s) failed (policy/reaper unit part)", failures);
         return 1;
     }
 

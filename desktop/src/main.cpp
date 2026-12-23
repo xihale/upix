@@ -514,19 +514,7 @@ int main(int argc, char** argv) {
     // the process-global Vulkan stack — driver user-space + pipeline caches,
     // ~130 MB RSS that engine teardowns never touch. The next job pays the
     // full re-init on its own thread, so the UI never blocks on it.
-    std::jthread gpuDeepIdleReaper([](std::stop_token st) {
-        constexpr auto kMinNap = std::chrono::seconds{5};
-        while (!st.stop_requested()) {
-            const auto interval = upix::gpu_deep_idle_policy().sweep_interval();
-            const auto nap = interval > kMinNap ? interval : kMinNap;
-            const auto deadline = std::chrono::steady_clock::now() + nap;
-            while (!st.stop_requested() && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds{200});
-            }
-            if (st.stop_requested()) return;
-            (void)upix::deep_idle_release_gpu_if_expired();
-        }
-    });
+    auto gpuDeepIdleReaper = upix::GpuDeepIdleReaper::acquire();
 
     while (!done) {
         bool stateChanged = app.pollEvents();
@@ -1001,8 +989,7 @@ int main(int argc, char** argv) {
     dlgAlive->store(false, std::memory_order_release);
     app.setWakeupCallback({});
     upix::app::shutdownAsyncTextureWorker();
-    gpuDeepIdleReaper.request_stop();
-    gpuDeepIdleReaper.join();
+    gpuDeepIdleReaper.reset();
     vkDeviceWaitIdle(ctx.device);
     upix::app::destroyVulkanTextureImmediate(ui.beforeTex);
     upix::app::destroyVulkanTextureImmediate(ui.afterTex);

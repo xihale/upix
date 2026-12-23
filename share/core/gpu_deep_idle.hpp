@@ -27,6 +27,8 @@
 //    submits is running when the window expires.
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 
 namespace upix {
 
@@ -111,5 +113,54 @@ bool deep_idle_force_release_gpu();
 // malloc_trim; no-op elsewhere). Call after a job's big transient buffers die
 // and after a deep release, so post-job RSS settles at the true floor.
 void trim_process_memory();
+
+// Current live Engine count (maintained by Engine base ctor/dtor).
+int live_engine_count();
+
+// True when teardown_vulkan_stack_locked() has torn down the global Vulkan
+// stack and no subsequent initialize has re-armed it.
+bool is_gpu_stack_torn_down();
+
+// Re-parse UPIX_GPU_DEEP_IDLE_SECS into the process-global policy (for tests
+// that toggle the env var across cases in the same process).
+void reload_gpu_deep_idle_policy_from_env();
+
+// Process-wide, reference-counted GPU deep-idle reaper service.
+//
+// Long-lived modes (Desktop GUI, standalone/embedded Coordinator, ServeDaemon)
+// each hold a Handle for their active lifetime. At most one background sweep
+// thread runs per process regardless of how many handles are active; the
+// thread starts when the first handle is acquired (unless disabled via
+// UPIX_GPU_DEEP_IDLE_SECS=0) and stops/joins cleanly when the last handle is
+// released.
+class GpuDeepIdleReaper {
+public:
+    class Handle {
+    public:
+        Handle() noexcept = default;
+        ~Handle();
+        Handle(Handle&& other) noexcept;
+        Handle& operator=(Handle&& other) noexcept;
+        Handle(const Handle&) = delete;
+        Handle& operator=(const Handle&) = delete;
+
+        explicit operator bool() const noexcept { return active_; }
+        void reset() noexcept;
+
+    private:
+        friend class GpuDeepIdleReaper;
+        explicit Handle(bool active) noexcept : active_(active) {}
+        bool active_ = false;
+    };
+
+    // Acquire a reference-counted handle to the process-wide reaper.
+    static Handle acquire();
+
+    // Diagnostics / unit-test observability.
+    static size_t active_handles();
+    static bool is_running();
+    static uint64_t thread_start_count();
+    static uint64_t sweep_count();
+};
 
 } // namespace upix
