@@ -77,7 +77,9 @@ jobs:
     name: compile (${{ matrix.artifact }})
     needs: spirv
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # macos-15-intel cold builds xmake packages from source for over an hour;
+    # 60 minutes cancelled it before it ever reached the project compile.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
