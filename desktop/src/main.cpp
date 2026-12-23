@@ -1,4 +1,5 @@
 #include "app/event_wait_policy.hpp"
+#include "app/idle_wait.hpp"
 #include "app/internal.hpp"
 #include "app_state.hpp"
 #include "core/gpu_deep_idle.hpp"
@@ -63,8 +64,8 @@ bool ParseSizeArg(const char* s, int& outW, int& outH) {
     return true;
 }
 
-constexpr double kNoticeAutoDismissSec = 4.0;
-constexpr double kNoticeFadeOutSec = 0.20;
+constexpr double kNoticeAutoDismissSec = upix::app::kNoticeAutoDismissSec;
+constexpr double kNoticeFadeOutSec = upix::app::kNoticeFadeOutSec;
 
 void renderNoticeToast(ImDrawList* rootDl, ImVec2 winSize, UiViewState& ui,
                        upix::gui::AppState& app, const upix::gui::Snapshot& snap,
@@ -95,9 +96,7 @@ void renderNoticeToast(ImDrawList* rootDl, ImVec2 winSize, UiViewState& ui,
 
     if (autoDismiss && !ui.noticeToastHovered && !pairingOpen) {
         const double dt = std::chrono::duration<double>(now - ui.noticeToastLastTick).count();
-        if (dt > 0.0 && dt < 5.0) {
-            ui.noticeToastElapsedSec += dt;
-        }
+        ui.noticeToastElapsedSec += upix::app::clampNoticeToastDt(dt);
     }
     ui.noticeToastLastTick = now;
 
@@ -525,11 +524,12 @@ int main(int argc, char** argv) {
             bool gotEvent = false;
             const bool minimizedBeforeWait =
                 window && ((SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0);
+            double sinceLastTick = 0.0;
             double toastRemainingSec = 0.0;
             if (!minimizedBeforeWait && ui.noticeToastTimerActive) {
-                const double elapsed = ui.noticeToastElapsedSec +
+                sinceLastTick =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ui.noticeToastLastTick).count();
-                toastRemainingSec = std::max(0.0, kNoticeAutoDismissSec - elapsed);
+                toastRemainingSec = std::max(0.0, kNoticeAutoDismissSec - (ui.noticeToastElapsedSec + sinceLastTick));
             }
             const auto waitDecision = upix::app::decideEventWait({
                 .redrawFrames = redrawFrames,
@@ -540,6 +540,12 @@ int main(int argc, char** argv) {
             });
             if (waitDecision.mode == upix::app::EventWaitMode::Poll) {
                 gotEvent = SDL_PollEvent(&event);
+            } else if (!minimizedBeforeWait && ui.noticeToastTimerActive) {
+                const Sint32 waitMs = upix::app::computeNoticeToastWaitMs(
+                    ui.noticeToastElapsedSec, sinceLastTick, ui.noticeToastFading);
+                gotEvent = SDL_WaitEventTimeout(&event, waitMs);
+            } else if (wakeupEventType != 0u) {
+                gotEvent = SDL_WaitEvent(&event);
             } else {
                 gotEvent = SDL_WaitEventTimeout(&event, waitDecision.timeoutMs);
             }

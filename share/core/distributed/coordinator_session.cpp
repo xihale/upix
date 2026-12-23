@@ -1053,6 +1053,7 @@ void Coordinator::handle_client(std::stop_token st,
                     pa.identity_pub = conn.peer_id_pub;
                     pa.verdict = std::make_shared<std::promise<uint8_t>>();
                     auto verdict = pa.verdict->get_future();
+                    std::function<void()> approval_cb;
                     {
                         std::lock_guard<std::mutex> lock(approval_mtx_);
                         if (!running_ || st.stop_requested()) {
@@ -1061,6 +1062,10 @@ void Coordinator::handle_client(std::stop_token st,
                         pa.id = next_approval_id_++;
                         approval_futures_[pa.id] = pa.verdict;
                         pending_approvals_.push(pa);
+                        approval_cb = on_pending_approval_;
+                    }
+                    if (approval_cb) {
+                        approval_cb();
                     }
                     approval_cv_.notify_one();
                     LOG_INFO("Coordinator", "Pairing request queued from " +

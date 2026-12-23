@@ -18,6 +18,7 @@
 //   UPIX_TEST_MODELS_DIR  models directory (default ./models)
 //   UPIX_TEST_MODEL       model name inside it (default: first available)
 
+#include "app/idle_wait.hpp"
 #include "core/distributed/coordinator.hpp"
 #include "core/distributed/identity.hpp"
 #include "core/engine_setup.hpp"
@@ -179,6 +180,49 @@ void test_policy_unit() {
            std::chrono::milliseconds{1000});  // 1s -> 1s
     EXPECT(GpuDeepIdlePolicy{std::chrono::seconds{40}}.sweep_interval() ==
            std::chrono::milliseconds{10000});
+}
+
+void test_reaper_stop_wakeup_unit() {
+    using namespace std::chrono;
+
+    // 1. Long sweep wait exits immediately on request_stop() without waiting
+    //    out a 200 ms polling chunk or the full 15 s sweep interval.
+    std::atomic<bool> entered{false};
+    std::atomic<bool> completedFullInterval{true};
+    steady_clock::time_point stopRequestedAt{};
+    steady_clock::time_point exitedAt{};
+
+    std::jthread worker([&](std::stop_token st) {
+        entered.store(true, std::memory_order_release);
+        const bool elapsed = upix::app::waitStoppableInterval(st, milliseconds{15000});
+        exitedAt = steady_clock::now();
+        completedFullInterval.store(elapsed, std::memory_order_release);
+    });
+
+    const auto spinStart = steady_clock::now();
+    while (!entered.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(milliseconds{1});
+        if (steady_clock::now() - spinStart > seconds{2}) break;
+    }
+    EXPECT(entered.load(std::memory_order_acquire));
+    // Give the thread a brief moment to enter cv.wait_for.
+    std::this_thread::sleep_for(milliseconds{20});
+    stopRequestedAt = steady_clock::now();
+    worker.request_stop();
+    worker.join();
+
+    EXPECT(!completedFullInterval.load(std::memory_order_acquire));
+    const auto wakeMs = duration_cast<milliseconds>(exitedAt - stopRequestedAt).count();
+    EXPECT(wakeMs < 500);
+
+    // 2. Already-stopped token returns false immediately.
+    std::stop_source stoppedSrc;
+    stoppedSrc.request_stop();
+    EXPECT(!upix::app::waitStoppableInterval(stoppedSrc.get_token(), milliseconds{15000}));
+
+    // 3. Short unstopped interval completes normally and returns true.
+    std::stop_source liveSrc;
+    EXPECT(upix::app::waitStoppableInterval(liveSrc.get_token(), milliseconds{15}));
 }
 
 class FakeLifecycleEngine final : public Engine {
@@ -556,6 +600,7 @@ int test_gpu_lifecycle() {
 
 int main() {
     test_policy_unit();
+    test_reaper_stop_wakeup_unit();
     test_reaper_service_unit();
 
     if (failures > 0) {

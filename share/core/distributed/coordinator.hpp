@@ -119,6 +119,7 @@ public:
     ) -> expected<std::vector<uint8_t>, CoordinatorError>;
 
     auto& on_task_progress() { return on_task_progress_; }
+    auto& on_pending_approval() { return on_pending_approval_; }
 
     void set_models_directory(const std::filesystem::path& dir);
 
@@ -483,6 +484,7 @@ private:
     std::mutex stop_mutex_;
 
     std::function<void(float)> on_task_progress_;
+    std::function<void()> on_pending_approval_;
 
     // ── Phone pairing approval state ────────────────────────────────────────
     std::mutex approval_mtx_;

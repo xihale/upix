@@ -62,10 +62,19 @@ std::vector<TrustedDeviceItem> loadTrustedDevicesFromDisk() {
 
 } // namespace detail
 
+void AppState::HostWorker::notify() {
+    {
+        std::lock_guard<std::mutex> lk(poll_mtx);
+        poll_dirty = true;
+    }
+    poll_cv.notify_all();
+}
+
 AppState::HostWorker::~HostWorker() {
     stopping.store(true, std::memory_order_release);
     alive->store(false, std::memory_order_release);
     thread.request_stop();
+    notify();
     {
         std::lock_guard<std::mutex> lk(pending_mtx);
         for (const auto& p : pending_queue) {
@@ -187,7 +196,11 @@ void AppState::hostStart() {
             w->coordinator.set_models_directory(upix::default_models_dir());
             w->coordinator.set_trust_store_path(upix::default_trust_path());
             w->coordinator.on_task_progress() = [w](float prog) {
-                w->task_pct.store(prog < 0 ? -1 : static_cast<int>(prog * 100));
+                w->task_pct.store(prog < 0 ? -1 : static_cast<int>(prog * 100), std::memory_order_release);
+                w->notify();
+            };
+            w->coordinator.on_pending_approval() = [w]() {
+                w->notify();
             };
             if (w->stopping.load(std::memory_order_acquire) ||
                 !aliveFlag->load(std::memory_order_acquire)) return;
@@ -220,13 +233,15 @@ void AppState::hostStart() {
             });
 
             int lastPct = -1;
-            std::mutex pollMtx;
-            std::condition_variable_any pollCv;
             while (!st.stop_requested() &&
                    !w->stopping.load(std::memory_order_acquire) &&
                    aliveFlag->load(std::memory_order_acquire) &&
                    w->coordinator.is_running()) {
-                if (auto pend = w->coordinator.pop_pending_approval()) {
+                {
+                    std::lock_guard<std::mutex> pollLk(w->poll_mtx);
+                    w->poll_dirty = false;
+                }
+                while (auto pend = w->coordinator.pop_pending_approval()) {
                     bool showNow = false;
                     {
                         std::lock_guard<std::mutex> lk(w->pending_mtx);
@@ -250,8 +265,13 @@ void AppState::hostStart() {
                         snap_.host.task_percent = pct;
                     });
                 }
-                std::unique_lock<std::mutex> pollLk(pollMtx);
-                pollCv.wait_for(pollLk, st, std::chrono::milliseconds(100), [] { return false; });
+                std::unique_lock<std::mutex> pollLk(w->poll_mtx);
+                w->poll_cv.wait(pollLk, st, [w, &aliveFlag] {
+                    return w->poll_dirty ||
+                           w->stopping.load(std::memory_order_acquire) ||
+                           !aliveFlag->load(std::memory_order_acquire) ||
+                           !w->coordinator.is_running();
+                });
             }
             post([this, hostAlive]() {
                 if (!hostAlive->load(std::memory_order_acquire)) return;
@@ -287,6 +307,7 @@ void AppState::hostStop() {
     doomed->stopping.store(true, std::memory_order_release);
     doomed->alive->store(false, std::memory_order_release);
     doomed->thread.request_stop();
+    doomed->notify();
     {
         std::lock_guard<std::mutex> lk(doomed->pending_mtx);
         for (const auto& p : doomed->pending_queue) {
