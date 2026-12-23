@@ -1,0 +1,39 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        exclude: ^desktop/src/qrcodegen\.(cpp|hpp)$
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+
+  - repo: local
+    hooks:
+      - id: desktop-ui-lint
+        name: desktop UI contract lint
+        entry: bash desktop/tests/lint_ui.sh
+        language: system
+        files: ^desktop/
+        pass_filenames: false
+
+      - id: web-lint
+        name: web ESLint
+        entry: npm --prefix web run lint
+        language: system
+        files: ^web/
+        pass_filenames: false
+
+      - id: web-test
+        name: web unit tests
+        entry: npm --prefix web test
+        language: system
+        files: ^web/
+        pass_filenames: false
+
+      - id: zig-fmt-check
+        name: zig fmt --check
+        entry: bash -c 'if command -v zig >/dev/null 2>&1; then zig fmt --check "$@"; else echo "zig not found; skipping zig fmt --check"; fi' --
+        language: system
+        files: ^wasm/.*\.zig$

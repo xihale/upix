@@ -1575,7 +1575,7 @@ auto load_png(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     if (setjmp(png_jmpbuf(png))) {
         return std::unexpected(ImageError{5, "Error during PNG reading"});
     }
-    
+
     PngReadContext ctx{buffer.data(), buffer.size(), 0};
     png_set_read_fn(png, &ctx,
                     [](png_structp png_ptr, png_bytep outBytes, png_size_t byteCountToRead) {
@@ -1586,7 +1586,7 @@ auto load_png(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
                         std::memcpy(outBytes, rctx->data + rctx->offset, byteCountToRead);
                         rctx->offset += byteCountToRead;
                     });
-    
+
     png_read_info(png, info);
     const int width = static_cast<int>(png_get_image_width(png, info));
     const int height = static_cast<int>(png_get_image_height(png, info));
@@ -1637,7 +1637,7 @@ auto load_png(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     const size_t stride = static_cast<size_t>(width) * static_cast<size_t>(channels);
     std::ranges::transform(std::views::iota(0, height), state->rows.begin(),
         [&](int y) { return state->image.data() + static_cast<size_t>(y) * stride; });
-    
+
     png_read_image(png, state->rows.data());
     png_read_end(png, nullptr);
 

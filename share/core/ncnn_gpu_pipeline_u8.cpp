@@ -258,7 +258,7 @@ namespace upix {
 
         if (use_gpu_crop) {
             LOG_INFO("Engine", "Using GPU tile pipeline with 4-pass disjoint tile batching");
-            
+
             const int tile_step = std::max(1, config.tile_size - config.overlap);
             std::array<std::vector<size_t>, 4> pass_indices;
             if (config.overlap > 0) {

@@ -31,7 +31,7 @@ public:
         int image_height,
         const TileConfig& config
     ) -> std::vector<TileRegion>;
-    
+
     // Float tiled pipeline. A 4-channel image fed to an engine whose model
     // takes 3 input channels (engine.model_input_channels() == 3) has its alpha
     // split off: the net sees RGB and the output's 4th channel is carried by
@@ -67,7 +67,7 @@ public:
         // in flush order).
         RowBandSink row_band_sink = {}
     ) -> expected<void, TileProcessorError>;
-    
+
     // Extract one tile as interleaved floats. `src_channels` is the source
     // pixel stride, `dst_channels` the tile stride; copying only the leading
     // `dst_channels` is how an RGBA source feeds an RGB model (or vice versa)
@@ -94,7 +94,7 @@ public:
         const uint8_t* src, uint32_t src_w, uint32_t src_h,
         uint8_t* dst, uint32_t dst_w, uint32_t dst_h
     );
-    
+
     auto blend_tile(
         const float* tile_data,
         float* output_data,

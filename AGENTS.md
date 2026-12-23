@@ -1,35 +1,60 @@
-# Upix Agent Guidelines
+# AGENTS.md
 
-See [CODEMAP.md](CODEMAP.md) for the repository architecture index and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for full environment setup details.
+Authoritative local verification, formatting, and guardrail guide for contributors and coding agents working in `xihale/upix`.
+For module layout and platform differences, see [CODEMAP.md](CODEMAP.md). For toolchain installation and build flags, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-## Web & Zig WASM Verification Commands
+## 1. Pre-commit Setup
 
-Run the same checks enforced by `.github/workflows/ci-web.yml` and `.github/workflows/release-web.yml` (requires Node.js 22+ and Zig `0.17.0`):
-
-```bash
-# Web lint and Node unit tests (web/)
-cd web
-npm ci
-npm run lint
-npm test
-
-# Zig WASM unit and parity tests (wasm/)
-cd ../wasm
-zig build test
-
-# WASM compilation, Vite production build, and bundle budget check (web/)
-cd ../web
-npm run build:wasm
-npm run build
-npm run check:bundle
-```
-
-## Native & Android Verification Commands
+Install the repository hooks once after cloning:
 
 ```bash
-# Native C++ unit tests
-xmake tests
-
-# Android JVM unit tests (without NDK build)
-cd apps && ./gradlew testDebugUnitTest -x xmakeNative --no-daemon
+pre-commit install
 ```
+
+Run all configured hooks across the repository at any time:
+
+```bash
+pre-commit run --all-files
+```
+
+Configured hooks enforce file hygiene (`trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-json`, `check-merge-conflict`) plus scoped local checks for `desktop/`, `web/`, and `wasm/`.
+
+## 2. Local Verification Commands (Run for Every Modified Subsystem)
+
+Before committing or opening a pull request, run the checks corresponding to every subsystem you touched:
+
+| Subsystem | Paths | Required Local Commands |
+|---|---|---|
+| Native C++ (Core / CLI / Desktop) | `share/`, `cli/`, `desktop/`, `xmake.lua` | `xmake tests` (or `xmake tests -m debug`) |
+| Desktop UI Contracts | `desktop/` | `bash desktop/tests/lint_ui.sh` |
+| Android JVM Unit Tests | `apps/` | `cd apps && ./gradlew testDebugUnitTest -x xmakeNative --no-daemon` |
+| Web (ESLint, Unit Tests, WASM + Vite Build, Bundle Budget) | `web/` | `npm --prefix web run lint`<br>`npm --prefix web test`<br>`npm --prefix web run build:wasm && npm --prefix web run build && npm --prefix web run check:bundle` |
+| Zig WASM | `wasm/` | `cd wasm && zig build test`<br>`zig fmt --check wasm/` |
+
+> **Web & WASM CI parity**: `.github/workflows/ci-web.yml` and `.github/workflows/release-web.yml` run these checks with Node.js 22+ (`npm ci` in `web/`) and Zig `0.17.0`.
+
+### Optional E2E & Oracle Suites (Requires Downloaded Test Models)
+
+```bash
+python3 tests/serve/run.py
+python3 tests/serve_stress/run.py --quick
+python3 tests/model_oracle/run.py
+```
+
+## 3. Formatting & Style Conventions
+
+- **EditorConfig (`.editorconfig`)**: UTF-8, LF line endings, final trailing newline, no trailing whitespace.
+  - **4 spaces**: C/C++ (`.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hh`, `.hpp`, `.hxx`), Kotlin (`.kt`, `.kts`), Zig (`.zig`), Lua (`.lua`), Shell (`.sh`, `.bash`).
+  - **2 spaces**: JavaScript (`.js`, `.mjs`, `.cjs`), CSS (`.css`), JSON (`.json`), YAML (`.yml`, `.yaml`).
+- **C++23 Formatting (`.clang-format`)**: 4-space indentation, left-aligned pointers, attached braces, 120-column limit.
+  - Scope formatting strictly to new or modified lines (e.g., `git clang-format`) — do **not** reformat untouched C++ files so `git blame` remains clean.
+- **Zig Formatting**: Use `zig fmt` / `zig fmt --check` on modified `.zig` files under `wasm/`.
+
+## 4. Guardrails
+
+- Do **not** weaken, bypass, or disable existing linter or contract rules in:
+  - `web/eslint.config.js`
+  - `apps/app/lint.xml`
+  - `desktop/tests/lint_ui.sh`
+- Do **not** silence or ignore non-zero exit codes from test or lint commands.
+- Keep cross-platform capability differences in mind (see `CODEMAP.md` section 3) and avoid assuming identical UI exposure across CLI, Desktop, Android, and Web.
