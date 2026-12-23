@@ -51,15 +51,20 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <mutex>
 #include <print>
+#include <stop_token>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -241,6 +246,11 @@ public:
     auto process(const float* input, float* output, int width, int height,
                  int channels, const std::atomic<bool>& cancel_flag)
         -> expected<void, EngineError> override {
+        if (on_process_enter_) {
+            if (!on_process_enter_()) {
+                return std::unexpected(EngineError{3, "Processing cancelled"});
+            }
+        }
         if (cancel_flag.load(std::memory_order_relaxed)) {
             return std::unexpected(EngineError{3, "Processing cancelled"});
         }
@@ -271,6 +281,7 @@ public:
 
     int process_calls_ = 0;
     int fail_after_ = 0;  // > 0: fail every process() call after this many
+    std::function<bool()> on_process_enter_;  // returns false to simulate cancel
 
 private:
     int scale_factor_ = 2;
@@ -475,6 +486,108 @@ void test_alpha_split_streams(const fs::path& tmp) {
                  "pixels == whole-frame alpha-bypass run");
 }
 
+// ── i. run_gpu_pipeline cancellation via std::stop_token and legacy atomic ──
+void test_gpu_pipeline_cancellation(const fs::path& tmp) {
+    const fs::path in_dir = tmp / "i_in";
+    const fs::path out_dir = tmp / "i_out";
+    fs::create_directories(in_dir);
+    fs::create_directories(out_dir);
+
+    // Create enough tasks (> prepared_queue_limit <= 12) so prepare workers
+    // fill prepared_queue and block on prepared_cv while save workers block
+    // on processed_cv.
+    std::vector<std::pair<std::string, std::string>> tasks;
+    const Image tiny = make_pattern_image(8, 8, 3);
+    for (int i = 0; i < 20; ++i) {
+        const fs::path in_p = in_dir / ("img_" + std::to_string(i) + ".png");
+        const fs::path out_p = out_dir / ("img_" + std::to_string(i) + ".png");
+        CHECK(write_image_png(in_p, tiny));
+        tasks.emplace_back(in_p.string(), out_p.string());
+    }
+
+    // 1. std::stop_token cancellation (cancel atomic remains false).
+    {
+        RunnerHarness h;
+        std::stop_source stop_source;
+        auto runner = h.runner();
+        runner.stop_token = stop_source.get_token();
+
+        std::mutex gate_mtx;
+        std::condition_variable_any gate_cv;
+        bool engine_entered = false;
+
+        StubEngine engine(2, 3);
+        engine.on_process_enter_ = [&]() -> bool {
+            std::unique_lock<std::mutex> lock(gate_mtx);
+            engine_entered = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lock, stop_source.get_token(), [&]() {
+                return stop_source.stop_requested();
+            });
+            return false;
+        };
+
+        std::jthread canceller([&]() {
+            {
+                std::unique_lock<std::mutex> lock(gate_mtx);
+                gate_cv.wait(lock, [&]() { return engine_entered; });
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            stop_source.request_stop();
+        });
+
+        Engine* engines[] = {&engine};
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t saved = upix::detail::run_gpu_pipeline(runner, tasks, engines);
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        canceller.join();
+
+        CHECK(saved == 0);
+        CHECK(elapsed < std::chrono::seconds(2));
+    }
+
+    // 2. Legacy std::atomic<bool> fallback (default empty stop_token).
+    {
+        RunnerHarness h;
+        auto runner = h.runner();
+        CHECK(!runner.stop_token.stop_possible());
+
+        std::mutex gate_mtx;
+        std::condition_variable gate_cv;
+        bool engine_entered = false;
+
+        StubEngine engine(2, 3);
+        engine.on_process_enter_ = [&]() -> bool {
+            std::unique_lock<std::mutex> lock(gate_mtx);
+            engine_entered = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lock, [&]() { return h.cancel.load(); });
+            return false;
+        };
+
+        std::jthread canceller([&]() {
+            {
+                std::unique_lock<std::mutex> lock(gate_mtx);
+                gate_cv.wait(lock, [&]() { return engine_entered; });
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            h.cancel.store(true);
+            gate_cv.notify_all();
+        });
+
+        Engine* engines[] = {&engine};
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t saved = upix::detail::run_gpu_pipeline(runner, tasks, engines);
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        canceller.join();
+
+        CHECK(saved == 0);
+        CHECK(elapsed < std::chrono::seconds(2));
+    }
+
+    std::println("i. run_gpu_pipeline unblocked promptly on stop_token and legacy cancel");
+}
+
 }  // namespace
 
 int main() {
@@ -482,10 +595,11 @@ int main() {
     fs::remove_all(tmp);
     fs::create_directories(tmp);
 
-    // ── e/f/g first: stub-driven, no model needed ───────────────────────────
+    // ── e/f/g/i first: stub-driven, no model needed ─────────────────────────
     test_open_failure_falls_back(tmp);
     test_mid_inference_failure_cleans_staged_file(tmp);
     test_alpha_split_streams(tmp);
+    test_gpu_pipeline_cancellation(tmp);
 
     // ── model discovery (sections a–d) ──────────────────────────────────────
     const std::string models_dir = env_or("UPIX_TEST_MODELS_DIR", "./models");
