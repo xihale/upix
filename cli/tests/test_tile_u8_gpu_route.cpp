@@ -22,6 +22,7 @@
 #include "core/engine.hpp"
 #include "core/tile_processor.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
