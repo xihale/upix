@@ -545,7 +545,7 @@ ncnn::VkImageMemory* BudgetedVkBlobAllocator::fastMalloc(int w, int h, int c, si
 
     const size_t size = memoryRequirements.size;
     const size_t alignment =
-        std::max(memoryRequirements.alignment, bind_memory_offset_alignment_);
+        std::max<VkDeviceSize>(memoryRequirements.alignment, bind_memory_offset_alignment_);
     const size_t aligned_size = ncnn::alignSize(size, static_cast<int>(alignment));
 
     // Bind into spare space of existing image memory blocks.
