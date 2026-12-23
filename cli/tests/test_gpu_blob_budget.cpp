@@ -84,6 +84,14 @@ int main() {
     CHECK(gpu_blob_budget_from(4604, "-7") == 1024 * kMB);
 
     // ── 2. Allocator cap on a real device ───────────────────────────────────
+    // macOS hosted runners segfault inside MoltenVK's create_gpu_instance —
+    // the same crash NCNNEngineImpl::initialize dodges via UPIX_FORCE_CPU.
+    // Honor the escape hatch here so CI hosts skip the real-device section.
+    if (const char* force_cpu = std::getenv("UPIX_FORCE_CPU");
+        force_cpu != nullptr && force_cpu[0] != '\0' &&
+        !(force_cpu[0] == '0' && force_cpu[1] == '\0')) {
+        return skip("UPIX_FORCE_CPU set; skipping real-device sections");
+    }
     ncnn::create_gpu_instance();
     if (ncnn::get_gpu_count() == 0) {
         return skip("no Vulkan device present");

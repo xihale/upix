@@ -1,0 +1,501 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+
+import {
+  decodeInputImage,
+  releaseSharedDecodeSurface,
+} from '../src/runtime/image-io.js';
+import { probeWebGpu } from '../src/runtime/backends/probe.js';
+import { WebGpuBackend } from '../src/runtime/backends/webgpu.js';
+import {
+  DEFAULT_WEBNN_GRAPH_CACHE_LIMIT,
+  WebNnBackend,
+} from '../src/runtime/backends/webnn.js';
+import { WasmCpuBackend } from '../src/runtime/backends/wasm-cpu.js';
+import {
+  DEFAULT_HIDDEN_TIMEOUT_MS,
+  DEFAULT_IDLE_TIMEOUT_MS,
+  createUpixRuntime,
+} from '../src/runtime/index.js';
+
+function withPatchedGlobals(patches, fn) {
+  const saved = [];
+  for (const [key, value] of Object.entries(patches)) {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, key);
+    saved.push([key, desc]);
+    Object.defineProperty(globalThis, key, {
+      value,
+      configurable: true,
+      writable: true,
+    });
+  }
+  const restore = () => {
+    for (const [key, desc] of saved.reverse()) {
+      if (desc) {
+        Object.defineProperty(globalThis, key, desc);
+      } else {
+        delete globalThis[key];
+      }
+    }
+  };
+  let result;
+  try {
+    result = fn();
+  } catch (err) {
+    restore();
+    throw err;
+  }
+  if (result && typeof result.then === 'function') {
+    return result.finally(restore);
+  }
+  restore();
+  return result;
+}
+
+function makeFakeParsedWebNnModel(name = 'test-model') {
+  return {
+    name,
+    meta: {
+      scale_factor: 1,
+      input_channels: 3,
+      prepadding: 0,
+      input_align: 1,
+      blob_count: 2,
+      input_blob: 0,
+      output_blob: 1,
+      layers: [
+        {
+          bottoms: [0],
+          tops: [1],
+          op: { op: 'split' },
+        },
+      ],
+    },
+    weights: new Float32Array(0),
+  };
+}
+
+function createMockWebNnEnv({ onReadTensor } = {}) {
+  const destroyedTensors = [];
+  const createdTensors = [];
+  let tensorSeq = 0;
+
+  class MockMLGraphBuilder {
+    constructor(context) {
+      this.context = context;
+    }
+    input(name, desc) {
+      return { kind: 'input', name, desc };
+    }
+    constant(desc, data) {
+      return { kind: 'constant', desc, data };
+    }
+    transpose(input, opts) {
+      return { kind: 'transpose', input, opts };
+    }
+    conv2d(input, filter, opts) {
+      return { kind: 'conv2d', input, filter, opts };
+    }
+    async build(outputs) {
+      return { kind: 'graph', outputs };
+    }
+  }
+
+  const createMockContext = () => {
+    const ctx = {
+      destroyed: false,
+      destroy() {
+        this.destroyed = true;
+      },
+      async createTensor(desc) {
+        tensorSeq += 1;
+        const tensor = {
+          id: tensorSeq,
+          desc,
+          destroyed: false,
+          destroy() {
+            this.destroyed = true;
+            destroyedTensors.push(this);
+          },
+        };
+        createdTensors.push(tensor);
+        return tensor;
+      },
+      writeTensor() {},
+      dispatch() {},
+      async readTensor(outTensor) {
+        if (onReadTensor) {
+          return onReadTensor(outTensor);
+        }
+        const total = (outTensor.desc?.shape || [1]).reduce((a, b) => a * b, 1);
+        return new Float32Array(total).buffer;
+      },
+    };
+    return ctx;
+  };
+
+  return {
+    MockMLGraphBuilder,
+    createMockContext,
+    createdTensors,
+    destroyedTensors,
+  };
+}
+
+test('releaseSharedDecodeSurface zeroes canvas dimensions and allows lazy recreation', async () => {
+  const createdCanvases = [];
+  class FakeOffscreenCanvas {
+    constructor(w, h) {
+      this.width = w;
+      this.height = h;
+      createdCanvases.push(this);
+    }
+    getContext() {
+      return {
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => ({
+          data: new Uint8ClampedArray(w * h * 4).fill(255),
+        }),
+      };
+    }
+  }
+
+  const fakeBlob = new globalThis.Blob([new Uint8Array([0, 1, 2, 3])], { type: 'image/png' });
+  const fakeWasm = { probeSrMarker: () => null };
+
+  await withPatchedGlobals(
+    {
+      OffscreenCanvas: FakeOffscreenCanvas,
+      createImageBitmap: async () => ({ width: 32, height: 24, close() {} }),
+    },
+    async () => {
+      releaseSharedDecodeSurface();
+      const first = await decodeInputImage(fakeBlob, fakeWasm, { metadataOnly: false });
+      assert.equal(first.width, 32);
+      assert.equal(first.height, 24);
+      assert.equal(createdCanvases.length, 1);
+      assert.equal(createdCanvases[0].width, 32);
+      assert.equal(createdCanvases[0].height, 24);
+
+      releaseSharedDecodeSurface();
+      assert.equal(createdCanvases[0].width, 0);
+      assert.equal(createdCanvases[0].height, 0);
+
+      // Re-decoding transparently creates a new shared decode surface.
+      const second = await decodeInputImage(fakeBlob, fakeWasm, { metadataOnly: false });
+      assert.equal(second.width, 32);
+      assert.equal(second.height, 24);
+      assert.equal(createdCanvases.length, 2);
+      assert.equal(createdCanvases[1].width, 32);
+      releaseSharedDecodeSurface();
+    },
+  );
+});
+
+test('probeWebGpu defers high-performance adapter request when eager is false', async () => {
+  const requests = [];
+  const fakeNavigator = {
+    gpu: {
+      async requestAdapter(opts) {
+        requests.push(opts);
+        return {
+          info: { vendor: 'nvidia', description: 'Mock RTX' },
+          features: new Set(['shader-f16']),
+          limits: { maxBufferSize: 1024, maxStorageBufferBindingSize: 512 },
+        };
+      },
+    },
+  };
+
+  await withPatchedGlobals({ navigator: fakeNavigator }, async () => {
+    const deferred = await probeWebGpu({ eager: false });
+    assert.equal(requests.length, 0);
+    assert.equal(deferred.available, true);
+    assert.equal(deferred.probed, false);
+
+    const eager = await probeWebGpu({ eager: true });
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0], { powerPreference: 'high-performance' });
+    assert.equal(eager.available, true);
+    assert.equal(eager.probed, true);
+    assert.equal(eager.deviceName, 'Mock RTX');
+    assert.equal(eager.features.fp16, true);
+  });
+});
+
+test('UpixRuntime defers GPU adapter probe on startup and falls back to wasm when no adapter exists', async () => {
+  const requests = [];
+  const fakeNavigator = {
+    hardwareConcurrency: 4,
+    gpu: {
+      async requestAdapter(opts) {
+        requests.push(opts);
+        return null;
+      },
+    },
+  };
+
+  await withPatchedGlobals({ navigator: fakeNavigator }, async () => {
+    const rt = createUpixRuntime();
+    rt.wasm = {};
+    rt.init = async () => rt;
+
+    const startupCaps = await rt.getCapabilities();
+    assert.equal(requests.length, 0);
+    assert.equal(startupCaps.webgpu.available, true);
+    assert.equal(startupCaps.webgpu.probed, false);
+
+    // First job / auto-backend resolution upgrades the deferred probe and falls back cleanly.
+    const resolved = await rt.resolveBackend('auto');
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0], { powerPreference: 'high-performance' });
+    assert.equal(resolved, 'wasm');
+    assert.equal(rt.cachedCapabilities.webgpu.available, false);
+    assert.equal(rt.cachedCapabilities.webgpu.probed, true);
+
+    rt.dispose();
+  });
+});
+
+test('UpixRuntime schedules idle and hidden teardown, cancels on activity/visible, and protects in-flight jobs', async () => {
+  assert.equal(DEFAULT_IDLE_TIMEOUT_MS, 60_000);
+  assert.equal(DEFAULT_HIDDEN_TIMEOUT_MS, 15_000);
+
+  const rt = createUpixRuntime({ idleTimeoutMs: 60, hiddenTimeoutMs: 25 });
+  const counts = { encode: 0, cpu: 0, gpu: 0, nn: 0 };
+  rt.encodeWorker = { dispose() { counts.encode += 1; } };
+  rt.cpuBackend = { dispose() { counts.cpu += 1; } };
+  rt.webgpuBackend = { dispose() { counts.gpu += 1; } };
+  rt.webnnBackend = { dispose() { counts.nn += 1; } };
+
+  // 1. Back-to-back job within idle window cancels pending timer and keeps resources warm.
+  await rt._runTracked(async () => {});
+  await delay(25);
+  await rt._runTracked(async () => {});
+  assert.deepEqual(counts, { encode: 0, cpu: 0, gpu: 0, nn: 0 });
+
+  // 2. Staying idle past idleTimeoutMs triggers releaseIdleResources().
+  await delay(90);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+
+  // 3. Hiding tab then becoming visible before hiddenTimeoutMs cancels teardown.
+  await rt._runTracked(async () => {});
+  rt.handleVisibilityChange(true);
+  await delay(10);
+  rt.handleVisibilityChange(false);
+  await delay(40);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+
+  // 4. Hiding tab and staying hidden triggers teardown after hiddenTimeoutMs.
+  rt.handleVisibilityChange(true);
+  await delay(50);
+  assert.deepEqual(counts, { encode: 2, cpu: 2, gpu: 2, nn: 2 });
+
+  // 5. Hiding tab during an active job does not disrupt the run; teardown runs only after completion.
+  rt.handleVisibilityChange(false);
+  let finishJob;
+  const activeJob = rt._runTracked(() => new Promise((resolve) => { finishJob = resolve; }));
+  rt.handleVisibilityChange(true);
+  assert.equal(rt.releaseIdleResources(), false);
+  await delay(50);
+  assert.deepEqual(counts, { encode: 2, cpu: 2, gpu: 2, nn: 2 });
+
+  finishJob();
+  await activeJob;
+  assert.deepEqual(counts, { encode: 2, cpu: 2, gpu: 2, nn: 2 });
+  await delay(50);
+  assert.deepEqual(counts, { encode: 3, cpu: 3, gpu: 3, nn: 3 });
+
+  rt.dispose();
+});
+
+test('WebGpuBackend disposes cleanly and re-initializes without stale device.lost clobbering', async () => {
+  const devices = [];
+  const fakeNavigator = {
+    gpu: {
+      async requestAdapter() {
+        return {
+          info: { vendor: 'amd', description: 'Mock GPU' },
+          features: new Set(['shader-f16']),
+          limits: { maxBufferSize: 1024, maxStorageBufferBindingSize: 512 },
+          async requestDevice() {
+            let resolveLost;
+            const lost = new Promise((resolve) => { resolveLost = resolve; });
+            const dev = {
+              destroyed: false,
+              features: new Set(['shader-f16']),
+              limits: { maxBufferSize: 1024, maxStorageBufferBindingSize: 512 },
+              lost,
+              resolveLost,
+              buffers: [],
+              createBuffer() {
+                const buf = { destroyed: false, destroy() { this.destroyed = true; } };
+                dev.buffers.push(buf);
+                return buf;
+              },
+              destroy() {
+                this.destroyed = true;
+              },
+            };
+            devices.push(dev);
+            return dev;
+          },
+        };
+      },
+    },
+  };
+
+  await withPatchedGlobals(
+    {
+      navigator: fakeNavigator,
+      GPUBufferUsage: { STORAGE: 1, COPY_DST: 2 },
+    },
+    async () => {
+      const backend = new WebGpuBackend();
+      await backend.init();
+      backend.pipelines.set('dummy', { pipeline: {}, bgl: {} });
+      assert.equal(devices.length, 1);
+
+      backend.dispose();
+      assert.equal(devices[0].destroyed, true);
+      assert.equal(devices[0].buffers[0].destroyed, true);
+      assert.equal(backend.device, null);
+      assert.equal(backend.adapter, null);
+      assert.equal(backend.pipelines.size, 0);
+
+      // Re-initialize after idle teardown, then fire old device.lost: new device must remain intact.
+      await backend.init();
+      assert.equal(devices.length, 2);
+      devices[0].resolveLost({ reason: 'destroyed' });
+      await delay(5);
+      assert.equal(backend.device, devices[1]);
+
+      backend.dispose();
+    },
+  );
+});
+
+test('WasmCpuBackend disposes and lazily re-initializes fallback session', async () => {
+  let loadCount = 0;
+  let disposeCount = 0;
+  const fakeHostBridge = {
+    loadModel(name) {
+      loadCount += 1;
+      return {
+        handle: loadCount,
+        name,
+        dispose() {
+          disposeCount += 1;
+        },
+      };
+    },
+  };
+
+  await withPatchedGlobals({ Worker: undefined }, async () => {
+    const backend = new WasmCpuBackend(fakeHostBridge);
+    const payload = { name: 'm1', paramText: '', binBytes: new Uint8Array(4) };
+    await backend.prepareModel(payload, 1);
+    assert.equal(loadCount, 1);
+    assert.equal(backend.fallbackSession.name, 'm1');
+
+    backend.dispose();
+    assert.equal(disposeCount, 1);
+    assert.equal(backend.fallbackSession, null);
+
+    await backend.prepareModel(payload, 1);
+    assert.equal(loadCount, 2);
+    assert.equal(backend.fallbackSession.name, 'm1');
+    backend.dispose();
+  });
+});
+
+test('WebNnBackend enforces LRU graphCache cap, refreshes hit order, and protects in-flight graphs', async () => {
+  assert.equal(DEFAULT_WEBNN_GRAPH_CACHE_LIMIT, 8);
+
+  let holdRead = null;
+  let releaseRead = null;
+  const env = createMockWebNnEnv({
+    onReadTensor: async (outTensor) => {
+      if (holdRead) {
+        await holdRead;
+      }
+      const total = (outTensor.desc?.shape || [1]).reduce((a, b) => a * b, 1);
+      return new Float32Array(total).buffer;
+    },
+  });
+
+  const ctx = env.createMockContext();
+  const parsed = makeFakeParsedWebNnModel('cpu-lru-model');
+
+  await withPatchedGlobals(
+    {
+      MLGraphBuilder: env.MockMLGraphBuilder,
+      navigator: {
+        ml: {
+          async createContext() {
+            return ctx;
+          },
+        },
+      },
+    },
+    async () => {
+      const backend = new WebNnBackend({ maxGraphCacheEntries: 3 });
+
+      // Compile 5 distinct shapes (simulating CPU WebNN non-canonical tile shapes).
+      const shapes = [16, 20, 24, 28, 32];
+      const compiledBySize = new Map();
+      for (const s of shapes) {
+        const compiled = await backend.compileGraphForShape(ctx, 'cpu:default', parsed, s, s, 3);
+        compiledBySize.set(s, compiled);
+      }
+
+      assert.equal(backend.graphCache.size, 3);
+      assert.deepEqual(
+        [...backend.graphCache.keys()],
+        [
+          'cpu-lru-model:cpu:default:24x24x3',
+          'cpu-lru-model:cpu:default:28x28x3',
+          'cpu-lru-model:cpu:default:32x32x3',
+        ],
+      );
+      // Evicted shapes (16 and 20) had their MLTensor slots destroyed.
+      assert.equal(compiledBySize.get(16).slots, null);
+      assert.equal(compiledBySize.get(20).slots, null);
+      assert.equal(env.destroyedTensors.length, 8); // 2 graphs * 2 slots * (inTensor + outTensor)
+
+      // Cache hit on 24x24 refreshes LRU order; compiling 36x36 evicts 28x28 instead of 24x24.
+      await backend.compileGraphForShape(ctx, 'cpu:default', parsed, 24, 24, 3);
+      await backend.compileGraphForShape(ctx, 'cpu:default', parsed, 36, 36, 3);
+      assert.equal(backend.graphCache.size, 3);
+      assert.equal(backend.graphCache.has('cpu-lru-model:cpu:default:24x24x3'), true);
+      assert.equal(backend.graphCache.has('cpu-lru-model:cpu:default:28x28x3'), false);
+      assert.equal(compiledBySize.get(28).slots, null);
+
+      // Protect an in-flight compiled graph (32x32 is currently oldest in cache).
+      const oldestCompiled = backend.graphCache.get('cpu-lru-model:cpu:default:32x32x3');
+      assert.ok(oldestCompiled.slots && oldestCompiled.slots.length > 0);
+      holdRead = new Promise((resolve) => { releaseRead = resolve; });
+      const execPromise = backend.executeGraph(ctx, oldestCompiled, new Float32Array(32 * 32 * 3), 0);
+
+      // Compile 40x40 while 32x32 is executing: 32x32 must NOT be evicted; 24x24 is evicted instead.
+      await backend.compileGraphForShape(ctx, 'cpu:default', parsed, 40, 40, 3);
+      assert.equal(backend.graphCache.has('cpu-lru-model:cpu:default:32x32x3'), true);
+      assert.ok(oldestCompiled.slots !== null);
+      assert.equal(backend.graphCache.has('cpu-lru-model:cpu:default:24x24x3'), false);
+      assert.equal(backend.graphCache.size, 3);
+
+      releaseRead();
+      holdRead = null;
+      const out = await execPromise;
+      assert.ok(out instanceof Float32Array);
+
+      // Full dispose destroys contexts and cached graphs, and getContext lazily recreates.
+      backend.contexts.set('cpu:default', ctx);
+      backend.dispose();
+      assert.equal(ctx.destroyed, true);
+      assert.equal(backend.graphCache.size, 0);
+      assert.equal(backend.contexts.size, 0);
+    },
+  );
+});

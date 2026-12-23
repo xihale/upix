@@ -57,7 +57,7 @@ auto LocalSocket::connect(const std::string& path) -> expected<void, NetworkErro
     }
 #ifdef SO_NOSIGPIPE
     int one = 1;
-    ::setsockopt(sock_, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    ::setsockopt(static_cast<int>(sock_), SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
 
     sockaddr_un addr{};

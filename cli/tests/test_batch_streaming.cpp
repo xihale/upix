@@ -329,14 +329,15 @@ struct RunnerHarness {
     }
 
     upix::detail::PreparedTask prepared(const fs::path& in, const fs::path& out,
-                                        int channels) {
-        Image img = make_pattern_image(12, 10, channels);
+                                        int channels,
+                                        int width = 12, int height = 10) {
+        Image img = make_pattern_image(width, height, channels);
         upix::detail::PreparedTask task;
         task.in_path = in.string();
         task.out_path = out.string();
         task.input_image = std::move(img);
-        task.width = 12;
-        task.height = 10;
+        task.width = width;
+        task.height = height;
         task.channels = channels;
         task.pixel_bytes = task.input_image.size();
         return task;
@@ -400,17 +401,20 @@ void test_mid_inference_failure_cleans_staged_file(const fs::path& tmp) {
     const fs::path out_dir = tmp / "f_out";
     fs::create_directories(out_dir);
     const fs::path in_png = tmp / "f_in" / "in.png";
-    CHECK(write_image_png(in_png, make_pattern_image(16, 16, 3)));
+    // 12x32 at scale 2 → out 24x64; tile_size 16 + overlap 4 → 3 tiles
+    // (rows 0..16, 12..28, 24..32) and 3 output bands (band_rows 24).
+    CHECK(write_image_png(in_png, make_pattern_image(12, 32, 3)));
 
     RunnerHarness h;
-    h.cfg.tile_size = 8;  // multiple tiles: the engine fails after tile #1
+    h.cfg.tile_size = 16;     // validate(): tile_size >= kTileSizeMin
+    h.cfg.tile_overlap = 4;   // multiple tiles: the engine fails after tile #1
     auto runner = h.runner();
     StubEngine engine(2, 3);
     engine.fail_after_ = 1;  // first tile succeeds (bands may flush), then boom
 
     const fs::path final_path = out_dir / "out.png";
     auto processed = runner.infer_prepared_task(
-        h.prepared(in_png, final_path, 3), engine);
+        h.prepared(in_png, final_path, 3, 12, 32), engine);
 
     CHECK(!processed.has_value());   // failure surfaced to the caller
     CHECK(h.error_count == 1);       // on_error behavior unchanged
@@ -431,21 +435,23 @@ void test_alpha_split_streams(const fs::path& tmp) {
     const fs::path out_dir = tmp / "g_out";
     fs::create_directories(out_dir);
     const fs::path in_png = tmp / "g_in" / "rgba.png";
-    CHECK(write_image_png(in_png, make_pattern_image(12, 10, 4)));
+    // 12x32 at scale 2 → out 24x64 with 3 tiles / 3 bands, like section f.
+    CHECK(write_image_png(in_png, make_pattern_image(12, 32, 4)));
 
     RunnerHarness h;
-    // Several bands: out = 24x20, band_rows = 2 * (8 - 4) = 8.
-    h.cfg.tile_size = 8;
-    h.cfg.min_tile_size = 8;
+    // Several bands: out = 24x64, band_rows = 2 * (16 - 4) = 24.
+    h.cfg.tile_size = 16;
+    h.cfg.min_tile_size = 16;
+    h.cfg.tile_overlap = 4;
     auto runner = h.runner();
     StubEngine engine(2, 3);  // scale 2, 3-channel model
 
     upix::detail::PreparedTask task;
     task.in_path = in_png.string();
     task.out_path = (out_dir / "out.png").string();
-    task.input_image = make_pattern_image(12, 10, 4);
+    task.input_image = make_pattern_image(12, 32, 4);
     task.width = 12;
-    task.height = 10;
+    task.height = 32;
     task.channels = 4;
     task.pixel_bytes = task.input_image.size();
 
@@ -470,12 +476,12 @@ void test_alpha_split_streams(const fs::path& tmp) {
 
     // Oracle: the same input through the whole-frame alpha-bypass path (the
     // only path this combination had before), same stub engine.
-    Image reference(12 * 2, 10 * 2, 4);
-    const Image pattern = make_pattern_image(12, 10, 4);
+    Image reference(12 * 2, 32 * 2, 4);
+    const Image pattern = make_pattern_image(12, 32, 4);
     TileProcessor processor;
     const std::atomic<bool> cancel{false};
     auto ref = processor.process_image_u8(
-        pattern.data(), reference.data(), 12, 10, 4, engine,
+        pattern.data(), reference.data(), 12, 32, 4, engine,
         TileConfig{h.cfg.tile_size, h.cfg.tile_overlap, h.cfg.batch_size}, {}, cancel,
         /*enable_alpha_bicubic=*/true);
     CHECK(ref.has_value());

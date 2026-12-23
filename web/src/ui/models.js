@@ -346,11 +346,14 @@ export function mountModels({ root, store, actions }) {
     search.setAttribute('aria-label', t('models.searchLabel'));
     text(empty, t('models.empty'));
     text(veilText, t('models.dropToImport'));
-    paintStorage();
-    render();
+    if (store.get().tab === 'models') {
+      paintStorage();
+      render();
+    }
   });
 
-  store.subscribe(['models', 'downloads', 'settings', 'storageUsedBytes', 'bootError'], () => {
+  store.subscribe(['models', 'downloads', 'settings', 'storageUsedBytes', 'bootError', 'tab'], (s) => {
+    if (s.tab !== 'models') return;
     paintStorage();
     render();
   });
@@ -377,6 +380,8 @@ export function mountModels({ root, store, actions }) {
     if (files.length) actions.importModels(files);
   });
 
-  paintStorage();
-  render();
+  if (store.get().tab === 'models') {
+    paintStorage();
+    render();
+  }
 }
