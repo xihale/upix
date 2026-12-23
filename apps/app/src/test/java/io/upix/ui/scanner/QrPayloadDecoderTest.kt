@@ -1,10 +1,17 @@
 package io.upix.ui.scanner
 
 import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
+import com.google.zxing.NotFoundException
+import com.google.zxing.Reader
+import com.google.zxing.Result
 import com.google.zxing.qrcode.QRCodeWriter
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 
@@ -137,6 +144,95 @@ class QrPayloadDecoderTest {
             payloadLarge,
             session.decode(ByteBuffer.wrap(largePixels), largeSize, largeSize, largeSize, 1, 0)
         )
+    }
+
+    @Test
+    fun session_doesNotTransposeBufferOnRotatedFrames() {
+        val observedDimensions = mutableListOf<Pair<Int, Int>>()
+        val spyReader = object : Reader {
+            override fun decode(image: BinaryBitmap): Result = decode(image, null)
+
+            override fun decode(image: BinaryBitmap, hints: MutableMap<DecodeHintType, *>?): Result {
+                observedDimensions.add(image.width to image.height)
+                throw NotFoundException.getNotFoundInstance()
+            }
+
+            override fun reset() = Unit
+        }
+
+        val session = QrPayloadDecoder.Session(reader = spyReader)
+        val width = 32
+        val height = 16
+        val luma = ByteArray(width * height) { 0xFF.toByte() }
+
+        for (rotation in listOf(0, 90, 180, 270)) {
+            assertNull(
+                session.decode(ByteBuffer.wrap(luma), width, height, width, 1, rotation)
+            )
+        }
+
+        assertEquals(
+            listOf(32 to 16, 32 to 16, 32 to 16, 32 to 16),
+            observedDimensions
+        )
+    }
+
+    @Test
+    fun session_usesFastPathHintsAndPeriodicTryHarderFallback() {
+        val observedTryHarder = mutableListOf<Boolean>()
+        var nextResult: String? = null
+        val spyReader = object : Reader {
+            override fun decode(image: BinaryBitmap): Result = decode(image, null)
+
+            override fun decode(image: BinaryBitmap, hints: MutableMap<DecodeHintType, *>?): Result {
+                observedTryHarder.add(hints?.get(DecodeHintType.TRY_HARDER) == true)
+                val payload = nextResult ?: throw NotFoundException.getNotFoundInstance()
+                nextResult = null
+                return Result(payload, null, null, BarcodeFormat.QR_CODE)
+            }
+
+            override fun reset() = Unit
+        }
+
+        val interval = QrPayloadDecoder.TRY_HARDER_INTERVAL
+        val session = QrPayloadDecoder.Session(reader = spyReader, tryHarderInterval = interval)
+        val blank = ByteArray(16 * 16) { 0xFF.toByte() }
+
+        // Run 2 full cycles of missed frames: TRY_HARDER only on interval multiples.
+        repeat(interval * 2) {
+            assertNull(session.decode(ByteBuffer.wrap(blank), 16, 16, 16, 1, 90))
+        }
+        for (index in 0 until interval * 2) {
+            val expectedTryHarder = (index + 1) % interval == 0
+            assertEquals(
+                "Frame ${index + 1} TRY_HARDER mismatch",
+                expectedTryHarder,
+                observedTryHarder[index]
+            )
+        }
+
+        // A successful decode resets the miss counter back to fast-path hints.
+        observedTryHarder.clear()
+        nextResult = "upix://join?host=10.0.0.9&port=9527"
+        assertEquals(
+            "upix://join?host=10.0.0.9&port=9527",
+            session.decode(ByteBuffer.wrap(blank), 16, 16, 16, 1, 0)
+        )
+        assertFalse(observedTryHarder.single())
+
+        // After success, the next (interval - 1) misses use fast-path, then fallback enables TRY_HARDER.
+        observedTryHarder.clear()
+        repeat(interval) {
+            assertNull(session.decode(ByteBuffer.wrap(blank), 16, 16, 16, 1, 0))
+        }
+        assertTrue(observedTryHarder.dropLast(1).none { it })
+        assertTrue(observedTryHarder.last())
+    }
+
+    @Test
+    fun hints_fastPathDisablesTryHarderAndFallbackEnablesIt() {
+        assertFalse(QrPayloadDecoder.fastHints.containsKey(DecodeHintType.TRY_HARDER))
+        assertEquals(true, QrPayloadDecoder.tryHarderHints[DecodeHintType.TRY_HARDER])
     }
 
     private fun encodeQrLuma(payload: String, size: Int = 192): Pair<ByteArray, Int> {

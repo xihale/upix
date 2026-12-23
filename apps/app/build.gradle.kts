@@ -120,6 +120,28 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        unitTests.all { test ->
+            // Robolectric downloads android-all-instrumented at test runtime via
+            // HttpURLConnection; repo1.maven.org rate-limits cloud runners with
+            // HTTP 429. Forward explicit overrides and default to Google's Maven
+            // Central mirror on GitHub-hosted runners.
+            val onGitHubHosted =
+                System.getenv("GITHUB_ACTIONS") == "true" && System.getenv("ACT") != "true"
+            val robolectricRepoUrl =
+                System.getProperty("robolectric.dependency.repo.url")
+                    ?: if (onGitHubHosted) {
+                        "https://maven-central.storage-download.googleapis.com/maven2"
+                    } else {
+                        null
+                    }
+            if (!robolectricRepoUrl.isNullOrBlank()) {
+                test.systemProperty("robolectric.dependency.repo.url", robolectricRepoUrl)
+            }
+            val robolectricRepoId = System.getProperty("robolectric.dependency.repo.id")
+            if (!robolectricRepoId.isNullOrBlank()) {
+                test.systemProperty("robolectric.dependency.repo.id", robolectricRepoId)
+            }
+        }
     }
 
     bundle {

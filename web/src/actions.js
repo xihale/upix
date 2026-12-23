@@ -14,6 +14,7 @@ import { formatNumber, t } from './i18n/index.js';
 
 export function createActions({ runtime, store, toast }) {
   const downloadAborts = new Map();
+  const downloadProgress = new Map();
   let runAbort = null;
   let nextId = 1;
   let progressFrame = 0;
@@ -129,10 +130,10 @@ export function createActions({ runtime, store, toast }) {
     bootRetrying: false,
   });
 
-  async function refreshCaps({ silent = false, refresh = false } = {}) {
+  async function refreshCaps({ silent = false, refresh = false, probeGpu = false } = {}) {
     if (!silent) store.set({ capsLoading: true });
     try {
-      const caps = await runtime.getCapabilities({ refresh });
+      const caps = await runtime.getCapabilities({ refresh, probeGpu });
       store.set(s => ({
         caps,
         capsLoading: false,
@@ -455,19 +456,61 @@ export function createActions({ runtime, store, toast }) {
   }
 
   // ── models ───────────────────────────────────────────────────────────────
+  function cancelDownloadFrame(entry) {
+    if (!entry.frame) return;
+    if (typeof globalThis.cancelAnimationFrame === 'function') {
+      globalThis.cancelAnimationFrame(entry.frame);
+    }
+    entry.frame = 0;
+  }
+
+  function cancelDownloadProgress(name) {
+    const entry = downloadProgress.get(name);
+    if (!entry) return;
+    cancelDownloadFrame(entry);
+    entry.pending = null;
+    entry.cancelled = true;
+    downloadProgress.delete(name);
+  }
+
   async function downloadModel(name) {
     if (downloadAborts.has(name)) return false;
     const controller = new AbortController();
     downloadAborts.set(name, controller);
     const total = findModel(name)?.sizeBytes ?? 0;
     const setDownload = value => store.set(s => ({ downloads: { ...s.downloads, [name]: value } }));
+    const progressEntry = { frame: 0, pending: null, phase: 'download', cancelled: false };
+    downloadProgress.set(name, progressEntry);
     setDownload({ loaded: 0, total, phase: 'download' });
+    const pushDownloadProgress = (p) => {
+      if (progressEntry.cancelled || downloadProgress.get(name) !== progressEntry) return;
+      const next = { loaded: p.loaded, total: p.total || total, phase: p.phase };
+      const raf = typeof globalThis.requestAnimationFrame === 'function' ? globalThis.requestAnimationFrame : null;
+      if (next.phase !== progressEntry.phase || !raf) {
+        cancelDownloadFrame(progressEntry);
+        progressEntry.pending = null;
+        progressEntry.phase = next.phase;
+        setDownload(next);
+        return;
+      }
+      progressEntry.pending = next;
+      if (progressEntry.frame) return;
+      progressEntry.frame = raf(() => {
+        progressEntry.frame = 0;
+        if (progressEntry.cancelled || downloadProgress.get(name) !== progressEntry || !progressEntry.pending) return;
+        const payload = progressEntry.pending;
+        progressEntry.pending = null;
+        progressEntry.phase = payload.phase;
+        setDownload(payload);
+      });
+    };
     try {
       await runtime.downloadModel(name, {
         mirrorBaseUrl: get().mirrorBaseUrl || undefined,
         signal: controller.signal,
-        onProgress: p => setDownload({ loaded: p.loaded, total: p.total || total, phase: p.phase }),
+        onProgress: pushDownloadProgress,
       });
+      cancelDownloadProgress(name);
       store.set(s => {
         const downloads = { ...s.downloads };
         delete downloads[name];
@@ -476,6 +519,7 @@ export function createActions({ runtime, store, toast }) {
       await refreshModels();
       return true;
     } catch (error) {
+      cancelDownloadProgress(name);
       if (isAbort(error)) {
         store.set(s => {
           const downloads = { ...s.downloads };
@@ -488,11 +532,15 @@ export function createActions({ runtime, store, toast }) {
       }
       return false;
     } finally {
+      cancelDownloadProgress(name);
       downloadAborts.delete(name);
     }
   }
 
-  const cancelDownload = name => downloadAborts.get(name)?.abort();
+  function cancelDownload(name) {
+    cancelDownloadProgress(name);
+    downloadAborts.get(name)?.abort();
+  }
 
   function dismissDownloadError(name) {
     store.set(s => {
@@ -615,8 +663,17 @@ export function createActions({ runtime, store, toast }) {
     setBench({ running: false });
   }
 
+  function handleVisibilityChange(hidden) {
+    runtime.handleVisibilityChange(hidden);
+  }
+
   function dispose() {
     runAbort?.abort();
+    if (progressFrame && typeof globalThis.cancelAnimationFrame === 'function') {
+      globalThis.cancelAnimationFrame(progressFrame);
+    }
+    progressFrame = 0;
+    for (const name of [...downloadProgress.keys()]) cancelDownloadProgress(name);
     downloadAborts.forEach(c => c.abort());
     get().queue.forEach(revoke);
     runtime.dispose();
@@ -626,6 +683,6 @@ export function createActions({ runtime, store, toast }) {
     init, retryInit, refreshCaps, refreshModels, setSettings, addFiles, removeItem, clearQueue, selectItem, setItemForce,
     startProcessing, retryItem, retryOnWasm, cancelRun, downloadModel, cancelDownload, dismissDownloadError, deleteModel, clearCache,
     importModels, selectModel, setMirror, downloadItem, downloadZip, loadSample, probeWebNn, probeAllWebNn,
-    runBenchmark, dispose,
+    runBenchmark, handleVisibilityChange, dispose,
   };
 }

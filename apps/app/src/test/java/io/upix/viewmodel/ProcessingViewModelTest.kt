@@ -498,7 +498,9 @@ class ProcessingViewModelTest {
         assertTrue(viewModel.uiState.value.isProcessing)
 
         // 等处理真正开始（Default 线程阻塞在闩上），再取消并放行。
-        waitForTrue { imageProcessingStore.processingEntered }
+        // 启动链路也会在 openSession(Dispatchers.Default) 后切回测试调度器，
+        // 需在轮询期间持续 pump advanceUntilIdle()，避免恢复续体被饿死。
+        waitForTrue(pump = { advanceUntilIdle() }) { imageProcessingStore.processingEntered }
         viewModel.cancelProcessing()
         processLatch.countDown()
         // 收尾链路在真实 Default 线程与测试调度器之间往返，advanceUntilIdle 单发
@@ -1082,7 +1084,9 @@ class ProcessingViewModelTest {
 
             viewModel.startBatchQueue()
             advanceUntilIdle()
-            assertTrue(enteredLatch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            // openSession 在真实 Default 线程完成后会切回测试调度器再进入 process()，
+            // 需在等待进入闩时持续 pump advanceUntilIdle()，避免测试线程阻塞导致续体饿死。
+            waitForTrue(pump = { advanceUntilIdle() }) { enteredLatch.count == 0L }
             assertEquals(
                 PersistedQueueItemStatus.RUNNING,
                 viewModel.uiState.value.queueItems.first { it.id == runningId }.status

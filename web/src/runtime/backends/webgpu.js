@@ -1619,11 +1619,13 @@ export class WebGpuBackend {
       requiredFeatures.push('shader-f16');
     }
 
-    this.device = await this.adapter.requestDevice({
+    const device = await this.adapter.requestDevice({
       requiredFeatures,
       requiredLimits,
     });
-    this.device.lost.then(() => {
+    this.device = device;
+    device.lost.then(() => {
+      if (this.device !== device) return;
       this.device = null;
       this.pipelines.clear();
       this.loadedModel = null;
@@ -2783,6 +2785,7 @@ export class WebGpuBackend {
 
   dispose() {
     this.disposeLoadedModel();
+    this.pipelines.clear();
     if (this.dummyStorageBuffer) {
       try { this.dummyStorageBuffer.destroy(); } catch { /* ignore */ }
       this.dummyStorageBuffer = null;
@@ -2791,5 +2794,6 @@ export class WebGpuBackend {
       try { this.device.destroy(); } catch { /* ignore */ }
       this.device = null;
     }
+    this.adapter = null;
   }
 }
