@@ -20,7 +20,15 @@ runs:
             echo "CXX=g++-14" >> "$GITHUB_ENV"
             ;;
           macOS)
-            brew install libdeflate ccache
+            # Homebrew no longer bottles Intel macOS: `ccache` drags in 24
+            # formulae built from source (cmake, openssl@4, …) that overrun the
+            # job before xmake even runs. ccache is optional — xmake disables
+            # its compiler wrapper when the tool is missing — so only install
+            # it where bottles exist.
+            brew install libdeflate
+            if [[ "${RUNNER_ARCH}" != "X64" ]]; then
+              brew install ccache
+            fi
             ;;
           *)
             echo "unsupported RUNNER_OS=${RUNNER_OS}" >&2
@@ -64,4 +72,6 @@ runs:
         export CCACHE_MAXSIZE=1G
         echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
         echo "CCACHE_MAXSIZE=$CCACHE_MAXSIZE" >> "$GITHUB_ENV"
-        ccache -z
+        if command -v ccache >/dev/null 2>&1; then
+          ccache -z
+        fi
