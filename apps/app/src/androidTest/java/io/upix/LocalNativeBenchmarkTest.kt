@@ -64,6 +64,14 @@ class LocalNativeBenchmarkTest {
         if (tileEnv.isNotBlank()) {
             android.system.Os.setenv("UPIX_GPU_TILE_SIZE", tileEnv, true)
         }
+        val ompBlocktime = arg("ompBlocktime", "")
+        if (ompBlocktime.isNotBlank()) {
+            android.system.Os.setenv("UPIX_OPENMP_BLOCKTIME", ompBlocktime, true)
+        }
+        val cpuPowersave = arg("cpuPowersave", "")
+        if (cpuPowersave.isNotBlank()) {
+            android.system.Os.setenv("UPIX_CPU_POWERSAVE", cpuPowersave, true)
+        }
     }
 
     private fun dumpOutput(deviceName: String, size: Int, bytes: ByteArray?) {

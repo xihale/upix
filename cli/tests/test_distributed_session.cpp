@@ -43,7 +43,76 @@
 #include <vector>
 using namespace upix;  // NOLINT
 
+namespace upix {
+
+struct CoordinatorTestAccess {
+    using CapturedSubmit = Coordinator::CapturedSubmit;
+
+    static void stage_chunk_data(CapturedSubmit& cap,
+                                 std::vector<uint8_t>&& chunk,
+                                 uint32_t want) {
+        Coordinator::stage_chunk_data(cap, std::move(chunk), want);
+    }
+
+    static void start_ahead_decode(Coordinator& coord, CapturedSubmit& cap) {
+        coord.start_ahead_decode(cap);
+    }
+
+    static bool capture_input_complete(Coordinator& coord,
+                                       const CapturedSubmit& cap) {
+        return coord.capture_input_complete(cap);
+    }
+
+    static bool assemble_capture(Coordinator& coord,
+                                 CapturedSubmit& cap,
+                                 ClientTaskSubmit& task_out,
+                                 std::vector<uint8_t>& input_out,
+                                 std::string& err) {
+        return coord.assemble_capture(cap, task_out, input_out, err);
+    }
+};
+
+}  // namespace upix
+
 namespace {
+
+class FakePayloadTestEngine final : public Engine {
+public:
+    explicit FakePayloadTestEngine(int delay_ms = 0) : delay_ms_(delay_ms) {}
+
+    auto initialize(DeviceType preferred, int = -1)
+        -> expected<void, EngineError> override {
+        device_ = preferred;
+        return {};
+    }
+    auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+    auto load_model(const std::string&, const std::string&)
+        -> expected<void, EngineError> override {
+        return {};
+    }
+    auto process(const float* input, float* output, int width, int height,
+                 int channels, const std::atomic<bool>&)
+        -> expected<void, EngineError> override {
+        if (delay_ms_ > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
+        }
+        const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height) *
+                         static_cast<size_t>(channels);
+        std::memcpy(output, input, n * sizeof(float));
+        return {};
+    }
+    auto benchmark(int) -> float override { return 1.0f; }
+    void unload_model() override {}
+    DeviceType current_device() const override { return device_; }
+    bool is_initialized() const override { return true; }
+    std::string model_name() const override { return "fake-payload-x1"; }
+    int get_scale_factor() const override { return 1; }
+
+private:
+    DeviceType device_ = DeviceType::CPU;
+    int delay_ms_ = 0;
+};
+
 auto current_pid() -> int {
 #ifdef _WIN32
     return ::_getpid();
@@ -1762,6 +1831,202 @@ int main() {
 
         rsock.close();
         real.stop();
+    }
+
+    // ── Zero-copy payload staging, prefetch handoff, and process_locally move
+    //    unit & regression tests (always run, no real model weights needed). ─
+    {
+        // (1) Multi-chunk staging reserves exact `want` capacity once (no 2x
+        //     growth over-allocation or reallocation) and single-chunk staging
+        //     moves the incoming vector buffer without copying.
+        {
+            constexpr uint32_t kWant = 300 * 1024;
+            CoordinatorTestAccess::CapturedSubmit cap;
+            const uint8_t* first_buf = nullptr;
+            uint32_t sent = 0;
+            uint8_t fill = 1;
+            while (sent < kWant) {
+                const uint32_t n = std::min<uint32_t>(64 * 1024, kWant - sent);
+                std::vector<uint8_t> chunk(n, fill++);
+                CoordinatorTestAccess::stage_chunk_data(cap, std::move(chunk), kWant);
+                if (first_buf == nullptr) {
+                    first_buf = cap.staged_data.data();
+                }
+                CHECK(cap.staged_data.data() == first_buf);
+                CHECK(cap.staged_data.capacity() == kWant);
+                sent += n;
+            }
+            CHECK(cap.staged_data.size() == kWant);
+            CHECK(cap.staged_data.capacity() == kWant);
+            CHECK(cap.staged_data[0] == 1);
+            CHECK(cap.staged_data[kWant - 1] == static_cast<uint8_t>(fill - 1));
+            std::println("OK multi-chunk staging reserved exact {} bytes with zero reallocations",
+                         kWant);
+        }
+        {
+            constexpr uint32_t kWant = 128 * 1024;
+            CoordinatorTestAccess::CapturedSubmit cap;
+            std::vector<uint8_t> chunk(kWant, 0x5A);
+            const uint8_t* orig_ptr = chunk.data();
+            CoordinatorTestAccess::stage_chunk_data(cap, std::move(chunk), kWant);
+            CHECK(cap.staged_data.data() == orig_ptr);
+            CHECK(cap.staged_data.size() == kWant);
+            CHECK(cap.staged_data.capacity() == kWant);
+            std::println("OK single-chunk staging moved buffer pointer without copying");
+        }
+
+        // (2) Prefetched head capture (cap.ahead != nullptr) transfers
+        //     staged_data ownership to the prefetch worker, is recognized as
+        //     complete by capture_input_complete, and skips copying compressed
+        //     bytes in assemble_capture. Non-prefetched chunked assemble_capture
+        //     moves staged_data without copying.
+        {
+            Coordinator unit_coord;
+            ClientTaskSubmit task = make_task(png_bytes, "fake-payload-x1", "png", 64);
+            std::vector<uint8_t> hdr_payload(sizeof(ClientTaskSubmit));
+            std::memcpy(hdr_payload.data(), &task, sizeof(task));
+
+            // Non-prefetched chunked capture: assemble_capture moves staged_data.
+            {
+                CoordinatorTestAccess::CapturedSubmit cap;
+                cap.payload = hdr_payload;
+                cap.staged_data = png_bytes;
+                const uint8_t* staged_ptr = cap.staged_data.data();
+                CHECK(CoordinatorTestAccess::capture_input_complete(unit_coord, cap));
+
+                ClientTaskSubmit parsed{};
+                std::vector<uint8_t> input_out;
+                std::string err;
+                CHECK(CoordinatorTestAccess::assemble_capture(
+                    unit_coord, cap, parsed, input_out, err));
+                CHECK(err.empty());
+                CHECK(parsed.input_data_length == png_bytes.size());
+                CHECK(input_out.data() == staged_ptr);
+                CHECK(input_out.size() == png_bytes.size());
+                CHECK(cap.staged_data.empty());
+            }
+
+            // Prefetched chunked capture: start_ahead_decode moves staged_data
+            // out, capture_input_complete stays true, assemble_capture leaves
+            // input_out empty while preserving task_out.
+            {
+                CoordinatorTestAccess::CapturedSubmit cap;
+                cap.payload = hdr_payload;
+                cap.staged_data = png_bytes;
+                CoordinatorTestAccess::start_ahead_decode(unit_coord, cap);
+                CHECK(cap.ahead != nullptr);
+                CHECK(cap.staged_data.empty());
+                CHECK(CoordinatorTestAccess::capture_input_complete(unit_coord, cap));
+
+                ClientTaskSubmit parsed{};
+                std::vector<uint8_t> input_out = {1, 2, 3};
+                std::string err;
+                CHECK(CoordinatorTestAccess::assemble_capture(
+                    unit_coord, cap, parsed, input_out, err));
+                CHECK(err.empty());
+                CHECK(parsed.input_data_length == png_bytes.size());
+                CHECK(input_out.empty());
+
+                std::unique_lock<std::mutex> lk(cap.ahead->mtx);
+                cap.ahead->cv.wait(lk, [&] { return cap.ahead->ready; });
+                CHECK(cap.ahead->ok);
+                CHECK(cap.ahead->width == 64);
+                CHECK(cap.ahead->height == 48);
+            }
+            std::println("OK prefetched & chunked capture_input_complete / assemble_capture move semantics");
+        }
+
+        // (3) process_locally moves the encoded std::vector<uint8_t> out of
+        //     save_to_memory without copying, AND a pipelined chunked batch
+        //     with a prefetched head capture is not intercepted by the head
+        //     reassembly gate when subsequent chunked submits arrive.
+        {
+            const auto fake_models = dir / "fake_models";
+            std::filesystem::create_directories(fake_models);
+            {
+                std::ofstream(fake_models / "fake-payload-x1.param") << "7767517\n0 0\n";
+                std::ofstream(fake_models / "fake-payload-x1.bin") << "0";
+            }
+
+            Coordinator fake_coord;
+            fake_coord.set_models_directory(fake_models);
+            fake_coord.set_trust_store_path(trust_path);
+            fake_coord.set_engine_idle_timeout(std::chrono::seconds{0});
+            fake_coord.set_engine_factory(
+                []() -> expected<std::unique_ptr<Engine>, std::string> {
+                    return std::make_unique<FakePayloadTestEngine>(30);
+                });
+
+            // Direct process_locally move check: save_png_libdeflate reserves
+            // compressed_size + meta_reserve (> size()), so a copy shrinks
+            // capacity() to size() whereas std::move(*encoded) preserves the
+            // original buffer with capacity() > size().
+            {
+                std::vector<uint8_t> raw(32 * 24 * 3, 0x7F);
+                ProcessingConfig cfg;
+                cfg.tile_size = 64;
+                cfg.tile_overlap = 4;
+                auto res = fake_coord.process_locally(
+                    raw, 32, 24, 3, "fake-payload-x1", cfg, "png", 90);
+                CHECK(res.has_value());
+                CHECK(!res->empty());
+                CHECK(res->capacity() > res->size());
+                auto decoded = Image::load_from_memory("png", *res);
+                CHECK(decoded.has_value());
+                CHECK(decoded->width() == 32 && decoded->height() == 24);
+                std::println("OK process_locally moved encoded buffer (size={} capacity={})",
+                             res->size(), res->capacity());
+            }
+
+            // End-to-end pipelined chunked batch: 5 multi-chunk submits back-
+            // to-back saturate kMaxInflightTasks (3), leaving capture #4
+            // prefetched at captures.front() while capture #5's SUBMIT and DATA
+            // chunks arrive. Head reassembly gate must not intercept capture #5.
+            const uint16_t fake_port = reserve_test_port(
+                fake_coord, server_identity, trust_path);
+            TCPSocket fsock;
+            CHECK(fsock.connect_with_timeout("127.0.0.1", fake_port, 5000));
+            fsock.set_timeout(30000);
+            auto fsession = client_handshake(fsock, server_identity, client_identity);
+            CHECK(fsession.has_value());
+            {
+                ClientConnectRequest creq{};
+                std::strncpy(creq.device_name, "loopback-fake", sizeof(creq.device_name) - 1);
+                const auto fp = fingerprint(client_identity.public_key());
+                std::strncpy(creq.fingerprint, fp.c_str(), sizeof(creq.fingerprint) - 1);
+                CHECK(send_sealed(fsock, *fsession,
+                                  MessageType::MSG_CLIENT_CONNECT_REQUEST,
+                                  &creq, sizeof(creq)));
+                auto cframe = recv_sealed(fsock, *fsession);
+                CHECK(cframe.has_value());
+                CHECK(cframe->first.type == MessageType::MSG_CLIENT_CONNECT_RESPONSE);
+            }
+
+            constexpr size_t kBatch = 5;
+            const size_t half = std::max<size_t>(1, png_bytes.size() / 2);
+            for (size_t i = 0; i < kBatch; ++i) {
+                ClientTaskSubmit t = make_task(png_bytes, "fake-payload-x1", "png", 64);
+                CHECK(send_sealed(fsock, *fsession,
+                                  MessageType::MSG_CLIENT_SUBMIT, &t, sizeof(t)));
+                CHECK(send_sealed(fsock, *fsession,
+                                  MessageType::MSG_CLIENT_DATA,
+                                  png_bytes.data(), half));
+                CHECK(send_sealed(fsock, *fsession,
+                                  MessageType::MSG_CLIENT_DATA,
+                                  png_bytes.data() + half, png_bytes.size() - half));
+            }
+            for (size_t i = 0; i < kBatch; ++i) {
+                auto resp = drain_until_response(fsock, *fsession, nullptr);
+                CHECK(resp.has_value());
+                CHECK(resp->first.success == 1);
+                auto dec = Image::load_from_memory("jpg", resp->second);
+                CHECK(dec.has_value());
+                CHECK(dec->width() == 64 && dec->height() == 48);
+            }
+            fsock.close();
+            fake_coord.stop();
+            std::println("OK pipelined 5x multi-chunk batch passed head reassembly gate");
+        }
     }
 
     std::filesystem::remove_all(dir);

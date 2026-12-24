@@ -8,13 +8,72 @@ import {
 import {
   buildZipEntryName, dedupeArchivePath, isIgnoredMetadataFile, sanitizeRelativePath,
 } from './ui/folder-import.js';
-import { createSampleImage } from './sample.js';
+import { getDemoSample, loadSampleFile } from './sample.js';
 import {
   clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems, putWorkspaceItem,
 } from './runtime/workspace-store.js';
 import { WasmBootError } from './runtime/wasm-bridge.js';
 import { formatBatchZipFilename } from './runtime/image-io.js';
+import {
+  MAX_OUTPUT_SCALE, MAX_WEB_EDGE, MAX_WEB_PIXELS, RESIZE_ERROR_CODES, resolveOutputDimensions,
+} from './runtime/resize.js';
 import { formatNumber, t } from './i18n/index.js';
+
+export function formatOutputSizingError(err) {
+  if (!err) return '';
+  const d = err.details ?? {};
+  switch (err.code) {
+    case RESIZE_ERROR_CODES.INVALID_INPUT:
+      return t('inspector.sizeErrInvalidInput');
+    case RESIZE_ERROR_CODES.INVALID_SCALE:
+      return t('inspector.sizeErrInvalidScale', { max: String(d.maxScale ?? MAX_OUTPUT_SCALE) });
+    case RESIZE_ERROR_CODES.INVALID_WIDTH:
+      return t('inspector.sizeErrInvalidWidth', { max: String(d.maxEdge ?? MAX_WEB_EDGE) });
+    case RESIZE_ERROR_CODES.INVALID_HEIGHT:
+      return t('inspector.sizeErrInvalidHeight', { max: String(d.maxEdge ?? MAX_WEB_EDGE) });
+    case RESIZE_ERROR_CODES.CONFLICTING_OPTIONS:
+      return t('inspector.sizeErrConflict');
+    case RESIZE_ERROR_CODES.EXCEEDS_MAX_EDGE:
+      return t('inspector.sizeErrMaxEdge', {
+        max: String(d.maxEdge ?? MAX_WEB_EDGE),
+        width: String(d.width ?? ''),
+        height: String(d.height ?? ''),
+      });
+    case RESIZE_ERROR_CODES.EXCEEDS_MAX_PIXELS:
+      return t('inspector.sizeErrMaxPixels', {
+        max: String(d.maxMegapixels ?? Math.round(MAX_WEB_PIXELS / 1_000_000)),
+        width: String(d.width ?? ''),
+        height: String(d.height ?? ''),
+      });
+    default:
+      return errorMessage(err);
+  }
+}
+
+export function findOutputSizingError(items, settings, nativeScale = 2) {
+  if (!items?.length || !settings) return null;
+  const outputScale = settings.outputSizeMode === 'scale' ? settings.outputScale : 0;
+  const outputWidth = settings.outputSizeMode === 'custom' ? settings.outputWidth : 0;
+  const outputHeight = settings.outputSizeMode === 'custom' ? settings.outputHeight : 0;
+  for (const item of items) {
+    const w = item?.probe?.width;
+    const h = item?.probe?.height;
+    if (!(w > 0 && h > 0)) continue;
+    try {
+      resolveOutputDimensions({
+        inW: w,
+        inH: h,
+        nativeScale,
+        outputScale,
+        outputWidth,
+        outputHeight,
+      });
+    } catch (err) {
+      return err;
+    }
+  }
+  return null;
+}
 
 export function canCopyImageToClipboard() {
   return typeof navigator !== 'undefined'
@@ -180,10 +239,10 @@ export function createActions({ runtime, store, toast }) {
     bootRetrying: false,
   });
 
-  async function refreshCaps({ silent = false, refresh = false, probeGpu = false } = {}) {
+  async function refreshCaps({ silent = false, refresh = false, probeGpu = false, probeWebNn = probeGpu } = {}) {
     if (!silent) store.set({ capsLoading: true });
     try {
-      const caps = await runtime.getCapabilities({ refresh, probeGpu });
+      const caps = await runtime.getCapabilities({ refresh, probeGpu, probeWebNn });
       store.set(s => ({
         caps,
         capsLoading: false,
@@ -442,7 +501,7 @@ export function createActions({ runtime, store, toast }) {
             break;
           }
           failed++;
-          patchItem(item.id, { status: 'failed', error: errorMessage(error) });
+          patchItem(item.id, { status: 'failed', error: formatOutputSizingError(error) });
           persistItem(item.id);
         }
       }
@@ -481,15 +540,29 @@ export function createActions({ runtime, store, toast }) {
     return true;
   }
 
+  function ensureOutputSizing(targets) {
+    const { settings } = get();
+    const model = findModel(settings.modelName);
+    const err = findOutputSizingError(targets, settings, model?.scale || 2);
+    if (!err) return true;
+    toast(formatOutputSizingError(err), 'error');
+    return false;
+  }
+
   async function startProcessing() {
     const { queue, running } = get();
     if (running || !queue.length) return;
     if (!ensureBackend()) return;
+    const initialReady = queue.filter(i => i.status !== 'probing');
+    const initialPending = initialReady.filter(i => i.status !== 'done');
+    const initialTargets = initialPending.length ? initialPending : initialReady;
+    if (!ensureOutputSizing(initialTargets)) return;
     if (!(await ensureModel())) return;
     const ready = get().queue.filter(i => i.status !== 'probing');
     let targets = ready.filter(i => i.status !== 'done');
     if (!targets.length) targets = ready; // everything is done: re-run with current settings
     if (!targets.length) return;
+    if (!ensureOutputSizing(targets)) return;
     await processItems(targets);
   }
 
@@ -498,9 +571,11 @@ export function createActions({ runtime, store, toast }) {
     const item = findItem(id);
     if (!item || item.status !== 'failed') return;
     if (!ensureBackend()) return;
+    if (!ensureOutputSizing([item])) return;
     if (!(await ensureModel())) return;
     const live = findItem(id);
     if (!live || live.status !== 'failed' || get().running) return;
+    if (!ensureOutputSizing([live])) return;
     await processItems([live]);
   }
 
@@ -705,7 +780,14 @@ export function createActions({ runtime, store, toast }) {
     } catch (error) { toast(t('actions.zipFailed', { error: errorMessage(error) }), 'error'); }
   }
 
-  const loadSample = async () => addFiles([await createSampleImage()]);
+  async function loadSample(demoId) {
+    const demo = getDemoSample(demoId);
+    if (demo.recommendedModel && findModel(demo.recommendedModel)) {
+      selectModel(demo.recommendedModel);
+    }
+    const file = await loadSampleFile(demo.id);
+    return addFiles([file]);
+  }
 
   // ── lab ──────────────────────────────────────────────────────────────────
   async function probeWebNn(device) {

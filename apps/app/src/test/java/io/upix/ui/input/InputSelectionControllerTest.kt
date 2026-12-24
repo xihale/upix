@@ -17,6 +17,7 @@ import io.upix.data.repository.ModelProvider
 import io.upix.data.repository.PersistedQueueItem
 import io.upix.data.repository.PersistedQueueItemStatus
 import io.upix.data.repository.ProcessingCheckpoint
+import io.upix.data.repository.ProcessingCheckpointDelta
 import io.upix.data.repository.ProcessingCheckpointStore
 import io.upix.data.repository.ProcessingQueueSnapshot
 import io.upix.data.repository.ProcessingQueueStore
@@ -272,6 +273,8 @@ class InputSelectionControllerTest {
         override suspend fun persistCheckpoint(checkpoint: ProcessingCheckpoint) {
             state.value = checkpoint
         }
+
+        override suspend fun appendCheckpointDelta(delta: ProcessingCheckpointDelta) = Unit
 
         override suspend fun loadCheckpoint(): ProcessingCheckpoint? = state.value
         override suspend fun clearCheckpoint() {

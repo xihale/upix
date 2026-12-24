@@ -12,10 +12,12 @@
 #include "core/ncnn_gpu_pipeline_internal.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <print>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -264,6 +266,82 @@ int test_batch_prefetch() {
         caught = true;
     }
     CHECK(caught);
+
+    // Persistent worker reuse: multiple start()/finish() cycles run on the
+    // exact same std::thread::id, and finish() without start() returns nullopt.
+    {
+        upix::detail::BatchPrefetch<uint8_t> persistent;
+        CHECK(!persistent.finish().has_value());
+
+        std::thread::id first_tid{};
+        for (int iter = 0; iter < 5; ++iter) {
+            std::thread::id iter_tid{};
+            persistent.start([&, iter]() {
+                iter_tid = std::this_thread::get_id();
+                return build((static_cast<size_t>(iter) & 1u) * 2u);
+            });
+            auto b = persistent.finish();
+            CHECK(b.has_value());
+            if (iter == 0) {
+                first_tid = iter_tid;
+                CHECK(first_tid != std::this_thread::get_id());
+            } else {
+                CHECK(iter_tid == first_tid);
+            }
+        }
+        CHECK(!persistent.finish().has_value());
+    }
+
+    // Ping-pong buffer reuse via build_tile_batch(..., BatchWork<T>&&) preserves
+    // inner vector data() addresses across batches.
+    {
+        upix::detail::BatchWork<uint8_t> spare;
+        upix::detail::BatchPrefetch<uint8_t> ping_pong_prefetch;
+        auto cur = upix::detail::build_tile_batch(
+            img.data(), W, H, C, regions, 0, 2, 2, 2, 0, cancel,
+            upix::detail::BatchWork<uint8_t>{});
+        CHECK(cur.has_value());
+        CHECK(cur->input_buffers.size() == 2);
+        const uint8_t* ptr0_a = cur->input_buffers[0].data();
+        const uint8_t* ptr0_b = cur->input_buffers[1].data();
+
+        // Prefetch batch 1 into spare (first allocation for slot B).
+        ping_pong_prefetch.start([&]() {
+            return upix::detail::build_tile_batch(
+                img.data(), W, H, C, regions, 2, 2, 2, 2, 0, cancel, std::move(spare));
+        });
+        auto next = ping_pong_prefetch.finish();
+        CHECK(next.has_value());
+        spare = std::move(*cur);
+        cur = std::move(next);
+
+        // Prefetch batch 0 again into spare (which now holds batch 0's buffers):
+        // exact same data() pointers must be reused without reallocation.
+        ping_pong_prefetch.start([&]() {
+            return upix::detail::build_tile_batch(
+                img.data(), W, H, C, regions, 0, 2, 2, 2, 0, cancel, std::move(spare));
+        });
+        auto reused = ping_pong_prefetch.finish();
+        CHECK(reused.has_value());
+        CHECK(reused->input_buffers.size() == 2);
+        CHECK(reused->input_buffers[0].data() == ptr0_a);
+        CHECK(reused->input_buffers[1].data() == ptr0_b);
+    }
+
+    // Destruction while a prefetch task is in flight joins cleanly.
+    {
+        std::atomic<bool> ran{false};
+        {
+            upix::detail::BatchPrefetch<uint8_t> early_exit;
+            early_exit.start([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                ran.store(true, std::memory_order_relaxed);
+                return build(0);
+            });
+        }
+        // Destructor joined the worker cleanly without crashing or leaking.
+        (void)ran.load(std::memory_order_relaxed);
+    }
 
     return 0;
 }

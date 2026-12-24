@@ -312,7 +312,7 @@ namespace upix {
             ncnn::VkMat band_dispatcher;
             band_dispatcher.w = rows * out_width;
             band_dispatcher.h = 1;
-            band_dispatcher.c = channels;
+            band_dispatcher.c = 1;
             cmd.record_pipeline(normalize_output_pipeline_.get(), band_bindings, band_constants,
                                 band_dispatcher);
             // Flat 1-D Mat: ncnn writes total() elements, and a plain
@@ -467,7 +467,7 @@ namespace upix {
                 ncnn::VkMat normalize_dispatcher;
                 normalize_dispatcher.w = static_cast<int>(out_total_pixels);
                 normalize_dispatcher.h = 1;
-                normalize_dispatcher.c = channels;
+                normalize_dispatcher.c = 1;
                 finalize_cmd.record_pipeline(normalize_output_pipeline_.get(), normalize_bindings,
                                              normalize_constants, normalize_dispatcher);
                 // Flat 1-D Mat: ncnn writes total() elements, and a plain
@@ -487,19 +487,24 @@ namespace upix {
             }
         } else {
             const size_t tiles_per_cmd = static_cast<size_t>(std::max(1, config.batch_size));
-            auto build_batch = [&](size_t start_idx) {
+            auto build_batch = [&](size_t start_idx, detail::BatchWork<float>&& storage) {
                 return detail::build_tile_batch(
                     input_data, input_width, input_height, channels, regions,
                     start_idx, tiles_per_cmd, config.overlap, scale_factor_,
-                    model_prepadding_, cancel_flag);
+                    model_prepadding_, cancel_flag, std::move(storage));
             };
 
-            auto current_batch = build_batch(0);
+            // Declare spare_batch before prefetch so ~BatchPrefetch() joins the
+            // persistent worker before spare_batch is destroyed on early returns.
+            detail::BatchWork<float> spare_batch;
+            detail::BatchPrefetch<float> prefetch;
+            auto current_batch = build_batch(0, detail::BatchWork<float>{});
             while (current_batch.has_value()) {
-                detail::BatchPrefetch<float> next_batch;
                 if (current_batch->end < regions.size()) {
                     const size_t next_start = current_batch->end;
-                    next_batch.start([&, next_start]() { return build_batch(next_start); });
+                    prefetch.start([&, next_start]() {
+                        return build_batch(next_start, std::move(spare_batch));
+                    });
                 }
 
                 ncnn::VkCompute cmd(vkdev_);
@@ -580,7 +585,9 @@ namespace upix {
                     }
                 }
 
-                current_batch = next_batch.finish();
+                auto next_batch = prefetch.finish();
+                spare_batch = std::move(*current_batch);
+                current_batch = std::move(next_batch);
             }
         }
 

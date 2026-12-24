@@ -134,10 +134,12 @@ struct Snapshot {
     std::string model = kDefaultModel;
     std::string format = "";          // "" (跟随), "png", "jpg", "webp", "avif", "tiff", "bmp"
     int quality = 90;
-    int chroma = 420;                 // 420 / 444
+    int jpeg_subsampling = 420;       // 420 / 422 / 444
+    int avif_subsampling = 420;       // 420 / 444
     int avif_speed = 6;               // 4 (精细), 6 (均衡), 8 (快速)
     bool webp_lossless = false;
-    int png_level = 6;
+    int webp_method = -1;             // -1 (auto) or 0..6
+    int png_level = -1;               // -1 (auto) or 0..9
     std::string output_size_mode = "native"; // "native" | "scale" | "custom"
     double output_scale = 2.0;               // used when output_size_mode == "scale"
     int output_width = 0;                    // used when output_size_mode == "custom" (0 = auto)
@@ -161,6 +163,7 @@ struct Snapshot {
     std::string language = "auto";    // "auto" | "zh-CN" | "en"
 
     std::string models_dir;
+    std::string logs_dir;
     std::string model_source;         // "hf-mirror", "hf", "github"
     std::vector<ModelItem> installed;
     std::vector<ModelFamily> installed_groups;
@@ -184,6 +187,9 @@ struct Snapshot {
     std::size_t failed_count = 0;
     bool has_batch_root = false;
 };
+
+// Resolve the default desktop diagnostic logs directory (adjacent to gui-prefs.json).
+std::string defaultLogsDir();
 
 class AppState {
 public:
@@ -226,8 +232,12 @@ public:
     void setModel(const std::string& m);
     void setFormat(const std::string& f);
     void setQuality(int q);
-    void setChroma(int c);
+    void setPngLevel(int level);
+    void setJpegSubsampling(int subsampling);
+    void setAvifSubsampling(int subsampling);
     void setAvifSpeed(int s);
+    void setWebpLossless(bool lossless);
+    void setWebpMethod(int method);
     void setOutputSizeMode(const std::string& mode);
     void setOutputScale(double scale);
     void setOutputWidth(int width);
@@ -271,6 +281,7 @@ public:
     void setNotice(const std::string& msg, NoticeSeverity severity = NoticeSeverity::Info);
     void clearNotice();
     void setPrefsPath(const std::string& path);
+    std::string buildDiagnosticReport() const;
 
 private:
     struct TrackedWorker {

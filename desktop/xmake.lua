@@ -332,6 +332,15 @@ target("test_i18n")
     end
     set_targetdir("$(projectdir)/desktop/build/tests")
 
+-- Headless diagnostic logger sink (ring buffer, rotation, SGR strip) & report formatting test
+target("test_diagnostics")
+    set_kind("binary")
+    set_default(false)
+    add_tests("default", {rundir = "$(projectdir)"})
+    add_includedirs("src", "$(projectdir)/share")
+    add_files("tests/test_diagnostics.cpp")
+    set_targetdir("$(projectdir)/desktop/build/tests")
+
 -- Headless desktop event-loop wait policy & minimized/restore state test
 target("test_event_wait_policy")
     set_kind("binary")
@@ -339,6 +348,18 @@ target("test_event_wait_policy")
     add_tests("default", {rundir = "$(projectdir)"})
     add_includedirs("src")
     add_files("tests/test_event_wait_policy.cpp")
+    if is_plat("macosx") then
+        add_frameworks("CoreFoundation")
+    end
+    set_targetdir("$(projectdir)/desktop/build/tests")
+
+-- Headless texture upload helpers test (staging offset alignment & output path cache)
+target("test_texture_upload_helpers")
+    set_kind("binary")
+    set_default(false)
+    add_tests("default", {rundir = "$(projectdir)"})
+    add_includedirs("src")
+    add_files("tests/test_texture_upload_helpers.cpp")
     if is_plat("macosx") then
         add_frameworks("CoreFoundation")
     end

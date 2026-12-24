@@ -148,6 +148,14 @@ std::mutex g_vulkan_init_mutex;
                     if (target_gpu_idx >= 0) {
                         vkdev_ = ncnn::get_gpu_device(target_gpu_idx);
                         if (vkdev_ != nullptr) {
+                            const char* device_name = vkdev_->info.device_name();
+                            const std::string_view name_sv = device_name ? device_name : "";
+                            is_mobile_gpu_ =
+                                name_sv.find("Adreno") != std::string_view::npos ||
+                                name_sv.find("Mali") != std::string_view::npos ||
+                                name_sv.find("PowerVR") != std::string_view::npos ||
+                                name_sv.find("Imagination") != std::string_view::npos;
+                            invalidate_heap_budget_cache();
                             spirv_pack::register_ncnn_lookup();
                             LOG_INFO("Engine", "Selected Vulkan GPU index {}", target_gpu_idx);
                             attempt_ok = true;

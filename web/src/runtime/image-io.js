@@ -351,6 +351,18 @@ export async function decodeInputImage(fileOrBlob, wasmBridge, { metadataOnly = 
     };
   }
 
+  let metadata = null;
+  if (!metadataOnly && typeof wasmBridge?.extractMetadata === 'function') {
+    try {
+      const extracted = wasmBridge.extractMetadata(rawBytes);
+      if (extracted && (extracted.exif?.byteLength || extracted.icc?.byteLength)) {
+        metadata = extracted;
+      }
+    } catch (err) {
+      console.warn('[Upix] Metadata extraction failed; continuing without metadata:', err);
+    }
+  }
+
   if (hasTransparency) {
     return {
       width,
@@ -358,6 +370,7 @@ export async function decodeInputImage(fileOrBlob, wasmBridge, { metadataOnly = 
       channels: 4,
       format,
       srMarker,
+      metadata,
       pixels: new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength),
     };
   }
@@ -376,6 +389,7 @@ export async function decodeInputImage(fileOrBlob, wasmBridge, { metadataOnly = 
     channels: 3,
     format,
     srMarker,
+    metadata,
     pixels: rgb,
   };
 }
@@ -413,6 +427,7 @@ export async function encodeOutputImage(
     webpLossless = false,
     signal,
     encodeWorker = null,
+    metadata = null,
   } = {},
   xmp = '',
 ) {
@@ -433,6 +448,7 @@ export async function encodeOutputImage(
         jpegSubsampling,
         xmp,
         signal,
+        metadata,
       );
       if (workerBytes) {
         return {
@@ -456,6 +472,7 @@ export async function encodeOutputImage(
       quality,
       jpegSubsampling,
       xmp,
+      metadata,
     );
     return {
       blob: new Blob([bytes], { type: 'image/jpeg' }),
@@ -465,6 +482,41 @@ export async function encodeOutputImage(
   }
 
   if (fmt === 'webp') {
+    if (webpLossless) {
+      if (encodeWorker) {
+        const workerBytes = await encodeWorker.encodeWebpLossless(
+          pixelsU8,
+          width,
+          height,
+          channels,
+          xmp,
+          signal,
+        );
+        if (workerBytes) {
+          return {
+            blob: new Blob([workerBytes], { type: 'image/webp' }),
+            mimeType: 'image/webp',
+            ext: 'webp',
+          };
+        }
+      }
+      if (signal && signal.aborted) {
+        throw new DOMException(t('common.cancelled'), 'AbortError');
+      }
+      const bytes = wasmBridge.encodeWebpLossless(
+        pixelsU8,
+        width,
+        height,
+        channels,
+        xmp,
+      );
+      return {
+        blob: new Blob([bytes], { type: 'image/webp' }),
+        mimeType: 'image/webp',
+        ext: 'webp',
+      };
+    }
+
     const { canvas, ctx, isOffscreen } = makeCanvas2d(width, height);
     const px = width * height;
     const rgba = new Uint8ClampedArray(px * 4);
@@ -479,18 +531,21 @@ export async function encodeOutputImage(
       }
     }
     ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
-    const q = webpLossless ? 1.0 : Math.max(0.01, Math.min(1.0, quality / 100));
+    const q = Math.max(0.01, Math.min(1.0, quality / 100));
     const rawBlob = await canvasEncodeBlob(canvas, isOffscreen, 'image/webp', q);
 
     // Some browsers silently fall back to `image/png` if WebP encoding is absent.
     if (rawBlob.type === 'image/webp') {
-      if (!xmp) {
-        // No XMP rewrite needed: pass the canvas Blob straight through without
+      const hasMeta = Boolean(xmp || metadata?.exif?.byteLength || metadata?.icc?.byteLength);
+      if (!hasMeta) {
+        // No metadata rewrite needed: pass the canvas Blob straight through without
         // materializing its bytes into the JS heap.
         return { blob: rawBlob, mimeType: 'image/webp', ext: 'webp' };
       }
       const rawWebp = new Uint8Array(await rawBlob.arrayBuffer());
-      const muxed = wasmBridge.webpAttachXmp(rawWebp, xmp);
+      const muxed = typeof wasmBridge.webpAttachMetadata === 'function'
+        ? wasmBridge.webpAttachMetadata(rawWebp, xmp, metadata)
+        : wasmBridge.webpAttachXmp(rawWebp, xmp);
       return {
         blob: new Blob([muxed], { type: 'image/webp' }),
         mimeType: 'image/webp',
@@ -510,6 +565,7 @@ export async function encodeOutputImage(
       pngLevel,
       xmp,
       signal,
+      metadata,
     );
     if (workerBytes) {
       return {
@@ -530,6 +586,7 @@ export async function encodeOutputImage(
     quality,
     pngLevel,
     xmp,
+    metadata,
   );
   return {
     blob: new Blob([bytes], { type: 'image/png' }),

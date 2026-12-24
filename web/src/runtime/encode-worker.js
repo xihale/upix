@@ -1,4 +1,5 @@
-// Lazily initialized, reusable dedicated Web Worker manager for WASM PNG/JPEG encoding.
+// Lazily initialized, reusable dedicated Web Worker manager for WASM PNG/JPEG encoding
+// and post-upscale image resizing.
 
 import { getLocale, t } from '../i18n/index.js';
 
@@ -114,7 +115,7 @@ export class EncodeWorkerManager {
           this.slot = createdSlot;
           await createdSlot.request({
             type: 'init',
-            wasmModule: this.hostBridge.module,
+            wasmModule: this.hostBridge?.module,
             locale: getLocale(),
           });
           if (this.slot !== createdSlot || createdSlot.terminated) {
@@ -184,7 +185,7 @@ export class EncodeWorkerManager {
     }
   }
 
-  async encodePng(pixelsU8, width, height, channels, quality = 90, pngLevel = -1, xmp = '', signal) {
+  async encodePng(pixelsU8, width, height, channels, quality = 90, pngLevel = -1, xmp = '', signal, metadata = null) {
     return this.runEncode(
       {
         type: 'encode_png',
@@ -194,13 +195,15 @@ export class EncodeWorkerManager {
         quality,
         pngLevel,
         xmp,
+        exifBytes: metadata?.exif || null,
+        iccBytes: metadata?.icc || null,
       },
       pixelsU8,
       signal,
     );
   }
 
-  async encodeJpeg(pixelsU8, width, height, channels, quality = 92, jpegSubsampling = 420, xmp = '', signal) {
+  async encodeJpeg(pixelsU8, width, height, channels, quality = 92, jpegSubsampling = 420, xmp = '', signal, metadata = null) {
     return this.runEncode(
       {
         type: 'encode_jpeg',
@@ -210,6 +213,38 @@ export class EncodeWorkerManager {
         quality,
         jpegSubsampling,
         xmp,
+        exifBytes: metadata?.exif || null,
+        iccBytes: metadata?.icc || null,
+      },
+      pixelsU8,
+      signal,
+    );
+  }
+
+  async encodeWebpLossless(pixelsU8, width, height, channels, xmp = '', signal) {
+    return this.runEncode(
+      {
+        type: 'encode_webp_lossless',
+        width,
+        height,
+        channels,
+        xmp,
+      },
+      pixelsU8,
+      signal,
+    );
+  }
+
+  async resizeImage(pixelsU8, srcW, srcH, dstW, dstH, channels, filter = 'lanczos3', signal) {
+    return this.runEncode(
+      {
+        type: 'resize',
+        srcW,
+        srcH,
+        dstW,
+        dstH,
+        channels,
+        filter,
       },
       pixelsU8,
       signal,

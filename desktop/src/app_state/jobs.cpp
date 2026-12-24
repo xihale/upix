@@ -182,10 +182,11 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         if (!runSnap.overwrite_original && !runSnap.format.empty()) {
             req.config.output_format = upix::normalize_output_format(runSnap.format);
         }
-        req.config.encoder.jpeg_subsampling = runSnap.chroma;
-        req.config.encoder.avif_subsampling = runSnap.chroma;
+        req.config.encoder.jpeg_subsampling = runSnap.jpeg_subsampling;
+        req.config.encoder.avif_subsampling = runSnap.avif_subsampling;
         req.config.encoder.avif_speed = runSnap.avif_speed;
         req.config.encoder.webp_lossless = runSnap.webp_lossless;
+        req.config.encoder.webp_method = runSnap.webp_method;
         req.config.encoder.png_level = runSnap.png_level;
         if (runSnap.output_size_mode == "scale" && runSnap.output_scale > 0.0) {
             req.config.output_scale = runSnap.output_scale;

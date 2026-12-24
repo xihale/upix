@@ -4,10 +4,10 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
+#include <cfloat>
 #include <cmath>
+#include <format>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace upix::views::detail {
@@ -15,16 +15,24 @@ inline namespace wb {
 
 namespace {
 
-bool containsInsensitive(const std::string& haystack, const std::string& needle) {
-    if (needle.empty()) return true;
-    const auto it = std::search(
-        haystack.begin(), haystack.end(),
-        needle.begin(), needle.end(),
-        [](unsigned char a, unsigned char b) {
-            return std::tolower(a) == std::tolower(b);
-        });
-    return it != haystack.end();
+constexpr const char* kSourceLabels[3] = {"HF-Mirror", "Hugging Face", "GitHub"};
+constexpr const char* kSourceValues[3] = {"hf-mirror", "hf", "github"};
+
+int resolveSourceIndex(const std::string& modelSource) {
+    for (int i = 0; i < 3; ++i) {
+        if (modelSource == kSourceValues[i]) return i;
+    }
+    return 0;
 }
+
+struct PickerErrorCardSlots {
+    upix::ui::flex::Container card;
+    upix::ui::flex::Slot icon;
+    upix::ui::flex::Slot title;
+    upix::ui::flex::Slot detail;
+    upix::ui::flex::Slot sourceSeg;
+    upix::ui::flex::Slot retryBtn;
+};
 
 } // namespace
 
@@ -62,21 +70,17 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     // Full-window backdrop scrim fading cleanly with morph progress.
     mdl->AddRectFilled(ImVec2(0.0f, 0.0f), winSize, withAlpha(t.scrim, t.scrimAlpha * clampedT));
 
-    struct FilteredGroup {
-        std::string label;
-        std::vector<upix::gui::ModelItem> items;
-    };
-    const std::string query(state.search);
-    if (justOpened || query != lastQuery) {
+    const std::string qLower = models_detail::toLowerTrimmed(state.search);
+    if (justOpened || qLower != lastQuery) {
         kbCursor = -1;
-        if (query != lastQuery) {
+        if (qLower != lastQuery) {
             state.scroll = 0.0f;
             state.scrollTarget = 0.0f;
         }
-        lastQuery = query;
+        lastQuery = qLower;
     }
 
-    static std::vector<FilteredGroup> gCachedGroups;
+    static std::vector<models_detail::MergedModelGroup> gCachedGroups;
     static std::vector<const upix::gui::ModelItem*> gCachedFlatItems;
     static std::uint64_t gCachedModelsSeq = UINT64_MAX;
     static std::string gCachedQuery;
@@ -87,46 +91,18 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     using upix::i18n::Key;
     using upix::i18n::tr;
     const auto curLocale = upix::i18n::current_locale();
-    if (!gHasCache || gCachedModelsSeq != snap.models_seq || gCachedQuery != query || gCachedLocale != curLocale) {
-        gCachedGroups.clear();
+    if (!gHasCache || gCachedModelsSeq != snap.models_seq || gCachedQuery != qLower || gCachedLocale != curLocale) {
+        gCachedGroups = models_detail::buildUnifiedFilteredGroups(snap, "all", qLower);
         gCachedFlatItems.clear();
-        std::unordered_map<std::string, size_t> groupIdxByLabel;
         size_t totalHits = 0;
-
-        auto addGroupItems = [&](const std::string& grpLabel, const std::vector<upix::gui::ModelItem>& items) {
-            for (const auto& m : items) {
-                if (!containsInsensitive(m.name, query) &&
-                    !containsInsensitive(m.short_name, query) &&
-                    !containsInsensitive(m.scene, query) &&
-                    !containsInsensitive(grpLabel, query)) {
-                    continue;
-                }
-                const auto it = groupIdxByLabel.find(grpLabel);
-                if (it == groupIdxByLabel.end()) {
-                    groupIdxByLabel[grpLabel] = gCachedGroups.size();
-                    gCachedGroups.push_back(FilteredGroup{grpLabel, {m}});
-                } else {
-                    gCachedGroups[it->second].items.push_back(m);
-                }
-                ++totalHits;
-            }
-        };
-
-        if (!snap.installed_groups.empty() || !snap.remote_groups.empty()) {
-            for (const auto& g : snap.installed_groups) addGroupItems(g.label, g.items);
-            for (const auto& g : snap.remote_groups) addGroupItems(g.label, g.items);
-        } else {
-            if (!snap.installed.empty()) addGroupItems(tr(Key::ModelsGroupInstalled), snap.installed);
-            if (!snap.remote.empty()) addGroupItems(tr(Key::ModelsGroupAvailable), snap.remote);
-        }
-
+        for (const auto& g : gCachedGroups) totalHits += g.items.size();
         gCachedFlatItems.reserve(totalHits);
         for (const auto& g : gCachedGroups) {
             for (const auto& m : g.items) gCachedFlatItems.push_back(&m);
         }
 
         gCachedModelsSeq = snap.models_seq;
-        gCachedQuery = query;
+        gCachedQuery = qLower;
         gCachedLocale = curLocale;
         ++gCachedFilterVer;
         gHasCache = true;
@@ -134,9 +110,28 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     const auto& groups = gCachedGroups;
     const auto& flatItems = gCachedFlatItems;
     const size_t totalHits = flatItems.size();
+    if (kbCursor >= static_cast<int>(totalHits)) {
+        kbCursor = -1;
+    }
+
+    const bool hasQuery = !qLower.empty();
+    if (snap.remote_error.empty()) {
+        state.dismissedRemoteError.clear();
+        state.showSourceSwitcher = false;
+    }
+    const bool showCatalogErrorCard = (totalHits == 0) && !snap.remote_error.empty() &&
+                                      (!hasQuery || snap.installed.empty());
+    const bool showCatalogErrorBanner = !showCatalogErrorCard && !snap.remote_error.empty() &&
+                                        snap.remote_error != state.dismissedRemoteError;
+    if (!showCatalogErrorBanner) {
+        state.showSourceSwitcher = false;
+    }
+
+    const int sourceIdx = resolveSourceIndex(snap.model_source);
 
     const float bodyFs = dp(geist::type::BODY);
     const float smallFs = dp(geist::type::BODY_SMALL);
+    const float labelFs = dp(geist::type::LABEL);
     const float monoFs = dp(geist::type::MONO);
     const float rLg = dp(geist::radius::LG);
     const float rMd = dp(geist::radius::MD);
@@ -158,6 +153,25 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     const float kRowH = std::max({dp(52.0f), dp(ctl::geom::ROW_MIN_H),
                                   std::ceil(calcText(mediumFont, bodyFs, tr(Key::ModelsProbeText)).y) + dp(28.0f)});
     const float kGrpGap = dp(6.0f);
+
+    float maxSrcLblW = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        maxSrcLblW = std::max(maxSrcLblW, calcText(sansFont, labelFs, kSourceLabels[i]).x);
+    }
+    const float sourceSegW = std::max(dp(48.0f), std::ceil(maxSrcLblW + dp(24.0f))) * 3.0f + dp(ctl::geom::SEG_PAD) * 2.0f;
+    const float segH = dp(ctl::geom::SEG_H_COMPACT);
+
+    const std::string errBannerText = showCatalogErrorBanner
+        ? std::format("{} · {}", tr(Key::ModelsCatalogErrBannerTitle), snap.remote_error)
+        : std::string();
+    const ImVec2 errBannerMsgSz = showCatalogErrorBanner ? calcText(sansFont, smallFs, errBannerText.c_str()) : ImVec2(0.0f, 0.0f);
+    const float errBannerBtnH = std::max(dp(26.0f), std::ceil(calcText(mediumFont, labelFs, tr(Key::ModelsRetry)).y) + dp(8.0f));
+    const float errRetryBtnW = std::max(dp(58.0f), std::ceil(calcText(mediumFont, labelFs, tr(Key::ModelsRetry)).x) + dp(18.0f));
+    const float errSourceBtnW = std::max(dp(90.0f), std::ceil(calcText(mediumFont, labelFs, tr(Key::ModelsSwitchSource)).x) + dp(18.0f));
+    const float errCloseSz = dp(26.0f);
+    const float errBannerH = std::max(dp(40.0f), std::ceil(std::max(errBannerMsgSz.y, errBannerBtnH)) + dp(12.0f));
+    const ImVec2 srcLblSz = calcText(mediumFont, smallFs, tr(Key::ModelsSourceLabel));
+    const float errSourceRowH = std::max(dp(44.0f), segH + dp(12.0f));
 
     static flex::Context modalCtx;
     flex::Layout fx(modalCtx);
@@ -186,6 +200,35 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
         .visible = (state.search[0] != '\0'),
     });
     const flex::Slot closeSlot = bar.slot(flex::Fixed(barBtnSz), flex::Fixed(barBtnSz));
+
+    auto errBannerWrap = dlg.col({
+        .padding = flex::Edges::only(spLg, spMd, spLg, dp(4.0f)),
+        .gap = dp(6.0f),
+        .visible = showCatalogErrorBanner,
+    });
+    auto errBanner = errBannerWrap.row({
+        .padding = flex::Edges::only(dp(12.0f), dp(6.0f), dp(8.0f), dp(6.0f)),
+        .gap = dp(8.0f),
+        .align = flex::Align::Center,
+        .height = flex::Fixed(errBannerH),
+    });
+    const flex::Slot errIconSlot = errBanner.slot(flex::Fixed(dp(16.0f)), flex::Fixed(dp(16.0f)));
+    const flex::Slot errMsgSlot = errBanner.slot(flex::Grow(1.0f, dp(40.0f)).min(dp(40.0f)),
+                                                 flex::Fixed(std::max(smallFs, errBannerMsgSz.y)));
+    const flex::Slot errRetrySlot = errBanner.slot(flex::Fixed(errRetryBtnW), flex::Fixed(errBannerBtnH));
+    const flex::Slot errSourceSlot = errBanner.slot(flex::Fixed(errSourceBtnW), flex::Fixed(errBannerBtnH));
+    const flex::Slot errCloseSlot = errBanner.slot(flex::Fixed(errCloseSz), flex::Fixed(errCloseSz));
+
+    auto errSourceRow = errBannerWrap.row({
+        .padding = flex::Edges::only(dp(12.0f), dp(6.0f), dp(12.0f), dp(6.0f)),
+        .gap = spMd,
+        .align = flex::Align::Center,
+        .height = flex::Fixed(errSourceRowH),
+        .visible = state.showSourceSwitcher,
+    });
+    const flex::Slot errSrcLblSlot = errSourceRow.slot(flex::Fixed(std::ceil(srcLblSz.x) + dp(2.0f)),
+                                                       flex::Fixed(srcLblSz.y));
+    const flex::Slot errSrcSegSlot = errSourceRow.slot(flex::Grow(1.0f), flex::Fixed(segH));
 
     const flex::Slot listSlot = dlg.slot(flex::Auto(), flex::Grow(1.0f));
 
@@ -312,6 +355,50 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     ctl::hHairline(mdl, dlgRect.x + hairlinePx(), dlgRect.right() - hairlinePx(),
                    barR.bottom() - hairlinePx(), t.outline);
 
+    // ── Slim dismissible inline remote catalog error banner (when installed models remain visible) ──
+    if (showCatalogErrorBanner) {
+        const flex::Rect ebR = fx.rect(errBanner);
+        ctl::flatSection(mdl, ebR.p0(), ebR.p1(), rMd, t.errorSoft, t.errorBorder);
+        drawIcon(mdl, "alert-circle", fx.rect(errIconSlot).center(), dp(15.0f), t.error, dp(1.6f));
+
+        const flex::Rect emR = fx.rect(errMsgSlot);
+        ellipsisTextCentered(mdl, sansFont, smallFs, emR.x, emR.y, emR.bottom(),
+                             emR.w, t.ink, errBannerText.c_str());
+
+        if (ctl::secondaryButton(mdl, ImGui::GetID("##picker_err_banner_retry"), tr(Key::ModelsRetry), mediumFont,
+                                 fx.p0(errRetrySlot), fx.p1(errRetrySlot), nullptr, interactive, false, labelFs)) {
+            state.dismissedRemoteError.clear();
+            state.showSourceSwitcher = false;
+            app.refreshModels();
+        }
+        if (ctl::secondaryButton(mdl, ImGui::GetID("##picker_err_banner_source_toggle"), tr(Key::ModelsSwitchSource),
+                                 mediumFont, fx.p0(errSourceSlot), fx.p1(errSourceSlot), nullptr, interactive, false,
+                                 labelFs)) {
+            state.showSourceSwitcher = !state.showSourceSwitcher;
+        }
+        if (ctl::iconAction(mdl, ImGui::GetID("##picker_err_banner_dismiss"), fx.p0(errCloseSlot), errCloseSz,
+                            "x", tr(Key::ModelsCloseBanner), sansFont, dp(11.5f), rMd, interactive, false)) {
+            state.dismissedRemoteError = snap.remote_error;
+            state.showSourceSwitcher = false;
+        }
+
+        if (state.showSourceSwitcher && fx.isVisible(errSourceRow)) {
+            const flex::Rect srR = fx.rect(errSourceRow);
+            ctl::flatSection(mdl, srR.p0(), srR.p1(), rMd, t.panelBg, t.outline);
+            const flex::Rect slR = fx.rect(errSrcLblSlot);
+            drawTextCenteredY(mdl, mediumFont, smallFs, slR.x, slR.y, slR.bottom(),
+                              t.body, tr(Key::ModelsSourceLabel));
+            const flex::Rect segR = fx.rect(errSrcSegSlot);
+            int bannerSourceIdx = sourceIdx;
+            if (ctl::segmented(mdl, ImGui::GetID("##picker_err_banner_source_seg"), segR.p0(), segR.size(),
+                               kSourceLabels, 3, bannerSourceIdx, sansFont, labelFs, !interactive, true)) {
+                state.dismissedRemoteError.clear();
+                state.showSourceSwitcher = false;
+                app.setModelSource(kSourceValues[bannerSourceIdx]);
+            }
+        }
+    }
+
     // ── Precompute scrollable catalog layout & item positions via Flexbox (cached) ──
     static flex::Context listCtx;
     static std::vector<flex::Rect> cachedHdrRects;
@@ -323,9 +410,67 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     static float cachedListH = -1.0f;
     static float cachedDpi = -1.0f;
 
+    static flex::Context errCardCtx;
+    flex::Layout errCardFx(errCardCtx);
+    PickerErrorCardSlots errCardSlots{};
+    float errCardContentH = 0.0f;
+
     const float frameInset = hairlinePx();
     const float dpi = currentDpiScale();
-    if (totalHits == 0) {
+    if (showCatalogErrorCard) {
+        cachedHdrRects.clear();
+        cachedRowRects.clear();
+        cachedFlatItemTop.clear();
+
+        const float snappedSmallFs = snapFontPx(smallFs);
+        const float cardW = std::min(dp(440.0f), std::max(dp(240.0f), listR.w - spLg * 2.0f));
+        const float padX = dp(24.0f);
+        const float padY = dp(22.0f);
+        const float innerW = std::max(dp(160.0f), cardW - padX * 2.0f);
+
+        const char* titleStr = tr(Key::ModelsCatalogErrTitle);
+        const char* detailStr = snap.remote_error.c_str();
+        const char* retryStr = tr(Key::ModelsRetry);
+
+        const ImVec2 titleSz = calcText(mediumFont, bodyFs, titleStr);
+        const ImVec2 detailSz = (sansFont && detailStr[0])
+            ? sansFont->CalcTextSizeA(snappedSmallFs, FLT_MAX, innerW, detailStr)
+            : ImVec2(0.0f, 0.0f);
+        const float retryBtnH = std::max(dp(34.0f), std::ceil(calcText(mediumFont, bodyFs, retryStr).y) + dp(14.0f));
+        const float retryBtnW = std::max(dp(96.0f), std::ceil(calcText(mediumFont, bodyFs, retryStr).x) + dp(36.0f));
+        const float cardSegW = std::min(innerW, sourceSegW);
+
+        auto wrap = errCardFx.col({
+            .padding = flex::Edges::xy(spLg, spLg),
+            .justify = flex::Justify::Center,
+            .align = flex::Align::Center,
+        });
+        auto card = wrap.col({
+            .padding = flex::Edges::xy(padX, padY),
+            .gap = spSm,
+            .justify = flex::Justify::Center,
+            .align = flex::Align::Center,
+            .width = flex::Fixed(cardW),
+        });
+        const auto iconSlot = card.slot(flex::Fixed(dp(38.0f)), flex::Fixed(dp(38.0f)),
+                                        flex::AlignSelf::Center,
+                                        flex::Edges::only(0.0f, 0.0f, 0.0f, dp(geist::space::XS)));
+        const auto titleSlot = card.slot(flex::Fixed(innerW), flex::Fixed(std::ceil(titleSz.y) + dp(2.0f)));
+        const auto detailSlot = card.slot(flex::Fixed(innerW),
+                                          flex::Fixed(detailStr[0] ? (std::ceil(detailSz.y) + dp(2.0f)) : 0.0f),
+                                          flex::AlignSelf::Center,
+                                          flex::Edges::only(0.0f, 0.0f, 0.0f, spSm),
+                                          detailStr[0] != '\0');
+        const auto sourceSegSlot = card.slot(flex::Fixed(cardSegW), flex::Fixed(segH),
+                                             flex::AlignSelf::Center,
+                                             flex::Edges::only(0.0f, 0.0f, 0.0f, spSm));
+        const auto retrySlot = card.slot(flex::Fixed(retryBtnW), flex::Fixed(retryBtnH), flex::AlignSelf::Center);
+        errCardSlots = {card, iconSlot, titleSlot, detailSlot, sourceSegSlot, retrySlot};
+
+        const float cardAvailW = std::max(1.0f, listR.w - frameInset * 2.0f);
+        errCardContentH = errCardFx.solveWidth(ImVec2(0.0f, 0.0f), cardAvailW, false).h;
+        cachedListContentH = errCardContentH;
+    } else if (totalHits == 0) {
         cachedHdrRects.clear();
         cachedRowRects.clear();
         cachedFlatItemTop.clear();
@@ -346,9 +491,9 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
         });
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             const auto& g = groups[gi];
-            const bool cjkHdr = ctl::hasNonAsciiUtf8(g.label.c_str());
+            const bool cjkHdr = ctl::hasNonAsciiUtf8(g.title.c_str());
             ImFont* hdrFont = cjkHdr ? mediumFont : monoFont;
-            const float hdrBoxH = std::ceil(calcText(hdrFont, bodyFs, g.label.c_str()).y);
+            const float hdrBoxH = std::ceil(calcText(hdrFont, bodyFs, g.title.c_str()).y);
 
             auto gCol = listCol.col({.gap = 0.0f});
             auto hdrRow = gCol.row({
@@ -438,8 +583,51 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     const ImVec2 listClipMin(listR.x + frameInset, listR.y);
     const ImVec2 listClipMax(listR.right() - frameInset, std::max(listR.y + dp(2.0f), listR.bottom() - frameInset));
     mdl->PushClipRect(listClipMin, listClipMax, true);
-    if (totalHits == 0) {
-        const char* emptyTitle = tr(Key::ModelsEmptyFiltered);
+    if (showCatalogErrorCard) {
+        const float cardAvailW = std::max(1.0f, listR.w - frameInset * 2.0f - (maxScroll > 0.0f ? dp(10.0f) : 0.0f));
+        const float cardTopY = (errCardContentH <= listR.h)
+            ? (listR.y + (listR.h - errCardContentH) * 0.5f)
+            : (listR.y - state.scroll);
+        errCardFx.solveWidth(ImVec2(listOrgX, cardTopY), cardAvailW);
+
+        const flex::Rect cardR = errCardSlots.card.rect();
+        ctl::flatSection(mdl, cardR.p0(), cardR.p1(), rLg, t.panelBg, t.errorBorder);
+
+        const flex::Rect iconR = errCardFx.rect(errCardSlots.icon);
+        ctl::flatSection(mdl, iconR.p0(), iconR.p1(), rMd, t.errorSoft, t.errorBorder);
+        drawIcon(mdl, "alert-circle", iconR.center(), dp(18.0f), t.error, dp(1.7f));
+
+        drawTextCentered(mdl, mediumFont, bodyFs, errCardFx.p0(errCardSlots.title), errCardFx.p1(errCardSlots.title),
+                         t.ink, tr(Key::ModelsCatalogErrTitle));
+
+        if (errCardFx.isVisible(errCardSlots.detail) && sansFont) {
+            const flex::Rect detR = errCardFx.rect(errCardSlots.detail);
+            const float snappedSmallFs = snapFontPx(smallFs);
+            const float wrapW = std::max(1.0f, detR.w);
+            const ImVec2 sz = sansFont->CalcTextSizeA(snappedSmallFs, FLT_MAX, wrapW, snap.remote_error.c_str());
+            const float tx = detR.x + std::max(0.0f, (detR.w - std::min(detR.w, sz.x)) * 0.5f);
+            mdl->AddText(sansFont, snappedSmallFs,
+                         snapTextPt(sansFont, snappedSmallFs, ImVec2(tx, detR.y)),
+                         t.body, snap.remote_error.c_str(), nullptr, wrapW);
+        }
+
+        const flex::Rect segR = errCardFx.rect(errCardSlots.sourceSeg);
+        int cardSourceIdx = sourceIdx;
+        if (ctl::segmented(mdl, ImGui::GetID("##picker_err_card_source"), segR.p0(), segR.size(),
+                           kSourceLabels, 3, cardSourceIdx, sansFont, labelFs, !interactive, true)) {
+            state.dismissedRemoteError.clear();
+            state.showSourceSwitcher = false;
+            app.setModelSource(kSourceValues[cardSourceIdx]);
+        }
+
+        if (ctl::primaryButton(mdl, ImGui::GetID("##picker_err_card_retry"), tr(Key::ModelsRetry), mediumFont,
+                               errCardFx.p0(errCardSlots.retryBtn), errCardFx.p1(errCardSlots.retryBtn), interactive)) {
+            state.dismissedRemoteError.clear();
+            state.showSourceSwitcher = false;
+            app.refreshModels();
+        }
+    } else if (totalHits == 0) {
+        const char* emptyTitle = tr(hasQuery ? Key::ModelsEmptyFiltered : Key::ModelsEmptyCatalog);
         drawTextCentered(mdl, sansFont, bodyFs, listR.p0(), listR.p1(), t.mute, emptyTitle);
     } else {
         const float kActionBox = dp(28.0f);
@@ -466,9 +654,9 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
             if (hdrR.bottom() >= listR.y && hdrR.y <= listR.bottom()) {
                 char cntStr[16] = {};
                 formatInto(cntStr, "{}", g.items.size());
-                const bool cjkHdr = ctl::hasNonAsciiUtf8(g.label.c_str());
+                const bool cjkHdr = ctl::hasNonAsciiUtf8(g.title.c_str());
                 ImFont* hdrFont = cjkHdr ? mediumFont : monoFont;
-                ctl::familyGroupChip(mdl, hdrFont, hdrR.p0(), g.label.c_str(), cntStr, hdrR.h,
+                ctl::familyGroupChip(mdl, hdrFont, hdrR.p0(), g.title.c_str(), cntStr, hdrR.h,
                                      bodyFs, nullptr, 0.0f, hdrR.w);
             }
 
@@ -488,7 +676,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                 const bool isDlBtn = (m->remote && !isDl);
                 const bool showRemCurChip = (isSel && m->remote);
 
-                const std::string displayTitleStr(models_detail::stripFamilyPrefixForDisplay(g.label, *m));
+                const std::string displayTitleStr(models_detail::stripFamilyPrefixForDisplay(g.title, *m));
                 const char* rowTitle = displayTitleStr.c_str();
                 const bool nameShortened = (displayTitleStr != m->name);
                 const ImVec2 nameSz = calcText(mediumFont, bodyFs, rowTitle);
