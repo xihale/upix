@@ -187,9 +187,9 @@ jobs:
                 mesa-vulkan-drivers python3-numpy python3-pil
               ;;
             macOS)
-              brew install libdeflate
               if ! "build/${{ matrix.plat }}/${{ matrix.arch }}/release/upix-cli" --version >/dev/null 2>&1; then
-                brew install libpng jpeg webp libzip openssl@3
+                HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+                  brew install libpng jpeg webp libzip openssl@3
               fi
               python3 -m venv "$RUNNER_TEMP/py"
               "$RUNNER_TEMP/py/bin/pip" install --quiet numpy pillow
