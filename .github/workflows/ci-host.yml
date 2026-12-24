@@ -17,6 +17,7 @@ on:
       - "xmake/**"
       - "xmake.lua"
       - ".github/actions/setup-xmake/**"
+      - ".github/actions/save-xmake-cache/**"
       - ".github/actions/spirv-pack/**"
       - ".github/workflows/ci-host.yml"
   pull_request:
@@ -31,6 +32,7 @@ on:
       - "xmake/**"
       - "xmake.lua"
       - ".github/actions/setup-xmake/**"
+      - ".github/actions/save-xmake-cache/**"
       - ".github/actions/spirv-pack/**"
       - ".github/workflows/ci-host.yml"
   workflow_dispatch:
@@ -64,7 +66,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
-      - uses: ./.github/actions/setup-xmake
+      - id: setup-xmake
+        uses: ./.github/actions/setup-xmake
         with:
           cache-kind: host
       - uses: ./.github/actions/spirv-pack
@@ -74,6 +77,12 @@ jobs:
           path: share/core/spirv_pack.bin
           if-no-files-found: error
           retention-days: 3
+      - name: Save xmake packages cache
+        if: always()
+        uses: ./.github/actions/save-xmake-cache
+        with:
+          cache-hit: ${{ steps.setup-xmake.outputs.cache-hit }}
+          cache-primary-key: ${{ steps.setup-xmake.outputs.cache-primary-key }}
 
   build-and-test:
     name: build & test (${{ matrix.artifact }})
@@ -113,7 +122,8 @@ jobs:
         with:
           name: spirv-pack
           path: share/core
-      - uses: ./.github/actions/setup-xmake
+      - id: setup-xmake
+        uses: ./.github/actions/setup-xmake
         with:
           cache-kind: host-${{ matrix.artifact }}
       - name: Install Linux GUI dev headers
@@ -176,3 +186,9 @@ jobs:
       - name: ccache stats
         if: always()
         run: ccache -s || true
+      - name: Save xmake packages cache
+        if: always()
+        uses: ./.github/actions/save-xmake-cache
+        with:
+          cache-hit: ${{ steps.setup-xmake.outputs.cache-hit }}
+          cache-primary-key: ${{ steps.setup-xmake.outputs.cache-primary-key }}
