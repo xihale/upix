@@ -73,6 +73,7 @@ desktop/Testing/
 # Web app (web/) & Zig WASM (wasm/) build outputs and local deps
 !web/public/pwa-*.png
 !web/public/apple-touch-icon.png
+!web/public/demos/*.webp
 web/node_modules/
 web/dist/
 web/public/wasm/*.wasm
