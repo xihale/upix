@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -17,6 +18,7 @@
 
 #include "core/config.hpp"
 #include "core/engine.hpp"
+#include "core/tile_processor.hpp"
 #include "utils/exif.hpp"
 #include "utils/image.hpp"
 #include "utils/sr_marker.hpp"
@@ -393,7 +395,9 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
     jdouble output_scale,
     jint output_width_req,
     jint output_height_req,
-    jstring resize_filter
+    jstring resize_filter,
+    jboolean tta_mode,
+    jboolean double_upscale
 ) {
     (void)thiz;
     if (engine_ptr == 0 || input_image == nullptr) return nullptr;
@@ -428,6 +432,8 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
             output_config.resize_filter = *filter;
         }
     }
+    output_config.tta_mode = (tta_mode != JNI_FALSE);
+    output_config.double_upscale = (double_upscale != JNI_FALSE);
 
     const int scale_factor = std::max(engine->get_scale_factor(), 1);
     auto resolved_result = resolve_output_dimensions(
@@ -457,34 +463,45 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
         return nullptr;
     }
 
-    // Pinned, not copied. ART hands back the array's own data pointer for
-    // GetByteArrayElements (byte arrays of this size live in the non-moving
-    // large-object space), so holding it across process_u8() costs no extra
-    // bytes and only keeps the array from being moved. Copying into a
-    // std::vector to release the pin earlier would add a full-frame transient
-    // (36MB for a 12MP RGB input) on top of the same steady-state footprint —
-    // strictly worse for the peak. The pin is dropped with JNI_ABORT as soon
-    // as inference returns, before the encoder runs.
-    jbyte* input_data = env->GetByteArrayElements(input_image, nullptr);
-    if (input_data == nullptr) {
-        LOGE("Failed to access input byte array elements");
-        return nullptr;
-    }
-
-    const int64_t output_width64 = static_cast<int64_t>(width) * static_cast<int64_t>(scale_factor);
-    const int64_t output_height64 = static_cast<int64_t>(height) * static_cast<int64_t>(scale_factor);
-    const int64_t output_size64 = output_width64 * output_height64 * static_cast<int64_t>(channels);
-    if (output_width64 <= 0 || output_height64 <= 0 || output_size64 <= 0 ||
+    // Validate intermediate and final two-pass dimensions before pinning input
+    // or allocating the output buffer so oversized mobile jobs fail cleanly.
+    const int64_t neural_scale = output_config.double_upscale
+        ? static_cast<int64_t>(scale_factor) * static_cast<int64_t>(scale_factor)
+        : static_cast<int64_t>(scale_factor);
+    const int64_t output_width64 = static_cast<int64_t>(width) * neural_scale;
+    const int64_t output_height64 = static_cast<int64_t>(height) * neural_scale;
+    const uint64_t bpp = static_cast<uint64_t>(channels);
+    const bool size_overflow =
+        output_width64 > 0 && output_height64 > 0 &&
+        (static_cast<uint64_t>(output_height64) > std::numeric_limits<size_t>::max() / bpp ||
+         static_cast<uint64_t>(output_width64) >
+             std::numeric_limits<size_t>::max() / (static_cast<uint64_t>(output_height64) * bpp));
+    const int64_t output_size64 = size_overflow
+        ? 0
+        : output_width64 * output_height64 * static_cast<int64_t>(channels);
+    if (output_width64 <= 0 || output_height64 <= 0 || size_overflow || output_size64 <= 0 ||
         output_width64 > std::numeric_limits<int>::max() ||
         output_height64 > std::numeric_limits<int>::max() ||
         output_size64 > std::numeric_limits<jsize>::max()) {
-        LOGE(
-            "Output dimensions overflow: output_width=%lld output_height=%lld channels=%d",
-            static_cast<long long>(output_width64),
-            static_cast<long long>(output_height64),
+        const std::string message = std::format(
+            "Output dimensions overflow: output_width={} output_height={} channels={}",
+            output_width64,
+            output_height64,
             channels
         );
-        env->ReleaseByteArrayElements(input_image, input_data, JNI_ABORT);
+        LOGE("%s", message.c_str());
+        set_jni_last_error(message);
+        return nullptr;
+    }
+
+    // Pinned, not copied. ART hands back the array's own data pointer for
+    // GetByteArrayElements (byte arrays of this size live in the non-moving
+    // large-object space), so holding it across TileProcessor execution costs
+    // no extra bytes and only keeps the array from being moved. The pin is
+    // dropped with JNI_ABORT as soon as inference returns, before encoding.
+    jbyte* input_data = env->GetByteArrayElements(input_image, nullptr);
+    if (input_data == nullptr) {
+        LOGE("Failed to access input byte array elements");
         return nullptr;
     }
 
@@ -499,17 +516,27 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
         // Single output buffer: the upscaled frame is written straight into the
         // Image's own pixel storage (which carries the +16 byte tail the Vulkan
         // upload path reads past), and the encoder then reads that same block.
-        // The previous shape allocated a full-frame std::vector<uint8_t> and
-        // std::copy'd it into an equally sized Image — two copies of the whole
-        // output alive at once (12MP @2x RGB: 144MB + 144MB).
         Image output_image(output_width, output_height, channels);
 
-        auto result = engine->process_u8(
+        TileConfig tile_config;
+        tile_config.tile_size = output_config.tile_size;
+        tile_config.overlap = output_config.tile_overlap;
+        tile_config.batch_size = output_config.batch_size;
+        tile_config.tta_mode = output_config.tta_mode;
+
+        TileProcessor processor;
+        const std::atomic<bool> cancel_flag{false};
+        auto result = processor.process_image_u8_multipass(
             reinterpret_cast<const uint8_t*>(input_data),
             output_image.data(),
             width,
             height,
-            channels
+            channels,
+            *engine,
+            tile_config,
+            output_config.double_upscale,
+            {},
+            cancel_flag
         );
 
         env->ReleaseByteArrayElements(input_image, input_data, JNI_ABORT);

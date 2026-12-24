@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.SubdirectoryArrowRight
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -55,6 +56,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -65,6 +67,7 @@ import io.upix.data.repository.MAX_OUTPUT_SCALE
 import io.upix.data.repository.OutputResizeFilter
 import io.upix.data.repository.OutputSizeMode
 import io.upix.data.repository.OutputSizingSettings
+import io.upix.data.repository.QualityEnhancementSettings
 import io.upix.data.repository.resolveOutputDimensions
 import io.upix.ui.theme.ExpandSizeSpec
 import io.upix.ui.theme.Spacing
@@ -96,7 +99,9 @@ internal fun ParameterCard(
     outputFormatFollowLabel: String = "",
     availableScales: List<Int> = emptyList(),
     outputSizingSettings: OutputSizingSettings = OutputSizingSettings(),
+    qualityEnhancementSettings: QualityEnhancementSettings = QualityEnhancementSettings(),
     previewInputSize: Pair<Int, Int>? = null,
+    isRemoteConnected: Boolean = false,
     showLegacyPcSizingWarning: Boolean = false,
     onPickModel: () -> Unit,
     onPickScale: (Int) -> Unit = {},
@@ -109,7 +114,9 @@ internal fun ParameterCard(
     onToggleOverwriteOriginal: (Boolean) -> Unit,
     onToggleBackupOriginal: (Boolean) -> Unit,
     onToggleProcessNestedFolders: (Boolean) -> Unit,
-    onToggleSkipSrMarkedInputs: (Boolean) -> Unit = {}
+    onToggleSkipSrMarkedInputs: (Boolean) -> Unit = {},
+    onToggleTtaMode: (Boolean) -> Unit = {},
+    onToggleDoubleUpscale: (Boolean) -> Unit = {}
 ) {
     var advancedExpanded by remember { mutableStateOf(false) }
     // 覆盖原图开启时输出写回原路径，输出目录与输出格式均不生效：整组锁定。
@@ -204,6 +211,7 @@ internal fun ParameterCard(
                     selectedModel = selectedModel,
                     availableScales = availableScales,
                     settings = outputSizingSettings,
+                    doubleUpscale = qualityEnhancementSettings.doubleUpscale && !isRemoteConnected,
                     previewInputSize = previewInputSize,
                     showLegacyPcSizingWarning = showLegacyPcSizingWarning,
                     onPickModelScale = onPickScale,
@@ -297,6 +305,69 @@ internal fun ParameterCard(
 
             if (advancedExpanded) {
                 Column {
+                    // 画质增强（仅本地处理）：TTA 8 路增强 + 双轮超分。
+                    Text(
+                        text = stringResource(R.string.config_quality_enhancement_title),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(
+                            start = Spacing.lg,
+                            end = Spacing.lg,
+                            top = Spacing.xs,
+                            bottom = Spacing.xs
+                        )
+                    )
+                    QualityEnhancementSwitchItem(
+                        title = stringResource(R.string.config_tta_mode),
+                        subtitle = stringResource(R.string.config_tta_mode_subtitle),
+                        costBadge = stringResource(R.string.config_tta_cost_badge),
+                        checked = qualityEnhancementSettings.ttaMode,
+                        testTag = "param_tta_mode_switch",
+                        onCheckedChange = onToggleTtaMode
+                    )
+                    QualityEnhancementSwitchItem(
+                        title = stringResource(R.string.config_double_upscale),
+                        subtitle = stringResource(R.string.config_double_upscale_subtitle),
+                        costBadge = stringResource(R.string.config_double_upscale_cost_badge),
+                        checked = qualityEnhancementSettings.doubleUpscale,
+                        testTag = "param_double_upscale_switch",
+                        onCheckedChange = onToggleDoubleUpscale
+                    )
+                    val showPcOffloadNotice = isRemoteConnected &&
+                        (qualityEnhancementSettings.ttaMode || qualityEnhancementSettings.doubleUpscale)
+                    Text(
+                        text = stringResource(
+                            if (showPcOffloadNotice) {
+                                R.string.config_quality_enhancement_pc_offload_notice
+                            } else {
+                                R.string.config_quality_enhancement_helper
+                            }
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (showPcOffloadNotice) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier
+                            .padding(
+                                start = Spacing.lg,
+                                end = Spacing.lg,
+                                top = Spacing.xs,
+                                bottom = Spacing.sm
+                            )
+                            .testTag(
+                                if (showPcOffloadNotice) {
+                                    "param_quality_pc_offload_notice"
+                                } else {
+                                    "param_quality_local_helper"
+                                }
+                            )
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = Spacing.lg),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
                     // 覆盖原图开启时输出写回原路径原格式：该行不可点击且整行降透明，
                     // 值静默切换为「跟随原图」——所见即实际行为，无需文字解释。
                     // 等宽字体无 CJK 字形：中文标签走系统字体，仅拉丁格式名用 mono。
@@ -465,6 +536,72 @@ private fun SwitchListItem(
     }
 }
 
+/** 画质增强开关行：标题 + 紧凑耗时/轮次徽标 + 副标题 + 尾部开关。 */
+@Composable
+private fun QualityEnhancementSwitchItem(
+    title: String,
+    subtitle: String,
+    costBadge: String,
+    checked: Boolean,
+    testTag: String,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .testTag(testTag)
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .padding(horizontal = Spacing.lg, vertical = Spacing.sm),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                RuntimeCostBadge(text = costBadge)
+            }
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(checked = checked, onCheckedChange = null)
+    }
+}
+
+@Composable
+private fun RuntimeCostBadge(text: String) {
+    val badgeStyle = if (text.any { it.code > 0x7F }) {
+        MaterialTheme.typography.labelSmall
+    } else {
+        MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+    }
+    Surface(
+        shape = MaterialTheme.shapes.extraSmall,
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+    ) {
+        Text(
+            text = text,
+            style = badgeStyle,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+        )
+    }
+}
+
 /** M3 禁用态内容透明度：冲突锁定的行整行降透明，视觉即语义，不写解释文字。 */
 private const val LockedRowAlpha = 0.38f
 
@@ -492,6 +629,7 @@ private fun OutputSizeSection(
     selectedModel: ModelInfo?,
     availableScales: List<Int>,
     settings: OutputSizingSettings,
+    doubleUpscale: Boolean,
     previewInputSize: Pair<Int, Int>?,
     showLegacyPcSizingWarning: Boolean,
     onPickModelScale: (Int) -> Unit,
@@ -500,6 +638,7 @@ private fun OutputSizeSection(
     onChangeDimensions: (Int, Int) -> Unit
 ) {
     val nativeScale = selectedModel?.scaleFactor ?: 1
+    val effectiveNativeScale = if (doubleUpscale) nativeScale * nativeScale else nativeScale
     val modeCd = stringResource(R.string.config_output_size_mode_cd)
 
     Column(
@@ -550,7 +689,7 @@ private fun OutputSizeSection(
             val activeScale = if (settings.effectiveOutputScale > 0.0) {
                 settings.effectiveOutputScale
             } else {
-                nativeScale.toDouble()
+                effectiveNativeScale.toDouble()
             }
             val scaleLabel = stringResource(R.string.config_label_scale)
             SingleChoiceSegmentedButtonRow(
@@ -567,7 +706,7 @@ private fun OutputSizeSection(
                             if (availableScales.contains(preset) && selectedModel?.scaleFactor != preset) {
                                 onPickModelScale(preset)
                                 onSelectScale(0.0)
-                            } else if (selectedModel != null && preset == selectedModel.scaleFactor) {
+                            } else if (selectedModel != null && preset == effectiveNativeScale) {
                                 onSelectScale(0.0)
                             } else {
                                 onSelectScale(preset.toDouble())
@@ -590,9 +729,9 @@ private fun OutputSizeSection(
 
             val sliderValue = activeScale.toFloat().coerceIn(ScaleSliderMin, MAX_OUTPUT_SCALE.toFloat())
             val isNativeScale = selectedModel != null &&
-                (settings.effectiveOutputScale <= 0.0 || abs(activeScale - nativeScale.toDouble()) < 1e-6)
+                (settings.effectiveOutputScale <= 0.0 || abs(activeScale - effectiveNativeScale.toDouble()) < 1e-6)
             val readoutText = if (isNativeScale) {
-                stringResource(R.string.config_scale_native, nativeScale)
+                stringResource(R.string.config_scale_native, effectiveNativeScale)
             } else {
                 stringResource(R.string.config_scale_custom_value, formatScaleFactor(activeScale))
             }
@@ -606,7 +745,7 @@ private fun OutputSizeSection(
                     onValueChange = { raw ->
                         val snapped = ((raw * 2f).roundToInt() / 2.0)
                             .coerceIn(ScaleSliderMin.toDouble(), MAX_OUTPUT_SCALE)
-                        if (selectedModel != null && abs(snapped - nativeScale.toDouble()) < 1e-6) {
+                        if (selectedModel != null && abs(snapped - effectiveNativeScale.toDouble()) < 1e-6) {
                             onSelectScale(0.0)
                         } else {
                             onSelectScale(snapped)
@@ -652,7 +791,7 @@ private fun OutputSizeSection(
             dimLimitExceeded = widthOverLimit || heightOverLimit
 
             val previewForPlaceholders = previewInputSize?.let { (inW, inH) ->
-                resolveOutputDimensions(inW, inH, nativeScale, settings).getOrNull()
+                resolveOutputDimensions(inW, inH, nativeScale, settings, doubleUpscale = doubleUpscale).getOrNull()
             }
             val widthPlaceholder = if (widthText.isEmpty() && settings.outputHeight > 0 && previewForPlaceholders != null) {
                 stringResource(R.string.config_output_dim_auto_value, previewForPlaceholders.width)
@@ -727,7 +866,7 @@ private fun OutputSizeSection(
         }
 
         val resolvedPreview = previewInputSize?.let { (inW, inH) ->
-            resolveOutputDimensions(inW, inH, nativeScale, settings)
+            resolveOutputDimensions(inW, inH, nativeScale, settings, doubleUpscale = doubleUpscale)
         }
         when {
             dimLimitExceeded || resolvedPreview?.isFailure == true -> {

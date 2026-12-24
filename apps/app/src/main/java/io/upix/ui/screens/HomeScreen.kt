@@ -151,7 +151,9 @@ data class HomeCallbacks(
     val onSelectOutputSizeMode: (OutputSizeMode) -> Unit = {},
     val onSelectOutputScale: (Double) -> Unit = {},
     val onChangeOutputDimensions: (Int, Int) -> Unit = { _, _ -> },
-    val onSelectResizeFilter: (OutputResizeFilter) -> Unit = {}
+    val onSelectResizeFilter: (OutputResizeFilter) -> Unit = {},
+    val onToggleTtaMode: (Boolean) -> Unit = {},
+    val onToggleDoubleUpscale: (Boolean) -> Unit = {}
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -212,7 +214,9 @@ fun HomeScreen(
         onSelectOutputSizeMode,
         onSelectOutputScale,
         onChangeOutputDimensions,
-        onSelectResizeFilter
+        onSelectResizeFilter,
+        onToggleTtaMode,
+        onToggleDoubleUpscale
     ) = callbacks
     val selectModelLabel = stringResource(R.string.home_model_select)
     val snackbarConnectingMessage = stringResource(R.string.home_snackbar_connecting)
@@ -471,7 +475,9 @@ fun HomeScreen(
                 outputFormatFollowLabel = followFormatLabel,
                 availableScales = availableScales,
                 outputSizingSettings = state.outputSizingSettings,
+                qualityEnhancementSettings = state.qualityEnhancementSettings,
                 previewInputSize = previewInputSize,
+                isRemoteConnected = state.useRemote,
                 showLegacyPcSizingWarning = state.useRemote &&
                     !state.peerSupportsCustomSizing &&
                     state.outputSizingSettings.requiresCustomSizingFor(state.selectedModel?.scaleFactor ?: 1),
@@ -486,7 +492,9 @@ fun HomeScreen(
                 onToggleOverwriteOriginal = onToggleOverwriteOriginal,
                 onToggleBackupOriginal = onToggleBackupOriginal,
                 onToggleProcessNestedFolders = onToggleProcessNestedFolders,
-                onToggleSkipSrMarkedInputs = onToggleSkipSrMarkedInputs
+                onToggleSkipSrMarkedInputs = onToggleSkipSrMarkedInputs,
+                onToggleTtaMode = onToggleTtaMode,
+                onToggleDoubleUpscale = onToggleDoubleUpscale
             )
 
             // 断点续传通知条：存在/消失做 fade + 纵向展开/收起。

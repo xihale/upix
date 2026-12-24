@@ -47,9 +47,22 @@ class AppSettingsRepository(context: Context) {
         prefs.edit { putString(KEY_OUTPUT_SIZING_SETTINGS, json.encodeToString(settings)) }
     }
 
+    /** 读取持久化的画质增强参数（TTA / 双轮超分）；无记录或损坏时回退默认值（均关闭）。 */
+    fun loadQualityEnhancementSettings(): QualityEnhancementSettings {
+        val stored = prefs.getString(KEY_QUALITY_ENHANCEMENT_SETTINGS, null)
+            ?: return QualityEnhancementSettings()
+        return runCatching { json.decodeFromString<QualityEnhancementSettings>(stored) }
+            .getOrDefault(QualityEnhancementSettings())
+    }
+
+    fun saveQualityEnhancementSettings(settings: QualityEnhancementSettings) {
+        prefs.edit { putString(KEY_QUALITY_ENHANCEMENT_SETTINGS, json.encodeToString(settings)) }
+    }
+
     private companion object {
         const val PREFS_NAME = "upix_settings"
         const val KEY_ENCODER_SETTINGS = "encoder_settings"
         const val KEY_OUTPUT_SIZING_SETTINGS = "output_sizing_settings"
+        const val KEY_QUALITY_ENHANCEMENT_SETTINGS = "quality_enhancement_settings"
     }
 }

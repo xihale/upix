@@ -99,6 +99,15 @@
     <string name="home_select_output_format_sheet_title">选择输出格式</string>
     <string name="config_scale_value">x%1$d</string>
     <string name="config_advanced_title">高级设置</string>
+    <string name="config_quality_enhancement_title">画质增强</string>
+    <string name="config_tta_mode">TTA 模式</string>
+    <string name="config_tta_mode_subtitle">8 路测试时增强，细节更锐利</string>
+    <string name="config_tta_cost_badge">~8x 耗时</string>
+    <string name="config_double_upscale">双轮超分</string>
+    <string name="config_double_upscale_subtitle">运行两轮模型以获得更高倍率</string>
+    <string name="config_double_upscale_cost_badge">双轮</string>
+    <string name="config_quality_enhancement_helper">仅在本地设备运行，大图内存占用较高。</string>
+    <string name="config_quality_enhancement_pc_offload_notice">TTA 与双轮超分仅对本地处理生效，已连接的 PC 远程处理将按单轮无 TTA 运行。</string>
     <string name="config_resume_last_task">恢复上次任务</string>
 
     <!-- Queue bottom sheet -->

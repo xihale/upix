@@ -269,7 +269,9 @@ class ProcessingViewModel(
         overwriteOriginal: Boolean = false,
         backupOriginal: Boolean = true,
         processNestedFolders: Boolean = true,
-        skipSrMarkedInputs: Boolean = true
+        skipSrMarkedInputs: Boolean = true,
+        ttaMode: Boolean? = null,
+        doubleUpscale: Boolean? = null
     ) {
         queueController.pauseBatchQueueForManualRun()
         startProcessingInternal(
@@ -284,7 +286,9 @@ class ProcessingViewModel(
             resumeCheckpoint = null,
             retryFailedOnly = false,
             resumePendingUris = null,
-            queueItemId = null
+            queueItemId = null,
+            ttaMode = ttaMode,
+            doubleUpscale = doubleUpscale
         )
     }
 
@@ -564,7 +568,9 @@ class ProcessingViewModel(
         resumeCheckpoint: ProcessingCheckpoint?,
         retryFailedOnly: Boolean,
         resumePendingUris: Set<String>?,
-        queueItemId: String?
+        queueItemId: String?,
+        ttaMode: Boolean? = null,
+        doubleUpscale: Boolean? = null
     ): Boolean = runEngine.startProcessingInternal(
         imagePath = imagePath,
         modelName = modelName,
@@ -577,7 +583,9 @@ class ProcessingViewModel(
         resumeCheckpoint = resumeCheckpoint,
         retryFailedOnly = retryFailedOnly,
         resumePendingUris = resumePendingUris,
-        queueItemId = queueItemId
+        queueItemId = queueItemId,
+        ttaMode = ttaMode,
+        doubleUpscale = doubleUpscale
     )
 
     // ---- Internal hooks for ProcessingRunEngine / ProcessingQueueController ----

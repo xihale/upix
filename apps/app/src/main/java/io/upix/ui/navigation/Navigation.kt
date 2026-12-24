@@ -281,7 +281,9 @@ fun UpixNavigation(
                         onSelectOutputSizeMode = mainViewModel::setOutputSizeMode,
                         onSelectOutputScale = mainViewModel::setOutputScale,
                         onChangeOutputDimensions = mainViewModel::setOutputDimensions,
-                        onSelectResizeFilter = mainViewModel::setResizeFilter
+                        onSelectResizeFilter = mainViewModel::setResizeFilter,
+                        onToggleTtaMode = mainViewModel::setTtaMode,
+                        onToggleDoubleUpscale = mainViewModel::setDoubleUpscale
                     )
                 )
             }
@@ -321,6 +323,9 @@ fun UpixNavigation(
                     onOpenEncoder = {
                         navController.navigate(AppScreen.SettingsEncoder.route)
                     },
+                    qualityEnhancementSettings = mainUiState.qualityEnhancementSettings,
+                    onToggleTtaMode = mainViewModel::setTtaMode,
+                    onToggleDoubleUpscale = mainViewModel::setDoubleUpscale,
                     detailPaneContent = { detail ->
                         // medium+ 双栏 detail pane 直接嵌入子页：按 detail 分支按需收集，
                         // 避免 compact 单栏或切至其它子页时被高频流触发后台重组。

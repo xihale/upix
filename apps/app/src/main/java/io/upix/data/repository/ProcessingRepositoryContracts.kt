@@ -192,9 +192,27 @@ interface ImageProcessingStore {
         preferGpu: Boolean
     ): ImageProcessingSession?
 
+    fun openSession(
+        modelName: String,
+        modelBasePath: String,
+        preferGpu: Boolean,
+        ttaMode: Boolean,
+        doubleUpscale: Boolean
+    ): ImageProcessingSession? = openSession(
+        modelName = modelName,
+        modelBasePath = modelBasePath,
+        preferGpu = preferGpu
+    )
+
     /** Run-time encoder settings; default no-op for test doubles. */
     fun updateEncoderSettings(settings: EncoderSettings) {}
 
     /** Run-time output sizing settings; default no-op for test doubles. */
     fun updateOutputSizingSettings(settings: OutputSizingSettings) {}
+
+    /** Run-time quality enhancement settings (TTA / double upscale); default no-op for test doubles. */
+    fun updateQualityEnhancementSettings(settings: QualityEnhancementSettings) {}
+
+    /** Current quality enhancement settings snapshot; defaults to off for test doubles. */
+    fun currentQualityEnhancementSettings(): QualityEnhancementSettings = QualityEnhancementSettings()
 }

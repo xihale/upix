@@ -99,6 +99,15 @@
     <string name="home_select_output_format_sheet_title">Select output format</string>
     <string name="config_scale_value">x%1$d</string>
     <string name="config_advanced_title">Advanced</string>
+    <string name="config_quality_enhancement_title">Quality enhancement</string>
+    <string name="config_tta_mode">TTA mode</string>
+    <string name="config_tta_mode_subtitle">8-way augmentation for sharper detail</string>
+    <string name="config_tta_cost_badge">~8x slower</string>
+    <string name="config_double_upscale">Double upscale</string>
+    <string name="config_double_upscale_subtitle">Run model twice for higher scale</string>
+    <string name="config_double_upscale_cost_badge">2-pass</string>
+    <string name="config_quality_enhancement_helper">Runs on device only. High memory use on large images.</string>
+    <string name="config_quality_enhancement_pc_offload_notice">TTA and double upscale apply to local processing only; connected PC offload runs single-pass without TTA.</string>
     <string name="config_resume_last_task">Resume last task</string>
 
     <!-- Queue bottom sheet -->

@@ -21,6 +21,7 @@ import io.upix.data.repository.ProcessingPendingItem
 import io.upix.data.repository.ProcessingQueueRepository
 import io.upix.data.repository.ProcessingQueueSnapshot
 import io.upix.data.repository.ProcessingQueueStore
+import io.upix.data.repository.QualityEnhancementSettings
 import io.upix.data.repository.ResolvedImageInput
 import io.upix.util.StringProvider
 import java.io.File
@@ -351,6 +352,72 @@ class ProcessingViewModelTest {
         assertFalse(finalState.isQueueRunning)
         assertEquals(ProcessingStatus.COMPLETED, finalState.task?.status)
     }
+
+    @Test
+    fun singleAndQueuedLocalRunsPropagateTtaAndDoubleUpscaleFlagsToSession() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val singleSource = "content://source/single-quality"
+            val singleUri = "content://images/single-quality.jpg"
+            val batchSource = "content://source/batch-quality"
+            val batchUri = "content://images/batch-quality.jpg"
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(singleSource, listOf(singleUri))
+                register(batchSource, listOf(batchUri))
+            }
+            val imageProcessingStore = FakeImageProcessingStore()
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                nativeImageProcessingRepository = imageProcessingStore
+            )
+
+            advanceUntilIdle()
+
+            // Default single run: both flags off
+            viewModel.startProcessing(
+                imagePath = singleSource,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false
+            )
+            advanceUntilIdle()
+            assertEquals(
+                listOf(Pair(false, false)),
+                imageProcessingStore.openedQualityFlags
+            )
+
+            // Explicit single run flags override store settings
+            viewModel.startProcessing(
+                imagePath = singleSource,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false,
+                ttaMode = true,
+                doubleUpscale = true
+            )
+            advanceUntilIdle()
+            assertEquals(
+                listOf(Pair(false, false), Pair(true, true)),
+                imageProcessingStore.openedQualityFlags
+            )
+
+            // Queued batch local run reads current QualityEnhancementSettings from store
+            imageProcessingStore.updateQualityEnhancementSettings(
+                QualityEnhancementSettings(ttaMode = true, doubleUpscale = false)
+            )
+            viewModel.enqueueBatch(
+                imagePath = batchSource,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            advanceUntilIdle()
+            viewModel.startBatchQueue()
+            advanceUntilIdle()
+
+            assertEquals(
+                listOf(Pair(false, false), Pair(true, true), Pair(true, false)),
+                imageProcessingStore.openedQualityFlags
+            )
+            assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+        }
 
     @Test
     fun multiSourceBatchRunsAsSingleQueueRowAndProcessesAllImages() = runTest(mainDispatcherRule.testDispatcher) {
@@ -1693,7 +1760,9 @@ class ProcessingViewModelTest {
     private class FakeImageProcessingStore : ImageProcessingStore {
         val processedUris = mutableListOf<String>()
         val openedModelNames = mutableListOf<String>()
+        val openedQualityFlags = mutableListOf<Pair<Boolean, Boolean>>()
         val failingUris = mutableSetOf<String>()
+        private var qualitySettings = QualityEnhancementSettings()
 
         // 取消测试用：处理阻塞在闩上制造可取消的“运行中”窗口。
         var processBlocker: (() -> Unit)? = null
@@ -1702,12 +1771,33 @@ class ProcessingViewModelTest {
         var processingEntered = false
             private set
 
+        override fun updateQualityEnhancementSettings(settings: QualityEnhancementSettings) {
+            qualitySettings = settings
+        }
+
+        override fun currentQualityEnhancementSettings(): QualityEnhancementSettings = qualitySettings
+
         override fun openSession(
             modelName: String,
             modelBasePath: String,
             preferGpu: Boolean
+        ): ImageProcessingSession = openSession(
+            modelName = modelName,
+            modelBasePath = modelBasePath,
+            preferGpu = preferGpu,
+            ttaMode = false,
+            doubleUpscale = false
+        )
+
+        override fun openSession(
+            modelName: String,
+            modelBasePath: String,
+            preferGpu: Boolean,
+            ttaMode: Boolean,
+            doubleUpscale: Boolean
         ): ImageProcessingSession {
             openedModelNames += modelName
+            openedQualityFlags += Pair(ttaMode, doubleUpscale)
             return object : ImageProcessingSession {
                 override fun process(
                     input: ResolvedImageInput,

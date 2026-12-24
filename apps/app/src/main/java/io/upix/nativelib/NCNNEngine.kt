@@ -36,7 +36,9 @@ object NCNNEngine {
         outputScale: Double,
         outputWidth: Int,
         outputHeight: Int,
-        resizeFilter: String
+        resizeFilter: String,
+        ttaMode: Boolean,
+        doubleUpscale: Boolean
     ): ByteArray?
 
     fun processImage(
@@ -51,7 +53,9 @@ object NCNNEngine {
         outputScale: Double = 0.0,
         outputWidth: Int = 0,
         outputHeight: Int = 0,
-        resizeFilter: String = "lanczos"
+        resizeFilter: String = "lanczos",
+        ttaMode: Boolean = false,
+        doubleUpscale: Boolean = false
     ): ByteArray? = nativeProcessImage(
         enginePtr = enginePtr,
         inputImage = inputImage,
@@ -70,7 +74,9 @@ object NCNNEngine {
         outputScale = outputScale,
         outputWidth = outputWidth,
         outputHeight = outputHeight,
-        resizeFilter = resizeFilter
+        resizeFilter = resizeFilter,
+        ttaMode = ttaMode,
+        doubleUpscale = doubleUpscale
     )
     /**
      * PC 任务进度回调（PC→手机流式 TASK_PROGRESS）。[stage] 0=推理中（此时
