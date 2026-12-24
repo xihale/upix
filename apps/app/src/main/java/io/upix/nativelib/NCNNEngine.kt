@@ -18,6 +18,15 @@ object NCNNEngine {
      * format as [nativeCapabilities]; empty = nothing learned / no PC.
      */
     external fun nativePeerCapabilities(): String
+    /**
+     * Local on-device processing progress callback (native engine -> Kotlin).
+     * [stage]: 0 = tile inference ([percent] 0..100, [etaSeconds] >= 0, 0 = unknown),
+     * 1 = encoding output.
+     */
+    fun interface LocalProgressListener {
+        fun onProgress(stage: Int, percent: Int, etaSeconds: Int)
+    }
+
     external fun nativeProcessImage(
         enginePtr: Long,
         inputImage: ByteArray,
@@ -37,7 +46,8 @@ object NCNNEngine {
         outputWidth: Int,
         outputHeight: Int,
         resizeFilter: String,
-        metadataBytes: ByteArray?
+        metadataBytes: ByteArray?,
+        progressListener: LocalProgressListener? = null
     ): ByteArray?
 
     fun processImage(
@@ -53,7 +63,8 @@ object NCNNEngine {
         outputWidth: Int = 0,
         outputHeight: Int = 0,
         resizeFilter: String = "lanczos",
-        metadataBytes: ByteArray? = null
+        metadataBytes: ByteArray? = null,
+        progressListener: LocalProgressListener? = null
     ): ByteArray? = nativeProcessImage(
         enginePtr = enginePtr,
         inputImage = inputImage,
@@ -73,7 +84,8 @@ object NCNNEngine {
         outputWidth = outputWidth,
         outputHeight = outputHeight,
         resizeFilter = resizeFilter,
-        metadataBytes = metadataBytes
+        metadataBytes = metadataBytes,
+        progressListener = progressListener
     )
     /**
      * PC 任务进度回调（PC→手机流式 TASK_PROGRESS）。[stage] 0=推理中（此时

@@ -22,56 +22,56 @@ struct Case {
 // The full release catalog (see models/README.md).
 constexpr Case kCases[] = {
     // Real-ESRGAN v3 compacts — default recommendation in both apps.
-    {"Real-ESRGANv3-anime-x2", "动漫", true},
-    {"Real-ESRGANv3-anime-x3", "动漫", true},
-    {"Real-ESRGANv3-anime-x4", "动漫", true},
-    {"Real-ESRGANv3-general-x4", "照片", true},
+    {"Real-ESRGANv3-anime-x2", "anime", true},
+    {"Real-ESRGANv3-anime-x3", "anime", true},
+    {"Real-ESRGANv3-anime-x4", "anime", true},
+    {"Real-ESRGANv3-general-x4", "photo", true},
     // x4plus family.
-    {"Real-ESRGAN-x4plus", "照片", true},
-    {"Real-ESRGAN-x2plus", "照片", false},
-    {"Real-ESRGAN-x4plus-anime", "动漫", false},
+    {"Real-ESRGAN-x4plus", "photo", true},
+    {"Real-ESRGAN-x2plus", "photo", false},
+    {"Real-ESRGAN-x4plus-anime", "anime", false},
     // Real-CUGAN se + pro, all six variants per generation.
-    {"Real-CUGAN-conservative-x2", "动漫", false},
-    {"Real-CUGAN-conservative-x3", "动漫", false},
-    {"Real-CUGAN-denoise-x2", "动漫", false},
-    {"Real-CUGAN-denoise-x3", "动漫", false},
-    {"Real-CUGAN-no-denoise-x2", "动漫", false},
-    {"Real-CUGAN-no-denoise-x3", "动漫", false},
-    {"Real-CUGAN-pro-conservative-x2", "动漫", false},
-    {"Real-CUGAN-pro-conservative-x3", "动漫", false},
-    {"Real-CUGAN-pro-denoise-x2", "动漫", false},
-    {"Real-CUGAN-pro-denoise-x3", "动漫", false},
-    {"Real-CUGAN-pro-no-denoise-x2", "动漫", false},
-    {"Real-CUGAN-pro-no-denoise-x3", "动漫", false},
+    {"Real-CUGAN-conservative-x2", "anime", false},
+    {"Real-CUGAN-conservative-x3", "anime", false},
+    {"Real-CUGAN-denoise-x2", "anime", false},
+    {"Real-CUGAN-denoise-x3", "anime", false},
+    {"Real-CUGAN-no-denoise-x2", "anime", false},
+    {"Real-CUGAN-no-denoise-x3", "anime", false},
+    {"Real-CUGAN-pro-conservative-x2", "anime", false},
+    {"Real-CUGAN-pro-conservative-x3", "anime", false},
+    {"Real-CUGAN-pro-denoise-x2", "anime", false},
+    {"Real-CUGAN-pro-denoise-x3", "anime", false},
+    {"Real-CUGAN-pro-no-denoise-x2", "anime", false},
+    {"Real-CUGAN-pro-no-denoise-x3", "anime", false},
     // Community photo models.
-    {"NomosUni-Compact-x2", "照片", false},
-    {"Parimg-Compact-x2", "照片", false},
-    {"NomosUni-SPAN-x2", "照片", false},
-    {"LSDIR-Compact-v2-x4", "照片", false},
-    {"NomosUni-SPAN-x4", "照片", false},
-    {"Nomos2-OTF-x4", "照片", false},
-    {"Nomos8kSC-x4", "照片", false},
-    {"NomosWebPhoto-RealPLKSR-x4", "照片", false},
+    {"NomosUni-Compact-x2", "photo", false},
+    {"Parimg-Compact-x2", "photo", false},
+    {"NomosUni-SPAN-x2", "photo", false},
+    {"LSDIR-Compact-v2-x4", "photo", false},
+    {"NomosUni-SPAN-x4", "photo", false},
+    {"Nomos2-OTF-x4", "photo", false},
+    {"Nomos8kSC-x4", "photo", false},
+    {"NomosWebPhoto-RealPLKSR-x4", "photo", false},
     // 1x restoration nets.
-    {"DeJPG-RealPLKSR-x1", "照片,修复", false},
-    {"DeNoise-RealPLKSR-x1", "照片,修复", false},
-    {"DeH264-RealPLKSR-x1", "视频,修复", false},
-    {"Archivist-Medium-Compact-x1", "动漫,修复", true},
-    {"Archivist-Rough-Compact-x1", "动漫,修复", false},
-    {"NES-Composite-RGB-Compact-x1", "游戏,修复", false},
-    {"Genesis-Cleanup-Compact-x1", "游戏,修复", false},
+    {"DeJPG-RealPLKSR-x1", "photo,restore", false},
+    {"DeNoise-RealPLKSR-x1", "photo,restore", false},
+    {"DeH264-RealPLKSR-x1", "video,restore", false},
+    {"Archivist-Medium-Compact-x1", "anime,restore", true},
+    {"Archivist-Rough-Compact-x1", "anime,restore", false},
+    {"NES-Composite-RGB-Compact-x1", "game,restore", false},
+    {"Genesis-Cleanup-Compact-x1", "game,restore", false},
     // Community anime restoration.
-    {"HFA2k-x4", "动漫", false},
-    {"HFA2k-LUDVAE-SPAN-x2", "动漫", false},
-    {"ModernSpanimation-x2", "动漫", false},
+    {"HFA2k-x4", "anime", false},
+    {"HFA2k-LUDVAE-SPAN-x2", "anime", false},
+    {"ModernSpanimation-x2", "anime", false},
     // Community classics.
-    {"UltraSharp-x4", "综合", true},
-    {"Remacri-x4", "综合", true},
-    {"AnimeSharp-x4", "动漫", true},
-    {"AnimeJaNai-v2-Compact-x2", "动漫", false},
-    {"NMKD-Siax-x4", "综合", false},
-    {"BSRGAN-x4", "照片", false},
-    {"BSRGAN-x2", "照片", false},
+    {"UltraSharp-x4", "general", true},
+    {"Remacri-x4", "general", true},
+    {"AnimeSharp-x4", "anime", true},
+    {"AnimeJaNai-v2-Compact-x2", "anime", false},
+    {"NMKD-Siax-x4", "general", false},
+    {"BSRGAN-x4", "photo", false},
+    {"BSRGAN-x2", "photo", false},
 };
 
 int check(const Case& c) {
@@ -94,12 +94,12 @@ int main() {
     // Separator/case normalization must resolve every spelling (the Android
     // asset layout uses '_' before the scale, the CLI shell habit uses ' ').
     const auto spaced = upix::classify_model_scene("real cugan conservative x2");
-    if (spaced.scene != "动漫") {
+    if (spaced.scene != "anime") {
         std::cerr << "FAIL space normalization: \"" << spaced.scene << "\"\n";
         failures++;
     }
     const auto underscored = upix::classify_model_scene("Real-ESRGANv3-anime_x4");
-    if (underscored.scene != "动漫" || !underscored.recommended) {
+    if (underscored.scene != "anime" || !underscored.recommended) {
         std::cerr << "FAIL underscore normalization: \"" << underscored.scene << "\"\n";
         failures++;
     }

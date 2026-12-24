@@ -6,11 +6,13 @@ import io.upix.R
 import io.upix.data.model.ModelImportResult
 import io.upix.data.model.ModelInfo
 import io.upix.data.model.RemoteModel
+import io.upix.data.repository.AppSettingsRepository
 import io.upix.data.repository.LogRepository
 import io.upix.data.repository.ModelProvider
 import io.upix.data.repository.ModelReleaseException
 import io.upix.data.repository.ModelReleaseFailureReason
 import io.upix.data.repository.ModelReleaseRepository
+import io.upix.data.repository.ModelSource
 import io.upix.util.StringProvider
 import java.io.File
 import java.util.Locale
@@ -66,6 +68,7 @@ class ModelsViewModelErrorMappingTest {
                 val viewModel = ModelsViewModel(
                     modelRepository = NoOpModelProvider(),
                     modelReleaseRepository = fakeRepo,
+                    appSettingsRepository = AppSettingsRepository(RuntimeEnvironment.getApplication()),
                     logRepository = logRepository,
                     stringProvider = strings,
                     modelsDirectoryProvider = { File("/tmp/upix-test-models") }
@@ -151,6 +154,7 @@ class ModelsViewModelErrorMappingTest {
                     val viewModel = ModelsViewModel(
                         modelRepository = NoOpModelProvider(),
                         modelReleaseRepository = fakeRepo,
+                        appSettingsRepository = AppSettingsRepository(RuntimeEnvironment.getApplication()),
                         logRepository = logRepository,
                         stringProvider = strings,
                         modelsDirectoryProvider = { File("/tmp/upix-test-models") }
@@ -183,11 +187,12 @@ class ModelsViewModelErrorMappingTest {
         var nextFetchResult: Result<List<RemoteModel>> = Result.success(emptyList())
         var nextDownloadResult: Result<String> = Result.success("ok")
 
-        override suspend fun fetchRemoteModels(): Result<List<RemoteModel>> = nextFetchResult
+        override suspend fun fetchRemoteModels(primarySource: ModelSource): Result<List<RemoteModel>> = nextFetchResult
 
         override suspend fun downloadModel(
             model: RemoteModel,
             modelsDirectory: File,
+            primarySource: ModelSource,
             onProgress: (Long, Long) -> Unit
         ): Result<String> = nextDownloadResult
     }

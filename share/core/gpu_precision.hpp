@@ -2,13 +2,15 @@
 
 // Frozen Vulkan precision profiles. Online glslang is replaced by a precompiled
 // SPIR-V pack, so Option bits that change shader macros must match the dump
-// bit-for-bit. Two profiles cover the devices this app actually runs on:
+// bit-for-bit. Three profiles cover the devices this app actually runs on:
 //
-//   Integrated — phones / laptop iGPUs: fp16 packed+storage, fp32 math
-//                (Adreno/Mali residual blocks overflow fp16's 65504 range).
-//   Discrete   — PC dGPUs: fp16 packed+storage+arith.
+//   Integrated         — phones / laptop iGPUs: fp16 packed+storage, fp32 math
+//                        (Adreno/Mali residual blocks overflow fp16's 65504 range).
+//   Discrete           — PC dGPUs without cooperative matrix: fp16 packed+storage+arith.
+//   DiscreteTensorCore — capable PC dGPUs: Discrete + VK_KHR_cooperative_matrix
+//                        + subgroup ops (accelerates convolutions on Tensor Cores).
 //
-// use_shader_local_memory stays OFF in BOTH profiles: ncnn's local-memory
+// use_shader_local_memory stays OFF in ALL profiles: ncnn's local-memory
 // winograd/deconvolution pack4 shaders fail to compile under the frozen dump
 // when combined with fp16 arithmetic (16 layer shaders), which leaves holes in
 // the pack and crashes the runtime with "binding_count not match". Without
@@ -16,9 +18,8 @@
 // compile. fp16 arithmetic alone only drops convolution1d pack4 variants,
 // which no SR model uses.
 //
-// Cooperative matrix and subgroup ops stay off in both. int8 storage stays on
-// (u8 tile queue). Uniform-as-fp16/int8 stays off so a missing VkFeature does
-// not desync the pack key.
+// int8 storage stays on (u8 tile queue). Uniform-as-fp16/int8 stays off so a
+// missing VkFeature does not desync the pack key.
 
 #include <platform.h>
 #include <option.h>
@@ -34,6 +35,7 @@ namespace upix {
 enum class GpuPrecisionProfile {
     Integrated = 0,
     Discrete = 1,
+    DiscreteTensorCore = 2,
 };
 
 struct GpuFeatureCaps {
@@ -44,6 +46,8 @@ struct GpuFeatureCaps {
     bool fp16_arithmetic = false;
     bool int8_packed = false;
     bool int8_storage = false;
+    bool cooperative_matrix = false;
+    bool subgroup_ops = false;
 };
 
 inline uint32_t option_key(const ncnn::Option& opt) {
@@ -68,12 +72,16 @@ inline const char* profile_name(GpuPrecisionProfile profile) {
             return "integrated";
         case GpuPrecisionProfile::Discrete:
             return "discrete";
+        case GpuPrecisionProfile::DiscreteTensorCore:
+            return "discrete_tensor_core";
     }
     return "unknown";
 }
 
 inline void apply_profile(ncnn::Option& opt, GpuPrecisionProfile profile) {
-    const bool discrete = profile == GpuPrecisionProfile::Discrete;
+    const bool discrete = profile == GpuPrecisionProfile::Discrete ||
+                          profile == GpuPrecisionProfile::DiscreteTensorCore;
+    const bool tensor_core = profile == GpuPrecisionProfile::DiscreteTensorCore;
     opt.use_fp16_packed = true;
     opt.use_fp16_storage = true;
     opt.use_fp16_arithmetic = discrete;
@@ -83,8 +91,8 @@ inline void apply_profile(ncnn::Option& opt, GpuPrecisionProfile profile) {
     opt.use_int8_arithmetic = false;
     opt.use_int8_uniform = false;
     opt.use_shader_local_memory = false;
-    opt.use_cooperative_matrix = false;
-    opt.use_subgroup_ops = false;
+    opt.use_cooperative_matrix = tensor_core;
+    opt.use_subgroup_ops = tensor_core;
 }
 
 #if NCNN_VULKAN
@@ -102,6 +110,19 @@ inline GpuFeatureCaps gpu_feature_caps(const ncnn::GpuInfo& info) {
     caps.fp16_arithmetic = info.support_fp16_arithmetic();
     caps.int8_packed = info.support_int8_packed();
     caps.int8_storage = info.support_int8_storage();
+    // Frozen SPIR-V pack compiles cooperative matrix shaders with
+    // VK_KHR_cooperative_matrix; require both ncnn's feature flag (checked by
+    // net_->load_param()) and the KHR extension so NV-only drivers fall back
+    // cleanly instead of failing shader module creation.
+    caps.cooperative_matrix = info.support_cooperative_matrix() &&
+                              info.support_VK_KHR_cooperative_matrix() != 0;
+    const uint32_t required_subgroup_ops =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+        VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    const uint32_t sg_size = info.subgroup_size();
+    caps.subgroup_ops =
+        (info.support_subgroup_ops() & required_subgroup_ops) == required_subgroup_ops &&
+        sg_size >= 4 && sg_size <= 128;
     return caps;
 }
 #endif
@@ -110,16 +131,27 @@ inline bool profile_supported(const GpuFeatureCaps& caps, GpuPrecisionProfile pr
     if (!caps.fp16_packed || !caps.fp16_storage || !caps.int8_packed || !caps.int8_storage) {
         return false;
     }
-    if (profile == GpuPrecisionProfile::Discrete && !caps.fp16_arithmetic) {
+    if ((profile == GpuPrecisionProfile::Discrete ||
+         profile == GpuPrecisionProfile::DiscreteTensorCore) &&
+        !caps.fp16_arithmetic) {
+        return false;
+    }
+    if (profile == GpuPrecisionProfile::DiscreteTensorCore &&
+        (!caps.cooperative_matrix || !caps.subgroup_ops)) {
         return false;
     }
     return true;
 }
 
 inline std::optional<GpuPrecisionProfile> select_profile(const GpuFeatureCaps& caps,
-                                                         bool force_fp16_arith) {
-    const bool want_discrete =
-        force_fp16_arith || (caps.discrete && !caps.mobile_vendor);
+                                                         bool force_fp16_arith,
+                                                         bool disable_coopmat = false) {
+    const bool is_non_mobile_discrete = caps.discrete && !caps.mobile_vendor;
+    if (is_non_mobile_discrete && !disable_coopmat &&
+        profile_supported(caps, GpuPrecisionProfile::DiscreteTensorCore)) {
+        return GpuPrecisionProfile::DiscreteTensorCore;
+    }
+    const bool want_discrete = force_fp16_arith || is_non_mobile_discrete;
     if (want_discrete && profile_supported(caps, GpuPrecisionProfile::Discrete)) {
         return GpuPrecisionProfile::Discrete;
     }

@@ -9,11 +9,13 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import io.upix.AppContainer
 import io.upix.R
 import io.upix.data.model.RemoteModel
+import io.upix.data.repository.AppSettingsRepository
 import io.upix.data.repository.LogRepository
 import io.upix.data.repository.ModelProvider
 import io.upix.data.repository.ModelReleaseException
 import io.upix.data.repository.ModelReleaseFailureReason
 import io.upix.data.repository.ModelReleaseRepository
+import io.upix.data.repository.ModelSource
 import io.upix.util.StringProvider
 import java.io.File
 import java.net.SocketTimeoutException
@@ -48,6 +50,7 @@ data class ModelsUiState(
     val remoteModels: List<RemoteModel> = emptyList(),
     val isLoadingRemote: Boolean = false,
     val remoteError: String? = null,
+    val selectedSource: ModelSource = ModelSource.defaultForLocale(),
     /** 正在下载的模型名 → 进度状态；不在表中 = 未在下载。 */
     val downloads: Map<String, RemoteModelDownloadState> = emptyMap()
 )
@@ -59,22 +62,41 @@ data class ModelsUiState(
 class ModelsViewModel(
     private val modelRepository: ModelProvider,
     private val modelReleaseRepository: ModelReleaseRepository,
+    private val appSettingsRepository: AppSettingsRepository,
     private val logRepository: LogRepository,
     private val stringProvider: StringProvider,
     private val modelsDirectoryProvider: () -> File
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(ModelsUiState())
+    private val _uiState = MutableStateFlow(
+        ModelsUiState(selectedSource = appSettingsRepository.loadModelSource())
+    )
     val uiState: StateFlow<ModelsUiState> = _uiState.asStateFlow()
+
+    /** 当前进行中的 manifest 拉取 Job；切换镜像源时取消旧请求并立即重拉。 */
+    private var refreshJob: Job? = null
 
     /** 模型名 → 下载 Job，供 cancelDownload 取消；只在主线程访问（VM 方法 + Main 派发的协程体）。 */
     private val downloadJobs = mutableMapOf<String, Job>()
 
+    fun selectModelSource(source: ModelSource) {
+        appSettingsRepository.saveModelSource(source)
+        _uiState.update { it.copy(selectedSource = source, remoteError = null) }
+        refreshJob?.cancel()
+        refreshJob = null
+        refreshRemoteModels(force = true)
+    }
+
     fun refreshRemoteModels() {
-        if (_uiState.value.isLoadingRemote) return
+        refreshRemoteModels(force = false)
+    }
+
+    private fun refreshRemoteModels(force: Boolean) {
+        if (!force && _uiState.value.isLoadingRemote) return
+        val source = _uiState.value.selectedSource
         _uiState.update { it.copy(isLoadingRemote = true, remoteError = null) }
-        viewModelScope.launch {
-            modelReleaseRepository.fetchRemoteModels()
+        refreshJob = viewModelScope.launch {
+            modelReleaseRepository.fetchRemoteModels(source)
                 .onSuccess { models ->
                     _uiState.update {
                         it.copy(isLoadingRemote = false, remoteModels = models)
@@ -98,6 +120,7 @@ class ModelsViewModel(
 
     fun downloadRemoteModel(model: RemoteModel) {
         if (_uiState.value.downloads.containsKey(model.name)) return
+        val source = _uiState.value.selectedSource
         _uiState.update {
             it.copy(downloads = it.downloads + (model.name to RemoteModelDownloadState()))
         }
@@ -106,6 +129,7 @@ class ModelsViewModel(
                 val result = modelReleaseRepository.downloadModel(
                     model = model,
                     modelsDirectory = modelsDirectoryProvider(),
+                    primarySource = source,
                     onProgress = { downloaded, total ->
                         _uiState.update { state ->
                             state.copy(
@@ -241,6 +265,7 @@ class ModelsViewModel(
                 ModelsViewModel(
                     modelRepository = container.modelRepository,
                     modelReleaseRepository = container.modelReleaseRepository,
+                    appSettingsRepository = container.appSettingsRepository,
                     logRepository = container.logRepository,
                     stringProvider = container.stringProvider,
                     modelsDirectoryProvider = container.modelRepository::modelsDirectory

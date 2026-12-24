@@ -39,6 +39,8 @@ void add_daemon_command(CLI::App& app) {
 
     auto* daemon_stop = daemon->add_subcommand("stop", "Stop the daemon");
     daemon_stop->add_option("--socket", daemon_args.socket_path, "Unix socket path");
+    daemon_stop->add_flag("--json", daemon_args.json,
+                          "Emit one JSON document: {stopped}");
     daemon_stop->callback([] { daemon_args.subcommand = "stop";
                                g_exit_code = cmd_daemon(daemon_args); });
 

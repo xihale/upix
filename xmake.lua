@@ -360,7 +360,7 @@ end
 
 if not is_plat("android") then
     if not is_cross() then
-        add_requires("ncnn~glslang 20260526", {configs = {vulkan = true, online_spirv = true, skip_device_defines = true, x86_isa = ncnn_x86_isa, simpleomp = true}})
+        add_requires("ncnn~glslang 20260526", {configs = {vulkan = true, online_spirv = true, skip_device_defines = true, portable_coopmat_define = true, x86_isa = ncnn_x86_isa, simpleomp = true}})
     end
     add_requires("qr-code-generator-cpp")
     add_requires("cli11")

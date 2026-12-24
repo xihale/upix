@@ -188,6 +188,60 @@ void keepNavFocusInView(const upix::ui::flex::Rect& r, const ScrollCtx& sc) {
     }
 }
 
+bool isLosslessOnlyFormat(const upix::gui::Snapshot& snap) {
+    return !snap.overwrite_original &&
+           (snap.format == "png" || snap.format == "tiff" ||
+            snap.format == "tif" || snap.format == "bmp" ||
+            (snap.format == "webp" && snap.webp_lossless));
+}
+
+const char* gpuDeviceSubtitle(const upix::gui::Snapshot& snap) {
+    using upix::i18n::Key;
+    using upix::i18n::tr;
+    return tr(snap.gpu ? Key::SettingsGpuDeviceSub : Key::SettingsGpuDeviceDisabledSub);
+}
+
+std::string daemonSubtitle(const upix::gui::Snapshot& snap) {
+    using upix::i18n::Key;
+    using upix::i18n::tr;
+    std::string status = snap.daemon.label;
+    if (status.empty()) {
+        if (snap.daemon.loading) {
+            status = tr(snap.daemon.running ? Key::DaemonStopping : Key::DaemonStarting);
+        } else {
+            status = tr(snap.daemon.running ? Key::DaemonReady : Key::DaemonStopped);
+        }
+    }
+    if (snap.daemon.running && !snap.daemon.loading && snap.daemon.pid > 0) {
+        status += std::format(" · PID {}", snap.daemon.pid);
+    }
+    return std::format("{} — {}", status, tr(Key::SettingsDaemonSub));
+}
+
+const char* idleSubtitle(const upix::gui::Snapshot& snap) {
+    using upix::i18n::Key;
+    using upix::i18n::tr;
+    return tr(snap.daemon.running ? Key::SettingsIdleTimeSub : Key::SettingsIdleTimeDisabledSub);
+}
+
+const char* defaultFmtSubtitle(const upix::gui::Snapshot& snap) {
+    using upix::i18n::Key;
+    using upix::i18n::tr;
+    return tr(snap.overwrite_original ? Key::InspectorFmtLockedTip : Key::SettingsDefaultFmtSub);
+}
+
+const char* defaultQualitySubtitle(const upix::gui::Snapshot& snap) {
+    using upix::i18n::Key;
+    using upix::i18n::tr;
+    if (!snap.overwrite_original && snap.format == "png") {
+        return tr(Key::SettingsDefaultQualityPngSub);
+    }
+    if (isLosslessOnlyFormat(snap)) {
+        return tr(Key::SettingsDefaultQualityLosslessSub);
+    }
+    return tr(Key::SettingsDefaultQualitySub);
+}
+
 // ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
@@ -199,6 +253,7 @@ struct EngineSection {
     ControlRowSlots tta;
     ControlRowSlots daemon;
     ControlRowSlots idle;
+    std::string daemonSub;
 };
 
 EngineSection buildEngineSection(upix::ui::flex::Container& page, const UiViewState& ui,
@@ -211,22 +266,26 @@ EngineSection buildEngineSection(upix::ui::flex::Container& page, const UiViewSt
     ImFont* subFont = subFontFor(ui, sansMed);
     const float ctrlW = dp(kCtrlW);
     const float selectH = dp(kSelectH);
+    out.daemonSub = daemonSubtitle(snap);
 
     out.gpu = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsComputeDevice),
-                            nullptr, flex::Fixed(ctrlW),
+                            tr(Key::SettingsComputeDeviceSub), flex::Fixed(ctrlW),
                             flex::Fixed(dp(ctl::geom::SEG_H_COMPACT)));
     out.gpu_device = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsGpuDevice),
-                                   nullptr, flex::Fixed(ctrlW), flex::Fixed(selectH),
+                                   gpuDeviceSubtitle(snap), flex::Fixed(ctrlW), flex::Fixed(selectH),
                                    true, snap.gpu);
-    out.tile = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsTileSize), nullptr,
+    out.tile = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsTileSize),
+                             tr(Key::SettingsTileSizeSub),
                              flex::Fixed(ctrlW), flex::Fixed(selectH));
-    out.tta = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsTtaMode), nullptr,
+    out.tta = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsTtaMode),
+                            tr(Key::SettingsTtaModeSub),
                             flex::Fixed(dp(ctl::geom::TOGGLE_W)),
                             flex::Fixed(dp(ctl::geom::TOGGLE_H)));
     out.daemon = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsDaemonTitle),
-                               nullptr, flex::Fixed(dp(ctl::geom::TOGGLE_W)),
-                               flex::Fixed(dp(ctl::geom::TOGGLE_H)));
-    out.idle = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsIdleTime), nullptr,
+                               out.daemonSub.c_str(), flex::Fixed(dp(ctl::geom::TOGGLE_W)),
+                               flex::Fixed(dp(ctl::geom::TOGGLE_H)), true, !snap.daemon.loading);
+    out.idle = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsIdleTime),
+                             idleSubtitle(snap),
                              flex::Fixed(ctrlW), flex::Fixed(selectH), true, snap.daemon.running);
     return out;
 }
@@ -246,7 +305,8 @@ void drawEngineSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const E
 
     static constexpr const char* kDevLabels[2] = {"GPU", "CPU"};
     drawRowHover(dl, fx, s.gpu.row, "row-gpu", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.gpu.text, tr(Key::SettingsComputeDevice), nullptr);
+    drawTitleSub(dl, sansMed, subFont, fx, s.gpu.text, tr(Key::SettingsComputeDevice),
+                 tr(Key::SettingsComputeDeviceSub));
     int devIdx = snap.gpu ? 0 : 1;
     if (ctl::segmented(dl, ImGui::GetID("seg-gpu"), fx.p0(s.gpu.control), fx.size(s.gpu.control),
                        kDevLabels, 2, devIdx, ctlFont, labelFs, false, true)) {
@@ -279,7 +339,7 @@ void drawEngineSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const E
     }
     drawRowHover(dl, fx, s.gpu_device.row, "row-gpu-device", sc, s.gpu_device.enabled);
     drawTitleSub(dl, sansMed, subFont, fx, s.gpu_device.text, tr(Key::SettingsGpuDevice),
-                 nullptr, s.gpu_device.enabled);
+                 gpuDeviceSubtitle(snap), s.gpu_device.enabled);
     if (ctl::selectField(dl, ImGui::GetID("sel-gpu-device"), fx.p0(s.gpu_device.control),
                          fx.size(s.gpu_device.control), gpuLabelPtrs.data(),
                          static_cast<int>(gpuLabelPtrs.size()), gpuIdx, ctlFont,
@@ -290,7 +350,8 @@ void drawEngineSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const E
     const char* kTileLabels[4] = {tr(Key::CommonAuto), "512", "256", "128"};
     static constexpr int kTileVals[4] = {0, 512, 256, 128};
     drawRowHover(dl, fx, s.tile.row, "row-tile", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.tile.text, tr(Key::SettingsTileSize), nullptr);
+    drawTitleSub(dl, sansMed, subFont, fx, s.tile.text, tr(Key::SettingsTileSize),
+                 tr(Key::SettingsTileSizeSub));
     int tileIdx = findOptionIndex(kTileVals, snap.tile_size);
     if (ctl::selectField(dl, ImGui::GetID("sel-tile"), fx.p0(s.tile.control), fx.size(s.tile.control),
                          kTileLabels, 4, tileIdx, ctlFont, true)) {
@@ -298,15 +359,17 @@ void drawEngineSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const E
     }
 
     drawRowHover(dl, fx, s.tta.row, "row-tta", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.tta.text, tr(Key::SettingsTtaMode), nullptr);
+    drawTitleSub(dl, sansMed, subFont, fx, s.tta.text, tr(Key::SettingsTtaMode),
+                 tr(Key::SettingsTtaModeSub));
     bool ttaOn = snap.tta_mode;
     if (ctl::toggleSwitch(dl, ImGui::GetID("sw-tta"), fx.p0(s.tta.control), ttaOn, true)) {
         app.setTtaMode(ttaOn);
     }
     keepNavFocusInView(fx.rect(s.tta.control), sc);
 
-    drawRowHover(dl, fx, s.daemon.row, "row-daemon", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.daemon.text, tr(Key::SettingsDaemonTitle), nullptr);
+    drawRowHover(dl, fx, s.daemon.row, "row-daemon", sc, s.daemon.enabled);
+    drawTitleSub(dl, sansMed, subFont, fx, s.daemon.text, tr(Key::SettingsDaemonTitle),
+                 s.daemonSub.c_str(), true);
     bool daemonOn = snap.daemon.running || snap.daemon.loading;
     if (ctl::toggleSwitch(dl, ImGui::GetID("sw-daemon"), fx.p0(s.daemon.control), daemonOn,
                           !snap.daemon.loading)) {
@@ -322,8 +385,8 @@ void drawEngineSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const E
     };
     static constexpr int kIdleVals[4] = {300, 900, 1800, 0};
     drawRowHover(dl, fx, s.idle.row, "row-idle", sc, s.idle.enabled);
-    drawTitleSub(dl, sansMed, subFont, fx, s.idle.text, tr(Key::SettingsIdleTime), nullptr,
-                 s.idle.enabled);
+    drawTitleSub(dl, sansMed, subFont, fx, s.idle.text, tr(Key::SettingsIdleTime),
+                 idleSubtitle(snap), s.idle.enabled);
     int idleIdx = findOptionIndex(kIdleVals, snap.daemon.idle_secs);
     if (ctl::selectField(dl, ImGui::GetID("sel-idle"), fx.p0(s.idle.control), fx.size(s.idle.control),
                          kIdleLabels, 4, idleIdx, ctlFont, s.idle.enabled)) {
@@ -357,38 +420,40 @@ EncodingSection buildEncodingSection(upix::ui::flex::Container& page, const UiVi
     ImFont* subFont = subFontFor(ui, sansMed);
 
     const bool isPng = (snap.format == "png");
-    const bool isJpeg = (snap.format == "jpg" || snap.format == "jpeg");
     const bool isWebp = (snap.format == "webp");
-    const bool isAvif = (snap.format == "avif");
-    const bool isLosslessOnly = (isPng || snap.format == "tiff" ||
-                                 snap.format == "tif" || snap.format == "bmp" ||
-                                 (isWebp && snap.webp_lossless));
-    const bool showChroma = (isJpeg || isAvif);
-    const bool showSpeed = isAvif;
+    const bool isLosslessOnly = isLosslessOnlyFormat(snap);
+    const bool showChroma = !snap.overwrite_original &&
+                            (snap.format == "jpg" || snap.format == "jpeg" || snap.format == "avif");
+    const bool showSpeed = !snap.overwrite_original && (snap.format == "avif");
     const float ctrlW = dp(kCtrlW);
     const float selectH = dp(kSelectH);
     const float segH = dp(ctl::geom::SEG_H_COMPACT);
     const float toggleW = dp(ctl::geom::TOGGLE_W);
     const float toggleH = dp(ctl::geom::TOGGLE_H);
 
-    out.fmt = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsDefaultFmt), nullptr,
-                            flex::Fixed(ctrlW), flex::Fixed(selectH));
+    out.fmt = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsDefaultFmt),
+                            defaultFmtSubtitle(snap),
+                            flex::Fixed(ctrlW), flex::Fixed(selectH), true, !snap.overwrite_original);
     out.webp_lossless = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsWebpLossless),
                                       nullptr, flex::Fixed(toggleW), flex::Fixed(toggleH), isWebp);
     out.quality = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsDefaultQuality),
-                                nullptr, flex::Fixed(ctrlW), flex::Fixed(selectH), true, !isLosslessOnly);
+                                defaultQualitySubtitle(snap), flex::Fixed(ctrlW), flex::Fixed(selectH),
+                                true, !isLosslessOnly);
     out.png_level = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsPngCompression),
                                   nullptr, flex::Fixed(ctrlW), flex::Fixed(selectH), isPng);
     out.webp_method = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsWebpEffort),
                                     nullptr, flex::Fixed(ctrlW), flex::Fixed(selectH), isWebp);
-    out.chroma = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsChroma), nullptr,
+    out.chroma = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsChroma),
+                               tr(Key::SettingsChromaSub),
                                flex::Fixed(ctrlW), flex::Fixed(segH), showChroma);
-    out.speed = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsEncodeSpeed), nullptr,
+    out.speed = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsEncodeSpeed),
+                              tr(Key::SettingsEncodeSpeedSub),
                               flex::Fixed(ctrlW), flex::Fixed(segH), showSpeed);
-    out.rec = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsRecursive), nullptr,
+    out.rec = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsRecursive),
+                            tr(Key::SettingsRecursiveSub),
                             flex::Fixed(toggleW), flex::Fixed(toggleH));
     out.force = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsForce),
-                              nullptr, flex::Fixed(toggleW),
+                              tr(Key::SettingsForceSub), flex::Fixed(toggleW),
                               flex::Fixed(toggleH));
     return out;
 }
@@ -409,15 +474,26 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
 
     const char* kFmtLabels[7] = {tr(Key::CommonFollow), "PNG", "JPEG", "WebP", "AVIF", "TIFF", "BMP"};
     static constexpr const char* kFmtVals[7] = {"", "png", "jpg", "webp", "avif", "tiff", "bmp"};
-    drawRowHover(dl, fx, s.fmt.row, "row-fmt", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.fmt.text, tr(Key::SettingsDefaultFmt), nullptr);
+    drawRowHover(dl, fx, s.fmt.row, "row-fmt", sc, s.fmt.enabled);
+    drawTitleSub(dl, sansMed, subFont, fx, s.fmt.text, tr(Key::SettingsDefaultFmt),
+                 defaultFmtSubtitle(snap), s.fmt.enabled);
     int fmtIdx = 0;
-    const std::string_view curFmt = (snap.format == "tif") ? std::string_view("tiff") : std::string_view(snap.format);
-    for (int i = 0; i < 7; ++i) {
-        if (curFmt == kFmtVals[i]) fmtIdx = i;
+    if (!snap.overwrite_original) {
+        const std::string_view curFmt = (snap.format == "tif") ? std::string_view("tiff") : std::string_view(snap.format);
+        for (int i = 0; i < 7; ++i) {
+            if (curFmt == kFmtVals[i]) fmtIdx = i;
+        }
     }
-    if (ctl::selectField(dl, ImGui::GetID("sel-fmt"), fx.p0(s.fmt.control), fx.size(s.fmt.control),
-                         kFmtLabels, 7, fmtIdx, ctlFont, true)) {
+    const bool fmtChanged = ctl::selectField(dl, ImGui::GetID("sel-fmt"), fx.p0(s.fmt.control),
+                                             fx.size(s.fmt.control), kFmtLabels, 7, fmtIdx, ctlFont,
+                                             s.fmt.enabled);
+    if (snap.overwrite_original) {
+        const flex::Rect fr = fx.rect(s.fmt.control);
+        ctl::tooltip(dl, ImGui::GetID("settings_fmt_locked_tip"), fr.p0(), fr.p1(),
+                     tr(Key::InspectorFmtLockedTip), ctlFont,
+                     sc.interactive && ctl::mouseIn(fr.p0(), fr.p1()), false);
+    }
+    if (fmtChanged && !snap.overwrite_original) {
         app.setFormat(kFmtVals[fmtIdx]);
     }
 
@@ -434,7 +510,7 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
     if (fx.isVisible(s.quality.row)) {
         drawRowHover(dl, fx, s.quality.row, "row-quality", sc, s.quality.enabled);
         drawTitleSub(dl, sansMed, subFont, fx, s.quality.text, tr(Key::SettingsDefaultQuality),
-                     nullptr, s.quality.enabled);
+                     defaultQualitySubtitle(snap), s.quality.enabled);
         const flex::Rect cr = fx.rect(s.quality.control);
         const float kInputW = dp(56.0f);
         const float kGap = dp(8.0f);
@@ -487,7 +563,8 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
 
     if (fx.isVisible(s.chroma.row)) {
         drawRowHover(dl, fx, s.chroma.row, "row-chroma", sc);
-        drawTitleSub(dl, sansMed, subFont, fx, s.chroma.text, tr(Key::SettingsChroma), nullptr);
+        drawTitleSub(dl, sansMed, subFont, fx, s.chroma.text, tr(Key::SettingsChroma),
+                     tr(Key::SettingsChromaSub));
         if (snap.format == "jpg" || snap.format == "jpeg") {
             static constexpr const char* kJpegChromaLabels[3] = {"4:2:0", "4:2:2", "4:4:4"};
             static constexpr int kJpegChromaVals[3] = {420, 422, 444};
@@ -517,7 +594,8 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
         };
         static constexpr int kSpeedVals[3] = {4, 6, 8};
         drawRowHover(dl, fx, s.speed.row, "row-speed", sc);
-        drawTitleSub(dl, sansMed, subFont, fx, s.speed.text, tr(Key::SettingsEncodeSpeed), nullptr);
+        drawTitleSub(dl, sansMed, subFont, fx, s.speed.text, tr(Key::SettingsEncodeSpeed),
+                     tr(Key::SettingsEncodeSpeedSub));
         int sIdx = findOptionIndex(kSpeedVals, snap.avif_speed, 1);
         if (ctl::segmented(dl, ImGui::GetID("seg-speed"), fx.p0(s.speed.control),
                            fx.size(s.speed.control), kSpeedLabels, 3, sIdx, ctlFont,
@@ -527,7 +605,8 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
     }
 
     drawRowHover(dl, fx, s.rec.row, "row-rec", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.rec.text, tr(Key::SettingsRecursive), nullptr);
+    drawTitleSub(dl, sansMed, subFont, fx, s.rec.text, tr(Key::SettingsRecursive),
+                 tr(Key::SettingsRecursiveSub));
     bool rec = snap.recursive;
     if (ctl::toggleSwitch(dl, ImGui::GetID("sw-rec"), fx.p0(s.rec.control), rec)) {
         app.setRecursive(rec);
@@ -535,7 +614,8 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
     keepNavFocusInView(fx.rect(s.rec.control), sc);
 
     drawRowHover(dl, fx, s.force.row, "row-force", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.force.text, tr(Key::SettingsForce), nullptr);
+    drawTitleSub(dl, sansMed, subFont, fx, s.force.text, tr(Key::SettingsForce),
+                 tr(Key::SettingsForceSub));
     bool skipUpscaled = !snap.force;
     if (ctl::toggleSwitch(dl, ImGui::GetID("sw-force"), fx.p0(s.force.control), skipUpscaled)) {
         app.setForce(!skipUpscaled);
@@ -563,11 +643,14 @@ AppearanceSection buildAppearanceSection(upix::ui::flex::Container& page, const 
     ImFont* subFont = subFontFor(ui, sansMed);
     const float ctrlW = dp(kCtrlW);
 
-    out.language = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsLanguage), nullptr,
+    out.language = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsLanguage),
+                                 tr(Key::SettingsLanguageSub),
                                  flex::Fixed(ctrlW), flex::Fixed(dp(kSelectH)));
-    out.theme = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsTheme), nullptr,
+    out.theme = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsTheme),
+                              tr(Key::SettingsThemeSub),
                               flex::Fixed(ctrlW), flex::Fixed(dp(ctl::geom::SEG_H_COMPACT)));
-    out.motion = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsReduceMotion), nullptr,
+    out.motion = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsReduceMotion),
+                               tr(Key::SettingsReduceMotionSub),
                                flex::Fixed(dp(ctl::geom::TOGGLE_W)), flex::Fixed(dp(ctl::geom::TOGGLE_H)));
     return out;
 }
@@ -591,7 +674,8 @@ void drawAppearanceSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, con
     };
     static constexpr const char* kLangVals[3] = {"auto", "zh-CN", "en"};
     drawRowHover(dl, fx, s.language.row, "row-lang", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.language.text, tr(Key::SettingsLanguage), nullptr);
+    drawTitleSub(dl, sansMed, subFont, fx, s.language.text, tr(Key::SettingsLanguage),
+                 tr(Key::SettingsLanguageSub));
     const auto pref = upix::i18n::parse_lang_pref(snap.language);
     int langIdx = (pref == upix::i18n::LangPref::ZhCn) ? 1
                 : ((pref == upix::i18n::LangPref::En) ? 2 : 0);
@@ -602,7 +686,8 @@ void drawAppearanceSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, con
 
     const char* kThemeLabels[2] = {tr(Key::SettingsThemeDark), tr(Key::SettingsThemeLight)};
     drawRowHover(dl, fx, s.theme.row, "row-theme", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.theme.text, tr(Key::SettingsTheme), nullptr);
+    drawTitleSub(dl, sansMed, subFont, fx, s.theme.text, tr(Key::SettingsTheme),
+                 tr(Key::SettingsThemeSub));
     int themeIdx = snap.dark_mode ? 0 : 1;
     if (ctl::segmented(dl, ImGui::GetID("seg-theme"), fx.p0(s.theme.control), fx.size(s.theme.control),
                        kThemeLabels, 2, themeIdx, ctlFont, dp(geist::type::LABEL), false, true)) {
@@ -612,7 +697,8 @@ void drawAppearanceSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, con
     keepNavFocusInView(fx.rect(s.theme.control), sc);
 
     drawRowHover(dl, fx, s.motion.row, "row-motion", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.motion.text, tr(Key::SettingsReduceMotion), nullptr);
+    drawTitleSub(dl, sansMed, subFont, fx, s.motion.text, tr(Key::SettingsReduceMotion),
+                 tr(Key::SettingsReduceMotionSub));
     bool rm = snap.reduce_motion;
     if (ctl::toggleSwitch(dl, ImGui::GetID("sw-rm"), fx.p0(s.motion.control), rm)) {
         app.setReduceMotion(rm);
@@ -671,7 +757,8 @@ AboutSection buildAboutSection(upix::ui::flex::Container& page, const UiViewStat
         .width = flex::Grow(1.0f),
         .height = flex::Auto(),
     });
-    out.dirText = addTitleSubCol(dirTop, sansMed, subFont, tr(Key::SettingsModelsDir), nullptr);
+    out.dirText = addTitleSubCol(dirTop, sansMed, subFont, tr(Key::SettingsModelsDir),
+                                 tr(Key::SettingsModelsDirSub));
     out.dirBtn = dirTop.slot(flex::Fixed(dirBtnW), flex::Fixed(dirBtnH), flex::AlignSelf::Center);
     out.dirWell = out.dirRow.row({
         .padding = flex::Edges::xy(dp(10.0f), 0.0f),
@@ -719,7 +806,8 @@ void drawAboutSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const Ab
     drawSectionTitle(dl, sansMed, fx, s.sec.header, tr(Key::SettingsSecAbout));
 
     drawRowHover(dl, fx, s.dirRow, "row-dir", sc);
-    drawTitleSub(dl, sansMed, subFont, fx, s.dirText, tr(Key::SettingsModelsDir), nullptr);
+    drawTitleSub(dl, sansMed, subFont, fx, s.dirText, tr(Key::SettingsModelsDir),
+                 tr(Key::SettingsModelsDirSub));
     if (ctl::secondaryButton(dl, ImGui::GetID("btn-open-mdir"), tr(Key::CommonOpenDir), subFont,
                              fx.p0(s.dirBtn), fx.p1(s.dirBtn))) {
         std::error_code ec;

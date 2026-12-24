@@ -1,5 +1,6 @@
 #include "app/image_scale.hpp"
 #include "app/internal.hpp"
+#include "app/texture_upload_helpers.hpp"
 #include "utils/image.hpp"
 
 #include <algorithm>
@@ -27,43 +28,62 @@ struct PendingTexDestroy {
     uint64_t retireFrame = 0;
 };
 
+struct PendingBufferDestroy {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint64_t retireFrame = 0;
+};
+
 std::vector<PendingTexDestroy> g_DestroyQueue;
+std::vector<PendingBufferDestroy> g_BufferDestroyQueue;
 
-bool ensureStagingBuffer(VkContext& ctx, VkDeviceSize uploadSize) {
-    if (uploadSize <= ctx.stagingCapacity && ctx.stagingBuffer != VK_NULL_HANDLE && ctx.stagingMapped) {
-        return true;
-    }
-    if (ctx.stagingMapped && ctx.stagingMemory) {
-        vkUnmapMemory(ctx.device, ctx.stagingMemory);
-        ctx.stagingMapped = nullptr;
-    }
-    if (ctx.stagingBuffer) {
-        vkDestroyBuffer(ctx.device, ctx.stagingBuffer, ctx.allocator);
-        ctx.stagingBuffer = VK_NULL_HANDLE;
-    }
-    if (ctx.stagingMemory) {
-        vkFreeMemory(ctx.device, ctx.stagingMemory, ctx.allocator);
-        ctx.stagingMemory = VK_NULL_HANDLE;
-    }
-    ctx.stagingCapacity = 0;
+uint64_t retireLagFrames(const VkContext& ctx) {
+    return ctx.offscreenMode
+        ? 2ULL
+        : static_cast<uint64_t>(std::max<uint32_t>(2u, ctx.mainWindowData.ImageCount)) + 1ULL;
+}
 
-    const VkDeviceSize allocCap = std::max<VkDeviceSize>(uploadSize, 256u * 1024u);
+void queueDestroyStagingBuffer(VkContext& ctx, StagingSlot& slot) {
+    if (slot.mapped && slot.memory) {
+        vkUnmapMemory(ctx.device, slot.memory);
+        slot.mapped = nullptr;
+    }
+    if (slot.buffer != VK_NULL_HANDLE || slot.memory != VK_NULL_HANDLE) {
+        g_BufferDestroyQueue.push_back(PendingBufferDestroy{
+            slot.buffer,
+            slot.memory,
+            ctx.frameCounter + retireLagFrames(ctx),
+        });
+        slot.buffer = VK_NULL_HANDLE;
+        slot.memory = VK_NULL_HANDLE;
+    }
+    slot.capacity = 0;
+    slot.used = 0;
+}
+
+bool createStagingBuffer(VkContext& ctx, VkDeviceSize capacity,
+                         VkBuffer& outBuffer, VkDeviceMemory& outMemory, void*& outMapped) {
+    outBuffer = VK_NULL_HANDLE;
+    outMemory = VK_NULL_HANDLE;
+    outMapped = nullptr;
+
     VkBufferCreateInfo bufInfo = {};
     bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufInfo.size = allocCap;
+    bufInfo.size = capacity;
     bufInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateBuffer(ctx.device, &bufInfo, ctx.allocator, &ctx.stagingBuffer) != VK_SUCCESS) {
+    if (vkCreateBuffer(ctx.device, &bufInfo, ctx.allocator, &outBuffer) != VK_SUCCESS) {
         return false;
     }
 
     VkMemoryRequirements bufReq;
-    vkGetBufferMemoryRequirements(ctx.device, ctx.stagingBuffer, &bufReq);
-    uint32_t bufMemIdx = findMemoryType(bufReq.memoryTypeBits,
-                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    vkGetBufferMemoryRequirements(ctx.device, outBuffer, &bufReq);
+    uint32_t bufMemIdx = findMemoryType(
+        bufReq.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (bufMemIdx == UINT32_MAX) {
-        vkDestroyBuffer(ctx.device, ctx.stagingBuffer, ctx.allocator);
-        ctx.stagingBuffer = VK_NULL_HANDLE;
+        vkDestroyBuffer(ctx.device, outBuffer, ctx.allocator);
+        outBuffer = VK_NULL_HANDLE;
         return false;
     }
 
@@ -71,27 +91,77 @@ bool ensureStagingBuffer(VkContext& ctx, VkDeviceSize uploadSize) {
     allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     allocInfo.allocationSize = bufReq.size;
     allocInfo.memoryTypeIndex = bufMemIdx;
-    if (vkAllocateMemory(ctx.device, &allocInfo, ctx.allocator, &ctx.stagingMemory) != VK_SUCCESS) {
-        vkDestroyBuffer(ctx.device, ctx.stagingBuffer, ctx.allocator);
-        ctx.stagingBuffer = VK_NULL_HANDLE;
+    if (vkAllocateMemory(ctx.device, &allocInfo, ctx.allocator, &outMemory) != VK_SUCCESS) {
+        vkDestroyBuffer(ctx.device, outBuffer, ctx.allocator);
+        outBuffer = VK_NULL_HANDLE;
         return false;
     }
-    if (vkBindBufferMemory(ctx.device, ctx.stagingBuffer, ctx.stagingMemory, 0) != VK_SUCCESS) {
-        vkDestroyBuffer(ctx.device, ctx.stagingBuffer, ctx.allocator);
-        vkFreeMemory(ctx.device, ctx.stagingMemory, ctx.allocator);
-        ctx.stagingBuffer = VK_NULL_HANDLE;
-        ctx.stagingMemory = VK_NULL_HANDLE;
+    if (vkBindBufferMemory(ctx.device, outBuffer, outMemory, 0) != VK_SUCCESS) {
+        vkDestroyBuffer(ctx.device, outBuffer, ctx.allocator);
+        vkFreeMemory(ctx.device, outMemory, ctx.allocator);
+        outBuffer = VK_NULL_HANDLE;
+        outMemory = VK_NULL_HANDLE;
         return false;
     }
-    if (vkMapMemory(ctx.device, ctx.stagingMemory, 0, allocCap, 0, &ctx.stagingMapped) != VK_SUCCESS || !ctx.stagingMapped) {
-        vkDestroyBuffer(ctx.device, ctx.stagingBuffer, ctx.allocator);
-        vkFreeMemory(ctx.device, ctx.stagingMemory, ctx.allocator);
-        ctx.stagingBuffer = VK_NULL_HANDLE;
-        ctx.stagingMemory = VK_NULL_HANDLE;
-        ctx.stagingMapped = nullptr;
+    if (vkMapMemory(ctx.device, outMemory, 0, capacity, 0, &outMapped) != VK_SUCCESS || !outMapped) {
+        vkDestroyBuffer(ctx.device, outBuffer, ctx.allocator);
+        vkFreeMemory(ctx.device, outMemory, ctx.allocator);
+        outBuffer = VK_NULL_HANDLE;
+        outMemory = VK_NULL_HANDLE;
+        outMapped = nullptr;
         return false;
     }
-    ctx.stagingCapacity = allocCap;
+    return true;
+}
+
+bool stagingBufferHasPendingUploads(const VkContext& ctx, VkBuffer buffer) {
+    if (buffer == VK_NULL_HANDLE) return false;
+    for (const auto& u : ctx.pendingUploads) {
+        if (u.srcBuffer == buffer) return true;
+    }
+    return false;
+}
+
+bool allocateStagingSlice(VkContext& ctx, VkDeviceSize uploadSize,
+                          VkBuffer& outBuffer, VkDeviceSize& outOffset, void*& outMapped) {
+    const size_t desiredSlots =
+        static_cast<size_t>(std::max<uint32_t>(2u, ctx.mainWindowData.ImageCount)) + 1u;
+    if (ctx.stagingRing.size() < desiredSlots) {
+        ctx.stagingRing.resize(desiredSlots);
+    }
+
+    StagingSlot& slot = ctx.stagingRing[static_cast<size_t>(ctx.frameCounter % ctx.stagingRing.size())];
+    if (slot.lastUsedFrame != ctx.frameCounter && !stagingBufferHasPendingUploads(ctx, slot.buffer)) {
+        slot.used = 0;
+    }
+
+    VkDeviceSize alignedOffset =
+        alignStagingOffset(slot.used, ctx.optimalBufferCopyOffsetAlignment);
+    if (slot.buffer == VK_NULL_HANDLE || !slot.mapped || alignedOffset + uploadSize > slot.capacity) {
+        const VkDeviceSize needed = std::max<VkDeviceSize>(uploadSize, alignedOffset + uploadSize);
+        const VkDeviceSize grown = std::max<VkDeviceSize>(slot.capacity * 2u, 256u * 1024u);
+        const VkDeviceSize allocCap = std::max<VkDeviceSize>(needed, grown);
+
+        VkBuffer newBuf = VK_NULL_HANDLE;
+        VkDeviceMemory newMem = VK_NULL_HANDLE;
+        void* newMapped = nullptr;
+        if (!createStagingBuffer(ctx, allocCap, newBuf, newMem, newMapped)) {
+            return false;
+        }
+        queueDestroyStagingBuffer(ctx, slot);
+        slot.buffer = newBuf;
+        slot.memory = newMem;
+        slot.capacity = allocCap;
+        slot.used = 0;
+        slot.mapped = newMapped;
+        alignedOffset = 0;
+    }
+
+    outBuffer = slot.buffer;
+    outOffset = alignedOffset;
+    outMapped = static_cast<uint8_t*>(slot.mapped) + alignedOffset;
+    slot.used = alignedOffset + uploadSize;
+    slot.lastUsedFrame = ctx.frameCounter;
     return true;
 }
 
@@ -170,49 +240,14 @@ bool UploadVulkanTextureFromRgba(std::vector<uint8_t> rgba, int w, int h,
         }
     }
 
-    if (!ensureStagingBuffer(ctx, uploadSize)) {
+    VkBuffer stagingBuf = VK_NULL_HANDLE;
+    VkDeviceSize stagingOffset = 0;
+    void* stagingDst = nullptr;
+    if (!allocateStagingSlice(ctx, uploadSize, stagingBuf, stagingOffset, stagingDst)) {
         destroyVulkanTextureImmediate(tex);
         return false;
     }
-    std::memcpy(ctx.stagingMapped, rgba.data(), uploadSize);
-
-    vkResetFences(ctx.device, 1, &ctx.uploadFence);
-    vkResetCommandPool(ctx.device, ctx.uploadPool, 0);
-    VkCommandBufferBeginInfo beginInfo = {};
-    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(ctx.uploadCmd, &beginInfo);
-
-    VkImageMemoryBarrier barrier = {};
-    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    barrier.srcAccessMask = 0;
-    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.image = tex.image;
-    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdPipelineBarrier(ctx.uploadCmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-
-    VkBufferImageCopy region = {};
-    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
-    vkCmdCopyBufferToImage(ctx.uploadCmd, ctx.stagingBuffer, tex.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-
-    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(ctx.uploadCmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-
-    vkEndCommandBuffer(ctx.uploadCmd);
-    VkSubmitInfo submit = {};
-    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &ctx.uploadCmd;
-    vkQueueSubmit(ctx.queue, 1, &submit, ctx.uploadFence);
-    vkWaitForFences(ctx.device, 1, &ctx.uploadFence, VK_TRUE, UINT64_MAX);
+    std::memcpy(stagingDst, rgba.data(), static_cast<size_t>(uploadSize));
 
     tex.desc = ImGui_ImplVulkan_AddTexture(tex.sampler, tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (withNearest) {
@@ -221,6 +256,13 @@ bool UploadVulkanTextureFromRgba(std::vector<uint8_t> rgba, int w, int h,
     }
     tex.width = w;
     tex.height = h;
+    ctx.pendingUploads.push_back(PendingTextureUpload{
+        stagingBuf,
+        stagingOffset,
+        tex.image,
+        static_cast<uint32_t>(w),
+        static_cast<uint32_t>(h),
+    });
     outTex = tex;
     return true;
 }
@@ -516,6 +558,83 @@ void destroyVulkanTextureImmediate(VulkanTexture& tex) {
     tex = VulkanTexture{};
 }
 
+void destroyStagingBuffersImmediate() {
+    auto& ctx = vk();
+    for (auto& slot : ctx.stagingRing) {
+        if (slot.mapped && slot.memory) {
+            vkUnmapMemory(ctx.device, slot.memory);
+            slot.mapped = nullptr;
+        }
+        if (slot.buffer) {
+            vkDestroyBuffer(ctx.device, slot.buffer, ctx.allocator);
+            slot.buffer = VK_NULL_HANDLE;
+        }
+        if (slot.memory) {
+            vkFreeMemory(ctx.device, slot.memory, ctx.allocator);
+            slot.memory = VK_NULL_HANDLE;
+        }
+        slot.capacity = 0;
+        slot.used = 0;
+    }
+    ctx.stagingRing.clear();
+    for (auto& pending : g_BufferDestroyQueue) {
+        if (pending.buffer) vkDestroyBuffer(ctx.device, pending.buffer, ctx.allocator);
+        if (pending.memory) vkFreeMemory(ctx.device, pending.memory, ctx.allocator);
+    }
+    g_BufferDestroyQueue.clear();
+}
+
+void recordPendingTextureUploads(VkCommandBuffer cmd) {
+    auto& ctx = vk();
+    if (ctx.pendingUploads.empty()) return;
+
+    std::vector<VkImageMemoryBarrier> barriers;
+    barriers.reserve(ctx.pendingUploads.size());
+    for (const auto& u : ctx.pendingUploads) {
+        VkImageMemoryBarrier b = {};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = u.dstImage;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        barriers.push_back(b);
+    }
+
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr,
+                         static_cast<uint32_t>(barriers.size()), barriers.data());
+
+    for (const auto& u : ctx.pendingUploads) {
+        VkBufferImageCopy region = {};
+        region.bufferOffset = u.srcOffset;
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {u.width, u.height, 1};
+        vkCmdCopyBufferToImage(cmd, u.srcBuffer, u.dstImage,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    }
+
+    for (auto& b : barriers) {
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    }
+
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr,
+                         static_cast<uint32_t>(barriers.size()), barriers.data());
+
+    ctx.pendingUploads.clear();
+}
+
 void setTextureWakeupCallback(std::function<void()> cb) {
     decodeManager().setWakeupCallback(std::move(cb));
 }
@@ -525,7 +644,8 @@ void shutdownAsyncTextureWorker() {
 }
 
 void flushDestroyQueue(bool forceAll) {
-    const uint64_t frame = vk().frameCounter;
+    auto& ctx = vk();
+    const uint64_t frame = ctx.frameCounter;
     auto it = g_DestroyQueue.begin();
     while (it != g_DestroyQueue.end()) {
         if (forceAll || frame >= it->retireFrame) {
@@ -535,15 +655,22 @@ void flushDestroyQueue(bool forceAll) {
             ++it;
         }
     }
+    auto bit = g_BufferDestroyQueue.begin();
+    while (bit != g_BufferDestroyQueue.end()) {
+        if (forceAll || frame >= bit->retireFrame) {
+            if (bit->buffer) vkDestroyBuffer(ctx.device, bit->buffer, ctx.allocator);
+            if (bit->memory) vkFreeMemory(ctx.device, bit->memory, ctx.allocator);
+            bit = g_BufferDestroyQueue.erase(bit);
+        } else {
+            ++bit;
+        }
+    }
 }
 
 void queueDestroyVulkanTexture(VulkanTexture& tex) {
     if (!tex.valid() && tex.image == VK_NULL_HANDLE) return;
     auto& ctx = vk();
-    const uint64_t lag = ctx.offscreenMode
-        ? 2ULL
-        : static_cast<uint64_t>(std::max<uint32_t>(2u, ctx.mainWindowData.ImageCount)) + 1;
-    g_DestroyQueue.push_back(PendingTexDestroy{tex, ctx.frameCounter + lag});
+    g_DestroyQueue.push_back(PendingTexDestroy{tex, ctx.frameCounter + retireLagFrames(ctx)});
     tex = VulkanTexture{};
 }
 
@@ -570,6 +697,7 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
         ui.thumbLru.clear();
         ui.failedTexPaths.clear();
         ui.fileExistsCache.clear();
+        ui.outputExistsCache.clear();
         return false;
     }
 
@@ -648,6 +776,13 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
     std::string targetBefore;
     std::string targetAfter;
     bool allowLastOutputFallback = snap.inputs.empty() || snap.inputs.size() == 1;
+    const auto now = std::chrono::steady_clock::now();
+    std::string activeOutputPath;
+    if (!snap.inputs.empty()) {
+        int active = std::clamp(snap.active_input, 0, static_cast<int>(snap.inputs.size()) - 1);
+        activeOutputPath = snap.inputs[static_cast<size_t>(active)].output_path;
+    }
+    ui.outputExistsCache.syncOutputs(snap.job.outputs, activeOutputPath);
     if (!snap.inputs.empty()) {
         int active = std::clamp(snap.active_input, 0, static_cast<int>(snap.inputs.size()) - 1);
         const auto& inp = snap.inputs[static_cast<size_t>(active)];
@@ -658,16 +793,15 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
             targetBefore = inp.path;
         }
         if (!inp.output_path.empty()) {
-            std::error_code ec;
-            if (inp.output_path == "__fixture_after__" || fs::exists(inp.output_path, ec)) {
+            if (inp.output_path == "__fixture_after__" ||
+                ui.outputExistsCache.exists(inp.output_path, now)) {
                 targetAfter = inp.output_path;
             }
         }
     }
     if (targetAfter.empty() && allowLastOutputFallback && !snap.job.outputs.empty()) {
         const auto& out = snap.job.outputs.back();
-        std::error_code ec;
-        if (out == "__fixture_after__" || fs::exists(out, ec)) {
+        if (out == "__fixture_after__" || ui.outputExistsCache.exists(out, now)) {
             targetAfter = out;
         }
     }

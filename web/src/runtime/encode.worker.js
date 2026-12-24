@@ -1,6 +1,8 @@
-// Dedicated Web Worker executing WASM PNG and JPEG encoding (`wasm/src/codec.zig`).
+// Dedicated Web Worker executing WASM PNG/JPEG encoding (`wasm/src/codec.zig`)
+// and post-upscale image resizing (`resizeImageU8`).
 
 import { UpixWasmBridge } from './wasm-bridge.js';
+import { resizeImageU8 } from './resize.js';
 import { setActiveLocale } from '../i18n/index.js';
 
 let bridge = null;
@@ -17,6 +19,28 @@ self.onmessage = async (event) => {
     if (msg.type === 'init') {
       bridge = await UpixWasmBridge.create(msg.wasmModule);
       self.postMessage({ type: 'ready', reqId: msg.reqId });
+      return;
+    }
+
+    if (msg.type === 'resize') {
+      const srcU8 = new Uint8Array(msg.pixelsBuffer);
+      const out = resizeImageU8(
+        srcU8,
+        msg.srcW,
+        msg.srcH,
+        msg.dstW,
+        msg.dstH,
+        msg.channels,
+        msg.filter,
+      );
+      self.postMessage(
+        {
+          type: 'resized',
+          reqId: msg.reqId,
+          outBuffer: out.buffer,
+        },
+        [out.buffer],
+      );
       return;
     }
 

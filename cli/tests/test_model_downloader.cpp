@@ -170,6 +170,45 @@ int main() {
         return 1;
     }
 
+    // Verify 3-source contract: parsing, IDs, fallback chains, and manifest_url.
+    if (upix::parse_model_source("hf-mirror") != upix::ModelSource::HfMirror ||
+        upix::parse_model_source("hf") != upix::ModelSource::HuggingFace ||
+        upix::parse_model_source("huggingface") != upix::ModelSource::HuggingFace ||
+        upix::parse_model_source("github") != upix::ModelSource::GitHub ||
+        upix::parse_model_source("invalid").has_value()) {
+        std::println("parse_model_source contract check failed");
+        return 1;
+    }
+    if (upix::model_source_id(upix::ModelSource::HfMirror) != "hf-mirror" ||
+        upix::model_source_id(upix::ModelSource::HuggingFace) != "hf" ||
+        upix::model_source_id(upix::ModelSource::GitHub) != "github") {
+        std::println("model_source_id contract check failed");
+        return 1;
+    }
+    const auto hf_mirror_chain = upix::model_source_chain(upix::ModelSource::HfMirror);
+    const auto hf_chain = upix::model_source_chain(upix::ModelSource::HuggingFace);
+    const auto gh_chain = upix::model_source_chain(upix::ModelSource::GitHub);
+    if (hf_mirror_chain != std::vector<upix::ModelSource>{
+            upix::ModelSource::HfMirror, upix::ModelSource::HuggingFace, upix::ModelSource::GitHub} ||
+        hf_chain != std::vector<upix::ModelSource>{
+            upix::ModelSource::HuggingFace, upix::ModelSource::GitHub} ||
+        gh_chain != std::vector<upix::ModelSource>{
+            upix::ModelSource::GitHub, upix::ModelSource::HuggingFace}) {
+        std::println("model_source_chain ordering check failed");
+        return 1;
+    }
+    if (upix::manifest_url("", upix::ModelSource::HfMirror) !=
+            std::string(upix::kHfMirrorBaseUrl) + "/manifest.json" ||
+        upix::manifest_url("", upix::ModelSource::HuggingFace) !=
+            std::string(upix::kHfBaseUrl) + "/manifest.json" ||
+        upix::manifest_url("", upix::ModelSource::GitHub) !=
+            std::string(upix::kGithubReleaseBaseUrl) + "/manifest.json" ||
+        upix::manifest_url("fork/upix", upix::ModelSource::HfMirror) !=
+            "https://github.com/fork/upix/releases/download/models/manifest.json") {
+        std::println("manifest_url(repo, source) check failed");
+        return 1;
+    }
+
     fs::remove_all(tmp);
     std::println("test_model_downloader: all OK");
     return 0;

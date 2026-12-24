@@ -21,6 +21,18 @@ enum class RemoteItemPhase {
     ENCODING
 }
 
+/** 本地（手机端）当前任务的阶段；null = 远程模式或不适用。 */
+enum class LocalItemPhase {
+    /** 准备输入与输出目录 / 解码当前图片。 */
+    PREPARING,
+    /** 初始化本地引擎并加载模型权重。 */
+    LOADING_MODEL,
+    /** 本地分块推理中（[ProcessingTask.localItemProgress] / localItemEtaSeconds 有效）。 */
+    INFERENCE,
+    /** 推理完成，正在编码输出文件。 */
+    ENCODING
+}
+
 // List fields would otherwise be inferred unstable by the Compose compiler;
 // by convention the lists are never mutated after construction.
 @Immutable
@@ -50,6 +62,12 @@ data class ProcessingTask(
     val remoteItemProgress: Float? = null,
     /** 远程当前图预计剩余秒数（PC 线性外推，0=未知）。 */
     val remoteItemEtaSeconds: Int? = null,
-    val progress: Float,
+    /** 本地当前图阶段（手机端原生引擎流式上报）。 */
+    val localPhase: LocalItemPhase? = null,
+    /** 本地当前图推理进度 0..1（仅 [LocalItemPhase.INFERENCE] 阶段有意义）。 */
+    val localItemProgress: Float? = null,
+    /** 本地当前图预计剩余秒数（null 或 <=0 表示未知）。 */
+    val localItemEtaSeconds: Int? = null,
+    val progress: Float?,
     val status: ProcessingStatus
 )
