@@ -28,6 +28,9 @@ struct DeviceCapability {
     size_t memory_mb;
     float benchmark_score;
     int device_index = -1;
+    // Matches ncnn::GpuInfo::type(): 0 = discrete, 1 = integrated, 2 = virtual,
+    // 3 = cpu/other; -1 when unknown or non-Vulkan.
+    int vulkan_device_type = -1;
 };
 
 struct EngineError {

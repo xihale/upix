@@ -60,10 +60,17 @@ void add_upscale_command(CLI::App& app) {
                                   "warm-engine daemon)");
     gpu_opt->excludes(cpu_opt);
     cpu_opt->excludes(gpu_opt);
+    auto gpu_id_validator = CLI::Validator(
+        [](const std::string& value) -> std::string {
+            auto parsed = upix::parse_gpu_id_spec(value);
+            return parsed.has_value() ? std::string{} : parsed.error();
+        },
+        "GPU_ID", "GPU device index (-1, 0..64), comma-separated list (0,1), or 'auto'");
     auto* gpu_id_opt = app.add_option(
-        "-g,--gpu-id", proc_args.gpu_id,
-        "Vulkan GPU device index (-1 = auto, 0..N = specific GPU)")
-        ->check(CLI::Range(-1, 64));
+        "-g,--gpu-id", proc_args.gpu_id_spec,
+        "Vulkan GPU device(s): -1 = default auto, 0..N = specific GPU, "
+        "0,1,... = multi-GPU list, auto = all eligible GPUs")
+        ->check(gpu_id_validator);
     gpu_id_opt->excludes(cpu_opt);
     cpu_opt->excludes(gpu_id_opt);
     app.add_flag("--list-gpus", proc_args.list_gpus,
@@ -173,6 +180,13 @@ void add_upscale_command(CLI::App& app) {
         proc_args.max_tile_explicit = max_tile_opt->count() > 0;
         proc_args.jobs_explicit = jobs_opt->count() > 0;
         proc_args.gpu_id_explicit = gpu_id_opt->count() > 0;
+        if (proc_args.gpu_id_explicit) {
+            if (auto parsed = upix::parse_gpu_id_spec(proc_args.gpu_id_spec)) {
+                proc_args.gpu_id = parsed->gpu_id;
+                proc_args.gpu_ids = std::move(parsed->gpu_ids);
+                proc_args.gpu_auto_all = parsed->auto_multi_gpu;
+            }
+        }
         proc_args.tta_mode_explicit = tta_opt->count() > 0;
         proc_args.double_upscale_explicit = double_upscale_opt->count() > 0;
         proc_args.filename_template_explicit = filename_template_opt->count() > 0;

@@ -118,10 +118,33 @@ int cmd_process(const args::Process& a) {
     // skips daemon delegation below: the daemon is a warm GPU engine and
     // ServeRequest carries no device field, so delegating would run the work
     // on the GPU anyway.
-    const bool force_cpu = a.use_cpu || (!a.use_gpu && !a.gpu_id_explicit && !config.use_gpu);
+    const bool force_cpu =
+        a.use_cpu ||
+        (!a.use_gpu && !a.gpu_id_explicit && !config.has_explicit_gpu_selection() &&
+         !config.auto_multi_gpu && !config.use_gpu);
 
     // Check if input is a directory for batch processing
     bool is_dir = fs::is_directory(input_path);
+
+    // Validate explicit GPU selection up front so out-of-range device indices
+    // fail with a clear error before loading images or starting batch workers.
+    int selected_single_gpu_id = config.primary_gpu_id();
+    if (!force_cpu && config.has_explicit_gpu_selection()) {
+        auto probe = upix::create_ncnn_engine();
+        const auto devices = probe->list_devices();
+        auto targets = upix::resolve_batch_gpu_targets(config, devices);
+        if (!targets.has_value()) {
+            LOG_ERROR("Config", "{}", targets.error());
+            return 1;
+        }
+        selected_single_gpu_id = targets->front();
+        if (!is_dir && targets->size() > 1) {
+            LOG_INFO("Engine",
+                     "Multiple GPUs ({} devices) requested for single-file processing; "
+                     "using first valid GPU #{}",
+                     targets->size(), selected_single_gpu_id);
+        }
+    }
 
     // Animated GIF / WebP inputs use the inline frame-sequence pipeline so
     // frame progress, static-format warnings, and incremental encoding run
@@ -144,6 +167,7 @@ int cmd_process(const args::Process& a) {
     // daemon reads the file, checks the SR marker (`force`), runs inference,
     // and writes the output itself, keeping the CLI's memory near zero.
     const bool daemon_supports_config =
+        !config.has_explicit_gpu_selection() &&
         !is_animated_single_input &&
         config.gpu_id < 0 &&
         config.bit_depth == upix::BitDepth::Auto &&
@@ -527,7 +551,7 @@ int cmd_process(const args::Process& a) {
                                : upix::SetupDevice::ENGINE_DEFAULT),
         models_dir,
         model_name,
-        config.gpu_id
+        selected_single_gpu_id
     );
     if (!setup) {
         LOG_ERROR("Engine", "{}", setup.error());
@@ -874,7 +898,7 @@ int cmd_process(const args::Process& a) {
             last_error = process_result.error();
             break;
         }
-        auto rebuilt = upix::initialize_engine(upix::SetupDevice::GPU, config.gpu_id);
+        auto rebuilt = upix::initialize_engine(upix::SetupDevice::GPU, selected_single_gpu_id);
         if (!rebuilt.has_value()) {
             LOG_WARNING("Engine", "GPU engine rebuild failed ({}); giving up on this image",
                         rebuilt.error());

@@ -227,7 +227,27 @@ auto resolve_processing_config(const args::Process& a)
     if (a.auto_tile_explicit) config.auto_tile_size = a.auto_tile;
     if (a.min_tile_explicit) config.min_tile_size = a.min_tile;
     if (a.max_tile_explicit) config.max_tile_size = a.max_tile;
-    if (a.gpu_id_explicit) config.gpu_id = a.gpu_id;
+    if (a.gpu_id_explicit) {
+        if (!a.gpu_id_spec.empty()) {
+            if (auto parsed = upix::parse_gpu_id_spec(a.gpu_id_spec)) {
+                config.gpu_id = parsed->gpu_id;
+                config.gpu_ids = std::move(parsed->gpu_ids);
+                config.auto_multi_gpu = parsed->auto_multi_gpu;
+            }
+        } else if (a.gpu_auto_all) {
+            config.gpu_id = -1;
+            config.gpu_ids.clear();
+            config.auto_multi_gpu = true;
+        } else if (!a.gpu_ids.empty()) {
+            config.gpu_ids = a.gpu_ids;
+            config.gpu_id = a.gpu_ids.front();
+            config.auto_multi_gpu = false;
+        } else {
+            config.gpu_id = a.gpu_id;
+            config.gpu_ids.clear();
+            config.auto_multi_gpu = false;
+        }
+    }
     if (a.output_quality >= 0) config.output_quality = a.output_quality;
     if (!a.output_format.empty()) {
         config.output_format = upix::normalize_output_format(a.output_format);

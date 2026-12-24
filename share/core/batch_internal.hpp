@@ -186,6 +186,52 @@ auto probe_gpu_vram_admission(
     const DimensionSniffer& sniffer = sniff_image_dimensions)
     -> GpuVramProbeResult;
 
+// Per-GPU VRAM admission input and planned worker allocation.
+struct GpuDeviceBudgetInput {
+    int gpu_id = -1;
+    size_t budget_mb = 0;
+    bool banded_queue = true;
+};
+
+struct GpuDeviceWorkerPlan {
+    int gpu_id = -1;
+    size_t budget_mb = 0;
+    size_t workers = 1;
+    GpuVramProbeResult probe{};
+    bool capped_by_vram = false;
+    bool capped_by_max_workers = false;
+};
+
+// Plan independent worker counts for each selected GPU from its own VRAM budget
+// and clamp total workers across all GPUs to tasks.size().
+auto plan_multi_gpu_workers(
+    std::span<const GpuDeviceBudgetInput> devices,
+    std::span<const std::pair<std::string, std::string>> tasks,
+    size_t worker_overhead_mb,
+    size_t param_bytes,
+    int scale,
+    int est_tile_size,
+    int est_overlap,
+    int requested_jobs,
+    bool jobs_explicit,
+    const DimensionSniffer& sniffer = sniff_image_dimensions)
+    -> std::vector<GpuDeviceWorkerPlan>;
+
+// Recovery plan after a pipeline round reports transient Vulkan failures.
+struct MultiGpuRecoveryPlan {
+    std::vector<int> healthy_gpu_ids;
+    std::vector<int> failed_gpu_ids;
+    std::vector<int> rebuild_gpu_ids;
+    bool use_single_engine_fallback = false;
+};
+
+// Partition active GPUs into failed vs healthy devices. When healthy devices
+// remain, isolate the failed GPU(s) and rebuild 1 engine per healthy GPU; when
+// only one GPU was active or every GPU failed, preserve single-engine fallback.
+auto plan_multi_gpu_recovery(
+    std::span<const int> active_gpu_ids,
+    std::span<const int> failed_gpu_ids) -> MultiGpuRecoveryPlan;
+
 inline constexpr size_t kHeavyModelParamBytes = size_t{64} * 1024;
 inline constexpr int kMultiWorkerTightTileCap = 128;
 
@@ -226,13 +272,16 @@ auto select_gpu_multi_worker_tile_size(const GpuMultiWorkerTileConfig& cfg) -> i
 // number of tasks successfully saved. When `outcomes` is given it is resized
 // to tasks.size() and reports each task's fate (the retry layer decides from
 // it; stages that cannot report — prepare skip/failure, save failure,
-// cancellation — stay FailedPermanent).
+// cancellation — stay FailedPermanent). When `outcome_engine_indices` is given,
+// it records the 0-based index into `engines` for each failed inference (-1
+// otherwise) so multi-GPU recovery can identify which device failed.
 auto run_gpu_pipeline(
     BatchRunner& runner,
     std::span<const std::pair<std::string, std::string>> tasks,
     std::span<Engine* const> engines,
     std::vector<GpuTaskStatus>* outcomes = nullptr,
-    std::vector<std::string>* outcome_errors = nullptr) -> size_t;
+    std::vector<std::string>* outcome_errors = nullptr,
+    std::vector<int>* outcome_engine_indices = nullptr) -> size_t;
 
 // Multi-engine GPU branch: initializes primary engine #0, runs VRAM admission
 // control, initializes remaining workers, applies optional tile-size

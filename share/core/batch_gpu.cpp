@@ -16,6 +16,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -31,13 +32,17 @@ auto run_gpu_pipeline(
     std::span<const std::pair<std::string, std::string>> tasks,
     std::span<Engine* const> engines,
     std::vector<GpuTaskStatus>* outcomes,
-    std::vector<std::string>* outcome_errors) -> size_t {
+    std::vector<std::string>* outcome_errors,
+    std::vector<int>* outcome_engine_indices) -> size_t {
     if (engines.empty()) {
         if (outcomes != nullptr) {
             outcomes->assign(tasks.size(), GpuTaskStatus::FailedPermanent);
         }
         if (outcome_errors != nullptr) {
             outcome_errors->assign(tasks.size(), {});
+        }
+        if (outcome_engine_indices != nullptr) {
+            outcome_engine_indices->assign(tasks.size(), -1);
         }
         return 0;
     }
@@ -50,6 +55,9 @@ auto run_gpu_pipeline(
     }
     if (outcome_errors != nullptr) {
         outcome_errors->assign(tasks.size(), {});
+    }
+    if (outcome_engine_indices != nullptr) {
+        outcome_engine_indices->assign(tasks.size(), -1);
     }
 
     // Pipelined stage structure: decode and encode run on their own thread
@@ -153,8 +161,9 @@ auto run_gpu_pipeline(
 
     std::vector<std::jthread> engine_threads;
     engine_threads.reserve(engines.size());
-    for (Engine* engine_ptr : engines) {
-        engine_threads.emplace_back([&, engine_ptr]() {
+    for (size_t eng_idx = 0; eng_idx < engines.size(); ++eng_idx) {
+        Engine* engine_ptr = engines[eng_idx];
+        engine_threads.emplace_back([&, engine_ptr, eng_idx]() {
             Engine& eng = *engine_ptr;
             while (true) {
                 if (runner.is_cancelled()) {
@@ -192,6 +201,9 @@ auto run_gpu_pipeline(
                     }
                     if (outcome_errors != nullptr) {
                         (*outcome_errors)[task_index] = std::move(failure.message);
+                    }
+                    if (outcome_engine_indices != nullptr) {
+                        (*outcome_engine_indices)[task_index] = static_cast<int>(eng_idx);
                     }
                     continue;
                 }
@@ -338,6 +350,125 @@ auto probe_gpu_vram_admission(
     return result;
 }
 
+auto plan_multi_gpu_workers(
+    std::span<const GpuDeviceBudgetInput> devices,
+    std::span<const std::pair<std::string, std::string>> tasks,
+    size_t worker_overhead_mb,
+    size_t param_bytes,
+    int scale,
+    int est_tile_size,
+    int est_overlap,
+    int requested_jobs,
+    bool jobs_explicit,
+    const DimensionSniffer& sniffer) -> std::vector<GpuDeviceWorkerPlan> {
+    std::vector<GpuDeviceWorkerPlan> plans;
+    if (devices.empty() || tasks.empty()) {
+        return plans;
+    }
+
+    const size_t requested_per_gpu = static_cast<size_t>(std::max(1, requested_jobs));
+    plans.reserve(devices.size());
+
+    for (const auto& dev : devices) {
+        GpuDeviceWorkerPlan plan;
+        plan.gpu_id = dev.gpu_id;
+        plan.budget_mb = dev.budget_mb;
+        plan.workers = requested_per_gpu;
+
+        if (dev.budget_mb > 0 && !(jobs_explicit && requested_per_gpu == 1)) {
+            const GpuVramProbeConfig probe_cfg{
+                .budget_mb = dev.budget_mb,
+                .worker_overhead_mb = worker_overhead_mb,
+                .scale = scale,
+                .est_tile_size = est_tile_size,
+                .est_overlap = est_overlap,
+                .banded_queue = dev.banded_queue,
+            };
+            plan.probe = probe_gpu_vram_admission(tasks, probe_cfg, sniffer);
+            const size_t fit = plan.probe.fit;
+
+            if (!jobs_explicit) {
+                plan.workers = select_gpu_auto_workers(GpuAutoWorkerConfig{
+                    .fit = fit,
+                    .budget_mb = dev.budget_mb,
+                    .worker_overhead_mb = worker_overhead_mb,
+                    .param_bytes = param_bytes,
+                    .banded_queue = dev.banded_queue,
+                });
+            } else if (plan.workers > fit &&
+                       (fit < tasks.size() || plan.workers > 4)) {
+                plan.capped_by_vram = plan.probe.peak_mb > plan.probe.ceiling_mb;
+                plan.capped_by_max_workers = !plan.capped_by_vram;
+                plan.workers = fit;
+            }
+        }
+        plans.push_back(plan);
+    }
+
+    // Never allocate more total workers across all GPUs than there are tasks.
+    // Trim extra workers from GPUs with workers > 1 first so every selected GPU
+    // keeps at least 1 worker while tasks remain.
+    size_t total_workers = 0;
+    for (const auto& plan : plans) {
+        total_workers += plan.workers;
+    }
+    while (total_workers > tasks.size()) {
+        bool trimmed = false;
+        for (auto it = plans.rbegin(); it != plans.rend() && total_workers > tasks.size(); ++it) {
+            if (it->workers > 1) {
+                --it->workers;
+                --total_workers;
+                trimmed = true;
+            }
+        }
+        if (!trimmed) {
+            break;
+        }
+    }
+    if (total_workers > tasks.size()) {
+        // Fewer tasks than GPUs: trim trailing GPUs to 0 workers.
+        for (auto it = plans.rbegin(); it != plans.rend() && total_workers > tasks.size(); ++it) {
+            if (it->workers > 0) {
+                --it->workers;
+                --total_workers;
+            }
+        }
+    }
+    return plans;
+}
+
+auto plan_multi_gpu_recovery(
+    std::span<const int> active_gpu_ids,
+    std::span<const int> failed_gpu_ids) -> MultiGpuRecoveryPlan {
+    MultiGpuRecoveryPlan plan;
+    if (active_gpu_ids.empty()) {
+        plan.use_single_engine_fallback = true;
+        return plan;
+    }
+
+    std::unordered_set<int> failed_set(failed_gpu_ids.begin(), failed_gpu_ids.end());
+    std::unordered_set<int> seen_active;
+    std::vector<int> unique_active;
+    unique_active.reserve(active_gpu_ids.size());
+    for (int id : active_gpu_ids) {
+        if (seen_active.insert(id).second) {
+            unique_active.push_back(id);
+            if (failed_set.contains(id)) {
+                plan.failed_gpu_ids.push_back(id);
+            } else {
+                plan.healthy_gpu_ids.push_back(id);
+            }
+        }
+    }
+
+    if (!plan.healthy_gpu_ids.empty()) {
+        plan.rebuild_gpu_ids = plan.healthy_gpu_ids;
+        plan.use_single_engine_fallback = false;
+    } else {
+        plan.rebuild_gpu_ids.push_back(unique_active.front());
+        plan.use_single_engine_fallback = true;
+    }
+    return plan;
 auto select_gpu_auto_workers(const GpuAutoWorkerConfig& cfg) -> size_t {
     const size_t safe_fit = std::max<size_t>(1, cfg.fit);
     if (!cfg.banded_queue) {
@@ -377,213 +508,300 @@ auto run_gpu_multi_engine_batch(
     const std::string& bin_path,
     int fallback_scale_factor) -> std::optional<size_t> {
     struct EngineInitResult {
+        int gpu_id = -1;
         std::unique_ptr<Engine> engine;
         std::string error;
     };
-    auto init_engine = [&](size_t i) -> EngineInitResult {
+    struct BoundGpuEngine {
+        int gpu_id = -1;
+        std::unique_ptr<Engine> engine;
+    };
+
+    auto gpu_label = [](int gpu_id) -> std::string {
+        return gpu_id >= 0 ? std::format("GPU #{}", gpu_id) : std::string("GPU auto");
+    };
+
+    auto init_engine = [&](size_t worker_idx, int target_gpu_id) -> EngineInitResult {
         auto engine = create_ncnn_engine();
-        auto init_result = engine->initialize(DeviceType::GPU_VULKAN, request.config.gpu_id);
+        auto init_result = engine->initialize(DeviceType::GPU_VULKAN, target_gpu_id);
         if (!init_result.has_value()) {
-            return {nullptr, std::format("Failed to initialize GPU engine #{}: {}",
-                                         i, init_result.error().message)};
+            return {target_gpu_id, nullptr,
+                    std::format("Failed to initialize {} engine #{}: {}",
+                                gpu_label(target_gpu_id), worker_idx,
+                                init_result.error().message)};
         }
         auto load_result = engine->load_model(param_path, bin_path);
         if (!load_result.has_value()) {
-            return {nullptr, std::format(
-                "Failed to load model into GPU engine #{}: {}",
-                i, load_result.error().message)};
+            return {target_gpu_id, nullptr,
+                    std::format("Failed to load model into {} engine #{}: {}",
+                                gpu_label(target_gpu_id), worker_idx,
+                                load_result.error().message)};
         }
         if (!engine->scale_factor_detected() && fallback_scale_factor > 0) {
             engine->set_scale_factor(fallback_scale_factor);
         }
-        return {std::move(engine), ""};
+        return {target_gpu_id, std::move(engine), ""};
     };
 
-    // Engine #0 first: it reports the VRAM budget that sizes the
-    // default worker count (when -j was not given).
-    auto primary = init_engine(0);
-    if (!primary.engine) {
-        LOG_ERROR("Engine", primary.error);
+    // Resolve target GPU indices: default single-GPU auto (-1) avoids an extra
+    // enumeration pass; explicit multi-GPU lists and `-g auto` enumerate Vulkan
+    // devices and validate / select eligible GPUs.
+    std::vector<int> target_gpu_ids;
+    if (request.config.has_explicit_gpu_selection() || request.config.auto_multi_gpu) {
+        std::vector<DeviceCapability> devices;
+        {
+            auto probe = create_ncnn_engine();
+            devices = probe->list_devices();
+        }
+        auto resolved = resolve_batch_gpu_targets(request.config, devices);
+        if (!resolved.has_value()) {
+            LOG_ERROR("Engine", "{}", resolved.error());
+            return std::nullopt;
+        }
+        target_gpu_ids = std::move(*resolved);
+    } else {
+        target_gpu_ids.push_back(-1);
+    }
+
+    if (target_gpu_ids.size() > tasks.size()) {
+        target_gpu_ids.resize(tasks.size());
+    }
+
+    // Initialize one primary engine per selected GPU so each device reports its
+    // own VRAM budget for independent admission control.
+    std::vector<EngineInitResult> primaries;
+    primaries.reserve(target_gpu_ids.size());
+    for (size_t dev_idx = 0; dev_idx < target_gpu_ids.size(); ++dev_idx) {
+        auto primary = init_engine(0, target_gpu_ids[dev_idx]);
+        if (!primary.engine) {
+            if (request.config.has_explicit_gpu_selection() || target_gpu_ids.size() == 1) {
+                LOG_ERROR("Engine", "{}", primary.error);
+                return std::nullopt;
+            }
+            LOG_WARNING("Engine", "{}, skipping this GPU", primary.error);
+            continue;
+        }
+        primaries.push_back(std::move(primary));
+    }
+    if (primaries.empty()) {
+        LOG_ERROR("Engine", "No usable Vulkan GPU engines could be initialized");
         return std::nullopt;
     }
 
     std::optional<int> recommended_tile_size;
     if (request.recommend_tile_size) {
-        recommended_tile_size = std::clamp(
-            primary.engine->get_recommended_tile_size(),
-            config.min_tile_size, config.max_tile_size);
+        int min_recommended = std::numeric_limits<int>::max();
+        for (const auto& p : primaries) {
+            const int rec = std::clamp(
+                p.engine->get_recommended_tile_size(),
+                config.min_tile_size, config.max_tile_size);
+            min_recommended = std::min(min_recommended, rec);
+        }
+        recommended_tile_size = min_recommended;
     }
 
-    size_t requested_workers = static_cast<size_t>(std::max(1, request.jobs));
-    // Admission control (applies to explicit -j too — an overcommitted worker
-    // count exhausts VRAM mid-run when concurrent engines stack model weights,
-    // Vulkan pipelines, tile feature working sets, and band/output buffers).
-    // Keep fit = 1 as the floor, and cap multi-worker (fit > 1) projected peak
-    // at 70% of budget_mb so desktop compositor / driver fragmentation keeps
-    // ~30% headroom.
-    const size_t budget_mb = primary.engine->get_device_memory_budget_mb();
-    const int scale = std::max(1, primary.engine->get_scale_factor());
-    const bool banded_queue = primary.engine->supports_gpu_tile_pipeline_u8_queue();
-    std::optional<GpuVramProbeResult> vram_probe;
-    if (budget_mb > 0 && !(request.jobs_explicit && requested_workers == 1)) {
-        constexpr double kMiB = 1024.0 * 1024.0;
-        std::error_code bin_ec;
-        const auto raw_bin_bytes = std::filesystem::file_size(bin_path, bin_ec);
-        const size_t bin_bytes = bin_ec ? runner.model_total_size
-                                        : static_cast<size_t>(raw_bin_bytes);
-        std::error_code param_ec;
-        const auto raw_param_bytes = std::filesystem::file_size(param_path, param_ec);
-        const size_t param_bytes = param_ec ? size_t{0}
-                                            : static_cast<size_t>(raw_param_bytes);
+    const int scale = std::max(1, primaries.front().engine->get_scale_factor());
+    bool all_banded_queue = true;
+    std::vector<GpuDeviceBudgetInput> budget_inputs;
+    budget_inputs.reserve(primaries.size());
+    for (const auto& p : primaries) {
+        const bool banded = p.engine->supports_gpu_tile_pipeline_u8_queue();
+        all_banded_queue = all_banded_queue && banded;
+        budget_inputs.push_back(GpuDeviceBudgetInput{
+            .gpu_id = p.gpu_id,
+            .budget_mb = p.engine->get_device_memory_budget_mb(),
+            .banded_queue = banded,
+        });
+    }
 
-        const int est_tile_size = std::max(
-            1, recommended_tile_size.value_or(config.tile_size));
-        const int est_overlap = std::clamp(config.tile_overlap, 0, est_tile_size - 1);
-        const int est_batch = std::max(2, config.batch_size);
-        const double tile_side = static_cast<double>(est_tile_size) + 2.0 * est_overlap;
-        // Mirrors ncnn_gpu_pipeline.cpp tile_working_set_bytes (RRDB 64ch fp16,
-        // ~16 live blobs + tile input/output) plus per-engine unpacked weights
-        // (~2x .bin) and per-layer Vulkan pipeline/descriptor/cache overhead
-        // scaled by .param size.
-        const double tile_ws_bytes =
-            tile_side * tile_side * (64.0 * 2.0 * 16.0 + 3.0 * 2.0) *
-            static_cast<double>(est_batch);
-        const double worker_overhead_bytes =
-            static_cast<double>(bin_bytes) * 2.0 +
-            static_cast<double>(param_bytes) * 5120.0 +
-            tile_ws_bytes;
-        const size_t worker_overhead_mb = static_cast<size_t>(
-            std::ceil(worker_overhead_bytes / kMiB));
+    // Shared model + tile working-set overhead per worker engine.
+    constexpr double kMiB = 1024.0 * 1024.0;
+    std::error_code bin_ec;
+    const auto raw_bin_bytes = std::filesystem::file_size(bin_path, bin_ec);
+    const size_t bin_bytes = bin_ec ? runner.model_total_size
+                                    : static_cast<size_t>(raw_bin_bytes);
+    std::error_code param_ec;
+    const auto raw_param_bytes = std::filesystem::file_size(param_path, param_ec);
+    const size_t param_bytes = param_ec ? size_t{0}
+                                        : static_cast<size_t>(raw_param_bytes);
 
-        const GpuVramProbeConfig probe_cfg{
-            .budget_mb = budget_mb,
-            .worker_overhead_mb = worker_overhead_mb,
-            .scale = scale,
-            .est_tile_size = est_tile_size,
-            .est_overlap = est_overlap,
-            .banded_queue = banded_queue,
-        };
-        vram_probe = probe_gpu_vram_admission(tasks, probe_cfg);
-        const GpuVramProbeResult& probe = *vram_probe;
-        const size_t ceiling_mb = probe.ceiling_mb;
-        const size_t peak_mb = probe.peak_mb;
-        const size_t fit_peak_mb = probe.fit_peak_mb;
-        const auto& peak_by_workers = probe.peak_by_workers;
-        const size_t fit = probe.fit;
+    const int est_tile_size = std::max(
+        1, recommended_tile_size.value_or(config.tile_size));
+    const int est_overlap = std::clamp(config.tile_overlap, 0, est_tile_size - 1);
+    const int est_batch = std::max(2, config.batch_size);
+    const double tile_side = static_cast<double>(est_tile_size) + 2.0 * est_overlap;
+    // Mirrors ncnn_gpu_pipeline.cpp tile_working_set_bytes (RRDB 64ch fp16,
+    // ~16 live blobs + tile input/output) plus per-engine unpacked weights
+    // (~2x .bin) and per-layer Vulkan pipeline/descriptor/cache overhead
+    // scaled by .param size.
+    const double tile_ws_bytes =
+        tile_side * tile_side * (64.0 * 2.0 * 16.0 + 3.0 * 2.0) *
+        static_cast<double>(est_batch);
+    const double worker_overhead_bytes =
+        static_cast<double>(bin_bytes) * 2.0 +
+        static_cast<double>(param_bytes) * 5120.0 +
+        tile_ws_bytes;
+    const size_t worker_overhead_mb = static_cast<size_t>(
+        std::ceil(worker_overhead_bytes / kMiB));
 
+    const std::vector<GpuDeviceWorkerPlan> plans = plan_multi_gpu_workers(
+        budget_inputs, tasks, worker_overhead_mb, param_bytes,
+        scale, est_tile_size, est_overlap,
+        request.jobs, request.jobs_explicit);
+
+    for (const auto& plan : plans) {
+        if (plan.budget_mb == 0) {
+            continue;
+        }
         if (!request.jobs_explicit) {
-            const size_t auto_fit = select_gpu_auto_workers(GpuAutoWorkerConfig{
-                .fit = fit,
-                .budget_mb = budget_mb,
-                .worker_overhead_mb = worker_overhead_mb,
-                .param_bytes = param_bytes,
-                .banded_queue = banded_queue,
-            });
-            requested_workers = auto_fit;
             const size_t auto_peak_mb =
-                (auto_fit >= 1 && auto_fit <= 4 && peak_by_workers[auto_fit - 1] > 0)
-                    ? peak_by_workers[auto_fit - 1]
-                    : fit_peak_mb;
+                (plan.workers >= 1 && plan.workers <= 4 &&
+                 plan.probe.peak_by_workers[plan.workers - 1] > 0)
+                    ? plan.probe.peak_by_workers[plan.workers - 1]
+                    : plan.probe.fit_peak_mb;
             LOG_INFO("Engine",
-                     "Auto-selected jobs={} from VRAM budget {}MB (projected peak {}MB, multi-worker ceiling {}MB, per-worker overhead {}MB; use -j to override)",
-                     auto_fit, budget_mb, auto_peak_mb, ceiling_mb, worker_overhead_mb);
-        } else if (requested_workers > fit &&
-                   (fit < tasks.size() || requested_workers > 4)) {
-            if (peak_mb > ceiling_mb) {
-                LOG_WARNING("Engine",
-                            "jobs={} would overcommit VRAM (projected peak {}MB vs ceiling {}MB of {}MB budget), capping to {} workers",
-                            requested_workers, peak_mb, ceiling_mb, budget_mb, fit);
-            } else {
-                LOG_INFO("Engine",
-                         "Capping jobs={} to max {} concurrent GPU workers",
-                         requested_workers, fit);
-            }
-            requested_workers = fit;
+                     "{}: auto-selected jobs={} from VRAM budget {}MB (projected peak {}MB, multi-worker ceiling {}MB, per-worker overhead {}MB; use -j to override)",
+                     gpu_label(plan.gpu_id), plan.workers, plan.budget_mb,
+                     auto_peak_mb, plan.probe.ceiling_mb, worker_overhead_mb);
+        } else if (plan.capped_by_vram) {
+            LOG_WARNING("Engine",
+                        "{}: jobs={} would overcommit VRAM (projected peak {}MB vs ceiling {}MB of {}MB budget), capping to {} workers",
+                        gpu_label(plan.gpu_id), request.jobs, plan.probe.peak_mb,
+                        plan.probe.ceiling_mb, plan.budget_mb, plan.workers);
+        } else if (plan.capped_by_max_workers) {
+            LOG_INFO("Engine",
+                     "{}: capping jobs={} to max {} concurrent GPU workers",
+                     gpu_label(plan.gpu_id), request.jobs, plan.workers);
         }
     }
-    size_t worker_count = std::min(requested_workers, tasks.size());
 
-    // Spawns engine #0 plus `count`-1 workers with the existing degrade
-    // semantics (VRAM exhaustion on worker N leaves 1..N-1 usable). Used for
-    // the initial spawn and for each device-loss rebuild round.
-    auto spawn_engines = [&](size_t count,
-                             EngineInitResult first) -> std::vector<std::unique_ptr<Engine>> {
-        std::vector<std::unique_ptr<Engine>> engines;
-        engines.reserve(count);
-        engines.push_back(std::move(first.engine));
-        if (count > 1) {
-            std::vector<EngineInitResult> init_results(count - 1);
-            std::exception_ptr first_exc;
-            std::mutex exc_mutex;
-            {
-                std::vector<std::jthread> init_threads;
-                init_threads.reserve(count - 1);
-                for (size_t i = 1; i < count; ++i) {
-                    init_threads.emplace_back([&, i]() {
-                        try {
-                            init_results[i - 1] = init_engine(i);
-                        } catch (...) {
-                            std::lock_guard<std::mutex> lock(exc_mutex);
-                            if (!first_exc) {
-                                first_exc = std::current_exception();
-                            }
+    // Spawn additional workers per GPU in parallel, keeping existing degrade
+    // semantics (VRAM exhaustion on worker N leaves 1..N-1 usable).
+    struct PendingSpawn {
+        int gpu_id = -1;
+        size_t local_worker_idx = 0;
+    };
+    std::vector<BoundGpuEngine> gpu_engines;
+    std::vector<PendingSpawn> extra_spawns;
+    for (size_t d = 0; d < primaries.size(); ++d) {
+        const size_t planned = d < plans.size() ? plans[d].workers : size_t{1};
+        if (planned == 0) {
+            continue;
+        }
+        gpu_engines.push_back(BoundGpuEngine{
+            .gpu_id = primaries[d].gpu_id,
+            .engine = std::move(primaries[d].engine),
+        });
+        for (size_t w = 1; w < planned; ++w) {
+            extra_spawns.push_back(PendingSpawn{
+                .gpu_id = primaries[d].gpu_id,
+                .local_worker_idx = w,
+            });
+        }
+    }
+
+    if (!extra_spawns.empty()) {
+        std::vector<EngineInitResult> init_results(extra_spawns.size());
+        std::exception_ptr first_exc;
+        std::mutex exc_mutex;
+        {
+            std::vector<std::jthread> init_threads;
+            init_threads.reserve(extra_spawns.size());
+            for (size_t i = 0; i < extra_spawns.size(); ++i) {
+                init_threads.emplace_back([&, i]() {
+                    try {
+                        init_results[i] = init_engine(
+                            extra_spawns[i].local_worker_idx, extra_spawns[i].gpu_id);
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lock(exc_mutex);
+                        if (!first_exc) {
+                            first_exc = std::current_exception();
                         }
-                    });
-                }
-            }
-            if (first_exc) {
-                std::rethrow_exception(first_exc);
-            }
-            // Degrade to the engines that did come up instead of
-            // failing the whole run: VRAM exhaustion on init of the
-            // Nth engine leaves 1..N-1 perfectly usable.
-            for (auto& init_result : init_results) {
-                if (!init_result.engine) {
-                    LOG_WARNING("Engine", "{}, continuing with {} workers",
-                                init_result.error, engines.size());
-                    break;
-                }
-                engines.push_back(std::move(init_result.engine));
+                    }
+                });
             }
         }
-        return engines;
-    };
+        if (first_exc) {
+            std::rethrow_exception(first_exc);
+        }
+        for (auto& init_result : init_results) {
+            if (!init_result.engine) {
+                LOG_WARNING("Engine", "{}, continuing with {} workers",
+                            init_result.error, gpu_engines.size());
+                continue;
+            }
+            gpu_engines.push_back(BoundGpuEngine{
+                .gpu_id = init_result.gpu_id,
+                .engine = std::move(init_result.engine),
+            });
+        }
+    }
 
-    std::vector<std::unique_ptr<Engine>> gpu_engines =
-        spawn_engines(worker_count, std::move(primary));
-    worker_count = gpu_engines.size();
-    LOG_INFO("Engine", "GPU engine workers ready: {}", worker_count);
+    // Log per-GPU worker counts and compute max workers sharing any single GPU.
+    std::vector<std::pair<int, size_t>> workers_per_gpu;
+    for (const auto& bound : gpu_engines) {
+        auto it = std::find_if(workers_per_gpu.begin(), workers_per_gpu.end(),
+                               [&](const auto& entry) { return entry.first == bound.gpu_id; });
+        if (it == workers_per_gpu.end()) {
+            workers_per_gpu.emplace_back(bound.gpu_id, 1);
+        } else {
+            ++it->second;
+        }
+    }
+    if (workers_per_gpu.size() > 1) {
+        for (const auto& [gid, count] : workers_per_gpu) {
+            LOG_INFO("Engine", "{}: {} worker(s) ready", gpu_label(gid), count);
+        }
+        LOG_INFO("Engine", "GPU engine workers ready: {} across {} GPU(s)",
+                 gpu_engines.size(), workers_per_gpu.size());
+    } else {
+        LOG_INFO("Engine", "GPU engine workers ready: {}", gpu_engines.size());
+    }
 
     // Same auto tile-size selection as the jobs<=1 path, except when 2+
-    // concurrent u8_queue workers are active: keep the recommended tile size
-    // when VRAM admission confirms headroom under the 70% ceiling, and step
-    // down to 128 when budget is unknown or projected multi-worker peak
-    // exceeds the ceiling.
+    // concurrent u8_queue workers share a GPU: keep the recommended tile size
+    // when that GPU's VRAM admission confirms headroom under the 70% ceiling,
+    // and step down to 128 when budget is unknown or projected multi-worker
+    // peak exceeds the ceiling.
     if (recommended_tile_size.has_value()) {
-        const size_t ceiling_mb = vram_probe.has_value() ? vram_probe->ceiling_mb : size_t{0};
-        const size_t projected_peak_mb =
-            (vram_probe.has_value() && worker_count >= 1 &&
-             worker_count <= vram_probe->peak_by_workers.size())
-                ? vram_probe->peak_by_workers[worker_count - 1]
-                : size_t{0};
-        config.tile_size = select_gpu_multi_worker_tile_size(GpuMultiWorkerTileConfig{
-            .recommended_tile_size = *recommended_tile_size,
-            .min_tile_size = config.min_tile_size,
-            .max_tile_size = config.max_tile_size,
-            .worker_count = worker_count,
-            .banded_queue = banded_queue,
-            .budget_mb = budget_mb,
-            .ceiling_mb = ceiling_mb,
-            .projected_peak_mb = projected_peak_mb,
-        });
+        int selected_tile = *recommended_tile_size;
+        for (const auto& [gid, count] : workers_per_gpu) {
+            if (count < 2) {
+                continue;
+            }
+            auto plan_it = std::find_if(plans.begin(), plans.end(),
+                                        [&](const auto& p) { return p.gpu_id == gid; });
+            const size_t budget_mb =
+                plan_it != plans.end() ? plan_it->budget_mb : size_t{0};
+            const size_t ceiling_mb =
+                plan_it != plans.end() ? plan_it->probe.ceiling_mb : size_t{0};
+            const size_t projected_peak_mb =
+                (plan_it != plans.end() && count <= plan_it->probe.peak_by_workers.size())
+                    ? plan_it->probe.peak_by_workers[count - 1]
+                    : size_t{0};
+            selected_tile = std::min(
+                selected_tile,
+                select_gpu_multi_worker_tile_size(GpuMultiWorkerTileConfig{
+                    .recommended_tile_size = *recommended_tile_size,
+                    .min_tile_size = config.min_tile_size,
+                    .max_tile_size = config.max_tile_size,
+                    .worker_count = count,
+                    .banded_queue = all_banded_queue,
+                    .budget_mb = budget_mb,
+                    .ceiling_mb = ceiling_mb,
+                    .projected_peak_mb = projected_peak_mb,
+                }));
+        }
+        config.tile_size = selected_tile;
         LOG_INFO("Engine", "Auto-selected tile size: {}", config.tile_size);
     }
 
     // Run one pipeline round over `pending`, collect the retryable failures,
     // and on device loss (phenotype A) tear down the process-global Vulkan
-    // stack, rebuild the engines and re-run just the failed files. Errors
-    // marked stalled (phenotype B, the submit watchdog) are final: the
-    // engines are deliberately LEAKED (see below) and no retry is attempted.
+    // stack, isolate any failed GPU (when healthy GPUs remain) or fall back to
+    // a single engine, and re-run just the failed files. Errors marked stalled
+    // (phenotype B, the submit watchdog) are final: the engines are
+    // deliberately LEAKED (see below) and no retry is attempted.
     const int retry_budget = gpu_retry_budget_from_env();
     std::vector<std::pair<std::string, std::string>> pending(tasks.begin(), tasks.end());
     size_t total_saved = 0;
@@ -591,18 +809,26 @@ auto run_gpu_multi_engine_batch(
     for (int attempt = 0;; ++attempt) {
         std::vector<Engine*> engine_ptrs;
         engine_ptrs.reserve(gpu_engines.size());
-        for (const auto& eng : gpu_engines) {
-            engine_ptrs.push_back(eng.get());
+        for (const auto& bound : gpu_engines) {
+            engine_ptrs.push_back(bound.engine.get());
         }
         std::vector<GpuTaskStatus> outcomes;
         std::vector<std::string> outcome_errors;
+        std::vector<int> outcome_engine_indices;
         total_saved += run_gpu_pipeline(
-            runner, pending, engine_ptrs, &outcomes, &outcome_errors);
+            runner, pending, engine_ptrs, &outcomes, &outcome_errors,
+            &outcome_engine_indices);
 
         std::vector<std::pair<std::string, std::string>> retryable;
+        std::vector<int> failed_gpu_ids;
         for (size_t i = 0; i < outcomes.size(); ++i) {
             if (outcomes[i] == GpuTaskStatus::FailedRetryable) {
                 retryable.push_back(pending[i]);
+                const int eng_idx = i < outcome_engine_indices.size()
+                    ? outcome_engine_indices[i] : -1;
+                if (eng_idx >= 0 && static_cast<size_t>(eng_idx) < gpu_engines.size()) {
+                    failed_gpu_ids.push_back(gpu_engines[static_cast<size_t>(eng_idx)].gpu_id);
+                }
             } else if (outcomes[i] == GpuTaskStatus::FailedStalled) {
                 any_stalled = true;
             }
@@ -625,11 +851,28 @@ auto run_gpu_multi_engine_batch(
             break;
         }
 
-        LOG_WARNING("Engine",
-                    "GPU device-loss recovery: {} of {} file(s) failed with a "
-                    "transient Vulkan error; attempt {}/{} — rebuilding the "
-                    "GPU stack and re-running only those files",
-                    retryable.size(), pending.size(), attempt + 1, retry_budget);
+        std::vector<int> active_gpu_ids;
+        active_gpu_ids.reserve(gpu_engines.size());
+        for (const auto& bound : gpu_engines) {
+            active_gpu_ids.push_back(bound.gpu_id);
+        }
+        const MultiGpuRecoveryPlan recovery = plan_multi_gpu_recovery(
+            active_gpu_ids, failed_gpu_ids);
+
+        if (!recovery.use_single_engine_fallback) {
+            LOG_WARNING("Engine",
+                        "GPU device-loss recovery: {} of {} file(s) failed with a "
+                        "transient Vulkan error; attempt {}/{} — isolating {} failed "
+                        "GPU(s) and rebuilding {} healthy GPU(s)",
+                        retryable.size(), pending.size(), attempt + 1, retry_budget,
+                        recovery.failed_gpu_ids.size(), recovery.rebuild_gpu_ids.size());
+        } else {
+            LOG_WARNING("Engine",
+                        "GPU device-loss recovery: {} of {} file(s) failed with a "
+                        "transient Vulkan error; attempt {}/{} — rebuilding the "
+                        "GPU stack and re-running only those files",
+                        retryable.size(), pending.size(), attempt + 1, retry_budget);
+        }
 
         // Destroy every engine first (the unique_ptrs here — the hard guard
         // in deep_idle_force_release_gpu counts live engines, so they must
@@ -642,18 +885,38 @@ auto run_gpu_multi_engine_batch(
             emit_deferred_errors();
             break;
         }
-        auto rebuilt = init_engine(0);
-        if (!rebuilt.engine) {
+
+        // Rebuild 1 worker per target recovery GPU so a freshly reset Vulkan
+        // context isn't immediately saturated by concurrent workers per device.
+        for (int rebuild_id : recovery.rebuild_gpu_ids) {
+            auto rebuilt = init_engine(0, rebuild_id);
+            if (!rebuilt.engine) {
+                LOG_WARNING("Engine", "GPU engine rebuild failed ({})", rebuilt.error);
+                continue;
+            }
+            gpu_engines.push_back(BoundGpuEngine{
+                .gpu_id = rebuilt.gpu_id,
+                .engine = std::move(rebuilt.engine),
+            });
+        }
+        if (gpu_engines.empty() && !recovery.use_single_engine_fallback &&
+            !active_gpu_ids.empty()) {
+            // Last-resort single-engine fallback if every healthy GPU failed to rebuild.
+            auto rebuilt = init_engine(0, active_gpu_ids.front());
+            if (rebuilt.engine) {
+                gpu_engines.push_back(BoundGpuEngine{
+                    .gpu_id = rebuilt.gpu_id,
+                    .engine = std::move(rebuilt.engine),
+                });
+            }
+        }
+        if (gpu_engines.empty()) {
             LOG_WARNING("Engine",
-                        "GPU engine rebuild failed ({}); giving up on the "
-                        "remaining {} file(s)", rebuilt.error, retryable.size());
+                        "GPU engine rebuild failed on all devices; giving up on the "
+                        "remaining {} file(s)", retryable.size());
             emit_deferred_errors();
             break;
         }
-        // Serialize recovery rounds onto a single engine so a freshly reset
-        // Vulkan context isn't immediately saturated by concurrent workers.
-        gpu_engines = spawn_engines(1, std::move(rebuilt));
-        worker_count = gpu_engines.size();
         pending = std::move(retryable);
     }
 
@@ -667,8 +930,8 @@ auto run_gpu_multi_engine_batch(
         // both deep_idle_force_release_gpu and the desktop reaper refuse
         // every later teardown — deep idle stays disabled for this process.
         // That is the accepted cost of exiting cleanly instead of wedging.
-        for (auto& eng : gpu_engines) {
-            (void)eng.release();
+        for (auto& bound : gpu_engines) {
+            (void)bound.engine.release();
         }
     }
     return total_saved;

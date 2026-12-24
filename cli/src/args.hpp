@@ -74,6 +74,9 @@ struct Process {
     bool use_cpu = false;             // explicit --cpu (excludes --gpu): CPU-only
                                       // engine, and no GPU warm-engine daemon
     int gpu_id = -1;                  // -1 = auto, >= 0 = explicit Vulkan GPU index
+    std::string gpu_id_spec;          // raw `-g/--gpu-id` value ("-1", "0", "0,1", "auto")
+    std::vector<int> gpu_ids;         // parsed multi-GPU list when `-g 0,1,...` is given
+    bool gpu_auto_all = false;        // true when `-g auto` requests automatic multi-GPU
     bool gpu_id_explicit = false;
     bool list_gpus = false;           // --list-gpus: enumerate Vulkan GPUs and exit
     bool no_daemon = false;
