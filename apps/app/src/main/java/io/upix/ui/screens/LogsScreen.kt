@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.toClipEntry
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import io.upix.R
@@ -91,7 +92,11 @@ fun LogsScreen(
             .toList()
             .asReversed()
     }
-    val copiedCountMessage = stringResource(R.string.logs_copied_count, filteredLogs.size)
+    val copiedCountMessage = pluralStringResource(
+        R.plurals.logs_copied_count,
+        filteredLogs.size,
+        filteredLogs.size
+    )
 
     Column(
         modifier = Modifier

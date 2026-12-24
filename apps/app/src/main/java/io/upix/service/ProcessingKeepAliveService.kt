@@ -14,6 +14,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
@@ -227,6 +228,12 @@ class ProcessingKeepAliveService : Service() {
     private fun localizedGetString(@StringRes resId: Int, vararg formatArgs: Any): String =
         AppLocale.localizedContext(this).getString(resId, *formatArgs)
 
+    private fun localizedGetQuantityString(
+        @PluralsRes resId: Int,
+        quantity: Int,
+        vararg formatArgs: Any
+    ): String = AppLocale.localizedContext(this).resources.getQuantityString(resId, quantity, *formatArgs)
+
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -303,8 +310,9 @@ class ProcessingKeepAliveService : Service() {
             else -> R.string.notification_failed_title
         }
         val content = when {
-            completion.completed -> localizedGetString(
-                R.string.notification_completed_content,
+            completion.completed -> localizedGetQuantityString(
+                R.plurals.notification_completed_content,
+                completion.completedItems,
                 completion.completedItems,
                 completion.outputDirectory ?: localizedGetString(R.string.app_name)
             )

@@ -43,7 +43,10 @@
     <string name="processing_progress_skipped">Skipped %1$d (already upscaled)</string>
     <string name="home_select_model_sheet_title">Select model</string>
     <string name="home_restore_backup">Restore backups</string>
-    <string name="home_restore_backup_result_success">Restored %1$d backup(s)</string>
+    <plurals name="home_restore_backup_result_success">
+        <item quantity="one">Restored %1$d backup</item>
+        <item quantity="other">Restored %1$d backups</item>
+    </plurals>
     <string name="home_restore_backup_result_partial">Restored %1$d, failed %2$d</string>
     <string name="home_start_upscaling">Start</string>
     <string name="home_stop_processing">Stop</string>
@@ -60,7 +63,10 @@
     <string name="hero_thumbnail_remove_cd">Remove image</string>
     <string name="hero_thumbnail_folder_cd">Folder</string>
     <string name="hero_folder_badge">Folder</string>
-    <string name="hero_folder_badge_count">Folder · %1$d images</string>
+    <plurals name="hero_folder_badge_count">
+        <item quantity="one">Folder · %1$d image</item>
+        <item quantity="other">Folder · %1$d images</item>
+    </plurals>
     <string name="preview_compare_original">Original</string>
     <string name="preview_compare_upscaled">Upscaled</string>
     <string name="preview_compare_hold_original_cd">Hold to view original image</string>
@@ -114,9 +120,15 @@
     <string name="queue_retry_failed_only">Retry failed</string>
     <string name="queue_open_output">Open output</string>
     <string name="queue_share_output">Share output</string>
-    <string name="queue_outputs_count_toggle">%1$d outputs</string>
+    <plurals name="queue_outputs_count_toggle">
+        <item quantity="one">%1$d output</item>
+        <item quantity="other">%1$d outputs</item>
+    </plurals>
     <string name="share_image_chooser_title">Share image</string>
-    <string name="share_images_chooser_title">Share %1$d images</string>
+    <plurals name="share_images_chooser_title">
+        <item quantity="one">Share %1$d image</item>
+        <item quantity="other">Share %1$d images</item>
+    </plurals>
     <string name="preview_page_indicator_cd">Image %1$d of %2$d</string>
     <string name="queue_remove">Remove</string>
     <string name="queue_no_image">No preview</string>
@@ -124,7 +136,10 @@
     <string name="queue_allocation_summary">%1$s · %2$s · %3$s%4$s</string>
     <string name="queue_mode_distributed">PC offload</string>
     <string name="queue_mode_standalone">Local</string>
-    <string name="queue_expected_count">%1$d images</string>
+    <plurals name="queue_expected_count">
+        <item quantity="one">%1$d image</item>
+        <item quantity="other">%1$d images</item>
+    </plurals>
     <string name="queue_expected_pending">Counting</string>
     <string name="queue_write_to_output">Save to output folder</string>
     <string name="queue_backup_suffix"> (backed up)</string>
@@ -140,11 +155,13 @@
     <string name="checkpoint_discard">Discard</string>
 
     <!-- Models screen and model import feedback -->
-    <string name="models_discovered_summary">%1$d model(s) found</string>
+    <plurals name="models_discovered_summary">
+        <item quantity="one">%1$d model found</item>
+        <item quantity="other">%1$d models found</item>
+    </plurals>
     <string name="models_refresh">Refresh models</string>
     <string name="models_import">Import</string>
     <string name="models_download">Download</string>
-    <string name="models_import_rules">Matching .param &amp; .bin pairs or .zip</string>
     <string name="models_empty_catalog_hint">Download models from the built-in catalog, or import matching .param &amp; .bin pairs or .zip files.</string>
     <string name="models_empty_hint">No models found</string>
     <string name="model_picker_empty_title">No models installed yet</string>
@@ -152,8 +169,14 @@
     <string name="models_action_upload">Upload to PC</string>
     <string name="models_action_download">Download from PC</string>
     <string name="models_delete">Delete</string>
-    <string name="models_import_result_partial">Imported %1$d model(s), %2$d invalid</string>
-    <string name="models_import_result_success">Imported %1$d model(s)</string>
+    <plurals name="models_import_result_partial">
+        <item quantity="one">Imported %1$d model, %2$d invalid</item>
+        <item quantity="other">Imported %1$d models, %2$d invalid</item>
+    </plurals>
+    <plurals name="models_import_result_success">
+        <item quantity="one">Imported %1$d model</item>
+        <item quantity="other">Imported %1$d models</item>
+    </plurals>
     <!-- Model import failure detail (resolved by MainViewModel / ModelRepository) -->
     <string name="models_import_error_no_files">No model files selected</string>
     <string name="models_import_error_staging_dir">Import failed: unable to create staging file</string>
@@ -359,15 +382,24 @@
     <string name="queue_share_output_failed">Failed to share output; the file may have been moved or deleted</string>
     <string name="storage_write_permission_denied">Storage permission denied; queue not started</string>
     <string name="queue_clear_confirm_title">Clear queue</string>
-    <string name="queue_clear_confirm_body">Remove all %1$d queue item(s) and clear selected images?</string>
+    <plurals name="queue_clear_confirm_body">
+        <item quantity="one">Remove %1$d queue item and clear selected images?</item>
+        <item quantity="other">Remove all %1$d queue items and clear selected images?</item>
+    </plurals>
     <string name="logs_clear_confirm_title">Clear logs</string>
     <string name="logs_clear_confirm_body">Clear all log entries?</string>
     <string name="models_delete_confirm_title">Delete model</string>
     <string name="models_delete_confirm_body">Delete \"%1$s\" from this device? This cannot be undone.</string>
     <string name="checkpoint_discard_confirm_title">Discard checkpoint</string>
     <string name="checkpoint_discard_confirm_body">Discard the saved checkpoint from the last task?</string>
-    <string name="checkpoint_more_items">%1$d more item(s) not shown</string>
-    <string name="logs_copied_count">Copied %1$d log entry/entries</string>
+    <plurals name="checkpoint_more_items">
+        <item quantity="one">%1$d more item not shown</item>
+        <item quantity="other">%1$d more items not shown</item>
+    </plurals>
+    <plurals name="logs_copied_count">
+        <item quantity="one">Copied %1$d log entry</item>
+        <item quantity="other">Copied %1$d log entries</item>
+    </plurals>
     <string name="log_entry_copied">Log entry copied</string>
     <string name="models_download_cancel">Cancel download</string>
     <string name="connection_port_invalid">Invalid port</string>
@@ -384,7 +416,10 @@
     <string name="notification_processing_counts">Processed %1$d/%2$d</string>
     <string name="notification_processing_current">Current: %1$s</string>
     <string name="notification_completed_title">Batch completed</string>
-    <string name="notification_completed_content">Processed %1$d image(s) · Saved to %2$s</string>
+    <plurals name="notification_completed_content">
+        <item quantity="one">Processed %1$d image · Saved to %2$s</item>
+        <item quantity="other">Processed %1$d images · Saved to %2$s</item>
+    </plurals>
     <string name="notification_failed_title">Batch failed</string>
     <string name="notification_failed_content">Completed %1$d/%2$d: %3$s</string>
     <string name="notification_canceled_title">Batch canceled</string>
