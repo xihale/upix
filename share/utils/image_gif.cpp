@@ -986,8 +986,8 @@ public:
 
         // Graphic Control Extension
         const uint8_t disposal = has_transparency ? 2u : 1u;
-        const uint8_t gce_packed =
-            static_cast<uint8_t>((disposal << 2) | (has_transparency ? 1u : 0u));
+        const uint8_t gce_packed = static_cast<uint8_t>(
+            (static_cast<unsigned>(disposal) << 2u) | (has_transparency ? 1u : 0u));
         const uint16_t delay_cs = static_cast<uint16_t>(
             std::clamp((delay_ms + 5) / 10, 0, 65535));
         out_.push_back(0x21u);
