@@ -72,7 +72,7 @@ table.sort(host_test_targets)
 
 -- Package sets shared by several test binaries.
 local TEST_CODEC_PKGS = {"libwebp", "libpng", "libjpeg", "libdeflate"}
-local TEST_ENGINE_PKGS = {"ncnn~runtime", "libsodium", "libwebp", "libpng", "libjpeg", "libdeflate"}
+local TEST_ENGINE_PKGS = {"ncnn~runtime", "libsodium", "libwebp", "libpng", "libjpeg", "libdeflate", "yyjson"}
 if has_config("tiff") then
     table.insert(TEST_CODEC_PKGS, "libtiff")
     table.insert(TEST_ENGINE_PKGS, "libtiff")
