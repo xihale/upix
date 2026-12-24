@@ -237,6 +237,12 @@
     <string name="processing_remote_phase_inference">PC 推理中 %1$d%%</string>
     <string name="processing_remote_phase_inference_eta">PC 推理中 %1$d%% · 预计 %2$d 秒</string>
     <string name="processing_remote_phase_encoding">PC 正在编码结果…</string>
+    <!-- Local per-image phase (streamed native engine tile progress) -->
+    <string name="processing_local_phase_preparing">准备中…</string>
+    <string name="processing_local_phase_loading_model">正在加载模型…</string>
+    <string name="processing_local_phase_inference">正在超分 %1$d%%</string>
+    <string name="processing_local_phase_inference_eta">正在超分 %1$d%% · 预计 %2$d 秒</string>
+    <string name="processing_local_phase_encoding">正在编码输出…</string>
     <!-- Processing run messages (resolved by ProcessingRunPlanner / ProcessingRunEngine) -->
     <string name="processing_remote_fallback">PC 处理失败，批次已中止（可用断点续跑）</string>
     <string name="processing_error_model_not_found">未找到模型：%1$s</string>

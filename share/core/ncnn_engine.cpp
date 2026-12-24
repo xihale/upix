@@ -1523,7 +1523,8 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
 } // namespace
 
     auto NCNNEngineImpl::process_u8(const uint8_t* input, uint8_t* output, int width, int height, int channels,
-                    const std::atomic<bool>& cancel_flag)
+                    const std::atomic<bool>& cancel_flag,
+                    std::function<void(const ProcessingProgress&)> progress_callback)
         -> expected<void, EngineError> {
         if (!initialized_) {
             return std::unexpected(EngineError{1, "Engine not initialized"});
@@ -1581,6 +1582,7 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                 task.channels = channels;
                 task.regions = &regions;
                 task.config = tile_config;
+                task.progress_callback = progress_callback;
 
                 auto u8_result = process_tiles_gpu_u8_queue({task}, cancel_flag);
                 if (!u8_result.has_value()) {
@@ -1691,7 +1693,7 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                     channels,
                     regions,
                     tile_config,
-                    {},
+                    progress_callback,
                     cancel_flag
                 );
                 if (!tile_result.has_value()) {
@@ -1788,7 +1790,7 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
         auto tile_result = tp.process_image(
             input_float.data(), output_float.data(),
             width, height, channels,
-            *this, tile_config, {}, cancel_flag
+            *this, tile_config, progress_callback, cancel_flag
         );
         if (!tile_result.has_value()) {
             return std::unexpected(EngineError{25, "CPU tile pipeline failed: " + tile_result.error().message});
