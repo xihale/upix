@@ -95,7 +95,7 @@ void add_upscale_command(CLI::App& app) {
         ->check(CLI::Range(0, 100));
     app.add_option("--output-format", proc_args.output_format,
                     "Output format (default: auto from extension)")
-        ->check(CLI::IsMember({"png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp"}));
+        ->check(CLI::IsMember({"png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp", "gif"}));
     auto* scale_opt =
         app.add_option("--scale", proc_args.output_scale,
                         "Custom output scale factor relative to input (0.01-16, default: native model scale)")

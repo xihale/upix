@@ -439,6 +439,23 @@ void test_gather_and_paths(const fs::path& tmp) {
     cfg.output_format = "bmp";
     CHECK(compute_batch_output_path(tif_item, "AnimeSharp-x4", cfg, "", false) ==
           tiff_bmp_dir / "scan1_AnimeSharp-x4.bmp");
+
+    // GIF directory discovery + Follow/explicit output paths
+    const fs::path gif_dir = tmp / "gif_album";
+    write_bytes(gif_dir / "sticker.gif", "GIF89a");
+    write_bytes(gif_dir / "anim.GIF", "GIF89a");
+    const fs::path gif_out = tmp / "gif_out";
+    auto gif_tasks = gather_directory_tasks(gif_dir.string(), gif_out.string(), err, true);
+    CHECK(gif_tasks.has_value());
+    CHECK(gif_tasks->size() == 2);
+
+    cfg.output_format.clear();
+    const BatchInput gif_item{(gif_dir / "sticker.gif").string(), ""};
+    CHECK(compute_batch_output_path(gif_item, "AnimeSharp-x4", cfg, "", false) ==
+          gif_dir / "sticker_AnimeSharp-x4.gif");
+    cfg.output_format = "gif";
+    CHECK(compute_batch_output_path(bmp_item, "AnimeSharp-x4", cfg, "", false) ==
+          tiff_bmp_dir / "tex_AnimeSharp-x4.gif");
 }
 
 void test_filename_templates_and_overwrite_policy(const fs::path& tmp) {

@@ -32,6 +32,11 @@ struct PreparedTask {
     int channels = 0;
     size_t pixel_bytes = 0;  // decoded frame bytes, for queue byte caps
     Image input_image;
+    // Multi-frame animation payload (populated only for animated GIF/WebP;
+    // static images leave these empty and stay on the zero-copy single-frame path).
+    bool is_animated = false;
+    std::string animated_input_format{};
+    std::vector<uint8_t> animated_raw_bytes{};
     // Index into the caller's task list: lets run_gpu_pipeline's save stage
     // report per-task outcomes (for the device-loss retry) without another
     // path lookup.
@@ -68,6 +73,11 @@ struct ProcessedTask {
     // save (inference failure / cancellation) cleans up after itself.
     std::unique_ptr<StreamingImageEncoder> stream_encoder;
     std::string final_out_path;  // resolved output path, valid when stream_encoder
+
+    // Pre-encoded output payload (used by animated GIF/WebP incremental encode
+    // so save_processed_task only needs to atomically publish the bytes).
+    bool has_pre_encoded = false;
+    std::vector<uint8_t> pre_encoded_bytes{};
 };
 
 enum class TaskResult { Success, Failure, Skipped };

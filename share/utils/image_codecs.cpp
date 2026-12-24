@@ -32,6 +32,7 @@ extern "C" {
 #include <png.h>
 #include <jpeglib.h>
 #include <webp/decode.h>
+#include <webp/demux.h>
 #include <webp/encode.h>
 #include <webp/mux.h>
 #include <libdeflate.h>
@@ -2004,6 +2005,74 @@ auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     const int height = features.height;
     const int channels = features.has_alpha ? 4 : 3;
 
+    // Animated WebP containers (VP8X + ANIM/ANMF) cannot be decoded by the
+    // single-frame WebPDecode API (it returns VP8_STATUS_UNSUPPORTED_FEATURE).
+    // Decode frame 0 via WebPAnimDecoder so single-frame callers (Image::load,
+    // thumbnails, static GIF/WebP fallback) succeed cleanly. Static WebP stays
+    // on the zero-copy WebPDecode fast path below.
+    if (features.has_animation != 0) {
+        WebPAnimDecoderOptions dec_opts;
+        if (!WebPAnimDecoderOptionsInit(&dec_opts)) {
+            return std::unexpected(ImageError{7, "WebP anim decoder init failed"});
+        }
+        dec_opts.color_mode = MODE_RGBA;
+        dec_opts.use_threads = 1;
+
+        const WebPData webp_data{buffer.data(), buffer.size()};
+        WebPAnimDecoder* dec = WebPAnimDecoderNew(&webp_data, &dec_opts);
+        if (dec == nullptr) {
+            return std::unexpected(ImageError{7, "WebP animated decode failed"});
+        }
+        struct AnimDecGuard {
+            WebPAnimDecoder* d;
+            ~AnimDecGuard() { WebPAnimDecoderDelete(d); }
+        } guard{dec};
+
+        WebPAnimInfo anim_info{};
+        if (WebPAnimDecoderGetInfo(dec, &anim_info) == 0 ||
+            anim_info.canvas_width == 0 || anim_info.canvas_height == 0 ||
+            anim_info.frame_count == 0) {
+            return std::unexpected(ImageError{7, "Invalid animated WebP info"});
+        }
+        if (anim_info.canvas_width > static_cast<uint32_t>(kMaxImageDimension) ||
+            anim_info.canvas_height > static_cast<uint32_t>(kMaxImageDimension)) {
+            return std::unexpected(ImageError{7, "Animated WebP dimensions out of range"});
+        }
+
+        uint8_t* rgba_buf = nullptr;
+        int timestamp_ms = 0;
+        if (WebPAnimDecoderGetNext(dec, &rgba_buf, &timestamp_ms) == 0 ||
+            rgba_buf == nullptr) {
+            return std::unexpected(ImageError{7, "WebP animated frame decode failed"});
+        }
+
+        const int cw = static_cast<int>(anim_info.canvas_width);
+        const int ch = static_cast<int>(anim_info.canvas_height);
+        const size_t n = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+        int out_channels = channels;
+        if (out_channels != 4) {
+            for (size_t i = 0; i < n; ++i) {
+                if (rgba_buf[i * 4u + 3u] != 255u) {
+                    out_channels = 4;
+                    break;
+                }
+            }
+        }
+        Image img(cw, ch, out_channels);
+        if (out_channels == 4) {
+            std::memcpy(img.data(), rgba_buf, n * 4u);
+        } else {
+            uint8_t* dst = img.data();
+            for (size_t i = 0; i < n; ++i) {
+                dst[i * 3u + 0u] = rgba_buf[i * 4u + 0u];
+                dst[i * 3u + 1u] = rgba_buf[i * 4u + 1u];
+                dst[i * 3u + 2u] = rgba_buf[i * 4u + 2u];
+            }
+        }
+        img.set_metadata(extract_webp_metadata(buffer));
+        return img;
+    }
+
     // Decoder config instead of the one-shot WebPDecodeRGB*: enables
     // multithreaded decode and decodes straight into the Image buffer
     // (the simple API forces an extra full-size copy).
@@ -2026,6 +2095,46 @@ auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     }
     img.set_metadata(extract_webp_metadata(buffer));
     return img;
+}
+
+auto extract_webp_metadata_chunks(std::span<const uint8_t> buffer) -> ImageMetadata {
+    return extract_webp_metadata(buffer);
+}
+
+auto webp_attach_metadata_to_anim(std::vector<uint8_t>& encoded,
+                                  const std::string& xmp,
+                                  const ImageMetadata& metadata) -> bool {
+    const WebPData image{encoded.data(), encoded.size()};
+    WebPMux* mux = WebPMuxCreate(&image, 1);
+    if (mux == nullptr) {
+        return false;
+    }
+    bool ok = true;
+    if (ok && !metadata.icc.empty()) {
+        const WebPData icc_chunk{metadata.icc.data(), metadata.icc.size()};
+        ok = WebPMuxSetChunk(mux, "ICCP", &icc_chunk, 1) == WEBP_MUX_OK;
+    }
+    if (ok && !metadata.exif.empty()) {
+        const auto tiff = exif::strip_exif_header(metadata.exif);
+        if (!tiff.empty()) {
+            const WebPData exif_chunk{tiff.data(), tiff.size()};
+            ok = WebPMuxSetChunk(mux, "EXIF", &exif_chunk, 1) == WEBP_MUX_OK;
+        }
+    }
+    if (ok && !xmp.empty()) {
+        const WebPData xmp_chunk{
+            reinterpret_cast<const uint8_t*>(xmp.data()), xmp.size()};
+        ok = WebPMuxSetChunk(mux, "XMP ", &xmp_chunk, 1) == WEBP_MUX_OK;
+    }
+    WebPData assembled{nullptr, 0};
+    if (ok && WebPMuxAssemble(mux, &assembled) == WEBP_MUX_OK) {
+        encoded.assign(assembled.bytes, assembled.bytes + assembled.size);
+    } else {
+        ok = false;
+    }
+    WebPDataClear(&assembled);
+    WebPMuxDelete(mux);
+    return ok;
 }
 
 } // namespace upix::detail

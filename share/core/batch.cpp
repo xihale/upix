@@ -24,10 +24,13 @@
 #include <utility>
 #include <vector>
 
+#include "utils/animated_image.hpp"
 #include "utils/exif.hpp"
 #include "utils/image.hpp"
+#include "utils/image_internal.hpp"
 #include "utils/logger.hpp"
 #include "utils/sr_marker.hpp"
+#include "core/animated_upscale.hpp"
 #include "core/engine.hpp"
 #include "core/engine_pool.hpp"
 #include "core/gpu_retry.hpp"
@@ -188,8 +191,23 @@ auto BatchRunner::prepare_task(const std::string& in_path,
                      model_name_used, marker->model, in_path);
         }
     }
-    auto img_res = Image::load_from_memory(
-        fs::path(in_path).extension().string(), raw.value());
+    const std::string in_ext = fs::path(in_path).extension().string();
+    const AnimationInfo anim_info = probe_animation(in_ext, raw.value());
+    if (anim_info.is_animated) {
+        PreparedTask prepared;
+        prepared.in_path = in_path;
+        prepared.out_path = effective_out.string();
+        prepared.is_animated = true;
+        prepared.animated_input_format = in_ext;
+        prepared.animated_raw_bytes = std::move(raw.value());
+        prepared.width = anim_info.width;
+        prepared.height = anim_info.height;
+        prepared.channels = anim_info.has_alpha ? 4 : 3;
+        prepared.pixel_bytes = prepared.animated_raw_bytes.size();
+        return {PrepareStatus::Ok, std::move(prepared)};
+    }
+
+    auto img_res = Image::load_from_memory(in_ext, raw.value());
     if (!img_res.has_value()) {
         LOG_ERROR("Task", "Failed to load image: {}", in_path);
         if (callbacks.on_error) callbacks.on_error(in_path, img_res.error().message);
@@ -326,6 +344,78 @@ auto BatchRunner::infer_prepared_task(
     const int native_height = static_cast<int>(out_h64);
     const int effective_marker_scale = std::max(
         1, static_cast<int>(std::lround(resolved_size.effective_scale)));
+
+    if (prepared.is_animated) {
+        const std::filesystem::path out_path_obj(prepared.out_path);
+        const std::filesystem::path final_out_path = overwrite_original
+            ? fs::path(prepared.in_path)
+            : resolve_output_path(out_path_obj, config);
+        const std::string out_format =
+            infer_format_from_extension(final_out_path.string());
+        const auto sr_xmp = sr_marker::build_xmp(
+            model_name_used, effective_marker_scale,
+            static_cast<int64_t>(std::time(nullptr)));
+
+        auto anim_res = upscale_animated_from_memory(
+            prepared.animated_input_format,
+            prepared.animated_raw_bytes,
+            out_format,
+            prepared.in_path,
+            eng,
+            local_config,
+            tile_config,
+            model_input_channels,
+            sr_xmp,
+            [&](const ProcessingProgress& prog) {
+                if (!callbacks.on_progress) return;
+                long long eta = 0;
+                if (prog.completed_tiles > 0 && prog.total_tiles > prog.completed_tiles) {
+                    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - batch_start_time).count();
+                    eta = secs * (static_cast<long long>(prog.total_tiles) -
+                                  static_cast<long long>(prog.completed_tiles)) /
+                          static_cast<long long>(prog.completed_tiles);
+                }
+                callbacks.on_progress(prog, static_cast<int>(eta));
+            },
+            cancel);
+        if (!anim_res.has_value()) {
+            const bool retryable = anim_res.error().transient_gpu;
+            const bool stalled = anim_res.error().submit_stalled;
+            const bool defer_error_callback = (failure != nullptr && retryable);
+            if (is_cancelled()) {
+                LOG_WARNING("Task", "Processing cancelled by signal");
+            } else if (callbacks.on_error && !defer_error_callback) {
+                callbacks.on_error(prepared.in_path, anim_res.error().message);
+            }
+            LOG_ERROR("Task", "Animated processing failed: {}", anim_res.error().message);
+            if (failure != nullptr) {
+                failure->retryable = retryable;
+                failure->stalled = stalled;
+                failure->message = anim_res.error().message;
+            }
+            return std::nullopt;
+        }
+
+        ProcessedTask processed;
+        processed.in_path = prepared.in_path;
+        processed.out_path = prepared.out_path;
+        processed.task_index = prepared.task_index;
+        processed.out_width = anim_res->out_width;
+        processed.out_height = anim_res->out_height;
+        processed.channels = anim_res->channels;
+        processed.scale = anim_res->effective_marker_scale;
+        if (anim_res->wrote_static_fallback) {
+            processed.pixel_bytes = anim_res->static_first_frame.size();
+            processed.output_image = std::move(anim_res->static_first_frame);
+            processed.metadata = std::move(anim_res->metadata);
+        } else {
+            processed.has_pre_encoded = true;
+            processed.pixel_bytes = anim_res->encoded_bytes.size();
+            processed.pre_encoded_bytes = std::move(anim_res->encoded_bytes);
+        }
+        return processed;
+    }
 
     // Line-encodable formats (PNG/JPEG) stream when output stays at native
     // model scale: the final output path is resolved and the backup taken
@@ -515,6 +605,18 @@ auto BatchRunner::save_processed_task(ProcessedTask&& processed) const -> bool {
             if (callbacks.on_error) callbacks.on_error(processed.in_path, backup_err);
             return false;
         }
+    }
+
+    if (processed.has_pre_encoded) {
+        auto write_res = detail::write_file(final_out_path, processed.pre_encoded_bytes);
+        if (!write_res.has_value()) {
+            LOG_ERROR("Task", "Failed to save output: {} -> {}",
+                      write_res.error().message, final_out_path.string());
+            if (callbacks.on_error) callbacks.on_error(processed.in_path, write_res.error().message);
+            return false;
+        }
+        if (callbacks.on_saved) callbacks.on_saved(final_out_path.string());
+        return true;
     }
 
     const auto sr_xmp = sr_marker::build_xmp(

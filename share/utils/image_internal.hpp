@@ -1,6 +1,7 @@
 #pragma once
 
 #include "image.hpp"
+#include "animated_image.hpp"
 
 #include <array>
 #include <cstddef>
@@ -175,5 +176,25 @@ auto save_tiff_to_memory(const Image& image, const std::string& xmp,
 
 auto load_tiff(std::span<const uint8_t> buffer)
     -> expected<Image, ImageError>;
+
+auto save_gif_to_memory(const Image& image, const std::string& xmp = {})
+    -> expected<std::vector<uint8_t>, ImageError>;
+
+auto load_gif(std::span<const uint8_t> buffer)
+    -> expected<Image, ImageError>;
+
+// WebP metadata helpers shared with animated WebP decode/encode.
+auto extract_webp_metadata_chunks(std::span<const uint8_t> buffer) -> ImageMetadata;
+auto webp_attach_metadata_to_anim(std::vector<uint8_t>& encoded,
+                                  const std::string& xmp,
+                                  const ImageMetadata& metadata) -> bool;
+
+// Internal GIF animation factories (implemented in image_gif.cpp, dispatched by animated_image.cpp).
+auto probe_gif_animation(std::span<const uint8_t> data) -> AnimationInfo;
+auto open_gif_decoder(std::span<const uint8_t> data, uint64_t max_total_pixels)
+    -> expected<std::unique_ptr<AnimatedDecoder>, ImageError>;
+auto open_gif_encoder(int width, int height, int loop_count,
+                      const std::string& xmp, bool write_netscape_loop)
+    -> expected<std::unique_ptr<AnimatedEncoder>, ImageError>;
 
 } // namespace upix::detail
