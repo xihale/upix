@@ -294,7 +294,11 @@ internal fun restoreBackup(
                 val msg = if (failed > 0) {
                     context.getString(R.string.home_restore_backup_result_partial, restored, failed)
                 } else {
-                    context.getString(R.string.home_restore_backup_result_success, restored)
+                    context.resources.getQuantityString(
+                        R.plurals.home_restore_backup_result_success,
+                        restored,
+                        restored
+                    )
                 }
                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 // Refresh backup availability state after restore

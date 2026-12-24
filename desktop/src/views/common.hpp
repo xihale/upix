@@ -1,6 +1,7 @@
 // views/common.hpp — shared view-layer state and small draw helpers.
 #pragma once
 
+#include "app/texture_upload_helpers.hpp"
 #include "app_state.hpp"
 #include "ui/controls.hpp"
 #include "ui/geist.hpp"
@@ -118,7 +119,6 @@ struct UiViewState {
     bool modelPickerHasOrigin = false;
     float modelPickerAnimT = 0.0f;
     int prevRenderedTab = -1;
-    int tabTransitionDir = 0;
     double tabTransitionStartSec = 0.0;
     bool tabTransitionActive = false;
     std::string modelsSceneFilter = "all";
@@ -176,6 +176,7 @@ struct UiViewState {
     std::unordered_map<std::string, VulkanTexture> thumbCache;
     std::vector<std::string> thumbLru;
     std::unordered_map<std::string, bool> fileExistsCache;
+    upix::app::OutputPathExistsCache outputExistsCache;
 
     // Paths whose decode/upload already failed (corrupt file, OOM, no device
     // memory). Kept bounded; prevents a multi-hundred-MB re-decode per frame.
@@ -303,7 +304,6 @@ inline void openLocalPathInSystem(const std::filesystem::path& p) {
     SDL_OpenURL(url.c_str());
 }
 
-void renderNavRail(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::gui::Snapshot& snap);
 void renderTopBar(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::gui::Snapshot& snap);
 void renderWorkbench(ImDrawList* dl, ImVec2 winSize, UiViewState& ui,
                      upix::gui::AppState& app, const upix::gui::Snapshot& snap,

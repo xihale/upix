@@ -35,6 +35,7 @@ struct DownloadProgress {
 
 struct ModelDownloadResult {
     bool ok = false;
+    bool cancelled = false;
     std::string message;            // human-readable error on failure
     std::string param_path;         // installed files on success
     std::string bin_path;
@@ -115,19 +116,23 @@ enum class UrlPolicy { HttpsOnly, AllowLocalFileForTests };
 
 // Download `model` (from the manifest) and install into `models_dir`.
 // `on_progress` is called with accumulated bytes (may be called frequently).
+// `is_cancelled`, when non-empty, is polled during transfer/install to abort cooperatively.
 auto download_model(const RemoteModel& model,
                     const std::string& models_dir,
                     const std::function<void(const DownloadProgress&)>& on_progress,
-                    UrlPolicy policy = UrlPolicy::HttpsOnly)
+                    UrlPolicy policy = UrlPolicy::HttpsOnly,
+                    const std::function<bool()>& is_cancelled = {})
     -> ModelDownloadResult;
 auto download_model(const RemoteModel& model,
                     const std::string& models_dir,
                     const std::function<void(const DownloadProgress&)>& on_progress,
                     ModelSource source,
-                    UrlPolicy policy = UrlPolicy::HttpsOnly)
+                    UrlPolicy policy = UrlPolicy::HttpsOnly,
+                    const std::function<bool()>& is_cancelled = {})
     -> ModelDownloadResult;
 
 // Build the manifest URL for a repo ("owner/name" or "" for the default).
 auto manifest_url(const std::string& repo) -> std::string;
+auto manifest_url(const std::string& repo, ModelSource source) -> std::string;
 
 }  // namespace upix

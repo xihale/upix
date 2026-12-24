@@ -5,10 +5,27 @@ export const MAX_WEB_EDGE = 16384;
 export const MAX_WEB_PIXELS = 100_000_000;
 export const MAX_OUTPUT_SCALE = 16;
 
+export const RESIZE_ERROR_CODES = Object.freeze({
+  INVALID_INPUT: 'INVALID_INPUT',
+  INVALID_SCALE: 'INVALID_SCALE',
+  INVALID_WIDTH: 'INVALID_WIDTH',
+  INVALID_HEIGHT: 'INVALID_HEIGHT',
+  CONFLICTING_OPTIONS: 'CONFLICTING_OPTIONS',
+  EXCEEDS_MAX_EDGE: 'EXCEEDS_MAX_EDGE',
+  EXCEEDS_MAX_PIXELS: 'EXCEEDS_MAX_PIXELS',
+});
+
+function createResizeError(code, message, details = {}) {
+  const err = new Error(message);
+  err.code = code;
+  err.details = details;
+  return err;
+}
+
 /**
  * Resolve post-upscale target dimensions from input size, native model scale,
- * and optional user sizing settings. Throws an Error on invalid, conflicting,
- * or out-of-bounds sizing parameters.
+ * and optional user sizing settings. Throws an Error with structured `code`
+ * and `details` on invalid, conflicting, or out-of-bounds sizing parameters.
  */
 export function resolveOutputDimensions({
   inW,
@@ -22,7 +39,11 @@ export function resolveOutputDimensions({
   const h0 = Math.floor(Number(inH));
   const s0 = Math.floor(Number(nativeScale));
   if (!Number.isFinite(w0) || w0 <= 0 || !Number.isFinite(h0) || h0 <= 0 || !Number.isFinite(s0) || s0 <= 0) {
-    throw new Error('Invalid input dimensions or native model scale');
+    throw createResizeError(
+      RESIZE_ERROR_CODES.INVALID_INPUT,
+      'Invalid input dimensions or native model scale',
+      { inW: w0, inH: h0, nativeScale: s0 },
+    );
   }
 
   const reqScale = outputScale == null || outputScale === '' ? 0 : Number(outputScale);
@@ -30,16 +51,32 @@ export function resolveOutputDimensions({
   const reqH = outputHeight == null || outputHeight === '' ? 0 : Number(outputHeight);
 
   if (!Number.isFinite(reqScale) || reqScale < 0 || reqScale > MAX_OUTPUT_SCALE) {
-    throw new Error(`outputScale must be 0 (native) or between (0, ${MAX_OUTPUT_SCALE}]`);
+    throw createResizeError(
+      RESIZE_ERROR_CODES.INVALID_SCALE,
+      `outputScale must be 0 (native) or between (0, ${MAX_OUTPUT_SCALE}]`,
+      { scale: reqScale, maxScale: MAX_OUTPUT_SCALE },
+    );
   }
   if (!Number.isFinite(reqW) || reqW < 0 || !Number.isInteger(reqW) || reqW > MAX_WEB_EDGE) {
-    throw new Error(`outputWidth must be an integer between 0 and ${MAX_WEB_EDGE}`);
+    throw createResizeError(
+      RESIZE_ERROR_CODES.INVALID_WIDTH,
+      `outputWidth must be an integer between 0 and ${MAX_WEB_EDGE}`,
+      { width: reqW, maxEdge: MAX_WEB_EDGE },
+    );
   }
   if (!Number.isFinite(reqH) || reqH < 0 || !Number.isInteger(reqH) || reqH > MAX_WEB_EDGE) {
-    throw new Error(`outputHeight must be an integer between 0 and ${MAX_WEB_EDGE}`);
+    throw createResizeError(
+      RESIZE_ERROR_CODES.INVALID_HEIGHT,
+      `outputHeight must be an integer between 0 and ${MAX_WEB_EDGE}`,
+      { height: reqH, maxEdge: MAX_WEB_EDGE },
+    );
   }
   if (reqScale > 0 && (reqW > 0 || reqH > 0)) {
-    throw new Error('outputScale cannot be combined with outputWidth or outputHeight');
+    throw createResizeError(
+      RESIZE_ERROR_CODES.CONFLICTING_OPTIONS,
+      'outputScale cannot be combined with outputWidth or outputHeight',
+      { outputScale: reqScale, outputWidth: reqW, outputHeight: reqH },
+    );
   }
 
   const nativeW = w0 * s0;
@@ -77,10 +114,24 @@ export function resolveOutputDimensions({
   }
 
   if (dstW > MAX_WEB_EDGE || dstH > MAX_WEB_EDGE) {
-    throw new Error(`Target dimensions ${dstW}×${dstH} exceed maximum edge limit (${MAX_WEB_EDGE} px)`);
+    throw createResizeError(
+      RESIZE_ERROR_CODES.EXCEEDS_MAX_EDGE,
+      `Target dimensions ${dstW}×${dstH} exceed maximum edge limit (${MAX_WEB_EDGE} px)`,
+      { width: dstW, height: dstH, maxEdge: MAX_WEB_EDGE },
+    );
   }
   if (dstW * dstH > MAX_WEB_PIXELS) {
-    throw new Error(`Target resolution ${dstW}×${dstH} exceeds maximum pixel limit (100 MP)`);
+    throw createResizeError(
+      RESIZE_ERROR_CODES.EXCEEDS_MAX_PIXELS,
+      `Target resolution ${dstW}×${dstH} exceeds maximum pixel limit (100 MP)`,
+      {
+        width: dstW,
+        height: dstH,
+        pixels: dstW * dstH,
+        maxPixels: MAX_WEB_PIXELS,
+        maxMegapixels: MAX_WEB_PIXELS / 1_000_000,
+      },
+    );
   }
 
   return {
@@ -172,6 +223,73 @@ function clampU8(v) {
   return Math.floor(v + 0.5);
 }
 
+function computeHorizontalRow(
+  srcU8,
+  srcRowOff,
+  ringBuf,
+  dstRowOff,
+  dstW,
+  channels,
+  hasAlpha,
+  alphaCh,
+  planX,
+) {
+  const { starts, counts, offsets, weights } = planX;
+  for (let x = 0; x < dstW; x += 1) {
+    const start = starts[x];
+    const count = counts[x];
+    const wOff = offsets[x];
+    let a0 = 0;
+    let a1 = 0;
+    let a2 = 0;
+    let a3 = 0;
+
+    if (hasAlpha) {
+      if (channels === 4) {
+        for (let k = 0; k < count; k += 1) {
+          const w = weights[wOff + k];
+          const pxOff = srcRowOff + (start + k) * 4;
+          const alpha = srcU8[pxOff + 3];
+          const wa = w * (alpha / 255);
+          a0 += srcU8[pxOff] * wa;
+          a1 += srcU8[pxOff + 1] * wa;
+          a2 += srcU8[pxOff + 2] * wa;
+          a3 += alpha * w;
+        }
+      } else {
+        for (let k = 0; k < count; k += 1) {
+          const w = weights[wOff + k];
+          const pxOff = srcRowOff + (start + k) * 2;
+          const alpha = srcU8[pxOff + alphaCh];
+          const wa = w * (alpha / 255);
+          a0 += srcU8[pxOff] * wa;
+          a1 += alpha * w;
+        }
+      }
+    } else if (channels === 3) {
+      for (let k = 0; k < count; k += 1) {
+        const w = weights[wOff + k];
+        const pxOff = srcRowOff + (start + k) * 3;
+        a0 += srcU8[pxOff] * w;
+        a1 += srcU8[pxOff + 1] * w;
+        a2 += srcU8[pxOff + 2] * w;
+      }
+    } else {
+      for (let k = 0; k < count; k += 1) {
+        const w = weights[wOff + k];
+        const pxOff = srcRowOff + (start + k);
+        a0 += srcU8[pxOff] * w;
+      }
+    }
+
+    const dstOff = dstRowOff + x * channels;
+    ringBuf[dstOff] = a0;
+    if (channels >= 2) ringBuf[dstOff + 1] = a1;
+    if (channels >= 3) ringBuf[dstOff + 2] = a2;
+    if (channels === 4) ringBuf[dstOff + 3] = a3;
+  }
+}
+
 /**
  * Separable Lanczos-3 / Catmull-Rom bicubic resampler for interleaved u8 pixel buffers.
  * Supports 1 to 4 channels; uses premultiplied alpha for 2- and 4-channel buffers.
@@ -198,109 +316,104 @@ export function resizeImageU8(srcU8, srcW, srcH, dstW, dstH, channels, filter = 
   const planX = buildTapPlan(srcW, dstW, filter);
   const planY = buildTapPlan(srcH, dstH, filter);
 
-  // Horizontal pass: srcW x srcH -> dstW x srcH (float)
-  const tmp = new Float32Array(dstW * srcH * channels);
   const srcRowStride = srcW * channels;
-  const tmpRowStride = dstW * channels;
+  const rowStride = dstW * channels;
 
-  for (let y = 0; y < srcH; y += 1) {
-    const srcRowOff = y * srcRowStride;
-    const tmpRowOff = y * tmpRowStride;
-    for (let x = 0; x < dstW; x += 1) {
-      const start = planX.starts[x];
-      const count = planX.counts[x];
-      const wOff = planX.offsets[x];
-      let a0 = 0;
-      let a1 = 0;
-      let a2 = 0;
-      let a3 = 0;
-
-      if (hasAlpha) {
-        for (let k = 0; k < count; k += 1) {
-          const w = planX.weights[wOff + k];
-          const pxOff = srcRowOff + (start + k) * channels;
-          const alpha = srcU8[pxOff + alphaCh];
-          const wa = w * (alpha / 255);
-          if (channels === 4) {
-            a0 += srcU8[pxOff] * wa;
-            a1 += srcU8[pxOff + 1] * wa;
-            a2 += srcU8[pxOff + 2] * wa;
-            a3 += alpha * w;
-          } else {
-            a0 += srcU8[pxOff] * wa;
-            a1 += alpha * w;
-          }
-        }
-      } else {
-        for (let k = 0; k < count; k += 1) {
-          const w = planX.weights[wOff + k];
-          const pxOff = srcRowOff + (start + k) * channels;
-          a0 += srcU8[pxOff] * w;
-          if (channels === 3) {
-            a1 += srcU8[pxOff + 1] * w;
-            a2 += srcU8[pxOff + 2] * w;
-          }
-        }
-      }
-
-      const dstOff = tmpRowOff + x * channels;
-      tmp[dstOff] = a0;
-      if (channels >= 2) tmp[dstOff + 1] = a1;
-      if (channels >= 3) tmp[dstOff + 2] = a2;
-      if (channels === 4) tmp[dstOff + 3] = a3;
+  let maxTapCount = 1;
+  for (let y = 0; y < dstH; y += 1) {
+    if (planY.counts[y] > maxTapCount) {
+      maxTapCount = planY.counts[y];
     }
   }
 
-  // Vertical pass: dstW x srcH -> dstW x dstH (u8)
+  // Streaming horizontal row ring buffer + row-major vertical scratch accumulator.
+  const ringBuf = new Float32Array(maxTapCount * rowStride);
+  const cachedRowIndex = new Int32Array(maxTapCount);
+  cachedRowIndex.fill(-1);
+  const accRow = new Float64Array(rowStride);
+
   const out = new Uint8Array(dstW * dstH * channels);
+  const {
+    starts: yStarts,
+    counts: yCounts,
+    offsets: yOffsets,
+    weights: yWeights,
+  } = planY;
+
   for (let y = 0; y < dstH; y += 1) {
-    const start = planY.starts[y];
-    const count = planY.counts[y];
-    const wOff = planY.offsets[y];
-    const outRowOff = y * tmpRowStride;
+    const start = yStarts[y];
+    const count = yCounts[y];
+    const wOff = yOffsets[y];
 
-    for (let x = 0; x < dstW; x += 1) {
-      const xOff = x * channels;
-      let a0 = 0;
-      let a1 = 0;
-      let a2 = 0;
-      let a3 = 0;
-
-      for (let k = 0; k < count; k += 1) {
-        const w = planY.weights[wOff + k];
-        const pxOff = (start + k) * tmpRowStride + xOff;
-        a0 += tmp[pxOff] * w;
-        if (channels >= 2) a1 += tmp[pxOff + 1] * w;
-        if (channels >= 3) a2 += tmp[pxOff + 2] * w;
-        if (channels === 4) a3 += tmp[pxOff + 3] * w;
+    for (let k = 0; k < count; k += 1) {
+      const sy = start + k;
+      const slot = sy % maxTapCount;
+      if (cachedRowIndex[slot] !== sy) {
+        computeHorizontalRow(
+          srcU8,
+          sy * srcRowStride,
+          ringBuf,
+          slot * rowStride,
+          dstW,
+          channels,
+          hasAlpha,
+          alphaCh,
+          planX,
+        );
+        cachedRowIndex[slot] = sy;
       }
+    }
 
-      const dstOff = outRowOff + xOff;
-      if (hasAlpha) {
-        const rawAlpha = channels === 4 ? a3 : a1;
-        const alphaClamped = Math.max(0, Math.min(255, rawAlpha));
-        const alphaU8 = clampU8(alphaClamped);
-        if (alphaClamped > 1e-3) {
-          const invA = 255 / alphaClamped;
-          out[dstOff] = clampU8(a0 * invA);
-          if (channels === 4) {
-            out[dstOff + 1] = clampU8(a1 * invA);
-            out[dstOff + 2] = clampU8(a2 * invA);
-          }
-        } else {
-          out[dstOff] = 0;
-          if (channels === 4) {
+    for (let k = 0; k < count; k += 1) {
+      const w = yWeights[wOff + k];
+      const ringOff = ((start + k) % maxTapCount) * rowStride;
+      if (k === 0) {
+        for (let i = 0; i < rowStride; i += 1) {
+          accRow[i] = ringBuf[ringOff + i] * w;
+        }
+      } else {
+        for (let i = 0; i < rowStride; i += 1) {
+          accRow[i] += ringBuf[ringOff + i] * w;
+        }
+      }
+    }
+
+    const outRowOff = y * rowStride;
+    if (hasAlpha) {
+      if (channels === 4) {
+        for (let xOff = 0; xOff < rowStride; xOff += 4) {
+          const alphaClamped = Math.max(0, Math.min(255, accRow[xOff + 3]));
+          const alphaU8 = clampU8(alphaClamped);
+          const dstOff = outRowOff + xOff;
+          if (alphaClamped > 1e-3) {
+            const invA = 255 / alphaClamped;
+            out[dstOff] = clampU8(accRow[xOff] * invA);
+            out[dstOff + 1] = clampU8(accRow[xOff + 1] * invA);
+            out[dstOff + 2] = clampU8(accRow[xOff + 2] * invA);
+          } else {
+            out[dstOff] = 0;
             out[dstOff + 1] = 0;
             out[dstOff + 2] = 0;
           }
+          out[dstOff + 3] = alphaU8;
         }
-        out[dstOff + alphaCh] = alphaU8;
       } else {
-        out[dstOff] = clampU8(a0);
-        if (channels === 3) {
-          out[dstOff + 1] = clampU8(a1);
-          out[dstOff + 2] = clampU8(a2);
+        for (let xOff = 0; xOff < rowStride; xOff += 2) {
+          const alphaClamped = Math.max(0, Math.min(255, accRow[xOff + 1]));
+          const alphaU8 = clampU8(alphaClamped);
+          const dstOff = outRowOff + xOff;
+          if (alphaClamped > 1e-3) {
+            const invA = 255 / alphaClamped;
+            out[dstOff] = clampU8(accRow[xOff] * invA);
+          } else {
+            out[dstOff] = 0;
+          }
+          out[dstOff + 1] = alphaU8;
         }
+      }
+    } else {
+      for (let i = 0; i < rowStride; i += 1) {
+        out[outRowOff + i] = clampU8(accRow[i]);
       }
     }
   }

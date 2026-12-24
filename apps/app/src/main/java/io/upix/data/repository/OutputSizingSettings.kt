@@ -100,7 +100,8 @@ fun resolveOutputDimensions(
     inputWidth: Int,
     inputHeight: Int,
     nativeScale: Int,
-    settings: OutputSizingSettings
+    settings: OutputSizingSettings,
+    doubleUpscale: Boolean = false
 ): Result<ResolvedOutputSize> {
     if (inputWidth <= 0 || inputHeight <= 0 || nativeScale <= 0) {
         return Result.failure(
@@ -135,15 +136,55 @@ fun resolveOutputDimensions(
         )
     }
 
-    val nativeW64 = inputWidth.toLong() * nativeScale.toLong()
-    val nativeH64 = inputHeight.toLong() * nativeScale.toLong()
-    if (nativeW64 <= 0L || nativeH64 <= 0L ||
-        nativeW64 > Int.MAX_VALUE.toLong() ||
-        nativeH64 > Int.MAX_VALUE.toLong()
+    val pass1W64 = inputWidth.toLong() * nativeScale.toLong()
+    val pass1H64 = inputHeight.toLong() * nativeScale.toLong()
+    if (pass1W64 <= 0L || pass1H64 <= 0L ||
+        pass1W64 > Int.MAX_VALUE.toLong() ||
+        pass1H64 > Int.MAX_VALUE.toLong()
     ) {
         return Result.failure(
             IllegalArgumentException("Native upscaled dimensions exceed integer range")
         )
+    }
+
+    var nativeW64 = pass1W64
+    var nativeH64 = pass1H64
+    var neuralScale64 = nativeScale.toLong()
+    if (doubleUpscale) {
+        if (pass1W64 > MAX_OUTPUT_DIM.toLong() || pass1H64 > MAX_OUTPUT_DIM.toLong()) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "Intermediate two-pass dimensions ${pass1W64}x${pass1H64} exceed maximum edge limit ($MAX_OUTPUT_DIM px)"
+                )
+            )
+        }
+        val scaleLong = nativeScale.toLong()
+        if (scaleLong > Long.MAX_VALUE / scaleLong ||
+            pass1W64 > Long.MAX_VALUE / scaleLong ||
+            pass1H64 > Long.MAX_VALUE / scaleLong
+        ) {
+            return Result.failure(
+                IllegalArgumentException("Two-pass upscaled dimensions exceed integer range")
+            )
+        }
+        neuralScale64 = scaleLong * scaleLong
+        nativeW64 = pass1W64 * scaleLong
+        nativeH64 = pass1H64 * scaleLong
+        if (nativeW64 <= 0L || nativeH64 <= 0L ||
+            nativeW64 > Int.MAX_VALUE.toLong() ||
+            nativeH64 > Int.MAX_VALUE.toLong()
+        ) {
+            return Result.failure(
+                IllegalArgumentException("Two-pass upscaled dimensions exceed integer range")
+            )
+        }
+        if (nativeW64 > MAX_OUTPUT_DIM.toLong() || nativeH64 > MAX_OUTPUT_DIM.toLong()) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "Two-pass upscaled dimensions ${nativeW64}x${nativeH64} exceed maximum edge limit ($MAX_OUTPUT_DIM px)"
+                )
+            )
+        }
     }
 
     if (!settings.hasCustomOutputSize) {
@@ -151,7 +192,7 @@ fun resolveOutputDimensions(
             ResolvedOutputSize(
                 width = nativeW64.toInt(),
                 height = nativeH64.toInt(),
-                effectiveScale = nativeScale.toDouble(),
+                effectiveScale = neuralScale64.toDouble(),
                 needsResize = false
             )
         )

@@ -6,8 +6,10 @@ import { clamp, h, text } from './dom.js';
 import { COMPARE_MODES, computeLensGeometry, nextCompareMode } from './compare.js';
 import { icon } from './icons.js';
 import { formatDims, formatNum, formatSizeDelta, getBackends } from './format.js';
+import { extractDroppedFiles } from './folder-import.js';
 import { progressBar } from './controls.js';
 import { formatPercent, t } from '../i18n/index.js';
+import { DEMO_SAMPLES } from '../sample.js';
 
 export function pickImages(actions) {
   const input = h('input', {
@@ -15,6 +17,17 @@ export function pickImages(actions) {
     accept: 'image/png,image/jpeg,image/webp,image/avif,.png,.jpg,.jpeg,.webp,.avif',
     onchange: () => { if (input.files?.length) actions.addFiles(input.files); },
   });
+  input.click();
+}
+
+export function pickFolder(actions) {
+  const input = h('input', {
+    type: 'file',
+    multiple: true,
+    onchange: () => { actions.addFiles(input.files ?? [], { fromDirectory: true }); },
+  });
+  input.webkitdirectory = true;
+  input.setAttribute('webkitdirectory', '');
   input.click();
 }
 
@@ -48,21 +61,53 @@ export function mountStage({ host, dropTarget, store, actions }) {
   host.classList.add('stage');
   host.dataset.state = 'empty';
 
-  // ── empty state: explicit rounded dropzone ───────────────────────────────
+  // ── empty state: explicit rounded dropzone + curated demo gallery ────────
   const dzTitle = h('h2', { class: 'dz-title' }, t('stage.dropTitle'));
   const chooseBtn = h('button', { type: 'button', class: 'btn btn-primary', onclick: () => pickImages(actions) }, t('stage.chooseImages'));
-  const sampleBtn = h('button', { type: 'button', class: 'btn btn-secondary', onclick: () => actions.loadSample() }, t('stage.sample'));
+  const selectFolderLabel = h('span', {}, t('stage.selectFolder'));
+  const selectFolderBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-secondary',
+    onclick: () => pickFolder(actions),
+  }, icon('folder', 15), selectFolderLabel);
   const dzHint = h('p', { class: 'dz-hint' }, t('stage.formatsHint'));
 
+  const demoGalleryLabel = h('p', { class: 'demo-gallery-label' }, t('stage.demoTry'));
+  const demoCards = DEMO_SAMPLES.map(demo => {
+    const thumb = h('img', {
+      class: 'demo-thumb',
+      src: demo.thumbUrl,
+      alt: t(demo.altKey),
+      loading: 'lazy',
+      decoding: 'async',
+      draggable: false,
+    });
+    const nameEl = h('span', { class: 'demo-name' }, t(demo.labelKey));
+    const subEl = h('span', { class: 'demo-sub' }, t(demo.metaKey));
+    const btn = h('button', {
+      type: 'button',
+      class: 'demo-card',
+      dataset: { demoId: demo.id },
+      onclick: () => actions.loadSample(demo.id),
+    }, thumb, h('span', { class: 'demo-meta' }, nameEl, subEl));
+    return { demo, btn, thumb, nameEl, subEl };
+  });
+  const demoGallery = h('section', {
+    class: 'demo-gallery',
+    'aria-label': t('stage.demoGalleryLabel'),
+  }, demoGalleryLabel, h('div', { class: 'demo-grid' }, ...demoCards.map(c => c.btn)));
+
   const empty = h('div', { class: 'stage-empty' },
-    h('div', {
-      class: 'dropzone',
-      onclick: e => { if (!e.target.closest('button')) pickImages(actions); },
-    },
-    h('div', { class: 'dz-icon', 'aria-hidden': 'true' }, icon('upload', 20)),
-    dzTitle,
-    h('div', { class: 'dz-actions' }, chooseBtn, sampleBtn),
-    dzHint));
+    h('div', { class: 'stage-empty-inner' },
+      h('div', {
+        class: 'dropzone',
+        onclick: e => { if (!e.target.closest('button')) pickImages(actions); },
+      },
+      h('div', { class: 'dz-icon', 'aria-hidden': 'true' }, icon('upload', 20)),
+      dzTitle,
+      h('div', { class: 'dz-actions' }, chooseBtn, selectFolderBtn),
+      dzHint),
+      demoGallery));
 
   // ── image well ───────────────────────────────────────────────────────────
   const imgBefore = h('img', { class: 'img', alt: t('stage.imgBeforeAlt'), draggable: false, decoding: 'async' });
@@ -557,6 +602,9 @@ export function mountStage({ host, dropTarget, store, actions }) {
     pixelBtn.setAttribute('aria-pressed', String(settings.pixelated));
     viewport.dataset.pixelated = String(settings.pixelated);
     if (!item) {
+      for (const { demo, btn } of demoCards) {
+        btn.dataset.active = String(settings.modelName === demo.recommendedModel);
+      }
       shown = { id: null, before: '', after: '' };
       hasResult = false;
       holdKeyActive = false;
@@ -681,8 +729,15 @@ export function mountStage({ host, dropTarget, store, actions }) {
   store.subscribe(['locale'], () => {
     text(dzTitle, t('stage.dropTitle'));
     text(chooseBtn, t('stage.chooseImages'));
-    text(sampleBtn, t('stage.sample'));
+    text(selectFolderLabel, t('stage.selectFolder'));
     text(dzHint, t('stage.formatsHint'));
+    demoGallery.setAttribute('aria-label', t('stage.demoGalleryLabel'));
+    text(demoGalleryLabel, t('stage.demoTry'));
+    for (const { demo, thumb, nameEl, subEl } of demoCards) {
+      thumb.alt = t(demo.altKey);
+      text(nameEl, t(demo.labelKey));
+      text(subEl, t(demo.metaKey));
+    }
     imgBefore.alt = t('stage.imgBeforeAlt');
     imgAfter.alt = t('stage.imgAfterAlt');
     handle.setAttribute('aria-label', t('stage.curtainLabel'));
@@ -718,11 +773,12 @@ export function mountStage({ host, dropTarget, store, actions }) {
   dropTarget.addEventListener('dragenter', e => { if (hasFiles(e)) { depth++; host.dataset.drag = 'true'; } });
   dropTarget.addEventListener('dragover', e => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
   dropTarget.addEventListener('dragleave', e => { if (hasFiles(e) && --depth <= 0) { depth = 0; delete host.dataset.drag; } });
-  dropTarget.addEventListener('drop', e => {
+  dropTarget.addEventListener('drop', async e => {
     if (!hasFiles(e)) return;
     e.preventDefault();
     depth = 0;
     delete host.dataset.drag;
-    actions.addFiles(e.dataTransfer.files);
+    const { files, fromDirectory } = await extractDroppedFiles(e.dataTransfer);
+    actions.addFiles(files, { fromDirectory });
   });
 }

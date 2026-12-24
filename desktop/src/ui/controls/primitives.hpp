@@ -257,11 +257,6 @@ inline bool hasNonAsciiUtf8(const char* s) {
     return false;
 }
 
-struct SegmentOption {
-    const char* label;
-    const char* value;
-};
-
 namespace ctl {
 
 using upix::ui::hasNonAsciiUtf8;
@@ -270,7 +265,6 @@ using upix::ui::hasNonAsciiUtf8;
 namespace geom {
 inline constexpr float GHOST_H = 28.0f;
 inline constexpr float GHOST_PX = 10.0f;
-inline constexpr float CHIP_R = 6.0f;
 inline constexpr float LABEL = geist::type::LABEL;
 inline constexpr float ROW_MIN_H = 52.0f;
 inline constexpr float ROW_PX = 16.0f;
@@ -290,19 +284,16 @@ inline constexpr float SEG_H_COMPACT = 38.0f;
 inline constexpr float SEG_PAD = 4.0f;
 inline constexpr float SEG_TRACK_R = 8.0f;
 inline constexpr float SEG_PILL_R = 4.0f;
-inline constexpr float SEG_DIV_H = 12.0f;
 inline constexpr float TOPBAR_H = 52.0f;
 inline constexpr float SLIDER_H = 18.0f;
 inline constexpr float SLIDER_TRACK = 4.0f;
 inline constexpr float SLIDER_KNOB = 14.0f;
 inline constexpr float BTN_H = 36.0f;
-inline constexpr float INPUT_H = 34.0f;
 inline constexpr float CTA_H = 46.0f;
 inline constexpr float PROGRESS_H = 4.0f;
 inline constexpr float CARD_R = 12.0f;
 inline constexpr float META_CHIP_H = 24.0f;
 inline constexpr float HOVER_WASH = 0.08f;    // nav / rows (§2.1)
-inline constexpr float SEG_WASH = 0.06f;      // segmented (§2.2)
 inline constexpr float SNAP_FRAC = 0.022f;    // quality slider magnet
 } // namespace geom
 

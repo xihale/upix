@@ -9,7 +9,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <print>
+#include <stdexcept>
 using namespace upix;  // NOLINT
 using namespace upix::sodium;
 
@@ -62,6 +64,60 @@ int main() {
     auto tampered = secretbox_open(key, sealed.data(), sealed.size());
     CHECK(!tampered.has_value());
     std::println("OK secretbox tamper reject");
+
+    // 4b. secretbox_seal_into 直接写入目标缓冲区 + 与 EncryptedSession::open 帧布局一致
+    {
+        std::vector<uint8_t> into_buf(crypto_secretbox_NONCEBYTES + pt.size() + crypto_secretbox_MACBYTES);
+        secretbox_seal_into(key, pt.data(), pt.size(), into_buf.data());
+        auto opened_into = secretbox_open(key, into_buf.data(), into_buf.size());
+        CHECK(opened_into.has_value());
+        CHECK(opened_into->size() == pt.size());
+        CHECK(std::memcmp(opened_into->data(), pt.data(), pt.size()) == 0);
+
+        // 连续两次 seal_into 应生成不同 nonce
+        std::vector<uint8_t> into_buf2(into_buf.size());
+        secretbox_seal_into(key, pt.data(), pt.size(), into_buf2.data());
+        CHECK(std::memcmp(into_buf.data(), into_buf2.data(), crypto_secretbox_NONCEBYTES) != 0);
+
+        // 空明文 + nullptr 也应正常工作
+        std::vector<uint8_t> empty_buf(crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES);
+        secretbox_seal_into(key, nullptr, 0, empty_buf.data());
+        auto opened_empty = secretbox_open(key, empty_buf.data(), empty_buf.size());
+        CHECK(opened_empty.has_value());
+        CHECK(opened_empty->empty());
+
+        // 手工打包 14B header + secretbox_seal_into 应与 EncryptedSession::open 布局完全一致
+        EncryptedSession s;
+        EncryptedSession::SessionKey sk{};
+        std::memcpy(sk.data(), key, sk.size());
+        s.activate(sk);
+
+        const uint32_t nonce_ct_len =
+            static_cast<uint32_t>(crypto_secretbox_NONCEBYTES + pt.size() + crypto_secretbox_MACBYTES);
+        std::vector<uint8_t> manual_wire(Protocol::HEADER_SIZE + nonce_ct_len);
+        const uint32_t magic = Protocol::MAGIC;
+        const uint16_t type = static_cast<uint16_t>(MessageType::MSG_CLIENT_DATA);
+        manual_wire[0] = static_cast<uint8_t>(magic & 0xFFu);
+        manual_wire[1] = static_cast<uint8_t>((magic >> 8) & 0xFFu);
+        manual_wire[2] = static_cast<uint8_t>((magic >> 16) & 0xFFu);
+        manual_wire[3] = static_cast<uint8_t>((magic >> 24) & 0xFFu);
+        manual_wire[4] = static_cast<uint8_t>(type & 0xFFu);
+        manual_wire[5] = static_cast<uint8_t>((type >> 8) & 0xFFu);
+        manual_wire[6] = static_cast<uint8_t>(nonce_ct_len & 0xFFu);
+        manual_wire[7] = static_cast<uint8_t>((nonce_ct_len >> 8) & 0xFFu);
+        manual_wire[8] = static_cast<uint8_t>((nonce_ct_len >> 16) & 0xFFu);
+        manual_wire[9] = static_cast<uint8_t>((nonce_ct_len >> 24) & 0xFFu);
+        // checksum = 0 (bytes 10..13)
+        secretbox_seal_into(key, pt.data(), pt.size(), manual_wire.data() + Protocol::HEADER_SIZE);
+
+        auto opened_wire = s.open(manual_wire.data(), manual_wire.size());
+        CHECK(opened_wire.has_value());
+        CHECK(opened_wire->first.type == MessageType::MSG_CLIENT_DATA);
+        CHECK(opened_wire->first.payload_length == pt.size());
+        CHECK(opened_wire->second.size() == pt.size());
+        CHECK(std::memcmp(opened_wire->second.data(), pt.data(), pt.size()) == 0);
+        std::println("OK secretbox_seal_into roundtrip + EncryptedSession::open layout match");
+    }
 
     // 5. IdentityKey load_or_create 幂等
     namespace fs = std::filesystem;
@@ -186,6 +242,36 @@ int main() {
         // bytes 14.. end are all zero nonce+ct → MAC will fail
         CHECK(!s.open(bogus.data(), bogus.size()));
         std::println("OK encrypted session rejects short/bogus wire");
+    }
+
+    // 11. EncryptedSession::seal rejects inactive session and oversized payload_length
+    {
+        EncryptedSession inactive;
+        MessageHeader hdr{};
+        hdr.type = MessageType::MSG_CLIENT_SUBMIT;
+        hdr.payload_length = 0;
+        bool threw_inactive = false;
+        try {
+            (void)inactive.seal(hdr, nullptr);
+        } catch (const std::runtime_error&) {
+            threw_inactive = true;
+        }
+        CHECK(threw_inactive);
+
+        EncryptedSession active;
+        EncryptedSession::SessionKey k{};
+        active.activate(k);
+        MessageHeader huge_hdr{};
+        huge_hdr.type = MessageType::MSG_CLIENT_DATA;
+        huge_hdr.payload_length = std::numeric_limits<uint32_t>::max();
+        bool threw_overflow = false;
+        try {
+            (void)active.seal(huge_hdr, nullptr);
+        } catch (const std::overflow_error&) {
+            threw_overflow = true;
+        }
+        CHECK(threw_overflow);
+        std::println("OK encrypted session rejects inactive and oversized payload");
     }
 
     std::println("ALL CRYPTO TESTS PASSED");

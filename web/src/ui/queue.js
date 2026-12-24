@@ -3,7 +3,7 @@
 import { h, reconcile, text } from './dom.js';
 import { icon } from './icons.js';
 import { confirmButton, progressBar } from './controls.js';
-import { pickImages } from './stage.js';
+import { pickFolder, pickImages } from './stage.js';
 import { t } from '../i18n/index.js';
 
 const STATUS = {
@@ -26,6 +26,11 @@ export function mountQueue({ host, store, actions }) {
     title: t('queue.addImages'), 'aria-label': t('queue.addImages'),
     onclick: () => pickImages(actions),
   }, icon('plus', 16));
+  const addFolderTile = h('button', {
+    type: 'button', class: 'q-add',
+    title: t('queue.addFolder'), 'aria-label': t('queue.addFolder'),
+    onclick: () => pickFolder(actions),
+  }, icon('folder', 16));
   const clearBtn = confirmButton({
     label: t('queue.clear'), confirmLabel: t('queue.confirmClear'), className: 'btn btn-quiet btn-sm',
     onConfirm: () => actions.clearQueue(),
@@ -38,7 +43,7 @@ export function mountQueue({ host, store, actions }) {
     'aria-hidden': 'true',
   }, '[ ]');
   host.append(
-    h('div', { class: 'q-scroll' }, list, addTile),
+    h('div', { class: 'q-scroll' }, list, addTile, addFolderTile),
     h('div', { class: 'q-actions' }, summary, navHint, clearBtn));
 
   const cache = new Map();
@@ -82,9 +87,10 @@ export function mountQueue({ host, store, actions }) {
         retry.setAttribute('aria-label', t('queue.retryImageAria', { name: next.name }));
         rm.title = t('queue.removeImage');
         rm.setAttribute('aria-label', t('queue.removeImage'));
+        const displayName = next.relativePath || next.name;
         select.title = next.status === 'failed'
           ? t('queue.itemTitleFailed', { status: stLabel, error: next.error })
-          : t('queue.itemTitle', { name: next.name, status: stLabel });
+          : t('queue.itemTitle', { name: displayName, status: stLabel });
       },
     };
   }
@@ -93,6 +99,8 @@ export function mountQueue({ host, store, actions }) {
     list.setAttribute('aria-label', t('queue.label'));
     addTile.title = t('queue.addImages');
     addTile.setAttribute('aria-label', t('queue.addImages'));
+    addFolderTile.title = t('queue.addFolder');
+    addFolderTile.setAttribute('aria-label', t('queue.addFolder'));
     navHint.title = t('queue.navHintTitle');
     clearBtn.setLabels({ label: t('queue.clear'), confirmLabel: t('queue.confirmClear') });
   });

@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import io.upix.AppContainer
+import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ProcessingStatus
 import io.upix.data.model.RemoteItemPhase
 import io.upix.data.repository.BatchOutputStore
@@ -43,6 +44,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import kotlinx.coroutines.withContext
 
 // Observable state lives in StateFlow properties; the class itself never
@@ -200,11 +202,19 @@ class ProcessingViewModel(
         val coordinator = foregroundCoordinator
         if (coordinator != null) {
             viewModelScope.launch {
+                coordinator.cancelRequests.collect {
+                    cancelProcessing()
+                }
+            }
+            viewModelScope.launch {
                 var observedTaskId: String? = null
                 var observedStatus: ProcessingStatus? = null
                 var completionId = 0L
                 uiState.collect { state ->
                     val task = state.task
+                    val isLocalInference = task != null &&
+                        !task.distributedMode &&
+                        task.localPhase == LocalItemPhase.INFERENCE
                     coordinator.onProgress(
                         ForegroundProgressSnapshot(
                             active = state.isProcessing || state.isQueueRunning,
@@ -227,6 +237,26 @@ class ProcessingViewModel(
                                 task.remoteItemEtaSeconds
                             } else {
                                 null
+                            },
+                            localPhase = if (task?.distributedMode == false) {
+                                task.localPhase
+                            } else {
+                                null
+                            },
+                            localInferencePercent = if (isLocalInference) {
+                                task.localItemProgress?.let {
+                                    (it * 100.0f).roundToInt().coerceIn(0, 100)
+                                }
+                            } else {
+                                null
+                            },
+                            localEtaSeconds = if (isLocalInference) {
+                                task.localItemEtaSeconds
+                            } else {
+                                null
+                            },
+                            overallProgressPercent = task?.progress?.let {
+                                (it * 100.0f).roundToInt().coerceIn(0, 100)
                             }
                         )
                     )
@@ -240,6 +270,8 @@ class ProcessingViewModel(
                         observedStatus == ProcessingStatus.RUNNING
                     ) {
                         completionId += 1
+                        val outcome = state.lastRunOutcome?.takeIf { it.taskId == task.id }
+                        val resolvedOutputUris = outcome?.resolvedOutputUris.orEmpty()
                         coordinator.emitCompletion(
                             ForegroundCompletionSnapshot(
                                 id = completionId,
@@ -250,7 +282,9 @@ class ProcessingViewModel(
                                 totalItems = task.totalItems,
                                 failedItems = task.failedItems,
                                 outputDirectory = task.outputDirectory ?: task.outputDirectoryUri,
-                                errorMessage = task.lastErrorMessage
+                                errorMessage = task.lastErrorMessage,
+                                outputUri = outcome?.outputUri ?: resolvedOutputUris.firstOrNull(),
+                                outputUris = resolvedOutputUris
                             )
                         )
                     }
@@ -269,7 +303,9 @@ class ProcessingViewModel(
         overwriteOriginal: Boolean = false,
         backupOriginal: Boolean = true,
         processNestedFolders: Boolean = true,
-        skipSrMarkedInputs: Boolean = true
+        skipSrMarkedInputs: Boolean = true,
+        ttaMode: Boolean? = null,
+        doubleUpscale: Boolean? = null
     ) {
         queueController.pauseBatchQueueForManualRun()
         startProcessingInternal(
@@ -284,7 +320,9 @@ class ProcessingViewModel(
             resumeCheckpoint = null,
             retryFailedOnly = false,
             resumePendingUris = null,
-            queueItemId = null
+            queueItemId = null,
+            ttaMode = ttaMode,
+            doubleUpscale = doubleUpscale
         )
     }
 
@@ -564,7 +602,9 @@ class ProcessingViewModel(
         resumeCheckpoint: ProcessingCheckpoint?,
         retryFailedOnly: Boolean,
         resumePendingUris: Set<String>?,
-        queueItemId: String?
+        queueItemId: String?,
+        ttaMode: Boolean? = null,
+        doubleUpscale: Boolean? = null
     ): Boolean = runEngine.startProcessingInternal(
         imagePath = imagePath,
         modelName = modelName,
@@ -577,7 +617,9 @@ class ProcessingViewModel(
         resumeCheckpoint = resumeCheckpoint,
         retryFailedOnly = retryFailedOnly,
         resumePendingUris = resumePendingUris,
-        queueItemId = queueItemId
+        queueItemId = queueItemId,
+        ttaMode = ttaMode,
+        doubleUpscale = doubleUpscale
     )
 
     // ---- Internal hooks for ProcessingRunEngine / ProcessingQueueController ----

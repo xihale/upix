@@ -25,10 +25,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -55,9 +56,9 @@ internal fun CheckpointSection(
     onDiscardCheckpoint: () -> Unit
 ) {
     val checkpointSummary = processingUiState.checkpointSummary ?: return
-    var detailsExpanded by remember { mutableStateOf(false) }
+    var detailsExpanded by rememberSaveable { mutableStateOf(false) }
     // 丢弃断点不可恢复：先弹确认框再执行。
-    var showDiscardConfirm by remember { mutableStateOf(false) }
+    var showDiscardConfirm by rememberSaveable { mutableStateOf(false) }
 
     Surface(
         modifier = Modifier
@@ -186,10 +187,12 @@ internal fun CheckpointSection(
                     }
                     // 明细最多展示 10 条，超出部分用计数行提示。
                     if (pendingItemDetails.size > 10) {
+                        val extraCount = pendingItemDetails.size - 10
                         Text(
-                            text = stringResource(
-                                R.string.checkpoint_more_items,
-                                pendingItemDetails.size - 10
+                            text = pluralStringResource(
+                                R.plurals.checkpoint_more_items,
+                                extraCount,
+                                extraCount
                             ),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

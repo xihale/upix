@@ -418,9 +418,18 @@ private fun buildModelImportFeedbackMessage(result: ModelImportResult, context: 
         return context.getString(R.string.models_import_error_invalid_pair_generic)
     }
     return if (result.invalidCount > 0) {
-        context.getString(R.string.models_import_result_partial, result.importedCount, result.invalidCount)
+        context.resources.getQuantityString(
+            R.plurals.models_import_result_partial,
+            result.importedCount,
+            result.importedCount,
+            result.invalidCount
+        )
     } else {
-        context.getString(R.string.models_import_result_success, result.importedCount)
+        context.resources.getQuantityString(
+            R.plurals.models_import_result_success,
+            result.importedCount,
+            result.importedCount
+        )
     }
 }
 

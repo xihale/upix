@@ -155,6 +155,9 @@ interface ProcessingCheckpointStore {
     /** Off-main-thread save: serialization + disk write run on Dispatchers.IO. */
     suspend fun persistCheckpoint(checkpoint: ProcessingCheckpoint)
 
+    /** Off-main-thread append: writes an incremental delta to the checkpoint journal. */
+    suspend fun appendCheckpointDelta(delta: ProcessingCheckpointDelta)
+
     /** Off-main-thread read: disk IO must not run on the main thread. */
     suspend fun loadCheckpoint(): ProcessingCheckpoint?
 
@@ -178,6 +181,18 @@ interface ImageProcessingSession : AutoCloseable {
     ): Result<NativeProcessResult>
 
     /**
+     * Progress-aware processing overload: [onProgress] receives
+     * `(stage, percent, etaSeconds)` where `stage == 0` is tile inference and
+     * `stage == 1` is output encoding. Defaults to calling [process] without
+     * progress so existing implementations and test doubles remain compatible.
+     */
+    fun process(
+        input: ResolvedImageInput,
+        outputFile: File,
+        onProgress: ((stage: Int, percent: Int, etaSeconds: Int) -> Unit)?
+    ): Result<NativeProcessResult> = process(input, outputFile)
+
+    /**
      * 预取提示：提前解码 [input]，让下一张图的解码与当前图的推理/编码
      * 重叠（depth-1）。实现可以忽略；失败必须吞掉——process() 里的正常
      * 解码路径会兜底重试并把真实错误上报。每次调用覆盖上一个预取槽位。
@@ -192,9 +207,27 @@ interface ImageProcessingStore {
         preferGpu: Boolean
     ): ImageProcessingSession?
 
+    fun openSession(
+        modelName: String,
+        modelBasePath: String,
+        preferGpu: Boolean,
+        ttaMode: Boolean,
+        doubleUpscale: Boolean
+    ): ImageProcessingSession? = openSession(
+        modelName = modelName,
+        modelBasePath = modelBasePath,
+        preferGpu = preferGpu
+    )
+
     /** Run-time encoder settings; default no-op for test doubles. */
     fun updateEncoderSettings(settings: EncoderSettings) {}
 
     /** Run-time output sizing settings; default no-op for test doubles. */
     fun updateOutputSizingSettings(settings: OutputSizingSettings) {}
+
+    /** Run-time quality enhancement settings (TTA / double upscale); default no-op for test doubles. */
+    fun updateQualityEnhancementSettings(settings: QualityEnhancementSettings) {}
+
+    /** Current quality enhancement settings snapshot; defaults to off for test doubles. */
+    fun currentQualityEnhancementSettings(): QualityEnhancementSettings = QualityEnhancementSettings()
 }

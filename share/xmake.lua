@@ -21,7 +21,7 @@ target("upix-core")
     -- image.cpp post-muxes XMP via libwebpmux; xmake-repo does not always
     -- propagate that extra lib to dependents on macosx (MSVC builds libwebpmux.lib).
     if not is_plat("windows") then
-        add_links("webpmux")
+        add_links("webpmux", "webpdemux")
     end
     -- Optional AVIF codecs (root xmake.lua options): the defines gate the
     -- static-libavif branch of utils/image_avif.cpp; the package provides
@@ -83,7 +83,22 @@ target("upix-core")
     before_build(function (target)
         if not is_plat("android") then return end
         local asm = path.join(os.scriptdir(), "core", "spirv_pack.S")
-        if not os.isfile(spirv_pack) then
+        local need_regen = not os.isfile(spirv_pack)
+        if not need_regen then
+            local pack_mtime = os.mtime(spirv_pack)
+            local inputs = {
+                path.join(os.projectdir(), "share", "core", "gpu_precision.hpp"),
+                path.join(os.projectdir(), "share", "core", "vulkan_shaders.hpp"),
+                path.join(os.projectdir(), "tools", "dump_spirv.cpp"),
+            }
+            for _, src in ipairs(inputs) do
+                if os.isfile(src) and os.mtime(src) > pack_mtime then
+                    need_regen = true
+                    break
+                end
+            end
+        end
+        if need_regen then
             print("generating " .. spirv_pack)
             local cfgdir = path.join(os.projectdir(), ".xmake", "host")
             os.mkdir(cfgdir)

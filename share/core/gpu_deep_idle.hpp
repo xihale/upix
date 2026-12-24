@@ -30,9 +30,11 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "core/idle_policy.hpp"
+
 namespace upix {
 
-class GpuDeepIdlePolicy {
+class GpuDeepIdlePolicy : public IdlePolicy {
 public:
     // Aligned with DaemonState's daemon idle default (300s).
     static constexpr std::chrono::seconds kDefaultIdleTimeout{300};
@@ -40,32 +42,14 @@ public:
     // `idle_timeout <= 0` disables deep release (the global Vulkan stack stays
     // for the process lifetime).
     explicit GpuDeepIdlePolicy(
-        std::chrono::seconds idle_timeout = kDefaultIdleTimeout);
-
-    bool enabled() const { return idle_timeout_.count() > 0; }
-    std::chrono::seconds idle_timeout() const { return idle_timeout_; }
-
-    // Record GPU-stack activity at `now`.
-    void note_used(std::chrono::steady_clock::time_point now);
-
-    // True when enabled, used at least once, and `idle_timeout()` has passed
-    // since the last recorded activity.
-    bool expired(std::chrono::steady_clock::time_point now) const;
-
-    // Wake interval for the reaper: a quarter of the timeout clamped to
-    // [1s, 15s]; {0} when disabled.
-    std::chrono::milliseconds sweep_interval() const;
+        std::chrono::seconds idle_timeout = kDefaultIdleTimeout)
+        : IdlePolicy(idle_timeout) {}
 
     // UPIX_GPU_DEEP_IDLE_SECS: unset/blank -> kDefaultIdleTimeout, "0" ->
     // disabled, positive -> seconds clamped to 86400 (same cap as the daemon's
     // idle setting). Unparsable or negative falls back to the default with a
     // warning rather than silently picking a random window.
     static std::chrono::seconds idle_timeout_from_env();
-
-private:
-    std::chrono::seconds idle_timeout_;
-    std::chrono::steady_clock::time_point last_used_{};
-    bool used_ = false;
 };
 
 // The process-global policy used by the entry points below. Its window is

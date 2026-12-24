@@ -553,12 +553,11 @@ int main(int argc, char* argv[]) {
         CHECK(meta_while_idle.first == "fake-serve-x2");
         CHECK(meta_while_idle.second == 2);
 
-        // With g_engines_alive == 0, deep_idle_release_gpu_if_expired() is
-        // unblocked and GpuDeepIdleReaper continues sweeping.
+        // With no Vulkan stack created (CPU FakeServeEngine), GpuDeepIdleReaper
+        // stays parked with zero wakeups even after g_engines_alive drops to 0.
         const uint64_t sweeps_before = GpuDeepIdleReaper::sweep_count();
-        CHECK(wait_until(
-            [&] { return GpuDeepIdleReaper::sweep_count() > sweeps_before; },
-            std::chrono::milliseconds{2500}));
+        std::this_thread::sleep_for(std::chrono::milliseconds{1200});
+        CHECK(GpuDeepIdleReaper::sweep_count() == sweeps_before);
 
         // Next request with empty model_name transparently recreates the engine,
         // reloads the cached model, and completes normally.
