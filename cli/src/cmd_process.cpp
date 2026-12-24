@@ -146,6 +146,8 @@ int cmd_process(const args::Process& a) {
     const bool daemon_supports_config =
         !is_animated_single_input &&
         config.gpu_id < 0 &&
+        config.bit_depth == upix::BitDepth::Auto &&
+        config.encoder.bit_depth == upix::BitDepth::Auto &&
         !config.auto_tile_size && !config.has_custom_output_size() &&
         !config.tta_mode && !config.double_upscale &&
         config.filename_template.empty() &&
@@ -645,7 +647,9 @@ int cmd_process(const args::Process& a) {
     const int64_t out_w64 = static_cast<int64_t>(image.width()) * neural_scale;
     const int64_t out_h64 = static_cast<int64_t>(image.height()) * neural_scale;
     const uint64_t bytes_per_pixel =
-        static_cast<uint64_t>(std::max(1, image.channels()));
+        static_cast<uint64_t>(std::max(1, image.channels())) *
+        static_cast<uint64_t>(
+            (image.is_16bit() || config.encoder.bit_depth == upix::BitDepth::Bit16) ? 2 : 1);
     const bool size_overflow =
         out_w64 > 0 && out_h64 > 0 &&
         static_cast<uint64_t>(out_w64) >
@@ -701,22 +705,32 @@ int cmd_process(const args::Process& a) {
         model_name_resolved, effective_marker_scale,
         static_cast<int64_t>(std::time(nullptr)));
 
+    const std::string resolved_out_format =
+        infer_format_from_extension(final_output_path.string());
+    const bool use_u16_pipeline =
+        image.is_16bit() ||
+        (config.encoder.bit_depth == upix::BitDepth::Bit16 &&
+         upix::format_supports_16bit(resolved_out_format));
+
     // Line-encodable formats (PNG/JPEG) stream when output stays at native
-    // model scale: finalized bands go straight from the tile pipeline into the
-    // encoder, so no whole-frame output buffer is allocated. When post-upscale
-    // resizing is active, inference writes to a whole-frame buffer so the
-    // resampler can produce the exact target dimensions before encoding.
+    // model scale and 8-bit fast path is active: finalized bands go straight
+    // from the tile pipeline into the encoder, so no whole-frame output buffer
+    // is allocated. When post-upscale resizing or 16-bit processing is active,
+    // inference writes to a whole-frame buffer before encoding.
     auto open_stream_encoder = [&]() -> std::unique_ptr<upix::StreamingImageEncoder> {
-        if (resolved_size.needs_resize) {
+        if (resolved_size.needs_resize || use_u16_pipeline) {
             return nullptr;
         }
-        const std::string out_format =
-            infer_format_from_extension(final_output_path.string());
-        if (out_format != "png" && out_format != "jpg" && out_format != "jpeg") {
+        if (config.encoder.bit_depth == upix::BitDepth::Bit16 &&
+            !upix::format_supports_16bit(resolved_out_format)) {
+            return nullptr;  // let Image::save emit the unsupported-format warning
+        }
+        if (resolved_out_format != "png" && resolved_out_format != "jpg" &&
+            resolved_out_format != "jpeg") {
             return nullptr;
         }
         return upix::StreamingImageEncoder::open(
-            final_output_path, out_format, native_width, native_height,
+            final_output_path, resolved_out_format, native_width, native_height,
             image.channels(), config.output_quality, sr_xmp, config.encoder,
             image.metadata());
     };
@@ -749,37 +763,51 @@ int cmd_process(const args::Process& a) {
         const bool streaming = stream_encoder != nullptr;
         upix::Image output_image;
         if (!streaming) {
-            output_image = upix::Image(native_width, native_height, image.channels());
+            output_image = upix::Image(
+                native_width, native_height, image.channels(),
+                use_u16_pipeline ? 16 : 8);
         }
-        upix::RowBandSink row_band_sink;
-        if (streaming) {
-            row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
-                enc->write_rows(y0, rows, data);  // noexcept: poisons on failure
-            };
-        }
-        upix::TileProcessor processor;
-        auto process_result = processor.process_image_u8_multipass(
-            image.data(), streaming ? nullptr : output_image.data(),
-            image.width(), image.height(), image.channels(),
-            *engine, tile_config,
-            config.double_upscale,
-            [&](const upix::ProcessingProgress& progress) {
-                // Human: always print progress to stderr with ETA.
-                // Machine: one JSON event per update on stdout.
-                report_progress(progress, process_start_time);
-                if (enable_progress_log_single && progress.total_tiles > 0) {
-                    float pct = progress.percentage();
-                    if (progress.completed_tiles % 10 == 0 ||
-                        progress.completed_tiles == progress.total_tiles) {
-                        LOG_INFO("Engine", "Progress: {}/{} tiles ({:.0f}%)",
-                                 progress.completed_tiles, progress.total_tiles, pct);
-                    }
+        auto progress_cb = [&](const upix::ProcessingProgress& progress) {
+            // Human: always print progress to stderr with ETA.
+            // Machine: one JSON event per update on stdout.
+            report_progress(progress, process_start_time);
+            if (enable_progress_log_single && progress.total_tiles > 0) {
+                float pct = progress.percentage();
+                if (progress.completed_tiles % 10 == 0 ||
+                    progress.completed_tiles == progress.total_tiles) {
+                    LOG_INFO("Engine", "Progress: {}/{} tiles ({:.0f}%)",
+                             progress.completed_tiles, progress.total_tiles, pct);
                 }
-            },
-            g_cancel_requested,
-            /*enable_alpha_bicubic=*/true,
-            std::move(row_band_sink)
-        );
+            }
+        };
+        upix::TileProcessor processor;
+        upix::expected<void, upix::TileProcessorError> process_result;
+        if (use_u16_pipeline) {
+            process_result = processor.process_image_u16_multipass(
+                image, output_image,
+                *engine, tile_config,
+                config.double_upscale,
+                progress_cb,
+                g_cancel_requested
+            );
+        } else {
+            upix::RowBandSink row_band_sink;
+            if (streaming) {
+                row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
+                    enc->write_rows(y0, rows, data);  // noexcept: poisons on failure
+                };
+            }
+            process_result = processor.process_image_u8_multipass(
+                image.data(), streaming ? nullptr : output_image.data(),
+                image.width(), image.height(), image.channels(),
+                *engine, tile_config,
+                config.double_upscale,
+                progress_cb,
+                g_cancel_requested,
+                /*enable_alpha_bicubic=*/true,
+                std::move(row_band_sink)
+            );
+        }
 
         if (process_result.has_value()) {
             LOG_INFO("Engine", "Inference done, encoding and saving output...");

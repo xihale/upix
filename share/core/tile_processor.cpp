@@ -1286,6 +1286,158 @@ private:
     std::vector<HTap> h_taps_;
 };
 
+// Separable Catmull-Rom bicubic scaler operating directly on float32 [0, 1]
+// samples so 16-bit alpha channels bypass neural inference without 8-bit
+// quantization.
+class BicubicRowsF32 {
+public:
+    BicubicRowsF32(const float* src, uint32_t src_w, uint32_t src_h,
+                   uint32_t dst_w, uint32_t dst_h,
+                   uint32_t src_stride = 1, uint32_t src_offset = 0)
+        : src_(src), src_w_(src_w), src_h_(src_h), dst_w_(dst_w), dst_h_(dst_h),
+          src_stride_(std::max(1u, src_stride)), src_offset_(src_offset) {
+        if (src_ == nullptr || src_w_ == 0 || src_h_ == 0 || dst_w_ == 0 || dst_h_ == 0) {
+            return;
+        }
+        const float scale_x = static_cast<float>(src_w_) / static_cast<float>(dst_w_);
+        const int max_sx = static_cast<int>(src_w_) - 1;
+        h_taps_.resize(dst_w_);
+        for (uint32_t dx = 0; dx < dst_w_; ++dx) {
+            const float sx = (static_cast<float>(dx) + 0.5f) * scale_x - 0.5f;
+            const int sx0 = static_cast<int>(std::floor(sx));
+            const float w0 = bicubic_kernel(sx - static_cast<float>(sx0 - 1));
+            const float w1 = bicubic_kernel(sx - static_cast<float>(sx0));
+            const float w2 = bicubic_kernel(sx - static_cast<float>(sx0 + 1));
+            const float w3 = bicubic_kernel(sx - static_cast<float>(sx0 + 2));
+            const float wsum = w0 + w1 + w2 + w3;
+            const float inv = std::abs(wsum) > 1e-6f ? (1.0f / wsum) : 0.0f;
+            h_taps_[dx] = HTap{
+                static_cast<size_t>(std::clamp(sx0 - 1, 0, max_sx)),
+                static_cast<size_t>(std::clamp(sx0,     0, max_sx)),
+                static_cast<size_t>(std::clamp(sx0 + 1, 0, max_sx)),
+                static_cast<size_t>(std::clamp(sx0 + 2, 0, max_sx)),
+                w0 * inv, w1 * inv, w2 * inv, w3 * inv,
+            };
+        }
+        scale_y_ = static_cast<float>(src_h_) / static_cast<float>(dst_h_);
+        max_sy_ = static_cast<int>(src_h_) - 1;
+        valid_ = true;
+    }
+
+    void scale_rows(float* dst, size_t dst_row_pitch, size_t dst_pixel_stride,
+                    uint32_t dst_y0, uint32_t rows) const {
+        if (!valid_ || dst == nullptr || rows == 0 || dst_y0 >= dst_h_) {
+            return;
+        }
+        rows = std::min(rows, dst_h_ - dst_y0);
+        const size_t dst_w_sz = static_cast<size_t>(dst_w_);
+        const size_t src_w_sz = static_cast<size_t>(src_w_);
+
+        auto process_rows = [&](uint32_t local_begin, uint32_t row_count) {
+            std::array<int, 4> cached_cy{-1, -1, -1, -1};
+            std::vector<float> row_cache(dst_w_sz * 4, 0.0f);
+
+            for (uint32_t local_y = 0; local_y < row_count; ++local_y) {
+                const uint32_t dy = dst_y0 + local_begin + local_y;
+                float* drow = dst + static_cast<size_t>(local_begin + local_y) *
+                                        dst_row_pitch;
+
+                const float sy = (static_cast<float>(dy) + 0.5f) * scale_y_ - 0.5f;
+                const int sy0 = static_cast<int>(std::floor(sy));
+                const std::array<int, 4> cys{
+                    std::clamp(sy0 - 1, 0, max_sy_),
+                    std::clamp(sy0,     0, max_sy_),
+                    std::clamp(sy0 + 1, 0, max_sy_),
+                    std::clamp(sy0 + 2, 0, max_sy_),
+                };
+
+                float wy0 = bicubic_kernel(sy - static_cast<float>(sy0 - 1));
+                float wy1 = bicubic_kernel(sy - static_cast<float>(sy0));
+                float wy2 = bicubic_kernel(sy - static_cast<float>(sy0 + 1));
+                float wy3 = bicubic_kernel(sy - static_cast<float>(sy0 + 2));
+                const float wysum = wy0 + wy1 + wy2 + wy3;
+                if (std::abs(wysum) <= 1e-6f) {
+                    for (size_t dx = 0; dx < dst_w_sz; ++dx) {
+                        drow[dx * dst_pixel_stride] = 0.0f;
+                    }
+                    continue;
+                }
+                const float inv_wy = 1.0f / wysum;
+                wy0 *= inv_wy;
+                wy1 *= inv_wy;
+                wy2 *= inv_wy;
+                wy3 *= inv_wy;
+
+                for (const int cy : cys) {
+                    const size_t slot = static_cast<size_t>(cy) & 3u;
+                    if (cached_cy[slot] != cy) {
+                        const float* srow = src_ +
+                            static_cast<size_t>(cy) * src_w_sz * src_stride_ + src_offset_;
+                        float* cbuf = row_cache.data() + slot * dst_w_sz;
+                        for (size_t dx = 0; dx < dst_w_sz; ++dx) {
+                            const HTap& t = h_taps_[dx];
+                            cbuf[dx] = srow[t.c0 * src_stride_] * t.w0 +
+                                       srow[t.c1 * src_stride_] * t.w1 +
+                                       srow[t.c2 * src_stride_] * t.w2 +
+                                       srow[t.c3 * src_stride_] * t.w3;
+                        }
+                        cached_cy[slot] = cy;
+                    }
+                }
+
+                const float* r0 = row_cache.data() + (static_cast<size_t>(cys[0]) & 3u) * dst_w_sz;
+                const float* r1 = row_cache.data() + (static_cast<size_t>(cys[1]) & 3u) * dst_w_sz;
+                const float* r2 = row_cache.data() + (static_cast<size_t>(cys[2]) & 3u) * dst_w_sz;
+                const float* r3 = row_cache.data() + (static_cast<size_t>(cys[3]) & 3u) * dst_w_sz;
+
+                for (size_t dx = 0; dx < dst_w_sz; ++dx) {
+                    const float val = r0[dx] * wy0 + r1[dx] * wy1 + r2[dx] * wy2 + r3[dx] * wy3;
+                    drow[dx * dst_pixel_stride] = std::clamp(val, 0.0f, 1.0f);
+                }
+            }
+        };
+
+        const size_t hw = std::thread::hardware_concurrency();
+        if (hw > 1 && static_cast<size_t>(rows) * dst_w_sz >= (256u * 1024u) && rows >= 16) {
+            const size_t threads = std::min({hw, size_t{8}, static_cast<size_t>(rows)});
+            const uint32_t rows_per_thread =
+                static_cast<uint32_t>((static_cast<size_t>(rows) + threads - 1) / threads);
+            std::vector<std::jthread> workers;
+            workers.reserve(threads - 1);
+            uint32_t y0 = 0;
+            for (size_t i = 0; i < threads && y0 < rows; ++i) {
+                const uint32_t count = std::min(rows_per_thread, rows - y0);
+                if (i + 1 < threads && y0 + count < rows) {
+                    workers.emplace_back([&, y0, count]() { process_rows(y0, count); });
+                } else {
+                    process_rows(y0, count);
+                }
+                y0 += count;
+            }
+        } else {
+            process_rows(0, rows);
+        }
+    }
+
+private:
+    struct HTap {
+        size_t c0, c1, c2, c3;
+        float w0, w1, w2, w3;
+    };
+
+    const float* src_ = nullptr;
+    uint32_t src_w_ = 0;
+    uint32_t src_h_ = 0;
+    uint32_t dst_w_ = 0;
+    uint32_t dst_h_ = 0;
+    uint32_t src_stride_ = 1;
+    uint32_t src_offset_ = 0;
+    float scale_y_ = 1.0f;
+    int max_sy_ = 0;
+    bool valid_ = false;
+    std::vector<HTap> h_taps_;
+};
+
 // Advance the GPU-tier OOM ladder by one step: drop batch_size to 1 once
 // tile_size <= 64, then halve tile_size down to 32 (clamping overlap <=
 // tile_size / 4). Returns true if the caller should retry with the updated
@@ -1402,28 +1554,27 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
     const bool alpha_split = (channels == 4 && engine.model_input_channels() == 3);
     const int model_channels = alpha_split ? 3 : channels;
 
-    // The alpha here stays a whole-plane buffer, unlike the u8 streaming path
-    // which scales alpha band by band: this float entry point has no sink
-    // variant, so it always materializes the whole float output frame (16
-    // bytes per RGBA pixel) and the alpha plane is 1/16 of that — scaling it
-    // per band would only add a staging + float conversion pass per band.
-    std::vector<uint8_t> alpha_output;
+    // Keep the alpha bypass in float32 [0.0f, 1.0f] so 16-bit RGBA inputs
+    // preserve smooth alpha gradients without 8-bit quantization.
+    std::vector<float> alpha_output;
     if (alpha_split) {
-        std::vector<uint8_t> alpha_input(
-            static_cast<size_t>(input_width) * static_cast<size_t>(input_height));
-        for (size_t i = 0; i < alpha_input.size(); ++i) {
-            alpha_input[i] = static_cast<uint8_t>(std::lround(std::clamp(
-                input_data[i * static_cast<size_t>(channels) + 3], 0.0f, 1.0f) * 255.0f));
-        }
         alpha_output.resize(
             static_cast<size_t>(output_width) * static_cast<size_t>(output_height));
-        bicubic_scale_u8(alpha_input.data(),
-                         static_cast<uint32_t>(input_width),
-                         static_cast<uint32_t>(input_height),
-                         alpha_output.data(),
-                         static_cast<uint32_t>(output_width),
-                         static_cast<uint32_t>(output_height));
-        LOG_INFO("TileProcessor", "Alpha channel bypassed neural network (bicubic)");
+        const BicubicRowsF32 alpha_scaler(
+            input_data,
+            static_cast<uint32_t>(input_width),
+            static_cast<uint32_t>(input_height),
+            static_cast<uint32_t>(output_width),
+            static_cast<uint32_t>(output_height),
+            /*src_stride=*/static_cast<uint32_t>(channels),
+            /*src_offset=*/3u);
+        alpha_scaler.scale_rows(
+            alpha_output.data(),
+            static_cast<size_t>(output_width),
+            /*dst_pixel_stride=*/1u,
+            /*dst_y0=*/0u,
+            static_cast<uint32_t>(output_height));
+        LOG_INFO("TileProcessor", "Alpha channel bypassed neural network (bicubic float32)");
     }
 
     // Host-side float path: persistent load thread + bounded ready queue
@@ -1461,11 +1612,10 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
             if (alpha_split) {
                 size_t p = static_cast<size_t>(row0) * static_cast<size_t>(output_width);
                 for (int i = 0; i < rows * output_width; ++i, ++p) {
-                    output_data[p * static_cast<size_t>(channels) + 3] =
-                        static_cast<float>(alpha_output[p]) / 255.0f;
+                    output_data[p * static_cast<size_t>(channels) + 3] = alpha_output[p];
                 }
                 if (row0 + rows >= output_height) {
-                    LOG_INFO("TileProcessor", "Merged bicubic alpha into output");
+                    LOG_INFO("TileProcessor", "Merged bicubic float32 alpha into output");
                 }
             }
         });
@@ -2061,6 +2211,175 @@ auto TileProcessor::process_image_u8_multipass(
         enable_alpha_bicubic, std::move(row_band_sink));
 }
 
+auto TileProcessor::process_image_u16_multipass(
+    const Image& input,
+    Image& output,
+    Engine& engine,
+    const TileConfig& config,
+    bool double_upscale,
+    std::function<void(const ProcessingProgress&)> progress_callback,
+    const std::atomic<bool>& cancel_flag
+) -> expected<void, TileProcessorError> {
+    if (!input.valid()) {
+        return std::unexpected(TileProcessorError{3, "Null image buffer for 16-bit processing"});
+    }
+    const int scale = engine.get_scale_factor();
+    if (scale <= 0) {
+        return std::unexpected(TileProcessorError{4, "Invalid engine scale factor"});
+    }
+    const int in_w = input.width();
+    const int in_h = input.height();
+    const int channels = input.channels();
+    if (in_w <= 0 || in_h <= 0 || channels <= 0) {
+        return std::unexpected(TileProcessorError{4, "Invalid image dimensions"});
+    }
+
+    const int64_t mid_w64 = static_cast<int64_t>(in_w) * scale;
+    const int64_t mid_h64 = static_cast<int64_t>(in_h) * scale;
+    const int64_t final_w64 = double_upscale ? (mid_w64 * scale) : mid_w64;
+    const int64_t final_h64 = double_upscale ? (mid_h64 * scale) : mid_h64;
+    if (double_upscale &&
+        (mid_w64 <= 0 || mid_h64 <= 0 || final_w64 <= 0 || final_h64 <= 0 ||
+         final_w64 > kOutputDimMax || final_h64 > kOutputDimMax)) {
+        return std::unexpected(TileProcessorError{
+            4,
+            std::format("double upscale output {}x{} exceeds limit {}x{}",
+                        final_w64, final_h64, kOutputDimMax, kOutputDimMax)});
+    }
+    if (final_w64 <= 0 || final_h64 <= 0 ||
+        final_w64 > std::numeric_limits<int>::max() ||
+        final_h64 > std::numeric_limits<int>::max()) {
+        return std::unexpected(TileProcessorError{4, "Upscaled output dimensions out of range"});
+    }
+
+    const size_t in_samples =
+        static_cast<size_t>(in_w) * static_cast<size_t>(in_h) * static_cast<size_t>(channels);
+    std::vector<float> in_f32;
+    try {
+        in_f32.resize(in_samples);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(TileProcessorError{kErrOutOfMemory, "Out of memory converting 16-bit input"});
+    }
+    if (input.is_16bit()) {
+        constexpr float kInv65535 = 1.0f / 65535.0f;
+        const uint16_t* src16 = input.data16();
+        for (size_t i = 0; i < in_samples; ++i) {
+            in_f32[i] = static_cast<float>(src16[i]) * kInv65535;
+        }
+    } else {
+        constexpr float kInv255 = 1.0f / 255.0f;
+        const uint8_t* src8 = input.data();
+        for (size_t i = 0; i < in_samples; ++i) {
+            in_f32[i] = static_cast<float>(src8[i]) * kInv255;
+        }
+    }
+
+    std::vector<float> final_f32;
+    if (!double_upscale) {
+        const size_t out_samples =
+            static_cast<size_t>(final_w64) * static_cast<size_t>(final_h64) *
+            static_cast<size_t>(channels);
+        try {
+            final_f32.resize(out_samples);
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(TileProcessorError{kErrOutOfMemory, "Out of memory allocating 16-bit float output"});
+        }
+        auto res = process_image(
+            in_f32.data(), final_f32.data(), in_w, in_h, channels,
+            engine, config, std::move(progress_callback), cancel_flag);
+        if (!res.has_value()) {
+            return res;
+        }
+    } else {
+        const int mid_w = static_cast<int>(mid_w64);
+        const int mid_h = static_cast<int>(mid_h64);
+        const size_t mid_samples =
+            static_cast<size_t>(mid_w) * static_cast<size_t>(mid_h) *
+            static_cast<size_t>(channels);
+        std::vector<float> mid_f32;
+        try {
+            mid_f32.resize(mid_samples);
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(TileProcessorError{kErrOutOfMemory, "Out of memory allocating two-pass float intermediate"});
+        }
+
+        const int tta_mult = config.tta_mode ? tta::kNumTransforms : 1;
+        const int pass1_tiles = static_cast<int>(compute_tile_layout(in_w, in_h, config).size()) * tta_mult;
+        const int pass2_tiles = static_cast<int>(compute_tile_layout(mid_w, mid_h, config).size()) * tta_mult;
+        const int combined_total = pass1_tiles + pass2_tiles;
+
+        std::function<void(const ProcessingProgress&)> pass1_cb;
+        if (progress_callback) {
+            pass1_cb = [&](const ProcessingProgress& p) {
+                ProcessingProgress combined = p;
+                combined.total_tiles = combined_total;
+                progress_callback(combined);
+            };
+        }
+
+        LOG_INFO("TileProcessor", "Two-pass 16-bit upscale: Pass 1 ({}x{} -> {}x{})",
+                 in_w, in_h, mid_w, mid_h);
+        auto res1 = process_image(
+            in_f32.data(), mid_f32.data(), in_w, in_h, channels,
+            engine, config, std::move(pass1_cb), cancel_flag);
+        if (!res1.has_value()) {
+            return res1;
+        }
+        in_f32.clear();
+        in_f32.shrink_to_fit();
+
+        if (cancel_flag.load()) {
+            return std::unexpected(TileProcessorError{2, "Processing cancelled"});
+        }
+
+        const size_t final_samples =
+            static_cast<size_t>(final_w64) * static_cast<size_t>(final_h64) *
+            static_cast<size_t>(channels);
+        try {
+            final_f32.resize(final_samples);
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(TileProcessorError{kErrOutOfMemory, "Out of memory allocating two-pass float output"});
+        }
+
+        std::function<void(const ProcessingProgress&)> pass2_cb;
+        if (progress_callback) {
+            pass2_cb = [&](const ProcessingProgress& p) {
+                ProcessingProgress combined = p;
+                combined.completed_tiles = pass1_tiles + p.completed_tiles;
+                combined.total_tiles = combined_total;
+                progress_callback(combined);
+            };
+        }
+
+        LOG_INFO("TileProcessor", "Two-pass 16-bit upscale: Pass 2 ({}x{} -> {}x{})",
+                 mid_w, mid_h, static_cast<int>(final_w64), static_cast<int>(final_h64));
+        auto res2 = process_image(
+            mid_f32.data(), final_f32.data(), mid_w, mid_h, channels,
+            engine, config, std::move(pass2_cb), cancel_flag);
+        if (!res2.has_value()) {
+            return res2;
+        }
+    }
+
+    const int final_w = static_cast<int>(final_w64);
+    const int final_h = static_cast<int>(final_h64);
+    if (!output.valid() || output.width() != final_w || output.height() != final_h ||
+        output.channels() != channels || !output.is_16bit()) {
+        try {
+            output = Image(final_w, final_h, channels, 16);
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(TileProcessorError{kErrOutOfMemory, "Out of memory allocating 16-bit output image"});
+        }
+    }
+    uint16_t* dst16 = output.data16();
+    const size_t out_samples = final_f32.size();
+    for (size_t i = 0; i < out_samples; ++i) {
+        const float v = std::clamp(final_f32[i], 0.0f, 1.0f);
+        dst16[i] = static_cast<uint16_t>(std::lround(v * 65535.0f));
+    }
+    return {};
+}
+
 auto TileProcessor::extract_tile(const float* image_data, int image_width,
                                   int src_channels, int dst_channels,
                                   const TileRegion& region) -> std::vector<float> {
@@ -2122,6 +2441,19 @@ void TileProcessor::bicubic_scale_u8(
         return;
     }
     const BicubicRows scaler(src, src_w, src_h, dst_w, dst_h);
+    scaler.scale_rows(dst, static_cast<size_t>(dst_w), /*dst_pixel_stride=*/1,
+                      /*dst_y0=*/0, dst_h);
+}
+
+void TileProcessor::bicubic_scale_f32(
+    const float* src, uint32_t src_w, uint32_t src_h,
+    float* dst, uint32_t dst_w, uint32_t dst_h)
+{
+    if (src == nullptr || dst == nullptr ||
+        src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0) {
+        return;
+    }
+    const BicubicRowsF32 scaler(src, src_w, src_h, dst_w, dst_h);
     scaler.scale_rows(dst, static_cast<size_t>(dst_w), /*dst_pixel_stride=*/1,
                       /*dst_y0=*/0, dst_h);
 }

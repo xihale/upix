@@ -20,6 +20,7 @@ struct JsonMeta<EncoderOptions> {
         JsonField{"avif_speed", &EncoderOptions::avif_speed},
         JsonField{"avif_subsampling", &EncoderOptions::avif_subsampling},
         JsonField{"avif_threads", &EncoderOptions::avif_threads},
+        JsonField{"bit_depth", &EncoderOptions::bit_depth},
     };
 };
 
@@ -37,6 +38,7 @@ struct JsonMeta<ProcessingConfig> {
         JsonField{"model_name", &ProcessingConfig::model_name},
         JsonField{"output_format", &ProcessingConfig::output_format},
         JsonField{"output_quality", &ProcessingConfig::output_quality},
+        JsonField{"bit_depth", &ProcessingConfig::bit_depth},
         JsonField{"encoder", &ProcessingConfig::encoder},
         JsonField{"filename_template", &ProcessingConfig::filename_template},
         JsonField{"overwrite_policy", &ProcessingConfig::overwrite_policy},
@@ -129,6 +131,11 @@ auto ProcessingConfig::load(const std::filesystem::path& path)
         return std::unexpected("Failed to parse config JSON: " + parse_err);
     }
     config.output_format = normalize_output_format(config.output_format);
+    if (config.bit_depth != BitDepth::Auto && config.encoder.bit_depth == BitDepth::Auto) {
+        config.encoder.bit_depth = config.bit_depth;
+    } else if (config.encoder.bit_depth != BitDepth::Auto && config.bit_depth == BitDepth::Auto) {
+        config.bit_depth = config.encoder.bit_depth;
+    }
 
     return config;
 }
@@ -186,6 +193,12 @@ auto ProcessingConfig::validate() const -> std::vector<std::string> {
     }
     if (encoder.avif_threads < 0 || encoder.avif_threads > 64) {
         errors.push_back("encoder.avif_threads must be between 0 (auto) and 64");
+    }
+    auto is_valid_bit_depth = [](BitDepth d) {
+        return d == BitDepth::Auto || d == BitDepth::Bit8 || d == BitDepth::Bit16;
+    };
+    if (!is_valid_bit_depth(bit_depth) || !is_valid_bit_depth(encoder.bit_depth)) {
+        errors.push_back("bit_depth must be one of: auto, 8, 16");
     }
 
     if (!std::isfinite(output_scale) || output_scale < 0.0 ||

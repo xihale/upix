@@ -42,7 +42,8 @@ public:
                      int quality,
                      const std::string& xmp,
                      const EncoderOptions& opts,
-                     const ImageMetadata& metadata = {})
+                     const ImageMetadata& metadata = {},
+                     int bit_depth = 8)
         -> std::unique_ptr<StreamingImageEncoder>;
 
     // Removes the staged file unless finish() already published it.
@@ -55,6 +56,10 @@ public:
     // rows * width * channels bytes, rows-major. Never throws; a bad feed or
     // write error poisons the encoder and is reported by finish().
     void write_rows(int y0, int rows, const uint8_t* data) noexcept;
+
+    // Feed one finalized 16-bit band [y0, y0 + rows): `data` holds
+    // rows * width * channels host-endian uint16_t samples, rows-major.
+    void write_rows_u16(int y0, int rows, const uint16_t* data) noexcept;
 
     // Flush and publish (rename the staged file onto `path`). Call exactly
     // once; fails when the encoder was poisoned or the feed was incomplete.

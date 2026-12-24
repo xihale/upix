@@ -96,6 +96,10 @@ void add_upscale_command(CLI::App& app) {
     app.add_option("--output-format", proc_args.output_format,
                     "Output format (default: auto from extension)")
         ->check(CLI::IsMember({"png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp", "gif"}));
+    auto* bit_depth_opt =
+        app.add_option("--bit-depth", proc_args.bit_depth,
+                        "Output bit depth per channel: auto, 8, 16 (default: auto)")
+            ->check(CLI::IsMember({"auto", "8", "16"}));
     auto* scale_opt =
         app.add_option("--scale", proc_args.output_scale,
                         "Custom output scale factor relative to input (0.01-16, default: native model scale)")
@@ -156,7 +160,7 @@ void add_upscale_command(CLI::App& app) {
     app.callback([input_opt, tile_size_opt, tile_overlap_opt, batch_size_opt,
                    auto_tile_opt, min_tile_opt, max_tile_opt, jobs_opt,
                    gpu_id_opt, tta_opt, double_upscale_opt,
-                   filename_template_opt, overwrite_policy_opt,
+                   filename_template_opt, overwrite_policy_opt, bit_depth_opt,
                    scale_opt, width_opt, height_opt, resize_filter_opt,
                    png_level_opt,
                    jpeg_subsampling_opt, webp_method_opt, webp_lossless_opt,
@@ -173,6 +177,7 @@ void add_upscale_command(CLI::App& app) {
         proc_args.double_upscale_explicit = double_upscale_opt->count() > 0;
         proc_args.filename_template_explicit = filename_template_opt->count() > 0;
         proc_args.overwrite_policy_explicit = overwrite_policy_opt->count() > 0;
+        proc_args.bit_depth_explicit = bit_depth_opt->count() > 0;
         proc_args.output_scale_explicit = scale_opt->count() > 0;
         proc_args.output_width_explicit = width_opt->count() > 0;
         proc_args.output_height_explicit = height_opt->count() > 0;

@@ -32,7 +32,8 @@ auto load_tiff(std::span<const uint8_t> /*buffer*/) -> expected<Image, ImageErro
 }
 
 auto save_tiff_to_memory(const Image& /*image*/, const std::string& /*xmp*/,
-                         const ImageMetadata& /*metadata*/)
+                         const ImageMetadata& /*metadata*/,
+                         const EncoderOptions& /*opts*/)
     -> expected<std::vector<uint8_t>, ImageError> {
     return std::unexpected(ImageError{22, "TIFF support is disabled in this build"});
 }
@@ -425,10 +426,6 @@ void apply_exif_blob_to_tiff(TIFF* tif, const std::vector<uint8_t>& raw_exif) {
     }
 }
 
-inline auto downconvert_u16_to_u8(uint16_t v) noexcept -> uint8_t {
-    return static_cast<uint8_t>((static_cast<uint32_t>(v) * 255u + 32768u) / 65535u);
-}
-
 inline void unpremultiply_pixel(uint8_t* px, int color_channels, uint8_t alpha) noexcept {
     if (alpha == 0u || alpha == 255u) {
         return;
@@ -436,6 +433,17 @@ inline void unpremultiply_pixel(uint8_t* px, int color_channels, uint8_t alpha) 
     for (int c = 0; c < color_channels; ++c) {
         const uint32_t v = (static_cast<uint32_t>(px[c]) * 255u + (alpha / 2u)) / alpha;
         px[c] = static_cast<uint8_t>(std::min<uint32_t>(v, 255u));
+    }
+}
+
+inline void unpremultiply_pixel_u16(uint16_t* px, int color_channels, uint16_t alpha) noexcept {
+    if (alpha == 0u || alpha == 65535u) {
+        return;
+    }
+    for (int c = 0; c < color_channels; ++c) {
+        const uint64_t v =
+            (static_cast<uint64_t>(px[c]) * 65535u + (static_cast<uint64_t>(alpha) / 2u)) / alpha;
+        px[c] = static_cast<uint16_t>(std::min<uint64_t>(v, 65535u));
     }
 }
 
@@ -528,15 +536,18 @@ auto load_tiff(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
 
     if (can_scanline) {
         const int channels = static_cast<int>(samples_per_pixel);
+        const int out_bit_depth = (bits_per_sample == 16) ? 16 : 8;
+        const uint64_t bytes_per_sample = out_bit_depth == 16 ? 2u : 1u;
         const uint64_t total_bytes =
-            static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * static_cast<uint64_t>(channels);
+            static_cast<uint64_t>(width) * static_cast<uint64_t>(height) *
+            static_cast<uint64_t>(channels) * bytes_per_sample;
         if (total_bytes == 0 || total_bytes > kMaxDecodedImageBytes) {
             return std::unexpected(ImageError{12, "TIFF decoded image exceeds memory safety limit"});
         }
         const tmsize_t scanline_bytes = TIFFScanlineSize(tif.get());
         const size_t expected_row =
             static_cast<size_t>(width) * static_cast<size_t>(channels) *
-            (bits_per_sample == 16 ? 2u : 1u);
+            static_cast<size_t>(bytes_per_sample);
         if (scanline_bytes <= 0 || static_cast<size_t>(scanline_bytes) < expected_row) {
             return std::unexpected(ImageError{10, "Invalid TIFF scanline size"});
         }
@@ -544,7 +555,7 @@ auto load_tiff(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
         Image img;
         std::vector<uint8_t> row_buf;
         try {
-            img = Image(width, height, channels);
+            img = Image(width, height, channels, out_bit_depth);
             row_buf.resize(static_cast<size_t>(scanline_bytes));
         } catch (const std::bad_alloc&) {
             return std::unexpected(ImageError{13, "Out of memory decoding TIFF"});
@@ -553,6 +564,7 @@ auto load_tiff(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
         const bool invert_gray = (photometric == PHOTOMETRIC_MINISWHITE);
         const bool has_alpha = (channels == 2 || channels == 4);
         const int color_ch = has_alpha ? (channels - 1) : channels;
+        const size_t row_samples = static_cast<size_t>(width) * static_cast<size_t>(channels);
 
         for (uint32_t y = 0; y < height_u32; ++y) {
             if (TIFFReadScanline(tif.get(), row_buf.data(), y, 0) < 0) {
@@ -562,29 +574,35 @@ auto load_tiff(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
                 }
                 return std::unexpected(ImageError{11, std::move(msg)});
             }
-            uint8_t* dst = img.data() +
-                           static_cast<size_t>(y) * static_cast<size_t>(width) *
-                               static_cast<size_t>(channels);
-            if (bits_per_sample == 8) {
-                std::memcpy(dst, row_buf.data(), static_cast<size_t>(width) * static_cast<size_t>(channels));
+            if (out_bit_depth == 8) {
+                uint8_t* dst = img.data() + static_cast<size_t>(y) * row_samples;
+                std::memcpy(dst, row_buf.data(), row_samples);
+                if (invert_gray) {
+                    for (int x = 0; x < width; ++x) {
+                        dst[static_cast<size_t>(x) * static_cast<size_t>(channels)] =
+                            static_cast<uint8_t>(255u - dst[static_cast<size_t>(x) * static_cast<size_t>(channels)]);
+                    }
+                }
+                if (has_alpha && has_assoc_alpha) {
+                    for (int x = 0; x < width; ++x) {
+                        uint8_t* px = dst + static_cast<size_t>(x) * static_cast<size_t>(channels);
+                        unpremultiply_pixel(px, color_ch, px[color_ch]);
+                    }
+                }
             } else {
-                const auto* src16 = reinterpret_cast<const uint16_t*>(row_buf.data());
-                const size_t n_samples = static_cast<size_t>(width) * static_cast<size_t>(channels);
-                for (size_t i = 0; i < n_samples; ++i) {
-                    dst[i] = downconvert_u16_to_u8(src16[i]);
+                uint16_t* dst16 = img.data16() + static_cast<size_t>(y) * row_samples;
+                std::memcpy(dst16, row_buf.data(), row_samples * sizeof(uint16_t));
+                if (invert_gray) {
+                    for (int x = 0; x < width; ++x) {
+                        dst16[static_cast<size_t>(x) * static_cast<size_t>(channels)] =
+                            static_cast<uint16_t>(65535u - dst16[static_cast<size_t>(x) * static_cast<size_t>(channels)]);
+                    }
                 }
-            }
-
-            if (invert_gray) {
-                for (int x = 0; x < width; ++x) {
-                    dst[static_cast<size_t>(x) * static_cast<size_t>(channels)] =
-                        static_cast<uint8_t>(255u - dst[static_cast<size_t>(x) * static_cast<size_t>(channels)]);
-                }
-            }
-            if (has_alpha && has_assoc_alpha) {
-                for (int x = 0; x < width; ++x) {
-                    uint8_t* px = dst + static_cast<size_t>(x) * static_cast<size_t>(channels);
-                    unpremultiply_pixel(px, color_ch, px[color_ch]);
+                if (has_alpha && has_assoc_alpha) {
+                    for (int x = 0; x < width; ++x) {
+                        uint16_t* px = dst16 + static_cast<size_t>(x) * static_cast<size_t>(channels);
+                        unpremultiply_pixel_u16(px, color_ch, px[color_ch]);
+                    }
                 }
             }
         }
@@ -649,7 +667,8 @@ auto load_tiff(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
 }
 
 auto save_tiff_to_memory(const Image& image, const std::string& xmp,
-                         const ImageMetadata& metadata)
+                         const ImageMetadata& metadata,
+                         const EncoderOptions& encoder_opts)
     -> expected<std::vector<uint8_t>, ImageError> {
     if (!image.valid()) {
         return std::unexpected(ImageError{20, "Cannot save invalid image as TIFF"});
@@ -660,6 +679,8 @@ auto save_tiff_to_memory(const Image& image, const std::string& xmp,
     if (channels < 1 || channels > 4) {
         return std::unexpected(ImageError{21, "Unsupported channel count for TIFF export"});
     }
+    const int target_bit_depth =
+        resolve_output_bit_depth(image.bit_depth(), encoder_opts.bit_depth, "tiff");
 
     TiffErrorState err_state;
     auto opts = make_tiff_options(err_state);
@@ -686,7 +707,8 @@ auto save_tiff_to_memory(const Image& image, const std::string& xmp,
         TIFFSetField(tif.get(), TIFFTAG_IMAGEWIDTH, static_cast<uint32_t>(width));
         TIFFSetField(tif.get(), TIFFTAG_IMAGELENGTH, static_cast<uint32_t>(height));
         TIFFSetField(tif.get(), TIFFTAG_SAMPLESPERPIXEL, static_cast<uint16_t>(channels));
-        TIFFSetField(tif.get(), TIFFTAG_BITSPERSAMPLE, static_cast<uint16_t>(8));
+        TIFFSetField(tif.get(), TIFFTAG_BITSPERSAMPLE, static_cast<uint16_t>(target_bit_depth));
+        TIFFSetField(tif.get(), TIFFTAG_SAMPLEFORMAT, static_cast<uint16_t>(SAMPLEFORMAT_UINT));
         TIFFSetField(tif.get(), TIFFTAG_ORIENTATION, static_cast<uint16_t>(ORIENTATION_TOPLEFT));
         TIFFSetField(tif.get(), TIFFTAG_PLANARCONFIG, static_cast<uint16_t>(PLANARCONFIG_CONTIG));
         TIFFSetField(tif.get(), TIFFTAG_PHOTOMETRIC, photometric);
@@ -714,23 +736,54 @@ auto save_tiff_to_memory(const Image& image, const std::string& xmp,
                          xmp.data());
         }
 
-        const size_t row_bytes = static_cast<size_t>(width) * static_cast<size_t>(channels);
-        std::vector<uint8_t> scratch_row(row_bytes);
-        const uint8_t* src_base = image.data();
-
-        for (int y = 0; y < height; ++y) {
-            // libtiff horizontal predictor mutates its input buffer in place,
-            // so pass a scratch copy instead of const image pixels.
-            std::memcpy(scratch_row.data(),
-                        src_base + static_cast<size_t>(y) * row_bytes,
-                        row_bytes);
-            if (TIFFWriteScanline(tif.get(), scratch_row.data(),
-                                  static_cast<uint32_t>(y), 0) < 0) {
-                std::string msg = "Failed to write TIFF scanline";
-                if (!err_state.last_error.empty()) {
-                    msg += ": " + err_state.last_error;
+        const size_t row_samples = static_cast<size_t>(width) * static_cast<size_t>(channels);
+        if (target_bit_depth == 16) {
+            std::vector<uint16_t> scratch_row(row_samples);
+            for (int y = 0; y < height; ++y) {
+                // libtiff horizontal predictor mutates its input buffer in place,
+                // so pass a scratch copy instead of const image pixels.
+                if (image.is_16bit()) {
+                    std::memcpy(scratch_row.data(),
+                                image.data16() + static_cast<size_t>(y) * row_samples,
+                                row_samples * sizeof(uint16_t));
+                } else {
+                    const uint8_t* src8 = image.data() + static_cast<size_t>(y) * row_samples;
+                    for (size_t i = 0; i < row_samples; ++i) {
+                        scratch_row[i] = Image::upconvert_u8_to_u16(src8[i]);
+                    }
                 }
-                return std::unexpected(ImageError{21, std::move(msg)});
+                if (TIFFWriteScanline(tif.get(), scratch_row.data(),
+                                      static_cast<uint32_t>(y), 0) < 0) {
+                    std::string msg = "Failed to write TIFF scanline";
+                    if (!err_state.last_error.empty()) {
+                        msg += ": " + err_state.last_error;
+                    }
+                    return std::unexpected(ImageError{21, std::move(msg)});
+                }
+            }
+        } else {
+            std::vector<uint8_t> scratch_row(row_samples);
+            for (int y = 0; y < height; ++y) {
+                // libtiff horizontal predictor mutates its input buffer in place,
+                // so pass a scratch copy instead of const image pixels.
+                if (!image.is_16bit()) {
+                    std::memcpy(scratch_row.data(),
+                                image.data() + static_cast<size_t>(y) * row_samples,
+                                row_samples);
+                } else {
+                    const uint16_t* src16 = image.data16() + static_cast<size_t>(y) * row_samples;
+                    for (size_t i = 0; i < row_samples; ++i) {
+                        scratch_row[i] = Image::downconvert_u16_to_u8(src16[i]);
+                    }
+                }
+                if (TIFFWriteScanline(tif.get(), scratch_row.data(),
+                                      static_cast<uint32_t>(y), 0) < 0) {
+                    std::string msg = "Failed to write TIFF scanline";
+                    if (!err_state.last_error.empty()) {
+                        msg += ": " + err_state.last_error;
+                    }
+                    return std::unexpected(ImageError{21, std::move(msg)});
+                }
             }
         }
 

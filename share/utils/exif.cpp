@@ -74,14 +74,15 @@ auto orientation_from_tiff(const uint8_t* tiff, size_t tiff_len) -> int {
 }
 
 // Mirror left-right (orientation 2), in place.
-auto mirror_horizontal(uint8_t* p, int w, int h, int c) -> void {
+template <typename Sample>
+auto mirror_horizontal_t(Sample* p, int w, int h, int c) -> void {
     const auto ch = static_cast<size_t>(c);
     const size_t stride = static_cast<size_t>(w) * ch;
     for (int y = 0; y < h; ++y) {
-        uint8_t* row = p + static_cast<size_t>(y) * stride;
+        Sample* row = p + static_cast<size_t>(y) * stride;
         for (int x = 0; x < w / 2; ++x) {
-            uint8_t* a = row + static_cast<size_t>(x) * ch;
-            uint8_t* b = row + static_cast<size_t>(w - 1 - x) * ch;
+            Sample* a = row + static_cast<size_t>(x) * ch;
+            Sample* b = row + static_cast<size_t>(w - 1 - x) * ch;
             for (int k = 0; k < c; ++k) {
                 std::swap(a[k], b[k]);
             }
@@ -92,25 +93,28 @@ auto mirror_horizontal(uint8_t* p, int w, int h, int c) -> void {
 // Mirror top-bottom (orientation 4), in place. Row pairs travel through one
 // temporary row as three memcpys — no per-pixel work (matters on 50 MP
 // phone shots).
-auto mirror_vertical(uint8_t* p, int w, int h, int c) -> void {
+template <typename Sample>
+auto mirror_vertical_t(Sample* p, int w, int h, int c) -> void {
     const size_t stride = static_cast<size_t>(w) * static_cast<size_t>(c);
-    std::vector<uint8_t> tmp(stride);
+    const size_t stride_bytes = stride * sizeof(Sample);
+    std::vector<Sample> tmp(stride);
     for (int y = 0; y < h / 2; ++y) {
-        uint8_t* a = p + static_cast<size_t>(y) * stride;
-        uint8_t* b = p + static_cast<size_t>(h - 1 - y) * stride;
-        std::memcpy(tmp.data(), a, stride);
-        std::memcpy(a, b, stride);
-        std::memcpy(b, tmp.data(), stride);
+        Sample* a = p + static_cast<size_t>(y) * stride;
+        Sample* b = p + static_cast<size_t>(h - 1 - y) * stride;
+        std::memcpy(tmp.data(), a, stride_bytes);
+        std::memcpy(a, b, stride_bytes);
+        std::memcpy(b, tmp.data(), stride_bytes);
     }
 }
 
 // 180° (orientation 3), in place: reverse the whole pixel sequence.
-auto rotate_180(uint8_t* p, int w, int h, int c) -> void {
+template <typename Sample>
+auto rotate_180_t(Sample* p, int w, int h, int c) -> void {
     const auto ch = static_cast<size_t>(c);
     const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
     for (size_t i = 0; i < n / 2; ++i) {
-        uint8_t* a = p + i * ch;
-        uint8_t* b = p + (n - 1 - i) * ch;
+        Sample* a = p + i * ch;
+        Sample* b = p + (n - 1 - i) * ch;
         for (int k = 0; k < c; ++k) {
             std::swap(a[k], b[k]);
         }
@@ -124,15 +128,16 @@ auto rotate_180(uint8_t* p, int w, int h, int c) -> void {
 //   out(x, y) = in(y, h-1-x)           orientation 6 (rotate 90° CW)
 //   out(x, y) = in(w-1-y, h-1-x)       orientation 7 (transverse)
 //   out(x, y) = in(w-1-y, x)           orientation 8 (rotate 90° CCW)
-auto transpose_transform(const uint8_t* src, uint8_t* dst, int w, int h,
-                         int c, int orientation) -> void {
+template <typename Sample>
+auto transpose_transform_t(const Sample* src, Sample* dst, int w, int h,
+                           int c, int orientation) -> void {
     const int ow = h;
     const int oh = w;
     const auto ch = static_cast<size_t>(c);
     const auto w_u = static_cast<size_t>(w);
     const size_t ostride = static_cast<size_t>(ow) * ch;
     for (int y = 0; y < oh; ++y) {
-        uint8_t* row = dst + static_cast<size_t>(y) * ostride;
+        Sample* row = dst + static_cast<size_t>(y) * ostride;
         for (int x = 0; x < ow; ++x) {
             int sx = 0;
             int sy = 0;
@@ -142,13 +147,27 @@ auto transpose_transform(const uint8_t* src, uint8_t* dst, int w, int h,
                 case 7:  sx = w - 1 - y;     sy = h - 1 - x;     break;
                 default: sx = w - 1 - y;     sy = x;             break;  // 8
             }
-            const uint8_t* s = src + (static_cast<size_t>(sy) * w_u + static_cast<size_t>(sx)) * ch;
-            uint8_t* d = row + static_cast<size_t>(x) * ch;
+            const Sample* s = src + (static_cast<size_t>(sy) * w_u + static_cast<size_t>(sx)) * ch;
+            Sample* d = row + static_cast<size_t>(x) * ch;
             for (int k = 0; k < c; ++k) {
                 d[k] = s[k];
             }
         }
     }
+}
+
+auto mirror_horizontal(uint8_t* p, int w, int h, int c) -> void {
+    mirror_horizontal_t(p, w, h, c);
+}
+auto mirror_vertical(uint8_t* p, int w, int h, int c) -> void {
+    mirror_vertical_t(p, w, h, c);
+}
+auto rotate_180(uint8_t* p, int w, int h, int c) -> void {
+    rotate_180_t(p, w, h, c);
+}
+auto transpose_transform(const uint8_t* src, uint8_t* dst, int w, int h,
+                         int c, int orientation) -> void {
+    transpose_transform_t(src, dst, w, h, c, orientation);
 }
 
 }  // namespace
@@ -336,18 +355,30 @@ auto autorotate_image(Image& image, int orientation) -> bool {
         return false;
     }
     if (orientation <= 4) {
-        switch (orientation) {
-            case 2: mirror_horizontal(image.data(), w, h, c); break;
-            case 3: rotate_180(image.data(), w, h, c); break;
-            default: mirror_vertical(image.data(), w, h, c); break;
+        if (image.is_16bit()) {
+            switch (orientation) {
+                case 2: mirror_horizontal_t(image.data16(), w, h, c); break;
+                case 3: rotate_180_t(image.data16(), w, h, c); break;
+                default: mirror_vertical_t(image.data16(), w, h, c); break;
+            }
+        } else {
+            switch (orientation) {
+                case 2: mirror_horizontal(image.data(), w, h, c); break;
+                case 3: rotate_180(image.data(), w, h, c); break;
+                default: mirror_vertical(image.data(), w, h, c); break;
+            }
         }
         normalize_exif_orientation(image.metadata().exif);
         return true;
     }
     // 5-8 transpose: build a fresh frame (Image's constructor adds the +16
-    // upload slack the Vulkan path reads) and move it in — one pixel copy.
-    Image rotated(h, w, c);
-    transpose_transform(image.data(), rotated.data(), w, h, c, orientation);
+    // upload slack the Vulkan path reads for 8-bit) and move it in — one pixel copy.
+    Image rotated(h, w, c, image.bit_depth());
+    if (image.is_16bit()) {
+        transpose_transform_t(image.data16(), rotated.data16(), w, h, c, orientation);
+    } else {
+        transpose_transform(image.data(), rotated.data(), w, h, c, orientation);
+    }
     rotated.set_metadata(std::move(image.metadata()));
     normalize_exif_orientation(rotated.metadata().exif);
     image = std::move(rotated);

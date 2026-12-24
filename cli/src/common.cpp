@@ -232,6 +232,12 @@ auto resolve_processing_config(const args::Process& a)
     if (!a.output_format.empty()) {
         config.output_format = upix::normalize_output_format(a.output_format);
     }
+    if (a.bit_depth_explicit || !a.bit_depth.empty()) {
+        if (auto parsed = upix::parse_bit_depth(a.bit_depth)) {
+            config.bit_depth = *parsed;
+            config.encoder.bit_depth = *parsed;
+        }
+    }
     if (a.filename_template_explicit || !a.filename_template.empty()) {
         config.filename_template = a.filename_template;
     }
