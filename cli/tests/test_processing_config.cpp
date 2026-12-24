@@ -258,6 +258,36 @@ int main() {
         }
     }
 
+    // TIFF and BMP format validation, inference, and extension normalization.
+    {
+        for (const char* fmt : {"tif", "tiff", "bmp"}) {
+            upix::ProcessingConfig cfg;
+            cfg.output_format = fmt;
+            if (!cfg.validate().empty()) {
+                std::filesystem::remove(config_path);
+                return fail("validate() should accept tif, tiff, and bmp output formats");
+            }
+        }
+        if (upix::infer_format_from_extension("scan.TIF") != "tiff" ||
+            upix::infer_format_from_extension("scan.tiff") != "tiff" ||
+            upix::infer_format_from_extension("tex.BMP") != "bmp") {
+            std::filesystem::remove(config_path);
+            return fail("infer_format_from_extension mismatch for tif/tiff/bmp");
+        }
+        upix::ProcessingConfig tif_cfg;
+        tif_cfg.output_format = "tif";
+        if (upix::resolve_output_path("out.png", tif_cfg) != std::filesystem::path("out.tiff")) {
+            std::filesystem::remove(config_path);
+            return fail("resolve_output_path should normalize tif -> .tiff");
+        }
+        upix::ProcessingConfig bmp_cfg;
+        bmp_cfg.output_format = "bmp";
+        if (upix::resolve_output_path("out.png", bmp_cfg) != std::filesystem::path("out.bmp")) {
+            std::filesystem::remove(config_path);
+            return fail("resolve_output_path should emit .bmp");
+        }
+    }
+
     std::filesystem::remove(config_path);
     return 0;
 }

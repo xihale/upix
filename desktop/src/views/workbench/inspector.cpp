@@ -76,6 +76,10 @@ OutputFormatSpec resolveOutputFormat(const upix::gui::Snapshot& snap,
             spec.effectiveFmt = "webp";
         } else if (std::string_view(inferredFmt) == "AVIF") {
             spec.effectiveFmt = "avif";
+        } else if (std::string_view(inferredFmt) == "TIFF") {
+            spec.effectiveFmt = "tiff";
+        } else if (std::string_view(inferredFmt) == "BMP") {
+            spec.effectiveFmt = "bmp";
         }
     }
 
@@ -478,7 +482,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     // Section 2: 输出
     auto sec2 = body.col({.gap = dp(14.0f)});
     const flex::Slot hdr2Slot = sec2.slot(flex::Auto(), flex::Fixed(hdr2H));
-    const flex::Slot fmtSegSlot = sec2.slot(flex::Auto(), flex::Fixed(segHCompact));
+    const flex::Slot fmtSegSlot = sec2.slot(flex::Auto(), flex::Fixed(dp(34.0f)));
 
     // Output sizing group: Native / Scale / Custom + live target resolution readout.
     auto sizeGroup = sec2.col({.gap = dp(8.0f)});
@@ -737,28 +741,21 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     // ── Section 2: 输出 ──
     ctl::eyebrowHeader(dl, mediumFont, hdr2R.p0(), tr(Key::InspectorSecOutput));
 
-    const char* fmtLabels[5] = {tr(Key::CommonFollow), "PNG", "JPEG", "WebP", "AVIF"};
-    const char* fmtVals[5] = {"", "png", "jpg", "webp", "avif"};
+    const char* fmtLabels[7] = {tr(Key::CommonFollow), "PNG", "JPEG", "WebP", "AVIF", "TIFF", "BMP"};
+    static constexpr const char* fmtVals[7] = {"", "png", "jpg", "webp", "avif", "tiff", "bmp"};
     int fmtIdx = 0;
     if (!snap.overwrite_original) {
-        for (int i = 0; i < 5; ++i) {
-            if (snap.format == fmtVals[i]) {
+        const std::string_view curFmt = (snap.format == "tif") ? std::string_view("tiff") : std::string_view(snap.format);
+        for (int i = 0; i < 7; ++i) {
+            if (curFmt == fmtVals[i]) {
                 fmtIdx = i;
                 break;
             }
         }
     }
-    float maxFmtItemW = 0.0f;
-    for (int i = 0; i < 5; ++i) {
-        maxFmtItemW = std::max(maxFmtItemW, calcText(sansFont, labelFs, fmtLabels[i]).x);
-    }
-    const float fmtCellW = (fmtSegR.w - segPad * 2.0f) / 5.0f;
-    const float fmtFontPx = (maxFmtItemW + dp(24.0f) > fmtCellW) ? smallFs : labelFs;
-    const bool fmtChanged = snap.overwrite_original
-        ? ctl::segmentedLocked(dl, ImGui::GetID("##fmt"), fmtSegR.p0(), fmtSegR.size(),
-                               fmtLabels, 5, fmtIdx, sansFont, fmtFontPx, true)
-        : ctl::segmented(dl, ImGui::GetID("##fmt"), fmtSegR.p0(), fmtSegR.size(),
-                         fmtLabels, 5, fmtIdx, sansFont, fmtFontPx, false, true);
+    const bool fmtChanged = ctl::selectField(
+        dl, ImGui::GetID("##fmt"), fmtSegR.p0(), fmtSegR.size(),
+        fmtLabels, 7, fmtIdx, sansFont, !snap.overwrite_original, labelFs);
     if (snap.overwrite_original) {
         ctl::tooltip(dl, ImGui::GetID("fmt_locked_tip"), fmtSegR.p0(), fmtSegR.p1(),
                      tr(Key::InspectorFmtLockedTip), sansFont, ctl::mouseIn(fmtSegR.p0(), fmtSegR.p1()), false);

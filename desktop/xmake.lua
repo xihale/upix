@@ -20,6 +20,9 @@ target("upix")
     if has_config("avif-encoder") or has_config("avif-decoder") then
         add_packages("libavif")
     end
+    if has_config("tiff") then
+        add_packages("libtiff")
+    end
 
     if is_plat("linux", "bsd") then
         add_syslinks("vulkan", "dl", "pthread")
@@ -177,6 +180,9 @@ target("test_app_state_jobs")
     if has_config("avif-encoder") or has_config("avif-decoder") then
         add_packages("libavif")
     end
+    if has_config("tiff") then
+        add_packages("libtiff")
+    end
     if is_plat("macosx") then
         add_frameworks("CoreFoundation")
     end
@@ -229,6 +235,9 @@ target("test_engine_lifecycle")
     add_tests("default", {rundir = "$(projectdir)"})
     add_deps("upix-core")
     add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "libdeflate")
+    if has_config("tiff") then
+        add_packages("libtiff")
+    end
     if is_plat("macosx") then
         add_frameworks("CoreFoundation")
     end
@@ -245,6 +254,9 @@ target("test_image_scaled_decode")
     add_tests("default", {rundir = "$(projectdir)"})
     add_deps("upix-core")
     add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "libdeflate")
+    if has_config("tiff") then
+        add_packages("libtiff")
+    end
     if is_plat("macosx") then
         add_frameworks("CoreFoundation")
     end
@@ -262,6 +274,9 @@ target("probe_engine_rebuild")
     set_default(false)
     add_deps("upix-core")
     add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "libdeflate")
+    if has_config("tiff") then
+        add_packages("libtiff")
+    end
     if is_plat("macosx") then
         add_frameworks("CoreFoundation")
     end
@@ -277,6 +292,9 @@ target("test_gpu_deep_idle")
     add_tests("default", {rundir = "$(projectdir)"})
     add_deps("upix-core")
     add_packages("ncnn~runtime", "libsodium", "libwebp", "libpng", "libjpeg", "libdeflate")
+    if has_config("tiff") then
+        add_packages("libtiff")
+    end
     if is_plat("macosx") then
         add_frameworks("CoreFoundation")
     end

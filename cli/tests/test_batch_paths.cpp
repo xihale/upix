@@ -411,6 +411,34 @@ void test_gather_and_paths(const fs::path& tmp) {
     cfg.output_format.clear();  // Follow input
     CHECK(compute_batch_output_path(single_item, "AnimeSharp-x4", cfg, "", false) ==
           tmp / "solo_AnimeSharp-x4.jpg");
+
+    // TIFF and BMP directory discovery + Follow/explicit output paths
+    const fs::path tiff_bmp_dir = tmp / "tiff_bmp_album";
+    write_bytes(tiff_bmp_dir / "scan1.tif", "t1");
+    write_bytes(tiff_bmp_dir / "scan2.TIFF", "t2");
+    write_bytes(tiff_bmp_dir / "tex.bmp", "b1");
+    write_bytes(tiff_bmp_dir / "notes.md", "ignore");
+    const fs::path tb_out = tmp / "tiff_bmp_out";
+    auto tb_tasks = gather_directory_tasks(tiff_bmp_dir.string(), tb_out.string(), err, true);
+    CHECK(tb_tasks.has_value());
+    CHECK(tb_tasks->size() == 3);
+
+    const BatchInput tif_item{(tiff_bmp_dir / "scan1.tif").string(), ""};
+    const BatchInput tiff_item{(tiff_bmp_dir / "scan2.TIFF").string(), ""};
+    const BatchInput bmp_item{(tiff_bmp_dir / "tex.bmp").string(), ""};
+    CHECK(compute_batch_output_path(tif_item, "AnimeSharp-x4", cfg, "", false) ==
+          tiff_bmp_dir / "scan1_AnimeSharp-x4.tif");
+    CHECK(compute_batch_output_path(tiff_item, "AnimeSharp-x4", cfg, "", false) ==
+          tiff_bmp_dir / "scan2_AnimeSharp-x4.tiff");
+    CHECK(compute_batch_output_path(bmp_item, "AnimeSharp-x4", cfg, "", false) ==
+          tiff_bmp_dir / "tex_AnimeSharp-x4.bmp");
+
+    cfg.output_format = "tif";
+    CHECK(compute_batch_output_path(bmp_item, "AnimeSharp-x4", cfg, "", false) ==
+          tiff_bmp_dir / "tex_AnimeSharp-x4.tiff");
+    cfg.output_format = "bmp";
+    CHECK(compute_batch_output_path(tif_item, "AnimeSharp-x4", cfg, "", false) ==
+          tiff_bmp_dir / "scan1_AnimeSharp-x4.bmp");
 }
 
 void test_backup_original_once(const fs::path& tmp) {

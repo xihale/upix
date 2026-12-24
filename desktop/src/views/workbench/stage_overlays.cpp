@@ -134,6 +134,8 @@ const char* inferInputFormatLabel(const upix::gui::InputItem* active) {
         if (eqi(ext, "jpg") || eqi(ext, "jpeg")) return "JPEG";
         if (eqi(ext, "webp")) return "WebP";
         if (eqi(ext, "avif")) return "AVIF";
+        if (eqi(ext, "tif") || eqi(ext, "tiff")) return "TIFF";
+        if (eqi(ext, "bmp")) return "BMP";
         return "";
     };
     if (const char* fromPath = extractExtLabel(active->path); fromPath[0] != '\0') {

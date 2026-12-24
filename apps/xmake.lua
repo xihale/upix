@@ -10,6 +10,9 @@ target("upix-native")
     if has_config("avif-encoder") or has_config("avif-decoder") then
         add_packages("libavif")
     end
+    if has_config("tiff") then
+        add_packages("libtiff")
+    end
     add_files(
         "app/src/main/cpp/jni_common.cpp",
         "app/src/main/cpp/jni_local_engine.cpp",

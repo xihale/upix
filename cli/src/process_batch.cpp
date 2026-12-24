@@ -52,7 +52,7 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
     }
     if (tasks->empty()) {
         LOG_ERROR("CLI",
-                  "No image files (.png/.jpg/.jpeg/.webp/.avif) found in {}",
+                  "No image files (.png/.jpg/.jpeg/.webp/.avif/.tif/.tiff/.bmp) found in {}",
                   input_path);
         return 1;
     }

@@ -61,7 +61,7 @@ auto lower(std::string s) -> std::string {
 // libavif loads right now — the "还得看情况" case, resolved at TAB time.
 auto image_exts() -> const std::set<std::string>& {
     static const std::set<std::string> exts = [] {
-        std::set<std::string> s{"png", "jpg", "jpeg", "webp"};
+        std::set<std::string> s{"png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp"};
         if (upix::avif_codec::avif_decode_available()) s.insert("avif");
         return s;
     }();
@@ -73,6 +73,9 @@ void complete_output_formats() {
     emit("jpg", "quality 1-100");
     emit("jpeg", "quality 1-100");
     emit("webp", "quality 1-100");
+    emit("tiff", "lossless LZW");
+    emit("tif", "lossless LZW");
+    emit("bmp", "uncompressed 24/32-bit");
     if (upix::avif_codec::avif_encode_available()) {
         emit("avif", "needs system libavif");
     }

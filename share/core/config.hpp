@@ -30,8 +30,8 @@ inline constexpr double kOutputScaleMax = 16.0;
 inline constexpr int kOutputDimMax = 16384;
 
 // Supported normalized output formats.
-inline constexpr std::array<std::string_view, 5> kSupportedOutputFormats{
-    "png", "jpg", "jpeg", "webp", "avif"};
+inline constexpr std::array<std::string_view, 8> kSupportedOutputFormats{
+    "png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp"};
 
 // Resolved post-upscale target dimensions for a single image.
 struct ResolvedOutputSize {
@@ -112,9 +112,9 @@ auto resolve_output_path(
     const ProcessingConfig& config
 ) -> std::filesystem::path;
 
-// Infer output format ("png"/"jpg"/"webp"/"avif") from a file extension;
-// "" if unknown. (Formerly CLI-only; the batch core needs it for the
-// format-inference rule.)
+// Infer output format ("png"/"jpg"/"webp"/"avif"/"tiff"/"bmp") from a file
+// extension; "" if unknown. (Formerly CLI-only; the batch core needs it for
+// the format-inference rule.)
 inline auto infer_format_from_extension(const std::string& path) -> std::string {
     const auto dot = path.rfind('.');
     if (dot == std::string::npos) return {};
@@ -124,6 +124,8 @@ inline auto infer_format_from_extension(const std::string& path) -> std::string 
     if (ext == "jpg" || ext == "jpeg") return "jpg";
     if (ext == "webp") return "webp";
     if (ext == "avif") return "avif";
+    if (ext == "tif" || ext == "tiff") return "tiff";
+    if (ext == "bmp") return "bmp";
     return {};
 }
 

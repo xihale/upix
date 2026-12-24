@@ -23,6 +23,8 @@ inline constexpr size_t kMaxIccBytes = 16u << 20;          // 16 MiB
 inline constexpr size_t kMaxPngTextChunkBytes = 4u << 20;  // 4 MiB
 inline constexpr size_t kMaxTotalPngTextBytes = 16u << 20; // 16 MiB
 inline constexpr size_t kMaxPngTextChunks = 128u;
+inline constexpr int kMaxImageDimension = 65536;
+inline constexpr size_t kMaxDecodedImageBytes = 512u << 20; // 512 MiB
 
 // The libdeflate fast path materializes the AVG-filtered frame plus a
 // worst-case compress_bound output — ~2x raw bytes on top of the image
@@ -159,6 +161,19 @@ auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp
     -> expected<std::vector<uint8_t>, ImageError>;
 
 auto load_webp(std::span<const uint8_t> buffer)
+    -> expected<Image, ImageError>;
+
+auto save_bmp_to_memory(const Image& image)
+    -> expected<std::vector<uint8_t>, ImageError>;
+
+auto load_bmp(std::span<const uint8_t> buffer)
+    -> expected<Image, ImageError>;
+
+auto save_tiff_to_memory(const Image& image, const std::string& xmp,
+                         const ImageMetadata& metadata = {})
+    -> expected<std::vector<uint8_t>, ImageError>;
+
+auto load_tiff(std::span<const uint8_t> buffer)
     -> expected<Image, ImageError>;
 
 } // namespace upix::detail

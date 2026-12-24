@@ -301,7 +301,8 @@ EncodingSection buildEncodingSection(upix::ui::flex::Container& page, const UiVi
     out.sec = addSection(page, sansMed, tr(Key::SettingsSecEncoding));
     ImFont* subFont = subFontFor(ui, sansMed);
 
-    const bool isPng = (snap.format == "png");
+    const bool isLosslessOnly = (snap.format == "png" || snap.format == "tiff" ||
+                                 snap.format == "tif" || snap.format == "bmp");
     const bool showChroma = (snap.format == "jpg" || snap.format == "avif");
     const bool showSpeed = (snap.format == "avif");
     const float ctrlW = dp(kCtrlW);
@@ -313,7 +314,7 @@ EncodingSection buildEncodingSection(upix::ui::flex::Container& page, const UiVi
     out.fmt = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsDefaultFmt), nullptr,
                             flex::Fixed(ctrlW), flex::Fixed(selectH));
     out.quality = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsDefaultQuality),
-                                nullptr, flex::Fixed(ctrlW), flex::Fixed(selectH), true, !isPng);
+                                nullptr, flex::Fixed(ctrlW), flex::Fixed(selectH), true, !isLosslessOnly);
     out.chroma = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsChroma), nullptr,
                                flex::Fixed(ctrlW), flex::Fixed(segH), showChroma);
     out.speed = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsEncodeSpeed), nullptr,
@@ -340,16 +341,17 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
     drawSectionCard(dl, s.sec);
     drawSectionTitle(dl, sansMed, fx, s.sec.header, tr(Key::SettingsSecEncoding));
 
-    const char* kFmtLabels[5] = {tr(Key::CommonFollow), "PNG", "JPEG", "WebP", "AVIF"};
-    static constexpr const char* kFmtVals[5] = {"", "png", "jpg", "webp", "avif"};
+    const char* kFmtLabels[7] = {tr(Key::CommonFollow), "PNG", "JPEG", "WebP", "AVIF", "TIFF", "BMP"};
+    static constexpr const char* kFmtVals[7] = {"", "png", "jpg", "webp", "avif", "tiff", "bmp"};
     drawRowHover(dl, fx, s.fmt.row, "row-fmt", sc);
     drawTitleSub(dl, sansMed, subFont, fx, s.fmt.text, tr(Key::SettingsDefaultFmt), nullptr);
     int fmtIdx = 0;
-    for (int i = 0; i < 5; ++i) {
-        if (snap.format == kFmtVals[i]) fmtIdx = i;
+    const std::string_view curFmt = (snap.format == "tif") ? std::string_view("tiff") : std::string_view(snap.format);
+    for (int i = 0; i < 7; ++i) {
+        if (curFmt == kFmtVals[i]) fmtIdx = i;
     }
     if (ctl::selectField(dl, ImGui::GetID("sel-fmt"), fx.p0(s.fmt.control), fx.size(s.fmt.control),
-                         kFmtLabels, 5, fmtIdx, ctlFont, true)) {
+                         kFmtLabels, 7, fmtIdx, ctlFont, true)) {
         app.setFormat(kFmtVals[fmtIdx]);
     }
 
