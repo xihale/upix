@@ -30,6 +30,7 @@ struct TileConfig {
     int tile_size = 256;
     int overlap = 16;
     int batch_size = 1;
+    bool tta_mode = false;
 };
 
 struct ProcessingProgress {

@@ -246,6 +246,8 @@ auto resolve_processing_config(const args::Process& a) -> EffectiveProcessingCon
     if (a.avif_speed_explicit) config.encoder.avif_speed = a.avif_speed;
     if (a.avif_subsampling_explicit) config.encoder.avif_subsampling = a.avif_subsampling;
     if (a.avif_threads_explicit) config.encoder.avif_threads = a.avif_threads;
+    if (a.tta_mode_explicit) config.tta_mode = a.tta_mode;
+    if (a.double_upscale_explicit) config.double_upscale = a.double_upscale;
     effective.recommend_tile_size = !loaded && !a.tile_size_explicit &&
                                     !config.auto_tile_size;
     return effective;

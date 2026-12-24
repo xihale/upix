@@ -34,6 +34,8 @@ struct JsonMeta<upix::gui::detail::PrefsData> {
         JsonField{"recursive", &P::recursive},
         JsonField{"gpu", &P::gpu},
         JsonField{"tile_size", &P::tile_size},
+        JsonField{"tta_mode", &P::tta_mode},
+        JsonField{"double_upscale", &P::double_upscale},
         JsonField{"force", &P::force},
         JsonField{"dark_mode", &P::dark_mode},
         JsonField{"reduce_motion", &P::reduce_motion},
@@ -106,6 +108,8 @@ void AppState::loadPrefs() {
     snap_.recursive = data.recursive;
     snap_.gpu = data.gpu;
     snap_.tile_size = data.tile_size;
+    snap_.tta_mode = data.tta_mode;
+    snap_.double_upscale = data.double_upscale;
     snap_.force = data.force;
     snap_.dark_mode = data.dark_mode;
     snap_.reduce_motion = data.reduce_motion;
@@ -140,6 +144,8 @@ void AppState::scheduleSavePrefs() {
     data->recursive = snap_.recursive;
     data->gpu = snap_.gpu;
     data->tile_size = snap_.tile_size;
+    data->tta_mode = snap_.tta_mode;
+    data->double_upscale = snap_.double_upscale;
     data->force = snap_.force;
     data->dark_mode = snap_.dark_mode;
     data->reduce_motion = snap_.reduce_motion;
@@ -310,6 +316,21 @@ void AppState::setTileSize(int ts) {
 void AppState::setGpu(bool g) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.gpu = g;
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setTtaMode(bool enabled) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.tta_mode = enabled;
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setDoubleUpscale(bool enabled) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
+    snap_.double_upscale = enabled;
     scheduleSavePrefs();
     publishLocked();
 }

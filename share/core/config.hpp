@@ -70,6 +70,10 @@ struct ProcessingConfig {
     int output_height = 0;
     std::string resize_filter = "lanczos";
 
+    // 画质与多轮超分设置
+    bool tta_mode = false;
+    bool double_upscale = false;
+
     constexpr auto has_custom_output_size() const noexcept -> bool {
         return output_scale > 0.0 || output_width > 0 || output_height > 0;
     }

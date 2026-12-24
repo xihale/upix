@@ -193,6 +193,7 @@ struct EngineSection {
     SectionSlots sec;
     ControlRowSlots gpu;
     ControlRowSlots tile;
+    ControlRowSlots tta;
     ControlRowSlots daemon;
     ControlRowSlots idle;
 };
@@ -213,6 +214,9 @@ EngineSection buildEngineSection(upix::ui::flex::Container& page, const UiViewSt
                             flex::Fixed(dp(ctl::geom::SEG_H_COMPACT)));
     out.tile = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsTileSize), nullptr,
                              flex::Fixed(ctrlW), flex::Fixed(selectH));
+    out.tta = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsTtaMode), nullptr,
+                            flex::Fixed(dp(ctl::geom::TOGGLE_W)),
+                            flex::Fixed(dp(ctl::geom::TOGGLE_H)));
     out.daemon = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsDaemonTitle),
                                nullptr, flex::Fixed(dp(ctl::geom::TOGGLE_W)),
                                flex::Fixed(dp(ctl::geom::TOGGLE_H)));
@@ -252,6 +256,14 @@ void drawEngineSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const E
                          kTileLabels, 4, tileIdx, ctlFont, true)) {
         app.setTileSize(kTileVals[tileIdx]);
     }
+
+    drawRowHover(dl, fx, s.tta.row, "row-tta", sc);
+    drawTitleSub(dl, sansMed, subFont, fx, s.tta.text, tr(Key::SettingsTtaMode), nullptr);
+    bool ttaOn = snap.tta_mode;
+    if (ctl::toggleSwitch(dl, ImGui::GetID("sw-tta"), fx.p0(s.tta.control), ttaOn, true)) {
+        app.setTtaMode(ttaOn);
+    }
+    keepNavFocusInView(fx.rect(s.tta.control), sc);
 
     drawRowHover(dl, fx, s.daemon.row, "row-daemon", sc);
     drawTitleSub(dl, sansMed, subFont, fx, s.daemon.text, tr(Key::SettingsDaemonTitle), nullptr);

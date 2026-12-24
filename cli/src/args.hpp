@@ -72,6 +72,10 @@ struct Process {
     bool no_daemon = false;
     bool force = false;               // re-process inputs carrying an SR marker
                                       // (default: such inputs are skipped)
+    bool tta_mode = false;
+    bool tta_mode_explicit = false;
+    bool double_upscale = false;
+    bool double_upscale_explicit = false;
 };
 
 // `model {list, list-remote, download, import}`. One instance per nested

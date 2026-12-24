@@ -315,9 +315,11 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const bool sizeModeCustom = (snap.output_size_mode == "custom");
     char sizeResBuf[96] = {};
     const char* sizeResLabel = nullptr;
+    bool sizeResInvalid = false;
     const bool hasActiveDims = activeItem && activeItem->width > 0 && activeItem->height > 0;
     if (hasActiveDims) {
         upix::ProcessingConfig previewCfg;
+        previewCfg.double_upscale = snap.double_upscale;
         if (sizeModeScale && snap.output_scale > 0.0) {
             previewCfg.output_scale = snap.output_scale;
         } else if (sizeModeCustom) {
@@ -331,6 +333,9 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
                 sizeResBuf, "{}×{} → {}×{}",
                 activeItem->width, activeItem->height,
                 resolved->width, resolved->height);
+        } else {
+            sizeResLabel = tr(Key::InspectorSizeLimitExceeded);
+            sizeResInvalid = true;
         }
     }
 
@@ -352,7 +357,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const ImVec2 modNameSz = calcText(mediumFont, bodyFs, mod.displayShort);
 
     static StaticTextCache hdr1Cache, hdr2Cache, qlCache, clCache, slCache;
-    static StaticTextCache sizeLblCache, wLblCache, hLblCache, lockLblCache;
+    static StaticTextCache sizeLblCache, wLblCache, hLblCache, lockLblCache, doubleLblCache;
     static StaticTextCache resetCache, skipTCache, ovTCache, bkTCache, outStaticCache;
     const ImVec2 hdr1Sz = hdr1Cache.get(mediumFont, smallFs, tr(Key::InspectorSecModel));
     const ImVec2 hdr2Sz = hdr2Cache.get(mediumFont, smallFs, tr(Key::InspectorSecOutput));
@@ -365,6 +370,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const ImVec2 wLblSz = sizeModeCustom ? wLblCache.get(sansFont, smallFs, tr(Key::InspectorWidth)) : ImVec2{};
     const ImVec2 hLblSz = sizeModeCustom ? hLblCache.get(sansFont, smallFs, tr(Key::InspectorHeight)) : ImVec2{};
     const ImVec2 lockLblSz = sizeModeCustom ? lockLblCache.get(sansFont, smallFs, tr(Key::InspectorLockAspect)) : ImVec2{};
+    const ImVec2 doubleLblSz = doubleLblCache.get(sansFont, smallFs, tr(Key::InspectorDoubleUpscale));
 
     const ImVec2 qlSz = fmtSpec.showQuality ? qlCache.get(sansFont, bodyFs, tr(Key::InspectorQuality)) : ImVec2{};
     const ImVec2 clSz = fmtSpec.showChroma ? clCache.get(sansFont, bodyFs, tr(Key::SettingsChroma)) : ImVec2{};
@@ -517,6 +523,13 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Slot lockLblSlot = lockRow.slot(flex::Grow(1.0f), flex::Fixed(lockLblSz.y));
     const flex::Slot lockSwSlot = lockRow.slot(
         flex::Fixed(dp(ctl::geom::TOGGLE_W)), flex::Fixed(dp(ctl::geom::TOGGLE_H)));
+    auto doubleRow = sizeGroup.row({
+        .gap = spSm,
+        .align = flex::Align::Center,
+    });
+    const flex::Slot doubleLblSlot = doubleRow.slot(flex::Grow(1.0f), flex::Fixed(doubleLblSz.y));
+    const flex::Slot doubleSwSlot = doubleRow.slot(
+        flex::Fixed(dp(ctl::geom::TOGGLE_W)), flex::Fixed(dp(ctl::geom::TOGGLE_H)));
 
     auto qGroup = sec2.col({
         .gap = dp(8.0f),
@@ -631,6 +644,8 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Rect hInR = fx.rect(hInSlot);
     const flex::Rect lockLblR = fx.rect(lockLblSlot);
     const flex::Rect lockSwR = fx.rect(lockSwSlot);
+    const flex::Rect doubleLblR = fx.rect(doubleLblSlot);
+    const flex::Rect doubleSwR = fx.rect(doubleSwSlot);
     const flex::Rect qLblR = fx.rect(qLblSlot);
     const flex::Rect qInR = fx.rect(qInSlot);
     const flex::Rect qSliderR = fx.rect(qSliderSlot);
@@ -772,7 +787,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
                       t.body, tr(Key::InspectorOutputSize));
     if (sizeResLabel && fx.isVisible(sizeResSlot)) {
         drawTextCenteredY(dl, monoFont, monoFs, sizeResR.x, sizeResR.y, sizeResR.bottom(),
-                          t.mute, sizeResLabel);
+                          sizeResInvalid ? t.error : t.mute, sizeResLabel);
     }
     {
         const char* sizeModeLabels[3] = {
@@ -786,8 +801,9 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
                            sizeModeLabels, 3, sizeModeIdx, sansFont, smallFs, isRunning, true)) {
             app.setOutputSizeMode(sizeModeVals[sizeModeIdx]);
             if (sizeModeIdx == 2 && hasActiveDims && snap.output_width == 0 && snap.output_height == 0) {
-                app.setOutputWidth(std::clamp(activeItem->width * mod.scale, 1, upix::kOutputDimMax));
-                app.setOutputHeight(std::clamp(activeItem->height * mod.scale, 1, upix::kOutputDimMax));
+                const int effScale = snap.double_upscale ? (mod.scale * mod.scale) : mod.scale;
+                app.setOutputWidth(std::clamp(activeItem->width * effScale, 1, upix::kOutputDimMax));
+                app.setOutputHeight(std::clamp(activeItem->height * effScale, 1, upix::kOutputDimMax));
             }
         }
     }
@@ -850,6 +866,15 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
             app.setLockAspect(nextLock);
         }
         ensureVisibleOnFocus(lockSwR);
+    }
+    {
+        drawTextCenteredY(dl, sansFont, smallFs, doubleLblR.x, doubleLblR.y, doubleLblR.bottom(),
+                          t.body, tr(Key::InspectorDoubleUpscale));
+        bool nextDouble = snap.double_upscale;
+        if (ctl::toggleSwitch(dl, ImGui::GetID("##sw_double_upscale"), doubleSwR.p0(), nextDouble, !isRunning)) {
+            app.setDoubleUpscale(nextDouble);
+        }
+        ensureVisibleOnFocus(doubleSwR);
     }
 
     if (fx.isVisible(qGroup.handle())) {

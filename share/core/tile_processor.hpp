@@ -68,6 +68,27 @@ public:
         RowBandSink row_band_sink = {}
     ) -> expected<void, TileProcessorError>;
 
+    // Single-pass or two-pass (Double-Upscale) u8 orchestration shared by CLI
+    // and BatchRunner. When `double_upscale` is false, delegates directly to
+    // `process_image_u8`. When true, enforces kOutputDimMax (16384 px) and
+    // overflow bounds on both intermediate and final dimensions before Pass 1,
+    // writes Pass 1 to an intermediate Image, checks `cancel_flag`, and feeds
+    // that buffer into Pass 2 (honoring `row_band_sink` on Pass 2).
+    auto process_image_u8_multipass(
+        const uint8_t* input_data,
+        uint8_t* output_data,
+        int input_width,
+        int input_height,
+        int channels,
+        Engine& engine,
+        const TileConfig& config,
+        bool double_upscale,
+        std::function<void(const ProcessingProgress&)> progress_callback = {},
+        const std::atomic<bool>& cancel_flag = {},
+        bool enable_alpha_bicubic = true,
+        RowBandSink row_band_sink = {}
+    ) -> expected<void, TileProcessorError>;
+
     // Extract one tile as interleaved floats. `src_channels` is the source
     // pixel stride, `dst_channels` the tile stride; copying only the leading
     // `dst_channels` is how an RGBA source feeds an RGB model (or vice versa)

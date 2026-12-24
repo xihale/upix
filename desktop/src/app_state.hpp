@@ -149,6 +149,8 @@ struct Snapshot {
     bool recursive = false;
     bool gpu = true;
     int tile_size = 0;                // 0 = 自动, 512, 256, 128
+    bool tta_mode = false;
+    bool double_upscale = false;
     bool force = false;
     bool dark_mode = true;
     bool reduce_motion = false;
@@ -229,6 +231,8 @@ public:
     void setLockAspect(bool lock);
     void setTileSize(int ts);
     void setGpu(bool g);
+    void setTtaMode(bool enabled);
+    void setDoubleUpscale(bool enabled);
     void setForce(bool f);
     void setOverwriteOriginal(bool ov);
     void setBackupOriginal(bool b);

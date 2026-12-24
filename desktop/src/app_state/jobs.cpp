@@ -168,6 +168,8 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         req.config.auto_tile_size = (runSnap.tile_size <= 0);
         req.config.tile_size = (runSnap.tile_size > 0) ? runSnap.tile_size : 256;
         req.config.tile_overlap = upix::kDefaultTileOverlap;
+        req.config.tta_mode = runSnap.tta_mode;
+        req.config.double_upscale = runSnap.double_upscale;
         req.config.output_quality = runSnap.quality;
         if (!runSnap.overwrite_original && !runSnap.format.empty()) {
             req.config.output_format = upix::normalize_output_format(runSnap.format);
