@@ -121,6 +121,7 @@ local HOST_TEST_SPECS = {
     test_image_resize = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_image_alpha_codecs = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_batch_paths = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    test_batch_resize_offload = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_tile_band_pipeline = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_tta_and_double_upscale = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- Header-only geometry contract: needs the real tile layout, so it links
@@ -140,6 +141,10 @@ local HOST_TEST_SPECS = {
     -- Device test skeleton: needs a real Vulkan device and a model; skips loudly
     -- (exit 0, reason printed) when either is missing.
     test_gpu_band_pipeline = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- Batch vs single-tile GPU parity: verifies process_batch matches process
+    -- on a real Vulkan device for non-prepadding models (skips loudly when
+    -- GPU or model is absent).
+    test_gpu_batch_parity = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- Retry classification (pure): the transient/stall decision table + the
     -- UPIX_GPU_RETRY_MAX / UPIX_GPU_SUBMIT_WATCHDOG_SECS parsing. No GPU.
     test_gpu_retry_classifier = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
@@ -151,8 +156,8 @@ local HOST_TEST_SPECS = {
     -- Blob allocator budget cap: pure budget-resolution checks + allocator
     -- cap/reuse/clear behavior on a real device (skips loudly without one).
     test_gpu_blob_budget = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
-    -- Vulkan GroupNorm: two-pass chunked reduction, pack1/pack4/pack8 parity,
-    -- unaligned pack8 fallback, affine=0/1, 1D/2D/3D, multi-tile, pipeline cache.
+    -- GroupNorm Vulkan layer: CPU vs GPU parity for pack1/pack4/pack8,
+    -- affine=0/1, 1D/2D/3D, multi-tile command buffers, and shared pipeline reuse.
     test_gpu_groupnorm = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
 }
 

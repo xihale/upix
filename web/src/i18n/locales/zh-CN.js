@@ -36,7 +36,6 @@ export default {
     brandLabel: 'Upix Web',
     workbench: '工作台',
     models: '模型',
-    runtime: '引擎',
     tabTitle: '{label} (Ctrl/⌘ + {index})',
   },
   boot: {
@@ -46,7 +45,6 @@ export default {
     engineStatus: '引擎状态',
     retry: '重试',
     retrying: '重试中…',
-    detailsLabel: '技术详情',
   },
   pwa: {
     updateAvailable: 'Upix Web 新版本已就绪',
@@ -273,7 +271,6 @@ export default {
     deleteCurrentTip: '当前使用中的模型不可直接移除',
     retryDownloadAria: '重试下载 {name}',
     downloadAria: '下载 {name}',
-    remoteUnavailLocalOnly: '远程目录不可用，仅显示本地目录',
     remoteErrorLocalOnly: '{error}，仅显示本地目录',
     runtimeUnavailable: '处理引擎离线，暂无法加载模型目录。',
   },
@@ -312,7 +309,6 @@ export default {
     },
   },
   actions: {
-    initFailed: '初始化失败：{error}',
     ignoredFiles: '已忽略 {count} 个不支持文件',
     noModelSelected: '未选择模型',
     batchDone: '完成 {count} 张',
@@ -339,7 +335,6 @@ export default {
     workerModelNotLoaded: 'Worker 模型尚未加载',
     workerFailed: 'Worker 执行失败',
     workerExited: 'Web Worker 异常退出',
-    wasmLoadFailed: '无法加载 WebAssembly 核心模块 ({status} {url})',
     wasmFetchFailed: '无法获取 Upix WebAssembly 引擎文件，请检查网络连接或部署配置。',
     wasmHttpError: '服务器未能返回 Upix 引擎文件（HTTP {status}）。',
     wasmInvalidPayload: '服务器返回了无效的 WebAssembly 文件，而非 Upix 引擎。',

@@ -6,13 +6,15 @@ import {
   decodeInputImage,
   releaseSharedDecodeSurface,
 } from '../src/runtime/image-io.js';
-import { probeWebGpu } from '../src/runtime/backends/probe.js';
+import { probeWebGpu, probeWebNn } from '../src/runtime/backends/probe.js';
 import { WebGpuBackend } from '../src/runtime/backends/webgpu.js';
 import {
   DEFAULT_WEBNN_GRAPH_CACHE_LIMIT,
   WebNnBackend,
 } from '../src/runtime/backends/webnn.js';
 import { WasmCpuBackend } from '../src/runtime/backends/wasm-cpu.js';
+import { EncodeWorkerManager } from '../src/runtime/encode-worker.js';
+import { resizeImageU8 } from '../src/runtime/resize.js';
 import {
   DEFAULT_HIDDEN_TIMEOUT_MS,
   DEFAULT_IDLE_TIMEOUT_MS,
@@ -258,6 +260,227 @@ test('UpixRuntime defers GPU adapter probe on startup and falls back to wasm whe
   });
 });
 
+test('probeWebNn defers context creation when eager is false and probes devices when eager is true', async () => {
+  const createCalls = [];
+  const destroyed = [];
+  class MockMLGraphBuilder {}
+
+  const fakeNavigator = {
+    ml: {
+      async createContext(opts) {
+        createCalls.push(opts);
+        if (opts.deviceType === 'npu') {
+          throw new Error('NPU device not available');
+        }
+        return {
+          destroy() {
+            destroyed.push(opts.deviceType);
+          },
+        };
+      },
+    },
+  };
+
+  await withPatchedGlobals({ navigator: {}, MLGraphBuilder: undefined }, async () => {
+    const unavailable = await probeWebNn({ eager: false });
+    assert.equal(unavailable.available, false);
+    assert.equal(unavailable.probed, true);
+    assert.deepEqual(unavailable.features.webnnDevices, { gpu: false, npu: false, cpu: false });
+  });
+
+  await withPatchedGlobals({ navigator: fakeNavigator, MLGraphBuilder: MockMLGraphBuilder }, async () => {
+    const deferred = await probeWebNn({ eager: false });
+    assert.equal(createCalls.length, 0);
+    assert.equal(deferred.available, true);
+    assert.equal(deferred.probed, false);
+    assert.equal(deferred.deviceName, 'WebNN');
+    assert.deepEqual(deferred.features.webnnDevices, { gpu: null, npu: null, cpu: null });
+
+    const eager = await probeWebNn({ eager: true });
+    assert.equal(createCalls.length, 3);
+    assert.deepEqual(
+      createCalls.map((c) => c.deviceType),
+      ['gpu', 'npu', 'cpu'],
+    );
+    assert.equal(eager.available, true);
+    assert.equal(eager.probed, true);
+    assert.equal(eager.deviceName, 'WebNN (GPU / CPU)');
+    assert.deepEqual(eager.features.webnnDevices, { gpu: true, npu: false, cpu: true });
+    assert.deepEqual(destroyed.sort(), ['cpu', 'gpu']);
+  });
+});
+
+test('UpixRuntime.getCapabilities defers WebGPU and WebNN on startup and upgrades on demand', async () => {
+  const gpuRequests = [];
+  const mlRequests = [];
+  class MockMLGraphBuilder {}
+
+  const fakeNavigator = {
+    hardwareConcurrency: 4,
+    gpu: {
+      async requestAdapter(opts) {
+        gpuRequests.push(opts);
+        return {
+          info: { vendor: 'nvidia', description: 'Mock GPU' },
+          features: new Set(['shader-f16']),
+          limits: { maxBufferSize: 1024, maxStorageBufferBindingSize: 512 },
+        };
+      },
+    },
+    ml: {
+      async createContext(opts) {
+        mlRequests.push(opts);
+        if (opts.deviceType === 'npu') {
+          throw new Error('No NPU');
+        }
+        return { destroy() {} };
+      },
+    },
+  };
+
+  await withPatchedGlobals({ navigator: fakeNavigator, MLGraphBuilder: MockMLGraphBuilder }, async () => {
+    // 1. Default startup defers both WebGPU and WebNN; probeGpu: true upgrades both.
+    const rt = createUpixRuntime();
+    rt.wasm = {};
+    rt.init = async () => rt;
+
+    const lazyCaps = await rt.getCapabilities();
+    assert.equal(gpuRequests.length, 0);
+    assert.equal(mlRequests.length, 0);
+    assert.equal(lazyCaps.webgpu.available, true);
+    assert.equal(lazyCaps.webgpu.probed, false);
+    assert.equal(lazyCaps.webnn.available, true);
+    assert.equal(lazyCaps.webnn.probed, false);
+    assert.deepEqual(lazyCaps.webnn.features.webnnDevices, { gpu: null, npu: null, cpu: null });
+
+    const upgradedCaps = await rt.getCapabilities({ probeGpu: true });
+    assert.equal(gpuRequests.length, 1);
+    assert.equal(mlRequests.length, 3);
+    assert.equal(upgradedCaps.webgpu.probed, true);
+    assert.equal(upgradedCaps.webnn.probed, true);
+    assert.deepEqual(upgradedCaps.webnn.features.webnnDevices, { gpu: true, npu: false, cpu: true });
+
+    // Cached probed entries are reused without re-probing.
+    await rt.getCapabilities({ probeGpu: true });
+    assert.equal(gpuRequests.length, 1);
+    assert.equal(mlRequests.length, 3);
+    rt.dispose();
+
+    // 2. Selective upgrade: probeGpu without probeWebNn leaves WebNN deferred until requested.
+    const rtSelective = createUpixRuntime();
+    rtSelective.wasm = {};
+    rtSelective.init = async () => rtSelective;
+
+    await rtSelective.getCapabilities();
+    const gpuOnly = await rtSelective.getCapabilities({ probeGpu: true, probeWebNn: false });
+    assert.equal(gpuRequests.length, 2);
+    assert.equal(mlRequests.length, 3);
+    assert.equal(gpuOnly.webgpu.probed, true);
+    assert.equal(gpuOnly.webnn.probed, false);
+
+    const nnUpgraded = await rtSelective.getCapabilities({ probeGpu: false, probeWebNn: true });
+    assert.equal(gpuRequests.length, 2);
+    assert.equal(mlRequests.length, 6);
+    assert.equal(nnUpgraded.webnn.probed, true);
+    rtSelective.dispose();
+  });
+});
+
+test('UpixRuntime.processImage only probes WebNN for webnn and auto backends', async () => {
+  const gpuRequests = [];
+  const mlRequests = [];
+  class MockMLGraphBuilder {}
+  class FakeOffscreenCanvas {
+    constructor(w, h) {
+      this.width = w;
+      this.height = h;
+    }
+    getContext() {
+      return {
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => ({
+          data: new Uint8ClampedArray(w * h * 4).fill(255),
+        }),
+      };
+    }
+  }
+
+  const fakeNavigator = {
+    hardwareConcurrency: 4,
+    gpu: {
+      async requestAdapter(opts) {
+        gpuRequests.push(opts);
+        return {
+          info: { vendor: 'nvidia', description: 'Mock GPU' },
+          features: new Set(),
+          limits: { maxBufferSize: 1024, maxStorageBufferBindingSize: 512 },
+        };
+      },
+    },
+    ml: {
+      async createContext(opts) {
+        mlRequests.push(opts);
+        return { destroy() {} };
+      },
+    },
+  };
+
+  const fakeBlob = new globalThis.Blob(['urn:upix:sr:1'], { type: 'image/png' });
+  const makeRuntime = () => {
+    const rt = createUpixRuntime();
+    rt.wasm = { probeSrMarker: () => ({ model: 'test-model', scale: 2 }) };
+    rt.init = async () => rt;
+    return rt;
+  };
+
+  await withPatchedGlobals(
+    {
+      navigator: fakeNavigator,
+      MLGraphBuilder: MockMLGraphBuilder,
+      OffscreenCanvas: FakeOffscreenCanvas,
+      createImageBitmap: async () => ({ width: 8, height: 8, close() {} }),
+    },
+    async () => {
+      // backend: 'wasm' probes neither WebGPU nor WebNN.
+      const rtWasm = makeRuntime();
+      const wasmRes = await rtWasm.processImage(fakeBlob, { backend: 'wasm', modelName: 'test-model' });
+      assert.equal(wasmRes.skipped, true);
+      assert.equal(wasmRes.backendUsed, 'wasm');
+      assert.equal(gpuRequests.length, 0);
+      assert.equal(mlRequests.length, 0);
+      rtWasm.dispose();
+
+      // backend: 'webgpu' probes WebGPU only, never WebNN.
+      const rtGpu = makeRuntime();
+      const gpuRes = await rtGpu.processImage(fakeBlob, { backend: 'webgpu', modelName: 'test-model' });
+      assert.equal(gpuRes.skipped, true);
+      assert.equal(gpuRes.backendUsed, 'webgpu');
+      assert.equal(gpuRequests.length, 1);
+      assert.equal(mlRequests.length, 0);
+      rtGpu.dispose();
+
+      // backend: 'webnn' probes WebNN only, never WebGPU.
+      const rtNn = makeRuntime();
+      const nnRes = await rtNn.processImage(fakeBlob, { backend: 'webnn', modelName: 'test-model' });
+      assert.equal(nnRes.skipped, true);
+      assert.equal(nnRes.backendUsed, 'webnn');
+      assert.equal(gpuRequests.length, 1);
+      assert.equal(mlRequests.length, 3);
+      rtNn.dispose();
+
+      // backend: 'auto' probes both WebGPU and WebNN.
+      const rtAuto = makeRuntime();
+      const autoRes = await rtAuto.processImage(fakeBlob, { backend: 'auto', modelName: 'test-model' });
+      assert.equal(autoRes.skipped, true);
+      assert.equal(gpuRequests.length, 2);
+      assert.equal(mlRequests.length, 6);
+      rtAuto.dispose();
+
+      releaseSharedDecodeSurface();
+    },
+  );
+});
+
 test('UpixRuntime schedules idle and hidden teardown, cancels on activity/visible, and protects in-flight jobs', async () => {
   assert.equal(DEFAULT_IDLE_TIMEOUT_MS, 60_000);
   assert.equal(DEFAULT_HIDDEN_TIMEOUT_MS, 15_000);
@@ -308,6 +531,133 @@ test('UpixRuntime schedules idle and hidden teardown, cancels on activity/visibl
   assert.deepEqual(counts, { encode: 3, cpu: 3, gpu: 3, nn: 3 });
 
   rt.dispose();
+});
+
+test('UpixRuntime re-arms remaining visible idle deadline after brief tab hide and enforces original budget', async () => {
+  const rt = createUpixRuntime({ idleTimeoutMs: 80, hiddenTimeoutMs: 30 });
+  const counts = { encode: 0, cpu: 0, gpu: 0, nn: 0 };
+  rt.encodeWorker = { dispose() { counts.encode += 1; } };
+  rt.cpuBackend = { dispose() { counts.cpu += 1; } };
+  rt.webgpuBackend = { dispose() { counts.gpu += 1; } };
+  rt.webnnBackend = { dispose() { counts.nn += 1; } };
+
+  // Brief 10 ms hide cancels hidden teardown, keeps resources warm before idleTimeoutMs,
+  // and still triggers releaseIdleResources() once the remaining visible deadline elapses.
+  await rt._runTracked(async () => {});
+  rt.handleVisibilityChange(true);
+  await delay(10);
+  rt.handleVisibilityChange(false);
+  await delay(30);
+  assert.deepEqual(counts, { encode: 0, cpu: 0, gpu: 0, nn: 0 });
+  await delay(70);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+
+  // Multiple short hide-and-show cycles without new jobs do not extend resource lifetime past idleTimeoutMs.
+  await rt._runTracked(async () => {});
+  for (let i = 0; i < 4; i += 1) {
+    rt.handleVisibilityChange(true);
+    await delay(10);
+    rt.handleVisibilityChange(false);
+    await delay(15);
+  }
+  await delay(25);
+  assert.deepEqual(counts, { encode: 2, cpu: 2, gpu: 2, nn: 2 });
+
+  rt.dispose();
+});
+
+test('UpixRuntime enforces exact idle deadline with injectable clock and avoids cold/duplicate teardowns', async () => {
+  let now = 1_000;
+  const rt = createUpixRuntime({
+    idleTimeoutMs: 60_000,
+    hiddenTimeoutMs: 15_000,
+    now: () => now,
+  });
+  const counts = { encode: 0, cpu: 0, gpu: 0, nn: 0 };
+  rt.encodeWorker = { dispose() { counts.encode += 1; } };
+  rt.cpuBackend = { dispose() { counts.cpu += 1; } };
+  rt.webgpuBackend = { dispose() { counts.gpu += 1; } };
+  rt.webnnBackend = { dispose() { counts.nn += 1; } };
+
+  const scheduled = [];
+  const origSchedule = rt._scheduleIdleReap.bind(rt);
+  rt._scheduleIdleReap = (delayMs) => {
+    scheduled.push(delayMs);
+    return origSchedule(delayMs);
+  };
+
+  // 1. Visibility changes before any job runs schedule no timers and do not dispose.
+  rt.handleVisibilityChange(true);
+  rt.handleVisibilityChange(false);
+  assert.deepEqual(scheduled, []);
+  assert.equal(rt._idleTimer, null);
+  assert.deepEqual(counts, { encode: 0, cpu: 0, gpu: 0, nn: 0 });
+
+  // 2. After a job finishes, repeated hide/show cycles count down against the original 60,000 ms budget.
+  await rt._runTracked(async () => {});
+  assert.deepEqual(scheduled, [60_000]);
+
+  now += 10_000;
+  rt.handleVisibilityChange(true);
+  assert.deepEqual(scheduled, [60_000, 15_000]);
+
+  now += 10_000;
+  rt.handleVisibilityChange(false);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000]);
+
+  now += 20_000;
+  rt.handleVisibilityChange(true);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000, 15_000]);
+
+  now += 15_000;
+  rt.handleVisibilityChange(false);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000, 15_000, 5_000]);
+
+  // 3. Hiding near the end of idleTimeoutMs uses the remaining visible delay (3,000 ms), not hiddenTimeoutMs (15,000 ms).
+  now += 2_000;
+  rt.handleVisibilityChange(true);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000, 15_000, 5_000, 3_000]);
+
+  // 4. Returning after the visible deadline has already elapsed clamps remaining delay to 0.
+  now += 10_000;
+  rt.handleVisibilityChange(false);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000, 15_000, 5_000, 3_000, 0]);
+
+  // Wait for the 0 ms timer to execute releaseIdleResources().
+  await delay(15);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+  assert.equal(rt._idleTimer, null);
+
+  // 5. Visibility changes after releaseIdleResources() completes schedule no timers and do not dispose again.
+  const scheduledAfterCold = scheduled.length;
+  rt.handleVisibilityChange(true);
+  rt.handleVisibilityChange(false);
+  assert.equal(scheduled.length, scheduledAfterCold);
+  assert.equal(rt._idleTimer, null);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+
+  // 6. Active job running across hide -> show finishes undisturbed and arms visible idleTimeoutMs.
+  let finishJob;
+  const activeJob = rt._runTracked(() => new Promise((resolve) => { finishJob = resolve; }));
+  now += 5_000;
+  rt.handleVisibilityChange(true);
+  now += 5_000;
+  rt.handleVisibilityChange(false);
+  assert.equal(scheduled.length, scheduledAfterCold);
+  assert.equal(rt.releaseIdleResources(), false);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+
+  finishJob();
+  await activeJob;
+  assert.equal(scheduled[scheduled.length - 1], 60_000);
+
+  rt.dispose();
+  assert.equal(rt._idleTimer, null);
+  const scheduledAfterDispose = scheduled.length;
+  rt.handleVisibilityChange(true);
+  rt.handleVisibilityChange(false);
+  assert.equal(scheduled.length, scheduledAfterDispose);
+  assert.equal(rt._idleTimer, null);
 });
 
 test('WebGpuBackend disposes cleanly and re-initializes without stale device.lost clobbering', async () => {
@@ -410,6 +760,263 @@ test('WasmCpuBackend disposes and lazily re-initializes fallback session', async
   });
 });
 
+test('WasmCpuBackend.ensurePool initializes workers concurrently with Promise.all', async () => {
+  const createdWorkers = [];
+  const initDispatches = [];
+  let completedInits = 0;
+  const perWorkerDelayMs = 25;
+
+  class MockWorker {
+    constructor() {
+      this.id = createdWorkers.length;
+      this.terminated = 0;
+      this.messages = [];
+      createdWorkers.push(this);
+    }
+    postMessage(msg) {
+      this.messages.push(msg);
+      if (msg.type === 'init') {
+        initDispatches.push({ workerId: this.id, completedBeforeDispatch: completedInits });
+        globalThis.setTimeout(() => {
+          if (this.terminated > 0) return;
+          completedInits += 1;
+          this.onmessage?.({ data: { type: 'ready', reqId: msg.reqId } });
+        }, perWorkerDelayMs);
+      }
+    }
+    terminate() {
+      this.terminated += 1;
+    }
+  }
+
+  await withPatchedGlobals({ Worker: MockWorker }, async () => {
+    const backend = new WasmCpuBackend({ module: {} });
+    const t0 = globalThis.performance.now();
+    await backend.ensurePool(12);
+    const elapsedMs = globalThis.performance.now() - t0;
+
+    assert.equal(createdWorkers.length, 12);
+    assert.equal(backend.slots.length, 12);
+    assert.equal(backend.pendingSlots.size, 0);
+    assert.equal(backend.workersSupported, true);
+    // All 12 init requests must be dispatched before any worker finishes initializing.
+    assert.equal(initDispatches.length, 12);
+    assert.ok(initDispatches.every((d) => d.completedBeforeDispatch === 0));
+    // Parallel wall-clock time (~25ms) should be far below sequential time (12 * 25ms = 300ms).
+    assert.ok(elapsedMs < perWorkerDelayMs * 6, `expected parallel init < ${perWorkerDelayMs * 6}ms, got ${elapsedMs.toFixed(1)}ms`);
+
+    // Calling ensurePool again at the same size is a no-op.
+    await backend.ensurePool(12);
+    assert.equal(createdWorkers.length, 12);
+
+    backend.dispose();
+    assert.equal(backend.slots.length, 0);
+    assert.ok(createdWorkers.every((w) => w.terminated === 1));
+  });
+});
+
+test('WasmCpuBackend.ensurePool grows an existing pool without recreating active slots', async () => {
+  const createdWorkers = [];
+
+  class MockWorker {
+    constructor() {
+      this.id = createdWorkers.length;
+      this.terminated = 0;
+      this.initCount = 0;
+      createdWorkers.push(this);
+    }
+    postMessage(msg) {
+      if (msg.type === 'init') {
+        this.initCount += 1;
+        globalThis.queueMicrotask(() => {
+          if (this.terminated > 0) return;
+          this.onmessage?.({ data: { type: 'ready', reqId: msg.reqId } });
+        });
+      }
+    }
+    terminate() {
+      this.terminated += 1;
+    }
+  }
+
+  await withPatchedGlobals({ Worker: MockWorker }, async () => {
+    const backend = new WasmCpuBackend({ module: {} });
+    await backend.ensurePool(1);
+    assert.equal(backend.slots.length, 1);
+    const firstSlot = backend.slots[0];
+    firstSlot.loadedModelName = 'm1';
+
+    await backend.ensurePool(4);
+    assert.equal(createdWorkers.length, 4);
+    assert.equal(backend.slots.length, 4);
+    assert.equal(backend.slots[0], firstSlot);
+    assert.equal(backend.slots[0].loadedModelName, 'm1');
+    assert.equal(createdWorkers[0].initCount, 1);
+    assert.ok(createdWorkers.slice(1).every((w) => w.initCount === 1));
+
+    backend.dispose();
+    assert.ok(createdWorkers.every((w) => w.terminated === 1));
+  });
+});
+
+test('WasmCpuBackend.ensurePool terminates all workers and falls back on constructor or init failure', async () => {
+  const payload = { name: 'm1', paramText: '', binBytes: new Uint8Array(4) };
+
+  // Case 1: synchronous Worker constructor throw while growing from 1 to 4 workers.
+  {
+    const createdWorkers = [];
+    let workerAttempts = 0;
+    let fallbackLoads = 0;
+
+    class ThrowOnThirdWorker {
+      constructor() {
+        workerAttempts += 1;
+        if (workerAttempts === 3) {
+          throw new Error('worker quota exceeded');
+        }
+        this.terminated = 0;
+        createdWorkers.push(this);
+      }
+      postMessage(msg) {
+        if (msg.type === 'init') {
+          globalThis.queueMicrotask(() => {
+            if (this.terminated > 0) return;
+            this.onmessage?.({ data: { type: 'ready', reqId: msg.reqId } });
+          });
+        }
+      }
+      terminate() {
+        this.terminated += 1;
+      }
+    }
+
+    const fakeHostBridge = {
+      module: {},
+      loadModel(name) {
+        fallbackLoads += 1;
+        return { handle: fallbackLoads, name, dispose() {} };
+      },
+    };
+
+    await withPatchedGlobals({ Worker: ThrowOnThirdWorker }, async () => {
+      const backend = new WasmCpuBackend(fakeHostBridge);
+      await backend.ensurePool(1);
+      assert.equal(backend.slots.length, 1);
+
+      const activeSlots = await backend.prepareModel(payload, 4);
+      assert.deepEqual(activeSlots, []);
+      assert.equal(backend.workersSupported, false);
+      assert.equal(backend.slots.length, 0);
+      assert.equal(backend.pendingSlots.size, 0);
+      // Both the pre-existing slot and the 1 newly created pending slot must be terminated.
+      assert.equal(createdWorkers.length, 2);
+      assert.ok(createdWorkers.every((w) => w.terminated === 1));
+      assert.equal(fallbackLoads, 1);
+      assert.equal(backend.fallbackSession.name, 'm1');
+      backend.dispose();
+    });
+  }
+
+  // Case 2: async init error on one worker terminates all pending workers and falls back.
+  {
+    const createdWorkers = [];
+    let fallbackLoads = 0;
+
+    class FailInitWorker {
+      constructor() {
+        this.id = createdWorkers.length;
+        this.terminated = 0;
+        createdWorkers.push(this);
+      }
+      postMessage(msg) {
+        if (msg.type === 'init') {
+          globalThis.setTimeout(() => {
+            if (this.terminated > 0) return;
+            if (this.id === 2) {
+              this.onmessage?.({ data: { type: 'error', reqId: msg.reqId, message: 'init failed' } });
+            } else {
+              this.onmessage?.({ data: { type: 'ready', reqId: msg.reqId } });
+            }
+          }, this.id === 2 ? 5 : 20);
+        }
+      }
+      terminate() {
+        this.terminated += 1;
+      }
+    }
+
+    const fakeHostBridge = {
+      module: {},
+      loadModel(name) {
+        fallbackLoads += 1;
+        return { handle: fallbackLoads, name, dispose() {} };
+      },
+    };
+
+    await withPatchedGlobals({ Worker: FailInitWorker }, async () => {
+      const backend = new WasmCpuBackend(fakeHostBridge);
+      const activeSlots = await backend.prepareModel(payload, 4);
+      assert.deepEqual(activeSlots, []);
+      assert.equal(backend.workersSupported, false);
+      assert.equal(backend.slots.length, 0);
+      assert.equal(backend.pendingSlots.size, 0);
+      assert.equal(createdWorkers.length, 4);
+      assert.ok(createdWorkers.every((w) => w.terminated === 1));
+      assert.equal(fallbackLoads, 1);
+      assert.equal(backend.fallbackSession.name, 'm1');
+      backend.dispose();
+    });
+  }
+});
+
+test('WasmCpuBackend.dispose cancels in-flight ensurePool without disabling workersSupported', async () => {
+  const createdWorkers = [];
+  let autoReply = false;
+
+  class DeferredWorker {
+    constructor() {
+      this.terminated = 0;
+      createdWorkers.push(this);
+    }
+    postMessage(msg) {
+      if (msg.type === 'init' && autoReply) {
+        globalThis.queueMicrotask(() => {
+          if (this.terminated > 0) return;
+          this.onmessage?.({ data: { type: 'ready', reqId: msg.reqId } });
+        });
+      }
+    }
+    terminate() {
+      this.terminated += 1;
+    }
+  }
+
+  await withPatchedGlobals({ Worker: DeferredWorker }, async () => {
+    const backend = new WasmCpuBackend({ module: {} });
+    const inFlight = backend.ensurePool(4);
+
+    assert.equal(createdWorkers.length, 4);
+    assert.equal(backend.pendingSlots.size, 4);
+
+    backend.dispose();
+    assert.equal(backend.pendingSlots.size, 0);
+    assert.ok(createdWorkers.every((w) => w.terminated === 1));
+
+    await inFlight;
+    assert.equal(backend.slots.length, 0);
+    assert.equal(backend.workersSupported, true);
+
+    // Subsequent initialization must succeed after in-flight disposal.
+    autoReply = true;
+    await backend.ensurePool(2);
+    assert.equal(backend.slots.length, 2);
+    assert.equal(backend.workersSupported, true);
+
+    backend.dispose();
+    assert.ok(createdWorkers.every((w) => w.terminated === 1));
+  });
+});
+
 test('WebNnBackend enforces LRU graphCache cap, refreshes hit order, and protects in-flight graphs', async () => {
   assert.equal(DEFAULT_WEBNN_GRAPH_CACHE_LIMIT, 8);
 
@@ -498,4 +1105,115 @@ test('WebNnBackend enforces LRU graphCache cap, refreshes hit order, and protect
       assert.equal(backend.contexts.size, 0);
     },
   );
+});
+
+test('EncodeWorkerManager.resizeImage offloads to worker, handles AbortSignal cancellation, and falls back when Worker is unavailable', async () => {
+  const src = new Uint8Array(16 * 12 * 4);
+  for (let i = 0; i < src.length; i += 1) {
+    src[i] = (i * 29 + 11) & 0xff;
+  }
+  const expected = resizeImageU8(src, 16, 12, 8, 6, 4, 'lanczos3');
+
+  // 1. Main-thread fallback when Worker is unavailable: returns null without detaching buffer.
+  await withPatchedGlobals({ Worker: undefined }, async () => {
+    const manager = new EncodeWorkerManager({ module: null });
+    const res = await manager.resizeImage(src, 16, 12, 8, 6, 4, 'lanczos3');
+    assert.equal(res, null);
+    assert.equal(src.byteLength, 16 * 12 * 4);
+    manager.dispose();
+  });
+
+  // 2. Worker offload + mid-resize AbortSignal cancellation + clean respawn on next job.
+  const workers = [];
+  let holdResize = false;
+
+  class MockEncodeWorker {
+    constructor() {
+      this.terminated = false;
+      this.messages = [];
+      this.onmessage = null;
+      this.onerror = null;
+      this.onmessageerror = null;
+      workers.push(this);
+    }
+    postMessage(msg, transfer = []) {
+      this.messages.push({ msg, transfer });
+      if (msg.type === 'init') {
+        globalThis.queueMicrotask(() => {
+          if (!this.terminated && this.onmessage) {
+            this.onmessage({ data: { type: 'ready', reqId: msg.reqId } });
+          }
+        });
+        return;
+      }
+      if (msg.type === 'resize') {
+        if (holdResize) return;
+        const out = resizeImageU8(
+          new Uint8Array(msg.pixelsBuffer),
+          msg.srcW,
+          msg.srcH,
+          msg.dstW,
+          msg.dstH,
+          msg.channels,
+          msg.filter,
+        );
+        globalThis.queueMicrotask(() => {
+          if (!this.terminated && this.onmessage) {
+            this.onmessage({ data: { type: 'resized', reqId: msg.reqId, outBuffer: out.buffer } });
+          }
+        });
+      }
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  await withPatchedGlobals({ Worker: MockEncodeWorker }, async () => {
+    const manager = new EncodeWorkerManager({ module: { fake: true } });
+
+    // Pre-aborted signal rejects immediately without spawning a worker.
+    const preAborted = new globalThis.AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      manager.resizeImage(src.slice(), 16, 12, 8, 6, 4, 'lanczos3', preAborted.signal),
+      { name: 'AbortError' },
+    );
+    assert.equal(workers.length, 0);
+
+    // Normal worker offload transfers the buffer and returns exact resized bytes.
+    const inputCopy = src.slice();
+    const out = await manager.resizeImage(inputCopy, 16, 12, 8, 6, 4, 'lanczos3');
+    assert.equal(workers.length, 1);
+    const resizeCall = workers[0].messages.find((m) => m.msg.type === 'resize');
+    assert.ok(resizeCall);
+    assert.equal(resizeCall.msg.srcW, 16);
+    assert.equal(resizeCall.msg.srcH, 12);
+    assert.equal(resizeCall.msg.dstW, 8);
+    assert.equal(resizeCall.msg.dstH, 6);
+    assert.equal(resizeCall.msg.channels, 4);
+    assert.equal(resizeCall.msg.filter, 'lanczos3');
+    assert.equal(resizeCall.transfer.length, 1);
+    assert.equal(resizeCall.transfer[0], inputCopy.buffer);
+    assert.deepEqual(out, expected);
+
+    // Mid-resize abort terminates the active worker and rejects with AbortError.
+    holdResize = true;
+    const ac = new globalThis.AbortController();
+    const pending = manager.resizeImage(src.slice(), 16, 12, 8, 6, 4, 'lanczos3', ac.signal);
+    await delay(10);
+    ac.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.equal(workers[0].terminated, true);
+
+    // Next resize respawns a fresh worker and completes cleanly.
+    holdResize = false;
+    const recovered = await manager.resizeImage(src.slice(), 16, 12, 8, 6, 4, 'lanczos3');
+    assert.equal(workers.length, 2);
+    assert.equal(workers[1].terminated, false);
+    assert.deepEqual(recovered, expected);
+
+    manager.dispose();
+    assert.equal(workers[1].terminated, true);
+  });
 });

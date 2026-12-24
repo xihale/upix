@@ -110,6 +110,11 @@ int main(int argc, char** argv) {
         upix::apply_profile(dgpu, upix::GpuPrecisionProfile::Discrete);
         opts.push_back({"discrete", dgpu});
 
+        ncnn::Option dgpu_tc;
+        dgpu_tc.use_vulkan_compute = true;
+        upix::apply_profile(dgpu_tc, upix::GpuPrecisionProfile::DiscreteTensorCore);
+        opts.push_back({"discrete_tensor_core", dgpu_tc});
+
         opts.push_back({"pack_fp32", upix::packing_option(false, false)});
         opts.push_back({"pack_fp16", upix::packing_option(true, false)});
         opts.push_back({"pack_int8", upix::packing_option(false, true)});

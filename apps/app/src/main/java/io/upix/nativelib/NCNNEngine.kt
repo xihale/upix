@@ -36,7 +36,8 @@ object NCNNEngine {
         outputScale: Double,
         outputWidth: Int,
         outputHeight: Int,
-        resizeFilter: String
+        resizeFilter: String,
+        metadataBytes: ByteArray?
     ): ByteArray?
 
     fun processImage(
@@ -51,7 +52,8 @@ object NCNNEngine {
         outputScale: Double = 0.0,
         outputWidth: Int = 0,
         outputHeight: Int = 0,
-        resizeFilter: String = "lanczos"
+        resizeFilter: String = "lanczos",
+        metadataBytes: ByteArray? = null
     ): ByteArray? = nativeProcessImage(
         enginePtr = enginePtr,
         inputImage = inputImage,
@@ -70,7 +72,8 @@ object NCNNEngine {
         outputScale = outputScale,
         outputWidth = outputWidth,
         outputHeight = outputHeight,
-        resizeFilter = resizeFilter
+        resizeFilter = resizeFilter,
+        metadataBytes = metadataBytes
     )
     /**
      * PC 任务进度回调（PC→手机流式 TASK_PROGRESS）。[stage] 0=推理中（此时
@@ -186,15 +189,25 @@ object NCNNEngine {
      * unavailable). [format] selects the decoder (jpg/png/webp/avif).
      * [exifOrientation] is the raw EXIF code (1-8, 1 = none) for formats whose
      * EXIF only Kotlin can parse (png/webp); JPEG orientation is parsed
-     * natively. [outMeta] receives `[width, height, channels]`; returns the
-     * pixel bytes or null.
+     * natively. [outMeta] receives `[width, height, channels]`; optional
+     * [outImageMetadata] (length >= 1) receives serialized `ImageMetadata`
+     * bytes (or null when none). Returns the pixel bytes or null.
      */
     external fun nativeDecodeImage(
         encodedImage: ByteArray,
         format: String,
         exifOrientation: Int,
-        outMeta: LongArray
+        outMeta: LongArray,
+        outImageMetadata: Array<ByteArray?>? = null
     ): ByteArray?
+
+    /**
+     * Extracts and serializes container metadata (EXIF with Orientation reset
+     * to 1, ICC profile, PNG metadata chunks) from encoded image bytes without
+     * decoding pixels. Used by the BitmapFactory fallback decode route; returns
+     * null when no supported metadata is present or on parse error.
+     */
+    external fun nativeExtractMetadata(encodedImage: ByteArray): ByteArray?
 
     external fun nativeGetScaleFactor(enginePtr: Long): Int
     external fun nativeRelease(enginePtr: Long)
