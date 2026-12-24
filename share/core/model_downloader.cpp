@@ -579,10 +579,14 @@ auto fetch_remote_models_or_catalog(const std::string& repo,
 }
 
 auto manifest_url(const std::string& repo) -> std::string {
+    return manifest_url(repo, default_model_source());
+}
+
+auto manifest_url(const std::string& repo, ModelSource source) -> std::string {
     if (!repo.empty()) {
         return "https://github.com/" + repo + "/releases/download/models/manifest.json";
     }
-    return std::string(model_source_base_url(default_model_source())) + "/manifest.json";
+    return std::string(model_source_base_url(source)) + "/manifest.json";
 }
 
 auto fetch_remote_models(const std::string& repo, std::string& error)
