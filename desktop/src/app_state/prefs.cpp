@@ -19,9 +19,11 @@ struct JsonMeta<upix::gui::detail::PrefsData> {
         JsonField{"model", &P::model},
         JsonField{"format", &P::format},
         JsonField{"quality", &P::quality},
-        JsonField{"chroma", &P::chroma},
+        JsonField{"jpeg_subsampling", &P::jpeg_subsampling},
+        JsonField{"avif_subsampling", &P::avif_subsampling},
         JsonField{"avif_speed", &P::avif_speed},
         JsonField{"webp_lossless", &P::webp_lossless},
+        JsonField{"webp_method", &P::webp_method},
         JsonField{"png_level", &P::png_level},
         JsonField{"output_size_mode", &P::output_size_mode},
         JsonField{"output_scale", &P::output_scale},
@@ -54,6 +56,16 @@ struct JsonMeta<upix::gui::detail::PrefsData> {
 namespace upix::gui {
 
 namespace fs = std::filesystem;
+
+std::string defaultLogsDir() {
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
+        return (fs::path(xdg) / "upix" / "logs").string();
+    }
+    if (const char* home = upix::user_home(); home && *home) {
+        return (fs::path(home) / ".config" / "upix" / "logs").string();
+    }
+    return "logs";
+}
 
 std::string AppState::resolvePrefsPath() const {
     if (!prefs_path_.empty()) return prefs_path_;
@@ -89,14 +101,29 @@ void AppState::loadPrefs() {
     detail::PrefsData data;
     upix::detail::read_json_object_lenient(root, data);
 
+    const bool hasJpegSub = (yyjson_obj_get(root, "jpeg_subsampling") != nullptr);
+    const bool hasAvifSub = (yyjson_obj_get(root, "avif_subsampling") != nullptr);
+    if (!hasJpegSub || !hasAvifSub) {
+        int legacyChroma = 420;
+        std::string ignoredErr;
+        if (yyjson_obj_get(root, "chroma") != nullptr &&
+            upix::detail::read_json_field(root, "chroma", legacyChroma, ignoredErr)) {
+            if (!hasJpegSub) data.jpeg_subsampling = legacyChroma;
+            if (!hasAvifSub) data.avif_subsampling = legacyChroma;
+        }
+    }
+
     if (!data.model.empty()) snap_.model = data.model;
     snap_.overwrite_original = data.overwrite_original;
     snap_.format = snap_.overwrite_original ? std::string{} : data.format;
     snap_.quality = std::clamp(data.quality, 1, 100);
-    snap_.chroma = (data.chroma == 444) ? 444 : 420;
+    snap_.jpeg_subsampling =
+        (data.jpeg_subsampling == 444 || data.jpeg_subsampling == 422) ? data.jpeg_subsampling : 420;
+    snap_.avif_subsampling = (data.avif_subsampling == 444) ? 444 : 420;
     snap_.avif_speed = std::clamp(data.avif_speed, 0, 10);
     snap_.webp_lossless = data.webp_lossless;
-    snap_.png_level = std::clamp(data.png_level, 0, 9);
+    snap_.webp_method = std::clamp(data.webp_method, -1, 6);
+    snap_.png_level = std::clamp(data.png_level, -1, 9);
     snap_.output_size_mode = (data.output_size_mode == "scale" || data.output_size_mode == "custom")
         ? data.output_size_mode
         : std::string("native");
@@ -135,9 +162,11 @@ void AppState::scheduleSavePrefs() {
     data->model = snap_.model;
     data->format = snap_.overwrite_original ? std::string{} : snap_.format;
     data->quality = snap_.quality;
-    data->chroma = snap_.chroma;
+    data->jpeg_subsampling = snap_.jpeg_subsampling;
+    data->avif_subsampling = snap_.avif_subsampling;
     data->avif_speed = snap_.avif_speed;
     data->webp_lossless = snap_.webp_lossless;
+    data->webp_method = snap_.webp_method;
     data->png_level = snap_.png_level;
     data->output_size_mode = snap_.output_size_mode;
     data->output_scale = snap_.output_scale;
@@ -260,9 +289,23 @@ void AppState::setQuality(int q) {
     publishLocked();
 }
 
-void AppState::setChroma(int c) {
+void AppState::setPngLevel(int level) {
     std::lock_guard<std::mutex> lk(mtx_);
-    snap_.chroma = (c == 444) ? 444 : 420;
+    snap_.png_level = std::clamp(level, -1, 9);
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setJpegSubsampling(int subsampling) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.jpeg_subsampling = (subsampling == 444 || subsampling == 422) ? subsampling : 420;
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setAvifSubsampling(int subsampling) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.avif_subsampling = (subsampling == 444) ? 444 : 420;
     scheduleSavePrefs();
     publishLocked();
 }
@@ -270,6 +313,20 @@ void AppState::setChroma(int c) {
 void AppState::setAvifSpeed(int s) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.avif_speed = std::clamp(s, 0, 10);
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setWebpLossless(bool lossless) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.webp_lossless = lossless;
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setWebpMethod(int method) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.webp_method = std::clamp(method, -1, 6);
     scheduleSavePrefs();
     publishLocked();
 }

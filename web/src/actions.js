@@ -5,7 +5,7 @@ import { downloadBlob, isAbort } from './ui/dom.js';
 import {
   benchRows, errorMessage, getBackends, hasAnyBackend, isImageFile, isModelFile, stripExt,
 } from './ui/format.js';
-import { createSampleImage } from './sample.js';
+import { getDemoSample, loadSampleFile } from './sample.js';
 import {
   clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems, putWorkspaceItem,
 } from './runtime/workspace-store.js';
@@ -880,7 +880,14 @@ export function createActions({ runtime, store, toast }) {
     return true;
   }
 
-  const loadSample = async () => addFiles([await createSampleImage()]);
+  async function loadSample(demoId) {
+    const demo = getDemoSample(demoId);
+    if (demo.recommendedModel && findModel(demo.recommendedModel)) {
+      selectModel(demo.recommendedModel);
+    }
+    const file = await loadSampleFile(demo.id);
+    return addFiles([file]);
+  }
 
   // ── lab ──────────────────────────────────────────────────────────────────
   async function probeWebNn(device) {

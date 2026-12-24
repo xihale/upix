@@ -18,6 +18,8 @@
 #include "spirv_pack.hpp"
 #endif
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -87,9 +89,17 @@ size_t compute_trim_hysteresis_bytes(size_t global_budget) {
 
 // Registry of the process's budgeted allocators (seed fills it). Pointer
 // identity, no RTTI (Android builds run -fno-rtti): lets the guard's trim
-// hook tell budgeted allocators from plain ncnn ones in O(1).
+// hook tell budgeted allocators from plain ncnn ones without locking
+// g_budgeted_registry_mutex on the hot path.
 std::mutex g_budgeted_registry_mutex;
 std::vector<BudgetedVkBlobAllocator*> g_budgeted_allocators;
+
+constexpr size_t kFastRegistrySlots = 64;
+std::atomic<uintptr_t> g_fast_registry_slots[kFastRegistrySlots]{};
+std::atomic<size_t> g_fast_registry_high_water{0};
+std::atomic<size_t> g_budgeted_allocator_count{0};
+std::atomic<size_t> g_budgeted_overflow_count{0};
+std::atomic<size_t> g_total_budgeted_bound_bytes{0};
 
 BudgetedVkBlobAllocator* find_budgeted_allocator_locked(ncnn::VkAllocator* allocator) {
     if (allocator == nullptr) return nullptr;
@@ -101,6 +111,29 @@ BudgetedVkBlobAllocator* find_budgeted_allocator_locked(ncnn::VkAllocator* alloc
     return nullptr;
 }
 
+// Lock-free pointer-identity check for the hot path. Only compares pointer
+// values against atomic slots and never dereferences other allocators, so
+// concurrent unregister of unrelated allocators is safe.
+BudgetedVkBlobAllocator* lookup_budgeted_allocator_lockfree(ncnn::VkAllocator* allocator) {
+    if (allocator == nullptr) return nullptr;
+    if (g_budgeted_allocator_count.load(std::memory_order_acquire) == 0) {
+        return nullptr;
+    }
+    const uintptr_t target = reinterpret_cast<uintptr_t>(allocator);
+    const size_t limit = std::min(g_fast_registry_high_water.load(std::memory_order_acquire),
+                                  kFastRegistrySlots);
+    for (size_t i = 0; i < limit; ++i) {
+        if (g_fast_registry_slots[i].load(std::memory_order_acquire) == target) {
+            return static_cast<BudgetedVkBlobAllocator*>(allocator);
+        }
+    }
+    if (g_budgeted_overflow_count.load(std::memory_order_acquire) == 0) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);
+    return find_budgeted_allocator_locked(allocator);
+}
+
 } // namespace
 
 void register_budgeted_blob_allocator(BudgetedVkBlobAllocator* allocator) {
@@ -109,34 +142,63 @@ void register_budgeted_blob_allocator(BudgetedVkBlobAllocator* allocator) {
     if (std::find(g_budgeted_allocators.begin(), g_budgeted_allocators.end(), allocator) ==
         g_budgeted_allocators.end()) {
         g_budgeted_allocators.push_back(allocator);
+        allocator->on_register();
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(allocator);
+        bool placed = false;
+        for (size_t i = 0; i < kFastRegistrySlots; ++i) {
+            if (g_fast_registry_slots[i].load(std::memory_order_relaxed) == 0) {
+                g_fast_registry_slots[i].store(addr, std::memory_order_release);
+                const size_t prev_hw = g_fast_registry_high_water.load(std::memory_order_relaxed);
+                if (i + 1 > prev_hw) {
+                    g_fast_registry_high_water.store(i + 1, std::memory_order_release);
+                }
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            g_budgeted_overflow_count.fetch_add(1, std::memory_order_release);
+        }
+        g_budgeted_allocator_count.fetch_add(1, std::memory_order_release);
     }
 }
 
 void unregister_budgeted_blob_allocator(BudgetedVkBlobAllocator* allocator) {
     if (allocator == nullptr) return;
     std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);
-    std::erase(g_budgeted_allocators, allocator);
+    if (std::erase(g_budgeted_allocators, allocator) > 0) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(allocator);
+        bool removed = false;
+        for (size_t i = 0; i < kFastRegistrySlots; ++i) {
+            if (g_fast_registry_slots[i].load(std::memory_order_relaxed) == addr) {
+                g_fast_registry_slots[i].store(0, std::memory_order_release);
+                removed = true;
+                break;
+            }
+        }
+        if (!removed) {
+            size_t ov = g_budgeted_overflow_count.load(std::memory_order_relaxed);
+            if (ov > 0) {
+                g_budgeted_overflow_count.store(ov - 1, std::memory_order_release);
+            }
+        }
+        allocator->on_unregister();
+        g_budgeted_allocator_count.fetch_sub(1, std::memory_order_release);
+    }
 }
 
 bool is_budgeted_blob_allocator(const ncnn::VkAllocator* allocator) {
-    if (allocator == nullptr) return false;
-    std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);
-    for (const auto* candidate : g_budgeted_allocators) {
-        if (candidate == allocator) return true;
-    }
-    return false;
+    return lookup_budgeted_allocator_lockfree(const_cast<ncnn::VkAllocator*>(allocator)) != nullptr;
 }
 
 void begin_budgeted_blob_pass(ncnn::VkAllocator* allocator) {
-    std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);
-    if (auto* budgeted = find_budgeted_allocator_locked(allocator)) {
+    if (auto* budgeted = lookup_budgeted_allocator_lockfree(allocator)) {
         budgeted->begin_pass();
     }
 }
 
 void end_budgeted_blob_pass(ncnn::VkAllocator* allocator) {
-    std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);
-    if (auto* budgeted = find_budgeted_allocator_locked(allocator)) {
+    if (auto* budgeted = lookup_budgeted_allocator_lockfree(allocator)) {
         budgeted->end_pass();
     }
 }
@@ -148,9 +210,26 @@ BudgetedVkBlobAllocator::~BudgetedVkBlobAllocator() {
 
 void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator) {
     if (allocator == nullptr) return;
+    BudgetedVkBlobAllocator* fast_budgeted = lookup_budgeted_allocator_lockfree(allocator);
+    if (fast_budgeted == nullptr) return; // plain allocator: stock ncnn behavior
+
+    const size_t fast_budget = fast_budgeted->budget_bytes();
+    if (fast_budget == 0) {
+        return; // budget disabled: skip global mutex
+    }
+    const size_t fast_hysteresis = compute_trim_hysteresis_bytes(fast_budget);
+    const size_t fast_high_watermark =
+        (fast_budget <= std::numeric_limits<size_t>::max() - fast_hysteresis)
+            ? fast_budget + fast_hysteresis
+            : std::numeric_limits<size_t>::max();
+    const size_t fast_global = g_total_budgeted_bound_bytes.load(std::memory_order_acquire);
+    if (fast_global <= fast_high_watermark) {
+        return; // within global cap + hysteresis: skip global mutex
+    }
+
     std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);
     BudgetedVkBlobAllocator* budgeted = find_budgeted_allocator_locked(allocator);
-    if (budgeted == nullptr) return; // plain allocator: stock ncnn behavior
+    if (budgeted == nullptr) return; // unregistered concurrently
 
     const size_t before_self = budgeted->total_bound_bytes();
     size_t before_total = 0;
@@ -236,6 +315,24 @@ void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator) {
     }
 }
 
+size_t gpu_staging_retention_budget_from(const char* env_value_or_null) {
+    constexpr size_t kDefaultStagingBudgetMb = 32;
+    if (env_value_or_null != nullptr && *env_value_or_null != '\0') {
+        try {
+            const long value = std::stol(env_value_or_null);
+            if (value == 0) return 0; // explicit disable -> always clear staging
+            if (value > 0) return static_cast<size_t>(value) * 1024 * 1024;
+        } catch (...) {
+            // malformed -> fall through to default
+        }
+    }
+    return kDefaultStagingBudgetMb * 1024 * 1024;
+}
+
+size_t gpu_staging_retention_budget_bytes() {
+    return gpu_staging_retention_budget_from(std::getenv("UPIX_GPU_STAGING_BUDGET_MB"));
+}
+
 // ── Blob allocator budget (UPIX_GPU_BLOB_BUDGET_MB) ─────────────────────────
 // ncnn's blob allocator caches every freed buffer for reuse and never returns
 // VRAM to the driver until destruction, so the inference working set grows to
@@ -286,7 +383,10 @@ bool BudgetedVkBlobAllocator::evict_fully_free_buffer_block() {
         if (mappable) ncnn::vkUnmapMemory(vkdev->vkdevice(), it->header->memory);
         ncnn::vkDestroyBuffer(vkdev->vkdevice(), it->header->buffer, 0);
         ncnn::vkFreeMemory(vkdev->vkdevice(), it->header->memory, 0);
-        bound_bytes_ -= it->capacity;
+        bound_bytes_.fetch_sub(it->capacity, std::memory_order_release);
+        if (registered_) {
+            g_total_budgeted_bound_bytes.fetch_sub(it->capacity, std::memory_order_acq_rel);
+        }
         delete it->header;
         buffer_blocks_.erase(it);
         return true;
@@ -298,7 +398,10 @@ bool BudgetedVkBlobAllocator::evict_fully_free_image_block() {
     for (auto it = image_blocks_.begin(); it != image_blocks_.end(); ++it) {
         if (it->free_bytes != it->capacity) continue;
         ncnn::vkFreeMemory(vkdev->vkdevice(), it->memory, 0);
-        bound_image_bytes_ -= it->capacity;
+        bound_image_bytes_.fetch_sub(it->capacity, std::memory_order_release);
+        if (registered_) {
+            g_total_budgeted_bound_bytes.fetch_sub(it->capacity, std::memory_order_acq_rel);
+        }
         image_blocks_.erase(it);
         return true;
     }
@@ -306,52 +409,77 @@ bool BudgetedVkBlobAllocator::evict_fully_free_image_block() {
 }
 
 size_t BudgetedVkBlobAllocator::bound_bytes() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return bound_bytes_;
+    return bound_bytes_.load(std::memory_order_acquire);
 }
 
 size_t BudgetedVkBlobAllocator::bound_image_bytes() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return bound_image_bytes_;
+    return bound_image_bytes_.load(std::memory_order_acquire);
 }
 
 size_t BudgetedVkBlobAllocator::total_bound_bytes() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return bound_bytes_ + bound_image_bytes_;
+    return bound_bytes_.load(std::memory_order_relaxed) +
+           bound_image_bytes_.load(std::memory_order_relaxed);
 }
 
 size_t BudgetedVkBlobAllocator::active_passes() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return active_passes_;
+    return active_passes_.load(std::memory_order_acquire);
 }
 
 void BudgetedVkBlobAllocator::begin_pass() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    ++active_passes_;
+    active_passes_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void BudgetedVkBlobAllocator::end_pass() {
+    size_t cur = active_passes_.load(std::memory_order_relaxed);
+    while (cur > 0 && !active_passes_.compare_exchange_weak(
+                          cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+}
+
+void BudgetedVkBlobAllocator::on_register() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (active_passes_ > 0) {
-        --active_passes_;
+    if (!registered_) {
+        registered_ = true;
+        const size_t total = bound_bytes_.load(std::memory_order_relaxed) +
+                             bound_image_bytes_.load(std::memory_order_relaxed);
+        if (total > 0) {
+            g_total_budgeted_bound_bytes.fetch_add(total, std::memory_order_acq_rel);
+        }
+    }
+}
+
+void BudgetedVkBlobAllocator::on_unregister() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (registered_) {
+        registered_ = false;
+        const size_t total = bound_bytes_.load(std::memory_order_relaxed) +
+                             bound_image_bytes_.load(std::memory_order_relaxed);
+        if (total > 0) {
+            g_total_budgeted_bound_bytes.fetch_sub(total, std::memory_order_acq_rel);
+        }
     }
 }
 
 void BudgetedVkBlobAllocator::trim_to_budget() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (active_passes_ != 0) return;
-    while (bound_bytes_ > budget_bytes_ && evict_fully_free_buffer_block()) {
+    if (active_passes_.load(std::memory_order_acquire) != 0) return;
+    while (bound_bytes_.load(std::memory_order_relaxed) > budget_bytes_ &&
+           evict_fully_free_buffer_block()) {
     }
-    while (bound_image_bytes_ > budget_bytes_ && evict_fully_free_image_block()) {
+    while (bound_image_bytes_.load(std::memory_order_relaxed) > budget_bytes_ &&
+           evict_fully_free_image_block()) {
     }
 }
 
 size_t BudgetedVkBlobAllocator::evict_one_block_if_idle() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (active_passes_ != 0) return 0;
-    const size_t before = bound_bytes_ + bound_image_bytes_;
+    if (active_passes_.load(std::memory_order_acquire) != 0) return 0;
+    const size_t before = bound_bytes_.load(std::memory_order_relaxed) +
+                          bound_image_bytes_.load(std::memory_order_relaxed);
     if (evict_fully_free_buffer_block() || evict_fully_free_image_block()) {
-        const size_t after = bound_bytes_ + bound_image_bytes_;
+        const size_t after = bound_bytes_.load(std::memory_order_relaxed) +
+                             bound_image_bytes_.load(std::memory_order_relaxed);
         return before - after;
     }
     return 0;
@@ -359,6 +487,8 @@ size_t BudgetedVkBlobAllocator::evict_one_block_if_idle() {
 
 void BudgetedVkBlobAllocator::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
+    const size_t prev_total = bound_bytes_.load(std::memory_order_relaxed) +
+                              bound_image_bytes_.load(std::memory_order_relaxed);
     for (auto& block : buffer_blocks_) {
         if (mappable) ncnn::vkUnmapMemory(vkdev->vkdevice(), block.header->memory);
         ncnn::vkDestroyBuffer(vkdev->vkdevice(), block.header->buffer, 0);
@@ -366,13 +496,17 @@ void BudgetedVkBlobAllocator::clear() {
         delete block.header;
     }
     buffer_blocks_.clear();
-    bound_bytes_ = 0;
+    bound_bytes_.store(0, std::memory_order_release);
 
     for (auto& block : image_blocks_) {
         ncnn::vkFreeMemory(vkdev->vkdevice(), block.memory, 0);
     }
     image_blocks_.clear();
-    bound_image_bytes_ = 0;
+    bound_image_bytes_.store(0, std::memory_order_release);
+
+    if (registered_ && prev_total > 0) {
+        g_total_budgeted_bound_bytes.fetch_sub(prev_total, std::memory_order_acq_rel);
+    }
 }
 
 ncnn::VkBufferMemory* BudgetedVkBlobAllocator::fastMalloc(size_t size) {
@@ -483,7 +617,10 @@ ncnn::VkBufferMemory* BudgetedVkBlobAllocator::fastMalloc(size_t size) {
         block.free_bytes = new_block_size - aligned_size;
     }
     buffer_blocks_.push_back(block);
-    bound_bytes_ += new_block_size;
+    bound_bytes_.fetch_add(new_block_size, std::memory_order_release);
+    if (registered_) {
+        g_total_budgeted_bound_bytes.fetch_add(new_block_size, std::memory_order_acq_rel);
+    }
 
     ncnn::VkBufferMemory* ptr = new ncnn::VkBufferMemory;
     ptr->buffer = block_header->buffer;
@@ -697,7 +834,10 @@ ncnn::VkImageMemory* BudgetedVkBlobAllocator::fastMalloc(int w, int h, int c, si
         block.free_bytes = new_block_size - aligned_size;
     }
     image_blocks_.push_back(block);
-    bound_image_bytes_ += new_block_size;
+    bound_image_bytes_.fetch_add(new_block_size, std::memory_order_release);
+    if (registered_) {
+        g_total_budgeted_bound_bytes.fetch_add(new_block_size, std::memory_order_acq_rel);
+    }
 
     return ptr;
 }
@@ -827,6 +967,32 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
 
 namespace {
 
+std::optional<int> parse_non_negative_int(const char* raw) {
+    if (raw == nullptr || *raw == '\0') {
+        return std::nullopt;
+    }
+    const char* p = raw;
+    while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p))) {
+        ++p;
+    }
+    if (*p == '\0' || *p == '-') {
+        return std::nullopt;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const long value = std::strtol(p, &end, 10);
+    if (end == p || errno == ERANGE) {
+        return std::nullopt;
+    }
+    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
+        ++end;
+    }
+    if (*end != '\0' || value < 0 || value > std::numeric_limits<int>::max()) {
+        return std::nullopt;
+    }
+    return static_cast<int>(value);
+}
+
 bool is_force_cpu_env() {
     const char* force_cpu = std::getenv("UPIX_FORCE_CPU");
     return force_cpu != nullptr && force_cpu[0] != '\0' &&
@@ -834,6 +1000,47 @@ bool is_force_cpu_env() {
 }
 
 } // namespace
+
+namespace detail {
+
+int resolve_openmp_blocktime(bool is_android, int default_blocktime,
+                             const char* env_value_or_null) {
+    const int fallback = is_android ? 0 : default_blocktime;
+    if (const auto parsed = parse_non_negative_int(env_value_or_null)) {
+        return *parsed;
+    }
+    return fallback;
+}
+
+std::optional<int> resolve_cpu_powersave(bool is_android,
+                                         const char* env_value_or_null) {
+    const std::optional<int> fallback = is_android ? std::optional<int>{2} : std::nullopt;
+    if (const auto parsed = parse_non_negative_int(env_value_or_null)) {
+        if (*parsed >= 0 && *parsed <= 2) {
+            return *parsed;
+        }
+    }
+    return fallback;
+}
+
+int resolve_cpu_num_threads(bool is_android, int inference_threads,
+                            std::optional<int> powersave, int big_cpu_count,
+                            int little_cpu_count, int default_threads) {
+    if (inference_threads > 0) {
+        return inference_threads;
+    }
+    if (is_android && powersave.has_value()) {
+        if (*powersave == 2 && big_cpu_count > 0) {
+            return big_cpu_count;
+        }
+        if (*powersave == 1 && little_cpu_count > 0) {
+            return little_cpu_count;
+        }
+    }
+    return default_threads;
+}
+
+} // namespace detail
 
     auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id)
         -> expected<void, EngineError> {
@@ -930,10 +1137,41 @@ bool is_force_cpu_env() {
         // and inference walks a corrupt graph — silent wrong output or
         // "Failed to extract Vulkan output (error -1)", depending on the pair.
         unload_model();
+#if NCNN_VULKAN
+        invalidate_heap_budget_cache();
+#endif
 
         LOG_INFO("Engine", "Loading model: {}", param_path);
 
         model_loaded_ = false;
+
+#if defined(__ANDROID__)
+        constexpr bool kIsAndroid = true;
+#else
+        constexpr bool kIsAndroid = false;
+#endif
+        const ncnn::Option default_opt;
+        net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
+            kIsAndroid, default_opt.openmp_blocktime, std::getenv("UPIX_OPENMP_BLOCKTIME"));
+
+        auto configure_cpu_options = [&]() {
+            const auto powersave = detail::resolve_cpu_powersave(
+                kIsAndroid, std::getenv("UPIX_CPU_POWERSAVE"));
+            if (powersave.has_value()) {
+                const int ps_ret = ncnn::set_cpu_powersave(*powersave);
+                if (ps_ret != 0) {
+                    LOG_WARNING("Engine", "ncnn::set_cpu_powersave({}) returned {}", *powersave, ps_ret);
+                }
+            }
+            const int default_threads =
+                (kIsAndroid && powersave.has_value() && *powersave == 0)
+                    ? ncnn::get_cpu_count()
+                    : default_opt.num_threads;
+            net_->opt.num_threads = detail::resolve_cpu_num_threads(
+                kIsAndroid, inference_threads_, powersave,
+                ncnn::get_big_cpu_count(), ncnn::get_little_cpu_count(),
+                default_threads);
+        };
 
         // Set Vulkan device if using GPU
 #if NCNN_VULKAN
@@ -987,9 +1225,7 @@ bool is_force_cpu_env() {
                 net_->opt.use_cooperative_matrix = false;
                 net_->opt.use_subgroup_ops = false;
                 current_device_ = DeviceType::CPU;
-                if (inference_threads_ > 0) {
-                    net_->opt.num_threads = inference_threads_;
-                }
+                configure_cpu_options();
             };
 
             if (disable_gpu_fp16) {
@@ -1034,10 +1270,8 @@ bool is_force_cpu_env() {
             net_->opt.use_int8_storage = false;
             // CPU engines created by EnginePool divide the machine's physical
             // cores across sibling engines; standalone engines keep ncnn's
-            // default (one thread per logical CPU).
-            if (inference_threads_ > 0) {
-                net_->opt.num_threads = inference_threads_;
-            }
+            // default on desktop and target big cores on Android.
+            configure_cpu_options();
         }
 #else
         net_->opt.use_vulkan_compute = false;
@@ -1045,10 +1279,15 @@ bool is_force_cpu_env() {
         net_->opt.use_fp16_storage = false;
         net_->opt.use_fp16_arithmetic = false;
         net_->opt.use_int8_storage = false;
-        if (inference_threads_ > 0) {
-            net_->opt.num_threads = inference_threads_;
-        }
+        configure_cpu_options();
 #endif
+
+        LOG_INFO("Engine",
+                 "Runtime threading: device={} num_threads={} openmp_blocktime={}ms cpu_powersave={}",
+                 current_device_ == DeviceType::GPU_VULKAN ? "gpu" : "cpu",
+                 net_->opt.num_threads,
+                 net_->opt.openmp_blocktime,
+                 ncnn::get_cpu_powersave());
 
 #if NCNN_VULKAN
         const uint32_t frozen_key = option_key(net_->opt);
@@ -1425,7 +1664,8 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
 } // namespace
 
     auto NCNNEngineImpl::process_u8(const uint8_t* input, uint8_t* output, int width, int height, int channels,
-                    const std::atomic<bool>& cancel_flag)
+                    const std::atomic<bool>& cancel_flag,
+                    std::function<void(const ProcessingProgress&)> progress_callback)
         -> expected<void, EngineError> {
         if (!initialized_) {
             return std::unexpected(EngineError{1, "Engine not initialized"});
@@ -1483,6 +1723,7 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                 task.channels = channels;
                 task.regions = &regions;
                 task.config = tile_config;
+                task.progress_callback = progress_callback;
 
                 auto u8_result = process_tiles_gpu_u8_queue({task}, cancel_flag);
                 if (!u8_result.has_value()) {
@@ -1593,7 +1834,7 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                     channels,
                     regions,
                     tile_config,
-                    {},
+                    progress_callback,
                     cancel_flag
                 );
                 if (!tile_result.has_value()) {
@@ -1690,7 +1931,7 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
         auto tile_result = tp.process_image(
             input_float.data(), output_float.data(),
             width, height, channels,
-            *this, tile_config, {}, cancel_flag
+            *this, tile_config, progress_callback, cancel_flag
         );
         if (!tile_result.has_value()) {
             return std::unexpected(EngineError{25, "CPU tile pipeline failed: " + tile_result.error().message});
@@ -1943,7 +2184,13 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
 
             ncnn::VkAllocator* blob_vkallocator = vkdev_->acquire_blob_allocator();
             ncnn::VkAllocator* staging_vkallocator = vkdev_->acquire_staging_allocator();
-            detail::VkAllocGuard alloc_guard{vkdev_, blob_vkallocator, staging_vkallocator};
+            const size_t batch_staging_bytes =
+                inputs.size() * (in_total + out_total) * sizeof(float);
+            detail::VkAllocGuard alloc_guard{
+                vkdev_, blob_vkallocator, staging_vkallocator, batch_staging_bytes};
+            if (alloc_guard.will_retain_staging()) {
+                staging_cache_dirty_ = true;
+            }
 
             ncnn::Option opt = net_->opt;
             opt.blob_vkallocator = blob_vkallocator;
@@ -1997,8 +2244,8 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                 pre_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
 
                 ncnn::VkMat pre_dispatcher;
-                pre_dispatcher.w = (channels * static_cast<int>(in_gpu_chw.cstep) + 1) / 2;
-                pre_dispatcher.h = 1;
+                pre_dispatcher.w = (width * height + 1) / 2;
+                pre_dispatcher.h = channels;
                 pre_dispatcher.c = 1;
                 cmd->record_pipeline(preproc_hwc_to_chw_.get(), pre_bindings, pre_constants, pre_dispatcher);
 
@@ -2074,7 +2321,7 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                 ncnn::VkMat post_dispatcher;
                 post_dispatcher.w = out_width;
                 post_dispatcher.h = out_height;
-                post_dispatcher.c = channels;
+                post_dispatcher.c = 1;
                 cmd->record_pipeline(postproc_chw_to_hwc_.get(), post_bindings, post_constants, post_dispatcher);
 
                 // Flat 1-D Mat: ncnn writes total() elements, and a plain
@@ -2178,10 +2425,15 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
     }
 
     void NCNNEngineImpl::unload_model() {
+#if NCNN_VULKAN
+        cached_compute_cmd_.reset();
+        invalidate_heap_budget_cache();
+#endif
         if (net_) {
             net_->clear();
         }
 #if NCNN_VULKAN
+        clear_retained_staging_allocators();
         preproc_hwc_to_chw_.reset();
         preproc_hwc_u8_to_chw_.reset();
         preproc_hwc_crop_to_chw_.reset();
@@ -2305,14 +2557,8 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
         // Use NCNN's built-in heap budget query (MB)
         const size_t heap_budget_mb = get_device_memory_budget_mb();
 
-        // Detect mobile GPU families for conservative tiling
-        const char* device_name = vkdev_->info.device_name();
-        const auto name_sv = device_name ? std::string_view(device_name) : std::string_view{};
-        const bool is_adreno   = name_sv.find("Adreno") != std::string_view::npos;
-        const bool is_mali     = name_sv.find("Mali") != std::string_view::npos;
-        const bool is_powervr = name_sv.find("PowerVR") != std::string_view::npos ||
-                                 name_sv.find("Imagination") != std::string_view::npos;
-        const bool is_mobile_gpu = is_adreno || is_mali || is_powervr;
+        // Cached mobile GPU family flag (populated once in try_init_vulkan)
+        const bool is_mobile_gpu = is_mobile_gpu_;
 
         // VRAM-aware tile size selection. With multi-tile async command batching
         // in u8_queue, desktop GPUs (>1600 MB) benefit from larger tiles (192–256)
@@ -2364,15 +2610,53 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
 #endif
     }
 
+#if NCNN_VULKAN
+    void NCNNEngineImpl::invalidate_heap_budget_cache() const {
+        cached_heap_budget_ts_ns_.store(0, std::memory_order_relaxed);
+    }
+
+    void NCNNEngineImpl::clear_retained_staging_allocators() {
+        if (vkdev_ == nullptr || !staging_cache_dirty_) {
+            return;
+        }
+        staging_cache_dirty_ = false;
+        const uint32_t queue_count = std::max(1u, vkdev_->info.compute_queue_count());
+        std::vector<ncnn::VkAllocator*> drained;
+        drained.reserve(queue_count);
+        for (uint32_t i = 0; i < queue_count; ++i) {
+            if (auto* s = vkdev_->acquire_staging_allocator()) {
+                drained.push_back(s);
+            }
+        }
+        for (ncnn::VkAllocator* s : drained) {
+            s->clear();
+            vkdev_->reclaim_staging_allocator(s);
+        }
+    }
+#endif
+
     size_t NCNNEngineImpl::get_device_memory_budget_mb() const {
 #if NCNN_VULKAN
         // Testing hook: pretend the device has less VRAM than it does, so the
         // OOM preflight / fallback ladder can be exercised on a big machine.
-        if (const char* forced = std::getenv("UPIX_GPU_FORCE_BUDGET_MB")) {
+        if (const char* forced = std::getenv("UPIX_GPU_FORCE_BUDGET_MB");
+            forced != nullptr && *forced != '\0') {
+            invalidate_heap_budget_cache();
             try { return static_cast<size_t>(std::max(0, std::stoi(forced))); } catch (...) {}
         }
         if (current_device_ == DeviceType::GPU_VULKAN && vkdev_ != nullptr) {
-            return static_cast<size_t>(vkdev_->get_heap_budget());
+            constexpr int64_t kHeapBudgetCacheTtlNs = 250'000'000; // 250 ms
+            const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const int64_t cached_ts = cached_heap_budget_ts_ns_.load(std::memory_order_acquire);
+            if (cached_ts > 0 && now_ns >= cached_ts &&
+                (now_ns - cached_ts) < kHeapBudgetCacheTtlNs) {
+                return cached_heap_budget_mb_.load(std::memory_order_relaxed);
+            }
+            const size_t budget_mb = static_cast<size_t>(vkdev_->get_heap_budget());
+            cached_heap_budget_mb_.store(budget_mb, std::memory_order_relaxed);
+            cached_heap_budget_ts_ns_.store(now_ns > 0 ? now_ns : 1, std::memory_order_release);
+            return budget_mb;
         }
 #endif
         return 0;

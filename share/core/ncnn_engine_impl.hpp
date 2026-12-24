@@ -14,8 +14,11 @@
 #include <allocator.h> // VkAllocator complete base type (BudgetedVkBlobAllocator below)
 #include <gpu.h>       // VulkanDevice complete type
 #endif
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <list>
 #include <vector>
@@ -24,6 +27,7 @@
 namespace ncnn {
 class Net;
 class VulkanDevice;
+class VkCompute;
 class Pipeline;
 class VkAllocator;
 class VkBufferMemory;
@@ -31,6 +35,36 @@ class VkImageMemory;
 }
 
 namespace upix {
+
+namespace detail {
+
+// Resolve ncnn::Option::openmp_blocktime (ms).
+// UPIX_OPENMP_BLOCKTIME override (non-negative integer ms) wins on all
+// platforms; malformed or negative values fall back to the platform default:
+// 0 ms on Android (stop LLVM libomp post-barrier busy-spinning) and
+// default_blocktime (ncnn's default) on non-Android hosts.
+int resolve_openmp_blocktime(bool is_android, int default_blocktime,
+                             const char* env_value_or_null);
+
+// Resolve ncnn::set_cpu_powersave() mode (0 = all, 1 = little, 2 = big) for
+// CPU execution paths. UPIX_CPU_POWERSAVE override (0, 1, or 2) wins on all
+// platforms; malformed or out-of-range values fall back to the platform
+// default: 2 (big cores) on Android, std::nullopt (do not override) on
+// non-Android hosts.
+std::optional<int> resolve_cpu_powersave(bool is_android,
+                                         const char* env_value_or_null);
+
+// Resolve CPU inference thread count for net_->opt.num_threads.
+// Explicit inference_threads (> 0, e.g. EnginePool partitioning) always wins.
+// Otherwise, on Android when big-core powersave (mode 2) is active and
+// big_cpu_count > 0, default to big_cpu_count. For little-core powersave
+// (mode 1) with little_cpu_count > 0, default to little_cpu_count. Otherwise
+// preserve default_threads (ncnn's default).
+int resolve_cpu_num_threads(bool is_android, int inference_threads,
+                            std::optional<int> powersave, int big_cpu_count,
+                            int little_cpu_count, int default_threads);
+
+} // namespace detail
 
 #if NCNN_VULKAN
 namespace detail {
@@ -96,10 +130,17 @@ public:
     size_t bound_bytes() const;
     size_t bound_image_bytes() const;
     size_t total_bound_bytes() const;
+    size_t total_bound_bytes_relaxed() const {
+        return bound_bytes_.load(std::memory_order_acquire) +
+               bound_image_bytes_.load(std::memory_order_acquire);
+    }
 
     size_t active_passes() const;
     void begin_pass();
     void end_pass();
+
+    void on_register();
+    void on_unregister();
 
     // Release fully-free blocks (buffer + image) back to the driver until the
     // bound total is at or under the budget, ONLY when active_passes_ == 0.
@@ -137,9 +178,10 @@ private:
     std::vector<BufferBlock> buffer_blocks_;
     std::vector<ImageBlock> image_blocks_;
     size_t budget_bytes_ = 0;
-    size_t bound_bytes_ = 0;
-    size_t bound_image_bytes_ = 0;
-    size_t active_passes_ = 0;
+    std::atomic<size_t> bound_bytes_{0};
+    std::atomic<size_t> bound_image_bytes_{0};
+    std::atomic<size_t> active_passes_{0};
+    bool registered_ = false;
     bool device_seeded_ = false;
 };
 
@@ -158,7 +200,9 @@ public:
     auto process(const float* input, float* output, int width, int height, int channels,
                  const std::atomic<bool>& cancel_flag) -> expected<void, EngineError> override;
     auto process_u8(const uint8_t* input, uint8_t* output, int width, int height, int channels,
-                    const std::atomic<bool>& cancel_flag) -> expected<void, EngineError> override;
+                    const std::atomic<bool>& cancel_flag = {},
+                    std::function<void(const ProcessingProgress&)> progress_callback = {})
+        -> expected<void, EngineError> override;
     auto process_batch(const std::vector<const float*>& inputs, const std::vector<float*>& outputs,
                        int width, int height, int channels,
                        const std::atomic<bool>& cancel_flag) -> expected<void, EngineError> override;
@@ -215,10 +259,15 @@ private:
         int channels, const std::atomic<bool>& cancel_flag) -> expected<void, EngineError>;
     auto try_init_vulkan(int gpu_id) -> expected<void, EngineError>;
     void detect_model_info(const std::string& param_path);
+#if NCNN_VULKAN
+    void invalidate_heap_budget_cache() const;
+    void clear_retained_staging_allocators();
+#endif
 
     std::unique_ptr<ncnn::Net> net_;
 #if NCNN_VULKAN
     ncnn::VulkanDevice* vkdev_ = nullptr;
+    std::unique_ptr<ncnn::VkCompute> cached_compute_cmd_;
     std::unique_ptr<ncnn::Pipeline> preproc_hwc_to_chw_;
     std::unique_ptr<ncnn::Pipeline> preproc_hwc_u8_to_chw_;
     std::unique_ptr<ncnn::Pipeline> preproc_hwc_crop_to_chw_;
@@ -235,6 +284,10 @@ private:
     bool gpu_crop_pipeline_ready_ = false;
     bool gpu_crop_u8_pipeline_ready_ = false;
     bool gpu_tile_pipeline_ready_ = false;
+    bool is_mobile_gpu_ = false;
+    bool staging_cache_dirty_ = false;
+    mutable std::atomic<size_t> cached_heap_budget_mb_{0};
+    mutable std::atomic<int64_t> cached_heap_budget_ts_ns_{0};
 #endif
     DeviceType current_device_ = DeviceType::CPU;
     bool initialized_ = false;

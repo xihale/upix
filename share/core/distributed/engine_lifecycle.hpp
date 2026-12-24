@@ -29,13 +29,14 @@
 #include <string>
 
 #include "core/engine.hpp"
+#include "core/idle_policy.hpp"
 #include "utils/expected.hpp"
 
 namespace upix {
 
 // Pure idle-window bookkeeping: when may the engine be destroyed, how often
 // should the reaper wake up, and where does the configured window come from.
-class EngineIdlePolicy {
+class EngineIdlePolicy : public IdlePolicy {
 public:
     // Long enough that a phone batch's inter-image gap (write output, save
     // checkpoint, submit the next image) never pays a re-init, short enough
@@ -44,39 +45,14 @@ public:
 
     // `idle_timeout <= 0` disables idle release (engine stays warm forever).
     explicit EngineIdlePolicy(
-        std::chrono::seconds idle_timeout = kDefaultIdleTimeout);
-
-    bool enabled() const { return idle_timeout_.count() > 0; }
-    std::chrono::seconds idle_timeout() const { return idle_timeout_; }
-
-    // Record engine activity at `now`.
-    void note_used(std::chrono::steady_clock::time_point now);
-
-    // True when the engine may be destroyed now: the policy is enabled and at
-    // least `idle_timeout()` has passed since the last recorded activity.
-    bool expired(std::chrono::steady_clock::time_point now) const;
-
-    // Time left until `expired(now)` turns true: the exact deadline for an
-    // event-driven caller to sleep until instead of polling. nullopt when
-    // disabled or never used; 0ms once the window has already elapsed.
-    auto remaining(std::chrono::steady_clock::time_point now) const
-        -> std::optional<std::chrono::milliseconds>;
-
-    // Wake interval for the thread that drives expired(): a quarter of the
-    // timeout clamped to [1s, 15s] — close enough to the deadline to bound the
-    // residency overshoot, coarse enough never to spin. {0} when disabled.
-    std::chrono::milliseconds sweep_interval() const;
+        std::chrono::seconds idle_timeout = kDefaultIdleTimeout)
+        : IdlePolicy(idle_timeout) {}
 
     // UPIX_COORDINATOR_ENGINE_IDLE_SECS: unset/blank -> kDefaultIdleTimeout,
     // "0" -> disabled, positive -> that many seconds. Anything unparsable (or
     // negative) falls back to the default and logs a warning rather than
     // silently picking a random window.
     static std::chrono::seconds idle_timeout_from_env();
-
-private:
-    std::chrono::seconds idle_timeout_;
-    std::chrono::steady_clock::time_point last_used_{};
-    bool used_ = false;
 };
 
 // Owns the single lazily created engine of a long-lived process and releases

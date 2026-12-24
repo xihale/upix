@@ -27,7 +27,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,19 +42,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.upix.R
 import io.upix.data.model.RemoteModel
 import io.upix.data.model.classifyModelScene
+import io.upix.data.repository.ModelSource
 import io.upix.ui.theme.Spacing
 import io.upix.ui.theme.rememberSmoothProgress
 import io.upix.ui.theme.valueStyleFor
 import io.upix.viewmodel.RemoteModelDownloadState
 
 /**
- * 远程模型下载 sheet：列出 GitHub "models" release 中的模型，按家族分组
- * （与模型选择 sheet 同一语言），支持逐个下载（进度条）、取消与失败重试。
+ * 远程模型下载 sheet：列出多源模型发布目录中的模型，按家族分组
+ * （与模型选择 sheet 同一语言），支持切换镜像源（HF-Mirror / Hugging Face / GitHub）、
+ * 逐个下载（进度条）、取消与失败重试。
  * 行状态全部收进行内：未安装=容量+下载钮；下载中=进度条+取消；失败=错误
  * 行+重试；已安装=弱色「已安装」徽标。§9.10：picker/queue 类走
  * ModalBottomSheet，不再用 AlertDialog。
@@ -67,6 +75,8 @@ fun RemoteModelsSheet(
     onRefresh: () -> Unit,
     onDownload: (RemoteModel) -> Unit,
     onDismiss: () -> Unit,
+    selectedSource: ModelSource = ModelSource.defaultForLocale(),
+    onSelectSource: (ModelSource) -> Unit = {},
     onDismissError: (String) -> Unit = {},
     onCancelDownload: (String) -> Unit = {}
 ) {
@@ -88,6 +98,8 @@ fun RemoteModelsSheet(
             errorMessage = errorMessage,
             onRefresh = onRefresh,
             onDownload = onDownload,
+            selectedSource = selectedSource,
+            onSelectSource = onSelectSource,
             onDismissError = onDismissError,
             onCancelDownload = onCancelDownload
         )
@@ -103,6 +115,8 @@ internal fun RemoteModelsSheetContent(
     errorMessage: String?,
     onRefresh: () -> Unit,
     onDownload: (RemoteModel) -> Unit,
+    selectedSource: ModelSource = ModelSource.defaultForLocale(),
+    onSelectSource: (ModelSource) -> Unit = {},
     onDismissError: (String) -> Unit = {},
     onCancelDownload: (String) -> Unit = {}
 ) {
@@ -137,6 +151,14 @@ internal fun RemoteModelsSheetContent(
                 }
             }
         }
+        ModelSourceSelector(
+            selectedSource = selectedSource,
+            onSelectSource = onSelectSource,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Spacing.xl)
+                .padding(bottom = Spacing.md)
+        )
         if (remoteModels.isNotEmpty() && errorMessage != null) {
             Surface(
                 modifier = Modifier
@@ -411,4 +433,54 @@ private fun RemoteModelRow(
             }
         }
     )
+}
+
+@Composable
+private fun ModelSourceSelector(
+    selectedSource: ModelSource,
+    onSelectSource: (ModelSource) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val sources = remember {
+        listOf(
+            ModelSource.HF_MIRROR to R.string.models_remote_source_hf_mirror,
+            ModelSource.HUGGING_FACE to R.string.models_remote_source_hf,
+            ModelSource.GITHUB to R.string.models_remote_source_github
+        )
+    }
+    val selectorCd = stringResource(R.string.models_remote_source_cd)
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(Spacing.xs)
+    ) {
+        SingleChoiceSegmentedButtonRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics { contentDescription = selectorCd }
+        ) {
+            sources.forEachIndexed { index, (source, labelRes) ->
+                val selected = source == selectedSource
+                SegmentedButton(
+                    selected = selected,
+                    onClick = { onSelectSource(source) },
+                    shape = SegmentedButtonDefaults.itemShape(index = index, count = sources.size),
+                    icon = { SegmentedButtonDefaults.Icon(active = selected) }
+                ) {
+                    Text(
+                        text = stringResource(labelRes),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        Text(
+            text = stringResource(R.string.models_remote_source_fallback_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = Spacing.xs)
+        )
+    }
 }
