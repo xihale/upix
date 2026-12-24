@@ -23,6 +23,7 @@ namespace {
 constexpr long long kMaxIdleSecs = 86400;
 
 std::mutex g_deep_idle_mutex;
+std::condition_variable_any g_deep_idle_cv;
 // True once the ncnn GPU instance has actually been created through the
 // engine init path (try_init_vulkan -> note_gpu_stack_present), cleared on a
 // successful teardown. Teardown must never probe ncnn without this flag:
@@ -32,11 +33,20 @@ std::mutex g_deep_idle_mutex;
 bool g_stack_present = false;
 bool g_stack_torn_down = false;
 bool g_warm_coordinator_disable_logged = false;
+uint64_t g_policy_generation = 0;
 std::atomic<int> g_engines_alive{0};
 } // namespace
 
 void note_engine_alive(int delta) {
-    g_engines_alive.fetch_add(delta, std::memory_order_relaxed);
+    const int prev = g_engines_alive.fetch_add(delta, std::memory_order_acq_rel);
+    if (delta < 0 && prev + delta == 0) {
+        // Synchronize with reaper_loop's predicate check under g_deep_idle_mutex
+        // so the transition to zero live engines can never be missed.
+        {
+            std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+        }
+        g_deep_idle_cv.notify_all();
+    }
 }
 
 std::chrono::seconds GpuDeepIdlePolicy::idle_timeout_from_env() {
@@ -57,16 +67,29 @@ GpuDeepIdlePolicy& gpu_deep_idle_policy() {
 }
 
 void note_gpu_activity() {
-    std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
-    gpu_deep_idle_policy().note_used(std::chrono::steady_clock::now());
+    bool should_notify = false;
+    {
+        std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+        const auto now = std::chrono::steady_clock::now();
+        const bool was_armed = gpu_deep_idle_policy().remaining(now).has_value();
+        gpu_deep_idle_policy().note_used(now);
+        should_notify = !was_armed && g_stack_present && !g_stack_torn_down &&
+                        g_engines_alive.load(std::memory_order_acquire) == 0;
+    }
+    if (should_notify) {
+        g_deep_idle_cv.notify_all();
+    }
 }
 
 void note_gpu_stack_present() {
     // Callers hold g_vulkan_init_mutex; lock ordering everywhere is
     // init -> deep_idle, never the reverse.
-    std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
-    g_stack_present = true;
-    g_stack_torn_down = false;
+    {
+        std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+        g_stack_present = true;
+        g_stack_torn_down = false;
+    }
+    g_deep_idle_cv.notify_all();
 }
 
 // Shared teardown body; callers hold g_vulkan_init_mutex and have passed the
@@ -100,16 +123,28 @@ static bool teardown_vulkan_stack_locked(const char* why) {
     return true;
 #else
     (void)why;
+    {
+        std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+        g_stack_present = false;
+    }
     return false;
 #endif
 }
 
 bool deep_idle_release_gpu_if_expired() {
+    {
+        std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+        if (!g_stack_present || g_stack_torn_down ||
+            !gpu_deep_idle_policy().expired(std::chrono::steady_clock::now())) {
+            return false;
+        }
+    }
+
     // The always-warm coupling: a live coordinator engine holds ncnn device
     // pointers that a global teardown would strand, so the user's explicit
     // "keep the engine warm" choice also keeps the Vulkan stack alive. Read
-    // fresh so tests (and exotic supervisors that mutate the environment)
-    // see the current setting.
+    // fresh only once a teardown deadline has actually expired so idle checks
+    // never touch the environment.
     if (EngineIdlePolicy::idle_timeout_from_env().count() == 0) {
         std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
         if (!g_warm_coordinator_disable_logged) {
@@ -119,14 +154,6 @@ bool deep_idle_release_gpu_if_expired() {
                      "keeps a warm engine that pins the Vulkan stack");
         }
         return false;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
-        if (g_stack_torn_down ||
-            !gpu_deep_idle_policy().expired(std::chrono::steady_clock::now())) {
-            return false;
-        }
     }
 
     // Serialize with engine init/probing, then re-check and tear down. The
@@ -141,7 +168,7 @@ bool deep_idle_release_gpu_if_expired() {
     std::lock_guard<std::mutex> init_lock(detail::g_vulkan_init_mutex);
     {
         std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
-        if (g_stack_torn_down ||
+        if (!g_stack_present || g_stack_torn_down ||
             !gpu_deep_idle_policy().expired(std::chrono::steady_clock::now()) ||
             g_engines_alive.load(std::memory_order_acquire) != 0) {
             return false;
@@ -197,8 +224,12 @@ bool is_gpu_stack_torn_down() {
 }
 
 void reload_gpu_deep_idle_policy_from_env() {
-    std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
-    gpu_deep_idle_policy() = GpuDeepIdlePolicy{GpuDeepIdlePolicy::idle_timeout_from_env()};
+    {
+        std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+        gpu_deep_idle_policy() = GpuDeepIdlePolicy{GpuDeepIdlePolicy::idle_timeout_from_env()};
+        ++g_policy_generation;
+    }
+    g_deep_idle_cv.notify_all();
 }
 
 namespace {
@@ -218,26 +249,70 @@ ReaperState& reaper_state() {
 
 void reaper_loop(std::stop_token st) {
     auto& state = reaper_state();
-    std::mutex sleep_mtx;
-    std::condition_variable_any sleep_cv;
-    std::unique_lock<std::mutex> lk(sleep_mtx);
+    std::unique_lock<std::mutex> lk(g_deep_idle_mutex);
     while (!st.stop_requested()) {
-        std::chrono::milliseconds interval{0};
-        {
-            std::lock_guard<std::mutex> policy_lk(g_deep_idle_mutex);
-            interval = gpu_deep_idle_policy().sweep_interval();
-        }
-        if (interval.count() <= 0) {
+        if (!gpu_deep_idle_policy().enabled()) {
             break;
         }
-        sleep_cv.wait_for(lk, st, interval, [] { return false; });
-        if (st.stop_requested()) {
-            break;
+        const auto now = std::chrono::steady_clock::now();
+        const auto wait = gpu_deep_idle_policy().remaining(now);
+        const bool armed = g_stack_present && !g_stack_torn_down &&
+                           g_engines_alive.load(std::memory_order_acquire) == 0 &&
+                           wait.has_value();
+        if (!armed) {
+            // Park indefinitely with zero timer wakeups until the Vulkan stack
+            // is present, all live engines have exited, and activity has armed
+            // a deadline (or the policy is disabled / stop is requested).
+            g_deep_idle_cv.wait(lk, st, [] {
+                if (!gpu_deep_idle_policy().enabled()) {
+                    return true;
+                }
+                return g_stack_present && !g_stack_torn_down &&
+                       g_engines_alive.load(std::memory_order_acquire) == 0 &&
+                       gpu_deep_idle_policy().remaining(std::chrono::steady_clock::now()).has_value();
+            });
+            continue;
         }
+        const uint64_t gen = g_policy_generation;
+        if (wait->count() > 0) {
+            // Sleep directly until the exact expiration deadline; if
+            // note_gpu_activity() extends the deadline while we sleep, we
+            // recompute remaining(now) on wakeup without firing teardown.
+            g_deep_idle_cv.wait_for(lk, st, *wait, [gen] {
+                return g_policy_generation != gen ||
+                       !gpu_deep_idle_policy().enabled() ||
+                       !g_stack_present || g_stack_torn_down ||
+                       g_engines_alive.load(std::memory_order_acquire) != 0;
+            });
+            continue;
+        }
+        // Release g_deep_idle_mutex before calling deep_idle_release_gpu_if_expired(),
+        // which acquires detail::g_vulkan_init_mutex -> g_deep_idle_mutex.
         lk.unlock();
-        (void)deep_idle_release_gpu_if_expired();
+        const bool released = deep_idle_release_gpu_if_expired();
         state.sweeps.fetch_add(1, std::memory_order_release);
         lk.lock();
+        if (!released && !st.stop_requested()) {
+            // If teardown was suppressed (e.g. UPIX_COORDINATOR_ENGINE_IDLE_SECS=0)
+            // while still armed and expired, park until state or policy changes
+            // instead of spinning.
+            const auto after = gpu_deep_idle_policy().remaining(std::chrono::steady_clock::now());
+            const bool still_expired = g_stack_present && !g_stack_torn_down &&
+                                       g_engines_alive.load(std::memory_order_acquire) == 0 &&
+                                       after.has_value() && after->count() == 0;
+            if (still_expired) {
+                g_deep_idle_cv.wait(lk, st, [gen] {
+                    if (g_policy_generation != gen || !gpu_deep_idle_policy().enabled() ||
+                        !g_stack_present || g_stack_torn_down ||
+                        g_engines_alive.load(std::memory_order_acquire) != 0) {
+                        return true;
+                    }
+                    const auto rem =
+                        gpu_deep_idle_policy().remaining(std::chrono::steady_clock::now());
+                    return !rem.has_value() || rem->count() > 0;
+                });
+            }
+        }
     }
 }
 

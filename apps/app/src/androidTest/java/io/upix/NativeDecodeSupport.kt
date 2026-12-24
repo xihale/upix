@@ -47,7 +47,7 @@ internal object NativeDecodeSupport {
         exifOrientation: Int = 1
     ): NativeRgb? {
         val meta = LongArray(3)
-        val pixels = NCNNEngine.nativeDecodeImage(encoded, format, exifOrientation, meta)
+        val pixels = NCNNEngine.nativeDecodeImage(encoded, format, exifOrientation, meta, null)
         if (pixels == null) {
             val reason = runCatching { NCNNEngine.nativeGetLastError() }.getOrNull()
             log("native-declined format=$format bytes=${encoded.size} reason=${reason?.trim()}")
