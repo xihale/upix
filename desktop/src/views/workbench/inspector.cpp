@@ -1,4 +1,5 @@
 // views/workbench/inspector.cpp — Right-hand scrollable parameter inspector and sticky CTA dock.
+#include "app/clipboard.hpp"
 #include "views/workbench/internal.hpp"
 
 #include <SDL3/SDL.h>
@@ -205,6 +206,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     using upix::i18n::Key;
     using upix::i18n::tr;
     const float openImgBtnW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, tr(Key::CommonOpenImage)).x) + dp(24.0f));
+    const float copyImgBtnW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, tr(Key::CommonCopyImage)).x) + dp(46.0f));
     const float revealBtnW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, tr(Key::CommonRevealFile)).x) + dp(24.0f));
     const bool skipSameModel = activeSkipped &&
         (activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model);
@@ -224,7 +226,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         (dockInnerW < retryFailedMinW + openImgBtnW + ctaPriH + spSm * 2.0f);
     const bool doneNeedsTwoRows = doneReady && (doneParamsChanged
         ? (dockInnerW < rerunPriMinW + spSm + openImgBtnW)
-        : (dockInnerW < cmpOpenMinW + revealBtnW + ctaPriH + spSm * 2.0f));
+        : (dockInnerW < cmpOpenMinW + copyImgBtnW + revealBtnW + ctaPriH + spSm * 3.0f));
 
     // 1. Solve outer Inspector Pane (Scroll Viewport + Hairline Seam + Sticky CTA Dock) in one tree.
     static flex::Context paneCtx;
@@ -241,7 +243,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         .height = flex::Auto(),
     });
 
-    flex::Slot ctaPrimarySlot, ctaSecondarySlot, ctaIconSlot;
+    flex::Slot ctaPrimarySlot, ctaCopySlot, ctaSecondarySlot, ctaIconSlot;
     if (ctaMode == CtaMode::CompareChanged) {
         if (!hasOut) {
             ctaPrimarySlot = ctaDock.slot(flex::Auto(), flex::Fixed(ctaPriH));
@@ -257,11 +259,13 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         if (doneNeedsTwoRows) {
             ctaPrimarySlot = ctaDock.slot(flex::Auto(), flex::Fixed(ctaPriH));
             auto subRow = ctaDock.row({.gap = spSm, .align = flex::Align::Center});
+            ctaCopySlot = subRow.slot(flex::Grow(1.0f), flex::Fixed(ctaSecH));
             ctaSecondarySlot = subRow.slot(flex::Grow(1.0f), flex::Fixed(ctaSecH));
             ctaIconSlot = subRow.slot(flex::Fixed(ctaSecH), flex::Fixed(ctaSecH));
         } else {
             auto row = ctaDock.row({.gap = spSm, .align = flex::Align::Center});
             ctaPrimarySlot = row.slot(flex::Grow(1.0f), flex::Fixed(ctaPriH));
+            ctaCopySlot = row.slot(flex::Fixed(copyImgBtnW), flex::Fixed(ctaPriH));
             ctaSecondarySlot = row.slot(flex::Fixed(revealBtnW), flex::Fixed(ctaPriH));
             ctaIconSlot = row.slot(flex::Fixed(ctaPriH), flex::Fixed(ctaPriH));
         }
@@ -1011,6 +1015,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     ctl::hairlineRule(dl, inspRect.x, inspRect.right(), inspSeamY, t.outline);
 
     const flex::Rect priR = paneFx.rect(ctaPrimarySlot);
+    const flex::Rect copyR = paneFx.rect(ctaCopySlot);
     const flex::Rect secR = paneFx.rect(ctaSecondarySlot);
     const flex::Rect icoR = paneFx.rect(ctaIconSlot);
 
@@ -1158,6 +1163,10 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         break;
     case CtaMode::CompareReady:
         if (priClicked) openFileInSystem(outPath);
+        if (ctl::secondaryButton(dl, ImGui::GetID("##cta_copy_img"), tr(Key::CommonCopyImage), sansFont,
+                                 copyR.p0(), copyR.p1(), "copy", hasOut)) {
+            upix::app::copyImageFileToClipboard(outPath, app);
+        }
         if (ctl::secondaryButton(dl, ImGui::GetID("##cta_reveal_file"), tr(Key::CommonRevealFile), sansFont,
                                  secR.p0(), secR.p1(), nullptr, hasOut)) {
             revealFileParentInSystem(outPath);

@@ -34,6 +34,6 @@ repos:
 
       - id: zig-fmt-check
         name: zig fmt --check
-        entry: bash -c 'if command -v zig >/dev/null 2>&1; then zig fmt --check "$@"; else echo "zig not found; skipping zig fmt --check"; fi' --
+        entry: bash -c 'if ! command -v zig >/dev/null 2>&1; then echo "zig not found on PATH; install Zig to format-check wasm/*.zig files" >&2; exit 1; fi; zig fmt --check "$@"' --
         language: system
         files: ^wasm/.*\.zig$

@@ -55,6 +55,7 @@ struct ProcessingConfig {
 
     // 性能设置
     bool use_gpu = true;
+    int gpu_id = -1;
 
     // 模型设置
     std::string model_name;

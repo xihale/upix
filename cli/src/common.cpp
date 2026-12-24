@@ -226,6 +226,7 @@ auto resolve_processing_config(const args::Process& a) -> EffectiveProcessingCon
     if (a.auto_tile_explicit) config.auto_tile_size = a.auto_tile;
     if (a.min_tile_explicit) config.min_tile_size = a.min_tile;
     if (a.max_tile_explicit) config.max_tile_size = a.max_tile;
+    if (a.gpu_id_explicit) config.gpu_id = a.gpu_id;
     if (a.output_quality >= 0) config.output_quality = a.output_quality;
     if (!a.output_format.empty()) {
         config.output_format = upix::normalize_output_format(a.output_format);

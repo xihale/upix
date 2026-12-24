@@ -57,6 +57,7 @@ struct PrefsData {
     bool backup_original = true;
     bool recursive = false;
     bool gpu = true;
+    int gpu_id = -1;
     int tile_size = 0;
     bool force = false;
     bool dark_mode = true;

@@ -88,7 +88,7 @@ auto make_endpoint(const std::filesystem::path& dir, std::string_view name)
 
 class FakeServeEngine final : public Engine {
 public:
-    auto initialize(DeviceType preferred) -> expected<void, EngineError> override {
+    auto initialize(DeviceType preferred, int = -1) -> expected<void, EngineError> override {
         device_ = preferred;
         return {};
     }

@@ -148,7 +148,7 @@ public:
     NCNNEngineImpl();
     ~NCNNEngineImpl() override;
 
-    auto initialize(DeviceType preferred) -> expected<void, EngineError> override;
+    auto initialize(DeviceType preferred, int gpu_id = -1) -> expected<void, EngineError> override;
     auto list_devices() -> std::vector<DeviceCapability> override;
     auto load_model(const std::string& param_path, const std::string& bin_path)
         -> expected<void, EngineError> override;
@@ -210,7 +210,7 @@ private:
         int channels, const std::atomic<bool>& cancel_flag) -> expected<void, EngineError>;
     auto process_vulkan_with_gpu_layout_run(const float* input, float* output, int width, int height,
         int channels, const std::atomic<bool>& cancel_flag) -> expected<void, EngineError>;
-    bool try_init_vulkan();
+    auto try_init_vulkan(int gpu_id) -> expected<void, EngineError>;
     void detect_model_info(const std::string& param_path);
 
     std::unique_ptr<ncnn::Net> net_;

@@ -57,11 +57,15 @@ internal fun ProcessingQueueItemSummary.toPersistedQueueItem(): PersistedQueueIt
         status = status,
         attempts = attempts,
         lastErrorMessage = lastErrorMessage,
-        lastOutputUri = lastOutputUri
+        lastOutputUri = lastOutputUri,
+        outputUris = outputUris
     )
 }
 
 internal fun PersistedQueueItem.toUiQueueItem(): ProcessingQueueItemSummary {
+    val normalizedOutputs = outputUris.ifEmpty {
+        listOfNotNull(lastOutputUri?.takeIf { it.isNotBlank() })
+    }
     return ProcessingQueueItemSummary(
         id = id,
         source = source,
@@ -78,7 +82,8 @@ internal fun PersistedQueueItem.toUiQueueItem(): ProcessingQueueItemSummary {
         status = status,
         attempts = attempts,
         lastErrorMessage = lastErrorMessage,
-        lastOutputUri = lastOutputUri
+        lastOutputUri = lastOutputUri ?: normalizedOutputs.firstOrNull(),
+        outputUris = normalizedOutputs
     )
 }
 

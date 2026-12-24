@@ -772,25 +772,47 @@ NCNNEngineImpl::NCNNEngineImpl() : net_(std::make_unique<ncnn::Net>()) {
 }
 NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
 
-    auto NCNNEngineImpl::initialize(DeviceType preferred)
+namespace {
+
+bool is_force_cpu_env() {
+    const char* force_cpu = std::getenv("UPIX_FORCE_CPU");
+    return force_cpu != nullptr && force_cpu[0] != '\0' &&
+           !(force_cpu[0] == '0' && force_cpu[1] == '\0');
+}
+
+} // namespace
+
+    auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id)
         -> expected<void, EngineError> {
+
+        if (gpu_id < -1) {
+            return std::unexpected(EngineError{
+                10, std::format("Invalid Vulkan GPU index {} (expected -1 for auto or >= 0)", gpu_id)});
+        }
 
         // CI/headless escape hatch: UPIX_FORCE_CPU=1 skips Vulkan probing
         // entirely (macOS hosted runners segfault inside MoltenVK's
         // create_gpu_instance during host tests). Report CPU so GPU-only
-        // test sections skip themselves.
-        if (const char* force_cpu = std::getenv("UPIX_FORCE_CPU");
-            force_cpu != nullptr && force_cpu[0] != '\0' &&
-            !(force_cpu[0] == '0' && force_cpu[1] == '\0')) {
+        // test sections skip themselves; explicit gpu_id >= 0 still fails
+        // rather than silently ignoring the user's device request.
+        if (is_force_cpu_env()) {
+            if (preferred == DeviceType::GPU_VULKAN && gpu_id >= 0) {
+                return std::unexpected(EngineError{
+                    10, std::format("Vulkan GPU index {} requested, but UPIX_FORCE_CPU is enabled", gpu_id)});
+            }
             preferred = DeviceType::CPU;
         }
 
         if (preferred == DeviceType::GPU_VULKAN) {
-            if (try_init_vulkan()) {
+            auto vk = try_init_vulkan(gpu_id);
+            if (vk.has_value()) {
                 current_device_ = DeviceType::GPU_VULKAN;
                 initialized_ = true;
                 LOG_INFO("Engine", "Initialized with Vulkan GPU support");
                 return {};
+            }
+            if (gpu_id >= 0) {
+                return std::unexpected(std::move(vk.error()));
             }
             LOG_WARNING("Engine", "Vulkan not available, falling back to CPU");
         }
@@ -810,18 +832,30 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
         cpu.compute_units = static_cast<int>(std::thread::hardware_concurrency());
         cpu.memory_mb = 0;
         cpu.benchmark_score = 1.0f;
+        cpu.device_index = -1;
         devices.push_back(cpu);
 
 #if NCNN_VULKAN
-        int gpu_count = ncnn::get_gpu_count();
-        for (int i = 0; i < gpu_count; ++i) {
-            DeviceCapability gpu;
-            gpu.type = DeviceType::GPU_VULKAN;
-            gpu.name = std::format("Vulkan GPU-{}", i);
-            gpu.compute_units = 1;
-            gpu.memory_mb = 0;
-            gpu.benchmark_score = 10.0f;
-            devices.push_back(gpu);
+        if (!is_force_cpu_env()) {
+            std::lock_guard<std::mutex> lock(detail::g_vulkan_init_mutex);
+            ncnn::create_gpu_instance();
+            int gpu_count = ncnn::get_gpu_count();
+            if (gpu_count > 0) {
+                note_gpu_stack_present();
+            }
+            for (int i = 0; i < gpu_count; ++i) {
+                const auto& info = ncnn::get_gpu_info(i);
+                DeviceCapability gpu;
+                gpu.type = DeviceType::GPU_VULKAN;
+                gpu.device_index = i;
+                gpu.name = (info.device_name() != nullptr && info.device_name()[0] != '\0')
+                    ? std::string(info.device_name())
+                    : std::format("Vulkan GPU-{}", i);
+                gpu.compute_units = static_cast<int>(info.compute_queue_count());
+                gpu.memory_mb = 0;
+                gpu.benchmark_score = 10.0f;
+                devices.push_back(std::move(gpu));
+            }
         }
 #endif
 

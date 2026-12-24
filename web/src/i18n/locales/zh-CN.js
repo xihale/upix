@@ -48,6 +48,10 @@ export default {
     retrying: '重试中…',
     detailsLabel: '技术详情',
   },
+  pwa: {
+    updateAvailable: 'Upix Web 新版本已就绪',
+    reload: '立即更新',
+  },
   theme: {
     system: '跟随系统',
     light: '浅色',
@@ -128,6 +132,7 @@ export default {
     dropToAdd: '松开添加',
     tagBefore: '原图 {dims}',
     tagAfter: '{scale}× {dims}',
+    tagAfterWithSize: '{scale}× {dims} · {size}',
     srNotice: '已超分 · {model} · {status}',
     srWillReupscale: '将重新超分',
     srSkipped: '已跳过',
@@ -207,6 +212,9 @@ export default {
     summaryTilePx: '{size}px 分块',
     summaryOverlapPx: '{overlap}px 重叠',
     saveImage: '保存图像',
+    copyImage: '复制图像',
+    copyImageTitle: '复制超分图像 (Ctrl/⌘ + C)',
+    copyImageUnsupported: '当前浏览器或上下文不支持复制图像到剪贴板（需要 HTTPS 或 localhost）',
     reUpscale: '重新超分',
     reUpscaleTitle: '使用当前设置重新超分全部图像',
     zipAll: '打包全部',
@@ -321,6 +329,9 @@ export default {
     importedModels: '已导入 {count} 个模型',
     importFailed: '导入失败：{error}',
     zipFailed: '打包失败：{error}',
+    copiedImage: '已复制图像到剪贴板',
+    copyUnsupported: '当前浏览器或上下文不支持复制图像到剪贴板',
+    copyFailed: '复制图像失败：{error}',
   },
   runtime: {
     skipSrMarker: '已超分（{model} · {scale}×），已跳过',

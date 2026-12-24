@@ -1,3 +1,4 @@
+#include "app/clipboard.hpp"
 #include "app/event_wait_policy.hpp"
 #include "app/idle_wait.hpp"
 #include "app/internal.hpp"
@@ -630,6 +631,21 @@ int main(int argc, char** argv) {
                         }
                     } else if (ctrl && event.key.key == SDLK_O && !io.WantTextInput && ui.activeTab == 0) {
                         ui.requestOpenFiles = true;
+                    } else if (ctrl && event.key.key == SDLK_C && !io.WantTextInput && ui.activeTab == 0) {
+                        const auto cur = app.snapshot();
+                        std::string outPath;
+                        if (cur.active_input >= 0 &&
+                            static_cast<size_t>(cur.active_input) < cur.inputs.size()) {
+                            const auto& activeItem = cur.inputs[static_cast<size_t>(cur.active_input)];
+                            if (!activeItem.is_dir) {
+                                outPath = activeItem.output_path;
+                            } else if (!cur.job.outputs.empty()) {
+                                outPath = cur.job.outputs.back();
+                            }
+                        }
+                        if (!outPath.empty()) {
+                            upix::app::copyImageFileToClipboard(outPath, app);
+                        }
                     } else if (ctrl && event.key.key == SDLK_V && !io.WantTextInput) {
                         bool pasted = false;
                         if (SDL_HasClipboardText()) {
@@ -639,36 +655,8 @@ int main(int argc, char** argv) {
                                 SDL_free(clip);
                             }
                         }
-                        if (!pasted && SDL_HasClipboardData("image/png")) {
-                            size_t sz = 0;
-                            void* raw = SDL_GetClipboardData("image/png", &sz);
-                            if (raw && sz > 0) {
-                                std::vector<uint8_t> bytes(static_cast<const uint8_t*>(raw),
-                                                           static_cast<const uint8_t*>(raw) + sz);
-                                SDL_free(raw);
-                                if (auto img = upix::Image::load_from_memory("png", bytes); img && img->valid()) {
-                                    int wImg = img->width(), hImg = img->height(), ch = img->channels();
-                                    std::vector<uint8_t> rgba(
-                                        static_cast<size_t>(wImg) * static_cast<size_t>(hImg) * 4,
-                                        255);
-                                    const uint8_t* src = img->data();
-                                    for (int i = 0; i < wImg * hImg; ++i) {
-                                        const size_t dstIdx = static_cast<size_t>(i) * 4;
-                                        if (ch >= 3) {
-                                            const size_t srcIdx =
-                                                static_cast<size_t>(i) * static_cast<size_t>(ch);
-                                            rgba[dstIdx + 0] = src[srcIdx + 0];
-                                            rgba[dstIdx + 1] = src[srcIdx + 1];
-                                            rgba[dstIdx + 2] = src[srcIdx + 2];
-                                            rgba[dstIdx + 3] = (ch == 4) ? src[srcIdx + 3] : 255;
-                                        } else {
-                                            rgba[dstIdx + 0] = rgba[dstIdx + 1] = rgba[dstIdx + 2] =
-                                                src[static_cast<size_t>(i)];
-                                        }
-                                    }
-                                    pasted = app.addFromClipboardRgba(wImg, hImg, rgba.data(), rgba.size());
-                                }
-                            }
+                        if (!pasted) {
+                            pasted = upix::app::pasteImageFromClipboard(app);
                         }
                         if (!pasted) {
                             app.setNotice(upix::i18n::tr(upix::i18n::Key::NoticeClipboardEmpty),

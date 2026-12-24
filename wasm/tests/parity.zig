@@ -325,12 +325,13 @@ test "codecs and sr marker roundtrip parity" {
     try std.testing.expectEqual(@as(u32, 3), dec_jpg.channels);
 
     const simple_webp = [_]u8{
-        'R', 'I', 'F', 'F',
-        18,  0,   0,   0,
-        'W', 'E', 'B', 'P',
-        'V', 'P', '8', 'L',
-        6,   0,   0,   0,
-        0x2F, 0x00, 0x00, 0x00, 0x00, 0x00,
+        'R',  'I',  'F',  'F',
+        18,   0,    0,    0,
+        'W',  'E',  'B',  'P',
+        'V',  'P',  '8',  'L',
+        6,    0,    0,    0,
+        0x2F, 0x00, 0x00, 0x00,
+        0x00, 0x00,
     };
     try std.testing.expectEqual(@as(i32, 0), abi.upix_webp_attach_xmp(&simple_webp, simple_webp.len, xmp.ptr, xmp.len));
     const muxed = try alloc.dupe(u8, abi.upix_result_ptr().?[0..abi.upix_result_len()]);

@@ -346,9 +346,10 @@ auto run_gpu_multi_engine_batch(
     };
     auto init_engine = [&](size_t i) -> EngineInitResult {
         auto engine = create_ncnn_engine();
-        auto init_result = engine->initialize(DeviceType::GPU_VULKAN);
+        auto init_result = engine->initialize(DeviceType::GPU_VULKAN, request.config.gpu_id);
         if (!init_result.has_value()) {
-            return {nullptr, std::format("Failed to initialize GPU engine #{}", i)};
+            return {nullptr, std::format("Failed to initialize GPU engine #{}: {}",
+                                         i, init_result.error().message)};
         }
         auto load_result = engine->load_model(param_path, bin_path);
         if (!load_result.has_value()) {
