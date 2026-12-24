@@ -4,8 +4,8 @@
 import { h, text } from './dom.js';
 import { BACKEND_IDS, getBackends, hasAnyBackend } from './format.js';
 import { brandMark, icon } from './icons.js';
-import { segmented, stackField, statusDot } from './controls.js';
-import { animateTabEnter, closeDialogMorph, closeTopLayer, openDialogMorph } from './motion.js';
+import { bindPopoverListbox, segmented, stackField, statusDot } from './controls.js';
+import { animateTabEnter, closeDialogMorph, openDialogMorph } from './motion.js';
 import { loadLocale, resolveLocale, t } from '../i18n/index.js';
 
 export const TABS = [
@@ -44,115 +44,24 @@ function createLangSwitcher({ store }) {
 
   let optionEls = [];
 
-  function detachListeners() {
-    document.removeEventListener('pointerdown', onOutsidePointer, true);
-    document.removeEventListener('keydown', onEscape, true);
-    window.removeEventListener('resize', onResize);
-    window.removeEventListener('scroll', onScroll, true);
-  }
-
-  function close(restoreFocus = false) {
-    if (!menu.matches(':popover-open')) return;
-    detachListeners();
-    btn.setAttribute('aria-expanded', 'false');
-    btn.classList.remove('is-open');
-    if (restoreFocus) btn.focus();
-    closeTopLayer(menu, () => {
-      if (menu.matches(':popover-open')) {
-        try { menu.hidePopover(); } catch { /* ignore */ }
-      }
-    });
-  }
+  const popover = bindPopoverListbox({
+    trigger: btn,
+    menu,
+    getOptions: () => optionEls,
+    getSelectedValue: () => store.get().localePref,
+    align: 'right',
+    minWidth: 168,
+  });
 
   let chooseSeq = 0;
   async function choose(pref) {
     const seq = ++chooseSeq;
     const nextLocale = resolveLocale(pref);
-    close(true);
+    popover.close(true);
     await loadLocale(nextLocale);
     if (seq !== chooseSeq) return;
     store.set({ localePref: pref, locale: nextLocale });
   }
-
-  function open() {
-    if (menu.matches(':popover-open') && !menu.hasAttribute('data-closing')) { close(false); return; }
-    if (!btn.isConnected) return;
-    menu.removeAttribute('data-closing');
-    const r = btn.getBoundingClientRect();
-    const width = Math.max(168, r.width);
-    const left = Math.max(8, Math.min(window.innerWidth - width - 8, r.right - width));
-    menu.style.left = `${left}px`;
-    menu.style.width = `${width}px`;
-    menu.style.top = `${r.bottom + 4}px`;
-    try { menu.showPopover(); } catch { /* already open during closing */ }
-    const mh = menu.offsetHeight;
-    const vh = window.innerHeight;
-    const placeBelow = r.bottom + 4 + mh <= vh - 8;
-    const top = placeBelow ? r.bottom + 4 : Math.max(8, r.top - 4 - mh);
-    menu.style.top = `${top}px`;
-    menu.dataset.placement = placeBelow ? 'bottom' : 'top';
-    menu.style.transformOrigin = placeBelow ? 'top right' : 'bottom right';
-    const cur = store.get().localePref;
-    (optionEls.find(b => b.dataset.value === cur) ?? optionEls[0])?.focus();
-  }
-
-  const onOutsidePointer = e => {
-    if (!btn.contains(e.target) && !menu.contains(e.target)) close(false);
-  };
-  const onScroll = e => { if (e.target !== menu) close(false); };
-  const onResize = () => close(false);
-  const onEscape = e => {
-    if (e.key === 'Escape') { e.preventDefault(); close(true); }
-  };
-
-  menu.addEventListener('toggle', e => {
-    const isOpen = e.newState === 'open';
-    btn.setAttribute('aria-expanded', String(isOpen));
-    btn.classList.toggle('is-open', isOpen);
-    if (isOpen) {
-      document.addEventListener('pointerdown', onOutsidePointer, true);
-      document.addEventListener('keydown', onEscape, true);
-      window.addEventListener('resize', onResize);
-      window.addEventListener('scroll', onScroll, true);
-    } else {
-      menu.removeAttribute('data-closing');
-      detachListeners();
-    }
-  });
-
-  btn.addEventListener('click', () => {
-    if (menu.matches(':popover-open')) close(false);
-    else open();
-  });
-  btn.addEventListener('keydown', e => {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      open();
-    } else if (e.key === 'Escape' && menu.matches(':popover-open')) {
-      e.preventDefault();
-      close(true);
-    }
-  });
-
-  menu.addEventListener('keydown', e => {
-    if (!optionEls.length) return;
-    const at = optionEls.indexOf(document.activeElement);
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      optionEls[(at + 1) % optionEls.length].focus();
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      optionEls[(at - 1 + optionEls.length) % optionEls.length].focus();
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      optionEls[0].focus();
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      optionEls[optionEls.length - 1].focus();
-    } else if (e.key === 'Tab') {
-      close(false);
-    }
-  });
 
   function render({ localePref, locale }) {
     const resolvedName = locale === 'zh-CN' ? t('lang.zhCN') : t('lang.en');

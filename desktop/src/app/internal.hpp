@@ -33,6 +33,23 @@ struct OffscreenTarget {
     VkClearValue clearValue{};
 };
 
+struct StagingSlot {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize capacity = 0;
+    VkDeviceSize used = 0;
+    void* mapped = nullptr;
+    uint64_t lastUsedFrame = UINT64_MAX;
+};
+
+struct PendingTextureUpload {
+    VkBuffer srcBuffer = VK_NULL_HANDLE;
+    VkDeviceSize srcOffset = 0;
+    VkImage dstImage = VK_NULL_HANDLE;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
 struct VkContext {
     VkAllocationCallbacks* allocator = nullptr;
     VkInstance instance = VK_NULL_HANDLE;
@@ -53,14 +70,13 @@ struct VkContext {
     VkCommandBuffer uploadCmd = VK_NULL_HANDLE;
     VkFence uploadFence = VK_NULL_HANDLE;
 
-    // Shared samplers & reusable upload staging buffer
+    // Shared samplers & per-frame persistently mapped staging ring
     VkSampler linearSampler = VK_NULL_HANDLE;
     VkSampler nearestSampler = VK_NULL_HANDLE;
     VkSampler repeatNearestSampler = VK_NULL_HANDLE;
-    VkBuffer stagingBuffer = VK_NULL_HANDLE;
-    VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
-    VkDeviceSize stagingCapacity = 0;
-    void* stagingMapped = nullptr;
+    VkDeviceSize optimalBufferCopyOffsetAlignment = 4;
+    std::vector<StagingSlot> stagingRing;
+    std::vector<PendingTextureUpload> pendingUploads;
 
     uint64_t frameCounter = 0;
 };
@@ -70,6 +86,9 @@ VkContext& vk();
 // vk_backend.cpp
 void checkVkResult(VkResult err);
 uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties);
+bool createDeviceLocalImage2D(uint32_t width, uint32_t height, VkFormat format,
+                              VkImageUsageFlags usage, VkImage& outImage,
+                              VkDeviceMemory& outMemory, VkImageView& outView);
 void setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain);
 void setupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface, int width, int height,
                        VkImageUsageFlags extraUsage);
@@ -87,8 +106,10 @@ bool captureDrawDataToTexture(ImDrawData* drawData, uint32_t w, uint32_t h, VkFo
 
 // vk_texture.cpp
 void destroyVulkanTextureImmediate(upix::views::VulkanTexture& tex);
+void destroyStagingBuffersImmediate();
 void flushDestroyQueue(bool forceAll = false);
 void queueDestroyVulkanTexture(upix::views::VulkanTexture& tex);
+void recordPendingTextureUploads(VkCommandBuffer cmd);
 void setTextureWakeupCallback(std::function<void()> cb);
 void shutdownAsyncTextureWorker();
 bool ensureStageTextures(upix::views::UiViewState& ui, const upix::gui::Snapshot& snap,

@@ -27,11 +27,17 @@ namespace upix::detail {
 struct PreparedTask {
     std::string in_path;
     std::string out_path;
+    std::string template_stem;
     int width = 0;
     int height = 0;
     int channels = 0;
     size_t pixel_bytes = 0;  // decoded frame bytes, for queue byte caps
     Image input_image;
+    // Multi-frame animation payload (populated only for animated GIF/WebP;
+    // static images leave these empty and stay on the zero-copy single-frame path).
+    bool is_animated = false;
+    std::string animated_input_format{};
+    std::vector<uint8_t> animated_raw_bytes{};
     // Index into the caller's task list: lets run_gpu_pipeline's save stage
     // report per-task outcomes (for the device-loss retry) without another
     // path lookup.
@@ -54,6 +60,7 @@ struct ProcessedTask {
     int out_height = 0;
     int channels = 0;
     int scale = 0;           // engine scale factor, for the SR marker
+    bool needs_resize = false;
     size_t pixel_bytes = 0;  // encoded-ready frame bytes, for queue byte caps;
                              // 0 when streamed (no whole-frame buffer is held,
                              // so the processed-queue byte cap sees it as free)
@@ -68,6 +75,11 @@ struct ProcessedTask {
     // save (inference failure / cancellation) cleans up after itself.
     std::unique_ptr<StreamingImageEncoder> stream_encoder;
     std::string final_out_path;  // resolved output path, valid when stream_encoder
+
+    // Pre-encoded output payload (used by animated GIF/WebP incremental encode
+    // so save_processed_task only needs to atomically publish the bytes).
+    bool has_pre_encoded = false;
+    std::vector<uint8_t> pre_encoded_bytes{};
 };
 
 enum class TaskResult { Success, Failure, Skipped };
@@ -101,8 +113,9 @@ struct BatchRunner {
     bool overwrite_original = false;
     bool backup_original = true;
     OverwritePolicy overwrite_policy = OverwritePolicy::Overwrite;
-    std::chrono::steady_clock::time_point batch_start_time{};
     std::atomic<size_t> skip_count{0};
+    std::atomic<size_t> skip_output_exists_count{0};
+    std::atomic<size_t> skip_sr_marker_count{0};
     mutable std::mutex out_path_mtx{};
     mutable std::unordered_set<std::string> claimed_out_paths{};
 
@@ -120,11 +133,13 @@ struct BatchRunner {
                              InferenceFailure* failure = nullptr) const
         -> std::optional<ProcessedTask>;
 
-    auto save_processed_task(ProcessedTask&& processed) const -> bool;
+    auto save_processed_task(ProcessedTask&& processed,
+                             size_t resize_max_threads = 0) const -> bool;
 
     auto process_one(const std::string& in_path,
                      const std::string& out_path,
-                     Engine& eng) -> TaskResult;
+                     Engine& eng,
+                     size_t resize_max_threads = 0) -> TaskResult;
 };
 
 auto sniff_image_dimensions(const std::filesystem::path& path)
@@ -216,6 +231,41 @@ struct MultiGpuRecoveryPlan {
 auto plan_multi_gpu_recovery(
     std::span<const int> active_gpu_ids,
     std::span<const int> failed_gpu_ids) -> MultiGpuRecoveryPlan;
+
+inline constexpr size_t kHeavyModelParamBytes = size_t{64} * 1024;
+inline constexpr int kMultiWorkerTightTileCap = 128;
+
+struct GpuAutoWorkerConfig {
+    size_t fit = 1;
+    size_t budget_mb = 0;
+    size_t worker_overhead_mb = 0;
+    size_t param_bytes = 0;
+    bool banded_queue = true;
+};
+
+// Pure auto-worker selection rule for GPU batch execution when `-j` is omitted.
+// Keeps heavy models (>= 64 KiB .param) and high per-worker overhead setups
+// (>= 25% of VRAM budget) on 1 worker; otherwise allows up to 2 banded-queue
+// workers when VRAM admission (`fit`) permits.
+auto select_gpu_auto_workers(const GpuAutoWorkerConfig& cfg) -> size_t;
+
+struct GpuMultiWorkerTileConfig {
+    int recommended_tile_size = kDefaultTileSize;
+    int min_tile_size = kDefaultMinTileSize;
+    int max_tile_size = kDefaultMaxTileSize;
+    size_t worker_count = 1;
+    bool banded_queue = true;
+    size_t budget_mb = 0;
+    size_t ceiling_mb = 0;
+    size_t projected_peak_mb = 0;
+};
+
+// Pure multi-worker tile-sizing rule for GPU batch execution. Keeps the
+// recommended tile size when `worker_count >= 2` has confirmed VRAM headroom
+// under the 70% ceiling; steps down to kMultiWorkerTightTileCap (clamped to
+// [min_tile_size, max_tile_size]) when budget_mb == 0 or projected peak exceeds
+// ceiling_mb.
+auto select_gpu_multi_worker_tile_size(const GpuMultiWorkerTileConfig& cfg) -> int;
 
 // Unified prepare/SR/save bounded-queue pipeline used by both single-engine
 // (1 engine) and multi-engine (N engines) GPU batch execution. Returns the

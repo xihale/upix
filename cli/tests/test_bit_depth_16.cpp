@@ -1,0 +1,453 @@
+// End-to-end tests for 16-bit PNG/TIFF color depth preservation:
+//   1. Lossless 16-bit PNG & TIFF round-trip (1/2/3/4ch) + metadata (ICC/EXIF/XMP)
+//   2. Streaming 16-bit PNG writer parity
+//   3. 16-bit gradient upscale through TileProcessor::process_image_u16_multipass (>256 levels)
+//   4. 16-bit RGBA float32 bicubic alpha bypass (>256 alpha levels)
+//   5. 16-bit post-upscale resize_image with premultiplied alpha
+//   6. Rounded down-conversion for 8-bit-only formats (BMP/JPEG/WebP) and --bit-depth 8/16 overrides
+//   7. Memory safety limit enforcement for 16-bit decoded buffers
+
+#include "core/engine.hpp"
+#include "core/tile_processor.hpp"
+#include "utils/encoder_options.hpp"
+#include "utils/image.hpp"
+#include "utils/sr_marker.hpp"
+#include "utils/streaming_encoder.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace upix;
+
+namespace {
+
+int g_failures = 0;
+
+void check_impl(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "FAIL [test_bit_depth_16:" << line << "]: " << expr << '\n';
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check_impl((expr), #expr, __LINE__)
+
+// Deterministic 2x bilinear mock engine for float32 inference tests.
+class Bilinear2xMockEngine final : public Engine {
+public:
+    explicit Bilinear2xMockEngine(int model_ch = 3, int scale = 2)
+        : model_ch_(model_ch), scale_(scale) {}
+
+    auto initialize(DeviceType, int) -> expected<void, EngineError> override { return {}; }
+    auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+    auto load_model(const std::string&, const std::string&) -> expected<void, EngineError> override { return {}; }
+    auto process(const float* input_data, float* output_data,
+                 int width, int height, int channels,
+                 const std::atomic<bool>&) -> expected<void, EngineError> override {
+        const int out_w = width * scale_;
+        const int out_h = height * scale_;
+        for (int dy = 0; dy < out_h; ++dy) {
+            const float sy = (static_cast<float>(dy) + 0.5f) / static_cast<float>(scale_) - 0.5f;
+            const int y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, height - 1);
+            const int y1 = std::clamp(y0 + 1, 0, height - 1);
+            const float fy = std::clamp(sy - static_cast<float>(y0), 0.0f, 1.0f);
+            for (int dx = 0; dx < out_w; ++dx) {
+                const float sx = (static_cast<float>(dx) + 0.5f) / static_cast<float>(scale_) - 0.5f;
+                const int x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, width - 1);
+                const int x1 = std::clamp(x0 + 1, 0, width - 1);
+                const float fx = std::clamp(sx - static_cast<float>(x0), 0.0f, 1.0f);
+                for (int c = 0; c < channels; ++c) {
+                    const float p00 = input_data[(static_cast<size_t>(y0) * width + x0) * channels + c];
+                    const float p10 = input_data[(static_cast<size_t>(y0) * width + x1) * channels + c];
+                    const float p01 = input_data[(static_cast<size_t>(y1) * width + x0) * channels + c];
+                    const float p11 = input_data[(static_cast<size_t>(y1) * width + x1) * channels + c];
+                    const float top = p00 + (p10 - p00) * fx;
+                    const float bot = p01 + (p11 - p01) * fx;
+                    output_data[(static_cast<size_t>(dy) * out_w + dx) * channels + c] =
+                        top + (bot - top) * fy;
+                }
+            }
+        }
+        return {};
+    }
+    auto benchmark(int) -> float override { return 1.0f; }
+    void unload_model() override {}
+    auto current_device() const -> DeviceType override { return DeviceType::CPU; }
+    auto is_initialized() const -> bool override { return true; }
+    auto model_name() const -> std::string override { return "mock-bilinear"; }
+    auto get_scale_factor() const -> int override { return scale_; }
+    auto set_scale_factor(int s) -> void override { scale_ = s; }
+    auto model_input_channels() const -> int override { return model_ch_; }
+    auto get_recommended_tile_size() const -> int override { return 64; }
+    auto get_memory_info() const -> std::pair<size_t, size_t> override { return {4096, 2048}; }
+
+private:
+    int model_ch_;
+    int scale_;
+};
+
+auto build_test_exif_tiff() -> std::vector<uint8_t> {
+    std::vector<uint8_t> blob = {
+        'I', 'I', 42, 0,
+        8, 0, 0, 0,
+        2, 0,
+        0x0F, 0x01, 2, 0, 5, 0, 0, 0, 38, 0, 0, 0,  // Make = "Upix\0"
+        0x12, 0x01, 3, 0, 1, 0, 0, 0, 1, 0, 0, 0,   // Orientation = 1
+        0, 0, 0, 0,
+        'U', 'p', 'i', 'x', 0
+    };
+    return blob;
+}
+
+auto make_u16_pattern(int w, int h, int ch) -> Image {
+    Image img(w, h, ch, 16);
+    uint16_t* dst = img.data16();
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            for (int c = 0; c < ch; ++c) {
+                const uint32_t v =
+                    (static_cast<uint32_t>(x) * 1021u +
+                     static_cast<uint32_t>(y) * 2053u +
+                     static_cast<uint32_t>(c) * 16381u + 137u) & 0xFFFFu;
+                dst[(static_cast<size_t>(y) * w + x) * ch + c] = static_cast<uint16_t>(v);
+            }
+        }
+    }
+    return img;
+}
+
+void test_png_and_tiff_16bit_roundtrip(const fs::path& tmp) {
+    ImageMetadata meta;
+    meta.icc = {0x00, 0x00, 0x00, 0x20, 'a', 'c', 's', 'p', 1, 2, 3, 4, 5, 6, 7, 8};
+    meta.exif = build_test_exif_tiff();
+    const std::string xmp = sr_marker::build_xmp("TestModel-x2", 2, 1735000000);
+
+    for (int ch : {1, 2, 3, 4}) {
+        const Image src = make_u16_pattern(23, 17, ch);
+        CHECK(src.valid() && src.bit_depth() == 16 && src.is_16bit());
+        CHECK(src.size() == static_cast<size_t>(23 * 17 * ch * 2));
+
+        // 16-bit PNG memory round-trip + IHDR bit depth check + metadata check
+        auto png_bytes = src.save_to_memory("png", 90, xmp, {}, meta);
+        CHECK(png_bytes.has_value());
+        CHECK(png_bytes->size() > 26);
+        CHECK((*png_bytes)[24] == 16);  // IHDR bit depth byte
+        auto png_dec = Image::load_from_memory("png", *png_bytes);
+        CHECK(png_dec.has_value());
+        CHECK(png_dec->width() == 23 && png_dec->height() == 17 && png_dec->channels() == ch);
+        CHECK(png_dec->bit_depth() == 16 && png_dec->is_16bit());
+        CHECK(std::memcmp(src.data16(), png_dec->data16(), src.size()) == 0);
+        CHECK(png_dec->metadata().icc == meta.icc);
+        CHECK(!png_dec->metadata().exif.empty());
+        auto png_marker = sr_marker::probe(png_bytes->data(), png_bytes->size());
+        CHECK(png_marker.has_value() && png_marker->model == "TestModel-x2");
+
+        // 16-bit PNG streaming writer round-trip
+        const fs::path stream_png = tmp / ("stream16_ch" + std::to_string(ch) + ".png");
+        auto enc = StreamingImageEncoder::open(
+            stream_png, "png", 23, 17, ch, 90, xmp, {}, meta, 16);
+        CHECK(enc != nullptr);
+        const size_t row_samples = static_cast<size_t>(23) * static_cast<size_t>(ch);
+        enc->write_rows_u16(0, 7, src.data16());
+        enc->write_rows_u16(7, 10, src.data16() + 7u * row_samples);
+        auto fin = enc->finish();
+        CHECK(fin.has_value());
+        auto stream_dec = Image::load(stream_png);
+        CHECK(stream_dec.has_value());
+        CHECK(stream_dec->bit_depth() == 16 && stream_dec->channels() == ch);
+        CHECK(std::memcmp(src.data16(), stream_dec->data16(), src.size()) == 0);
+
+        // 16-bit TIFF memory round-trip + metadata check
+        auto tiff_bytes = src.save_to_memory("tiff", 90, xmp, {}, meta);
+        CHECK(tiff_bytes.has_value());
+        auto tiff_dec = Image::load_from_memory("tiff", *tiff_bytes);
+        CHECK(tiff_dec.has_value());
+        CHECK(tiff_dec->width() == 23 && tiff_dec->height() == 17 && tiff_dec->channels() == ch);
+        CHECK(tiff_dec->bit_depth() == 16 && tiff_dec->is_16bit());
+        CHECK(std::memcmp(src.data16(), tiff_dec->data16(), src.size()) == 0);
+        CHECK(tiff_dec->metadata().icc == meta.icc);
+        CHECK(!tiff_dec->metadata().exif.empty());
+        auto tiff_marker = sr_marker::probe(tiff_bytes->data(), tiff_bytes->size());
+        CHECK(tiff_marker.has_value() && tiff_marker->model == "TestModel-x2");
+    }
+
+    // Explicit --bit-depth 8 override on 16-bit image for PNG & TIFF
+    {
+        const Image src16 = make_u16_pattern(16, 12, 3);
+        EncoderOptions force8;
+        force8.bit_depth = BitDepth::Bit8;
+        for (const char* fmt : {"png", "tiff"}) {
+            auto bytes = src16.save_to_memory(fmt, 90, "", force8);
+            CHECK(bytes.has_value());
+            auto dec = Image::load_from_memory(fmt, *bytes);
+            CHECK(dec.has_value());
+            CHECK(dec->bit_depth() == 8 && !dec->is_16bit());
+            for (size_t i = 0; i < src16.sample_count(); ++i) {
+                CHECK(dec->data()[i] == Image::downconvert_u16_to_u8(src16.data16()[i]));
+            }
+        }
+    }
+
+    // Explicit --bit-depth 16 override on 8-bit image for PNG & TIFF
+    {
+        Image src8(16, 12, 3, 8);
+        for (size_t i = 0; i < src8.sample_count(); ++i) {
+            src8.data()[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+        }
+        EncoderOptions force16;
+        force16.bit_depth = BitDepth::Bit16;
+        for (const char* fmt : {"png", "tiff"}) {
+            auto bytes = src8.save_to_memory(fmt, 90, "", force16);
+            CHECK(bytes.has_value());
+            auto dec = Image::load_from_memory(fmt, *bytes);
+            CHECK(dec.has_value());
+            CHECK(dec->bit_depth() == 16 && dec->is_16bit());
+            for (size_t i = 0; i < src8.sample_count(); ++i) {
+                CHECK(dec->data16()[i] == Image::upconvert_u8_to_u16(src8.data()[i]));
+            }
+        }
+    }
+}
+
+void test_u16_gradient_upscale_and_alpha_bypass() {
+    // 16-bit smooth RGB gradient: 64x16 with 1024 distinct 16-bit values
+    {
+        Image input(64, 16, 3, 16);
+        uint16_t* p = input.data16();
+        for (int y = 0; y < 16; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const uint16_t v = static_cast<uint16_t>(
+                    (static_cast<uint32_t>(y * 64 + x) * 65535u) / 1023u);
+                const size_t idx = (static_cast<size_t>(y) * 64 + x) * 3;
+                p[idx + 0] = v;
+                p[idx + 1] = static_cast<uint16_t>(65535u - v);
+                p[idx + 2] = static_cast<uint16_t>(v / 2u);
+            }
+        }
+
+        Bilinear2xMockEngine engine(/*model_ch=*/3, /*scale=*/2);
+        TileConfig cfg;
+        cfg.tile_size = 32;
+        cfg.overlap = 4;
+        cfg.batch_size = 1;
+
+        Image output;
+        TileProcessor proc;
+        auto res = proc.process_image_u16_multipass(input, output, engine, cfg, /*double_upscale=*/false);
+        CHECK(res.has_value());
+        CHECK(output.valid() && output.bit_depth() == 16);
+        CHECK(output.width() == 128 && output.height() == 32 && output.channels() == 3);
+
+        std::set<uint16_t> distinct_r;
+        for (size_t i = 0; i < static_cast<size_t>(output.width()) * output.height(); ++i) {
+            distinct_r.insert(output.data16()[i * 3]);
+        }
+        CHECK(distinct_r.size() > 256);
+
+        // Double upscale (2x -> 4x) also preserves 16-bit depth
+        Image output_4x;
+        auto res2 = proc.process_image_u16_multipass(input, output_4x, engine, cfg, /*double_upscale=*/true);
+        CHECK(res2.has_value());
+        CHECK(output_4x.valid() && output_4x.bit_depth() == 16);
+        CHECK(output_4x.width() == 256 && output_4x.height() == 64 && output_4x.channels() == 3);
+    }
+
+    // 16-bit RGBA with smooth 16-bit alpha gradient routed through 3-channel model
+    // (alpha bypass must run in float32 and preserve >256 distinct alpha levels)
+    {
+        Image input(64, 16, 4, 16);
+        uint16_t* p = input.data16();
+        for (int y = 0; y < 16; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const uint16_t alpha = static_cast<uint16_t>(
+                    (static_cast<uint32_t>(y * 64 + x) * 65535u) / 1023u);
+                const size_t idx = (static_cast<size_t>(y) * 64 + x) * 4;
+                p[idx + 0] = 30000;
+                p[idx + 1] = 40000;
+                p[idx + 2] = 50000;
+                p[idx + 3] = alpha;
+            }
+        }
+
+        Bilinear2xMockEngine engine(/*model_ch=*/3, /*scale=*/2);
+        TileConfig cfg;
+        cfg.tile_size = 32;
+        cfg.overlap = 4;
+
+        Image output;
+        TileProcessor proc;
+        auto res = proc.process_image_u16_multipass(input, output, engine, cfg, false);
+        CHECK(res.has_value());
+        CHECK(output.valid() && output.bit_depth() == 16 && output.channels() == 4);
+
+        std::set<uint16_t> distinct_alpha;
+        for (size_t i = 0; i < static_cast<size_t>(output.width()) * output.height(); ++i) {
+            distinct_alpha.insert(output.data16()[i * 4 + 3]);
+        }
+        CHECK(distinct_alpha.size() > 256);
+    }
+}
+
+void test_u16_resize_and_premultiplied_alpha() {
+    // Smooth 16-bit RGB gradient resize preserves >256 levels
+    {
+        Image src(64, 16, 3, 16);
+        uint16_t* p = src.data16();
+        for (int y = 0; y < 16; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const uint16_t v = static_cast<uint16_t>(
+                    (static_cast<uint32_t>(y * 64 + x) * 65535u) / 1023u);
+                const size_t idx = (static_cast<size_t>(y) * 64 + x) * 3;
+                p[idx + 0] = v;
+                p[idx + 1] = v;
+                p[idx + 2] = v;
+            }
+        }
+        auto resized = resize_image(src, 96, 24, ResizeFilter::Lanczos3);
+        CHECK(resized.has_value());
+        CHECK(resized->bit_depth() == 16 && resized->width() == 96 && resized->height() == 24);
+        std::set<uint16_t> distinct_vals;
+        for (size_t i = 0; i < static_cast<size_t>(96 * 24); ++i) {
+            distinct_vals.insert(resized->data16()[i * 3]);
+        }
+        CHECK(distinct_vals.size() > 256);
+    }
+
+    // Premultiplied alpha: transparent red next to opaque green must not bleed red
+    {
+        Image rgba(16, 8, 4, 16);
+        uint16_t* p = rgba.data16();
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 0; x < 16; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * 16 + x) * 4;
+                if (x < 8) {
+                    p[idx + 0] = 65535;
+                    p[idx + 1] = 0;
+                    p[idx + 2] = 0;
+                    p[idx + 3] = 0;      // fully transparent red
+                } else {
+                    p[idx + 0] = 0;
+                    p[idx + 1] = 65535;
+                    p[idx + 2] = 0;
+                    p[idx + 3] = 65535;  // fully opaque green
+                }
+            }
+        }
+        auto resized = resize_image(rgba, 8, 4, ResizeFilter::Bicubic);
+        CHECK(resized.has_value() && resized->bit_depth() == 16);
+        for (size_t i = 0; i < static_cast<size_t>(8 * 4); ++i) {
+            const uint16_t* px = resized->data16() + i * 4;
+            if (px[3] > 0) {
+                CHECK(px[0] == 0);  // no red bleed from transparent region
+            }
+        }
+    }
+}
+
+void test_u8_only_format_fallbacks_and_rounding() {
+    // Verify canonical rounded scaling (v * 255 + 32767) / 65535
+    CHECK(Image::downconvert_u16_to_u8(0) == 0);
+    CHECK(Image::downconvert_u16_to_u8(128) == 0);
+    CHECK(Image::downconvert_u16_to_u8(129) == 1);
+    CHECK(Image::downconvert_u16_to_u8(32767) == 127);
+    CHECK(Image::downconvert_u16_to_u8(32768) == 128);
+    CHECK(Image::downconvert_u16_to_u8(65535) == 255);
+
+    const Image src16 = make_u16_pattern(16, 12, 3);
+    EncoderOptions req16;
+    req16.bit_depth = BitDepth::Bit16;
+
+    // BMP: lossless 8-bit, verify exact rounded down-conversion
+    auto bmp_bytes = src16.save_to_memory("bmp", 90, "", req16);
+    CHECK(bmp_bytes.has_value());
+    auto bmp_dec = Image::load_from_memory("bmp", *bmp_bytes);
+    CHECK(bmp_dec.has_value() && bmp_dec->bit_depth() == 8);
+    for (size_t i = 0; i < src16.sample_count(); ++i) {
+        CHECK(bmp_dec->data()[i] == Image::downconvert_u16_to_u8(src16.data16()[i]));
+    }
+
+    // JPEG & WebP: succeed cleanly and decode as 8-bit
+    for (const char* fmt : {"jpg", "webp"}) {
+        auto enc = src16.save_to_memory(fmt, 90, "", req16);
+        CHECK(enc.has_value());
+        auto dec = Image::load_from_memory(fmt, *enc);
+        CHECK(dec.has_value() && dec->bit_depth() == 8);
+        CHECK(dec->width() == 16 && dec->height() == 12);
+    }
+}
+
+void test_16bit_memory_safety_cap() {
+    // Craft a minimal valid PNG header with 16384x16384 16-bit RGB:
+    //   8-bit size  = 16384 * 16384 * 3     = 805,306,368 bytes (< 1 GiB)
+    //   16-bit size = 16384 * 16384 * 3 * 2 = 1,610,612,736 bytes (> 1 GiB)
+    // load_png must reject it using the 16-bit byte size before allocating.
+    Image tiny(1, 1, 3, 16);
+    tiny.data16()[0] = 1000;
+    tiny.data16()[1] = 2000;
+    tiny.data16()[2] = 3000;
+    auto png = tiny.save_to_memory("png", 90);
+    CHECK(png.has_value() && png->size() > 33);
+
+    // Patch width & height in IHDR (bytes 16..23) to 16384x16384 and recompute IHDR CRC
+    // using a simple IEEE 802.3 CRC32.
+    auto put_be32 = [](uint8_t* p, uint32_t v) {
+        p[0] = static_cast<uint8_t>(v >> 24);
+        p[1] = static_cast<uint8_t>(v >> 16);
+        p[2] = static_cast<uint8_t>(v >> 8);
+        p[3] = static_cast<uint8_t>(v);
+    };
+    put_be32(png->data() + 16, 16384u);
+    put_be32(png->data() + 20, 16384u);
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 12; i < 29; ++i) {
+        crc ^= (*png)[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc >> 1) ^ (0xEDB88320u & static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u)));
+        }
+    }
+    crc ^= 0xFFFFFFFFu;
+    put_be32(png->data() + 29, crc);
+
+    auto res = Image::load_from_memory("png", *png);
+    CHECK(!res.has_value());
+    if (!res.has_value()) {
+        CHECK(res.error().code == 12);
+    }
+}
+
+}  // namespace
+
+int main() {
+    const fs::path tmp = fs::temp_directory_path() /
+        ("upix_test_bit_depth_16_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::create_directories(tmp, ec);
+
+    test_png_and_tiff_16bit_roundtrip(tmp);
+    test_u16_gradient_upscale_and_alpha_bypass();
+    test_u16_resize_and_premultiplied_alpha();
+    test_u8_only_format_fallbacks_and_rounding();
+    test_16bit_memory_safety_cap();
+
+    fs::remove_all(tmp, ec);
+
+    if (g_failures != 0) {
+        std::cerr << "test_bit_depth_16: " << g_failures << " failure(s)\n";
+        return 1;
+    }
+    std::cout << "test_bit_depth_16: all checks passed\n";
+    return 0;
+}

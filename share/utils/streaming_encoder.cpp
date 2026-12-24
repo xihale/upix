@@ -1,7 +1,5 @@
 #include "streaming_encoder.hpp"
 
-#include <jpeglib.h>
-
 #include <algorithm>
 #include <array>
 #include <condition_variable>
@@ -18,19 +16,9 @@
 #include <vector>
 
 #include "utils/image_internal.hpp"  // detail::StripedPngWriter / staging_path_for / publish_staged_file
+#include "utils/jpeg_internal.hpp"
 
 namespace upix {
-
-namespace {
-
-// libjpeg's default error_exit calls exit() — route hard errors through an
-// exception instead (same shape as the decode/encode hooks in image_codecs).
-struct JpegErrorHook {
-    jpeg_error_mgr pub{};
-    std::string message;
-};
-
-} // namespace
 
 struct StreamingImageEncoder::Impl {
     enum class Format { Png, Jpeg };
@@ -68,7 +56,7 @@ struct StreamingImageEncoder::Impl {
 
     // JPEG state (started == compressor created; finished == destroyed)
     jpeg_compress_struct cinfo{};
-    JpegErrorHook hook{};
+    detail::JpegErrorHook hook{};
     bool jpeg_created = false;
     std::array<uint8_t, 3> jpeg_matte_rgb = {255, 255, 255};
     std::vector<uint8_t> jpeg_rgb_scratch;
@@ -79,10 +67,7 @@ struct StreamingImageEncoder::Impl {
     std::jthread writer;
 
     void fail_locked(int code, const std::string& message) {
-        if (!poisoned) {
-            poisoned = true;
-            error = ImageError{code, message};
-        }
+        detail::record_first_error(poisoned, error, code, message);
     }
 
     void record_writer_error(int code, const std::string& message) {
@@ -99,15 +84,7 @@ struct StreamingImageEncoder::Impl {
     }
 
     bool close_file_checked() {
-        if (file == nullptr) {
-            return true;
-        }
-        bool ok = !std::ferror(file);
-        if (std::fclose(file) != 0) {
-            ok = false;
-        }
-        file = nullptr;
-        return ok;
+        return detail::close_file_checked(file);
     }
 
     void cleanup() {
@@ -120,8 +97,7 @@ struct StreamingImageEncoder::Impl {
 
     // Discard the staged file (destructor path and failed finish()).
     void discard_staged_file() {
-        std::error_code ec;
-        std::filesystem::remove(tmp_path, ec);
+        detail::discard_staged_file(tmp_path);
     }
 
     bool open_staged_file() {
@@ -145,42 +121,13 @@ struct StreamingImageEncoder::Impl {
         const int out_channels = channels == 1 ? 1 : 3;
         jpeg_matte_rgb = opts.jpeg_matte_rgb;
         try {
-            cinfo.err = &hook.pub;
-            jpeg_std_error(&hook.pub);
-            hook.pub.error_exit = [](j_common_ptr jerr_info) {
-                auto* self = reinterpret_cast<JpegErrorHook*>(jerr_info->err);
-                char buf[JMSG_LENGTH_MAX] = {};
-                (*jerr_info->err->format_message)(jerr_info, buf);
-                self->message = buf;
-                throw std::runtime_error(buf);
-            };
+            detail::attach_jpeg_error_hook(cinfo, hook);
             jpeg_create_compress(&cinfo);
             jpeg_created = true;
             jpeg_stdio_dest(&cinfo, file);
 
-            cinfo.image_width = static_cast<JDIMENSION>(width);
-            cinfo.image_height = static_cast<JDIMENSION>(height);
-            cinfo.input_components = out_channels;
-            cinfo.in_color_space = out_channels == 1 ? JCS_GRAYSCALE : JCS_RGB;
-            jpeg_set_defaults(&cinfo);
-            // Same chroma subsampling factors as save_jpeg_to_memory
-            // (420 default, 422/444 widen chroma).
-            if (out_channels == 3) {
-                int subsampling = opts.jpeg_subsampling;
-                if (subsampling != 422 && subsampling != 444) {
-                    subsampling = 420;
-                }
-                cinfo.comp_info[0].h_samp_factor = subsampling == 444 ? 1 : 2;
-                cinfo.comp_info[0].v_samp_factor = subsampling == 420 ? 2 : 1;
-                for (int c = 1; c < 3; ++c) {
-                    cinfo.comp_info[c].h_samp_factor = 1;
-                    cinfo.comp_info[c].v_samp_factor = 1;
-                }
-            }
-            jpeg_set_quality(&cinfo, std::clamp(quality, 1, 100), TRUE);
-            jpeg_start_compress(&cinfo, TRUE);
-
-            detail::write_jpeg_metadata_markers(&cinfo, xmp, metadata);
+            detail::configure_and_start_jpeg_compress(
+                cinfo, width, height, out_channels, quality, xmp, opts, metadata);
             return true;
         } catch (const std::exception& e) {
             fail_locked(21, std::string("JPEG encode failed: ") + e.what());
@@ -313,9 +260,10 @@ auto StreamingImageEncoder::open(const std::filesystem::path& path,
                                  int quality,
                                  const std::string& xmp,
                                  const EncoderOptions& opts,
-                                 const ImageMetadata& metadata)
+                                 const ImageMetadata& metadata,
+                                 int bit_depth)
     -> std::unique_ptr<StreamingImageEncoder> {
-    if (width <= 0 || height <= 0) {
+    if (width <= 0 || height <= 0 || (bit_depth != 8 && bit_depth != 16)) {
         return nullptr;
     }
     // Same normalization as Image::save: strip dots/space, lowercase.
@@ -334,8 +282,8 @@ auto StreamingImageEncoder::open(const std::filesystem::path& path,
         fmt = Impl::Format::Png;
     } else if (normalized == "jpg" || normalized == "jpeg") {
         fmt = Impl::Format::Jpeg;
-        if (channels != 1 && channels != 3 && channels != 4) {
-            return nullptr;  // 2-channel GA falls back to save_jpeg_to_memory
+        if (bit_depth != 8 || (channels != 1 && channels != 3 && channels != 4)) {
+            return nullptr;  // 16-bit or 2-channel GA falls back to whole-frame path
         }
     } else {
         return nullptr;  // WebP/AVIF/unknown: whole-frame path stays in charge
@@ -352,7 +300,7 @@ auto StreamingImageEncoder::open(const std::filesystem::path& path,
     if (fmt == Impl::Format::Png) {
         const int level = detail::png_libdeflate_level(quality, opts);
         auto writer = detail::StripedPngWriter::open(
-            path, width, height, channels, level, xmp, metadata);
+            path, width, height, channels, level, xmp, metadata, bit_depth);
         if (!writer.has_value()) {
             return nullptr;
         }
@@ -409,19 +357,8 @@ void StreamingImageEncoder::write_rows(int y0, int rows, const uint8_t* data) no
         if (impl.poisoned || impl.finished || impl.abort) {
             return;
         }
-        if (data == nullptr) {
-            impl.fail_locked(3, "streaming encoder fed a null band");
-            impl.cv_data.notify_all();
-            return;
-        }
-        if (y0 != impl.next_y) {
-            impl.fail_locked(3, std::string("streaming encoder fed out of order: expected y0=") +
-                                    std::to_string(impl.next_y) + ", got " + std::to_string(y0));
-            impl.cv_data.notify_all();
-            return;
-        }
-        if (y0 + rows > impl.height) {
-            impl.fail_locked(3, "streaming encoder fed rows beyond the image height");
+        if (auto err = detail::validate_streaming_row_band(y0, rows, data, impl.next_y, impl.height)) {
+            impl.fail_locked(err->code, err->message);
             impl.cv_data.notify_all();
             return;
         }
@@ -462,6 +399,20 @@ void StreamingImageEncoder::write_rows(int y0, int rows, const uint8_t* data) no
         }
         impl.cv_data.notify_all();
     }
+}
+
+void StreamingImageEncoder::write_rows_u16(int y0, int rows, const uint16_t* data) noexcept {
+    if (!impl_ || rows <= 0) {
+        return;
+    }
+    Impl& impl = *impl_;
+    if (impl.format == Impl::Format::Png && impl.png_writer) {
+        impl.png_writer->write_rows_u16(y0, rows, data);
+        return;
+    }
+    std::lock_guard<std::mutex> lk(impl.mutex);
+    impl.fail_locked(3, "16-bit streaming output is only supported for PNG");
+    impl.cv_data.notify_all();
 }
 
 auto StreamingImageEncoder::finish() -> expected<void, ImageError> {

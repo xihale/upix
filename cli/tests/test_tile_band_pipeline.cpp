@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <print>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -98,7 +99,7 @@ public:
         avail_mb_ = avail_mb;
     }
 
-    int process_calls = 0;
+    std::atomic<int> process_calls{0};
 
 private:
     int scale_factor_ = 2;
@@ -278,23 +279,21 @@ void run_float_case(const CaseConfig& cfg, bool expect_cancel_midway = false) {
     std::vector<float> expected_output(output.size(), 0.0f);
     mixer.normalize_rows_float(expected_output.data(), cfg.channels, 0, out_height);
     if (alpha_split) {
-        std::vector<uint8_t> alpha_in(
+        std::vector<float> alpha_in(
             static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height));
         for (size_t i = 0; i < alpha_in.size(); ++i) {
-            alpha_in[i] = static_cast<uint8_t>(std::lround(std::clamp(
-                input[i * static_cast<size_t>(cfg.channels) + 3], 0.0f, 1.0f) * 255.0f));
+            alpha_in[i] = input[i * static_cast<size_t>(cfg.channels) + 3];
         }
-        std::vector<uint8_t> alpha_out(
+        std::vector<float> alpha_out(
             static_cast<size_t>(out_width) * static_cast<size_t>(out_height));
-        TileProcessor::bicubic_scale_u8(alpha_in.data(),
-                                        static_cast<uint32_t>(cfg.width),
-                                        static_cast<uint32_t>(cfg.height),
-                                        alpha_out.data(),
-                                        static_cast<uint32_t>(out_width),
-                                        static_cast<uint32_t>(out_height));
+        TileProcessor::bicubic_scale_f32(alpha_in.data(),
+                                         static_cast<uint32_t>(cfg.width),
+                                         static_cast<uint32_t>(cfg.height),
+                                         alpha_out.data(),
+                                         static_cast<uint32_t>(out_width),
+                                         static_cast<uint32_t>(out_height));
         for (size_t p = 0; p < alpha_out.size(); ++p) {
-            expected_output[p * static_cast<size_t>(cfg.channels) + 3] =
-                static_cast<float>(alpha_out[p]) / 255.0f;
+            expected_output[p * static_cast<size_t>(cfg.channels) + 3] = alpha_out[p];
         }
     }
 
@@ -535,23 +534,21 @@ std::vector<float> build_expected_float(const std::vector<float>& input, const C
         0.0f);
     mixer.normalize_rows_float(expected_output.data(), cfg.channels, 0, out_height);
     if (alpha_split) {
-        std::vector<uint8_t> alpha_in(
+        std::vector<float> alpha_in(
             static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height));
         for (size_t i = 0; i < alpha_in.size(); ++i) {
-            alpha_in[i] = static_cast<uint8_t>(std::lround(std::clamp(
-                input[i * static_cast<size_t>(cfg.channels) + 3], 0.0f, 1.0f) * 255.0f));
+            alpha_in[i] = input[i * static_cast<size_t>(cfg.channels) + 3];
         }
-        std::vector<uint8_t> alpha_out(
+        std::vector<float> alpha_out(
             static_cast<size_t>(out_width) * static_cast<size_t>(out_height));
-        TileProcessor::bicubic_scale_u8(alpha_in.data(),
-                                        static_cast<uint32_t>(cfg.width),
-                                        static_cast<uint32_t>(cfg.height),
-                                        alpha_out.data(),
-                                        static_cast<uint32_t>(out_width),
-                                        static_cast<uint32_t>(out_height));
+        TileProcessor::bicubic_scale_f32(alpha_in.data(),
+                                         static_cast<uint32_t>(cfg.width),
+                                         static_cast<uint32_t>(cfg.height),
+                                         alpha_out.data(),
+                                         static_cast<uint32_t>(out_width),
+                                         static_cast<uint32_t>(out_height));
         for (size_t p = 0; p < alpha_out.size(); ++p) {
-            expected_output[p * static_cast<size_t>(cfg.channels) + 3] =
-                static_cast<float>(alpha_out[p]) / 255.0f;
+            expected_output[p * static_cast<size_t>(cfg.channels) + 3] = alpha_out[p];
         }
     }
     return expected_output;
@@ -1137,6 +1134,197 @@ int main() {
             }
             CHECK(next_flush == geo.band_count);
             CHECK(chunks < regions.size());
+        }
+    }
+
+    // 18. Buffer recycle pool reuse across multi-tile batches (both float and u8)
+    //     plus u8 mid-run cancellation and OOM tile-size restart.
+    {
+        class PointerTrackingEngine final : public Engine {
+        public:
+            explicit PointerTrackingEngine(int scale) : scale_(scale) {}
+            auto initialize(DeviceType, int = -1) -> expected<void, EngineError> override { return {}; }
+            auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+            auto load_model(const std::string&, const std::string&)
+                -> expected<void, EngineError> override { return {}; }
+            auto process(const float* input, float* output, int width, int height,
+                         int channels, const std::atomic<bool>& cancel_flag)
+                -> expected<void, EngineError> override {
+                if (cancel_flag.load(std::memory_order_relaxed)) {
+                    return std::unexpected(EngineError{3, "Processing cancelled"});
+                }
+                const size_t in_count =
+                    static_cast<size_t>(width) * static_cast<size_t>(height) *
+                    static_cast<size_t>(channels);
+                const size_t out_count =
+                    in_count * static_cast<size_t>(scale_) * static_cast<size_t>(scale_);
+                for (size_t i = 0; i < out_count; ++i) {
+                    output[i] = input[i % in_count] * 2.0f + 0.25f;
+                }
+                return {};
+            }
+            auto process_batch(const std::vector<const float*>& inputs,
+                               const std::vector<float*>& outputs,
+                               int width, int height, int channels,
+                               const std::atomic<bool>& cancel_flag)
+                -> expected<void, EngineError> override {
+                if (width > max_tile_dim || height > max_tile_dim) {
+                    return std::unexpected(EngineError{
+                        kErrOutOfMemory, "Vulkan output empty (out of GPU memory)", true, false});
+                }
+                for (size_t i = 0; i < inputs.size(); ++i) {
+                    ++total_tiles;
+                    if (width == tracked_dim && height == tracked_dim) {
+                        ++tracked_tiles;
+                        unique_input_ptrs.insert(inputs[i]);
+                        unique_output_ptrs.insert(outputs[i]);
+                    }
+                    auto r = process(inputs[i], outputs[i], width, height, channels, cancel_flag);
+                    if (!r.has_value()) {
+                        return r;
+                    }
+                }
+                return {};
+            }
+            auto benchmark(int) -> float override { return 1.0f; }
+            void unload_model() override {}
+            auto current_device() const -> DeviceType override { return DeviceType::CPU; }
+            bool is_initialized() const override { return true; }
+            std::string model_name() const override { return "ptr-track"; }
+            int get_scale_factor() const override { return scale_; }
+            int model_input_channels() const override { return 3; }
+
+            int max_tile_dim = 1024;
+            int tracked_dim = 16;
+            size_t total_tiles = 0;
+            size_t tracked_tiles = 0;
+            std::set<const float*> unique_input_ptrs;
+            std::set<float*> unique_output_ptrs;
+        private:
+            int scale_ = 2;
+        };
+
+        // 18a. Multi-tile u8 run (6x6 = 36 full 16x16 tiles, batch_size=1):
+        //      unique input/output storage addresses stay bounded (<= 6 batches)
+        //      and output matches reference byte-for-byte.
+        {
+            CaseConfig cfg;
+            cfg.width = 96;
+            cfg.height = 96;
+            cfg.channels = 3;
+            cfg.tile_size = 16;
+            cfg.overlap = 0;
+            cfg.batch_size = 1;
+            cfg.scale = 2;
+            cfg.model_channels = 3;
+
+            std::vector<uint8_t> input(
+                static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height) * 3u);
+            for (size_t i = 0; i < input.size(); ++i) {
+                input[i] = static_cast<uint8_t>((i * 19 + 3) % 256);
+            }
+            std::vector<uint8_t> output(
+                static_cast<size_t>(cfg.width * cfg.scale) *
+                    static_cast<size_t>(cfg.height * cfg.scale) * 3u,
+                0xAB);
+
+            PointerTrackingEngine engine(cfg.scale);
+            engine.tracked_dim = 16;
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto res = processor.process_image_u8(
+                input.data(), output.data(), cfg.width, cfg.height, cfg.channels,
+                engine, TileConfig{cfg.tile_size, cfg.overlap, cfg.batch_size}, {}, cancel);
+            CHECK(res.has_value());
+            CHECK(engine.tracked_tiles == 36);
+            // ReadyQueueCapacity=1 -> at most 3 live input buffers and 6 live output buffers.
+            CHECK(engine.unique_input_ptrs.size() <= 4);
+            CHECK(engine.unique_output_ptrs.size() <= 6);
+            CHECK(engine.unique_input_ptrs.size() < engine.tracked_tiles);
+            CHECK(engine.unique_output_ptrs.size() < engine.tracked_tiles);
+            auto expected = build_expected_u8(input, cfg, /*alpha_bicubic=*/true);
+            CHECK(std::memcmp(output.data(), expected.data(), output.size()) == 0);
+        }
+
+        // 18b. Multi-tile float run (36 full 16x16 tiles, batch_size=1):
+        //      unique input/output storage addresses stay bounded (<= 6 batches).
+        {
+            CaseConfig cfg;
+            cfg.width = 96;
+            cfg.height = 96;
+            cfg.channels = 3;
+            cfg.tile_size = 16;
+            cfg.overlap = 0;
+            cfg.batch_size = 1;
+            cfg.scale = 2;
+            cfg.model_channels = 3;
+
+            std::vector<float> input(
+                static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height) * 3u);
+            for (size_t i = 0; i < input.size(); ++i) {
+                input[i] = static_cast<float>(static_cast<int>(i % 251)) / 256.0f;
+            }
+            std::vector<float> output(
+                static_cast<size_t>(cfg.width * cfg.scale) *
+                    static_cast<size_t>(cfg.height * cfg.scale) * 3u,
+                -1.0f);
+
+            PointerTrackingEngine engine(cfg.scale);
+            engine.tracked_dim = 16;
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto res = processor.process_image(
+                input.data(), output.data(), cfg.width, cfg.height, cfg.channels,
+                engine, TileConfig{cfg.tile_size, cfg.overlap, cfg.batch_size}, {}, cancel);
+            CHECK(res.has_value());
+            CHECK(engine.tracked_tiles == 36);
+            // ReadyQueueCapacity=2 -> at most 4 live input buffers and 7 live output buffers.
+            CHECK(engine.unique_input_ptrs.size() <= 5);
+            CHECK(engine.unique_output_ptrs.size() <= 7);
+            CHECK(engine.unique_input_ptrs.size() < engine.tracked_tiles);
+            CHECK(engine.unique_output_ptrs.size() < engine.tracked_tiles);
+            auto expected = build_expected_float(input, cfg);
+            CHECK(std::memcmp(output.data(), expected.data(), output.size() * sizeof(float)) == 0);
+        }
+
+        // 18c. u8 mid-run cancellation with persistent load_stage + buffer pool.
+        {
+            std::vector<uint8_t> input(96u * 96u * 3u, 64);
+            std::vector<uint8_t> output(192u * 192u * 3u, 0);
+            PointerTrackingEngine engine(2);
+            std::atomic<bool> cancel{false};
+            int completed_at_cancel = -1;
+            TileProcessor processor;
+            auto res = processor.process_image_u8(
+                input.data(), output.data(), 96, 96, 3, engine, TileConfig{16, 0, 1},
+                [&](const ProcessingProgress& p) {
+                    if (completed_at_cancel < 0 && p.completed_tiles >= 3) {
+                        completed_at_cancel = p.completed_tiles;
+                        cancel.store(true, std::memory_order_relaxed);
+                    }
+                },
+                cancel);
+            CHECK(!res.has_value());
+            CHECK(res.error().message.find("cancelled") != std::string::npos);
+            CHECK(completed_at_cancel >= 3);
+        }
+
+        // 18d. OOM tile-size restart (64 -> 32) drops stale buffers and reuses
+        //      smaller buffers on the restarted pass.
+        {
+            std::vector<uint8_t> input(128u * 128u * 3u, 90);
+            std::vector<uint8_t> output(256u * 256u * 3u, 0);
+            PointerTrackingEngine engine(2);
+            engine.max_tile_dim = 32;
+            engine.tracked_dim = 32;
+            std::atomic<bool> cancel{false};
+            TileProcessor processor;
+            auto res = processor.process_image_u8(
+                input.data(), output.data(), 128, 128, 3, engine, TileConfig{64, 0, 1}, {}, cancel);
+            CHECK(res.has_value());
+            CHECK(engine.tracked_tiles == 16);
+            CHECK(engine.unique_input_ptrs.size() < engine.tracked_tiles);
+            CHECK(engine.unique_output_ptrs.size() < engine.tracked_tiles);
         }
     }
 

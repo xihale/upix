@@ -1,6 +1,8 @@
-// Dedicated Web Worker executing WASM PNG and JPEG encoding (`wasm/src/codec.zig`).
+// Dedicated Web Worker executing WASM PNG/JPEG encoding (`wasm/src/codec.zig`)
+// and post-upscale image resizing (`resizeImageU8`).
 
 import { UpixWasmBridge } from './wasm-bridge.js';
+import { resizeImageU8 } from './resize.js';
 import { setActiveLocale } from '../i18n/index.js';
 
 let bridge = null;
@@ -20,11 +22,36 @@ self.onmessage = async (event) => {
       return;
     }
 
+    if (msg.type === 'resize') {
+      const srcU8 = new Uint8Array(msg.pixelsBuffer);
+      const out = resizeImageU8(
+        srcU8,
+        msg.srcW,
+        msg.srcH,
+        msg.dstW,
+        msg.dstH,
+        msg.channels,
+        msg.filter,
+      );
+      self.postMessage(
+        {
+          type: 'resized',
+          reqId: msg.reqId,
+          outBuffer: out.buffer,
+        },
+        [out.buffer],
+      );
+      return;
+    }
+
     if (msg.type === 'encode_png') {
       if (!bridge) {
         bridge = await UpixWasmBridge.create();
       }
       const pixelsU8 = new Uint8Array(msg.pixelsBuffer);
+      const metadata = (msg.exifBytes || msg.iccBytes)
+        ? { exif: msg.exifBytes || null, icc: msg.iccBytes || null }
+        : null;
       bridge.encodePng(
         pixelsU8,
         msg.width,
@@ -33,6 +60,7 @@ self.onmessage = async (event) => {
         msg.quality,
         msg.pngLevel,
         msg.xmp,
+        metadata,
       );
       const outBytes = bridge.readResultBytesCopy();
       self.postMessage(
@@ -51,6 +79,9 @@ self.onmessage = async (event) => {
         bridge = await UpixWasmBridge.create();
       }
       const pixelsU8 = new Uint8Array(msg.pixelsBuffer);
+      const metadata = (msg.exifBytes || msg.iccBytes)
+        ? { exif: msg.exifBytes || null, icc: msg.iccBytes || null }
+        : null;
       bridge.encodeJpeg(
         pixelsU8,
         msg.width,
@@ -58,6 +89,31 @@ self.onmessage = async (event) => {
         msg.channels,
         msg.quality,
         msg.jpegSubsampling,
+        msg.xmp,
+        metadata,
+      );
+      const outBytes = bridge.readResultBytesCopy();
+      self.postMessage(
+        {
+          type: 'encoded',
+          reqId: msg.reqId,
+          outBuffer: outBytes.buffer,
+        },
+        [outBytes.buffer],
+      );
+      return;
+    }
+
+    if (msg.type === 'encode_webp_lossless') {
+      if (!bridge) {
+        bridge = await UpixWasmBridge.create();
+      }
+      const pixelsU8 = new Uint8Array(msg.pixelsBuffer);
+      bridge.encodeWebpLossless(
+        pixelsU8,
+        msg.width,
+        msg.height,
+        msg.channels,
         msg.xmp,
       );
       const outBytes = bridge.readResultBytesCopy();

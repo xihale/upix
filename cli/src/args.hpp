@@ -38,12 +38,16 @@ struct Process {
     // capture_default_str and help text spells the default out.
     int output_quality = -1;
     std::string output_format;      // empty = auto from extension
+    std::string bit_depth;          // auto / 8 / 16
+    bool bit_depth_explicit = false;
     double output_scale = 0.0;      // 0 = native model scale
     bool output_scale_explicit = false;
     int output_width = 0;           // 0 = auto
     bool output_width_explicit = false;
     int output_height = 0;          // 0 = auto
     bool output_height_explicit = false;
+    std::string resize_filter = "lanczos";
+    bool resize_filter_explicit = false;
     // Per-format encoder knobs (see upix::EncoderOptions). Same override
     // semantics as output_quality: *_explicit is set by cli_app.cpp when the
     // flag was given, and only explicit flags override the config file.
@@ -94,6 +98,7 @@ struct Process {
 struct Model {
     std::string subcommand;         // list / list-remote / download / import
     std::string models_dir;         // pre-filled by cli_app.cpp from default_models_dir()
+    std::string source;             // "hf-mirror" / "hf" / "github", empty = locale default
     std::string repo;               // "owner/name", empty = default upstream
     std::vector<std::string> names; // download: model names from the manifest
     std::vector<std::string> files; // import: local .param/.bin paths
@@ -121,7 +126,7 @@ struct Daemon {
     bool force_cpu = false;
     bool foreground = false;
     int idle_timeout_s = 600;       // exit after this many idle seconds (0 = never)
-    bool json = false;              // status: one-shot JSON document on stdout
+    bool json = false;              // stop/status: one-shot JSON document on stdout
 };
 
 // `completions <bash|zsh|fish>` — emit a shell completion script to stdout,

@@ -5,9 +5,14 @@
 #include <string_view>
 #include <cstdlib>
 #include <cstdio>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <chrono>
 #include <iostream>
+#include <vector>
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -72,15 +77,106 @@ inline bool console_color_enabled() {
 
 class Logger {
 public:
+    static constexpr std::size_t kDefaultRingCapacity = 512;
+    static constexpr std::size_t kDefaultMaxLogBytes = 2 * 1024 * 1024;
+
     static Logger& instance() {
         static Logger logger;
         return logger;
     }
 
+    // Strips ANSI SGR escape sequences (\033[...m) from input.
+    static std::string strip_sgr(std::string_view input) {
+        std::string out;
+        out.reserve(input.size());
+        for (std::size_t i = 0; i < input.size(); ++i) {
+            if (input[i] == '\033' && i + 1 < input.size() && input[i + 1] == '[') {
+                std::size_t j = i + 2;
+                while (j < input.size() && ((input[j] >= '0' && input[j] <= '9') || input[j] == ';')) {
+                    ++j;
+                }
+                if (j < input.size() && input[j] == 'm') {
+                    i = j;
+                    continue;
+                }
+            }
+            out.push_back(input[i]);
+        }
+        return out;
+    }
+
     // Machine-output mode (CLI `--json` / `UPIX_PROGRESS=json`): stdout carries
     // parseable events, so logs move to stderr. Call once at entry-point start,
     // before any LOG_* runs.
-    void set_output_stderr(bool v) { to_stderr_ = v; }
+    void set_output_stderr(bool v) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        to_stderr_ = v;
+    }
+
+    // Configure an optional plain-text rotating file sink. Passing an empty
+    // path disables file logging. Returns false if the file could not be opened
+    // (ring-buffer logging continues unaffected).
+    bool set_log_file(const std::filesystem::path& path,
+                      std::size_t max_bytes = kDefaultMaxLogBytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (log_file_.is_open()) {
+            log_file_.close();
+        }
+        log_file_.clear();
+        log_file_path_.clear();
+        log_file_bytes_ = 0;
+        log_file_max_bytes_ = max_bytes;
+
+        if (path.empty()) {
+            return true;
+        }
+
+        std::error_code ec;
+        if (path.has_parent_path() && !path.parent_path().empty()) {
+            std::filesystem::create_directories(path.parent_path(), ec);
+            if (ec) {
+                return false;
+            }
+        }
+
+        log_file_.open(path, std::ios::binary | std::ios::app);
+        if (!log_file_.is_open()) {
+            return false;
+        }
+
+        ec.clear();
+        const auto existing_size = std::filesystem::file_size(path, ec);
+        log_file_bytes_ = ec ? 0 : static_cast<std::size_t>(existing_size);
+        log_file_path_ = path;
+        return true;
+    }
+
+    // Returns a snapshot of recent plain-text log lines (oldest to newest).
+    std::vector<std::string> recent_lines() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return {ring_buffer_.begin(), ring_buffer_.end()};
+    }
+
+    // Monotonic counter incremented on every line pushed to the ring buffer.
+    std::uint64_t recent_lines_seq() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return ring_seq_;
+    }
+
+    void clear_recent_lines() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ring_buffer_.clear();
+        ++ring_seq_;
+    }
+
+    void set_ring_capacity(std::size_t cap) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ring_capacity_ = cap;
+        while (ring_buffer_.size() > ring_capacity_) {
+            ring_buffer_.pop_front();
+        }
+        ++ring_seq_;
+    }
 
     // Pre-formatted sink (also used by the templated overloads below).
     void log(LogLevel level, std::string_view tag, std::string_view message) {
@@ -121,6 +217,24 @@ public:
                            tag_color, tag, reset_color,
                            level_color, level_to_string(level), reset_color,
                            message) << std::flush;
+
+        // Plain SGR-free line for the in-memory ring buffer and rotating file sink.
+        const std::string clean_tag =
+            (tag.find('\033') == std::string_view::npos) ? std::string(tag) : strip_sgr(tag);
+        const std::string clean_msg =
+            (message.find('\033') == std::string_view::npos) ? std::string(message) : strip_sgr(message);
+        const std::string plain_line = std::format(
+            "[{}] [{}] [{}] {}", timestamp, clean_tag, level_to_string(level), clean_msg);
+
+        if (ring_capacity_ > 0) {
+            while (ring_buffer_.size() >= ring_capacity_) {
+                ring_buffer_.pop_front();
+            }
+            ring_buffer_.push_back(plain_line);
+            ++ring_seq_;
+        }
+
+        write_log_file_locked(plain_line);
 
 #ifdef __ANDROID__
         // Mirror to Android logcat so native engine logs are visible alongside
@@ -202,6 +316,38 @@ private:
         return true;
     }
 
+    void write_log_file_locked(const std::string& plain_line) {
+        if (!log_file_.is_open()) {
+            return;
+        }
+        const std::size_t line_bytes = plain_line.size() + 1;
+        if (log_file_max_bytes_ > 0 && log_file_bytes_ > 0 &&
+            log_file_bytes_ + line_bytes > log_file_max_bytes_) {
+            log_file_.close();
+            log_file_.clear();
+            std::filesystem::path backup = log_file_path_;
+            backup += ".1";
+            std::error_code ec;
+            std::filesystem::remove(backup, ec);
+            ec.clear();
+            std::filesystem::rename(log_file_path_, backup, ec);
+            log_file_.open(log_file_path_, std::ios::binary | std::ios::trunc);
+            log_file_bytes_ = 0;
+            if (!log_file_.is_open()) {
+                return;
+            }
+        }
+        log_file_.write(plain_line.data(), static_cast<std::streamsize>(plain_line.size()));
+        log_file_.put('\n');
+        log_file_.flush();
+        if (!log_file_.good()) {
+            log_file_.close();
+            log_file_.clear();
+            return;
+        }
+        log_file_bytes_ += line_bytes;
+    }
+
     LogLevel min_level_ = [] {
         // UPIX_LOG_LEVEL=debug|info|warn|warning|error (default INFO).
         if (const char* lvl = std::getenv("UPIX_LOG_LEVEL")) {
@@ -214,7 +360,14 @@ private:
     }();
     const bool use_color_ = console_color_enabled();
     bool to_stderr_ = false;
-    std::mutex mutex_;
+    std::size_t ring_capacity_ = kDefaultRingCapacity;
+    std::deque<std::string> ring_buffer_;
+    std::uint64_t ring_seq_ = 0;
+    std::filesystem::path log_file_path_;
+    std::size_t log_file_max_bytes_ = kDefaultMaxLogBytes;
+    std::size_t log_file_bytes_ = 0;
+    std::ofstream log_file_;
+    mutable std::mutex mutex_;
 };
 
 } // namespace upix

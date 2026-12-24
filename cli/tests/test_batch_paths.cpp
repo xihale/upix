@@ -6,6 +6,7 @@
 #include "core/config.hpp"
 #include "core/tile_processor.hpp"
 #include "utils/image.hpp"
+#include "utils/sr_marker.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -363,6 +364,227 @@ void test_bounded_probe_1000_files(const fs::path& tmp) {
     CHECK(res.fit >= 1 && res.fit <= 4);
 }
 
+void test_gpu_auto_workers_and_multi_worker_tile_size() {
+    // 1. 8 GB discrete GPU (8192 MB) + compact model (< 64 KiB .param) + 720p+ tasks:
+    //    probe_gpu_vram_admission reports fit >= 2 and largest_task_mb >= 200 at scale=4.
+    //    Auto-worker selection must choose 2 workers (no longer blocked by the old
+    //    est_tile_size >= 256 && largest_task_mb >= 200 override) and multi-worker
+    //    tile sizing must keep >= 256 (both 256 and 384).
+    std::vector<std::pair<std::string, std::string>> hd_tasks;
+    for (int i = 0; i < 4; ++i) {
+        hd_tasks.emplace_back(std::format("hd_{:02d}.png", i),
+                              std::format("hd_out_{:02d}.png", i));
+    }
+    const detail::GpuVramProbeConfig discrete_8gb_cfg{
+        .budget_mb = 8192,
+        .worker_overhead_mb = 350,
+        .scale = 4,
+        .est_tile_size = 256,
+        .est_overlap = 16,
+        .banded_queue = true,
+    };
+    const auto discrete_8gb_probe = detail::probe_gpu_vram_admission(
+        hd_tasks, discrete_8gb_cfg, [](const fs::path&) -> std::pair<uint32_t, uint32_t> {
+            return {1920u, 1080u};
+        });
+    CHECK(discrete_8gb_probe.ceiling_mb == 5734);
+    CHECK(discrete_8gb_probe.largest_task_mb >= 200);
+    CHECK(discrete_8gb_probe.fit >= 2);
+    CHECK(discrete_8gb_probe.peak_by_workers[1] > 0);
+    CHECK(discrete_8gb_probe.peak_by_workers[1] <= discrete_8gb_probe.ceiling_mb);
+
+    const size_t auto_fit_8gb = detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+        .fit = discrete_8gb_probe.fit,
+        .budget_mb = discrete_8gb_cfg.budget_mb,
+        .worker_overhead_mb = discrete_8gb_cfg.worker_overhead_mb,
+        .param_bytes = 16u * 1024u,  // compact model (< 64 KiB)
+        .banded_queue = true,
+    });
+    CHECK(auto_fit_8gb == 2);
+
+    const int tile_256_8gb = detail::select_gpu_multi_worker_tile_size(
+        detail::GpuMultiWorkerTileConfig{
+            .recommended_tile_size = 256,
+            .min_tile_size = kDefaultMinTileSize,
+            .max_tile_size = kDefaultMaxTileSize,
+            .worker_count = auto_fit_8gb,
+            .banded_queue = true,
+            .budget_mb = discrete_8gb_cfg.budget_mb,
+            .ceiling_mb = discrete_8gb_probe.ceiling_mb,
+            .projected_peak_mb = discrete_8gb_probe.peak_by_workers[auto_fit_8gb - 1],
+        });
+    CHECK(tile_256_8gb == 256);
+
+    const int tile_384_8gb = detail::select_gpu_multi_worker_tile_size(
+        detail::GpuMultiWorkerTileConfig{
+            .recommended_tile_size = 384,
+            .min_tile_size = kDefaultMinTileSize,
+            .max_tile_size = kDefaultMaxTileSize,
+            .worker_count = auto_fit_8gb,
+            .banded_queue = true,
+            .budget_mb = discrete_8gb_cfg.budget_mb,
+            .ceiling_mb = discrete_8gb_probe.ceiling_mb,
+            .projected_peak_mb = discrete_8gb_probe.peak_by_workers[auto_fit_8gb - 1],
+        });
+    CHECK(tile_384_8gb == 384);
+
+    // 2. Heavy RRDB model (param_bytes >= 64 KiB) keeps auto_fit = 1 on 8 GB GPU.
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 4,
+              .budget_mb = 8192,
+              .worker_overhead_mb = 512,
+              .param_bytes = detail::kHeavyModelParamBytes,
+              .banded_queue = true,
+          }) == 1);
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 4,
+              .budget_mb = 8192,
+              .worker_overhead_mb = 512,
+              .param_bytes = detail::kHeavyModelParamBytes + 4096u,
+              .banded_queue = true,
+          }) == 1);
+    // Just below 64 KiB still allows 2 workers.
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 4,
+              .budget_mb = 8192,
+              .worker_overhead_mb = 512,
+              .param_bytes = detail::kHeavyModelParamBytes - 1u,
+              .banded_queue = true,
+          }) == 2);
+
+    // 3. High per-worker overhead (>= budget_mb / 4) keeps auto_fit = 1.
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 2,
+              .budget_mb = 4096,
+              .worker_overhead_mb = 1024,  // == 4096 / 4
+              .param_bytes = 8u * 1024u,
+              .banded_queue = true,
+          }) == 1);
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 2,
+              .budget_mb = 4096,
+              .worker_overhead_mb = 1023,  // < 4096 / 4
+              .param_bytes = 8u * 1024u,
+              .banded_queue = true,
+          }) == 2);
+
+    // Non-banded queue preserves probe fit; fit=1 always stays 1.
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 3,
+              .budget_mb = 8192,
+              .worker_overhead_mb = 4096,
+              .param_bytes = 128u * 1024u,
+              .banded_queue = false,
+          }) == 3);
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 1,
+              .budget_mb = 8192,
+              .worker_overhead_mb = 128,
+              .param_bytes = 8u * 1024u,
+              .banded_queue = true,
+          }) == 1);
+
+    // 4. Tight 4 GB budget under explicit -j 2: projected 2-worker peak exceeds
+    //    ceiling_mb (2867 MB), so tile size steps down to 128.
+    const detail::GpuVramProbeConfig tight_4gb_cfg{
+        .budget_mb = 4096,
+        .worker_overhead_mb = 1050,
+        .scale = 4,
+        .est_tile_size = 256,
+        .est_overlap = 16,
+        .banded_queue = true,
+    };
+    const auto tight_4gb_probe = detail::probe_gpu_vram_admission(
+        hd_tasks, tight_4gb_cfg, [](const fs::path&) -> std::pair<uint32_t, uint32_t> {
+            return {1920u, 1080u};
+        });
+    CHECK(tight_4gb_probe.ceiling_mb == 2867);
+    CHECK(tight_4gb_probe.peak_by_workers[1] > tight_4gb_probe.ceiling_mb);
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 256,
+              .min_tile_size = kDefaultMinTileSize,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 2,
+              .banded_queue = true,
+              .budget_mb = tight_4gb_cfg.budget_mb,
+              .ceiling_mb = tight_4gb_probe.ceiling_mb,
+              .projected_peak_mb = tight_4gb_probe.peak_by_workers[1],
+          }) == 128);
+    // Respects [min_tile_size, max_tile_size] when stepping down.
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 384,
+              .min_tile_size = 160,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 2,
+              .banded_queue = true,
+              .budget_mb = tight_4gb_cfg.budget_mb,
+              .ceiling_mb = tight_4gb_probe.ceiling_mb,
+              .projected_peak_mb = tight_4gb_probe.peak_by_workers[1],
+          }) == 160);
+
+    // 5. Unknown budget (budget_mb == 0) or missing probe projection (projected_peak_mb == 0)
+    //    under worker_count >= 2 steps tile size down to 128.
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 2,
+              .budget_mb = 0,
+              .worker_overhead_mb = 0,
+              .param_bytes = 8u * 1024u,
+              .banded_queue = true,
+          }) == 1);
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 256,
+              .min_tile_size = kDefaultMinTileSize,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 2,
+              .banded_queue = true,
+              .budget_mb = 0,
+              .ceiling_mb = 0,
+              .projected_peak_mb = 0,
+          }) == 128);
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 384,
+              .min_tile_size = kDefaultMinTileSize,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 2,
+              .banded_queue = true,
+              .budget_mb = 8192,
+              .ceiling_mb = 5734,
+              .projected_peak_mb = 0,
+          }) == 128);
+
+    // 6. Single worker, non-banded queue, or already-small tile (<= 128) keeps recommended tile.
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 384,
+              .min_tile_size = kDefaultMinTileSize,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 1,
+              .banded_queue = true,
+              .budget_mb = 0,
+              .ceiling_mb = 0,
+              .projected_peak_mb = 0,
+          }) == 384);
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 256,
+              .min_tile_size = kDefaultMinTileSize,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 2,
+              .banded_queue = false,
+              .budget_mb = 0,
+              .ceiling_mb = 0,
+              .projected_peak_mb = 0,
+          }) == 256);
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 96,
+              .min_tile_size = kDefaultMinTileSize,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 2,
+              .banded_queue = true,
+              .budget_mb = 0,
+              .ceiling_mb = 0,
+              .projected_peak_mb = 0,
+          }) == 96);
+}
+
 void test_gather_and_paths(const fs::path& tmp) {
     const fs::path empty_in = tmp / "empty_in";
     const fs::path empty_out = tmp / "empty_out_should_not_exist";
@@ -439,6 +661,23 @@ void test_gather_and_paths(const fs::path& tmp) {
     cfg.output_format = "bmp";
     CHECK(compute_batch_output_path(tif_item, "AnimeSharp-x4", cfg, "", false) ==
           tiff_bmp_dir / "scan1_AnimeSharp-x4.bmp");
+
+    // GIF directory discovery + Follow/explicit output paths
+    const fs::path gif_dir = tmp / "gif_album";
+    write_bytes(gif_dir / "sticker.gif", "GIF89a");
+    write_bytes(gif_dir / "anim.GIF", "GIF89a");
+    const fs::path gif_out = tmp / "gif_out";
+    auto gif_tasks = gather_directory_tasks(gif_dir.string(), gif_out.string(), err, true);
+    CHECK(gif_tasks.has_value());
+    CHECK(gif_tasks->size() == 2);
+
+    cfg.output_format.clear();
+    const BatchInput gif_item{(gif_dir / "sticker.gif").string(), ""};
+    CHECK(compute_batch_output_path(gif_item, "AnimeSharp-x4", cfg, "", false) ==
+          gif_dir / "sticker_AnimeSharp-x4.gif");
+    cfg.output_format = "gif";
+    CHECK(compute_batch_output_path(bmp_item, "AnimeSharp-x4", cfg, "", false) ==
+          tiff_bmp_dir / "tex_AnimeSharp-x4.gif");
 }
 
 void test_filename_templates_and_overwrite_policy(const fs::path& tmp) {
@@ -528,7 +767,11 @@ void test_filename_templates_and_overwrite_policy(const fs::path& tmp) {
     skip_cfg.overwrite_policy = OverwritePolicy::Skip;
     BatchCallbacks cbs;
     std::string skipped_path;
-    cbs.on_skipped = [&](const std::string& p) { skipped_path = p; };
+    std::optional<SkipReason> skipped_reason;
+    cbs.on_skipped = [&](const std::string& p, SkipReason r) {
+        skipped_path = p;
+        skipped_reason = r;
+    };
     std::atomic<bool> cancel{false};
     std::string model_name = "Span-x2";
     detail::BatchRunner skip_runner{
@@ -543,7 +786,10 @@ void test_filename_templates_and_overwrite_policy(const fs::path& tmp) {
         header_only_in.string(), (policy_dir / "out" / "in.png").string());
     CHECK(skip_outcome.status == detail::PrepareStatus::Skipped);
     CHECK(skip_runner.skip_count.load() == 1);
+    CHECK(skip_runner.skip_output_exists_count.load() == 1);
+    CHECK(skip_runner.skip_sr_marker_count.load() == 0);
     CHECK(skipped_path == header_only_in.string());
+    CHECK(skipped_reason.has_value() && *skipped_reason == SkipReason::OutputExists);
 
     // BatchRunner::prepare_task Rename policy disambiguates existing output with _2.
     Image real_img(8, 6, 3);
@@ -569,6 +815,128 @@ void test_filename_templates_and_overwrite_policy(const fs::path& tmp) {
     CHECK(rename_outcome.status == detail::PrepareStatus::Ok);
     CHECK(rename_outcome.task.has_value());
     CHECK(fs::path(rename_outcome.task->out_path) == policy_dir / "out" / "real_16x12_2.png");
+
+    // BatchRunner::prepare_task Overwrite policy keeps existing target path (no _2 suffix).
+    ProcessingConfig overwrite_cfg;
+    overwrite_cfg.filename_template = "{stem}_{w}x{h}";
+    overwrite_cfg.overwrite_policy = OverwritePolicy::Overwrite;
+    detail::BatchRunner overwrite_runner{
+        .config = overwrite_cfg,
+        .callbacks = BatchCallbacks{},
+        .cancel = cancel,
+        .model_name_used = model_name,
+        .model_scale_factor = 2,
+        .overwrite_policy = OverwritePolicy::Overwrite,
+    };
+    auto overwrite_outcome = overwrite_runner.prepare_task(
+        real_in.string(), (policy_dir / "out" / "real.png").string());
+    CHECK(overwrite_outcome.status == detail::PrepareStatus::Ok);
+    CHECK(overwrite_outcome.task.has_value());
+    CHECK(fs::path(overwrite_outcome.task->out_path) == real_out);
+
+    // BatchRunner::prepare_task SR-marker skip reports SkipReason::AlreadySuperResolved.
+    const fs::path sr_marked_in = policy_dir / "sr_marked.png";
+    const auto sr_xmp = sr_marker::build_xmp(model_name, 2, 1700000000);
+    CHECK(real_img.save(sr_marked_in, 90, sr_xmp).has_value());
+    std::string sr_skipped_path;
+    std::optional<SkipReason> sr_skipped_reason;
+    BatchCallbacks sr_cbs;
+    sr_cbs.on_skipped = [&](const std::string& p, SkipReason r) {
+        sr_skipped_path = p;
+        sr_skipped_reason = r;
+    };
+    ProcessingConfig sr_cfg;
+    detail::BatchRunner sr_runner{
+        .config = sr_cfg,
+        .callbacks = sr_cbs,
+        .cancel = cancel,
+        .model_name_used = model_name,
+        .model_scale_factor = 2,
+        .force = false,
+        .overwrite_policy = OverwritePolicy::Overwrite,
+    };
+    auto sr_outcome = sr_runner.prepare_task(
+        sr_marked_in.string(), (policy_dir / "out" / "sr_marked_out.png").string());
+    CHECK(sr_outcome.status == detail::PrepareStatus::Skipped);
+    CHECK(sr_runner.skip_count.load() == 1);
+    CHECK(sr_runner.skip_output_exists_count.load() == 0);
+    CHECK(sr_runner.skip_sr_marker_count.load() == 1);
+    CHECK(sr_skipped_path == sr_marked_in.string());
+    CHECK(sr_skipped_reason.has_value() && *sr_skipped_reason == SkipReason::AlreadySuperResolved);
+
+    // Template resolution resolves {scale} via resolve_output_dimensions even without {w}/{h}.
+    {
+        // double_upscale: 4x model -> 16x effective scale.
+        ProcessingConfig dbl_cfg;
+        dbl_cfg.filename_template = "{stem}_{scale}x";
+        dbl_cfg.double_upscale = true;
+        detail::BatchRunner dbl_runner{
+            .config = dbl_cfg,
+            .callbacks = BatchCallbacks{},
+            .cancel = cancel,
+            .model_name_used = model_name,
+            .model_scale_factor = 4,
+            .overwrite_policy = OverwritePolicy::Overwrite,
+        };
+        auto res = dbl_runner.prepare_task(
+            real_in.string(), (policy_dir / "out" / "real.png").string());
+        CHECK(res.status == detail::PrepareStatus::Ok && res.task.has_value());
+        CHECK(fs::path(res.task->out_path) == policy_dir / "out" / "real_16x.png");
+    }
+    {
+        // double_upscale with {scale}, {w}, {h}: 8x6 at 4x double_upscale -> 16x, 128x96.
+        ProcessingConfig dbl_dims_cfg;
+        dbl_dims_cfg.filename_template = "{stem}_{scale}x_{w}x{h}";
+        dbl_dims_cfg.double_upscale = true;
+        detail::BatchRunner dbl_dims_runner{
+            .config = dbl_dims_cfg,
+            .callbacks = BatchCallbacks{},
+            .cancel = cancel,
+            .model_name_used = model_name,
+            .model_scale_factor = 4,
+            .overwrite_policy = OverwritePolicy::Overwrite,
+        };
+        auto res = dbl_dims_runner.prepare_task(
+            real_in.string(), (policy_dir / "out" / "real.png").string());
+        CHECK(res.status == detail::PrepareStatus::Ok && res.task.has_value());
+        CHECK(fs::path(res.task->out_path) == policy_dir / "out" / "real_16x_128x96.png");
+    }
+    {
+        // Single-axis custom width (8x6 -> 16x12 => 2x) with {scale}-only template.
+        ProcessingConfig custom_w_cfg;
+        custom_w_cfg.filename_template = "{stem}_{scale}x";
+        custom_w_cfg.output_width = 16;
+        detail::BatchRunner custom_w_runner{
+            .config = custom_w_cfg,
+            .callbacks = BatchCallbacks{},
+            .cancel = cancel,
+            .model_name_used = model_name,
+            .model_scale_factor = 4,
+            .overwrite_policy = OverwritePolicy::Overwrite,
+        };
+        auto res = custom_w_runner.prepare_task(
+            real_in.string(), (policy_dir / "out" / "real.png").string());
+        CHECK(res.status == detail::PrepareStatus::Ok && res.task.has_value());
+        CHECK(fs::path(res.task->out_path) == policy_dir / "out" / "real_2x.png");
+    }
+    {
+        // Single-axis custom height (8x6 -> 24x18 => 3x) with {scale}_{w}x{h} template.
+        ProcessingConfig custom_h_cfg;
+        custom_h_cfg.filename_template = "{stem}_{scale}x_{w}x{h}";
+        custom_h_cfg.output_height = 18;
+        detail::BatchRunner custom_h_runner{
+            .config = custom_h_cfg,
+            .callbacks = BatchCallbacks{},
+            .cancel = cancel,
+            .model_name_used = model_name,
+            .model_scale_factor = 4,
+            .overwrite_policy = OverwritePolicy::Overwrite,
+        };
+        auto res = custom_h_runner.prepare_task(
+            real_in.string(), (policy_dir / "out" / "real.png").string());
+        CHECK(res.status == detail::PrepareStatus::Ok && res.task.has_value());
+        CHECK(fs::path(res.task->out_path) == policy_dir / "out" / "real_3x_24x18.png");
+    }
 }
 
 void test_backup_original_once(const fs::path& tmp) {
@@ -647,6 +1015,7 @@ int main() {
     test_sort_tasks_largest_first(tmp);
     test_bounded_gpu_vram_probing();
     test_bounded_probe_1000_files(tmp);
+    test_gpu_auto_workers_and_multi_worker_tile_size();
     test_gather_and_paths(tmp);
     test_filename_templates_and_overwrite_policy(tmp);
     test_backup_original_once(tmp);

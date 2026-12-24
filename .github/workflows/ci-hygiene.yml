@@ -40,4 +40,10 @@ jobs:
       - name: Run pre-commit hygiene hooks
         env:
           SKIP: desktop-ui-lint,web-lint,web-test,zig-fmt-check
-        run: pre-commit run --all-files --show-diff-on-failure
+        run: |
+          set -euo pipefail
+          command -v shellcheck >/dev/null 2>&1 || {
+            echo "shellcheck not found on PATH; required for actionlint run: block checks" >&2
+            exit 1
+          }
+          pre-commit run --all-files --show-diff-on-failure

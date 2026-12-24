@@ -7,7 +7,6 @@ import com.google.zxing.NotFoundException
 import com.google.zxing.Reader
 import com.google.zxing.Result
 import com.google.zxing.qrcode.QRCodeWriter
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -16,63 +15,6 @@ import org.junit.Test
 import java.nio.ByteBuffer
 
 class QrPayloadDecoderTest {
-    @Test
-    fun decodeYPlane_readsEncodedQr() {
-        val payload = """{"v":2,"ip":"192.168.1.100","port":9527}"""
-        val (pixels, size) = encodeQrLuma(payload)
-
-        assertEquals(payload, QrPayloadDecoder.decodeYPlane(pixels, size, size, 0))
-    }
-
-    @Test
-    fun decodeYPlane_readsRotatedQr() {
-        val payload = "upix://join?host=10.0.0.11&port=12000"
-        val (pixels, size) = encodeQrLuma(payload)
-        val (rotated, width, height) = QrPayloadDecoder.rotateY(pixels, size, size, 90)
-
-        assertEquals(payload, QrPayloadDecoder.decodeYPlane(rotated, width, height, 270))
-    }
-
-    @Test
-    fun decodeYPlane_returnsNullForEmptyLuma() {
-        val blank = ByteArray(64 * 64) { 0xFF.toByte() }
-        assertNull(QrPayloadDecoder.decodeYPlane(blank, 64, 64, 0))
-    }
-
-    @Test
-    fun compactYPlane_stripsRowStride() {
-        val width = 3
-        val height = 2
-        val rowStride = 5
-        val packed = byteArrayOf(1, 2, 3, 4, 5, 6)
-        val strided = ByteArray(rowStride * height)
-        packed.copyInto(strided, 0, 0, width)
-        packed.copyInto(strided, rowStride, width, packed.size)
-
-        val out = QrPayloadDecoder.compactYPlane(
-            buffer = ByteBuffer.wrap(strided),
-            width = width,
-            height = height,
-            rowStride = rowStride,
-            pixelStride = 1
-        )
-
-        assertArrayEquals(packed, out)
-    }
-
-    @Test
-    fun rotateY_swapsDimensionsFor90() {
-        val src = byteArrayOf(1, 2, 3, 4, 5, 6)
-        val (dst, width, height) = QrPayloadDecoder.rotateY(src, 3, 2, 90)
-
-        assertEquals(2, width)
-        assertEquals(3, height)
-        // 1 2 3      4 1
-        // 4 5 6  ->  5 2
-        //            6 3
-        assertArrayEquals(byteArrayOf(4, 1, 5, 2, 6, 3), dst)
-    }
-
     @Test
     fun session_decodesConsecutiveFramesAcrossRotations() {
         val session = QrPayloadDecoder.Session()
@@ -83,27 +25,27 @@ class QrPayloadDecoderTest {
 
         val (qr0, size0) = encodeQrLuma(payload0)
         val (qr90Src, size90) = encodeQrLuma(payload90)
-        val (qr90Rotated, w90, h90) = QrPayloadDecoder.rotateY(qr90Src, size90, size90, 270)
+        val (qr90Rotated, w90, h90) = rotateLuma(qr90Src, size90, size90, 270)
         val (qr180Src, size180) = encodeQrLuma(payload180)
-        val (qr180Rotated, w180, h180) = QrPayloadDecoder.rotateY(qr180Src, size180, size180, 180)
+        val (qr180Rotated, w180, h180) = rotateLuma(qr180Src, size180, size180, 180)
         val (qr270Src, size270) = encodeQrLuma(payload270)
-        val (qr270Rotated, w270, h270) = QrPayloadDecoder.rotateY(qr270Src, size270, size270, 90)
+        val (qr270Rotated, w270, h270) = rotateLuma(qr270Src, size270, size270, 90)
 
         assertEquals(
             payload0,
-            session.decode(ByteBuffer.wrap(qr0), size0, size0, size0, 1, 0)
+            session.decode(ByteBuffer.wrap(qr0), size0, size0, size0, 1)
         )
         assertEquals(
             payload90,
-            session.decode(ByteBuffer.wrap(qr90Rotated), w90, h90, w90, 1, 90)
+            session.decode(ByteBuffer.wrap(qr90Rotated), w90, h90, w90, 1)
         )
         assertEquals(
             payload180,
-            session.decode(ByteBuffer.wrap(qr180Rotated), w180, h180, w180, 1, 180)
+            session.decode(ByteBuffer.wrap(qr180Rotated), w180, h180, w180, 1)
         )
         assertEquals(
             payload270,
-            session.decode(ByteBuffer.wrap(qr270Rotated), w270, h270, w270, 1, 270)
+            session.decode(ByteBuffer.wrap(qr270Rotated), w270, h270, w270, 1)
         )
     }
 
@@ -126,23 +68,23 @@ class QrPayloadDecoderTest {
         // Valid strided frame
         assertEquals(
             payloadSmall,
-            session.decode(ByteBuffer.wrap(strided), smallSize, smallSize, rowStride, 1, 0)
+            session.decode(ByteBuffer.wrap(strided), smallSize, smallSize, rowStride, 1)
         )
 
         // Blank frame interleaved with valid frames (different dimensions too)
         val blank = ByteArray(128 * 96) { 0xFF.toByte() }
-        assertNull(session.decode(ByteBuffer.wrap(blank), 128, 96, 128, 1, 0))
+        assertNull(session.decode(ByteBuffer.wrap(blank), 128, 96, 128, 1))
 
         // Invalid dimensions return null safely
-        assertNull(session.decode(ByteBuffer.wrap(blank), 0, 96, 0, 1, 0))
-        assertNull(session.decode(ByteBuffer.wrap(blank), 128, -1, 128, 1, 0))
+        assertNull(session.decode(ByteBuffer.wrap(blank), 0, 96, 0, 1))
+        assertNull(session.decode(ByteBuffer.wrap(blank), 128, -1, 128, 1))
 
         // Larger frame after smaller & blank frames
         val payloadLarge = "upix://join?host=172.16.0.5&port=18080"
         val (largePixels, largeSize) = encodeQrLuma(payloadLarge, size = 256)
         assertEquals(
             payloadLarge,
-            session.decode(ByteBuffer.wrap(largePixels), largeSize, largeSize, largeSize, 1, 0)
+            session.decode(ByteBuffer.wrap(largePixels), largeSize, largeSize, largeSize, 1)
         )
     }
 
@@ -165,14 +107,12 @@ class QrPayloadDecoderTest {
         val height = 16
         val luma = ByteArray(width * height) { 0xFF.toByte() }
 
-        for (rotation in listOf(0, 90, 180, 270)) {
-            assertNull(
-                session.decode(ByteBuffer.wrap(luma), width, height, width, 1, rotation)
-            )
-        }
+        assertNull(
+            session.decode(ByteBuffer.wrap(luma), width, height, width, 1)
+        )
 
         assertEquals(
-            listOf(32 to 16, 32 to 16, 32 to 16, 32 to 16),
+            listOf(32 to 16),
             observedDimensions
         )
     }
@@ -200,7 +140,7 @@ class QrPayloadDecoderTest {
 
         // Run 2 full cycles of missed frames: TRY_HARDER only on interval multiples.
         repeat(interval * 2) {
-            assertNull(session.decode(ByteBuffer.wrap(blank), 16, 16, 16, 1, 90))
+            assertNull(session.decode(ByteBuffer.wrap(blank), 16, 16, 16, 1))
         }
         for (index in 0 until interval * 2) {
             val expectedTryHarder = (index + 1) % interval == 0
@@ -216,14 +156,14 @@ class QrPayloadDecoderTest {
         nextResult = "upix://join?host=10.0.0.9&port=9527"
         assertEquals(
             "upix://join?host=10.0.0.9&port=9527",
-            session.decode(ByteBuffer.wrap(blank), 16, 16, 16, 1, 0)
+            session.decode(ByteBuffer.wrap(blank), 16, 16, 16, 1)
         )
         assertFalse(observedTryHarder.single())
 
         // After success, the next (interval - 1) misses use fast-path, then fallback enables TRY_HARDER.
         observedTryHarder.clear()
         repeat(interval) {
-            assertNull(session.decode(ByteBuffer.wrap(blank), 16, 16, 16, 1, 0))
+            assertNull(session.decode(ByteBuffer.wrap(blank), 16, 16, 16, 1))
         }
         assertTrue(observedTryHarder.dropLast(1).none { it })
         assertTrue(observedTryHarder.last())
@@ -244,5 +184,43 @@ class QrPayloadDecoderTest {
             }
         }
         return pixels to size
+    }
+
+    private fun rotateLuma(
+        src: ByteArray,
+        width: Int,
+        height: Int,
+        rotationDegrees: Int
+    ): Triple<ByteArray, Int, Int> {
+        val rotation = ((rotationDegrees % 360) + 360) % 360
+        if (rotation != 90 && rotation != 180 && rotation != 270) {
+            return Triple(src, width, height)
+        }
+        val dst = ByteArray(width * height)
+        return when (rotation) {
+            90 -> {
+                for (y in 0 until height) {
+                    for (x in 0 until width) {
+                        dst[x * height + (height - 1 - y)] = src[y * width + x]
+                    }
+                }
+                Triple(dst, height, width)
+            }
+            180 -> {
+                val last = width * height - 1
+                for (i in 0 until width * height) {
+                    dst[last - i] = src[i]
+                }
+                Triple(dst, width, height)
+            }
+            else -> {
+                for (y in 0 until height) {
+                    for (x in 0 until width) {
+                        dst[(width - 1 - x) * height + y] = src[y * width + x]
+                    }
+                }
+                Triple(dst, height, width)
+            }
+        }
     }
 }

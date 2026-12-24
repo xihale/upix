@@ -2,7 +2,6 @@
 // scheduling/validation/encode decision lives in the core; this file maps
 // callbacks to the CLI's machine-event stream and stderr lines.
 #include <atomic>
-#include <chrono>
 #include <filesystem>
 #include <format>
 #include <string>
@@ -27,10 +26,13 @@ auto current_event(const std::string& file) -> std::string {
 auto saved_event(const std::string& path) -> std::string {
     return std::format(R"({{"t":"saved","path":"{}"}})", json_escape(path));
 }
-auto skipped_event(const std::string& path) -> std::string {
+auto skipped_event(const std::string& path, upix::SkipReason reason) -> std::string {
     const std::string name = fs::path(path).filename().string();
-    return std::format(R"({{"t":"skipped","file":"{}","reason":"already_upscaled"}})",
-                       json_escape(name.empty() ? path : name));
+    const char* reason_str = (reason == upix::SkipReason::OutputExists)
+        ? "output_exists"
+        : "already_upscaled";
+    return std::format(R"({{"t":"skipped","file":"{}","reason":"{}"}})",
+                       json_escape(name.empty() ? path : name), reason_str);
 }
 }  // namespace
 
@@ -54,7 +56,7 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
     }
     if (tasks->empty()) {
         LOG_ERROR("CLI",
-                  "No image files (.png/.jpg/.jpeg/.webp/.avif/.tif/.tiff/.bmp) found in {}",
+                  "No image files (.png/.jpg/.jpeg/.webp/.avif/.tif/.tiff/.bmp/.gif) found in {}",
                   input_path);
         return 1;
     }
@@ -95,16 +97,13 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
             LOG_INFO("Engine", "Saved: {}", path);
         }
     };
-    callbacks.on_skipped = [machine](const std::string& path) {
+    callbacks.on_skipped = [machine](const std::string& path, upix::SkipReason reason) {
         if (machine) {
-            emit_json_line(skipped_event(path));
+            emit_json_line(skipped_event(path, reason));
         }
     };
-    // The original batch path passed ONE batch-start clock to every progress
-    // report; keep that basis so the stderr ETA drifts exactly as before.
-    const auto batch_start = std::chrono::steady_clock::now();
-    callbacks.on_progress = [&batch_start](const upix::ProcessingProgress& prog, int) {
-        report_progress(prog, batch_start);
+    callbacks.on_progress = [](const upix::ProcessingProgress& prog, int eta_sec) {
+        report_progress(prog, static_cast<long long>(eta_sec));
     };
 
     auto stats = upix::run_batch(request, callbacks, g_cancel_requested,

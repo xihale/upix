@@ -51,7 +51,7 @@ auto size_label(std::uint64_t bytes) -> std::string {
     return mb(static_cast<double>(bytes));
 }
 
-// "[动漫] ★" style annotation for catalog models; empty for user imports.
+// "[anime] ★" style annotation for catalog models; empty for user imports.
 auto scene_suffix(const std::string& name) -> std::string {
     const auto meta = upix::classify_model_scene(name);
     if (meta.scene.empty()) return "";
@@ -60,7 +60,7 @@ auto scene_suffix(const std::string& name) -> std::string {
 
 // One-line legend so the tags/stars are self-explanatory in a terminal.
 auto print_scene_legend() -> void {
-    std::println("  ([场景] 适用：动漫/照片/综合/修复… · ★ 推荐)");
+    std::println("  ([scene] tags: anime/photo/general/restore/video/game · ★ recommended)");
 }
 
 int cmd_model_list(const args::Model& a) {
@@ -123,16 +123,38 @@ int cmd_model_list(const args::Model& a) {
     return 0;
 }
 
+auto resolve_model_source(const args::Model& a, upix::ModelSource& out) -> bool {
+    if (a.source.empty()) {
+        out = upix::default_model_source();
+        return true;
+    }
+    auto parsed = upix::parse_model_source(a.source);
+    if (!parsed) {
+        LOG_ERROR("Model", "Invalid --source '{}': expected one of hf-mirror, hf, github", a.source);
+        return false;
+    }
+    out = *parsed;
+    return true;
+}
+
 int cmd_model_list_remote(const args::Model& a) {
     if (a.json) enable_machine_output();
-    const auto res = upix::fetch_remote_models_or_catalog(a.repo);
+    upix::ModelSource source = upix::default_model_source();
+    if (!resolve_model_source(a, source)) return 1;
+
+    const auto res = upix::fetch_remote_models_or_catalog(a.repo, source);
     const bool from_catalog = res.fallback_error.has_value();
+    const std::string manifest = upix::manifest_url(a.repo, source);
+    const std::string_view source_id = a.repo.empty()
+                                           ? upix::model_source_id(source)
+                                           : std::string_view("github");
 
     if (a.json) {
         std::string json = std::format(
-            R"({{"manifestUrl":"{}","source":"{}","remote":[)",
-            json_escape(upix::manifest_url(a.repo)),
-            from_catalog ? "catalog" : "release");
+            R"({{"manifestUrl":"{}","source":"{}","modelSource":"{}","remote":[)",
+            json_escape(manifest),
+            from_catalog ? "catalog" : "release",
+            source_id);
         bool first = true;
         for (const auto& m : res.models) {
             if (!first) json += ",";
@@ -160,8 +182,7 @@ int cmd_model_list_remote(const args::Model& a) {
         LOG_WARNING("Model",
                     "Sizes/URLs need the release; `model download` will fail until the network is back");
     }
-    std::println("Models available in the release ({}):",
-                 upix::manifest_url(a.repo));
+    std::println("Models available in the release ({}):", manifest);
     if (res.models.empty()) {
         std::println("  (manifest is empty)");
     }
@@ -180,9 +201,14 @@ int cmd_model_download(const args::Model& a) {
         LOG_ERROR("Model", "model download requires at least one model name (see `model list-remote`)");
         return 1;
     }
+    upix::ModelSource source = upix::default_model_source();
+    if (!resolve_model_source(a, source)) return 1;
+    const std::string_view source_id = a.repo.empty()
+                                           ? upix::model_source_id(source)
+                                           : std::string_view("github");
 
     std::string error;
-    auto remote = upix::fetch_remote_models(a.repo, error);
+    auto remote = upix::fetch_remote_models(a.repo, source, error);
     if (!remote) {
         LOG_ERROR("Model", "Cannot reach the model release: {}", error);
         LOG_ERROR("Model",
@@ -204,7 +230,8 @@ int cmd_model_download(const args::Model& a) {
         // Machine consumers key the event stream per model; build the event
         // prefix once (name is escaped exactly once).
         const std::string event_prefix =
-            a.json ? std::format(R"({{"t":"download","name":"{}","pct":)", json_escape(m->name))
+            a.json ? std::format(R"({{"t":"download","name":"{}","source":"{}","pct":)",
+                                 json_escape(m->name), source_id)
                    : std::string();
         if (!a.json) {
             std::print("Downloading {} ({}x, {}) ... ", m->name, m->scale,
@@ -226,7 +253,8 @@ int cmd_model_download(const args::Model& a) {
                         last_pct = pct;
                     }
                 }
-            });
+            },
+            source);
         if (!result.ok) {
             if (!a.json) std::println("");
             LOG_ERROR("Model", "Download failed: {}", result.message);
@@ -234,8 +262,8 @@ int cmd_model_download(const args::Model& a) {
                 // Terminal event: without it a machine consumer that keyed on
                 // the progress stream cannot tell a failure from a stall.
                 emit_json_line(std::format(
-                    R"({{"t":"download","name":"{}","error":"{}"}})",
-                    json_escape(m->name), json_escape(result.message)));
+                    R"({{"t":"download","name":"{}","source":"{}","error":"{}"}})",
+                    json_escape(m->name), source_id, json_escape(result.message)));
             }
             failures++;
             continue;

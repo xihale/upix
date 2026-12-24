@@ -216,7 +216,7 @@ async function main() {
       const t0 = performance.now();
       await rt.init();
       const initMs = +(performance.now() - t0).toFixed(2);
-      const caps = await rt.getCapabilities({ refresh: true });
+      const caps = await rt.getCapabilities({ refresh: true, probeGpu: true });
       const { models } = await rt.listModels({ refreshRemote: false });
       const installed = models.filter((m) => m.installed).map((m) => m.name);
 

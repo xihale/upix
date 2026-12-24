@@ -33,8 +33,8 @@ inline constexpr double kOutputScaleMax = 16.0;
 inline constexpr int kOutputDimMax = 16384;
 
 // Supported normalized output formats.
-inline constexpr std::array<std::string_view, 8> kSupportedOutputFormats{
-    "png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp"};
+inline constexpr std::array<std::string_view, 9> kSupportedOutputFormats{
+    "png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp", "gif"};
 
 // Behavior when an output file already exists on disk.
 enum class OverwritePolicy {
@@ -91,6 +91,7 @@ struct ProcessingConfig {
     // 输出设置
     int output_quality = kDefaultOutputQuality;
     std::string output_format;
+    BitDepth bit_depth = BitDepth::Auto;
     EncoderOptions encoder;
     std::string filename_template;
     OverwritePolicy overwrite_policy = OverwritePolicy::Overwrite;
@@ -222,6 +223,7 @@ inline auto infer_format_from_extension(const std::string& path) -> std::string 
     if (ext == "avif") return "avif";
     if (ext == "tif" || ext == "tiff") return "tiff";
     if (ext == "bmp") return "bmp";
+    if (ext == "gif") return "gif";
     return {};
 }
 
@@ -276,6 +278,16 @@ struct JsonEnumTraits<OverwritePolicy> {
     }
     static auto parse(std::string_view sv) -> std::optional<OverwritePolicy> {
         return parse_overwrite_policy(sv);
+    }
+};
+
+template <>
+struct JsonEnumTraits<BitDepth> {
+    static auto to_string(BitDepth v) -> std::string_view {
+        return bit_depth_to_string(v);
+    }
+    static auto parse(std::string_view sv) -> std::optional<BitDepth> {
+        return parse_bit_depth(sv);
     }
 };
 } // namespace detail

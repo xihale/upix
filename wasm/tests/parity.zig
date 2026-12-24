@@ -292,7 +292,7 @@ test "codecs and sr marker roundtrip parity" {
     defer alloc.free(px);
     @memset(px, 180);
 
-    try std.testing.expectEqual(@as(i32, 0), abi.upix_encode_png(px.ptr, px.len, 16, 12, 3, 90, -1, xmp.ptr, xmp.len));
+    try std.testing.expectEqual(@as(i32, 0), abi.upix_encode_png(px.ptr, px.len, 16, 12, 3, 90, -1, xmp.ptr, xmp.len, null, 0, null, 0));
     const png_bytes = try alloc.dupe(u8, abi.upix_result_ptr().?[0..abi.upix_result_len()]);
     defer alloc.free(png_bytes);
 
@@ -308,7 +308,7 @@ test "codecs and sr marker roundtrip parity" {
     try std.testing.expectEqual(@as(u32, 12), dec_png.height);
     try std.testing.expectEqual(@as(u32, 3), dec_png.channels);
 
-    try std.testing.expectEqual(@as(i32, 0), abi.upix_encode_jpeg(px.ptr, px.len, 16, 12, 3, 92, 444, xmp.ptr, xmp.len));
+    try std.testing.expectEqual(@as(i32, 0), abi.upix_encode_jpeg(px.ptr, px.len, 16, 12, 3, 92, 444, xmp.ptr, xmp.len, null, 0, null, 0));
     const jpg_bytes = try alloc.dupe(u8, abi.upix_result_ptr().?[0..abi.upix_result_len()]);
     defer alloc.free(jpg_bytes);
 

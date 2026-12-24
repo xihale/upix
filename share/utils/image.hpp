@@ -43,10 +43,27 @@ struct ImageMetadata {
     }
 };
 
+// Lightweight container metadata extraction from encoded PNG, JPEG, or WebP
+// bytes (no pixel decode). Enforces strict size caps and degrades gracefully
+// to an empty ImageMetadata on unsupported or corrupt containers. When
+// `normalize_orientation` is true, resets IFD0 Orientation to 1 in place.
+auto extract_image_metadata(std::span<const uint8_t> data,
+                            bool normalize_orientation = true) -> ImageMetadata;
+
+// Compact versioned binary serialization for carrying ImageMetadata across
+// FFI/JNI boundaries. Returns an empty vector when `metadata.empty()`.
+auto serialize_image_metadata(const ImageMetadata& metadata)
+    -> std::vector<uint8_t>;
+
+// Bounds-checked decoder for `serialize_image_metadata`. Returns nullopt on
+// malformed, truncated, or over-cap input.
+auto deserialize_image_metadata(std::span<const uint8_t> data)
+    -> std::optional<ImageMetadata>;
+
 class Image {
 public:
     Image() = default;
-    Image(int width, int height, int channels);
+    Image(int width, int height, int channels, int bit_depth = 8);
 
     // Move operations
     Image(Image&& other) noexcept;
@@ -122,22 +139,46 @@ public:
                         const ImageMetadata& metadata = {}) const
         -> expected<std::vector<uint8_t>, ImageError>;
 
-    // Get pixel data
+    // Get pixel data (8-bit buffer when bit_depth() == 8; 16-bit buffer when bit_depth() == 16)
     uint8_t* data() { return data_.data(); }
     const uint8_t* data() const { return data_.data(); }
+    uint16_t* data16() noexcept { return data16_.data(); }
+    const uint16_t* data16() const noexcept { return data16_.data(); }
 
-    // Dimensions
+    // Dimensions & sample format
     int width() const { return width_; }
     int height() const { return height_; }
     int channels() const { return channels_; }
-    // Pixel bytes (w*h*c) — NOT data_.size(), which carries +16 upload slack.
-    size_t size() const {
+    int bit_depth() const noexcept { return bit_depth_; }
+    bool is_16bit() const noexcept { return bit_depth_ == 16; }
+    size_t bytes_per_sample() const noexcept { return bit_depth_ == 16 ? 2u : 1u; }
+    size_t sample_count() const noexcept {
         return static_cast<size_t>(width_) * static_cast<size_t>(height_) *
                static_cast<size_t>(channels_);
     }
+    // Pixel bytes (w*h*c*bytes_per_sample) — NOT data_.size(), which carries +16 upload slack.
+    size_t size() const {
+        return sample_count() * bytes_per_sample();
+    }
 
     // Check if valid
-    bool valid() const { return !data_.empty() && width_ > 0 && height_ > 0; }
+    bool valid() const {
+        return width_ > 0 && height_ > 0 &&
+               (bit_depth_ == 16 ? !data16_.empty() : !data_.empty());
+    }
+
+    // Rounded sample-depth conversions:
+    //   u16 -> u8: (sample * 255 + 32767) / 65535
+    //   u8  -> u16: sample * 257 (exact [0..255] -> [0..65535] mapping)
+    static constexpr auto downconvert_u16_to_u8(uint16_t v) noexcept -> uint8_t {
+        return static_cast<uint8_t>((static_cast<uint32_t>(v) * 255u + 32767u) / 65535u);
+    }
+    static constexpr auto upconvert_u8_to_u16(uint8_t v) noexcept -> uint16_t {
+        return static_cast<uint16_t>(static_cast<uint16_t>(v) * 257u);
+    }
+
+    auto to_8bit() const -> Image;
+    auto to_16bit() const -> Image;
 
     // Extracted or attached raw container metadata (EXIF, ICC, PNG pHYs/text).
     const ImageMetadata& metadata() const noexcept { return metadata_; }
@@ -146,9 +187,11 @@ public:
 
 private:
     std::vector<uint8_t> data_;
+    std::vector<uint16_t> data16_;
     int width_ = 0;
     int height_ = 0;
     int channels_ = 3;  // Default RGB
+    int bit_depth_ = 8; // 8 or 16 bits per channel
     ImageMetadata metadata_;
 };
 
@@ -176,8 +219,11 @@ auto parse_resize_filter(std::string_view name) -> ResizeFilter;
 // supporting 1 to 4 channels and arbitrary target dimensions. Uses anti-aliased
 // kernel support scaling when downscaling and premultiplied alpha for 2- and
 // 4-channel images to prevent fringe halos along transparent edges.
+// `max_threads == 0` auto-selects up to min(hardware_concurrency, 8) workers
+// when the destination exceeds 256K pixels and 16 rows.
 auto resize_image(const Image& source, int dst_width, int dst_height,
-                  ResizeFilter filter = ResizeFilter::Lanczos3)
+                  ResizeFilter filter = ResizeFilter::Lanczos3,
+                  size_t max_threads = 0)
     -> expected<Image, ImageError>;
 
 // Channel-planar conversion: gray(±alpha) ↔ RGB(±alpha), alpha composited

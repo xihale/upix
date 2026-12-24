@@ -195,25 +195,138 @@ void blend_tile_rows_impl(
     }
 }
 
-// Driver for the host-side tiled pipeline. ExtractFn extracts one tile as
-// floats:
-//   std::vector<float>(int image_width, int model_channels, const TileRegion&).
-// FinalizeFn consumes the accumulated float output after blending:
-//   void(std::vector<float>& output_buffer, const std::vector<float>& weight_buffer).
+// In-place tile extraction helpers used by both the public extract_tile* APIs
+// and the run-scoped TileBufferPool inside run_tiled_cpu_pipeline.
+void extract_tile_into(const float* image_data, int image_width,
+                       int src_channels, int dst_channels,
+                       const TileRegion& region, std::vector<float>& dst) {
+    const auto img_w = static_cast<size_t>(image_width);
+    const auto src_ch = static_cast<size_t>(src_channels);
+    const auto dst_ch = static_cast<size_t>(dst_channels);
+    dst.resize(static_cast<size_t>(region.width) * region.height * dst_ch);
+
+    for (uint32_t y = 0; y < region.height; ++y) {
+        const size_t src_idx = (static_cast<size_t>(region.y + y) * img_w + region.x) * src_ch;
+        const size_t dst_idx = static_cast<size_t>(y) * region.width * dst_ch;
+        if (src_channels == dst_channels) {
+            std::memcpy(
+                dst.data() + dst_idx,
+                image_data + src_idx,
+                static_cast<size_t>(region.width) * dst_ch * sizeof(float)
+            );
+        } else {
+            // De-interleave: keep the leading dst_channels of every source
+            // pixel (how an RGBA source feeds an RGB model).
+            for (uint32_t x = 0; x < region.width; ++x) {
+                std::memcpy(
+                    dst.data() + dst_idx + static_cast<size_t>(x) * dst_ch,
+                    image_data + src_idx + static_cast<size_t>(x) * src_ch,
+                    dst_ch * sizeof(float)
+                );
+            }
+        }
+    }
+}
+
+void extract_tile_u8_into(const uint8_t* image_data, int image_width,
+                          int src_channels, int dst_channels,
+                          const TileRegion& region, std::vector<float>& dst) {
+    const auto img_w = static_cast<size_t>(image_width);
+    const auto src_ch = static_cast<size_t>(src_channels);
+    const auto dst_ch = static_cast<size_t>(dst_channels);
+    const size_t tile_values = static_cast<size_t>(region.width) * region.height * dst_ch;
+    dst.resize(tile_values);
+    constexpr float kInv255 = 1.0f / 255.0f;
+
+    for (uint32_t y = 0; y < region.height; ++y) {
+        const size_t src_idx = (static_cast<size_t>(region.y + y) * img_w + region.x) * src_ch;
+        const size_t dst_idx = static_cast<size_t>(y) * region.width * dst_ch;
+        if (src_channels == dst_channels) {
+            for (size_t c = 0, cw = static_cast<size_t>(region.width) * dst_ch; c < cw; ++c) {
+                dst[dst_idx + c] = static_cast<float>(image_data[src_idx + c]) * kInv255;
+            }
+        } else {
+            // De-interleave: convert only the leading dst_channels of each
+            // source pixel (how an RGBA source feeds an RGB model).
+            for (uint32_t x = 0; x < region.width; ++x) {
+                const uint8_t* src_px = image_data + src_idx + static_cast<size_t>(x) * src_ch;
+                float* dst_px = dst.data() + dst_idx + static_cast<size_t>(x) * dst_ch;
+                for (size_t c = 0; c < dst_ch; ++c) {
+                    dst_px[c] = static_cast<float>(src_px[c]) * kInv255;
+                }
+            }
+        }
+    }
+}
+
+// Run-scoped recycle pool for tile float vectors. Lives inside the OOM-restart
+// loop of run_tiled_cpu_pipeline so tile-size restarts drop stale larger
+// buffers before allocating smaller ones.
+struct TileBufferPool {
+    std::mutex mutex;
+    std::vector<std::vector<float>> free_inputs;
+    std::vector<std::vector<float>> free_outputs;
+
+    auto acquire_input(size_t count) -> std::vector<float> {
+        std::vector<float> buf;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!free_inputs.empty()) {
+                buf = std::move(free_inputs.back());
+                free_inputs.pop_back();
+            }
+        }
+        buf.resize(count);
+        return buf;
+    }
+
+    auto acquire_output(size_t count) -> std::vector<float> {
+        std::vector<float> buf;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!free_outputs.empty()) {
+                buf = std::move(free_outputs.back());
+                free_outputs.pop_back();
+            }
+        }
+        buf.resize(count);
+        return buf;
+    }
+
+    void release_inputs(std::vector<std::vector<float>>& bufs) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto& b : bufs) {
+            free_inputs.push_back(std::move(b));
+        }
+        bufs.clear();
+    }
+
+    void release_outputs(std::vector<std::vector<float>>& bufs) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto& b : bufs) {
+            free_outputs.push_back(std::move(b));
+        }
+        bufs.clear();
+    }
+};
+
+// Driver for the host-side tiled pipeline. ExtractFn extracts one tile into a
+// recycled float buffer:
+//   void(int image_width, int model_channels, const TileRegion&, std::vector<float>&).
+// FinalizeFn consumes one completed output row band after blending:
+//   void(const float* band_output, const float* band_weight, int row0, int rows).
 // Only extraction/blending/finalizing are host work — the engine call inside
 // runs on the engine's own device (GPU for a Vulkan engine).
-// UseLoadThread selects the scheduling shape, which differs between the two
-// entry points and is preserved exactly:
-//   true  — three stages: dedicated load thread feeding a bounded ready queue
-//           (capacity 2), main-thread engine processing, blend thread
-//           (float path).
-//   false — two stages: one-ahead batch prefetch via std::jthread on the main
-//           thread, blend thread (u8 path).
+// ReadyQueueCapacity bounds the Load → Proc handoff queue:
+//   2 — float path (deeper prefetch keeps the engine fed).
+//   1 — u8 path (keeps peak tile-buffer working set low).
+// Both paths run two persistent std::jthread stages (load_stage + blend_stage)
+// and recycle tile input/output buffers through a run-scoped TileBufferPool.
 // `model_channels` is the channel count the engine and the blend work in — the
 // model's own count, which is 3 when an RGBA image was split for an RGB model.
 // The output accumulator and the engine call both follow it; the FinalizeFn
 // maps it back onto the caller's real pixel stride.
-template <bool UseLoadThread, typename ExtractFn, typename FinalizeFn>
+template <size_t ReadyQueueCapacity, typename ExtractFn, typename FinalizeFn>
 auto run_tiled_cpu_pipeline(
     TileProcessor& processor,
     Engine& engine,
@@ -286,16 +399,41 @@ auto run_tiled_cpu_pipeline(
         }
         int next_band_to_flush = 0;
 
-        // Host RAM preflight: band working set + the final output buffer the
-        // finalize step writes into — refuse with a clean error instead of
-        // std::bad_alloc mid-run.
+        int init_batch_size = std::max(1, active_config.batch_size);
+        if (allow_vulkan_batch_bump && init_batch_size == 1 &&
+            engine.current_device() == DeviceType::GPU_VULKAN) {
+            // A small implicit batch helps keep GPU busy when callers keep the default batch_size.
+            init_batch_size = 2;
+        }
+        // Proc → blend handoff queue bound (shared with the RAM preflight below).
+        constexpr size_t kMaxQueuedBatches = 2;
+        static_assert(ReadyQueueCapacity >= 1, "ready queue capacity must be at least 1");
+
+        // Host RAM preflight: band working set + bounded pooled tile working set
+        // + the final output buffer the finalize step writes into — refuse with
+        // a clean error instead of std::bad_alloc mid-run.
         {
             const auto [total_mb, avail_mb] = engine.get_memory_info();
             if (avail_mb > 0) {
+                const size_t max_tile_in_floats =
+                    static_cast<size_t>(std::min(active_config.tile_size, input_width)) *
+                    static_cast<size_t>(std::min(active_config.tile_size, input_height)) *
+                    static_cast<size_t>(model_channels);
+                const size_t max_tile_out_floats =
+                    max_tile_in_floats * static_cast<size_t>(scale_factor) *
+                    static_cast<size_t>(scale_factor);
+                const size_t live_input_batches = ReadyQueueCapacity + 2;
+                const size_t live_output_batches = ReadyQueueCapacity + kMaxQueuedBatches + 3;
+                const size_t tile_pool_bytes =
+                    static_cast<size_t>(init_batch_size) *
+                    (live_input_batches * max_tile_in_floats +
+                     live_output_batches * max_tile_out_floats) *
+                    sizeof(float);
                 const size_t host_need =
                     band_ring_slots * static_cast<size_t>(band_rows) *
                         static_cast<size_t>(output_width) *
                         (static_cast<size_t>(model_channels) + 1) * sizeof(float) +
+                    tile_pool_bytes +
                     static_cast<size_t>(output_width) * static_cast<size_t>(output_height) *
                         static_cast<size_t>(model_channels) *
                         static_cast<size_t>(output_bytes_per_value);
@@ -314,15 +452,14 @@ auto run_tiled_cpu_pipeline(
             static_cast<int>(active_regions.size()) * (tta_mode ? tta::kNumTransforms : 1);
         progress.completed_tiles = 0;
 
-        int init_batch_size = std::max(1, active_config.batch_size);
-        if (allow_vulkan_batch_bump && init_batch_size == 1 &&
-            engine.current_device() == DeviceType::GPU_VULKAN) {
-            // A small implicit batch helps keep GPU busy when callers keep the default batch_size.
-            init_batch_size = 2;
-        }
-        // Atomic because the loader / one-ahead prefetch thread reads it while
+        // Atomic because the persistent load_stage thread reads it while
         // the proc thread may downgrade batching to 1 on OOM.
         std::atomic<int> effective_batch_size{init_batch_size};
+
+        // Run-scoped buffer recycle pool declared before blend_stage and
+        // load_stage so both threads join before the pool is destroyed (and
+        // OOM tile-size restarts drop stale larger buffers before restarting).
+        TileBufferPool buffer_pool;
 
         auto build_batch = [&](size_t start_idx) -> std::optional<BatchWork> {
             if (start_idx >= active_regions.size() || cancel_flag) {
@@ -351,15 +488,21 @@ auto run_tiled_cpu_pipeline(
             batch.batch_outputs.reserve(batch_count);
 
             for (size_t j = batch.begin; j < batch.end; ++j) {
-                batch.input_buffers.push_back(
-                    extract_tile_fn(input_width, model_channels, active_regions[j]));
+                const size_t in_count =
+                    static_cast<size_t>(active_regions[j].width) *
+                    static_cast<size_t>(active_regions[j].height) *
+                    static_cast<size_t>(model_channels);
+                std::vector<float> in_buf = buffer_pool.acquire_input(in_count);
+                extract_tile_fn(input_width, model_channels, active_regions[j], in_buf);
+                batch.input_buffers.push_back(std::move(in_buf));
                 batch.batch_inputs.push_back(batch.input_buffers.back().data());
 
-                int tile_out_w = static_cast<int>(active_regions[j].width) * scale_factor;
-                int tile_out_h = static_cast<int>(active_regions[j].height) * scale_factor;
-                batch.output_buffers.emplace_back(
+                const int tile_out_w = static_cast<int>(active_regions[j].width) * scale_factor;
+                const int tile_out_h = static_cast<int>(active_regions[j].height) * scale_factor;
+                const size_t out_count =
                     static_cast<size_t>(tile_out_w) * static_cast<size_t>(tile_out_h) *
-                    static_cast<size_t>(model_channels));
+                    static_cast<size_t>(model_channels);
+                batch.output_buffers.push_back(buffer_pool.acquire_output(out_count));
                 batch.batch_outputs.push_back(batch.output_buffers.back().data());
             }
 
@@ -370,7 +513,6 @@ auto run_tiled_cpu_pipeline(
         // condition_variable_any so a stage stop wakes the wait regardless of the
         // queue predicate. Producer side is bounded (kMaxQueuedBatches) so slow
         // blending cannot make completed float batches pile up unboundedly.
-        constexpr size_t kMaxQueuedBatches = 2;
         std::deque<CompletedBatch> completed_queue;
         std::mutex completed_mutex;
         std::condition_variable_any completed_cv;
@@ -477,6 +619,7 @@ auto run_tiled_cpu_pipeline(
                             slot.band = -1;
                         }
                     }
+                    buffer_pool.release_outputs(completed_batch.output_buffers);
                 }
             } catch (const std::exception& e) {
                 {
@@ -571,6 +714,68 @@ auto run_tiled_cpu_pipeline(
         std::vector<std::vector<float>> tta_out_buffers;
         std::vector<const float*> tta_in_ptrs;
         std::vector<float*> tta_out_ptrs;
+        // Bounded multi-orientation TTA sub-batch limit: starts at one same-shape
+        // 4-orientation group per spatial tile in the batch, and halves on OOM.
+        size_t tta_max_subbatch = static_cast<size_t>(std::max(1, init_batch_size)) * 4u;
+
+        auto run_tta_batch_with_oom_fallback = [&](const std::vector<const float*>& inputs,
+                                                   const std::vector<float*>& outputs,
+                                                   int tile_w, int tile_h) -> bool {
+            auto run_slice = [&](auto&& self, size_t offset, size_t count) -> bool {
+                if (cancel_flag) {
+                    return false;
+                }
+                const size_t limit = std::max<size_t>(1, tta_max_subbatch);
+                if (count > limit) {
+                    for (size_t pos = 0; pos < count; ) {
+                        const size_t cur_limit = std::max<size_t>(1, tta_max_subbatch);
+                        const size_t step = std::min(cur_limit, count - pos);
+                        if (!self(self, offset + pos, step)) {
+                            return false;
+                        }
+                        pos += step;
+                    }
+                    return true;
+                }
+
+                expected<void, EngineError> result;
+                if (offset == 0 && count == inputs.size()) {
+                    result = engine.process_batch(
+                        inputs, outputs, tile_w, tile_h, model_channels, cancel_flag);
+                } else {
+                    std::vector<const float*> sub_in(
+                        inputs.begin() + static_cast<std::ptrdiff_t>(offset),
+                        inputs.begin() + static_cast<std::ptrdiff_t>(offset + count));
+                    std::vector<float*> sub_out(
+                        outputs.begin() + static_cast<std::ptrdiff_t>(offset),
+                        outputs.begin() + static_cast<std::ptrdiff_t>(offset + count));
+                    result = engine.process_batch(
+                        sub_in, sub_out, tile_w, tile_h, model_channels, cancel_flag);
+                }
+
+                if (!result.has_value()) {
+                    const EngineError& err = result.error();
+                    if (is_oom_error(err) && !err.submit_stalled) {
+                        effective_batch_size.store(1, std::memory_order_relaxed);
+                        if (count > 1) {
+                            const size_t half = std::max<size_t>(1, count / 2);
+                            tta_max_subbatch = std::min(tta_max_subbatch, half);
+                            LOG_WARNING("TileProcessor",
+                                "TTA tile batch of {} out of memory, retrying with sub-batch size {}",
+                                count, half);
+                            return self(self, offset, half) &&
+                                   self(self, offset + half, count - half);
+                        }
+                        record_engine_failure(err, /*is_single_tile_oom=*/true);
+                        return false;
+                    }
+                    record_engine_failure(err, /*is_single_tile_oom=*/false);
+                    return false;
+                }
+                return true;
+            };
+            return run_slice(run_slice, 0, inputs.size());
+        };
 
         // Shared batch processing + bounded handoff to blend_stage for both
         // scheduling modes (UseLoadThread and !UseLoadThread). Returns false
@@ -594,68 +799,119 @@ auto run_tiled_cpu_pipeline(
                     static_cast<size_t>(out_w) * static_cast<size_t>(out_h) *
                     static_cast<size_t>(model_channels);
 
-                if (tta_in_buffers.size() < batch_count) {
-                    tta_in_buffers.resize(batch_count);
-                    tta_out_buffers.resize(batch_count);
-                }
-                tta_in_ptrs.resize(batch_count);
-                tta_out_ptrs.resize(batch_count);
-                for (size_t i = 0; i < batch_count; ++i) {
-                    if (tta_in_buffers[i].size() < in_floats) {
-                        tta_in_buffers[i].resize(in_floats);
-                    }
-                    if (tta_out_buffers[i].size() < out_floats) {
-                        tta_out_buffers[i].resize(out_floats);
-                    }
-                }
+                // Group the 8 dihedral transforms into 2 same-shape batches:
+                //   Group 0: {0, 2, 4, 6} -> shape (tile_w, tile_h)
+                //   Group 1: {1, 3, 5, 7} -> shape (tile_h, tile_w)
+                // Orientation-major ordering guarantees t=0 writes directly into
+                // batch.output_buffers before t=2,4,6 accumulate, and t=7 runs
+                // last so the final 1/8 scaling is fused into its accumulation.
+                constexpr std::array<std::array<int, 4>, 2> kOrientationGroups{{
+                    {{0, 2, 4, 6}},
+                    {{1, 3, 5, 7}},
+                }};
+                constexpr float kInvTransforms =
+                    1.0f / static_cast<float>(tta::kNumTransforms);
+                const auto& last_region = active_regions[batch.end - 1];
 
-                for (int t = 0; t < tta::kNumTransforms; ++t) {
+                struct TtaItem {
+                    int t;
+                    size_t tile;
+                };
+                std::vector<TtaItem> group_items;
+                group_items.reserve(4 * batch_count);
+
+                for (const auto& group : kOrientationGroups) {
                     if (cancel_flag) {
                         return false;
                     }
-                    if (t == 0) {
-                        if (!run_engine_batch_with_oom_fallback(
-                                batch.batch_inputs, batch.batch_outputs, tile_w, tile_h)) {
+                    const auto [tw, th] = tta::transformed_dims(group[0], tile_w, tile_h);
+                    group_items.clear();
+                    for (int t : group) {
+                        for (size_t i = 0; i < batch_count; ++i) {
+                            group_items.push_back(TtaItem{t, i});
+                        }
+                    }
+
+                    for (size_t chunk_start = 0; chunk_start < group_items.size(); ) {
+                        if (cancel_flag) {
                             return false;
                         }
-                    } else {
-                        const auto [tw, th] = tta::transformed_dims(t, tile_w, tile_h);
-                        for (size_t i = 0; i < batch_count; ++i) {
-                            tta::apply_transform_hwc(
-                                batch.input_buffers[i].data(),
-                                tta_in_buffers[i].data(),
-                                tile_w, tile_h, model_channels, t);
-                            tta_in_ptrs[i] = tta_in_buffers[i].data();
-                            tta_out_ptrs[i] = tta_out_buffers[i].data();
+                        const size_t chunk_limit = std::max<size_t>(1, tta_max_subbatch);
+                        const size_t chunk_len =
+                            std::min(chunk_limit, group_items.size() - chunk_start);
+
+                        size_t scratch_needed = 0;
+                        for (size_t k = 0; k < chunk_len; ++k) {
+                            if (group_items[chunk_start + k].t != 0) {
+                                ++scratch_needed;
+                            }
                         }
-                        if (!run_engine_batch_with_oom_fallback(
+                        if (tta_in_buffers.size() < scratch_needed) {
+                            tta_in_buffers.resize(scratch_needed);
+                            tta_out_buffers.resize(scratch_needed);
+                        }
+                        for (size_t s = 0; s < scratch_needed; ++s) {
+                            if (tta_in_buffers[s].size() < in_floats) {
+                                tta_in_buffers[s].resize(in_floats);
+                            }
+                            if (tta_out_buffers[s].size() < out_floats) {
+                                tta_out_buffers[s].resize(out_floats);
+                            }
+                        }
+
+                        tta_in_ptrs.resize(chunk_len);
+                        tta_out_ptrs.resize(chunk_len);
+                        size_t slot = 0;
+                        for (size_t k = 0; k < chunk_len; ++k) {
+                            const TtaItem item = group_items[chunk_start + k];
+                            if (item.t == 0) {
+                                tta_in_ptrs[k] = batch.input_buffers[item.tile].data();
+                                tta_out_ptrs[k] = batch.output_buffers[item.tile].data();
+                            } else {
+                                tta::apply_transform_hwc(
+                                    batch.input_buffers[item.tile].data(),
+                                    tta_in_buffers[slot].data(),
+                                    tile_w, tile_h, model_channels, item.t);
+                                tta_in_ptrs[k] = tta_in_buffers[slot].data();
+                                tta_out_ptrs[k] = tta_out_buffers[slot].data();
+                                ++slot;
+                            }
+                        }
+
+                        if (!run_tta_batch_with_oom_fallback(
                                 tta_in_ptrs, tta_out_ptrs, tw, th)) {
                             return false;
                         }
-                        for (size_t i = 0; i < batch_count; ++i) {
-                            tta::accumulate_inverse_transform_hwc(
-                                tta_out_buffers[i].data(),
-                                batch.output_buffers[i].data(),
-                                out_w, out_h, model_channels, t);
+
+                        for (size_t k = 0; k < chunk_len; ++k) {
+                            const TtaItem item = group_items[chunk_start + k];
+                            if (item.t != 0) {
+                                const float final_scale =
+                                    (item.t == 7) ? kInvTransforms : 1.0f;
+                                tta::accumulate_inverse_transform_hwc(
+                                    tta_out_ptrs[k],
+                                    batch.output_buffers[item.tile].data(),
+                                    out_w, out_h, model_channels, item.t, final_scale);
+                            }
+                            if (item.tile + 1 == batch_count) {
+                                progress.completed_tiles += static_cast<int>(batch_count);
+                                progress.current_tile_x = last_region.x;
+                                progress.current_tile_y = last_region.y;
+                                if (progress_callback) {
+                                    progress_callback(progress);
+                                }
+                            }
                         }
-                    }
 
-                    progress.completed_tiles += static_cast<int>(batch_count);
-                    const auto& last_region = active_regions[batch.end - 1];
-                    progress.current_tile_x = last_region.x;
-                    progress.current_tile_y = last_region.y;
-                    if (progress_callback) {
-                        progress_callback(progress);
-                    }
-                }
-
-                constexpr float kInvTransforms = 1.0f / static_cast<float>(tta::kNumTransforms);
-                for (size_t i = 0; i < batch_count; ++i) {
-                    for (float& v : batch.output_buffers[i]) {
-                        v *= kInvTransforms;
+                        chunk_start += chunk_len;
                     }
                 }
             }
+
+            // Input tile buffers are no longer read after inference finishes:
+            // recycle them immediately for load_stage's next batch.
+            batch.batch_inputs.clear();
+            buffer_pool.release_inputs(batch.input_buffers);
 
             CompletedBatch completed_batch;
             completed_batch.begin = batch.begin;
@@ -685,141 +941,96 @@ auto run_tiled_cpu_pipeline(
             return true;
         };
 
-        if constexpr (UseLoadThread) {
-            // --- Three-stage pipeline: Load | Proc | Save ---
-            // Load thread extracts tiles, Proc (main thread) processes via engine,
-            // blend thread blends. Bounded queues connect stages to keep all
-            // hardware busy.
+        // --- Three-stage pipeline: Load | Proc | Save ---
+        // Load thread extracts tiles into recycled buffers, Proc (main thread)
+        // processes via engine, blend thread blends and recycles output buffers.
+        // Bounded queues connect stages to keep hardware busy with a bounded
+        // memory footprint (ReadyQueueCapacity = 1 for u8, 2 for float).
+        constexpr size_t kReadyQueueCapacity = ReadyQueueCapacity;
+        std::deque<std::optional<BatchWork>> ready_queue;
+        std::mutex ready_mutex;
+        std::condition_variable_any ready_cv;
+        bool load_done = false;
 
-            // Bounded queue for Load → Proc pipeline (capacity 2: one processing, one ready)
-            constexpr size_t kReadyQueueCapacity = 2;
-            std::deque<std::optional<BatchWork>> ready_queue;
-            std::mutex ready_mutex;
-            std::condition_variable_any ready_cv;
-            bool load_done = false;
-
-            // --- Stage 1: Load thread (tile extraction) ---
-            // Stop-token-aware wait: an exception on the main thread no longer
-            // strands this thread during unwind (~jthread() requests stop and
-            // joins, and condition_variable_any wakes the bounded-queue wait).
-            std::jthread load_stage([&](std::stop_token stop_tok) {
-                size_t next_idx = 0;
-                try {
-                    while (!cancel_flag && !stop_tok.stop_requested()) {
-                        auto batch = build_batch(next_idx);
-                        if (!batch.has_value()) {
-                            break;
-                        }
-                        next_idx = batch->end;
-
-                        {
-                            std::unique_lock<std::mutex> lock(ready_mutex);
-                            ready_cv.wait(lock, stop_tok, [&]() {
-                                return ready_queue.size() < kReadyQueueCapacity || cancel_flag;
-                            });
-                            if (cancel_flag || stop_tok.stop_requested()) break;
-                            ready_queue.emplace_back(std::move(batch));
-                        }
-                        ready_cv.notify_one();
-                    }
-                } catch (const std::exception& e) {
-                    std::lock_guard<std::mutex> lock(ready_mutex);
-                    load_error = e.what();
-                } catch (...) {
-                    std::lock_guard<std::mutex> lock(ready_mutex);
-                    load_error = "unknown exception in tile-load thread";
-                }
-                {
-                    std::lock_guard<std::mutex> lock(ready_mutex);
-                    load_done = true;
-                }
-                ready_cv.notify_one();
-            });
-
-            // --- Stage 2: Proc (main thread) - process batches through engine ---
-            while (!cancel_flag) {
-                std::optional<BatchWork> current_batch;
-                {
-                    std::unique_lock<std::mutex> lock(ready_mutex);
-                    ready_cv.wait(lock, [&]() {
-                        return !ready_queue.empty() || load_done || cancel_flag;
-                    });
-                    if (cancel_flag || (ready_queue.empty() && load_done)) {
+        // --- Stage 1: Load thread (tile extraction) ---
+        // Stop-token-aware wait: an exception on the main thread no longer
+        // strands this thread during unwind (~jthread() requests stop and
+        // joins, and condition_variable_any wakes the bounded-queue wait).
+        std::jthread load_stage([&](std::stop_token stop_tok) {
+            size_t next_idx = 0;
+            try {
+                while (!cancel_flag && !stop_tok.stop_requested()) {
+                    auto batch = build_batch(next_idx);
+                    if (!batch.has_value()) {
                         break;
                     }
-                    if (!ready_queue.empty()) {
-                        current_batch = std::move(ready_queue.front());
-                        ready_queue.pop_front();
+                    next_idx = batch->end;
+
+                    {
+                        std::unique_lock<std::mutex> lock(ready_mutex);
+                        ready_cv.wait(lock, stop_tok, [&]() {
+                            return ready_queue.size() < kReadyQueueCapacity || cancel_flag;
+                        });
+                        if (cancel_flag || stop_tok.stop_requested()) break;
+                        ready_queue.emplace_back(std::move(batch));
                     }
+                    ready_cv.notify_one();
                 }
-                ready_cv.notify_one();  // Signal load thread to fill the queue
-
-                if (!current_batch.has_value()) {
-                    break;
-                }
-
-                if (!process_batch_step(*current_batch)) {
-                    break;
-                }
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lock(ready_mutex);
+                load_error = e.what();
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(ready_mutex);
+                load_error = "unknown exception in tile-load thread";
             }
-
-            // Shutdown pipeline: wake load_stage first if it is sleeping on a
-            // full ready_queue (e.g. cancelled mid-run before draining).
-            {
-                std::lock_guard<std::mutex> lock(completed_mutex);
-                process_done = true;
-            }
-            completed_cv.notify_all();
-            load_stage.request_stop();
-            load_stage.join();
             {
                 std::lock_guard<std::mutex> lock(ready_mutex);
-                if (!load_error.empty() && process_error.empty()) {
-                    process_error = "Tile loading failed: " + load_error;
-                }
+                load_done = true;
             }
-        } else {
-            // --- Two-stage pipeline: one-ahead batch prefetch | blend ---
-            struct BatchPrefetch {
-                std::optional<BatchWork> result;
-                std::exception_ptr exc;
-                std::jthread thread;
-            };
+            ready_cv.notify_one();
+        });
 
-            auto current_batch = build_batch(0);
-            while (current_batch.has_value() && !cancel_flag) {
-                BatchPrefetch next_batch;
-                if (current_batch->end < active_regions.size()) {
-                    size_t next_start = current_batch->end;
-                    next_batch.thread = std::jthread([&, next_start]() {
-                        try {
-                            next_batch.result = build_batch(next_start);
-                        } catch (...) {
-                            next_batch.exc = std::current_exception();
-                        }
-                    });
-                }
-
-                if (!process_batch_step(*current_batch)) {
+        // --- Stage 2: Proc (main thread) - process batches through engine ---
+        while (!cancel_flag) {
+            std::optional<BatchWork> current_batch;
+            {
+                std::unique_lock<std::mutex> lock(ready_mutex);
+                ready_cv.wait(lock, [&]() {
+                    return !ready_queue.empty() || load_done || cancel_flag;
+                });
+                if (cancel_flag || (ready_queue.empty() && load_done)) {
                     break;
                 }
-
-                if (next_batch.thread.joinable()) {
-                    next_batch.thread.join();
-                    if (next_batch.exc) {
-                        std::rethrow_exception(next_batch.exc);
-                    }
-                    current_batch = std::move(next_batch.result);
-                } else {
-                    current_batch = std::nullopt;
+                if (!ready_queue.empty()) {
+                    current_batch = std::move(ready_queue.front());
+                    ready_queue.pop_front();
                 }
             }
+            ready_cv.notify_one();  // Signal load thread to fill the queue
 
-            {
-                std::lock_guard<std::mutex> lock(completed_mutex);
-                process_done = true;
+            if (!current_batch.has_value()) {
+                break;
             }
-            completed_cv.notify_all();
+
+            if (!process_batch_step(*current_batch)) {
+                break;
+            }
+        }
+
+        // Shutdown pipeline: wake load_stage first if it is sleeping on a
+        // full ready_queue (e.g. cancelled mid-run before draining).
+        {
+            std::lock_guard<std::mutex> lock(completed_mutex);
+            process_done = true;
+        }
+        completed_cv.notify_all();
+        load_stage.request_stop();
+        load_stage.join();
+        {
+            std::lock_guard<std::mutex> lock(ready_mutex);
+            if (!load_error.empty() && process_error.empty()) {
+                process_error = "Tile loading failed: " + load_error;
+            }
         }
 
         blend_stage.join();
@@ -1075,6 +1286,158 @@ private:
     std::vector<HTap> h_taps_;
 };
 
+// Separable Catmull-Rom bicubic scaler operating directly on float32 [0, 1]
+// samples so 16-bit alpha channels bypass neural inference without 8-bit
+// quantization.
+class BicubicRowsF32 {
+public:
+    BicubicRowsF32(const float* src, uint32_t src_w, uint32_t src_h,
+                   uint32_t dst_w, uint32_t dst_h,
+                   uint32_t src_stride = 1, uint32_t src_offset = 0)
+        : src_(src), src_w_(src_w), src_h_(src_h), dst_w_(dst_w), dst_h_(dst_h),
+          src_stride_(std::max(1u, src_stride)), src_offset_(src_offset) {
+        if (src_ == nullptr || src_w_ == 0 || src_h_ == 0 || dst_w_ == 0 || dst_h_ == 0) {
+            return;
+        }
+        const float scale_x = static_cast<float>(src_w_) / static_cast<float>(dst_w_);
+        const int max_sx = static_cast<int>(src_w_) - 1;
+        h_taps_.resize(dst_w_);
+        for (uint32_t dx = 0; dx < dst_w_; ++dx) {
+            const float sx = (static_cast<float>(dx) + 0.5f) * scale_x - 0.5f;
+            const int sx0 = static_cast<int>(std::floor(sx));
+            const float w0 = bicubic_kernel(sx - static_cast<float>(sx0 - 1));
+            const float w1 = bicubic_kernel(sx - static_cast<float>(sx0));
+            const float w2 = bicubic_kernel(sx - static_cast<float>(sx0 + 1));
+            const float w3 = bicubic_kernel(sx - static_cast<float>(sx0 + 2));
+            const float wsum = w0 + w1 + w2 + w3;
+            const float inv = std::abs(wsum) > 1e-6f ? (1.0f / wsum) : 0.0f;
+            h_taps_[dx] = HTap{
+                static_cast<size_t>(std::clamp(sx0 - 1, 0, max_sx)),
+                static_cast<size_t>(std::clamp(sx0,     0, max_sx)),
+                static_cast<size_t>(std::clamp(sx0 + 1, 0, max_sx)),
+                static_cast<size_t>(std::clamp(sx0 + 2, 0, max_sx)),
+                w0 * inv, w1 * inv, w2 * inv, w3 * inv,
+            };
+        }
+        scale_y_ = static_cast<float>(src_h_) / static_cast<float>(dst_h_);
+        max_sy_ = static_cast<int>(src_h_) - 1;
+        valid_ = true;
+    }
+
+    void scale_rows(float* dst, size_t dst_row_pitch, size_t dst_pixel_stride,
+                    uint32_t dst_y0, uint32_t rows) const {
+        if (!valid_ || dst == nullptr || rows == 0 || dst_y0 >= dst_h_) {
+            return;
+        }
+        rows = std::min(rows, dst_h_ - dst_y0);
+        const size_t dst_w_sz = static_cast<size_t>(dst_w_);
+        const size_t src_w_sz = static_cast<size_t>(src_w_);
+
+        auto process_rows = [&](uint32_t local_begin, uint32_t row_count) {
+            std::array<int, 4> cached_cy{-1, -1, -1, -1};
+            std::vector<float> row_cache(dst_w_sz * 4, 0.0f);
+
+            for (uint32_t local_y = 0; local_y < row_count; ++local_y) {
+                const uint32_t dy = dst_y0 + local_begin + local_y;
+                float* drow = dst + static_cast<size_t>(local_begin + local_y) *
+                                        dst_row_pitch;
+
+                const float sy = (static_cast<float>(dy) + 0.5f) * scale_y_ - 0.5f;
+                const int sy0 = static_cast<int>(std::floor(sy));
+                const std::array<int, 4> cys{
+                    std::clamp(sy0 - 1, 0, max_sy_),
+                    std::clamp(sy0,     0, max_sy_),
+                    std::clamp(sy0 + 1, 0, max_sy_),
+                    std::clamp(sy0 + 2, 0, max_sy_),
+                };
+
+                float wy0 = bicubic_kernel(sy - static_cast<float>(sy0 - 1));
+                float wy1 = bicubic_kernel(sy - static_cast<float>(sy0));
+                float wy2 = bicubic_kernel(sy - static_cast<float>(sy0 + 1));
+                float wy3 = bicubic_kernel(sy - static_cast<float>(sy0 + 2));
+                const float wysum = wy0 + wy1 + wy2 + wy3;
+                if (std::abs(wysum) <= 1e-6f) {
+                    for (size_t dx = 0; dx < dst_w_sz; ++dx) {
+                        drow[dx * dst_pixel_stride] = 0.0f;
+                    }
+                    continue;
+                }
+                const float inv_wy = 1.0f / wysum;
+                wy0 *= inv_wy;
+                wy1 *= inv_wy;
+                wy2 *= inv_wy;
+                wy3 *= inv_wy;
+
+                for (const int cy : cys) {
+                    const size_t slot = static_cast<size_t>(cy) & 3u;
+                    if (cached_cy[slot] != cy) {
+                        const float* srow = src_ +
+                            static_cast<size_t>(cy) * src_w_sz * src_stride_ + src_offset_;
+                        float* cbuf = row_cache.data() + slot * dst_w_sz;
+                        for (size_t dx = 0; dx < dst_w_sz; ++dx) {
+                            const HTap& t = h_taps_[dx];
+                            cbuf[dx] = srow[t.c0 * src_stride_] * t.w0 +
+                                       srow[t.c1 * src_stride_] * t.w1 +
+                                       srow[t.c2 * src_stride_] * t.w2 +
+                                       srow[t.c3 * src_stride_] * t.w3;
+                        }
+                        cached_cy[slot] = cy;
+                    }
+                }
+
+                const float* r0 = row_cache.data() + (static_cast<size_t>(cys[0]) & 3u) * dst_w_sz;
+                const float* r1 = row_cache.data() + (static_cast<size_t>(cys[1]) & 3u) * dst_w_sz;
+                const float* r2 = row_cache.data() + (static_cast<size_t>(cys[2]) & 3u) * dst_w_sz;
+                const float* r3 = row_cache.data() + (static_cast<size_t>(cys[3]) & 3u) * dst_w_sz;
+
+                for (size_t dx = 0; dx < dst_w_sz; ++dx) {
+                    const float val = r0[dx] * wy0 + r1[dx] * wy1 + r2[dx] * wy2 + r3[dx] * wy3;
+                    drow[dx * dst_pixel_stride] = std::clamp(val, 0.0f, 1.0f);
+                }
+            }
+        };
+
+        const size_t hw = std::thread::hardware_concurrency();
+        if (hw > 1 && static_cast<size_t>(rows) * dst_w_sz >= (256u * 1024u) && rows >= 16) {
+            const size_t threads = std::min({hw, size_t{8}, static_cast<size_t>(rows)});
+            const uint32_t rows_per_thread =
+                static_cast<uint32_t>((static_cast<size_t>(rows) + threads - 1) / threads);
+            std::vector<std::jthread> workers;
+            workers.reserve(threads - 1);
+            uint32_t y0 = 0;
+            for (size_t i = 0; i < threads && y0 < rows; ++i) {
+                const uint32_t count = std::min(rows_per_thread, rows - y0);
+                if (i + 1 < threads && y0 + count < rows) {
+                    workers.emplace_back([&, y0, count]() { process_rows(y0, count); });
+                } else {
+                    process_rows(y0, count);
+                }
+                y0 += count;
+            }
+        } else {
+            process_rows(0, rows);
+        }
+    }
+
+private:
+    struct HTap {
+        size_t c0, c1, c2, c3;
+        float w0, w1, w2, w3;
+    };
+
+    const float* src_ = nullptr;
+    uint32_t src_w_ = 0;
+    uint32_t src_h_ = 0;
+    uint32_t dst_w_ = 0;
+    uint32_t dst_h_ = 0;
+    uint32_t src_stride_ = 1;
+    uint32_t src_offset_ = 0;
+    float scale_y_ = 1.0f;
+    int max_sy_ = 0;
+    bool valid_ = false;
+    std::vector<HTap> h_taps_;
+};
+
 // Advance the GPU-tier OOM ladder by one step: drop batch_size to 1 once
 // tile_size <= 64, then halve tile_size down to 32 (clamping overlap <=
 // tile_size / 4). Returns true if the caller should retry with the updated
@@ -1191,37 +1554,36 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
     const bool alpha_split = (channels == 4 && engine.model_input_channels() == 3);
     const int model_channels = alpha_split ? 3 : channels;
 
-    // The alpha here stays a whole-plane buffer, unlike the u8 streaming path
-    // which scales alpha band by band: this float entry point has no sink
-    // variant, so it always materializes the whole float output frame (16
-    // bytes per RGBA pixel) and the alpha plane is 1/16 of that — scaling it
-    // per band would only add a staging + float conversion pass per band.
-    std::vector<uint8_t> alpha_output;
+    // Keep the alpha bypass in float32 [0.0f, 1.0f] so 16-bit RGBA inputs
+    // preserve smooth alpha gradients without 8-bit quantization.
+    std::vector<float> alpha_output;
     if (alpha_split) {
-        std::vector<uint8_t> alpha_input(
-            static_cast<size_t>(input_width) * static_cast<size_t>(input_height));
-        for (size_t i = 0; i < alpha_input.size(); ++i) {
-            alpha_input[i] = static_cast<uint8_t>(std::lround(std::clamp(
-                input_data[i * static_cast<size_t>(channels) + 3], 0.0f, 1.0f) * 255.0f));
-        }
         alpha_output.resize(
             static_cast<size_t>(output_width) * static_cast<size_t>(output_height));
-        bicubic_scale_u8(alpha_input.data(),
-                         static_cast<uint32_t>(input_width),
-                         static_cast<uint32_t>(input_height),
-                         alpha_output.data(),
-                         static_cast<uint32_t>(output_width),
-                         static_cast<uint32_t>(output_height));
-        LOG_INFO("TileProcessor", "Alpha channel bypassed neural network (bicubic)");
+        const BicubicRowsF32 alpha_scaler(
+            input_data,
+            static_cast<uint32_t>(input_width),
+            static_cast<uint32_t>(input_height),
+            static_cast<uint32_t>(output_width),
+            static_cast<uint32_t>(output_height),
+            /*src_stride=*/static_cast<uint32_t>(channels),
+            /*src_offset=*/3u);
+        alpha_scaler.scale_rows(
+            alpha_output.data(),
+            static_cast<size_t>(output_width),
+            /*dst_pixel_stride=*/1u,
+            /*dst_y0=*/0u,
+            static_cast<uint32_t>(output_height));
+        LOG_INFO("TileProcessor", "Alpha channel bypassed neural network (bicubic float32)");
     }
 
-    // Host-side float path: dedicated load thread + bounded ready queue (deep
-    // prefetch keeps the engine fed), memcpy tile extraction, float normalize.
-    return run_tiled_cpu_pipeline</*UseLoadThread=*/true>(
+    // Host-side float path: persistent load thread + bounded ready queue
+    // (capacity 2 keeps the engine fed), in-place tile extraction, float normalize.
+    return run_tiled_cpu_pipeline</*ReadyQueueCapacity=*/2>(
         *this, engine, regions, pipeline_config, input_width, input_height, model_channels,
         /*output_bytes_per_value=*/4, progress_callback, cancel_flag,
-        [&](int image_width, int ch, const TileRegion& region) {
-            return extract_tile(input_data, image_width, channels, ch, region);
+        [&](int image_width, int ch, const TileRegion& region, std::vector<float>& dst) {
+            extract_tile_into(input_data, image_width, channels, ch, region, dst);
         },
         [&](const float* band_output, const float* band_weight, int row0, int rows) {
             // Finalize one output row band: same per-pixel math as the old
@@ -1250,11 +1612,10 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
             if (alpha_split) {
                 size_t p = static_cast<size_t>(row0) * static_cast<size_t>(output_width);
                 for (int i = 0; i < rows * output_width; ++i, ++p) {
-                    output_data[p * static_cast<size_t>(channels) + 3] =
-                        static_cast<float>(alpha_output[p]) / 255.0f;
+                    output_data[p * static_cast<size_t>(channels) + 3] = alpha_output[p];
                 }
                 if (row0 + rows >= output_height) {
-                    LOG_INFO("TileProcessor", "Merged bicubic alpha into output");
+                    LOG_INFO("TileProcessor", "Merged bicubic float32 alpha into output");
                 }
             }
         });
@@ -1609,19 +1970,20 @@ auto TileProcessor::process_image_u8(
     // `model_channels`, and `alpha_scaler` were computed above before the GPU
     // branch and are reused here.
 
-    // Host-side u8 path: one-ahead batch prefetch (per-tile u8→float extraction keeps
-    // the memory footprint low), u8 normalize/quantize on the way out.
+    // Host-side u8 path: persistent load thread with ready queue capacity 1
+    // (per-tile u8→float extraction into recycled buffers keeps memory footprint
+    // low), u8 normalize/quantize on the way out.
     // Sink mode: bands are quantized into a reusable band-local staging buffer
     // and handed to the consumer in flush order; the whole-frame output term
     // drops out of the host-memory preflight because there is no frame buffer.
     std::vector<uint8_t> band_u8_staging;
-    return run_tiled_cpu_pipeline</*UseLoadThread=*/false>(
+    return run_tiled_cpu_pipeline</*ReadyQueueCapacity=*/1>(
         *this, engine, regions, pipeline_config, input_width, input_height, model_channels,
         /*output_bytes_per_value=*/row_band_sink ? 0 : 1, progress_callback, cancel_flag,
-        [&](int image_width, int ch, const TileRegion& region) {
+        [&](int image_width, int ch, const TileRegion& region, std::vector<float>& dst) {
             // Per-tile u8→float extraction (avoids full-image float copy);
             // drops the alpha channel when the net only wants RGB.
-            return extract_tile_u8(input_data, image_width, channels, ch, region);
+            extract_tile_u8_into(input_data, image_width, channels, ch, region, dst);
         },
         [&](const float* band_output, const float* band_weight, int row0, int rows) {
             // Normalize and convert one output row band to u8, back onto the
@@ -1849,36 +2211,180 @@ auto TileProcessor::process_image_u8_multipass(
         enable_alpha_bicubic, std::move(row_band_sink));
 }
 
-auto TileProcessor::extract_tile(const float* image_data, int image_width,
-                                  int src_channels, int dst_channels,
-                                  const TileRegion& region) -> std::vector<float> {
-    const auto img_w = static_cast<size_t>(image_width);
-    const auto src_ch = static_cast<size_t>(src_channels);
-    const auto dst_ch = static_cast<size_t>(dst_channels);
-    std::vector<float> tile(static_cast<size_t>(region.width) * region.height * dst_ch);
+auto TileProcessor::process_image_u16_multipass(
+    const Image& input,
+    Image& output,
+    Engine& engine,
+    const TileConfig& config,
+    bool double_upscale,
+    std::function<void(const ProcessingProgress&)> progress_callback,
+    const std::atomic<bool>& cancel_flag
+) -> expected<void, TileProcessorError> {
+    if (!input.valid()) {
+        return std::unexpected(TileProcessorError{3, "Null image buffer for 16-bit processing"});
+    }
+    const int scale = engine.get_scale_factor();
+    if (scale <= 0) {
+        return std::unexpected(TileProcessorError{4, "Invalid engine scale factor"});
+    }
+    const int in_w = input.width();
+    const int in_h = input.height();
+    const int channels = input.channels();
+    if (in_w <= 0 || in_h <= 0 || channels <= 0) {
+        return std::unexpected(TileProcessorError{4, "Invalid image dimensions"});
+    }
 
-    for (uint32_t y = 0; y < region.height; ++y) {
-        const size_t src_idx = (static_cast<size_t>(region.y + y) * img_w + region.x) * src_ch;
-        const size_t dst_idx = static_cast<size_t>(y) * region.width * dst_ch;
-        if (src_channels == dst_channels) {
-            std::memcpy(
-                tile.data() + dst_idx,
-                image_data + src_idx,
-                static_cast<size_t>(region.width) * dst_ch * sizeof(float)
-            );
-        } else {
-            // De-interleave: keep the leading dst_channels of every source
-            // pixel (how an RGBA source feeds an RGB model).
-            for (uint32_t x = 0; x < region.width; ++x) {
-                std::memcpy(
-                    tile.data() + dst_idx + static_cast<size_t>(x) * dst_ch,
-                    image_data + src_idx + static_cast<size_t>(x) * src_ch,
-                    dst_ch * sizeof(float)
-                );
-            }
+    const int64_t mid_w64 = static_cast<int64_t>(in_w) * scale;
+    const int64_t mid_h64 = static_cast<int64_t>(in_h) * scale;
+    const int64_t final_w64 = double_upscale ? (mid_w64 * scale) : mid_w64;
+    const int64_t final_h64 = double_upscale ? (mid_h64 * scale) : mid_h64;
+    if (double_upscale &&
+        (mid_w64 <= 0 || mid_h64 <= 0 || final_w64 <= 0 || final_h64 <= 0 ||
+         final_w64 > kOutputDimMax || final_h64 > kOutputDimMax)) {
+        return std::unexpected(TileProcessorError{
+            4,
+            std::format("double upscale output {}x{} exceeds limit {}x{}",
+                        final_w64, final_h64, kOutputDimMax, kOutputDimMax)});
+    }
+    if (final_w64 <= 0 || final_h64 <= 0 ||
+        final_w64 > std::numeric_limits<int>::max() ||
+        final_h64 > std::numeric_limits<int>::max()) {
+        return std::unexpected(TileProcessorError{4, "Upscaled output dimensions out of range"});
+    }
+
+    const size_t in_samples =
+        static_cast<size_t>(in_w) * static_cast<size_t>(in_h) * static_cast<size_t>(channels);
+    std::vector<float> in_f32;
+    try {
+        in_f32.resize(in_samples);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(TileProcessorError{kErrOutOfMemory, "Out of memory converting 16-bit input"});
+    }
+    if (input.is_16bit()) {
+        constexpr float kInv65535 = 1.0f / 65535.0f;
+        const uint16_t* src16 = input.data16();
+        for (size_t i = 0; i < in_samples; ++i) {
+            in_f32[i] = static_cast<float>(src16[i]) * kInv65535;
+        }
+    } else {
+        constexpr float kInv255 = 1.0f / 255.0f;
+        const uint8_t* src8 = input.data();
+        for (size_t i = 0; i < in_samples; ++i) {
+            in_f32[i] = static_cast<float>(src8[i]) * kInv255;
         }
     }
 
+    std::vector<float> final_f32;
+    if (!double_upscale) {
+        const size_t out_samples =
+            static_cast<size_t>(final_w64) * static_cast<size_t>(final_h64) *
+            static_cast<size_t>(channels);
+        try {
+            final_f32.resize(out_samples);
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(TileProcessorError{kErrOutOfMemory, "Out of memory allocating 16-bit float output"});
+        }
+        auto res = process_image(
+            in_f32.data(), final_f32.data(), in_w, in_h, channels,
+            engine, config, std::move(progress_callback), cancel_flag);
+        if (!res.has_value()) {
+            return res;
+        }
+    } else {
+        const int mid_w = static_cast<int>(mid_w64);
+        const int mid_h = static_cast<int>(mid_h64);
+        const size_t mid_samples =
+            static_cast<size_t>(mid_w) * static_cast<size_t>(mid_h) *
+            static_cast<size_t>(channels);
+        std::vector<float> mid_f32;
+        try {
+            mid_f32.resize(mid_samples);
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(TileProcessorError{kErrOutOfMemory, "Out of memory allocating two-pass float intermediate"});
+        }
+
+        const int tta_mult = config.tta_mode ? tta::kNumTransforms : 1;
+        const int pass1_tiles = static_cast<int>(compute_tile_layout(in_w, in_h, config).size()) * tta_mult;
+        const int pass2_tiles = static_cast<int>(compute_tile_layout(mid_w, mid_h, config).size()) * tta_mult;
+        const int combined_total = pass1_tiles + pass2_tiles;
+
+        std::function<void(const ProcessingProgress&)> pass1_cb;
+        if (progress_callback) {
+            pass1_cb = [&](const ProcessingProgress& p) {
+                ProcessingProgress combined = p;
+                combined.total_tiles = combined_total;
+                progress_callback(combined);
+            };
+        }
+
+        LOG_INFO("TileProcessor", "Two-pass 16-bit upscale: Pass 1 ({}x{} -> {}x{})",
+                 in_w, in_h, mid_w, mid_h);
+        auto res1 = process_image(
+            in_f32.data(), mid_f32.data(), in_w, in_h, channels,
+            engine, config, std::move(pass1_cb), cancel_flag);
+        if (!res1.has_value()) {
+            return res1;
+        }
+        in_f32.clear();
+        in_f32.shrink_to_fit();
+
+        if (cancel_flag.load()) {
+            return std::unexpected(TileProcessorError{2, "Processing cancelled"});
+        }
+
+        const size_t final_samples =
+            static_cast<size_t>(final_w64) * static_cast<size_t>(final_h64) *
+            static_cast<size_t>(channels);
+        try {
+            final_f32.resize(final_samples);
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(TileProcessorError{kErrOutOfMemory, "Out of memory allocating two-pass float output"});
+        }
+
+        std::function<void(const ProcessingProgress&)> pass2_cb;
+        if (progress_callback) {
+            pass2_cb = [&](const ProcessingProgress& p) {
+                ProcessingProgress combined = p;
+                combined.completed_tiles = pass1_tiles + p.completed_tiles;
+                combined.total_tiles = combined_total;
+                progress_callback(combined);
+            };
+        }
+
+        LOG_INFO("TileProcessor", "Two-pass 16-bit upscale: Pass 2 ({}x{} -> {}x{})",
+                 mid_w, mid_h, static_cast<int>(final_w64), static_cast<int>(final_h64));
+        auto res2 = process_image(
+            mid_f32.data(), final_f32.data(), mid_w, mid_h, channels,
+            engine, config, std::move(pass2_cb), cancel_flag);
+        if (!res2.has_value()) {
+            return res2;
+        }
+    }
+
+    const int final_w = static_cast<int>(final_w64);
+    const int final_h = static_cast<int>(final_h64);
+    if (!output.valid() || output.width() != final_w || output.height() != final_h ||
+        output.channels() != channels || !output.is_16bit()) {
+        try {
+            output = Image(final_w, final_h, channels, 16);
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(TileProcessorError{kErrOutOfMemory, "Out of memory allocating 16-bit output image"});
+        }
+    }
+    uint16_t* dst16 = output.data16();
+    const size_t out_samples = final_f32.size();
+    for (size_t i = 0; i < out_samples; ++i) {
+        const float v = std::clamp(final_f32[i], 0.0f, 1.0f);
+        dst16[i] = static_cast<uint16_t>(std::lround(v * 65535.0f));
+    }
+    return {};
+}
+
+auto TileProcessor::extract_tile(const float* image_data, int image_width,
+                                  int src_channels, int dst_channels,
+                                  const TileRegion& region) -> std::vector<float> {
+    std::vector<float> tile;
+    extract_tile_into(image_data, image_width, src_channels, dst_channels, region, tile);
     return tile;
 }
 
@@ -1887,33 +2393,8 @@ auto TileProcessor::extract_tile(const float* image_data, int image_width,
 auto TileProcessor::extract_tile_u8(const uint8_t* image_data, int image_width,
                                      int src_channels, int dst_channels,
                                      const TileRegion& region) -> std::vector<float> {
-    const auto img_w = static_cast<size_t>(image_width);
-    const auto src_ch = static_cast<size_t>(src_channels);
-    const auto dst_ch = static_cast<size_t>(dst_channels);
-    const size_t tile_values = static_cast<size_t>(region.width) * region.height * dst_ch;
-    std::vector<float> tile(tile_values);
-    constexpr float kInv255 = 1.0f / 255.0f;
-
-    for (uint32_t y = 0; y < region.height; ++y) {
-        const size_t src_idx = (static_cast<size_t>(region.y + y) * img_w + region.x) * src_ch;
-        const size_t dst_idx = static_cast<size_t>(y) * region.width * dst_ch;
-        if (src_channels == dst_channels) {
-            for (size_t c = 0, cw = static_cast<size_t>(region.width) * dst_ch; c < cw; ++c) {
-                tile[dst_idx + c] = static_cast<float>(image_data[src_idx + c]) * kInv255;
-            }
-        } else {
-            // De-interleave: convert only the leading dst_channels of each
-            // source pixel (how an RGBA source feeds an RGB model).
-            for (uint32_t x = 0; x < region.width; ++x) {
-                const uint8_t* src_px = image_data + src_idx + static_cast<size_t>(x) * src_ch;
-                float* dst_px = tile.data() + dst_idx + static_cast<size_t>(x) * dst_ch;
-                for (size_t c = 0; c < dst_ch; ++c) {
-                    dst_px[c] = static_cast<float>(src_px[c]) * kInv255;
-                }
-            }
-        }
-    }
-
+    std::vector<float> tile;
+    extract_tile_u8_into(image_data, image_width, src_channels, dst_channels, region, tile);
     return tile;
 }
 
@@ -1960,6 +2441,19 @@ void TileProcessor::bicubic_scale_u8(
         return;
     }
     const BicubicRows scaler(src, src_w, src_h, dst_w, dst_h);
+    scaler.scale_rows(dst, static_cast<size_t>(dst_w), /*dst_pixel_stride=*/1,
+                      /*dst_y0=*/0, dst_h);
+}
+
+void TileProcessor::bicubic_scale_f32(
+    const float* src, uint32_t src_w, uint32_t src_h,
+    float* dst, uint32_t dst_w, uint32_t dst_h)
+{
+    if (src == nullptr || dst == nullptr ||
+        src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0) {
+        return;
+    }
+    const BicubicRowsF32 scaler(src, src_w, src_h, dst_w, dst_h);
     scaler.scale_rows(dst, static_cast<size_t>(dst_w), /*dst_pixel_stride=*/1,
                       /*dst_y0=*/0, dst_h);
 }

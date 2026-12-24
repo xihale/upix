@@ -153,11 +153,20 @@ void test_policy_unit() {
 
     unset_env("UPIX_GPU_DEEP_IDLE_SECS");
 
-    // Expiry math with injected now (never used -> never expired).
+    // Expiry and remaining() math with injected now (never used -> never expired, nullopt).
     GpuDeepIdlePolicy policy;
     const auto t0 = steady_clock::now();
     EXPECT(!policy.expired(t0));                                   // never used
+    EXPECT(!policy.remaining(t0).has_value());                     // never used
     policy.note_used(t0);
+    EXPECT(!policy.expired(t0 - seconds{5}));                      // backward synthetic time
+    EXPECT(policy.remaining(t0) == milliseconds{300000});
+    EXPECT(policy.remaining(t0 + seconds{100}) == milliseconds{200000});
+    EXPECT(policy.remaining(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout - microseconds{500}) ==
+           milliseconds{1});
+    EXPECT(policy.remaining(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout) == milliseconds{0});
+    EXPECT(policy.remaining(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout + hours{1}) ==
+           milliseconds{0});
     EXPECT(!policy.expired(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout - std::chrono::seconds{1}));
     EXPECT(policy.expired(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout));
     EXPECT(policy.expired(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout + std::chrono::hours{1}));
@@ -165,12 +174,16 @@ void test_policy_unit() {
     // Fresh activity re-arms the window.
     policy.note_used(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout);
     EXPECT(!policy.expired(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout + std::chrono::seconds{299}));
+    EXPECT(policy.remaining(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout + std::chrono::seconds{299}) ==
+           milliseconds{1000});
     EXPECT(policy.expired(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout + std::chrono::seconds{300}));
 
-    // Disabled: never expires, sweep interval zero.
+    // Disabled: never expires, remaining is nullopt, sweep interval zero.
     GpuDeepIdlePolicy off{std::chrono::seconds{0}};
     EXPECT(!off.enabled());
+    EXPECT(!off.remaining(t0).has_value());
     off.note_used(t0);
+    EXPECT(!off.remaining(t0).has_value());
     EXPECT(!off.expired(t0 + std::chrono::hours{24}));
     EXPECT(off.sweep_interval() == std::chrono::milliseconds{0});
 
@@ -303,11 +316,40 @@ void test_reaper_service_unit() {
         EXPECT(GpuDeepIdleReaper::active_handles() == 1);
         EXPECT(GpuDeepIdleReaper::is_running());
 
-        EXPECT(wait_until(
-            [&] { return GpuDeepIdleReaper::sweep_count() > sweeps_before; },
-            std::chrono::milliseconds{2500}));
+        // With no Vulkan stack present, the reaper stays parked with zero wakeups.
+        std::this_thread::sleep_for(std::chrono::milliseconds{1200});
+        EXPECT(GpuDeepIdleReaper::sweep_count() == sweeps_before);
 
+        // When armed on a host where Vulkan probing is allowed, the reaper stays
+        // parked while a live engine exists, wakes once after the engine exits
+        // and the 1s deadline expires, and then parks again with zero further wakeups.
+        const char* force_cpu = std::getenv("UPIX_FORCE_CPU");
+        const bool skip_vulkan_probe = force_cpu != nullptr && std::string(force_cpu) == "1";
+        if (!skip_vulkan_probe) {
+            auto live_engine = std::make_unique<FakeLifecycleEngine>();
+            EXPECT(live_engine_count() == 1);
+            note_gpu_stack_present();
+            note_gpu_activity();
+            std::this_thread::sleep_for(std::chrono::milliseconds{1200});
+            EXPECT(GpuDeepIdleReaper::sweep_count() == sweeps_before);
+
+            live_engine.reset();
+            EXPECT(live_engine_count() == 0);
+            EXPECT(wait_until(
+                [&] { return GpuDeepIdleReaper::sweep_count() == sweeps_before + 1; },
+                std::chrono::milliseconds{2500}));
+
+            const uint64_t sweeps_after_armed = GpuDeepIdleReaper::sweep_count();
+            std::this_thread::sleep_for(std::chrono::milliseconds{1200});
+            EXPECT(GpuDeepIdleReaper::sweep_count() == sweeps_after_armed);
+        }
+
+        const auto stop_t0 = std::chrono::steady_clock::now();
         h3.reset();
+        const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - stop_t0)
+                                 .count();
+        EXPECT(stop_ms < 500);
         EXPECT(GpuDeepIdleReaper::active_handles() == 0);
         EXPECT(!GpuDeepIdleReaper::is_running());
     }
@@ -384,15 +426,46 @@ void test_reaper_service_unit() {
                 [&] { return !coordinator.has_engine() && live_engine_count() == 0; },
                 std::chrono::milliseconds{3500}));
 
-            // GpuDeepIdleReaper continues sweeping after engine unload.
+            // No Vulkan stack was created (CPU FakeLifecycleEngine), so
+            // GpuDeepIdleReaper remains parked with zero wakeups after unload.
             const uint64_t sweeps_after_unload = GpuDeepIdleReaper::sweep_count();
-            EXPECT(wait_until(
-                [&] { return GpuDeepIdleReaper::sweep_count() > sweeps_after_unload; },
-                std::chrono::milliseconds{2500}));
+            std::this_thread::sleep_for(std::chrono::milliseconds{1200});
+            EXPECT(GpuDeepIdleReaper::sweep_count() == sweeps_after_unload);
 
+            const auto coord_stop_t0 = std::chrono::steady_clock::now();
             coordinator.stop();
+            const auto coord_stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           std::chrono::steady_clock::now() - coord_stop_t0)
+                                           .count();
+            EXPECT(coord_stop_ms < 500);
             EXPECT(GpuDeepIdleReaper::active_handles() == 0);
             EXPECT(!GpuDeepIdleReaper::is_running());
+
+            // Coordinator::stop() also wakes engine_reaper_loop immediately while
+            // sleeping on a long (60s) deadline with a live engine.
+            coordinator.set_engine_idle_timeout(std::chrono::seconds{60});
+            bool restarted = false;
+            for (uint16_t port = 39410; port < 39430; ++port) {
+                if (coordinator.start(port, identity).has_value()) {
+                    restarted = true;
+                    break;
+                }
+            }
+            EXPECT(restarted);
+            if (restarted) {
+                auto res2 = coordinator.process_locally(
+                    pixels, 16, 16, 3, "fake-model-x2", cfg, "png", 90);
+                EXPECT(res2.has_value());
+                EXPECT(coordinator.has_engine());
+                std::this_thread::sleep_for(std::chrono::milliseconds{50});
+                const auto deadline_stop_t0 = std::chrono::steady_clock::now();
+                coordinator.stop();
+                const auto deadline_stop_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - deadline_stop_t0)
+                        .count();
+                EXPECT(deadline_stop_ms < 500);
+            }
         }
         fs::remove_all(tmp_models, ec);
     }
@@ -572,6 +645,10 @@ int test_gpu_lifecycle() {
             EXPECT(wait_until(
                 [&] { return !coordinator.has_engine() && is_gpu_stack_torn_down(); },
                 std::chrono::milliseconds{6000}));
+            // Once torn down, GpuDeepIdleReaper parks with zero further wakeups.
+            const uint64_t sweeps_after_teardown = GpuDeepIdleReaper::sweep_count();
+            std::this_thread::sleep_for(std::chrono::milliseconds{1200});
+            EXPECT(GpuDeepIdleReaper::sweep_count() == sweeps_after_teardown);
             coordinator.stop();
         }
         fs::remove(tmp_key, ec);

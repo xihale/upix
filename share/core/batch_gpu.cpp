@@ -234,6 +234,11 @@ auto run_gpu_pipeline(
         });
     }
 
+    const size_t hw_for_resize =
+        static_cast<size_t>(std::max(1u, std::thread::hardware_concurrency()));
+    const size_t resize_threads_per_save_worker =
+        std::max(size_t{1}, hw_for_resize / kSaveWorkers);
+
     std::vector<std::jthread> save_threads;
     save_threads.reserve(kSaveWorkers);
     for (size_t i = 0; i < kSaveWorkers; ++i) {
@@ -255,7 +260,8 @@ auto run_gpu_pipeline(
                 processed_cv.notify_one();
 
                 const size_t task_index = processed->task_index;
-                if (runner.save_processed_task(std::move(processed.value()))) {
+                if (runner.save_processed_task(std::move(processed.value()),
+                                               resize_threads_per_save_worker)) {
                     if (outcomes != nullptr) {
                         (*outcomes)[task_index] = GpuTaskStatus::Saved;
                     }
@@ -382,17 +388,13 @@ auto plan_multi_gpu_workers(
             const size_t fit = plan.probe.fit;
 
             if (!jobs_explicit) {
-                size_t auto_fit = fit;
-                if (dev.banded_queue) {
-                    const bool single_worker_saturates =
-                        (worker_overhead_mb >= dev.budget_mb / 4) ||
-                        (param_bytes >= size_t{64} * 1024) ||
-                        (est_tile_size >= 256 && plan.probe.largest_task_mb >= 200);
-                    auto_fit = single_worker_saturates
-                        ? size_t{1}
-                        : std::min<size_t>(fit, 2);
-                }
-                plan.workers = auto_fit;
+                plan.workers = select_gpu_auto_workers(GpuAutoWorkerConfig{
+                    .fit = fit,
+                    .budget_mb = dev.budget_mb,
+                    .worker_overhead_mb = worker_overhead_mb,
+                    .param_bytes = param_bytes,
+                    .banded_queue = dev.banded_queue,
+                });
             } else if (plan.workers > fit &&
                        (fit < tasks.size() || plan.workers > 4)) {
                 plan.capped_by_vram = plan.probe.peak_mb > plan.probe.ceiling_mb;
@@ -467,6 +469,34 @@ auto plan_multi_gpu_recovery(
         plan.use_single_engine_fallback = true;
     }
     return plan;
+auto select_gpu_auto_workers(const GpuAutoWorkerConfig& cfg) -> size_t {
+    const size_t safe_fit = std::max<size_t>(1, cfg.fit);
+    if (!cfg.banded_queue) {
+        return safe_fit;
+    }
+    const bool single_worker_saturates =
+        (cfg.worker_overhead_mb >= cfg.budget_mb / 4) ||
+        (cfg.param_bytes >= kHeavyModelParamBytes);
+    return single_worker_saturates ? size_t{1} : std::min<size_t>(safe_fit, 2);
+}
+
+auto select_gpu_multi_worker_tile_size(const GpuMultiWorkerTileConfig& cfg) -> int {
+    const int min_tile = std::max(1, cfg.min_tile_size);
+    const int max_tile = std::max(min_tile, cfg.max_tile_size);
+    int selected_tile = std::clamp(cfg.recommended_tile_size, min_tile, max_tile);
+    if (cfg.worker_count < 2 || !cfg.banded_queue ||
+        selected_tile <= kMultiWorkerTightTileCap) {
+        return selected_tile;
+    }
+    const bool has_headroom =
+        cfg.budget_mb > 0 &&
+        cfg.ceiling_mb > 0 &&
+        cfg.projected_peak_mb > 0 &&
+        cfg.projected_peak_mb <= cfg.ceiling_mb;
+    if (!has_headroom) {
+        selected_tile = std::clamp(kMultiWorkerTightTileCap, min_tile, max_tile);
+    }
+    return selected_tile;
 }
 
 auto run_gpu_multi_engine_batch(
@@ -653,7 +683,6 @@ auto run_gpu_multi_engine_batch(
     };
     std::vector<BoundGpuEngine> gpu_engines;
     std::vector<PendingSpawn> extra_spawns;
-    size_t max_workers_per_gpu = 0;
     for (size_t d = 0; d < primaries.size(); ++d) {
         const size_t planned = d < plans.size() ? plans[d].workers : size_t{1};
         if (planned == 0) {
@@ -715,10 +744,8 @@ auto run_gpu_multi_engine_batch(
                                [&](const auto& entry) { return entry.first == bound.gpu_id; });
         if (it == workers_per_gpu.end()) {
             workers_per_gpu.emplace_back(bound.gpu_id, 1);
-            max_workers_per_gpu = std::max<size_t>(max_workers_per_gpu, 1);
         } else {
             ++it->second;
-            max_workers_per_gpu = std::max(max_workers_per_gpu, it->second);
         }
     }
     if (workers_per_gpu.size() > 1) {
@@ -732,14 +759,38 @@ auto run_gpu_multi_engine_batch(
     }
 
     // Same auto tile-size selection as the jobs<=1 path, except when 2+
-    // concurrent u8_queue workers share a single GPU: capping multi-worker
-    // tiles at 128 halves per-worker band-ring + keepalive VRAM and keeps both
-    // queues well below that GPU's shared blob budget while single-worker-per-GPU
-    // runs keep >=256.
+    // concurrent u8_queue workers share a GPU: keep the recommended tile size
+    // when that GPU's VRAM admission confirms headroom under the 70% ceiling,
+    // and step down to 128 when budget is unknown or projected multi-worker
+    // peak exceeds the ceiling.
     if (recommended_tile_size.has_value()) {
         int selected_tile = *recommended_tile_size;
-        if (max_workers_per_gpu >= 2 && all_banded_queue && selected_tile > 128) {
-            selected_tile = std::clamp(128, config.min_tile_size, config.max_tile_size);
+        for (const auto& [gid, count] : workers_per_gpu) {
+            if (count < 2) {
+                continue;
+            }
+            auto plan_it = std::find_if(plans.begin(), plans.end(),
+                                        [&](const auto& p) { return p.gpu_id == gid; });
+            const size_t budget_mb =
+                plan_it != plans.end() ? plan_it->budget_mb : size_t{0};
+            const size_t ceiling_mb =
+                plan_it != plans.end() ? plan_it->probe.ceiling_mb : size_t{0};
+            const size_t projected_peak_mb =
+                (plan_it != plans.end() && count <= plan_it->probe.peak_by_workers.size())
+                    ? plan_it->probe.peak_by_workers[count - 1]
+                    : size_t{0};
+            selected_tile = std::min(
+                selected_tile,
+                select_gpu_multi_worker_tile_size(GpuMultiWorkerTileConfig{
+                    .recommended_tile_size = *recommended_tile_size,
+                    .min_tile_size = config.min_tile_size,
+                    .max_tile_size = config.max_tile_size,
+                    .worker_count = count,
+                    .banded_queue = all_banded_queue,
+                    .budget_mb = budget_mb,
+                    .ceiling_mb = ceiling_mb,
+                    .projected_peak_mb = projected_peak_mb,
+                }));
         }
         config.tile_size = selected_tile;
         LOG_INFO("Engine", "Auto-selected tile size: {}", config.tile_size);
