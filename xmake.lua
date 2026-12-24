@@ -227,6 +227,12 @@ else
     end
 end
 
+-- Clang embeds the header mtime in precompiled headers; when ccache serves a
+-- PCH built from an earlier checkout (android CI, local host clang), clang
+-- aborts with "file ... has been modified since the precompiled header was
+-- built". Drop the timestamp so cached PCHs stay valid across checkouts.
+add_cxflags("-Xclang", "-fno-pch-timestamp", {tools = {"clang"}, force = true})
+
 -- Native-ISA tuning (linux desktop only): detect the build host's SIMD
 -- support so we can drop ncnn x86 kernel dispatch variants this CPU could
 -- never execute (shrinks every host binary by several MB), and raise our own

@@ -288,18 +288,6 @@ auto read_u32_end(const uint8_t* p, bool little) noexcept -> uint32_t {
                   static_cast<uint32_t>(p[3]));
 }
 
-void push_le16(std::vector<uint8_t>& out, uint16_t v) {
-    out.push_back(static_cast<uint8_t>(v & 0xFFu));
-    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
-}
-
-void push_le32(std::vector<uint8_t>& out, uint32_t v) {
-    out.push_back(static_cast<uint8_t>(v & 0xFFu));
-    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
-    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
-    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
-}
-
 // Build a minimal valid little-endian EXIF TIFF blob from IFD0 ASCII tags
 // present on a decoded TIFF file (plus normalized Orientation=1).
 auto extract_exif_blob_from_tiff(TIFF* tif) -> std::vector<uint8_t> {
@@ -327,24 +315,47 @@ auto extract_exif_blob_from_tiff(TIFF* tif) -> std::vector<uint8_t> {
     const uint16_t num_entries = static_cast<uint16_t>(entries.size() + 1u);
     const uint32_t data_start = 8u + 2u + static_cast<uint32_t>(num_entries) * 12u + 4u;
 
-    std::vector<uint8_t> blob;
-    blob.reserve(data_start + total_str_bytes);
-    blob.push_back('I');
-    blob.push_back('I');
-    push_le16(blob, 42u);
-    push_le32(blob, 8u);
-    push_le16(blob, num_entries);
+    // Out-of-line ASCII values (count > 4) live after the IFD; shorter values
+    // sit inline in their 4-byte value slot.
+    size_t out_of_line_bytes = 0;
+    for (const auto& entry : entries) {
+        if (entry.value.size() + 1u > 4u) {
+            out_of_line_bytes += entry.value.size() + 1u;
+        }
+    }
 
-    std::vector<uint8_t> payload;
-    payload.reserve(total_str_bytes);
+    // Pre-size the output and write through a cursor instead of
+    // reserve()+push_back(): GCC 14/15 emit a false -Wfree-nonheap-object at
+    // -O3 for reserve followed by multiple inlined push_back calls.
+    std::vector<uint8_t> blob(static_cast<size_t>(data_start) + out_of_line_bytes);
+    size_t pos = 0;
+    auto put_u8 = [&](uint8_t v) { blob[pos++] = v; };
+    auto put_le16 = [&](uint16_t v) {
+        put_u8(static_cast<uint8_t>(v & 0xFFu));
+        put_u8(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    };
+    auto put_le32 = [&](uint32_t v) {
+        put_u8(static_cast<uint8_t>(v & 0xFFu));
+        put_u8(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        put_u8(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        put_u8(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    };
+
+    put_u8(static_cast<uint8_t>('I'));
+    put_u8(static_cast<uint8_t>('I'));
+    put_le16(42u);
+    put_le32(8u);
+    put_le16(num_entries);
+
+    size_t payload_pos = data_start;
     bool wrote_orientation = false;
 
     auto emit_orientation = [&]() {
-        push_le16(blob, 0x0112u);  // Orientation
-        push_le16(blob, 3u);       // SHORT
-        push_le32(blob, 1u);       // count = 1
-        push_le16(blob, 1u);       // TopLeft
-        push_le16(blob, 0u);
+        put_le16(0x0112u);  // Orientation
+        put_le16(3u);       // SHORT
+        put_le32(1u);       // count = 1
+        put_le16(1u);       // TopLeft
+        put_le16(0u);
         wrote_orientation = true;
     };
 
@@ -353,26 +364,28 @@ auto extract_exif_blob_from_tiff(TIFF* tif) -> std::vector<uint8_t> {
             emit_orientation();
         }
         const uint32_t count = static_cast<uint32_t>(entry.value.size() + 1u);
-        push_le16(blob, entry.tag);
-        push_le16(blob, 2u);  // ASCII
-        push_le32(blob, count);
+        put_le16(entry.tag);
+        put_le16(2u);  // ASCII
+        put_le32(count);
         if (count <= 4u) {
             std::array<uint8_t, 4> inline_val{};
             std::memcpy(inline_val.data(), entry.value.data(), entry.value.size());
-            blob.insert(blob.end(), inline_val.begin(), inline_val.end());
+            put_u8(inline_val[0]);
+            put_u8(inline_val[1]);
+            put_u8(inline_val[2]);
+            put_u8(inline_val[3]);
         } else {
-            const uint32_t off = data_start + static_cast<uint32_t>(payload.size());
-            push_le32(blob, off);
-            payload.insert(payload.end(), entry.value.begin(), entry.value.end());
-            payload.push_back(0u);
+            put_le32(static_cast<uint32_t>(payload_pos));
+            std::memcpy(blob.data() + payload_pos, entry.value.data(), entry.value.size());
+            payload_pos += entry.value.size();
+            blob[payload_pos++] = 0u;
         }
     }
     if (!wrote_orientation) {
         emit_orientation();
     }
 
-    push_le32(blob, 0u);  // next IFD offset
-    blob.insert(blob.end(), payload.begin(), payload.end());
+    put_le32(0u);  // next IFD offset
     return blob;
 }
 
