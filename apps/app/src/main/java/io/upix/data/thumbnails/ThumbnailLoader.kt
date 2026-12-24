@@ -3,6 +3,7 @@ package io.upix.data.thumbnails
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -11,6 +12,7 @@ import io.upix.data.repository.applyExifRotation
 import io.upix.data.repository.isImageMimeOrName
 import io.upix.data.repository.readExifOrientationDegrees
 import java.io.File
+import java.io.FileInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.core.net.toUri
@@ -22,58 +24,185 @@ private fun decodeQueueThumbnail(
     source: String,
     targetSizePx: Int
 ): ImageBitmap? {
-    val sourceKey = thumbnailCacheKey(source, targetSizePx)
+    val normalizedSource = source.trim()
+    if (normalizedSource.isBlank()) {
+        return null
+    }
+
+    val sourceKey = thumbnailCacheKey(normalizedSource, targetSizePx)
     ThumbnailMemoryCache.getThumbnail(sourceKey)?.let { cachedBitmap ->
         return cachedBitmap
     }
 
-    val thumbnailSources = resolveThumbnailCandidateSources(context = context, source = source)
-    for (thumbnailSource in thumbnailSources) {
+    val triedSources = LinkedHashSet<String>()
+
+    fun tryCandidate(thumbnailSource: String): ImageBitmap? {
+        if (!triedSources.add(thumbnailSource)) {
+            return null
+        }
+
         val candidateKey = thumbnailCacheKey(thumbnailSource, targetSizePx)
         ThumbnailMemoryCache.getThumbnail(candidateKey)?.let { cachedBitmap ->
             ThumbnailMemoryCache.putThumbnail(sourceKey, cachedBitmap)
+            ThumbnailMemoryCache.putSourceCandidates(normalizedSource, listOf(thumbnailSource))
             return cachedBitmap
         }
 
-        val boundsOptions = BitmapFactory.Options().apply {
-            inJustDecodeBounds = true
-        }
-        val hasBounds = openThumbnailInputStream(context = context, source = thumbnailSource)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, boundsOptions)
-            true
-        } == true
-        if (!hasBounds) {
-            continue
-        }
-
-        val sourceWidth = boundsOptions.outWidth
-        val sourceHeight = boundsOptions.outHeight
-        if (sourceWidth <= 0 || sourceHeight <= 0) {
-            continue
-        }
-
-        val decodeOptions = BitmapFactory.Options().apply {
-            inSampleSize = calculateInSampleSize(sourceWidth, sourceHeight, targetSizePx)
-            // ARGB_8888：RGB_565 会色带/色偏；预览大图必须真彩。
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-
-        val thumbnail = openThumbnailInputStream(context = context, source = thumbnailSource)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOptions)
-        } ?: continue
-
-        // 竖拍照片按 EXIF 朝向旋转，避免缩略图横躺；流只能读一次，EXIF 单独再开一条。
-        val orientationDegrees = readExifOrientationDegrees {
-            openThumbnailInputStream(context = context, source = thumbnailSource)
-        }
-        val orientedThumbnail = applyExifRotation(thumbnail, orientationDegrees)
+        val orientedThumbnail = decodeThumbnailBitmap(
+            context = context,
+            source = thumbnailSource,
+            targetSizePx = targetSizePx
+        ) ?: return null
 
         val imageBitmap = orientedThumbnail.asImageBitmap()
         ThumbnailMemoryCache.putThumbnail(candidateKey, imageBitmap)
         ThumbnailMemoryCache.putThumbnail(sourceKey, imageBitmap)
+        ThumbnailMemoryCache.putSourceCandidates(normalizedSource, listOf(thumbnailSource))
         return imageBitmap
     }
+
+    ThumbnailMemoryCache.getSourceCandidates(normalizedSource)?.forEach { cachedCandidate ->
+        tryCandidate(cachedCandidate)?.let { return it }
+    }
+
+    val decodedSources = InputSourceSpec.decode(normalizedSource).orEmpty()
+    val directSources = if (decodedSources.isEmpty()) {
+        listOf(normalizedSource)
+    } else {
+        decodedSources
+    }
+
+    for (rawCandidate in directSources) {
+        val candidate = rawCandidate.trim()
+        if (candidate.isBlank()) {
+            continue
+        }
+        val treePreview = resolveTreeSourceThumbnail(context = context, source = candidate)
+        if (treePreview != null) {
+            tryCandidate(treePreview)?.let { return it }
+        }
+        tryCandidate(candidate)?.let { return it }
+    }
     return null
+}
+
+private fun decodeThumbnailBitmap(
+    context: Context,
+    source: String,
+    targetSizePx: Int
+): Bitmap? {
+    var shouldFallbackToStreams = true
+    val pfd = openThumbnailFileDescriptor(context = context, source = source)
+    if (pfd != null) {
+        pfd.use { descriptor ->
+            FileInputStream(descriptor.fileDescriptor).use { fis ->
+                val channel = fis.channel
+                val isSeekable = runCatching {
+                    channel.size()
+                    channel.position(0L)
+                    true
+                }.getOrDefault(false)
+
+                if (isSeekable) {
+                    val fileDescriptor = descriptor.fileDescriptor
+                    val boundsOptions = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
+                    val seekedForBounds = runCatching {
+                        channel.position(0L)
+                        true
+                    }.getOrDefault(false)
+
+                    if (seekedForBounds) {
+                        BitmapFactory.decodeFileDescriptor(fileDescriptor, null, boundsOptions)
+                        val sourceWidth = boundsOptions.outWidth
+                        val sourceHeight = boundsOptions.outHeight
+                        if (sourceWidth <= 0 || sourceHeight <= 0) {
+                            return null
+                        }
+
+                        val decodeOptions = BitmapFactory.Options().apply {
+                            inSampleSize = calculateInSampleSize(sourceWidth, sourceHeight, targetSizePx)
+                            // ARGB_8888：RGB_565 会色带/色偏；预览大图必须真彩。
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+
+                        val seekedForDecode = runCatching {
+                            channel.position(0L)
+                            true
+                        }.getOrDefault(false)
+
+                        if (seekedForDecode) {
+                            shouldFallbackToStreams = false
+                            val thumbnail = BitmapFactory.decodeFileDescriptor(
+                                fileDescriptor,
+                                null,
+                                decodeOptions
+                            ) ?: return null
+
+                            // 竖拍照片按 EXIF 朝向旋转，复用同一 seekable 描述符读取 EXIF。
+                            val orientationDegrees = if (runCatching { channel.position(0L); true }.getOrDefault(false)) {
+                                readExifOrientationDegrees(fileDescriptor)
+                            } else {
+                                readExifOrientationDegrees {
+                                    openThumbnailInputStream(context = context, source = source)
+                                }
+                            }
+                            return applyExifRotation(thumbnail, orientationDegrees)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!shouldFallbackToStreams) {
+        return null
+    }
+    return decodeThumbnailBitmapFromStreams(
+        context = context,
+        source = source,
+        targetSizePx = targetSizePx
+    )
+}
+
+private fun decodeThumbnailBitmapFromStreams(
+    context: Context,
+    source: String,
+    targetSizePx: Int
+): Bitmap? {
+    val boundsOptions = BitmapFactory.Options().apply {
+        inJustDecodeBounds = true
+    }
+    val hasBounds = openThumbnailInputStream(context = context, source = source)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, boundsOptions)
+        true
+    } == true
+    if (!hasBounds) {
+        return null
+    }
+
+    val sourceWidth = boundsOptions.outWidth
+    val sourceHeight = boundsOptions.outHeight
+    if (sourceWidth <= 0 || sourceHeight <= 0) {
+        return null
+    }
+
+    val decodeOptions = BitmapFactory.Options().apply {
+        inSampleSize = calculateInSampleSize(sourceWidth, sourceHeight, targetSizePx)
+        // ARGB_8888：RGB_565 会色带/色偏；预览大图必须真彩。
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+
+    val thumbnail = openThumbnailInputStream(context = context, source = source)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, decodeOptions)
+    } ?: return null
+
+    // 竖拍照片按 EXIF 朝向旋转，避免缩略图横躺；不可 seek 的流只能读一次，EXIF 单独再开一条。
+    val orientationDegrees = readExifOrientationDegrees {
+        openThumbnailInputStream(context = context, source = source)
+    }
+    return applyExifRotation(thumbnail, orientationDegrees)
 }
 
 internal suspend fun decodeQueueThumbnailWithLimit(
@@ -86,43 +215,6 @@ internal suspend fun decodeQueueThumbnailWithLimit(
             decodeQueueThumbnail(context = context, source = source, targetSizePx = targetSizePx)
         }
     }
-}
-
-private fun resolveThumbnailCandidateSources(
-    context: Context,
-    source: String
-): List<String> {
-    val normalizedSource = source.trim()
-    if (normalizedSource.isBlank()) {
-        return emptyList()
-    }
-
-    ThumbnailMemoryCache.getSourceCandidates(normalizedSource)?.let { cachedCandidates ->
-        return cachedCandidates
-    }
-
-    val decodedSources = InputSourceSpec.decode(normalizedSource).orEmpty()
-    val directSources = if (decodedSources.isEmpty()) {
-        listOf(normalizedSource)
-    } else {
-        decodedSources
-    }
-
-    val resolvedSources = directSources
-        .map { candidate -> candidate.trim() }
-        .filter { candidate -> candidate.isNotBlank() }
-        .flatMap { candidate ->
-            val treePreview = resolveTreeSourceThumbnail(context = context, source = candidate)
-            if (treePreview == null) {
-                listOf(candidate)
-            } else {
-                listOf(treePreview, candidate)
-            }
-        }
-        .distinct()
-
-    ThumbnailMemoryCache.putSourceCandidates(normalizedSource, resolvedSources)
-    return resolvedSources
 }
 
 private fun resolveTreeSourceThumbnail(
@@ -186,6 +278,25 @@ private fun resolveTreeSourceThumbnail(
         }
     }.getOrNull()
 }
+
+private fun openThumbnailFileDescriptor(
+    context: Context,
+    source: String
+): ParcelFileDescriptor? = runCatching {
+    if (source.startsWith("/")) {
+        return@runCatching ParcelFileDescriptor.open(File(source), ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+
+    val parsedUri = source.toUri()
+    when (parsedUri.scheme?.lowercase()) {
+        null -> ParcelFileDescriptor.open(File(source), ParcelFileDescriptor.MODE_READ_ONLY)
+        "file" -> {
+            val path = parsedUri.path ?: return@runCatching null
+            ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+        else -> context.contentResolver.openFileDescriptor(parsedUri, "r")
+    }
+}.getOrNull()
 
 private fun openThumbnailInputStream(
     context: Context,

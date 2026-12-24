@@ -72,7 +72,7 @@ table.sort(host_test_targets)
 
 -- Package sets shared by several test binaries.
 local TEST_CODEC_PKGS = {"libwebp", "libpng", "libjpeg", "libdeflate"}
-local TEST_ENGINE_PKGS = {"ncnn~runtime", "libsodium", "libwebp", "libpng", "libjpeg", "libdeflate"}
+local TEST_ENGINE_PKGS = {"ncnn~runtime", "libsodium", "libwebp", "libpng", "libjpeg", "libdeflate", "yyjson"}
 if has_config("tiff") then
     table.insert(TEST_CODEC_PKGS, "libtiff")
     table.insert(TEST_ENGINE_PKGS, "libtiff")
@@ -82,6 +82,7 @@ local HOST_TEST_SPECS = {
     test_crypto = {deps = {"upix-core"}, packages = {"libsodium"}},
     test_protocol = {deps = {"upix-core"}},
     test_distributed_session = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}},
+    test_coordinator_pump = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}},
     test_serve_daemon_control = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_sr_marker = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, avif = true, syslinks = {"dl"}},
     test_exif = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, avif = true, syslinks = {"dl"}},
@@ -121,12 +122,14 @@ local HOST_TEST_SPECS = {
     test_image_resize = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_image_alpha_codecs = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_batch_paths = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    test_batch_resize_offload = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_tile_band_pipeline = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_tta_and_double_upscale = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- Header-only geometry contract: needs the real tile layout, so it links
     -- upix-core (compute_tile_layout) rather than duplicating the layout loop.
     test_band_geometry = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_tile_u8_gpu_route = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    test_tile_optimizer = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- Streaming row-band output: pipeline sink contract + StreamingImageEncoder
     -- (share/utils/streaming_encoder.cpp, compiled into upix-core) band parity
     -- vs the whole-frame writers.
@@ -140,6 +143,10 @@ local HOST_TEST_SPECS = {
     -- Device test skeleton: needs a real Vulkan device and a model; skips loudly
     -- (exit 0, reason printed) when either is missing.
     test_gpu_band_pipeline = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- Batch vs single-tile GPU parity: verifies process_batch matches process
+    -- on a real Vulkan device for non-prepadding models (skips loudly when
+    -- GPU or model is absent).
+    test_gpu_batch_parity = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- Retry classification (pure): the transient/stall decision table + the
     -- UPIX_GPU_RETRY_MAX / UPIX_GPU_SUBMIT_WATCHDOG_SECS parsing. No GPU.
     test_gpu_retry_classifier = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
@@ -151,6 +158,11 @@ local HOST_TEST_SPECS = {
     -- Blob allocator budget cap: pure budget-resolution checks + allocator
     -- cap/reuse/clear behavior on a real device (skips loudly without one).
     test_gpu_blob_budget = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- GroupNorm Vulkan layer: CPU vs GPU parity for pack1/pack4/pack8,
+    -- affine=0/1, 1D/2D/3D, multi-tile command buffers, and shared pipeline reuse.
+    test_gpu_groupnorm = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- ncnn OpenMP blocktime and Android CPU powersave / thread-sizing contract.
+    test_ncnn_runtime_threading = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
 }
 
 for _, name in ipairs(host_test_targets) do

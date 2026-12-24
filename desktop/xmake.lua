@@ -344,6 +344,18 @@ target("test_event_wait_policy")
     end
     set_targetdir("$(projectdir)/desktop/build/tests")
 
+-- Headless texture upload helpers test (staging offset alignment & output path cache)
+target("test_texture_upload_helpers")
+    set_kind("binary")
+    set_default(false)
+    add_tests("default", {rundir = "$(projectdir)"})
+    add_includedirs("src")
+    add_files("tests/test_texture_upload_helpers.cpp")
+    if is_plat("macosx") then
+        add_frameworks("CoreFoundation")
+    end
+    set_targetdir("$(projectdir)/desktop/build/tests")
+
 -- Architectural conformance lint (spec 2026-11-14 ③): fails the suite when
 -- code bypasses the control-library contracts — cursor decisions (R1),
 -- Escape handling (R2), hand-rolled outside-click dismissal (R3) — see

@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import io.upix.AppContainer
+import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ProcessingStatus
 import io.upix.data.model.RemoteItemPhase
 import io.upix.data.repository.BatchOutputStore
@@ -43,6 +44,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import kotlinx.coroutines.withContext
 
 // Observable state lives in StateFlow properties; the class itself never
@@ -210,6 +212,9 @@ class ProcessingViewModel(
                 var completionId = 0L
                 uiState.collect { state ->
                     val task = state.task
+                    val isLocalInference = task != null &&
+                        !task.distributedMode &&
+                        task.localPhase == LocalItemPhase.INFERENCE
                     coordinator.onProgress(
                         ForegroundProgressSnapshot(
                             active = state.isProcessing || state.isQueueRunning,
@@ -232,6 +237,26 @@ class ProcessingViewModel(
                                 task.remoteItemEtaSeconds
                             } else {
                                 null
+                            },
+                            localPhase = if (task?.distributedMode == false) {
+                                task.localPhase
+                            } else {
+                                null
+                            },
+                            localInferencePercent = if (isLocalInference) {
+                                task.localItemProgress?.let {
+                                    (it * 100.0f).roundToInt().coerceIn(0, 100)
+                                }
+                            } else {
+                                null
+                            },
+                            localEtaSeconds = if (isLocalInference) {
+                                task.localItemEtaSeconds
+                            } else {
+                                null
+                            },
+                            overallProgressPercent = task?.progress?.let {
+                                (it * 100.0f).roundToInt().coerceIn(0, 100)
                             }
                         )
                     )

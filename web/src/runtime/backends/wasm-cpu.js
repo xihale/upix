@@ -17,6 +17,7 @@ class WorkerSlot {
     this.loadedModelName = '';
     this.pending = new Map();
     this.nextReqId = 1;
+    this.terminated = false;
 
     this.worker.onmessage = (ev) => {
       const data = ev.data || {};
@@ -49,6 +50,8 @@ class WorkerSlot {
   }
 
   terminate() {
+    if (this.terminated) return;
+    this.terminated = true;
     for (const entry of this.pending.values()) {
       entry.reject(new DOMException(t('common.cancelled'), 'AbortError'));
     }
@@ -62,6 +65,8 @@ export class WasmCpuBackend {
     this.hostBridge = hostBridge;
     this.simd128 = supportsWasmSimd128();
     this.slots = [];
+    this.pendingSlots = new Set();
+    this.poolGeneration = 0;
     this.fallbackSession = null;
     this.workersSupported = typeof Worker !== 'undefined';
   }
@@ -77,25 +82,56 @@ export class WasmCpuBackend {
   async ensurePool(desiredThreads) {
     if (!this.workersSupported) return;
     const target = Math.max(1, Math.min(desiredThreads || defaultThreadCount(), MAX_WASM_WORKERS));
-    while (this.slots.length < target) {
-      try {
+    const needed = target - this.slots.length;
+    if (needed <= 0) return;
+
+    const generation = this.poolGeneration;
+    const pendingSlots = [];
+    try {
+      for (let i = 0; i < needed; i += 1) {
         const w = new Worker(new URL('../cpu.worker.js', import.meta.url), { type: 'module' });
         const slot = new WorkerSlot(w);
-        await slot.request({ type: 'init', wasmModule: this.hostBridge.module, locale: getLocale() });
-        this.slots.push(slot);
-      } catch {
-        this.workersSupported = false;
-        this.terminateAll();
-        break;
+        pendingSlots.push(slot);
+        this.pendingSlots.add(slot);
       }
+      const wasmModule = this.hostBridge.module;
+      const locale = getLocale();
+      await Promise.all(
+        pendingSlots.map((slot) => slot.request({ type: 'init', wasmModule, locale })),
+      );
+      for (const slot of pendingSlots) {
+        this.pendingSlots.delete(slot);
+      }
+      if (this.poolGeneration !== generation) {
+        for (const slot of pendingSlots) {
+          slot.terminate();
+        }
+        return;
+      }
+      this.slots.push(...pendingSlots);
+    } catch {
+      for (const slot of pendingSlots) {
+        this.pendingSlots.delete(slot);
+        slot.terminate();
+      }
+      if (this.poolGeneration !== generation) {
+        return;
+      }
+      this.workersSupported = false;
+      this.terminateAll();
     }
   }
 
   terminateAll() {
+    this.poolGeneration += 1;
     for (const s of this.slots) {
       s.terminate();
     }
     this.slots = [];
+    for (const s of this.pendingSlots) {
+      s.terminate();
+    }
+    this.pendingSlots.clear();
   }
 
   async prepareModel(modelPayload, desiredThreads) {

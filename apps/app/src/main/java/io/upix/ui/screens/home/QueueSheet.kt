@@ -54,6 +54,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import io.upix.R
 import io.upix.data.repository.InputSourceSpec
 import io.upix.data.repository.PersistedQueueItemStatus
+import io.upix.ui.components.runningPhaseLabel
 import io.upix.ui.theme.EnterMotionSpec
 import io.upix.ui.theme.EnterSizeSpec
 import io.upix.ui.theme.LogMonoStyle
@@ -110,7 +112,7 @@ internal fun QueueBottomSheetContent(
     val pendingQueueCount = remember(queueItems) { countPendingQueueItems(queueItems) }
     val failedQueueCount = remember(queueItems) { countFailedQueueItems(queueItems) }
     // 清空为批量破坏性操作：先弹确认框再执行。
-    var showClearConfirm by remember { mutableStateOf(false) }
+    var showClearConfirm by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -212,19 +214,21 @@ internal fun QueueBottomSheetContent(
                 verticalArrangement = Arrangement.spacedBy(Spacing.sm)
             ) {
                 itemsIndexed(items = queueItems, key = { _, item -> item.id }) { index, queueItem ->
-                    // 运行中条目接上当前任务的实时进度（远程含 PC 百分比透传）；
-                    // 非运行/无进度（如本地推理尚未回报）回退不确定样式。
-                    val runningFraction = processingUiState.task
+                    // 运行中条目接上当前任务的实时进度（本地分块/远程 PC 百分比透传）；
+                    // 非运行/无进度（如准备/加载模型阶段）回退不确定样式。
+                    val runningTask = processingUiState.task
                         ?.takeIf {
                             processingUiState.isProcessing &&
                                 queueItem.status == PersistedQueueItemStatus.RUNNING
                         }
-                        ?.progress
+                    val runningFraction = runningTask?.progress
+                    val runningPhaseCaption = runningTask?.let { runningPhaseLabel(it) }
                     DismissibleQueueItem(
                         index = index,
                         queueItem = queueItem,
                         isProcessing = processingUiState.isProcessing,
                         runningProgress = runningFraction,
+                        runningPhaseCaption = runningPhaseCaption,
                         modifier = Modifier.animateItem(),
                         onCancelProcessing = onCancelProcessing,
                         onRetryQueuedBatch = onRetryQueuedBatch,
@@ -272,6 +276,7 @@ private fun DismissibleQueueItem(
     queueItem: ProcessingQueueItemSummary,
     isProcessing: Boolean,
     runningProgress: Float?,
+    runningPhaseCaption: String?,
     modifier: Modifier = Modifier,
     onCancelProcessing: () -> Unit,
     onRetryQueuedBatch: (String) -> Unit,
@@ -318,6 +323,7 @@ private fun DismissibleQueueItem(
             queueItem = queueItem,
             isProcessing = isProcessing,
             runningProgress = runningProgress,
+            runningPhaseCaption = runningPhaseCaption,
             onCancelProcessing = onCancelProcessing,
             onRetryQueuedBatch = onRetryQueuedBatch,
             onRetryQueuedBatchFailedOnly = onRetryQueuedBatchFailedOnly,
@@ -334,6 +340,7 @@ private fun QueueItemCard(
     queueItem: ProcessingQueueItemSummary,
     isProcessing: Boolean,
     runningProgress: Float?,
+    runningPhaseCaption: String?,
     onCancelProcessing: () -> Unit,
     onRetryQueuedBatch: (String) -> Unit,
     onRetryQueuedBatchFailedOnly: (String) -> Unit,
@@ -386,6 +393,15 @@ private fun QueueItemCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (isRunning && !runningPhaseCaption.isNullOrBlank()) {
+                            Text(
+                                text = runningPhaseCaption,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         if (isFailed && !errorText.isNullOrBlank()) {
                             Text(
                                 text = errorText,

@@ -34,6 +34,9 @@ namespace upix {
 
 class TCPServer;
 class TCPSocket;
+#ifndef _WIN32
+class WakeSignal;
+#endif
 
 struct CoordinatorError {
     int code;
@@ -96,6 +99,17 @@ public:
     auto engine_idle_timeout() const -> std::chrono::seconds;
     void set_engine_factory(IdleEngineSlot::Factory factory);
     bool has_engine() const;
+
+    // Optional override for process_locally() used by loopback unit tests to
+    // drive Coordinator::pump_session_submits without GPU or model weights.
+    using LocalTaskHandler = std::function<expected<std::vector<uint8_t>, CoordinatorError>(
+        const std::string& model_name,
+        int width,
+        int height,
+        int channels,
+        std::function<void(float)> progress_sink,
+        const std::atomic<bool>* cancel_flag)>;
+    void set_local_task_handler(LocalTaskHandler handler);
 
     // Upscale a submitted image on the PC's local engine. `image_data` is raw
     // u8 pixels (width*height*channels). Replaces the old multi-worker
@@ -214,6 +228,11 @@ private:
         std::mutex send_order_m;
         std::condition_variable send_order_cv;
         bool send_ready = false;
+#ifndef _WIN32
+        // Non-owning wake signal owned by pump_session_submits; every worker
+        // thread joins before the signal is destroyed.
+        const WakeSignal* wake_signal = nullptr;
+#endif
     };
 
     // A CLIENT_SUBMIT captured off the session stream while a task was still
@@ -243,16 +262,25 @@ private:
         std::unique_ptr<std::jthread> worker;  // joins on destruction
     };
 
+    // Ownership invariant: once `ahead != nullptr`, `staged_data` has
+    // transferred ownership to the prefetch worker and is empty.
     struct CapturedSubmit {
         MessageHeader header{};
         std::vector<uint8_t> payload;      // full SUBMIT frame payload (struct [+ inline input])
-        std::vector<uint8_t> staged_data;  // DATA continuations consumed mid-task
+        std::vector<uint8_t> staged_data;  // DATA continuations consumed mid-task (moved out once ahead != nullptr)
         std::shared_ptr<AheadDecode> ahead;  // set once the head entry is fully staged
     };
 
     // Declared chunked length for a captured submit (0 = legacy single-frame
     // / invalid declaration). DATA continuations are matched against this.
     static uint32_t declared_chunk_len(const CapturedSubmit& cap);
+
+    // Stage one MSG_CLIENT_DATA continuation frame into a capture. Moves the
+    // chunk vector directly when a single chunk supplies the full declared
+    // payload; otherwise reserves `want` once before appending.
+    static void stage_chunk_data(CapturedSubmit& cap,
+                                 std::vector<uint8_t>&& chunk,
+                                 uint32_t want);
 
     // EXIF sniff → decode → channel normalize → orientation bake, the exact
     // input state run_client_task has historically built inline. Shared by
@@ -326,12 +354,14 @@ private:
     // can therefore be handed to a worker without touching the socket again.
     bool capture_input_complete(const CapturedSubmit& cap);
 
-    // Copy the compressed input out of a completed capture (chunked staged
-    // bytes or legacy inline tail). Never reads the socket: only feed it
-    // captures for which capture_input_complete() is true. Returns false with
-    // err set for a structurally invalid submit (caller replies a per-task
-    // error and keeps the session).
-    bool assemble_capture(const CapturedSubmit& cap, ClientTaskSubmit& task_out,
+    // Extract the compressed input from a completed capture (moves chunked
+    // staged bytes, copies legacy inline tail, or leaves input_out empty when
+    // cap.ahead != nullptr since ownership already moved to the prefetch
+    // worker). Never reads the socket: only feed it captures for which
+    // capture_input_complete() is true. Returns false with err set for a
+    // structurally invalid submit (caller replies a per-task error and keeps
+    // the session).
+    bool assemble_capture(CapturedSubmit& cap, ClientTaskSubmit& task_out,
                           std::vector<uint8_t>& input_out, std::string& err);
 
     bool pump_session_submits(WorkerConnection& conn, std::stop_token& st,
@@ -485,6 +515,7 @@ private:
 
     std::function<void(float)> on_task_progress_;
     std::function<void()> on_pending_approval_;
+    LocalTaskHandler local_task_handler_;
 
     // ── Phone pairing approval state ────────────────────────────────────────
     std::mutex approval_mtx_;
@@ -494,6 +525,8 @@ private:
     std::queue<PendingApproval> pending_approvals_;
     std::unordered_map<uint64_t, std::shared_ptr<std::promise<uint8_t>>> approval_futures_;
     uint64_t next_approval_id_ = 1;
+
+    friend struct CoordinatorTestAccess;
 };
 
 }

@@ -21,6 +21,7 @@ import androidx.core.app.ServiceCompat
 import io.upix.MainActivity
 import io.upix.R
 import io.upix.UpixApplication
+import io.upix.data.model.LocalItemPhase
 import io.upix.util.AppLocale
 import io.upix.util.buildShareImageChooserIntent
 import io.upix.util.buildShareMultipleImagesChooserIntent
@@ -253,7 +254,7 @@ class ProcessingKeepAliveService : Service() {
 
     private fun notifyProgress(snapshot: ForegroundProgressSnapshot) {
         val now = SystemClock.elapsedRealtime()
-        val key = "${snapshot.runningTaskId}|${snapshot.currentItemName}|${snapshot.active}"
+        val key = "${snapshot.runningTaskId}|${snapshot.currentItemName}|${snapshot.active}|${snapshot.localPhase}"
         if (key == lastProgressNotifyKey && now - lastProgressNotifyAtMs < PROGRESS_NOTIFY_MIN_INTERVAL_MS) {
             return
         }
@@ -274,22 +275,55 @@ class ProcessingKeepAliveService : Service() {
                 append(SEPARATOR)
                 append(localizedGetString(R.string.notification_processing_current, name))
             }
-            snapshot.remoteInferencePercent?.let { percent ->
-                append(SEPARATOR)
-                append(
-                    if (snapshot.remoteEtaSeconds != null && snapshot.remoteEtaSeconds > 0) {
-                        localizedGetString(
-                            R.string.processing_remote_phase_inference_eta,
-                            percent,
-                            snapshot.remoteEtaSeconds
-                        )
-                    } else {
-                        localizedGetString(R.string.processing_remote_phase_inference, percent)
+            if (snapshot.remoteMode) {
+                snapshot.remoteInferencePercent?.let { percent ->
+                    append(SEPARATOR)
+                    append(
+                        if (snapshot.remoteEtaSeconds != null && snapshot.remoteEtaSeconds > 0) {
+                            localizedGetString(
+                                R.string.processing_remote_phase_inference_eta,
+                                percent,
+                                snapshot.remoteEtaSeconds
+                            )
+                        } else {
+                            localizedGetString(R.string.processing_remote_phase_inference, percent)
+                        }
+                    )
+                }
+            } else {
+                val localPhaseText = when (snapshot.localPhase) {
+                    LocalItemPhase.PREPARING ->
+                        localizedGetString(R.string.processing_local_phase_preparing)
+                    LocalItemPhase.LOADING_MODEL ->
+                        localizedGetString(R.string.processing_local_phase_loading_model)
+                    LocalItemPhase.INFERENCE -> {
+                        val percent = snapshot.localInferencePercent
+                        val eta = snapshot.localEtaSeconds ?: 0
+                        when {
+                            percent == null ->
+                                localizedGetString(R.string.processing_local_phase_preparing)
+                            eta > 0 -> localizedGetString(
+                                R.string.processing_local_phase_inference_eta,
+                                percent,
+                                eta
+                            )
+                            else -> localizedGetString(
+                                R.string.processing_local_phase_inference,
+                                percent
+                            )
+                        }
                     }
-                )
+                    LocalItemPhase.ENCODING ->
+                        localizedGetString(R.string.processing_local_phase_encoding)
+                    null -> null
+                }
+                localPhaseText?.let { phaseText ->
+                    append(SEPARATOR)
+                    append(phaseText)
+                }
             }
         }
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(
                 localizedGetString(
@@ -298,7 +332,6 @@ class ProcessingKeepAliveService : Service() {
                 )
             )
             .setContentText(contentText)
-            .setProgress(snapshot.totalItems, snapshot.completedItems, snapshot.totalItems <= 0)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
@@ -309,7 +342,17 @@ class ProcessingKeepAliveService : Service() {
                 cancelPendingIntent()
             )
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-            .build()
+        if (!snapshot.remoteMode) {
+            val overallPercent = snapshot.overallProgressPercent
+            if (overallPercent == null || snapshot.totalItems <= 0) {
+                builder.setProgress(0, 0, true)
+            } else {
+                builder.setProgress(100, overallPercent.coerceIn(0, 100), false)
+            }
+        } else {
+            builder.setProgress(snapshot.totalItems, snapshot.completedItems, snapshot.totalItems <= 0)
+        }
+        return builder.build()
     }
 
     private fun notifyCompletion(completion: ForegroundCompletionSnapshot) {
