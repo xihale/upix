@@ -16,8 +16,9 @@
 namespace upix {
 
 struct ModelSceneInfo {
-    // zh display label(s), e.g. "动漫" or "照片,修复"; empty for models outside
-    // the curated catalog (user imports), which simply get no badge.
+    // Canonical lowercase ASCII scene token(s), e.g. "anime" or "photo,restore";
+    // empty for models outside the curated catalog (user imports), which simply
+    // get no badge.
     std::string_view scene;
     bool recommended = false;
 };

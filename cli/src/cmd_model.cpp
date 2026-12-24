@@ -51,7 +51,7 @@ auto size_label(std::uint64_t bytes) -> std::string {
     return mb(static_cast<double>(bytes));
 }
 
-// "[动漫] ★" style annotation for catalog models; empty for user imports.
+// "[anime] ★" style annotation for catalog models; empty for user imports.
 auto scene_suffix(const std::string& name) -> std::string {
     const auto meta = upix::classify_model_scene(name);
     if (meta.scene.empty()) return "";
@@ -60,7 +60,7 @@ auto scene_suffix(const std::string& name) -> std::string {
 
 // One-line legend so the tags/stars are self-explanatory in a terminal.
 auto print_scene_legend() -> void {
-    std::println("  ([场景] 适用：动漫/照片/综合/修复… · ★ 推荐)");
+    std::println("  ([scene] tags: anime/photo/general/restore/video/game · ★ recommended)");
 }
 
 int cmd_model_list(const args::Model& a) {
