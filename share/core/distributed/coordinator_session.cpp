@@ -301,6 +301,22 @@ uint32_t Coordinator::declared_chunk_len(const CapturedSubmit& cap) {
     return p.input_data_length;
 }
 
+void Coordinator::stage_chunk_data(CapturedSubmit& cap,
+                                   std::vector<uint8_t>&& chunk,
+                                   uint32_t want) {
+    if (chunk.empty()) {
+        return;
+    }
+    if (cap.staged_data.empty()) {
+        if (chunk.size() == want) {
+            cap.staged_data = std::move(chunk);
+            return;
+        }
+        cap.staged_data.reserve(want);
+    }
+    cap.staged_data.insert(cap.staged_data.end(), chunk.begin(), chunk.end());
+}
+
 // EXIF sniff → decode → channel normalize → orientation bake. Byte-identical
 // to what run_client_task has always built inline; factored out so the
 // submit-ahead prefetch thread can produce the same input state while the
@@ -366,26 +382,27 @@ void Coordinator::start_ahead_decode(CapturedSubmit& cap) {
     AheadDecode* state = cap.ahead.get();
     ClientTaskSubmit task{};
     const size_t header_size = parse_submit_header(cap.payload, task);
-    // Source snapshot: staged chunks for chunked submits, the payload tail
-    // for legacy inline ones. Either way a copy — the entry keeps owning its
-    // bytes because reassembly/serving reads them again later.
+    // Transfer ownership of staged_data into the prefetch worker for chunked
+    // submits (once cap.ahead != nullptr, staged_data has moved out). Legacy
+    // inline submits still copy the payload tail.
     std::vector<uint8_t> source;
     if (cap.staged_data.empty() && header_size > 0 &&
         cap.payload.size() > header_size) {
         source.assign(cap.payload.begin() + static_cast<std::ptrdiff_t>(header_size),
                       cap.payload.end());
     } else {
-        source = cap.staged_data;
+        source = std::move(cap.staged_data);
+        cap.staged_data.clear();
     }
-    const auto bytes = std::make_shared<const std::vector<uint8_t>>(
-        std::move(source));
     state->worker = std::make_unique<std::jthread>(
-        [this, state, task, bytes](std::stop_token) {
+        [this, state, task, bytes = std::move(source)](std::stop_token) mutable {
             std::vector<uint8_t> pixels;
             ImageMetadata metadata;
             int w = 0, h = 0, c = 0;
             const auto err = prepare_task_input(
-                task, *bytes, pixels, w, h, c, metadata);
+                task, bytes, pixels, w, h, c, metadata);
+            bytes.clear();
+            bytes.shrink_to_fit();
             {
                 std::lock_guard<std::mutex> lk(state->mtx);
                 if (err) {
@@ -448,6 +465,9 @@ void Coordinator::maybe_launch_head_prefetch(
 }
 
 bool Coordinator::capture_input_complete(const CapturedSubmit& cap) {
+    if (cap.ahead != nullptr) {
+        return true;
+    }
     if (cap.payload.size() == sizeof(ClientTaskSubmit) ||
         cap.payload.size() == kLegacyClientTaskSubmitSize) {
         // Chunked framing: complete once staged bytes reach the declared len.
@@ -462,7 +482,7 @@ bool Coordinator::capture_input_complete(const CapturedSubmit& cap) {
     return true;
 }
 
-bool Coordinator::assemble_capture(const CapturedSubmit& cap,
+bool Coordinator::assemble_capture(CapturedSubmit& cap,
                                    ClientTaskSubmit& task_out,
                                    std::vector<uint8_t>& input_out,
                                    std::string& err) {
@@ -474,13 +494,21 @@ bool Coordinator::assemble_capture(const CapturedSubmit& cap,
     const uint32_t data_len = task_out.input_data_length;
 
     if (cap.payload.size() == header_size) {
-        // Chunked: staged_data must hold exactly the declared payload.
+        // Chunked: staged_data holds the declared payload unless ownership
+        // already transferred to cap.ahead.
         if (data_len == 0 || data_len > MAX_NETWORK_PAYLOAD) {
             err = "invalid chunked submit size";
             return false;
         }
-        input_out.resize(data_len);
-        std::memcpy(input_out.data(), cap.staged_data.data(), data_len);
+        if (cap.ahead != nullptr) {
+            input_out.clear();
+            return true;
+        }
+        input_out = std::move(cap.staged_data);
+        cap.staged_data.clear();
+        if (input_out.size() > data_len) {
+            input_out.resize(data_len);
+        }
         return true;
     }
 
@@ -490,6 +518,10 @@ bool Coordinator::assemble_capture(const CapturedSubmit& cap,
         header_size + data_len > cap.payload.size()) {
         err.clear();
         return false;
+    }
+    if (cap.ahead != nullptr) {
+        input_out.clear();
+        return true;
     }
     input_out.assign(cap.payload.begin() + static_cast<std::ptrdiff_t>(header_size),
                      cap.payload.end());
@@ -588,7 +620,7 @@ bool Coordinator::pump_session_submits(
                 return false;  // broken legacy framing: drop the connection
             }
             LOG_INFO("Coordinator", "Serving staged submit: {} ({})",
-                     detail::format_bytes(input.size()),
+                     detail::format_bytes(task.input_data_length),
                      (cap.payload.size() == sizeof(ClientTaskSubmit) ||
                       cap.payload.size() == kLegacyClientTaskSubmitSize)
                          ? "chunked" : "inline");
@@ -688,16 +720,14 @@ bool Coordinator::pump_session_submits(
         // mismatch / sender bug): answer a PER-TASK error and abandon only
         // that capture so the peer can fall back to a legacy single-frame
         // submit on this live session. Never drop the connection here.
-        if (!captures.empty()) {
+        if (!captures.empty() && !captures.front().ahead) {
             const uint32_t want = declared_chunk_len(captures.front());
-            const size_t& have = captures.front().staged_data.size();
+            const size_t have = captures.front().staged_data.size();
             if (want > 0 && have < want) {
                 CapturedSubmit& head = captures.front();
                 if (frame->first.type == MessageType::MSG_CLIENT_DATA &&
                     frame->second.size() <= want - have) {
-                    head.staged_data.insert(head.staged_data.end(),
-                                            frame->second.begin(),
-                                            frame->second.end());
+                    stage_chunk_data(head, std::move(frame->second), want);
                     maybe_launch_head_prefetch(captures);
                     continue;
                 }
@@ -743,19 +773,18 @@ bool Coordinator::pump_session_submits(
         }
 
         if (frame->first.type == MessageType::MSG_CLIENT_DATA && !captures.empty() &&
-            declared_chunk_len(captures.back()) > 0 &&
-            frame->second.size() <=
-                declared_chunk_len(captures.back()) -
-                    captures.back().staged_data.size()) {
-            captures.back().staged_data.insert(captures.back().staged_data.end(),
-                                               frame->second.begin(),
-                                               frame->second.end());
-            // Tail entry fully staged while the GPU may still be busy: start
-            // the prefetch decode now so its inference begins without paying
-            // input prep. Only completions get one — deeper prefetches would
-            // pin decoded frames in RAM for no latency gain.
-            maybe_launch_head_prefetch(captures);
-            continue;
+            !captures.back().ahead) {
+            const uint32_t want = declared_chunk_len(captures.back());
+            if (want > 0 &&
+                frame->second.size() <= want - captures.back().staged_data.size()) {
+                stage_chunk_data(captures.back(), std::move(frame->second), want);
+                // Tail entry fully staged while the GPU may still be busy: start
+                // the prefetch decode now so its inference begins without paying
+                // input prep. Only completions get one — deeper prefetches would
+                // pin decoded frames in RAM for no latency gain.
+                maybe_launch_head_prefetch(captures);
+                continue;
+            }
         }
 
         // A frame that cannot belong to any open capture slot (non-submit,
@@ -842,6 +871,10 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
         std::vector<uint8_t> image_data;
         ImageMetadata input_metadata;
         if (predecoded) {
+            if (!compressed_input.empty()) {
+                compressed_input.clear();
+                compressed_input.shrink_to_fit();
+            }
             std::unique_lock<std::mutex> lk(predecoded->mtx);
             predecoded->cv.wait(lk, [&] { return predecoded->ready; });
             if (!predecoded->ok) {
