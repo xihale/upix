@@ -172,6 +172,73 @@ function clampU8(v) {
   return Math.floor(v + 0.5);
 }
 
+function computeHorizontalRow(
+  srcU8,
+  srcRowOff,
+  ringBuf,
+  dstRowOff,
+  dstW,
+  channels,
+  hasAlpha,
+  alphaCh,
+  planX,
+) {
+  const { starts, counts, offsets, weights } = planX;
+  for (let x = 0; x < dstW; x += 1) {
+    const start = starts[x];
+    const count = counts[x];
+    const wOff = offsets[x];
+    let a0 = 0;
+    let a1 = 0;
+    let a2 = 0;
+    let a3 = 0;
+
+    if (hasAlpha) {
+      if (channels === 4) {
+        for (let k = 0; k < count; k += 1) {
+          const w = weights[wOff + k];
+          const pxOff = srcRowOff + (start + k) * 4;
+          const alpha = srcU8[pxOff + 3];
+          const wa = w * (alpha / 255);
+          a0 += srcU8[pxOff] * wa;
+          a1 += srcU8[pxOff + 1] * wa;
+          a2 += srcU8[pxOff + 2] * wa;
+          a3 += alpha * w;
+        }
+      } else {
+        for (let k = 0; k < count; k += 1) {
+          const w = weights[wOff + k];
+          const pxOff = srcRowOff + (start + k) * 2;
+          const alpha = srcU8[pxOff + alphaCh];
+          const wa = w * (alpha / 255);
+          a0 += srcU8[pxOff] * wa;
+          a1 += alpha * w;
+        }
+      }
+    } else if (channels === 3) {
+      for (let k = 0; k < count; k += 1) {
+        const w = weights[wOff + k];
+        const pxOff = srcRowOff + (start + k) * 3;
+        a0 += srcU8[pxOff] * w;
+        a1 += srcU8[pxOff + 1] * w;
+        a2 += srcU8[pxOff + 2] * w;
+      }
+    } else {
+      for (let k = 0; k < count; k += 1) {
+        const w = weights[wOff + k];
+        const pxOff = srcRowOff + (start + k);
+        a0 += srcU8[pxOff] * w;
+      }
+    }
+
+    const dstOff = dstRowOff + x * channels;
+    ringBuf[dstOff] = a0;
+    if (channels >= 2) ringBuf[dstOff + 1] = a1;
+    if (channels >= 3) ringBuf[dstOff + 2] = a2;
+    if (channels === 4) ringBuf[dstOff + 3] = a3;
+  }
+}
+
 /**
  * Separable Lanczos-3 / Catmull-Rom bicubic resampler for interleaved u8 pixel buffers.
  * Supports 1 to 4 channels; uses premultiplied alpha for 2- and 4-channel buffers.
@@ -198,109 +265,104 @@ export function resizeImageU8(srcU8, srcW, srcH, dstW, dstH, channels, filter = 
   const planX = buildTapPlan(srcW, dstW, filter);
   const planY = buildTapPlan(srcH, dstH, filter);
 
-  // Horizontal pass: srcW x srcH -> dstW x srcH (float)
-  const tmp = new Float32Array(dstW * srcH * channels);
   const srcRowStride = srcW * channels;
-  const tmpRowStride = dstW * channels;
+  const rowStride = dstW * channels;
 
-  for (let y = 0; y < srcH; y += 1) {
-    const srcRowOff = y * srcRowStride;
-    const tmpRowOff = y * tmpRowStride;
-    for (let x = 0; x < dstW; x += 1) {
-      const start = planX.starts[x];
-      const count = planX.counts[x];
-      const wOff = planX.offsets[x];
-      let a0 = 0;
-      let a1 = 0;
-      let a2 = 0;
-      let a3 = 0;
-
-      if (hasAlpha) {
-        for (let k = 0; k < count; k += 1) {
-          const w = planX.weights[wOff + k];
-          const pxOff = srcRowOff + (start + k) * channels;
-          const alpha = srcU8[pxOff + alphaCh];
-          const wa = w * (alpha / 255);
-          if (channels === 4) {
-            a0 += srcU8[pxOff] * wa;
-            a1 += srcU8[pxOff + 1] * wa;
-            a2 += srcU8[pxOff + 2] * wa;
-            a3 += alpha * w;
-          } else {
-            a0 += srcU8[pxOff] * wa;
-            a1 += alpha * w;
-          }
-        }
-      } else {
-        for (let k = 0; k < count; k += 1) {
-          const w = planX.weights[wOff + k];
-          const pxOff = srcRowOff + (start + k) * channels;
-          a0 += srcU8[pxOff] * w;
-          if (channels === 3) {
-            a1 += srcU8[pxOff + 1] * w;
-            a2 += srcU8[pxOff + 2] * w;
-          }
-        }
-      }
-
-      const dstOff = tmpRowOff + x * channels;
-      tmp[dstOff] = a0;
-      if (channels >= 2) tmp[dstOff + 1] = a1;
-      if (channels >= 3) tmp[dstOff + 2] = a2;
-      if (channels === 4) tmp[dstOff + 3] = a3;
+  let maxTapCount = 1;
+  for (let y = 0; y < dstH; y += 1) {
+    if (planY.counts[y] > maxTapCount) {
+      maxTapCount = planY.counts[y];
     }
   }
 
-  // Vertical pass: dstW x srcH -> dstW x dstH (u8)
+  // Streaming horizontal row ring buffer + row-major vertical scratch accumulator.
+  const ringBuf = new Float32Array(maxTapCount * rowStride);
+  const cachedRowIndex = new Int32Array(maxTapCount);
+  cachedRowIndex.fill(-1);
+  const accRow = new Float64Array(rowStride);
+
   const out = new Uint8Array(dstW * dstH * channels);
+  const {
+    starts: yStarts,
+    counts: yCounts,
+    offsets: yOffsets,
+    weights: yWeights,
+  } = planY;
+
   for (let y = 0; y < dstH; y += 1) {
-    const start = planY.starts[y];
-    const count = planY.counts[y];
-    const wOff = planY.offsets[y];
-    const outRowOff = y * tmpRowStride;
+    const start = yStarts[y];
+    const count = yCounts[y];
+    const wOff = yOffsets[y];
 
-    for (let x = 0; x < dstW; x += 1) {
-      const xOff = x * channels;
-      let a0 = 0;
-      let a1 = 0;
-      let a2 = 0;
-      let a3 = 0;
-
-      for (let k = 0; k < count; k += 1) {
-        const w = planY.weights[wOff + k];
-        const pxOff = (start + k) * tmpRowStride + xOff;
-        a0 += tmp[pxOff] * w;
-        if (channels >= 2) a1 += tmp[pxOff + 1] * w;
-        if (channels >= 3) a2 += tmp[pxOff + 2] * w;
-        if (channels === 4) a3 += tmp[pxOff + 3] * w;
+    for (let k = 0; k < count; k += 1) {
+      const sy = start + k;
+      const slot = sy % maxTapCount;
+      if (cachedRowIndex[slot] !== sy) {
+        computeHorizontalRow(
+          srcU8,
+          sy * srcRowStride,
+          ringBuf,
+          slot * rowStride,
+          dstW,
+          channels,
+          hasAlpha,
+          alphaCh,
+          planX,
+        );
+        cachedRowIndex[slot] = sy;
       }
+    }
 
-      const dstOff = outRowOff + xOff;
-      if (hasAlpha) {
-        const rawAlpha = channels === 4 ? a3 : a1;
-        const alphaClamped = Math.max(0, Math.min(255, rawAlpha));
-        const alphaU8 = clampU8(alphaClamped);
-        if (alphaClamped > 1e-3) {
-          const invA = 255 / alphaClamped;
-          out[dstOff] = clampU8(a0 * invA);
-          if (channels === 4) {
-            out[dstOff + 1] = clampU8(a1 * invA);
-            out[dstOff + 2] = clampU8(a2 * invA);
-          }
-        } else {
-          out[dstOff] = 0;
-          if (channels === 4) {
+    for (let k = 0; k < count; k += 1) {
+      const w = yWeights[wOff + k];
+      const ringOff = ((start + k) % maxTapCount) * rowStride;
+      if (k === 0) {
+        for (let i = 0; i < rowStride; i += 1) {
+          accRow[i] = ringBuf[ringOff + i] * w;
+        }
+      } else {
+        for (let i = 0; i < rowStride; i += 1) {
+          accRow[i] += ringBuf[ringOff + i] * w;
+        }
+      }
+    }
+
+    const outRowOff = y * rowStride;
+    if (hasAlpha) {
+      if (channels === 4) {
+        for (let xOff = 0; xOff < rowStride; xOff += 4) {
+          const alphaClamped = Math.max(0, Math.min(255, accRow[xOff + 3]));
+          const alphaU8 = clampU8(alphaClamped);
+          const dstOff = outRowOff + xOff;
+          if (alphaClamped > 1e-3) {
+            const invA = 255 / alphaClamped;
+            out[dstOff] = clampU8(accRow[xOff] * invA);
+            out[dstOff + 1] = clampU8(accRow[xOff + 1] * invA);
+            out[dstOff + 2] = clampU8(accRow[xOff + 2] * invA);
+          } else {
+            out[dstOff] = 0;
             out[dstOff + 1] = 0;
             out[dstOff + 2] = 0;
           }
+          out[dstOff + 3] = alphaU8;
         }
-        out[dstOff + alphaCh] = alphaU8;
       } else {
-        out[dstOff] = clampU8(a0);
-        if (channels === 3) {
-          out[dstOff + 1] = clampU8(a1);
-          out[dstOff + 2] = clampU8(a2);
+        for (let xOff = 0; xOff < rowStride; xOff += 2) {
+          const alphaClamped = Math.max(0, Math.min(255, accRow[xOff + 1]));
+          const alphaU8 = clampU8(alphaClamped);
+          const dstOff = outRowOff + xOff;
+          if (alphaClamped > 1e-3) {
+            const invA = 255 / alphaClamped;
+            out[dstOff] = clampU8(accRow[xOff] * invA);
+          } else {
+            out[dstOff] = 0;
+          }
+          out[dstOff + 1] = alphaU8;
         }
+      }
+    } else {
+      for (let i = 0; i < rowStride; i += 1) {
+        out[outRowOff + i] = clampU8(accRow[i]);
       }
     }
   }
