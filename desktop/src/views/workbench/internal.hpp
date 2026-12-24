@@ -124,6 +124,7 @@ void renderEmptyDropzone(ImDrawList* dl, const upix::ui::flex::Rect& stageRect,
 
 void renderFloatingZoomCapsule(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
                                UiViewState& ui, float fitScale, float effScale,
+                               bool isCompare, bool modal,
                                bool& stagePixelated, upix::ui::flex::Rect& outCapsuleR);
 
 void renderRunningTelemetryPill(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,

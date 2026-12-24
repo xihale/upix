@@ -33,7 +33,10 @@ namespace upix {
 auto gather_directory_tasks(const std::string& input_dir,
                             const std::string& output_dir,
                             std::string& error,
-                            bool recursive = true)
+                            bool recursive = true,
+                            std::string_view filename_template = {},
+                            std::string_view model_name = {},
+                            double scale = 0.0)
     -> std::optional<std::vector<std::pair<std::string, std::string>>>;
 
 // An input item together with its optional folder-batch root (empty for single
@@ -53,7 +56,10 @@ auto compute_batch_output_path(const BatchInput& in,
                                const std::string& model_name,
                                const ProcessingConfig& cfg,
                                const std::string& custom_out_dir,
-                               bool overwrite_original) -> std::filesystem::path;
+                               bool overwrite_original,
+                               double scale = 0.0,
+                               int width = 0,
+                               int height = 0) -> std::filesystem::path;
 
 // Copies `src` to `<parent>/upix_orig/<filename>` via an atomic sibling temp
 // file if that backup does not already exist (never clobbers an existing backup).
@@ -75,6 +81,7 @@ struct BatchRequest {
     bool force = false;                // re-process SR-marked inputs
     bool overwrite_original = false;   // write results back onto inputs (locks format to Follow)
     bool backup_original = true;       // when overwrite_original, save once into upix_orig/
+    OverwritePolicy overwrite_policy = OverwritePolicy::Overwrite;
     bool use_gpu = true;
     int jobs = 1;
     // When false, GPU directory runs may size the worker count from the VRAM

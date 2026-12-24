@@ -441,6 +441,136 @@ void test_gather_and_paths(const fs::path& tmp) {
           tiff_bmp_dir / "scan1_AnimeSharp-x4.bmp");
 }
 
+void test_filename_templates_and_overwrite_policy(const fs::path& tmp) {
+    // Token expansion ({stem}, {model}, {scale}, {w}, {h}).
+    CHECK(format_output_filename(
+              "{stem}_{model}_x{scale}_{w}x{h}",
+              FilenameTemplateContext{
+                  .stem = "sunset",
+                  .model = "Real-ESRGAN-x4",
+                  .scale = 4.0,
+                  .width = 3840,
+                  .height = 2160,
+              }) == "sunset_Real-ESRGAN-x4_x4_3840x2160");
+
+    // Fractional scale formatting.
+    CHECK(format_output_filename(
+              "{stem}_x{scale}",
+              FilenameTemplateContext{.stem = "pic", .model = "m", .scale = 1.5}) ==
+          "pic_x1.5");
+
+    // Unknown tokens preserved verbatim.
+    CHECK(format_output_filename(
+              "{stem}_{unknown}_{model}",
+              FilenameTemplateContext{.stem = "cat", .model = "Span-x2", .scale = 2.0}) ==
+          "cat_{unknown}_Span-x2");
+
+    // Path traversal & separator stripping while keeping Unicode intact.
+    CHECK(format_output_filename(
+              "../../evil/{stem}\\..\\sub",
+              FilenameTemplateContext{.stem = "日本語_한국어_café_Кириллица", .model = "m"}) ==
+          "evil日本語_한국어_café_Кириллицаsub");
+
+    // Empty / dot-only expansion falls back to sanitized stem.
+    CHECK(format_output_filename(
+              "../..///...",
+              FilenameTemplateContext{.stem = "photo", .model = "m"}) == "photo");
+
+    // template_uses_dimensions detection.
+    CHECK(!template_uses_dimensions("{stem}_{model}_x{scale}"));
+    CHECK(template_uses_dimensions("{stem}_{w}x{h}"));
+    CHECK(template_uses_dimensions("{stem}_{h}"));
+
+    // derive_default_output with filename template.
+    CHECK(derive_default_output(
+              (tmp / "hero.png").string(), "AnimeSharp-x4", false,
+              "{stem}_{model}_{w}x{h}", 4.0, 2000, 1000) ==
+          (tmp / "hero_AnimeSharp-x4_2000x1000.png").string());
+
+    // gather_directory_tasks & compute_batch_output_path with template.
+    const fs::path tmpl_in = tmp / "tmpl_in";
+    const fs::path tmpl_out = tmp / "tmpl_out";
+    write_bytes(tmpl_in / "sub" / "花_café.png", make_minimal_png_header(100, 50));
+    std::string err;
+    auto tmpl_tasks = gather_directory_tasks(
+        tmpl_in.string(), tmpl_out.string(), err, true, "{stem}_{model}_x{scale}", "Span-x2", 2.0);
+    CHECK(tmpl_tasks.has_value());
+    CHECK(tmpl_tasks->size() == 1);
+    CHECK(fs::path(tmpl_tasks->front().second) == tmpl_out / "sub" / "花_café_Span-x2_x2.png");
+
+    ProcessingConfig tmpl_cfg;
+    tmpl_cfg.filename_template = "{stem}_{model}_x{scale}";
+    const BatchInput item{(tmpl_in / "sub" / "花_café.png").string(), tmpl_in.string()};
+    CHECK(compute_batch_output_path(item, "Span-x2", tmpl_cfg, "", false, 2.0) ==
+          tmpl_in / "upix_Span-x2" / "sub" / "花_café_Span-x2_x2.png");
+    // overwrite_original ignores filename_template.
+    CHECK(compute_batch_output_path(item, "Span-x2", tmpl_cfg, "", true, 2.0) ==
+          tmpl_in / "sub" / "花_café.png");
+
+    // resolve_unique_output_path appends _2, _3, ...
+    const fs::path col_dir = tmp / "rename_test";
+    const fs::path base = col_dir / "out.png";
+    CHECK(resolve_unique_output_path(base) == base);
+    write_bytes(base, "1");
+    CHECK(resolve_unique_output_path(base) == col_dir / "out_2.png");
+    write_bytes(col_dir / "out_2.png", "2");
+    CHECK(resolve_unique_output_path(base) == col_dir / "out_3.png");
+
+    // BatchRunner::prepare_task Skip policy skips before decoding (even if input is header-only/undecodable).
+    const fs::path policy_dir = tmp / "policy_test";
+    const fs::path header_only_in = policy_dir / "in.png";
+    write_bytes(header_only_in, make_minimal_png_header(32, 16));
+    const fs::path expected_dim_out = policy_dir / "out" / "in_64x32.png";
+    write_bytes(expected_dim_out, "ALREADY_DONE");
+
+    ProcessingConfig skip_cfg;
+    skip_cfg.filename_template = "{stem}_{w}x{h}";
+    skip_cfg.overwrite_policy = OverwritePolicy::Skip;
+    BatchCallbacks cbs;
+    std::string skipped_path;
+    cbs.on_skipped = [&](const std::string& p) { skipped_path = p; };
+    std::atomic<bool> cancel{false};
+    std::string model_name = "Span-x2";
+    detail::BatchRunner skip_runner{
+        .config = skip_cfg,
+        .callbacks = cbs,
+        .cancel = cancel,
+        .model_name_used = model_name,
+        .model_scale_factor = 2,
+        .overwrite_policy = OverwritePolicy::Skip,
+    };
+    auto skip_outcome = skip_runner.prepare_task(
+        header_only_in.string(), (policy_dir / "out" / "in.png").string());
+    CHECK(skip_outcome.status == detail::PrepareStatus::Skipped);
+    CHECK(skip_runner.skip_count.load() == 1);
+    CHECK(skipped_path == header_only_in.string());
+
+    // BatchRunner::prepare_task Rename policy disambiguates existing output with _2.
+    Image real_img(8, 6, 3);
+    std::memset(real_img.data(), 200, real_img.size());
+    const fs::path real_in = policy_dir / "real.png";
+    CHECK(real_img.save(real_in, 90).has_value());
+    const fs::path real_out = policy_dir / "out" / "real_16x12.png";
+    write_bytes(real_out, "EXISTING");
+
+    ProcessingConfig rename_cfg;
+    rename_cfg.filename_template = "{stem}_{w}x{h}";
+    rename_cfg.overwrite_policy = OverwritePolicy::Rename;
+    detail::BatchRunner rename_runner{
+        .config = rename_cfg,
+        .callbacks = BatchCallbacks{},
+        .cancel = cancel,
+        .model_name_used = model_name,
+        .model_scale_factor = 2,
+        .overwrite_policy = OverwritePolicy::Rename,
+    };
+    auto rename_outcome = rename_runner.prepare_task(
+        real_in.string(), (policy_dir / "out" / "real.png").string());
+    CHECK(rename_outcome.status == detail::PrepareStatus::Ok);
+    CHECK(rename_outcome.task.has_value());
+    CHECK(fs::path(rename_outcome.task->out_path) == policy_dir / "out" / "real_16x12_2.png");
+}
+
 void test_backup_original_once(const fs::path& tmp) {
     const fs::path src = tmp / "photos" / "pic.png";
     write_bytes(src, "ORIGINAL_DATA");
@@ -518,6 +648,7 @@ int main() {
     test_bounded_gpu_vram_probing();
     test_bounded_probe_1000_files(tmp);
     test_gather_and_paths(tmp);
+    test_filename_templates_and_overwrite_policy(tmp);
     test_backup_original_once(tmp);
     test_bicubic_separable();
 

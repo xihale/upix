@@ -3,6 +3,7 @@
 // notice, and deterministic processing telemetry.
 
 import { clamp, h, text } from './dom.js';
+import { COMPARE_MODES, computeLensGeometry, nextCompareMode } from './compare.js';
 import { icon } from './icons.js';
 import { formatDims, formatNum, formatSizeDelta, getBackends } from './format.js';
 import { progressBar } from './controls.js';
@@ -71,6 +72,14 @@ export function mountStage({ host, dropTarget, store, actions }) {
   const layerAfter = h('div', { class: 'layer layer-after' }, canvasAfter);
   const layerBefore = h('div', { class: 'layer layer-before' }, canvasBefore);
 
+  const lensImgBefore = h('img', { class: 'lens-img', alt: '', draggable: false, decoding: 'async' });
+  const lensImgAfter = h('img', { class: 'lens-img', alt: '', draggable: false, decoding: 'async' });
+  const lensBadgeBefore = h('span', { class: 'lens-badge lens-badge-before mono' }, t('stage.lensOriginal'));
+  const lensBadgeAfter = h('span', { class: 'lens-badge lens-badge-after mono' }, t('stage.lensUpscaled'));
+  const lensLoupe = h('div', { class: 'lens-loupe', hidden: true, 'aria-hidden': 'true' },
+    h('div', { class: 'lens-half lens-before' }, lensImgBefore, lensBadgeBefore),
+    h('div', { class: 'lens-half lens-after' }, lensImgAfter, lensBadgeAfter));
+
   const handle = h('div', {
     class: 'curtain-handle', role: 'slider', tabindex: '0',
     'aria-label': t('stage.curtainLabel'),
@@ -81,7 +90,33 @@ export function mountStage({ host, dropTarget, store, actions }) {
     h('i', { class: 'curtain-line' }), h('i', { class: 'curtain-hit' }), handle);
   const tagBefore = h('span', { class: 'stage-tag tag-before mono' });
   const tagAfter = h('span', { class: 'stage-tag tag-after mono' });
-  const viewport = h('div', { class: 'viewport' }, layerAfter, layerBefore, curtain, tagBefore, tagAfter);
+  const viewport = h('div', { class: 'viewport' }, layerAfter, layerBefore, curtain, lensLoupe, tagBefore, tagAfter);
+
+  const compareButtons = COMPARE_MODES.map(m => h('button', {
+    type: 'button',
+    class: 'zoom-btn compare-mode-btn',
+    dataset: { compareMode: m.id },
+    'aria-pressed': 'false',
+    title: t('stage.compareModeTitle'),
+    onclick: () => actions.setSettings({ compareMode: m.id }),
+  }, t(m.key)));
+  const compareModeGroup = h('div', {
+    class: 'compare-mode-group',
+    role: 'group',
+    'aria-label': t('stage.compareGroupLabel'),
+  }, ...compareButtons);
+  const holdOrigLabel = h('span', {}, t('stage.holdOriginal'));
+  const holdOrigBtn = h('button', {
+    type: 'button',
+    class: 'zoom-btn hold-orig-btn',
+    'aria-pressed': 'false',
+    title: t('stage.holdOriginalTitle'),
+  }, holdOrigLabel, h('kbd', { class: 'capsule-kbd mono', 'aria-hidden': 'true' }, 'B'));
+  const compareControls = h('div', { class: 'compare-controls', hidden: true },
+    compareModeGroup,
+    h('i', { class: 'capsule-sep', 'aria-hidden': 'true' }),
+    holdOrigBtn,
+    h('i', { class: 'capsule-sep', 'aria-hidden': 'true' }));
 
   const zoomReadout = h('span', { class: 'zoom-readout mono', 'aria-live': 'off' }, formatPercent(100));
   const zoomButtons = ZOOMS.map(z => h('button', {
@@ -93,10 +128,9 @@ export function mountStage({ host, dropTarget, store, actions }) {
     type: 'button', class: 'zoom-btn', 'aria-pressed': 'false', title: t('stage.pixelTitle'),
     onclick: () => actions.setSettings({ pixelated: !store.get().settings.pixelated }),
   }, t('stage.pixel'));
-  // Zoom controls float at the bottom edge of the well — the thumb zone on
-  // phones, editor-style on desktop.
+  // Unified comparison + zoom capsule floating at the bottom edge of the well.
   const zoomGroup = h('div', { class: 'zoom-group zoom-capsule', role: 'group', 'aria-label': t('stage.zoomGroupLabel') },
-    ...zoomButtons, pixelBtn, zoomReadout);
+    compareControls, ...zoomButtons, pixelBtn, zoomReadout);
 
   // Flush SR marker strip (never obscures image)
   const noticeText = h('span', { class: 'notice-text' });
@@ -138,7 +172,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
   const veil = h('div', { class: 'drop-veil', 'aria-hidden': 'true' }, veilLabel);
   host.append(empty, view, veil);
 
-  // ── view state (zoom / pan / curtain) ────────────────────────────────────
+  // ── view state (zoom / pan / curtain / compare mode / lens) ──────────────
   let shown = { id: null, before: '', after: '' };
   let base = null;
   let mode = 'fit';
@@ -149,12 +183,32 @@ export function mountStage({ host, dropTarget, store, actions }) {
   let split = 0.5;
   let hasResult = false;
   let drag = null;
+  let holdKeyActive = false;
+  let holdBtnActive = false;
+  let lensPtr = null; // normalized { nx, ny } in viewport [0, 1]
+  let lastPaneWidth = 0;
   const dpr = () => window.devicePixelRatio || 1;
 
   function activeItem() {
     const { queue, activeId } = store.get();
     return queue.find(i => i.id === activeId) ?? null;
   }
+
+  function isBusy() {
+    const item = activeItem();
+    return store.get().running || item?.status === 'processing';
+  }
+
+  function currentCompareMode() {
+    const cm = store.get().settings.compareMode;
+    return COMPARE_MODES.some(m => m.id === cm) ? cm : 'split';
+  }
+
+  const isHoldingOriginal = () => hasResult && !isBusy() && (holdKeyActive || holdBtnActive);
+  const isSideBySide = () => hasResult && !isBusy() && !isHoldingOriginal() && currentCompareMode() === 'side-by-side';
+  const isLensMode = () => hasResult && !isBusy() && !isHoldingOriginal() && currentCompareMode() === 'lens';
+  const isSplitMode = () => hasResult && !isBusy() && !isHoldingOriginal() && currentCompareMode() === 'split';
+  const paneWidth = () => (isSideBySide() ? viewport.clientWidth / 2 : viewport.clientWidth);
 
   function baseSize(item) {
     const r = item?.result;
@@ -164,15 +218,58 @@ export function mountStage({ host, dropTarget, store, actions }) {
     return null;
   }
 
-  const isZoomed = () => !!base && (base.w * scale > viewport.clientWidth + 1 || base.h * scale > viewport.clientHeight + 1);
+  const isZoomed = () => !!base && (base.w * scale > paneWidth() + 1 || base.h * scale > viewport.clientHeight + 1);
 
   function clampPan() {
-    const vw = viewport.clientWidth;
+    const vw = paneWidth();
     const vh = viewport.clientHeight;
     const w = base.w * scale;
     const hh = base.h * scale;
     tx = w <= vw ? (vw - w) / 2 : clamp(tx, vw - w, 0);
     ty = hh <= vh ? (vh - hh) / 2 : clamp(ty, vh - hh, 0);
+  }
+
+  function updateLens() {
+    const active = isLensMode() && !!base;
+    lensLoupe.hidden = !active;
+    if (!active) return;
+    const vw = viewport.clientWidth;
+    const vh = viewport.clientHeight;
+    if (!vw || !vh) return;
+    const d = dpr();
+    const imgX = Math.round(tx * d) / d;
+    const imgY = Math.round(ty * d) / d;
+    const imgW = base.w * scale;
+    const imgH = base.h * scale;
+    const ptrX = lensPtr ? lensPtr.nx * vw : imgX + imgW / 2;
+    const ptrY = lensPtr ? lensPtr.ny * vh : imgY + imgH / 2;
+    const capsuleReserve = zoomGroup.offsetHeight ? zoomGroup.offsetHeight + 20 : 54;
+    const availH = Math.max(96, vh - capsuleReserve);
+    const loupeW = Math.min(200, Math.max(120, vw - 24));
+    const loupeH = Math.min(180, Math.max(104, availH - 16));
+    const geom = computeLensGeometry({
+      ptrX,
+      ptrY,
+      imgX,
+      imgY,
+      imgW,
+      imgH,
+      viewW: vw,
+      viewH: Math.max(loupeH + 16, vh - capsuleReserve),
+      loupeW,
+      loupeH,
+      dpr: d,
+      mag: 2,
+      pad: 8,
+    });
+    lensLoupe.style.width = `${geom.width}px`;
+    lensLoupe.style.height = `${geom.height}px`;
+    lensLoupe.style.transform = `translate(${geom.left}px, ${geom.top}px)`;
+    for (const img of [lensImgBefore, lensImgAfter]) {
+      img.style.width = `${geom.cropW}px`;
+      img.style.height = `${geom.cropH}px`;
+      img.style.transform = `translate(${geom.imgLeft}px, ${geom.imgTop}px)`;
+    }
   }
 
   function apply() {
@@ -193,13 +290,18 @@ export function mountStage({ host, dropTarget, store, actions }) {
       b.setAttribute('aria-pressed', String(on));
     }
     viewport.dataset.zoomed = String(isZoomed());
+    updateLens();
   }
 
   function layout() {
     if (!base) return;
-    const vw = viewport.clientWidth;
+    const vw = paneWidth();
     const vh = viewport.clientHeight;
     if (!vw || !vh) return;
+    if (mode === 'free' && lastPaneWidth > 0 && lastPaneWidth !== vw) {
+      tx += (vw - lastPaneWidth) / 2;
+    }
+    lastPaneWidth = vw;
     const pad = 24;
     fit = Math.min((vw - pad * 2) / base.w, (vh - pad * 2) / base.h);
     if (!(fit > 0)) fit = Math.min(vw / base.w, vh / base.h);
@@ -209,9 +311,28 @@ export function mountStage({ host, dropTarget, store, actions }) {
     apply();
   }
 
+  function syncCompareVisuals() {
+    const cm = currentCompareMode();
+    const holding = isHoldingOriginal();
+    const showCompare = hasResult && !isBusy();
+    compareControls.hidden = !showCompare;
+    viewport.dataset.compareMode = showCompare ? cm : 'split';
+    viewport.dataset.holdOriginal = String(holding);
+    holdOrigBtn.setAttribute('aria-pressed', String(holding));
+    for (const b of compareButtons) {
+      b.setAttribute('aria-pressed', String(b.dataset.compareMode === cm));
+    }
+    curtain.hidden = !isSplitMode();
+    layerAfter.hidden = !hasResult || holding;
+    layerBefore.hidden = isLensMode();
+    tagBefore.hidden = !hasResult;
+    tagAfter.hidden = !hasResult || holding;
+    layout();
+  }
+
   function zoomFit() { mode = 'fit'; layout(); }
 
-  function zoomTo(target, cx = viewport.clientWidth / 2, cy = viewport.clientHeight / 2) {
+  function zoomTo(target, cx = paneWidth() / 2, cy = viewport.clientHeight / 2) {
     if (!base) return;
     const next = clamp(target, Math.min(fit, 1 / dpr()), 32);
     tx = cx - (cx - tx) * (next / scale);
@@ -236,15 +357,57 @@ export function mountStage({ host, dropTarget, store, actions }) {
     updateSplitAria();
   }
 
+  function setLensFromEvent(event) {
+    const rect = viewport.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    lensPtr = {
+      nx: clamp((event.clientX - rect.left) / rect.width, 0, 1),
+      ny: clamp((event.clientY - rect.top) / rect.height, 0, 1),
+    };
+    updateLens();
+  }
+
   new ResizeObserver(layout).observe(viewport);
   imgBefore.addEventListener('load', () => { base = baseSize(activeItem()); layout(); });
 
+  const endHoldBtn = () => {
+    if (!holdBtnActive) return;
+    holdBtnActive = false;
+    syncCompareVisuals();
+  };
+  holdOrigBtn.addEventListener('pointerdown', event => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    if (!hasResult || isBusy()) return;
+    holdBtnActive = true;
+    try { holdOrigBtn.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
+    syncCompareVisuals();
+    event.preventDefault();
+  });
+  holdOrigBtn.addEventListener('pointerup', endHoldBtn);
+  holdOrigBtn.addEventListener('pointercancel', endHoldBtn);
+  holdOrigBtn.addEventListener('lostpointercapture', endHoldBtn);
+
   viewport.addEventListener('pointerdown', event => {
     if (!base || (event.pointerType === 'mouse' && event.button !== 0)) return;
-    const onCurtain = !!event.target.closest('.curtain-hit, .curtain-handle');
-    if (hasResult && (onCurtain || !isZoomed())) drag = { kind: 'curtain' };
-    else if (isZoomed()) drag = { kind: 'pan', x: event.clientX, y: event.clientY, tx, ty };
-    else return;
+    if (isLensMode()) {
+      if (event.pointerType === 'touch' || !isZoomed()) {
+        drag = { kind: 'lens' };
+        viewport.setPointerCapture(event.pointerId);
+        viewport.dataset.dragging = 'lens';
+        setLensFromEvent(event);
+        event.preventDefault();
+        return;
+      }
+      drag = { kind: 'pan', x: event.clientX, y: event.clientY, tx, ty };
+    } else if (isSplitMode()) {
+      const onCurtain = !!event.target.closest('.curtain-hit, .curtain-handle');
+      if (onCurtain || !isZoomed()) drag = { kind: 'curtain' };
+      else drag = { kind: 'pan', x: event.clientX, y: event.clientY, tx, ty };
+    } else if (isZoomed()) {
+      drag = { kind: 'pan', x: event.clientX, y: event.clientY, tx, ty };
+    } else {
+      return;
+    }
     viewport.setPointerCapture(event.pointerId);
     viewport.dataset.dragging = drag.kind;
     if (drag.kind === 'curtain') {
@@ -254,15 +417,22 @@ export function mountStage({ host, dropTarget, store, actions }) {
     event.preventDefault();
   });
   viewport.addEventListener('pointermove', event => {
-    if (!drag) return;
-    if (drag.kind === 'curtain') {
-      setSplit((event.clientX - viewport.getBoundingClientRect().left) / viewport.clientWidth);
-    } else {
-      tx = drag.tx + (event.clientX - drag.x);
-      ty = drag.ty + (event.clientY - drag.y);
-      mode = 'free';
-      clampPan();
-      apply();
+    if (drag) {
+      if (drag.kind === 'curtain') {
+        setSplit((event.clientX - viewport.getBoundingClientRect().left) / viewport.clientWidth);
+      } else if (drag.kind === 'lens') {
+        setLensFromEvent(event);
+      } else {
+        tx = drag.tx + (event.clientX - drag.x);
+        ty = drag.ty + (event.clientY - drag.y);
+        mode = 'free';
+        clampPan();
+        apply();
+      }
+      return;
+    }
+    if (isLensMode() && event.pointerType === 'mouse') {
+      setLensFromEvent(event);
     }
   });
   const endDrag = () => { drag = null; delete viewport.dataset.dragging; };
@@ -275,10 +445,13 @@ export function mountStage({ host, dropTarget, store, actions }) {
     event.preventDefault();
     const rect = viewport.getBoundingClientRect();
     const k = event.ctrlKey ? 0.012 : 0.0016;
-    zoomTo(scale * Math.exp(-event.deltaY * k), event.clientX - rect.left, event.clientY - rect.top);
+    let cx = event.clientX - rect.left;
+    if (isSideBySide() && cx >= rect.width / 2) cx -= rect.width / 2;
+    zoomTo(scale * Math.exp(-event.deltaY * k), cx, event.clientY - rect.top);
   }, { passive: false });
 
   handle.addEventListener('keydown', event => {
+    if (!isSplitMode()) return;
     const step = event.shiftKey ? 0.1 : 0.02;
     const next = {
       ArrowLeft: split - step, ArrowRight: split + step, ArrowDown: split - step, ArrowUp: split + step, Home: 0, End: 1,
@@ -288,15 +461,92 @@ export function mountStage({ host, dropTarget, store, actions }) {
     setSplit(next);
   });
 
-  view.addEventListener('keydown', event => {
-    if (event.target.closest('input, textarea, select') || event.ctrlKey || event.metaKey || event.altKey) return;
+  function isEditableTarget(el) {
+    return !!el?.closest?.('input, textarea, select, [contenteditable="true"], [contenteditable=""]');
+  }
+
+  function isShortcutBlocked(event) {
+    if (store.get().tab !== 'workbench') return true;
+    if (document.querySelector('dialog[open]')) return true;
+    if (isEditableTarget(event.target) || isEditableTarget(document.activeElement)) return true;
+    return false;
+  }
+
+  function clearHoldCompare() {
+    if (!holdKeyActive && !holdBtnActive) return;
+    holdKeyActive = false;
+    holdBtnActive = false;
+    syncCompareVisuals();
+  }
+
+  window.addEventListener('keydown', event => {
+    if (isShortcutBlocked(event)) return;
+
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === 'Enter') {
+      const { queue, running } = store.get();
+      if (queue.length > 0 && !running) {
+        event.preventDefault();
+        actions.startProcessing();
+      }
+      return;
+    }
+
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
     const key = event.key;
+    const lower = key.toLowerCase();
+
+    if (key === '[' || key === ']') {
+      const { queue, activeId } = store.get();
+      if (queue.length <= 1) return;
+      const curIdx = Math.max(0, queue.findIndex(i => i.id === activeId));
+      const nextIdx = clamp(curIdx + (key === '[' ? -1 : 1), 0, queue.length - 1);
+      if (nextIdx !== curIdx) {
+        event.preventDefault();
+        actions.selectItem(queue[nextIdx].id);
+      }
+      return;
+    }
+
+    if (lower === 'm') {
+      if (!hasResult || isBusy()) return;
+      event.preventDefault();
+      actions.setSettings({ compareMode: nextCompareMode(currentCompareMode()) });
+      return;
+    }
+
+    if (lower === 'b' || key === '\\') {
+      if (!hasResult || isBusy()) return;
+      event.preventDefault();
+      if (!holdKeyActive) {
+        holdKeyActive = true;
+        syncCompareVisuals();
+      }
+      return;
+    }
+
+    if (!base) return;
     if (key === '+' || key === '=') zoomTo(scale * 1.25);
     else if (key === '-' || key === '_') zoomTo(scale / 1.25);
     else if (key === '0') zoomFit();
     else if (key === '1') zoomTo(1 / dpr());
+    else if (key === '2') zoomTo(2 / dpr());
+    else if (key === '4') zoomTo(4 / dpr());
     else return;
     event.preventDefault();
+  });
+
+  window.addEventListener('keyup', event => {
+    const key = event.key;
+    if (key.toLowerCase() === 'b' || key === '\\') {
+      if (holdKeyActive) {
+        holdKeyActive = false;
+        syncCompareVisuals();
+      }
+    }
+  });
+  window.addEventListener('blur', clearHoldCompare);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearHoldCompare();
   });
 
   // ── render from store ────────────────────────────────────────────────────
@@ -306,7 +556,15 @@ export function mountStage({ host, dropTarget, store, actions }) {
     host.dataset.state = item ? 'image' : 'empty';
     pixelBtn.setAttribute('aria-pressed', String(settings.pixelated));
     viewport.dataset.pixelated = String(settings.pixelated);
-    if (!item) { shown = { id: null, before: '', after: '' }; return; }
+    if (!item) {
+      shown = { id: null, before: '', after: '' };
+      hasResult = false;
+      holdKeyActive = false;
+      holdBtnActive = false;
+      compareControls.hidden = true;
+      lensLoupe.hidden = true;
+      return;
+    }
 
     const result = item.result && !item.result.skipped && item.result.url ? item.result : null;
     const afterUrl = result?.url ?? '';
@@ -315,20 +573,34 @@ export function mountStage({ host, dropTarget, store, actions }) {
     if (shown.id !== item.id) {
       mode = 'fit';
       setSplit(0.5);
+      lensPtr = null;
+      holdKeyActive = false;
+      holdBtnActive = false;
     } else if (shown.after !== afterUrl) {
       mode = 'fit';
     }
-    if (shown.before !== item.url) imgBefore.src = item.url;
-    if (shown.after !== afterUrl) { if (afterUrl) imgAfter.src = afterUrl; else imgAfter.removeAttribute('src'); }
+    if (shown.before !== item.url) {
+      imgBefore.src = item.url;
+      lensImgBefore.src = item.url;
+    }
+    if (shown.after !== afterUrl) {
+      if (afterUrl) {
+        imgAfter.src = afterUrl;
+        lensImgAfter.src = afterUrl;
+      } else {
+        imgAfter.removeAttribute('src');
+        lensImgAfter.removeAttribute('src');
+      }
+    }
     shown = { id: item.id, before: item.url, after: afterUrl };
 
     hasResult = !!result;
+    if (!hasResult) {
+      holdKeyActive = false;
+      holdBtnActive = false;
+    }
     well.dataset.result = String(hasResult);
     viewport.dataset.result = String(hasResult);
-    curtain.hidden = !hasResult;
-    tagBefore.hidden = !hasResult;
-    tagAfter.hidden = !hasResult;
-    layerAfter.hidden = !hasResult;
     if (hasResult) {
       text(tagBefore, t('stage.tagBefore', { dims: formatDims(result.inputWidth, result.inputHeight) }));
       const outputBytes = result.blob?.size ?? result.bytes?.byteLength;
@@ -338,12 +610,14 @@ export function mountStage({ host, dropTarget, store, actions }) {
       text(tagAfter, sizeDelta
         ? t('stage.tagAfterWithSize', { scale: result.scale, dims: afterDims, size: sizeDelta })
         : t('stage.tagAfter', { scale: result.scale, dims: afterDims }));
+      text(lensBadgeBefore, t('stage.lensOriginal'));
+      text(lensBadgeAfter, `${result.scale}×`);
     }
 
     base = baseSize(item);
     // Collapse dead letterbox space before layout() reads container metrics.
     if (base) well.style.setProperty('--stage-ar', `${base.w} / ${base.h}`);
-    layout();
+    syncCompareVisuals();
 
     // The SR payoff is detail, not composition: on phones a fresh result snaps
     // to 1:1 so the improvement is actually visible.
@@ -414,6 +688,14 @@ export function mountStage({ host, dropTarget, store, actions }) {
     handle.setAttribute('aria-label', t('stage.curtainLabel'));
     handle.setAttribute('aria-description', t('stage.curtainDescription'));
     updateSplitAria();
+    compareModeGroup.setAttribute('aria-label', t('stage.compareGroupLabel'));
+    for (let i = 0; i < COMPARE_MODES.length; i++) {
+      text(compareButtons[i], t(COMPARE_MODES[i].key));
+      compareButtons[i].title = t('stage.compareModeTitle');
+    }
+    text(holdOrigLabel, t('stage.holdOriginal'));
+    holdOrigBtn.title = t('stage.holdOriginalTitle');
+    text(lensBadgeBefore, t('stage.lensOriginal'));
     text(fitBtn, t('stage.zoomFit'));
     text(pixelBtn, t('stage.pixel'));
     pixelBtn.title = t('stage.pixelTitle');
@@ -426,7 +708,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
     text(veilLabel, t('stage.dropToAdd'));
   });
 
-  store.subscribe(['queue', 'activeId', 'settings', 'caps', 'locale'], render);
+  store.subscribe(['queue', 'activeId', 'settings', 'caps', 'running', 'locale'], render);
   store.subscribe(['queue', 'activeId', 'progress', 'settings', 'locale'], renderTelemetry);
   setSplit(0.5);
 

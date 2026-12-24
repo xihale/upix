@@ -87,8 +87,13 @@ inline auto infer_format_from_extension(const std::string& path) -> std::string 
 
 inline auto derive_default_output(const std::string& input_path,
                                   const std::string& model_name,
-                                  bool input_is_dir) -> std::string {
-    return upix::derive_default_output(input_path, model_name, input_is_dir);
+                                  bool input_is_dir,
+                                  std::string_view filename_template = {},
+                                  double scale = 0.0,
+                                  int width = 0,
+                                  int height = 0) -> std::string {
+    return upix::derive_default_output(input_path, model_name, input_is_dir,
+                                       filename_template, scale, width, height);
 }
 
 // Render a progress line to stderr:  45.2% [12/27 tiles, ETA 3.2s]

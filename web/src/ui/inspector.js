@@ -11,6 +11,7 @@ import {
 } from './controls.js';
 import { mountModelPicker } from './modelPicker.js';
 import { t } from '../i18n/index.js';
+import { DEFAULT_FILENAME_TEMPLATE, formatOutputFilename } from '../runtime/image-io.js';
 import { canCopyImageToClipboard } from '../actions.js';
 import { MAX_WEB_EDGE, resolveOutputDimensions } from '../runtime/resize.js';
 
@@ -192,6 +193,23 @@ export function mountInspector({ host, store, actions }) {
     checked: !store.get().settings.force, onChange: v => set({ force: !v }),
   });
 
+  const templateLabelEl = h('span', { class: 'field-label' }, t('inspector.filenameTemplate'));
+  const templateInput = h('input', {
+    type: 'text',
+    class: 'dim-input template-input mono',
+    value: store.get().settings.filenameTemplate ?? DEFAULT_FILENAME_TEMPLATE,
+    placeholder: DEFAULT_FILENAME_TEMPLATE,
+    'aria-label': t('inspector.filenameTemplate'),
+  });
+  templateInput.addEventListener('input', () => {
+    set({ filenameTemplate: templateInput.value });
+  });
+  const templatePreview = h('span', { class: 'field-hint mono truncate template-preview' });
+  const templateField = h('div', { class: 'field-stack template-group' },
+    h('div', { class: 'field-head' }, templateLabelEl),
+    templateInput,
+    templatePreview);
+
   // ── 3. Advanced (collapsed by default) ──────────────────────────────────
   const tileSelect = selectControl({
     label: t('inspector.tileSize'),
@@ -265,7 +283,7 @@ export function mountInspector({ host, store, actions }) {
   // download state; selecting an uninstalled model auto-downloads it.
   const modelSec = section(null, modelHeadEnd, modelTrigger, modelBar.el);
   // Keep lossless above quality so toggling it hides quality below without shifting the switch.
-  const outputSec = section(null, null, format.el, sizeField, lossless.el, quality.el, subsampling, pngLevel, skipUpscaled.el);
+  const outputSec = section(null, null, format.el, sizeField, lossless.el, quality.el, subsampling, pngLevel, templateField, skipUpscaled.el);
   const scroll = h('div', { class: 'inspector-scroll' }, modelSec, outputSec, advSection.el);
   host.append(scroll, dock);
 
@@ -322,6 +340,8 @@ export function mountInspector({ host, store, actions }) {
     text(threadsField.querySelector('.field-label'), t('inspector.cpuThreads'));
     fp16.setText({ label: t('inspector.preferFp16') });
     skipUpscaled.setText({ label: t('inspector.skipUpscaled'), hint: t('inspector.skipUpscaledHint') });
+    text(templateLabelEl, t('inspector.filenameTemplate'));
+    templateInput.setAttribute('aria-label', t('inspector.filenameTemplate'));
     advSection.setTitle(t('inspector.secAdvanced'));
     text(saveBtn, t('inspector.saveImage'));
     text(copyLabel, t('inspector.copyImage'));
@@ -456,6 +476,46 @@ export function mountInspector({ host, store, actions }) {
     overlapSeg.set(String(s.tileOverlap));
     fp16.set(s.preferFp16);
     skipUpscaled.set(!s.force);
+
+    const tmplVal = s.filenameTemplate ?? DEFAULT_FILENAME_TEMPLATE;
+    if (document.activeElement !== templateInput && templateInput.value !== tmplVal) {
+      templateInput.value = tmplVal;
+    }
+    const previewExt = effectiveFmt === 'jpeg' ? 'jpg' : (effectiveFmt || 'png');
+    const previewNativeScale = activeModel?.scale || 2;
+    let previewScale = previewNativeScale;
+    let previewW = (active?.probe?.width || 1024) * previewNativeScale;
+    let previewH = (active?.probe?.height || 768) * previewNativeScale;
+    if (active?.probe?.width > 0 && active?.probe?.height > 0) {
+      try {
+        const res = resolveOutputDimensions({
+          inW: active.probe.width,
+          inH: active.probe.height,
+          nativeScale: previewNativeScale,
+          outputScale: s.outputSizeMode === 'scale' ? s.outputScale : 0,
+          outputWidth: s.outputSizeMode === 'custom' ? s.outputWidth : 0,
+          outputHeight: s.outputSizeMode === 'custom' ? s.outputHeight : 0,
+        });
+        previewScale = res.effectiveScale;
+        previewW = res.width;
+        previewH = res.height;
+      } catch {
+        // Keep fallback dimensions on invalid custom bounds.
+      }
+    } else if (s.outputSizeMode === 'scale' && s.outputScale > 0) {
+      previewScale = s.outputScale;
+      previewW = Math.round(1024 * s.outputScale);
+      previewH = Math.round(768 * s.outputScale);
+    }
+    const previewName = formatOutputFilename(
+      active?.name || 'photo.png',
+      activeModel?.name || s.modelName || 'upix',
+      previewScale,
+      previewExt,
+      { width: previewW, height: previewH, template: tmplVal },
+    );
+    text(templatePreview, previewName);
+    templatePreview.title = previewName;
   });
 
   let lastCtaDlKey = null;

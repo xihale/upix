@@ -31,6 +31,8 @@ const STORAGE_KEY = 'upix.web.settings.v1';
 const THEME_KEY = 'upix.web.theme';
 const MIRROR_KEY = 'upix.web.mirror';
 
+const COMPARE_MODES = ['split', 'side-by-side', 'lens'];
+
 const DEFAULT_SETTINGS = {
   modelName: '',
   backend: 'auto',
@@ -46,12 +48,14 @@ const DEFAULT_SETTINGS = {
   outputWidth: 0,
   outputHeight: 0,
   lockAspect: true,
+  filenameTemplate: '{stem}_{model}_x{scale}',
   tileSize: 'auto',
   tileOverlap: 16,
   wasmThreads: 'auto',
   preferFp16: true,
   force: false,
   pixelated: false,
+  compareMode: 'split', // 'split' | 'side-by-side' | 'lens'
 };
 
 function read(key) {
@@ -96,6 +100,7 @@ function loadPersisted() {
     for (const key of Object.keys(DEFAULT_SETTINGS)) {
       if (key in saved && typeof saved[key] === typeof DEFAULT_SETTINGS[key]) settings[key] = saved[key];
     }
+    if (!COMPARE_MODES.includes(settings.compareMode)) settings.compareMode = DEFAULT_SETTINGS.compareMode;
   } catch { settings = { ...DEFAULT_SETTINGS }; }
   const savedTheme = read(THEME_KEY);
   const theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'system';

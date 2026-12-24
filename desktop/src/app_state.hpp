@@ -144,6 +144,8 @@ struct Snapshot {
     int output_height = 0;                   // used when output_size_mode == "custom" (0 = auto)
     bool lock_aspect = true;
     std::string custom_out_dir = "";  // "" = 原图同目录
+    std::string filename_template = "";
+    upix::OverwritePolicy overwrite_policy = upix::OverwritePolicy::Overwrite;
     bool overwrite_original = false;
     bool backup_original = true;
     bool recursive = false;
@@ -237,6 +239,8 @@ public:
     void setBackupOriginal(bool b);
     void setRecursive(bool r);
     void setCustomOutDir(const std::string& dir);
+    void setFilenameTemplate(const std::string& tmpl);
+    void setOverwritePolicy(upix::OverwritePolicy policy);
     void setDarkMode(bool dark, bool persist = true);
     void setReduceMotion(bool reduce);
     void setLanguage(const std::string& lang, bool persist = true);

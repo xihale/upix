@@ -7,6 +7,7 @@
 #include <format>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -82,7 +83,16 @@ concept JsonScalar =
     std::same_as<T, std::string>;
 
 template <typename T>
-concept JsonCodecType = JsonScalar<T> || JsonDescribed<T>;
+struct JsonEnumTraits;
+
+template <typename T>
+concept JsonEnum = std::is_enum_v<T> && requires(T v, std::string_view sv) {
+    { JsonEnumTraits<std::remove_cvref_t<T>>::to_string(v) } -> std::convertible_to<std::string_view>;
+    { JsonEnumTraits<std::remove_cvref_t<T>>::parse(sv) } -> std::same_as<std::optional<std::remove_cvref_t<T>>>;
+};
+
+template <typename T>
+concept JsonCodecType = JsonScalar<T> || JsonEnum<T> || JsonDescribed<T>;
 
 template <JsonSignedInt T>
 constexpr auto json_int_range_label() noexcept -> const char* {
@@ -197,6 +207,20 @@ inline auto read_json_field(yyjson_val* obj, const char* key, T& out,
             out.clear();
         }
         return true;
+    } else if constexpr (JsonEnum<T>) {
+        if (!yyjson_is_str(val)) {
+            error_out = std::format("field '{}' must be a string", key);
+            return false;
+        }
+        const char* s = yyjson_get_str(val);
+        const std::string_view sv = s ? std::string_view(s, yyjson_get_len(val)) : std::string_view{};
+        auto parsed = JsonEnumTraits<T>::parse(sv);
+        if (!parsed.has_value()) {
+            error_out = std::format("field '{}' has invalid value '{}'", key, sv);
+            return false;
+        }
+        out = *parsed;
+        return true;
     } else if constexpr (JsonDescribed<T>) {
         if (!yyjson_is_obj(val)) {
             error_out = std::format("field '{}' must be an object", key);
@@ -268,6 +292,9 @@ inline auto write_json_field(yyjson_mut_doc* doc, yyjson_mut_val* obj,
     } else if constexpr (std::same_as<T, std::string>) {
         return yyjson_mut_obj_add_strncpy(doc, obj, key, val.data(),
                                           val.size());
+    } else if constexpr (JsonEnum<T>) {
+        const std::string_view sv = JsonEnumTraits<T>::to_string(val);
+        return yyjson_mut_obj_add_strncpy(doc, obj, key, sv.data(), sv.size());
     } else if constexpr (JsonDescribed<T>) {
         yyjson_mut_val* child = yyjson_mut_obj(doc);
         if (!child || !write_json_object(doc, child, val)) {

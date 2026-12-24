@@ -31,9 +31,15 @@ export function mountQueue({ host, store, actions }) {
     onConfirm: () => actions.clearQueue(),
   });
   const summary = h('span', { class: 'q-summary mono' });
+  const navHint = h('kbd', {
+    class: 'q-kbd mono',
+    hidden: true,
+    title: t('queue.navHintTitle'),
+    'aria-hidden': 'true',
+  }, '[ ]');
   host.append(
     h('div', { class: 'q-scroll' }, list, addTile),
-    h('div', { class: 'q-actions' }, summary, clearBtn));
+    h('div', { class: 'q-actions' }, summary, navHint, clearBtn));
 
   const cache = new Map();
 
@@ -87,6 +93,7 @@ export function mountQueue({ host, store, actions }) {
     list.setAttribute('aria-label', t('queue.label'));
     addTile.title = t('queue.addImages');
     addTile.setAttribute('aria-label', t('queue.addImages'));
+    navHint.title = t('queue.navHintTitle');
     clearBtn.setLabels({ label: t('queue.clear'), confirmLabel: t('queue.confirmClear') });
   });
 
@@ -96,6 +103,7 @@ export function mountQueue({ host, store, actions }) {
     reconcile(list, queue, i => i.id, createRow, cache);
     const done = queue.filter(i => i.status === 'done').length;
     text(summary, `${done}/${queue.length}`);
+    navHint.hidden = queue.length <= 1;
     if (activeId !== lastActive) {
       lastActive = activeId;
       list.querySelector('.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
