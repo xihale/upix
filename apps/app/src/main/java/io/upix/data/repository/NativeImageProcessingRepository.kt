@@ -37,6 +37,9 @@ class NativeImageProcessingRepository(
     @Volatile
     private var outputSizingSettings = OutputSizingSettings()
 
+    @Volatile
+    private var qualityEnhancementSettings = QualityEnhancementSettings()
+
     override fun updateEncoderSettings(settings: EncoderSettings) {
         encoderSettings = settings
     }
@@ -45,11 +48,36 @@ class NativeImageProcessingRepository(
         outputSizingSettings = settings
     }
 
+    override fun updateQualityEnhancementSettings(settings: QualityEnhancementSettings) {
+        qualityEnhancementSettings = settings
+    }
+
+    override fun currentQualityEnhancementSettings(): QualityEnhancementSettings =
+        qualityEnhancementSettings
+
     @Synchronized
     override fun openSession(
         modelName: String,
         modelBasePath: String,
         preferGpu: Boolean
+    ): ImageProcessingSession? {
+        val enhancement = qualityEnhancementSettings
+        return openSession(
+            modelName = modelName,
+            modelBasePath = modelBasePath,
+            preferGpu = preferGpu,
+            ttaMode = enhancement.ttaMode,
+            doubleUpscale = enhancement.doubleUpscale
+        )
+    }
+
+    @Synchronized
+    override fun openSession(
+        modelName: String,
+        modelBasePath: String,
+        preferGpu: Boolean,
+        ttaMode: Boolean,
+        doubleUpscale: Boolean
     ): ImageProcessingSession? {
         val requestedDeviceType = if (preferGpu) DEVICE_TYPE_GPU else DEVICE_TYPE_CPU
         var selectedHandle = createEngineHandle(
@@ -90,7 +118,8 @@ class NativeImageProcessingRepository(
         logRepository.info(
             "NativeImageProcessingRepository",
             "Native session ready: model=$modelName, scale=${selectedHandle.scaleFactor}, " +
-                "mode=${deviceLabel(selectedHandle.deviceType)}"
+                "mode=${deviceLabel(selectedHandle.deviceType)}, " +
+                "tta=$ttaMode, doubleUpscale=$doubleUpscale"
         )
 
         return NativeImageProcessingSession(
@@ -98,9 +127,11 @@ class NativeImageProcessingRepository(
             logRepository = logRepository,
             enginePtr = selectedHandle.enginePtr,
             scaleFactor = selectedHandle.scaleFactor,
-            // 编码与输出尺寸参数在 session 建立时快照：run 中途改设置不影响进行中的批次。
+            // 编码、输出尺寸与画质增强参数在 session 建立时快照：run 中途改设置不影响进行中的批次。
             encoderSettings = encoderSettings,
-            outputSizingSettings = outputSizingSettings
+            outputSizingSettings = outputSizingSettings,
+            ttaMode = ttaMode,
+            doubleUpscale = doubleUpscale
         )
     }
 
@@ -437,7 +468,9 @@ class NativeImageProcessingRepository(
         private var enginePtr: Long,
         private var scaleFactor: Int,
         private val encoderSettings: EncoderSettings,
-        private val outputSizingSettings: OutputSizingSettings
+        private val outputSizingSettings: OutputSizingSettings,
+        private val ttaMode: Boolean,
+        private val doubleUpscale: Boolean
     ) : ImageProcessingSession {
         // depth-1 解码预取槽：处理第 N 张时后台解码第 N+1 张，推理期间
         // GPU/CPU 忙而解码线程空闲，重叠后每张图省一次解码墙钟。单槽即可
@@ -520,7 +553,8 @@ class NativeImageProcessingRepository(
                 inputWidth = decoded.width,
                 inputHeight = decoded.height,
                 nativeScale = scaleFactor,
-                settings = sizing
+                settings = sizing,
+                doubleUpscale = doubleUpscale
             ).getOrThrow()
 
             logRepository.info(
@@ -528,6 +562,7 @@ class NativeImageProcessingRepository(
                 "Start native processing: input=${input.displayName}, uri=${input.uri}, " +
                     "size=${decoded.width}x${decoded.height}, rgbBytes=${decoded.rgbBytes.size}, " +
                     "target=${resolvedSize.width}x${resolvedSize.height} (resize=${resolvedSize.needsResize}), " +
+                    "tta=$ttaMode, doubleUpscale=$doubleUpscale, " +
                     "output=${outputFile.absolutePath}, format=$outputFormat, " +
                     "quality=${settings.normalizedQuality}"
             )
@@ -551,11 +586,20 @@ class NativeImageProcessingRepository(
                 outputHeight = sizing.effectiveOutputHeight,
                 resizeFilter = sizing.resizeFilter.wireValue,
                 metadataBytes = decoded.metadataBytes,
-                progressListener = progressListener
+                progressListener = progressListener,
+                ttaMode = ttaMode,
+                doubleUpscale = doubleUpscale
             )
             requireNotNull(outputBytes) {
-                "Native engine returned empty result: ${input.displayName}, " +
-                    "size=${decoded.width}x${decoded.height}, format=$outputFormat"
+                val nativeError = runCatching { NCNNEngine.nativeGetLastError().orEmpty() }
+                    .getOrDefault("")
+                    .trim()
+                if (nativeError.isNotEmpty()) {
+                    "Native engine processing failed (${input.displayName}): $nativeError"
+                } else {
+                    "Native engine returned empty result: ${input.displayName}, " +
+                        "size=${decoded.width}x${decoded.height}, format=$outputFormat"
+                }
             }
 
             logRepository.info(

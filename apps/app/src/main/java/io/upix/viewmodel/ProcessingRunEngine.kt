@@ -74,7 +74,9 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
         resumeCheckpoint: ProcessingCheckpoint?,
         retryFailedOnly: Boolean,
         resumePendingUris: Set<String>?,
-        queueItemId: String?
+        queueItemId: String?,
+        ttaMode: Boolean? = null,
+        doubleUpscale: Boolean? = null
     ): Boolean {
         if (imagePath.isBlank()) {
             logRepository.error("ProcessingViewModel", "Cannot start processing: no image selected")
@@ -110,6 +112,9 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
         batchOutputRepository.setWriteAvif(pcAvifEncode || NativeCapabilities.avifEncode)
         // 跳过开关与目录扫描同规则：resume 还原 checkpoint 记录的值。
         val effectiveSkipSrMarked = resumeCheckpoint?.skipSrMarkedInputs ?: skipSrMarkedInputs
+        val qualitySettings = nativeImageProcessingRepository.currentQualityEnhancementSettings()
+        val effectiveTtaMode = ttaMode ?: qualitySettings.ttaMode
+        val effectiveDoubleUpscale = doubleUpscale ?: qualitySettings.doubleUpscale
 
         // 快速失败路径保留在主线程：模型查表是内存操作。
         val modelInfo = modelRepository.getModelByName(modelName)
@@ -607,7 +612,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                 } else {
                     logRepository.info(
                         "ProcessingViewModel",
-                        "Native mode: processing on device"
+                        "Native mode: processing on device (tta=$effectiveTtaMode, doubleUpscale=$effectiveDoubleUpscale)"
                     )
                 }
 
@@ -638,7 +643,9 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             openedSession = nativeImageProcessingRepository.openSession(
                                 modelName = modelName,
                                 modelBasePath = modelBasePath,
-                                preferGpu = true
+                                preferGpu = true,
+                                ttaMode = effectiveTtaMode,
+                                doubleUpscale = effectiveDoubleUpscale
                             )
                         }
                     } catch (cancellationException: CancellationException) {
