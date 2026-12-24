@@ -24,6 +24,11 @@ import io.upix.data.repository.InputSourceSpec
 import io.upix.data.repository.LogRepository
 import io.upix.data.repository.ModelProvider
 import io.upix.data.repository.OutputImageFormat
+import io.upix.data.repository.OutputResizeFilter
+import io.upix.data.repository.OutputSizeMode
+import io.upix.data.repository.OutputSizingSettings
+import io.upix.data.repository.MAX_OUTPUT_DIM
+import io.upix.data.repository.MAX_OUTPUT_SCALE
 import io.upix.data.repository.sanitizeModelName
 import io.upix.nativelib.NativeCapabilities
 import io.upix.nativelib.PeerCapabilities
@@ -60,8 +65,11 @@ data class MainUiState(
     val processNestedFolders: Boolean = true,
     val skipSrMarkedInputs: Boolean = true,
     val outputImageFormat: OutputImageFormat = OutputImageFormat.FOLLOW,
+    val outputSizingSettings: OutputSizingSettings = OutputSizingSettings(),
     /** 本地构建是否带可选 AVIF 编码器（进程内恒定，进 state 便于 UI 消费）。 */
     val avifEncodeCapable: Boolean = false,
+    /** 已连接 PC 是否支持 ClientTaskSubmit 自定义尺寸扩展字段。 */
+    val peerSupportsCustomSizing: Boolean = false,
     val modelDirectoryPath: String = "",
     val useRemote: Boolean = false,
     /** 合并后的双端模型库（按名称排序，含双端存在标记）。 */
@@ -94,6 +102,7 @@ private data class MainTaskSettings(
     val processNestedFolders: Boolean,
     val skipSrMarkedInputs: Boolean,
     val outputImageFormat: OutputImageFormat,
+    val outputSizingSettings: OutputSizingSettings,
     val localAvifEncodeCapable: Boolean,
     val modelDirectoryPath: String
 )
@@ -133,15 +142,26 @@ class MainViewModel(
     @Volatile
     private var userModifiedEncoderSettings = false
 
+    @Volatile
+    private var userModifiedOutputSizingSettings = false
+
     // 高级编码参数：启动时从 AppSettingsRepository 恢复并推送到两个执行端
     //（本地 native / 远程 PC），变更时同路径下发+落盘。独立 StateFlow 暴露，
     // 不进 5 流上限的 uiState combine。
     private val _encoderSettings = MutableStateFlow(EncoderSettings())
     val encoderSettings: StateFlow<EncoderSettings> = _encoderSettings.asStateFlow()
 
+    private val _outputSizingSettings = MutableStateFlow(OutputSizingSettings())
+    val outputSizingSettings: StateFlow<OutputSizingSettings> = _outputSizingSettings.asStateFlow()
+
     private fun pushEncoderSettings(settings: EncoderSettings) {
         nativeImageProcessingRepository.updateEncoderSettings(settings)
         coordinatorClient.updateEncoderSettings(settings)
+    }
+
+    private fun pushOutputSizingSettings(settings: OutputSizingSettings) {
+        nativeImageProcessingRepository.updateOutputSizingSettings(settings)
+        coordinatorClient.updateOutputSizingSettings(settings)
     }
 
     /** 高级编码参数：持久化并推送到本地/远程两个执行端。 */
@@ -150,6 +170,50 @@ class MainViewModel(
         _encoderSettings.value = settings
         appSettingsRepository.saveEncoderSettings(settings)
         pushEncoderSettings(settings)
+    }
+
+    /** 输出尺寸参数：持久化并推送到本地/远程两个执行端。 */
+    fun setOutputSizingSettings(settings: OutputSizingSettings) {
+        userModifiedOutputSizingSettings = true
+        _outputSizingSettings.value = settings
+        appSettingsRepository.saveOutputSizingSettings(settings)
+        pushOutputSizingSettings(settings)
+    }
+
+    fun setOutputSizeMode(mode: OutputSizeMode) {
+        val current = _outputSizingSettings.value
+        if (current.mode == mode) return
+        setOutputSizingSettings(current.copy(mode = mode))
+    }
+
+    fun setOutputScale(scale: Double) {
+        val sanitized = if (scale.isFinite()) scale.coerceIn(0.0, MAX_OUTPUT_SCALE) else 0.0
+        val current = _outputSizingSettings.value
+        setOutputSizingSettings(
+            current.copy(
+                mode = OutputSizeMode.SCALE,
+                outputScale = sanitized
+            )
+        )
+    }
+
+    fun setOutputDimensions(width: Int, height: Int) {
+        val sanitizedWidth = width.coerceIn(0, MAX_OUTPUT_DIM)
+        val sanitizedHeight = height.coerceIn(0, MAX_OUTPUT_DIM)
+        val current = _outputSizingSettings.value
+        setOutputSizingSettings(
+            current.copy(
+                mode = OutputSizeMode.CUSTOM_PX,
+                outputWidth = sanitizedWidth,
+                outputHeight = sanitizedHeight
+            )
+        )
+    }
+
+    fun setResizeFilter(filter: OutputResizeFilter) {
+        val current = _outputSizingSettings.value
+        if (current.resizeFilter == filter) return
+        setOutputSizingSettings(current.copy(resizeFilter = filter))
     }
 
     private val baseUiState = combine(
@@ -195,12 +259,25 @@ class MainViewModel(
         }.sortedBy { it.name.lowercase(Locale.ROOT) }
     }
 
+    private data class RuntimeCapabilitiesSnapshot(
+        val skipSrMarkedInputs: Boolean,
+        val localAvifEncodeCapable: Boolean,
+        val modelDirectoryPath: String,
+        val outputSizingSettings: OutputSizingSettings
+    )
+
     private val runtimeCapabilities = combine(
         _skipSrMarkedInputs,
         _localAvifEncodeCapable,
-        _modelDirectoryPath
-    ) { skipSrMarkedInputs, localAvifEncodeCapable, modelDirectoryPath ->
-        Triple(skipSrMarkedInputs, localAvifEncodeCapable, modelDirectoryPath)
+        _modelDirectoryPath,
+        _outputSizingSettings
+    ) { skipSrMarkedInputs, localAvifEncodeCapable, modelDirectoryPath, outputSizingSettings ->
+        RuntimeCapabilitiesSnapshot(
+            skipSrMarkedInputs = skipSrMarkedInputs,
+            localAvifEncodeCapable = localAvifEncodeCapable,
+            modelDirectoryPath = modelDirectoryPath,
+            outputSizingSettings = outputSizingSettings
+        )
     }
 
     private val taskSettings = combine(
@@ -210,7 +287,7 @@ class MainViewModel(
         _processNestedFolders,
         _outputImageFormat
     ) { corruptedInputSources, overwriteOriginalImage, backupOriginalImage, processNestedFolders, outputImageFormat ->
-        // skipSrMarkedInputs / localAvifEncodeCapable / modelDirectoryPath 由下一级 combine 填入（5 流上限），占位值不外泄。
+        // skipSrMarkedInputs / localAvifEncodeCapable / modelDirectoryPath / outputSizingSettings 由下一级 combine 填入（5 流上限），占位值不外泄。
         MainTaskSettings(
             corruptedInputSources = corruptedInputSources,
             overwriteOriginalImage = overwriteOriginalImage,
@@ -218,14 +295,16 @@ class MainViewModel(
             processNestedFolders = processNestedFolders,
             skipSrMarkedInputs = true,
             outputImageFormat = outputImageFormat,
+            outputSizingSettings = OutputSizingSettings(),
             localAvifEncodeCapable = false,
             modelDirectoryPath = ""
         )
-    }.combine(runtimeCapabilities) { settings, (skipSrMarkedInputs, localAvifEncodeCapable, modelDirectoryPath) ->
+    }.combine(runtimeCapabilities) { settings, caps ->
         settings.copy(
-            skipSrMarkedInputs = skipSrMarkedInputs,
-            localAvifEncodeCapable = localAvifEncodeCapable,
-            modelDirectoryPath = modelDirectoryPath
+            skipSrMarkedInputs = caps.skipSrMarkedInputs,
+            localAvifEncodeCapable = caps.localAvifEncodeCapable,
+            modelDirectoryPath = caps.modelDirectoryPath,
+            outputSizingSettings = caps.outputSizingSettings
         )
     }
 
@@ -256,12 +335,14 @@ class MainViewModel(
             processNestedFolders = settings.processNestedFolders,
             skipSrMarkedInputs = settings.skipSrMarkedInputs,
             outputImageFormat = settings.outputImageFormat,
+            outputSizingSettings = settings.outputSizingSettings,
             modelDirectoryPath = settings.modelDirectoryPath,
             // AVIF 输出能力 = 本地构建期编码器 ∥ 已连接 PC 的握手能力位。
             // PeerCapabilities 在配对成功时刷新、断开时清零，且 CONNECTED 翻转
             // 本身就会触发 baseUiState 重算，因此这里直接读值即可保持响应式。
             avifEncodeCapable = settings.localAvifEncodeCapable ||
                 (state.useRemote && PeerCapabilities.avifEncode),
+            peerSupportsCustomSizing = state.useRemote && PeerCapabilities.customSizing,
             library = library,
             uploadingToPc = pcSync.uploadingToPc,
             downloadingFromPc = pcSync.downloadingFromPc,
@@ -280,6 +361,11 @@ class MainViewModel(
             if (!userModifiedEncoderSettings) {
                 _encoderSettings.value = persisted
                 pushEncoderSettings(persisted)
+            }
+            val persistedSizing = appSettingsRepository.loadOutputSizingSettings()
+            if (!userModifiedOutputSizingSettings) {
+                _outputSizingSettings.value = persistedSizing
+                pushOutputSizingSettings(persistedSizing)
             }
             _modelDirectoryPath.value = modelRepository.modelDirectoryPath()
             _localAvifEncodeCapable.value = NativeCapabilities.avifEncode
