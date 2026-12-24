@@ -1908,12 +1908,13 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                     return std::unexpected(EngineError{3, "Processing cancelled"});
                 }
 
-                // Flat 1-D Mat: ncnn copies total() elements, and a plain
-                // Mat(w, ptr, 4u) reports total() == cstep (w rounded up to
-                // 16 bytes), which reads up to 3 elements past the tile.
-                ncnn::Mat in_cpu = detail::flat_1d_mat(in_total, const_cast<float*>(inputs[i]));
                 ncnn::VkMat in_gpu_hwc;
-                cmd->record_clone(in_cpu, in_gpu_hwc, opt);
+                if (!detail::stage_raw_input(*cmd, staging_vkallocator,
+                                             inputs[i], in_total * sizeof(float), 4u,
+                                             opt, in_gpu_hwc, batch_keepalive)) {
+                    return std::unexpected(EngineError{kErrOutOfMemory,
+                        "out of GPU memory staging Vulkan batch input"});
+                }
 
                 ncnn::VkMat in_gpu_chw;
                 in_gpu_chw.create(width, height, channels, in_elemsize, 1, blob_vkallocator);
