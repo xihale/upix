@@ -21,7 +21,7 @@ set_policy("build.ccache", false)
 option("compiler_cache")
     set_default(true)
     set_showmenu(true)
-    set_description("Wrap the host compiler with ccache")
+    set_description("Wrap C/C++ compilers with ccache")
     on_check(function (option)
         import("lib.detect.find_tool")
         return find_tool("ccache") ~= nil
@@ -66,43 +66,85 @@ option_end()
 -- workflows pin gcc-14) always win, then --toolchain=...; project defaults
 -- only apply when neither is set.
 local using_host_clang_lld = false
-if is_plat("linux") and not is_cross() and not is_config("toolchain", "zigcc")
-        and not get_config("cc") and not get_config("cxx") then
-    -- Compiler program: clang by default; gcc when clang++ is missing or
-    -- --toolchain=gcc is forced. The default gcc toolchain's flag generation
-    -- is used for both: every flag this project sets is clang-compatible,
-    -- and clang-only quirk flags in targets are gated on tools={"clang"}.
-    local use_clang = not is_config("toolchain", "gcc") and has_config("host_clang")
-    local cc, cxx
-    if use_clang then
-        cc, cxx = "clang", "clang++"
-    else
-        cc, cxx = "gcc", "g++"
-    end
-    -- Wrap the active compiler with ccache (--ccache=n or --compiler_cache=n
-    -- disables; missing ccache disables via on_check). CCACHE_SLOPPINESS is
-    -- ccache's documented requirement for caching PCH compiles; the "env"
-    -- prefix keeps it project-scoped instead of touching the machine's
-    -- ccache.conf. Links drive through the ld/sh toolsets, not cxx, so they
-    -- get plain clang++ (ccache does not cache links anyway).
-    if has_config("compiler_cache") and get_config("ccache") ~= false then
-        set_toolset("cc", "env CCACHE_SLOPPINESS=pch_defines,time_macros ccache " .. cc)
-        set_toolset("cxx", "env CCACHE_SLOPPINESS=pch_defines,time_macros ccache " .. cxx)
-        set_toolset("mm", "env CCACHE_SLOPPINESS=pch_defines,time_macros ccache " .. cc)
-        set_toolset("mxx", "env CCACHE_SLOPPINESS=pch_defines,time_macros ccache " .. cxx)
-    end
-    set_toolset("ld", cxx)
-    set_toolset("sh", cxx)
-    -- bfd spends ~2x lld on every link of these fat static binaries; lld
-    -- halves the 17 test-binary relinks. Off switches: --linker_lld=n or
-    -- ld.lld not installed.
-    if has_config("linker_lld") then
-        add_ldflags("-fuse-ld=lld", {force = true})
+if is_plat("linux") and not is_cross() and not is_config("toolchain", "zigcc") then
+    if not get_config("cc") and not get_config("cxx") then
+        -- Compiler program: clang by default; gcc when clang++ is missing or
+        -- --toolchain=gcc is forced. The default gcc toolchain's flag generation
+        -- is used for both: every flag this project sets is clang-compatible,
+        -- and clang-only quirk flags in targets are gated on tools={"clang"}.
+        local use_clang = not is_config("toolchain", "gcc") and has_config("host_clang")
+        local cc, cxx
         if use_clang then
-            using_host_clang_lld = true
+            cc, cxx = "clang", "clang++"
+        else
+            cc, cxx = "gcc", "g++"
+        end
+        set_toolset("cc", cc)
+        set_toolset("cxx", cxx)
+        set_toolset("mm", cc)
+        set_toolset("mxx", cxx)
+        set_toolset("ld", cxx)
+        set_toolset("sh", cxx)
+        -- bfd spends ~2x lld on every link of these fat static binaries; lld
+        -- halves the 17 test-binary relinks. Off switches: --linker_lld=n or
+        -- ld.lld not installed.
+        if has_config("linker_lld") then
+            add_ldflags("-fuse-ld=lld", {force = true})
+            if use_clang then
+                using_host_clang_lld = true
+            end
+        end
+    else
+        -- Keep ld/sh pointing to the unwrapped C++ compiler when --cxx is
+        -- explicitly pinned (e.g. CI passing --cc=gcc-14 --cxx=g++-14).
+        local cxx = get_config("cxx")
+        if cxx then
+            if not get_config("ld") then
+                set_toolset("ld", cxx)
+            end
+            if not get_config("sh") then
+                set_toolset("sh", cxx)
+            end
         end
     end
 end
+
+-- Wrap the active C/C++ compiler with ccache on native Linux (default and
+-- explicit --cc/--cxx), native macOS, and Android NDK builds. Disabled via
+-- --ccache=n or --compiler_cache=n, when ccache is missing from PATH, or when
+-- cross-compiling with zigcc (which maintains its own cache).
+-- CCACHE_SLOPPINESS is ccache's documented requirement for caching PCH
+-- compiles; the "env" prefix keeps it project-scoped for local developer runs.
+-- Only compile toolsets are wrapped: ld/sh/as/ar/ranlib remain unwrapped.
+rule("upix.ccache")
+    on_config(function (target)
+        if not has_config("compiler_cache") or get_config("ccache") == false then
+            return
+        end
+        if is_config("toolchain", "zigcc") or target:kind() == "phony" then
+            return
+        end
+        local is_native_linux = target:is_plat("linux") and os.host() == "linux" and target:arch() == os.arch()
+        local is_native_macos = target:is_plat("macosx") and os.host() == "macosx" and target:arch() == os.arch()
+        local is_android = target:is_plat("android")
+        if not (is_native_linux or is_native_macos or is_android) then
+            return
+        end
+        local kinds = is_native_macos and {"cc", "cxx", "mm", "mxx"} or {"cc", "cxx"}
+        local prefix = "env CCACHE_SLOPPINESS=pch_defines,time_macros ccache "
+        for _, kind in ipairs(kinds) do
+            local prog, toolname = target:tool(kind)
+            if prog and not prog:find("ccache", 1, true) then
+                local wrapped = prefix .. prog
+                if toolname then
+                    wrapped = toolname .. "@" .. wrapped
+                end
+                target:set("toolset", kind, wrapped)
+            end
+        end
+    end)
+rule_end()
+add_rules("upix.ccache")
 
 if is_mode("debug") and is_plat("linux", "macosx") and not is_config("toolchain", "zigcc") and not is_cross() then
     add_cxflags("-fsanitize=address")

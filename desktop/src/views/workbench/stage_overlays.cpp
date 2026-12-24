@@ -743,14 +743,31 @@ void renderSkippedNoticePill(ImDrawList* dl, const upix::ui::flex::Rect& viewRec
 
     using upix::i18n::Key;
     using upix::i18n::tr;
+    const bool skippedOutputExists = (activeItem->skip_reason == upix::SkipReason::OutputExists);
     char msgBuf[192] = {};
-    const char* msgStr = activeItem->sr_model.empty()
-        ? tr(Key::WbSkippedNotice)
-        : formatKeyInto(msgBuf, Key::WbSkippedNoticeFmt, activeItem->sr_model);
+    const char* msgStr = nullptr;
+    const char* btnLabel = nullptr;
+    bool needsForce = false;
+    std::optional<upix::OverwritePolicy> policyOverride;
 
-    const bool sameModel = activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model;
-    const bool needsForce = sameModel && !snap.force;
-    const char* btnLabel = needsForce ? tr(Key::InspectorCtaForceRerun) : tr(Key::InspectorCtaRerun);
+    if (skippedOutputExists) {
+        msgStr = tr(Key::WbSkippedOutputExistsNotice);
+        const bool needsOverwrite = !snap.overwrite_original &&
+                                    snap.overwrite_policy == upix::OverwritePolicy::Skip;
+        if (needsOverwrite) {
+            btnLabel = tr(Key::InspectorCtaOverwriteRerun);
+            policyOverride = upix::OverwritePolicy::Overwrite;
+        } else {
+            btnLabel = tr(Key::InspectorCtaRerun);
+        }
+    } else {
+        msgStr = activeItem->sr_model.empty()
+            ? tr(Key::WbSkippedNotice)
+            : formatKeyInto(msgBuf, Key::WbSkippedNoticeFmt, activeItem->sr_model);
+        const bool sameModel = activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model;
+        needsForce = sameModel && !snap.force;
+        btnLabel = needsForce ? tr(Key::InspectorCtaForceRerun) : tr(Key::InspectorCtaRerun);
+    }
 
     const ImVec2 msgSz = calcText(sansFont, smallFs, msgStr);
     const ImVec2 btnSz = calcText(mediumFont, smallFs, btnLabel);
@@ -791,7 +808,7 @@ void renderSkippedNoticePill(ImDrawList* dl, const upix::ui::flex::Rect& viewRec
     drawTextFit(dl, sansFont, smallFs, msgR, t.ink, msgStr, msgSz.x);
     if (ctl::secondaryButton(dl, ImGui::GetID("##wb_skip_force"), btnLabel, mediumFont,
                              btnR.p0(), btnR.p1(), nullptr, !modal, false)) {
-        app.startJob(needsForce);
+        app.startJob(needsForce, policyOverride);
     }
 }
 

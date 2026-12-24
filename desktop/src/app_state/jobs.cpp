@@ -47,8 +47,9 @@ std::string uniqueOutputPath(const std::string& candidate, std::unordered_set<st
 
 } // namespace detail
 
-void AppState::startJob(bool forceOverride) {
-    launchJob(JobRunMode::All, 0, forceOverride);
+void AppState::startJob(bool forceOverride,
+                        std::optional<upix::OverwritePolicy> overwritePolicyOverride) {
+    launchJob(JobRunMode::All, 0, forceOverride, overwritePolicyOverride);
 }
 
 void AppState::retryFailedItems(bool forceOverride) {
@@ -59,7 +60,8 @@ void AppState::retryItem(std::uint64_t id, bool forceOverride) {
     launchJob(JobRunMode::SingleItem, id, forceOverride);
 }
 
-void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool forceOverride) {
+void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool forceOverride,
+                         std::optional<upix::OverwritePolicy> overwritePolicyOverride) {
     Snapshot runSnap;
     std::vector<size_t> targetIndices;
     {
@@ -134,6 +136,7 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
             inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
             inp.output_path.clear();
             inp.skipped = false;
+            inp.skip_reason = upix::SkipReason::AlreadySuperResolved;
             inp.sr_model.clear();
             inp.sr_scale = 0;
             inp.error_message.clear();
@@ -149,7 +152,8 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
     if (job_thread_.joinable()) job_thread_.join();
 
     auto aliveFlag = alive_;
-    job_thread_ = std::jthread([this, aliveFlag, runSnap, targetIndices, forceOverride](std::stop_token stopToken) {
+    job_thread_ = std::jthread([this, aliveFlag, runSnap, targetIndices, forceOverride,
+                                overwritePolicyOverride](std::stop_token stopToken) {
         if (!aliveFlag->load(std::memory_order_acquire)) return;
         const auto t0 = std::chrono::steady_clock::now();
         // Keep the deep-idle release away while this batch runs (engine
@@ -165,7 +169,7 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         req.backup_original = runSnap.backup_original;
         req.overwrite_policy = runSnap.overwrite_original
             ? upix::OverwritePolicy::Overwrite
-            : runSnap.overwrite_policy;
+            : overwritePolicyOverride.value_or(runSnap.overwrite_policy);
         req.recommend_tile_size = (runSnap.tile_size <= 0);
         req.config.use_gpu = runSnap.gpu;
         req.config.gpu_id = runSnap.gpu ? runSnap.gpu_id : -1;
@@ -182,10 +186,11 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         if (!runSnap.overwrite_original && !runSnap.format.empty()) {
             req.config.output_format = upix::normalize_output_format(runSnap.format);
         }
-        req.config.encoder.jpeg_subsampling = runSnap.chroma;
-        req.config.encoder.avif_subsampling = runSnap.chroma;
+        req.config.encoder.jpeg_subsampling = runSnap.jpeg_subsampling;
+        req.config.encoder.avif_subsampling = runSnap.avif_subsampling;
         req.config.encoder.avif_speed = runSnap.avif_speed;
         req.config.encoder.webp_lossless = runSnap.webp_lossless;
+        req.config.encoder.webp_method = runSnap.webp_method;
         req.config.encoder.png_level = runSnap.png_level;
         if (runSnap.output_size_mode == "scale" && runSnap.output_scale > 0.0) {
             req.config.output_scale = runSnap.output_scale;
@@ -194,15 +199,6 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
             req.config.output_height = std::clamp(runSnap.output_height, 0, upix::kOutputDimMax);
         }
 
-        std::unordered_set<std::string> reservedOutputs;
-        for (const auto& out : runSnap.job.outputs) {
-            if (!out.empty()) reservedOutputs.insert(out);
-        }
-        for (const auto& inp : runSnap.inputs) {
-            if (inp.status_kind == 2 && !inp.output_path.empty()) {
-                reservedOutputs.insert(inp.output_path);
-            }
-        }
         std::unordered_map<std::string, size_t> pathToInputIdx;
         std::unordered_map<std::string, size_t> outPathToInputIdx;
         std::unordered_map<std::string, size_t> outStemToInputIdx;
@@ -214,6 +210,14 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
             outStemToInputIdx[(op.parent_path() / op.stem()).string()] = idx;
             req.tasks.emplace_back(std::move(inPath), std::move(outPath));
         };
+
+        int modelScale = 0;
+        for (const auto& m : runSnap.installed) {
+            if (m.name == req.model_name && m.scale > 0) {
+                modelScale = m.scale;
+                break;
+            }
+        }
 
         bool hadGatherError = false;
         std::string lastGatherErr;
@@ -251,26 +255,37 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                         continue;
                     }
                     for (auto& pair : *tasks) {
-                        pair.second = detail::uniqueOutputPath(pair.second, reservedOutputs);
                         registerTask(std::move(pair.first), std::move(pair.second), idx);
                     }
                 }
             } else {
                 double previewScale = req.config.output_scale;
-                if (previewScale <= 0.0) {
-                    for (const auto& m : runSnap.installed) {
-                        if (m.name == req.model_name && m.scale > 0) {
-                            previewScale = static_cast<double>(m.scale);
-                            break;
-                        }
+                int previewW = 0;
+                int previewH = 0;
+                int inW = inp.width;
+                int inH = inp.height;
+                if ((inW <= 0 || inH <= 0) && !req.config.filename_template.empty()) {
+                    if (auto probed = upix::Image::probe_dimensions(inp.path, /*allow_full_decode=*/false)) {
+                        inW = probed->first;
+                        inH = probed->second;
                     }
+                }
+                if (inW > 0 && inH > 0 && modelScale > 0) {
+                    if (auto resolved = upix::resolve_output_dimensions(
+                            inW, inH, modelScale, req.config)) {
+                        previewScale = resolved->effective_scale;
+                        previewW = resolved->width;
+                        previewH = resolved->height;
+                    }
+                }
+                if (previewScale <= 0.0 && modelScale > 0) {
+                    previewScale = static_cast<double>(
+                        req.config.double_upscale ? modelScale * modelScale : modelScale);
                 }
                 std::string outPath = upix::compute_batch_output_path(
                     upix::BatchInput{inp.path, ""}, req.model_name, req.config,
-                    runSnap.custom_out_dir, runSnap.overwrite_original, previewScale).string();
-                if (!runSnap.overwrite_original) {
-                    outPath = detail::uniqueOutputPath(outPath, reservedOutputs);
-                }
+                    runSnap.custom_out_dir, runSnap.overwrite_original,
+                    previewScale, previewW, previewH).string();
                 registerTask(inp.path, std::move(outPath), idx);
             }
         }
@@ -425,6 +440,7 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                 if (idxCopy < snap_.inputs.size()) {
                     snap_.inputs[idxCopy].output_path = finalOut;
                     snap_.inputs[idxCopy].skipped = false;
+                    snap_.inputs[idxCopy].skip_reason = upix::SkipReason::AlreadySuperResolved;
                     snap_.inputs[idxCopy].error_message.clear();
                     snap_.inputs[idxCopy].error_detail.clear();
                     if (inDims) {
@@ -441,7 +457,8 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                 }
             });
         };
-        cb.on_skipped = [this, &cbMtx, &completedTasks, &pathToInputIdx, &lastActiveIdx, &runSnap](const std::string& file) {
+        cb.on_skipped = [this, &cbMtx, &completedTasks, &pathToInputIdx, &lastActiveIdx, &runSnap](
+            const std::string& file, upix::SkipReason reason) {
             size_t idxCopy = 0;
             {
                 std::lock_guard<std::mutex> lk(cbMtx);
@@ -449,18 +466,22 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                 auto it = pathToInputIdx.find(file);
                 idxCopy = (it != pathToInputIdx.end()) ? it->second : lastActiveIdx;
             }
-            std::string srModel = runSnap.model;
+            std::string srModel;
             int srScale = 0;
-            if (auto raw = upix::Image::load_raw(file)) {
-                if (auto marker = upix::sr_marker::probe(raw->data(), raw->size())) {
-                    if (!marker->model.empty()) srModel = marker->model;
-                    srScale = marker->scale;
+            if (reason == upix::SkipReason::AlreadySuperResolved) {
+                srModel = runSnap.model;
+                if (auto raw = upix::Image::load_raw(file)) {
+                    if (auto marker = upix::sr_marker::probe(raw->data(), raw->size())) {
+                        if (!marker->model.empty()) srModel = marker->model;
+                        srScale = marker->scale;
+                    }
                 }
             }
-            post([this, idxCopy, srModel = std::move(srModel), srScale]() {
+            post([this, idxCopy, reason, srModel = std::move(srModel), srScale]() {
                 if (idxCopy < snap_.inputs.size() && !snap_.inputs[idxCopy].is_dir) {
                     snap_.inputs[idxCopy].status_kind = 2;
                     snap_.inputs[idxCopy].skipped = true;
+                    snap_.inputs[idxCopy].skip_reason = reason;
                     snap_.inputs[idxCopy].error_message.clear();
                     snap_.inputs[idxCopy].error_detail.clear();
                     snap_.inputs[idxCopy].sr_model = srModel;

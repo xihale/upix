@@ -293,8 +293,4 @@ void renderTopBar(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::g
     dl->PopClipRect();
 }
 
-void renderNavRail(ImDrawList* dl, ImVec2 winSize, UiViewState& ui, const upix::gui::Snapshot& snap) {
-    renderTopBar(dl, winSize, ui, snap);
-}
-
 } // namespace upix::views

@@ -159,6 +159,7 @@ void test_policy_unit() {
     EXPECT(!policy.expired(t0));                                   // never used
     EXPECT(!policy.remaining(t0).has_value());                     // never used
     policy.note_used(t0);
+    EXPECT(!policy.expired(t0 - seconds{5}));                      // backward synthetic time
     EXPECT(policy.remaining(t0) == milliseconds{300000});
     EXPECT(policy.remaining(t0 + seconds{100}) == milliseconds{200000});
     EXPECT(policy.remaining(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout - microseconds{500}) ==

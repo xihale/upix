@@ -7,6 +7,7 @@
 #include "core/serve/daemon_control.hpp"
 #include "i18n.hpp"
 #include "utils/image.hpp"
+#include "utils/logger.hpp"
 #include "views/common.hpp"
 
 #include "imgui.h"
@@ -294,6 +295,13 @@ int main(int argc, char** argv) {
     const bool offscreen = forceOffscreen || !shotPath.empty() || benchFrames > 0 || auditMotion;
     ctx.offscreenMode = offscreen;
 
+    // Initialize the desktop rotating diagnostic log file before SDL/Vulkan init
+    // so early startup failures are captured on disk and in the in-memory ring buffer.
+    if (!offscreen) {
+        const fs::path logsDir = upix::gui::defaultLogsDir();
+        upix::Logger::instance().set_log_file(logsDir / "desktop.log");
+    }
+
     // Temporarily scope VK_LOADER_DRIVERS_SELECT ONLY during GUI Vulkan device init so
     // in-process ncnn discrete-GPU compute inference still sees all Vulkan drivers!
 #ifndef _WIN32
@@ -328,7 +336,7 @@ int main(int argc, char** argv) {
         SDL_SetHint(SDL_HINT_IME_IMPLEMENTED_UI, "0");
 
         if (!SDL_Init(SDL_INIT_VIDEO)) {
-            std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+            LOG_ERROR("SDL", "SDL_Init failed: {}", SDL_GetError());
             return 1;
         }
 
@@ -345,13 +353,13 @@ int main(int argc, char** argv) {
                                       SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_BORDERLESS;
         window = SDL_CreateWindow("Upix", targetW, targetH, windowFlags);
         if (!window) {
-            std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+            LOG_ERROR("SDL", "SDL_CreateWindow failed: {}", SDL_GetError());
             return 1;
         }
         SDL_SetWindowMinimumSize(window, 1040, 680);
         if (SDL_Surface* icon = upix::app::createUpixWindowIcon()) {
             if (!SDL_SetWindowIcon(window, icon)) {
-                std::fprintf(stderr, "[upix] SDL_SetWindowIcon: %s\n", SDL_GetError());
+                LOG_ERROR("SDL", "SDL_SetWindowIcon failed: {}", SDL_GetError());
             }
             SDL_DestroySurface(icon);
         }
@@ -363,7 +371,7 @@ int main(int argc, char** argv) {
 
         VkSurfaceKHR surface = VK_NULL_HANDLE;
         if (!SDL_Vulkan_CreateSurface(window, ctx.instance, ctx.allocator, &surface)) {
-            std::fprintf(stderr, "SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError());
+            LOG_ERROR("SDL", "SDL_Vulkan_CreateSurface failed: {}", SDL_GetError());
             return 1;
         }
 
@@ -393,7 +401,7 @@ int main(int argc, char** argv) {
     ui.showWindowControls = !offscreen || !shotPath.empty();
     if (!offscreen && window) {
         if (!SDL_SetWindowHitTest(window, upix::app::windowHitTestCallback, &ui)) {
-            std::fprintf(stderr, "[upix] SDL_SetWindowHitTest: %s\n", SDL_GetError());
+            LOG_ERROR("SDL", "SDL_SetWindowHitTest failed: {}", SDL_GetError());
         }
     }
     upix::app::loadUiFonts(io, ui);
@@ -489,11 +497,11 @@ int main(int argc, char** argv) {
     DialogBridge dlgImport{&app, 3, dlgAlive, false};
 
     if (offscreen) {
-        std::fprintf(stdout, "[upix] Offscreen Vulkan initialized (%dx%d)\n", targetW, targetH);
+        LOG_INFO("Vulkan", "Offscreen Vulkan initialized ({}x{})", targetW, targetH);
     } else {
-        std::fprintf(stdout, "[upix] SDL3 driver: %s | Vulkan device initialized\n", SDL_GetCurrentVideoDriver());
+        const char* driver = SDL_GetCurrentVideoDriver();
+        LOG_INFO("Vulkan", "SDL3 driver: {} | Vulkan device initialized", driver ? driver : "unknown");
     }
-    std::fflush(stdout);
 
     bool done = false;
     bool shotOk = true;
@@ -806,7 +814,6 @@ int main(int argc, char** argv) {
             if (!upix::ui::motion::reduceMotion()) {
                 ui.tabTransitionActive = true;
                 ui.tabTransitionStartSec = ImGui::GetTime();
-                ui.tabTransitionDir = (ui.activeTab > ui.prevRenderedTab) ? 1 : -1;
             }
             ui.prevRenderedTab = ui.activeTab;
         }

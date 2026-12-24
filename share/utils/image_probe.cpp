@@ -20,7 +20,7 @@ namespace upix {
 // ── Channel planar conversion (shared: CLI inputs + coordinator tasks) ──────
 auto Image::probe_header_dimensions(const uint8_t* data, size_t size)
     -> std::optional<std::pair<int, int>> {
-    if (data == nullptr || size < 12) {
+    if (data == nullptr || size < 10) {
         return std::nullopt;
     }
 
@@ -44,6 +44,17 @@ auto Image::probe_header_dimensions(const uint8_t* data, size_t size)
         return static_cast<uint16_t>((static_cast<unsigned>(p[0]) << 8) |
                                      static_cast<unsigned>(p[1]));
     };
+
+    // GIF87a / GIF89a logical screen descriptor
+    if (size >= 10 &&
+        (std::memcmp(data, "GIF87a", 6) == 0 || std::memcmp(data, "GIF89a", 6) == 0)) {
+        const int w = static_cast<int>(le16(data + 6));
+        const int h = static_cast<int>(le16(data + 8));
+        if (w > 0 && h > 0) {
+            return std::pair<int, int>{w, h};
+        }
+        return std::nullopt;
+    }
 
     // PNG IHDR
     static constexpr std::array<uint8_t, 8> kPngSig = {

@@ -221,6 +221,20 @@ export class EncodeWorkerManager {
     );
   }
 
+  async encodeWebpLossless(pixelsU8, width, height, channels, xmp = '', signal) {
+    return this.runEncode(
+      {
+        type: 'encode_webp_lossless',
+        width,
+        height,
+        channels,
+        xmp,
+      },
+      pixelsU8,
+      signal,
+    );
+  }
+
   async resizeImage(pixelsU8, srcW, srcH, dstW, dstH, channels, filter = 'lanczos3', signal) {
     return this.runEncode(
       {

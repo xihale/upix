@@ -95,7 +95,7 @@ void add_upscale_command(CLI::App& app) {
         ->check(CLI::Range(0, 100));
     app.add_option("--output-format", proc_args.output_format,
                     "Output format (default: auto from extension)")
-        ->check(CLI::IsMember({"png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp"}));
+        ->check(CLI::IsMember({"png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp", "gif"}));
     auto* bit_depth_opt =
         app.add_option("--bit-depth", proc_args.bit_depth,
                         "Output bit depth per channel: auto, 8, 16 (default: auto)")

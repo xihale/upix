@@ -168,7 +168,6 @@ namespace radius {
 inline constexpr float SM = 4.0f;
 inline constexpr float MD = 6.0f;
 inline constexpr float LG = 12.0f;
-inline constexpr float XL = 16.0f;
 } // namespace radius
 
 // Spacing scale — 4px base grid.
@@ -180,8 +179,6 @@ inline constexpr float LG = 16.0f;
 inline constexpr float XL = 20.0f;
 inline constexpr float XXL = 24.0f;
 inline constexpr float XXXL = 32.0f;
-inline constexpr float SECTION = 24.0f;
-inline constexpr float CARD = 16.0f;
 } // namespace space
 
 // Type scale (px).
@@ -189,8 +186,6 @@ namespace type {
 // Nominal em pixels. Scaled to the app's tuned visual size (Latin ≈ 0.83× of
 // the raw 48/32/28/23/18/15/16/15/13 spec the loader used to render before
 // nominal-size compensation); CJK and Latin now share one scale per size.
-inline constexpr float DISPLAY = 40.0f;
-inline constexpr float HEADING = 27.0f;
 inline constexpr float PAGE_TITLE = 23.0f;
 inline constexpr float SUBHEADING = 19.0f;
 inline constexpr float BODY = 15.0f;
@@ -198,7 +193,6 @@ inline constexpr float BODY_SMALL = 12.5f;
 inline constexpr float LABEL = 13.0f;
 inline constexpr float MONO = 12.5f;
 inline constexpr float EYEBROW = 11.0f;
-inline constexpr float TRACKING_HEADING = -0.4f;
 } // namespace type
 
 struct Tokens {
@@ -211,7 +205,6 @@ struct Tokens {
     ImU32 container;      // subtle grey face (--bg-subtle)
     ImU32 high;           // row hover / static selection wash
     ImU32 highest;        // hover step of `high`
-    ImU32 btnGhostHover;  // quiet button hover wash
     ImU32 segTrack;       // segmented control track
     ImU32 segThumb;       // segmented selected block / nav capsule
     // lines
@@ -230,28 +223,21 @@ struct Tokens {
     ImU32 ctaDisabledFg;  // disabled CTA foreground
     // primary action aliases (solid ink, NOT colored)
     ImU32 primary;
-    ImU32 primaryHover;
-    ImU32 primaryPress;
     ImU32 onPrimary;
     // the single accent
     ImU32 accent;         // Vercel blue
     ImU32 accentHover;
     ImU32 accentSoft;     // selected-row / active-tag fill
-    ImU32 accentBorder;
-    ImU32 accentBg;       // quiet accent fill
     ImU32 accentBgHover;  // quiet accent hover fill
     ImU32 accentBgPress;  // quiet accent press fill
     // signals & danger
     ImU32 error;
     ImU32 errorHover;     // danger text hover (--danger-deep)
-    ImU32 errorDeep;      // alias of errorHover
     ImU32 dangerBg;       // quiet danger fill
     ImU32 dangerBgHover;  // quiet danger hover fill
     ImU32 dangerBgPress;  // quiet danger press fill
     ImU32 errorSoft;      // alias of dangerBg
     ImU32 errorBorder;
-    ImU32 errorPress;     // alias of dangerBgPress
-    ImU32 errorBadgeFg;
     ImU32 warning;        // star gold
     ImU32 pick;           // curated top-pick bare text tint
     // misc & controls
@@ -271,8 +257,6 @@ struct Tokens {
     ImU32 regMark;
     ImU32 checkerA;
     ImU32 checkerB;
-    ImU32 hudBg;
-    ImU32 hudBorder;
     ImU32 tagBg;
     // overlay alphas
     float veilAlpha;
@@ -290,7 +274,6 @@ inline const Tokens& tokens() {
         /*container*/       hex(0x15151A),
         /*high*/            hex(0x1C1C22),
         /*highest*/         hex(0x24242C),
-        /*btnGhostHover*/   hex(0x15151A),
         /*segTrack*/        hex(0x0C0C0F),
         /*segThumb*/        hex(0x222228),
         /*outline*/         hex(0x232329),
@@ -306,26 +289,19 @@ inline const Tokens& tokens() {
         /*ctaDisabledBg*/   hex(0x18181C),
         /*ctaDisabledFg*/   hex(0x63636E),
         /*primary*/         hex(0xEDEDEF),
-        /*primaryHover*/    hex(0xD4D4D8),
-        /*primaryPress*/    hex(0xA1A1AA),
         /*onPrimary*/       hex(0x09090B),
         /*accent*/          hex(0x3291FF),
         /*accentHover*/     hex(0x66B2FF),
         /*accentSoft*/      rgba(50, 145, 255, 51),
-        /*accentBorder*/    hex(0x3291FF, 0x59),
-        /*accentBg*/        rgba(50, 145, 255, 36),
         /*accentBgHover*/   rgba(50, 145, 255, 61),
         /*accentBgPress*/   rgba(50, 145, 255, 82),
         /*error*/           hex(0xE5484D),
         /*errorHover*/      hex(0xFF6169),
-        /*errorDeep*/       hex(0xFF6169),
         /*dangerBg*/        rgba(229, 72, 77, 36),
         /*dangerBgHover*/   rgba(229, 72, 77, 61),
         /*dangerBgPress*/   rgba(229, 72, 77, 82),
         /*errorSoft*/       rgba(229, 72, 77, 36),
         /*errorBorder*/     hex(0xE5484D, 0x61),
-        /*errorPress*/      rgba(229, 72, 77, 82),
-        /*errorBadgeFg*/    hex(0xFF6169),
         /*warning*/         hex(0xF5A623),
         /*pick*/            hex(0xD4A04A),
         /*scrim*/           hex(0x000000),
@@ -343,8 +319,6 @@ inline const Tokens& tokens() {
         /*regMark*/         hex(0x404040),
         /*checkerA*/        hex(0x161618),
         /*checkerB*/        hex(0x1E1E21),
-        /*hudBg*/           hex(0x141414, 0xEB),
-        /*hudBorder*/       hex(0x2E2E32),
         /*tagBg*/           hex(0x1F1F1F),
         /*veilAlpha*/       0.82f,
         /*scrimAlpha*/      0.72f,
@@ -359,7 +333,6 @@ inline const Tokens& tokens() {
         /*container*/       hex(0xF4F4F4),
         /*high*/            hex(0xEBEBEB),
         /*highest*/         hex(0xE0E0E0),
-        /*btnGhostHover*/   hex(0xF4F4F4),
         /*segTrack*/        hex(0xF5F5F5),
         /*segThumb*/        hex(0xFFFFFF),
         /*outline*/         hex(0xEAEAEA),
@@ -375,26 +348,19 @@ inline const Tokens& tokens() {
         /*ctaDisabledBg*/   hex(0xF3F3F3),
         /*ctaDisabledFg*/   hex(0x999999),
         /*primary*/         hex(0x171717),
-        /*primaryHover*/    hex(0x383838),
-        /*primaryPress*/    hex(0x666666),
         /*onPrimary*/       hex(0xFFFFFF),
         /*accent*/          hex(0x0070F3),
         /*accentHover*/     hex(0x0761D1),
         /*accentSoft*/      hex(0xD3E5FF),
-        /*accentBorder*/    hex(0x0070F3, 0x59),
-        /*accentBg*/        rgba(0, 112, 243, 15),
         /*accentBgHover*/   rgba(0, 112, 243, 31),
         /*accentBgPress*/   rgba(0, 112, 243, 46),
         /*error*/           hex(0xEE0000),
         /*errorHover*/      hex(0xC50000),
-        /*errorDeep*/       hex(0xC50000),
         /*dangerBg*/        rgba(238, 0, 0, 15),
         /*dangerBgHover*/   rgba(238, 0, 0, 31),
         /*dangerBgPress*/   rgba(238, 0, 0, 46),
         /*errorSoft*/       rgba(238, 0, 0, 15),
         /*errorBorder*/     hex(0xEE0000, 0x4D),
-        /*errorPress*/      rgba(238, 0, 0, 46),
-        /*errorBadgeFg*/    hex(0xEE0000),
         /*warning*/         hex(0xF5A623),
         /*pick*/            hex(0xA16207),
         /*scrim*/           hex(0x000000),
@@ -412,8 +378,6 @@ inline const Tokens& tokens() {
         /*regMark*/         hex(0xD4D4D4),
         /*checkerA*/        hex(0xEAEAEA),
         /*checkerB*/        hex(0xF6F6F6),
-        /*hudBg*/           hex(0xFFFFFF, 0xEB),
-        /*hudBorder*/       hex(0xD4D4D4),
         /*tagBg*/           hex(0xEBEBEB),
         /*veilAlpha*/       0.82f,
         /*scrimAlpha*/      0.48f,

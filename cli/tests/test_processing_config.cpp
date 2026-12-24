@@ -375,21 +375,22 @@ int main() {
         }
     }
 
-    // TIFF and BMP format validation, inference, and extension normalization.
+    // TIFF, BMP, and GIF format validation, inference, and extension normalization.
     {
-        for (const char* fmt : {"tif", "tiff", "bmp"}) {
+        for (const char* fmt : {"tif", "tiff", "bmp", "gif"}) {
             upix::ProcessingConfig cfg;
             cfg.output_format = fmt;
             if (!cfg.validate().empty()) {
                 std::filesystem::remove(config_path);
-                return fail("validate() should accept tif, tiff, and bmp output formats");
+                return fail("validate() should accept tif, tiff, bmp, and gif output formats");
             }
         }
         if (upix::infer_format_from_extension("scan.TIF") != "tiff" ||
             upix::infer_format_from_extension("scan.tiff") != "tiff" ||
-            upix::infer_format_from_extension("tex.BMP") != "bmp") {
+            upix::infer_format_from_extension("tex.BMP") != "bmp" ||
+            upix::infer_format_from_extension("anim.GIF") != "gif") {
             std::filesystem::remove(config_path);
-            return fail("infer_format_from_extension mismatch for tif/tiff/bmp");
+            return fail("infer_format_from_extension mismatch for tif/tiff/bmp/gif");
         }
         upix::ProcessingConfig tif_cfg;
         tif_cfg.output_format = "tif";
@@ -402,6 +403,12 @@ int main() {
         if (upix::resolve_output_path("out.png", bmp_cfg) != std::filesystem::path("out.bmp")) {
             std::filesystem::remove(config_path);
             return fail("resolve_output_path should emit .bmp");
+        }
+        upix::ProcessingConfig gif_cfg;
+        gif_cfg.output_format = "gif";
+        if (upix::resolve_output_path("out.webp", gif_cfg) != std::filesystem::path("out.gif")) {
+            std::filesystem::remove(config_path);
+            return fail("resolve_output_path should emit .gif");
         }
     }
 

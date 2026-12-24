@@ -61,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -249,7 +250,15 @@ internal fun QueueBottomSheetContent(
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
             title = { Text(stringResource(R.string.queue_clear_confirm_title)) },
-            text = { Text(stringResource(R.string.queue_clear_confirm_body, queueItems.size)) },
+            text = {
+                Text(
+                    pluralStringResource(
+                        R.plurals.queue_clear_confirm_body,
+                        queueItems.size,
+                        queueItems.size
+                    )
+                )
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -449,7 +458,11 @@ private fun QueueItemCard(
                             contentPadding = PaddingValues(horizontal = Spacing.sm)
                         ) {
                             Text(
-                                text = stringResource(R.string.queue_outputs_count_toggle, outputUris.size),
+                                text = pluralStringResource(
+                                    R.plurals.queue_outputs_count_toggle,
+                                    outputUris.size,
+                                    outputUris.size
+                                ),
                                 style = MaterialTheme.typography.labelMedium
                             )
                             Spacer(modifier = Modifier.width(Spacing.xs))
@@ -668,30 +681,26 @@ private fun QueueItemThumbnail(source: String) {
 private fun rememberAllocationSummary(item: ProcessingQueueItemSummary): String {
     val modeDistributed = stringResource(R.string.queue_mode_distributed)
     val modeStandalone = stringResource(R.string.queue_mode_standalone)
-    val expectedCountPattern = stringResource(R.string.queue_expected_count)
-    val expectedPending = stringResource(R.string.queue_expected_pending)
+    val expected = item.expectedItems?.let { count ->
+        pluralStringResource(R.plurals.queue_expected_count, count, count)
+    } ?: stringResource(R.string.queue_expected_pending)
     val overwriteOriginalLabel = stringResource(R.string.common_overwrite_original)
     val writeToOutputLabel = stringResource(R.string.queue_write_to_output)
     val backupSuffixLabel = stringResource(R.string.queue_backup_suffix)
     val summaryPattern = stringResource(R.string.queue_allocation_summary)
     return remember(
         item.distributedMode,
-        item.expectedItems,
         item.overwriteOriginal,
         item.backupOriginal,
         modeDistributed,
         modeStandalone,
-        expectedCountPattern,
-        expectedPending,
+        expected,
         overwriteOriginalLabel,
         writeToOutputLabel,
         backupSuffixLabel,
         summaryPattern
     ) {
         val mode = if (item.distributedMode) modeDistributed else modeStandalone
-        val expected = item.expectedItems
-            ?.let { count -> String.format(expectedCountPattern, count) }
-            ?: expectedPending
         val overwrite = if (item.overwriteOriginal) overwriteOriginalLabel else writeToOutputLabel
         val backup = if (item.overwriteOriginal && item.backupOriginal) backupSuffixLabel else ""
         String.format(summaryPattern, mode, expected, overwrite, backup)

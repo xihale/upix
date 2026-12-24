@@ -47,7 +47,9 @@ object NCNNEngine {
         outputHeight: Int,
         resizeFilter: String,
         metadataBytes: ByteArray?,
-        progressListener: LocalProgressListener? = null
+        progressListener: LocalProgressListener? = null,
+        ttaMode: Boolean = false,
+        doubleUpscale: Boolean = false
     ): ByteArray?
 
     fun processImage(
@@ -64,7 +66,9 @@ object NCNNEngine {
         outputHeight: Int = 0,
         resizeFilter: String = "lanczos",
         metadataBytes: ByteArray? = null,
-        progressListener: LocalProgressListener? = null
+        progressListener: LocalProgressListener? = null,
+        ttaMode: Boolean = false,
+        doubleUpscale: Boolean = false
     ): ByteArray? = nativeProcessImage(
         enginePtr = enginePtr,
         inputImage = inputImage,
@@ -85,7 +89,9 @@ object NCNNEngine {
         outputHeight = outputHeight,
         resizeFilter = resizeFilter,
         metadataBytes = metadataBytes,
-        progressListener = progressListener
+        progressListener = progressListener,
+        ttaMode = ttaMode,
+        doubleUpscale = doubleUpscale
     )
     /**
      * PC 任务进度回调（PC→手机流式 TASK_PROGRESS）。[stage] 0=推理中（此时

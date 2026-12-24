@@ -24,10 +24,13 @@
 #include <utility>
 #include <vector>
 
+#include "utils/animated_image.hpp"
 #include "utils/exif.hpp"
 #include "utils/image.hpp"
+#include "utils/image_internal.hpp"
 #include "utils/logger.hpp"
 #include "utils/sr_marker.hpp"
+#include "core/animated_upscale.hpp"
 #include "core/engine.hpp"
 #include "core/engine_pool.hpp"
 #include "core/gpu_retry.hpp"
@@ -107,6 +110,53 @@ auto BatchRunner::claim_unique_output_path(const fs::path& path) const -> fs::pa
     return path;
 }
 
+struct ResolvedTemplatePath {
+    fs::path path;
+    std::string formatted_stem;
+};
+
+auto resolve_template_output_path(const fs::path& in_path,
+                                  const fs::path& base_out,
+                                  const ProcessingConfig& config,
+                                  const std::string& model_name,
+                                  int model_scale_factor) -> ResolvedTemplatePath {
+    const int safe_model_scale = std::max(1, model_scale_factor);
+    double eff_scale = config.output_scale > 0.0
+        ? config.output_scale
+        : static_cast<double>(config.double_upscale
+                                  ? static_cast<int64_t>(safe_model_scale) * safe_model_scale
+                                  : safe_model_scale);
+    int out_w = 0;
+    int out_h = 0;
+    const bool needs_dim_resolve =
+        template_uses_dimensions(config.filename_template) ||
+        config.double_upscale ||
+        config.has_custom_output_size();
+    if (needs_dim_resolve) {
+        if (auto dims = Image::probe_dimensions(in_path, /*allow_full_decode=*/false)) {
+            if (auto res = resolve_output_dimensions(
+                    dims->first, dims->second, safe_model_scale, config)) {
+                out_w = res->width;
+                out_h = res->height;
+                eff_scale = res->effective_scale;
+            }
+        }
+    }
+    const std::string formatted = format_output_filename(
+        config.filename_template,
+        FilenameTemplateContext{
+            .stem = in_path.stem().string(),
+            .model = model_name,
+            .scale = eff_scale,
+            .width = out_w,
+            .height = out_h,
+        });
+    return {
+        .path = base_out.parent_path() / (formatted + base_out.extension().string()),
+        .formatted_stem = formatted,
+    };
+}
+
 auto BatchRunner::prepare_task(const std::string& in_path,
                                const std::string& out_path) -> PrepareOutcome {
     if (is_cancelled()) {
@@ -116,34 +166,13 @@ auto BatchRunner::prepare_task(const std::string& in_path,
     fs::path effective_out = overwrite_original
         ? fs::path(in_path)
         : resolve_output_path(fs::path(out_path), config);
+    std::string template_stem;
 
     if (!overwrite_original && !config.filename_template.empty()) {
-        double eff_scale = config.output_scale > 0.0
-            ? config.output_scale
-            : static_cast<double>(std::max(1, model_scale_factor));
-        int out_w = 0;
-        int out_h = 0;
-        if (template_uses_dimensions(config.filename_template)) {
-            if (auto dims = Image::probe_dimensions(in_path, /*allow_full_decode=*/false)) {
-                if (auto res = resolve_output_dimensions(
-                        dims->first, dims->second, std::max(1, model_scale_factor), config)) {
-                    out_w = res->width;
-                    out_h = res->height;
-                    eff_scale = res->effective_scale;
-                }
-            }
-        }
-        const std::string formatted = format_output_filename(
-            config.filename_template,
-            FilenameTemplateContext{
-                .stem = fs::path(in_path).stem().string(),
-                .model = model_name_used,
-                .scale = eff_scale,
-                .width = out_w,
-                .height = out_h,
-            });
-        effective_out = effective_out.parent_path() /
-                        (formatted + effective_out.extension().string());
+        auto resolved = resolve_template_output_path(
+            fs::path(in_path), effective_out, config, model_name_used, model_scale_factor);
+        effective_out = std::move(resolved.path);
+        template_stem = std::move(resolved.formatted_stem);
     }
 
     if (!overwrite_original) {
@@ -151,10 +180,11 @@ auto BatchRunner::prepare_task(const std::string& in_path,
             std::error_code ex_ec;
             if (fs::exists(effective_out, ex_ec) && !ex_ec) {
                 skip_count.fetch_add(1);
+                skip_output_exists_count.fetch_add(1);
                 LOG_INFO("Task",
                          "Skipped (output already exists): {} -> {}",
                          in_path, effective_out.string());
-                if (callbacks.on_skipped) callbacks.on_skipped(in_path);
+                if (callbacks.on_skipped) callbacks.on_skipped(in_path, SkipReason::OutputExists);
                 return {PrepareStatus::Skipped, std::nullopt};
             }
         } else if (overwrite_policy == OverwritePolicy::Rename) {
@@ -176,11 +206,12 @@ auto BatchRunner::prepare_task(const std::string& in_path,
                                            raw.value().size())) {
             if (sr_marker::matches_model(*marker, model_name_used)) {
                 skip_count.fetch_add(1);
+                skip_sr_marker_count.fetch_add(1);
                 LOG_INFO("Task",
                          "Skipped (already super-resolved by this tool): {} "
                          "[model={} scale={}x ts={}]; --force re-processes",
                          in_path, marker->model, marker->scale, marker->ts);
-                if (callbacks.on_skipped) callbacks.on_skipped(in_path);
+                if (callbacks.on_skipped) callbacks.on_skipped(in_path, SkipReason::AlreadySuperResolved);
                 return {PrepareStatus::Skipped, std::nullopt};
             }
             LOG_INFO("Task",
@@ -188,8 +219,23 @@ auto BatchRunner::prepare_task(const std::string& in_path,
                      model_name_used, marker->model, in_path);
         }
     }
-    auto img_res = Image::load_from_memory(
-        fs::path(in_path).extension().string(), raw.value());
+    const std::string in_ext = fs::path(in_path).extension().string();
+    const AnimationInfo anim_info = probe_animation(in_ext, raw.value());
+    if (anim_info.is_animated) {
+        PreparedTask prepared;
+        prepared.in_path = in_path;
+        prepared.out_path = effective_out.string();
+        prepared.is_animated = true;
+        prepared.animated_input_format = in_ext;
+        prepared.animated_raw_bytes = std::move(raw.value());
+        prepared.width = anim_info.width;
+        prepared.height = anim_info.height;
+        prepared.channels = anim_info.has_alpha ? 4 : 3;
+        prepared.pixel_bytes = prepared.animated_raw_bytes.size();
+        return {PrepareStatus::Ok, std::move(prepared)};
+    }
+
+    auto img_res = Image::load_from_memory(in_ext, raw.value());
     if (!img_res.has_value()) {
         LOG_ERROR("Task", "Failed to load image: {}", in_path);
         if (callbacks.on_error) callbacks.on_error(in_path, img_res.error().message);
@@ -199,6 +245,7 @@ auto BatchRunner::prepare_task(const std::string& in_path,
     PreparedTask prepared;
     prepared.in_path = in_path;
     prepared.out_path = effective_out.string();
+    prepared.template_stem = std::move(template_stem);
     prepared.input_image = std::move(img_res.value());
 
     // Portrait JPEGs: bake the EXIF orientation in right after
@@ -277,11 +324,13 @@ auto BatchRunner::infer_prepared_task(
     }
     const ResolvedOutputSize resolved_size = resolved_res.value();
 
-    // Refresh {w}/{h} templated output path with exact post-EXIF resolved
-    // dimensions so rotated JPEGs or formats without header-only probing still
-    // get exact target dimensions in the filename.
+    // Refresh templated output path with exact post-EXIF resolved dimensions
+    // and effective scale so rotated JPEGs or formats without header-only
+    // probing still get exact target tokens in the filename.
     if (!overwrite_original && !config.filename_template.empty() &&
-        template_uses_dimensions(config.filename_template)) {
+        (template_uses_dimensions(config.filename_template) ||
+         config.double_upscale ||
+         config.has_custom_output_size())) {
         const fs::path current_out(prepared.out_path);
         const std::string formatted = format_output_filename(
             config.filename_template,
@@ -292,13 +341,16 @@ auto BatchRunner::infer_prepared_task(
                 .width = resolved_size.width,
                 .height = resolved_size.height,
             });
-        fs::path refreshed = current_out.parent_path() /
-                             (formatted + current_out.extension().string());
-        if (refreshed != current_out) {
-            if (overwrite_policy == OverwritePolicy::Rename) {
-                refreshed = claim_unique_output_path(refreshed);
+        if (formatted != prepared.template_stem) {
+            fs::path refreshed = current_out.parent_path() /
+                                 (formatted + current_out.extension().string());
+            if (refreshed != current_out) {
+                if (overwrite_policy == OverwritePolicy::Rename) {
+                    refreshed = claim_unique_output_path(refreshed);
+                }
+                prepared.out_path = refreshed.string();
             }
-            prepared.out_path = refreshed.string();
+            prepared.template_stem = formatted;
         }
     }
 
@@ -338,6 +390,78 @@ auto BatchRunner::infer_prepared_task(
     const int native_height = static_cast<int>(out_h64);
     const int effective_marker_scale = std::max(
         1, static_cast<int>(std::lround(resolved_size.effective_scale)));
+
+    if (prepared.is_animated) {
+        const std::filesystem::path out_path_obj(prepared.out_path);
+        const std::filesystem::path final_out_path = overwrite_original
+            ? fs::path(prepared.in_path)
+            : resolve_output_path(out_path_obj, config);
+        const std::string out_format =
+            infer_format_from_extension(final_out_path.string());
+        const auto sr_xmp = sr_marker::build_xmp(
+            model_name_used, effective_marker_scale,
+            static_cast<int64_t>(std::time(nullptr)));
+
+        auto anim_res = upscale_animated_from_memory(
+            prepared.animated_input_format,
+            prepared.animated_raw_bytes,
+            out_format,
+            prepared.in_path,
+            eng,
+            local_config,
+            tile_config,
+            model_input_channels,
+            sr_xmp,
+            [&](const ProcessingProgress& prog) {
+                if (!callbacks.on_progress) return;
+                long long eta = 0;
+                if (prog.completed_tiles > 0 && prog.total_tiles > prog.completed_tiles) {
+                    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - batch_start_time).count();
+                    eta = secs * (static_cast<long long>(prog.total_tiles) -
+                                  static_cast<long long>(prog.completed_tiles)) /
+                          static_cast<long long>(prog.completed_tiles);
+                }
+                callbacks.on_progress(prog, static_cast<int>(eta));
+            },
+            cancel);
+        if (!anim_res.has_value()) {
+            const bool retryable = anim_res.error().transient_gpu;
+            const bool stalled = anim_res.error().submit_stalled;
+            const bool defer_error_callback = (failure != nullptr && retryable);
+            if (is_cancelled()) {
+                LOG_WARNING("Task", "Processing cancelled by signal");
+            } else if (callbacks.on_error && !defer_error_callback) {
+                callbacks.on_error(prepared.in_path, anim_res.error().message);
+            }
+            LOG_ERROR("Task", "Animated processing failed: {}", anim_res.error().message);
+            if (failure != nullptr) {
+                failure->retryable = retryable;
+                failure->stalled = stalled;
+                failure->message = anim_res.error().message;
+            }
+            return std::nullopt;
+        }
+
+        ProcessedTask processed;
+        processed.in_path = prepared.in_path;
+        processed.out_path = prepared.out_path;
+        processed.task_index = prepared.task_index;
+        processed.out_width = anim_res->out_width;
+        processed.out_height = anim_res->out_height;
+        processed.channels = anim_res->channels;
+        processed.scale = anim_res->effective_marker_scale;
+        if (anim_res->wrote_static_fallback) {
+            processed.pixel_bytes = anim_res->static_first_frame.size();
+            processed.output_image = std::move(anim_res->static_first_frame);
+            processed.metadata = std::move(anim_res->metadata);
+        } else {
+            processed.has_pre_encoded = true;
+            processed.pixel_bytes = anim_res->encoded_bytes.size();
+            processed.pre_encoded_bytes = std::move(anim_res->encoded_bytes);
+        }
+        return processed;
+    }
 
     // Line-encodable formats (PNG/JPEG) stream when output stays at native
     // model scale and 8-bit fast path is active: the final output path is
@@ -552,6 +676,18 @@ auto BatchRunner::save_processed_task(ProcessedTask&& processed,
         }
     }
 
+    if (processed.has_pre_encoded) {
+        auto write_res = detail::write_file(final_out_path, processed.pre_encoded_bytes);
+        if (!write_res.has_value()) {
+            LOG_ERROR("Task", "Failed to save output: {} -> {}",
+                      write_res.error().message, final_out_path.string());
+            if (callbacks.on_error) callbacks.on_error(processed.in_path, write_res.error().message);
+            return false;
+        }
+        if (callbacks.on_saved) callbacks.on_saved(final_out_path.string());
+        return true;
+    }
+
     const auto sr_xmp = sr_marker::build_xmp(
         model_name_used, processed.scale,
         static_cast<int64_t>(std::time(nullptr)));
@@ -682,32 +818,9 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
                 ? fs::path(in_file)
                 : upix::resolve_output_path(fs::path(out_file), config);
             if (!overwrite_original && !config.filename_template.empty()) {
-                double eff_scale = config.output_scale > 0.0
-                    ? config.output_scale
-                    : static_cast<double>(std::max(1, selected_model->scale_factor));
-                int out_w = 0;
-                int out_h = 0;
-                if (template_uses_dimensions(config.filename_template)) {
-                    if (auto dims = Image::probe_dimensions(in_file, /*allow_full_decode=*/false)) {
-                        if (auto res = resolve_output_dimensions(
-                                dims->first, dims->second,
-                                std::max(1, selected_model->scale_factor), config)) {
-                            out_w = res->width;
-                            out_h = res->height;
-                            eff_scale = res->effective_scale;
-                        }
-                    }
-                }
-                const std::string formatted = format_output_filename(
-                    config.filename_template,
-                    FilenameTemplateContext{
-                        .stem = fs::path(in_file).stem().string(),
-                        .model = model_name_used,
-                        .scale = eff_scale,
-                        .width = out_w,
-                        .height = out_h,
-                    });
-                final_p = final_p.parent_path() / (formatted + final_p.extension().string());
+                final_p = detail::resolve_template_output_path(
+                    fs::path(in_file), final_p, config, model_name_used,
+                    selected_model->scale_factor).path;
             }
             const std::string final_path = final_p.string();
             const auto [it, inserted] = outputs.emplace(final_path, in_file);
@@ -753,11 +866,25 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         stats.succeeded = succeeded;
         stats.skipped = runner.skip_count.load();
         stats.cancelled = runner.is_cancelled();
+        const size_t skipped_sr = runner.skip_sr_marker_count.load();
+        const size_t skipped_exists = runner.skip_output_exists_count.load();
+        std::string skip_summary;
+        if (stats.skipped > 0) {
+            if (skipped_sr > 0 && skipped_exists > 0) {
+                skip_summary = std::format(
+                    ", {} skipped ({} output exists, {} already super-resolved)",
+                    stats.skipped, skipped_exists, skipped_sr);
+            } else if (skipped_exists > 0) {
+                skip_summary = std::format(
+                    ", {} skipped (output already exists)", stats.skipped);
+            } else {
+                skip_summary = std::format(
+                    ", {} skipped (already super-resolved)", stats.skipped);
+            }
+        }
         LOG_INFO("CLI", "Processing summary: {}/{} succeeded{}{}",
                  stats.succeeded, tasks.size(),
-                 stats.skipped > 0 ? std::format(", {} skipped (already super-resolved)",
-                                                 stats.skipped)
-                                   : std::string{},
+                 skip_summary,
                  stats.cancelled ? " (cancelled)" : "");
         return stats;
     };
