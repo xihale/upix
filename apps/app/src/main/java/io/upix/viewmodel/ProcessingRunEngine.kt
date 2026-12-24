@@ -283,26 +283,30 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     )
                 }
                 checkpointRepository.clearCheckpoint()
-                val existingOutputPair = withContext(ioDispatcher) {
-                    batchOutputRepository.firstReadyOutputPair(
+                val (existingOutputUris, existingOutputPair) = withContext(ioDispatcher) {
+                    batchOutputRepository.readyOutputUris(
+                        outputDirectory = outputDirectory,
+                        inputs = allImages
+                    ) to batchOutputRepository.firstReadyOutputPair(
                         outputDirectory = outputDirectory,
                         inputs = allImages
                     )
                 }
-                val existingOutputUri = existingOutputPair?.outputUri
+                val existingOutputUri = existingOutputUris.firstOrNull() ?: existingOutputPair?.outputUri
                 val existingInputUri = if (outputDirectory.overwriteOriginal && !outputDirectory.backupOriginal) {
                     null
                 } else {
                     existingOutputPair?.inputUri?.takeUnless { it == existingOutputUri }
                 }
-                if (!queueItemId.isNullOrBlank() && !existingOutputUri.isNullOrBlank()) {
+                if (!queueItemId.isNullOrBlank() && (existingOutputUris.isNotEmpty() || !existingOutputUri.isNullOrBlank())) {
                     viewModel.updateUiState { state ->
                         state.copy(
                             queueItems = state.queueItems.map { item ->
                                 if (item.id == queueItemId) {
                                     item.copy(
                                         lastOutputUri = existingOutputUri,
-                                        lastInputUri = existingInputUri
+                                        lastInputUri = existingInputUri,
+                                        outputUris = existingOutputUris
                                     )
                                 } else {
                                     item
@@ -340,6 +344,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             failedItems = 0,
                             outputUri = existingOutputUri,
                             inputUri = existingInputUri,
+                            outputUris = existingOutputUris,
                             lastErrorMessage = null
                         )
                     )
@@ -416,6 +421,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
             // scope 终止，暂存文件名是确定性的，下次 run 原地覆盖。
             val pendingCommits = mutableListOf<QueuedCommit>()
             val commitLimiter = Semaphore(1)
+            val committedOutputs = LinkedHashSet<String>()
 
             // Persists a checkpoint reflecting the run's current progress. The
             // run-invariant fields are captured here; the mutable progress
@@ -492,6 +498,9 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         failureDetailsByUri.remove(headUri)
                         val destination = commitResult.getOrNull()
                             ?: head.outputFile.absolutePath
+                        if (destination.isNotBlank()) {
+                            committedOutputs.add(destination)
+                        }
                         logRepository.info(
                             "ProcessingViewModel",
                             "Processed ${head.item.displayName} -> $destination (${head.elapsedMs}ms committed async, done=$successfulCount/$totalItems, pending=${pendingByUri.size})"
@@ -507,9 +516,15 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 state.copy(
                                     queueItems = state.queueItems.map { queueItem ->
                                         if (queueItem.id == queueItemId) {
+                                            val updatedOutputs = if (dest.isNotBlank() && dest !in queueItem.outputUris) {
+                                                queueItem.outputUris + dest
+                                            } else {
+                                                queueItem.outputUris
+                                            }
                                             queueItem.copy(
                                                 lastOutputUri = dest,
-                                                lastInputUri = pairedInput
+                                                lastInputUri = pairedInput,
+                                                outputUris = updatedOutputs
                                             )
                                         } else {
                                             queueItem
@@ -910,6 +925,9 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 val destination = commitResult.getOrNull()
                                     ?: result.getOrNull()?.outputFile?.absolutePath
                                     ?: outputFile.absolutePath
+                                if (destination.isNotBlank()) {
+                                    committedOutputs.add(destination)
+                                }
                                 logRepository.info(
                                     "ProcessingViewModel",
                                     "Processed ${item.displayName} -> $destination (${elapsedMs}ms, done=$successfulCount/$totalItems, pending=${pendingByUri.size})"
@@ -924,9 +942,15 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                         state.copy(
                                             queueItems = state.queueItems.map { queueItem ->
                                                 if (queueItem.id == queueItemId) {
+                                                    val updatedOutputs = if (destination.isNotBlank() && destination !in queueItem.outputUris) {
+                                                        queueItem.outputUris + destination
+                                                    } else {
+                                                        queueItem.outputUris
+                                                    }
                                                     queueItem.copy(
                                                         lastOutputUri = destination,
-                                                        lastInputUri = pairedInput
+                                                        lastInputUri = pairedInput,
+                                                        outputUris = updatedOutputs
                                                     )
                                                 } else {
                                                     queueItem
@@ -1006,28 +1030,37 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
 
                 if (pendingByUri.isEmpty()) {
                     checkpointRepository.clearCheckpoint()
-                    // Record the first ready output and its paired input so the outcome
-                    // card and queue sheet can preview/compare the result immediately.
-                    val outputPair = withContext(ioDispatcher) {
-                        batchOutputRepository.firstReadyOutputPair(
+                    // Collect all ready outputs and the paired input so the outcome card
+                    // and queue sheet can browse, preview/compare, and share every image.
+                    val (readyOutputUris, outputPair) = withContext(ioDispatcher) {
+                        batchOutputRepository.readyOutputUris(
+                            outputDirectory = outputDirectory,
+                            inputs = allImages
+                        ) to batchOutputRepository.firstReadyOutputPair(
                             outputDirectory = outputDirectory,
                             inputs = allImages
                         )
                     }
-                    val outputUri = outputPair?.outputUri
+                    val finalOutputUris = when {
+                        readyOutputUris.size >= committedOutputs.size && readyOutputUris.isNotEmpty() -> readyOutputUris
+                        committedOutputs.isNotEmpty() -> committedOutputs.toList()
+                        else -> readyOutputUris
+                    }
+                    val outputUri = finalOutputUris.firstOrNull() ?: outputPair?.outputUri
                     val inputUri = if (outputDirectory.overwriteOriginal && !outputDirectory.backupOriginal) {
                         null
                     } else {
                         outputPair?.inputUri?.takeUnless { it == outputUri }
                     }
-                    if (!queueItemId.isNullOrBlank() && outputUri != null) {
+                    if (!queueItemId.isNullOrBlank() && (finalOutputUris.isNotEmpty() || outputUri != null)) {
                         viewModel.updateUiState { state ->
                             state.copy(
                                 queueItems = state.queueItems.map { item ->
                                     if (item.id == queueItemId) {
                                         item.copy(
                                             lastOutputUri = outputUri,
-                                            lastInputUri = inputUri
+                                            lastInputUri = inputUri,
+                                            outputUris = finalOutputUris
                                         )
                                     } else {
                                         item
@@ -1063,6 +1096,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 failedItems = 0,
                                 outputUri = outputUri,
                                 inputUri = inputUri,
+                                outputUris = finalOutputUris,
                                 lastErrorMessage = null
                             )
                         )

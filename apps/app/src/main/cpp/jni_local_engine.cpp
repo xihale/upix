@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <exception>
@@ -251,6 +252,12 @@ Java_io_upix_nativelib_NCNNEngine_nativePeerCapabilities(JNIEnv* env, jobject th
         // persist/commit work overlapped with PC inference of the next image.
         caps += ",pipeline-deep";
     }
+    if (g_peer_custom_sizing.load()) {
+        if (!caps.empty()) {
+            caps += ",";
+        }
+        caps += "custom-sizing";
+    }
     return env->NewStringUTF(caps.c_str());
 }
 
@@ -382,7 +389,11 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
     jboolean webp_lossless,
     jint avif_speed,
     jint avif_subsampling,
-    jint avif_threads
+    jint avif_threads,
+    jdouble output_scale,
+    jint output_width_req,
+    jint output_height_req,
+    jstring resize_filter
 ) {
     (void)thiz;
     if (engine_ptr == 0 || input_image == nullptr) return nullptr;
@@ -409,6 +420,26 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
         set_jni_last_error(message);
         return nullptr;
     }
+    output_config.output_scale = static_cast<double>(output_scale);
+    output_config.output_width = static_cast<int>(output_width_req);
+    output_config.output_height = static_cast<int>(output_height_req);
+    if (resize_filter != nullptr) {
+        if (auto filter = read_jstring(env, resize_filter); filter && !filter->empty()) {
+            output_config.resize_filter = *filter;
+        }
+    }
+
+    const int scale_factor = std::max(engine->get_scale_factor(), 1);
+    auto resolved_result = resolve_output_dimensions(
+        static_cast<int>(width), static_cast<int>(height), scale_factor, output_config);
+    if (!resolved_result.has_value()) {
+        const std::string message = std::format(
+            "Invalid output sizing configuration: {}", resolved_result.error());
+        LOGE("%s", message.c_str());
+        set_jni_last_error(message);
+        return nullptr;
+    }
+    const ResolvedOutputSize resolved_size = resolved_result.value();
 
     const jsize input_size = env->GetArrayLength(input_image);
     const int64_t expected_input_size =
@@ -440,7 +471,6 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
         return nullptr;
     }
 
-    const int scale_factor = std::max(engine->get_scale_factor(), 1);
     const int64_t output_width64 = static_cast<int64_t>(width) * static_cast<int64_t>(scale_factor);
     const int64_t output_height64 = static_cast<int64_t>(height) * static_cast<int64_t>(scale_factor);
     const int64_t output_size64 = output_width64 * output_height64 * static_cast<int64_t>(channels);
@@ -493,10 +523,33 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
             return nullptr;
         }
 
+        if (resolved_size.needs_resize) {
+            LOGI("Resizing output from %dx%d to %dx%d (%s)",
+                 output_width, output_height,
+                 resolved_size.width, resolved_size.height,
+                 output_config.resize_filter.c_str());
+            auto resized = resize_image(
+                output_image,
+                resolved_size.width,
+                resolved_size.height,
+                parse_resize_filter(output_config.resize_filter)
+            );
+            if (!resized.has_value()) {
+                const std::string message = std::format(
+                    "Post-upscale resize failed: {}", resized.error().message);
+                LOGE("%s", message.c_str());
+                set_jni_last_error(message);
+                return nullptr;
+            }
+            output_image = std::move(resized.value());
+        }
+
         // Same SR marker the CLI writes, so phone-side outputs are
         // recognized on re-input (planner skips them by default).
+        const int effective_marker_scale = std::max(
+            1, static_cast<int>(std::lround(resolved_size.effective_scale)));
         const auto sr_xmp = sr_marker::build_xmp(
-            engine->model_name(), scale_factor,
+            engine->model_name(), effective_marker_scale,
             static_cast<int64_t>(time(nullptr)));
         const EncoderOptions encoder_opts = build_encoder_options(
             png_level,

@@ -8,6 +8,7 @@
 #include "utils/sr_marker.hpp"
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <ctime>
@@ -180,6 +181,7 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
     // may be reassigned by another session's switch_model() (it is only
     // serialized by that mutex), and it is read again below for the SR marker.
     std::string effective_model;
+    ResolvedOutputSize resolved_size{};
     {
         std::lock_guard<std::mutex> lk(engine_mutex_);
         // Re-check after the (possibly long) engine lock wait: another
@@ -197,6 +199,11 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
         }
         Engine& engine = *engine_slot_.engine();
         scale = engine.get_scale_factor();
+        auto resolved = resolve_output_dimensions(width, height, scale, config);
+        if (!resolved.has_value()) {
+            return std::unexpected(CoordinatorError{3, resolved.error()});
+        }
+        resolved_size = resolved.value();
         out_w = width * scale;
         out_h = height * scale;
         const size_t out_bytes_n =
@@ -285,6 +292,22 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
         return std::unexpected(CoordinatorError{7, "canceled"});
     }
 
+    if (resolved_size.needs_resize) {
+        LOG_INFO("Coordinator", "Resizing output from {}x{} to {}x{} ({})",
+                 out_w, out_h, resolved_size.width, resolved_size.height,
+                 config.resize_filter.empty() ? "lanczos" : config.resize_filter);
+        auto resized = resize_image(
+            out_image, resolved_size.width, resolved_size.height,
+            parse_resize_filter(config.resize_filter));
+        if (!resized.has_value()) {
+            return std::unexpected(CoordinatorError{
+                5, std::format("output resize failed: {}", resized.error().message)});
+        }
+        out_image = std::move(resized.value());
+        out_w = resolved_size.width;
+        out_h = resolved_size.height;
+    }
+
     // Encode before transport: a camera photo at x2 is hundreds of MB raw but
     // only a few MB as jpg/webp. The phone forwards these bytes to Kotlin as-is.
     //   jpg/webp — lossy; output_quality (default 90) is real compression.
@@ -308,8 +331,10 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
     // The SR marker rides with the remote output: the phone writes these
     // bytes verbatim, so remote results are recognized on re-input the same
     // way local ones are.
+    const int effective_marker_scale = std::max(
+        1, static_cast<int>(std::lround(resolved_size.effective_scale)));
     const auto sr_xmp = sr_marker::build_xmp(
-        effective_model, scale, static_cast<int64_t>(std::time(nullptr)));
+        effective_model, effective_marker_scale, static_cast<int64_t>(std::time(nullptr)));
     auto encoded = out_image.save_to_memory(
         output_format, transport_quality, sr_xmp, transport_opts, metadata);
     const auto t_enc_end = std::chrono::steady_clock::now();

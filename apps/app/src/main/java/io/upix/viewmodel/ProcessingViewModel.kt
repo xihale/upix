@@ -673,6 +673,8 @@ class ProcessingViewModel(
     fun previewPairForQueuedBatch(batchId: String): PairedPreviewUris? =
         queueController.previewPairForQueuedBatch(batchId)
 
+    fun outputUrisForQueuedBatch(batchId: String): List<String> = queueController.outputUrisForQueuedBatch(batchId)
+
     companion object {
         fun factory(container: AppContainer): ViewModelProvider.Factory = viewModelFactory {
             initializer {

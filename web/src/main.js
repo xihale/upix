@@ -1,7 +1,8 @@
 import './styles/index.css';
 import { createUpixRuntime } from './runtime/index.js';
 import { applyLocale, applyTheme, createInitialState, createStore, persist } from './store.js';
-import { loadLocale, resolveLocale } from './i18n/index.js';
+import { loadLocale, resolveLocale, t } from './i18n/index.js';
+import { initPwa } from './pwa.js';
 import { createActions } from './actions.js';
 import { h } from './ui/dom.js';
 import { createToaster } from './ui/controls.js';
@@ -97,6 +98,7 @@ async function boot() {
     actions.handleVisibilityChange(document.hidden);
   });
   window.addEventListener('pagehide', () => actions.dispose());
+  initPwa({ toast, t });
   actions.init();
 }
 

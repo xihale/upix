@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,13 +19,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Pause
@@ -94,7 +99,7 @@ internal fun QueueBottomSheetContent(
     onCancelProcessing: () -> Unit,
     onRetryQueuedBatch: (String) -> Unit,
     onRetryQueuedBatchFailedOnly: (String) -> Unit,
-    onPreviewQueuedBatchOutput: (String) -> Unit,
+    onPreviewQueuedBatchOutput: (String, Int) -> Unit,
     onOpenQueuedBatchOutput: (String) -> Unit,
     onShareQueuedBatchOutput: (String) -> Unit = {},
     onRemoveQueuedBatch: (String) -> Unit,
@@ -271,7 +276,7 @@ private fun DismissibleQueueItem(
     onCancelProcessing: () -> Unit,
     onRetryQueuedBatch: (String) -> Unit,
     onRetryQueuedBatchFailedOnly: (String) -> Unit,
-    onPreviewQueuedBatchOutput: (String) -> Unit,
+    onPreviewQueuedBatchOutput: (String, Int) -> Unit,
     onOpenQueuedBatchOutput: (String) -> Unit,
     onShareQueuedBatchOutput: (String) -> Unit,
     onRemoveQueuedBatch: (String) -> Unit
@@ -332,12 +337,15 @@ private fun QueueItemCard(
     onCancelProcessing: () -> Unit,
     onRetryQueuedBatch: (String) -> Unit,
     onRetryQueuedBatchFailedOnly: (String) -> Unit,
-    onPreviewQueuedBatchOutput: (String) -> Unit,
+    onPreviewQueuedBatchOutput: (String, Int) -> Unit,
     onOpenQueuedBatchOutput: (String) -> Unit,
     onShareQueuedBatchOutput: (String) -> Unit
 ) {
+    val outputUris = queueItem.resolvedOutputUris
     val canOpenOutput = queueItem.status == PersistedQueueItemStatus.COMPLETED &&
-        !queueItem.lastOutputUri.isNullOrBlank()
+        outputUris.isNotEmpty()
+    val isMultiOutput = canOpenOutput && outputUris.size > 1
+    var outputsExpanded by remember(queueItem.id) { mutableStateOf(false) }
     val isFailed = queueItem.status == PersistedQueueItemStatus.FAILED
     val isRunning = queueItem.status == PersistedQueueItemStatus.RUNNING
     val unnamedInputLabel = stringResource(R.string.queue_unnamed_input)
@@ -359,7 +367,7 @@ private fun QueueItemCard(
             // 不裁剪会在圆角卡上画出方形涟漪（视觉不和谐）。
             .clip(MaterialTheme.shapes.medium)
             // 点卡片本体 = 应用内预览输出图；外部分享/打开走行尾 FolderOpen 图标。
-            .pressable(enabled = canOpenOutput) { onPreviewQueuedBatchOutput(queueItem.id) },
+            .pressable(enabled = canOpenOutput) { onPreviewQueuedBatchOutput(queueItem.id, 0) },
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLowest
     ) {
@@ -411,11 +419,34 @@ private fun QueueItemCard(
                         TextButton(
                             onClick = { onRetryQueuedBatchFailedOnly(queueItem.id) },
                             enabled = !isProcessing,
-                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = Spacing.sm)
+                            contentPadding = PaddingValues(horizontal = Spacing.sm)
                         ) {
                             Text(
                                 text = stringResource(R.string.queue_retry_failed_only),
                                 style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                    if (isMultiOutput) {
+                        TextButton(
+                            onClick = { outputsExpanded = !outputsExpanded },
+                            contentPadding = PaddingValues(horizontal = Spacing.sm)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.queue_outputs_count_toggle, outputUris.size),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                            Spacer(modifier = Modifier.width(Spacing.xs))
+                            Icon(
+                                imageVector = if (outputsExpanded) {
+                                    Icons.Outlined.ExpandLess
+                                } else {
+                                    Icons.Outlined.ExpandMore
+                                },
+                                contentDescription = stringResource(
+                                    if (outputsExpanded) R.string.common_collapse else R.string.common_expand
+                                ),
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
@@ -431,13 +462,43 @@ private fun QueueItemCard(
                     if (canOpenOutput) {
                         QueueItemAction(
                             iconVector = Icons.Outlined.Share,
-                            contentDescriptionRes = R.string.queue_share_output,
+                            contentDescriptionRes = if (isMultiOutput) {
+                                R.string.home_outcome_share_all
+                            } else {
+                                R.string.queue_share_output
+                            },
                             onClick = { onShareQueuedBatchOutput(queueItem.id) }
                         )
                         QueueItemAction(
                             iconVector = Icons.Outlined.FolderOpen,
                             contentDescriptionRes = R.string.queue_open_output,
                             onClick = { onOpenQueuedBatchOutput(queueItem.id) }
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = isMultiOutput && outputsExpanded,
+                enter = fadeIn(EnterMotionSpec) + expandVertically(EnterSizeSpec),
+                exit = shrinkVertically(EnterSizeSpec) + fadeOut(EnterMotionSpec)
+            ) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = Spacing.md, end = Spacing.md, bottom = Spacing.sm),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+                ) {
+                    itemsIndexed(
+                        items = outputUris,
+                        key = { outputIndex, uri -> "$outputIndex:$uri" }
+                    ) { outputIndex, uri ->
+                        OutputGalleryThumbnailTile(
+                            source = uri,
+                            index = outputIndex,
+                            total = outputUris.size,
+                            size = 64.dp,
+                            onClick = { onPreviewQueuedBatchOutput(queueItem.id, outputIndex) }
                         )
                     }
                 }

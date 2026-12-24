@@ -80,7 +80,8 @@ internal class ProcessingQueueController(
                         retryFailedOnly = false,
                         lastErrorMessage = null,
                         lastOutputUri = null,
-                        lastInputUri = null
+                        lastInputUri = null,
+                        outputUris = emptyList()
                     )
                 } else {
                     item
@@ -105,7 +106,8 @@ internal class ProcessingQueueController(
                     retryFailedOnly = false,
                     lastErrorMessage = null,
                     lastOutputUri = null,
-                    lastInputUri = null
+                    lastInputUri = null,
+                    outputUris = emptyList()
                 )
             }
             logRepository.info(
@@ -268,7 +270,8 @@ internal class ProcessingQueueController(
                     retryFailedOnly = false,
                     lastErrorMessage = null,
                     lastOutputUri = null,
-                    lastInputUri = null
+                    lastInputUri = null,
+                    outputUris = emptyList()
                 )
             } else {
                 item
@@ -320,7 +323,8 @@ internal class ProcessingQueueController(
                         retryFailedOnly = true,
                         lastErrorMessage = null,
                         lastOutputUri = null,
-                        lastInputUri = null
+                        lastInputUri = null,
+                        outputUris = emptyList()
                     )
                 } else {
                     item
@@ -434,10 +438,14 @@ internal class ProcessingQueueController(
     }
 
     fun outputUriForQueuedBatch(batchId: String): String? {
-        val normalizedBatchId = normalizeBatchId(batchId) ?: return null
+        return outputUrisForQueuedBatch(batchId).firstOrNull()
+    }
+
+    fun outputUrisForQueuedBatch(batchId: String): List<String> {
+        val normalizedBatchId = normalizeBatchId(batchId) ?: return emptyList()
         return viewModel.currentUiState().queueItems.firstOrNull { item ->
             item.id == normalizedBatchId && item.status == PersistedQueueItemStatus.COMPLETED
-        }?.lastOutputUri
+        }?.resolvedOutputUris.orEmpty()
     }
 
     fun previewPairForQueuedBatch(batchId: String): PairedPreviewUris? {
@@ -510,7 +518,8 @@ internal class ProcessingQueueController(
                 attempts = item.attempts + 1,
                 lastErrorMessage = null,
                 lastOutputUri = null,
-                lastInputUri = null
+                lastInputUri = null,
+                outputUris = emptyList()
             )
         }
         logRepository.info(

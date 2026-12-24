@@ -28,8 +28,12 @@ data class LastRunOutcome(
     val failedItems: Int,
     val outputUri: String?,
     val inputUri: String? = null,
+    val outputUris: List<String> = emptyList(),
     val lastErrorMessage: String?
-)
+) {
+    val resolvedOutputUris: List<String>
+        get() = outputUris.ifEmpty { listOfNotNull(outputUri?.takeIf { it.isNotBlank() }) }
+}
 
 @Immutable
 data class ProcessingUiState(
@@ -60,8 +64,12 @@ data class ProcessingQueueItemSummary(
     val attempts: Int = 0,
     val lastErrorMessage: String? = null,
     val lastOutputUri: String? = null,
-    val lastInputUri: String? = null
-)
+    val lastInputUri: String? = null,
+    val outputUris: List<String> = emptyList()
+) {
+    val resolvedOutputUris: List<String>
+        get() = outputUris.ifEmpty { listOfNotNull(lastOutputUri?.takeIf { it.isNotBlank() }) }
+}
 
 @Immutable
 data class ProcessingCheckpointSummary(

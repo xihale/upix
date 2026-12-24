@@ -60,6 +60,7 @@ auto finish_encrypted_frame(
 std::atomic<bool> g_peer_avif_decode{false};
 std::atomic<bool> g_peer_avif_encode{false};
 std::atomic<int> g_peer_pipeline_depth{0};
+std::atomic<bool> g_peer_custom_sizing{false};
 
 void set_jni_last_error(const std::string& error_message) {
     g_jni_last_error = error_message;
@@ -250,6 +251,7 @@ auto perform_connect_request(
     g_peer_avif_decode.store(false);
     g_peer_avif_encode.store(false);
     g_peer_pipeline_depth.store(0);
+    g_peer_custom_sizing.store(false);
 
     // (1) Construct ClientConnectRequest: device name + own fingerprint.
     upix::ClientConnectRequest req{};
@@ -291,8 +293,11 @@ auto perform_connect_request(
     }
     g_peer_avif_decode.store(resp->avif_decode != 0);
     g_peer_avif_encode.store(resp->avif_encode != 0);
-    if (resp_payload.size() >= sizeof(upix::ClientConnectResponse)) {
+    if (resp_payload.size() >= offsetof(upix::ClientConnectResponse, pipeline_depth) + 1) {
         g_peer_pipeline_depth.store(static_cast<int>(resp->pipeline_depth));
+    }
+    if (resp_payload.size() >= offsetof(upix::ClientConnectResponse, custom_sizing) + 1) {
+        g_peer_custom_sizing.store(resp->custom_sizing != 0);
     }
     return {};
 }

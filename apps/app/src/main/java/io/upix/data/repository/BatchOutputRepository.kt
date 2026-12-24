@@ -267,6 +267,51 @@ class BatchOutputRepository internal constructor(
         return null
     }
 
+    override fun readyOutputUris(
+        outputDirectory: BatchOutputDirectory,
+        inputs: List<ResolvedImageInput>
+    ): List<String> {
+        if (inputs.isEmpty()) {
+            return emptyList()
+        }
+        if (outputDirectory.overwriteOriginal) {
+            return buildList(inputs.size) {
+                inputs.forEach { input ->
+                    if (hasBackupForInput(input)) {
+                        add(input.uri.toString())
+                    }
+                }
+            }.distinct()
+        }
+
+        val outputDirectoryUri = outputDirectory.outputDirectoryUri.orEmpty()
+        if (outputDirectoryUri.isBlank()) {
+            val internalDirectory = outputDirectory.internalDirectory ?: return emptyList()
+            return buildList(inputs.size) {
+                inputs.forEach { input ->
+                    val outputFile = File(internalDirectory, outputNameFor(outputDirectory, input))
+                    if (outputFile.exists()) {
+                        add(Uri.fromFile(outputFile).toString())
+                    }
+                }
+            }.distinct()
+        }
+
+        val parsedDirectoryUri = parseUri(outputDirectoryUri) ?: return emptyList()
+        return buildList(inputs.size) {
+            inputs.forEach { input ->
+                val outputUri = findChildDocumentUri(
+                    parentDocumentUri = parsedDirectoryUri,
+                    displayName = outputNameFor(outputDirectory, input),
+                    expectDirectory = false
+                )
+                if (outputUri != null) {
+                    add(outputUri.toString())
+                }
+            }
+        }.distinct()
+    }
+
     /** Where the .bak backup of [input] lives: file system or SAF documents. */
     private sealed interface BackupTarget {
         /** file:// input: original file plus its sibling .bak directory. */
