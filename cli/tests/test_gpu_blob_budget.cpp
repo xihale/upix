@@ -34,6 +34,7 @@
 using upix::detail::BudgetedVkBlobAllocator;
 using upix::detail::VkAllocGuard;
 using upix::detail::begin_budgeted_blob_pass;
+using upix::detail::coalesce_free_range;
 using upix::detail::end_budgeted_blob_pass;
 using upix::detail::gpu_blob_budget_from;
 using upix::detail::is_budgeted_blob_allocator;
@@ -82,6 +83,37 @@ int main() {
     CHECK(gpu_blob_budget_from(4604, "") == 1024 * kMB);
     CHECK(gpu_blob_budget_from(4604, "bogus") == 1024 * kMB);
     CHECK(gpu_blob_budget_from(4604, "-7") == 1024 * kMB);
+
+    // ── 1b. Free-range coalescing (pure logic, no GPU required) ─────────────
+    {
+        using RangeList = std::list<std::pair<size_t, size_t>>;
+
+        // Tail-insert when offset > 0 and non-adjacent.
+        RangeList ranges = {{64, 32}};
+        coalesce_free_range(ranges, 256, 64);
+        CHECK((ranges == RangeList{{64, 32}, {256, 64}}));
+
+        // Head-insert when offset == 0 and non-adjacent.
+        coalesce_free_range(ranges, 0, 32);
+        CHECK((ranges == RangeList{{0, 32}, {64, 32}, {256, 64}}));
+
+        // Left-merge extends the adjacent left range in place.
+        coalesce_free_range(ranges, 96, 32);
+        CHECK((ranges == RangeList{{0, 32}, {64, 64}, {256, 64}}));
+
+        // Right-merge shifts and extends the adjacent right range in place.
+        coalesce_free_range(ranges, 192, 64);
+        CHECK((ranges == RangeList{{0, 32}, {64, 64}, {192, 128}}));
+
+        // Both-side merge bridges left and right into left and erases right.
+        coalesce_free_range(ranges, 32, 32);
+        CHECK((ranges == RangeList{{0, 128}, {192, 128}}));
+
+        // Both-side merge when the right range precedes the left range in list order.
+        RangeList unordered = {{256, 64}, {64, 64}};
+        coalesce_free_range(unordered, 128, 128);
+        CHECK((unordered == RangeList{{64, 256}}));
+    }
 
     // ── 2. Allocator cap on a real device ───────────────────────────────────
     // macOS hosted runners segfault inside MoltenVK's create_gpu_instance —

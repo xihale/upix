@@ -45,6 +45,12 @@ extern std::mutex g_vulkan_init_mutex;
 // 1024 MB floor when the heap query failed (heap_budget_mb == 0).
 size_t gpu_blob_budget_from(size_t heap_budget_mb, const char* env_value_or_null);
 
+// Insert [offset, offset + capacity) into a block's free-range list, coalescing
+// with adjacent left, right, or both ranges in upstream ncnn merge order.
+void coalesce_free_range(std::list<std::pair<size_t, size_t>>& ranges,
+                         size_t offset,
+                         size_t capacity);
+
 // Idempotent per VulkanDevice instance: drain the device's blob-allocator
 // pool (ncnn pre-allocates one VkBlobAllocator per compute queue) and refill
 // every slot with a BudgetedVkBlobAllocator, so every acquire_blob_allocator()
@@ -124,6 +130,7 @@ private:
         std::list<std::pair<size_t, size_t>> free_ranges;
     };
 
+    void select_memory_type_index(uint32_t& memory_type_index, uint32_t memory_type_bits);
     bool evict_fully_free_buffer_block();
     bool evict_fully_free_image_block();
 

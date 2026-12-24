@@ -230,6 +230,68 @@ BudgetedVkBlobAllocator::BudgetedVkBlobAllocator(const ncnn::VulkanDevice* dev,
     block_size_ = ncnn::alignSize(kPreferredBlockSize, static_cast<int>(buffer_offset_alignment_));
 }
 
+void coalesce_free_range(std::list<std::pair<size_t, size_t>>& ranges,
+                         size_t offset,
+                         size_t capacity) {
+    // Merge with adjacent free ranges (upstream order: left, right, both).
+    auto it_merge_left = ranges.end();
+    auto it_merge_right = ranges.end();
+    for (auto it = ranges.begin(); it != ranges.end(); ++it) {
+        if (it->first + it->second == offset) {
+            it_merge_left = it;
+        } else if (offset + capacity == it->first) {
+            it_merge_right = it;
+        }
+    }
+    if (it_merge_left != ranges.end() && it_merge_right != ranges.end()) {
+        it_merge_left->second = it_merge_right->first + it_merge_right->second - it_merge_left->first;
+        ranges.erase(it_merge_right);
+    } else if (it_merge_left != ranges.end()) {
+        it_merge_left->second = offset + capacity - it_merge_left->first;
+    } else if (it_merge_right != ranges.end()) {
+        it_merge_right->second = it_merge_right->first + it_merge_right->second - offset;
+        it_merge_right->first = offset;
+    } else if (offset == 0) {
+        ranges.push_front({offset, capacity});
+    } else {
+        ranges.push_back({offset, capacity});
+    }
+}
+
+void BudgetedVkBlobAllocator::select_memory_type_index(uint32_t& memory_type_index,
+                                                       uint32_t memory_type_bits) {
+    // Memory type selection identical to ncnn VkBlobAllocator (integrated GPUs
+    // prefer unified memory unless a larger device-local heap exists).
+    if (memory_type_index != static_cast<uint32_t>(-1)) {
+        return;
+    }
+    if (vkdev->info.type() == 1) {
+        memory_type_index = vkdev->find_memory_index(
+            memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+        const uint32_t device_local_memory_type_index = vkdev->find_memory_index(
+            memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        const auto& memory_properties = vkdev->info.physicalDeviceMemoryProperties();
+        const uint32_t selected_heap_index =
+            memory_properties.memoryTypes[memory_type_index].heapIndex;
+        const uint32_t device_local_heap_index =
+            memory_properties.memoryTypes[device_local_memory_type_index].heapIndex;
+        if (device_local_heap_index < selected_heap_index &&
+            memory_properties.memoryHeaps[device_local_heap_index].size >
+                memory_properties.memoryHeaps[selected_heap_index].size) {
+            memory_type_index = device_local_memory_type_index;
+        }
+    } else {
+        // Discrete GPU: device local.
+        memory_type_index = vkdev->find_memory_index(
+            memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    }
+    mappable = vkdev->is_mappable(memory_type_index);
+    coherent = vkdev->is_coherent(memory_type_index);
+}
+
 bool BudgetedVkBlobAllocator::evict_fully_free_buffer_block() {
     for (auto it = buffer_blocks_.begin(); it != buffer_blocks_.end(); ++it) {
         if (it->free_bytes != it->capacity) continue; // live buffers carved out
@@ -374,35 +436,7 @@ ncnn::VkBufferMemory* BudgetedVkBlobAllocator::fastMalloc(size_t size) {
     VkMemoryRequirements memoryRequirements;
     ncnn::vkGetBufferMemoryRequirements(vkdev->vkdevice(), block_header->buffer, &memoryRequirements);
 
-    // Memory type selection identical to ncnn VkBlobAllocator (integrated GPUs
-    // prefer unified memory unless a larger device-local heap exists).
-    if (buffer_memory_type_index == (uint32_t)-1) {
-        if (vkdev->info.type() == 1) {
-            buffer_memory_type_index = vkdev->find_memory_index(
-                memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
-            const uint32_t device_local_memory_type_index = vkdev->find_memory_index(
-                memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-            const auto& memory_properties = vkdev->info.physicalDeviceMemoryProperties();
-            const uint32_t buffer_heap_index =
-                memory_properties.memoryTypes[buffer_memory_type_index].heapIndex;
-            const uint32_t device_local_heap_index =
-                memory_properties.memoryTypes[device_local_memory_type_index].heapIndex;
-            if (device_local_heap_index < buffer_heap_index &&
-                memory_properties.memoryHeaps[device_local_heap_index].size >
-                    memory_properties.memoryHeaps[buffer_heap_index].size) {
-                buffer_memory_type_index = device_local_memory_type_index;
-            }
-        } else {
-            // Discrete GPU: device local.
-            buffer_memory_type_index = vkdev->find_memory_index(
-                memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-        }
-        mappable = vkdev->is_mappable(buffer_memory_type_index);
-        coherent = vkdev->is_coherent(buffer_memory_type_index);
-    }
+    select_memory_type_index(buffer_memory_type_index, memoryRequirements.memoryTypeBits);
 
     block_header->memory = allocate_memory(memoryRequirements.size, buffer_memory_type_index);
     if (!block_header->memory) {
@@ -462,31 +496,7 @@ void BudgetedVkBlobAllocator::fastFree(ncnn::VkBufferMemory* ptr) {
         return;
     }
 
-    auto& ranges = buffer_blocks_[block_index].free_ranges;
-
-    // Merge with adjacent free ranges (upstream order: left, right, both).
-    auto it_merge_left = ranges.end();
-    auto it_merge_right = ranges.end();
-    for (auto it = ranges.begin(); it != ranges.end(); ++it) {
-        if (it->first + it->second == ptr->offset) {
-            it_merge_left = it;
-        } else if (ptr->offset + ptr->capacity == it->first) {
-            it_merge_right = it;
-        }
-    }
-    if (it_merge_left != ranges.end() && it_merge_right != ranges.end()) {
-        it_merge_left->second = it_merge_right->first + it_merge_right->second - it_merge_left->first;
-        ranges.erase(it_merge_right);
-    } else if (it_merge_left != ranges.end()) {
-        it_merge_left->second = ptr->offset + ptr->capacity - it_merge_left->first;
-    } else if (it_merge_right != ranges.end()) {
-        it_merge_right->second = it_merge_right->first + it_merge_right->second - ptr->offset;
-        it_merge_right->first = ptr->offset;
-    } else if (ptr->offset == 0) {
-        ranges.push_front({ptr->offset, ptr->capacity});
-    } else {
-        ranges.push_back({ptr->offset, ptr->capacity});
-    }
+    coalesce_free_range(buffer_blocks_[block_index].free_ranges, ptr->offset, ptr->capacity);
     buffer_blocks_[block_index].free_bytes += ptr->capacity;
 
     delete ptr;
@@ -588,33 +598,7 @@ ncnn::VkImageMemory* BudgetedVkBlobAllocator::fastMalloc(int w, int h, int c, si
         }
     }
 
-    // Memory type selection (ncnn VkBlobAllocator image branch).
-    if (image_memory_type_index == (uint32_t)-1) {
-        if (vkdev->info.type() == 1) {
-            image_memory_type_index = vkdev->find_memory_index(
-                memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
-            const uint32_t device_local_memory_type_index = vkdev->find_memory_index(
-                memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-            const auto& memory_properties = vkdev->info.physicalDeviceMemoryProperties();
-            const uint32_t image_heap_index =
-                memory_properties.memoryTypes[image_memory_type_index].heapIndex;
-            const uint32_t device_local_heap_index =
-                memory_properties.memoryTypes[device_local_memory_type_index].heapIndex;
-            if (device_local_heap_index < image_heap_index &&
-                memory_properties.memoryHeaps[device_local_heap_index].size >
-                    memory_properties.memoryHeaps[image_heap_index].size) {
-                image_memory_type_index = device_local_memory_type_index;
-            }
-        } else {
-            image_memory_type_index = vkdev->find_memory_index(
-                memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-        }
-        mappable = vkdev->is_mappable(image_memory_type_index);
-        coherent = vkdev->is_coherent(image_memory_type_index);
-    }
+    select_memory_type_index(image_memory_type_index, memoryRequirements.memoryTypeBits);
 
     size_t new_block_size = std::max(block_size_, aligned_size);
 
@@ -670,30 +654,7 @@ void BudgetedVkBlobAllocator::fastFree(ncnn::VkImageMemory* ptr) {
         return;
     }
 
-    auto& ranges = image_blocks_[block_index].free_ranges;
-
-    auto it_merge_left = ranges.end();
-    auto it_merge_right = ranges.end();
-    for (auto it = ranges.begin(); it != ranges.end(); ++it) {
-        if (it->first + it->second == ptr->bind_offset) {
-            it_merge_left = it;
-        } else if (ptr->bind_offset + ptr->bind_capacity == it->first) {
-            it_merge_right = it;
-        }
-    }
-    if (it_merge_left != ranges.end() && it_merge_right != ranges.end()) {
-        it_merge_left->second = it_merge_right->first + it_merge_right->second - it_merge_left->first;
-        ranges.erase(it_merge_right);
-    } else if (it_merge_left != ranges.end()) {
-        it_merge_left->second = ptr->bind_offset + ptr->bind_capacity - it_merge_left->first;
-    } else if (it_merge_right != ranges.end()) {
-        it_merge_right->second = it_merge_right->first + it_merge_right->second - ptr->bind_offset;
-        it_merge_right->first = ptr->bind_offset;
-    } else if (ptr->bind_offset == 0) {
-        ranges.push_front({ptr->bind_offset, ptr->bind_capacity});
-    } else {
-        ranges.push_back({ptr->bind_offset, ptr->bind_capacity});
-    }
+    coalesce_free_range(image_blocks_[block_index].free_ranges, ptr->bind_offset, ptr->bind_capacity);
     image_blocks_[block_index].free_bytes += ptr->bind_capacity;
 
     if (!ptr->command_refcount) {
@@ -1894,14 +1855,7 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
             std::vector<ncnn::VkMat> batch_keepalive;
             const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
 
-            int input_idx = -1;
-            int output_idx = -1;
-            if (!net_->input_indexes().empty()) {
-                input_idx = net_->input_indexes()[0];
-            }
-            if (!net_->output_indexes().empty()) {
-                output_idx = net_->output_indexes()[0];
-            }
+            const detail::NetIoIndexes net_io = detail::resolve_net_io_indexes(*net_);
 
             for (size_t i = 0; i < inputs.size(); ++i) {
                 if (cancel_flag) {
@@ -1924,67 +1878,23 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                         "out of GPU memory allocating Vulkan batch input"});
                 }
 
-                std::vector<ncnn::VkMat> pre_bindings(2);
-                pre_bindings[0] = in_gpu_hwc;
-                pre_bindings[1] = in_gpu_chw;
+                detail::record_hwc_to_chw(*cmd, preproc_hwc_to_chw_.get(),
+                                          in_gpu_hwc, in_gpu_chw, width, height, channels);
 
-                std::vector<ncnn::vk_constant_type> pre_constants(4);
-                pre_constants[0].i = width;
-                pre_constants[1].i = height;
-                pre_constants[2].i = channels;
-                pre_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
-
-                ncnn::VkMat pre_dispatcher;
-                pre_dispatcher.w = (channels * static_cast<int>(in_gpu_chw.cstep) + 1) / 2;
-                pre_dispatcher.h = 1;
-                pre_dispatcher.c = 1;
-                cmd->record_pipeline(preproc_hwc_to_chw_.get(), pre_bindings, pre_constants, pre_dispatcher);
-
-                ncnn::Extractor ex = net_->create_extractor();
-                ex.set_light_mode(true);
-                ex.set_blob_vkallocator(blob_vkallocator);
-                ex.set_workspace_vkallocator(blob_vkallocator);
-                ex.set_staging_vkallocator(staging_vkallocator);
-
-                int ret = 0;
-                if (input_idx >= 0) {
-                    ret = ex.input(input_idx, in_gpu_chw);
-                } else {
-                    ret = ex.input("data", in_gpu_chw);
+                auto out_res = detail::extract_and_unpack_tile(
+                    *net_, vkdev_, *cmd, blob_vkallocator, staging_vkallocator,
+                    opt, net_io, in_gpu_chw, out_width, out_height, channels,
+                    detail::ExtractUnpackOptions{
+                        .input_error_code = 14,
+                        .extract_error_code = 15,
+                        .shape_error_code = 16,
+                        .unpack_error_code = kErrOutOfMemory,
+                        .unpack_error_message = "out of GPU memory unpacking Vulkan output",
+                    });
+                if (!out_res.has_value()) {
+                    return std::unexpected(out_res.error());
                 }
-                if (ret != 0) {
-                    return std::unexpected(EngineError{14, std::format("Failed to set Vulkan input (error {})", ret)});
-                }
-
-                ncnn::VkMat out_gpu;
-                if (output_idx >= 0) {
-                    ret = ex.extract(output_idx, out_gpu, *cmd);
-                } else {
-                    ret = ex.extract("output", out_gpu, *cmd);
-                    if (ret != 0) {
-                        ret = ex.extract("out", out_gpu, *cmd);
-                        if (ret != 0) {
-                            return std::unexpected(EngineError{15, std::format("Failed to extract Vulkan output (error {})", ret)});
-                        }
-                    }
-                }
-
-                if (out_gpu.data != nullptr && out_gpu.elempack != 1) {
-                    ncnn::VkMat out_unpacked;
-                    vkdev_->convert_packing(out_gpu, out_unpacked, 1, *cmd, opt);
-                    if (out_unpacked.data == nullptr) {
-                        return std::unexpected(EngineError{kErrOutOfMemory,
-                            "out of GPU memory unpacking Vulkan output"});
-                    }
-                    out_gpu = out_unpacked;
-                }
-
-                if (out_gpu.w != out_width || out_gpu.h != out_height || out_gpu.c != channels) {
-                    if (auto oom = empty_gpu_output_error(out_gpu.w, out_gpu.h, out_gpu.c)) {
-                        return std::unexpected(*oom);
-                    }
-                    return std::unexpected(EngineError{16, std::format("Vulkan output shape mismatch (got {}x{}x{}, want {}x{}x{})", out_gpu.w, out_gpu.h, out_gpu.c, out_width, out_height, channels)});
-                }
+                ncnn::VkMat out_gpu = std::move(out_res.value());
 
                 ncnn::VkMat out_gpu_hwc;
                 // out_total elements, not a cstep-padded count: ncnn's
@@ -1999,21 +1909,8 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                         "out of GPU memory allocating Vulkan batch output"});
                 }
 
-                std::vector<ncnn::VkMat> post_bindings(2);
-                post_bindings[0] = out_gpu;
-                post_bindings[1] = out_gpu_hwc;
-
-                std::vector<ncnn::vk_constant_type> post_constants(4);
-                post_constants[0].i = out_width;
-                post_constants[1].i = out_height;
-                post_constants[2].i = channels;
-                post_constants[3].i = static_cast<int>(out_gpu.cstep);
-
-                ncnn::VkMat post_dispatcher;
-                post_dispatcher.w = out_width;
-                post_dispatcher.h = out_height;
-                post_dispatcher.c = channels;
-                cmd->record_pipeline(postproc_chw_to_hwc_.get(), post_bindings, post_constants, post_dispatcher);
+                detail::record_chw_to_hwc(*cmd, postproc_chw_to_hwc_.get(),
+                                          out_gpu, out_gpu_hwc, out_width, out_height, channels);
 
                 // Flat 1-D Mat: ncnn writes total() elements, and a plain
                 // Mat(w, ptr, 4u) reports total() == cstep (w rounded up to

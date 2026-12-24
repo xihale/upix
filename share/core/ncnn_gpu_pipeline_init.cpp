@@ -116,14 +116,7 @@ namespace upix {
             LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
             return;
         }
-        std::vector<ncnn::VkMat> pb(2);
-        pb[0] = in_hwc;
-        pb[1] = chw;
-        std::vector<ncnn::vk_constant_type> pc(4);
-        pc[0].i = W; pc[1].i = H; pc[2].i = C; pc[3].i = static_cast<int>(chw.cstep);
-        ncnn::VkMat pd;
-        pd.w = (C * static_cast<int>(chw.cstep) + 1) / 2; pd.h = 1; pd.c = 1;
-        cmd.record_pipeline(preproc_hwc_to_chw_.get(), pb, pc, pd);
+        detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(), in_hwc, chw, W, H, C);
 
         ncnn::VkMat out_hwc;
         out_hwc.create(W, H, C, 4u, 1, blob);
@@ -131,12 +124,7 @@ namespace upix {
             LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
             return;
         }
-        std::vector<ncnn::VkMat> qb(2);
-        qb[0] = chw;
-        qb[1] = out_hwc;
-        ncnn::VkMat qd;
-        qd.w = W; qd.h = H; qd.c = C;
-        cmd.record_pipeline(postproc_chw_to_hwc_.get(), qb, pc, qd);
+        detail::record_chw_to_hwc(cmd, postproc_chw_to_hwc_.get(), chw, out_hwc, W, H, C);
 
         ncnn::Mat hwc_dl;
         cmd.record_clone(out_hwc, hwc_dl, opt);
@@ -189,18 +177,13 @@ namespace upix {
             LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
             return;
         }
-        std::vector<ncnn::VkMat> rb(2);
-        rb[0] = u8_full;
-        rb[1] = chw2;
-        std::vector<ncnn::vk_constant_type> rcst(9);
-        rcst[0].i = W; rcst[1].i = H; rcst[2].i = C;
-        rcst[3].i = 0; rcst[4].i = 0;             // tile_x/y
-        rcst[5].i = W; rcst[6].i = H;             // tile_w/h
-        rcst[7].i = static_cast<int>(chw2.cstep);
-        rcst[8].i = 0;                            // border_replicate → mirror
-        ncnn::VkMat rd;
-        rd.w = (W + 1) / 2; rd.h = H; rd.c = 1;
-        cmd2.record_pipeline(preproc_hwc_crop_u8_to_chw_.get(), rb, rcst, rd);
+        detail::TilePadInfo crop_pad{};
+        crop_pad.net_tile_x = 0;
+        crop_pad.net_tile_y = 0;
+        crop_pad.net_in_w = W;
+        crop_pad.net_in_h = H;
+        detail::record_crop_to_chw(cmd2, preproc_hwc_crop_u8_to_chw_.get(), u8_full, chw2, W, H, C,
+                                   crop_pad, /*border_replicate=*/false);
         ncnn::Mat chw2_dl;
         cmd2.record_clone(chw2, chw2_dl, opt);
         const int rc2 = cmd2.submit_and_wait();

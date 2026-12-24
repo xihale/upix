@@ -108,7 +108,9 @@ auto extract_and_unpack_tile(ncnn::Net& net,
                              const ncnn::VkMat& in_gpu_chw,
                              int expected_w,
                              int expected_h,
-                             int expected_c) -> expected<ncnn::VkMat, EngineError> {
+                             int expected_c,
+                             const ExtractUnpackOptions& options)
+    -> expected<ncnn::VkMat, EngineError> {
     ncnn::Extractor ex = net.create_extractor();
     ex.set_light_mode(true);
     ex.set_blob_vkallocator(blob_vkallocator);
@@ -122,7 +124,12 @@ auto extract_and_unpack_tile(ncnn::Net& net,
         ret = ex.input("data", in_gpu_chw);
     }
     if (ret != 0) {
-        return std::unexpected(EngineError{207, std::format("Failed to set Vulkan input (error {})", ret)});
+        return std::unexpected(EngineError{
+            options.input_error_code, std::format("Failed to set Vulkan input (error {})", ret)});
+    }
+
+    if (options.cancel_flag != nullptr && options.cancel_flag->load()) {
+        return std::unexpected(EngineError{3, "Processing cancelled"});
     }
 
     ncnn::VkMat out_gpu;
@@ -133,12 +140,18 @@ auto extract_and_unpack_tile(ncnn::Net& net,
         if (ret != 0) {
             ret = ex.extract("out", out_gpu, cmd);
             if (ret != 0) {
-                return std::unexpected(EngineError{208, std::format("Failed to extract Vulkan output (error {})", ret)});
+                return std::unexpected(EngineError{
+                    options.extract_error_code,
+                    std::format("Failed to extract Vulkan output (error {})", ret)});
             }
         }
     }
 
-    if (out_gpu.elempack != 1) {
+    if (options.cancel_flag != nullptr && options.cancel_flag->load()) {
+        return std::unexpected(EngineError{3, "Processing cancelled"});
+    }
+
+    if (out_gpu.data != nullptr && out_gpu.elempack != 1) {
         ncnn::VkMat out_unpacked;
         vkdev->convert_packing(out_gpu, out_unpacked, 1, cmd, opt);
         if (out_unpacked.data == nullptr) {
@@ -147,7 +160,8 @@ auto extract_and_unpack_tile(ncnn::Net& net,
             // extracted blob was overwritten by the empty destination,
             // and the shape check below then reported a bogus "out of
             // GPU memory" for a failure that is not OOM.
-            return std::unexpected(EngineError{211, "Vulkan output unpacking failed"});
+            return std::unexpected(EngineError{
+                options.unpack_error_code, options.unpack_error_message});
         }
         out_gpu = out_unpacked;
     }
@@ -156,7 +170,7 @@ auto extract_and_unpack_tile(ncnn::Net& net,
         if (auto oom = empty_gpu_output_error(out_gpu.w, out_gpu.h, out_gpu.c)) {
             return std::unexpected(*oom);
         }
-        return std::unexpected(EngineError{209,
+        return std::unexpected(EngineError{options.shape_error_code,
             std::format("Vulkan output shape mismatch (got {}x{}x{}, want {}x{}x{})",
                         out_gpu.w, out_gpu.h, out_gpu.c, expected_w, expected_h, expected_c)});
     }
@@ -240,6 +254,30 @@ void record_hwc_to_chw(ncnn::VkCompute& cmd,
     pre_dispatcher.h = 1;
     pre_dispatcher.c = 1;
     cmd.record_pipeline(hwc_to_chw_pipeline, pre_bindings, pre_constants, pre_dispatcher);
+}
+
+void record_chw_to_hwc(ncnn::VkCompute& cmd,
+                       const ncnn::Pipeline* chw_to_hwc_pipeline,
+                       const ncnn::VkMat& in_gpu_chw,
+                       const ncnn::VkMat& out_gpu_hwc,
+                       int width,
+                       int height,
+                       int channels) {
+    std::vector<ncnn::VkMat> post_bindings(2);
+    post_bindings[0] = in_gpu_chw;
+    post_bindings[1] = out_gpu_hwc;
+
+    std::vector<ncnn::vk_constant_type> post_constants(4);
+    post_constants[0].i = width;
+    post_constants[1].i = height;
+    post_constants[2].i = channels;
+    post_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
+
+    ncnn::VkMat post_dispatcher;
+    post_dispatcher.w = width;
+    post_dispatcher.h = height;
+    post_dispatcher.c = channels;
+    cmd.record_pipeline(chw_to_hwc_pipeline, post_bindings, post_constants, post_dispatcher);
 }
 
 void record_blend_tile(ncnn::VkCompute& cmd,
@@ -566,67 +604,21 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
             return std::unexpected(EngineError{3, "Processing cancelled"});
         }
 
-        ncnn::Extractor ex = net_->create_extractor();
-        ex.set_light_mode(true);
-        ex.set_blob_vkallocator(blob_vkallocator);
-        ex.set_workspace_vkallocator(blob_vkallocator);
-        ex.set_staging_vkallocator(staging_vkallocator);
-
-        int input_idx = -1;
-        int output_idx = -1;
-        if (!net_->input_indexes().empty()) {
-            input_idx = net_->input_indexes()[0];
+        const detail::NetIoIndexes net_io = detail::resolve_net_io_indexes(*net_);
+        auto out_res = detail::extract_and_unpack_tile(
+            *net_, vkdev_, cmd, blob_vkallocator, staging_vkallocator,
+            opt, net_io, in_gpu_chw, out_width, out_height, channels,
+            detail::ExtractUnpackOptions{
+                .input_error_code = 14,
+                .extract_error_code = 15,
+                .shape_error_code = 16,
+                .unpack_error_code = 211,
+                .cancel_flag = &cancel_flag,
+            });
+        if (!out_res.has_value()) {
+            return std::unexpected(out_res.error());
         }
-        if (!net_->output_indexes().empty()) {
-            output_idx = net_->output_indexes()[0];
-        }
-
-        int ret = 0;
-        if (input_idx >= 0) {
-            ret = ex.input(input_idx, in_gpu_chw);
-        } else {
-            ret = ex.input("data", in_gpu_chw);
-        }
-        if (ret != 0) {
-            return std::unexpected(EngineError{14, std::format("Failed to set Vulkan input (error {})", ret)});
-        }
-
-        if (cancel_flag) {
-            return std::unexpected(EngineError{3, "Processing cancelled"});
-        }
-
-        ncnn::VkMat out_gpu;
-        if (output_idx >= 0) {
-            ret = ex.extract(output_idx, out_gpu, cmd);
-        } else {
-            ret = ex.extract("output", out_gpu, cmd);
-            if (ret != 0) {
-                ret = ex.extract("out", out_gpu, cmd);
-                if (ret != 0) {
-                    return std::unexpected(EngineError{15, std::format("Failed to extract Vulkan output (error {})", ret)});
-                }
-            }
-        }
-
-        if (cancel_flag) {
-            return std::unexpected(EngineError{3, "Processing cancelled"});
-        }
-
-        if (out_gpu.elempack != 1) {
-            ncnn::VkMat out_unpacked;
-            vkdev_->convert_packing(out_gpu, out_unpacked, 1, cmd, opt);
-            if (out_unpacked.data == nullptr) {
-                return std::unexpected(EngineError{211, "Vulkan output unpacking failed"});
-            }
-            out_gpu = out_unpacked;
-        }
-
-        if (out_gpu.w != out_width || out_gpu.h != out_height || out_gpu.c != channels) {
-            if (auto oom = empty_gpu_output_error(out_gpu.w, out_gpu.h, out_gpu.c)) {
-                return std::unexpected(*oom);
-            }
-            return std::unexpected(EngineError{16, std::format("Vulkan output shape mismatch (got {}x{}x{}, want {}x{}x{})", out_gpu.w, out_gpu.h, out_gpu.c, out_width, out_height, channels)});
-        }
+        ncnn::VkMat out_gpu = std::move(out_res.value());
 
         ncnn::VkMat out_gpu_hwc;
         // out_total elements, not a cstep-padded count: ncnn's VkMat::create()
@@ -639,21 +631,8 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
             return std::unexpected(*oom);
         }
 
-        std::vector<ncnn::VkMat> post_bindings(2);
-        post_bindings[0] = out_gpu;
-        post_bindings[1] = out_gpu_hwc;
-
-        std::vector<ncnn::vk_constant_type> post_constants(4);
-        post_constants[0].i = out_width;
-        post_constants[1].i = out_height;
-        post_constants[2].i = channels;
-        post_constants[3].i = static_cast<int>(out_gpu.cstep);
-
-        ncnn::VkMat post_dispatcher;
-        post_dispatcher.w = out_width;
-        post_dispatcher.h = out_height;
-        post_dispatcher.c = channels;
-        cmd.record_pipeline(postproc_chw_to_hwc_.get(), post_bindings, post_constants, post_dispatcher);
+        detail::record_chw_to_hwc(cmd, postproc_chw_to_hwc_.get(),
+                                  out_gpu, out_gpu_hwc, out_width, out_height, channels);
 
         if (cancel_flag) {
             return std::unexpected(EngineError{3, "Processing cancelled"});
@@ -669,7 +648,7 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
                 "Vulkan output staging replaced the caller's buffer"});
         }
 
-        ret = cmd.submit_and_wait();
+        const int ret = cmd.submit_and_wait();
         if (ret != 0) {
             // Device-lost aftermath (phenotype A): this is the whole-image /
             // per-batch float pipeline's only submit point, and the host-side
