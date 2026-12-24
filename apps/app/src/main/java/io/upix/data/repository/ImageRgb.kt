@@ -14,6 +14,7 @@ import io.upix.nativelib.NativeCapabilities
 import io.upix.util.AppLocale
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -717,6 +718,25 @@ internal fun readExifOrientationDegrees(openStream: () -> InputStream?): Int {
 internal fun readExifOrientationCode(openStream: () -> InputStream?): Int {
     return runCatching {
         openStream()?.use { stream -> ExifInterface(stream).exifOrientationCode() } ?: 1
+    }.getOrDefault(1)
+}
+
+/**
+ * 从可 seek 的 [FileDescriptor] 读取 EXIF 朝向角（0/90/180/270）。
+ * 调用方需先将文件偏移重置到 0；读不到或不含 EXIF 时返回 0。
+ */
+internal fun readExifOrientationDegrees(fileDescriptor: FileDescriptor): Int {
+    return exifOrientationDegrees(readExifOrientationCode(fileDescriptor))
+}
+
+/** 从可 seek 的 [FileDescriptor] 读取原始 EXIF 朝向码（1-8，非法/缺失折算成 1）。 */
+internal fun readExifOrientationCode(fileDescriptor: FileDescriptor): Int {
+    return runCatching {
+        ExifInterface(fileDescriptor).exifOrientationCode()
+    }.recoverCatching {
+        val fis = FileInputStream(fileDescriptor)
+        runCatching { fis.channel.position(0L) }
+        ExifInterface(fis).exifOrientationCode()
     }.getOrDefault(1)
 }
 
