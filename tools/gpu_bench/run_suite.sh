@@ -15,18 +15,27 @@ set -euo pipefail
 UPIX_DIR="${UPIX_DIR:-$PWD}"
 OUT_DIR="${OUT_DIR:-$PWD/results}"
 MODELS_DIR="${UPIX_MODELS_DIR:-$HOME/.local/share/upix/models}"
+BENCH_PROFILE="${BENCH_PROFILE:-fast}"
 TILE_SIZE="${TILE_SIZE:-256}"
-DURATION="${DURATION:-5s}"
-WARMUP="${WARMUP:-1s}"
+if [ "$BENCH_PROFILE" = "full" ]; then
+  DURATION="${DURATION:-10s}"
+  WARMUP="${WARMUP:-2s}"
+  BASELINE_DIR="${BASELINE_DIR:-$HOME/.cache/upix-bench/main-full}"
+else
+  DURATION="${DURATION:-5s}"
+  WARMUP="${WARMUP:-1s}"
+  BASELINE_DIR="${BASELINE_DIR:-$HOME/.cache/upix-bench/main}"
+fi
 SAMPLE_MS="${SAMPLE_MS:-50}"
 LIGHT_MODEL="${LIGHT_MODEL:-AnimeJaNai-v2-Compact-x2}"
 HEAVY_MODEL="${HEAVY_MODEL:-AnimeSharp-x4}"
+SPAN_MODEL="${SPAN_MODEL:-HFA2k-LUDVAE-SPAN-x2}"
+PLKSR_MODEL="${PLKSR_MODEL:-DeNoise-RealPLKSR-x1}"
 RUN_TESTS="${RUN_TESTS:-true}"
 RUN_HEAVY="${RUN_HEAVY:-true}"
 RUN_CONCURRENCY="${RUN_CONCURRENCY:-true}"
 RUN_REUSE="${RUN_REUSE:-true}"
 DEBOUNCE_S="${DEBOUNCE_S:-0}"
-BASELINE_DIR="${BASELINE_DIR:-$HOME/.cache/upix-bench/main}"
 UPDATE_BASELINE="${UPDATE_BASELINE:-false}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -109,7 +118,8 @@ run_case() {
   local case_id="$1"
   local probe="$2"
   local model="$3"
-  local extra_flag="${4:-}"
+  local tile="${4:-$TILE_SIZE}"
+  local extra_flag="${5:-}"
 
   if [ ! -f "$MODELS_DIR/${model}.param" ]; then
     echo "[suite] skip $case_id: model '$model' not found in $MODELS_DIR"
@@ -123,7 +133,7 @@ run_case() {
     "$PERF_BIN" "$probe"
     --model "$model"
     --models-dir "$MODELS_DIR"
-    --tile "$TILE_SIZE"
+    --tile "$tile"
     --duration "$DURATION"
     --warmup "$WARMUP"
     --sample-ms "$SAMPLE_MS"
@@ -137,7 +147,7 @@ run_case() {
     cmd+=($extra_flag)
   fi
 
-  echo "[suite] running $case_id ($probe, model=$model, tile=$TILE_SIZE, dur=$DURATION)"
+  echo "[suite] running $case_id ($probe, model=$model, tile=$tile, dur=$DURATION)"
   local rc=0
   set +e
   if [ "$HAVE_PERF" = "true" ]; then
@@ -164,17 +174,22 @@ run_case() {
 
 # 3. Benchmark matrix
 if [ "$STATUS" = "ok" ] && [ -x "$PERF_BIN" ]; then
-  if ! run_case "eff-light" "gpu-efficiency" "$LIGHT_MODEL"; then
+  if ! run_case "eff-light" "gpu-efficiency" "$LIGHT_MODEL" "$TILE_SIZE"; then
     STATUS="failed"; FAILED_STEP="eff-light"
   fi
   if [ "$RUN_HEAVY" = "true" ] && [ "$STATUS" = "ok" ]; then
-    run_case "eff-heavy" "gpu-efficiency" "$HEAVY_MODEL" || echo "[suite] warn: eff-heavy exited non-zero"
+    run_case "eff-heavy" "gpu-efficiency" "$HEAVY_MODEL" "$TILE_SIZE" || echo "[suite] warn: eff-heavy exited non-zero"
+  fi
+  if [ "$BENCH_PROFILE" = "full" ] && [ "$STATUS" = "ok" ]; then
+    run_case "eff-span-x2" "gpu-efficiency" "$SPAN_MODEL" "$TILE_SIZE" || echo "[suite] warn: eff-span-x2 exited non-zero"
+    run_case "eff-plksr-x1" "gpu-efficiency" "$PLKSR_MODEL" "$TILE_SIZE" || echo "[suite] warn: eff-plksr-x1 exited non-zero"
+    run_case "eff-light-t512" "gpu-efficiency" "$LIGHT_MODEL" "512" || echo "[suite] warn: eff-light-t512 exited non-zero"
   fi
   if [ "$RUN_CONCURRENCY" = "true" ] && [ "$STATUS" = "ok" ]; then
-    run_case "concurrency-2" "gpu-concurrency" "$LIGHT_MODEL" || echo "[suite] warn: concurrency-2 exited non-zero"
+    run_case "concurrency-2" "gpu-concurrency" "$LIGHT_MODEL" "$TILE_SIZE" || echo "[suite] warn: concurrency-2 exited non-zero"
   fi
   if [ "$RUN_REUSE" = "true" ] && [ "$STATUS" = "ok" ]; then
-    run_case "reuse-1" "gpu-reuse" "$LIGHT_MODEL" || echo "[suite] info: reuse-1 exited non-zero (see reuse-1.json)"
+    run_case "reuse-1" "gpu-reuse" "$LIGHT_MODEL" "$TILE_SIZE" || echo "[suite] info: reuse-1 exited non-zero (see reuse-1.json)"
   fi
 fi
 
@@ -183,20 +198,20 @@ END_TS="$(date +%s)"
 DURATION_S="$((END_TS - START_TS))"
 
 # 4. Aggregate report + cross-case insights + compact Markdown summary for PR comments & Stitch
-python3 - "$OUT_DIR" "$STATUS" "$CORRECTNESS_PASSED" "$FAILED_STEP" "$COMMIT_REF" "$COMMIT_SHA" "$DURATION_S" "$BASELINE_DIR" <<'PY'
+python3 - "$OUT_DIR" "$STATUS" "$CORRECTNESS_PASSED" "$FAILED_STEP" "$COMMIT_REF" "$COMMIT_SHA" "$DURATION_S" "$BASELINE_DIR" "$BENCH_PROFILE" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 out_dir = Path(sys.argv[1])
-status, corr_passed, failed_step, ref, sha, dur_s, baseline_dir_s = sys.argv[2:]
+status, corr_passed, failed_step, ref, sha, dur_s, baseline_dir_s, profile = sys.argv[2:]
 baseline_dir = Path(baseline_dir_s) if baseline_dir_s else None
 
 pre = json.loads((out_dir / "env_pre.json").read_text()) if (out_dir / "env_pre.json").exists() else {}
 post = json.loads((out_dir / "env_post.json").read_text()) if (out_dir / "env_post.json").exists() else {}
 
 cases = {}
-for name in ("eff-light", "eff-heavy", "concurrency-2", "reuse-1"):
+for name in ("eff-light", "eff-heavy", "eff-span-x2", "eff-plksr-x1", "eff-light-t512", "concurrency-2", "reuse-1"):
     p = out_dir / f"{name}.json"
     if p.exists():
         cases[name] = json.loads(p.read_text())
@@ -223,7 +238,8 @@ if baseline_dir and (baseline_dir / "bench-report.json").exists():
         pass
 
 report = {
-    "schema_version": 4,
+    "schema_version": 5,
+    "profile": profile,
     "status": status,
     "failed_step": failed_step or None,
     "target_ref": ref,
@@ -259,7 +275,7 @@ def fmt_delta(d, key):
 
 lines = [
     "<!-- upix-gpu-bench -->",
-    f"## GPU Bench Report (`{status}` in {dur_s}s)",
+    f"## GPU Bench Report [`{profile}`] (`{status}` in {dur_s}s)",
     "",
     f"- **Commit**: `{ref}` (`{sha[:12]}`)" + (f" vs baseline `{baseline_sha[:12]}`" if baseline_sha else ""),
     f"- **GPU**: `{report['runner']['gpu']}` (driver `{report['runner']['driver']}`, AC=`{report['runner']['power_ac']}`)",
@@ -298,6 +314,7 @@ if cases:
 
 # Compact JSON block for machine consumers (Stitch reading PR comments)
 compact = {
+    "profile": profile,
     "status": status,
     "sha": sha[:12],
     "baseline_sha": baseline_sha[:12] if baseline_sha else None,
@@ -338,7 +355,7 @@ PY
 # 5. Update cached `main` baseline only when explicitly enabled and run succeeded
 if [ "$UPDATE_BASELINE" = "true" ] && [ "$STATUS" = "ok" ] && [ -n "$BASELINE_DIR" ]; then
   mkdir -p "$BASELINE_DIR"
-  for f in bench-report.json eff-light.json eff-heavy.json concurrency-2.json reuse-1.json; do
+  for f in bench-report.json eff-light.json eff-heavy.json eff-span-x2.json eff-plksr-x1.json eff-light-t512.json concurrency-2.json reuse-1.json; do
     if [ -f "$OUT_DIR/$f" ]; then
       cp "$OUT_DIR/$f" "$BASELINE_DIR/$f"
     fi

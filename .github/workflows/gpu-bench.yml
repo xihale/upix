@@ -23,10 +23,18 @@ on:
       - ".github/workflows/gpu-bench.yml"
   workflow_dispatch:
     inputs:
-      duration:
-        description: "Per-probe measurement duration (e.g. 5s)"
+      profile:
+        description: "Benchmark profile: fast (~1.5m) or full (~4m, 4 model families + tile=512 + 10s)"
         required: false
-        default: "5s"
+        default: "fast"
+        type: choice
+        options:
+          - fast
+          - full
+      duration:
+        description: "Optional override for per-probe measurement duration (e.g. 10s)"
+        required: false
+        default: ""
         type: string
       run_heavy:
         description: "Run heavy x4 model efficiency probe"
@@ -61,14 +69,15 @@ jobs:
     env:
       CUDA_VISIBLE_DEVICES: "0"
       UPIX_MODELS_DIR: /home/xihale/.local/share/upix/models
-      DURATION: ${{ inputs.duration || '5s' }}
-      WARMUP: "1s"
+      BENCH_PROFILE: ${{ inputs.profile || 'fast' }}
+      DURATION: ${{ inputs.duration || (inputs.profile == 'full' && '10s' || '5s') }}
+      WARMUP: ${{ inputs.profile == 'full' && '2s' || '1s' }}
       SAMPLE_MS: "50"
       RUN_HEAVY: ${{ inputs.run_heavy || 'true' }}
       RUN_TESTS: ${{ inputs.run_tests || 'true' }}
       DEBOUNCE_S: ${{ github.event_name == 'workflow_dispatch' && '0' || '20' }}
-      BASELINE_DIR: /home/xihale/.cache/upix-bench/main
-      UPDATE_BASELINE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
+      BASELINE_DIR: ${{ inputs.profile == 'full' && '/home/xihale/.cache/upix-bench/main-full' || '/home/xihale/.cache/upix-bench/main' }}
+      UPDATE_BASELINE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && 'true' || 'false' }}
 
     steps:
       - name: Checkout repository
