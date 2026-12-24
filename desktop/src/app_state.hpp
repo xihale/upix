@@ -253,6 +253,7 @@ public:
     void refreshModels();
     void importModels(const std::vector<std::string>& paths);
     void downloadModel(const std::string& name);
+    void cancelModelDownload();
     void removeModel(const std::string& name);
     void clearModelsStatus();
 
@@ -303,6 +304,7 @@ private:
     std::atomic<bool> dirty_{true};
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     std::shared_ptr<std::atomic<bool>> shutdown_cancel_ = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> download_cancel_;
     std::uint64_t next_input_id_ = 1;
     std::string prefs_path_;
     bool auto_dl_default_attempted_ = false;
