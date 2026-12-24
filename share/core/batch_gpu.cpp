@@ -469,6 +469,8 @@ auto plan_multi_gpu_recovery(
         plan.use_single_engine_fallback = true;
     }
     return plan;
+}
+
 auto select_gpu_auto_workers(const GpuAutoWorkerConfig& cfg) -> size_t {
     const size_t safe_fit = std::max<size_t>(1, cfg.fit);
     if (!cfg.banded_queue) {

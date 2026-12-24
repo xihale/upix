@@ -392,12 +392,6 @@ auto BatchRunner::infer_prepared_task(
         1, static_cast<int>(std::lround(resolved_size.effective_scale)));
 
     if (prepared.is_animated) {
-        const std::filesystem::path out_path_obj(prepared.out_path);
-        const std::filesystem::path final_out_path = overwrite_original
-            ? fs::path(prepared.in_path)
-            : resolve_output_path(out_path_obj, config);
-        const std::string out_format =
-            infer_format_from_extension(final_out_path.string());
         const auto sr_xmp = sr_marker::build_xmp(
             model_name_used, effective_marker_scale,
             static_cast<int64_t>(std::time(nullptr)));
@@ -405,7 +399,7 @@ auto BatchRunner::infer_prepared_task(
         auto anim_res = upscale_animated_from_memory(
             prepared.animated_input_format,
             prepared.animated_raw_bytes,
-            out_format,
+            resolved_out_format,
             prepared.in_path,
             eng,
             local_config,
@@ -858,6 +852,7 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         .overwrite_original = overwrite_original,
         .backup_original = backup_original,
         .overwrite_policy = effective_policy,
+        .batch_start_time = std::chrono::steady_clock::now(),
     };
 
     BatchStats stats;

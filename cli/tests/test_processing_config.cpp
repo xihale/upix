@@ -661,9 +661,10 @@ int main() {
         multi_args.gpu_id_spec = "0,1";
         multi_args.gpu_id_explicit = true;
         auto from_multi_cli = resolve_processing_config(multi_args);
-        if (from_multi_cli.config.gpu_ids != std::vector<int>({0, 1}) ||
-            from_multi_cli.config.gpu_id != 0 ||
-            from_multi_cli.config.auto_multi_gpu) {
+        if (!from_multi_cli ||
+            from_multi_cli->config.gpu_ids != std::vector<int>({0, 1}) ||
+            from_multi_cli->config.gpu_id != 0 ||
+            from_multi_cli->config.auto_multi_gpu) {
             std::filesystem::remove(config_path);
             return fail("explicit CLI -g 0,1 did not override JSON gpu_id");
         }
@@ -678,9 +679,10 @@ int main() {
         auto_args.gpu_id_spec = "auto";
         auto_args.gpu_id_explicit = true;
         auto from_auto_cli = resolve_processing_config(auto_args);
-        if (!from_auto_cli.config.auto_multi_gpu ||
-            !from_auto_cli.config.gpu_ids.empty() ||
-            from_auto_cli.config.gpu_id != -1) {
+        if (!from_auto_cli ||
+            !from_auto_cli->config.auto_multi_gpu ||
+            !from_auto_cli->config.gpu_ids.empty() ||
+            from_auto_cli->config.gpu_id != -1) {
             std::filesystem::remove(config_path);
             return fail("explicit CLI -g auto did not override JSON gpu_ids");
         }

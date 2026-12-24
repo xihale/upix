@@ -81,7 +81,8 @@ public:
         return {};
     }
     auto process_u8(const uint8_t* in, uint8_t* out, int w, int h, int c,
-                    const std::atomic<bool>& /*cancel*/)
+                    const std::atomic<bool>& /*cancel*/,
+                    std::function<void(const upix::ProcessingProgress&)> /*progress_callback*/)
         -> upix::expected<void, upix::EngineError> override {
         ++calls_;
         if (delay_ms_ > 0) {

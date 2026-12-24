@@ -113,6 +113,7 @@ struct BatchRunner {
     bool overwrite_original = false;
     bool backup_original = true;
     OverwritePolicy overwrite_policy = OverwritePolicy::Overwrite;
+    std::chrono::steady_clock::time_point batch_start_time{};
     std::atomic<size_t> skip_count{0};
     std::atomic<size_t> skip_output_exists_count{0};
     std::atomic<size_t> skip_sr_marker_count{0};

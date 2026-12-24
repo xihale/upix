@@ -72,7 +72,8 @@ public:
         return {};
     }
     auto process_u8(const uint8_t* input, uint8_t* output, int width, int height,
-                    int channels, const std::atomic<bool>& /*cancel_flag*/)
+                    int channels, const std::atomic<bool>& /*cancel_flag*/,
+                    std::function<void(const ProcessingProgress&)> /*progress_callback*/)
         -> expected<void, EngineError> override {
         const int out_w = width * scale_;
         const int out_h = height * scale_;
