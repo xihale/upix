@@ -25,7 +25,8 @@ import java.nio.channels.SeekableByteChannel
 data class DecodedRgbImage(
     val width: Int,
     val height: Int,
-    val rgbBytes: ByteArray
+    val rgbBytes: ByteArray,
+    val metadataBytes: ByteArray? = null
 )
 
 internal const val RGB_CHANNELS = 3
@@ -67,6 +68,8 @@ internal fun decodeRgb(
         mimeType = runCatching { resolver.getType(uri) }.getOrNull()
     )
 
+    var preExtractedMetadata: ByteArray? = null
+    var triedNativeFirst = false
     if (format != null &&
         decodeRouteFor(format, NativeCapabilities.nativeDecode) == DecodeRoute.NATIVE_FIRST
     ) {
@@ -87,7 +90,10 @@ internal fun decodeRgb(
         if (nativeDecoded != null) {
             return nativeDecoded
         }
-        // native 解码器拒绝了合法输入（子格式/版本差异）：回退平台解码。
+        // native 解码器拒绝了合法输入（子格式/版本差异）：先从已读字节提取
+        // 元数据再释放编码缓冲，避免回退平台解码时重读 URI 或抬高峰值堆占用。
+        triedNativeFirst = true
+        preExtractedMetadata = extractMetadataFromEncodedBytes(encoded.first)
     }
 
     val bitmap = runCatching {
@@ -200,11 +206,41 @@ internal fun decodeRgb(
     }
     argbBitmap.recycle()
 
+    val metadataBytes = if (triedNativeFirst) {
+        preExtractedMetadata
+    } else {
+        extractFallbackMetadata(resolver, uri, label)
+    }
+
     return DecodedRgbImage(
         width = width,
         height = height,
-        rgbBytes = rgbBytes
+        rgbBytes = rgbBytes,
+        metadataBytes = metadataBytes
     )
+}
+
+/**
+ * 轻量提取已读编码字节中的 EXIF/ICC/PNG 元数据（Orientation 已归 1）；
+ * 失败或无原生库时静默降级返回 null，不阻断放大流程。
+ */
+internal fun extractMetadataFromEncodedBytes(
+    encodedBytes: ByteArray,
+    extractor: (ByteArray) -> ByteArray? = { bytes -> NCNNEngine.nativeExtractMetadata(bytes) }
+): ByteArray? {
+    if (encodedBytes.isEmpty() || encodedBytes.size > MAX_ENCODED_INPUT_BYTES) {
+        return null
+    }
+    return runCatching { extractor(encodedBytes) }.getOrNull()?.takeIf { it.isNotEmpty() }
+}
+
+private fun extractFallbackMetadata(
+    resolver: ContentResolver,
+    uri: Uri,
+    label: String
+): ByteArray? {
+    val encoded = readEncodedBytes(resolver, uri, label) { _ -> } ?: return null
+    return extractMetadataFromEncodedBytes(encoded.first)
 }
 
 /**
@@ -224,8 +260,15 @@ private fun decodeNativeRgb(
         return null
     }
     val meta = LongArray(3)
+    val outImageMetadata = arrayOfNulls<ByteArray>(1)
     val pixels = runCatching {
-        NCNNEngine.nativeDecodeImage(encodedBytes, format, exifOrientation, meta)
+        NCNNEngine.nativeDecodeImage(
+            encodedImage = encodedBytes,
+            format = format,
+            exifOrientation = exifOrientation,
+            outMeta = meta,
+            outImageMetadata = outImageMetadata
+        )
     }.onFailure { throwable ->
         onError("Native decode failed for $label: ${throwable.message}")
     }.getOrNull() ?: run {
@@ -240,13 +283,20 @@ private fun decodeNativeRgb(
         )
         return null
     }
-    return decodedRgbFromNative(pixels = pixels, meta = meta, label = label, onError = onError)
+    return decodedRgbFromNative(
+        pixels = pixels,
+        meta = meta,
+        metadataBytes = outImageMetadata[0],
+        label = label,
+        onError = onError
+    )
 }
 
 /** 校验 native 解码产物（尺寸、字节数、堆余量）并包装成 [DecodedRgbImage]。 */
 private fun decodedRgbFromNative(
     pixels: ByteArray,
     meta: LongArray,
+    metadataBytes: ByteArray? = null,
     label: String,
     onError: (message: String) -> Unit
 ): DecodedRgbImage? {
@@ -266,7 +316,12 @@ private fun decodedRgbFromNative(
         onError("Insufficient heap for decoded image: ${width}x$height ($label)")
         return null
     }
-    return DecodedRgbImage(width = width, height = height, rgbBytes = pixels)
+    return DecodedRgbImage(
+        width = width,
+        height = height,
+        rgbBytes = pixels,
+        metadataBytes = metadataBytes
+    )
 }
 
 private fun hasSufficientHeapForRgbBuffer(
@@ -309,8 +364,9 @@ private fun decodeAvifNative(
         return null
     }
     val meta = LongArray(3)
+    val outImageMetadata = arrayOfNulls<ByteArray>(1)
     val pixels = runCatching {
-        NCNNEngine.nativeDecodeImage(bytes, "avif", 1, meta)
+        NCNNEngine.nativeDecodeImage(bytes, "avif", 1, meta, outImageMetadata)
     }.onFailure { throwable ->
         onError("Native AVIF decode failed for $label: ${throwable.message}")
     }.getOrNull()
@@ -334,7 +390,13 @@ private fun decodeAvifNative(
         )
         return null
     }
-    return decodedRgbFromNative(pixels = pixels, meta = meta, label = label, onError = onError)
+    return decodedRgbFromNative(
+        pixels = pixels,
+        meta = meta,
+        metadataBytes = outImageMetadata[0],
+        label = label,
+        onError = onError
+    )
 }
 
 /** Output encoding format requested from the native layer for [file]'s extension. */

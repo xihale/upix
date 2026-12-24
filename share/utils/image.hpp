@@ -43,6 +43,23 @@ struct ImageMetadata {
     }
 };
 
+// Lightweight container metadata extraction from encoded PNG, JPEG, or WebP
+// bytes (no pixel decode). Enforces strict size caps and degrades gracefully
+// to an empty ImageMetadata on unsupported or corrupt containers. When
+// `normalize_orientation` is true, resets IFD0 Orientation to 1 in place.
+auto extract_image_metadata(std::span<const uint8_t> data,
+                            bool normalize_orientation = true) -> ImageMetadata;
+
+// Compact versioned binary serialization for carrying ImageMetadata across
+// FFI/JNI boundaries. Returns an empty vector when `metadata.empty()`.
+auto serialize_image_metadata(const ImageMetadata& metadata)
+    -> std::vector<uint8_t>;
+
+// Bounds-checked decoder for `serialize_image_metadata`. Returns nullopt on
+// malformed, truncated, or over-cap input.
+auto deserialize_image_metadata(std::span<const uint8_t> data)
+    -> std::optional<ImageMetadata>;
+
 class Image {
 public:
     Image() = default;

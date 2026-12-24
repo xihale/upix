@@ -556,7 +556,14 @@ class UpixRuntime {
     });
 
     const decoded = await decodeInputImage(fileOrBlob, this.wasm, { metadataOnly: false });
-    const { width: inW, height: inH, channels: srcChannels, srMarker, format: inputFormat } = decoded;
+    const {
+      width: inW,
+      height: inH,
+      channels: srcChannels,
+      srMarker,
+      format: inputFormat,
+      metadata: inputMetadata = null,
+    } = decoded;
 
     const sameMarkerModel = !srMarker?.model || !modelName || srMarker.model === modelName;
     if (!force && srMarker && sameMarkerModel) {
@@ -846,6 +853,7 @@ class UpixRuntime {
         webpLossless,
         signal,
         encodeWorker: this.encodeWorker,
+        metadata: inputMetadata,
       },
       xmp,
     );
