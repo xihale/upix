@@ -1,4 +1,5 @@
-// Lazily initialized, reusable dedicated Web Worker manager for WASM PNG/JPEG encoding.
+// Lazily initialized, reusable dedicated Web Worker manager for WASM PNG/JPEG encoding
+// and post-upscale image resizing.
 
 import { getLocale, t } from '../i18n/index.js';
 
@@ -114,7 +115,7 @@ export class EncodeWorkerManager {
           this.slot = createdSlot;
           await createdSlot.request({
             type: 'init',
-            wasmModule: this.hostBridge.module,
+            wasmModule: this.hostBridge?.module,
             locale: getLocale(),
           });
           if (this.slot !== createdSlot || createdSlot.terminated) {
@@ -210,6 +211,22 @@ export class EncodeWorkerManager {
         quality,
         jpegSubsampling,
         xmp,
+      },
+      pixelsU8,
+      signal,
+    );
+  }
+
+  async resizeImage(pixelsU8, srcW, srcH, dstW, dstH, channels, filter = 'lanczos3', signal) {
+    return this.runEncode(
+      {
+        type: 'resize',
+        srcW,
+        srcH,
+        dstW,
+        dstH,
+        channels,
+        filter,
       },
       pixelsU8,
       signal,

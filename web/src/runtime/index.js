@@ -768,17 +768,6 @@ class UpixRuntime {
 
           finalPixelsU8 = blendSession.finalizeToU8(alphaScaled);
           blendSession.dispose();
-          if (resolvedSize.needsResize) {
-            finalPixelsU8 = resizeImageU8(
-              finalPixelsU8,
-              outW,
-              outH,
-              targetW,
-              targetH,
-              outChannels,
-              resizeFilter,
-            );
-          }
           break;
         } catch (err) {
           blendSession.dispose();
@@ -817,6 +806,40 @@ class UpixRuntime {
       }
     } finally {
       pinnedInput.dispose();
+    }
+
+    if (resolvedSize.needsResize) {
+      if (signal && signal.aborted) {
+        throw new DOMException(t('common.cancelled'), 'AbortError');
+      }
+      const workerResized = this.encodeWorker
+        ? await this.encodeWorker.resizeImage(
+          finalPixelsU8,
+          outW,
+          outH,
+          targetW,
+          targetH,
+          outChannels,
+          resizeFilter,
+          signal,
+        )
+        : null;
+      if (workerResized) {
+        finalPixelsU8 = workerResized;
+      } else {
+        if (signal && signal.aborted) {
+          throw new DOMException(t('common.cancelled'), 'AbortError');
+        }
+        finalPixelsU8 = resizeImageU8(
+          finalPixelsU8,
+          outW,
+          outH,
+          targetW,
+          targetH,
+          outChannels,
+          resizeFilter,
+        );
+      }
     }
 
     emitProgress({

@@ -13,6 +13,8 @@ import {
   WebNnBackend,
 } from '../src/runtime/backends/webnn.js';
 import { WasmCpuBackend } from '../src/runtime/backends/wasm-cpu.js';
+import { EncodeWorkerManager } from '../src/runtime/encode-worker.js';
+import { resizeImageU8 } from '../src/runtime/resize.js';
 import {
   DEFAULT_HIDDEN_TIMEOUT_MS,
   DEFAULT_IDLE_TIMEOUT_MS,
@@ -498,4 +500,115 @@ test('WebNnBackend enforces LRU graphCache cap, refreshes hit order, and protect
       assert.equal(backend.contexts.size, 0);
     },
   );
+});
+
+test('EncodeWorkerManager.resizeImage offloads to worker, handles AbortSignal cancellation, and falls back when Worker is unavailable', async () => {
+  const src = new Uint8Array(16 * 12 * 4);
+  for (let i = 0; i < src.length; i += 1) {
+    src[i] = (i * 29 + 11) & 0xff;
+  }
+  const expected = resizeImageU8(src, 16, 12, 8, 6, 4, 'lanczos3');
+
+  // 1. Main-thread fallback when Worker is unavailable: returns null without detaching buffer.
+  await withPatchedGlobals({ Worker: undefined }, async () => {
+    const manager = new EncodeWorkerManager({ module: null });
+    const res = await manager.resizeImage(src, 16, 12, 8, 6, 4, 'lanczos3');
+    assert.equal(res, null);
+    assert.equal(src.byteLength, 16 * 12 * 4);
+    manager.dispose();
+  });
+
+  // 2. Worker offload + mid-resize AbortSignal cancellation + clean respawn on next job.
+  const workers = [];
+  let holdResize = false;
+
+  class MockEncodeWorker {
+    constructor() {
+      this.terminated = false;
+      this.messages = [];
+      this.onmessage = null;
+      this.onerror = null;
+      this.onmessageerror = null;
+      workers.push(this);
+    }
+    postMessage(msg, transfer = []) {
+      this.messages.push({ msg, transfer });
+      if (msg.type === 'init') {
+        globalThis.queueMicrotask(() => {
+          if (!this.terminated && this.onmessage) {
+            this.onmessage({ data: { type: 'ready', reqId: msg.reqId } });
+          }
+        });
+        return;
+      }
+      if (msg.type === 'resize') {
+        if (holdResize) return;
+        const out = resizeImageU8(
+          new Uint8Array(msg.pixelsBuffer),
+          msg.srcW,
+          msg.srcH,
+          msg.dstW,
+          msg.dstH,
+          msg.channels,
+          msg.filter,
+        );
+        globalThis.queueMicrotask(() => {
+          if (!this.terminated && this.onmessage) {
+            this.onmessage({ data: { type: 'resized', reqId: msg.reqId, outBuffer: out.buffer } });
+          }
+        });
+      }
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  await withPatchedGlobals({ Worker: MockEncodeWorker }, async () => {
+    const manager = new EncodeWorkerManager({ module: { fake: true } });
+
+    // Pre-aborted signal rejects immediately without spawning a worker.
+    const preAborted = new globalThis.AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      manager.resizeImage(src.slice(), 16, 12, 8, 6, 4, 'lanczos3', preAborted.signal),
+      { name: 'AbortError' },
+    );
+    assert.equal(workers.length, 0);
+
+    // Normal worker offload transfers the buffer and returns exact resized bytes.
+    const inputCopy = src.slice();
+    const out = await manager.resizeImage(inputCopy, 16, 12, 8, 6, 4, 'lanczos3');
+    assert.equal(workers.length, 1);
+    const resizeCall = workers[0].messages.find((m) => m.msg.type === 'resize');
+    assert.ok(resizeCall);
+    assert.equal(resizeCall.msg.srcW, 16);
+    assert.equal(resizeCall.msg.srcH, 12);
+    assert.equal(resizeCall.msg.dstW, 8);
+    assert.equal(resizeCall.msg.dstH, 6);
+    assert.equal(resizeCall.msg.channels, 4);
+    assert.equal(resizeCall.msg.filter, 'lanczos3');
+    assert.equal(resizeCall.transfer.length, 1);
+    assert.equal(resizeCall.transfer[0], inputCopy.buffer);
+    assert.deepEqual(out, expected);
+
+    // Mid-resize abort terminates the active worker and rejects with AbortError.
+    holdResize = true;
+    const ac = new globalThis.AbortController();
+    const pending = manager.resizeImage(src.slice(), 16, 12, 8, 6, 4, 'lanczos3', ac.signal);
+    await delay(10);
+    ac.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.equal(workers[0].terminated, true);
+
+    // Next resize respawns a fresh worker and completes cleanly.
+    holdResize = false;
+    const recovered = await manager.resizeImage(src.slice(), 16, 12, 8, 6, 4, 'lanczos3');
+    assert.equal(workers.length, 2);
+    assert.equal(workers[1].terminated, false);
+    assert.deepEqual(recovered, expected);
+
+    manager.dispose();
+    assert.equal(workers[1].terminated, true);
+  });
 });
