@@ -127,6 +127,7 @@ local HOST_TEST_SPECS = {
     -- upix-core (compute_tile_layout) rather than duplicating the layout loop.
     test_band_geometry = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_tile_u8_gpu_route = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    test_tile_optimizer = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- Streaming row-band output: pipeline sink contract + StreamingImageEncoder
     -- (share/utils/streaming_encoder.cpp, compiled into upix-core) band parity
     -- vs the whole-frame writers.
