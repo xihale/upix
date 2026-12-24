@@ -341,7 +341,7 @@ inline ncnn::VkMat flat_1d_vkmat_prefix(const ncnn::VkMat& src, size_t elems) {
 // still referenced by the hung command before returning submit_stalled=true.
 class WatchdogSubmitter {
 public:
-    WatchdogSubmitter();
+    explicit WatchdogSubmitter(size_t worker_count = 1);
     ~WatchdogSubmitter();
     WatchdogSubmitter(const WatchdogSubmitter&) = delete;
     WatchdogSubmitter& operator=(const WatchdogSubmitter&) = delete;
@@ -351,9 +351,10 @@ public:
     auto wait_inflight(std::future<int>& future) -> expected<int, EngineError>;
 
 private:
-    void ensure_thread_started();
+    void ensure_threads_started();
     struct State;
     std::chrono::seconds timeout_;
+    size_t worker_count_;
     std::unique_ptr<State> state_;
 };
 
