@@ -380,12 +380,12 @@ private fun decodeAvifNative(
                     R.string.processing_error_avif_native_decode_with_reason,
                     label,
                     nativeError
-                ) ?: "Failed to decode AVIF (native): $label ($nativeError)"
+                ) ?: "Failed to decode AVIF: $label ($nativeError)"
             } else {
                 localizedCtx?.getString(
                     R.string.processing_error_avif_native_decode,
                     label
-                ) ?: "Failed to decode AVIF (native): $label"
+                ) ?: "Failed to decode AVIF: $label"
             }
         )
         return null
