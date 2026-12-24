@@ -72,7 +72,7 @@ table.sort(host_test_targets)
 
 -- Package sets shared by several test binaries.
 local TEST_CODEC_PKGS = {"libwebp", "libpng", "libjpeg", "libdeflate"}
-local TEST_ENGINE_PKGS = {"ncnn~runtime", "libsodium", "libwebp", "libpng", "libjpeg", "libdeflate"}
+local TEST_ENGINE_PKGS = {"ncnn~runtime", "libsodium", "libwebp", "libpng", "libjpeg", "libdeflate", "yyjson"}
 if has_config("tiff") then
     table.insert(TEST_CODEC_PKGS, "libtiff")
     table.insert(TEST_ENGINE_PKGS, "libtiff")
@@ -128,6 +128,7 @@ local HOST_TEST_SPECS = {
     -- upix-core (compute_tile_layout) rather than duplicating the layout loop.
     test_band_geometry = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_tile_u8_gpu_route = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    test_tile_optimizer = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- Streaming row-band output: pipeline sink contract + StreamingImageEncoder
     -- (share/utils/streaming_encoder.cpp, compiled into upix-core) band parity
     -- vs the whole-frame writers.
