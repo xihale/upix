@@ -596,6 +596,26 @@ export function formatOutputFilename(originalName, modelName, scale, ext, option
   return `${finalStem}.${cleanExt}`;
 }
 
+export function sanitizeFilename(filename, fallback = 'image.png') {
+  const splitParts = (raw) => {
+    const str = String(raw ?? '').trim();
+    const match = str.match(/^(.*?)(\.[^./\\]+)$/);
+    return {
+      stem: sanitizeFilenamePart(match ? match[1] : str),
+      ext: sanitizeFilenamePart(match ? match[2].slice(1) : ''),
+    };
+  };
+  const primary = splitParts(filename);
+  const fb = splitParts(fallback);
+  const stem = primary.stem || fb.stem || 'image';
+  const ext = primary.ext || fb.ext;
+  return ext ? `${stem}.${ext}` : stem;
+}
+
+export function appendFilenameSuffix(filename, n) {
+  return String(filename).replace(/(\.[^.]+)?$/, `-${n}$1`);
+}
+
 export function formatBatchZipFilename(date = new Date()) {
   const d = date instanceof Date ? date : new Date(date);
   const pad2 = n => String(n).padStart(2, '0');

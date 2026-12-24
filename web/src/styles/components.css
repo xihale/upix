@@ -32,6 +32,8 @@
 .btn-secondary:active:not(:disabled) { background: var(--bg-subtle); }
 .btn-secondary:disabled { border: var(--border-hairline); }
 .btn-copy { padding: 0 10px; }
+.btn-folder > .icon { flex: none; color: var(--ink-secondary); }
+.btn-folder:disabled > .icon { color: var(--ink-disabled); }
 .btn-kbd {
   margin-left: 2px;
   font-size: var(--fs-xs);
