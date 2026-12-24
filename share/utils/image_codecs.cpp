@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -507,15 +508,27 @@ void avg_filter_rows(const uint8_t* src,
                      const uint8_t* prev_first,
                      uint8_t* filtered,
                      size_t stride,
-                     int channels,
+                     int bpp,
                      int y_begin,
                      int y_end) noexcept {
-    switch (channels) {
+    switch (bpp) {
         case 1: avg_filter_rows_ch<1>(src, prev_first, filtered, stride, y_begin, y_end); break;
         case 2: avg_filter_rows_ch<2>(src, prev_first, filtered, stride, y_begin, y_end); break;
         case 3: avg_filter_rows_ch<3>(src, prev_first, filtered, stride, y_begin, y_end); break;
         case 4: avg_filter_rows_ch<4>(src, prev_first, filtered, stride, y_begin, y_end); break;
+        case 6: avg_filter_rows_ch<6>(src, prev_first, filtered, stride, y_begin, y_end); break;
+        case 8: avg_filter_rows_ch<8>(src, prev_first, filtered, stride, y_begin, y_end); break;
         default: break;
+    }
+}
+
+void copy_u16_to_be_bytes(const uint16_t* UPIX_RESTRICT src,
+                          uint8_t* UPIX_RESTRICT dst,
+                          size_t sample_count) noexcept {
+    for (size_t i = 0; i < sample_count; ++i) {
+        const uint16_t v = src[i];
+        dst[i * 2] = static_cast<uint8_t>(v >> 8);
+        dst[i * 2 + 1] = static_cast<uint8_t>(v & 0xFFu);
     }
 }
 
@@ -744,13 +757,12 @@ auto write_png_chunk_to_file(std::FILE* f, const char type[4],
     return std::fwrite(crc_be, 1, 4, f) == 4;
 }
 
-// Hand-rolled PNG writer for the images this codebase produces: 8-bit,
-// 1-4 channels, non-interlaced (load strips 16-bit and expands palettes,
-// so every in-memory Image qualifies). Fixed AVG row filter (matches the
-// previous libpng configuration) + libdeflate zlib stream + libdeflate
-// CRC32. Returns false only on invalid dimensions or compressor
-// allocation/compress failure (OOM-class).
+// Hand-rolled PNG writer for 8-bit or 16-bit, 1-4 channels, non-interlaced.
+// Fixed AVG row filter + libdeflate zlib stream + libdeflate CRC32.
+// Returns false only on invalid dimensions or compressor allocation/compress
+// failure (OOM-class).
 auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int level,
+                         int target_bit_depth,
                          const std::string& xmp,
                          const ImageMetadata& metadata) -> bool {
     const int width = image.width();
@@ -759,8 +771,43 @@ auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int leve
     if (width <= 0 || height <= 0 || channels < 1 || channels > 4) {
         return false;
     }
+    if (target_bit_depth != 8 && target_bit_depth != 16) {
+        return false;
+    }
 
-    const size_t stride = static_cast<size_t>(width) * static_cast<size_t>(channels);
+    const int bytes_per_sample = target_bit_depth == 16 ? 2 : 1;
+    const int bpp = channels * bytes_per_sample;
+    const size_t stride = static_cast<size_t>(width) * static_cast<size_t>(bpp);
+    const size_t sample_count =
+        static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels);
+
+    const uint8_t* src_bytes = nullptr;
+    std::unique_ptr<uint8_t[]> converted_buf;
+    if (target_bit_depth == 8) {
+        if (!image.is_16bit()) {
+            src_bytes = image.data();
+        } else {
+            converted_buf = std::make_unique_for_overwrite<uint8_t[]>(sample_count);
+            const uint16_t* src16 = image.data16();
+            for (size_t i = 0; i < sample_count; ++i) {
+                converted_buf[i] = Image::downconvert_u16_to_u8(src16[i]);
+            }
+            src_bytes = converted_buf.get();
+        }
+    } else {
+        converted_buf = std::make_unique_for_overwrite<uint8_t[]>(sample_count * 2u);
+        if (image.is_16bit()) {
+            copy_u16_to_be_bytes(image.data16(), converted_buf.get(), sample_count);
+        } else {
+            const uint8_t* src8 = image.data();
+            for (size_t i = 0; i < sample_count; ++i) {
+                const uint8_t v = src8[i];
+                converted_buf[i * 2] = v;
+                converted_buf[i * 2 + 1] = v;
+            }
+        }
+        src_bytes = converted_buf.get();
+    }
 
     // AVG-filter every row: dst = raw - floor((left + up) / 2), modulo 256.
     // Filter choice affects only encoded size, never decoded pixels.
@@ -774,8 +821,8 @@ auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int leve
         const uint8_t* src;
         uint8_t* filtered;
         size_t stride;
-        int channels;
-    } ctx{image.data(), filtered.get(), stride, channels};
+        int bpp;
+    } ctx{src_bytes, filtered.get(), stride, bpp};
 
     constexpr size_t parallel_threshold = 16u << 20;  // filter cost ~bandwidth-bound
     if (filtered_bytes >= parallel_threshold && height > 1) {
@@ -783,11 +830,11 @@ auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int leve
             height,
             [](void* raw_ctx, int y_begin, int y_end) noexcept {
                 const auto* c = static_cast<const FilterCtx*>(raw_ctx);
-                avg_filter_rows(c->src, nullptr, c->filtered, c->stride, c->channels, y_begin, y_end);
+                avg_filter_rows(c->src, nullptr, c->filtered, c->stride, c->bpp, y_begin, y_end);
             },
             &ctx);
     } else {
-        avg_filter_rows(ctx.src, nullptr, ctx.filtered, ctx.stride, ctx.channels, 0, height);
+        avg_filter_rows(ctx.src, nullptr, ctx.filtered, ctx.stride, ctx.bpp, 0, height);
     }
 
     struct libdeflate_compressor* compressor = libdeflate_alloc_compressor(level);
@@ -825,7 +872,7 @@ auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int leve
     std::array<uint8_t, 13> ihdr{};
     put_be_u32(ihdr, 0, static_cast<uint32_t>(width));
     put_be_u32(ihdr, 4, static_cast<uint32_t>(height));
-    ihdr[8] = 8;  // bit depth
+    ihdr[8] = static_cast<uint8_t>(target_bit_depth);  // bit depth (8 or 16)
     ihdr[9] = kPngColorTypeByChannels[channels];
     ihdr[10] = 0;  // compression: deflate
     ihdr[11] = 0;  // filter: adaptive (per-row bytes carry the actual type)
@@ -910,6 +957,8 @@ struct StripedPngWriter::Impl {
     int width = 0;
     int height = 0;
     int channels = 0;
+    int bit_depth = 8;
+    int bpp = 0;
     int level = 1;
     size_t stride = 0;
     int stripe_rows = 16;
@@ -1016,7 +1065,7 @@ struct StripedPngWriter::Impl {
                 task->prev.empty() ? nullptr : task->prev.data(),
                 zslot.filtered_scratch.data(),
                 impl->stride,
-                impl->channels,
+                impl->bpp,
                 0,
                 rows);
             adler = libdeflate_adler32(1u, zslot.filtered_scratch.data(), filtered_len);
@@ -1238,7 +1287,8 @@ struct StripedPngWriter::Impl {
 auto StripedPngWriter::open(const std::filesystem::path& final_path,
                             int width, int height, int channels,
                             int level, const std::string& xmp,
-                            const ImageMetadata& metadata)
+                            const ImageMetadata& metadata,
+                            int bit_depth)
     -> expected<std::unique_ptr<StripedPngWriter>, ImageError> {
     if (width <= 0 || height <= 0) {
         return std::unexpected(ImageError{3, "Invalid PNG dimensions"});
@@ -1246,6 +1296,10 @@ auto StripedPngWriter::open(const std::filesystem::path& final_path,
     if (channels < 1 || channels > 4) {
         return std::unexpected(ImageError{3, "Unsupported channel count for PNG: " +
                                           std::to_string(channels)});
+    }
+    if (bit_depth != 8 && bit_depth != 16) {
+        return std::unexpected(ImageError{3, "Unsupported bit depth for PNG: " +
+                                          std::to_string(bit_depth)});
     }
 
     std::unique_ptr<StripedPngWriter> writer(new StripedPngWriter());
@@ -1256,8 +1310,10 @@ auto StripedPngWriter::open(const std::filesystem::path& final_path,
     impl.width = width;
     impl.height = height;
     impl.channels = channels;
+    impl.bit_depth = bit_depth;
+    impl.bpp = channels * (bit_depth / 8);
     impl.level = level < 1 ? 1 : std::clamp(level, 1, 9);
-    impl.stride = static_cast<size_t>(width) * static_cast<size_t>(channels);
+    impl.stride = static_cast<size_t>(width) * static_cast<size_t>(impl.bpp);
     impl.stripe_rows = std::clamp(
         static_cast<int>((1024u * 1024u) / (impl.stride + 1u)), 16, 256);
 
@@ -1274,7 +1330,7 @@ auto StripedPngWriter::open(const std::filesystem::path& final_path,
         std::array<uint8_t, 13> ihdr{};
         put_be_u32(ihdr, 0, static_cast<uint32_t>(width));
         put_be_u32(ihdr, 4, static_cast<uint32_t>(height));
-        ihdr[8] = 8;
+        ihdr[8] = static_cast<uint8_t>(bit_depth);
         ihdr[9] = kPngColorTypeByChannels[channels];
         ihdr[10] = 0;
         ihdr[11] = 0;
@@ -1426,6 +1482,74 @@ void StripedPngWriter::write_rows(int y0, int rows, const uint8_t* data) noexcep
     }
 }
 
+void StripedPngWriter::write_rows_u16(int y0, int rows, const uint16_t* data) noexcept {
+    if (!impl_ || rows <= 0) {
+        return;
+    }
+    Impl& impl = *impl_;
+    {
+        std::lock_guard<std::mutex> lk(impl.mtx);
+        if (impl.poisoned || impl.finished || impl.abort) {
+            return;
+        }
+        if (impl.bit_depth != 16) {
+            impl.fail_locked(3, "streaming encoder fed 16-bit rows to an 8-bit writer");
+            impl.cv_write.notify_all();
+            return;
+        }
+        if (data == nullptr) {
+            impl.fail_locked(3, "streaming encoder fed a null band");
+            impl.cv_write.notify_all();
+            return;
+        }
+        if (y0 != impl.next_y) {
+            impl.fail_locked(3, std::string("streaming encoder fed out of order: expected y0=") +
+                                    std::to_string(impl.next_y) + ", got " + std::to_string(y0));
+            impl.cv_write.notify_all();
+            return;
+        }
+        if (y0 + rows > impl.height) {
+            impl.fail_locked(3, "streaming encoder fed rows beyond the image height");
+            impl.cv_write.notify_all();
+            return;
+        }
+        impl.next_y = y0 + rows;
+    }
+
+    const size_t row_samples =
+        static_cast<size_t>(impl.width) * static_cast<size_t>(impl.channels);
+    int offset_rows = 0;
+    while (offset_rows < rows) {
+        {
+            std::lock_guard<std::mutex> lk(impl.mtx);
+            if (impl.poisoned || impl.abort) {
+                return;
+            }
+        }
+        const int take = std::min(rows - offset_rows, impl.stripe_rows - impl.accum_rows);
+        try {
+            const size_t needed = static_cast<size_t>(impl.stripe_rows) * impl.stride;
+            if (impl.accum_raw.size() < needed) {
+                impl.accum_raw.resize(needed);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(impl.mtx);
+            impl.fail_locked(5, "Out of memory buffering PNG stripe");
+            impl.cv_write.notify_all();
+            return;
+        }
+        copy_u16_to_be_bytes(
+            data + static_cast<size_t>(offset_rows) * row_samples,
+            impl.accum_raw.data() + static_cast<size_t>(impl.accum_rows) * impl.stride,
+            static_cast<size_t>(take) * row_samples);
+        impl.accum_rows += take;
+        offset_rows += take;
+        if (impl.accum_rows == impl.stripe_rows) {
+            impl.flush_accum_stripe();
+        }
+    }
+}
+
 auto StripedPngWriter::finish() -> expected<void, ImageError> {
     if (!impl_) {
         return std::unexpected(ImageError{4, "streaming encoder not initialized"});
@@ -1493,13 +1617,15 @@ auto save_png_to_memory(const Image& image, int quality, const std::string& xmp,
                         const EncoderOptions& opts,
                         const ImageMetadata& metadata)
     -> expected<std::vector<uint8_t>, ImageError> {
-    // libdeflate-backed writer for the 8-bit 1-4 channel images this
-    // codebase produces (2.6x faster than libpng+zlib, ~8% smaller
-    // files). Failures are compressor-alloc/zero-size-compress cases
-    // (OOM-class); return the error instead of falling back.
+    // libdeflate-backed writer for 8-bit and 16-bit 1-4 channel images
+    // (2.6x faster than libpng+zlib, ~8% smaller files). Failures are
+    // compressor-alloc/zero-size-compress cases (OOM-class); return the
+    // error instead of falling back.
+    const int target_bit_depth = resolve_output_bit_depth(image.bit_depth(), opts.bit_depth, "png");
     std::vector<uint8_t> encoded;
     if (!save_png_libdeflate(
-            image, encoded, png_libdeflate_level(quality, opts), xmp, metadata)) {
+            image, encoded, png_libdeflate_level(quality, opts),
+            target_bit_depth, xmp, metadata)) {
         return std::unexpected(ImageError{20, "PNG encode failed (libdeflate)"});
     }
     return encoded;
@@ -1511,20 +1637,57 @@ auto save_png_to_memory(const Image& image, int quality, const std::string& xmp,
 // with bounded O(stripes) RAM.
 auto save_png_streaming(const Image& image, const std::filesystem::path& path, int level,
                         const std::string& xmp,
-                        const ImageMetadata& metadata) -> expected<void, ImageError> {
+                        const ImageMetadata& metadata,
+                        const EncoderOptions& opts) -> expected<void, ImageError> {
+    const int target_bit_depth = resolve_output_bit_depth(image.bit_depth(), opts.bit_depth, "png");
     auto writer = StripedPngWriter::open(
-        path, image.width(), image.height(), image.channels(), level, xmp, metadata);
+        path, image.width(), image.height(), image.channels(), level, xmp, metadata,
+        target_bit_depth);
     if (!writer.has_value()) {
         return std::unexpected(writer.error());
     }
-    const size_t stride =
+    const size_t row_samples =
         static_cast<size_t>(image.width()) * static_cast<size_t>(image.channels());
+    const size_t stride = row_samples * static_cast<size_t>(target_bit_depth / 8);
     const int band_rows = std::clamp(
         static_cast<int>((1024u * 1024u) / (stride + 1u)), 16, 256);
-    for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
-        const int rows = std::min(band_rows, image.height() - y0);
-        (*writer)->write_rows(
-            y0, rows, image.data() + static_cast<size_t>(y0) * stride);
+
+    if (target_bit_depth == 16) {
+        if (image.is_16bit()) {
+            for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
+                const int rows = std::min(band_rows, image.height() - y0);
+                (*writer)->write_rows_u16(
+                    y0, rows, image.data16() + static_cast<size_t>(y0) * row_samples);
+            }
+        } else {
+            std::vector<uint16_t> band_u16(static_cast<size_t>(band_rows) * row_samples);
+            for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
+                const int rows = std::min(band_rows, image.height() - y0);
+                const size_t count = static_cast<size_t>(rows) * row_samples;
+                const uint8_t* src = image.data() + static_cast<size_t>(y0) * row_samples;
+                for (size_t i = 0; i < count; ++i) {
+                    band_u16[i] = Image::upconvert_u8_to_u16(src[i]);
+                }
+                (*writer)->write_rows_u16(y0, rows, band_u16.data());
+            }
+        }
+    } else if (!image.is_16bit()) {
+        for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
+            const int rows = std::min(band_rows, image.height() - y0);
+            (*writer)->write_rows(
+                y0, rows, image.data() + static_cast<size_t>(y0) * row_samples);
+        }
+    } else {
+        std::vector<uint8_t> band_u8(static_cast<size_t>(band_rows) * row_samples);
+        for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
+            const int rows = std::min(band_rows, image.height() - y0);
+            const size_t count = static_cast<size_t>(rows) * row_samples;
+            const uint16_t* src = image.data16() + static_cast<size_t>(y0) * row_samples;
+            for (size_t i = 0; i < count; ++i) {
+                band_u8[i] = Image::downconvert_u16_to_u8(src[i]);
+            }
+            (*writer)->write_rows(y0, rows, band_u8.data());
+        }
     }
     return (*writer)->finish();
 }
@@ -1593,8 +1756,11 @@ auto load_png(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     const png_byte color_type = png_get_color_type(png, info);
     const png_byte bit_depth = png_get_bit_depth(png, info);
 
-    if (bit_depth == 16) {
-        png_set_strip_16(png);
+    const bool is_16bit = (bit_depth == 16);
+    if (is_16bit) {
+        if constexpr (std::endian::native == std::endian::little) {
+            png_set_swap(png);
+        }
     } else if (bit_depth < 8) {
         png_set_packing(png);
     }
@@ -1607,25 +1773,36 @@ auto load_png(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
         png_set_tRNS_to_alpha(png);
     }
 
-    if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) {
+    if (!is_16bit &&
+        (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)) {
         png_set_gray_to_rgb(png);
     }
 
     png_read_update_info(png, info);
 
     const int channels = png_get_channels(png, info);
-    if (width <= 0 || height <= 0) {
+    const int out_bit_depth = png_get_bit_depth(png, info) == 16 ? 16 : 8;
+    if (width <= 0 || height <= 0 ||
+        width > kMaxImageDimension || height > kMaxImageDimension) {
         return std::unexpected(ImageError{5, "Invalid PNG dimensions"});
     }
     if (channels <= 0 || channels > 4) {
         return std::unexpected(ImageError{5, "Invalid channel count from PNG"});
     }
 
+    const uint64_t bytes_per_sample = out_bit_depth == 16 ? 2u : 1u;
+    const uint64_t total_bytes =
+        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) *
+        static_cast<uint64_t>(channels) * bytes_per_sample;
+    if (total_bytes == 0 || total_bytes > kMaxDecodedImageBytes) {
+        return std::unexpected(ImageError{12, "PNG decoded image exceeds memory safety limit"});
+    }
+
     // Assigning into the state constructs and destroys the temporary before
     // any longjmp can happen; the members themselves were constructed above
     // the setjmp, so a later longjmp cannot skip their release.
     try {
-        state->image = Image(width, height, channels);
+        state->image = Image(width, height, channels, out_bit_depth);
         state->rows.resize(static_cast<size_t>(height));
     } catch (const std::bad_alloc&) {
         return std::unexpected(ImageError{5, "Out of memory decoding PNG"});
@@ -1634,9 +1811,19 @@ auto load_png(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
         return std::unexpected(ImageError{5, "Out of memory decoding PNG"});
     }
 
-    const size_t stride = static_cast<size_t>(width) * static_cast<size_t>(channels);
-    std::ranges::transform(std::views::iota(0, height), state->rows.begin(),
-        [&](int y) { return state->image.data() + static_cast<size_t>(y) * stride; });
+    const size_t row_samples = static_cast<size_t>(width) * static_cast<size_t>(channels);
+    if (out_bit_depth == 16) {
+        std::ranges::transform(std::views::iota(0, height), state->rows.begin(),
+            [&](int y) {
+                return reinterpret_cast<png_bytep>(
+                    state->image.data16() + static_cast<size_t>(y) * row_samples);
+            });
+    } else {
+        std::ranges::transform(std::views::iota(0, height), state->rows.begin(),
+            [&](int y) {
+                return state->image.data() + static_cast<size_t>(y) * row_samples;
+            });
+    }
 
     png_read_image(png, state->rows.data());
     png_read_end(png, nullptr);

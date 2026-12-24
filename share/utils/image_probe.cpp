@@ -436,9 +436,44 @@ auto convert_image_channels(const Image& source, int target_channels)
         return std::unexpected(ImageError{30, "unsupported channel count"});
     }
 
-    Image converted(source.width(), source.height(), target_channels);
+    Image converted(source.width(), source.height(), target_channels, source.bit_depth());
     const size_t pixel_count =
         static_cast<size_t>(source.width()) * static_cast<size_t>(source.height());
+
+    if (source.is_16bit()) {
+        const uint16_t* src = source.data16();
+        uint16_t* dst = converted.data16();
+        for (size_t i = 0; i < pixel_count; ++i) {
+            const uint16_t* src_px = src + i * static_cast<size_t>(src_channels);
+            uint16_t r = 0;
+            uint16_t g = 0;
+            uint16_t b = 0;
+            uint16_t a = 65535;
+            switch (src_channels) {
+                case 1: r = g = b = src_px[0]; break;
+                case 2: r = g = b = src_px[0]; a = src_px[1]; break;
+                case 3: r = src_px[0]; g = src_px[1]; b = src_px[2]; break;
+                case 4: r = src_px[0]; g = src_px[1]; b = src_px[2]; a = src_px[3]; break;
+                default: return std::unexpected(ImageError{31, "bad channel count"});
+            }
+            const uint16_t gray = static_cast<uint16_t>(
+                (77u * static_cast<uint32_t>(r) +
+                 150u * static_cast<uint32_t>(g) +
+                 29u * static_cast<uint32_t>(b) +
+                 128u) >> 8
+            );
+            uint16_t* dst_px = dst + i * static_cast<size_t>(target_channels);
+            switch (target_channels) {
+                case 1: dst_px[0] = gray; break;
+                case 2: dst_px[0] = gray; dst_px[1] = a; break;
+                case 3: dst_px[0] = r; dst_px[1] = g; dst_px[2] = b; break;
+                case 4: dst_px[0] = r; dst_px[1] = g; dst_px[2] = b; dst_px[3] = a; break;
+            }
+        }
+        converted.set_metadata(source.metadata());
+        return converted;
+    }
+
     const uint8_t* src = source.data();
     uint8_t* dst = converted.data();
 

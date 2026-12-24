@@ -397,15 +397,20 @@ void test_tiff_roundtrip_and_compressions(const fs::path& tmp) {
         CHECK(std::memcmp(src_rgb.data(), dec->data(), src_rgb.size()) == 0);
     }
 
-    // 16-bit RGB and 16-bit grayscale TIFF down-convert cleanly to 8-bit
+    // 16-bit RGB and 16-bit grayscale TIFF preserve full 16-bit precision
     for (int ch : {1, 3}) {
-        const Image src16 = make_pattern_image(12, 8, ch);
+        const Image src8 = make_pattern_image(12, 8, ch);
         const fs::path p = tmp / ("u16_ch" + std::to_string(ch) + ".tif");
-        auto bytes = encode_tiff_with_options(p, src16, COMPRESSION_LZW, 16);
+        auto bytes = encode_tiff_with_options(p, src8, COMPRESSION_LZW, 16);
         auto dec = Image::load_from_memory("tif", bytes);
         CHECK(dec.has_value());
         CHECK(dec->width() == 12 && dec->height() == 8 && dec->channels() == ch);
-        CHECK(std::memcmp(src16.data(), dec->data(), src16.size()) == 0);
+        CHECK(dec->bit_depth() == 16 && dec->is_16bit());
+        for (size_t i = 0; i < src8.sample_count(); ++i) {
+            CHECK(dec->data16()[i] == Image::upconvert_u8_to_u16(src8.data()[i]));
+        }
+        const Image down = dec->to_8bit();
+        CHECK(std::memcmp(src8.data(), down.data(), src8.size()) == 0);
     }
 
     // Orientation 6 (90 CW) autorotates 6x4 -> 4x6

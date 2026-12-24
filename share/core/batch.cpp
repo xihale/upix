@@ -302,13 +302,25 @@ auto BatchRunner::infer_prepared_task(
         }
     }
 
+    const std::filesystem::path out_path_obj(prepared.out_path);
+    const std::filesystem::path resolved_final_path = overwrite_original
+        ? fs::path(prepared.in_path)
+        : resolve_output_path(out_path_obj, config);
+    const std::string resolved_out_format =
+        infer_format_from_extension(resolved_final_path.string());
+    const bool use_u16_pipeline =
+        prepared.input_image.is_16bit() ||
+        (config.encoder.bit_depth == BitDepth::Bit16 &&
+         format_supports_16bit(resolved_out_format));
+
     const int64_t neural_scale = config.double_upscale
         ? static_cast<int64_t>(scale_factor) * scale_factor
         : static_cast<int64_t>(scale_factor);
     const int64_t out_w64 = static_cast<int64_t>(prepared.width) * neural_scale;
     const int64_t out_h64 = static_cast<int64_t>(prepared.height) * neural_scale;
-    const uint64_t bytes_per_pixel = static_cast<uint64_t>(
-        std::max(1, prepared.channels));
+    const uint64_t bytes_per_pixel =
+        static_cast<uint64_t>(std::max(1, prepared.channels)) *
+        static_cast<uint64_t>(use_u16_pipeline ? 2 : 1);
     const bool size_overflow =
         out_w64 > 0 && out_h64 > 0 &&
         static_cast<uint64_t>(out_w64) >
@@ -328,22 +340,20 @@ auto BatchRunner::infer_prepared_task(
         1, static_cast<int>(std::lround(resolved_size.effective_scale)));
 
     // Line-encodable formats (PNG/JPEG) stream when output stays at native
-    // model scale: the final output path is resolved and the backup taken
-    // BEFORE inference, the StreamingImageEncoder opens on it, and finalized
-    // bands go straight from the tile pipeline into the encoder — no
-    // whole-frame output buffer is allocated. When post-upscale resizing is
-    // active, inference writes to a whole-frame buffer so the resampler can
-    // produce the exact target dimensions before encoding.
+    // model scale and 8-bit fast path is active: the final output path is
+    // resolved and the backup taken BEFORE inference, the StreamingImageEncoder
+    // opens on it, and finalized bands go straight from the tile pipeline into
+    // the encoder — no whole-frame output buffer is allocated. When
+    // post-upscale resizing or 16-bit processing is active, inference writes
+    // to a whole-frame buffer before encoding.
     std::unique_ptr<StreamingImageEncoder> stream_encoder;
     std::filesystem::path stream_final_path;
-    if (!resolved_size.needs_resize) {
-        const std::filesystem::path out_path_obj(prepared.out_path);
-        const std::filesystem::path final_out_path = overwrite_original
-            ? fs::path(prepared.in_path)
-            : resolve_output_path(out_path_obj, config);
-        const std::string out_format =
-            infer_format_from_extension(final_out_path.string());
-        if (out_format == "png" || out_format == "jpg" || out_format == "jpeg") {
+    const bool suppress_stream_for_warning =
+        config.encoder.bit_depth == BitDepth::Bit16 &&
+        !format_supports_16bit(resolved_out_format);
+    if (!resolved_size.needs_resize && !use_u16_pipeline && !suppress_stream_for_warning) {
+        if (resolved_out_format == "png" || resolved_out_format == "jpg" ||
+            resolved_out_format == "jpeg") {
             // Backup BEFORE the encoder opens: with overwrite_original the
             // final path IS the input path and the encoder writes it directly,
             // so the original must already be safe when the first band lands.
@@ -356,12 +366,12 @@ auto BatchRunner::infer_prepared_task(
                     return std::nullopt;
                 }
             }
-            if (!final_out_path.parent_path().empty()) {
+            if (!resolved_final_path.parent_path().empty()) {
                 std::error_code mk_ec;
-                std::filesystem::create_directories(final_out_path.parent_path(), mk_ec);
+                std::filesystem::create_directories(resolved_final_path.parent_path(), mk_ec);
                 if (mk_ec) {
                     LOG_ERROR("Task", "Cannot create output directory {}: {}",
-                              final_out_path.parent_path().string(), mk_ec.message());
+                              resolved_final_path.parent_path().string(), mk_ec.message());
                     if (callbacks.on_error) callbacks.on_error(prepared.in_path, mk_ec.message());
                     return std::nullopt;
                 }
@@ -372,49 +382,64 @@ auto BatchRunner::infer_prepared_task(
                 model_name_used, effective_marker_scale,
                 static_cast<int64_t>(std::time(nullptr)));
             stream_encoder = StreamingImageEncoder::open(
-                final_out_path, out_format, native_width, native_height,
+                resolved_final_path, resolved_out_format, native_width, native_height,
                 prepared.channels, config.output_quality, sr_xmp, config.encoder,
                 prepared.input_image.metadata());
             if (stream_encoder) {
-                stream_final_path = final_out_path;
+                stream_final_path = resolved_final_path;
             }
         }
     }
 
     Image output_image;
     if (!stream_encoder) {
-        output_image = Image(native_width, native_height, prepared.channels);
+        output_image = Image(
+            native_width, native_height, prepared.channels,
+            use_u16_pipeline ? 16 : 8);
     }
 
+    auto progress_cb = [&](const ProcessingProgress& prog) {
+        if (!callbacks.on_progress) return;
+        long long eta = 0;
+        if (prog.completed_tiles > 0 && prog.total_tiles > prog.completed_tiles) {
+            const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now() - batch_start_time).count();
+            eta = secs * (static_cast<long long>(prog.total_tiles) -
+                          static_cast<long long>(prog.completed_tiles)) /
+                  static_cast<long long>(prog.completed_tiles);
+        }
+        callbacks.on_progress(prog, static_cast<int>(eta));
+    };
+
     TileProcessor processor;
-    upix::RowBandSink row_band_sink;
-    if (stream_encoder) {
-        row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
-            enc->write_rows(y0, rows, data);  // noexcept: poisons on failure
-        };
+    expected<void, TileProcessorError> result;
+    if (use_u16_pipeline) {
+        result = processor.process_image_u16_multipass(
+            prepared.input_image, output_image,
+            eng, tile_config,
+            config.double_upscale,
+            progress_cb,
+            cancel
+        );
+    } else {
+        upix::RowBandSink row_band_sink;
+        if (stream_encoder) {
+            row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
+                enc->write_rows(y0, rows, data);  // noexcept: poisons on failure
+            };
+        }
+        result = processor.process_image_u8_multipass(
+            prepared.input_image.data(),
+            stream_encoder ? nullptr : output_image.data(),
+            prepared.width, prepared.height, prepared.channels,
+            eng, tile_config,
+            config.double_upscale,
+            progress_cb,
+            cancel,
+            /*enable_alpha_bicubic=*/true,
+            std::move(row_band_sink)
+        );
     }
-    auto result = processor.process_image_u8_multipass(
-        prepared.input_image.data(),
-        stream_encoder ? nullptr : output_image.data(),
-        prepared.width, prepared.height, prepared.channels,
-        eng, tile_config,
-        config.double_upscale,
-        [&](const ProcessingProgress& prog) {
-            if (!callbacks.on_progress) return;
-            long long eta = 0;
-            if (prog.completed_tiles > 0 && prog.total_tiles > prog.completed_tiles) {
-                const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::steady_clock::now() - batch_start_time).count();
-                eta = secs * (static_cast<long long>(prog.total_tiles) -
-                              static_cast<long long>(prog.completed_tiles)) /
-                      static_cast<long long>(prog.completed_tiles);
-            }
-            callbacks.on_progress(prog, static_cast<int>(eta));
-        },
-        cancel,
-        /*enable_alpha_bicubic=*/true,
-        std::move(row_band_sink)
-    );
 
     if (!result.has_value()) {
         const bool retryable = is_retryable_gpu_failure(result.error());

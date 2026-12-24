@@ -278,23 +278,21 @@ void run_float_case(const CaseConfig& cfg, bool expect_cancel_midway = false) {
     std::vector<float> expected_output(output.size(), 0.0f);
     mixer.normalize_rows_float(expected_output.data(), cfg.channels, 0, out_height);
     if (alpha_split) {
-        std::vector<uint8_t> alpha_in(
+        std::vector<float> alpha_in(
             static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height));
         for (size_t i = 0; i < alpha_in.size(); ++i) {
-            alpha_in[i] = static_cast<uint8_t>(std::lround(std::clamp(
-                input[i * static_cast<size_t>(cfg.channels) + 3], 0.0f, 1.0f) * 255.0f));
+            alpha_in[i] = input[i * static_cast<size_t>(cfg.channels) + 3];
         }
-        std::vector<uint8_t> alpha_out(
+        std::vector<float> alpha_out(
             static_cast<size_t>(out_width) * static_cast<size_t>(out_height));
-        TileProcessor::bicubic_scale_u8(alpha_in.data(),
-                                        static_cast<uint32_t>(cfg.width),
-                                        static_cast<uint32_t>(cfg.height),
-                                        alpha_out.data(),
-                                        static_cast<uint32_t>(out_width),
-                                        static_cast<uint32_t>(out_height));
+        TileProcessor::bicubic_scale_f32(alpha_in.data(),
+                                         static_cast<uint32_t>(cfg.width),
+                                         static_cast<uint32_t>(cfg.height),
+                                         alpha_out.data(),
+                                         static_cast<uint32_t>(out_width),
+                                         static_cast<uint32_t>(out_height));
         for (size_t p = 0; p < alpha_out.size(); ++p) {
-            expected_output[p * static_cast<size_t>(cfg.channels) + 3] =
-                static_cast<float>(alpha_out[p]) / 255.0f;
+            expected_output[p * static_cast<size_t>(cfg.channels) + 3] = alpha_out[p];
         }
     }
 
@@ -535,23 +533,21 @@ std::vector<float> build_expected_float(const std::vector<float>& input, const C
         0.0f);
     mixer.normalize_rows_float(expected_output.data(), cfg.channels, 0, out_height);
     if (alpha_split) {
-        std::vector<uint8_t> alpha_in(
+        std::vector<float> alpha_in(
             static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height));
         for (size_t i = 0; i < alpha_in.size(); ++i) {
-            alpha_in[i] = static_cast<uint8_t>(std::lround(std::clamp(
-                input[i * static_cast<size_t>(cfg.channels) + 3], 0.0f, 1.0f) * 255.0f));
+            alpha_in[i] = input[i * static_cast<size_t>(cfg.channels) + 3];
         }
-        std::vector<uint8_t> alpha_out(
+        std::vector<float> alpha_out(
             static_cast<size_t>(out_width) * static_cast<size_t>(out_height));
-        TileProcessor::bicubic_scale_u8(alpha_in.data(),
-                                        static_cast<uint32_t>(cfg.width),
-                                        static_cast<uint32_t>(cfg.height),
-                                        alpha_out.data(),
-                                        static_cast<uint32_t>(out_width),
-                                        static_cast<uint32_t>(out_height));
+        TileProcessor::bicubic_scale_f32(alpha_in.data(),
+                                         static_cast<uint32_t>(cfg.width),
+                                         static_cast<uint32_t>(cfg.height),
+                                         alpha_out.data(),
+                                         static_cast<uint32_t>(out_width),
+                                         static_cast<uint32_t>(out_height));
         for (size_t p = 0; p < alpha_out.size(); ++p) {
-            expected_output[p * static_cast<size_t>(cfg.channels) + 3] =
-                static_cast<float>(alpha_out[p]) / 255.0f;
+            expected_output[p * static_cast<size_t>(cfg.channels) + 3] = alpha_out[p];
         }
     }
     return expected_output;

@@ -63,7 +63,8 @@ auto save_png_to_memory(const Image& image, int quality, const std::string& xmp,
 
 auto save_png_streaming(const Image& image, const std::filesystem::path& path,
                         int level, const std::string& xmp,
-                        const ImageMetadata& metadata = {})
+                        const ImageMetadata& metadata = {},
+                        const EncoderOptions& opts = {})
     -> expected<void, ImageError>;
 
 // Multi-threaded striped streaming PNG writer shared by StreamingImageEncoder
@@ -74,7 +75,8 @@ public:
     static auto open(const std::filesystem::path& final_path,
                      int width, int height, int channels,
                      int level, const std::string& xmp,
-                     const ImageMetadata& metadata = {})
+                     const ImageMetadata& metadata = {},
+                     int bit_depth = 8)
         -> expected<std::unique_ptr<StripedPngWriter>, ImageError>;
 
     ~StripedPngWriter();
@@ -83,6 +85,7 @@ public:
     StripedPngWriter& operator=(const StripedPngWriter&) = delete;
 
     void write_rows(int y0, int rows, const uint8_t* data) noexcept;
+    void write_rows_u16(int y0, int rows, const uint16_t* data) noexcept;
     auto finish() -> expected<void, ImageError>;
 
 private:
@@ -170,7 +173,8 @@ auto load_bmp(std::span<const uint8_t> buffer)
     -> expected<Image, ImageError>;
 
 auto save_tiff_to_memory(const Image& image, const std::string& xmp,
-                         const ImageMetadata& metadata = {})
+                         const ImageMetadata& metadata = {},
+                         const EncoderOptions& opts = {})
     -> expected<std::vector<uint8_t>, ImageError>;
 
 auto load_tiff(std::span<const uint8_t> buffer)

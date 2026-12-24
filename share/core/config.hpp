@@ -83,6 +83,7 @@ struct ProcessingConfig {
     // 输出设置
     int output_quality = kDefaultOutputQuality;
     std::string output_format;
+    BitDepth bit_depth = BitDepth::Auto;
     EncoderOptions encoder;
     std::string filename_template;
     OverwritePolicy overwrite_policy = OverwritePolicy::Overwrite;
@@ -224,6 +225,16 @@ struct JsonEnumTraits<OverwritePolicy> {
     }
     static auto parse(std::string_view sv) -> std::optional<OverwritePolicy> {
         return parse_overwrite_policy(sv);
+    }
+};
+
+template <>
+struct JsonEnumTraits<BitDepth> {
+    static auto to_string(BitDepth v) -> std::string_view {
+        return bit_depth_to_string(v);
+    }
+    static auto parse(std::string_view sv) -> std::optional<BitDepth> {
+        return parse_bit_depth(sv);
     }
 };
 } // namespace detail

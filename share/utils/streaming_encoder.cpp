@@ -313,9 +313,10 @@ auto StreamingImageEncoder::open(const std::filesystem::path& path,
                                  int quality,
                                  const std::string& xmp,
                                  const EncoderOptions& opts,
-                                 const ImageMetadata& metadata)
+                                 const ImageMetadata& metadata,
+                                 int bit_depth)
     -> std::unique_ptr<StreamingImageEncoder> {
-    if (width <= 0 || height <= 0) {
+    if (width <= 0 || height <= 0 || (bit_depth != 8 && bit_depth != 16)) {
         return nullptr;
     }
     // Same normalization as Image::save: strip dots/space, lowercase.
@@ -334,8 +335,8 @@ auto StreamingImageEncoder::open(const std::filesystem::path& path,
         fmt = Impl::Format::Png;
     } else if (normalized == "jpg" || normalized == "jpeg") {
         fmt = Impl::Format::Jpeg;
-        if (channels != 1 && channels != 3 && channels != 4) {
-            return nullptr;  // 2-channel GA falls back to save_jpeg_to_memory
+        if (bit_depth != 8 || (channels != 1 && channels != 3 && channels != 4)) {
+            return nullptr;  // 16-bit or 2-channel GA falls back to whole-frame path
         }
     } else {
         return nullptr;  // WebP/AVIF/unknown: whole-frame path stays in charge
@@ -352,7 +353,7 @@ auto StreamingImageEncoder::open(const std::filesystem::path& path,
     if (fmt == Impl::Format::Png) {
         const int level = detail::png_libdeflate_level(quality, opts);
         auto writer = detail::StripedPngWriter::open(
-            path, width, height, channels, level, xmp, metadata);
+            path, width, height, channels, level, xmp, metadata, bit_depth);
         if (!writer.has_value()) {
             return nullptr;
         }
@@ -462,6 +463,20 @@ void StreamingImageEncoder::write_rows(int y0, int rows, const uint8_t* data) no
         }
         impl.cv_data.notify_all();
     }
+}
+
+void StreamingImageEncoder::write_rows_u16(int y0, int rows, const uint16_t* data) noexcept {
+    if (!impl_ || rows <= 0) {
+        return;
+    }
+    Impl& impl = *impl_;
+    if (impl.format == Impl::Format::Png && impl.png_writer) {
+        impl.png_writer->write_rows_u16(y0, rows, data);
+        return;
+    }
+    std::lock_guard<std::mutex> lk(impl.mutex);
+    impl.fail_locked(3, "16-bit streaming output is only supported for PNG");
+    impl.cv_data.notify_all();
 }
 
 auto StreamingImageEncoder::finish() -> expected<void, ImageError> {

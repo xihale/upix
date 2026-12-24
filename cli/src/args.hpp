@@ -38,6 +38,8 @@ struct Process {
     // capture_default_str and help text spells the default out.
     int output_quality = -1;
     std::string output_format;      // empty = auto from extension
+    std::string bit_depth;          // auto / 8 / 16
+    bool bit_depth_explicit = false;
     double output_scale = 0.0;      // 0 = native model scale
     bool output_scale_explicit = false;
     int output_width = 0;           // 0 = auto

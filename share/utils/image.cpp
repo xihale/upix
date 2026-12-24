@@ -1,6 +1,7 @@
 #include "image.hpp"
 #include "image_internal.hpp"
 #include "image_avif.hpp"
+#include "logger.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -121,37 +122,86 @@ auto write_file(const std::filesystem::path& path, std::span<const uint8_t> data
 
 } // namespace detail
 
-Image::Image(int width, int height, int channels)
-    : width_(width), height_(height), channels_(channels) {
-    // +16 slack: the Vulkan upload path (ncnn record_clone on a 1-D u8 Mat)
-    // copies rounded-up-to-16 bytes, which reads past a exactly-sized buffer.
-    // size() stays w*h*c; the tail is never part of the image.
-    data_.resize(static_cast<size_t>(width) * static_cast<size_t>(height) *
-                     static_cast<size_t>(channels) +
-                 16);
+Image::Image(int width, int height, int channels, int bit_depth)
+    : width_(width), height_(height), channels_(channels),
+      bit_depth_(bit_depth == 16 ? 16 : 8) {
+    const size_t samples = static_cast<size_t>(width) * static_cast<size_t>(height) *
+                           static_cast<size_t>(channels);
+    if (bit_depth_ == 16) {
+        data16_.resize(samples);
+    } else {
+        // +16 slack: the Vulkan upload path (ncnn record_clone on a 1-D u8 Mat)
+        // copies rounded-up-to-16 bytes, which reads past a exactly-sized buffer.
+        // size() stays w*h*c; the tail is never part of the image.
+        data_.resize(samples + 16);
+    }
 }
 
 Image::Image(Image&& other) noexcept
     : data_(std::move(other.data_))
+    , data16_(std::move(other.data16_))
     , width_(other.width_)
     , height_(other.height_)
     , channels_(other.channels_)
+    , bit_depth_(other.bit_depth_)
     , metadata_(std::move(other.metadata_)) {
     other.width_ = 0;
     other.height_ = 0;
+    other.bit_depth_ = 8;
 }
 
 Image& Image::operator=(Image&& other) noexcept {
     if (this != &other) {
         data_ = std::move(other.data_);
+        data16_ = std::move(other.data16_);
         width_ = other.width_;
         height_ = other.height_;
         channels_ = other.channels_;
+        bit_depth_ = other.bit_depth_;
         metadata_ = std::move(other.metadata_);
         other.width_ = 0;
         other.height_ = 0;
+        other.bit_depth_ = 8;
     }
     return *this;
+}
+
+auto Image::to_8bit() const -> Image {
+    if (!valid()) {
+        return {};
+    }
+    Image out(width_, height_, channels_, 8);
+    const size_t n = sample_count();
+    if (bit_depth_ == 16) {
+        const uint16_t* src = data16_.data();
+        uint8_t* dst = out.data();
+        for (size_t i = 0; i < n; ++i) {
+            dst[i] = downconvert_u16_to_u8(src[i]);
+        }
+    } else {
+        std::copy_n(data_.data(), n, out.data());
+    }
+    out.set_metadata(metadata_);
+    return out;
+}
+
+auto Image::to_16bit() const -> Image {
+    if (!valid()) {
+        return {};
+    }
+    Image out(width_, height_, channels_, 16);
+    const size_t n = sample_count();
+    if (bit_depth_ == 16) {
+        std::copy_n(data16_.data(), n, out.data16());
+    } else {
+        const uint8_t* src = data_.data();
+        uint16_t* dst = out.data16();
+        for (size_t i = 0; i < n; ++i) {
+            dst[i] = upconvert_u8_to_u16(src[i]);
+        }
+    }
+    out.set_metadata(metadata_);
+    return out;
 }
 
 auto Image::load(const std::filesystem::path& path)
@@ -244,7 +294,7 @@ auto downscale_image(Image& image, int max_dim) -> bool {
     if (channels < 1 || channels > 4) {
         return false;  // the accumulator below is sized for the Image contract
     }
-    Image out(dst_w, dst_h, channels);
+    Image out(dst_w, dst_h, channels, image.bit_depth());
     if (!out.valid()) {
         return false;
     }
@@ -252,35 +302,70 @@ auto downscale_image(Image& image, int max_dim) -> bool {
     // covers, so nothing is skipped (no aliasing) and a solid region keeps its
     // exact value. Source ranges are computed in 64-bit to keep large frames
     // from overflowing, and every range spans at least one pixel.
-    for (int y = 0; y < dst_h; ++y) {
-        const int sy0 = static_cast<int>(static_cast<int64_t>(y) * src_h / dst_h);
-        const int sy1 = std::max(
-            sy0 + 1, static_cast<int>(static_cast<int64_t>(y + 1) * src_h / dst_h));
-        for (int x = 0; x < dst_w; ++x) {
-            const int sx0 = static_cast<int>(static_cast<int64_t>(x) * src_w / dst_w);
-            const int sx1 = std::max(
-                sx0 + 1, static_cast<int>(static_cast<int64_t>(x + 1) * src_w / dst_w));
-            uint32_t acc[4] = {0, 0, 0, 0};
-            for (int sy = sy0; sy < sy1; ++sy) {
-                const uint8_t* row =
-                    image.data() + static_cast<size_t>(sy) * static_cast<size_t>(src_w) *
-                                       static_cast<size_t>(channels);
-                for (int sx = sx0; sx < sx1; ++sx) {
-                    const uint8_t* px =
-                        row + static_cast<size_t>(sx) * static_cast<size_t>(channels);
-                    for (int k = 0; k < channels; ++k) {
-                        acc[k] += px[k];
+    if (image.is_16bit()) {
+        for (int y = 0; y < dst_h; ++y) {
+            const int sy0 = static_cast<int>(static_cast<int64_t>(y) * src_h / dst_h);
+            const int sy1 = std::max(
+                sy0 + 1, static_cast<int>(static_cast<int64_t>(y + 1) * src_h / dst_h));
+            for (int x = 0; x < dst_w; ++x) {
+                const int sx0 = static_cast<int>(static_cast<int64_t>(x) * src_w / dst_w);
+                const int sx1 = std::max(
+                    sx0 + 1, static_cast<int>(static_cast<int64_t>(x + 1) * src_w / dst_w));
+                uint64_t acc[4] = {0, 0, 0, 0};
+                for (int sy = sy0; sy < sy1; ++sy) {
+                    const uint16_t* row =
+                        image.data16() + static_cast<size_t>(sy) * static_cast<size_t>(src_w) *
+                                             static_cast<size_t>(channels);
+                    for (int sx = sx0; sx < sx1; ++sx) {
+                        const uint16_t* px =
+                            row + static_cast<size_t>(sx) * static_cast<size_t>(channels);
+                        for (int k = 0; k < channels; ++k) {
+                            acc[k] += px[k];
+                        }
                     }
                 }
+                const uint64_t count = static_cast<uint64_t>(sx1 - sx0) *
+                                       static_cast<uint64_t>(sy1 - sy0);
+                uint16_t* dst = out.data16() +
+                                (static_cast<size_t>(y) * static_cast<size_t>(dst_w) +
+                                 static_cast<size_t>(x)) *
+                                    static_cast<size_t>(channels);
+                for (int k = 0; k < channels; ++k) {
+                    dst[k] = static_cast<uint16_t>((acc[k] + count / 2) / count);
+                }
             }
-            const uint32_t count = static_cast<uint32_t>(sx1 - sx0) *
-                                   static_cast<uint32_t>(sy1 - sy0);
-            uint8_t* dst = out.data() +
-                           (static_cast<size_t>(y) * static_cast<size_t>(dst_w) +
-                            static_cast<size_t>(x)) *
-                               static_cast<size_t>(channels);
-            for (int k = 0; k < channels; ++k) {
-                dst[k] = static_cast<uint8_t>((acc[k] + count / 2) / count);
+        }
+    } else {
+        for (int y = 0; y < dst_h; ++y) {
+            const int sy0 = static_cast<int>(static_cast<int64_t>(y) * src_h / dst_h);
+            const int sy1 = std::max(
+                sy0 + 1, static_cast<int>(static_cast<int64_t>(y + 1) * src_h / dst_h));
+            for (int x = 0; x < dst_w; ++x) {
+                const int sx0 = static_cast<int>(static_cast<int64_t>(x) * src_w / dst_w);
+                const int sx1 = std::max(
+                    sx0 + 1, static_cast<int>(static_cast<int64_t>(x + 1) * src_w / dst_w));
+                uint32_t acc[4] = {0, 0, 0, 0};
+                for (int sy = sy0; sy < sy1; ++sy) {
+                    const uint8_t* row =
+                        image.data() + static_cast<size_t>(sy) * static_cast<size_t>(src_w) *
+                                           static_cast<size_t>(channels);
+                    for (int sx = sx0; sx < sx1; ++sx) {
+                        const uint8_t* px =
+                            row + static_cast<size_t>(sx) * static_cast<size_t>(channels);
+                        for (int k = 0; k < channels; ++k) {
+                            acc[k] += px[k];
+                        }
+                    }
+                }
+                const uint32_t count = static_cast<uint32_t>(sx1 - sx0) *
+                                       static_cast<uint32_t>(sy1 - sy0);
+                uint8_t* dst = out.data() +
+                               (static_cast<size_t>(y) * static_cast<size_t>(dst_w) +
+                                static_cast<size_t>(x)) *
+                                   static_cast<size_t>(channels);
+                for (int k = 0; k < channels; ++k) {
+                    dst[k] = static_cast<uint8_t>((acc[k] + count / 2) / count);
+                }
             }
         }
     }
@@ -388,6 +473,12 @@ inline auto clamp_u8(float v) -> uint8_t {
     return static_cast<uint8_t>(v + 0.5f);
 }
 
+inline auto clamp_u16(float v) -> uint16_t {
+    if (v <= 0.0f) return 0;
+    if (v >= 65535.0f) return 65535;
+    return static_cast<uint16_t>(v + 0.5f);
+}
+
 }  // namespace
 
 auto parse_resize_filter(std::string_view name) -> ResizeFilter {
@@ -414,8 +505,12 @@ auto resize_image(const Image& source, int dst_width, int dst_height,
     }
 
     if (dst_width == src_w && dst_height == src_h) {
-        Image copy(dst_width, dst_height, channels);
-        std::copy_n(source.data(), source.size(), copy.data());
+        Image copy(dst_width, dst_height, channels, source.bit_depth());
+        if (source.is_16bit()) {
+            std::copy_n(source.data16(), source.sample_count(), copy.data16());
+        } else {
+            std::copy_n(source.data(), source.sample_count(), copy.data());
+        }
         return copy;
     }
 
@@ -432,6 +527,101 @@ auto resize_image(const Image& source, int dst_width, int dst_height,
                    static_cast<size_t>(channels));
     } catch (const std::bad_alloc&) {
         return std::unexpected(ImageError{33, "Out of memory allocating resize buffer"});
+    }
+
+    if (source.is_16bit()) {
+        const uint16_t* src_data = source.data16();
+        constexpr float kInvMax16 = 1.0f / 65535.0f;
+        for (int y = 0; y < src_h; ++y) {
+            const uint16_t* src_row = src_data + static_cast<size_t>(y) *
+                                                     static_cast<size_t>(src_w) *
+                                                     static_cast<size_t>(channels);
+            float* tmp_row = tmp.data() + static_cast<size_t>(y) *
+                                              static_cast<size_t>(dst_width) *
+                                              static_cast<size_t>(channels);
+            for (int x = 0; x < dst_width; ++x) {
+                const auto& tap = plan_x.entries[static_cast<size_t>(x)];
+                const float* w_ptr = plan_x.weights.data() + tap.offset;
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (has_alpha) {
+                    for (int k = 0; k < tap.count; ++k) {
+                        const float w = w_ptr[k];
+                        const uint16_t* px =
+                            src_row + static_cast<size_t>(tap.start + k) *
+                                          static_cast<size_t>(channels);
+                        const float a = static_cast<float>(px[alpha_ch]) * kInvMax16;
+                        const float wa = w * a;
+                        for (int c = 0; c < alpha_ch; ++c) {
+                            acc[c] += static_cast<float>(px[c]) * wa;
+                        }
+                        acc[alpha_ch] += static_cast<float>(px[alpha_ch]) * w;
+                    }
+                } else {
+                    for (int k = 0; k < tap.count; ++k) {
+                        const float w = w_ptr[k];
+                        const uint16_t* px =
+                            src_row + static_cast<size_t>(tap.start + k) *
+                                          static_cast<size_t>(channels);
+                        for (int c = 0; c < channels; ++c) {
+                            acc[c] += static_cast<float>(px[c]) * w;
+                        }
+                    }
+                }
+                float* dst_px = tmp_row + static_cast<size_t>(x) * static_cast<size_t>(channels);
+                for (int c = 0; c < channels; ++c) {
+                    dst_px[c] = acc[c];
+                }
+            }
+        }
+
+        // Pass 2 (vertical): dst_w x src_h -> dst_w x dst_h into uint16 Image.
+        Image out;
+        try {
+            out = Image(dst_width, dst_height, channels, 16);
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(ImageError{33, "Out of memory allocating resized image"});
+        }
+
+        const size_t tmp_stride = static_cast<size_t>(dst_width) * static_cast<size_t>(channels);
+        uint16_t* out_data = out.data16();
+        for (int y = 0; y < dst_height; ++y) {
+            const auto& tap = plan_y.entries[static_cast<size_t>(y)];
+            const float* w_ptr = plan_y.weights.data() + tap.offset;
+            uint16_t* out_row = out_data + static_cast<size_t>(y) * tmp_stride;
+            for (int x = 0; x < dst_width; ++x) {
+                const size_t x_off = static_cast<size_t>(x) * static_cast<size_t>(channels);
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int k = 0; k < tap.count; ++k) {
+                    const float w = w_ptr[k];
+                    const float* px =
+                        tmp.data() + static_cast<size_t>(tap.start + k) * tmp_stride + x_off;
+                    for (int c = 0; c < channels; ++c) {
+                        acc[c] += px[c] * w;
+                    }
+                }
+                uint16_t* dst_px = out_row + x_off;
+                if (has_alpha) {
+                    const float alpha_clamped = std::clamp(acc[alpha_ch], 0.0f, 65535.0f);
+                    const uint16_t a_u16 = clamp_u16(alpha_clamped);
+                    if (alpha_clamped > 1e-3f) {
+                        const float inv_a = 65535.0f / alpha_clamped;
+                        for (int c = 0; c < alpha_ch; ++c) {
+                            dst_px[c] = clamp_u16(acc[c] * inv_a);
+                        }
+                    } else {
+                        for (int c = 0; c < alpha_ch; ++c) {
+                            dst_px[c] = 0;
+                        }
+                    }
+                    dst_px[alpha_ch] = a_u16;
+                } else {
+                    for (int c = 0; c < channels; ++c) {
+                        dst_px[c] = clamp_u16(acc[c]);
+                    }
+                }
+            }
+        }
+        return out;
     }
 
     const uint8_t* src_data = source.data();
@@ -574,10 +764,12 @@ auto Image::save(const std::filesystem::path& path, int quality,
     // materializing the whole compressed file (plus the fast path's ~2x raw
     // transient) in RAM.
     const std::string fmt = detail::normalize_image_format(path.extension().string());
-    if ((fmt.empty() || fmt == "png") && size() >= detail::kPngStreamingThresholdBytes) {
+    const int target_depth = resolve_output_bit_depth(bit_depth_, opts.bit_depth, fmt);
+    const size_t target_raw_bytes = sample_count() * (target_depth == 16 ? 2u : 1u);
+    if ((fmt.empty() || fmt == "png") && target_raw_bytes >= detail::kPngStreamingThresholdBytes) {
         return detail::save_png_streaming(*this, path,
                                           detail::png_libdeflate_level(quality, opts), xmp,
-                                          effective_meta);
+                                          effective_meta, opts);
     }
 
     auto encoded = save_to_memory(path.extension().string(), quality, xmp, opts, effective_meta);
@@ -602,24 +794,35 @@ auto Image::save_to_memory(const std::string& format, int quality,
             return detail::save_png_to_memory(*this, clamped_quality, xmp, opts, effective_meta);
         }
 
+        if (output_format == "tif" || output_format == "tiff") {
+            return detail::save_tiff_to_memory(*this, xmp, effective_meta, opts);
+        }
+
+        if (opts.bit_depth == BitDepth::Bit16 && !format_supports_16bit(output_format)) {
+            LOG_WARNING("Image",
+                        "16-bit output requested (--bit-depth 16) is not supported for '{}' format; "
+                        "falling back to 8-bit",
+                        output_format);
+        }
+
+        // 8-bit-only formats: convert 16-bit images with rounded scaling once.
+        Image downconverted;
+        const Image& src8 = is_16bit() ? (downconverted = to_8bit()) : *this;
+
         if (output_format == "jpg" || output_format == "jpeg") {
-            return detail::save_jpeg_to_memory(*this, clamped_quality, xmp, opts, effective_meta);
+            return detail::save_jpeg_to_memory(src8, clamped_quality, xmp, opts, effective_meta);
         }
 
         if (output_format == "avif") {
-            return avif_codec::save(*this, clamped_quality, xmp, opts, effective_meta);
+            return avif_codec::save(src8, clamped_quality, xmp, opts, effective_meta);
         }
 
         if (output_format == "webp") {
-            return detail::save_webp_to_memory(*this, clamped_quality, xmp, opts, effective_meta);
+            return detail::save_webp_to_memory(src8, clamped_quality, xmp, opts, effective_meta);
         }
 
         if (output_format == "bmp") {
-            return detail::save_bmp_to_memory(*this);
-        }
-
-        if (output_format == "tif" || output_format == "tiff") {
-            return detail::save_tiff_to_memory(*this, xmp, effective_meta);
+            return detail::save_bmp_to_memory(src8);
         }
 
         return std::unexpected(ImageError{22, "Unsupported save format: " + output_format});
