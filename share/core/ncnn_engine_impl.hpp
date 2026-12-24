@@ -155,7 +155,9 @@ public:
     auto process(const float* input, float* output, int width, int height, int channels,
                  const std::atomic<bool>& cancel_flag) -> expected<void, EngineError> override;
     auto process_u8(const uint8_t* input, uint8_t* output, int width, int height, int channels,
-                    const std::atomic<bool>& cancel_flag) -> expected<void, EngineError> override;
+                    const std::atomic<bool>& cancel_flag = {},
+                    std::function<void(const ProcessingProgress&)> progress_callback = {})
+        -> expected<void, EngineError> override;
     auto process_batch(const std::vector<const float*>& inputs, const std::vector<float*>& outputs,
                        int width, int height, int channels,
                        const std::atomic<bool>& cancel_flag) -> expected<void, EngineError> override;

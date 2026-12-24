@@ -178,6 +178,18 @@ interface ImageProcessingSession : AutoCloseable {
     ): Result<NativeProcessResult>
 
     /**
+     * Progress-aware processing overload: [onProgress] receives
+     * `(stage, percent, etaSeconds)` where `stage == 0` is tile inference and
+     * `stage == 1` is output encoding. Defaults to calling [process] without
+     * progress so existing implementations and test doubles remain compatible.
+     */
+    fun process(
+        input: ResolvedImageInput,
+        outputFile: File,
+        onProgress: ((stage: Int, percent: Int, etaSeconds: Int) -> Unit)?
+    ): Result<NativeProcessResult> = process(input, outputFile)
+
+    /**
      * 预取提示：提前解码 [input]，让下一张图的解码与当前图的推理/编码
      * 重叠（depth-1）。实现可以忽略；失败必须吞掉——process() 里的正常
      * 解码路径会兜底重试并把真实错误上报。每次调用覆盖上一个预取槽位。
