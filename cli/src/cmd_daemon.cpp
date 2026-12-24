@@ -48,6 +48,7 @@ int cmd_daemon(const args::Daemon& a) {
     }
 
     if (a.subcommand == "status") {
+        if (a.json) enable_machine_output();
         const auto st = upix::serve_daemon_status(socket_path);
         if (a.json) {
             if (!st.running) {
