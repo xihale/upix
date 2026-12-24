@@ -627,19 +627,24 @@ namespace upix {
             }
         } else {
             const size_t tiles_per_cmd = static_cast<size_t>(std::max(1, config.batch_size));
-            auto build_batch = [&](size_t start_idx) {
+            auto build_batch = [&](size_t start_idx, detail::BatchWork<uint8_t>&& storage) {
                 return detail::build_tile_batch(
                     input_data, input_width, input_height, channels, regions,
                     start_idx, tiles_per_cmd, config.overlap, scale_factor_,
-                    model_prepadding_, cancel_flag);
+                    model_prepadding_, cancel_flag, std::move(storage));
             };
 
-            auto current_batch = build_batch(0);
+            // Declare spare_batch before prefetch so ~BatchPrefetch() joins the
+            // persistent worker before spare_batch is destroyed on early returns.
+            detail::BatchWork<uint8_t> spare_batch;
+            detail::BatchPrefetch<uint8_t> prefetch;
+            auto current_batch = build_batch(0, detail::BatchWork<uint8_t>{});
             while (current_batch.has_value()) {
-                detail::BatchPrefetch<uint8_t> next_batch;
                 if (current_batch->end < regions.size()) {
                     const size_t next_start = current_batch->end;
-                    next_batch.start([&, next_start]() { return build_batch(next_start); });
+                    prefetch.start([&, next_start]() {
+                        return build_batch(next_start, std::move(spare_batch));
+                    });
                 }
 
                 ncnn::VkCompute cmd(vkdev_);
@@ -731,7 +736,9 @@ namespace upix {
                     }
                 }
 
-                current_batch = next_batch.finish();
+                auto next_batch = prefetch.finish();
+                spare_batch = std::move(*current_batch);
+                current_batch = std::move(next_batch);
             }
         }
 
