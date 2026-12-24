@@ -54,6 +54,7 @@ struct ProcessedTask {
     int out_height = 0;
     int channels = 0;
     int scale = 0;           // engine scale factor, for the SR marker
+    bool needs_resize = false;
     size_t pixel_bytes = 0;  // encoded-ready frame bytes, for queue byte caps;
                              // 0 when streamed (no whole-frame buffer is held,
                              // so the processed-queue byte cap sees it as free)
@@ -120,11 +121,13 @@ struct BatchRunner {
                              InferenceFailure* failure = nullptr) const
         -> std::optional<ProcessedTask>;
 
-    auto save_processed_task(ProcessedTask&& processed) const -> bool;
+    auto save_processed_task(ProcessedTask&& processed,
+                             size_t resize_max_threads = 0) const -> bool;
 
     auto process_one(const std::string& in_path,
                      const std::string& out_path,
-                     Engine& eng) -> TaskResult;
+                     Engine& eng,
+                     size_t resize_max_threads = 0) -> TaskResult;
 };
 
 auto sniff_image_dimensions(const std::filesystem::path& path)

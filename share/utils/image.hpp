@@ -176,8 +176,11 @@ auto parse_resize_filter(std::string_view name) -> ResizeFilter;
 // supporting 1 to 4 channels and arbitrary target dimensions. Uses anti-aliased
 // kernel support scaling when downscaling and premultiplied alpha for 2- and
 // 4-channel images to prevent fringe halos along transparent edges.
+// `max_threads == 0` auto-selects up to min(hardware_concurrency, 8) workers
+// when the destination exceeds 256K pixels and 16 rows.
 auto resize_image(const Image& source, int dst_width, int dst_height,
-                  ResizeFilter filter = ResizeFilter::Lanczos3)
+                  ResizeFilter filter = ResizeFilter::Lanczos3,
+                  size_t max_threads = 0)
     -> expected<Image, ImageError>;
 
 // Channel-planar conversion: gray(±alpha) ↔ RGB(±alpha), alpha composited
