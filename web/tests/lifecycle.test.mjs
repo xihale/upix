@@ -6,7 +6,7 @@ import {
   decodeInputImage,
   releaseSharedDecodeSurface,
 } from '../src/runtime/image-io.js';
-import { probeWebGpu } from '../src/runtime/backends/probe.js';
+import { probeWebGpu, probeWebNn } from '../src/runtime/backends/probe.js';
 import { WebGpuBackend } from '../src/runtime/backends/webgpu.js';
 import {
   DEFAULT_WEBNN_GRAPH_CACHE_LIMIT,
@@ -256,6 +256,227 @@ test('UpixRuntime defers GPU adapter probe on startup and falls back to wasm whe
 
     rt.dispose();
   });
+});
+
+test('probeWebNn defers context creation when eager is false and probes devices when eager is true', async () => {
+  const createCalls = [];
+  const destroyed = [];
+  class MockMLGraphBuilder {}
+
+  const fakeNavigator = {
+    ml: {
+      async createContext(opts) {
+        createCalls.push(opts);
+        if (opts.deviceType === 'npu') {
+          throw new Error('NPU device not available');
+        }
+        return {
+          destroy() {
+            destroyed.push(opts.deviceType);
+          },
+        };
+      },
+    },
+  };
+
+  await withPatchedGlobals({ navigator: {}, MLGraphBuilder: undefined }, async () => {
+    const unavailable = await probeWebNn({ eager: false });
+    assert.equal(unavailable.available, false);
+    assert.equal(unavailable.probed, true);
+    assert.deepEqual(unavailable.features.webnnDevices, { gpu: false, npu: false, cpu: false });
+  });
+
+  await withPatchedGlobals({ navigator: fakeNavigator, MLGraphBuilder: MockMLGraphBuilder }, async () => {
+    const deferred = await probeWebNn({ eager: false });
+    assert.equal(createCalls.length, 0);
+    assert.equal(deferred.available, true);
+    assert.equal(deferred.probed, false);
+    assert.equal(deferred.deviceName, 'WebNN');
+    assert.deepEqual(deferred.features.webnnDevices, { gpu: null, npu: null, cpu: null });
+
+    const eager = await probeWebNn({ eager: true });
+    assert.equal(createCalls.length, 3);
+    assert.deepEqual(
+      createCalls.map((c) => c.deviceType),
+      ['gpu', 'npu', 'cpu'],
+    );
+    assert.equal(eager.available, true);
+    assert.equal(eager.probed, true);
+    assert.equal(eager.deviceName, 'WebNN (GPU / CPU)');
+    assert.deepEqual(eager.features.webnnDevices, { gpu: true, npu: false, cpu: true });
+    assert.deepEqual(destroyed.sort(), ['cpu', 'gpu']);
+  });
+});
+
+test('UpixRuntime.getCapabilities defers WebGPU and WebNN on startup and upgrades on demand', async () => {
+  const gpuRequests = [];
+  const mlRequests = [];
+  class MockMLGraphBuilder {}
+
+  const fakeNavigator = {
+    hardwareConcurrency: 4,
+    gpu: {
+      async requestAdapter(opts) {
+        gpuRequests.push(opts);
+        return {
+          info: { vendor: 'nvidia', description: 'Mock GPU' },
+          features: new Set(['shader-f16']),
+          limits: { maxBufferSize: 1024, maxStorageBufferBindingSize: 512 },
+        };
+      },
+    },
+    ml: {
+      async createContext(opts) {
+        mlRequests.push(opts);
+        if (opts.deviceType === 'npu') {
+          throw new Error('No NPU');
+        }
+        return { destroy() {} };
+      },
+    },
+  };
+
+  await withPatchedGlobals({ navigator: fakeNavigator, MLGraphBuilder: MockMLGraphBuilder }, async () => {
+    // 1. Default startup defers both WebGPU and WebNN; probeGpu: true upgrades both.
+    const rt = createUpixRuntime();
+    rt.wasm = {};
+    rt.init = async () => rt;
+
+    const lazyCaps = await rt.getCapabilities();
+    assert.equal(gpuRequests.length, 0);
+    assert.equal(mlRequests.length, 0);
+    assert.equal(lazyCaps.webgpu.available, true);
+    assert.equal(lazyCaps.webgpu.probed, false);
+    assert.equal(lazyCaps.webnn.available, true);
+    assert.equal(lazyCaps.webnn.probed, false);
+    assert.deepEqual(lazyCaps.webnn.features.webnnDevices, { gpu: null, npu: null, cpu: null });
+
+    const upgradedCaps = await rt.getCapabilities({ probeGpu: true });
+    assert.equal(gpuRequests.length, 1);
+    assert.equal(mlRequests.length, 3);
+    assert.equal(upgradedCaps.webgpu.probed, true);
+    assert.equal(upgradedCaps.webnn.probed, true);
+    assert.deepEqual(upgradedCaps.webnn.features.webnnDevices, { gpu: true, npu: false, cpu: true });
+
+    // Cached probed entries are reused without re-probing.
+    await rt.getCapabilities({ probeGpu: true });
+    assert.equal(gpuRequests.length, 1);
+    assert.equal(mlRequests.length, 3);
+    rt.dispose();
+
+    // 2. Selective upgrade: probeGpu without probeWebNn leaves WebNN deferred until requested.
+    const rtSelective = createUpixRuntime();
+    rtSelective.wasm = {};
+    rtSelective.init = async () => rtSelective;
+
+    await rtSelective.getCapabilities();
+    const gpuOnly = await rtSelective.getCapabilities({ probeGpu: true, probeWebNn: false });
+    assert.equal(gpuRequests.length, 2);
+    assert.equal(mlRequests.length, 3);
+    assert.equal(gpuOnly.webgpu.probed, true);
+    assert.equal(gpuOnly.webnn.probed, false);
+
+    const nnUpgraded = await rtSelective.getCapabilities({ probeGpu: false, probeWebNn: true });
+    assert.equal(gpuRequests.length, 2);
+    assert.equal(mlRequests.length, 6);
+    assert.equal(nnUpgraded.webnn.probed, true);
+    rtSelective.dispose();
+  });
+});
+
+test('UpixRuntime.processImage only probes WebNN for webnn and auto backends', async () => {
+  const gpuRequests = [];
+  const mlRequests = [];
+  class MockMLGraphBuilder {}
+  class FakeOffscreenCanvas {
+    constructor(w, h) {
+      this.width = w;
+      this.height = h;
+    }
+    getContext() {
+      return {
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => ({
+          data: new Uint8ClampedArray(w * h * 4).fill(255),
+        }),
+      };
+    }
+  }
+
+  const fakeNavigator = {
+    hardwareConcurrency: 4,
+    gpu: {
+      async requestAdapter(opts) {
+        gpuRequests.push(opts);
+        return {
+          info: { vendor: 'nvidia', description: 'Mock GPU' },
+          features: new Set(),
+          limits: { maxBufferSize: 1024, maxStorageBufferBindingSize: 512 },
+        };
+      },
+    },
+    ml: {
+      async createContext(opts) {
+        mlRequests.push(opts);
+        return { destroy() {} };
+      },
+    },
+  };
+
+  const fakeBlob = new globalThis.Blob(['urn:upix:sr:1'], { type: 'image/png' });
+  const makeRuntime = () => {
+    const rt = createUpixRuntime();
+    rt.wasm = { probeSrMarker: () => ({ model: 'test-model', scale: 2 }) };
+    rt.init = async () => rt;
+    return rt;
+  };
+
+  await withPatchedGlobals(
+    {
+      navigator: fakeNavigator,
+      MLGraphBuilder: MockMLGraphBuilder,
+      OffscreenCanvas: FakeOffscreenCanvas,
+      createImageBitmap: async () => ({ width: 8, height: 8, close() {} }),
+    },
+    async () => {
+      // backend: 'wasm' probes neither WebGPU nor WebNN.
+      const rtWasm = makeRuntime();
+      const wasmRes = await rtWasm.processImage(fakeBlob, { backend: 'wasm', modelName: 'test-model' });
+      assert.equal(wasmRes.skipped, true);
+      assert.equal(wasmRes.backendUsed, 'wasm');
+      assert.equal(gpuRequests.length, 0);
+      assert.equal(mlRequests.length, 0);
+      rtWasm.dispose();
+
+      // backend: 'webgpu' probes WebGPU only, never WebNN.
+      const rtGpu = makeRuntime();
+      const gpuRes = await rtGpu.processImage(fakeBlob, { backend: 'webgpu', modelName: 'test-model' });
+      assert.equal(gpuRes.skipped, true);
+      assert.equal(gpuRes.backendUsed, 'webgpu');
+      assert.equal(gpuRequests.length, 1);
+      assert.equal(mlRequests.length, 0);
+      rtGpu.dispose();
+
+      // backend: 'webnn' probes WebNN only, never WebGPU.
+      const rtNn = makeRuntime();
+      const nnRes = await rtNn.processImage(fakeBlob, { backend: 'webnn', modelName: 'test-model' });
+      assert.equal(nnRes.skipped, true);
+      assert.equal(nnRes.backendUsed, 'webnn');
+      assert.equal(gpuRequests.length, 1);
+      assert.equal(mlRequests.length, 3);
+      rtNn.dispose();
+
+      // backend: 'auto' probes both WebGPU and WebNN.
+      const rtAuto = makeRuntime();
+      const autoRes = await rtAuto.processImage(fakeBlob, { backend: 'auto', modelName: 'test-model' });
+      assert.equal(autoRes.skipped, true);
+      assert.equal(gpuRequests.length, 2);
+      assert.equal(mlRequests.length, 6);
+      rtAuto.dispose();
+
+      releaseSharedDecodeSurface();
+    },
+  );
 });
 
 test('UpixRuntime schedules idle and hidden teardown, cancels on activity/visible, and protects in-flight jobs', async () => {
