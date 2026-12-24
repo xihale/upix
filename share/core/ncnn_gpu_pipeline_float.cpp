@@ -312,7 +312,7 @@ namespace upix {
             ncnn::VkMat band_dispatcher;
             band_dispatcher.w = rows * out_width;
             band_dispatcher.h = 1;
-            band_dispatcher.c = channels;
+            band_dispatcher.c = 1;
             cmd.record_pipeline(normalize_output_pipeline_.get(), band_bindings, band_constants,
                                 band_dispatcher);
             // Flat 1-D Mat: ncnn writes total() elements, and a plain
@@ -467,7 +467,7 @@ namespace upix {
                 ncnn::VkMat normalize_dispatcher;
                 normalize_dispatcher.w = static_cast<int>(out_total_pixels);
                 normalize_dispatcher.h = 1;
-                normalize_dispatcher.c = channels;
+                normalize_dispatcher.c = 1;
                 finalize_cmd.record_pipeline(normalize_output_pipeline_.get(), normalize_bindings,
                                              normalize_constants, normalize_dispatcher);
                 // Flat 1-D Mat: ncnn writes total() elements, and a plain

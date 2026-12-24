@@ -236,8 +236,8 @@ void record_hwc_to_chw(ncnn::VkCompute& cmd,
     pre_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
 
     ncnn::VkMat pre_dispatcher;
-    pre_dispatcher.w = (channels * static_cast<int>(in_gpu_chw.cstep) + 1) / 2;
-    pre_dispatcher.h = 1;
+    pre_dispatcher.w = (width * height + 1) / 2;
+    pre_dispatcher.h = channels;
     pre_dispatcher.c = 1;
     cmd.record_pipeline(hwc_to_chw_pipeline, pre_bindings, pre_constants, pre_dispatcher);
 }
@@ -279,7 +279,7 @@ void record_blend_tile(ncnn::VkCompute& cmd,
     blend_constants[15].i = clipped_h;
 
     ncnn::VkMat blend_dispatcher;
-    blend_dispatcher.w = params.tile_out_inner_w;
+    blend_dispatcher.w = (params.tile_out_inner_w + 1) / 2;
     blend_dispatcher.h = clipped_h;
     blend_dispatcher.c = 1;
     cmd.record_pipeline(blend_pipeline, blend_bindings, blend_constants, blend_dispatcher);
@@ -652,7 +652,7 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
         ncnn::VkMat post_dispatcher;
         post_dispatcher.w = out_width;
         post_dispatcher.h = out_height;
-        post_dispatcher.c = channels;
+        post_dispatcher.c = 1;
         cmd.record_pipeline(postproc_chw_to_hwc_.get(), post_bindings, post_constants, post_dispatcher);
 
         if (cancel_flag) {

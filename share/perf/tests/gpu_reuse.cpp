@@ -60,81 +60,6 @@ namespace upix::perf {
 
 namespace {
 
-// --- SPIRV shader sources (verbatim copies of the ones compiled in
-// ncnn_engine.cpp — kept local to avoid touching share/core). HWC<->CHW is the
-// only layout conversion the GPU path needs. ---
-constexpr const char* kHwcToChwComp = R"(
-#version 450
-
-#if NCNN_fp16_storage
-#extension GL_EXT_shader_16bit_storage: require
-#define sfp float16_t
-#else
-#define sfp float
-#endif
-
-layout (binding = 0) readonly buffer src_blob { float src_data[]; };
-layout (binding = 1) writeonly buffer dst_blob { sfp dst_data[]; };
-
-layout (push_constant) uniform parameter
-{
-    int w;
-    int h;
-    int channels;
-    int cstep;
-} p;
-
-void main()
-{
-    const int gx = int(gl_GlobalInvocationID.x);
-    const int gy = int(gl_GlobalInvocationID.y);
-    const int gz = int(gl_GlobalInvocationID.z);
-
-    if (gx >= p.w || gy >= p.h || gz >= p.channels)
-        return;
-
-    const int src_idx = (gy * p.w + gx) * p.channels + gz;
-    const int dst_idx = gz * p.cstep + gy * p.w + gx;
-    dst_data[dst_idx] = sfp(src_data[src_idx]);
-}
-)";
-
-constexpr const char* kChwToHwcComp = R"(
-#version 450
-
-#if NCNN_fp16_storage
-#extension GL_EXT_shader_16bit_storage: require
-#define sfp float16_t
-#else
-#define sfp float
-#endif
-
-layout (binding = 0) readonly buffer src_blob { sfp src_data[]; };
-layout (binding = 1) writeonly buffer dst_blob { float dst_data[]; };
-
-layout (push_constant) uniform parameter
-{
-    int w;
-    int h;
-    int channels;
-    int cstep;
-} p;
-
-void main()
-{
-    const int gx = int(gl_GlobalInvocationID.x);
-    const int gy = int(gl_GlobalInvocationID.y);
-    const int gz = int(gl_GlobalInvocationID.z);
-
-    if (gx >= p.w || gy >= p.h || gz >= p.channels)
-        return;
-
-    const int src_idx = gz * p.cstep + gy * p.w + gx;
-    const int dst_idx = (gy * p.w + gx) * p.channels + gz;
-    dst_data[dst_idx] = float(src_data[src_idx]);
-}
-)";
-
 // RAII wrapper for the two ncnn VkAllocators a worker thread acquires. Mirrors
 // VkAllocGuard in ncnn_engine.cpp: acquire on construct, reclaim on destruct.
 struct VkAllocScope {
@@ -237,21 +162,21 @@ auto build_reuse_context(const TestConfig& cfg) -> std::unique_ptr<ReuseContext>
     // Compile + create the two layout pipelines (same shaders as the engine).
     std::vector<uint32_t> spirv_hwc_to_chw;
     std::vector<uint32_t> spirv_chw_to_hwc;
-    if (!spirv_pack::load_or_compile_custom(detail::CustomShader::HwcToChw, kHwcToChwComp,
+    if (!spirv_pack::load_or_compile_custom(detail::CustomShader::HwcToChw, detail::kHwcToChwComp,
                                            ctx->net->opt, spirv_hwc_to_chw) ||
-        !spirv_pack::load_or_compile_custom(detail::CustomShader::ChwToHwc, kChwToHwcComp,
+        !spirv_pack::load_or_compile_custom(detail::CustomShader::ChwToHwc, detail::kChwToHwcComp,
                                            ctx->net->opt, spirv_chw_to_hwc)) {
         LOG_ERROR("Perf", "gpu-reuse: spirv compile failed");
         return nullptr;
     }
     ctx->preproc = std::make_unique<ncnn::Pipeline>(ctx->vkdev);
-    ctx->preproc->set_optimal_local_size_xyz(8, 8, 1);
+    ctx->preproc->set_optimal_local_size_xyz(256, 1, 1);
     if (ctx->preproc->create(spirv_hwc_to_chw.data(), spirv_hwc_to_chw.size() * 4, {}) != 0) {
         LOG_ERROR("Perf", "gpu-reuse: preproc pipeline create failed");
         return nullptr;
     }
     ctx->postproc = std::make_unique<ncnn::Pipeline>(ctx->vkdev);
-    ctx->postproc->set_optimal_local_size_xyz(8, 8, 1);
+    ctx->postproc->set_optimal_local_size_xyz(32, 8, 1);
     if (ctx->postproc->create(spirv_chw_to_hwc.data(), spirv_chw_to_hwc.size() * 4, {}) != 0) {
         LOG_ERROR("Perf", "gpu-reuse: postproc pipeline create failed");
         return nullptr;
@@ -309,9 +234,9 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
     pre_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
 
     ncnn::VkMat pre_dispatcher;
-    pre_dispatcher.w = width;
-    pre_dispatcher.h = height;
-    pre_dispatcher.c = channels;
+    pre_dispatcher.w = (width * height + 1) / 2;
+    pre_dispatcher.h = channels;
+    pre_dispatcher.c = 1;
     cmd.record_pipeline(ctx.preproc.get(), pre_bindings, pre_constants, pre_dispatcher);
 
     ncnn::Extractor ex = ctx.net->create_extractor();
@@ -359,7 +284,7 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
     ncnn::VkMat post_dispatcher;
     post_dispatcher.w = out_width;
     post_dispatcher.h = out_height;
-    post_dispatcher.c = channels;
+    post_dispatcher.c = 1;
     cmd.record_pipeline(ctx.postproc.get(), post_bindings, post_constants, post_dispatcher);
 
     ncnn::Mat out_cpu(static_cast<int>(out_total), output, 4u);
