@@ -23,6 +23,7 @@ namespace args { struct Daemon;    }
 namespace args { struct Completions; }
 
 int cmd_process(const args::Process& a);
+int cmd_list_gpus();
 int cmd_model(const args::Model& a);
 int cmd_host(const args::Host& a);
 int cmd_daemon(const args::Daemon& a);

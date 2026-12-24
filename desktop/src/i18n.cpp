@@ -73,6 +73,7 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     // Settings
     {Key::SettingsSecEngine, "Inference Engine", "推理引擎"},
     {Key::SettingsComputeDevice, "Compute Device", "计算设备"},
+    {Key::SettingsGpuDevice, "GPU Device", "GPU 设备"},
     {Key::SettingsTileSize, "Tile Size", "分块尺寸"},
     {Key::SettingsDaemonTitle, "Resident Engine", "常驻热引擎"},
     {Key::SettingsIdleTime, "Idle Timeout", "常驻时间"},

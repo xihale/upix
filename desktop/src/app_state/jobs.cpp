@@ -165,6 +165,7 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         req.backup_original = runSnap.backup_original;
         req.recommend_tile_size = (runSnap.tile_size <= 0);
         req.config.use_gpu = runSnap.gpu;
+        req.config.gpu_id = runSnap.gpu ? runSnap.gpu_id : -1;
         req.config.auto_tile_size = (runSnap.tile_size <= 0);
         req.config.tile_size = (runSnap.tile_size > 0) ? runSnap.tile_size : 256;
         req.config.tile_overlap = upix::kDefaultTileOverlap;

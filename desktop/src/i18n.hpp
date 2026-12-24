@@ -61,6 +61,7 @@ enum class Key {
     // Settings
     SettingsSecEngine,
     SettingsComputeDevice,
+    SettingsGpuDevice,
     SettingsTileSize,
     SettingsDaemonTitle,
     SettingsIdleTime,
