@@ -5,11 +5,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 struct jpeg_compress_struct;
@@ -50,6 +53,47 @@ auto staging_path_for(const std::filesystem::path& path)
 auto publish_staged_file(const std::filesystem::path& tmp,
                          const std::filesystem::path& path)
     -> expected<void, ImageError>;
+
+inline void record_first_error(bool& poisoned, ImageError& error,
+                               int code, const std::string& message) {
+    if (!poisoned) {
+        poisoned = true;
+        error = ImageError{code, message};
+    }
+}
+
+inline bool close_file_checked(std::FILE*& file) noexcept {
+    if (file == nullptr) {
+        return true;
+    }
+    bool ok = !std::ferror(file);
+    if (std::fclose(file) != 0) {
+        ok = false;
+    }
+    file = nullptr;
+    return ok;
+}
+
+inline void discard_staged_file(const std::filesystem::path& tmp_path) noexcept {
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+}
+
+inline auto validate_streaming_row_band(int y0, int rows, const uint8_t* data,
+                                        int next_y, int height)
+    -> std::optional<ImageError> {
+    if (data == nullptr) {
+        return ImageError{3, "streaming encoder fed a null band"};
+    }
+    if (y0 != next_y) {
+        return ImageError{3, std::string("streaming encoder fed out of order: expected y0=") +
+                                 std::to_string(next_y) + ", got " + std::to_string(y0)};
+    }
+    if (y0 + rows > height) {
+        return ImageError{3, "streaming encoder fed rows beyond the image height"};
+    }
+    return std::nullopt;
+}
 
 auto write_file(const std::filesystem::path& path, std::span<const uint8_t> data)
     -> expected<void, ImageError>;
