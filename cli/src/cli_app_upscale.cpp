@@ -60,6 +60,14 @@ void add_upscale_command(CLI::App& app) {
                                   "warm-engine daemon)");
     gpu_opt->excludes(cpu_opt);
     cpu_opt->excludes(gpu_opt);
+    auto* gpu_id_opt = app.add_option(
+        "-g,--gpu-id", proc_args.gpu_id,
+        "Vulkan GPU device index (-1 = auto, 0..N = specific GPU)")
+        ->check(CLI::Range(-1, 64));
+    gpu_id_opt->excludes(cpu_opt);
+    cpu_opt->excludes(gpu_id_opt);
+    app.add_flag("--list-gpus", proc_args.list_gpus,
+                 "List available Vulkan GPU devices and exit");
     app.add_flag("--no-daemon", proc_args.no_daemon,
                   "Never use the warm-engine daemon (process inline)");
     app.add_flag("--reupscale,-f,--force", proc_args.force,
@@ -125,7 +133,7 @@ void add_upscale_command(CLI::App& app) {
     app.add_option("--config", proc_args.config_file, "Config file path");
     app.callback([input_opt, tile_size_opt, tile_overlap_opt, batch_size_opt,
                    auto_tile_opt, min_tile_opt, max_tile_opt, jobs_opt,
-                   scale_opt, width_opt, height_opt, png_level_opt,
+                   gpu_id_opt, scale_opt, width_opt, height_opt, png_level_opt,
                    jpeg_subsampling_opt, webp_method_opt, webp_lossless_opt,
                    avif_speed_opt, avif_subsampling_opt, avif_threads_opt] {
         proc_args.tile_size_explicit = tile_size_opt->count() > 0;
@@ -135,6 +143,7 @@ void add_upscale_command(CLI::App& app) {
         proc_args.min_tile_explicit = min_tile_opt->count() > 0;
         proc_args.max_tile_explicit = max_tile_opt->count() > 0;
         proc_args.jobs_explicit = jobs_opt->count() > 0;
+        proc_args.gpu_id_explicit = gpu_id_opt->count() > 0;
         proc_args.output_scale_explicit = scale_opt->count() > 0;
         proc_args.output_width_explicit = width_opt->count() > 0;
         proc_args.output_height_explicit = height_opt->count() > 0;
@@ -145,6 +154,10 @@ void add_upscale_command(CLI::App& app) {
         proc_args.avif_speed_explicit = avif_speed_opt->count() > 0;
         proc_args.avif_subsampling_explicit = avif_subsampling_opt->count() > 0;
         proc_args.avif_threads_explicit = avif_threads_opt->count() > 0;
+        if (proc_args.list_gpus) {
+            g_exit_code = cmd_list_gpus();
+            return;
+        }
         if (input_opt->count() > 0) {
             g_exit_code = cmd_process(proc_args);
         }

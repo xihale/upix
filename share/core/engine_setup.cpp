@@ -11,14 +11,14 @@
 
 namespace upix {
 
-auto initialize_engine(SetupDevice device)
+auto initialize_engine(SetupDevice device, int gpu_id)
     -> expected<std::unique_ptr<Engine>, std::string> {
     auto engine = create_ncnn_engine();
 
     // ── initialize ───────────────────────────────────────────────────────────
     switch (device) {
         case SetupDevice::GPU:
-            if (auto r = engine->initialize(DeviceType::GPU_VULKAN); !r) {
+            if (auto r = engine->initialize(DeviceType::GPU_VULKAN, gpu_id); !r) {
                 return std::unexpected("engine initialize (GPU) failed: " + r.error().message);
             }
             break;
@@ -28,7 +28,10 @@ auto initialize_engine(SetupDevice device)
             }
             break;
         case SetupDevice::GPU_THEN_CPU: {
-            if (auto gpu = engine->initialize(DeviceType::GPU_VULKAN); !gpu) {
+            if (auto gpu = engine->initialize(DeviceType::GPU_VULKAN, gpu_id); !gpu) {
+                if (gpu_id >= 0) {
+                    return std::unexpected("engine initialize (GPU) failed: " + gpu.error().message);
+                }
                 LOG_WARNING("Engine", "GPU not available, falling back to CPU: {}", gpu.error().message);
                 if (auto cpu = engine->initialize(DeviceType::CPU); !cpu) {
                     return std::unexpected("engine initialize failed on both GPU and CPU: " + cpu.error().message);
@@ -37,9 +40,9 @@ auto initialize_engine(SetupDevice device)
             break;
         }
         case SetupDevice::ENGINE_DEFAULT:
-            // initialize() with no arg lets the engine pick (NCNNEngine tries
-            // GPU→CPU internally).
-            if (auto r = engine->initialize(); !r) {
+            // initialize() with default DeviceType lets the engine pick
+            // (NCNNEngine tries GPU→CPU internally unless gpu_id >= 0).
+            if (auto r = engine->initialize(DeviceType::GPU_VULKAN, gpu_id); !r) {
                 return std::unexpected("engine initialize failed: " + r.error().message);
             }
             break;
@@ -77,7 +80,8 @@ auto switch_model(
 auto setup_engine(
     SetupDevice device,
     std::string_view models_dir,
-    std::string_view model_name
+    std::string_view model_name,
+    int gpu_id
 ) -> expected<EngineSetupResult, std::string> {
     EngineSetupResult result;
 
@@ -112,7 +116,7 @@ auto setup_engine(
     }
 
     // ── initialize & load_model ──────────────────────────────────────────────
-    auto init = initialize_engine(device);
+    auto init = initialize_engine(device, gpu_id);
     if (!init) {
         return std::unexpected(init.error());
     }

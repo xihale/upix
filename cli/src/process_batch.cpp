@@ -64,7 +64,7 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
     request.config = config;
     request.recommend_tile_size = effective.recommend_tile_size;
     request.force = a.force;
-    request.use_gpu = a.use_gpu;
+    request.use_gpu = a.use_gpu || (!a.use_cpu && config.gpu_id >= 0);
     request.jobs = a.jobs;
     request.jobs_explicit = a.jobs_explicit;
 

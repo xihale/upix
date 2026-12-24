@@ -247,14 +247,54 @@ bool Coordinator::run_handshake(WorkerConnection& conn) {
     return true;
 }
 
+// Determine whether a captured CLIENT_SUBMIT payload carries the extended
+// (156-byte) or legacy (140-byte) struct header, and unpack into `task_out`
+// (zero-filling the sizing tail for legacy frames). Returns the header byte
+// size on success, or 0 if the payload is shorter than the legacy struct.
+static auto parse_submit_header(const std::vector<uint8_t>& payload,
+                                ClientTaskSubmit& task_out) -> size_t {
+    if (payload.size() < kLegacyClientTaskSubmitSize) {
+        return 0;
+    }
+    uint32_t declared_len = 0;
+    std::memcpy(&declared_len,
+                payload.data() + offsetof(ClientTaskSubmit, input_data_length),
+                sizeof(declared_len));
+
+    size_t header_size = 0;
+    if (payload.size() == sizeof(ClientTaskSubmit)) {
+        header_size = sizeof(ClientTaskSubmit);
+    } else if (payload.size() == kLegacyClientTaskSubmitSize) {
+        header_size = kLegacyClientTaskSubmitSize;
+    } else if (payload.size() > sizeof(ClientTaskSubmit) &&
+               sizeof(ClientTaskSubmit) + static_cast<size_t>(declared_len) ==
+                   payload.size()) {
+        header_size = sizeof(ClientTaskSubmit);
+    } else if (kLegacyClientTaskSubmitSize + static_cast<size_t>(declared_len) ==
+               payload.size()) {
+        header_size = kLegacyClientTaskSubmitSize;
+    } else if (payload.size() >= sizeof(ClientTaskSubmit)) {
+        header_size = sizeof(ClientTaskSubmit);
+    } else {
+        header_size = kLegacyClientTaskSubmitSize;
+    }
+
+    task_out = ClientTaskSubmit{};
+    std::memcpy(static_cast<void*>(&task_out), payload.data(), header_size);
+    return header_size;
+}
+
 // Declared chunked length for a captured submit (0 = legacy single-frame /
 // invalid declaration). DATA continuations are matched against this.
 uint32_t Coordinator::declared_chunk_len(const CapturedSubmit& cap) {
-    if (cap.payload.size() != sizeof(ClientTaskSubmit)) {
+    if (cap.payload.size() != sizeof(ClientTaskSubmit) &&
+        cap.payload.size() != kLegacyClientTaskSubmitSize) {
         return 0;
     }
     ClientTaskSubmit p{};
-    std::memcpy(&p, cap.payload.data(), sizeof(p));
+    if (parse_submit_header(cap.payload, p) == 0) {
+        return 0;
+    }
     if (p.input_data_length == 0 || p.input_data_length > MAX_NETWORK_PAYLOAD) {
         return 0;
     }
@@ -325,14 +365,14 @@ void Coordinator::start_ahead_decode(CapturedSubmit& cap) {
     // and try to join itself (std::system_error: Resource deadlock avoided).
     AheadDecode* state = cap.ahead.get();
     ClientTaskSubmit task{};
-    std::memcpy(&task, cap.payload.data(), sizeof(task));
+    const size_t header_size = parse_submit_header(cap.payload, task);
     // Source snapshot: staged chunks for chunked submits, the payload tail
     // for legacy inline ones. Either way a copy — the entry keeps owning its
     // bytes because reassembly/serving reads them again later.
     std::vector<uint8_t> source;
-    if (cap.staged_data.empty() &&
-        cap.payload.size() > sizeof(ClientTaskSubmit)) {
-        source.assign(cap.payload.begin() + sizeof(ClientTaskSubmit),
+    if (cap.staged_data.empty() && header_size > 0 &&
+        cap.payload.size() > header_size) {
+        source.assign(cap.payload.begin() + static_cast<std::ptrdiff_t>(header_size),
                       cap.payload.end());
     } else {
         source = cap.staged_data;
@@ -377,24 +417,25 @@ void Coordinator::maybe_launch_head_prefetch(
     if (head.ahead) {
         return;
     }
-    // A payload shorter than the submit struct is not a submit at all: the
-    // pump answers it with a framing error when served. Read nothing from it —
-    // the copy below would read past the buffer.
-    if (head.payload.size() < sizeof(ClientTaskSubmit)) {
+    // A payload shorter than the legacy submit struct is not a submit at all:
+    // the pump answers it with a framing error when served. Read nothing from
+    // it — the copy below would read past the buffer.
+    if (head.payload.size() < kLegacyClientTaskSubmitSize) {
         return;
     }
     size_t have = 0;
     uint32_t want = 0;
-    if (head.payload.size() == sizeof(ClientTaskSubmit)) {
+    ClientTaskSubmit p{};
+    const size_t header_size = parse_submit_header(head.payload, p);
+    const bool is_chunked = (head.payload.size() == header_size);
+    if (is_chunked) {
         // Chunked framing: declared length drives staged completion.
         want = declared_chunk_len(head);
         have = head.staged_data.size();
     } else {
         // Legacy single-frame framing: input rides behind the struct.
-        ClientTaskSubmit p{};
-        std::memcpy(&p, head.payload.data(), sizeof(p));
         want = p.input_data_length;
-        have = head.payload.size() - sizeof(ClientTaskSubmit);
+        have = head.payload.size() - header_size;
     }
     if (want == 0 || want > MAX_NETWORK_PAYLOAD || have < want) {
         return;
@@ -403,17 +444,17 @@ void Coordinator::maybe_launch_head_prefetch(
     LOG_INFO("Coordinator",
              "Submit-ahead prefetch decode started for {} ({})",
              detail::format_bytes(want),
-             head.payload.size() == sizeof(ClientTaskSubmit) ? "chunked"
-                                                             : "inline");
+             is_chunked ? "chunked" : "inline");
 }
 
 bool Coordinator::capture_input_complete(const CapturedSubmit& cap) {
-    if (cap.payload.size() == sizeof(ClientTaskSubmit)) {
+    if (cap.payload.size() == sizeof(ClientTaskSubmit) ||
+        cap.payload.size() == kLegacyClientTaskSubmitSize) {
         // Chunked framing: complete once staged bytes reach the declared len.
         const uint32_t want = declared_chunk_len(cap);
         return want > 0 && cap.staged_data.size() >= want;
     }
-    if (cap.payload.size() < sizeof(ClientTaskSubmit)) {
+    if (cap.payload.size() < kLegacyClientTaskSubmitSize) {
         return false;  // malformed; the pump replies an error when served
     }
     // Legacy single-frame framing: struct + input inline, so whatever the
@@ -425,10 +466,14 @@ bool Coordinator::assemble_capture(const CapturedSubmit& cap,
                                    ClientTaskSubmit& task_out,
                                    std::vector<uint8_t>& input_out,
                                    std::string& err) {
-    std::memcpy(&task_out, cap.payload.data(), sizeof(task_out));
+    const size_t header_size = parse_submit_header(cap.payload, task_out);
+    if (header_size == 0) {
+        err.clear();
+        return false;
+    }
     const uint32_t data_len = task_out.input_data_length;
 
-    if (cap.payload.size() == sizeof(ClientTaskSubmit)) {
+    if (cap.payload.size() == header_size) {
         // Chunked: staged_data must hold exactly the declared payload.
         if (data_len == 0 || data_len > MAX_NETWORK_PAYLOAD) {
             err = "invalid chunked submit size";
@@ -442,11 +487,11 @@ bool Coordinator::assemble_capture(const CapturedSubmit& cap,
     // Legacy single-frame: struct + bytes tail. A structurally broken frame
     // here means the peer violated framing — caller drops the connection.
     if (data_len > MAX_NETWORK_PAYLOAD ||
-        sizeof(ClientTaskSubmit) + data_len > cap.payload.size()) {
+        header_size + data_len > cap.payload.size()) {
         err.clear();
         return false;
     }
-    input_out.assign(cap.payload.begin() + sizeof(ClientTaskSubmit),
+    input_out.assign(cap.payload.begin() + static_cast<std::ptrdiff_t>(header_size),
                      cap.payload.end());
     return true;
 }
@@ -516,7 +561,7 @@ bool Coordinator::pump_session_submits(
         // would poll for DATA chunks that can never complete it and wedge the
         // session forever. Treat it as the framing violation it is.
         if (!captures.empty() &&
-            captures.front().payload.size() < sizeof(ClientTaskSubmit)) {
+            captures.front().payload.size() < kLegacyClientTaskSubmitSize) {
             LOG_WARNING("Coordinator",
                         "Peer {} sent a CLIENT_SUBMIT shorter than the submit "
                         "struct ({} bytes); dropping",
@@ -544,7 +589,8 @@ bool Coordinator::pump_session_submits(
             }
             LOG_INFO("Coordinator", "Serving staged submit: {} ({})",
                      detail::format_bytes(input.size()),
-                     cap.payload.size() == sizeof(ClientTaskSubmit)
+                     (cap.payload.size() == sizeof(ClientTaskSubmit) ||
+                      cap.payload.size() == kLegacyClientTaskSubmitSize)
                          ? "chunked" : "inline");
 
             auto live = std::make_unique<LiveTask>();
@@ -825,6 +871,10 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
         ProcessingConfig config;
         config.tile_size = static_cast<int>(task.tile_size);
         config.tile_overlap = static_cast<int>(task.tile_overlap);
+        config.output_scale = static_cast<double>(task.output_scale);
+        config.output_width = static_cast<int>(task.output_width);
+        config.output_height = static_cast<int>(task.output_height);
+        config.resize_filter = std::string(from_wire_resize_filter(task.resize_filter));
 
         // Stream progress to the phone during the upscale (NAT keepalive +
         // real progress for the UI), throttled to whole-percent changes.
@@ -1142,6 +1192,7 @@ void Coordinator::handle_client(std::stop_token st,
                 // worker pump actually runs depth+1 concurrent tasks so task
                 // N's encode/transfer overlaps with N+1's inference.
                 cresp.pipeline_depth = 2;
+                cresp.custom_sizing = 1;
                 if (!send_encrypted(conn, MessageType::MSG_CLIENT_CONNECT_RESPONSE,
                                     &cresp, sizeof(cresp))) {
                     LOG_ERROR("Coordinator", "Failed to send CONNECT_RESPONSE");

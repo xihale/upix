@@ -1,6 +1,7 @@
 #include "app_state/internal.hpp"
 #include "i18n.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -60,6 +61,34 @@ void AppState::initRuntime() {
 
     refreshModels();
     refreshDaemonStatus();
+
+    spawnWorker([this](std::shared_ptr<std::atomic<bool>> alive) {
+        try {
+            auto engine = upix::create_ncnn_engine();
+            auto all = engine->list_devices();
+            std::vector<upix::DeviceCapability> gpus;
+            for (auto& d : all) {
+                if (d.type == upix::DeviceType::GPU_VULKAN) {
+                    gpus.push_back(std::move(d));
+                }
+            }
+            if (!alive->load(std::memory_order_acquire)) return;
+            post([this, gpus = std::move(gpus)]() mutable {
+                snap_.gpu_devices = std::move(gpus);
+                if (snap_.gpu_id >= 0) {
+                    const bool found = std::any_of(
+                        snap_.gpu_devices.begin(), snap_.gpu_devices.end(),
+                        [id = snap_.gpu_id](const upix::DeviceCapability& d) {
+                            return d.device_index == id;
+                        });
+                    if (!found) {
+                        snap_.gpu_id = -1;
+                        scheduleSavePrefs();
+                    }
+                }
+            });
+        } catch (...) {}
+    });
 
     const int initPort = snap_.host.port;
     spawnWorker([this, initPort](std::shared_ptr<std::atomic<bool>> alive) {

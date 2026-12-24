@@ -227,7 +227,7 @@ void test_reaper_stop_wakeup_unit() {
 
 class FakeLifecycleEngine final : public Engine {
 public:
-    auto initialize(DeviceType preferred) -> expected<void, EngineError> override {
+    auto initialize(DeviceType preferred, int = -1) -> expected<void, EngineError> override {
         device_ = preferred;
         return {};
     }

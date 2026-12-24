@@ -128,6 +128,7 @@ target("upix")
     add_includedirs("src", "$(projectdir)/share")
     add_files(
         "src/main.cpp",
+        "src/app/clipboard.cpp",
         "src/app/vk_backend.cpp",
         "src/app/vk_texture.cpp",
         "src/app/image_scale.cpp",
@@ -262,6 +263,23 @@ target("test_image_scaled_decode")
     end
     add_includedirs("src", "$(projectdir)/share")
     add_files("tests/test_image_scaled_decode.cpp")
+    set_targetdir("$(projectdir)/desktop/build/tests")
+
+-- Headless clipboard codec test (PNG passthrough, JPEG/WebP -> PNG re-encode, RGBA conversion)
+target("test_clipboard")
+    set_kind("binary")
+    set_default(false)
+    add_tests("default", {rundir = "$(projectdir)"})
+    add_deps("upix-core")
+    add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "libdeflate")
+    if has_config("tiff") then
+        add_packages("libtiff")
+    end
+    if is_plat("macosx") then
+        add_frameworks("CoreFoundation")
+    end
+    add_includedirs("src", "$(projectdir)/share")
+    add_files("tests/test_clipboard.cpp")
     set_targetdir("$(projectdir)/desktop/build/tests")
 
 -- Diagnostic probe (NOT a suite test; needs a real GPU + a model file):

@@ -25,7 +25,6 @@ runs:
             # job before xmake even runs. ccache is optional — xmake disables
             # its compiler wrapper when the tool is missing — so only install
             # it where bottles exist.
-            brew install libdeflate
             if [[ "${RUNNER_ARCH}" != "X64" ]]; then
               brew install ccache
             fi

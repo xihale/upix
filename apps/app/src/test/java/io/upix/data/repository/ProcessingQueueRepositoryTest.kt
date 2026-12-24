@@ -277,6 +277,81 @@ class ProcessingQueueRepositoryTest {
         assertFalse(tempQueueFile.exists())
     }
 
+    @Test
+    fun legacyQueueJsonWithoutOutputUrisDeserializesAndFallsBackToLastOutputUri() {
+        queueFile.writeText(
+            """
+            {
+              "isQueueRunning": false,
+              "items": [
+                {
+                  "id": "legacy-completed",
+                  "source": "content://images/legacy.jpg",
+                  "modelName": "Real-ESRGANv3-anime-x2",
+                  "distributedMode": false,
+                  "createdAtEpochMs": 42,
+                  "status": "COMPLETED",
+                  "lastOutputUri": "content://outputs/legacy.png"
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        val restoredRepository = ProcessingQueueRepository(
+            context = context,
+            logRepository = logRepository
+        )
+        val loaded = restoredRepository.loadQueue()
+        val item = loaded.items.single()
+        assertEquals("content://outputs/legacy.png", item.lastOutputUri)
+        assertEquals(listOf("content://outputs/legacy.png"), item.outputUris)
+    }
+
+    @Test
+    fun multiOutputUrisRoundTripInOrderThroughPersistence() {
+        val orderedOutputs = listOf(
+            "content://outputs/img_01.png",
+            "content://outputs/img_02.png",
+            "content://outputs/img_03.png"
+        )
+        runBlocking {
+            repository.persistQueue(
+                ProcessingQueueSnapshot(
+                    items = listOf(
+                        PersistedQueueItem(
+                            id = "batch-3",
+                            source = "content://folder/batch",
+                            modelName = "Real-ESRGANv3-anime-x2",
+                            distributedMode = false,
+                            createdAtEpochMs = 100L,
+                            expectedItems = 3,
+                            status = PersistedQueueItemStatus.COMPLETED,
+                            lastOutputUri = null,
+                            outputUris = listOf(
+                                "  content://outputs/img_01.png ",
+                                "content://outputs/img_02.png",
+                                "content://outputs/img_02.png",
+                                " ",
+                                "content://outputs/img_03.png"
+                            )
+                        )
+                    ),
+                    isQueueRunning = false
+                )
+            )
+        }
+
+        val restoredRepository = ProcessingQueueRepository(
+            context = context,
+            logRepository = logRepository
+        )
+        val loaded = restoredRepository.loadQueue()
+        val item = loaded.items.single()
+        assertEquals(orderedOutputs, item.outputUris)
+        assertEquals("content://outputs/img_01.png", item.lastOutputUri)
+    }
+
     companion object {
         private const val QUEUE_FILE_NAME = "processing_queue.json"
     }

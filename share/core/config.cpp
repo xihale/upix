@@ -33,6 +33,7 @@ struct JsonMeta<ProcessingConfig> {
         JsonField{"min_tile_size", &ProcessingConfig::min_tile_size},
         JsonField{"max_tile_size", &ProcessingConfig::max_tile_size},
         JsonField{"use_gpu", &ProcessingConfig::use_gpu},
+        JsonField{"gpu_id", &ProcessingConfig::gpu_id},
         JsonField{"model_name", &ProcessingConfig::model_name},
         JsonField{"output_format", &ProcessingConfig::output_format},
         JsonField{"output_quality", &ProcessingConfig::output_quality},
@@ -141,6 +142,10 @@ auto ProcessingConfig::validate() const -> std::vector<std::string> {
 
     if (batch_size < kBatchSizeMin || batch_size > kBatchSizeMax) {
         errors.push_back("batch_size must be between 1 and 64");
+    }
+
+    if (gpu_id < -1) {
+        errors.push_back("gpu_id must be -1 (auto) or >= 0");
     }
 
     if (min_tile_size > max_tile_size) {

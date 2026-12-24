@@ -334,7 +334,7 @@ add_requires("ncnn~runtime 20260526", {configs = {vulkan = true, online_spirv = 
 add_requires("libwebp >=1.6.0", {configs = {libwebpmux = true}})
 add_requires("libpng", "libjpeg", "libsodium")
 add_requires("yyjson 0.13.0")
-add_requires("libdeflate", {system = not is_plat("android") and not is_cross()})
+add_requires("libdeflate", {system = is_plat("linux") and not is_cross()})
 -- libtiff: security floor >=4.5.1 (CVE fixes + thread-safe TIFFOpenOptions);
 -- zlib enables Deflate-compressed TIFFs while unused codecs (JBIG/LZMA/LERC/
 -- ZSTD/WebP-in-TIFF) remain disabled.

@@ -178,9 +178,39 @@ int main() {
         CHECK(decoded.webp_lossless);
         CHECK(decoded.avif_subsampling == 444);
         CHECK(decoded.avif_threads == 12);
+        // Custom sizing tail: appended-at-tail fields + wire filter round-trip.
+        s.output_scale = 2.5f;
+        s.output_width = 1920;
+        s.output_height = 1080;
+        s.resize_filter = to_wire_resize_filter("bicubic");
+        std::memcpy(buf.data(), &s, sizeof(s));
+        std::memcpy(&back, buf.data(), sizeof(back));
+        CHECK(back.output_scale == 2.5f);
+        CHECK(back.output_width == 1920);
+        CHECK(back.output_height == 1080);
+        CHECK(back.resize_filter == static_cast<uint32_t>(ResizeFilterWire::Bicubic));
+        CHECK(from_wire_resize_filter(back.resize_filter) == "bicubic");
+        CHECK(to_wire_resize_filter("lanczos") == static_cast<uint32_t>(ResizeFilterWire::Lanczos3));
+        CHECK(from_wire_resize_filter(static_cast<uint32_t>(ResizeFilterWire::Lanczos3)) == "lanczos");
+
+        // Legacy 140-byte frame prefix round-trips cleanly with zeroed sizing tail.
+        std::vector<uint8_t> legacy_buf(kLegacyClientTaskSubmitSize);
+        std::memcpy(legacy_buf.data(), &s, kLegacyClientTaskSubmitSize);
+        ClientTaskSubmit legacy_back{};
+        std::memcpy(static_cast<void*>(&legacy_back), legacy_buf.data(), kLegacyClientTaskSubmitSize);
+        CHECK(legacy_back.tile_size == 64);
+        CHECK(legacy_back.output_quality == 88);
+        CHECK(legacy_back.encoder.avif_speed == 9);
+        CHECK(legacy_back.output_scale == 0.0f);
+        CHECK(legacy_back.output_width == 0);
+        CHECK(legacy_back.output_height == 0);
+        CHECK(legacy_back.resize_filter == 0);
+
         // Appended layouts keep natural 4-byte alignment on arm64 and x86_64.
         CHECK(sizeof(EncoderOptionsWire) == 28);
-        CHECK(sizeof(ClientTaskSubmit) == 140);
+        CHECK(kLegacyClientTaskSubmitSize == 140);
+        CHECK(sizeof(ClientTaskSubmit) == 156);
+        CHECK(sizeof(ClientConnectResponse) == 6);
         // 128-byte base + 8-byte force/reserved tail (daemon legacy floor: sizeof - 8).
         CHECK(sizeof(ServeRequest) == 136);
     }
