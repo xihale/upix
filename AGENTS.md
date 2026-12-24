@@ -29,7 +29,7 @@ Before committing or opening a pull request, run the checks corresponding to eve
 |---|---|---|
 | Native C++ (Core / CLI / Desktop) | `share/`, `cli/`, `desktop/`, `xmake.lua` | `xmake tests` (or `xmake tests -m debug`) |
 | Desktop UI Contracts | `desktop/` | `bash desktop/tests/lint_ui.sh` |
-| Android JVM Unit Tests | `apps/` | `cd apps && ./gradlew testDebugUnitTest -x xmakeNative --no-daemon` |
+| Android (JVM Unit Tests & Lint) | `apps/` | `cd apps && ./gradlew testDebugUnitTest -x xmakeNative --no-daemon`<br>`cd apps && ./gradlew :app:lintDebug -x xmakeNative --no-daemon` |
 | Android APK Build | `apps/`, `tools/dump_spirv.cpp`, `tools/xmake.lua` | `xmake spirv --force`<br>`cd apps && ./gradlew assembleDebug --no-daemon` |
 | Web (ESLint, Unit Tests, WASM + Vite Build, Bundle Budget) | `web/` | `npm --prefix web run lint`<br>`npm --prefix web test`<br>`npm --prefix web run build:wasm && npm --prefix web run build && npm --prefix web run check:bundle` |
 | Zig WASM | `wasm/` | `cd wasm && zig fmt --check .`<br>`cd wasm && zig build test` |

@@ -61,9 +61,9 @@ import io.upix.viewmodel.ProcessingViewModel
 fun UpixNavigation(
     container: AppContainer,
     navController: NavHostController,
+    modifier: Modifier = Modifier,
     incomingShareBatch: IncomingShareBatch? = null,
-    onIncomingShareConsumed: (Long) -> Unit = {},
-    modifier: Modifier = Modifier
+    onIncomingShareConsumed: (Long) -> Unit = {}
 ) {
     val context = LocalContext.current
     val mainViewModel: MainViewModel = viewModel(factory = MainViewModel.factory(container))

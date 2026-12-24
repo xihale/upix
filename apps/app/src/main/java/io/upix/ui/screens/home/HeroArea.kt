@@ -82,6 +82,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
@@ -408,7 +409,7 @@ private fun FolderCountBadge(
             )
             Text(
                 text = folderCount?.let { count ->
-                    stringResource(R.string.hero_folder_badge_count, count)
+                    pluralStringResource(R.plurals.hero_folder_badge_count, count, count)
                 } ?: stringResource(R.string.hero_folder_badge),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurface
@@ -1172,7 +1173,7 @@ private fun PreviewSheetFooter(
             val folderCount by produceFolderImageCount(source)
             val infoText = if (isFolderSource) {
                 folderCount?.let { count ->
-                    stringResource(R.string.hero_folder_badge_count, count)
+                    pluralStringResource(R.plurals.hero_folder_badge_count, count, count)
                 } ?: stringResource(R.string.hero_folder_badge)
             } else {
                 previewDisplayName(source)

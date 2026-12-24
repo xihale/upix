@@ -238,7 +238,11 @@ internal fun buildShareMultipleImagesChooserIntent(
         clipData = combinedClipData
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    val chooserTitle = context.getString(R.string.share_images_chooser_title, uriList.size)
+    val chooserTitle = context.resources.getQuantityString(
+        R.plurals.share_images_chooser_title,
+        uriList.size,
+        uriList.size
+    )
     return Intent.createChooser(sendIntent, chooserTitle).apply {
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
