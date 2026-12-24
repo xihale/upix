@@ -1,7 +1,7 @@
 -- Desktop GUI target (SDL3 + Vulkan + Dear ImGui, direct linkage to share/).
 target("upix")
     set_kind("binary")
-    set_rules("upix.host_isa", "upix.upx")
+    add_rules("upix.host_isa", "upix.upx")
 
     on_load(function (target)
         import("core.project.project")

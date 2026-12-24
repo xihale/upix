@@ -3,7 +3,7 @@
 -- (or imported locally with `upix model import`).
 target("upix-cli")
     set_kind("binary")
-    set_rules("upix.host_isa", "upix.upx")
+    add_rules("upix.host_isa", "upix.upx")
 
     -- Single source of truth: root xmake.lua's set_version() feeds the
     -- CLI11 --version output via UPIX_VERSION (cli_app.cpp). The
