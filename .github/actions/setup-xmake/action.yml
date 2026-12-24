@@ -6,6 +6,14 @@ inputs:
     description: "host or android — xmake packages are plat-specific; keys must not mix"
     required: true
 
+outputs:
+  cache-hit:
+    description: "Whether an exact match was found for the xmake packages cache key."
+    value: ${{ steps.xmake-packages-cache.outputs.cache-hit }}
+  cache-primary-key:
+    description: "Primary cache key computed for ~/.xmake/packages."
+    value: ${{ steps.xmake-packages-cache.outputs.cache-primary-key }}
+
 runs:
   using: composite
   steps:
@@ -39,11 +47,9 @@ runs:
       with:
         xmake-version: "3.1.0"
 
-    # Restore + save split (instead of one actions/cache step with
-    # save-always, which actions/cache documents as not working as intended):
-    # persist package builds even when a later step fails or the job hits its
-    # timeout, so a cold macos-x86_64 build resumes instead of dying in the
-    # same place forever.
+    # Restore only during setup; saving is deferred to ./.github/actions/save-xmake-cache
+    # with `if: always()` after the job's build steps so compiled packages are persisted
+    # on success and partial progress is saved on failure/timeout for slow runners.
     - name: Restore xmake packages cache
       id: xmake-packages-cache
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4 (v4.3.0)
@@ -52,13 +58,6 @@ runs:
         key: xmake-${{ inputs.cache-kind }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('xmake.lua', 'share/xmake.lua', 'share/perf/xmake.lua', 'cli/xmake.lua', 'desktop/xmake.lua', 'apps/xmake.lua', 'tools/xmake.lua', 'packages/**') }}
         restore-keys: |
           xmake-${{ inputs.cache-kind }}-${{ runner.os }}-${{ runner.arch }}-
-
-    - name: Save xmake packages cache
-      if: always() && steps.xmake-packages-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4 (v4.3.0)
-      with:
-        path: ~/.xmake/packages
-        key: ${{ steps.xmake-packages-cache.outputs.cache-primary-key }}
 
     - name: Cache ccache
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4 (v4.3.0)
