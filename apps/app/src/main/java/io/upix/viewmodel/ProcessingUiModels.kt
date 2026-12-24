@@ -12,6 +12,12 @@ import io.upix.data.repository.ResolvedImageInput
 // construction), which keeps these states skippable for Compose.
 
 @Immutable
+data class PairedPreviewUris(
+    val outputUri: String,
+    val inputUri: String? = null
+)
+
+@Immutable
 data class LastRunOutcome(
     val taskId: String,
     val batchId: String?,
@@ -21,6 +27,7 @@ data class LastRunOutcome(
     val totalItems: Int,
     val failedItems: Int,
     val outputUri: String?,
+    val inputUri: String? = null,
     val lastErrorMessage: String?
 )
 
@@ -52,7 +59,8 @@ data class ProcessingQueueItemSummary(
     val status: PersistedQueueItemStatus = PersistedQueueItemStatus.PENDING,
     val attempts: Int = 0,
     val lastErrorMessage: String? = null,
-    val lastOutputUri: String? = null
+    val lastOutputUri: String? = null,
+    val lastInputUri: String? = null
 )
 
 @Immutable

@@ -86,6 +86,7 @@ import io.upix.ui.theme.Spacing
 import io.upix.ui.theme.ValueMono
 import io.upix.viewmodel.MainUiState
 import io.upix.viewmodel.ModelsUiState
+import io.upix.viewmodel.PairedPreviewUris
 import io.upix.viewmodel.ProcessingUiState
 
 /**
@@ -131,7 +132,8 @@ data class HomeCallbacks(
     val onResolveQueuedBatchOutputUri: (String) -> String? = { null },
     val onOpenHelp: () -> Unit = {},
     val onDismissLastRunOutcome: () -> Unit = {},
-    val onClearAutoUploadError: () -> Unit = {}
+    val onClearAutoUploadError: () -> Unit = {},
+    val onResolveQueuedBatchPreviewPair: (String) -> PairedPreviewUris? = { null }
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -185,7 +187,8 @@ fun HomeScreen(
         onResolveQueuedBatchOutputUri,
         onOpenHelp,
         onDismissLastRunOutcome,
-        onClearAutoUploadError
+        onClearAutoUploadError,
+        onResolveQueuedBatchPreviewPair
     ) = callbacks
     val selectModelLabel = stringResource(R.string.home_model_select)
     val snackbarConnectingMessage = stringResource(R.string.home_snackbar_connecting)
@@ -225,6 +228,7 @@ fun HomeScreen(
     var returnToModelPickerOnRemoteDismiss by rememberSaveable { mutableStateOf(false) }
     var queueSheetVisible by rememberSaveable { mutableStateOf(false) }
     var previewSource by rememberSaveable { mutableStateOf<String?>(null) }
+    var previewCompareBeforeSource by rememberSaveable { mutableStateOf<String?>(null) }
 
     // 仅在用户主动打开远程目录且列表为空时拉取，启动主页时不主动联网。
     LaunchedEffect(showRemoteModelsSheet) {
@@ -325,7 +329,10 @@ fun HomeScreen(
                 onAddFolder = onSelectImageFolder,
                 onClearInput = onClearInputSources,
                 onRemoveInput = onRemoveInputSource,
-                onPreviewInput = { source -> previewSource = source },
+                onPreviewInput = { source ->
+                    previewSource = source
+                    previewCompareBeforeSource = null
+                },
                 overlay = {
                     StageProcessingOverlay(
                         visible = isProcessing,
@@ -350,12 +357,16 @@ fun HomeScreen(
                     LastRunOutcomeCard(
                         outcome = outcome,
                         onPreview = {
-                            val uri = outcome.batchId?.let(onResolveQueuedBatchOutputUri)
+                            val pair = outcome.batchId?.let(onResolveQueuedBatchPreviewPair)
+                            val uri = pair?.outputUri
+                                ?: outcome.batchId?.let(onResolveQueuedBatchOutputUri)
                                 ?: outcome.outputUri
+                            val beforeUri = pair?.inputUri ?: outcome.inputUri
                             if (uri.isNullOrBlank()) {
                                 Toast.makeText(context, openOutputFailedMessage, Toast.LENGTH_SHORT).show()
                             } else {
                                 previewSource = uri
+                                previewCompareBeforeSource = beforeUri?.takeUnless { it == uri }
                             }
                         },
                         onOpenOutput = {
@@ -540,11 +551,13 @@ fun HomeScreen(
                 onRetryQueuedBatchFailedOnly = onRetryQueuedBatchFailedOnly,
                 // 点卡片本体 = 应用内预览输出图；仅 FolderOpen 图标才外部分享/打开。
                 onPreviewQueuedBatchOutput = { batchId ->
-                    val uri = onResolveQueuedBatchOutputUri(batchId)
+                    val pair = onResolveQueuedBatchPreviewPair(batchId)
+                    val uri = pair?.outputUri ?: onResolveQueuedBatchOutputUri(batchId)
                     if (uri.isNullOrBlank()) {
                         Toast.makeText(context, openOutputFailedMessage, Toast.LENGTH_SHORT).show()
                     } else {
                         previewSource = uri
+                        previewCompareBeforeSource = pair?.inputUri?.takeUnless { it == uri }
                     }
                 },
                 onOpenQueuedBatchOutput = onOpenQueuedBatchOutput,
@@ -560,9 +573,13 @@ fun HomeScreen(
         // 输入图与已完成输出图共用同一预览 sheet；输出为单图 URI，非损坏态。
         PreviewBottomSheet(
             source = source,
+            compareBeforeSource = previewCompareBeforeSource,
             isCorrupted = source in corruptedSources,
             onShare = onShareImageSource,
-            onDismiss = { previewSource = null }
+            onDismiss = {
+                previewSource = null
+                previewCompareBeforeSource = null
+            }
         )
     }
 

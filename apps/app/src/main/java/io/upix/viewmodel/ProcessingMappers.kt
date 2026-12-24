@@ -57,7 +57,8 @@ internal fun ProcessingQueueItemSummary.toPersistedQueueItem(): PersistedQueueIt
         status = status,
         attempts = attempts,
         lastErrorMessage = lastErrorMessage,
-        lastOutputUri = lastOutputUri
+        lastOutputUri = lastOutputUri,
+        lastInputUri = lastInputUri
     )
 }
 
@@ -78,7 +79,8 @@ internal fun PersistedQueueItem.toUiQueueItem(): ProcessingQueueItemSummary {
         status = status,
         attempts = attempts,
         lastErrorMessage = lastErrorMessage,
-        lastOutputUri = lastOutputUri
+        lastOutputUri = lastOutputUri,
+        lastInputUri = lastInputUri
     )
 }
 

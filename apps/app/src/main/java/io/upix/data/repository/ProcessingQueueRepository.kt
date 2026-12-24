@@ -39,7 +39,8 @@ data class PersistedQueueItem(
     val status: PersistedQueueItemStatus = PersistedQueueItemStatus.PENDING,
     val attempts: Int = 0,
     val lastErrorMessage: String? = null,
-    val lastOutputUri: String? = null
+    val lastOutputUri: String? = null,
+    val lastInputUri: String? = null
 )
 
 @Serializable
@@ -135,7 +136,8 @@ class ProcessingQueueRepository(
                     status = item.status,
                     attempts = item.attempts.coerceAtLeast(0),
                     lastErrorMessage = item.lastErrorMessage?.trim()?.ifBlank { null },
-                    lastOutputUri = item.lastOutputUri?.trim()?.ifBlank { null }
+                    lastOutputUri = item.lastOutputUri?.trim()?.ifBlank { null },
+                    lastInputUri = item.lastInputUri?.trim()?.ifBlank { null }
                 )
             }
         }

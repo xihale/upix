@@ -60,6 +60,16 @@
     <string name="hero_thumbnail_folder_cd">Folder</string>
     <string name="hero_folder_badge">Folder</string>
     <string name="hero_folder_badge_count">Folder · %1$d images</string>
+    <string name="preview_compare_original">Original</string>
+    <string name="preview_compare_upscaled">Upscaled</string>
+    <string name="preview_compare_hold_original_cd">Hold to view original image</string>
+    <string name="preview_compare_divider_cd">Before and after comparison divider</string>
+    <string name="preview_compare_divider_state">%1$d%% original</string>
+    <string name="preview_compare_move_left">Show less original</string>
+    <string name="preview_compare_move_right">Show more original</string>
+    <string name="preview_compare_reset_split">Reset split to center</string>
+    <string name="preview_compare_showing_original">Showing original</string>
+    <string name="preview_compare_showing_split">Showing split comparison</string>
 
     <!-- Home parameter card -->
     <string name="config_mode_local">Local</string>

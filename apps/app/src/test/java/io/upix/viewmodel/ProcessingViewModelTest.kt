@@ -845,13 +845,58 @@ class ProcessingViewModelTest {
             assertEquals(2, outcome?.totalItems)
             assertEquals(0, outcome?.failedItems)
             assertEquals("content://outputs/a.png", outcome?.outputUri)
+            assertEquals("content://images/a.png", outcome?.inputUri)
             assertNull(outcome?.lastErrorMessage)
             assertEquals("content://outputs/a.png", viewModel.outputUriForQueuedBatch(batchId!!))
+            assertEquals(
+                PairedPreviewUris(
+                    outputUri = "content://outputs/a.png",
+                    inputUri = "content://images/a.png"
+                ),
+                viewModel.previewPairForQueuedBatch(batchId)
+            )
+            assertEquals("content://images/a.png", state.queueItems.first().lastInputUri)
 
             viewModel.dismissLastRunOutcome()
             assertNull(viewModel.uiState.value.lastRunOutcome)
             assertEquals(1, viewModel.uiState.value.queueItems.size)
             assertEquals(PersistedQueueItemStatus.COMPLETED, viewModel.uiState.value.queueItems.first().status)
+        }
+
+    @Test
+    fun overwriteOriginalWithoutBackupOmitsCompareInputUri() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://source/overwrite-no-backup"
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(source, listOf("content://images/solo.png"))
+            }
+            val imageProcessingStore = FakeImageProcessingStore()
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                nativeImageProcessingRepository = imageProcessingStore
+            )
+
+            advanceUntilIdle()
+            val batchId = viewModel.enqueueBatch(
+                imagePath = source,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false,
+                outputDirectoryUri = null,
+                overwriteOriginal = true,
+                backupOriginal = false
+            )
+            assertNotNull(batchId)
+            viewModel.startBatchQueue()
+            advanceUntilIdle()
+
+            val outcome = viewModel.uiState.value.lastRunOutcome
+            assertNotNull(outcome)
+            assertEquals(ProcessingStatus.COMPLETED, outcome?.status)
+            assertEquals("content://outputs/solo.png", outcome?.outputUri)
+            assertNull(outcome?.inputUri)
+            val pair = viewModel.previewPairForQueuedBatch(batchId!!)
+            assertEquals("content://outputs/solo.png", pair?.outputUri)
+            assertNull(pair?.inputUri)
         }
 
     @Test
@@ -1494,7 +1539,9 @@ class ProcessingViewModelTest {
                 batchId = "batch",
                 displayPath = outputDir.absolutePath,
                 outputDirectoryUri = null,
-                internalDirectory = outputDir
+                internalDirectory = outputDir,
+                overwriteOriginal = overwriteOriginal,
+                backupOriginal = backupOriginal
             )
         }
 

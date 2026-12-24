@@ -283,18 +283,27 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     )
                 }
                 checkpointRepository.clearCheckpoint()
-                val existingOutputUri = withContext(ioDispatcher) {
-                    batchOutputRepository.firstReadyOutputUri(
+                val existingOutputPair = withContext(ioDispatcher) {
+                    batchOutputRepository.firstReadyOutputPair(
                         outputDirectory = outputDirectory,
                         inputs = allImages
                     )
+                }
+                val existingOutputUri = existingOutputPair?.outputUri
+                val existingInputUri = if (outputDirectory.overwriteOriginal && !outputDirectory.backupOriginal) {
+                    null
+                } else {
+                    existingOutputPair?.inputUri?.takeUnless { it == existingOutputUri }
                 }
                 if (!queueItemId.isNullOrBlank() && !existingOutputUri.isNullOrBlank()) {
                     viewModel.updateUiState { state ->
                         state.copy(
                             queueItems = state.queueItems.map { item ->
                                 if (item.id == queueItemId) {
-                                    item.copy(lastOutputUri = existingOutputUri)
+                                    item.copy(
+                                        lastOutputUri = existingOutputUri,
+                                        lastInputUri = existingInputUri
+                                    )
                                 } else {
                                     item
                                 }
@@ -330,6 +339,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             totalItems = totalItems,
                             failedItems = 0,
                             outputUri = existingOutputUri,
+                            inputUri = existingInputUri,
                             lastErrorMessage = null
                         )
                     )
@@ -488,11 +498,19 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         )
                         if (!queueItemId.isNullOrBlank()) {
                             val dest = destination
+                            val pairedInput = if (outputDirectory.overwriteOriginal && !outputDirectory.backupOriginal) {
+                                null
+                            } else {
+                                headUri.takeUnless { it == dest }
+                            }
                             viewModel.updateUiState { state ->
                                 state.copy(
                                     queueItems = state.queueItems.map { queueItem ->
                                         if (queueItem.id == queueItemId) {
-                                            queueItem.copy(lastOutputUri = dest)
+                                            queueItem.copy(
+                                                lastOutputUri = dest,
+                                                lastInputUri = pairedInput
+                                            )
                                         } else {
                                             queueItem
                                         }
@@ -897,11 +915,19 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                     "Processed ${item.displayName} -> $destination (${elapsedMs}ms, done=$successfulCount/$totalItems, pending=${pendingByUri.size})"
                                 )
                                 if (!queueItemId.isNullOrBlank()) {
+                                    val pairedInput = if (outputDirectory.overwriteOriginal && !outputDirectory.backupOriginal) {
+                                        null
+                                    } else {
+                                        itemUri.takeUnless { it == destination }
+                                    }
                                     viewModel.updateUiState { state ->
                                         state.copy(
                                             queueItems = state.queueItems.map { queueItem ->
                                                 if (queueItem.id == queueItemId) {
-                                                    queueItem.copy(lastOutputUri = destination)
+                                                    queueItem.copy(
+                                                        lastOutputUri = destination,
+                                                        lastInputUri = pairedInput
+                                                    )
                                                 } else {
                                                     queueItem
                                                 }
@@ -980,20 +1006,29 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
 
                 if (pendingByUri.isEmpty()) {
                     checkpointRepository.clearCheckpoint()
-                    // Record the first ready output so the outcome card and queue
-                    // sheet can preview/open the result immediately.
-                    val outputUri = withContext(ioDispatcher) {
-                        batchOutputRepository.firstReadyOutputUri(
+                    // Record the first ready output and its paired input so the outcome
+                    // card and queue sheet can preview/compare the result immediately.
+                    val outputPair = withContext(ioDispatcher) {
+                        batchOutputRepository.firstReadyOutputPair(
                             outputDirectory = outputDirectory,
                             inputs = allImages
                         )
+                    }
+                    val outputUri = outputPair?.outputUri
+                    val inputUri = if (outputDirectory.overwriteOriginal && !outputDirectory.backupOriginal) {
+                        null
+                    } else {
+                        outputPair?.inputUri?.takeUnless { it == outputUri }
                     }
                     if (!queueItemId.isNullOrBlank() && outputUri != null) {
                         viewModel.updateUiState { state ->
                             state.copy(
                                 queueItems = state.queueItems.map { item ->
                                     if (item.id == queueItemId) {
-                                        item.copy(lastOutputUri = outputUri)
+                                        item.copy(
+                                            lastOutputUri = outputUri,
+                                            lastInputUri = inputUri
+                                        )
                                     } else {
                                         item
                                     }
@@ -1027,6 +1062,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 totalItems = totalItems,
                                 failedItems = 0,
                                 outputUri = outputUri,
+                                inputUri = inputUri,
                                 lastErrorMessage = null
                             )
                         )

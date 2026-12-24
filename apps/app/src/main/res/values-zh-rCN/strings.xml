@@ -60,6 +60,16 @@
     <string name="hero_thumbnail_folder_cd">文件夹</string>
     <string name="hero_folder_badge">文件夹</string>
     <string name="hero_folder_badge_count">文件夹 · %1$d 张图片</string>
+    <string name="preview_compare_original">原图</string>
+    <string name="preview_compare_upscaled">超分</string>
+    <string name="preview_compare_hold_original_cd">按住查看原图</string>
+    <string name="preview_compare_divider_cd">原图与超分对比滑块</string>
+    <string name="preview_compare_divider_state">原图占比 %1$d%%</string>
+    <string name="preview_compare_move_left">减少原图占比</string>
+    <string name="preview_compare_move_right">增加原图占比</string>
+    <string name="preview_compare_reset_split">重置对比线至居中</string>
+    <string name="preview_compare_showing_original">正在查看原图</string>
+    <string name="preview_compare_showing_split">正在对比查看</string>
 
     <!-- Home parameter card -->
     <string name="config_mode_local">本地</string>

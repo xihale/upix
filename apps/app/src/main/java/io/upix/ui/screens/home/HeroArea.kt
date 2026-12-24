@@ -20,11 +20,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
+import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
@@ -32,7 +35,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -54,12 +60,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -67,9 +75,17 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Constraints
@@ -85,6 +101,7 @@ import io.upix.ui.theme.Spacing
 import io.upix.ui.theme.pressable
 import io.upix.ui.theme.valueStyleFor
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import androidx.core.net.toUri
 
 // 320dp 舞台 / 全屏预览 sheet 的解码目标：默认 192px 缩略图在放大 3-5 倍后
@@ -554,10 +571,34 @@ private fun StageActionTile(
     }
 }
 
+private data class PreviewCompareBitmaps(
+    val after: ImageBitmap?,
+    val before: ImageBitmap?,
+    val settled: Boolean
+)
+
+private enum class PreviewGestureMode {
+    UNDECIDED,
+    SPLIT_DRAG,
+    TRANSFORM,
+    PASS_THROUGH
+}
+
+private val SPLIT_DIVIDER_HIT_SLOP = 28.dp
+private val SPLIT_HANDLE_SIZE = 40.dp
+private const val SPLIT_A11Y_STEP = 0.1f
+
+internal const val PREVIEW_TAG_LABEL_ORIGINAL = "preview_compare_label_original"
+internal const val PREVIEW_TAG_LABEL_UPSCALED = "preview_compare_label_upscaled"
+internal const val PREVIEW_TAG_SPLIT_HANDLE = "preview_compare_split_handle"
+internal const val PREVIEW_TAG_HOLD_ORIGINAL = "preview_compare_hold_original"
+internal const val PREVIEW_TAG_VIEWPORT = "preview_compare_viewport"
+
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
 internal fun PreviewBottomSheet(
     source: String,
+    compareBeforeSource: String? = null,
     isCorrupted: Boolean,
     onShare: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
@@ -568,18 +609,45 @@ internal fun PreviewBottomSheet(
         PREVIEW_THUMBNAIL_TARGET_SIZE_PX,
         LocalWindowInfo.current.containerSize.width
     )
-    val previewResult by produceState(
-        initialValue = ThumbnailResult(bitmap = null, settled = false),
-        source
+    val effectiveCompareSource = remember(source, compareBeforeSource) {
+        val trimmedSource = source.trim()
+        val trimmedBefore = compareBeforeSource?.trim()?.ifBlank { null }
+        if (trimmedBefore == null ||
+            trimmedBefore == trimmedSource ||
+            FolderInputInfo.isFolderSource(trimmedSource) ||
+            FolderInputInfo.isFolderSource(trimmedBefore)
+        ) {
+            null
+        } else {
+            trimmedBefore
+        }
+    }
+    val previewBitmaps by produceState(
+        initialValue = PreviewCompareBitmaps(after = null, before = null, settled = false),
+        source,
+        effectiveCompareSource
     ) {
-        value = ThumbnailResult(
-            bitmap = runCatching {
+        val afterBitmap = runCatching {
+            decodeQueueThumbnailWithLimit(
+                context = context,
+                source = source,
+                targetSizePx = previewTargetPx
+            )
+        }.getOrNull()
+        val beforeBitmap = if (afterBitmap != null && effectiveCompareSource != null) {
+            runCatching {
                 decodeQueueThumbnailWithLimit(
                     context = context,
-                    source = source,
+                    source = effectiveCompareSource,
                     targetSizePx = previewTargetPx
                 )
-            }.getOrNull(),
+            }.getOrNull()
+        } else {
+            null
+        }
+        value = PreviewCompareBitmaps(
+            after = afterBitmap,
+            before = beforeBitmap,
             settled = true
         )
     }
@@ -594,93 +662,168 @@ internal fun PreviewBottomSheet(
         containerColor = MaterialTheme.colorScheme.surface,
         scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
     ) {
-        // 照片查看器：图片铺满 sheet 宽，视口高度封顶；双指缩放（1-6x）+
-        // 拖动平移 + 双击切换放大。长图（高 > 视口）在 1x 即可上下滑动查看。
-        val result = previewResult
-        val bitmap = result.bitmap
-        var scale by remember(source) { mutableFloatStateOf(1f) }
-        var offset by remember(source) { mutableStateOf(Offset.Zero) }
-        var viewport by remember(source) { mutableStateOf(IntSize.Zero) }
-        var contentSize by remember(source) { mutableStateOf(IntSize.Zero) }
+        PreviewSheetContent(
+            source = source,
+            afterBitmap = previewBitmaps.after,
+            beforeBitmap = previewBitmaps.before,
+            settled = previewBitmaps.settled,
+            isCorrupted = isCorrupted,
+            onShare = onShare,
+            onDismiss = onDismiss
+        )
+    }
+}
 
-        // 平移夹取：内容缩放尺寸超出视口的范围内才允许偏移。
-        fun clampOffset(candidate: Offset): Offset {
-            if (bitmap == null || viewport.width == 0 || viewport.height == 0) {
-                return Offset.Zero
-            }
-            val maxX = (((contentSize.width * scale) - viewport.width) / 2f).coerceAtLeast(0f)
-            val maxY = (((contentSize.height * scale) - viewport.height) / 2f).coerceAtLeast(0f)
-            return Offset(
-                x = candidate.x.coerceIn(-maxX, maxX),
-                y = candidate.y.coerceIn(-maxY, maxY)
-            )
+@Composable
+internal fun PreviewSheetContent(
+    source: String,
+    afterBitmap: ImageBitmap?,
+    beforeBitmap: ImageBitmap?,
+    settled: Boolean,
+    isCorrupted: Boolean,
+    onShare: ((String) -> Unit)? = null,
+    onDismiss: () -> Unit
+) {
+    // 照片查看器：图片铺满 sheet 宽，视口高度封顶；双指缩放（1-6x）+
+    // 拖动平移 + 双击切换放大。长图（高 > 视口）在 1x 即可上下滑动查看。
+    val isFolderSource = FolderInputInfo.isFolderSource(source)
+    val isCompareMode = afterBitmap != null && beforeBitmap != null && !isFolderSource
+    var scale by remember(source, isCompareMode) { mutableFloatStateOf(1f) }
+    var offset by remember(source, isCompareMode) { mutableStateOf(Offset.Zero) }
+    var viewport by remember(source, isCompareMode) { mutableStateOf(IntSize.Zero) }
+    var contentSize by remember(source, isCompareMode) { mutableStateOf(IntSize.Zero) }
+    var splitFraction by remember(source, isCompareMode) { mutableFloatStateOf(0.5f) }
+    var isHoldingOriginal by remember(source, isCompareMode) { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val splitHandleHitSlopPx = with(density) { SPLIT_DIVIDER_HIT_SLOP.toPx() }
+
+    // 平移夹取：内容缩放尺寸超出视口的范围内才允许偏移。
+    fun clampOffset(candidate: Offset): Offset {
+        if (afterBitmap == null || viewport.width == 0 || viewport.height == 0) {
+            return Offset.Zero
         }
+        val maxX = (((contentSize.width * scale) - viewport.width) / 2f).coerceAtLeast(0f)
+        val maxY = (((contentSize.height * scale) - viewport.height) / 2f).coerceAtLeast(0f)
+        return Offset(
+            x = candidate.x.coerceIn(-maxX, maxX),
+            y = candidate.y.coerceIn(-maxY, maxY)
+        )
+    }
 
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 240.dp, max = 520.dp)
-                    .clipToBounds()
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                    .onSizeChanged { viewport = it }
-                    .pointerInput(source) {
-                        // detectTransformGestures 的按需消费版本：原实现从第一个 move
-                        // 起就消费全部事件，sheet 的下滑关闭永远拿不到手势。这里仅当
-                        // 「未放大（scale ≤ 1）且单指」时完全不消费，把纯拖拽让渡给
-                        // sheet；捏合缩放与放大后的单指平移仍照旧消费，缩放行为不变。
-                        val touchSlop = viewConfiguration.touchSlop
-                        awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false)
-                            var zoom = 1f
-                            var pan = Offset.Zero
-                            var pastTouchSlop = false
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                if (event.changes.any { change -> change.isConsumed }) {
-                                    break
-                                }
-                                val pressed = event.changes.filter { change -> change.pressed }
-                                if (pressed.isEmpty()) {
-                                    break
-                                }
-                                val multiTouch = pressed.size >= 2
-                                // 让渡条件：单指且未放大（1x 下 pan 本就被夹取为 0）。
-                                val passThrough = !multiTouch && scale <= 1f
-                                val panChange = Offset(
-                                    x = pressed.map { change ->
-                                        change.position.x - change.previousPosition.x
-                                    }.average().toFloat(),
-                                    y = pressed.map { change ->
-                                        change.position.y - change.previousPosition.y
-                                    }.average().toFloat()
-                                )
-                                val spread = if (multiTouch) {
-                                    (pressed[0].position - pressed[1].position).getDistance()
-                                } else {
-                                    0f
-                                }
-                                val zoomChange = if (multiTouch) {
-                                    val previousSpread = (
-                                        pressed[0].previousPosition -
-                                            pressed[1].previousPosition
-                                        ).getDistance()
-                                    if (previousSpread > 0f) spread / previousSpread else 1f
-                                } else {
-                                    1f
-                                }
-                                if (!pastTouchSlop) {
-                                    zoom *= zoomChange
-                                    pan += panChange
-                                    // 与 detectTransformGestures 相同的触达判定。
-                                    val zoomMotion = abs(1f - zoom) * spread
-                                    if (zoomMotion > touchSlop || pan.getDistance() > touchSlop) {
-                                        pastTouchSlop = true
+    val effectiveSplitFraction = if (isHoldingOriginal) 1f else splitFraction
+    val originalLabel = stringResource(R.string.preview_compare_original)
+    val upscaledLabel = stringResource(R.string.preview_compare_upscaled)
+    val dividerCd = stringResource(R.string.preview_compare_divider_cd)
+    val dividerStateText = stringResource(
+        R.string.preview_compare_divider_state,
+        (effectiveSplitFraction * 100f).roundToInt()
+    )
+    val moveLeftLabel = stringResource(R.string.preview_compare_move_left)
+    val moveRightLabel = stringResource(R.string.preview_compare_move_right)
+    val resetSplitLabel = stringResource(R.string.preview_compare_reset_split)
+    val holdOriginalCd = stringResource(R.string.preview_compare_hold_original_cd)
+    val showingOriginalState = stringResource(R.string.preview_compare_showing_original)
+    val showingSplitState = stringResource(R.string.preview_compare_showing_split)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 240.dp, max = 520.dp)
+                .testTag(PREVIEW_TAG_VIEWPORT)
+                .clipToBounds()
+                .background(
+                    if (isCompareMode) {
+                        MaterialTheme.colorScheme.surfaceContainerLowest
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHighest
+                    }
+                )
+                .onSizeChanged { viewport = it }
+                .pointerInput(source, isCompareMode, splitHandleHitSlopPx) {
+                    // detectTransformGestures 的按需消费版本：原实现从第一个 move
+                    // 起就消费全部事件，sheet 的下滑关闭永远拿不到手势。这里仅当
+                    // 「未放大（scale ≤ 1）且单指且不在对比线滑块上横向拖拽」时完全不消费，
+                    // 把纯下滑让渡给 sheet；滑块水平拖拽、捏合缩放与放大后平移照旧消费。
+                    val touchSlop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        val viewportWidth = viewport.width.toFloat()
+                        val splitX = viewportWidth * splitFraction
+                        val startedNearSplit = isCompareMode &&
+                            !isHoldingOriginal &&
+                            viewportWidth > 0f &&
+                            abs(firstDown.position.x - splitX) <= splitHandleHitSlopPx
+                        var gestureMode = PreviewGestureMode.UNDECIDED
+                        var zoom = 1f
+                        var pan = Offset.Zero
+                        var pastTouchSlop = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.changes.any { change -> change.isConsumed }) {
+                                break
+                            }
+                            val pressed = event.changes.filter { change -> change.pressed }
+                            if (pressed.isEmpty()) {
+                                break
+                            }
+                            val multiTouch = pressed.size >= 2
+                            if (multiTouch) {
+                                gestureMode = PreviewGestureMode.TRANSFORM
+                            }
+                            val panChange = Offset(
+                                x = pressed.map { change ->
+                                    change.position.x - change.previousPosition.x
+                                }.average().toFloat(),
+                                y = pressed.map { change ->
+                                    change.position.y - change.previousPosition.y
+                                }.average().toFloat()
+                            )
+                            val spread = if (multiTouch) {
+                                (pressed[0].position - pressed[1].position).getDistance()
+                            } else {
+                                0f
+                            }
+                            val zoomChange = if (multiTouch) {
+                                val previousSpread = (
+                                    pressed[0].previousPosition -
+                                        pressed[1].previousPosition
+                                    ).getDistance()
+                                if (previousSpread > 0f) spread / previousSpread else 1f
+                            } else {
+                                1f
+                            }
+                            if (!pastTouchSlop) {
+                                zoom *= zoomChange
+                                pan += panChange
+                                // 与 detectTransformGestures 相同的触达判定。
+                                val zoomMotion = abs(1f - zoom) * spread
+                                if (zoomMotion > touchSlop || pan.getDistance() > touchSlop) {
+                                    pastTouchSlop = true
+                                    if (gestureMode == PreviewGestureMode.UNDECIDED) {
+                                        gestureMode = when {
+                                            multiTouch -> PreviewGestureMode.TRANSFORM
+                                            startedNearSplit && abs(pan.x) >= abs(pan.y) ->
+                                                PreviewGestureMode.SPLIT_DRAG
+                                            scale > 1f -> PreviewGestureMode.TRANSFORM
+                                            else -> PreviewGestureMode.PASS_THROUGH
+                                        }
                                     }
                                 }
-                                if (!passThrough) {
-                                    // 触达阈值前也保持消费：否则 sheet 的拖拽可能在
-                                    // 捏合越过阈值之前先抢占指针（原实现即全程消费）。
+                            }
+                            when (gestureMode) {
+                                PreviewGestureMode.SPLIT_DRAG -> {
+                                    if (viewportWidth > 0f) {
+                                        splitFraction = (pressed[0].position.x / viewportWidth)
+                                            .coerceIn(0f, 1f)
+                                    }
+                                    event.changes.forEach { change ->
+                                        if (change.position != change.previousPosition) {
+                                            change.consume()
+                                        }
+                                    }
+                                }
+                                PreviewGestureMode.TRANSFORM -> {
                                     if (pastTouchSlop) {
                                         if (zoomChange != 1f) {
                                             scale = (scale * zoomChange).coerceIn(1f, 6f)
@@ -695,52 +838,67 @@ internal fun PreviewBottomSheet(
                                         }
                                     }
                                 }
-                                // passThrough：不消费也不更新图片状态，sheet 自行决定
-                                // 是否把这次拖拽接管为下滑关闭。
+                                PreviewGestureMode.UNDECIDED -> {
+                                    // 触达阈值前对多指/已放大保持消费：否则 sheet 的拖拽可能在
+                                    // 捏合或放大平移越过阈值之前先抢占指针。
+                                    if (multiTouch || scale > 1f) {
+                                        event.changes.forEach { change ->
+                                            if (change.position != change.previousPosition) {
+                                                change.consume()
+                                            }
+                                        }
+                                    }
+                                }
+                                PreviewGestureMode.PASS_THROUGH -> {
+                                    // 不消费也不更新图片状态，sheet 自行决定是否下滑关闭。
+                                }
                             }
                         }
                     }
-                    .pointerInput(source) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                if (scale > 1f) {
-                                    scale = 1f
-                                    offset = Offset.Zero
-                                } else {
-                                    scale = 2.5f
-                                    offset = clampOffset(Offset.Zero)
-                                }
+                }
+                .pointerInput(source, isCompareMode) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            if (scale > 1f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                scale = 2.5f
+                                offset = clampOffset(Offset.Zero)
                             }
+                        }
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            when {
+                // 解码中：只留背景，避免「暂无预览」闪现。
+                !settled -> Unit
+                afterBitmap != null -> {
+                    val infiniteHeightLayoutModifier = Modifier.layout { measurable, constraints ->
+                        // 无限高测子项：长图拿到完整固有高度布局，居中放入
+                        // 视口，溢出由外层 clipToBounds 裁掉。否则父级
+                        // heightIn(max) 会把布局压到 520dp，绘制区与平移夹取
+                        // 不一致，滑动尽头露出井底色。
+                        val placeable = measurable.measure(
+                            constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
                         )
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                when {
-                    // 解码中：只留背景，避免「暂无预览」闪现。
-                    !result.settled -> Unit
-                    bitmap != null -> Image(
-                        bitmap = bitmap,
+                        val reported = minOf(placeable.height, constraints.maxHeight)
+                        layout(constraints.maxWidth, reported) {
+                            // 居中放置：clampOffset 按「内容中心对称 ± 视口」
+                            // 夹取，放置也必须围绕同一中心，否则平移窗口会
+                            // 滑出位图边界（露灰）或永远看不到某端。
+                            placeable.placeRelative(
+                                (constraints.maxWidth - placeable.width) / 2,
+                                (reported - placeable.height) / 2
+                            )
+                        }
+                    }
+                    // Base layer: Upscaled (or single-image preview)
+                    Image(
+                        bitmap = afterBitmap,
                         contentDescription = null,
-                        modifier = Modifier
-                            // 无限高测子项：长图拿到完整固有高度布局，居中放入
-                            // 视口，溢出由外层 clipToBounds 裁掉。否则父级
-                            // heightIn(max) 会把布局压到 520dp，绘制区与平移夹取
-                            // 不一致，滑动尽头露出井底色。
-                            .layout { measurable, constraints ->
-                                val placeable = measurable.measure(
-                                    constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
-                                )
-                                val reported = minOf(placeable.height, constraints.maxHeight)
-                                layout(constraints.maxWidth, reported) {
-                                    // 居中放置：clampOffset 按「内容中心对称 ± 视口」
-                                    // 夹取，放置也必须围绕同一中心，否则平移窗口会
-                                    // 滑出位图边界（露灰）或永远看不到某端。
-                                    placeable.placeRelative(
-                                        (constraints.maxWidth - placeable.width) / 2,
-                                        (reported - placeable.height) / 2
-                                    )
-                                }
-                            }
+                        modifier = infiniteHeightLayoutModifier
                             .onSizeChanged { contentSize = it }
                             .graphicsLayer {
                                 scaleX = scale
@@ -750,74 +908,292 @@ internal fun PreviewBottomSheet(
                             },
                         contentScale = ContentScale.FillWidth
                     )
-                    else -> Text(
-                        text = if (isCorrupted) {
-                            stringResource(R.string.hero_image_corrupted)
-                        } else {
-                            stringResource(R.string.hero_no_preview)
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (isCorrupted) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
+                    if (isCompareMode) {
+                        val compareBeforeBitmap = checkNotNull(beforeBitmap)
+                        // Overlay layer: Original scaled to match the upscaled aspect box,
+                        // transformed identically and clipped in viewport coordinates.
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .drawWithContent {
+                                    clipRect(right = size.width * effectiveSplitFraction) {
+                                        this@drawWithContent.drawContent()
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                bitmap = compareBeforeBitmap,
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .layout { measurable, constraints ->
+                                        val targetWidth = if (contentSize.width > 0) {
+                                            contentSize.width
+                                        } else {
+                                            constraints.maxWidth
+                                        }
+                                        val targetHeight = if (contentSize.height > 0) {
+                                            contentSize.height
+                                        } else {
+                                            constraints.maxHeight
+                                        }
+                                        val placeable = measurable.measure(
+                                            Constraints.fixed(targetWidth, targetHeight)
+                                        )
+                                        val reported = minOf(placeable.height, constraints.maxHeight)
+                                        layout(constraints.maxWidth, reported) {
+                                            placeable.placeRelative(
+                                                (constraints.maxWidth - placeable.width) / 2,
+                                                (reported - placeable.height) / 2
+                                            )
+                                        }
+                                    }
+                                    .graphicsLayer {
+                                        scaleX = scale
+                                        scaleY = scale
+                                        translationX = offset.x
+                                        translationY = offset.y
+                                    },
+                                contentScale = ContentScale.FillBounds
+                            )
                         }
-                    )
+
+                        // Top-left pill: Original
+                        PreviewCompareLabelPill(
+                            text = originalLabel,
+                            textColor = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(Spacing.md)
+                                .testTag(PREVIEW_TAG_LABEL_ORIGINAL)
+                        )
+
+                        // Top-right pill: Upscaled (hidden while holding Original)
+                        if (!isHoldingOriginal) {
+                            PreviewCompareLabelPill(
+                                text = upscaledLabel,
+                                textColor = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(Spacing.md)
+                                    .testTag(PREVIEW_TAG_LABEL_UPSCALED)
+                            )
+                        }
+
+                        // Vertical split divider & centered teal drag handle
+                        if (!isHoldingOriginal && viewport.width > 0) {
+                            val dividerX = (viewport.width * splitFraction).roundToInt()
+                            val handleHalfPx = with(density) { (SPLIT_HANDLE_SIZE / 2).roundToPx() }
+                            val lineHalfPx = with(density) { 1.dp.roundToPx() }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterStart)
+                                    .fillMaxHeight()
+                                    .offset { IntOffset(x = dividerX - lineHalfPx, y = 0) }
+                                    .width(2.dp)
+                                    .background(MaterialTheme.colorScheme.primary)
+                            )
+                            Surface(
+                                modifier = Modifier
+                                    .align(Alignment.CenterStart)
+                                    .offset { IntOffset(x = dividerX - handleHalfPx, y = 0) }
+                                    .size(SPLIT_HANDLE_SIZE)
+                                    .testTag(PREVIEW_TAG_SPLIT_HANDLE)
+                                    .semantics {
+                                        contentDescription = dividerCd
+                                        stateDescription = dividerStateText
+                                        customActions = listOf(
+                                            CustomAccessibilityAction(moveLeftLabel) {
+                                                splitFraction = (splitFraction - SPLIT_A11Y_STEP)
+                                                    .coerceIn(0f, 1f)
+                                                true
+                                            },
+                                            CustomAccessibilityAction(moveRightLabel) {
+                                                splitFraction = (splitFraction + SPLIT_A11Y_STEP)
+                                                    .coerceIn(0f, 1f)
+                                                true
+                                            },
+                                            CustomAccessibilityAction(resetSplitLabel) {
+                                                splitFraction = 0.5f
+                                                true
+                                            }
+                                        )
+                                    },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxSize(),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.ChevronLeft,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Outlined.ChevronRight,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            val isFolderSource = FolderInputInfo.isFolderSource(source)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = Spacing.xl, end = Spacing.sm, top = Spacing.sm, bottom = Spacing.md),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    // 文件夹源：信息栏明示「文件夹 · N 张图片」（封面图只是首图），
-                    // 不再展示首图文件名与尺寸造成「只选了一张」的误读。
-                    val folderCount by produceFolderImageCount(source)
-                    val infoText = if (isFolderSource) {
-                        folderCount?.let { count ->
-                            stringResource(R.string.hero_folder_badge_count, count)
-                        } ?: stringResource(R.string.hero_folder_badge)
+                else -> Text(
+                    text = if (isCorrupted) {
+                        stringResource(R.string.hero_image_corrupted)
                     } else {
-                        previewDisplayName(source)
+                        stringResource(R.string.hero_no_preview)
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (isCorrupted) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
                     }
-                    Text(
-                        text = infoText,
-                        style = valueStyleFor(infoText),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (bitmap != null && !isFolderSource) {
-                        Text(
-                            text = "${bitmap.width} \u00d7 ${bitmap.height}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                if (!isFolderSource && !isCorrupted && onShare != null) {
-                    IconButton(onClick = { onShare(source) }) {
-                        Icon(
-                            imageVector = Icons.Outlined.Share,
-                            contentDescription = stringResource(R.string.common_share)
-                        )
-                    }
-                }
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Outlined.Close,
-                        // 这是预览 sheet 的关闭按钮（不是队列 sheet）：用通用
-                        // 「关闭」，此前借用 queue_close_cd（"关闭队列"）会让
-                        // TalkBack 读出错误的操作对象。
-                        contentDescription = stringResource(R.string.common_close)
-                    )
-                }
+                )
             }
         }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = Spacing.xl, end = Spacing.sm, top = Spacing.sm, bottom = Spacing.md),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                // 文件夹源：信息栏明示「文件夹 · N 张图片」（封面图只是首图），
+                // 不再展示首图文件名与尺寸造成「只选了一张」的误读。
+                val folderCount by produceFolderImageCount(source)
+                val infoText = if (isFolderSource) {
+                    folderCount?.let { count ->
+                        stringResource(R.string.hero_folder_badge_count, count)
+                    } ?: stringResource(R.string.hero_folder_badge)
+                } else {
+                    previewDisplayName(source)
+                }
+                Text(
+                    text = infoText,
+                    style = valueStyleFor(infoText),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (afterBitmap != null && !isFolderSource) {
+                    Text(
+                        text = "${afterBitmap.width} \u00d7 ${afterBitmap.height}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            if (isCompareMode) {
+                Surface(
+                    modifier = Modifier
+                        .height(40.dp)
+                        .clip(CircleShape)
+                        .testTag(PREVIEW_TAG_HOLD_ORIGINAL)
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                isHoldingOriginal = true
+                                try {
+                                    waitForUpOrCancellation()
+                                } finally {
+                                    isHoldingOriginal = false
+                                }
+                            }
+                        }
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = holdOriginalCd
+                            stateDescription = if (isHoldingOriginal) {
+                                showingOriginalState
+                            } else {
+                                showingSplitState
+                            }
+                            onClick(label = holdOriginalCd) {
+                                isHoldingOriginal = !isHoldingOriginal
+                                true
+                            }
+                        },
+                    shape = CircleShape,
+                    color = if (isHoldingOriginal) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    },
+                    contentColor = if (isHoldingOriginal) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = Spacing.md),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.xs)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Visibility,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = if (isHoldingOriginal) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                        Text(
+                            text = originalLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+            if (!isFolderSource && !isCorrupted && onShare != null) {
+                IconButton(onClick = { onShare(source) }) {
+                    Icon(
+                        imageVector = Icons.Outlined.Share,
+                        contentDescription = stringResource(R.string.common_share)
+                    )
+                }
+            }
+            IconButton(onClick = onDismiss) {
+                Icon(
+                    imageVector = Icons.Outlined.Close,
+                    // 这是预览 sheet 的关闭按钮（不是队列 sheet）：用通用
+                    // 「关闭」，此前借用 queue_close_cd（"关闭队列"）会让
+                    // TalkBack 读出错误的操作对象。
+                    contentDescription = stringResource(R.string.common_close)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreviewCompareLabelPill(
+    text: String,
+    textColor: androidx.compose.ui.graphics.Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.78f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = textColor,
+            modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.xs)
+        )
     }
 }
 

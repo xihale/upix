@@ -79,7 +79,8 @@ internal class ProcessingQueueController(
                     item.copy(
                         retryFailedOnly = false,
                         lastErrorMessage = null,
-                        lastOutputUri = null
+                        lastOutputUri = null,
+                        lastInputUri = null
                     )
                 } else {
                     item
@@ -103,7 +104,8 @@ internal class ProcessingQueueController(
                     status = PersistedQueueItemStatus.PENDING,
                     retryFailedOnly = false,
                     lastErrorMessage = null,
-                    lastOutputUri = null
+                    lastOutputUri = null,
+                    lastInputUri = null
                 )
             }
             logRepository.info(
@@ -265,7 +267,8 @@ internal class ProcessingQueueController(
                     status = PersistedQueueItemStatus.PENDING,
                     retryFailedOnly = false,
                     lastErrorMessage = null,
-                    lastOutputUri = null
+                    lastOutputUri = null,
+                    lastInputUri = null
                 )
             } else {
                 item
@@ -316,7 +319,8 @@ internal class ProcessingQueueController(
                         status = PersistedQueueItemStatus.PENDING,
                         retryFailedOnly = true,
                         lastErrorMessage = null,
-                        lastOutputUri = null
+                        lastOutputUri = null,
+                        lastInputUri = null
                     )
                 } else {
                     item
@@ -436,6 +440,17 @@ internal class ProcessingQueueController(
         }?.lastOutputUri
     }
 
+    fun previewPairForQueuedBatch(batchId: String): PairedPreviewUris? {
+        val normalizedBatchId = normalizeBatchId(batchId) ?: return null
+        val item = viewModel.currentUiState().queueItems.firstOrNull { queueItem ->
+            queueItem.id == normalizedBatchId && queueItem.status == PersistedQueueItemStatus.COMPLETED
+        } ?: return null
+        val outputUri = item.lastOutputUri?.trim()?.ifBlank { null } ?: return null
+        val inputUri = item.lastInputUri?.trim()?.ifBlank { null }
+            ?.takeUnless { it == outputUri }
+        return PairedPreviewUris(outputUri = outputUri, inputUri = inputUri)
+    }
+
     fun pauseBatchQueueForManualRun() {
         if (!viewModel.currentUiState().isQueueRunning) {
             return
@@ -494,7 +509,8 @@ internal class ProcessingQueueController(
                 status = PersistedQueueItemStatus.RUNNING,
                 attempts = item.attempts + 1,
                 lastErrorMessage = null,
-                lastOutputUri = null
+                lastOutputUri = null,
+                lastInputUri = null
             )
         }
         logRepository.info(
