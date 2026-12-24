@@ -120,7 +120,34 @@ jobs:
             echo "ABI mixing: expected only arm64-v8a, got: $abis" >&2
             exit 1
           }
-          jarsigner -verify "$apk"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          apksigner=""
+          if [[ -n "$sdk_root" && -d "$sdk_root/build-tools" ]]; then
+            apksigner="$(
+              shopt -s nullglob
+              candidates=("$sdk_root"/build-tools/*/apksigner)
+              if (( ${#candidates[@]} > 0 )); then
+                printf '%s\n' "${candidates[@]}" | sort -V | tail -n 1
+              fi
+            )"
+          fi
+          if [[ -z "$apksigner" ]]; then
+            apksigner="$(command -v apksigner || true)"
+          fi
+          if [[ -z "$apksigner" || ! -x "$apksigner" ]]; then
+            echo "apksigner not found under '${sdk_root:-<unset>}/build-tools' or PATH" >&2
+            exit 1
+          fi
+          verify_output="$("$apksigner" verify --verbose --print-certs "$apk")"
+          printf '%s\n' "$verify_output"
+          if ! grep -Eq '^Verified using v[23] scheme.*: true$' <<< "$verify_output"; then
+            echo "APK is not verified with APK Signature Scheme v2 or v3" >&2
+            exit 1
+          fi
+          if grep -Fiq 'CN=Android Debug' <<< "$verify_output"; then
+            echo "APK is signed with a debug certificate (CN=Android Debug)" >&2
+            exit 1
+          fi
 
   publish:
     name: upload release
