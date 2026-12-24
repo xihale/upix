@@ -441,7 +441,8 @@ Java_io_upix_nativelib_NCNNEngine_nativeDecodeImage(
     jbyteArray encoded,
     jstring format,
     jint exif_orientation,
-    jlongArray out_meta
+    jlongArray out_meta,
+    jobjectArray out_image_metadata
 ) {
     (void)thiz;
     try {
@@ -523,12 +524,91 @@ Java_io_upix_nativelib_NCNNEngine_nativeDecodeImage(
         env->SetByteArrayRegion(
             pixels, 0, pixel_bytes,
             reinterpret_cast<const jbyte*>(image.data()));
+
+        if (out_image_metadata != nullptr && env->GetArrayLength(out_image_metadata) >= 1) {
+            jbyteArray meta_arr = nullptr;
+            const auto serialized = serialize_image_metadata(image.metadata());
+            if (!serialized.empty() &&
+                serialized.size() <= static_cast<size_t>(std::numeric_limits<jsize>::max())) {
+                meta_arr = env->NewByteArray(static_cast<jsize>(serialized.size()));
+                if (meta_arr != nullptr) {
+                    env->SetByteArrayRegion(
+                        meta_arr, 0, static_cast<jsize>(serialized.size()),
+                        reinterpret_cast<const jbyte*>(serialized.data()));
+                } else {
+                    LOGW("nativeDecodeImage: failed to allocate metadata array (%zu bytes); continuing without metadata",
+                         serialized.size());
+                    if (env->ExceptionCheck()) {
+                        env->ExceptionClear();
+                    }
+                }
+            }
+            env->SetObjectArrayElement(out_image_metadata, 0, meta_arr);
+            if (meta_arr != nullptr) {
+                env->DeleteLocalRef(meta_arr);
+            }
+        }
         return pixels;
     } catch (const std::exception& e) {
         set_jni_last_error(std::format("nativeDecodeImage failed: {}", e.what()));
         return nullptr;
     } catch (...) {
         set_jni_last_error("nativeDecodeImage failed: unknown native error");
+        return nullptr;
+    }
+}
+
+// Lightweight container metadata extraction (EXIF/ICC/PNG chunks) for the
+// Android BitmapFactory fallback path. Resets EXIF IFD0 Orientation to 1
+// because the fallback decoder bakes orientation into the RGB pixels. Returns
+// null when the container has no supported metadata or on any parse error.
+JNIEXPORT jbyteArray JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeExtractMetadata(
+    JNIEnv* env,
+    jobject thiz,
+    jbyteArray encoded
+) {
+    (void)thiz;
+    try {
+        if (encoded == nullptr) {
+            return nullptr;
+        }
+        const jsize size = env->GetArrayLength(encoded);
+        if (size <= 0) {
+            return nullptr;
+        }
+        ScopedByteArrayElements encoded_bytes(env, encoded);
+        if (!encoded_bytes.data()) {
+            return nullptr;
+        }
+        const auto metadata = extract_image_metadata(
+            std::span<const uint8_t>(encoded_bytes.data(), static_cast<size_t>(size)),
+            /*normalize_orientation=*/true);
+        encoded_bytes.release();
+
+        const auto serialized = serialize_image_metadata(metadata);
+        if (serialized.empty() ||
+            serialized.size() > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
+            return nullptr;
+        }
+        jbyteArray out = env->NewByteArray(static_cast<jsize>(serialized.size()));
+        if (out == nullptr) {
+            LOGW("nativeExtractMetadata: failed to allocate metadata array (%zu bytes)",
+                 serialized.size());
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+            return nullptr;
+        }
+        env->SetByteArrayRegion(
+            out, 0, static_cast<jsize>(serialized.size()),
+            reinterpret_cast<const jbyte*>(serialized.data()));
+        return out;
+    } catch (const std::exception& e) {
+        LOGW("nativeExtractMetadata failed (degrading gracefully): %s", e.what());
+        return nullptr;
+    } catch (...) {
+        LOGW("nativeExtractMetadata failed (degrading gracefully): unknown native error");
         return nullptr;
     }
 }
@@ -555,6 +635,7 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
     jint output_width_req,
     jint output_height_req,
     jstring resize_filter,
+    jbyteArray metadata_bytes,
     jobject progress_listener
 ) {
     (void)thiz;
@@ -735,11 +816,29 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
             avif_subsampling,
             avif_threads
         );
+        ImageMetadata output_metadata;
+        if (metadata_bytes != nullptr) {
+            const jsize meta_len = env->GetArrayLength(metadata_bytes);
+            if (meta_len > 0) {
+                ScopedByteArrayElements meta_view(env, metadata_bytes);
+                if (meta_view.data() != nullptr) {
+                    auto parsed = deserialize_image_metadata(
+                        std::span<const uint8_t>(meta_view.data(), static_cast<size_t>(meta_len)));
+                    if (parsed.has_value()) {
+                        output_metadata = std::move(*parsed);
+                    } else {
+                        LOGW("nativeProcessImage: ignoring malformed serialized metadata (%d bytes)",
+                             meta_len);
+                    }
+                }
+            }
+        }
         auto encoded_result = output_image.save_to_memory(
             output_config.output_format,
             output_config.output_quality,
             sr_xmp,
-            encoder_opts
+            encoder_opts,
+            output_metadata
         );
         if (!encoded_result.has_value()) {
             const std::string message = std::format(

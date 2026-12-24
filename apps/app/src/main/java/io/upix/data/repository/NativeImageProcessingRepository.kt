@@ -550,6 +550,7 @@ class NativeImageProcessingRepository(
                 outputWidth = sizing.effectiveOutputWidth,
                 outputHeight = sizing.effectiveOutputHeight,
                 resizeFilter = sizing.resizeFilter.wireValue,
+                metadataBytes = decoded.metadataBytes,
                 progressListener = progressListener
             )
             requireNotNull(outputBytes) {

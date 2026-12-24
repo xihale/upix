@@ -310,6 +310,133 @@ test('UpixRuntime schedules idle and hidden teardown, cancels on activity/visibl
   rt.dispose();
 });
 
+test('UpixRuntime re-arms remaining visible idle deadline after brief tab hide and enforces original budget', async () => {
+  const rt = createUpixRuntime({ idleTimeoutMs: 80, hiddenTimeoutMs: 30 });
+  const counts = { encode: 0, cpu: 0, gpu: 0, nn: 0 };
+  rt.encodeWorker = { dispose() { counts.encode += 1; } };
+  rt.cpuBackend = { dispose() { counts.cpu += 1; } };
+  rt.webgpuBackend = { dispose() { counts.gpu += 1; } };
+  rt.webnnBackend = { dispose() { counts.nn += 1; } };
+
+  // Brief 10 ms hide cancels hidden teardown, keeps resources warm before idleTimeoutMs,
+  // and still triggers releaseIdleResources() once the remaining visible deadline elapses.
+  await rt._runTracked(async () => {});
+  rt.handleVisibilityChange(true);
+  await delay(10);
+  rt.handleVisibilityChange(false);
+  await delay(30);
+  assert.deepEqual(counts, { encode: 0, cpu: 0, gpu: 0, nn: 0 });
+  await delay(70);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+
+  // Multiple short hide-and-show cycles without new jobs do not extend resource lifetime past idleTimeoutMs.
+  await rt._runTracked(async () => {});
+  for (let i = 0; i < 4; i += 1) {
+    rt.handleVisibilityChange(true);
+    await delay(10);
+    rt.handleVisibilityChange(false);
+    await delay(15);
+  }
+  await delay(25);
+  assert.deepEqual(counts, { encode: 2, cpu: 2, gpu: 2, nn: 2 });
+
+  rt.dispose();
+});
+
+test('UpixRuntime enforces exact idle deadline with injectable clock and avoids cold/duplicate teardowns', async () => {
+  let now = 1_000;
+  const rt = createUpixRuntime({
+    idleTimeoutMs: 60_000,
+    hiddenTimeoutMs: 15_000,
+    now: () => now,
+  });
+  const counts = { encode: 0, cpu: 0, gpu: 0, nn: 0 };
+  rt.encodeWorker = { dispose() { counts.encode += 1; } };
+  rt.cpuBackend = { dispose() { counts.cpu += 1; } };
+  rt.webgpuBackend = { dispose() { counts.gpu += 1; } };
+  rt.webnnBackend = { dispose() { counts.nn += 1; } };
+
+  const scheduled = [];
+  const origSchedule = rt._scheduleIdleReap.bind(rt);
+  rt._scheduleIdleReap = (delayMs) => {
+    scheduled.push(delayMs);
+    return origSchedule(delayMs);
+  };
+
+  // 1. Visibility changes before any job runs schedule no timers and do not dispose.
+  rt.handleVisibilityChange(true);
+  rt.handleVisibilityChange(false);
+  assert.deepEqual(scheduled, []);
+  assert.equal(rt._idleTimer, null);
+  assert.deepEqual(counts, { encode: 0, cpu: 0, gpu: 0, nn: 0 });
+
+  // 2. After a job finishes, repeated hide/show cycles count down against the original 60,000 ms budget.
+  await rt._runTracked(async () => {});
+  assert.deepEqual(scheduled, [60_000]);
+
+  now += 10_000;
+  rt.handleVisibilityChange(true);
+  assert.deepEqual(scheduled, [60_000, 15_000]);
+
+  now += 10_000;
+  rt.handleVisibilityChange(false);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000]);
+
+  now += 20_000;
+  rt.handleVisibilityChange(true);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000, 15_000]);
+
+  now += 15_000;
+  rt.handleVisibilityChange(false);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000, 15_000, 5_000]);
+
+  // 3. Hiding near the end of idleTimeoutMs uses the remaining visible delay (3,000 ms), not hiddenTimeoutMs (15,000 ms).
+  now += 2_000;
+  rt.handleVisibilityChange(true);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000, 15_000, 5_000, 3_000]);
+
+  // 4. Returning after the visible deadline has already elapsed clamps remaining delay to 0.
+  now += 10_000;
+  rt.handleVisibilityChange(false);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000, 15_000, 5_000, 3_000, 0]);
+
+  // Wait for the 0 ms timer to execute releaseIdleResources().
+  await delay(15);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+  assert.equal(rt._idleTimer, null);
+
+  // 5. Visibility changes after releaseIdleResources() completes schedule no timers and do not dispose again.
+  const scheduledAfterCold = scheduled.length;
+  rt.handleVisibilityChange(true);
+  rt.handleVisibilityChange(false);
+  assert.equal(scheduled.length, scheduledAfterCold);
+  assert.equal(rt._idleTimer, null);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+
+  // 6. Active job running across hide -> show finishes undisturbed and arms visible idleTimeoutMs.
+  let finishJob;
+  const activeJob = rt._runTracked(() => new Promise((resolve) => { finishJob = resolve; }));
+  now += 5_000;
+  rt.handleVisibilityChange(true);
+  now += 5_000;
+  rt.handleVisibilityChange(false);
+  assert.equal(scheduled.length, scheduledAfterCold);
+  assert.equal(rt.releaseIdleResources(), false);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+
+  finishJob();
+  await activeJob;
+  assert.equal(scheduled[scheduled.length - 1], 60_000);
+
+  rt.dispose();
+  assert.equal(rt._idleTimer, null);
+  const scheduledAfterDispose = scheduled.length;
+  rt.handleVisibilityChange(true);
+  rt.handleVisibilityChange(false);
+  assert.equal(scheduled.length, scheduledAfterDispose);
+  assert.equal(rt._idleTimer, null);
+});
+
 test('WebGpuBackend disposes cleanly and re-initializes without stale device.lost clobbering', async () => {
   const devices = [];
   const fakeNavigator = {
@@ -407,6 +534,263 @@ test('WasmCpuBackend disposes and lazily re-initializes fallback session', async
     assert.equal(loadCount, 2);
     assert.equal(backend.fallbackSession.name, 'm1');
     backend.dispose();
+  });
+});
+
+test('WasmCpuBackend.ensurePool initializes workers concurrently with Promise.all', async () => {
+  const createdWorkers = [];
+  const initDispatches = [];
+  let completedInits = 0;
+  const perWorkerDelayMs = 25;
+
+  class MockWorker {
+    constructor() {
+      this.id = createdWorkers.length;
+      this.terminated = 0;
+      this.messages = [];
+      createdWorkers.push(this);
+    }
+    postMessage(msg) {
+      this.messages.push(msg);
+      if (msg.type === 'init') {
+        initDispatches.push({ workerId: this.id, completedBeforeDispatch: completedInits });
+        globalThis.setTimeout(() => {
+          if (this.terminated > 0) return;
+          completedInits += 1;
+          this.onmessage?.({ data: { type: 'ready', reqId: msg.reqId } });
+        }, perWorkerDelayMs);
+      }
+    }
+    terminate() {
+      this.terminated += 1;
+    }
+  }
+
+  await withPatchedGlobals({ Worker: MockWorker }, async () => {
+    const backend = new WasmCpuBackend({ module: {} });
+    const t0 = globalThis.performance.now();
+    await backend.ensurePool(12);
+    const elapsedMs = globalThis.performance.now() - t0;
+
+    assert.equal(createdWorkers.length, 12);
+    assert.equal(backend.slots.length, 12);
+    assert.equal(backend.pendingSlots.size, 0);
+    assert.equal(backend.workersSupported, true);
+    // All 12 init requests must be dispatched before any worker finishes initializing.
+    assert.equal(initDispatches.length, 12);
+    assert.ok(initDispatches.every((d) => d.completedBeforeDispatch === 0));
+    // Parallel wall-clock time (~25ms) should be far below sequential time (12 * 25ms = 300ms).
+    assert.ok(elapsedMs < perWorkerDelayMs * 6, `expected parallel init < ${perWorkerDelayMs * 6}ms, got ${elapsedMs.toFixed(1)}ms`);
+
+    // Calling ensurePool again at the same size is a no-op.
+    await backend.ensurePool(12);
+    assert.equal(createdWorkers.length, 12);
+
+    backend.dispose();
+    assert.equal(backend.slots.length, 0);
+    assert.ok(createdWorkers.every((w) => w.terminated === 1));
+  });
+});
+
+test('WasmCpuBackend.ensurePool grows an existing pool without recreating active slots', async () => {
+  const createdWorkers = [];
+
+  class MockWorker {
+    constructor() {
+      this.id = createdWorkers.length;
+      this.terminated = 0;
+      this.initCount = 0;
+      createdWorkers.push(this);
+    }
+    postMessage(msg) {
+      if (msg.type === 'init') {
+        this.initCount += 1;
+        globalThis.queueMicrotask(() => {
+          if (this.terminated > 0) return;
+          this.onmessage?.({ data: { type: 'ready', reqId: msg.reqId } });
+        });
+      }
+    }
+    terminate() {
+      this.terminated += 1;
+    }
+  }
+
+  await withPatchedGlobals({ Worker: MockWorker }, async () => {
+    const backend = new WasmCpuBackend({ module: {} });
+    await backend.ensurePool(1);
+    assert.equal(backend.slots.length, 1);
+    const firstSlot = backend.slots[0];
+    firstSlot.loadedModelName = 'm1';
+
+    await backend.ensurePool(4);
+    assert.equal(createdWorkers.length, 4);
+    assert.equal(backend.slots.length, 4);
+    assert.equal(backend.slots[0], firstSlot);
+    assert.equal(backend.slots[0].loadedModelName, 'm1');
+    assert.equal(createdWorkers[0].initCount, 1);
+    assert.ok(createdWorkers.slice(1).every((w) => w.initCount === 1));
+
+    backend.dispose();
+    assert.ok(createdWorkers.every((w) => w.terminated === 1));
+  });
+});
+
+test('WasmCpuBackend.ensurePool terminates all workers and falls back on constructor or init failure', async () => {
+  const payload = { name: 'm1', paramText: '', binBytes: new Uint8Array(4) };
+
+  // Case 1: synchronous Worker constructor throw while growing from 1 to 4 workers.
+  {
+    const createdWorkers = [];
+    let workerAttempts = 0;
+    let fallbackLoads = 0;
+
+    class ThrowOnThirdWorker {
+      constructor() {
+        workerAttempts += 1;
+        if (workerAttempts === 3) {
+          throw new Error('worker quota exceeded');
+        }
+        this.terminated = 0;
+        createdWorkers.push(this);
+      }
+      postMessage(msg) {
+        if (msg.type === 'init') {
+          globalThis.queueMicrotask(() => {
+            if (this.terminated > 0) return;
+            this.onmessage?.({ data: { type: 'ready', reqId: msg.reqId } });
+          });
+        }
+      }
+      terminate() {
+        this.terminated += 1;
+      }
+    }
+
+    const fakeHostBridge = {
+      module: {},
+      loadModel(name) {
+        fallbackLoads += 1;
+        return { handle: fallbackLoads, name, dispose() {} };
+      },
+    };
+
+    await withPatchedGlobals({ Worker: ThrowOnThirdWorker }, async () => {
+      const backend = new WasmCpuBackend(fakeHostBridge);
+      await backend.ensurePool(1);
+      assert.equal(backend.slots.length, 1);
+
+      const activeSlots = await backend.prepareModel(payload, 4);
+      assert.deepEqual(activeSlots, []);
+      assert.equal(backend.workersSupported, false);
+      assert.equal(backend.slots.length, 0);
+      assert.equal(backend.pendingSlots.size, 0);
+      // Both the pre-existing slot and the 1 newly created pending slot must be terminated.
+      assert.equal(createdWorkers.length, 2);
+      assert.ok(createdWorkers.every((w) => w.terminated === 1));
+      assert.equal(fallbackLoads, 1);
+      assert.equal(backend.fallbackSession.name, 'm1');
+      backend.dispose();
+    });
+  }
+
+  // Case 2: async init error on one worker terminates all pending workers and falls back.
+  {
+    const createdWorkers = [];
+    let fallbackLoads = 0;
+
+    class FailInitWorker {
+      constructor() {
+        this.id = createdWorkers.length;
+        this.terminated = 0;
+        createdWorkers.push(this);
+      }
+      postMessage(msg) {
+        if (msg.type === 'init') {
+          globalThis.setTimeout(() => {
+            if (this.terminated > 0) return;
+            if (this.id === 2) {
+              this.onmessage?.({ data: { type: 'error', reqId: msg.reqId, message: 'init failed' } });
+            } else {
+              this.onmessage?.({ data: { type: 'ready', reqId: msg.reqId } });
+            }
+          }, this.id === 2 ? 5 : 20);
+        }
+      }
+      terminate() {
+        this.terminated += 1;
+      }
+    }
+
+    const fakeHostBridge = {
+      module: {},
+      loadModel(name) {
+        fallbackLoads += 1;
+        return { handle: fallbackLoads, name, dispose() {} };
+      },
+    };
+
+    await withPatchedGlobals({ Worker: FailInitWorker }, async () => {
+      const backend = new WasmCpuBackend(fakeHostBridge);
+      const activeSlots = await backend.prepareModel(payload, 4);
+      assert.deepEqual(activeSlots, []);
+      assert.equal(backend.workersSupported, false);
+      assert.equal(backend.slots.length, 0);
+      assert.equal(backend.pendingSlots.size, 0);
+      assert.equal(createdWorkers.length, 4);
+      assert.ok(createdWorkers.every((w) => w.terminated === 1));
+      assert.equal(fallbackLoads, 1);
+      assert.equal(backend.fallbackSession.name, 'm1');
+      backend.dispose();
+    });
+  }
+});
+
+test('WasmCpuBackend.dispose cancels in-flight ensurePool without disabling workersSupported', async () => {
+  const createdWorkers = [];
+  let autoReply = false;
+
+  class DeferredWorker {
+    constructor() {
+      this.terminated = 0;
+      createdWorkers.push(this);
+    }
+    postMessage(msg) {
+      if (msg.type === 'init' && autoReply) {
+        globalThis.queueMicrotask(() => {
+          if (this.terminated > 0) return;
+          this.onmessage?.({ data: { type: 'ready', reqId: msg.reqId } });
+        });
+      }
+    }
+    terminate() {
+      this.terminated += 1;
+    }
+  }
+
+  await withPatchedGlobals({ Worker: DeferredWorker }, async () => {
+    const backend = new WasmCpuBackend({ module: {} });
+    const inFlight = backend.ensurePool(4);
+
+    assert.equal(createdWorkers.length, 4);
+    assert.equal(backend.pendingSlots.size, 4);
+
+    backend.dispose();
+    assert.equal(backend.pendingSlots.size, 0);
+    assert.ok(createdWorkers.every((w) => w.terminated === 1));
+
+    await inFlight;
+    assert.equal(backend.slots.length, 0);
+    assert.equal(backend.workersSupported, true);
+
+    // Subsequent initialization must succeed after in-flight disposal.
+    autoReply = true;
+    await backend.ensurePool(2);
+    assert.equal(backend.slots.length, 2);
+    assert.equal(backend.workersSupported, true);
+
+    backend.dispose();
+    assert.ok(createdWorkers.every((w) => w.terminated === 1));
   });
 });
 
