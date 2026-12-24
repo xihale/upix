@@ -4,7 +4,7 @@
 
 import { clamp, h, text } from './dom.js';
 import { icon } from './icons.js';
-import { formatDims, formatNum, getBackends } from './format.js';
+import { formatDims, formatNum, formatSizeDelta, getBackends } from './format.js';
 import { progressBar } from './controls.js';
 import { formatPercent, t } from '../i18n/index.js';
 
@@ -331,7 +331,13 @@ export function mountStage({ host, dropTarget, store, actions }) {
     layerAfter.hidden = !hasResult;
     if (hasResult) {
       text(tagBefore, t('stage.tagBefore', { dims: formatDims(result.inputWidth, result.inputHeight) }));
-      text(tagAfter, t('stage.tagAfter', { scale: result.scale, dims: formatDims(result.outputWidth, result.outputHeight) }));
+      const outputBytes = result.blob?.size ?? result.bytes?.byteLength;
+      const inputBytes = item.file?.size;
+      const sizeDelta = formatSizeDelta(outputBytes, inputBytes);
+      const afterDims = formatDims(result.outputWidth, result.outputHeight);
+      text(tagAfter, sizeDelta
+        ? t('stage.tagAfterWithSize', { scale: result.scale, dims: afterDims, size: sizeDelta })
+        : t('stage.tagAfter', { scale: result.scale, dims: afterDims }));
     }
 
     base = baseSize(item);

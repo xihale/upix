@@ -12,6 +12,50 @@ import {
 import { WasmBootError } from './runtime/wasm-bridge.js';
 import { formatNumber, t } from './i18n/index.js';
 
+export function canCopyImageToClipboard() {
+  return typeof navigator !== 'undefined'
+    && typeof navigator.clipboard?.write === 'function'
+    && typeof globalThis.ClipboardItem === 'function';
+}
+
+async function blobToPng(blob) {
+  if (blob.type === 'image/png') return blob;
+  if (typeof globalThis.createImageBitmap !== 'function') {
+    throw new Error(t('runtime.createImageBitmapUnsupported'));
+  }
+  const bitmap = await globalThis.createImageBitmap(blob);
+  try {
+    if (typeof globalThis.OffscreenCanvas === 'function') {
+      const canvas = new globalThis.OffscreenCanvas(bitmap.width, bitmap.height);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error(t('runtime.canvas2dUnsupported'));
+      ctx.drawImage(bitmap, 0, 0);
+      return await canvas.convertToBlob({ type: 'image/png' });
+    }
+    if (typeof document !== 'undefined') {
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error(t('runtime.canvas2dUnsupported'));
+      ctx.drawImage(bitmap, 0, 0);
+      return await new Promise((resolve, reject) => {
+        if (typeof canvas.toBlob !== 'function') {
+          reject(new Error(t('runtime.canvasBlobUnsupported')));
+          return;
+        }
+        canvas.toBlob(out => {
+          if (out) resolve(out);
+          else reject(new Error(t('runtime.canvasBlobUnsupported')));
+        }, 'image/png');
+      });
+    }
+    throw new Error(t('runtime.canvas2dUnsupported'));
+  } finally {
+    bitmap.close?.();
+  }
+}
+
 export function createActions({ runtime, store, toast }) {
   const downloadAborts = new Map();
   const downloadProgress = new Map();
@@ -597,6 +641,25 @@ export function createActions({ runtime, store, toast }) {
     forgetItems([id]);
   }
 
+  async function copyItem(id) {
+    const item = findItem(id);
+    if (!item?.result?.blob || item.result.skipped) return false;
+    if (!canCopyImageToClipboard()) {
+      toast(t('actions.copyUnsupported'), 'warn');
+      return false;
+    }
+    try {
+      const pngBlob = await blobToPng(item.result.blob);
+      await navigator.clipboard.write([new globalThis.ClipboardItem({ 'image/png': pngBlob })]);
+      // Keep the persisted IndexedDB record intact: copying does not save to disk.
+      toast(t('actions.copiedImage'), 'success');
+      return true;
+    } catch (error) {
+      toast(t('actions.copyFailed', { error: errorMessage(error) }), 'error');
+      return false;
+    }
+  }
+
   async function downloadZip() {
     const done = get().queue.filter(i => i.status === 'done' && i.result?.blob);
     if (!done.length) return;
@@ -682,7 +745,7 @@ export function createActions({ runtime, store, toast }) {
   return {
     init, retryInit, refreshCaps, refreshModels, setSettings, addFiles, removeItem, clearQueue, selectItem, setItemForce,
     startProcessing, retryItem, retryOnWasm, cancelRun, downloadModel, cancelDownload, dismissDownloadError, deleteModel, clearCache,
-    importModels, selectModel, setMirror, downloadItem, downloadZip, loadSample, probeWebNn, probeAllWebNn,
+    importModels, selectModel, setMirror, downloadItem, copyItem, downloadZip, loadSample, probeWebNn, probeAllWebNn,
     runBenchmark, handleVisibilityChange, dispose,
   };
 }
