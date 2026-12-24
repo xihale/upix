@@ -17,9 +17,9 @@ Run all configured hooks across the repository at any time:
 pre-commit run --all-files
 ```
 
-Configured hooks enforce file hygiene (`trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-json`, `check-merge-conflict`) plus scoped local checks for `desktop/`, `web/`, and `wasm/` (`zig-fmt-check` fails if `zig` is not on `PATH` when `wasm/*.zig` files are modified).
+Configured hooks enforce file hygiene (`trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-json`, `check-merge-conflict`), GitHub Actions workflow linting (`actionlint`), and shell script linting (`shellcheck`), plus scoped local checks for `desktop/`, `web/`, and `wasm/` (`zig-fmt-check` fails if `zig` is not on `PATH` when `wasm/*.zig` files are modified).
 
-> **Hygiene CI parity**: `.github/workflows/ci-hygiene.yml` runs `pre-commit run --all-files --show-diff-on-failure` on every pull request and push to `main` (without path filters) with `SKIP=desktop-ui-lint,web-lint,web-test,zig-fmt-check` so CI enforces the five file hygiene hooks from `.pre-commit-config.yaml` while subsystem workflows cover the scoped checks below.
+> **Hygiene CI parity**: `.github/workflows/ci-hygiene.yml` verifies `shellcheck` is on `PATH` (so `actionlint` also lints workflow `run:` blocks) and runs `pre-commit run --all-files --show-diff-on-failure` on every pull request and push to `main` (without path filters) with `SKIP=desktop-ui-lint,web-lint,web-test,zig-fmt-check` so CI enforces the five file hygiene hooks plus `actionlint` and `shellcheck` from `.pre-commit-config.yaml` while subsystem workflows cover the scoped checks below.
 
 ## 2. Local Verification Commands (Run for Every Modified Subsystem)
 
@@ -33,6 +33,7 @@ Before committing or opening a pull request, run the checks corresponding to eve
 | Android APK Build | `apps/`, `tools/dump_spirv.cpp`, `tools/xmake.lua` | `xmake spirv --force`<br>`cd apps && ./gradlew assembleDebug --no-daemon` |
 | Web (ESLint, Unit Tests, WASM + Vite Build, Bundle Budget) | `web/` | `npm --prefix web run lint`<br>`npm --prefix web test`<br>`npm --prefix web run build:wasm && npm --prefix web run build && npm --prefix web run check:bundle` |
 | Zig WASM | `wasm/` | `cd wasm && zig fmt --check .`<br>`cd wasm && zig build test` |
+| GitHub Workflows & Shell Scripts | `.github/`, `**/*.sh` | `SKIP=desktop-ui-lint,web-lint,web-test,zig-fmt-check pre-commit run --all-files --show-diff-on-failure` |
 
 > **Web & WASM CI parity**: `.github/workflows/ci-web.yml` and `.github/workflows/release-web.yml` run `zig fmt --check .` (in `wasm/`) and `zig build test` alongside the Web lint, unit test, build, and bundle-budget checks with Node.js 22+ (`npm ci` in `web/`) and Zig `0.17.0`.
 
