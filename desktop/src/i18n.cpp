@@ -60,6 +60,7 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::CommonDirectory, "Folder", "目录"},
     {Key::CommonOpenDir, "Open Folder", "打开目录"},
     {Key::CommonOpenImage, "Open Image", "打开图像"},
+    {Key::CommonCopyImage, "Copy Image", "复制图像"},
     {Key::CommonRevealFile, "Reveal File", "定位文件"},
     {Key::SceneAll, "All", "全部"},
     {Key::SceneAnime, "Anime", "动漫"},
@@ -72,6 +73,7 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     // Settings
     {Key::SettingsSecEngine, "Inference Engine", "推理引擎"},
     {Key::SettingsComputeDevice, "Compute Device", "计算设备"},
+    {Key::SettingsGpuDevice, "GPU Device", "GPU 设备"},
     {Key::SettingsTileSize, "Tile Size", "分块尺寸"},
     {Key::SettingsDaemonTitle, "Resident Engine", "常驻热引擎"},
     {Key::SettingsIdleTime, "Idle Timeout", "常驻时间"},
@@ -217,6 +219,8 @@ constexpr std::array<Entry, key_count()> kEntries = {{
 
     // Notices / Status / Errors / Daemon / Host logs / Fixtures
     {Key::NoticeClipboardEmpty, "Clipboard has no image or valid file path", "剪贴板里没有图片或有效文件路径"},
+    {Key::NoticeImageCopied, "Copied image to clipboard", "已复制图像到剪贴板"},
+    {Key::NoticeCopyImageFailed, "Failed to copy image to clipboard", "复制图像到剪贴板失败"},
     {Key::NoticeJobRunning, "A job is already running; wait or cancel first", "任务进行中，请先等待完成或取消"},
     {Key::NoticeNoImagesInDir, "No supported images found in folder", "文件夹里没有受支持的图片"},
     {Key::NoticeIgnoredFilesFmt, "Ignored {} unsupported file(s)", "已忽略 {} 个不支持的文件"},

@@ -34,8 +34,15 @@ class NativeImageProcessingRepository(
     @Volatile
     private var encoderSettings = EncoderSettings()
 
+    @Volatile
+    private var outputSizingSettings = OutputSizingSettings()
+
     override fun updateEncoderSettings(settings: EncoderSettings) {
         encoderSettings = settings
+    }
+
+    override fun updateOutputSizingSettings(settings: OutputSizingSettings) {
+        outputSizingSettings = settings
     }
 
     @Synchronized
@@ -91,8 +98,9 @@ class NativeImageProcessingRepository(
             logRepository = logRepository,
             enginePtr = selectedHandle.enginePtr,
             scaleFactor = selectedHandle.scaleFactor,
-            // 编码参数在 session 建立时快照：run 中途改设置不影响进行中的批次。
-            encoderSettings = encoderSettings
+            // 编码与输出尺寸参数在 session 建立时快照：run 中途改设置不影响进行中的批次。
+            encoderSettings = encoderSettings,
+            outputSizingSettings = outputSizingSettings
         )
     }
 
@@ -428,7 +436,8 @@ class NativeImageProcessingRepository(
         private val logRepository: LogRepository,
         private var enginePtr: Long,
         private var scaleFactor: Int,
-        private val encoderSettings: EncoderSettings
+        private val encoderSettings: EncoderSettings,
+        private val outputSizingSettings: OutputSizingSettings
     ) : ImageProcessingSession {
         // depth-1 解码预取槽：处理第 N 张时后台解码第 N+1 张，推理期间
         // GPU/CPU 忙而解码线程空闲，重叠后每张图省一次解码墙钟。单槽即可
@@ -500,10 +509,19 @@ class NativeImageProcessingRepository(
                 )
             }
             val settings = encoderSettings
+            val sizing = outputSizingSettings
+            val resolvedSize = resolveOutputDimensions(
+                inputWidth = decoded.width,
+                inputHeight = decoded.height,
+                nativeScale = scaleFactor,
+                settings = sizing
+            ).getOrThrow()
+
             logRepository.info(
                 "NativeImageProcessingRepository",
                 "Start native processing: input=${input.displayName}, uri=${input.uri}, " +
                     "size=${decoded.width}x${decoded.height}, rgbBytes=${decoded.rgbBytes.size}, " +
+                    "target=${resolvedSize.width}x${resolvedSize.height} (resize=${resolvedSize.needsResize}), " +
                     "output=${outputFile.absolutePath}, format=$outputFormat, " +
                     "quality=${settings.normalizedQuality}"
             )
@@ -516,7 +534,11 @@ class NativeImageProcessingRepository(
                 channels = RGB_CHANNELS,
                 outputFormat = outputFormat,
                 outputQuality = settings.normalizedQuality,
-                encoderSettings = settings
+                encoderSettings = settings,
+                outputScale = sizing.effectiveOutputScale,
+                outputWidth = sizing.effectiveOutputWidth,
+                outputHeight = sizing.effectiveOutputHeight,
+                resizeFilter = sizing.resizeFilter.wireValue
             )
             requireNotNull(outputBytes) {
                 "Native engine returned empty result: ${input.displayName}, " +
@@ -528,8 +550,8 @@ class NativeImageProcessingRepository(
                 "Native processing completed: input=${input.displayName}, outputBytes=${outputBytes.size}"
             )
 
-            val outputWidth = decoded.width * scaleFactor
-            val outputHeight = decoded.height * scaleFactor
+            val outputWidth = resolvedSize.width
+            val outputHeight = resolvedSize.height
             validateEncodedOutput(
                 encodedBytes = outputBytes,
                 expectedWidth = outputWidth,

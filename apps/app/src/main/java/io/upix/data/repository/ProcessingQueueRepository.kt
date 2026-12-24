@@ -39,7 +39,8 @@ data class PersistedQueueItem(
     val status: PersistedQueueItemStatus = PersistedQueueItemStatus.PENDING,
     val attempts: Int = 0,
     val lastErrorMessage: String? = null,
-    val lastOutputUri: String? = null
+    val lastOutputUri: String? = null,
+    val outputUris: List<String> = emptyList()
 )
 
 @Serializable
@@ -119,6 +120,13 @@ class ProcessingQueueRepository(
             if (normalizedId.isBlank() || normalizedSource.isBlank() || normalizedModelName.isBlank()) {
                 null
             } else {
+                val normalizedLastOutputUri = item.lastOutputUri?.trim()?.ifBlank { null }
+                val normalizedOutputUris = item.outputUris
+                    .map { uri -> uri.trim() }
+                    .filter { uri -> uri.isNotBlank() }
+                    .distinct()
+                    .ifEmpty { listOfNotNull(normalizedLastOutputUri) }
+                val effectiveLastOutputUri = normalizedLastOutputUri ?: normalizedOutputUris.firstOrNull()
                 PersistedQueueItem(
                     id = normalizedId,
                     source = normalizedSource,
@@ -135,7 +143,8 @@ class ProcessingQueueRepository(
                     status = item.status,
                     attempts = item.attempts.coerceAtLeast(0),
                     lastErrorMessage = item.lastErrorMessage?.trim()?.ifBlank { null },
-                    lastOutputUri = item.lastOutputUri?.trim()?.ifBlank { null }
+                    lastOutputUri = effectiveLastOutputUri,
+                    outputUris = normalizedOutputUris
                 )
             }
         }

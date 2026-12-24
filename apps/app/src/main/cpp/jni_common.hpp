@@ -57,6 +57,9 @@ extern std::atomic<bool> g_peer_avif_encode;
 // 0 = old PC without the field). The phone may keep at most this many tasks
 // submitted-but-unreceived: upload task N+1 while task N still computes.
 extern std::atomic<int> g_peer_pipeline_depth;
+// Custom output sizing capability advertised by CONNECT_RESPONSE.custom_sizing.
+// false = legacy PC expecting kLegacyClientTaskSubmitSize (140 bytes).
+extern std::atomic<bool> g_peer_custom_sizing;
 
 auto identity_snapshot() -> std::shared_ptr<const upix::IdentityKey>;
 void set_identity(std::shared_ptr<const upix::IdentityKey> identity);

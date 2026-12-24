@@ -218,6 +218,33 @@ internal fun buildShareImageChooserIntent(
     }
 }
 
+internal fun buildShareMultipleImagesChooserIntent(
+    context: Context,
+    shareUris: List<Uri>
+): Intent {
+    require(shareUris.isNotEmpty()) { "shareUris must not be empty" }
+    if (shareUris.size == 1) {
+        return buildShareImageChooserIntent(context = context, shareUri = shareUris.first())
+    }
+    val uriList = ArrayList(shareUris)
+    val combinedClipData = ClipData.newRawUri(null, uriList.first()).apply {
+        for (index in 1 until uriList.size) {
+            addItem(ClipData.Item(uriList[index]))
+        }
+    }
+    val sendIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+        type = "image/*"
+        putParcelableArrayListExtra(Intent.EXTRA_STREAM, uriList)
+        clipData = combinedClipData
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    val chooserTitle = context.getString(R.string.share_images_chooser_title, uriList.size)
+    return Intent.createChooser(sendIntent, chooserTitle).apply {
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+}
+
 internal fun shareImageOutput(
     context: Context,
     rawOutput: String,
@@ -240,6 +267,49 @@ internal fun shareImageOutput(
         true
     }.onFailure { throwable ->
         logRepository.warning("UpixApp", "Failed to share output image: ${throwable.message}")
+    }.getOrDefault(false)
+}
+
+internal fun shareImageOutputs(
+    context: Context,
+    rawOutputs: List<String>,
+    logRepository: LogRepository
+): Boolean {
+    val normalizedOutputs = rawOutputs
+        .map { output -> output.trim() }
+        .filter { output -> output.isNotBlank() }
+        .distinct()
+    if (normalizedOutputs.isEmpty()) {
+        return false
+    }
+
+    val resolvedUris = normalizedOutputs
+        .mapNotNull { output -> resolveOutputViewUri(context = context, rawOutput = output) }
+        .distinct()
+    if (resolvedUris.isEmpty()) {
+        logRepository.warning(
+            "UpixApp",
+            "Cannot resolve any share output URIs (requested=${normalizedOutputs.size})"
+        )
+        return false
+    }
+    if (resolvedUris.size < normalizedOutputs.size) {
+        logRepository.warning(
+            "UpixApp",
+            "Skipped ${normalizedOutputs.size - resolvedUris.size} missing output(s); sharing ${resolvedUris.size} valid output(s)"
+        )
+    }
+
+    val chooserIntent = if (resolvedUris.size == 1) {
+        buildShareImageChooserIntent(context = context, shareUri = resolvedUris.first())
+    } else {
+        buildShareMultipleImagesChooserIntent(context = context, shareUris = resolvedUris)
+    }
+    return runCatching {
+        context.startActivity(chooserIntent)
+        true
+    }.onFailure { throwable ->
+        logRepository.warning("UpixApp", "Failed to share output images: ${throwable.message}")
     }.getOrDefault(false)
 }
 

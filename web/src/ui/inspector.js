@@ -12,6 +12,7 @@ import {
 import { mountModelPicker } from './modelPicker.js';
 import { t } from '../i18n/index.js';
 import { DEFAULT_FILENAME_TEMPLATE, formatOutputFilename } from '../runtime/image-io.js';
+import { canCopyImageToClipboard } from '../actions.js';
 import { MAX_WEB_EDGE, resolveOutputDimensions } from '../runtime/resize.js';
 
 export function mountInspector({ host, store, actions }) {
@@ -254,6 +255,14 @@ export function mountInspector({ host, store, actions }) {
       if (cta.getAttribute('aria-disabled') !== 'true') actions.startProcessing();
     },
   }, ctaLabel);
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+  const copyShortcutText = isMac ? '⌘C' : 'Ctrl+C';
+  const copyLabel = h('span', {}, t('inspector.copyImage'));
+  const copyKbd = h('span', { class: 'btn-kbd mono', 'aria-hidden': 'true' }, copyShortcutText);
+  const copyBtn = h('button', {
+    type: 'button', class: 'btn btn-secondary btn-copy', hidden: true,
+    onclick: () => actions.copyItem(store.get().activeId),
+  }, icon('copy', 15), copyLabel, copyKbd);
   const saveBtn = h('button', {
     type: 'button', class: 'btn btn-secondary', hidden: true,
     onclick: () => actions.downloadItem(store.get().activeId),
@@ -267,7 +276,7 @@ export function mountInspector({ host, store, actions }) {
     title: t('inspector.reUpscaleTitle'),
     onclick: () => actions.startProcessing(),
   }, t('inspector.reUpscale'));
-  const dock = h('div', { class: 'cta-dock' }, cta, saveBtn, zipBtn, reupscaleBtn, ctaHint);
+  const dock = h('div', { class: 'cta-dock' }, cta, copyBtn, saveBtn, zipBtn, reupscaleBtn, ctaHint);
 
   // No section titles in the workbench inspector: the model trigger and the
   // labelled format control identify themselves. The model head keeps only the
@@ -335,6 +344,8 @@ export function mountInspector({ host, store, actions }) {
     templateInput.setAttribute('aria-label', t('inspector.filenameTemplate'));
     advSection.setTitle(t('inspector.secAdvanced'));
     text(saveBtn, t('inspector.saveImage'));
+    text(copyLabel, t('inspector.copyImage'));
+    copyBtn.title = canCopyImageToClipboard() ? t('inspector.copyImageTitle') : t('inspector.copyImageUnsupported');
     text(reupscaleBtn, t('inspector.reUpscale'));
     reupscaleBtn.title = t('inspector.reUpscaleTitle');
   });
@@ -543,12 +554,24 @@ export function mountInspector({ host, store, actions }) {
       cta.title = t('inspector.cancelTitle');
       text(ctaLabel, t('common.cancel'));
       ctaHint.hidden = true;
+      copyBtn.hidden = true;
       saveBtn.hidden = true;
       zipBtn.hidden = true;
       reupscaleBtn.hidden = true;
       return;
     }
     cta.classList.remove('is-cancel');
+
+    const active = s.queue.find(i => i.id === s.activeId);
+    const hasActiveOutput = Boolean(active && active.status === 'done' && active.result?.blob && !active.result.skipped);
+    const clipboardWritable = canCopyImageToClipboard();
+    const syncCopyBtn = (visible) => {
+      copyBtn.hidden = !visible;
+      if (!visible) return;
+      copyBtn.disabled = !clipboardWritable;
+      copyBtn.title = clipboardWritable ? t('inspector.copyImageTitle') : t('inspector.copyImageUnsupported');
+      text(copyLabel, t('inspector.copyImage'));
+    };
 
     // Partial or full batch ZIP export whenever idle, not downloading, and ≥2 done.
     zipBtn.hidden = downloading || doneCount < 2;
@@ -557,16 +580,17 @@ export function mountInspector({ host, store, actions }) {
       text(zipBtn, t('inspector.zipAllCount', { count: doneCount }));
     }
 
-    // Batch complete: keep Save image primary and offer Re-upscale as secondary.
+    // Batch complete: keep Save image primary and offer Copy image + Re-upscale as secondary.
     if (allDone) {
       ctaMode = 'save';
       cta.classList.remove('is-disabled');
       cta.removeAttribute('aria-disabled');
       cta.removeAttribute('aria-label');
-      cta.title = t('inspector.saveTitle', { name: s.queue.find(i => i.id === s.activeId)?.name ?? '' });
+      cta.title = t('inspector.saveTitle', { name: active?.name ?? '' });
       text(ctaLabel, t('inspector.saveImage'));
       ctaHint.hidden = true;
       saveBtn.hidden = true;
+      syncCopyBtn(hasActiveOutput);
       reupscaleBtn.hidden = false;
       reupscaleBtn.disabled = !m || downloading || blocked;
       reupscaleBtn.title = t('inspector.reUpscaleTitle');
@@ -596,8 +620,9 @@ export function mountInspector({ host, store, actions }) {
     if (!locked && pending.length > 1) cta.setAttribute('aria-label', t('inspector.ctaPendingAria', { action, count: pending.length }));
     else cta.removeAttribute('aria-label');
     text(ctaLabel, buttonText);
-    // Mid-batch export: a finished active image can be saved at any time.
-    const active = s.queue.find(i => i.id === s.activeId);
-    saveBtn.hidden = !(doneCount > 0 && active?.status === 'done' && !downloading);
+    // Mid-batch export: a finished active image can be saved or copied at any time.
+    const canExportActive = doneCount > 0 && hasActiveOutput && !downloading;
+    saveBtn.hidden = !canExportActive;
+    syncCopyBtn(canExportActive);
   });
 }

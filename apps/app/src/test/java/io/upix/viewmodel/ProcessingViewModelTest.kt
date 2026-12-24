@@ -932,6 +932,58 @@ class ProcessingViewModelTest {
         }
 
     @Test
+    fun multiImageBatchRecordsOrderedOutputUrisOnLastRunOutcomeAndQueueItem() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(
+                    "content://folder/batch-3",
+                    listOf(
+                        "content://images/first.png",
+                        "content://images/second.png",
+                        "content://images/third.png"
+                    )
+                )
+            }
+            val queueStore = FakeQueueStore()
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                queueRepository = queueStore
+            )
+            advanceUntilIdle()
+
+            val batchId = viewModel.enqueueBatch(
+                imagePath = "content://folder/batch-3",
+                modelName = testModel().name,
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            assertNotNull(batchId)
+
+            viewModel.startBatchQueue()
+            advanceUntilIdle()
+
+            val expectedOutputs = listOf(
+                "content://outputs/first.png",
+                "content://outputs/second.png",
+                "content://outputs/third.png"
+            )
+            val outcome = viewModel.uiState.value.lastRunOutcome
+            assertNotNull(outcome)
+            assertEquals(ProcessingStatus.COMPLETED, outcome?.status)
+            assertEquals(3, outcome?.completedItems)
+            assertEquals(expectedOutputs, outcome?.outputUris)
+            assertEquals(expectedOutputs.first(), outcome?.outputUri)
+
+            val queueItem = viewModel.uiState.value.queueItems.first { it.id == batchId }
+            assertEquals(expectedOutputs, queueItem.outputUris)
+            assertEquals(expectedOutputs, viewModel.outputUrisForQueuedBatch(batchId!!))
+
+            val persistedItem = queueStore.loadQueue().items.first { it.id == batchId }
+            assertEquals(expectedOutputs, persistedItem.outputUris)
+            assertEquals(expectedOutputs.first(), persistedItem.lastOutputUri)
+        }
+
+    @Test
     fun syncPendingQueueDefaultsUpdatesModelNameOnPendingOnlyAndRunsNewModel() =
         runTest(mainDispatcherRule.testDispatcher) {
             val modelA = testModel()
@@ -1518,6 +1570,11 @@ class ProcessingViewModelTest {
             outputDirectory: BatchOutputDirectory,
             inputs: List<ResolvedImageInput>
         ): String? = inputs.firstOrNull()?.let { "content://outputs/${it.displayName}" }
+
+        override fun readyOutputUris(
+            outputDirectory: BatchOutputDirectory,
+            inputs: List<ResolvedImageInput>
+        ): List<String> = inputs.map { "content://outputs/${it.displayName}" }
 
         override fun hasBackup(input: ResolvedImageInput): Boolean =
             input.uri.toString() in hasBackupForUris

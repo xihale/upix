@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AspectRatio
 import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CloudDownload
@@ -28,13 +30,16 @@ import androidx.compose.material.icons.outlined.SubdirectoryArrowRight
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,15 +55,25 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.upix.R
 import io.upix.data.model.ModelInfo
+import io.upix.data.repository.MAX_OUTPUT_DIM
+import io.upix.data.repository.MAX_OUTPUT_SCALE
+import io.upix.data.repository.OutputResizeFilter
+import io.upix.data.repository.OutputSizeMode
+import io.upix.data.repository.OutputSizingSettings
+import io.upix.data.repository.resolveOutputDimensions
 import io.upix.ui.theme.ExpandSizeSpec
 import io.upix.ui.theme.Spacing
 import io.upix.ui.theme.ValueMono
 import io.upix.ui.theme.pressable
 import io.upix.ui.theme.valueStyleFor
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * 参数卡：一张容器内聚合所有任务配置。
@@ -80,8 +95,15 @@ internal fun ParameterCard(
     outputFormatFollowsOriginal: Boolean = true,
     outputFormatFollowLabel: String = "",
     availableScales: List<Int> = emptyList(),
+    outputSizingSettings: OutputSizingSettings = OutputSizingSettings(),
+    previewInputSize: Pair<Int, Int>? = null,
+    showLegacyPcSizingWarning: Boolean = false,
     onPickModel: () -> Unit,
     onPickScale: (Int) -> Unit = {},
+    onSelectOutputSizeMode: (OutputSizeMode) -> Unit = {},
+    onSelectOutputScale: (Double) -> Unit = {},
+    onChangeOutputDimensions: (Int, Int) -> Unit = { _, _ -> },
+    onPickResizeFilter: () -> Unit = {},
     onPickFormat: () -> Unit = {},
     onSelectOutputFolder: () -> Unit,
     onToggleOverwriteOriginal: (Boolean) -> Unit,
@@ -177,37 +199,18 @@ internal fun ParameterCard(
                     )
                 }
 
-                // 倍率：模型固有倍率的分段直选；仅一个倍率（无可切换项）时隐藏。
-                if (availableScales.size > 1) {
-                    val scaleLabel = stringResource(R.string.config_label_scale)
-                    SingleChoiceSegmentedButtonRow(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = Spacing.lg)
-                            .padding(bottom = Spacing.md)
-                            .horizontalScroll(rememberScrollState())
-                            .semantics { contentDescription = scaleLabel }
-                    ) {
-                        availableScales.forEachIndexed { index, scale ->
-                            SegmentedButton(
-                                selected = selectedModel?.scaleFactor == scale,
-                                onClick = { onPickScale(scale) },
-                                // 不显示选中打勾：靠底色/边框区分即可，避免 xN 前多出图标。
-                                icon = { },
-                                shape = SegmentedButtonDefaults.itemShape(
-                                    index = index,
-                                    count = availableScales.size
-                                ),
-                                label = {
-                                    Text(
-                                        text = stringResource(R.string.config_scale_value, scale),
-                                        style = ValueMono
-                                    )
-                                }
-                            )
-                        }
-                    }
-                }
+                // 输出尺寸区：倍率 / 自定义像素互斥切换 + 实时像素尺寸预览。
+                OutputSizeSection(
+                    selectedModel = selectedModel,
+                    availableScales = availableScales,
+                    settings = outputSizingSettings,
+                    previewInputSize = previewInputSize,
+                    showLegacyPcSizingWarning = showLegacyPcSizingWarning,
+                    onPickModelScale = onPickScale,
+                    onSelectMode = onSelectOutputSizeMode,
+                    onSelectScale = onSelectOutputScale,
+                    onChangeDimensions = onChangeOutputDimensions
+                )
             }
 
             // 输出路径：单行自述，显当前生效目录——未自选时即默认 Pictures/Upix，
@@ -337,6 +340,54 @@ internal fun ParameterCard(
                             )
                         }
                     }
+                    val resizeFilterLabel = stringResource(
+                        when (outputSizingSettings.resizeFilter) {
+                            OutputResizeFilter.LANCZOS3 -> R.string.config_resize_filter_lanczos3
+                            OutputResizeFilter.BICUBIC -> R.string.config_resize_filter_bicubic
+                        }
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .testTag("param_resize_filter_row")
+                            .semantics(mergeDescendants = true) {}
+                            .pressable(
+                                role = Role.Button,
+                                onClick = onPickResizeFilter
+                            )
+                            .padding(horizontal = Spacing.lg, vertical = Spacing.sm),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.AspectRatio,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(start = Spacing.md, end = Spacing.sm)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.config_resize_filter),
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                            Text(
+                                text = resizeFilterLabel,
+                                style = valueStyleFor(resizeFilterLabel),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Outlined.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .padding(start = Spacing.sm)
+                                .size(20.dp)
+                        )
+                    }
                     // 手动选了具体输出格式（非跟随原图）时与覆盖原图冲突：开关锁定为关，
                     // 整行降透明；已开启时保持可用以便关闭（兼容旧版持久化的冲突组合）。
                     SwitchListItem(
@@ -431,3 +482,297 @@ internal fun needsModelSetup(
     selectedModel: ModelInfo?,
     hasLocalModels: Boolean
 ): Boolean = selectedModel == null && !hasLocalModels
+
+private val ScalePresets = listOf(1, 2, 4, 8, 16)
+private const val ScaleSliderMin = 1f
+private const val ScaleSliderSteps = 29 // 0.5x increments from 1.0x to 16.0x
+
+@Composable
+private fun OutputSizeSection(
+    selectedModel: ModelInfo?,
+    availableScales: List<Int>,
+    settings: OutputSizingSettings,
+    previewInputSize: Pair<Int, Int>?,
+    showLegacyPcSizingWarning: Boolean,
+    onPickModelScale: (Int) -> Unit,
+    onSelectMode: (OutputSizeMode) -> Unit,
+    onSelectScale: (Double) -> Unit,
+    onChangeDimensions: (Int, Int) -> Unit
+) {
+    val nativeScale = selectedModel?.scaleFactor ?: 1
+    val modeCd = stringResource(R.string.config_output_size_mode_cd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Spacing.lg)
+            .padding(bottom = Spacing.md),
+        verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+    ) {
+        SingleChoiceSegmentedButtonRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("param_output_size_mode_row")
+                .semantics { contentDescription = modeCd }
+        ) {
+            SegmentedButton(
+                selected = settings.mode == OutputSizeMode.SCALE,
+                onClick = { onSelectMode(OutputSizeMode.SCALE) },
+                icon = { },
+                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                label = {
+                    Text(
+                        text = stringResource(R.string.config_output_size_mode_scale),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            )
+            SegmentedButton(
+                selected = settings.mode == OutputSizeMode.CUSTOM_PX,
+                onClick = { onSelectMode(OutputSizeMode.CUSTOM_PX) },
+                icon = { },
+                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                label = {
+                    Text(
+                        text = stringResource(R.string.config_output_size_mode_custom_px),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            )
+        }
+
+        var dimLimitExceeded by remember { mutableStateOf(false) }
+
+        if (settings.mode == OutputSizeMode.SCALE) {
+            dimLimitExceeded = false
+            val activeScale = if (settings.effectiveOutputScale > 0.0) {
+                settings.effectiveOutputScale
+            } else {
+                nativeScale.toDouble()
+            }
+            val scaleLabel = stringResource(R.string.config_label_scale)
+            SingleChoiceSegmentedButtonRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .semantics { contentDescription = scaleLabel }
+            ) {
+                ScalePresets.forEachIndexed { index, preset ->
+                    val isSelected = abs(activeScale - preset.toDouble()) < 1e-6
+                    SegmentedButton(
+                        selected = isSelected,
+                        onClick = {
+                            if (availableScales.contains(preset) && selectedModel?.scaleFactor != preset) {
+                                onPickModelScale(preset)
+                                onSelectScale(0.0)
+                            } else if (selectedModel != null && preset == selectedModel.scaleFactor) {
+                                onSelectScale(0.0)
+                            } else {
+                                onSelectScale(preset.toDouble())
+                            }
+                        },
+                        icon = { },
+                        shape = SegmentedButtonDefaults.itemShape(
+                            index = index,
+                            count = ScalePresets.size
+                        ),
+                        label = {
+                            Text(
+                                text = stringResource(R.string.config_scale_preset_value, preset),
+                                style = ValueMono
+                            )
+                        }
+                    )
+                }
+            }
+
+            val sliderValue = activeScale.toFloat().coerceIn(ScaleSliderMin, MAX_OUTPUT_SCALE.toFloat())
+            val isNativeScale = selectedModel != null &&
+                (settings.effectiveOutputScale <= 0.0 || abs(activeScale - nativeScale.toDouble()) < 1e-6)
+            val readoutText = if (isNativeScale) {
+                stringResource(R.string.config_scale_native, nativeScale)
+            } else {
+                stringResource(R.string.config_scale_custom_value, formatScaleFactor(activeScale))
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+            ) {
+                Slider(
+                    value = sliderValue,
+                    onValueChange = { raw ->
+                        val snapped = ((raw * 2f).roundToInt() / 2.0)
+                            .coerceIn(ScaleSliderMin.toDouble(), MAX_OUTPUT_SCALE)
+                        if (selectedModel != null && abs(snapped - nativeScale.toDouble()) < 1e-6) {
+                            onSelectScale(0.0)
+                        } else {
+                            onSelectScale(snapped)
+                        }
+                    },
+                    valueRange = ScaleSliderMin..MAX_OUTPUT_SCALE.toFloat(),
+                    steps = ScaleSliderSteps,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("param_scale_slider")
+                )
+                Text(
+                    text = readoutText,
+                    style = valueStyleFor(readoutText),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+        } else {
+            var widthText by remember {
+                mutableStateOf(if (settings.outputWidth > 0) settings.outputWidth.toString() else "")
+            }
+            var heightText by remember {
+                mutableStateOf(if (settings.outputHeight > 0) settings.outputHeight.toString() else "")
+            }
+            LaunchedEffect(settings.outputWidth) {
+                val parsed = widthText.toIntOrNull() ?: 0
+                if (parsed != settings.outputWidth && parsed <= MAX_OUTPUT_DIM) {
+                    widthText = if (settings.outputWidth > 0) settings.outputWidth.toString() else ""
+                }
+            }
+            LaunchedEffect(settings.outputHeight) {
+                val parsed = heightText.toIntOrNull() ?: 0
+                if (parsed != settings.outputHeight && parsed <= MAX_OUTPUT_DIM) {
+                    heightText = if (settings.outputHeight > 0) settings.outputHeight.toString() else ""
+                }
+            }
+
+            val parsedWidth = widthText.toIntOrNull() ?: 0
+            val parsedHeight = heightText.toIntOrNull() ?: 0
+            val widthOverLimit = parsedWidth > MAX_OUTPUT_DIM
+            val heightOverLimit = parsedHeight > MAX_OUTPUT_DIM
+            dimLimitExceeded = widthOverLimit || heightOverLimit
+
+            val previewForPlaceholders = previewInputSize?.let { (inW, inH) ->
+                resolveOutputDimensions(inW, inH, nativeScale, settings).getOrNull()
+            }
+            val widthPlaceholder = if (widthText.isEmpty() && settings.outputHeight > 0 && previewForPlaceholders != null) {
+                stringResource(R.string.config_output_dim_auto_value, previewForPlaceholders.width)
+            } else {
+                stringResource(R.string.config_output_dim_auto)
+            }
+            val heightPlaceholder = if (heightText.isEmpty() && settings.outputWidth > 0 && previewForPlaceholders != null) {
+                stringResource(R.string.config_output_dim_auto_value, previewForPlaceholders.height)
+            } else {
+                stringResource(R.string.config_output_dim_auto)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.md)
+            ) {
+                OutlinedTextField(
+                    value = widthText,
+                    onValueChange = { raw ->
+                        val digits = raw.filter(Char::isDigit).take(5)
+                        widthText = digits
+                        val nextW = digits.toIntOrNull() ?: 0
+                        if (nextW <= MAX_OUTPUT_DIM) {
+                            onChangeDimensions(nextW, settings.outputHeight)
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("param_output_width_field"),
+                    label = { Text(stringResource(R.string.config_output_width_label)) },
+                    placeholder = {
+                        Text(
+                            text = widthPlaceholder,
+                            style = valueStyleFor(widthPlaceholder),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    textStyle = ValueMono,
+                    singleLine = true,
+                    isError = widthOverLimit,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                )
+                OutlinedTextField(
+                    value = heightText,
+                    onValueChange = { raw ->
+                        val digits = raw.filter(Char::isDigit).take(5)
+                        heightText = digits
+                        val nextH = digits.toIntOrNull() ?: 0
+                        if (nextH <= MAX_OUTPUT_DIM) {
+                            onChangeDimensions(settings.outputWidth, nextH)
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("param_output_height_field"),
+                    label = { Text(stringResource(R.string.config_output_height_label)) },
+                    placeholder = {
+                        Text(
+                            text = heightPlaceholder,
+                            style = valueStyleFor(heightPlaceholder),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    textStyle = ValueMono,
+                    singleLine = true,
+                    isError = heightOverLimit,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                )
+            }
+        }
+
+        val resolvedPreview = previewInputSize?.let { (inW, inH) ->
+            resolveOutputDimensions(inW, inH, nativeScale, settings)
+        }
+        when {
+            dimLimitExceeded || resolvedPreview?.isFailure == true -> {
+                Text(
+                    text = stringResource(R.string.config_output_size_limit_error, MAX_OUTPUT_DIM),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.testTag("param_output_size_error")
+                )
+            }
+            previewInputSize != null && resolvedPreview?.isSuccess == true -> {
+                val resolved = resolvedPreview.getOrThrow()
+                Text(
+                    text = stringResource(
+                        R.string.config_output_size_preview,
+                        previewInputSize.first,
+                        previewInputSize.second,
+                        resolved.width,
+                        resolved.height
+                    ),
+                    style = ValueMono,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("param_output_size_preview")
+                )
+            }
+        }
+
+        if (showLegacyPcSizingWarning) {
+            Text(
+                text = stringResource(R.string.config_output_size_legacy_pc_warning),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.testTag("param_output_size_legacy_pc_warning")
+            )
+        }
+    }
+}
+
+private fun formatScaleFactor(scale: Double): String {
+    val rounded = scale.roundToInt()
+    return if (abs(scale - rounded.toDouble()) < 1e-6) {
+        rounded.toString()
+    } else {
+        String.format(Locale.US, "%.1f", scale)
+    }
+}

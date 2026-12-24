@@ -48,6 +48,10 @@ export default {
     retrying: 'Retrying…',
     detailsLabel: 'Technical details',
   },
+  pwa: {
+    updateAvailable: 'A new version of Upix Web is ready',
+    reload: 'Reload',
+  },
   theme: {
     system: 'System',
     light: 'Light',
@@ -119,6 +123,7 @@ export default {
     dropToAdd: 'Drop to add',
     tagBefore: 'Original {dims}',
     tagAfter: '{scale}× {dims}',
+    tagAfterWithSize: '{scale}× {dims} · {size}',
     srNotice: 'Already upscaled · {model} · {status}',
     srWillReupscale: 'Will re-upscale',
     srSkipped: 'Skipped',
@@ -198,6 +203,9 @@ export default {
     summaryTilePx: '{size}px tile',
     summaryOverlapPx: '{overlap}px overlap',
     saveImage: 'Save image',
+    copyImage: 'Copy image',
+    copyImageTitle: 'Copy upscaled image (Ctrl/⌘ + C)',
+    copyImageUnsupported: 'Clipboard image copy is unavailable in this browser or context (requires HTTPS or localhost)',
     reUpscale: 'Re-upscale',
     reUpscaleTitle: 'Re-upscale all images with current settings',
     zipAll: 'Save ZIP',
@@ -312,6 +320,9 @@ export default {
     importedModels: 'Imported {count, plural, one {# model} other {# models}}',
     importFailed: 'Import failed: {error}',
     zipFailed: 'ZIP export failed: {error}',
+    copiedImage: 'Copied image to clipboard',
+    copyUnsupported: 'Clipboard image copy is not supported in this browser or context',
+    copyFailed: 'Failed to copy image: {error}',
   },
   runtime: {
     skipSrMarker: 'Already upscaled ({model} · {scale}×), skipped',

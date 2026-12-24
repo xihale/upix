@@ -337,6 +337,67 @@ int main() {
         }
     }
 
+    // gpu_id JSON parsing, CLI precedence, validation, and engine selection errors.
+    {
+        {
+            std::ofstream gpu_file(config_path);
+            gpu_file << R"({"gpu_id": 1})";
+            if (!gpu_file) {
+                std::filesystem::remove(config_path);
+                return fail("could not write gpu_id config file");
+            }
+        }
+        args::Process gpu_args;
+        gpu_args.config_file = config_path.string();
+        auto from_gpu_json = resolve_processing_config(gpu_args);
+        if (from_gpu_json.config.gpu_id != 1 || !from_gpu_json.config.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("gpu_id did not load cleanly from JSON");
+        }
+
+        gpu_args.gpu_id = 0;
+        gpu_args.gpu_id_explicit = true;
+        auto from_gpu_cli = resolve_processing_config(gpu_args);
+        if (from_gpu_cli.config.gpu_id != 0) {
+            std::filesystem::remove(config_path);
+            return fail("explicit CLI --gpu-id did not override JSON gpu_id");
+        }
+
+        upix::ProcessingConfig bad_gpu;
+        bad_gpu.gpu_id = -2;
+        if (bad_gpu.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("validate() should reject gpu_id < -1");
+        }
+
+        auto engine = upix::create_ncnn_engine();
+        auto bad_neg = engine->initialize(upix::DeviceType::GPU_VULKAN, -2);
+        if (bad_neg.has_value()) {
+            std::filesystem::remove(config_path);
+            return fail("Engine::initialize should reject gpu_id < -1");
+        }
+        auto out_of_range = engine->initialize(upix::DeviceType::GPU_VULKAN, 9999);
+        if (out_of_range.has_value()) {
+            std::filesystem::remove(config_path);
+            return fail("Engine::initialize should reject out-of-range explicit gpu_id without CPU fallback");
+        }
+        auto devices = engine->list_devices();
+        bool has_cpu = false;
+        for (const auto& d : devices) {
+            if (d.type == upix::DeviceType::CPU && d.device_index == -1) {
+                has_cpu = true;
+            }
+            if (d.type == upix::DeviceType::GPU_VULKAN && d.device_index < 0) {
+                std::filesystem::remove(config_path);
+                return fail("list_devices() returned Vulkan GPU with negative device_index");
+            }
+        }
+        if (!has_cpu) {
+            std::filesystem::remove(config_path);
+            return fail("list_devices() should include CPU with device_index == -1");
+        }
+    }
+
     std::filesystem::remove(config_path);
     return 0;
 }

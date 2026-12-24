@@ -109,7 +109,7 @@ int cmd_process(const args::Process& a) {
     // skips daemon delegation below: the daemon is a warm GPU engine and
     // ServeRequest carries no device field, so delegating would run the work
     // on the GPU anyway.
-    const bool force_cpu = a.use_cpu || (!a.use_gpu && !config.use_gpu);
+    const bool force_cpu = a.use_cpu || (!a.use_gpu && !a.gpu_id_explicit && !config.use_gpu);
 
     // Check if input is a directory for batch processing
     bool is_dir = fs::is_directory(input_path);
@@ -119,6 +119,7 @@ int cmd_process(const args::Process& a) {
     // daemon reads the file, checks the SR marker (`force`), runs inference,
     // and writes the output itself, keeping the CLI's memory near zero.
     const bool daemon_supports_config =
+        config.gpu_id < 0 &&
         !config.auto_tile_size && !config.has_custom_output_size() &&
         config.filename_template.empty() &&
         config.overwrite_policy == upix::OverwritePolicy::Overwrite &&
@@ -329,7 +330,8 @@ int cmd_process(const args::Process& a) {
                   : (a.use_gpu ? upix::SetupDevice::GPU_THEN_CPU
                                : upix::SetupDevice::ENGINE_DEFAULT),
         models_dir,
-        model_name
+        model_name,
+        config.gpu_id
     );
     if (!setup) {
         LOG_ERROR("Engine", "{}", setup.error());
@@ -645,7 +647,7 @@ int cmd_process(const args::Process& a) {
             last_error = process_result.error();
             break;
         }
-        auto rebuilt = upix::initialize_engine(upix::SetupDevice::GPU);
+        auto rebuilt = upix::initialize_engine(upix::SetupDevice::GPU, config.gpu_id);
         if (!rebuilt.has_value()) {
             LOG_WARNING("Engine", "GPU engine rebuild failed ({}); giving up on this image",
                         rebuilt.error());
@@ -680,5 +682,21 @@ int cmd_process(const args::Process& a) {
     }
     LOG_INFO("Engine", "Output saved: {}", final_output_path.string());
     LOG_INFO("Engine", "Processing complete: {}x{}", out_width, out_height);
+    return 0;
+}
+
+int cmd_list_gpus() {
+    auto engine = upix::create_ncnn_engine();
+    const auto devices = engine->list_devices();
+    bool found = false;
+    for (const auto& d : devices) {
+        if (d.type == upix::DeviceType::GPU_VULKAN) {
+            std::println("{}: {}", d.device_index, d.name);
+            found = true;
+        }
+    }
+    if (!found) {
+        std::println("No Vulkan GPUs found.");
+    }
     return 0;
 }

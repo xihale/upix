@@ -74,7 +74,7 @@ public:
     bool fail_after_first_band = false;
     int host_process_calls = 0;
 
-    auto initialize(DeviceType) -> expected<void, EngineError> override { return {}; }
+    auto initialize(DeviceType, int = -1) -> expected<void, EngineError> override { return {}; }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
     auto load_model(const std::string&, const std::string&)
         -> expected<void, EngineError> override { return {}; }

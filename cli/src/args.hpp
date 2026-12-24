@@ -69,6 +69,9 @@ struct Process {
     bool use_gpu = false;
     bool use_cpu = false;             // explicit --cpu (excludes --gpu): CPU-only
                                       // engine, and no GPU warm-engine daemon
+    int gpu_id = -1;                  // -1 = auto, >= 0 = explicit Vulkan GPU index
+    bool gpu_id_explicit = false;
+    bool list_gpus = false;           // --list-gpus: enumerate Vulkan GPUs and exit
     bool no_daemon = false;
     bool force = false;               // re-process inputs carrying an SR marker
                                       // (default: such inputs are skipped)

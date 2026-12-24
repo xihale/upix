@@ -32,7 +32,11 @@ object NCNNEngine {
         webpLossless: Boolean,
         avifSpeed: Int,
         avifSubsampling: Int,
-        avifThreads: Int
+        avifThreads: Int,
+        outputScale: Double,
+        outputWidth: Int,
+        outputHeight: Int,
+        resizeFilter: String
     ): ByteArray?
 
     fun processImage(
@@ -43,7 +47,11 @@ object NCNNEngine {
         channels: Int,
         outputFormat: String,
         outputQuality: Int,
-        encoderSettings: EncoderSettings = EncoderSettings()
+        encoderSettings: EncoderSettings = EncoderSettings(),
+        outputScale: Double = 0.0,
+        outputWidth: Int = 0,
+        outputHeight: Int = 0,
+        resizeFilter: String = "lanczos"
     ): ByteArray? = nativeProcessImage(
         enginePtr = enginePtr,
         inputImage = inputImage,
@@ -58,7 +66,11 @@ object NCNNEngine {
         webpLossless = encoderSettings.webpLossless,
         avifSpeed = encoderSettings.avifSpeed,
         avifSubsampling = encoderSettings.avifSubsampling,
-        avifThreads = encoderSettings.avifThreads
+        avifThreads = encoderSettings.avifThreads,
+        outputScale = outputScale,
+        outputWidth = outputWidth,
+        outputHeight = outputHeight,
+        resizeFilter = resizeFilter
     )
     /**
      * PC 任务进度回调（PC→手机流式 TASK_PROGRESS）。[stage] 0=推理中（此时
@@ -100,6 +112,10 @@ object NCNNEngine {
         avifSpeed: Int,
         avifSubsampling: Int,
         avifThreads: Int,
+        outputScale: Double,
+        outputWidth: Int,
+        outputHeight: Int,
+        resizeFilter: String,
         allowChunked: Boolean
     ): Boolean
 
@@ -113,6 +129,10 @@ object NCNNEngine {
         outputFormat: String,
         outputQuality: Int,
         encoderSettings: EncoderSettings = EncoderSettings(),
+        outputScale: Double = 0.0,
+        outputWidth: Int = 0,
+        outputHeight: Int = 0,
+        resizeFilter: String = "lanczos",
         allowChunked: Boolean = true
     ): Boolean = nativeSendDistributedTask(
         handle = handle,
@@ -130,6 +150,10 @@ object NCNNEngine {
         avifSpeed = encoderSettings.avifSpeed,
         avifSubsampling = encoderSettings.avifSubsampling,
         avifThreads = encoderSettings.avifThreads,
+        outputScale = outputScale,
+        outputWidth = outputWidth,
+        outputHeight = outputHeight,
+        resizeFilter = resizeFilter,
         allowChunked = allowChunked
     )
 
@@ -265,6 +289,11 @@ object PeerCapabilities {
     var deepPipeline: Boolean = false
         private set
 
+    /** PC coordinator advertises support for ClientTaskSubmit custom sizing tail. */
+    @Volatile
+    var customSizing: Boolean = false
+        private set
+
     /** Re-read the comma-token string the last handshake published. */
     fun refresh() {
         val caps = runCatching { NCNNEngine.nativePeerCapabilities() }.getOrDefault("")
@@ -272,6 +301,7 @@ object PeerCapabilities {
         avifDecode = caps.split(',').any { it.trim().equals("avif-decode", true) }
         submitAhead = caps.split(',').any { it.trim().equals("pipeline-ahead", true) }
         deepPipeline = caps.split(',').any { it.trim().equals("pipeline-deep", true) }
+        customSizing = caps.split(',').any { it.trim().equals("custom-sizing", true) }
     }
 
     /** Forget everything (disconnect / switching endpoints). */
@@ -280,5 +310,6 @@ object PeerCapabilities {
         avifDecode = false
         submitAhead = false
         deepPipeline = false
+        customSizing = false
     }
 }
