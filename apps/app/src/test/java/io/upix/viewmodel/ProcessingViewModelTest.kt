@@ -15,6 +15,8 @@ import io.upix.data.repository.NativeProcessResult
 import io.upix.data.repository.PersistedQueueItem
 import io.upix.data.repository.PersistedQueueItemStatus
 import io.upix.data.repository.ProcessingCheckpoint
+import io.upix.data.repository.ProcessingCheckpointDelta
+import io.upix.data.repository.ProcessingCheckpointRepository
 import io.upix.data.repository.ProcessingCheckpointStore
 import io.upix.data.repository.ProcessingFailureDetail
 import io.upix.data.repository.ProcessingPendingItem
@@ -1461,6 +1463,94 @@ class ProcessingViewModelTest {
         )
     }
 
+    @Test
+    fun largeBatchWritesSingleBaseSnapshotAndLinearJournalBytes() = runTest(mainDispatcherRule.testDispatcher) {
+        val itemCount = 500
+        val source = "content://source/large-batch-500"
+        val uris = (1..itemCount).map { index ->
+            "content://images/batch_item_%04d.png".format(index)
+        }
+        val context = RuntimeEnvironment.getApplication()
+        val checkpointFile = File(context.filesDir, "processing_checkpoint.json")
+        val journalFile = File(context.filesDir, "processing_checkpoint.journal")
+        val realRepo = ProcessingCheckpointRepository(
+            context = context,
+            logRepository = LogRepository(),
+            ioDispatcher = mainDispatcherRule.testDispatcher
+        )
+        var persistCallCount = 0
+        var deltaCallCount = 0
+        var clearCallCount = 0
+        var baseSnapshotBytes = 0L
+        var peakJournalBytes = 0L
+
+        val measuringStore = object : ProcessingCheckpointStore {
+            override val checkpoint: StateFlow<ProcessingCheckpoint?>
+                get() = realRepo.checkpoint
+
+            override suspend fun persistCheckpoint(checkpoint: ProcessingCheckpoint) {
+                persistCallCount += 1
+                realRepo.persistCheckpoint(checkpoint)
+                if (baseSnapshotBytes == 0L && checkpointFile.exists()) {
+                    baseSnapshotBytes = checkpointFile.length()
+                }
+            }
+
+            override suspend fun appendCheckpointDelta(delta: ProcessingCheckpointDelta) {
+                deltaCallCount += 1
+                realRepo.appendCheckpointDelta(delta)
+                if (journalFile.exists()) {
+                    peakJournalBytes = maxOf(peakJournalBytes, journalFile.length())
+                }
+            }
+
+            override suspend fun loadCheckpoint(): ProcessingCheckpoint? = realRepo.loadCheckpoint()
+
+            override suspend fun clearCheckpoint() {
+                clearCallCount += 1
+                realRepo.clearCheckpoint()
+            }
+        }
+
+        val inputSourceResolver = FakeInputSourceResolver().apply {
+            register(source, uris)
+        }
+        val imageProcessingStore = FakeImageProcessingStore()
+        val viewModel = makeViewModel(
+            inputSourceRepository = inputSourceResolver,
+            checkpointRepository = measuringStore,
+            nativeImageProcessingRepository = imageProcessingStore
+        )
+
+        try {
+            viewModel.startProcessing(
+                imagePath = source,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            advanceUntilIdle()
+
+            assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+            assertEquals(itemCount, viewModel.uiState.value.task?.completedItems)
+            assertEquals(1, persistCallCount)
+            assertEquals(itemCount, deltaCallCount)
+            assertEquals(1, clearCallCount)
+            assertTrue("Expected non-empty base snapshot", baseSnapshotBytes > 0L)
+            assertTrue("Expected non-empty delta journal", peakJournalBytes > 0L)
+            // O(N^2) per-image full rewrites would write ~N/2 * baseSnapshotBytes (~250x).
+            // Append-only deltas stay strictly linear (~1-2x baseSnapshotBytes for 500 items).
+            assertTrue(
+                "Expected O(N) journal bytes ($peakJournalBytes) << O(N^2) rewrites (base=$baseSnapshotBytes)",
+                peakJournalBytes < baseSnapshotBytes * 4
+            )
+            assertFalse(checkpointFile.exists())
+            assertFalse(journalFile.exists())
+        } finally {
+            realRepo.clearCheckpoint()
+        }
+    }
+
     private fun dumpQueueFile(): String {
         val context = RuntimeEnvironment.getApplication()
         val queueFile = File(context.filesDir, "processing_queue.json")
@@ -1651,7 +1741,9 @@ class ProcessingViewModelTest {
         checkpoint: ProcessingCheckpoint?
     ) : ProcessingCheckpointStore {
         private val state = MutableStateFlow(checkpoint)
+        private val pendingDeltas = mutableListOf<ProcessingCheckpointDelta>()
         val persistedCheckpoints = mutableListOf<ProcessingCheckpoint>()
+        val appendedDeltas = mutableListOf<ProcessingCheckpointDelta>()
         var clearCallCount: Int = 0
             private set
 
@@ -1660,15 +1752,28 @@ class ProcessingViewModelTest {
 
         override suspend fun persistCheckpoint(checkpoint: ProcessingCheckpoint) {
             persistedCheckpoints += checkpoint
+            pendingDeltas.clear()
             state.value = checkpoint
         }
 
+        override suspend fun appendCheckpointDelta(delta: ProcessingCheckpointDelta) {
+            appendedDeltas += delta
+            pendingDeltas += delta
+        }
+
         override suspend fun loadCheckpoint(): ProcessingCheckpoint? {
-            return state.value
+            val base = state.value ?: return null
+            if (pendingDeltas.isEmpty()) {
+                return base
+            }
+            val merged = ProcessingCheckpointRepository.applyDeltas(base, pendingDeltas)
+            state.value = merged
+            return merged
         }
 
         override suspend fun clearCheckpoint() {
             clearCallCount += 1
+            pendingDeltas.clear()
             state.value = null
         }
     }
