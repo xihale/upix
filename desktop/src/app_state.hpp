@@ -51,6 +51,7 @@ struct InputItem {
     std::string status_text;
     int status_kind = 0; // 0=pending, 1=running, 2=done, 3=error
     bool skipped = false;
+    upix::SkipReason skip_reason = upix::SkipReason::AlreadySuperResolved;
     std::string sr_model;
     int sr_scale = 0;
     std::string error_message;
@@ -223,7 +224,8 @@ public:
     void clearInputs();
     void removeInput(const std::string& path);
     void setActiveInput(int idx);
-    void startJob(bool forceOverride = false);
+    void startJob(bool forceOverride = false,
+                  std::optional<upix::OverwritePolicy> overwritePolicyOverride = std::nullopt);
     void retryFailedItems(bool forceOverride = false);
     void retryItem(std::uint64_t id, bool forceOverride = false);
     void cancelJob();
@@ -293,7 +295,8 @@ private:
     enum class JobRunMode { All, FailedOnly, SingleItem };
 
     void initRuntime();
-    void launchJob(JobRunMode mode, std::uint64_t targetItemId, bool forceOverride);
+    void launchJob(JobRunMode mode, std::uint64_t targetItemId, bool forceOverride,
+                   std::optional<upix::OverwritePolicy> overwritePolicyOverride = std::nullopt);
     void post(std::function<void()> fn);
     void spawnWorker(std::function<void(std::shared_ptr<std::atomic<bool>> alive)> fn);
     void reapWorkers();

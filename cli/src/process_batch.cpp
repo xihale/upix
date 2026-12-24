@@ -26,10 +26,13 @@ auto current_event(const std::string& file) -> std::string {
 auto saved_event(const std::string& path) -> std::string {
     return std::format(R"({{"t":"saved","path":"{}"}})", json_escape(path));
 }
-auto skipped_event(const std::string& path) -> std::string {
+auto skipped_event(const std::string& path, upix::SkipReason reason) -> std::string {
     const std::string name = fs::path(path).filename().string();
-    return std::format(R"({{"t":"skipped","file":"{}","reason":"already_upscaled"}})",
-                       json_escape(name.empty() ? path : name));
+    const char* reason_str = (reason == upix::SkipReason::OutputExists)
+        ? "output_exists"
+        : "already_upscaled";
+    return std::format(R"({{"t":"skipped","file":"{}","reason":"{}"}})",
+                       json_escape(name.empty() ? path : name), reason_str);
 }
 }  // namespace
 
@@ -92,9 +95,9 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
             LOG_INFO("Engine", "Saved: {}", path);
         }
     };
-    callbacks.on_skipped = [machine](const std::string& path) {
+    callbacks.on_skipped = [machine](const std::string& path, upix::SkipReason reason) {
         if (machine) {
-            emit_json_line(skipped_event(path));
+            emit_json_line(skipped_event(path, reason));
         }
     };
     callbacks.on_progress = [](const upix::ProcessingProgress& prog, int eta_sec) {

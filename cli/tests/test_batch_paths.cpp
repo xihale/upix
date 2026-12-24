@@ -6,6 +6,7 @@
 #include "core/config.hpp"
 #include "core/tile_processor.hpp"
 #include "utils/image.hpp"
+#include "utils/sr_marker.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -766,7 +767,11 @@ void test_filename_templates_and_overwrite_policy(const fs::path& tmp) {
     skip_cfg.overwrite_policy = OverwritePolicy::Skip;
     BatchCallbacks cbs;
     std::string skipped_path;
-    cbs.on_skipped = [&](const std::string& p) { skipped_path = p; };
+    std::optional<SkipReason> skipped_reason;
+    cbs.on_skipped = [&](const std::string& p, SkipReason r) {
+        skipped_path = p;
+        skipped_reason = r;
+    };
     std::atomic<bool> cancel{false};
     std::string model_name = "Span-x2";
     detail::BatchRunner skip_runner{
@@ -781,7 +786,10 @@ void test_filename_templates_and_overwrite_policy(const fs::path& tmp) {
         header_only_in.string(), (policy_dir / "out" / "in.png").string());
     CHECK(skip_outcome.status == detail::PrepareStatus::Skipped);
     CHECK(skip_runner.skip_count.load() == 1);
+    CHECK(skip_runner.skip_output_exists_count.load() == 1);
+    CHECK(skip_runner.skip_sr_marker_count.load() == 0);
     CHECK(skipped_path == header_only_in.string());
+    CHECK(skipped_reason.has_value() && *skipped_reason == SkipReason::OutputExists);
 
     // BatchRunner::prepare_task Rename policy disambiguates existing output with _2.
     Image real_img(8, 6, 3);
@@ -807,6 +815,128 @@ void test_filename_templates_and_overwrite_policy(const fs::path& tmp) {
     CHECK(rename_outcome.status == detail::PrepareStatus::Ok);
     CHECK(rename_outcome.task.has_value());
     CHECK(fs::path(rename_outcome.task->out_path) == policy_dir / "out" / "real_16x12_2.png");
+
+    // BatchRunner::prepare_task Overwrite policy keeps existing target path (no _2 suffix).
+    ProcessingConfig overwrite_cfg;
+    overwrite_cfg.filename_template = "{stem}_{w}x{h}";
+    overwrite_cfg.overwrite_policy = OverwritePolicy::Overwrite;
+    detail::BatchRunner overwrite_runner{
+        .config = overwrite_cfg,
+        .callbacks = BatchCallbacks{},
+        .cancel = cancel,
+        .model_name_used = model_name,
+        .model_scale_factor = 2,
+        .overwrite_policy = OverwritePolicy::Overwrite,
+    };
+    auto overwrite_outcome = overwrite_runner.prepare_task(
+        real_in.string(), (policy_dir / "out" / "real.png").string());
+    CHECK(overwrite_outcome.status == detail::PrepareStatus::Ok);
+    CHECK(overwrite_outcome.task.has_value());
+    CHECK(fs::path(overwrite_outcome.task->out_path) == real_out);
+
+    // BatchRunner::prepare_task SR-marker skip reports SkipReason::AlreadySuperResolved.
+    const fs::path sr_marked_in = policy_dir / "sr_marked.png";
+    const auto sr_xmp = sr_marker::build_xmp(model_name, 2, 1700000000);
+    CHECK(real_img.save(sr_marked_in, 90, sr_xmp).has_value());
+    std::string sr_skipped_path;
+    std::optional<SkipReason> sr_skipped_reason;
+    BatchCallbacks sr_cbs;
+    sr_cbs.on_skipped = [&](const std::string& p, SkipReason r) {
+        sr_skipped_path = p;
+        sr_skipped_reason = r;
+    };
+    ProcessingConfig sr_cfg;
+    detail::BatchRunner sr_runner{
+        .config = sr_cfg,
+        .callbacks = sr_cbs,
+        .cancel = cancel,
+        .model_name_used = model_name,
+        .model_scale_factor = 2,
+        .force = false,
+        .overwrite_policy = OverwritePolicy::Overwrite,
+    };
+    auto sr_outcome = sr_runner.prepare_task(
+        sr_marked_in.string(), (policy_dir / "out" / "sr_marked_out.png").string());
+    CHECK(sr_outcome.status == detail::PrepareStatus::Skipped);
+    CHECK(sr_runner.skip_count.load() == 1);
+    CHECK(sr_runner.skip_output_exists_count.load() == 0);
+    CHECK(sr_runner.skip_sr_marker_count.load() == 1);
+    CHECK(sr_skipped_path == sr_marked_in.string());
+    CHECK(sr_skipped_reason.has_value() && *sr_skipped_reason == SkipReason::AlreadySuperResolved);
+
+    // Template resolution resolves {scale} via resolve_output_dimensions even without {w}/{h}.
+    {
+        // double_upscale: 4x model -> 16x effective scale.
+        ProcessingConfig dbl_cfg;
+        dbl_cfg.filename_template = "{stem}_{scale}x";
+        dbl_cfg.double_upscale = true;
+        detail::BatchRunner dbl_runner{
+            .config = dbl_cfg,
+            .callbacks = BatchCallbacks{},
+            .cancel = cancel,
+            .model_name_used = model_name,
+            .model_scale_factor = 4,
+            .overwrite_policy = OverwritePolicy::Overwrite,
+        };
+        auto res = dbl_runner.prepare_task(
+            real_in.string(), (policy_dir / "out" / "real.png").string());
+        CHECK(res.status == detail::PrepareStatus::Ok && res.task.has_value());
+        CHECK(fs::path(res.task->out_path) == policy_dir / "out" / "real_16x.png");
+    }
+    {
+        // double_upscale with {scale}, {w}, {h}: 8x6 at 4x double_upscale -> 16x, 128x96.
+        ProcessingConfig dbl_dims_cfg;
+        dbl_dims_cfg.filename_template = "{stem}_{scale}x_{w}x{h}";
+        dbl_dims_cfg.double_upscale = true;
+        detail::BatchRunner dbl_dims_runner{
+            .config = dbl_dims_cfg,
+            .callbacks = BatchCallbacks{},
+            .cancel = cancel,
+            .model_name_used = model_name,
+            .model_scale_factor = 4,
+            .overwrite_policy = OverwritePolicy::Overwrite,
+        };
+        auto res = dbl_dims_runner.prepare_task(
+            real_in.string(), (policy_dir / "out" / "real.png").string());
+        CHECK(res.status == detail::PrepareStatus::Ok && res.task.has_value());
+        CHECK(fs::path(res.task->out_path) == policy_dir / "out" / "real_16x_128x96.png");
+    }
+    {
+        // Single-axis custom width (8x6 -> 16x12 => 2x) with {scale}-only template.
+        ProcessingConfig custom_w_cfg;
+        custom_w_cfg.filename_template = "{stem}_{scale}x";
+        custom_w_cfg.output_width = 16;
+        detail::BatchRunner custom_w_runner{
+            .config = custom_w_cfg,
+            .callbacks = BatchCallbacks{},
+            .cancel = cancel,
+            .model_name_used = model_name,
+            .model_scale_factor = 4,
+            .overwrite_policy = OverwritePolicy::Overwrite,
+        };
+        auto res = custom_w_runner.prepare_task(
+            real_in.string(), (policy_dir / "out" / "real.png").string());
+        CHECK(res.status == detail::PrepareStatus::Ok && res.task.has_value());
+        CHECK(fs::path(res.task->out_path) == policy_dir / "out" / "real_2x.png");
+    }
+    {
+        // Single-axis custom height (8x6 -> 24x18 => 3x) with {scale}_{w}x{h} template.
+        ProcessingConfig custom_h_cfg;
+        custom_h_cfg.filename_template = "{stem}_{scale}x_{w}x{h}";
+        custom_h_cfg.output_height = 18;
+        detail::BatchRunner custom_h_runner{
+            .config = custom_h_cfg,
+            .callbacks = BatchCallbacks{},
+            .cancel = cancel,
+            .model_name_used = model_name,
+            .model_scale_factor = 4,
+            .overwrite_policy = OverwritePolicy::Overwrite,
+        };
+        auto res = custom_h_runner.prepare_task(
+            real_in.string(), (policy_dir / "out" / "real.png").string());
+        CHECK(res.status == detail::PrepareStatus::Ok && res.task.has_value());
+        CHECK(fs::path(res.task->out_path) == policy_dir / "out" / "real_3x_24x18.png");
+    }
 }
 
 void test_backup_original_once(const fs::path& tmp) {

@@ -27,6 +27,7 @@ namespace upix::detail {
 struct PreparedTask {
     std::string in_path;
     std::string out_path;
+    std::string template_stem;
     int width = 0;
     int height = 0;
     int channels = 0;
@@ -113,6 +114,8 @@ struct BatchRunner {
     bool backup_original = true;
     OverwritePolicy overwrite_policy = OverwritePolicy::Overwrite;
     std::atomic<size_t> skip_count{0};
+    std::atomic<size_t> skip_output_exists_count{0};
+    std::atomic<size_t> skip_sr_marker_count{0};
     mutable std::mutex out_path_mtx{};
     mutable std::unordered_set<std::string> claimed_out_paths{};
 

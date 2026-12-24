@@ -669,6 +669,17 @@ int main() {
             CHECK(p2 == "/tmp/out/a_x4_3.png");
         }
 
+        // One-shot OverwritePolicy override in startJob preserves user's saved overwrite_policy
+        {
+            app.applyFixture("default");
+            app.setOverwritePolicy(upix::OverwritePolicy::Skip);
+            app.setModel("MissingModelForOverrideCheck-x4");
+            app.startJob(false, upix::OverwritePolicy::Overwrite);
+            const auto afterOverride = app.snapshot();
+            CHECK(afterOverride.overwrite_policy == upix::OverwritePolicy::Skip);
+            CHECK(afterOverride.inputs[0].skip_reason == upix::SkipReason::AlreadySuperResolved);
+        }
+
         // Restore preferences expected by persistence checks below
         app.applyFixture("empty");
         app.setFormat("webp");

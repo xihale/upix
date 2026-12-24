@@ -150,23 +150,25 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     dl->AddRectFilled(inspRect.p0(), inspRect.p1(), t.panelBg);
 
     // Track parameter signature while in Done/Compare or retryable failure phase to flip CTA to "重新超分" on edits.
-    const bool isDone = (snap.job.phase == upix::gui::JobPhase::Done);
     const bool isPartialFailure = (snap.job.phase == upix::gui::JobPhase::PartialFailure);
     const bool hasRetryableFailures =
         (isPartialFailure || snap.job.phase == upix::gui::JobPhase::Error) &&
         snap.job.missing_model.empty() &&
         snap.failed_count > 0;
     const bool activeSkipped = activeItem && activeItem->skipped;
-    const bool doneReady = isCompare || (isDone && activeSkipped);
+    const bool doneReady = isCompare;
     const bool trackParams = doneReady || hasRetryableFailures;
     const std::string curParamSig = std::format(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:.4f}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:.4f}|{}|{}|{}|{}|{}",
         snap.model, snap.format, snap.quality, snap.jpeg_subsampling, snap.avif_subsampling,
         snap.avif_speed, snap.webp_lossless ? 1 : 0, snap.webp_method, snap.png_level,
         snap.tile_size, snap.gpu ? 1 : 0, snap.force ? 1 : 0,
         snap.overwrite_original ? 1 : 0,
         snap.output_size_mode, snap.output_scale,
-        snap.output_width, snap.output_height);
+        snap.output_width, snap.output_height,
+        snap.double_upscale ? 1 : 0,
+        snap.filename_template,
+        static_cast<int>(snap.overwrite_policy));
     if (trackParams) {
         if (state.prevJobPhase != snap.job.phase ||
             state.prevDoneOutputs != snap.job.outputs ||
@@ -224,10 +226,20 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const float openImgBtnW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, tr(Key::CommonOpenImage)).x) + dp(24.0f));
     const float copyImgBtnW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, tr(Key::CommonCopyImage)).x) + dp(46.0f));
     const float revealBtnW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, tr(Key::CommonRevealFile)).x) + dp(24.0f));
-    const bool skipSameModel = activeSkipped &&
+    const bool skipOutputExists = activeSkipped &&
+        activeItem->skip_reason == upix::SkipReason::OutputExists;
+    const bool skipNeedsOverwrite = skipOutputExists &&
+        !snap.overwrite_original &&
+        snap.overwrite_policy == upix::OverwritePolicy::Skip;
+    const bool skipSameModel = activeSkipped && !skipOutputExists &&
         (activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model);
-    const bool skipNeedsForce = activeSkipped && skipSameModel && !snap.force;
-    const char* rerunLabel = skipNeedsForce ? tr(Key::InspectorCtaForceRerun) : tr(Key::InspectorCtaRerun);
+    const bool skipNeedsForce = activeSkipped && !skipOutputExists && skipSameModel && !snap.force;
+    const std::optional<upix::OverwritePolicy> skipPolicyOverride = skipNeedsOverwrite
+        ? std::optional<upix::OverwritePolicy>(upix::OverwritePolicy::Overwrite)
+        : std::nullopt;
+    const char* rerunLabel = skipNeedsOverwrite
+        ? tr(Key::InspectorCtaOverwriteRerun)
+        : (skipNeedsForce ? tr(Key::InspectorCtaForceRerun) : tr(Key::InspectorCtaRerun));
     const float rerunPriMinW = std::ceil(calcText(mediumFont, bodyFs, rerunLabel).x) + dp(28.0f);
     const char* cmpOpenLabel = (activeItem && activeItem->is_dir) ? tr(Key::CommonOpenDir) : tr(Key::CommonOpenImage);
     const float cmpOpenMinW = std::ceil(calcText(mediumFont, bodyFs, cmpOpenLabel).x) + dp(28.0f);
@@ -337,22 +349,24 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const char* sizeResLabel = nullptr;
     bool sizeResInvalid = false;
     const bool hasActiveDims = activeItem && activeItem->width > 0 && activeItem->height > 0;
+    upix::ProcessingConfig previewCfg;
+    previewCfg.double_upscale = snap.double_upscale;
+    if (sizeModeScale && snap.output_scale > 0.0) {
+        previewCfg.output_scale = snap.output_scale;
+    } else if (sizeModeCustom) {
+        previewCfg.output_width = snap.output_width;
+        previewCfg.output_height = snap.output_height;
+    }
+    const int previewInW = hasActiveDims ? activeItem->width : 1024;
+    const int previewInH = hasActiveDims ? activeItem->height : 768;
+    const auto previewResolved = upix::resolve_output_dimensions(
+        previewInW, previewInH, std::max(1, mod.scale), previewCfg);
     if (hasActiveDims) {
-        upix::ProcessingConfig previewCfg;
-        previewCfg.double_upscale = snap.double_upscale;
-        if (sizeModeScale && snap.output_scale > 0.0) {
-            previewCfg.output_scale = snap.output_scale;
-        } else if (sizeModeCustom) {
-            previewCfg.output_width = snap.output_width;
-            previewCfg.output_height = snap.output_height;
-        }
-        auto resolved = upix::resolve_output_dimensions(
-            activeItem->width, activeItem->height, mod.scale, previewCfg);
-        if (resolved.has_value()) {
+        if (previewResolved.has_value()) {
             sizeResLabel = formatInto(
                 sizeResBuf, "{}×{} → {}×{}",
                 activeItem->width, activeItem->height,
-                resolved->width, resolved->height);
+                previewResolved->width, previewResolved->height);
         } else {
             sizeResLabel = tr(Key::InspectorSizeLimitExceeded);
             sizeResInvalid = true;
@@ -472,16 +486,17 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
             !upix::infer_format_from_extension(activeItem->name).empty())
                ? std::filesystem::path(activeItem->name).extension().string()
                : std::string(".png"));
-    double previewScale = (snap.output_size_mode == "scale" && snap.output_scale > 0.0)
+    const int safeModScale = std::max(1, mod.scale);
+    double previewScale = (sizeModeScale && snap.output_scale > 0.0)
         ? snap.output_scale
-        : static_cast<double>(std::max(1, mod.scale));
-    int previewW = (activeItem && activeItem->width > 0)
-        ? static_cast<int>(std::lround(activeItem->width * previewScale))
-        : (1024 * std::max(1, mod.scale));
-    int previewH = (activeItem && activeItem->height > 0)
-        ? static_cast<int>(std::lround(activeItem->height * previewScale))
-        : (768 * std::max(1, mod.scale));
-    if (snap.output_size_mode == "custom") {
+        : static_cast<double>(snap.double_upscale ? safeModScale * safeModScale : safeModScale);
+    int previewW = static_cast<int>(std::lround(previewInW * previewScale));
+    int previewH = static_cast<int>(std::lround(previewInH * previewScale));
+    if (previewResolved.has_value()) {
+        previewScale = previewResolved->effective_scale;
+        previewW = previewResolved->width;
+        previewH = previewResolved->height;
+    } else if (sizeModeCustom) {
         if (snap.output_width > 0) previewW = snap.output_width;
         if (snap.output_height > 0) previewH = snap.output_height;
     }
@@ -1329,13 +1344,10 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         priLabel = retryFailedLabel;
     } else {
         const size_t doneCnt = snap.done_count;
-        const bool sameModel = activeSkipped &&
-            (activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model);
-        const bool needsForce = activeSkipped && sameModel && !snap.force;
         const bool resuming = !activeSkipped &&
             ((doneCnt > 0) || (snap.job.phase == upix::gui::JobPhase::Cancelled) || isError);
         priLabel = activeSkipped
-            ? (needsForce ? tr(Key::InspectorCtaForceRerun) : tr(Key::InspectorCtaRerun))
+            ? rerunLabel
             : (resuming ? tr(Key::InspectorCtaResume) : tr(Key::InspectorCtaStart));
     }
 
@@ -1440,7 +1452,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         if (priClicked) {
             state.doneParamSig.clear();
             state.prevDoneOutputs.clear();
-            app.startJob(skipNeedsForce);
+            app.startJob(skipNeedsForce, skipPolicyOverride);
         }
         if (hasOut && ctl::secondaryButton(dl, ImGui::GetID("##cta_open_img"), tr(Key::CommonOpenImage), sansFont,
                                            secR.p0(), secR.p1(), nullptr, true)) {
@@ -1461,7 +1473,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
                             "refresh", rerunLabel, sansFont, dp(17.0f), rMd, true, true)) {
             state.doneParamSig.clear();
             state.prevDoneOutputs.clear();
-            app.startJob(skipNeedsForce);
+            app.startJob(skipNeedsForce, skipPolicyOverride);
         }
         break;
     case CtaMode::RetryFailed:
@@ -1478,14 +1490,11 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
                             "refresh", rerunLabel, sansFont, dp(17.0f), rMd, true, true)) {
             state.doneParamSig.clear();
             state.prevDoneOutputs.clear();
-            app.startJob(skipNeedsForce);
+            app.startJob(skipNeedsForce, skipPolicyOverride);
         }
         break;
     case CtaMode::StartOrResume: {
-        const bool sameModel = activeSkipped &&
-            (activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model);
-        const bool needsForce = activeSkipped && sameModel && !snap.force;
-        if (priClicked) app.startJob(needsForce);
+        if (priClicked) app.startJob(skipNeedsForce, skipPolicyOverride);
         if (hasActiveDone && ctl::secondaryButton(dl, ImGui::GetID("##cta_open_done"), tr(Key::CommonOpenImage), sansFont,
                                                   secR.p0(), secR.p1(), nullptr, true)) {
             openFileInSystem(outPath);
