@@ -12,6 +12,7 @@
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <vector>
 
 #include <yyjson.h>
 
@@ -92,7 +93,19 @@ concept JsonEnum = std::is_enum_v<T> && requires(T v, std::string_view sv) {
 };
 
 template <typename T>
-concept JsonCodecType = JsonScalar<T> || JsonEnum<T> || JsonDescribed<T>;
+struct is_std_vector : std::false_type {};
+
+template <typename Elem, typename Alloc>
+struct is_std_vector<std::vector<Elem, Alloc>> : std::true_type {};
+
+template <typename T>
+concept JsonSignedIntVector =
+    is_std_vector<std::remove_cvref_t<T>>::value &&
+    JsonSignedInt<typename std::remove_cvref_t<T>::value_type>;
+
+template <typename T>
+concept JsonCodecType =
+    JsonScalar<T> || JsonEnum<T> || JsonDescribed<T> || JsonSignedIntVector<T>;
 
 template <JsonSignedInt T>
 constexpr auto json_int_range_label() noexcept -> const char* {
@@ -221,6 +234,42 @@ inline auto read_json_field(yyjson_val* obj, const char* key, T& out,
         }
         out = *parsed;
         return true;
+    } else if constexpr (JsonSignedIntVector<T>) {
+        using Elem = typename std::remove_cvref_t<T>::value_type;
+        if (!yyjson_is_arr(val)) {
+            error_out = std::format("field '{}' must be an array", key);
+            return false;
+        }
+        out.clear();
+        out.reserve(yyjson_arr_size(val));
+        size_t idx = 0;
+        size_t max = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(val, idx, max, item) {
+            if (!yyjson_is_int(item)) {
+                error_out = std::format("{}[{}] must be an integer", key, idx);
+                return false;
+            }
+            if (yyjson_is_uint(item)) {
+                const uint64_t u = yyjson_get_uint(item);
+                if (u > static_cast<uint64_t>(std::numeric_limits<Elem>::max())) {
+                    error_out = std::format("{}[{}] is out of {} range", key, idx,
+                                            json_int_range_label<Elem>());
+                    return false;
+                }
+                out.push_back(static_cast<Elem>(u));
+            } else {
+                const int64_t s = yyjson_get_sint(item);
+                if (s < static_cast<int64_t>(std::numeric_limits<Elem>::min()) ||
+                    s > static_cast<int64_t>(std::numeric_limits<Elem>::max())) {
+                    error_out = std::format("{}[{}] is out of {} range", key, idx,
+                                            json_int_range_label<Elem>());
+                    return false;
+                }
+                out.push_back(static_cast<Elem>(s));
+            }
+        }
+        return true;
     } else if constexpr (JsonDescribed<T>) {
         if (!yyjson_is_obj(val)) {
             error_out = std::format("field '{}' must be an object", key);
@@ -295,6 +344,17 @@ inline auto write_json_field(yyjson_mut_doc* doc, yyjson_mut_val* obj,
     } else if constexpr (JsonEnum<T>) {
         const std::string_view sv = JsonEnumTraits<T>::to_string(val);
         return yyjson_mut_obj_add_strncpy(doc, obj, key, sv.data(), sv.size());
+    } else if constexpr (JsonSignedIntVector<T>) {
+        yyjson_mut_val* arr = yyjson_mut_arr(doc);
+        if (!arr) {
+            return false;
+        }
+        for (const auto& elem : val) {
+            if (!yyjson_mut_arr_add_sint(doc, arr, static_cast<int64_t>(elem))) {
+                return false;
+            }
+        }
+        return yyjson_mut_obj_add_val(doc, obj, key, arr);
     } else if constexpr (JsonDescribed<T>) {
         yyjson_mut_val* child = yyjson_mut_obj(doc);
         if (!child || !write_json_object(doc, child, val)) {

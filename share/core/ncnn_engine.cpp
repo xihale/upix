@@ -848,6 +848,7 @@ bool is_force_cpu_env() {
                 DeviceCapability gpu;
                 gpu.type = DeviceType::GPU_VULKAN;
                 gpu.device_index = i;
+                gpu.vulkan_device_type = static_cast<int>(info.type());
                 gpu.name = (info.device_name() != nullptr && info.device_name()[0] != '\0')
                     ? std::string(info.device_name())
                     : std::format("Vulkan GPU-{}", i);

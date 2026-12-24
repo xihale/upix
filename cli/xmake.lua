@@ -151,6 +151,9 @@ local HOST_TEST_SPECS = {
     -- Blob allocator budget cap: pure budget-resolution checks + allocator
     -- cap/reuse/clear behavior on a real device (skips loudly without one).
     test_gpu_blob_budget = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- Multi-GPU batch workers: per-GPU VRAM admission, multi-device recovery
+    -- planning, and multi-engine work-stealing pipeline dispatch.
+    test_multi_gpu_batch = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
 }
 
 for _, name in ipairs(host_test_targets) do

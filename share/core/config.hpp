@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,6 +28,7 @@ inline constexpr int kTileSizeMin = 16;
 inline constexpr int kTileSizeMax = 2048;
 inline constexpr int kBatchSizeMin = 1;
 inline constexpr int kBatchSizeMax = 64;
+inline constexpr int kGpuIdMax = 64;
 inline constexpr double kOutputScaleMax = 16.0;
 inline constexpr int kOutputDimMax = 16384;
 
@@ -76,6 +78,12 @@ struct ProcessingConfig {
     // 性能设置
     bool use_gpu = true;
     int gpu_id = -1;
+    // Explicit multi-GPU list (e.g. from `-g 0,1` or JSON `"gpu_ids": [0, 1]`).
+    // Empty means fall back to `gpu_id` (or auto-select when `gpu_id == -1`).
+    std::vector<int> gpu_ids;
+    // True when `-g auto` requested automatic multi-GPU selection across
+    // eligible Vulkan devices (preferring discrete GPUs on hybrid hosts).
+    bool auto_multi_gpu = false;
 
     // 模型设置
     std::string model_name;
@@ -101,13 +109,57 @@ struct ProcessingConfig {
         return output_scale > 0.0 || output_width > 0 || output_height > 0;
     }
 
+    auto has_explicit_gpu_selection() const noexcept -> bool {
+        return !gpu_ids.empty() || gpu_id >= 0;
+    }
+
+    auto primary_gpu_id() const noexcept -> int {
+        return !gpu_ids.empty() ? gpu_ids.front() : gpu_id;
+    }
+
+    auto effective_gpu_ids() const -> std::vector<int> {
+        if (!gpu_ids.empty()) {
+            return gpu_ids;
+        }
+        if (gpu_id >= 0) {
+            return {gpu_id};
+        }
+        return {};
+    }
+
     // 从 JSON 文件加载
     static auto load(const std::filesystem::path& path)
         -> expected<ProcessingConfig, std::string>;
 
+    // 序列化为 JSON 字符串
+    auto to_json() const -> std::string;
+
     // 验证配置
     auto validate() const -> std::vector<std::string>;
 };
+
+// Parsed result of CLI `-g/--gpu-id` specification (`-1`, `0`, `0,1,2`, `auto`).
+struct ParsedGpuSpec {
+    int gpu_id = -1;
+    std::vector<int> gpu_ids;
+    bool auto_multi_gpu = false;
+};
+
+// Parse `-g/--gpu-id` string: accepts `-1`, a single non-negative integer
+// (`0..kGpuIdMax`), a comma-separated list of unique non-negative integers
+// (`0,1,2`), or `auto`. Rejects empty tokens, negative indices in lists,
+// duplicates, and out-of-range indices.
+auto parse_gpu_id_spec(std::string_view spec) -> expected<ParsedGpuSpec, std::string>;
+
+// Resolve target Vulkan GPU device indices from ProcessingConfig and the
+// enumerated devices. Validates explicit indices against available Vulkan GPUs;
+// for `auto_multi_gpu`, selects all discrete Vulkan GPUs (or falls back to
+// integrated/other Vulkan GPUs when no discrete GPU is present); for default
+// single-GPU auto (`gpu_id == -1`, `gpu_ids` empty, `!auto_multi_gpu`), returns
+// `{-1}`.
+auto resolve_batch_gpu_targets(
+    const ProcessingConfig& config,
+    std::span<const DeviceCapability> devices) -> expected<std::vector<int>, std::string>;
 
 // Resolve target output dimensions from input size, native model scale, and
 // ProcessingConfig sizing fields. When resolved dimensions match the native

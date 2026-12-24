@@ -4,9 +4,11 @@
 #include <fstream>
 #include <sstream>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <format>
 #include <limits>
+#include <unordered_set>
 
 namespace upix::detail {
 
@@ -34,6 +36,7 @@ struct JsonMeta<ProcessingConfig> {
         JsonField{"max_tile_size", &ProcessingConfig::max_tile_size},
         JsonField{"use_gpu", &ProcessingConfig::use_gpu},
         JsonField{"gpu_id", &ProcessingConfig::gpu_id},
+        JsonField{"gpu_ids", &ProcessingConfig::gpu_ids},
         JsonField{"model_name", &ProcessingConfig::model_name},
         JsonField{"output_format", &ProcessingConfig::output_format},
         JsonField{"output_quality", &ProcessingConfig::output_quality},
@@ -133,6 +136,27 @@ auto ProcessingConfig::load(const std::filesystem::path& path)
     return config;
 }
 
+auto ProcessingConfig::to_json() const -> std::string {
+    detail::YyjsonMutDocPtr doc{yyjson_mut_doc_new(nullptr)};
+    if (!doc) {
+        return {};
+    }
+    yyjson_mut_val* root = yyjson_mut_obj(doc.get());
+    if (!root) {
+        return {};
+    }
+    yyjson_mut_doc_set_root(doc.get(), root);
+    if (!detail::write_json_object(doc.get(), root, *this)) {
+        return {};
+    }
+    size_t len = 0;
+    detail::YyjsonStrPtr raw{yyjson_mut_write(doc.get(), YYJSON_WRITE_NOFLAG, &len)};
+    if (!raw) {
+        return {};
+    }
+    return std::string(raw.get(), len);
+}
+
 auto ProcessingConfig::validate() const -> std::vector<std::string> {
     std::vector<std::string> errors;
 
@@ -148,8 +172,24 @@ auto ProcessingConfig::validate() const -> std::vector<std::string> {
         errors.push_back("batch_size must be between 1 and 64");
     }
 
-    if (gpu_id < -1) {
-        errors.push_back("gpu_id must be -1 (auto) or >= 0");
+    if (gpu_id < -1 || gpu_id > kGpuIdMax) {
+        errors.push_back(std::format("gpu_id must be -1 (auto) or between 0 and {}", kGpuIdMax));
+    }
+
+    if (!gpu_ids.empty()) {
+        std::unordered_set<int> seen;
+        seen.reserve(gpu_ids.size());
+        for (int id : gpu_ids) {
+            if (id < 0 || id > kGpuIdMax) {
+                errors.push_back(std::format(
+                    "gpu_ids entries must be between 0 and {} (got {})", kGpuIdMax, id));
+                break;
+            }
+            if (!seen.insert(id).second) {
+                errors.push_back(std::format("gpu_ids contains duplicate GPU index {}", id));
+                break;
+            }
+        }
     }
 
     if (min_tile_size > max_tile_size) {
@@ -242,6 +282,170 @@ auto ProcessingConfig::validate() const -> std::vector<std::string> {
     }
 
     return errors;
+}
+
+auto parse_gpu_id_spec(std::string_view spec) -> expected<ParsedGpuSpec, std::string> {
+    auto trim = [](std::string_view sv) -> std::string_view {
+        size_t start = 0;
+        while (start < sv.size() && ascii_isspace(static_cast<unsigned char>(sv[start]))) {
+            ++start;
+        }
+        size_t end = sv.size();
+        while (end > start && ascii_isspace(static_cast<unsigned char>(sv[end - 1]))) {
+            --end;
+        }
+        return sv.substr(start, end - start);
+    };
+
+    const std::string_view trimmed = trim(spec);
+    if (trimmed.empty()) {
+        return std::unexpected("GPU ID specification must not be empty");
+    }
+
+    std::string lower;
+    lower.reserve(trimmed.size());
+    for (char ch : trimmed) {
+        lower += ascii_tolower(static_cast<unsigned char>(ch));
+    }
+    if (lower == "auto") {
+        ParsedGpuSpec out;
+        out.gpu_id = -1;
+        out.auto_multi_gpu = true;
+        return out;
+    }
+
+    const bool is_list = trimmed.find(',') != std::string_view::npos;
+    if (!is_list) {
+        int val = 0;
+        const char* begin = trimmed.data();
+        const char* end = begin + trimmed.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, val);
+        if (ec != std::errc{} || ptr != end) {
+            return std::unexpected(std::format(
+                "Invalid GPU ID '{}': expected -1, a GPU index (0..{}), a comma-separated list (e.g. 0,1), or 'auto'",
+                trimmed, kGpuIdMax));
+        }
+        if (val < -1 || val > kGpuIdMax) {
+            return std::unexpected(std::format(
+                "GPU index {} is out of range (expected -1 or 0..{})", val, kGpuIdMax));
+        }
+        ParsedGpuSpec out;
+        out.gpu_id = val;
+        return out;
+    }
+
+    ParsedGpuSpec out;
+    std::unordered_set<int> seen;
+    size_t pos = 0;
+    while (true) {
+        const size_t comma = trimmed.find(',', pos);
+        const std::string_view raw_token = comma == std::string_view::npos
+            ? trimmed.substr(pos)
+            : trimmed.substr(pos, comma - pos);
+        const std::string_view token = trim(raw_token);
+        if (token.empty()) {
+            return std::unexpected(std::format(
+                "Invalid GPU ID list '{}': empty entry between commas", trimmed));
+        }
+        if (token.front() == '-') {
+            return std::unexpected(std::format(
+                "Invalid GPU ID list '{}': negative index '{}' cannot be mixed into a GPU list",
+                trimmed, token));
+        }
+        int val = 0;
+        const char* begin = token.data();
+        const char* end = begin + token.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, val);
+        if (ec != std::errc{} || ptr != end) {
+            return std::unexpected(std::format(
+                "Invalid GPU ID '{}' in list '{}': expected non-negative integer (0..{})",
+                token, trimmed, kGpuIdMax));
+        }
+        if (val < 0 || val > kGpuIdMax) {
+            return std::unexpected(std::format(
+                "GPU index {} in list '{}' is out of range (expected 0..{})",
+                val, trimmed, kGpuIdMax));
+        }
+        if (!seen.insert(val).second) {
+            return std::unexpected(std::format(
+                "Duplicate GPU index {} in list '{}'", val, trimmed));
+        }
+        out.gpu_ids.push_back(val);
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+
+    if (out.gpu_ids.size() == 1) {
+        out.gpu_id = out.gpu_ids.front();
+        out.gpu_ids.clear();
+    } else {
+        out.gpu_id = out.gpu_ids.front();
+    }
+    return out;
+}
+
+auto resolve_batch_gpu_targets(
+    const ProcessingConfig& config,
+    std::span<const DeviceCapability> devices) -> expected<std::vector<int>, std::string> {
+    std::vector<const DeviceCapability*> vulkan_gpus;
+    for (const auto& d : devices) {
+        if (d.type == DeviceType::GPU_VULKAN && d.device_index >= 0) {
+            vulkan_gpus.push_back(&d);
+        }
+    }
+
+    const std::vector<int> explicit_ids = config.effective_gpu_ids();
+    if (!explicit_ids.empty()) {
+        if (vulkan_gpus.empty()) {
+            return std::unexpected(std::format(
+                "Vulkan GPU index {} requested, but no Vulkan GPUs are available",
+                explicit_ids.front()));
+        }
+        std::unordered_set<int> available;
+        available.reserve(vulkan_gpus.size());
+        int max_idx = 0;
+        for (const auto* gpu : vulkan_gpus) {
+            available.insert(gpu->device_index);
+            max_idx = std::max(max_idx, gpu->device_index);
+        }
+        for (int requested : explicit_ids) {
+            if (!available.contains(requested)) {
+                return std::unexpected(std::format(
+                    "Vulkan GPU index {} is out of range (available: 0..{})",
+                    requested, max_idx));
+            }
+        }
+        return explicit_ids;
+    }
+
+    if (config.auto_multi_gpu) {
+        if (vulkan_gpus.empty()) {
+            return std::vector<int>{-1};
+        }
+        std::vector<int> discrete;
+        std::vector<int> integrated;
+        std::vector<int> other;
+        for (const auto* gpu : vulkan_gpus) {
+            if (gpu->vulkan_device_type == 0) {
+                discrete.push_back(gpu->device_index);
+            } else if (gpu->vulkan_device_type == 1) {
+                integrated.push_back(gpu->device_index);
+            } else {
+                other.push_back(gpu->device_index);
+            }
+        }
+        if (!discrete.empty()) {
+            return discrete;
+        }
+        if (!integrated.empty()) {
+            return integrated;
+        }
+        return other;
+    }
+
+    return std::vector<int>{-1};
 }
 
 auto resolve_output_dimensions(

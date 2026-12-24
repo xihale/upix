@@ -518,6 +518,214 @@ int main() {
         }
     }
 
+    // Multi-GPU `-g` string parsing (`parse_gpu_id_spec`).
+    {
+        auto p_default = upix::parse_gpu_id_spec("-1");
+        if (!p_default.has_value() || p_default->gpu_id != -1 ||
+            !p_default->gpu_ids.empty() || p_default->auto_multi_gpu) {
+            std::filesystem::remove(config_path);
+            return fail("parse_gpu_id_spec(\"-1\") did not match default single-GPU auto");
+        }
+
+        auto p_single = upix::parse_gpu_id_spec("0");
+        if (!p_single.has_value() || p_single->gpu_id != 0 ||
+            !p_single->gpu_ids.empty() || p_single->auto_multi_gpu) {
+            std::filesystem::remove(config_path);
+            return fail("parse_gpu_id_spec(\"0\") did not match single GPU 0");
+        }
+
+        auto p_list = upix::parse_gpu_id_spec("0, 1, 2");
+        if (!p_list.has_value() || p_list->gpu_id != 0 ||
+            p_list->gpu_ids != std::vector<int>({0, 1, 2}) || p_list->auto_multi_gpu) {
+            std::filesystem::remove(config_path);
+            return fail("parse_gpu_id_spec(\"0, 1, 2\") did not parse multi-GPU list");
+        }
+
+        auto p_auto = upix::parse_gpu_id_spec("AUTO");
+        if (!p_auto.has_value() || p_auto->gpu_id != -1 ||
+            !p_auto->gpu_ids.empty() || !p_auto->auto_multi_gpu) {
+            std::filesystem::remove(config_path);
+            return fail("parse_gpu_id_spec(\"AUTO\") did not enable auto_multi_gpu");
+        }
+
+        const char* invalid_specs[] = {
+            "", "   ", "0,,1", ",0", "0,", "0, ,1",
+            "-1,0", "0,-1", "-1,-1", "-2",
+            "0,0", "1,2,1", "65", "0,65",
+            "0,auto", "auto,0", "abc"
+        };
+        for (const char* bad : invalid_specs) {
+            if (upix::parse_gpu_id_spec(bad).has_value()) {
+                std::filesystem::remove(config_path);
+                const std::string msg = std::string("parse_gpu_id_spec should reject: ") + bad;
+                return fail(msg.c_str());
+            }
+        }
+    }
+
+    // Multi-GPU JSON compatibility, round-trip, validation, and CLI precedence.
+    {
+        {
+            std::ofstream f(config_path);
+            f << R"({"gpu_ids": [0, 1]})";
+        }
+        auto loaded_multi = upix::ProcessingConfig::load(config_path);
+        if (!loaded_multi.has_value() ||
+            loaded_multi->gpu_ids != std::vector<int>({0, 1}) ||
+            loaded_multi->effective_gpu_ids() != std::vector<int>({0, 1}) ||
+            loaded_multi->primary_gpu_id() != 0 ||
+            !loaded_multi->has_explicit_gpu_selection() ||
+            !loaded_multi->validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("JSON gpu_ids [0, 1] did not load and validate cleanly");
+        }
+
+        // JSON serialize -> load round-trip preserves both gpu_id and gpu_ids.
+        {
+            upix::ProcessingConfig rt;
+            rt.gpu_id = 0;
+            rt.gpu_ids = {0, 1};
+            const std::string serialized = rt.to_json();
+            if (serialized.empty()) {
+                std::filesystem::remove(config_path);
+                return fail("ProcessingConfig::to_json() returned empty string");
+            }
+            {
+                std::ofstream f(config_path);
+                f << serialized;
+            }
+            auto reloaded = upix::ProcessingConfig::load(config_path);
+            if (!reloaded.has_value() ||
+                reloaded->gpu_id != 0 ||
+                reloaded->gpu_ids != std::vector<int>({0, 1}) ||
+                !reloaded->validate().empty()) {
+                std::filesystem::remove(config_path);
+                return fail("ProcessingConfig JSON round-trip did not preserve gpu_id and gpu_ids");
+            }
+        }
+
+        // Legacy JSON {"gpu_id": 0} stays backward compatible.
+        {
+            std::ofstream f(config_path);
+            f << R"({"gpu_id": 0})";
+        }
+        auto loaded_legacy = upix::ProcessingConfig::load(config_path);
+        if (!loaded_legacy.has_value() ||
+            loaded_legacy->gpu_id != 0 ||
+            !loaded_legacy->gpu_ids.empty() ||
+            loaded_legacy->effective_gpu_ids() != std::vector<int>({0}) ||
+            loaded_legacy->primary_gpu_id() != 0 ||
+            !loaded_legacy->validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("legacy JSON gpu_id 0 did not preserve single-GPU behavior");
+        }
+
+        // CLI `-g 0,1` overrides legacy JSON `gpu_id`.
+        args::Process multi_args;
+        multi_args.config_file = config_path.string();
+        multi_args.gpu_id_spec = "0,1";
+        multi_args.gpu_id_explicit = true;
+        auto from_multi_cli = resolve_processing_config(multi_args);
+        if (from_multi_cli.config.gpu_ids != std::vector<int>({0, 1}) ||
+            from_multi_cli.config.gpu_id != 0 ||
+            from_multi_cli.config.auto_multi_gpu) {
+            std::filesystem::remove(config_path);
+            return fail("explicit CLI -g 0,1 did not override JSON gpu_id");
+        }
+
+        // CLI `-g auto` overrides JSON `gpu_ids`.
+        {
+            std::ofstream f(config_path);
+            f << R"({"gpu_ids": [0, 1]})";
+        }
+        args::Process auto_args;
+        auto_args.config_file = config_path.string();
+        auto_args.gpu_id_spec = "auto";
+        auto_args.gpu_id_explicit = true;
+        auto from_auto_cli = resolve_processing_config(auto_args);
+        if (!from_auto_cli.config.auto_multi_gpu ||
+            !from_auto_cli.config.gpu_ids.empty() ||
+            from_auto_cli.config.gpu_id != -1) {
+            std::filesystem::remove(config_path);
+            return fail("explicit CLI -g auto did not override JSON gpu_ids");
+        }
+
+        // Validation rejects negative, duplicate, and out-of-range gpu_ids.
+        upix::ProcessingConfig bad_neg_list;
+        bad_neg_list.gpu_ids = {-1, 0};
+        if (bad_neg_list.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("validate() should reject negative entry in gpu_ids");
+        }
+        upix::ProcessingConfig bad_dup_list;
+        bad_dup_list.gpu_ids = {1, 1};
+        if (bad_dup_list.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("validate() should reject duplicate entries in gpu_ids");
+        }
+        upix::ProcessingConfig bad_range_list;
+        bad_range_list.gpu_ids = {0, upix::kGpuIdMax + 1};
+        if (bad_range_list.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("validate() should reject out-of-range entries in gpu_ids");
+        }
+    }
+
+    // `resolve_batch_gpu_targets` device selection and hybrid discrete preference.
+    {
+        const std::vector<upix::DeviceCapability> hybrid_devices{
+            upix::DeviceCapability{upix::DeviceType::CPU, "CPU", 8, 0, 1.0f, -1, -1},
+            upix::DeviceCapability{upix::DeviceType::GPU_VULKAN, "RTX 4090", 2, 24576, 10.0f, 0, 0},
+            upix::DeviceCapability{upix::DeviceType::GPU_VULKAN, "Intel iGPU", 1, 4096, 5.0f, 1, 1},
+            upix::DeviceCapability{upix::DeviceType::GPU_VULKAN, "RTX 4080", 2, 16384, 10.0f, 2, 0},
+        };
+
+        // `-g auto` prefers discrete GPUs only on hybrid systems.
+        upix::ProcessingConfig auto_cfg;
+        auto_cfg.auto_multi_gpu = true;
+        auto auto_res = upix::resolve_batch_gpu_targets(auto_cfg, hybrid_devices);
+        if (!auto_res.has_value() || *auto_res != std::vector<int>({0, 2})) {
+            std::filesystem::remove(config_path);
+            return fail("-g auto should select discrete GPUs [0, 2] on hybrid host");
+        }
+
+        // Explicit list [0, 1] honors user choice including iGPU.
+        upix::ProcessingConfig explicit_cfg;
+        explicit_cfg.gpu_ids = {0, 1};
+        auto explicit_res = upix::resolve_batch_gpu_targets(explicit_cfg, hybrid_devices);
+        if (!explicit_res.has_value() || *explicit_res != std::vector<int>({0, 1})) {
+            std::filesystem::remove(config_path);
+            return fail("explicit gpu_ids [0, 1] should resolve to [0, 1]");
+        }
+
+        // Out-of-range explicit index fails cleanly.
+        upix::ProcessingConfig oor_cfg;
+        oor_cfg.gpu_ids = {0, 5};
+        if (upix::resolve_batch_gpu_targets(oor_cfg, hybrid_devices).has_value()) {
+            std::filesystem::remove(config_path);
+            return fail("out-of-range explicit gpu_id 5 should fail");
+        }
+
+        // Integrated-only host falls back to integrated GPU for `-g auto`.
+        const std::vector<upix::DeviceCapability> igpu_only{
+            upix::DeviceCapability{upix::DeviceType::CPU, "CPU", 8, 0, 1.0f, -1, -1},
+            upix::DeviceCapability{upix::DeviceType::GPU_VULKAN, "Apple/Intel iGPU", 1, 4096, 5.0f, 0, 1},
+        };
+        auto igpu_res = upix::resolve_batch_gpu_targets(auto_cfg, igpu_only);
+        if (!igpu_res.has_value() || *igpu_res != std::vector<int>({0})) {
+            std::filesystem::remove(config_path);
+            return fail("-g auto should fall back to integrated GPU [0] when no discrete GPU exists");
+        }
+
+        // Default single-GPU auto (-1) preserves exact {-1} target.
+        upix::ProcessingConfig default_cfg;
+        auto def_res = upix::resolve_batch_gpu_targets(default_cfg, hybrid_devices);
+        if (!def_res.has_value() || *def_res != std::vector<int>({-1})) {
+            std::filesystem::remove(config_path);
+            return fail("default config should resolve to {-1}");
+        }
+    }
+
     std::filesystem::remove(config_path);
     return 0;
 }
