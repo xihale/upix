@@ -142,16 +142,13 @@ jobs:
             libvulkan-dev libx11-dev libxcb1-dev libxext-dev libxcursor-dev \
             libxfixes-dev libxi-dev libxrandr-dev libxrender-dev libxss-dev \
             libwayland-dev
-      - name: Install Zig 0.17.0 & windres (Windows zigcc)
+      - name: Install llvm & windres (Windows zigcc)
         if: matrix.plat == 'mingw'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq llvm gcc-mingw-w64-x86-64
-          curl -fsSL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
-          echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
-          tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
-          rm -f "$RUNNER_TEMP/zig.tar.xz"
-          echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.0" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/setup-zig
+        if: matrix.plat == 'mingw'
       - name: Build GUI
         env:
           UPIX_VERSION: ${{ needs.meta.outputs.version }}
