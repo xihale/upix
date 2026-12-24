@@ -310,6 +310,133 @@ test('UpixRuntime schedules idle and hidden teardown, cancels on activity/visibl
   rt.dispose();
 });
 
+test('UpixRuntime re-arms remaining visible idle deadline after brief tab hide and enforces original budget', async () => {
+  const rt = createUpixRuntime({ idleTimeoutMs: 80, hiddenTimeoutMs: 30 });
+  const counts = { encode: 0, cpu: 0, gpu: 0, nn: 0 };
+  rt.encodeWorker = { dispose() { counts.encode += 1; } };
+  rt.cpuBackend = { dispose() { counts.cpu += 1; } };
+  rt.webgpuBackend = { dispose() { counts.gpu += 1; } };
+  rt.webnnBackend = { dispose() { counts.nn += 1; } };
+
+  // Brief 10 ms hide cancels hidden teardown, keeps resources warm before idleTimeoutMs,
+  // and still triggers releaseIdleResources() once the remaining visible deadline elapses.
+  await rt._runTracked(async () => {});
+  rt.handleVisibilityChange(true);
+  await delay(10);
+  rt.handleVisibilityChange(false);
+  await delay(30);
+  assert.deepEqual(counts, { encode: 0, cpu: 0, gpu: 0, nn: 0 });
+  await delay(70);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+
+  // Multiple short hide-and-show cycles without new jobs do not extend resource lifetime past idleTimeoutMs.
+  await rt._runTracked(async () => {});
+  for (let i = 0; i < 4; i += 1) {
+    rt.handleVisibilityChange(true);
+    await delay(10);
+    rt.handleVisibilityChange(false);
+    await delay(15);
+  }
+  await delay(25);
+  assert.deepEqual(counts, { encode: 2, cpu: 2, gpu: 2, nn: 2 });
+
+  rt.dispose();
+});
+
+test('UpixRuntime enforces exact idle deadline with injectable clock and avoids cold/duplicate teardowns', async () => {
+  let now = 1_000;
+  const rt = createUpixRuntime({
+    idleTimeoutMs: 60_000,
+    hiddenTimeoutMs: 15_000,
+    now: () => now,
+  });
+  const counts = { encode: 0, cpu: 0, gpu: 0, nn: 0 };
+  rt.encodeWorker = { dispose() { counts.encode += 1; } };
+  rt.cpuBackend = { dispose() { counts.cpu += 1; } };
+  rt.webgpuBackend = { dispose() { counts.gpu += 1; } };
+  rt.webnnBackend = { dispose() { counts.nn += 1; } };
+
+  const scheduled = [];
+  const origSchedule = rt._scheduleIdleReap.bind(rt);
+  rt._scheduleIdleReap = (delayMs) => {
+    scheduled.push(delayMs);
+    return origSchedule(delayMs);
+  };
+
+  // 1. Visibility changes before any job runs schedule no timers and do not dispose.
+  rt.handleVisibilityChange(true);
+  rt.handleVisibilityChange(false);
+  assert.deepEqual(scheduled, []);
+  assert.equal(rt._idleTimer, null);
+  assert.deepEqual(counts, { encode: 0, cpu: 0, gpu: 0, nn: 0 });
+
+  // 2. After a job finishes, repeated hide/show cycles count down against the original 60,000 ms budget.
+  await rt._runTracked(async () => {});
+  assert.deepEqual(scheduled, [60_000]);
+
+  now += 10_000;
+  rt.handleVisibilityChange(true);
+  assert.deepEqual(scheduled, [60_000, 15_000]);
+
+  now += 10_000;
+  rt.handleVisibilityChange(false);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000]);
+
+  now += 20_000;
+  rt.handleVisibilityChange(true);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000, 15_000]);
+
+  now += 15_000;
+  rt.handleVisibilityChange(false);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000, 15_000, 5_000]);
+
+  // 3. Hiding near the end of idleTimeoutMs uses the remaining visible delay (3,000 ms), not hiddenTimeoutMs (15,000 ms).
+  now += 2_000;
+  rt.handleVisibilityChange(true);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000, 15_000, 5_000, 3_000]);
+
+  // 4. Returning after the visible deadline has already elapsed clamps remaining delay to 0.
+  now += 10_000;
+  rt.handleVisibilityChange(false);
+  assert.deepEqual(scheduled, [60_000, 15_000, 40_000, 15_000, 5_000, 3_000, 0]);
+
+  // Wait for the 0 ms timer to execute releaseIdleResources().
+  await delay(15);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+  assert.equal(rt._idleTimer, null);
+
+  // 5. Visibility changes after releaseIdleResources() completes schedule no timers and do not dispose again.
+  const scheduledAfterCold = scheduled.length;
+  rt.handleVisibilityChange(true);
+  rt.handleVisibilityChange(false);
+  assert.equal(scheduled.length, scheduledAfterCold);
+  assert.equal(rt._idleTimer, null);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+
+  // 6. Active job running across hide -> show finishes undisturbed and arms visible idleTimeoutMs.
+  let finishJob;
+  const activeJob = rt._runTracked(() => new Promise((resolve) => { finishJob = resolve; }));
+  now += 5_000;
+  rt.handleVisibilityChange(true);
+  now += 5_000;
+  rt.handleVisibilityChange(false);
+  assert.equal(scheduled.length, scheduledAfterCold);
+  assert.equal(rt.releaseIdleResources(), false);
+  assert.deepEqual(counts, { encode: 1, cpu: 1, gpu: 1, nn: 1 });
+
+  finishJob();
+  await activeJob;
+  assert.equal(scheduled[scheduled.length - 1], 60_000);
+
+  rt.dispose();
+  assert.equal(rt._idleTimer, null);
+  const scheduledAfterDispose = scheduled.length;
+  rt.handleVisibilityChange(true);
+  rt.handleVisibilityChange(false);
+  assert.equal(scheduled.length, scheduledAfterDispose);
+  assert.equal(rt._idleTimer, null);
+});
+
 test('WebGpuBackend disposes cleanly and re-initializes without stale device.lost clobbering', async () => {
   const devices = [];
   const fakeNavigator = {
