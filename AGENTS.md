@@ -60,3 +60,4 @@ python3 tests/model_oracle/run.py
   - `desktop/tests/lint_ui.sh`
 - Do **not** silence or ignore non-zero exit codes from test or lint commands.
 - Keep cross-platform capability differences in mind (see `CODEMAP.md` section 3) and avoid assuming identical UI exposure across CLI, Desktop, Android, and Web.
+- Pin every external `uses:` reference in `.github/workflows/*.yml` and `.github/actions/*/action.yml` to a full 40-character commit SHA with an inline version comment (e.g., `actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)`), especially for workflows targeting self-hosted runners.
