@@ -503,16 +503,43 @@
   display: flex; align-items: center; gap: 2px;
   max-width: 100%; overflow-x: auto; scrollbar-width: none;
 }
-/* Floating zoom capsule docked at the well's bottom edge (thumb zone). */
+/* Floating zoom + comparison capsule docked at the well's bottom edge (thumb zone). */
 .zoom-capsule {
   position: absolute; bottom: var(--s3); left: 50%; transform: translateX(-50%);
   z-index: 2; flex: none;
-  padding: 2px; border-radius: var(--r-full);
+  max-width: calc(100% - var(--s4));
+  padding: 3px 4px; border-radius: var(--r-full);
   background: var(--bg-elevated); border: var(--border-hairline);
   box-shadow: var(--shadow-float);
   transition: opacity var(--dur-base);
 }
+.zoom-capsule::-webkit-scrollbar { display: none; }
 .zoom-capsule .zoom-btn { border-radius: var(--r-full); }
+.compare-controls { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.compare-controls[hidden] { display: none; }
+.compare-mode-group { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.zoom-capsule .compare-mode-btn[aria-pressed='true'] {
+  background: var(--ink); color: var(--bg-elevated); border-color: transparent;
+  box-shadow: none;
+}
+.zoom-capsule .compare-mode-btn[aria-pressed='true']:hover {
+  background: var(--ink); color: var(--bg-elevated);
+}
+.hold-orig-btn { gap: 5px; }
+.zoom-capsule .hold-orig-btn[aria-pressed='true'] {
+  background: var(--bg-subtle); color: var(--ink); border-color: var(--accent);
+}
+.capsule-kbd {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 16px; height: 16px; padding: 0 4px; border-radius: var(--r-xs);
+  font-size: 10px; line-height: 1;
+  background: var(--bg-subtle); border: var(--border-hairline); color: var(--ink-muted);
+}
+.hold-orig-btn[aria-pressed='true'] .capsule-kbd { color: var(--ink); border-color: var(--rule-strong); }
+.capsule-sep {
+  display: block; flex: none; width: 1px; height: 14px; margin: 0 3px;
+  background: var(--rule);
+}
 .zoom-capsule .zoom-readout {
   margin-left: var(--s1);
   padding: 0 var(--s2);
@@ -557,15 +584,63 @@
   position: absolute; inset: 0; overflow: hidden; --split: .5;
   touch-action: pan-y; user-select: none; -webkit-user-select: none;
 }
-.viewport[data-result='true'] { cursor: ew-resize; }
+.viewport[data-result='true'][data-compare-mode='split'] { cursor: ew-resize; }
+.viewport[data-result='true'][data-compare-mode='lens'] { cursor: crosshair; touch-action: none; }
+.viewport[data-result='true'][data-compare-mode='side-by-side'] { cursor: default; }
+.viewport[data-hold-original='true'] { cursor: default; }
 .viewport[data-zoomed='true'] { touch-action: none; cursor: grab; }
 .viewport[data-dragging='pan'] { cursor: grabbing; }
+.viewport[data-dragging='lens'] { cursor: crosshair; }
 .layer { position: absolute; inset: 0; overflow: hidden; }
 .layer-before { clip-path: inset(0 calc((1 - var(--split)) * 100%) 0 0); }
-.viewport[data-result='false'] .layer-before { clip-path: none; }
+.viewport[data-result='false'] .layer-before,
+.viewport[data-hold-original='true'] .layer-before { clip-path: none; }
+.viewport[data-result='true'][data-compare-mode='side-by-side'][data-hold-original='false'] .layer-before {
+  right: 50%; clip-path: none; border-right: 1px solid var(--rule-strong);
+}
+.viewport[data-result='true'][data-compare-mode='side-by-side'][data-hold-original='false'] .layer-after {
+  left: 50%;
+}
 .canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
 .img { display: block; width: 100%; height: 100%; pointer-events: none; user-select: none; }
-.viewport[data-pixelated='true'] .img { image-rendering: pixelated; }
+.viewport[data-pixelated='true'] .img,
+.viewport[data-pixelated='true'] .lens-img { image-rendering: pixelated; }
+
+/* Synchronized dual-magnifier Lens loupe */
+.lens-loupe {
+  position: absolute; left: 0; top: 0; z-index: 1;
+  display: flex; overflow: hidden; pointer-events: none;
+  border-radius: 14px;
+  border: 2px solid var(--bg-elevated);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 70%, transparent), var(--shadow-float);
+  background: var(--bg-well);
+  will-change: transform;
+}
+.lens-loupe[hidden] { display: none; }
+.lens-half { position: relative; flex: 1; height: 100%; overflow: hidden; }
+.lens-before { border-right: 1.5px solid var(--bg-elevated); }
+.lens-img {
+  position: absolute; left: 0; top: 0; max-width: none; max-height: none;
+  display: block; pointer-events: none; user-select: none;
+  will-change: transform;
+}
+.lens-badge {
+  position: absolute; bottom: 6px; z-index: 1;
+  padding: 1px 6px; border-radius: var(--r-xs);
+  font-size: 10px; line-height: 15px; white-space: nowrap;
+  pointer-events: none;
+}
+.lens-badge-before {
+  left: 6px;
+  background: color-mix(in srgb, var(--ink) 78%, transparent);
+  color: var(--bg-elevated);
+}
+.lens-badge-after {
+  right: 6px;
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  color: var(--ink);
+  border: var(--border-hairline);
+}
 
 /* Precision comparison curtain with blue center index */
 .curtain { position: absolute; top: 0; bottom: 0; left: calc(var(--split) * 100%); width: 0; pointer-events: none; z-index: 1; }
@@ -648,7 +723,19 @@
 }
 .q-add:hover { color: var(--ink); border-color: var(--ink-muted); }
 .q-actions { display: flex; align-items: center; gap: var(--s2); flex: none; }
-.q-summary { font-size: var(--fs-xs); color: var(--ink-muted); padding-right: 4px; }
+.q-summary { font-size: var(--fs-xs); color: var(--ink-muted); padding-right: 2px; }
+.q-kbd {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 1px 6px; border-radius: var(--r-xs);
+  font-size: var(--fs-xs); color: var(--ink-muted);
+  background: var(--bg-subtle); border: var(--border-hairline);
+  white-space: nowrap;
+}
+.q-kbd[hidden] { display: none; }
+@media (max-width: 860px) {
+  .zoom-capsule { bottom: var(--s2); max-width: calc(100% - var(--s3)); }
+  .q-kbd { display: none; }
+}
 
 /* ── Model Picker Modal (<dialog>): floating surface, layered shadow ───── */
 dialog.picker {

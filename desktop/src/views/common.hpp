@@ -94,9 +94,22 @@ struct TopbarHitRegion {
     }
 };
 
+enum class CompareMode : uint8_t {
+    Split = 0,
+    SideBySide = 1,
+    Lens = 2,
+};
+
 struct UiViewState {
     int activeTab = 0; // 0 = 工作台, 1 = 模型, 2 = 远程, 3 = 设置
     float splitRatio = 0.5f;
+    CompareMode compareMode = CompareMode::Split;
+    bool holdCompareActive = false;
+    bool holdCompareKey = false;
+    bool holdCompareBtn = false;
+    bool lensHasPos = false;
+    ImVec2 lensPos{0.5f, 0.5f};
+    bool scrollFilmstripToActive = false;
     bool showModelPicker = false;
     bool showIpPicker = false;
     bool requestOpenFiles = false;

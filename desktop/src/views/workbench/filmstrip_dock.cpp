@@ -92,10 +92,17 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
     const float stride = kCardW + kCardGap;
     const float stripContentW = static_cast<float>(nInputs) * stride + kAddTileW;
 
+    const bool showNavHint = snap.inputs.size() > 1;
+    const char* navHintText = "[ ]";
+    const ImVec2 navHintSz = calcText(monoFont, monoFs, navHintText);
+    const float navHintW = std::ceil(navHintSz.x) + dp(10.0f);
+    const float navHintH = std::ceil(navHintSz.y) + dp(6.0f);
+
     // 2. Solve outer dock row (first check strip width without persistent '+' to prevent frame oscillation).
     static flex::Context dockBarCtx;
     auto solveDockBar = [&](bool withPersistentAdd, flex::Rect& outStripR, flex::Rect& outAddR,
-                            bool& outAddVis, flex::Rect& outCntR, flex::Rect& outClearR, bool snapDpi) {
+                            bool& outAddVis, flex::Rect& outCntR, flex::Rect& outNavHintR,
+                            bool& outNavHintVis, flex::Rect& outClearR, bool snapDpi) {
         flex::Layout fx(dockBarCtx);
         auto row = fx.row({
             .padding = flex::Edges::xy(dp(geist::space::LG), dp(8.0f)),
@@ -117,6 +124,11 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
             .visible = withPersistentAdd,
         });
         const flex::Slot cntSlot = acts.slot(flex::Fixed(textBasis(cntSz.x)), flex::Fixed(cntSz.y));
+        const flex::Slot navHintSlot = acts.slot({
+            .width = flex::Fixed(navHintW),
+            .height = flex::Fixed(navHintH),
+            .visible = showNavHint,
+        });
         const flex::Slot clearSlot = acts.slot(flex::Fixed(clearW), flex::Fixed(actBtnH));
 
         fx.solve(dockRect, snapDpi);
@@ -124,14 +136,17 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
         outAddR = fx.rect(addActSlot);
         outAddVis = fx.isVisible(addActSlot);
         outCntR = fx.rect(cntSlot);
+        outNavHintR = fx.rect(navHintSlot);
+        outNavHintVis = fx.isVisible(navHintSlot);
         outClearR = fx.rect(clearSlot);
     };
 
-    flex::Rect stripR, addActR, cntR, clearR;
+    flex::Rect stripR, addActR, cntR, navHintR, clearR;
     bool addActVis = false;
-    solveDockBar(false, stripR, addActR, addActVis, cntR, clearR, false);
+    bool navHintVis = false;
+    solveDockBar(false, stripR, addActR, addActVis, cntR, navHintR, navHintVis, clearR, false);
     const bool showPersistentAdd = (stripContentW > stripR.w);
-    solveDockBar(showPersistentAdd, stripR, addActR, addActVis, cntR, clearR, true);
+    solveDockBar(showPersistentAdd, stripR, addActR, addActVis, cntR, navHintR, navHintVis, clearR, true);
 
     if (addActVis) {
         if (ctl::iconAction(dl, ImGui::GetID("##dock_add_persistent"), addActR.p0(), addActR.w, "plus",
@@ -140,6 +155,17 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
         }
     }
     drawTextCenteredY(dl, monoFont, monoFs, cntR.x, cntR.y, cntR.bottom(), failCnt > 0 ? t.error : t.mute, cntText);
+    if (navHintVis) {
+        const ImVec2 h0 = snapPt(navHintR.p0());
+        const ImVec2 h1 = snapPt(navHintR.p1());
+        dl->AddRectFilled(h0, h1, t.container, rSm);
+        dl->AddRect(h0, h1, t.outline, rSm, 0, hairlinePx());
+        drawTextCentered(dl, monoFont, monoFs, h0, h1, t.mute, navHintText);
+        if (!modal) {
+            ctl::tooltip(dl, ImGui::GetID("##dock_nav_hint_tip"), h0, h1,
+                         tr(Key::DockNavHintTip), sansFont, ctl::mouseIn(h0, h1), false);
+        }
+    }
     if (ctl::confirmButton(dl, clearId, tr(Key::CommonClear), tr(Key::CommonConfirmClearQ), sansFont,
                            clearR.p0(), clearR.p1(), !isRunning,
                            nullptr, nullptr, dp(15.0f), 3.0f, true, false)) {
@@ -147,6 +173,19 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
     }
 
     const float maxDockScroll = std::max(0.0f, stripContentW - stripR.w);
+    if (ui.scrollFilmstripToActive) {
+        ui.scrollFilmstripToActive = false;
+        if (nInputs > 0 && maxDockScroll > 0.0f) {
+            const int actIdx = std::clamp(snap.active_input, 0, static_cast<int>(nInputs) - 1);
+            const float itemLeft = static_cast<float>(actIdx) * stride;
+            const float itemRight = itemLeft + kCardW;
+            if (itemLeft < state.scrollTarget) {
+                state.scrollTarget = itemLeft;
+            } else if (itemRight > state.scrollTarget + stripR.w) {
+                state.scrollTarget = itemRight - stripR.w;
+            }
+        }
+    }
     if (!modal && ctl::mouseIn(stripR.p0(), stripR.p1()) && std::fabs(io.MouseWheel) > 0.001f && maxDockScroll > 0.0f) {
         state.scrollTarget -= io.MouseWheel * dp(48.0f);
     }

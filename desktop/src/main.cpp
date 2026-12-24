@@ -588,14 +588,46 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST && window &&
+                    event.window.windowID == SDL_GetWindowID(window)) {
+                    ui.holdCompareKey = false;
+                    ui.holdCompareBtn = false;
+                    ui.holdCompareActive = false;
+                }
                 if (event.type == SDL_EVENT_KEY_DOWN) {
 #ifdef __APPLE__
                     const bool ctrl = (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
 #else
                     const bool ctrl = (event.key.mod & SDL_KMOD_CTRL) != 0;
 #endif
+                    const bool alt = (event.key.mod & SDL_KMOD_ALT) != 0;
+                    const bool noMods = !ctrl && !alt && ((event.key.mod & SDL_KMOD_GUI) == 0);
+                    const bool modalOpen = ui.showModelPicker || ui.showIpPicker;
                     if (ctrl && event.key.key == SDLK_PERIOD) {
                         app.cancelJob();
+                    } else if (ctrl && !alt &&
+                               (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER) &&
+                               ui.activeTab == 0 && !modalOpen && !io.WantTextInput) {
+                        auto cur = app.snapshot();
+                        const bool jobActive = (cur.job.phase == upix::gui::JobPhase::Running ||
+                                                cur.job.phase == upix::gui::JobPhase::Cancelling);
+                        if (!cur.inputs.empty() && !jobActive) {
+                            app.startJob();
+                        }
+                    } else if (noMods &&
+                               (event.key.key == SDLK_LEFTBRACKET || event.key.key == SDLK_RIGHTBRACKET) &&
+                               ui.activeTab == 0 && !modalOpen && !io.WantTextInput && !ImGui::IsAnyItemActive()) {
+                        auto cur = app.snapshot();
+                        const int nInputs = static_cast<int>(cur.inputs.size());
+                        if (nInputs > 1) {
+                            const int curIdx = std::clamp(cur.active_input, 0, nInputs - 1);
+                            const int delta = (event.key.key == SDLK_LEFTBRACKET) ? -1 : 1;
+                            const int nextIdx = std::clamp(curIdx + delta, 0, nInputs - 1);
+                            if (nextIdx != curIdx) {
+                                app.setActiveInput(nextIdx);
+                                ui.scrollFilmstripToActive = true;
+                            }
+                        }
                     } else if (ctrl && event.key.key == SDLK_O && !io.WantTextInput && ui.activeTab == 0) {
                         ui.requestOpenFiles = true;
                     } else if (ctrl && event.key.key == SDLK_V && !io.WantTextInput) {
