@@ -171,13 +171,13 @@ auto build_reuse_context(const TestConfig& cfg) -> std::unique_ptr<ReuseContext>
         return nullptr;
     }
     ctx->preproc = std::make_unique<ncnn::Pipeline>(ctx->vkdev);
-    ctx->preproc->set_optimal_local_size_xyz(64, 1, 1);
+    ctx->preproc->set_optimal_local_size_xyz(256, 1, 1);
     if (ctx->preproc->create(spirv_hwc_to_chw.data(), spirv_hwc_to_chw.size() * 4, {}) != 0) {
         LOG_ERROR("Perf", "gpu-reuse: preproc pipeline create failed");
         return nullptr;
     }
     ctx->postproc = std::make_unique<ncnn::Pipeline>(ctx->vkdev);
-    ctx->postproc->set_optimal_local_size_xyz(8, 8, 1);
+    ctx->postproc->set_optimal_local_size_xyz(32, 8, 1);
     if (ctx->postproc->create(spirv_chw_to_hwc.data(), spirv_chw_to_hwc.size() * 4, {}) != 0) {
         LOG_ERROR("Perf", "gpu-reuse: postproc pipeline create failed");
         return nullptr;
@@ -295,7 +295,7 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
     ncnn::VkMat post_dispatcher;
     post_dispatcher.w = out_width;
     post_dispatcher.h = out_height;
-    post_dispatcher.c = channels;
+    post_dispatcher.c = 1;
     cmd.record_pipeline(ctx.postproc.get(), post_bindings, post_constants, post_dispatcher);
 
     ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, output);

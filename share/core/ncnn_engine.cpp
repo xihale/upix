@@ -2097,8 +2097,8 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                 pre_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
 
                 ncnn::VkMat pre_dispatcher;
-                pre_dispatcher.w = (channels * static_cast<int>(in_gpu_chw.cstep) + 1) / 2;
-                pre_dispatcher.h = 1;
+                pre_dispatcher.w = (width * height + 1) / 2;
+                pre_dispatcher.h = channels;
                 pre_dispatcher.c = 1;
                 cmd->record_pipeline(preproc_hwc_to_chw_.get(), pre_bindings, pre_constants, pre_dispatcher);
 
@@ -2174,7 +2174,7 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
                 ncnn::VkMat post_dispatcher;
                 post_dispatcher.w = out_width;
                 post_dispatcher.h = out_height;
-                post_dispatcher.c = channels;
+                post_dispatcher.c = 1;
                 cmd->record_pipeline(postproc_chw_to_hwc_.get(), post_bindings, post_constants, post_dispatcher);
 
                 // Flat 1-D Mat: ncnn writes total() elements, and a plain
