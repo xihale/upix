@@ -50,6 +50,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -99,6 +100,7 @@ import io.upix.viewmodel.PairedPreviewUris
 import io.upix.viewmodel.ProcessingUiState
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -215,9 +217,7 @@ fun HomeScreen(
         onSelectResizeFilter
     ) = callbacks
     val selectModelLabel = stringResource(R.string.home_model_select)
-    val snackbarConnectingMessage = stringResource(R.string.home_snackbar_connecting)
     val snackbarConnectedMessage = stringResource(R.string.home_snackbar_connected)
-    val snackbarPcUnreachableSwitchedMessage = stringResource(R.string.processing_remote_fallback)
     val snackbarPcUnreachableLocalMessage = stringResource(R.string.home_snackbar_pc_unreachable_local)
 
     val selectedInputs = state.selectedInputSources
@@ -280,6 +280,7 @@ fun HomeScreen(
     val openOutputFailedMessage = stringResource(R.string.queue_open_output_failed)
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarScope = rememberCoroutineScope()
     val prevConnectionState = remember { mutableStateOf(connectionState) }
     val isProcessing = processingUiState.isProcessing
     LaunchedEffect(connectionState) {
@@ -288,27 +289,33 @@ fun HomeScreen(
             // 先落新状态再挂起等 snackbar：挂起期间状态再变不会用旧 previous 判错文案。
             prevConnectionState.value = connectionState
             val message = when (connectionState) {
-                ConnectionState.CONNECTING -> snackbarConnectingMessage
+                // 后台自动重连的 CONNECTING 与 CONNECTING -> DISCONNECTED 保持静默；
+                // 处理中掉线由 ProcessingRunEngine.remoteFallbackMessage 统一提示一次。
+                ConnectionState.CONNECTING -> null
                 ConnectionState.CONNECTED -> snackbarConnectedMessage
                 ConnectionState.DISCONNECTED -> {
-                    if (previous == ConnectionState.CONNECTED && isProcessing) {
-                        snackbarPcUnreachableSwitchedMessage
-                    } else {
+                    if (previous == ConnectionState.CONNECTED && !isProcessing) {
                         snackbarPcUnreachableLocalMessage
+                    } else {
+                        null
                     }
                 }
             }
-            snackbarHostState.showSnackbar(message)
+            if (message != null) {
+                snackbarHostState.showSnackbar(message)
+            }
         }
     }
 
     // PC 掉线回退（处理中）：ProcessingViewModel 在远程不可达、已切换本地处理时
-    // 发出一次性信号；先清除再展示，避免 showSnackbar 挂起期间重建导致重放。
+    // 发出一次性信号；先清除再由独立协程展示，避免清空 key 取消 showSnackbar 或重建重放。
     LaunchedEffect(remoteFallbackMessage) {
         val message = remoteFallbackMessage
         if (!message.isNullOrBlank()) {
             onClearRemoteFallbackMessage()
-            snackbarHostState.showSnackbar(message)
+            snackbarScope.launch {
+                snackbarHostState.showSnackbar(message)
+            }
         }
     }
 
@@ -317,7 +324,9 @@ fun HomeScreen(
         val message = state.autoUploadErrorMessage
         if (!message.isNullOrBlank()) {
             onClearAutoUploadError()
-            snackbarHostState.showSnackbar(message)
+            snackbarScope.launch {
+                snackbarHostState.showSnackbar(message)
+            }
         }
     }
 

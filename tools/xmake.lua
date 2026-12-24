@@ -59,7 +59,22 @@ target("upix-core")
     -- like android because a cross binary cannot run on the build host.
     before_build(function (target)
         if target:is_plat("android") then return end
-        if not os.isfile(spirv_pack) then
+        local need_regen = not os.isfile(spirv_pack)
+        if not need_regen then
+            local pack_mtime = os.mtime(spirv_pack)
+            local inputs = {
+                path.join(os.projectdir(), "share", "core", "gpu_precision.hpp"),
+                path.join(os.projectdir(), "share", "core", "vulkan_shaders.hpp"),
+                path.join(os.projectdir(), "tools", "dump_spirv.cpp"),
+            }
+            for _, src in ipairs(inputs) do
+                if os.isfile(src) and os.mtime(src) > pack_mtime then
+                    need_regen = true
+                    break
+                end
+            end
+        end
+        if need_regen then
             local cross = target:plat() ~= os.host() or target:arch() ~= os.arch()
             if cross then
                 print("generating " .. spirv_pack)

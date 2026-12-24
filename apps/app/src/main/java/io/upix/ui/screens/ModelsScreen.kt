@@ -86,8 +86,13 @@ fun ModelsScreen(
     onCancelDownload: (String) -> Unit
 ) {
     var showRemoteDialog by rememberSaveable { mutableStateOf(false) }
-    // 删除为不可恢复操作：卡片只登记目标，实际删除前统一弹确认框。
-    var deleteTarget by remember { mutableStateOf<ModelLibraryEntry?>(null) }
+    // 删除为不可恢复操作：仅持久化模型名（String），避免直接存数据类导致 Parcelable 崩溃。
+    var deleteTargetName by rememberSaveable { mutableStateOf<String?>(null) }
+    val deleteTarget = remember(deleteTargetName, library) {
+        deleteTargetName?.let { name ->
+            library.firstOrNull { it.name == name && it.localModel != null }
+        }
+    }
 
     // 仅在远程列表为空时自动拉取一次；已有列表时不主动联网，靠手动刷新。
     LaunchedEffect(showRemoteDialog) {
@@ -138,7 +143,7 @@ fun ModelsScreen(
                         onUploadToPc = { onUploadToPc(entry) },
                         onDownloadFromPc = { onDownloadFromPc(entry) },
                         onDelete = if (entry.localModel != null) {
-                            { deleteTarget = entry }
+                            { deleteTargetName = entry.name }
                         } else {
                             null
                         },
@@ -167,21 +172,21 @@ fun ModelsScreen(
 
     deleteTarget?.let { target ->
         AlertDialog(
-            onDismissRequest = { deleteTarget = null },
+            onDismissRequest = { deleteTargetName = null },
             title = { Text(stringResource(R.string.models_delete_confirm_title)) },
             text = { Text(stringResource(R.string.models_delete_confirm_body, target.name)) },
             confirmButton = {
                 TextButton(
                     onClick = {
                         target.localModel?.let(onDeleteModel)
-                        deleteTarget = null
+                        deleteTargetName = null
                     }
                 ) {
                     Text(stringResource(R.string.common_confirm))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) {
+                TextButton(onClick = { deleteTargetName = null }) {
                     Text(stringResource(R.string.common_cancel))
                 }
             }

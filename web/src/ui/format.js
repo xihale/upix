@@ -1,6 +1,7 @@
 // Formatting + vocabulary shared by every view.
 
 import { formatNumber, formatPercent, t } from '../i18n/index.js';
+import { getModelHint } from './modelCatalogMeta.js';
 
 export function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return '—';
@@ -171,7 +172,8 @@ function familyLabel(family) {
 }
 
 export function matchesModelQuery(model, query) {
-  if (!query) return true;
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q) return true;
   const hay = [
     model.name,
     model.shortName ?? '',
@@ -180,8 +182,9 @@ export function matchesModelQuery(model, query) {
     sceneLabel(model.scene),
     sceneKeys(model.scene).join(' '),
     model.scene,
+    getModelHint(model),
   ].join(' ').toLowerCase();
-  return hay.includes(query);
+  return hay.includes(q);
 }
 
 /**
