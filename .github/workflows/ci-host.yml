@@ -1,7 +1,9 @@
 name: CI host
 
 # Runs on pull requests and pushes to main (path-filtered), plus manual dispatch.
-# Build and test are separate jobs; the test job has no compiler.
+# Each host platform compiles and runs its tests in one matrix job so fast
+# platforms do not wait on macos-x86_64 or get skipped by another platform's
+# compile failure.
 on:
   push:
     branches: [main]
@@ -73,13 +75,19 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  build:
-    name: compile (${{ matrix.artifact }})
+  build-and-test:
+    name: build & test (${{ matrix.artifact }})
     needs: spirv
     runs-on: ${{ matrix.os }}
     # macos-15-intel cold builds xmake packages from source for over an hour;
-    # 60 minutes cancelled it before it ever reached the project compile.
-    timeout-minutes: 240
+    # keep 240 minutes of build headroom plus 30 minutes for tests.
+    timeout-minutes: 270
+    # macOS hosted runners segfault inside MoltenVK's create_gpu_instance()
+    # (hit by the Coordinator's lazy GPU init in test_distributed_session), so
+    # run engine paths on CPU there; GPU-only test sections skip themselves
+    # when current_device() reports CPU.
+    env:
+      UPIX_FORCE_CPU: ${{ startsWith(matrix.os, 'macos') && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -122,72 +130,18 @@ jobs:
         run: xmake gui --build -p "${{ matrix.plat }}" --arch="${{ matrix.arch }}" ${{ matrix.extra }}
       - name: Build host tests
         run: xmake tests --build -p "${{ matrix.plat }}" -a "${{ matrix.arch }}" ${{ matrix.extra }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4 (v4.6.2)
-        with:
-          name: host-bins-${{ matrix.artifact }}
-          path: |
-            build/${{ matrix.plat }}/${{ matrix.arch }}/release/upix-cli
-            build/${{ matrix.plat }}/${{ matrix.arch }}/release/test_local_socket
-            desktop/build/upix
-            cli/build/test_*
-            desktop/build/tests/test_*
-          if-no-files-found: error
-          retention-days: 3
-      - name: ccache stats
-        if: always()
-        run: ccache -s || true
-
-  test:
-    name: run tests (${{ matrix.artifact }})
-    needs: build
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    # macOS hosted runners segfault inside MoltenVK's create_gpu_instance()
-    # (hit by the Coordinator's lazy GPU init in test_distributed_session), so
-    # run engine paths on CPU there; GPU-only test sections skip themselves
-    # when current_device() reports CPU.
-    env:
-      UPIX_FORCE_CPU: ${{ startsWith(matrix.os, 'macos') && '1' || '' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            plat: linux
-            arch: x86_64
-            artifact: linux-x86_64
-          - os: macos-latest
-            plat: macosx
-            arch: arm64
-            artifact: macos-arm64
-          - os: macos-15-intel
-            plat: macosx
-            arch: x86_64
-            artifact: macos-x86_64
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4 (v4.3.0)
-        with:
-          name: host-bins-${{ matrix.artifact }}
-      - name: Make binaries executable
-        run: |
-          chmod +x \
-            "build/${{ matrix.plat }}/${{ matrix.arch }}/release/upix-cli" \
-            "build/${{ matrix.plat }}/${{ matrix.arch }}/release/test_local_socket" \
-            desktop/build/upix cli/build/test_* desktop/build/tests/test_*
-      - name: Runtime libs and Python deps (no compiler)
+      - name: Install test runtime libs and Python deps
         run: |
           set -euo pipefail
           case "${RUNNER_OS}" in
             Linux)
               sudo apt-get update -qq
               sudo apt-get install -y -qq \
-                libdeflate-dev libpng-dev libjpeg-dev libwebp-dev \
+                libpng-dev libjpeg-dev libwebp-dev \
                 libcurl4-openssl-dev libzip-dev libomp-dev \
                 mesa-vulkan-drivers python3-numpy python3-pil
               ;;
             macOS)
-              brew install libdeflate
               if ! "build/${{ matrix.plat }}/${{ matrix.arch }}/release/upix-cli" --version >/dev/null 2>&1; then
                 brew install libpng jpeg webp libzip openssl@3
               fi
@@ -197,6 +151,7 @@ jobs:
               ;;
           esac
       - name: Run host tests
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           "build/${{ matrix.plat }}/${{ matrix.arch }}/release/test_local_socket"
@@ -204,6 +159,7 @@ jobs:
             [[ -x "$t" ]] && "$t"
           done
       - name: Fetch test models (serve E2E + model oracle)
+        timeout-minutes: 5
         run: |
           "build/${{ matrix.plat }}/${{ matrix.arch }}/release/upix-cli" model download \
             NomosUni-SPAN-x2 HFA2k-LUDVAE-SPAN-x2 \
@@ -211,6 +167,11 @@ jobs:
             NomosWebPhoto-RealPLKSR-x4 Real-ESRGAN-x2plus \
             Real-CUGAN-no-denoise-x2
       - name: Serve E2E suite (CPU)
+        timeout-minutes: 10
         run: python3 tests/serve/run.py --binary "build/${{ matrix.plat }}/${{ matrix.arch }}/release/upix-cli" --device cpu
       - name: Model-effect oracle (CPU, golden images)
+        timeout-minutes: 5
         run: python3 tests/model_oracle/run.py --binary "build/${{ matrix.plat }}/${{ matrix.arch }}/release/upix-cli" --require-models
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
