@@ -153,7 +153,8 @@ data class HomeCallbacks(
     val onSelectOutputSizeMode: (OutputSizeMode) -> Unit = {},
     val onSelectOutputScale: (Double) -> Unit = {},
     val onChangeOutputDimensions: (Int, Int) -> Unit = { _, _ -> },
-    val onSelectResizeFilter: (OutputResizeFilter) -> Unit = {}
+    val onSelectResizeFilter: (OutputResizeFilter) -> Unit = {},
+    val onSelectModelSource: (io.upix.data.repository.ModelSource) -> Unit = {}
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -214,7 +215,8 @@ fun HomeScreen(
         onSelectOutputSizeMode,
         onSelectOutputScale,
         onChangeOutputDimensions,
-        onSelectResizeFilter
+        onSelectResizeFilter,
+        onSelectModelSource
     ) = callbacks
     val selectModelLabel = stringResource(R.string.home_model_select)
     val snackbarConnectedMessage = stringResource(R.string.home_snackbar_connected)
@@ -730,6 +732,8 @@ fun HomeScreen(
                     showModelSheet = true
                 }
             },
+            selectedSource = remoteUiState.selectedSource,
+            onSelectSource = onSelectModelSource,
             onDismissError = onDismissDownloadError,
             onCancelDownload = onCancelDownload
         )
