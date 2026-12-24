@@ -133,5 +133,6 @@ auto download_model(const RemoteModel& model,
 
 // Build the manifest URL for a repo ("owner/name" or "" for the default).
 auto manifest_url(const std::string& repo) -> std::string;
+auto manifest_url(const std::string& repo, ModelSource source) -> std::string;
 
 }  // namespace upix

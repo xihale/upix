@@ -30,11 +30,113 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
-class CoordinatorClient(
+internal interface NativeSessionBridge {
+    fun requestConnection(host: String, port: Int, peerPubKeyB64: String): String?
+    fun openDistributedSession(host: String, port: Int, peerPubKeyB64: String): Long
+    fun sendDistributedTask(
+        handle: Long,
+        modelName: String,
+        tileSize: Int,
+        tileOverlap: Int,
+        inputFormat: String,
+        inputImage: ByteArray,
+        outputFormat: String,
+        outputQuality: Int,
+        encoderSettings: EncoderSettings,
+        outputScale: Double,
+        outputWidth: Int,
+        outputHeight: Int,
+        resizeFilter: String,
+        allowChunked: Boolean
+    ): Boolean
+    fun receiveDistributedResult(
+        handle: Long,
+        progressListener: NCNNEngine.DistributedProgressListener
+    ): ByteArray?
+    fun cancelDistributedTask(handle: Long): Boolean
+    fun closeDistributedSession(handle: Long)
+    fun getLastError(): String?
+    fun refreshPeerCapabilities()
+}
+
+private object DefaultNativeSessionBridge : NativeSessionBridge {
+    override fun requestConnection(host: String, port: Int, peerPubKeyB64: String): String? =
+        NativeWorker.nativeRequestConnection(
+            host = host,
+            port = port,
+            peerPubKeyB64 = peerPubKeyB64
+        )
+
+    override fun openDistributedSession(host: String, port: Int, peerPubKeyB64: String): Long =
+        NCNNEngine.nativeOpenDistributedSession(host, port, peerPubKeyB64)
+
+    override fun sendDistributedTask(
+        handle: Long,
+        modelName: String,
+        tileSize: Int,
+        tileOverlap: Int,
+        inputFormat: String,
+        inputImage: ByteArray,
+        outputFormat: String,
+        outputQuality: Int,
+        encoderSettings: EncoderSettings,
+        outputScale: Double,
+        outputWidth: Int,
+        outputHeight: Int,
+        resizeFilter: String,
+        allowChunked: Boolean
+    ): Boolean = NCNNEngine.sendDistributedTask(
+        handle = handle,
+        modelName = modelName,
+        tileSize = tileSize,
+        tileOverlap = tileOverlap,
+        inputFormat = inputFormat,
+        inputImage = inputImage,
+        outputFormat = outputFormat,
+        outputQuality = outputQuality,
+        encoderSettings = encoderSettings,
+        outputScale = outputScale,
+        outputWidth = outputWidth,
+        outputHeight = outputHeight,
+        resizeFilter = resizeFilter,
+        allowChunked = allowChunked
+    )
+
+    override fun receiveDistributedResult(
+        handle: Long,
+        progressListener: NCNNEngine.DistributedProgressListener
+    ): ByteArray? = NCNNEngine.nativeReceiveDistributedResult(handle, progressListener)
+
+    override fun cancelDistributedTask(handle: Long): Boolean =
+        NCNNEngine.nativeCancelDistributedTask(handle)
+
+    override fun closeDistributedSession(handle: Long) {
+        NCNNEngine.nativeCloseDistributedSession(handle)
+    }
+
+    override fun getLastError(): String? = NCNNEngine.nativeGetLastError()
+
+    override fun refreshPeerCapabilities() {
+        PeerCapabilities.refresh()
+    }
+}
+
+class CoordinatorClient internal constructor(
     context: Context,
     private val logRepository: LogRepository,
-    private val ensureIdentityReady: () -> Boolean = { true }
+    private val ensureIdentityReady: () -> Boolean,
+    private val sessionBridge: NativeSessionBridge
 ) {
+    constructor(
+        context: Context,
+        logRepository: LogRepository,
+        ensureIdentityReady: () -> Boolean = { true }
+    ) : this(
+        context = context,
+        logRepository = logRepository,
+        ensureIdentityReady = ensureIdentityReady,
+        sessionBridge = DefaultNativeSessionBridge
+    )
     private val appContext = context.applicationContext
 
     private fun localizedGetString(@StringRes resId: Int, vararg formatArgs: Any): String =
@@ -86,7 +188,7 @@ class CoordinatorClient(
 
         val learnedPubKey = try {
             ensureIdentityReady()
-            NativeWorker.nativeRequestConnection(
+            sessionBridge.requestConnection(
                 host = normalizedHost,
                 port = port,
                 peerPubKeyB64 = normalizedPeerPubKeyB64
@@ -102,7 +204,7 @@ class CoordinatorClient(
         if (learnedPubKey != null) {
             // The pairing handshake just succeeded: the CONNECT_RESPONSE carried
             // the PC's AVIF codec flags — pick them up for format gating.
-            PeerCapabilities.refresh()
+            sessionBridge.refreshPeerCapabilities()
             // Use the (possibly learned) key for the endpoint so subsequent image
             // processing handshakes can do strict MITM verification against it.
             connectedEndpoint = ConnectedEndpoint(
@@ -247,7 +349,7 @@ class CoordinatorClient(
     }
 
     private fun lastNativeError(): String =
-        runCatching { NCNNEngine.nativeGetLastError() }.getOrNull()?.trim().orEmpty()
+        runCatching { sessionBridge.getLastError() }.getOrNull()?.trim().orEmpty()
             .ifBlank { localizedGetString(R.string.remote_error_transfer_failed) }
 
     // ── 远程处理：持久会话 + 深度 1 流水线 ──────────────────────────────
@@ -327,28 +429,33 @@ class CoordinatorClient(
         /** 分块提交被拒后的单帧重发（旧 PC 降级路径）。 */
         private fun resendSingleFrame(): Boolean {
             return try {
-                // 门闩内完成：防句柄在重发中途被关闭路径释放。
-                synchronized(sessionOpGate) {
-                    val handle = nativeSessionHandle
+                // 仅在 sessionSendLock 内串行化上传，句柄租约通过 beginSend/endSend
+                // 在 sessionOpGate 内快速登记，阻塞式 native 发送不持 sessionOpGate。
+                synchronized(sessionSendLock) {
+                    val handle = beginSend()
                     if (handle == 0L) {
                         false
                     } else {
-                        NCNNEngine.sendDistributedTask(
-                            handle = handle,
-                            modelName = modelName,
-                            tileSize = tileSize,
-                            tileOverlap = tileOverlap,
-                            inputFormat = inputFormat,
-                            inputImage = inputBytes,
-                            outputFormat = outputFormat,
-                            outputQuality = settings.normalizedQuality,
-                            encoderSettings = settings,
-                            outputScale = sizingSettings.effectiveOutputScale,
-                            outputWidth = sizingSettings.effectiveOutputWidth,
-                            outputHeight = sizingSettings.effectiveOutputHeight,
-                            resizeFilter = sizingSettings.resizeFilter.wireValue,
-                            allowChunked = false
-                        )
+                        try {
+                            sessionBridge.sendDistributedTask(
+                                handle = handle,
+                                modelName = modelName,
+                                tileSize = tileSize,
+                                tileOverlap = tileOverlap,
+                                inputFormat = inputFormat,
+                                inputImage = inputBytes,
+                                outputFormat = outputFormat,
+                                outputQuality = settings.normalizedQuality,
+                                encoderSettings = settings,
+                                outputScale = sizingSettings.effectiveOutputScale,
+                                outputWidth = sizingSettings.effectiveOutputWidth,
+                                outputHeight = sizingSettings.effectiveOutputHeight,
+                                resizeFilter = sizingSettings.resizeFilter.wireValue,
+                                allowChunked = false
+                            )
+                        } finally {
+                            endSend(handle)
+                        }
                     }
                 }
             } catch (e: UnsatisfiedLinkError) {
@@ -393,9 +500,12 @@ class CoordinatorClient(
                         if (resendSingleFrame()) awaitResultOnce(onProgress) else outcome
                     } else {
                         // 旧 PC 摔线：关会话重开（端点保留）再单帧重发。
-                        closeSession()
-                        val endpoint = connectedEndpoint
-                        if (endpoint != null && openSession(endpoint) && resendSingleFrame()) {
+                        val reopenedAndSent = synchronized(sessionSendLock) {
+                            closeSession()
+                            val endpoint = connectedEndpoint
+                            endpoint != null && openSession(endpoint) && resendSingleFrame()
+                        }
+                        if (reopenedAndSent) {
                             awaitResultOnce(onProgress)
                         } else {
                             outcome
@@ -453,7 +563,7 @@ class CoordinatorClient(
                 )
             }
             val encodedOutput = try {
-                NCNNEngine.nativeReceiveDistributedResult(
+                sessionBridge.receiveDistributedResult(
                     handle,
                     NCNNEngine.DistributedProgressListener(onProgress)
                 )
@@ -466,7 +576,7 @@ class CoordinatorClient(
             if (encodedOutput != null && encodedOutput.isNotEmpty()) {
                 return AwaitOutcome(encodedOutput, "", taskRejected = false, userCanceled = false)
             }
-            val reason = runCatching { NCNNEngine.nativeGetLastError() }
+            val reason = runCatching { sessionBridge.getLastError() }
                 .getOrNull()
                 ?.trim()
                 .orEmpty()
@@ -622,7 +732,7 @@ class CoordinatorClient(
 
         val send: (Long, Boolean) -> Boolean = { handle, allowChunked ->
             try {
-                NCNNEngine.sendDistributedTask(
+                sessionBridge.sendDistributedTask(
                     handle = handle,
                     modelName = modelName,
                     tileSize = normalizedTileSize,
@@ -644,13 +754,12 @@ class CoordinatorClient(
             }
         }
 
-        // 确保会话 + 发送同处一个临界区：句柄的判空/打开/使用不再跨临界区
-        // 分步（既避免两次真并发上传各开一条会话把其中一条泄漏掉，也让取消/
-        // 掉线路径的 closeSession 与整段上传互斥——句柄不会在 native 上传
-        // 中途被删除，见 sessionOpGate 注释）。`send` 之外没有别的持有门闩的
-        // 阻塞调用。
-        val sent = synchronized(sessionOpGate) {
-            if (nativeSessionHandle == 0L) {
+        // 用 sessionSendLock 串行化后台建连与上传帧，不持 sessionOpGate 执行任何
+        // 阻塞式 native I/O，避免主线程 cancelRemoteTask/disconnect 被网络阻塞卡死。
+        // 句柄寿命安全由 beginSend/endSend 租约与 closeSession 的延后释放共同保证。
+        val sent = synchronized(sessionSendLock) {
+            var handle = beginSend()
+            if (handle == 0L) {
                 if (!recoverOnFailure) {
                     // 发前路径禁止在这里开新会话（与 awaitResult 抢句柄）。
                     return Result.failure(
@@ -669,8 +778,17 @@ class CoordinatorClient(
                         )
                     )
                 }
+                handle = beginSend()
             }
-            send(nativeSessionHandle, useChunked)
+            if (handle == 0L) {
+                false
+            } else {
+                try {
+                    send(handle, useChunked)
+                } finally {
+                    endSend(handle)
+                }
+            }
         }
         if (sent) {
             return Result.success(task)
@@ -690,12 +808,29 @@ class CoordinatorClient(
         if (useChunked) {
             chunkedSubmitUnsupported = true
         }
-        closeSession()
-        val resent = if (openSession(endpoint)) withSessionHandle { send(it, false) } else null
-        if (resent != true) {
+        val resent = synchronized(sessionSendLock) {
+            closeSession()
+            if (!openSession(endpoint)) {
+                false
+            } else {
+                val handle = beginSend()
+                if (handle == 0L) {
+                    false
+                } else {
+                    try {
+                        send(handle, false)
+                    } finally {
+                        endSend(handle)
+                    }
+                }
+            }
+        }
+        if (!resent) {
             val reason = lastNativeError()
             closeSession()
-            clearEndpoint(endpoint)
+            if (connectedEndpoint == endpoint) {
+                clearEndpoint(endpoint)
+            }
             val message = if (reason.isNotBlank()) {
                 localizedGetString(R.string.remote_error_pc_unreachable_reason, reason)
             } else {
@@ -741,50 +876,87 @@ class CoordinatorClient(
                 return
             }
             try {
-                NCNNEngine.nativeCancelDistributedTask(handle)
+                sessionBridge.cancelDistributedTask(handle)
             } catch (e: Throwable) {
                 logRepository.warning("CoordinatorClient", "Remote task cancel failed: ${e.message}")
             }
         }
     }
 
-    // 会话句柄生命周期门闩。深度2发前窗口里，上传跑在独立线程上，而失败/
-    // 取消路径会在引擎协程线程上关闭会话——nativeClose 会删除句柄背后的
-    // 对象，持着旧句柄调 nativeSend 就是 use-after-free。因此句柄的每一次
-    // 状态迁移都在门闩内完成：打开、取用（发送/取消）、登记接收在途、注销
-    // 接收、释放。阻塞式接收是唯一例外：门闩只包「取句柄 + 登记在途」这一
-    // 瞬，随后的 native 接收不持锁，否则用户取消 / 掉线会被整段接收时长拖
-    // 住（主线程调用 cancelProcessing 会直接卡死）。
-    //
-    // 接收↔关闭协议（两端的状态迁移都只在本门闩内做，因此可线性化）：
-    //  - beginReceive：门闩内取句柄并 receiveInFlight[handle]++。
-    //  - closeSession：门闩内摘掉 nativeSessionHandle；该句柄有在途接收
-    //    就放进 deferredClose 转交接收线程收尾释放，否则当场释放。
-    //  - endReceive：门闩内注销自己那个句柄，并取走它的延后关闭。
-    // 「检查 + 迁移」必须同处一个临界区：只要读/写分处临界区内外，就会出现
-    // (1) closeSession 检查到"有在途接收"后才写 deferred，而接收线程已在检查
-    // 与写入之间取走 0 —— 那次关闭从此无人释放（永久泄漏）；(2) 反向交错时
-    // 接收线程取走了新会话的延后句柄并 delete 掉它，而新接收正在 native 里用
-    // 它（UAF）。因此这里用普通集合而非 AtomicLong 单槽，读写一律在门闩内。
-    // 集合而非单槽还消除了句柄覆盖：掉线时旧会话的接收可能仍在 native 里阻塞
-    // （接收方与关闭方分属不同 ViewModel/线程：DeviceViewModel.disconnect、
-    // onCleared 都会关会话），用户重连后新会话另开句柄，两个在途句柄必须各记
-    // 各的，旧 endReceive 只注销/释放旧句柄，永远碰不到新会话。
-    private val sessionOpGate = Any()
+    // 后台建连与上传帧的串行化锁：避免并发的 openSession/send 交错写同一条
+    // socket 或重复开会话，同时完全独立于 sessionOpGate，不阻塞主线程的
+    // cancelRemoteTask/disconnect。加锁顺序固定为 sessionSendLock -> sessionOpGate。
+    private val sessionSendLock = Any()
 
-    /** 门闩内取当前句柄执行 [block]；无会话返回 null。 */
-    private inline fun <T> withSessionHandle(block: (Long) -> T): T? {
-        synchronized(sessionOpGate) {
-            val handle = nativeSessionHandle
-            return if (handle == 0L) null else block(handle)
-        }
-    }
+    // 会话句柄生命周期门闩（仅用于快速内存状态迁移与非阻塞 cancel，绝不跨
+    // 阻塞式 native open/send/receive/close 持有）。深度2发前窗口里，上传跑在
+    // 独立线程上，而失败/取消/断连路径可能在主线程或引擎协程线程上关闭会话——
+    // nativeClose 会删除句柄背后的对象，持着旧句柄调 nativeSend/nativeReceive
+    // 就是 use-after-free。
+    //
+    // 租约↔关闭协议（所有状态迁移都只在本门闩内做，因此可线性化）：
+    //  - beginSend / beginReceive：门闩内取句柄并递增 sendInFlight/receiveInFlight。
+    //  - closeSession：门闩内递增 sessionEpoch 并摘掉 nativeSessionHandle；若该句柄
+    //    仍有在途发送或接收就放进 deferredClose 转交最后一个退出方收尾释放，否则在
+    //    门闩外当场释放。
+    //  - endSend / endReceive：门闩内递减对应计数；仅当发送与接收计数均归零且
+    //    deferredClose 命中时，在门闩外释放一次。
+    // 「检查 + 迁移」必须同处一个临界区，因此用普通集合而非 AtomicLong 单槽，
+    // 读写一律在门闩内。集合也允许旧会话在途句柄与重连后的新会话句柄各记各的，
+    // 互不干扰。
+    private val sessionOpGate = Any()
 
     /** handle → 该句柄上正在阻塞的接收次数（仅门闩内读写）。 */
     private val receiveInFlight = mutableMapOf<Long, Int>()
 
-    /** 有在途接收、等接收线程收尾释放的句柄（仅门闩内读写）。 */
+    /** handle → 该句柄上正在阻塞的发送次数（仅门闩内读写）。 */
+    private val sendInFlight = mutableMapOf<Long, Int>()
+
+    /** 有在途发送或接收、等最后一个在途方收尾释放的句柄（仅门闩内读写）。 */
     private val deferredClose = mutableSetOf<Long>()
+
+    /** 会话代次（每次 closeSession 递增，用于拒绝断连/关闭后才返回的陈旧 openSession）。 */
+    private var sessionEpoch: Long = 0L
+
+    private fun hasActiveLeaseLocked(handle: Long): Boolean =
+        (receiveInFlight[handle] ?: 0) > 0 || (sendInFlight[handle] ?: 0) > 0
+
+    /**
+     * 门闩内取当前句柄并登记「发送在途」：返回后不持锁，阻塞上传不阻塞
+     * 取消/掉线。登记与取句柄同处一个临界区，并发的 [closeSession] 只能看到
+     * 未登记（当场释放）或已登记（转交收尾释放）两种一致状态之一。
+     */
+    private fun beginSend(): Long = synchronized(sessionOpGate) {
+        val handle = nativeSessionHandle
+        if (handle != 0L) {
+            sendInFlight[handle] = (sendInFlight[handle] ?: 0) + 1
+        }
+        handle
+    }
+
+    /**
+     * 门闩内注销本次发送，并在该句柄的发送与接收全部归零时释放延后关闭。
+     */
+    private fun endSend(handle: Long) {
+        if (handle == 0L) {
+            return
+        }
+        var shouldClose = false
+        synchronized(sessionOpGate) {
+            val remaining = (sendInFlight[handle] ?: 1) - 1
+            if (remaining > 0) {
+                sendInFlight[handle] = remaining
+                return
+            }
+            sendInFlight.remove(handle)
+            if (!hasActiveLeaseLocked(handle) && deferredClose.remove(handle)) {
+                shouldClose = true
+            }
+        }
+        if (shouldClose) {
+            closeNativeSession(handle)
+        }
+    }
 
     /**
      * 门闩内取当前句柄并登记「接收在途」：返回后不持锁，阻塞接收不阻塞
@@ -807,6 +979,7 @@ class CoordinatorClient(
         if (handle == 0L) {
             return
         }
+        var shouldClose = false
         synchronized(sessionOpGate) {
             val remaining = (receiveInFlight[handle] ?: 1) - 1
             if (remaining > 0) {
@@ -814,65 +987,103 @@ class CoordinatorClient(
                 return
             }
             receiveInFlight.remove(handle)
-            if (deferredClose.remove(handle)) {
-                // 该句柄的 native 接收已退出；关闭方在门闩内已先摘掉
-                // nativeSessionHandle，发送路径再也拿不到它，此刻释放安全。
-                closeNativeSession(handle)
+            if (!hasActiveLeaseLocked(handle) && deferredClose.remove(handle)) {
+                // 该句柄的 native 发送与接收均已退出；关闭方在门闩内已先摘掉
+                // nativeSessionHandle，路径再也拿不到它，此刻释放安全。
+                shouldClose = true
             }
+        }
+        if (shouldClose) {
+            closeNativeSession(handle)
         }
     }
 
     private fun closeNativeSession(handle: Long) {
         try {
-            NCNNEngine.nativeCloseDistributedSession(handle)
+            sessionBridge.closeDistributedSession(handle)
         } catch (e: Throwable) {
             logRepository.warning("CoordinatorClient", "Session close failed: ${e.message}")
         }
     }
 
-    private fun openSession(endpoint: ConnectedEndpoint): Boolean {
-        synchronized(sessionOpGate) {
-            nativeSessionHandle = try {
-                ensureIdentityReady()
-                NCNNEngine.nativeOpenDistributedSession(
-                    endpoint.host,
-                    endpoint.port,
-                    endpoint.peerPubKeyB64
-                )
-            } catch (e: UnsatisfiedLinkError) {
-                logRepository.error("CoordinatorClient", "Native bridge unavailable: ${e.message}")
+    private fun openSession(endpoint: ConnectedEndpoint): Boolean = synchronized(sessionSendLock) {
+        var alreadyOpen = false
+        var endpointMismatch = false
+        val expectedEpoch = synchronized(sessionOpGate) {
+            if (connectedEndpoint != endpoint) {
+                endpointMismatch = true
                 0L
-            } catch (e: Exception) {
-                logRepository.error("CoordinatorClient", "Session open failed: ${e.message}")
+            } else if (nativeSessionHandle != 0L) {
+                alreadyOpen = true
                 0L
+            } else {
+                sessionEpoch
             }
-            if (nativeSessionHandle == 0L) {
-                return false
-            }
-            // CONNECT_RESPONSE 携带的能力位（AVIF 编解码 + 流水线深度）在这条
-            // 连接上重新学到一次。
-            PeerCapabilities.refresh()
+        }
+        if (endpointMismatch) {
+            return false
+        }
+        if (alreadyOpen) {
             return true
         }
+
+        val openedHandle = try {
+            ensureIdentityReady()
+            sessionBridge.openDistributedSession(
+                endpoint.host,
+                endpoint.port,
+                endpoint.peerPubKeyB64
+            )
+        } catch (e: UnsatisfiedLinkError) {
+            logRepository.error("CoordinatorClient", "Native bridge unavailable: ${e.message}")
+            0L
+        } catch (e: Exception) {
+            logRepository.error("CoordinatorClient", "Session open failed: ${e.message}")
+            0L
+        }
+        if (openedHandle == 0L) {
+            return false
+        }
+
+        val installed = synchronized(sessionOpGate) {
+            if (sessionEpoch == expectedEpoch &&
+                connectedEndpoint == endpoint &&
+                nativeSessionHandle == 0L
+            ) {
+                nativeSessionHandle = openedHandle
+                true
+            } else {
+                false
+            }
+        }
+        if (!installed) {
+            closeNativeSession(openedHandle)
+            return false
+        }
+        // CONNECT_RESPONSE 携带的能力位（AVIF 编解码 + 流水线深度）在这条
+        // 连接上重新学到一次。
+        sessionBridge.refreshPeerCapabilities()
+        return true
     }
 
     private fun closeSession() {
+        var handleToClose = 0L
         synchronized(sessionOpGate) {
+            sessionEpoch++
             val handle = nativeSessionHandle
             nativeSessionHandle = 0L
-            if (handle == 0L) {
-                return
+            if (handle != 0L) {
+                if (hasActiveLeaseLocked(handle)) {
+                    // 发送或接收线程正阻塞在该句柄的 native 调用里：转交最后一个
+                    // 退出方收尾释放，绝不在 native 执行途中 delete 会话对象。
+                    deferredClose.add(handle)
+                } else {
+                    handleToClose = handle
+                }
             }
-            if ((receiveInFlight[handle] ?: 0) > 0) {
-                // 接收线程正阻塞在该句柄的 native 调用里：转交它收尾释放，绝不
-                // 在 native 解帧途中 delete 会话对象。代价是该 socket 在本次
-                // 接收结束前不关闭（PC 仍在算/仍在发进度帧），接收要么拿到结果、
-                // 要么等用户取消后退出——两条路都会回到 endReceive 在有限时间内
-                // 释放（native 侧接收有 200ms 轮询 + 取消 90s 排空上限）。
-                deferredClose.add(handle)
-            } else {
-                closeNativeSession(handle)
-            }
+        }
+        if (handleToClose != 0L) {
+            closeNativeSession(handleToClose)
         }
     }
 
@@ -890,10 +1101,11 @@ class CoordinatorClient(
     }
 
     private fun clearEndpoint(endpoint: ConnectedEndpoint) {
-        // 端点失效：挂在其上的持久会话一并关闭。
+        // 先清空端点再递增 sessionEpoch 关会话，确保并发中的 openSession
+        // 无法在断连之后把陈旧句柄安装回来。
+        connectedEndpoint = null
         closeSession()
         prefetched = null
-        connectedEndpoint = null
         chunkedSubmitUnsupported = false
         _connected.value = false
         PeerCapabilities.reset()

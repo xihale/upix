@@ -189,11 +189,14 @@ export function mountModels({ root, store, actions }) {
     const extraTags = h('span', { class: 'row-tags' });
     const source = h('span', { class: 'tag-meta' });
     const pickPill = h('span', { class: 'pick-pill' }, t('models.pickBadge'));
+    const desc = h('span', { class: 'row-desc' });
     const select = h('button', {
       type: 'button', class: 'row-select',
       onclick: () => model && actions.selectModel(model.name),
     },
-    h('div', { class: 'row-main' }, name, extraTags));
+    h('div', { class: 'row-main' },
+      h('span', { class: 'row-head' }, name, extraTags),
+      desc));
 
     const specCol = h('div', { class: 'row-spec' });
     const size = h('span', { class: 'row-size mono' });
@@ -248,7 +251,9 @@ export function mountModels({ root, store, actions }) {
         lastSig = sig;
 
         text(name, model.shortName || model.name);
-        select.title = `${model.name} — ${getModelHint(model)}`;
+        const hint = getModelHint(model);
+        text(desc, hint);
+        select.title = `${model.name} — ${hint}`;
         select.setAttribute('aria-pressed', String(current));
         select.setAttribute('aria-label', t('models.selectModelAria', { name: model.name }));
 
@@ -324,7 +329,7 @@ export function mountModels({ root, store, actions }) {
     const s = store.get();
     const cachedCount = s.models.filter(m => m.installed).length;
     const totalCount = s.models.length;
-    const sizeText = s.storageUsedBytes > 0 ? ` · ${formatBytes(s.storageUsedBytes)}` : '';
+    const sizeText = s.storageUsed > 0 ? ` · ${formatBytes(s.storageUsed)}` : '';
     text(cacheSummary, `${t('models.cachedSummary', { installed: cachedCount, total: totalCount })}${sizeText}`);
     text(moreSourceText, sourceShortLabel(s.mirrorBaseUrl));
     clearBtn.disabled = s.models.filter(m => m.cachedInIdb).length === 0;
@@ -352,7 +357,7 @@ export function mountModels({ root, store, actions }) {
     }
   });
 
-  store.subscribe(['models', 'downloads', 'settings', 'storageUsedBytes', 'bootError', 'tab'], (s) => {
+  store.subscribe(['models', 'downloads', 'settings', 'storageUsed', 'bootError', 'tab'], (s) => {
     if (s.tab !== 'models') return;
     paintStorage();
     render();

@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import io.upix.R
+import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ProcessingStatus
 import io.upix.data.model.ProcessingTask
 import io.upix.data.model.RemoteItemPhase
@@ -51,12 +52,20 @@ fun StageProgressOverlay(
                 .padding(horizontal = Spacing.lg, vertical = Spacing.lg),
             verticalArrangement = Arrangement.spacedBy(Spacing.sm)
         ) {
-            // 进度数值做 300ms 线性平滑（lambda 版 API + State 读取下沉到绘制阶段）；百分比文字保持即时。
-            val animatedProgress = rememberSmoothProgress(task.progress)
-            LinearProgressIndicator(
-                progress = { animatedProgress.value },
-                modifier = Modifier.fillMaxWidth()
-            )
+            // 进度数值做 300ms 线性平滑（lambda 版 API + State 读取下沉到绘制阶段）；
+            // progress 为 null（如本地准备/加载模型阶段）显示不确定进度条。
+            val progress = task.progress
+            if (progress != null) {
+                val animatedProgress = rememberSmoothProgress(progress)
+                LinearProgressIndicator(
+                    progress = { animatedProgress.value },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
             Text(
                 text = stringResource(task.status.toDisplayLabelRes()),
                 style = MaterialTheme.typography.titleSmall,
@@ -78,29 +87,9 @@ fun StageProgressOverlay(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            // 远程阶段行：PC 流式进度（百分比/ETA/编码），本地模式不显示。
-            if (task.status == ProcessingStatus.RUNNING && task.distributedMode) {
-                val phaseText = when (task.remotePhase) {
-                    RemoteItemPhase.UPLOADING ->
-                        stringResource(R.string.processing_remote_phase_uploading)
-                    RemoteItemPhase.INFERENCE -> {
-                        val percent = task.remoteItemProgress?.let { (it * 100).roundToInt() }
-                        val eta = task.remoteItemEtaSeconds ?: 0
-                        when {
-                            percent == null ->
-                                stringResource(R.string.processing_remote_phase_uploading)
-                            eta > 0 -> stringResource(
-                                R.string.processing_remote_phase_inference_eta, percent, eta
-                            )
-                            else ->
-                                stringResource(R.string.processing_remote_phase_inference, percent)
-                        }
-                    }
-                    RemoteItemPhase.ENCODING ->
-                        stringResource(R.string.processing_remote_phase_encoding)
-                    null -> null
-                }
-                phaseText?.let { text ->
+            // 阶段行：远程（PC 流式进度）或本地（原生分块进度/模型加载/编码）。
+            if (task.status == ProcessingStatus.RUNNING) {
+                runningPhaseLabel(task)?.let { text ->
                     Text(
                         text = text,
                         style = MaterialTheme.typography.labelSmall,
@@ -136,6 +125,62 @@ fun StageProgressOverlay(
             ) {
                 Text(stringResource(R.string.common_cancel))
             }
+        }
+    }
+}
+
+/**
+ * Localized active phase label for a running [ProcessingTask] (shared by
+ * [StageProgressOverlay] and the Queue sheet running card).
+ */
+@Composable
+internal fun runningPhaseLabel(task: ProcessingTask): String? {
+    if (task.status != ProcessingStatus.RUNNING) {
+        return null
+    }
+    return if (task.distributedMode) {
+        when (task.remotePhase) {
+            RemoteItemPhase.UPLOADING ->
+                stringResource(R.string.processing_remote_phase_uploading)
+            RemoteItemPhase.INFERENCE -> {
+                val percent = task.remoteItemProgress?.let { (it * 100).roundToInt() }
+                val eta = task.remoteItemEtaSeconds ?: 0
+                when {
+                    percent == null ->
+                        stringResource(R.string.processing_remote_phase_uploading)
+                    eta > 0 -> stringResource(
+                        R.string.processing_remote_phase_inference_eta, percent, eta
+                    )
+                    else ->
+                        stringResource(R.string.processing_remote_phase_inference, percent)
+                }
+            }
+            RemoteItemPhase.ENCODING ->
+                stringResource(R.string.processing_remote_phase_encoding)
+            null -> null
+        }
+    } else {
+        when (task.localPhase) {
+            LocalItemPhase.PREPARING ->
+                stringResource(R.string.processing_local_phase_preparing)
+            LocalItemPhase.LOADING_MODEL ->
+                stringResource(R.string.processing_local_phase_loading_model)
+            LocalItemPhase.INFERENCE -> {
+                val percent = task.localItemProgress?.let { (it * 100).roundToInt().coerceIn(0, 100) }
+                val eta = task.localItemEtaSeconds ?: 0
+                when {
+                    percent == null ->
+                        stringResource(R.string.processing_local_phase_preparing)
+                    eta > 0 -> stringResource(
+                        R.string.processing_local_phase_inference_eta, percent, eta
+                    )
+                    else ->
+                        stringResource(R.string.processing_local_phase_inference, percent)
+                }
+            }
+            LocalItemPhase.ENCODING ->
+                stringResource(R.string.processing_local_phase_encoding)
+            null -> null
         }
     }
 }

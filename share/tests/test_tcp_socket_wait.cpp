@@ -14,11 +14,8 @@ int main() {
 
 #else
 
-#include <fcntl.h>
+#include "utils/wake_signal.hpp"
 #include <unistd.h>
-#ifdef __linux__
-#include <sys/eventfd.h>
-#endif
 
 #include <atomic>
 #include <cerrno>
@@ -40,87 +37,6 @@ void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "PASS" : "FAIL", what);
     if (!ok) ++g_failures;
 }
-
-// Cross-POSIX wakeup handle: uses eventfd on Linux (matching Android JNI) and
-// a non-blocking pipe on macOS/BSD so host CI runs the same test suite.
-class WakeSignal {
-public:
-    WakeSignal() {
-#ifdef __linux__
-        read_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        write_fd_ = read_fd_;
-#else
-        int fds[2]{-1, -1};
-        if (::pipe(fds) == 0) {
-            for (int fd : fds) {
-                const int flags = ::fcntl(fd, F_GETFL, 0);
-                if (flags >= 0) {
-                    ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-                }
-                ::fcntl(fd, F_SETFD, FD_CLOEXEC);
-            }
-            read_fd_ = fds[0];
-            write_fd_ = fds[1];
-        }
-#endif
-    }
-
-    ~WakeSignal() {
-        if (read_fd_ >= 0) {
-            ::close(read_fd_);
-        }
-        if (write_fd_ >= 0 && write_fd_ != read_fd_) {
-            ::close(write_fd_);
-        }
-    }
-
-    WakeSignal(const WakeSignal&) = delete;
-    WakeSignal& operator=(const WakeSignal&) = delete;
-
-    auto fd() const -> int { return read_fd_; }
-    auto valid() const -> bool { return read_fd_ >= 0 && write_fd_ >= 0; }
-
-    void signal() const {
-        if (write_fd_ < 0) return;
-#ifdef __linux__
-        const uint64_t one = 1;
-        ssize_t n;
-        do {
-            n = ::write(write_fd_, &one, sizeof(one));
-        } while (n < 0 && errno == EINTR);
-#else
-        const uint8_t byte = 1;
-        ssize_t n;
-        do {
-            n = ::write(write_fd_, &byte, sizeof(byte));
-        } while (n < 0 && errno == EINTR);
-#endif
-    }
-
-    void drain() const {
-        if (read_fd_ < 0) return;
-#ifdef __linux__
-        uint64_t val = 0;
-        for (;;) {
-            const ssize_t n = ::read(read_fd_, &val, sizeof(val));
-            if (n < 0 && errno == EINTR) continue;
-            break;
-        }
-#else
-        uint8_t buf[64]{};
-        for (;;) {
-            const ssize_t n = ::read(read_fd_, buf, sizeof(buf));
-            if (n > 0) continue;
-            if (n < 0 && errno == EINTR) continue;
-            break;
-        }
-#endif
-    }
-
-private:
-    int read_fd_ = -1;
-    int write_fd_ = -1;
-};
 
 struct LoopbackPair {
     TCPSocket client;

@@ -250,7 +250,7 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
         tr(Key::SceneGeneral),
         tr(Key::SceneRestore),
     };
-    static const char* const kTabValues[6] = {"all", "rec", "动漫", "照片", "综合", "修复"};
+    static const char* const kTabValues[6] = {"all", "rec", "anime", "photo", "general", "restore"};
     int tabIdx = 0;
     for (int i = 0; i < 6; ++i) {
         if (ui.modelsSceneFilter == kTabValues[i]) {

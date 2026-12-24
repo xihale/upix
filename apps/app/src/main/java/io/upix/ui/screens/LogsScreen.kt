@@ -67,7 +67,7 @@ fun LogsScreen(
     }
     var query by rememberSaveable { mutableStateOf("") }
     // 清空日志不可恢复：先弹确认框再执行。
-    var showClearConfirm by remember { mutableStateOf(false) }
+    var showClearConfirm by rememberSaveable { mutableStateOf(false) }
     val minLevel = selectedLevel
     val clipboard = LocalClipboard.current
     val context = LocalContext.current

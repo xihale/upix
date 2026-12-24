@@ -562,6 +562,96 @@ void test_malformed_metadata_resilience() {
     std::println(stderr, "OK malformed/truncated metadata resilience");
 }
 
+void test_metadata_extract_and_wire_serialization() {
+    auto img = make_pattern_image(12, 8, 3);
+    ImageMetadata src_meta;
+    src_meta.exif = build_rich_exif_tiff(6, true);
+    src_meta.icc = make_synthetic_icc(1024);
+    src_meta.png_phys = PngPhys{2835, 2835, 1};
+    PngTextChunk tc;
+    tc.type = {'t', 'E', 'X', 't'};
+    const std::string kv = std::string("Comment\0hello", 13);
+    tc.data.assign(kv.begin(), kv.end());
+    src_meta.png_text_chunks.push_back(tc);
+
+    // 1) Wire serialization round-trip preserves every field
+    const auto wire = serialize_image_metadata(src_meta);
+    CHECK(!wire.empty());
+    const auto decoded_meta = deserialize_image_metadata(wire);
+    CHECK(decoded_meta.has_value());
+    CHECK(decoded_meta->exif == src_meta.exif);
+    CHECK(decoded_meta->icc == src_meta.icc);
+    CHECK(decoded_meta->png_phys.has_value());
+    CHECK(decoded_meta->png_phys->pixels_per_unit_x == 2835);
+    CHECK(decoded_meta->png_phys->pixels_per_unit_y == 2835);
+    CHECK(decoded_meta->png_phys->unit_specifier == 1);
+    CHECK(decoded_meta->png_text_chunks.size() == 1);
+    CHECK(decoded_meta->png_text_chunks[0].type == tc.type);
+    CHECK(decoded_meta->png_text_chunks[0].data == tc.data);
+
+    // Empty metadata serializes to empty bytes
+    CHECK(serialize_image_metadata(ImageMetadata{}).empty());
+
+    // 2) Truncated / bad-magic / trailing-byte wire payloads return nullopt safely
+    CHECK(!deserialize_image_metadata({}).has_value());
+    for (size_t trunc = 0; trunc < wire.size(); ++trunc) {
+        CHECK(!deserialize_image_metadata(
+                   std::span<const uint8_t>(wire.data(), trunc))
+                   .has_value());
+    }
+    auto bad_magic = wire;
+    bad_magic[0] = 'X';
+    CHECK(!deserialize_image_metadata(bad_magic).has_value());
+    auto with_trailing = wire;
+    with_trailing.push_back(0);
+    CHECK(!deserialize_image_metadata(with_trailing).has_value());
+
+    // 3) Lightweight container extractor (used by Android BitmapFactory fallback)
+    //    reads EXIF + ICC + PNG chunks and resets EXIF Orientation 6 -> 1.
+    const auto png = img.save_to_memory("png", 90, {}, {}, src_meta);
+    CHECK(png.has_value());
+    const auto png_extracted = extract_image_metadata(*png, true);
+    CHECK(!png_extracted.exif.empty());
+    CHECK(exif::parse_tiff_exif_orientation(
+              png_extracted.exif.data(), png_extracted.exif.size()) == 1);
+    CHECK(png_extracted.icc == src_meta.icc);
+    CHECK(png_extracted.png_phys.has_value());
+    CHECK(png_extracted.png_text_chunks.size() == 1);
+
+    const auto jpg = img.save_to_memory("jpg", 92, {}, {}, src_meta);
+    CHECK(jpg.has_value());
+    const auto jpg_extracted = extract_image_metadata(*jpg, true);
+    CHECK(!jpg_extracted.exif.empty());
+    CHECK(exif::parse_tiff_exif_orientation(
+              jpg_extracted.exif.data(), jpg_extracted.exif.size()) == 1);
+    CHECK(jpg_extracted.icc == src_meta.icc);
+
+    const auto webp = img.save_to_memory("webp", 90, {}, {}, src_meta);
+    CHECK(webp.has_value());
+    const auto webp_extracted = extract_image_metadata(*webp, true);
+    CHECK(!webp_extracted.exif.empty());
+    CHECK(exif::parse_tiff_exif_orientation(
+              webp_extracted.exif.data(), webp_extracted.exif.size()) == 1);
+    CHECK(webp_extracted.icc == src_meta.icc);
+
+    // Unsupported container degrades gracefully to empty metadata
+    const std::array<uint8_t, 12> garbage = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    CHECK(extract_image_metadata(garbage, true).empty());
+
+    // 4) JNI decode sequence parity: load -> autorotate -> convert_image_channels
+    auto loaded_jpg = Image::load_from_memory("jpg", *jpg);
+    CHECK(loaded_jpg.has_value());
+    CHECK(exif::autorotate_image(*loaded_jpg, 6));
+    auto converted = convert_image_channels(*loaded_jpg, 3);
+    CHECK(converted.has_value());
+    CHECK(!converted->metadata().exif.empty());
+    CHECK(exif::parse_tiff_exif_orientation(
+              converted->metadata().exif.data(), converted->metadata().exif.size()) == 1);
+    CHECK(converted->metadata().icc == src_meta.icc);
+
+    std::println(stderr, "OK metadata extract and wire serialization");
+}
+
 }  // namespace
 
 int main() {
@@ -570,6 +660,7 @@ int main() {
     test_multichunk_jpeg_icc_and_streaming();
     test_png_text_chunks_and_sr_dedup();
     test_malformed_metadata_resilience();
+    test_metadata_extract_and_wire_serialization();
     std::println("ALL METADATA PASSTHROUGH TESTS PASSED");
     return 0;
 }
