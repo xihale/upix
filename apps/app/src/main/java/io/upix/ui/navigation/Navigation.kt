@@ -27,6 +27,7 @@ import io.upix.openQueuedBatchOutput
 import io.upix.removeQueuedBatch
 import io.upix.restoreBackup
 import io.upix.shareImageSource
+import io.upix.shareImageSources
 import io.upix.shareQueuedBatchOutput
 import io.upix.startProcessing
 import io.upix.ui.input.rememberInputSelection
@@ -231,6 +232,14 @@ fun UpixNavigation(
                                 scope = scope
                             )
                         },
+                        onShareImageSources = { sources ->
+                            shareImageSources(
+                                context = context,
+                                rawSources = sources,
+                                logRepository = logRepository,
+                                scope = scope
+                            )
+                        },
                         onRemoveQueuedBatch = { batchId ->
                             removeQueuedBatch(
                                 batchId = batchId,
@@ -262,6 +271,7 @@ fun UpixNavigation(
                         },
                         onCancelDownload = modelsViewModel::cancelDownload,
                         onResolveQueuedBatchOutputUri = processingViewModel::outputUriForQueuedBatch,
+                        onResolveQueuedBatchOutputUris = processingViewModel::outputUrisForQueuedBatch,
                         onOpenHelp = {
                             navController.navigate(AppScreen.Help.route)
                         },

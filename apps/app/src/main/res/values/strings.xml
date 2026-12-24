@@ -34,6 +34,7 @@
     <string name="home_snackbar_auto_upload_failed">Failed to sync %1$s to PC: %2$s</string>
     <string name="home_outcome_completed_summary">Processed %1$d/%2$d · %3$s</string>
     <string name="home_outcome_failed_counts">Completed %1$d/%2$d · Failed %3$d</string>
+    <string name="home_outcome_share_all">Share all</string>
     <string name="home_model_select">Select model</string>
     <string name="home_model_download_prompt">Download a model to start</string>
     <string name="home_backup_original">Back up originals</string>
@@ -86,7 +87,10 @@
     <string name="queue_retry_failed_only">Retry failed</string>
     <string name="queue_open_output">Open output</string>
     <string name="queue_share_output">Share output</string>
+    <string name="queue_outputs_count_toggle">%1$d outputs</string>
     <string name="share_image_chooser_title">Share image</string>
+    <string name="share_images_chooser_title">Share %1$d images</string>
+    <string name="preview_page_indicator_cd">Image %1$d of %2$d</string>
     <string name="queue_remove">Remove</string>
     <string name="queue_no_image">No preview</string>
     <string name="queue_allocation_label">%1$s</string>

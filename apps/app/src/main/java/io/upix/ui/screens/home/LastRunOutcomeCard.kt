@@ -1,18 +1,25 @@
 package io.upix.ui.screens.home
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -43,7 +50,8 @@ import io.upix.viewmodel.LastRunOutcome
 @Composable
 internal fun LastRunOutcomeCard(
     outcome: LastRunOutcome,
-    onPreview: () -> Unit,
+    onPreview: (Int) -> Unit,
+    onShare: () -> Unit,
     onOpenOutput: () -> Unit,
     onRetry: () -> Unit,
     onDismiss: () -> Unit
@@ -52,6 +60,7 @@ internal fun LastRunOutcomeCard(
         ProcessingStatus.COMPLETED -> CompletedOutcomeCard(
             outcome = outcome,
             onPreview = onPreview,
+            onShare = onShare,
             onOpenOutput = onOpenOutput,
             onDismiss = onDismiss
         )
@@ -64,14 +73,19 @@ internal fun LastRunOutcomeCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CompletedOutcomeCard(
     outcome: LastRunOutcome,
-    onPreview: () -> Unit,
+    onPreview: (Int) -> Unit,
+    onShare: () -> Unit,
     onOpenOutput: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val canPreview = !outcome.outputUri.isNullOrBlank() || outcome.batchId != null
+    val outputs = outcome.resolvedOutputUris
+    val isMultiOutput = outputs.size > 1
+    val canPreview = outputs.isNotEmpty() || outcome.batchId != null
+    val canShare = outputs.isNotEmpty() || outcome.batchId != null
     val canOpenOutput = outcome.batchId != null
 
     Surface(
@@ -128,15 +142,61 @@ private fun CompletedOutcomeCard(
                 }
             }
 
-            Row(
+            if (isMultiOutput) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("home_outcome_gallery_strip"),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+                ) {
+                    itemsIndexed(
+                        items = outputs,
+                        key = { index, uri -> "$index:$uri" }
+                    ) { index, uri ->
+                        OutputGalleryThumbnailTile(
+                            source = uri,
+                            index = index,
+                            total = outputs.size,
+                            size = 84.dp,
+                            onClick = { onPreview(index) }
+                        )
+                    }
+                }
+            }
+
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                itemVerticalAlignment = Alignment.CenterVertically
             ) {
-                if (canPreview) {
+                if (canShare) {
                     FilledTonalButton(
-                        onClick = onPreview,
-                        contentPadding = PaddingValues(horizontal = Spacing.lg, vertical = Spacing.xs)
+                        onClick = onShare,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        ),
+                        contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Share,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(Spacing.xs))
+                        Text(
+                            text = stringResource(
+                                if (isMultiOutput) R.string.home_outcome_share_all else R.string.common_share
+                            ),
+                            maxLines = 1
+                        )
+                    }
+                }
+                if (canPreview) {
+                    TextButton(
+                        onClick = { onPreview(0) },
+                        contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs)
                     ) {
                         Text(
                             text = stringResource(R.string.hero_thumbnail_preview),
@@ -147,7 +207,7 @@ private fun CompletedOutcomeCard(
                 if (canOpenOutput) {
                     TextButton(
                         onClick = onOpenOutput,
-                        contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs)
+                        contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs)
                     ) {
                         Text(
                             text = stringResource(R.string.queue_open_output),
@@ -155,13 +215,12 @@ private fun CompletedOutcomeCard(
                         )
                     }
                 }
-                Spacer(modifier = Modifier.weight(1f))
                 TextButton(
                     onClick = onDismiss,
                     colors = ButtonDefaults.textButtonColors(
                         contentColor = MaterialTheme.colorScheme.onSurfaceVariant
                     ),
-                    contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs)
+                    contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs)
                 ) {
                     Text(
                         text = stringResource(R.string.common_dismiss),
@@ -170,6 +229,43 @@ private fun CompletedOutcomeCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun OutputGalleryThumbnailTile(
+    source: String,
+    index: Int,
+    total: Int,
+    size: androidx.compose.ui.unit.Dp,
+    onClick: () -> Unit
+) {
+    Box(modifier = Modifier.size(size)) {
+        ThumbnailCell(
+            source = source,
+            size = size,
+            persistentWell = true,
+            onClick = onClick
+        ) {
+            Text(
+                text = stringResource(R.string.queue_no_image),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Text(
+            text = "${index + 1}/$total",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(Spacing.xs)
+                .background(
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
+                    shape = MaterialTheme.shapes.extraSmall
+                )
+                .padding(horizontal = Spacing.xs, vertical = 1.dp)
+        )
     }
 }
 
