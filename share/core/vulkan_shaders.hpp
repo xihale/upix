@@ -94,8 +94,9 @@ inline constexpr const char* kHwcToChwComp = R"(
 #version 450
 
 // HWC fp32 -> CHW fp16-as-u32-words. One invocation owns one output word =
-// two consecutive CHW halves, mapped over absolute elements so padding and
-// odd sizes stay race-free. Dispatch: 1D over (channels*cstep+1)/2.
+// two consecutive CHW halves within a channel plane (p.cstep is even per
+// ncnn's 16-byte alignment), avoiding per-thread integer division.
+// Dispatch: 2D over ((w * h + 1) / 2, channels, 1).
 layout (binding = 0) readonly buffer src_blob { float src_data[]; };
 layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
 
@@ -110,37 +111,26 @@ layout (push_constant) uniform parameter
 void main()
 {
     const int q = int(gl_GlobalInvocationID.x);
+    const int c = int(gl_GlobalInvocationID.y);
     const int plane = p.w * p.h;
-    const int total = p.channels * p.cstep;
-
-    uint bits0 = 0u;
-    uint bits1 = 0u;
     const int e0 = q * 2;
-    const int e1 = e0 + 1;
-    if (e0 < total) {
-        // Within a CHW plane the flat offset IS the HWC pixel index.
-        const int c0 = e0 / p.cstep;
-        const int off0 = e0 - c0 * p.cstep;
-        if (off0 < plane) {
-            bits0 = packHalf2x16(vec2(src_data[off0 * p.channels + c0], 0.0));
-        }
-        if (e1 < total) {
-            const int c1 = e1 / p.cstep;
-            const int off1 = e1 - c1 * p.cstep;
-            if (off1 < plane) {
-                bits1 = packHalf2x16(vec2(src_data[off1 * p.channels + c1], 0.0));
-            }
-        }
-        dst_data[q] = bits0 | (bits1 << 16);
+    if (c >= p.channels || e0 >= plane) {
+        return;
     }
+
+    const float v0 = src_data[e0 * p.channels + c];
+    const int e1 = e0 + 1;
+    const float v1 = (e1 < plane) ? src_data[e1 * p.channels + c] : 0.0;
+    const int cstep_words = p.cstep >> 1;
+    dst_data[c * cstep_words + q] = packHalf2x16(vec2(v0, v1));
 }
 )";
 
 inline constexpr const char* kHwcU8ToChwComp = R"(
 #version 450
 
-// HWC u8-as-u32-words -> CHW fp16-as-u32-words. Same absolute-word ownership
-// as kHwcToChwComp. Dispatch: 1D over (channels*cstep+1)/2.
+// HWC u8-as-u32-words -> CHW fp16-as-u32-words. Same per-plane word ownership
+// as kHwcToChwComp. Dispatch: 2D over ((w * h + 1) / 2, channels, 1).
 layout (binding = 0) readonly buffer src_blob { uint src_data[]; };
 layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
 
@@ -155,32 +145,27 @@ layout (push_constant) uniform parameter
 void main()
 {
     const int q = int(gl_GlobalInvocationID.x);
+    const int c = int(gl_GlobalInvocationID.y);
     const int plane = p.w * p.h;
-    const int total = p.channels * p.cstep;
-
-    uint bits0 = 0u;
-    uint bits1 = 0u;
     const int e0 = q * 2;
-    const int e1 = e0 + 1;
-    if (e0 < total) {
-        const int c0 = e0 / p.cstep;
-        const int off0 = e0 - c0 * p.cstep;
-        if (off0 < plane) {
-            const int s0 = off0 * p.channels + c0;
-            const uint b0 = (src_data[s0 >> 2] >> ((s0 & 3) * 8)) & 0xFFu;
-            bits0 = packHalf2x16(vec2(float(b0) * (1.0 / 255.0), 0.0));
-        }
-        if (e1 < total) {
-            const int c1 = e1 / p.cstep;
-            const int off1 = e1 - c1 * p.cstep;
-            if (off1 < plane) {
-                const int s1 = off1 * p.channels + c1;
-                const uint b1 = (src_data[s1 >> 2] >> ((s1 & 3) * 8)) & 0xFFu;
-                bits1 = packHalf2x16(vec2(float(b1) * (1.0 / 255.0), 0.0));
-            }
-        }
-        dst_data[q] = bits0 | (bits1 << 16);
+    if (c >= p.channels || e0 >= plane) {
+        return;
     }
+
+    const int s0 = e0 * p.channels + c;
+    const uint b0 = (src_data[s0 >> 2] >> ((s0 & 3) * 8)) & 0xFFu;
+    const float v0 = float(b0) * (1.0 / 255.0);
+
+    float v1 = 0.0;
+    const int e1 = e0 + 1;
+    if (e1 < plane) {
+        const int s1 = e1 * p.channels + c;
+        const uint b1 = (src_data[s1 >> 2] >> ((s1 & 3) * 8)) & 0xFFu;
+        v1 = float(b1) * (1.0 / 255.0);
+    }
+
+    const int cstep_words = p.cstep >> 1;
+    dst_data[c * cstep_words + q] = packHalf2x16(vec2(v0, v1));
 }
 )";
 
@@ -192,7 +177,7 @@ inline constexpr const char* kHwcCropToChwComp = R"(
 // Eliminates per-pixel integer division/modulo while maintaining whole-word
 // write ownership for both even and odd tile widths (dst_cstep is even per
 // ncnn's 16-byte alignment).
-layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout (local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer src_blob { float src_data[]; };
 layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
@@ -272,7 +257,7 @@ inline constexpr const char* kHwcCropU8ToChwComp = R"(
 
 // HWC u8-as-u32-words crop -> CHW fp16-as-u32-words.
 // 2D kernel over 2-element horizontal pairs: ((tile_w + 1) / 2, tile_h, 1).
-layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout (local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer src_blob { uint src_data[]; };
 layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
@@ -351,8 +336,8 @@ void main()
 inline constexpr const char* kChwToHwcComp = R"(
 #version 450
 
-// CHW fp16-as-u32-words -> HWC fp32. Read-only lane extraction; dispatch
-// grid unchanged (w, h, channels).
+// CHW fp16-as-u32-words -> HWC fp32. Per-pixel 2D dispatch over (w, h, 1),
+// looping across channels so HWC writes stay contiguous per pixel.
 layout (binding = 0) readonly buffer src_blob { uint src_data[]; };
 layout (binding = 1) writeonly buffer dst_blob { float dst_data[]; };
 
@@ -375,14 +360,15 @@ void main()
 {
     const int gx = int(gl_GlobalInvocationID.x);
     const int gy = int(gl_GlobalInvocationID.y);
-    const int gz = int(gl_GlobalInvocationID.z);
 
-    if (gx >= p.w || gy >= p.h || gz >= p.channels)
+    if (gx >= p.w || gy >= p.h)
         return;
 
-    const int src_idx = gz * p.cstep + gy * p.w + gx;
-    const int dst_idx = (gy * p.w + gx) * p.channels + gz;
-    dst_data[dst_idx] = load_half(src_idx);
+    const int px = gy * p.w + gx;
+    const int dst_base = px * p.channels;
+    for (int c = 0; c < p.channels; ++c) {
+        dst_data[dst_base + c] = load_half(c * p.cstep + px);
+    }
 }
 )";
 
@@ -411,19 +397,24 @@ void main()
         return;
     }
 
+    const int e0 = q * 4;
+    int px = e0 / p.channels;
+    int c = e0 - px * p.channels;
     uint word = 0u;
-    for (int j = 3; j >= 0; --j) {
-        const int e = q * 4 + j;
-        if (e >= total_bytes) {
-            continue;
+    for (int j = 0; j < 4; ++j) {
+        if (e0 + j >= total_bytes) {
+            break;
         }
-        const int px = e / p.channels;
-        const int c = e - px * p.channels;
         const int src_idx = c * p.cstep + px;
         const uint bits = (src_idx & 1) == 0 ? (src_data[src_idx >> 1] & 0xFFFFu)
                                              : (src_data[src_idx >> 1] >> 16);
         const float v = clamp(unpackHalf2x16(bits).x * 255.0, 0.0, 255.0);
         word |= clamp(uint(floor(v + 0.5)), 0u, 255u) << (j * 8);
+        ++c;
+        if (c == p.channels) {
+            c = 0;
+            ++px;
+        }
     }
     dst_data[q] = word;
 }
@@ -485,10 +476,11 @@ inline constexpr const char* kBlendTileComp = R"(
 #version 450
 
 // Net tile output CHW fp16-as-u32-words -> fp32 accumulation.
-// 2D clipped dispatch: (tile_w, clipped_h, 1), local_size = (16, 16, 1).
-// Computes blend weight once per pixel, accumulates across all channels, and
-// updates weight_data once.
-layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+// 2D clipped pair dispatch: ((tile_w + 1) / 2, clipped_h, 1),
+// local_size = (32, 8, 1). Processes two horizontal pixels per invocation so
+// aligned packed fp16 words load once via unpackHalf2x16, and accumulates
+// across all channels and weight_data once per pixel.
+layout (local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer src_blob { uint src_data[]; };
 layout (binding = 1) buffer dst_blob { float dst_data[]; };
@@ -532,43 +524,82 @@ float blend_weight(int pos, int size, int overlap, int tile_start, int full_size
 
 void main()
 {
-    const int gx = int(gl_GlobalInvocationID.x);
+    const int pair_x = int(gl_GlobalInvocationID.x);
     const int ly = int(gl_GlobalInvocationID.y);
+    const int gx0 = pair_x * 2;
 
-    if (gx >= p.tile_w || ly >= p.clipped_h)
+    if (gx0 >= p.tile_w || ly >= p.clipped_h)
         return;
 
     const int gy = p.y_start + ly;
-    const int out_px = p.out_x + gx;
     const int out_py = p.out_y + gy;
-    if (out_px < 0 || out_px >= p.out_w || out_py < 0 || out_py >= p.out_h)
-        return;
-
-    const int src_x = p.src_offset_x + gx;
     const int src_y = p.src_offset_y + gy;
-    if (src_x < 0 || src_x >= p.src_w || src_y < 0 || src_y >= p.src_h)
+    if (out_py < 0 || out_py >= p.out_h || src_y < 0 || src_y >= p.src_h)
         return;
 
-    const float wx = blend_weight(gx, p.tile_w, p.overlap, p.out_x, p.out_w);
-    const float wy = blend_weight(gy, p.tile_h, p.overlap, p.out_y, p.out_h);
-    const float w = wx * wy;
+    const int gx1 = gx0 + 1;
+    const int out_px0 = p.out_x + gx0;
+    const int out_px1 = p.out_x + gx1;
+    const int src_x0 = p.src_offset_x + gx0;
+    const int src_x1 = p.src_offset_x + gx1;
 
-    const int src_xy_idx = src_y * p.src_w + src_x;
-    const int dst_pixel = (out_py - p.dst_row0) * p.out_w + out_px;
-    const int dst_base = dst_pixel * p.channels;
-    for (int c = 0; c < p.channels; ++c) {
-        const int src_idx = c * p.src_cstep + src_xy_idx;
-        const uint bits = (src_idx & 1) == 0 ? (src_data[src_idx >> 1] & 0xFFFFu)
-                                             : (src_data[src_idx >> 1] >> 16);
-        dst_data[dst_base + c] += unpackHalf2x16(bits).x * w;
+    const bool valid0 = (out_px0 >= 0 && out_px0 < p.out_w && src_x0 >= 0 && src_x0 < p.src_w);
+    const bool valid1 = (gx1 < p.tile_w && out_px1 >= 0 && out_px1 < p.out_w && src_x1 >= 0 && src_x1 < p.src_w);
+    if (!valid0 && !valid1)
+        return;
+
+    const float wy = blend_weight(gy, p.tile_h, p.overlap, p.out_y, p.out_h);
+    const float w0 = valid0 ? blend_weight(gx0, p.tile_w, p.overlap, p.out_x, p.out_w) * wy : 0.0;
+    const float w1 = valid1 ? blend_weight(gx1, p.tile_w, p.overlap, p.out_x, p.out_w) * wy : 0.0;
+
+    const int src_xy0 = src_y * p.src_w + src_x0;
+    const int dst_row_base = (out_py - p.dst_row0) * p.out_w;
+    const int dst_pixel0 = dst_row_base + out_px0;
+    const int dst_pixel1 = dst_row_base + out_px1;
+    const int dst_base0 = dst_pixel0 * p.channels;
+    const int dst_base1 = dst_pixel1 * p.channels;
+
+    if (valid0 && valid1 && ((src_xy0 & 1) == 0) && ((p.src_cstep & 1) == 0)) {
+        const int word_xy = src_xy0 >> 1;
+        const int cstep_words = p.src_cstep >> 1;
+        for (int c = 0; c < p.channels; ++c) {
+            const vec2 v = unpackHalf2x16(src_data[c * cstep_words + word_xy]);
+            dst_data[dst_base0 + c] += v.x * w0;
+            dst_data[dst_base1 + c] += v.y * w1;
+        }
+    } else {
+        const int src_xy1 = src_xy0 + 1;
+        for (int c = 0; c < p.channels; ++c) {
+            if (valid0) {
+                const int idx0 = c * p.src_cstep + src_xy0;
+                const uint word0 = src_data[idx0 >> 1];
+                const float v0 = (idx0 & 1) == 0 ? unpackHalf2x16(word0).x : unpackHalf2x16(word0).y;
+                dst_data[dst_base0 + c] += v0 * w0;
+            }
+            if (valid1) {
+                const int idx1 = c * p.src_cstep + src_xy1;
+                const uint word1 = src_data[idx1 >> 1];
+                const float v1 = (idx1 & 1) == 0 ? unpackHalf2x16(word1).x : unpackHalf2x16(word1).y;
+                dst_data[dst_base1 + c] += v1 * w1;
+            }
+        }
     }
-    weight_data[dst_pixel] += w;
+
+    if (valid0) {
+        weight_data[dst_pixel0] += w0;
+    }
+    if (valid1) {
+        weight_data[dst_pixel1] += w1;
+    }
 }
 )";
 
 inline constexpr const char* kNormalizeByWeightComp = R"(
 #version 450
 
+// Per-pixel weight normalization over HWC fp32. Dispatch: 1D over
+// (total_pixels, 1, 1); loads weight_data[gx] and computes 1.0 / w once per
+// pixel across all channels.
 layout (binding = 0) buffer dst_blob { float dst_data[]; };
 layout (binding = 1) readonly buffer weight_blob { float weight_data[]; };
 
@@ -581,19 +612,22 @@ layout (push_constant) uniform parameter
 void main()
 {
     const int gx = int(gl_GlobalInvocationID.x);
-    const int gz = int(gl_GlobalInvocationID.z);
-    if (gx >= p.total_pixels || gz >= p.channels)
+    if (gx >= p.total_pixels)
         return;
 
     const float w = weight_data[gx];
-    const int dst_idx = gx * p.channels + gz;
+    const int dst_base = gx * p.channels;
     if (w <= 1e-6) {
-        dst_data[dst_idx] = 0.0;
+        for (int c = 0; c < p.channels; ++c) {
+            dst_data[dst_base + c] = 0.0;
+        }
         return;
     }
 
     const float inv_w = 1.0 / w;
-    dst_data[dst_idx] = dst_data[dst_idx] * inv_w;
+    for (int c = 0; c < p.channels; ++c) {
+        dst_data[dst_base + c] = dst_data[dst_base + c] * inv_w;
+    }
 }
 )";
 

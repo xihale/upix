@@ -192,6 +192,12 @@ void setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain
 
     ctx.physicalDevice = SelectGuiPhysicalDevice(ctx.instance);
     ctx.queueFamily = ImGui_ImplVulkanH_SelectQueueFamilyIndex(ctx.physicalDevice);
+    {
+        VkPhysicalDeviceProperties devPropsLimits{};
+        vkGetPhysicalDeviceProperties(ctx.physicalDevice, &devPropsLimits);
+        ctx.optimalBufferCopyOffsetAlignment =
+            std::max<VkDeviceSize>(1, devPropsLimits.limits.optimalBufferCopyOffsetAlignment);
+    }
 
     std::vector<const char*> deviceExtensions;
     if (withSwapchain) {
@@ -296,19 +302,8 @@ void cleanupVulkanWindow() {
 
 void cleanupVulkan() {
     auto& ctx = vk();
-    if (ctx.stagingMapped && ctx.stagingMemory) {
-        vkUnmapMemory(ctx.device, ctx.stagingMemory);
-        ctx.stagingMapped = nullptr;
-    }
-    if (ctx.stagingBuffer) {
-        vkDestroyBuffer(ctx.device, ctx.stagingBuffer, ctx.allocator);
-        ctx.stagingBuffer = VK_NULL_HANDLE;
-    }
-    if (ctx.stagingMemory) {
-        vkFreeMemory(ctx.device, ctx.stagingMemory, ctx.allocator);
-        ctx.stagingMemory = VK_NULL_HANDLE;
-    }
-    ctx.stagingCapacity = 0;
+    ctx.pendingUploads.clear();
+    destroyStagingBuffersImmediate();
     if (ctx.linearSampler) {
         vkDestroySampler(ctx.device, ctx.linearSampler, ctx.allocator);
         ctx.linearSampler = VK_NULL_HANDLE;
@@ -363,6 +358,7 @@ void frameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* drawData) {
         err = vkBeginCommandBuffer(fd->CommandBuffer, &info);
         checkVkResult(err);
     }
+    recordPendingTextureUploads(fd->CommandBuffer);
     {
         VkRenderPassBeginInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -557,6 +553,8 @@ void offscreenFrameRender(OffscreenTarget* ot, ImDrawData* drawData) {
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     checkVkResult(vkBeginCommandBuffer(ot->commandBuffer, &beginInfo));
 
+    recordPendingTextureUploads(ot->commandBuffer);
+
     VkRenderPassBeginInfo rpBegin = {};
     rpBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rpBegin.renderPass = ot->renderPass;
@@ -713,6 +711,10 @@ bool captureDrawDataToTexture(ImDrawData* drawData, uint32_t w, uint32_t h, VkFo
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     checkVkResult(vkBeginCommandBuffer(ctx.uploadCmd, &beginInfo));
+
+    if (!ctx.pendingUploads.empty()) {
+        recordPendingTextureUploads(ctx.uploadCmd);
+    }
 
     VkRenderPassBeginInfo rpBegin = {};
     rpBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
