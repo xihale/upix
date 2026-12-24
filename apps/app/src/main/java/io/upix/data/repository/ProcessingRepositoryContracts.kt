@@ -71,6 +71,11 @@ data class EncoderSettings(
     val normalizedQuality: Int get() = quality.coerceIn(1, 100)
 }
 
+data class ReadyOutputPair(
+    val inputUri: String,
+    val outputUri: String
+)
+
 interface BatchOutputStore {
     fun outputFormatSetting(): OutputImageFormat = OutputImageFormat.FOLLOW
 
@@ -104,6 +109,15 @@ interface BatchOutputStore {
         outputDirectory: BatchOutputDirectory,
         inputs: List<ResolvedImageInput>
     ): String?
+
+    fun firstReadyOutputPair(
+        outputDirectory: BatchOutputDirectory,
+        inputs: List<ResolvedImageInput>
+    ): ReadyOutputPair? {
+        val outputUri = firstReadyOutputUri(outputDirectory, inputs) ?: return null
+        val firstInputUri = inputs.firstOrNull()?.uri?.toString() ?: return null
+        return ReadyOutputPair(inputUri = firstInputUri, outputUri = outputUri)
+    }
 
     fun readyOutputUris(
         outputDirectory: BatchOutputDirectory,

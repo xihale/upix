@@ -216,14 +216,20 @@ class BatchOutputRepository internal constructor(
     override fun firstReadyOutputUri(
         outputDirectory: BatchOutputDirectory,
         inputs: List<ResolvedImageInput>
-    ): String? {
+    ): String? = firstReadyOutputPair(outputDirectory, inputs)?.outputUri
+
+    override fun firstReadyOutputPair(
+        outputDirectory: BatchOutputDirectory,
+        inputs: List<ResolvedImageInput>
+    ): ReadyOutputPair? {
         if (inputs.isEmpty()) {
             return null
         }
         if (outputDirectory.overwriteOriginal) {
             inputs.forEach { input ->
                 if (hasBackupForInput(input)) {
-                    return input.uri.toString()
+                    val uriString = input.uri.toString()
+                    return ReadyOutputPair(inputUri = uriString, outputUri = uriString)
                 }
             }
             return null
@@ -235,7 +241,10 @@ class BatchOutputRepository internal constructor(
             inputs.forEach { input ->
                 val outputFile = File(internalDirectory, outputNameFor(outputDirectory, input))
                 if (outputFile.exists()) {
-                    return Uri.fromFile(outputFile).toString()
+                    return ReadyOutputPair(
+                        inputUri = input.uri.toString(),
+                        outputUri = Uri.fromFile(outputFile).toString()
+                    )
                 }
             }
             return null
@@ -249,7 +258,10 @@ class BatchOutputRepository internal constructor(
                 expectDirectory = false
             )
             if (outputUri != null) {
-                return outputUri.toString()
+                return ReadyOutputPair(
+                    inputUri = input.uri.toString(),
+                    outputUri = outputUri.toString()
+                )
             }
         }
         return null

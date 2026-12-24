@@ -40,6 +40,7 @@ data class PersistedQueueItem(
     val attempts: Int = 0,
     val lastErrorMessage: String? = null,
     val lastOutputUri: String? = null,
+    val lastInputUri: String? = null,
     val outputUris: List<String> = emptyList()
 )
 
@@ -144,6 +145,7 @@ class ProcessingQueueRepository(
                     attempts = item.attempts.coerceAtLeast(0),
                     lastErrorMessage = item.lastErrorMessage?.trim()?.ifBlank { null },
                     lastOutputUri = effectiveLastOutputUri,
+                    lastInputUri = item.lastInputUri?.trim()?.ifBlank { null },
                     outputUris = normalizedOutputUris
                 )
             }

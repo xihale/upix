@@ -95,6 +95,7 @@ import io.upix.ui.theme.Spacing
 import io.upix.ui.theme.ValueMono
 import io.upix.viewmodel.MainUiState
 import io.upix.viewmodel.ModelsUiState
+import io.upix.viewmodel.PairedPreviewUris
 import io.upix.viewmodel.ProcessingUiState
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -146,6 +147,7 @@ data class HomeCallbacks(
     val onOpenHelp: () -> Unit = {},
     val onDismissLastRunOutcome: () -> Unit = {},
     val onClearAutoUploadError: () -> Unit = {},
+    val onResolveQueuedBatchPreviewPair: (String) -> PairedPreviewUris? = { null },
     val onSelectOutputSizeMode: (OutputSizeMode) -> Unit = {},
     val onSelectOutputScale: (Double) -> Unit = {},
     val onChangeOutputDimensions: (Int, Int) -> Unit = { _, _ -> },
@@ -206,6 +208,7 @@ fun HomeScreen(
         onOpenHelp,
         onDismissLastRunOutcome,
         onClearAutoUploadError,
+        onResolveQueuedBatchPreviewPair,
         onSelectOutputSizeMode,
         onSelectOutputScale,
         onChangeOutputDimensions,
@@ -253,6 +256,9 @@ fun HomeScreen(
         mutableStateOf<List<String>>(emptyList())
     }
     var previewInitialIndex by rememberSaveable { mutableIntStateOf(0) }
+    var previewCompareBeforeSources by rememberSaveable(stateSaver = PreviewCompareMapSaver) {
+        mutableStateOf<Map<String, String>>(emptyMap())
+    }
 
     // 仅在用户主动打开远程目录且列表为空时拉取，启动主页时不主动联网。
     LaunchedEffect(showRemoteModelsSheet) {
@@ -366,6 +372,7 @@ fun HomeScreen(
                 onPreviewInput = { source ->
                     previewInitialIndex = 0
                     previewSources = listOf(source)
+                    previewCompareBeforeSources = emptyMap()
                 },
                 overlay = {
                     StageProcessingOverlay(
@@ -391,14 +398,27 @@ fun HomeScreen(
                     LastRunOutcomeCard(
                         outcome = outcome,
                         onPreview = { index ->
+                            val pair = outcome.batchId?.let(onResolveQueuedBatchPreviewPair)
                             val resolved = outcome.batchId?.let(onResolveQueuedBatchOutputUris).orEmpty()
                                 .ifEmpty { outcome.resolvedOutputUris }
-                                .ifEmpty { listOfNotNull(outcome.batchId?.let(onResolveQueuedBatchOutputUri)) }
+                                .ifEmpty {
+                                    listOfNotNull(
+                                        pair?.outputUri ?: outcome.batchId?.let(onResolveQueuedBatchOutputUri)
+                                    )
+                                }
                             if (resolved.isEmpty()) {
                                 Toast.makeText(context, openOutputFailedMessage, Toast.LENGTH_SHORT).show()
                             } else {
+                                val pairedOutputUri = pair?.outputUri ?: outcome.outputUri ?: resolved.firstOrNull()
+                                val pairedInputUri = (pair?.inputUri ?: outcome.inputUri)
+                                    ?.takeUnless { it == pairedOutputUri }
                                 previewInitialIndex = index.coerceIn(0, resolved.lastIndex)
                                 previewSources = resolved
+                                previewCompareBeforeSources = if (!pairedOutputUri.isNullOrBlank() && !pairedInputUri.isNullOrBlank()) {
+                                    mapOf(pairedOutputUri to pairedInputUri)
+                                } else {
+                                    emptyMap()
+                                }
                             }
                         },
                         onShare = {
@@ -637,15 +657,23 @@ fun HomeScreen(
                 onCancelProcessing = onCancelProcessing,
                 onRetryQueuedBatch = onRetryQueuedBatch,
                 onRetryQueuedBatchFailedOnly = onRetryQueuedBatchFailedOnly,
-                // 点卡片本体或缩略图 = 应用内预览输出图（支持多图翻页）；仅 FolderOpen 图标才外部打开。
+                // 点卡片本体或缩略图 = 应用内预览输出图（支持多图翻页与分屏对比）；仅 FolderOpen 图标才外部打开。
                 onPreviewQueuedBatchOutput = { batchId, index ->
+                    val pair = onResolveQueuedBatchPreviewPair(batchId)
                     val resolved = onResolveQueuedBatchOutputUris(batchId)
-                        .ifEmpty { listOfNotNull(onResolveQueuedBatchOutputUri(batchId)) }
+                        .ifEmpty { listOfNotNull(pair?.outputUri ?: onResolveQueuedBatchOutputUri(batchId)) }
                     if (resolved.isEmpty()) {
                         Toast.makeText(context, openOutputFailedMessage, Toast.LENGTH_SHORT).show()
                     } else {
+                        val pairedOutputUri = pair?.outputUri ?: resolved.firstOrNull()
+                        val pairedInputUri = pair?.inputUri?.takeUnless { it == pairedOutputUri }
                         previewInitialIndex = index.coerceIn(0, resolved.lastIndex)
                         previewSources = resolved
+                        previewCompareBeforeSources = if (!pairedOutputUri.isNullOrBlank() && !pairedInputUri.isNullOrBlank()) {
+                            mapOf(pairedOutputUri to pairedInputUri)
+                        } else {
+                            emptyMap()
+                        }
                     }
                 },
                 onOpenQueuedBatchOutput = onOpenQueuedBatchOutput,
@@ -662,11 +690,13 @@ fun HomeScreen(
         PreviewBottomSheet(
             sources = previewSources,
             initialIndex = previewInitialIndex,
+            compareBeforeSources = previewCompareBeforeSources,
             corruptedSources = corruptedSources,
             onShare = onShareImageSource,
             onDismiss = {
                 previewSources = emptyList()
                 previewInitialIndex = 0
+                previewCompareBeforeSources = emptyMap()
             }
         )
     }
@@ -700,6 +730,15 @@ fun HomeScreen(
 private val PreviewSourcesSaver = listSaver<List<String>, String>(
     save = { it },
     restore = { it }
+)
+
+private val PreviewCompareMapSaver = listSaver<Map<String, String>, String>(
+    save = { map -> map.entries.flatMap { listOf(it.key, it.value) } },
+    restore = { flat ->
+        flat.chunked(2).mapNotNull { pair ->
+            if (pair.size == 2) pair[0] to pair[1] else null
+        }.toMap()
+    }
 )
 
 /**
