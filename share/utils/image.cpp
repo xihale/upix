@@ -4,6 +4,7 @@
 #include "logger.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -479,6 +480,48 @@ inline auto clamp_u16(float v) -> uint16_t {
     return static_cast<uint16_t>(v + 0.5f);
 }
 
+template <typename SampleT, int Channels>
+void resample_row_horizontal(const SampleT* src_row, int dst_width,
+                             const TapPlan& plan_x, float* dst_row) {
+    constexpr bool kHasAlpha = (Channels == 2 || Channels == 4);
+    constexpr int kAlphaCh = Channels - 1;
+    constexpr float kInvMaxSample =
+        std::is_same_v<SampleT, uint16_t> ? (1.0f / 65535.0f) : (1.0f / 255.0f);
+    for (int x = 0; x < dst_width; ++x) {
+        const auto& tap = plan_x.entries[static_cast<size_t>(x)];
+        const float* w_ptr = plan_x.weights.data() + tap.offset;
+        float acc[Channels]{};
+        if constexpr (kHasAlpha) {
+            for (int k = 0; k < tap.count; ++k) {
+                const float w = w_ptr[k];
+                const SampleT* px =
+                    src_row + static_cast<size_t>(tap.start + k) *
+                                  static_cast<size_t>(Channels);
+                const float a = static_cast<float>(px[kAlphaCh]) * kInvMaxSample;
+                const float wa = w * a;
+                for (int c = 0; c < kAlphaCh; ++c) {
+                    acc[c] += static_cast<float>(px[c]) * wa;
+                }
+                acc[kAlphaCh] += static_cast<float>(px[kAlphaCh]) * w;
+            }
+        } else {
+            for (int k = 0; k < tap.count; ++k) {
+                const float w = w_ptr[k];
+                const SampleT* px =
+                    src_row + static_cast<size_t>(tap.start + k) *
+                                  static_cast<size_t>(Channels);
+                for (int c = 0; c < Channels; ++c) {
+                    acc[c] += static_cast<float>(px[c]) * w;
+                }
+            }
+        }
+        float* dst_px = dst_row + static_cast<size_t>(x) * static_cast<size_t>(Channels);
+        for (int c = 0; c < Channels; ++c) {
+            dst_px[c] = acc[c];
+        }
+    }
+}
+
 }  // namespace
 
 auto parse_resize_filter(std::string_view name) -> ResizeFilter {
@@ -490,7 +533,8 @@ auto parse_resize_filter(std::string_view name) -> ResizeFilter {
 }
 
 auto resize_image(const Image& source, int dst_width, int dst_height,
-                  ResizeFilter filter) -> expected<Image, ImageError> {
+                  ResizeFilter filter, size_t max_threads)
+    -> expected<Image, ImageError> {
     if (!source.valid()) {
         return std::unexpected(ImageError{30, "Cannot resize invalid source image"});
     }
@@ -520,199 +564,165 @@ auto resize_image(const Image& source, int dst_width, int dst_height,
     const TapPlan plan_x = build_tap_plan(src_w, dst_width, filter);
     const TapPlan plan_y = build_tap_plan(src_h, dst_height, filter);
 
-    // Pass 1 (horizontal): src_w x src_h -> dst_w x src_h in float.
-    std::vector<float> tmp;
-    try {
-        tmp.resize(static_cast<size_t>(dst_width) * static_cast<size_t>(src_h) *
-                   static_cast<size_t>(channels));
-    } catch (const std::bad_alloc&) {
-        return std::unexpected(ImageError{33, "Out of memory allocating resize buffer"});
-    }
-
-    if (source.is_16bit()) {
-        const uint16_t* src_data = source.data16();
-        constexpr float kInvMax16 = 1.0f / 65535.0f;
-        for (int y = 0; y < src_h; ++y) {
-            const uint16_t* src_row = src_data + static_cast<size_t>(y) *
-                                                     static_cast<size_t>(src_w) *
-                                                     static_cast<size_t>(channels);
-            float* tmp_row = tmp.data() + static_cast<size_t>(y) *
-                                              static_cast<size_t>(dst_width) *
-                                              static_cast<size_t>(channels);
-            for (int x = 0; x < dst_width; ++x) {
-                const auto& tap = plan_x.entries[static_cast<size_t>(x)];
-                const float* w_ptr = plan_x.weights.data() + tap.offset;
-                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                if (has_alpha) {
-                    for (int k = 0; k < tap.count; ++k) {
-                        const float w = w_ptr[k];
-                        const uint16_t* px =
-                            src_row + static_cast<size_t>(tap.start + k) *
-                                          static_cast<size_t>(channels);
-                        const float a = static_cast<float>(px[alpha_ch]) * kInvMax16;
-                        const float wa = w * a;
-                        for (int c = 0; c < alpha_ch; ++c) {
-                            acc[c] += static_cast<float>(px[c]) * wa;
-                        }
-                        acc[alpha_ch] += static_cast<float>(px[alpha_ch]) * w;
-                    }
-                } else {
-                    for (int k = 0; k < tap.count; ++k) {
-                        const float w = w_ptr[k];
-                        const uint16_t* px =
-                            src_row + static_cast<size_t>(tap.start + k) *
-                                          static_cast<size_t>(channels);
-                        for (int c = 0; c < channels; ++c) {
-                            acc[c] += static_cast<float>(px[c]) * w;
-                        }
-                    }
-                }
-                float* dst_px = tmp_row + static_cast<size_t>(x) * static_cast<size_t>(channels);
-                for (int c = 0; c < channels; ++c) {
-                    dst_px[c] = acc[c];
-                }
-            }
-        }
-
-        // Pass 2 (vertical): dst_w x src_h -> dst_w x dst_h into uint16 Image.
-        Image out;
-        try {
-            out = Image(dst_width, dst_height, channels, 16);
-        } catch (const std::bad_alloc&) {
-            return std::unexpected(ImageError{33, "Out of memory allocating resized image"});
-        }
-
-        const size_t tmp_stride = static_cast<size_t>(dst_width) * static_cast<size_t>(channels);
-        uint16_t* out_data = out.data16();
-        for (int y = 0; y < dst_height; ++y) {
-            const auto& tap = plan_y.entries[static_cast<size_t>(y)];
-            const float* w_ptr = plan_y.weights.data() + tap.offset;
-            uint16_t* out_row = out_data + static_cast<size_t>(y) * tmp_stride;
-            for (int x = 0; x < dst_width; ++x) {
-                const size_t x_off = static_cast<size_t>(x) * static_cast<size_t>(channels);
-                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                for (int k = 0; k < tap.count; ++k) {
-                    const float w = w_ptr[k];
-                    const float* px =
-                        tmp.data() + static_cast<size_t>(tap.start + k) * tmp_stride + x_off;
-                    for (int c = 0; c < channels; ++c) {
-                        acc[c] += px[c] * w;
-                    }
-                }
-                uint16_t* dst_px = out_row + x_off;
-                if (has_alpha) {
-                    const float alpha_clamped = std::clamp(acc[alpha_ch], 0.0f, 65535.0f);
-                    const uint16_t a_u16 = clamp_u16(alpha_clamped);
-                    if (alpha_clamped > 1e-3f) {
-                        const float inv_a = 65535.0f / alpha_clamped;
-                        for (int c = 0; c < alpha_ch; ++c) {
-                            dst_px[c] = clamp_u16(acc[c] * inv_a);
-                        }
-                    } else {
-                        for (int c = 0; c < alpha_ch; ++c) {
-                            dst_px[c] = 0;
-                        }
-                    }
-                    dst_px[alpha_ch] = a_u16;
-                } else {
-                    for (int c = 0; c < channels; ++c) {
-                        dst_px[c] = clamp_u16(acc[c]);
-                    }
-                }
-            }
-        }
-        return out;
-    }
-
-    const uint8_t* src_data = source.data();
-    for (int y = 0; y < src_h; ++y) {
-        const uint8_t* src_row = src_data + static_cast<size_t>(y) *
-                                                static_cast<size_t>(src_w) *
-                                                static_cast<size_t>(channels);
-        float* tmp_row = tmp.data() + static_cast<size_t>(y) *
-                                          static_cast<size_t>(dst_width) *
-                                          static_cast<size_t>(channels);
-        for (int x = 0; x < dst_width; ++x) {
-            const auto& tap = plan_x.entries[static_cast<size_t>(x)];
-            const float* w_ptr = plan_x.weights.data() + tap.offset;
-            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (has_alpha) {
-                for (int k = 0; k < tap.count; ++k) {
-                    const float w = w_ptr[k];
-                    const uint8_t* px =
-                        src_row + static_cast<size_t>(tap.start + k) *
-                                      static_cast<size_t>(channels);
-                    const float a = static_cast<float>(px[alpha_ch]) * (1.0f / 255.0f);
-                    const float wa = w * a;
-                    for (int c = 0; c < alpha_ch; ++c) {
-                        acc[c] += static_cast<float>(px[c]) * wa;
-                    }
-                    acc[alpha_ch] += static_cast<float>(px[alpha_ch]) * w;
-                }
-            } else {
-                for (int k = 0; k < tap.count; ++k) {
-                    const float w = w_ptr[k];
-                    const uint8_t* px =
-                        src_row + static_cast<size_t>(tap.start + k) *
-                                      static_cast<size_t>(channels);
-                    for (int c = 0; c < channels; ++c) {
-                        acc[c] += static_cast<float>(px[c]) * w;
-                    }
-                }
-            }
-            float* dst_px = tmp_row + static_cast<size_t>(x) * static_cast<size_t>(channels);
-            for (int c = 0; c < channels; ++c) {
-                dst_px[c] = acc[c];
-            }
-        }
-    }
-
-    // Pass 2 (vertical): dst_w x src_h -> dst_w x dst_h into uint8 Image.
     Image out;
     try {
-        out = Image(dst_width, dst_height, channels);
+        out = Image(dst_width, dst_height, channels, source.bit_depth());
     } catch (const std::bad_alloc&) {
         return std::unexpected(ImageError{33, "Out of memory allocating resized image"});
     }
 
-    const size_t tmp_stride = static_cast<size_t>(dst_width) * static_cast<size_t>(channels);
-    uint8_t* out_data = out.data();
-    for (int y = 0; y < dst_height; ++y) {
-        const auto& tap = plan_y.entries[static_cast<size_t>(y)];
-        const float* w_ptr = plan_y.weights.data() + tap.offset;
-        uint8_t* out_row = out_data + static_cast<size_t>(y) * tmp_stride;
-        for (int x = 0; x < dst_width; ++x) {
-            const size_t x_off = static_cast<size_t>(x) * static_cast<size_t>(channels);
-            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            for (int k = 0; k < tap.count; ++k) {
-                const float w = w_ptr[k];
-                const float* px =
-                    tmp.data() + static_cast<size_t>(tap.start + k) * tmp_stride + x_off;
-                for (int c = 0; c < channels; ++c) {
-                    acc[c] += px[c] * w;
-                }
+    const size_t src_row_samples =
+        static_cast<size_t>(src_w) * static_cast<size_t>(channels);
+    const size_t row_floats =
+        static_cast<size_t>(dst_width) * static_cast<size_t>(channels);
+
+    std::atomic<bool> oom{false};
+
+    auto run_resize = [&]<typename SampleT>(const SampleT* src_data, SampleT* out_data) {
+        constexpr float kMaxSample =
+            std::is_same_v<SampleT, uint16_t> ? 65535.0f : 255.0f;
+        auto clamp_sample = [](float v) -> SampleT {
+            if constexpr (std::is_same_v<SampleT, uint16_t>) {
+                return clamp_u16(v);
+            } else {
+                return clamp_u8(v);
             }
-            uint8_t* dst_px = out_row + x_off;
-            if (has_alpha) {
-                const float alpha_clamped = std::clamp(acc[alpha_ch], 0.0f, 255.0f);
-                const uint8_t a_u8 = clamp_u8(alpha_clamped);
-                if (alpha_clamped > 1e-3f) {
-                    const float inv_a = 255.0f / alpha_clamped;
-                    for (int c = 0; c < alpha_ch; ++c) {
-                        dst_px[c] = clamp_u8(acc[c] * inv_a);
+        };
+
+        auto process_strip = [&](int y_begin, int y_end) {
+            int max_y_taps = 1;
+            for (int y = y_begin; y < y_end; ++y) {
+                max_y_taps = std::max(max_y_taps, plan_y.entries[static_cast<size_t>(y)].count);
+            }
+            const size_t ring_rows = static_cast<size_t>(max_y_taps);
+
+            std::vector<float> ring_buf;
+            std::vector<float> acc_row;
+            std::vector<int> slot_src_y;
+            try {
+                ring_buf.resize(ring_rows * row_floats);
+                acc_row.resize(row_floats);
+                slot_src_y.assign(ring_rows, -1);
+            } catch (const std::bad_alloc&) {
+                oom.store(true, std::memory_order_relaxed);
+                return;
+            }
+
+            for (int y = y_begin; y < y_end; ++y) {
+                if (oom.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                const auto& tap = plan_y.entries[static_cast<size_t>(y)];
+                const float* w_ptr = plan_y.weights.data() + tap.offset;
+
+                // Pass 1 (horizontal, on demand): populate only the source rows needed
+                // by output row y into the compact per-worker ring buffer.
+                for (int k = 0; k < tap.count; ++k) {
+                    const int sy = tap.start + k;
+                    const size_t slot = static_cast<size_t>(sy) % ring_rows;
+                    if (slot_src_y[slot] != sy) {
+                        const SampleT* src_row = src_data + static_cast<size_t>(sy) * src_row_samples;
+                        float* ring_row = ring_buf.data() + slot * row_floats;
+                        switch (channels) {
+                            case 1:
+                                resample_row_horizontal<SampleT, 1>(src_row, dst_width, plan_x, ring_row);
+                                break;
+                            case 2:
+                                resample_row_horizontal<SampleT, 2>(src_row, dst_width, plan_x, ring_row);
+                                break;
+                            case 3:
+                                resample_row_horizontal<SampleT, 3>(src_row, dst_width, plan_x, ring_row);
+                                break;
+                            case 4:
+                                resample_row_horizontal<SampleT, 4>(src_row, dst_width, plan_x, ring_row);
+                                break;
+                            default:
+                                break;
+                        }
+                        slot_src_y[slot] = sy;
+                    }
+                }
+
+                // Pass 2 (vertical, row-major): outer loop over tap index k, inner loop
+                // linear across the contiguous float row for cache locality and SIMD.
+                const float w0 = w_ptr[0];
+                const float* row0 =
+                    ring_buf.data() + (static_cast<size_t>(tap.start) % ring_rows) * row_floats;
+                for (size_t i = 0; i < row_floats; ++i) {
+                    acc_row[i] = row0[i] * w0;
+                }
+                for (int k = 1; k < tap.count; ++k) {
+                    const float w = w_ptr[k];
+                    const float* row_k =
+                        ring_buf.data() +
+                        (static_cast<size_t>(tap.start + k) % ring_rows) * row_floats;
+                    for (size_t i = 0; i < row_floats; ++i) {
+                        acc_row[i] += row_k[i] * w;
+                    }
+                }
+
+                SampleT* out_row = out_data + static_cast<size_t>(y) * row_floats;
+                if (has_alpha) {
+                    for (int x = 0; x < dst_width; ++x) {
+                        const size_t x_off = static_cast<size_t>(x) * static_cast<size_t>(channels);
+                        const float* acc = acc_row.data() + x_off;
+                        SampleT* dst_px = out_row + x_off;
+                        const float alpha_clamped = std::clamp(acc[alpha_ch], 0.0f, kMaxSample);
+                        const SampleT a_out = clamp_sample(alpha_clamped);
+                        if (alpha_clamped > 1e-3f) {
+                            const float inv_a = kMaxSample / alpha_clamped;
+                            for (int c = 0; c < alpha_ch; ++c) {
+                                dst_px[c] = clamp_sample(acc[c] * inv_a);
+                            }
+                        } else {
+                            for (int c = 0; c < alpha_ch; ++c) {
+                                dst_px[c] = 0;
+                            }
+                        }
+                        dst_px[alpha_ch] = a_out;
                     }
                 } else {
-                    for (int c = 0; c < alpha_ch; ++c) {
-                        dst_px[c] = 0;
+                    for (size_t i = 0; i < row_floats; ++i) {
+                        out_row[i] = clamp_sample(acc_row[i]);
                     }
                 }
-                dst_px[alpha_ch] = a_u8;
-            } else {
-                for (int c = 0; c < channels; ++c) {
-                    dst_px[c] = clamp_u8(acc[c]);
-                }
             }
+        };
+
+        const size_t hw = static_cast<size_t>(std::max(1u, std::thread::hardware_concurrency()));
+        const size_t auto_cap = std::min(hw, size_t{8});
+        const size_t thread_cap = (max_threads > 0) ? std::min(max_threads, auto_cap) : auto_cap;
+        const size_t dst_pixels = static_cast<size_t>(dst_width) * static_cast<size_t>(dst_height);
+
+        if (thread_cap > 1 && dst_pixels >= (256u * 1024u) && dst_height >= 16) {
+            const size_t threads = std::min(thread_cap, static_cast<size_t>(dst_height));
+            const int rows_per_thread =
+                static_cast<int>((static_cast<size_t>(dst_height) + threads - 1) / threads);
+            std::vector<std::jthread> workers;
+            workers.reserve(threads - 1);
+            int y0 = 0;
+            for (size_t i = 0; i < threads && y0 < dst_height; ++i) {
+                const int y1 = std::min(dst_height, y0 + rows_per_thread);
+                if (i + 1 < threads && y1 < dst_height) {
+                    workers.emplace_back([&, y0, y1]() { process_strip(y0, y1); });
+                } else {
+                    process_strip(y0, y1);
+                }
+                y0 = y1;
+            }
+        } else {
+            process_strip(0, dst_height);
         }
+    };
+
+    if (source.is_16bit()) {
+        run_resize(source.data16(), out.data16());
+    } else {
+        run_resize(source.data(), out.data());
+    }
+
+    if (oom.load(std::memory_order_relaxed)) {
+        return std::unexpected(ImageError{33, "Out of memory allocating resize buffer"});
     }
 
     return out;

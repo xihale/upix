@@ -89,7 +89,13 @@ int cmd_process(const args::Process& a) {
     const std::string& output_path = a.output_path;
     const std::string& model_name = a.model_name;
     const std::string& models_dir = a.models_dir;
-    auto effective = resolve_processing_config(a);
+    auto effective_res = resolve_processing_config(a);
+    if (!effective_res) {
+        LOG_ERROR("Config", "Failed to load config '{}': {}",
+                  a.config_file, effective_res.error());
+        return 1;
+    }
+    auto effective = std::move(*effective_res);
     auto& config = effective.config;
     // Reject invalid fixed settings before delegating: the daemon must receive
     // the same valid settings that inline processing would use.

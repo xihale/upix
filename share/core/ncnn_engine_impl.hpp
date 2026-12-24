@@ -16,6 +16,7 @@
 #endif
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <list>
 #include <vector>
@@ -32,6 +33,36 @@ class VkImageMemory;
 
 namespace upix {
 
+namespace detail {
+
+// Resolve ncnn::Option::openmp_blocktime (ms).
+// UPIX_OPENMP_BLOCKTIME override (non-negative integer ms) wins on all
+// platforms; malformed or negative values fall back to the platform default:
+// 0 ms on Android (stop LLVM libomp post-barrier busy-spinning) and
+// default_blocktime (ncnn's default) on non-Android hosts.
+int resolve_openmp_blocktime(bool is_android, int default_blocktime,
+                             const char* env_value_or_null);
+
+// Resolve ncnn::set_cpu_powersave() mode (0 = all, 1 = little, 2 = big) for
+// CPU execution paths. UPIX_CPU_POWERSAVE override (0, 1, or 2) wins on all
+// platforms; malformed or out-of-range values fall back to the platform
+// default: 2 (big cores) on Android, std::nullopt (do not override) on
+// non-Android hosts.
+std::optional<int> resolve_cpu_powersave(bool is_android,
+                                         const char* env_value_or_null);
+
+// Resolve CPU inference thread count for net_->opt.num_threads.
+// Explicit inference_threads (> 0, e.g. EnginePool partitioning) always wins.
+// Otherwise, on Android when big-core powersave (mode 2) is active and
+// big_cpu_count > 0, default to big_cpu_count. For little-core powersave
+// (mode 1) with little_cpu_count > 0, default to little_cpu_count. Otherwise
+// preserve default_threads (ncnn's default).
+int resolve_cpu_num_threads(bool is_android, int inference_threads,
+                            std::optional<int> powersave, int big_cpu_count,
+                            int little_cpu_count, int default_threads);
+
+} // namespace detail
+
 #if NCNN_VULKAN
 namespace detail {
 
@@ -41,8 +72,9 @@ namespace detail {
 extern std::mutex g_vulkan_init_mutex;
 
 // Blob-cache budget in bytes. UPIX_GPU_BLOB_BUDGET_MB wins (0 disables the
-// cap, malformed falls back); default = min(heap_budget_mb, 1024) MB with a
-// 1024 MB floor when the heap query failed (heap_budget_mb == 0).
+// cap, malformed/negative falls back); default = 50% of heap_budget_mb clamped
+// to [256, 4096] MB and bounded by heap_budget_mb, with a 1024 MB fallback
+// when the heap query failed (heap_budget_mb == 0).
 size_t gpu_blob_budget_from(size_t heap_budget_mb, const char* env_value_or_null);
 
 // Idempotent per VulkanDevice instance: drain the device's blob-allocator
@@ -57,9 +89,10 @@ void seed_budgeted_blob_allocator(const ncnn::VulkanDevice* dev);
 
 // Called by VkAllocGuard's constructor/destructor to track active GPU passes
 // per seeded allocator and, at the proven-quiescent point of a pipeline pass
-// (all submits waited), release fully-free blocks down to both the
-// allocator's own cap and the shared global cap across all seeded allocators
-// without evicting from any allocator with an active pass.
+// (all submits waited), enforce the shared global cap across all seeded
+// allocators with hysteresis and a fair per-queue floor: over-share idle
+// queues are evicted first, and active allocators (active_passes > 0) are
+// never evicted.
 void begin_budgeted_blob_pass(ncnn::VkAllocator* allocator);
 void end_budgeted_blob_pass(ncnn::VkAllocator* allocator);
 void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator);
@@ -100,9 +133,10 @@ public:
     void end_pass();
 
     // Release fully-free blocks (buffer + image) back to the driver until the
-    // bound total is at or under the budget. ONLY valid at a quiescent point —
-    // every submit that references this allocator's memory must have completed
-    // (VkAllocGuard destructor). Mid-pass frees are a device-loss hazard.
+    // bound total is at or under the budget, ONLY when active_passes_ == 0.
+    // ONLY valid at a quiescent point — every submit that references this
+    // allocator's memory must have completed (VkAllocGuard destructor).
+    // Mid-pass frees are a device-loss hazard.
     void trim_to_budget();
 
     // Evicts a single fully-free block (buffer first, then image) ONLY when
@@ -155,7 +189,9 @@ public:
     auto process(const float* input, float* output, int width, int height, int channels,
                  const std::atomic<bool>& cancel_flag) -> expected<void, EngineError> override;
     auto process_u8(const uint8_t* input, uint8_t* output, int width, int height, int channels,
-                    const std::atomic<bool>& cancel_flag) -> expected<void, EngineError> override;
+                    const std::atomic<bool>& cancel_flag = {},
+                    std::function<void(const ProcessingProgress&)> progress_callback = {})
+        -> expected<void, EngineError> override;
     auto process_batch(const std::vector<const float*>& inputs, const std::vector<float*>& outputs,
                        int width, int height, int channels,
                        const std::atomic<bool>& cancel_flag) -> expected<void, EngineError> override;

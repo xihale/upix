@@ -34,7 +34,7 @@ void add_upscale_command(CLI::App& app) {
                     "Output path (default: derived from input + model)")
         ->expected(0, 1);
     app.add_option("-m,--model", proc_args.model_name, "Model name (default: first available)");
-    app.add_option("--models", proc_args.models_dir, "Models directory")
+    app.add_option("--models-dir,--models", proc_args.models_dir, "Models directory")
         ->capture_default_str();
     auto* tile_size_opt = app.add_option("--tile-size", proc_args.tile_size, "Tile size")
         ->check(tile_range)->capture_default_str();
@@ -115,6 +115,11 @@ void add_upscale_command(CLI::App& app) {
     scale_opt->excludes(width_opt, height_opt);
     width_opt->excludes(scale_opt);
     height_opt->excludes(scale_opt);
+    auto* resize_filter_opt =
+        app.add_option("--resize-filter", proc_args.resize_filter,
+                       "Post-upscale resize filter: lanczos, lanczos3, bicubic")
+            ->check(CLI::IsMember({"lanczos", "lanczos3", "bicubic"}))
+            ->capture_default_str();
 
     // ── per-format encoder knobs ────────────────────────────────────────────
     // Sentinel defaults (-1 / 0 = auto) would print misleadingly via
@@ -156,7 +161,8 @@ void add_upscale_command(CLI::App& app) {
                    auto_tile_opt, min_tile_opt, max_tile_opt, jobs_opt,
                    gpu_id_opt, tta_opt, double_upscale_opt,
                    filename_template_opt, overwrite_policy_opt, bit_depth_opt,
-                   scale_opt, width_opt, height_opt, png_level_opt,
+                   scale_opt, width_opt, height_opt, resize_filter_opt,
+                   png_level_opt,
                    jpeg_subsampling_opt, webp_method_opt, webp_lossless_opt,
                    avif_speed_opt, avif_subsampling_opt, avif_threads_opt] {
         proc_args.tile_size_explicit = tile_size_opt->count() > 0;
@@ -175,6 +181,7 @@ void add_upscale_command(CLI::App& app) {
         proc_args.output_scale_explicit = scale_opt->count() > 0;
         proc_args.output_width_explicit = width_opt->count() > 0;
         proc_args.output_height_explicit = height_opt->count() > 0;
+        proc_args.resize_filter_explicit = resize_filter_opt->count() > 0;
         proc_args.png_level_explicit = png_level_opt->count() > 0;
         proc_args.jpeg_subsampling_explicit = jpeg_subsampling_opt->count() > 0;
         proc_args.webp_method_explicit = webp_method_opt->count() > 0;

@@ -25,7 +25,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,9 +55,9 @@ internal fun CheckpointSection(
     onDiscardCheckpoint: () -> Unit
 ) {
     val checkpointSummary = processingUiState.checkpointSummary ?: return
-    var detailsExpanded by remember { mutableStateOf(false) }
+    var detailsExpanded by rememberSaveable { mutableStateOf(false) }
     // 丢弃断点不可恢复：先弹确认框再执行。
-    var showDiscardConfirm by remember { mutableStateOf(false) }
+    var showDiscardConfirm by rememberSaveable { mutableStateOf(false) }
 
     Surface(
         modifier = Modifier

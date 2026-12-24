@@ -84,7 +84,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
-      - uses: ./.github/actions/setup-xmake
+      - id: setup-xmake
+        uses: ./.github/actions/setup-xmake
         with:
           cache-kind: host
       - uses: ./.github/actions/spirv-pack
@@ -94,12 +95,18 @@ jobs:
           path: share/core/spirv_pack.bin
           if-no-files-found: error
           retention-days: 3
+      - name: Save xmake packages cache
+        if: always()
+        uses: ./.github/actions/save-xmake-cache
+        with:
+          cache-hit: ${{ steps.setup-xmake.outputs.cache-hit }}
+          cache-primary-key: ${{ steps.setup-xmake.outputs.cache-primary-key }}
 
   build:
     name: compile (${{ matrix.artifact }})
     needs: [meta, spirv]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -125,7 +132,8 @@ jobs:
         with:
           name: spirv-pack
           path: share/core
-      - uses: ./.github/actions/setup-xmake
+      - id: setup-xmake
+        uses: ./.github/actions/setup-xmake
         with:
           cache-kind: host-${{ matrix.artifact }}
       - name: Build CLI
@@ -153,6 +161,12 @@ jobs:
       - name: ccache stats
         if: always()
         run: ccache -s || true
+      - name: Save xmake packages cache
+        if: always()
+        uses: ./.github/actions/save-xmake-cache
+        with:
+          cache-hit: ${{ steps.setup-xmake.outputs.cache-hit }}
+          cache-primary-key: ${{ steps.setup-xmake.outputs.cache-primary-key }}
 
   smoke:
     name: smoke (${{ matrix.artifact }})
@@ -185,12 +199,12 @@ jobs:
             Linux)
               sudo apt-get update -qq
               sudo apt-get install -y -qq \
-                libdeflate-dev libpng-dev libjpeg-dev libwebp-dev \
+                libdeflate-dev libpng-dev libjpeg-dev libwebp-dev libtiff-dev \
                 libcurl4-openssl-dev libzip-dev libomp-dev
               ;;
             macOS)
               HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
-                brew install libpng jpeg webp libzip libomp
+                brew install libpng jpeg webp libtiff libzip libomp
               ;;
           esac
           ./upix-cli --version

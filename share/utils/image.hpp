@@ -43,6 +43,23 @@ struct ImageMetadata {
     }
 };
 
+// Lightweight container metadata extraction from encoded PNG, JPEG, or WebP
+// bytes (no pixel decode). Enforces strict size caps and degrades gracefully
+// to an empty ImageMetadata on unsupported or corrupt containers. When
+// `normalize_orientation` is true, resets IFD0 Orientation to 1 in place.
+auto extract_image_metadata(std::span<const uint8_t> data,
+                            bool normalize_orientation = true) -> ImageMetadata;
+
+// Compact versioned binary serialization for carrying ImageMetadata across
+// FFI/JNI boundaries. Returns an empty vector when `metadata.empty()`.
+auto serialize_image_metadata(const ImageMetadata& metadata)
+    -> std::vector<uint8_t>;
+
+// Bounds-checked decoder for `serialize_image_metadata`. Returns nullopt on
+// malformed, truncated, or over-cap input.
+auto deserialize_image_metadata(std::span<const uint8_t> data)
+    -> std::optional<ImageMetadata>;
+
 class Image {
 public:
     Image() = default;
@@ -202,8 +219,11 @@ auto parse_resize_filter(std::string_view name) -> ResizeFilter;
 // supporting 1 to 4 channels and arbitrary target dimensions. Uses anti-aliased
 // kernel support scaling when downscaling and premultiplied alpha for 2- and
 // 4-channel images to prevent fringe halos along transparent edges.
+// `max_threads == 0` auto-selects up to min(hardware_concurrency, 8) workers
+// when the destination exceeds 256K pixels and 16 rows.
 auto resize_image(const Image& source, int dst_width, int dst_height,
-                  ResizeFilter filter = ResizeFilter::Lanczos3)
+                  ResizeFilter filter = ResizeFilter::Lanczos3,
+                  size_t max_threads = 0)
     -> expected<Image, ImageError>;
 
 // Channel-planar conversion: gray(±alpha) ↔ RGB(±alpha), alpha composited

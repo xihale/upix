@@ -398,15 +398,22 @@ auto BatchRunner::infer_prepared_task(
             use_u16_pipeline ? 16 : 8);
     }
 
+    const auto image_start_time = std::chrono::steady_clock::now();
     auto progress_cb = [&](const ProcessingProgress& prog) {
         if (!callbacks.on_progress) return;
         long long eta = 0;
         if (prog.completed_tiles > 0 && prog.total_tiles > prog.completed_tiles) {
-            const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
-                std::chrono::steady_clock::now() - batch_start_time).count();
-            eta = secs * (static_cast<long long>(prog.total_tiles) -
-                          static_cast<long long>(prog.completed_tiles)) /
-                  static_cast<long long>(prog.completed_tiles);
+            const double elapsed = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - image_start_time).count();
+            if (elapsed > 0.1) {
+                const double tiles_per_sec =
+                    static_cast<double>(prog.completed_tiles) / elapsed;
+                eta = std::llround(
+                    static_cast<double>(prog.total_tiles - prog.completed_tiles) /
+                    tiles_per_sec);
+                eta = std::clamp<long long>(
+                    eta, 0, std::numeric_limits<int>::max());
+            }
         }
         callbacks.on_progress(prog, static_cast<int>(eta));
     };
@@ -462,22 +469,6 @@ auto BatchRunner::infer_prepared_task(
         return std::nullopt;
     }
 
-    if (resolved_size.needs_resize) {
-        LOG_INFO("Task", "Resizing output from {}x{} to {}x{} ({})",
-                 native_width, native_height,
-                 resolved_size.width, resolved_size.height,
-                 config.resize_filter.empty() ? "lanczos" : config.resize_filter);
-        auto resized = resize_image(
-            output_image, resolved_size.width, resolved_size.height,
-            parse_resize_filter(config.resize_filter));
-        if (!resized.has_value()) {
-            LOG_ERROR("Task", "Post-upscale resize failed: {}", resized.error().message);
-            if (callbacks.on_error) callbacks.on_error(prepared.in_path, resized.error().message);
-            return std::nullopt;
-        }
-        output_image = std::move(resized.value());
-    }
-
     ProcessedTask processed;
     processed.in_path = prepared.in_path;
     processed.out_path = prepared.out_path;
@@ -486,6 +477,7 @@ auto BatchRunner::infer_prepared_task(
     processed.out_height = resolved_size.height;
     processed.channels = prepared.channels;
     processed.scale = effective_marker_scale;
+    processed.needs_resize = resolved_size.needs_resize;
     if (stream_encoder) {
         processed.pixel_bytes = 0;  // no whole-frame buffer held (queue byte caps)
         processed.final_out_path = stream_final_path.string();
@@ -498,7 +490,8 @@ auto BatchRunner::infer_prepared_task(
     return processed;
 }
 
-auto BatchRunner::save_processed_task(ProcessedTask&& processed) const -> bool {
+auto BatchRunner::save_processed_task(ProcessedTask&& processed,
+                                      size_t resize_max_threads) const -> bool {
     // Streaming path: the bands were encoded into a staged file during
     // inference (backup + directory creation already happened before the
     // encoder opened), so saving is just publish — or report and leave the
@@ -516,6 +509,23 @@ auto BatchRunner::save_processed_task(ProcessedTask&& processed) const -> bool {
         }
         if (callbacks.on_saved) callbacks.on_saved(final_out_path.string());
         return true;
+    }
+
+    if (processed.needs_resize) {
+        LOG_INFO("Task", "Resizing output from {}x{} to {}x{} ({})",
+                 processed.output_image.width(), processed.output_image.height(),
+                 processed.out_width, processed.out_height,
+                 config.resize_filter.empty() ? "lanczos" : config.resize_filter);
+        auto resized = resize_image(
+            processed.output_image, processed.out_width, processed.out_height,
+            parse_resize_filter(config.resize_filter), resize_max_threads);
+        if (!resized.has_value()) {
+            LOG_ERROR("Task", "Post-upscale resize failed: {}", resized.error().message);
+            if (callbacks.on_error) callbacks.on_error(processed.in_path, resized.error().message);
+            return false;
+        }
+        processed.output_image = std::move(resized.value());
+        processed.needs_resize = false;
     }
 
     const std::filesystem::path out_path_obj(processed.out_path);
@@ -561,7 +571,8 @@ auto BatchRunner::save_processed_task(ProcessedTask&& processed) const -> bool {
 
 auto BatchRunner::process_one(const std::string& in_path,
                               const std::string& out_path,
-                              Engine& eng) -> TaskResult {
+                              Engine& eng,
+                              size_t resize_max_threads) -> TaskResult {
     auto prepared = prepare_task(in_path, out_path);
     if (prepared.status != PrepareStatus::Ok) {
         return prepared.status == PrepareStatus::Skipped
@@ -572,7 +583,7 @@ auto BatchRunner::process_one(const std::string& in_path,
     if (!processed.has_value()) {
         return TaskResult::Failure;
     }
-    return save_processed_task(std::move(processed.value()))
+    return save_processed_task(std::move(processed.value()), resize_max_threads)
                ? TaskResult::Success
                : TaskResult::Failure;
 }
@@ -721,10 +732,6 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         return std::nullopt;
     }
 
-    // Batch-level clock: every producer (CLI stderr line, desktop card) gets
-    // the same ETA basis it had before the seam.
-    const auto batch_start_time = std::chrono::steady_clock::now();
-
     detail::BatchRunner runner{
         .config = config,
         .callbacks = callbacks,
@@ -738,7 +745,6 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         .overwrite_original = overwrite_original,
         .backup_original = backup_original,
         .overwrite_policy = effective_policy,
-        .batch_start_time = batch_start_time,
     };
 
     BatchStats stats;
@@ -851,6 +857,8 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         LOG_INFO("Engine", "Auto-selected tile size: {}", config.tile_size);
     }
 
+    const size_t resize_threads_per_worker =
+        std::max(size_t{1}, hw_threads / worker_count);
     std::atomic<size_t> success_count{0};
     std::atomic<size_t> next_task{0};
     {
@@ -867,7 +875,8 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
                     upix::Engine* eng = pool.acquire();
                     bool ok = false;
                     try {
-                        ok = runner.process_one(tasks[idx].first, tasks[idx].second, *eng) ==
+                        ok = runner.process_one(tasks[idx].first, tasks[idx].second, *eng,
+                                                resize_threads_per_worker) ==
                              detail::TaskResult::Success;
                     } catch (const std::exception& e) {
                         LOG_ERROR("Engine", "Task processing exception: {}", e.what());

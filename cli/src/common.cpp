@@ -29,6 +29,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <io.h>
 #include <windows.h>
 #include <iostream>
 #else
@@ -201,19 +202,19 @@ auto cli_cancel_stop_token() -> std::stop_token {
     return CliCancelSignalRelay::instance().stop_token();
 }
 
-auto resolve_processing_config(const args::Process& a) -> EffectiveProcessingConfig {
+auto resolve_processing_config(const args::Process& a)
+    -> upix::expected<EffectiveProcessingConfig, std::string> {
     EffectiveProcessingConfig effective;
     auto& config = effective.config;
     bool loaded = false;
     if (!a.config_file.empty()) {
         auto result = upix::ProcessingConfig::load(a.config_file);
-        if (result) {
-            config = std::move(*result);
-            loaded = true;
-            LOG_INFO("Config", "Loaded config from {}", a.config_file);
-        } else {
-            LOG_WARNING("Config", "Failed to load config: {}", result.error());
+        if (!result) {
+            return std::unexpected(result.error());
         }
+        config = std::move(*result);
+        loaded = true;
+        LOG_INFO("Config", "Loaded config from {}", a.config_file);
     }
     if (a.tile_size_explicit) {
         config.tile_size = a.tile_size;
@@ -256,6 +257,7 @@ auto resolve_processing_config(const args::Process& a) -> EffectiveProcessingCon
         if (a.output_width_explicit) config.output_width = a.output_width;
         if (a.output_height_explicit) config.output_height = a.output_height;
     }
+    if (a.resize_filter_explicit) config.resize_filter = a.resize_filter;
     if (a.png_level_explicit) config.encoder.png_level = a.png_level;
     if (a.jpeg_subsampling_explicit) config.encoder.jpeg_subsampling = a.jpeg_subsampling;
     if (a.webp_method_explicit) config.encoder.webp_method = a.webp_method;
@@ -438,38 +440,105 @@ auto progress_eta_seconds(const upix::ProcessingProgress& prog,
     return std::llround((prog.total_tiles - prog.completed_tiles) / tiles_per_sec);
 }
 
+namespace {
+
+auto stderr_is_tty() -> bool {
+#ifdef _WIN32
+    return ::_isatty(::_fileno(stderr)) == 1;
+#else
+    return ::isatty(STDERR_FILENO) == 1;
+#endif
+}
+
+struct NonTtyProgressState {
+    std::mutex mtx;
+    bool active = false;
+    int last_completed = 0;
+    int last_total = 0;
+    std::chrono::steady_clock::time_point last_emit{};
+};
+
+auto non_tty_progress_state() -> NonTtyProgressState& {
+    static NonTtyProgressState state;
+    return state;
+}
+
+}  // namespace
+
 void report_progress(const upix::ProcessingProgress& prog,
-                     std::chrono::steady_clock::time_point start_time) {
+                     long long eta_sec) {
     if (prog.total_tiles <= 0) return;
     if (machine_output_enabled()) {
         emit_json_line(std::format(
             R"({{"t":"progress","pct":{:.0f},"done":{},"total":{},"eta":{}}})",
             prog.percentage(), prog.completed_tiles, prog.total_tiles,
-            progress_eta_seconds(prog, start_time)));
+            std::max<long long>(0, eta_sec)));
         return;
     }
-    print_progress_stderr(prog, start_time);
+    print_progress_stderr(prog, eta_sec);
+}
+
+void report_progress(const upix::ProcessingProgress& prog,
+                     std::chrono::steady_clock::time_point start_time) {
+    report_progress(prog, progress_eta_seconds(prog, start_time));
 }
 
 void print_progress_stderr(const upix::ProcessingProgress& prog,
-                           std::chrono::steady_clock::time_point start_time) {
+                           long long eta_sec) {
     if (prog.total_tiles <= 0) return;
 
     std::string line = std::format("{:.0f}% ({}/{}", prog.percentage(),
                                    prog.completed_tiles, prog.total_tiles);
-
-    const long long eta_sec = progress_eta_seconds(prog, start_time);
     if (eta_sec > 0) {
         line += std::format(", ETA {}s", eta_sec);
     }
-
     line += ')';
-    std::print(stderr, "\r{}", line);
-    std::fflush(stderr);
 
-    if (prog.completed_tiles >= prog.total_tiles) {
-        std::println(stderr, "");
+    const bool done = prog.completed_tiles >= prog.total_tiles;
+    auto& state = non_tty_progress_state();
+    std::lock_guard<std::mutex> lock(state.mtx);
+
+    if (stderr_is_tty()) {
+        if (done) {
+            std::print(stderr, "\r{}\033[K\n", line);
+        } else {
+            std::print(stderr, "\r{}\033[K", line);
+        }
+        std::fflush(stderr);
+        return;
     }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (done) {
+        std::println(stderr, "{}", line);
+        std::fflush(stderr);
+        state.active = false;
+        state.last_completed = 0;
+        state.last_total = 0;
+        return;
+    }
+
+    if (!state.active || prog.completed_tiles < state.last_completed ||
+        prog.total_tiles != state.last_total) {
+        state.active = true;
+        state.last_emit = now;
+        state.last_completed = prog.completed_tiles;
+        state.last_total = prog.total_tiles;
+        return;
+    }
+
+    state.last_completed = prog.completed_tiles;
+    state.last_total = prog.total_tiles;
+    if (now - state.last_emit >= std::chrono::seconds(1)) {
+        std::println(stderr, "{}", line);
+        std::fflush(stderr);
+        state.last_emit = now;
+    }
+}
+
+void print_progress_stderr(const upix::ProcessingProgress& prog,
+                           std::chrono::steady_clock::time_point start_time) {
+    print_progress_stderr(prog, progress_eta_seconds(prog, start_time));
 }
 
 // Internal helper: convert an image's channel count (1/2/3/4) to a target count.
