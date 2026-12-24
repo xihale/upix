@@ -181,12 +181,22 @@ int main() {
     CHECK(current_locale() == Locale::En);
     CHECK(std::string_view(tr(Key::TabSettings)) == "Settings");
     CHECK(std::string_view(tr(Key::WbErrDismiss)) == "Dismiss");
+    CHECK(std::string_view(tr(Key::WbSkippedOutputExistsNotice)) == "Skipped · output file already exists");
+    CHECK(std::string_view(tr(Key::InspectorCtaOverwriteRerun)) == "Overwrite & Re-upscale");
+    CHECK(std::string_view(tr(Key::SettingsComputeDeviceSub)) == "Select GPU acceleration or CPU fallback");
+    CHECK(std::string_view(tr(Key::SettingsDefaultQualityPngSub)) == "PNG output is lossless and ignores quality settings");
+    CHECK(std::string_view(tr(Key::SettingsIdleTimeDisabledSub)) == "Enable Resident Engine to configure idle timeout");
 
     set_preference("zh-CN");
     CHECK(preference() == LangPref::ZhCn);
     CHECK(current_locale() == Locale::ZhCn);
     CHECK(std::string_view(tr(Key::TabSettings)) == "设置");
     CHECK(std::string_view(tr(Key::WbErrDismiss)) == "忽略");
+    CHECK(std::string_view(tr(Key::WbSkippedOutputExistsNotice)) == "已跳过 · 输出文件已存在");
+    CHECK(std::string_view(tr(Key::InspectorCtaOverwriteRerun)) == "覆盖并重新超分");
+    CHECK(std::string_view(tr(Key::SettingsComputeDeviceSub)) == "选择 GPU 加速或 CPU 回退模式");
+    CHECK(std::string_view(tr(Key::SettingsDefaultQualityPngSub)) == "PNG 为无损格式，不应用质量设置");
+    CHECK(std::string_view(tr(Key::SettingsIdleTimeDisabledSub)) == "需先启用常驻热引擎才能设置空闲超时");
 
     set_preference("auto");
     CHECK(preference() == LangPref::Auto);

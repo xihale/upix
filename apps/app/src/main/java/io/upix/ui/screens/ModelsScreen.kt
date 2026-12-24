@@ -38,6 +38,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -45,6 +46,7 @@ import io.upix.R
 import io.upix.data.model.ModelInfo
 import io.upix.data.model.ModelLibraryEntry
 import io.upix.data.model.RemoteModel
+import io.upix.data.repository.ModelSource
 import io.upix.ui.components.ModelCard
 import io.upix.ui.components.RemoteModelsSheet
 import io.upix.ui.theme.LocalScreenMargin
@@ -83,11 +85,17 @@ fun ModelsScreen(
     onRefreshRemoteModels: () -> Unit,
     onDownloadRemoteModel: (RemoteModel) -> Unit,
     onDismissDownloadError: (String) -> Unit,
-    onCancelDownload: (String) -> Unit
+    onCancelDownload: (String) -> Unit,
+    onSelectModelSource: (ModelSource) -> Unit = {}
 ) {
     var showRemoteDialog by rememberSaveable { mutableStateOf(false) }
-    // 删除为不可恢复操作：卡片只登记目标，实际删除前统一弹确认框。
-    var deleteTarget by remember { mutableStateOf<ModelLibraryEntry?>(null) }
+    // 删除为不可恢复操作：仅持久化模型名（String），避免直接存数据类导致 Parcelable 崩溃。
+    var deleteTargetName by rememberSaveable { mutableStateOf<String?>(null) }
+    val deleteTarget = remember(deleteTargetName, library) {
+        deleteTargetName?.let { name ->
+            library.firstOrNull { it.name == name && it.localModel != null }
+        }
+    }
 
     // 仅在远程列表为空时自动拉取一次；已有列表时不主动联网，靠手动刷新。
     LaunchedEffect(showRemoteDialog) {
@@ -138,7 +146,7 @@ fun ModelsScreen(
                         onUploadToPc = { onUploadToPc(entry) },
                         onDownloadFromPc = { onDownloadFromPc(entry) },
                         onDelete = if (entry.localModel != null) {
-                            { deleteTarget = entry }
+                            { deleteTargetName = entry.name }
                         } else {
                             null
                         },
@@ -160,6 +168,8 @@ fun ModelsScreen(
             onRefresh = onRefreshRemoteModels,
             onDownload = onDownloadRemoteModel,
             onDismiss = { showRemoteDialog = false },
+            selectedSource = remoteUiState.selectedSource,
+            onSelectSource = onSelectModelSource,
             onDismissError = onDismissDownloadError,
             onCancelDownload = onCancelDownload
         )
@@ -167,21 +177,21 @@ fun ModelsScreen(
 
     deleteTarget?.let { target ->
         AlertDialog(
-            onDismissRequest = { deleteTarget = null },
+            onDismissRequest = { deleteTargetName = null },
             title = { Text(stringResource(R.string.models_delete_confirm_title)) },
             text = { Text(stringResource(R.string.models_delete_confirm_body, target.name)) },
             confirmButton = {
                 TextButton(
                     onClick = {
                         target.localModel?.let(onDeleteModel)
-                        deleteTarget = null
+                        deleteTargetName = null
                     }
                 ) {
                     Text(stringResource(R.string.common_confirm))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) {
+                TextButton(onClick = { deleteTargetName = null }) {
                     Text(stringResource(R.string.common_cancel))
                 }
             }
@@ -199,7 +209,11 @@ private fun ModelsHeader(
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
         if (showSummary) {
             Text(
-                text = stringResource(R.string.models_discovered_summary, libraryCount),
+                text = pluralStringResource(
+                    R.plurals.models_discovered_summary,
+                    libraryCount,
+                    libraryCount
+                ),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
+import io.upix.data.model.LocalItemPhase
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +40,18 @@ class ProcessingForegroundCoordinator(
     )
     val completions: SharedFlow<ForegroundCompletionSnapshot> = _completions.asSharedFlow()
 
+    // 通知栏“取消”动作发回 ViewModel 的取消信号。
+    private val _cancelRequests = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 4,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val cancelRequests: SharedFlow<Unit> = _cancelRequests.asSharedFlow()
+
+    // App 是否处于前台（由 UpixApplication 活动生命周期回调维护）：
+    // 在前台时抑制冗余的完成通知，避免用户已在看结果卡片时再次弹出提醒。
+    private val _isAppInForeground = MutableStateFlow(false)
+    val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
+
     // 已向系统请求启动服务（服务自停后由 onServiceDestroyed 复位）。
     private var serviceStartRequested = false
 
@@ -60,6 +73,16 @@ class ProcessingForegroundCoordinator(
     /** 批次到达终态（COMPLETED/FAILED/CANCELED）时由 ViewModel 侧调用一次。 */
     fun emitCompletion(completion: ForegroundCompletionSnapshot) {
         _completions.tryEmit(completion)
+    }
+
+    /** 由前台进度通知的取消按钮触发，通知 ViewModel 取消当前批处理。 */
+    fun requestCancel() {
+        _cancelRequests.tryEmit(Unit)
+    }
+
+    /** 更新 App 前台可见状态（由 UpixApplication 生命周期回调驱动）。 */
+    fun setAppInForeground(inForeground: Boolean) {
+        _isAppInForeground.value = inForeground
     }
 
     /** 服务自行销毁后复位启动标记，下一轮 active 能重新拉起服务。 */
@@ -106,7 +129,14 @@ data class ForegroundProgressSnapshot(
     val remoteMode: Boolean = false,
     /** PC 推理百分比 0..100；仅 INFERENCE 阶段非 null。 */
     val remoteInferencePercent: Int? = null,
-    val remoteEtaSeconds: Int? = null
+    val remoteEtaSeconds: Int? = null,
+    /** 本地当前阶段（手机端原生引擎流式进度）。 */
+    val localPhase: LocalItemPhase? = null,
+    /** 本地推理百分比 0..100；仅 INFERENCE 阶段非 null。 */
+    val localInferencePercent: Int? = null,
+    val localEtaSeconds: Int? = null,
+    /** 整批进度 0..100；null 表示不确定阶段（如准备/加载模型）。 */
+    val overallProgressPercent: Int? = null
 )
 
 /** 批次终态快照（完成/失败/取消），驱动一条完成通知。 */
@@ -120,5 +150,7 @@ data class ForegroundCompletionSnapshot(
     val totalItems: Int,
     val failedItems: Int,
     val outputDirectory: String?,
-    val errorMessage: String?
+    val errorMessage: String?,
+    val outputUri: String? = null,
+    val outputUris: List<String> = emptyList()
 )

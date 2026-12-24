@@ -54,18 +54,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.upix.R
 import io.upix.data.repository.InputSourceSpec
 import io.upix.data.repository.PersistedQueueItemStatus
+import io.upix.ui.components.runningPhaseLabel
 import io.upix.ui.theme.EnterMotionSpec
 import io.upix.ui.theme.EnterSizeSpec
 import io.upix.ui.theme.LogMonoStyle
@@ -110,7 +113,7 @@ internal fun QueueBottomSheetContent(
     val pendingQueueCount = remember(queueItems) { countPendingQueueItems(queueItems) }
     val failedQueueCount = remember(queueItems) { countFailedQueueItems(queueItems) }
     // 清空为批量破坏性操作：先弹确认框再执行。
-    var showClearConfirm by remember { mutableStateOf(false) }
+    var showClearConfirm by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -212,19 +215,21 @@ internal fun QueueBottomSheetContent(
                 verticalArrangement = Arrangement.spacedBy(Spacing.sm)
             ) {
                 itemsIndexed(items = queueItems, key = { _, item -> item.id }) { index, queueItem ->
-                    // 运行中条目接上当前任务的实时进度（远程含 PC 百分比透传）；
-                    // 非运行/无进度（如本地推理尚未回报）回退不确定样式。
-                    val runningFraction = processingUiState.task
+                    // 运行中条目接上当前任务的实时进度（本地分块/远程 PC 百分比透传）；
+                    // 非运行/无进度（如准备/加载模型阶段）回退不确定样式。
+                    val runningTask = processingUiState.task
                         ?.takeIf {
                             processingUiState.isProcessing &&
                                 queueItem.status == PersistedQueueItemStatus.RUNNING
                         }
-                        ?.progress
+                    val runningFraction = runningTask?.progress
+                    val runningPhaseCaption = runningTask?.let { runningPhaseLabel(it) }
                     DismissibleQueueItem(
                         index = index,
                         queueItem = queueItem,
                         isProcessing = processingUiState.isProcessing,
                         runningProgress = runningFraction,
+                        runningPhaseCaption = runningPhaseCaption,
                         modifier = Modifier.animateItem(),
                         onCancelProcessing = onCancelProcessing,
                         onRetryQueuedBatch = onRetryQueuedBatch,
@@ -245,7 +250,15 @@ internal fun QueueBottomSheetContent(
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
             title = { Text(stringResource(R.string.queue_clear_confirm_title)) },
-            text = { Text(stringResource(R.string.queue_clear_confirm_body, queueItems.size)) },
+            text = {
+                Text(
+                    pluralStringResource(
+                        R.plurals.queue_clear_confirm_body,
+                        queueItems.size,
+                        queueItems.size
+                    )
+                )
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -272,6 +285,7 @@ private fun DismissibleQueueItem(
     queueItem: ProcessingQueueItemSummary,
     isProcessing: Boolean,
     runningProgress: Float?,
+    runningPhaseCaption: String?,
     modifier: Modifier = Modifier,
     onCancelProcessing: () -> Unit,
     onRetryQueuedBatch: (String) -> Unit,
@@ -318,6 +332,7 @@ private fun DismissibleQueueItem(
             queueItem = queueItem,
             isProcessing = isProcessing,
             runningProgress = runningProgress,
+            runningPhaseCaption = runningPhaseCaption,
             onCancelProcessing = onCancelProcessing,
             onRetryQueuedBatch = onRetryQueuedBatch,
             onRetryQueuedBatchFailedOnly = onRetryQueuedBatchFailedOnly,
@@ -334,6 +349,7 @@ private fun QueueItemCard(
     queueItem: ProcessingQueueItemSummary,
     isProcessing: Boolean,
     runningProgress: Float?,
+    runningPhaseCaption: String?,
     onCancelProcessing: () -> Unit,
     onRetryQueuedBatch: (String) -> Unit,
     onRetryQueuedBatchFailedOnly: (String) -> Unit,
@@ -386,6 +402,15 @@ private fun QueueItemCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (isRunning && !runningPhaseCaption.isNullOrBlank()) {
+                            Text(
+                                text = runningPhaseCaption,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         if (isFailed && !errorText.isNullOrBlank()) {
                             Text(
                                 text = errorText,
@@ -433,7 +458,11 @@ private fun QueueItemCard(
                             contentPadding = PaddingValues(horizontal = Spacing.sm)
                         ) {
                             Text(
-                                text = stringResource(R.string.queue_outputs_count_toggle, outputUris.size),
+                                text = pluralStringResource(
+                                    R.plurals.queue_outputs_count_toggle,
+                                    outputUris.size,
+                                    outputUris.size
+                                ),
                                 style = MaterialTheme.typography.labelMedium
                             )
                             Spacer(modifier = Modifier.width(Spacing.xs))
@@ -652,30 +681,26 @@ private fun QueueItemThumbnail(source: String) {
 private fun rememberAllocationSummary(item: ProcessingQueueItemSummary): String {
     val modeDistributed = stringResource(R.string.queue_mode_distributed)
     val modeStandalone = stringResource(R.string.queue_mode_standalone)
-    val expectedCountPattern = stringResource(R.string.queue_expected_count)
-    val expectedPending = stringResource(R.string.queue_expected_pending)
+    val expected = item.expectedItems?.let { count ->
+        pluralStringResource(R.plurals.queue_expected_count, count, count)
+    } ?: stringResource(R.string.queue_expected_pending)
     val overwriteOriginalLabel = stringResource(R.string.common_overwrite_original)
     val writeToOutputLabel = stringResource(R.string.queue_write_to_output)
     val backupSuffixLabel = stringResource(R.string.queue_backup_suffix)
     val summaryPattern = stringResource(R.string.queue_allocation_summary)
     return remember(
         item.distributedMode,
-        item.expectedItems,
         item.overwriteOriginal,
         item.backupOriginal,
         modeDistributed,
         modeStandalone,
-        expectedCountPattern,
-        expectedPending,
+        expected,
         overwriteOriginalLabel,
         writeToOutputLabel,
         backupSuffixLabel,
         summaryPattern
     ) {
         val mode = if (item.distributedMode) modeDistributed else modeStandalone
-        val expected = item.expectedItems
-            ?.let { count -> String.format(expectedCountPattern, count) }
-            ?: expectedPending
         val overwrite = if (item.overwriteOriginal) overwriteOriginalLabel else writeToOutputLabel
         val backup = if (item.overwriteOriginal && item.backupOriginal) backupSuffixLabel else ""
         String.format(summaryPattern, mode, expected, overwrite, backup)

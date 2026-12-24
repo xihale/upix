@@ -97,14 +97,23 @@ inline const char* modelHint(std::string_view name) {
 inline bool filterMatches(const std::string& filter, const upix::gui::ModelItem& m) {
     if (filter == "all" || filter.empty()) return true;
     if (filter == "rec") return isCuratedPick(m.name);
-    const std::string& scene = m.scene;
-    if (filter == "动漫") return scene.find("动漫") != std::string::npos;
-    if (filter == "照片") return scene.find("照片") != std::string::npos;
-    if (filter == "综合") {
-        return scene.find("综合") != std::string::npos || scene.find("通用") != std::string::npos || scene.empty();
+    const std::string scene = toLowerAscii(m.scene);
+    if (filter == "anime" || filter == "动漫") {
+        return scene.find("anime") != std::string::npos || scene.find("动漫") != std::string::npos;
     }
-    if (filter == "修复") return scene.find("修复") != std::string::npos;
-    return scene.find(filter) != std::string::npos;
+    if (filter == "photo" || filter == "照片") {
+        return scene.find("photo") != std::string::npos || scene.find("照片") != std::string::npos;
+    }
+    if (filter == "general" || filter == "综合") {
+        return scene.find("general") != std::string::npos ||
+               scene.find("综合") != std::string::npos ||
+               scene.find("通用") != std::string::npos ||
+               scene.empty();
+    }
+    if (filter == "restore" || filter == "修复") {
+        return scene.find("restore") != std::string::npos || scene.find("修复") != std::string::npos;
+    }
+    return scene.find(toLowerAscii(filter)) != std::string::npos;
 }
 
 inline bool queryMatches(const std::string& qLower, const upix::gui::ModelItem& m, const std::string& family) {

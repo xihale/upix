@@ -4,6 +4,7 @@
 // ZIP archives for instant zero-recompression batch image export.
 
 import { t } from '../i18n/index.js';
+import { dedupeArchivePath } from '../ui/folder-import.js';
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -35,7 +36,7 @@ function crc32Done(crc) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-export function crc32(bytes) {
+function crc32(bytes) {
   return crc32Done(crc32Feed(crc32Init(), bytes));
 }
 
@@ -193,17 +194,9 @@ export async function createZipBlob(entries) {
     const size = blobPart ? blobPart.size : rawBytes.byteLength;
     const checksum = blobPart ? await crc32OfBlob(blobPart) : crc32(rawBytes);
 
-    // Deduplicate colliding archive filenames gracefully.
-    let safeName = (item.name || 'image.png').replace(/^[/\\]+/, '');
-    if (usedNames.has(safeName)) {
-      const dot = safeName.lastIndexOf('.');
-      const stem = dot > 0 ? safeName.slice(0, dot) : safeName;
-      const ext = dot > 0 ? safeName.slice(dot) : '';
-      let n = 2;
-      while (usedNames.has(`${stem}_${n}${ext}`)) n += 1;
-      safeName = `${stem}_${n}${ext}`;
-    }
-    usedNames.add(safeName);
+    // Sanitize relative paths (strip leading slashes, normalize backslashes,
+    // reject `..` traversal) and deduplicate colliding archive paths gracefully.
+    const safeName = dedupeArchivePath(item.name || 'image.png', usedNames, '_');
 
     const nameBytes = encoder.encode(safeName);
 

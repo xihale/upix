@@ -161,13 +161,23 @@ struct FileCtx {
     std::ofstream* out;
     DownloadProgress progress;
     const std::function<void(const DownloadProgress&)>* on_progress;
+    const std::function<bool()>* is_cancelled = nullptr;
     bool size_exceeded = false;  // set by the write callback to explain the abort
+    bool cancelled = false;      // set by write or xferinfo callback on cancel
 };
 
 auto http_download_to_file(const std::string& url, const fs::path& dest,
                            std::uint64_t expected_size,
                            const std::function<void(const DownloadProgress&)>& on_progress,
-                           std::string& error, UrlPolicy policy) -> bool {
+                           std::string& error, UrlPolicy policy,
+                           const std::function<bool()>& is_cancelled,
+                           bool& cancelled) -> bool {
+    cancelled = false;
+    if (is_cancelled && is_cancelled()) {
+        cancelled = true;
+        error = "download cancelled";
+        return false;
+    }
     ensure_curl();
     if (!url_is_allowed(url, policy)) {
         error = std::format("refusing non-https URL: {}", url);
@@ -185,16 +195,31 @@ auto http_download_to_file(const std::string& url, const fs::path& dest,
         return false;
     }
 
-    FileCtx ctx{&out, DownloadProgress{0, expected_size}, &on_progress};
+    FileCtx ctx{&out, DownloadProgress{0, expected_size}, &on_progress, &is_cancelled};
     curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl.get(), CURLOPT_MAXREDIRS, 5L);
     restrict_redirect_protocols(curl.get(), policy);
     // A 404/5xx body must not be streamed into the staging file at all.
     curl_easy_setopt(curl.get(), CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION,
+                     +[](void* ud, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+                         auto* c = static_cast<FileCtx*>(ud);
+                         if (c->is_cancelled && *c->is_cancelled && (*c->is_cancelled)()) {
+                             c->cancelled = true;
+                             return 1;  // abort transfer with CURLE_ABORTED_BY_CALLBACK
+                         }
+                         return 0;
+                     });
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &ctx);
     curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION,
                      +[](char* ptr, size_t size, size_t nmemb, void* ud) -> size_t {
                          auto* c = static_cast<FileCtx*>(ud);
+                         if (c->is_cancelled && *c->is_cancelled && (*c->is_cancelled)()) {
+                             c->cancelled = true;
+                             return 0;  // abort transfer immediately
+                         }
                          const size_t chunk = size * nmemb;
                          // The manifest declares the artifact size: never write
                          // past it, so a broken or hostile server cannot fill
@@ -210,6 +235,10 @@ auto http_download_to_file(const std::string& url, const fs::path& dest,
                          if (c->on_progress && *c->on_progress) {
                              (*c->on_progress)(c->progress);
                          }
+                         if (c->is_cancelled && *c->is_cancelled && (*c->is_cancelled)()) {
+                             c->cancelled = true;
+                             return 0;
+                         }
                          return chunk;
                      });
     curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &ctx);
@@ -221,6 +250,11 @@ auto http_download_to_file(const std::string& url, const fs::path& dest,
 
     CURLcode rc = curl_easy_perform(curl.get());
     out.close();
+    if (ctx.cancelled || rc == CURLE_ABORTED_BY_CALLBACK) {
+        cancelled = true;
+        error = "download cancelled";
+        return false;
+    }
     if (rc != CURLE_OK) {
         error = ctx.size_exceeded
             ? std::format("download exceeded the declared size ({})",
@@ -579,10 +613,14 @@ auto fetch_remote_models_or_catalog(const std::string& repo,
 }
 
 auto manifest_url(const std::string& repo) -> std::string {
+    return manifest_url(repo, default_model_source());
+}
+
+auto manifest_url(const std::string& repo, ModelSource source) -> std::string {
     if (!repo.empty()) {
         return "https://github.com/" + repo + "/releases/download/models/manifest.json";
     }
-    return std::string(model_source_base_url(default_model_source())) + "/manifest.json";
+    return std::string(model_source_base_url(source)) + "/manifest.json";
 }
 
 auto fetch_remote_models(const std::string& repo, std::string& error)
@@ -626,16 +664,27 @@ auto fetch_remote_models(const std::string& repo, ModelSource source, std::strin
 auto download_model(const RemoteModel& model,
                     const std::string& models_dir,
                     const std::function<void(const DownloadProgress&)>& on_progress,
-                    UrlPolicy policy) -> ModelDownloadResult {
-    return download_model(model, models_dir, on_progress, default_model_source(), policy);
+                    UrlPolicy policy,
+                    const std::function<bool()>& is_cancelled) -> ModelDownloadResult {
+    return download_model(model, models_dir, on_progress, default_model_source(), policy,
+                          is_cancelled);
 }
 
 auto download_model(const RemoteModel& model,
                     const std::string& models_dir,
                     const std::function<void(const DownloadProgress&)>& on_progress,
                     ModelSource source,
-                    UrlPolicy policy) -> ModelDownloadResult {
+                    UrlPolicy policy,
+                    const std::function<bool()>& is_cancelled) -> ModelDownloadResult {
     ModelDownloadResult res;
+    auto check_cancelled = [&]() -> bool {
+        return is_cancelled && is_cancelled();
+    };
+    if (check_cancelled()) {
+        res.cancelled = true;
+        res.message = "download cancelled";
+        return res;
+    }
     if (model.name.empty() || model.name.find_first_of("/\\") != std::string::npos) {
         res.message = "model name must be a nonempty filename without path separators";
         return res;
@@ -680,14 +729,33 @@ auto download_model(const RemoteModel& model,
 
     fs::path zip_path = stage / "download.zip";
     bool downloaded_ok = false;
+    bool was_cancelled = false;
     std::string last_err;
     for (const auto& url : urls) {
+        if (check_cancelled()) {
+            was_cancelled = true;
+            last_err = "download cancelled";
+            break;
+        }
         std::string dl_err;
-        if (!http_download_to_file(url, zip_path, model.size_bytes, on_progress, dl_err, policy)) {
+        bool url_cancelled = false;
+        if (!http_download_to_file(url, zip_path, model.size_bytes, on_progress, dl_err,
+                                   policy, is_cancelled, url_cancelled)) {
             std::error_code rm_ec;
             fs::remove(zip_path, rm_ec);
             last_err = std::move(dl_err);
+            if (url_cancelled || check_cancelled()) {
+                was_cancelled = true;
+                break;
+            }
             continue;
+        }
+        if (check_cancelled()) {
+            std::error_code rm_ec;
+            fs::remove(zip_path, rm_ec);
+            was_cancelled = true;
+            last_err = "download cancelled";
+            break;
         }
         std::string hash_err;
         std::string hash = sha256_file(zip_path, hash_err);
@@ -704,7 +772,17 @@ auto download_model(const RemoteModel& model,
     }
     if (!downloaded_ok) {
         discard_stage();
-        res.message = last_err.empty() ? "download failed" : std::move(last_err);
+        res.cancelled = was_cancelled;
+        res.message = last_err.empty()
+            ? (was_cancelled ? "download cancelled" : "download failed")
+            : std::move(last_err);
+        return res;
+    }
+
+    if (check_cancelled()) {
+        discard_stage();
+        res.cancelled = true;
+        res.message = "download cancelled";
         return res;
     }
 
@@ -714,6 +792,13 @@ auto download_model(const RemoteModel& model,
         discard_stage();
         res.message = ec ? std::format("cannot create extraction directory: {}", ec.message())
                          : error;
+        return res;
+    }
+
+    if (check_cancelled()) {
+        discard_stage();
+        res.cancelled = true;
+        res.message = "download cancelled";
         return res;
     }
 

@@ -1,9 +1,12 @@
 package io.upix.viewmodel
 
 import android.net.Uri
+import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ModelImportResult
 import io.upix.data.model.ModelInfo
 import io.upix.data.model.ProcessingStatus
+import io.upix.service.ForegroundProgressSnapshot
+import io.upix.service.ProcessingForegroundCoordinator
 import io.upix.data.repository.BatchOutputDirectory
 import io.upix.data.repository.BatchOutputStore
 import io.upix.data.repository.ImageProcessingSession
@@ -15,12 +18,15 @@ import io.upix.data.repository.NativeProcessResult
 import io.upix.data.repository.PersistedQueueItem
 import io.upix.data.repository.PersistedQueueItemStatus
 import io.upix.data.repository.ProcessingCheckpoint
+import io.upix.data.repository.ProcessingCheckpointDelta
+import io.upix.data.repository.ProcessingCheckpointRepository
 import io.upix.data.repository.ProcessingCheckpointStore
 import io.upix.data.repository.ProcessingFailureDetail
 import io.upix.data.repository.ProcessingPendingItem
 import io.upix.data.repository.ProcessingQueueRepository
 import io.upix.data.repository.ProcessingQueueSnapshot
 import io.upix.data.repository.ProcessingQueueStore
+import io.upix.data.repository.QualityEnhancementSettings
 import io.upix.data.repository.ResolvedImageInput
 import io.upix.util.StringProvider
 import java.io.File
@@ -30,6 +36,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -351,6 +358,72 @@ class ProcessingViewModelTest {
         assertFalse(finalState.isQueueRunning)
         assertEquals(ProcessingStatus.COMPLETED, finalState.task?.status)
     }
+
+    @Test
+    fun singleAndQueuedLocalRunsPropagateTtaAndDoubleUpscaleFlagsToSession() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val singleSource = "content://source/single-quality"
+            val singleUri = "content://images/single-quality.jpg"
+            val batchSource = "content://source/batch-quality"
+            val batchUri = "content://images/batch-quality.jpg"
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(singleSource, listOf(singleUri))
+                register(batchSource, listOf(batchUri))
+            }
+            val imageProcessingStore = FakeImageProcessingStore()
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                nativeImageProcessingRepository = imageProcessingStore
+            )
+
+            advanceUntilIdle()
+
+            // Default single run: both flags off
+            viewModel.startProcessing(
+                imagePath = singleSource,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false
+            )
+            advanceUntilIdle()
+            assertEquals(
+                listOf(Pair(false, false)),
+                imageProcessingStore.openedQualityFlags
+            )
+
+            // Explicit single run flags override store settings
+            viewModel.startProcessing(
+                imagePath = singleSource,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false,
+                ttaMode = true,
+                doubleUpscale = true
+            )
+            advanceUntilIdle()
+            assertEquals(
+                listOf(Pair(false, false), Pair(true, true)),
+                imageProcessingStore.openedQualityFlags
+            )
+
+            // Queued batch local run reads current QualityEnhancementSettings from store
+            imageProcessingStore.updateQualityEnhancementSettings(
+                QualityEnhancementSettings(ttaMode = true, doubleUpscale = false)
+            )
+            viewModel.enqueueBatch(
+                imagePath = batchSource,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            advanceUntilIdle()
+            viewModel.startBatchQueue()
+            advanceUntilIdle()
+
+            assertEquals(
+                listOf(Pair(false, false), Pair(true, true), Pair(true, false)),
+                imageProcessingStore.openedQualityFlags
+            )
+            assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+        }
 
     @Test
     fun multiSourceBatchRunsAsSingleQueueRowAndProcessesAllImages() = runTest(mainDispatcherRule.testDispatcher) {
@@ -1461,6 +1534,94 @@ class ProcessingViewModelTest {
         )
     }
 
+    @Test
+    fun largeBatchWritesSingleBaseSnapshotAndLinearJournalBytes() = runTest(mainDispatcherRule.testDispatcher) {
+        val itemCount = 500
+        val source = "content://source/large-batch-500"
+        val uris = (1..itemCount).map { index ->
+            "content://images/batch_item_%04d.png".format(index)
+        }
+        val context = RuntimeEnvironment.getApplication()
+        val checkpointFile = File(context.filesDir, "processing_checkpoint.json")
+        val journalFile = File(context.filesDir, "processing_checkpoint.journal")
+        val realRepo = ProcessingCheckpointRepository(
+            context = context,
+            logRepository = LogRepository(),
+            ioDispatcher = mainDispatcherRule.testDispatcher
+        )
+        var persistCallCount = 0
+        var deltaCallCount = 0
+        var clearCallCount = 0
+        var baseSnapshotBytes = 0L
+        var peakJournalBytes = 0L
+
+        val measuringStore = object : ProcessingCheckpointStore {
+            override val checkpoint: StateFlow<ProcessingCheckpoint?>
+                get() = realRepo.checkpoint
+
+            override suspend fun persistCheckpoint(checkpoint: ProcessingCheckpoint) {
+                persistCallCount += 1
+                realRepo.persistCheckpoint(checkpoint)
+                if (baseSnapshotBytes == 0L && checkpointFile.exists()) {
+                    baseSnapshotBytes = checkpointFile.length()
+                }
+            }
+
+            override suspend fun appendCheckpointDelta(delta: ProcessingCheckpointDelta) {
+                deltaCallCount += 1
+                realRepo.appendCheckpointDelta(delta)
+                if (journalFile.exists()) {
+                    peakJournalBytes = maxOf(peakJournalBytes, journalFile.length())
+                }
+            }
+
+            override suspend fun loadCheckpoint(): ProcessingCheckpoint? = realRepo.loadCheckpoint()
+
+            override suspend fun clearCheckpoint() {
+                clearCallCount += 1
+                realRepo.clearCheckpoint()
+            }
+        }
+
+        val inputSourceResolver = FakeInputSourceResolver().apply {
+            register(source, uris)
+        }
+        val imageProcessingStore = FakeImageProcessingStore()
+        val viewModel = makeViewModel(
+            inputSourceRepository = inputSourceResolver,
+            checkpointRepository = measuringStore,
+            nativeImageProcessingRepository = imageProcessingStore
+        )
+
+        try {
+            viewModel.startProcessing(
+                imagePath = source,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            advanceUntilIdle()
+
+            assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+            assertEquals(itemCount, viewModel.uiState.value.task?.completedItems)
+            assertEquals(1, persistCallCount)
+            assertEquals(itemCount, deltaCallCount)
+            assertEquals(1, clearCallCount)
+            assertTrue("Expected non-empty base snapshot", baseSnapshotBytes > 0L)
+            assertTrue("Expected non-empty delta journal", peakJournalBytes > 0L)
+            // O(N^2) per-image full rewrites would write ~N/2 * baseSnapshotBytes (~250x).
+            // Append-only deltas stay strictly linear (~1-2x baseSnapshotBytes for 500 items).
+            assertTrue(
+                "Expected O(N) journal bytes ($peakJournalBytes) << O(N^2) rewrites (base=$baseSnapshotBytes)",
+                peakJournalBytes < baseSnapshotBytes * 4
+            )
+            assertFalse(checkpointFile.exists())
+            assertFalse(journalFile.exists())
+        } finally {
+            realRepo.clearCheckpoint()
+        }
+    }
+
     private fun dumpQueueFile(): String {
         val context = RuntimeEnvironment.getApplication()
         val queueFile = File(context.filesDir, "processing_queue.json")
@@ -1475,6 +1636,162 @@ class ProcessingViewModelTest {
         binPath = "/models/Real-ESRGANv3-anime-x2.bin"
     )
 
+    @Test
+    fun localSingleImageStreamsPhasesAndNullableProgress() = runTest(mainDispatcherRule.testDispatcher) {
+        val source = "content://images/single.jpg"
+        val inputSourceResolver = FakeInputSourceResolver().apply {
+            register(source, listOf(source))
+        }
+        val observedPhases = mutableListOf<LocalItemPhase?>()
+        val observedProgress = mutableListOf<Float?>()
+        val observedEtas = mutableListOf<Int?>()
+
+        lateinit var viewModel: ProcessingViewModel
+        val imageProcessingStore = FakeImageProcessingStore().apply {
+            onOpenSession = {
+                val task = viewModel.uiState.value.task
+                observedPhases += task?.localPhase
+                observedProgress += task?.progress
+                observedEtas += task?.localItemEtaSeconds
+            }
+            progressEventsByUri[source] = listOf(
+                Triple(0, 42, 8),
+                Triple(1, 100, 0)
+            )
+            onAfterProgressEvent = {
+                val task = viewModel.uiState.value.task
+                observedPhases += task?.localPhase
+                observedProgress += task?.progress
+                observedEtas += task?.localItemEtaSeconds
+            }
+        }
+
+        viewModel = makeViewModel(
+            inputSourceRepository = inputSourceResolver,
+            nativeImageProcessingRepository = imageProcessingStore
+        )
+
+        viewModel.startProcessing(
+            imagePath = source,
+            modelName = "Real-ESRGANv3-anime-x2",
+            distributedMode = false
+        )
+        // Initial RUNNING placeholder before IO planning runs: PREPARING with null progress.
+        assertEquals(LocalItemPhase.PREPARING, viewModel.uiState.value.task?.localPhase)
+        assertNull(viewModel.uiState.value.task?.progress)
+
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(
+                LocalItemPhase.LOADING_MODEL,
+                LocalItemPhase.INFERENCE,
+                LocalItemPhase.ENCODING
+            ),
+            observedPhases
+        )
+        assertNull(observedProgress[0])
+        assertEquals(0.42f, observedProgress[1]!!, 0.001f)
+        assertEquals(1.0f, observedProgress[2]!!, 0.001f)
+        assertEquals(listOf(null, 8, null), observedEtas)
+
+        val finalTask = viewModel.uiState.value.task
+        assertNotNull(finalTask)
+        assertEquals(ProcessingStatus.COMPLETED, finalTask?.status)
+        assertEquals(1.0f, finalTask?.progress!!, 0.001f)
+        assertNull(finalTask.localPhase)
+        assertNull(finalTask.localItemProgress)
+        assertNull(finalTask.localItemEtaSeconds)
+    }
+
+    @Test
+    fun localMultiImageBatchCombinesCompletedAndActiveItemFraction() = runTest(mainDispatcherRule.testDispatcher) {
+        val folder = "content://source/tree"
+        val firstUri = "content://images/first.jpg"
+        val secondUri = "content://images/second.jpg"
+        val inputSourceResolver = FakeInputSourceResolver().apply {
+            register(folder, listOf(firstUri, secondUri))
+        }
+        val recordedProgress = mutableListOf<Float?>()
+        lateinit var viewModel: ProcessingViewModel
+        val imageProcessingStore = FakeImageProcessingStore().apply {
+            progressEventsByUri[firstUri] = listOf(Triple(0, 50, 4))
+            progressEventsByUri[secondUri] = listOf(Triple(0, 50, 2))
+            onAfterProgressEvent = {
+                recordedProgress += viewModel.uiState.value.task?.progress
+            }
+        }
+
+        viewModel = makeViewModel(
+            inputSourceRepository = inputSourceResolver,
+            nativeImageProcessingRepository = imageProcessingStore
+        )
+
+        viewModel.startProcessing(
+            imagePath = folder,
+            modelName = "Real-ESRGANv3-anime-x2",
+            distributedMode = false
+        )
+        advanceUntilIdle()
+
+        // 2 images: 50% of image 1 = 0.25, 50% of image 2 = (1 + 0.5) / 2 = 0.75.
+        assertEquals(2, recordedProgress.size)
+        assertEquals(0.25f, recordedProgress[0]!!, 0.001f)
+        assertEquals(0.75f, recordedProgress[1]!!, 0.001f)
+        assertEquals(1.0f, viewModel.uiState.value.task?.progress!!, 0.001f)
+    }
+
+    @Test
+    fun localProgressProjectsNullableOverallPercentAndPhaseToForegroundCoordinator() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://images/projected.jpg"
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(source, listOf(source))
+            }
+            val coordinator = ProcessingForegroundCoordinator(RuntimeEnvironment.getApplication())
+            val snapshots = mutableListOf<ForegroundProgressSnapshot>()
+            val imageProcessingStore = FakeImageProcessingStore().apply {
+                progressEventsByUri[source] = listOf(
+                    Triple(0, 42, 8),
+                    Triple(1, 100, 0)
+                )
+            }
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                nativeImageProcessingRepository = imageProcessingStore,
+                foregroundCoordinator = coordinator
+            )
+
+            val collectorJob = backgroundScope.launch {
+                coordinator.state.collect { snapshot ->
+                    if (snapshot.active) {
+                        snapshots += snapshot
+                    }
+                }
+            }
+
+            viewModel.startProcessing(
+                imagePath = source,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false
+            )
+            advanceUntilIdle()
+            collectorJob.cancel()
+
+            assertTrue(
+                "Expected indeterminate snapshot with null overallProgressPercent during setup/load",
+                snapshots.any {
+                    !it.remoteMode &&
+                        (it.localPhase == LocalItemPhase.PREPARING ||
+                            it.localPhase == LocalItemPhase.LOADING_MODEL) &&
+                        it.overallProgressPercent == null
+                }
+            )
+            assertFalse(coordinator.state.value.active)
+            assertEquals(100, coordinator.state.value.overallProgressPercent)
+        }
+
     private fun makeViewModel(
         modelRepository: ModelProvider = FakeModelProvider(testModel()),
         inputSourceRepository: InputSourceResolver = FakeInputSourceResolver(),
@@ -1482,6 +1799,7 @@ class ProcessingViewModelTest {
         checkpointRepository: ProcessingCheckpointStore = FakeCheckpointStore(null),
         queueRepository: ProcessingQueueStore = FakeQueueStore(),
         nativeImageProcessingRepository: ImageProcessingStore = FakeImageProcessingStore(),
+        foregroundCoordinator: ProcessingForegroundCoordinator? = null,
         defaultDispatcher: CoroutineDispatcher = mainDispatcherRule.testDispatcher,
         stringProvider: StringProvider = StringProvider { _, _ -> "" }
     ): ProcessingViewModel = ProcessingViewModel(
@@ -1492,6 +1810,7 @@ class ProcessingViewModelTest {
         checkpointRepository = checkpointRepository,
         queueRepository = queueRepository,
         nativeImageProcessingRepository = nativeImageProcessingRepository,
+        foregroundCoordinator = foregroundCoordinator,
         ioDispatcher = mainDispatcherRule.testDispatcher,
         defaultDispatcher = defaultDispatcher,
         stringProvider = stringProvider,
@@ -1651,7 +1970,9 @@ class ProcessingViewModelTest {
         checkpoint: ProcessingCheckpoint?
     ) : ProcessingCheckpointStore {
         private val state = MutableStateFlow(checkpoint)
+        private val pendingDeltas = mutableListOf<ProcessingCheckpointDelta>()
         val persistedCheckpoints = mutableListOf<ProcessingCheckpoint>()
+        val appendedDeltas = mutableListOf<ProcessingCheckpointDelta>()
         var clearCallCount: Int = 0
             private set
 
@@ -1660,15 +1981,28 @@ class ProcessingViewModelTest {
 
         override suspend fun persistCheckpoint(checkpoint: ProcessingCheckpoint) {
             persistedCheckpoints += checkpoint
+            pendingDeltas.clear()
             state.value = checkpoint
         }
 
+        override suspend fun appendCheckpointDelta(delta: ProcessingCheckpointDelta) {
+            appendedDeltas += delta
+            pendingDeltas += delta
+        }
+
         override suspend fun loadCheckpoint(): ProcessingCheckpoint? {
-            return state.value
+            val base = state.value ?: return null
+            if (pendingDeltas.isEmpty()) {
+                return base
+            }
+            val merged = ProcessingCheckpointRepository.applyDeltas(base, pendingDeltas)
+            state.value = merged
+            return merged
         }
 
         override suspend fun clearCheckpoint() {
             clearCallCount += 1
+            pendingDeltas.clear()
             state.value = null
         }
     }
@@ -1693,29 +2027,66 @@ class ProcessingViewModelTest {
     private class FakeImageProcessingStore : ImageProcessingStore {
         val processedUris = mutableListOf<String>()
         val openedModelNames = mutableListOf<String>()
+        val openedQualityFlags = mutableListOf<Pair<Boolean, Boolean>>()
         val failingUris = mutableSetOf<String>()
+        private var qualitySettings = QualityEnhancementSettings()
 
         // 取消测试用：处理阻塞在闩上制造可取消的“运行中”窗口。
         var processBlocker: (() -> Unit)? = null
+        var onOpenSession: (() -> Unit)? = null
+        val progressEventsByUri = mutableMapOf<String, List<Triple<Int, Int, Int>>>()
+        var onAfterProgressEvent: (() -> Unit)? = null
 
         @Volatile
         var processingEntered = false
             private set
 
+        override fun updateQualityEnhancementSettings(settings: QualityEnhancementSettings) {
+            qualitySettings = settings
+        }
+
+        override fun currentQualityEnhancementSettings(): QualityEnhancementSettings = qualitySettings
+
         override fun openSession(
             modelName: String,
             modelBasePath: String,
             preferGpu: Boolean
+        ): ImageProcessingSession = openSession(
+            modelName = modelName,
+            modelBasePath = modelBasePath,
+            preferGpu = preferGpu,
+            ttaMode = false,
+            doubleUpscale = false
+        )
+
+        override fun openSession(
+            modelName: String,
+            modelBasePath: String,
+            preferGpu: Boolean,
+            ttaMode: Boolean,
+            doubleUpscale: Boolean
         ): ImageProcessingSession {
             openedModelNames += modelName
+            openedQualityFlags += Pair(ttaMode, doubleUpscale)
+            onOpenSession?.invoke()
             return object : ImageProcessingSession {
                 override fun process(
                     input: ResolvedImageInput,
                     outputFile: File
+                ): Result<NativeProcessResult> = process(input, outputFile, null)
+
+                override fun process(
+                    input: ResolvedImageInput,
+                    outputFile: File,
+                    onProgress: ((stage: Int, percent: Int, etaSeconds: Int) -> Unit)?
                 ): Result<NativeProcessResult> {
                     val uri = input.uri.toString()
                     processingEntered = true
                     processBlocker?.invoke()
+                    progressEventsByUri[uri]?.forEach { (stage, percent, eta) ->
+                        onProgress?.invoke(stage, percent, eta)
+                        onAfterProgressEvent?.invoke()
+                    }
                     processedUris += uri
                     if (uri in failingUris) {
                         return Result.failure(IllegalStateException("mock failure for $uri"))

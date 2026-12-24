@@ -1,0 +1,386 @@
+package io.upix.ui.screens.home
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.StateRestorationTester
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import io.upix.R
+import io.upix.data.model.ConnectionState
+import io.upix.data.model.LogEntry
+import io.upix.data.model.LogLevel
+import io.upix.data.model.ModelInfo
+import io.upix.data.model.ModelLibraryEntry
+import io.upix.data.model.RemoteEndpoint
+import io.upix.data.repository.PersistedQueueItemStatus
+import io.upix.ui.screens.HomeCallbacks
+import io.upix.ui.screens.HomeScreen
+import io.upix.ui.screens.LogsScreen
+import io.upix.ui.screens.ModelsScreen
+import io.upix.ui.theme.UpixTheme
+import io.upix.viewmodel.MainUiState
+import io.upix.viewmodel.ModelsUiState
+import io.upix.viewmodel.ProcessingCheckpointItemSummary
+import io.upix.viewmodel.ProcessingCheckpointSummary
+import io.upix.viewmodel.ProcessingQueueItemSummary
+import io.upix.viewmodel.ProcessingUiState
+import java.time.Instant
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(qualifiers = "w411dp-h891dp-xhdpi")
+class HomeScreenSnackbarAndStateTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private val appContext get() = RuntimeEnvironment.getApplication()
+
+    private fun noopHomeCallbacks(
+        onClearRemoteFallbackMessage: () -> Unit = {}
+    ) = HomeCallbacks(
+        onClearRemoteFallbackMessage = onClearRemoteFallbackMessage,
+        onSelectModel = {},
+        onSelectScale = {},
+        onSelectImages = {},
+        onSelectImageFolder = {},
+        onClearInputSources = {},
+        onRemoveInputSource = {},
+        onSelectOutputFolder = {},
+        onToggleOverwriteOriginal = {},
+        onToggleBackupOriginal = {},
+        onToggleProcessNestedFolders = {},
+        onSelectOutputFormat = {},
+        onRefreshRemoteModels = {},
+        onDownloadRemoteModel = {},
+        onDismissDownloadError = {},
+        onStartProcessing = {},
+        onStartBatchQueue = {},
+        onPauseBatchQueue = {},
+        onRetryQueuedBatch = {},
+        onRetryQueuedBatchFailedOnly = {},
+        onOpenQueuedBatchOutput = {},
+        onRemoveQueuedBatch = {},
+        onClearBatchQueue = {},
+        onCancelProcessing = {},
+        onResumeProcessing = {},
+        onRetryFailedItems = {},
+        onResumePendingItem = {},
+        onRetryFailedItem = {},
+        onDiscardCheckpoint = {}
+    )
+
+    @Test
+    fun offlineAutoReconnectTransitionsEmitZeroSnackbarsOnHome() {
+        var connectionState by mutableStateOf(ConnectionState.DISCONNECTED)
+
+        composeRule.setContent {
+            UpixTheme(darkTheme = true) {
+                HomeScreen(
+                    state = MainUiState(),
+                    processingUiState = ProcessingUiState(),
+                    connectionState = connectionState,
+                    connectedEndpoint = null,
+                    remoteFallbackMessage = null,
+                    remoteUiState = ModelsUiState(),
+                    callbacks = noopHomeCallbacks()
+                )
+            }
+        }
+
+        // Simulate background auto-reconnect: DISCONNECTED -> CONNECTING -> DISCONNECTED.
+        composeRule.runOnUiThread { connectionState = ConnectionState.CONNECTING }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(appContext.getString(R.string.home_snackbar_connecting))
+            .assertDoesNotExist()
+
+        composeRule.runOnUiThread { connectionState = ConnectionState.DISCONNECTED }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(appContext.getString(R.string.home_snackbar_pc_unreachable_local))
+            .assertDoesNotExist()
+        composeRule.onNodeWithText(appContext.getString(R.string.config_mode_local))
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun midRunDisconnectSuppressesConnectionSnackbarAndShowsRemoteFallbackOnce() {
+        var connectionState by mutableStateOf(ConnectionState.CONNECTED)
+        var processingUiState by mutableStateOf(ProcessingUiState(isProcessing = true))
+        var remoteFallbackMessage by mutableStateOf<String?>(null)
+        val fallbackText = "PC processing failed: connection lost"
+
+        composeRule.setContent {
+            UpixTheme(darkTheme = true) {
+                HomeScreen(
+                    state = MainUiState(),
+                    processingUiState = processingUiState,
+                    connectionState = connectionState,
+                    connectedEndpoint = RemoteEndpoint("192.168.1.42", 9527, "ABCDEF"),
+                    remoteFallbackMessage = remoteFallbackMessage,
+                    remoteUiState = ModelsUiState(),
+                    callbacks = noopHomeCallbacks(
+                        onClearRemoteFallbackMessage = { remoteFallbackMessage = null }
+                    )
+                )
+            }
+        }
+
+        // Mid-run PC disconnect flips connectionState while isProcessing = true,
+        // and ProcessingRunEngine emits remoteFallbackMessage.
+        composeRule.runOnUiThread {
+            connectionState = ConnectionState.DISCONNECTED
+            remoteFallbackMessage = fallbackText
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText(fallbackText).assertIsDisplayed()
+        composeRule.onNodeWithText(appContext.getString(R.string.processing_remote_fallback))
+            .assertDoesNotExist()
+        composeRule.onNodeWithText(appContext.getString(R.string.home_snackbar_pc_unreachable_local))
+            .assertDoesNotExist()
+        assertEquals(null, remoteFallbackMessage)
+    }
+
+    @Test
+    fun parameterCardAdvancedExpandedSurvivesStateRestoration() {
+        val restorationTester = StateRestorationTester(composeRule)
+
+        restorationTester.setContent {
+            UpixTheme(darkTheme = true) {
+                ParameterCard(
+                    selectedModel = null,
+                    selectModelLabel = "Select model",
+                    outputDirectoryLabel = "Pictures/Upix",
+                    overwriteOriginal = false,
+                    backupOriginal = true,
+                    processNestedFolders = false,
+                    onPickModel = {},
+                    onSelectOutputFolder = {},
+                    onToggleOverwriteOriginal = {},
+                    onToggleBackupOriginal = {},
+                    onToggleProcessNestedFolders = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("param_advanced_row").performClick()
+        composeRule.onNodeWithText(appContext.getString(R.string.common_overwrite_original))
+            .assertIsDisplayed()
+
+        restorationTester.emulateSavedInstanceStateRestore()
+
+        composeRule.onNodeWithText(appContext.getString(R.string.common_overwrite_original))
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun checkpointSectionExpandedDetailsAndDiscardDialogSurviveStateRestoration() {
+        val restorationTester = StateRestorationTester(composeRule)
+        val processingUiState = ProcessingUiState(
+            checkpointSummary = ProcessingCheckpointSummary(
+                taskId = "task-1",
+                source = "content://inputs/img1.png",
+                modelName = "Real-ESRGANv3-anime-x4",
+                distributedMode = false,
+                outputDirectory = "Pictures/Upix",
+                outputDirectoryUri = null,
+                updatedAtEpochMs = 1_700_000_000_000L,
+                totalItems = 2,
+                completedItems = 0,
+                pendingItems = 1,
+                failedItems = 1,
+                deferredItems = 0,
+                statusLabel = "Resumable",
+                lastErrorMessage = null,
+                pendingItemDetails = listOf(
+                    ProcessingCheckpointItemSummary(
+                        uri = "content://inputs/img1.png",
+                        displayName = "IMG_4021.png",
+                        attempts = 1,
+                        isFailed = true,
+                        lastErrorMessage = "timeout"
+                    )
+                )
+            )
+        )
+
+        restorationTester.setContent {
+            UpixTheme(darkTheme = true) {
+                CheckpointSection(
+                    processingUiState = processingUiState,
+                    onResumeProcessing = {},
+                    onRetryFailedItems = {},
+                    onResumePendingItem = {},
+                    onRetryFailedItem = {},
+                    onDiscardCheckpoint = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithContentDescription(appContext.getString(R.string.common_details))
+            .performClick()
+        composeRule.onNodeWithText("IMG_4021.png").assertIsDisplayed()
+
+        composeRule.onNodeWithContentDescription(appContext.getString(R.string.checkpoint_discard))
+            .performClick()
+        composeRule.onNodeWithText(appContext.getString(R.string.checkpoint_discard_confirm_title))
+            .assertIsDisplayed()
+
+        restorationTester.emulateSavedInstanceStateRestore()
+
+        composeRule.onNodeWithText("IMG_4021.png").assertIsDisplayed()
+        composeRule.onNodeWithText(appContext.getString(R.string.checkpoint_discard_confirm_title))
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun queueSheetClearConfirmDialogSurvivesStateRestoration() {
+        val restorationTester = StateRestorationTester(composeRule)
+        val processingUiState = ProcessingUiState(
+            queueItems = listOf(
+                ProcessingQueueItemSummary(
+                    id = "q-1",
+                    source = "content://inputs/img1.png",
+                    modelName = "Real-ESRGANv3-anime-x4",
+                    distributedMode = false,
+                    createdAtEpochMs = 1_700_000_000_000L,
+                    status = PersistedQueueItemStatus.PENDING
+                )
+            )
+        )
+
+        restorationTester.setContent {
+            UpixTheme(darkTheme = true) {
+                QueueBottomSheetContent(
+                    processingUiState = processingUiState,
+                    onStartBatchQueue = {},
+                    onPauseBatchQueue = {},
+                    onCancelProcessing = {},
+                    onRetryQueuedBatch = {},
+                    onRetryQueuedBatchFailedOnly = {},
+                    onPreviewQueuedBatchOutput = { _, _ -> },
+                    onOpenQueuedBatchOutput = {},
+                    onRemoveQueuedBatch = {},
+                    onClearBatchQueue = {},
+                    onDismiss = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithContentDescription(appContext.getString(R.string.queue_clear))
+            .performClick()
+        composeRule.onNodeWithText(appContext.getString(R.string.queue_clear_confirm_title))
+            .assertIsDisplayed()
+
+        restorationTester.emulateSavedInstanceStateRestore()
+
+        composeRule.onNodeWithText(appContext.getString(R.string.queue_clear_confirm_title))
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun modelsScreenDeleteConfirmDialogSurvivesStateRestoration() {
+        val restorationTester = StateRestorationTester(composeRule)
+        val modelInfo = ModelInfo(
+            name = "Real-ESRGANv3-anime-x4",
+            scaleFactor = 4,
+            totalSize = 1_024L,
+            paramPath = "/tmp/model.param",
+            binPath = "/tmp/model.bin"
+        )
+        val library = listOf(
+            ModelLibraryEntry(
+                name = modelInfo.name,
+                scaleFactor = 4,
+                totalSize = 1_024L,
+                onPhone = true,
+                onPc = false,
+                localModel = modelInfo
+            )
+        )
+
+        restorationTester.setContent {
+            UpixTheme(darkTheme = true) {
+                ModelsScreen(
+                    library = library,
+                    phoneModelNames = setOf(modelInfo.name),
+                    pcConnected = false,
+                    onRefreshModels = {},
+                    onImportModels = {},
+                    onDeleteModel = {},
+                    modelDirectoryPath = "/data/models",
+                    uploadingToPc = emptySet(),
+                    downloadingFromPc = emptySet(),
+                    onUploadToPc = {},
+                    onDownloadFromPc = {},
+                    remoteUiState = ModelsUiState(),
+                    onRefreshRemoteModels = {},
+                    onDownloadRemoteModel = {},
+                    onDismissDownloadError = {},
+                    onCancelDownload = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithContentDescription(appContext.getString(R.string.models_delete))
+            .performClick()
+        composeRule.onNodeWithText(appContext.getString(R.string.models_delete_confirm_title))
+            .assertIsDisplayed()
+
+        restorationTester.emulateSavedInstanceStateRestore()
+
+        composeRule.onNodeWithText(appContext.getString(R.string.models_delete_confirm_title))
+            .assertIsDisplayed()
+        assertEquals(
+            1,
+            composeRule.onAllNodesWithText(
+                appContext.getString(R.string.models_delete_confirm_body, modelInfo.name)
+            ).fetchSemanticsNodes().size
+        )
+    }
+
+    @Test
+    fun logsScreenClearConfirmDialogSurvivesStateRestoration() {
+        val restorationTester = StateRestorationTester(composeRule)
+        val logs = listOf(
+            LogEntry(
+                id = 1L,
+                timestamp = Instant.ofEpochMilli(1_700_000_000_000L),
+                level = LogLevel.INFO,
+                tag = "Upix",
+                message = "Ready"
+            )
+        )
+
+        restorationTester.setContent {
+            UpixTheme(darkTheme = true) {
+                LogsScreen(
+                    logs = logs,
+                    onClearLogs = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithContentDescription(appContext.getString(R.string.logs_clear))
+            .performClick()
+        composeRule.onNodeWithText(appContext.getString(R.string.logs_clear_confirm_title))
+            .assertIsDisplayed()
+
+        restorationTester.emulateSavedInstanceStateRestore()
+
+        composeRule.onNodeWithText(appContext.getString(R.string.logs_clear_confirm_title))
+            .assertIsDisplayed()
+    }
+}

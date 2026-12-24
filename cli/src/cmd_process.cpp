@@ -29,11 +29,14 @@
 #include "args.hpp"
 #include "cli_app.hpp"
 #include "common.hpp"
+#include "utils/animated_image.hpp"
 #include "utils/streaming_encoder.hpp"
 #include "utils/image.hpp"
+#include "utils/image_internal.hpp"
 #include "utils/exif.hpp"
 #include "utils/logger.hpp"
 #include "utils/sr_marker.hpp"
+#include "core/animated_upscale.hpp"
 #include "core/config.hpp"
 #include "core/gpu_deep_idle.hpp"
 #include "core/gpu_retry.hpp"
@@ -89,7 +92,13 @@ int cmd_process(const args::Process& a) {
     const std::string& output_path = a.output_path;
     const std::string& model_name = a.model_name;
     const std::string& models_dir = a.models_dir;
-    auto effective = resolve_processing_config(a);
+    auto effective_res = resolve_processing_config(a);
+    if (!effective_res) {
+        LOG_ERROR("Config", "Failed to load config '{}': {}",
+                  a.config_file, effective_res.error());
+        return 1;
+    }
+    auto effective = std::move(*effective_res);
     auto& config = effective.config;
     // Reject invalid fixed settings before delegating: the daemon must receive
     // the same valid settings that inline processing would use.
@@ -114,11 +123,28 @@ int cmd_process(const args::Process& a) {
     // Check if input is a directory for batch processing
     bool is_dir = fs::is_directory(input_path);
 
+    // Animated GIF / WebP inputs use the inline frame-sequence pipeline so
+    // frame progress, static-format warnings, and incremental encoding run
+    // directly without daemon protocol changes. Static files keep daemon
+    // delegation untouched (zero I/O for PNG/JPEG/BMP/TIFF/AVIF).
+    bool is_animated_single_input = false;
+    if (!is_dir) {
+        const std::string ext_norm = upix::normalize_output_format(
+            fs::path(input_path).extension().string());
+        if (ext_norm == "gif" || ext_norm == "webp") {
+            if (auto probe_raw = upix::Image::load_raw(input_path); probe_raw.has_value()) {
+                is_animated_single_input =
+                    upix::probe_animation(ext_norm, probe_raw.value()).is_animated;
+            }
+        }
+    }
+
     // ── Daemon delegation (single-file only) ────────────────────────────────
     // Try the warm daemon BEFORE reading input_bytes into CLI memory: the
     // daemon reads the file, checks the SR marker (`force`), runs inference,
     // and writes the output itself, keeping the CLI's memory near zero.
     const bool daemon_supports_config =
+        !is_animated_single_input &&
         config.gpu_id < 0 &&
         !config.auto_tile_size && !config.has_custom_output_size() &&
         !config.tta_mode && !config.double_upscale &&
@@ -297,10 +323,177 @@ int cmd_process(const args::Process& a) {
     // Single file processing continues...
     LOG_INFO("Engine", "Loading image: {}", input_path);
 
+    const std::string input_ext = fs::path(input_path).extension().string();
+    const upix::AnimationInfo anim_info = upix::probe_animation(input_ext, input_bytes);
+    if (anim_info.is_animated) {
+        LOG_INFO("Engine", "Animated image detected: {}x{} ({} frames, loop={})",
+                 anim_info.width, anim_info.height, anim_info.frame_count, anim_info.loop_count);
+
+        auto setup = upix::setup_engine(
+            force_cpu ? upix::SetupDevice::CPU
+                      : (a.use_gpu ? upix::SetupDevice::GPU_THEN_CPU
+                                   : upix::SetupDevice::ENGINE_DEFAULT),
+            models_dir,
+            model_name,
+            config.gpu_id
+        );
+        if (!setup) {
+            LOG_ERROR("Engine", "{}", setup.error());
+            log_missing_model_hint();
+            return 1;
+        }
+        const auto* selected_model = setup->selected;
+        auto engine = std::move(setup->engine);
+        upix::ModelManager manager = std::move(setup->models);
+        if (model_name.empty()) {
+            LOG_INFO("Engine", "No model specified, using first available: {}", selected_model->name);
+        }
+        const std::string model_name_resolved = selected_model->name;
+        const int model_input_channels = std::max(1, selected_model->input_channels);
+        LOG_INFO("Engine", "Using model: {} ({}x)", model_name_resolved,
+                 selected_model->scale_factor);
+        if (!engine->scale_factor_detected()) {
+            engine->set_scale_factor(selected_model->scale_factor);
+        }
+
+        const int scale = engine->get_scale_factor();
+        if (effective.recommend_tile_size) {
+            config.tile_size = std::clamp(engine->get_recommended_tile_size(),
+                                          config.min_tile_size, config.max_tile_size);
+            LOG_INFO("Engine", "Auto-selected tile size: {}", config.tile_size);
+        }
+
+        std::string eff_output =
+            output_path.empty()
+                ? derive_default_output(
+                      input_path, model_name_resolved, false, config.filename_template,
+                      config.output_scale > 0.0 ? config.output_scale
+                                                : static_cast<double>(scale))
+                : output_path;
+
+        if (config.output_format.empty()) {
+            std::string inferred = infer_format_from_extension(eff_output);
+            if (!inferred.empty()) {
+                config.output_format = upix::normalize_output_format(inferred);
+                LOG_INFO("Config", "Auto-detected output format: {}", inferred);
+            }
+        }
+
+        auto errors = config.validate();
+        if (!errors.empty()) {
+            LOG_ERROR("Config", "Configuration errors:");
+            for (const auto& err : errors) {
+                LOG_ERROR("Config", "  - {}", err);
+            }
+            return 1;
+        }
+
+        const auto resolved_res = upix::resolve_output_dimensions(
+            anim_info.width, anim_info.height, scale, config);
+        if (!resolved_res.has_value()) {
+            LOG_ERROR("Engine", "Invalid output dimensions: {}", resolved_res.error());
+            return 1;
+        }
+        const upix::ResolvedOutputSize resolved_size = resolved_res.value();
+
+        if (output_path.empty() && !config.filename_template.empty()) {
+            eff_output = derive_default_output(
+                input_path, model_name_resolved, false, config.filename_template,
+                resolved_size.effective_scale, resolved_size.width, resolved_size.height);
+        }
+
+        auto final_output_path = upix::resolve_output_path(eff_output, config);
+        if (config.overwrite_policy == upix::OverwritePolicy::Skip) {
+            std::error_code ex_ec;
+            if (fs::exists(final_output_path, ex_ec) && !ex_ec) {
+                LOG_INFO("Engine", "Skipped (output already exists): {} -> {}",
+                         input_path, final_output_path.string());
+                if (machine_output_enabled()) {
+                    const std::string name = fs::path(input_path).filename().string();
+                    emit_json_line(std::format(
+                        R"({{"t":"skipped","file":"{}","reason":"output_exists"}})",
+                        json_escape(name.empty() ? input_path : name)));
+                }
+                return 0;
+            }
+        } else if (config.overwrite_policy == upix::OverwritePolicy::Rename) {
+            final_output_path = upix::resolve_unique_output_path(final_output_path);
+        }
+        if (!final_output_path.parent_path().empty()) {
+            std::error_code mk_ec;
+            std::filesystem::create_directories(final_output_path.parent_path(), mk_ec);
+        }
+
+        const int effective_marker_scale = std::max(
+            1, static_cast<int>(std::lround(resolved_size.effective_scale)));
+        const auto sr_xmp = upix::sr_marker::build_xmp(
+            model_name_resolved, effective_marker_scale,
+            static_cast<int64_t>(std::time(nullptr)));
+        const std::string out_format =
+            infer_format_from_extension(final_output_path.string());
+
+        upix::TileConfig tile_config;
+        tile_config.tile_size = config.tile_size;
+        tile_config.overlap = config.tile_overlap;
+        tile_config.batch_size = config.batch_size;
+        tile_config.tta_mode = config.tta_mode;
+
+        const auto process_start_time = std::chrono::steady_clock::now();
+        auto anim_res = upix::upscale_animated_from_memory(
+            input_ext,
+            input_bytes,
+            out_format,
+            input_path,
+            *engine,
+            config,
+            tile_config,
+            model_input_channels,
+            sr_xmp,
+            [&](const upix::ProcessingProgress& progress) {
+                report_progress(progress, process_start_time);
+            },
+            g_cancel_requested);
+        if (!anim_res.has_value()) {
+            LOG_ERROR("Engine", "Animated processing failed: {}", anim_res.error().message);
+            return 1;
+        }
+
+        if (anim_res->wrote_static_fallback) {
+            auto save_result = anim_res->static_first_frame.save(
+                final_output_path, config.output_quality, sr_xmp,
+                config.encoder, anim_res->metadata);
+            if (!save_result.has_value()) {
+                LOG_ERROR("Engine", "Failed to save output {}: {}",
+                          final_output_path.string(), save_result.error().message);
+                return 1;
+            }
+        } else {
+            auto write_result = upix::detail::write_file(
+                final_output_path, anim_res->encoded_bytes);
+            if (!write_result.has_value()) {
+                LOG_ERROR("Engine", "Failed to save output {}: {}",
+                          final_output_path.string(), write_result.error().message);
+                return 1;
+            }
+        }
+
+        if (machine_output_enabled()) {
+            emit_json_line(std::format(
+                R"({{"t":"saved","path":"{}"}})",
+                json_escape(final_output_path.string())));
+            emit_json_line(std::format(
+                R"({{"t":"note","message":"{}x{}"}})",
+                anim_res->out_width, anim_res->out_height));
+        }
+        LOG_INFO("Engine", "Output saved: {}", final_output_path.string());
+        LOG_INFO("Engine", "Processing complete: {}x{} ({} frames)",
+                 anim_res->out_width, anim_res->out_height, anim_res->frame_count);
+        return 0;
+    }
+
     // Bytes were already read for the marker check above; decode from them
     // (same extension-based dispatch as Image::load).
-    auto image_result = upix::Image::load_from_memory(
-        fs::path(input_path).extension().string(), input_bytes);
+    auto image_result = upix::Image::load_from_memory(input_ext, input_bytes);
     if (!image_result.has_value()) {
         LOG_ERROR("Engine", "Failed to load image: {}", image_result.error().message);
         return 1;

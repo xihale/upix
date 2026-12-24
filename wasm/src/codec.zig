@@ -13,6 +13,22 @@ pub const NAMESPACE_URN: []const u8 = "urn:upix:sr:1";
 pub const JPEG_XMP_NAMESPACE: []const u8 = "http://ns.adobe.com/xap/1.0/\x00";
 const ATTRIBUTE_WINDOW_BYTES: usize = 512;
 
+// Caps matching share/utils/image_internal.hpp so hostile or truncated
+// containers degrade gracefully without unbounded WASM allocations.
+pub const MAX_EXIF_BYTES: usize = 4 << 20; // 4 MiB
+pub const MAX_ICC_BYTES: usize = 16 << 20; // 16 MiB
+
+pub const ImageMetadata = struct {
+    exif: []u8 = &.{},
+    icc: []u8 = &.{},
+
+    pub fn deinit(self: *ImageMetadata, allocator: Allocator) void {
+        if (self.exif.len > 0) allocator.free(self.exif);
+        if (self.icc.len > 0) allocator.free(self.icc);
+        self.* = .{};
+    }
+};
+
 pub const CodecError = error{
     OutOfMemory,
     InvalidDimensions,
@@ -218,6 +234,267 @@ fn readU32(p: []const u8, little: bool) u32 {
     return if (little) mem.readInt(u32, p[0..4], .little) else mem.readInt(u32, p[0..4], .big);
 }
 
+/// Strip an optional 6-byte `"Exif\0\0"` prefix and validate the TIFF header
+/// (`"II\x2A\x00"` or `"MM\x00\x2A"`, >= 8 bytes). Returns empty slice if invalid.
+pub fn stripExifHeader(raw_in: []const u8) []const u8 {
+    var raw = raw_in;
+    if (raw.len >= 6 and mem.eql(u8, raw[0..6], "Exif\x00\x00")) {
+        raw = raw[6..];
+    }
+    if (raw.len < 8) return &.{};
+    const is_le = raw[0] == 'I' and raw[1] == 'I' and mem.readInt(u16, raw[2..4], .little) == 42;
+    const is_be = raw[0] == 'M' and raw[1] == 'M' and mem.readInt(u16, raw[2..4], .big) == 42;
+    if (!is_le and !is_be) return &.{};
+    return raw;
+}
+
+/// Reset the IFD0 Orientation tag (0x0112) to value 1 in place inside a raw
+/// EXIF TIFF buffer, preserving the TIFF's endianness.
+pub fn normalizeExifOrientation(tiff: []u8) bool {
+    if (tiff.len < 8) return false;
+    const little: bool = if (tiff[0] == 'I' and tiff[1] == 'I')
+        true
+    else if (tiff[0] == 'M' and tiff[1] == 'M')
+        false
+    else
+        return false;
+
+    if (readU16(tiff[2..4], little) != 42) return false;
+    const ifd_off: usize = readU32(tiff[4..8], little);
+    if (ifd_off + 2 > tiff.len) return false;
+    const entries: usize = readU16(tiff[ifd_off .. ifd_off + 2], little);
+    const dir_bytes = std.math.mul(usize, entries, 12) catch return false;
+    if (ifd_off + 2 + dir_bytes > tiff.len) return false;
+
+    var i: usize = 0;
+    while (i < entries) : (i += 1) {
+        const e = tiff[ifd_off + 2 + 12 * i ..];
+        if (readU16(e[0..2], little) == 0x0112 and
+            readU16(e[2..4], little) == 3 and
+            readU32(e[4..8], little) >= 1)
+        {
+            const cur = readU16(e[8..10], little);
+            if (cur == 1) return false;
+            if (little) {
+                e[8] = 0x01;
+                e[9] = 0x00;
+            } else {
+                e[8] = 0x00;
+                e[9] = 0x01;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+fn zlibInflateBounded(allocator: Allocator, src: []const u8, max_out: usize) Allocator.Error!?[]u8 {
+    if (src.len == 0 or max_out == 0) return null;
+    var in_reader: std.Io.Reader = .fixed(src);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    const decomp_buf = try allocator.alloc(u8, flate.max_window_len);
+    defer allocator.free(decomp_buf);
+    const decomp = try allocator.create(flate.Decompress);
+    defer allocator.destroy(decomp);
+    decomp.* = .init(&in_reader, .zlib, decomp_buf);
+
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = decomp.reader.readSliceShort(&chunk) catch {
+            out.deinit(allocator);
+            return null;
+        };
+        if (n == 0) break;
+        if (n > max_out - out.items.len) {
+            out.deinit(allocator);
+            return null;
+        }
+        try out.appendSlice(allocator, chunk[0..n]);
+    }
+    if (out.items.len == 0) {
+        out.deinit(allocator);
+        return null;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn extractPngMetadata(allocator: Allocator, buffer: []const u8) Allocator.Error!ImageMetadata {
+    var meta = ImageMetadata{};
+    errdefer meta.deinit(allocator);
+    if (buffer.len < 8 or !mem.eql(u8, buffer[0..8], &PNG_SIG)) return meta;
+
+    var pos: usize = 8;
+    while (pos + 12 <= buffer.len) {
+        const clen: usize = mem.readInt(u32, buffer[pos..][0..4], .big);
+        const ctype = buffer[pos + 4 .. pos + 8];
+        if (clen > buffer.len - (pos + 12)) break;
+        const payload = buffer[pos + 8 .. pos + 8 + clen];
+        pos += 12 + clen;
+
+        if (mem.eql(u8, ctype, "IEND")) break;
+        if (mem.eql(u8, ctype, "eXIf")) {
+            if (meta.exif.len == 0 and payload.len <= MAX_EXIF_BYTES) {
+                const tiff = stripExifHeader(payload);
+                if (tiff.len > 0) {
+                    meta.exif = try allocator.dupe(u8, tiff);
+                }
+            }
+        } else if (mem.eql(u8, ctype, "iCCP")) {
+            if (meta.icc.len == 0 and payload.len >= 3) {
+                const max_name = @min(payload.len, 80);
+                var nul: usize = 0;
+                while (nul < max_name and payload[nul] != 0) : (nul += 1) {}
+                if (nul >= 1 and nul + 2 < payload.len and payload[nul] == 0 and payload[nul + 1] == 0) {
+                    if (try zlibInflateBounded(allocator, payload[nul + 2 ..], MAX_ICC_BYTES)) |inflated| {
+                        meta.icc = inflated;
+                    }
+                }
+            }
+        }
+    }
+    return meta;
+}
+
+fn extractJpegMetadata(allocator: Allocator, buffer: []const u8) Allocator.Error!ImageMetadata {
+    var meta = ImageMetadata{};
+    errdefer meta.deinit(allocator);
+    if (buffer.len < 4 or buffer[0] != 0xFF or buffer[1] != 0xD8) return meta;
+
+    var icc_total: u8 = 0;
+    var icc_chunks: [255][]const u8 = @splat(&.{});
+    var icc_seen: [255]bool = @splat(false);
+    var icc_accum_bytes: usize = 0;
+    var icc_corrupt = false;
+
+    var pos: usize = 2;
+    while (pos + 4 <= buffer.len) {
+        if (buffer[pos] != 0xFF) break;
+        var m = pos + 1;
+        while (m < buffer.len and buffer[m] == 0xFF) : (m += 1) {}
+        if (m >= buffer.len) break;
+        const marker = buffer[m];
+        if (marker == 0x01 or (marker >= 0xD0 and marker <= 0xD8)) {
+            pos = m + 1;
+            continue;
+        }
+        if (marker == 0xDA or marker == 0xD9) break;
+        if (buffer.len - m < 3) break;
+        const seg_len: usize = mem.readInt(u16, buffer[m + 1 ..][0..2], .big);
+        if (seg_len < 2) break;
+        const payload_len = seg_len - 2;
+        const seg_start = m + 3;
+        if (payload_len > buffer.len - seg_start) break;
+        const payload = buffer[seg_start .. seg_start + payload_len];
+
+        if (marker == 0xE1 and meta.exif.len == 0 and payload.len >= 6 and
+            mem.eql(u8, payload[0..6], "Exif\x00\x00") and
+            payload.len - 6 <= MAX_EXIF_BYTES)
+        {
+            const tiff = stripExifHeader(payload[6..]);
+            if (tiff.len > 0) {
+                meta.exif = try allocator.dupe(u8, tiff);
+            }
+        } else if (marker == 0xE2 and !icc_corrupt and payload.len >= 14 and
+            mem.eql(u8, payload[0..12], "ICC_PROFILE\x00"))
+        {
+            const seq = payload[12];
+            const total = payload[13];
+            if (seq >= 1 and total >= 1 and seq <= total) {
+                if (icc_total == 0) {
+                    icc_total = total;
+                }
+                if (total != icc_total) {
+                    icc_corrupt = true;
+                } else if (!icc_seen[seq - 1]) {
+                    const part_len = payload.len - 14;
+                    if (part_len > MAX_ICC_BYTES - icc_accum_bytes) {
+                        icc_corrupt = true;
+                    } else {
+                        icc_chunks[seq - 1] = payload[14..];
+                        icc_seen[seq - 1] = true;
+                        icc_accum_bytes += part_len;
+                    }
+                }
+            }
+        }
+        pos = seg_start + payload_len;
+    }
+
+    if (!icc_corrupt and icc_total > 0 and icc_accum_bytes > 0) {
+        var complete = true;
+        for (0..icc_total) |i| {
+            if (!icc_seen[i]) {
+                complete = false;
+                break;
+            }
+        }
+        if (complete) {
+            const assembled = try allocator.alloc(u8, icc_accum_bytes);
+            var dst_off: usize = 0;
+            for (0..icc_total) |i| {
+                const part = icc_chunks[i];
+                @memcpy(assembled[dst_off .. dst_off + part.len], part);
+                dst_off += part.len;
+            }
+            meta.icc = assembled;
+        }
+    }
+    return meta;
+}
+
+fn extractWebpMetadata(allocator: Allocator, buffer: []const u8) Allocator.Error!ImageMetadata {
+    var meta = ImageMetadata{};
+    errdefer meta.deinit(allocator);
+    if (buffer.len < 20 or !mem.eql(u8, buffer[0..4], "RIFF") or !mem.eql(u8, buffer[8..12], "WEBP")) {
+        return meta;
+    }
+    const riff_size: usize = mem.readInt(u32, buffer[4..8], .little);
+    const body_end = @min(riff_size +| 8, buffer.len);
+    var offset: usize = 12;
+
+    while (offset + 8 <= body_end) {
+        const ctype = buffer[offset .. offset + 4];
+        const csize: usize = mem.readInt(u32, buffer[offset + 4 ..][0..4], .little);
+        const payload_start = offset + 8;
+        const payload_end = std.math.add(usize, payload_start, csize) catch break;
+        if (payload_end > body_end) break;
+        const payload = buffer[payload_start..payload_end];
+        const padded_end = @min(payload_end + (csize & 1), body_end);
+
+        if (mem.eql(u8, ctype, "EXIF") and meta.exif.len == 0 and payload.len > 0 and payload.len <= MAX_EXIF_BYTES) {
+            const tiff = stripExifHeader(payload);
+            if (tiff.len > 0) {
+                meta.exif = try allocator.dupe(u8, tiff);
+            }
+        } else if (mem.eql(u8, ctype, "ICCP") and meta.icc.len == 0 and payload.len > 0 and payload.len <= MAX_ICC_BYTES) {
+            meta.icc = try allocator.dupe(u8, payload);
+        }
+        offset = padded_end;
+    }
+    return meta;
+}
+
+/// Extract raw EXIF TIFF bytes and uncompressed ICC profile bytes from JPEG,
+/// PNG, or WebP containers, resetting IFD0 Orientation to 1 in place.
+/// Enforces `MAX_EXIF_BYTES` / `MAX_ICC_BYTES` and degrades gracefully on
+/// corrupt or unsupported inputs.
+pub fn extractMetadata(allocator: Allocator, buffer: []const u8) Allocator.Error!ImageMetadata {
+    var meta = ImageMetadata{};
+    if (buffer.len >= 8 and mem.eql(u8, buffer[0..8], &PNG_SIG)) {
+        meta = try extractPngMetadata(allocator, buffer);
+    } else if (buffer.len >= 4 and buffer[0] == 0xFF and buffer[1] == 0xD8) {
+        meta = try extractJpegMetadata(allocator, buffer);
+    } else if (buffer.len >= 20 and mem.eql(u8, buffer[0..4], "RIFF") and mem.eql(u8, buffer[8..12], "WEBP")) {
+        meta = try extractWebpMetadata(allocator, buffer);
+    }
+    if (meta.exif.len > 0) {
+        _ = normalizeExifOrientation(meta.exif);
+    }
+    return meta;
+}
+
 fn orientationFromTiff(tiff: []const u8) u8 {
     if (tiff.len < 8) return 1;
     const little: bool = if (tiff[0] == 'I' and tiff[1] == 'I')
@@ -369,9 +646,19 @@ fn webpBitstreamDims(ctype: []const u8, p: []const u8) ?struct { u32, u32 } {
     return null;
 }
 
-/// Attach or replace an `"XMP "` metadata chunk inside an encoded WebP RIFF container.
-pub fn webpAttachXmp(allocator: Allocator, webp_bytes: []const u8, xmp: []const u8) CodecError![]u8 {
-    if (xmp.len == 0) {
+/// Attach or replace `"XMP "`, `"EXIF"`, and `"ICCP"` metadata chunks inside an
+/// encoded WebP RIFF container (RFC 9649 §2.5 chunk order).
+pub fn webpAttachMetadata(
+    allocator: Allocator,
+    webp_bytes: []const u8,
+    xmp: []const u8,
+    exif_in: []const u8,
+    icc_in: []const u8,
+) CodecError![]u8 {
+    const exif_tiff = if (exif_in.len > 0 and exif_in.len <= MAX_EXIF_BYTES) stripExifHeader(exif_in) else &[_]u8{};
+    const icc = if (icc_in.len > 0 and icc_in.len <= MAX_ICC_BYTES) icc_in else &[_]u8{};
+
+    if (xmp.len == 0 and exif_tiff.len == 0 and icc.len == 0) {
         return allocator.dupe(u8, webp_bytes);
     }
     if (webp_bytes.len < 20 or !mem.eql(u8, webp_bytes[0..4], "RIFF") or !mem.eql(u8, webp_bytes[8..12], "WEBP")) {
@@ -387,6 +674,7 @@ pub fn webpAttachXmp(allocator: Allocator, webp_bytes: []const u8, xmp: []const 
     var has_alpha = false;
     var iccp_chunk: ?[]const u8 = null;
     var exif_chunk: ?[]const u8 = null;
+    var xmp_chunk: ?[]const u8 = null;
     var image_chunks: std.ArrayList([]const u8) = .empty;
     defer image_chunks.deinit(allocator);
     var first_image_ctype: ?[]const u8 = null;
@@ -424,7 +712,7 @@ pub fn webpAttachXmp(allocator: Allocator, webp_bytes: []const u8, xmp: []const 
             }
             try image_chunks.append(allocator, full_chunk);
         } else if (mem.eql(u8, ctype, "XMP ")) {
-            // Replaced below.
+            xmp_chunk = full_chunk;
         } else {
             try image_chunks.append(allocator, full_chunk);
         }
@@ -442,14 +730,19 @@ pub fn webpAttachXmp(allocator: Allocator, webp_bytes: []const u8, xmp: []const 
         return error.InvalidDimensions;
     }
 
-    var flags: u8 = vp8x_flags | 0x04;
+    const has_iccp = icc.len > 0 or iccp_chunk != null;
+    const has_exif = exif_tiff.len > 0 or exif_chunk != null;
+    const has_xmp = xmp.len > 0 or xmp_chunk != null;
+
+    var flags: u8 = vp8x_flags & ~@as(u8, 0x20 | 0x08 | 0x04);
     if (has_alpha) flags |= 0x10;
-    if (iccp_chunk != null) flags |= 0x20;
-    if (exif_chunk != null) flags |= 0x08;
+    if (has_iccp) flags |= 0x20;
+    if (has_exif) flags |= 0x08;
+    if (has_xmp) flags |= 0x04;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, webp_bytes.len + xmp.len + 32);
+    try out.ensureTotalCapacity(allocator, webp_bytes.len + xmp.len + exif_tiff.len + icc.len + 64);
 
     try out.appendSlice(allocator, "RIFF");
     try out.appendSlice(allocator, &[_]u8{ 0, 0, 0, 0 });
@@ -475,19 +768,675 @@ pub fn webpAttachXmp(allocator: Allocator, webp_bytes: []const u8, xmp: []const 
         @intCast((h1 >> 16) & 0xFF),
     });
 
-    if (iccp_chunk) |iccp| try out.appendSlice(allocator, iccp);
-    for (image_chunks.items) |chunk| try out.appendSlice(allocator, chunk);
-    if (exif_chunk) |exif| try out.appendSlice(allocator, exif);
+    if (icc.len > 0) {
+        try out.appendSlice(allocator, "ICCP");
+        mem.writeInt(u32, &le32, @intCast(icc.len), .little);
+        try out.appendSlice(allocator, &le32);
+        try out.appendSlice(allocator, icc);
+        if ((icc.len & 1) == 1) try out.append(allocator, 0);
+    } else if (iccp_chunk) |iccp| {
+        try out.appendSlice(allocator, iccp);
+    }
 
-    try out.appendSlice(allocator, "XMP ");
-    mem.writeInt(u32, &le32, @intCast(xmp.len), .little);
-    try out.appendSlice(allocator, &le32);
-    try out.appendSlice(allocator, xmp);
-    if ((xmp.len & 1) == 1) try out.append(allocator, 0);
+    for (image_chunks.items) |chunk| try out.appendSlice(allocator, chunk);
+
+    if (exif_tiff.len > 0) {
+        try out.appendSlice(allocator, "EXIF");
+        mem.writeInt(u32, &le32, @intCast(exif_tiff.len), .little);
+        try out.appendSlice(allocator, &le32);
+        try out.appendSlice(allocator, exif_tiff);
+        if ((exif_tiff.len & 1) == 1) try out.append(allocator, 0);
+    } else if (exif_chunk) |exif| {
+        try out.appendSlice(allocator, exif);
+    }
+
+    if (xmp.len > 0) {
+        try out.appendSlice(allocator, "XMP ");
+        mem.writeInt(u32, &le32, @intCast(xmp.len), .little);
+        try out.appendSlice(allocator, &le32);
+        try out.appendSlice(allocator, xmp);
+        if ((xmp.len & 1) == 1) try out.append(allocator, 0);
+    } else if (xmp_chunk) |existing_xmp| {
+        try out.appendSlice(allocator, existing_xmp);
+    }
 
     const final_riff_size: u32 = @intCast(out.items.len - 8);
     mem.writeInt(u32, out.items[4..8], final_riff_size, .little);
     return out.toOwnedSlice(allocator);
+}
+
+/// Attach or replace an `"XMP "` metadata chunk inside an encoded WebP RIFF container.
+pub fn webpAttachXmp(allocator: Allocator, webp_bytes: []const u8, xmp: []const u8) CodecError![]u8 {
+    return webpAttachMetadata(allocator, webp_bytes, xmp, &.{}, &.{});
+}
+
+// ============================================================================
+// WebP Lossless (VP8L) Encoder (Pure Zig, RFC 9649)
+// ============================================================================
+
+const Vp8lBitWriter = struct {
+    buf: std.ArrayList(u8) = .empty,
+    bit_buf: u64 = 0,
+    bit_count: u6 = 0,
+
+    fn deinit(self: *Vp8lBitWriter, allocator: Allocator) void {
+        self.buf.deinit(allocator);
+    }
+
+    fn writeBits(self: *Vp8lBitWriter, allocator: Allocator, val: u32, nbits: u5) Allocator.Error!void {
+        if (nbits == 0) return;
+        const mask: u64 = (@as(u64, 1) << nbits) - 1;
+        self.bit_buf |= (@as(u64, val) & mask) << self.bit_count;
+        self.bit_count += nbits;
+        while (self.bit_count >= 8) {
+            try self.buf.append(allocator, @intCast(self.bit_buf & 0xFF));
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+        }
+    }
+
+    fn flush(self: *Vp8lBitWriter, allocator: Allocator) Allocator.Error!void {
+        if (self.bit_count > 0) {
+            try self.buf.append(allocator, @intCast(self.bit_buf & 0xFF));
+            self.bit_buf = 0;
+            self.bit_count = 0;
+        }
+    }
+};
+
+const Vp8lPrefix = struct {
+    code: u16,
+    extra_bits: u5,
+    extra_val: u32,
+};
+
+fn vp8lPrefixCode(val: u32) Vp8lPrefix {
+    if (val <= 4) {
+        return .{ .code = @intCast(val - 1), .extra_bits = 0, .extra_val = 0 };
+    }
+    const v: u32 = val - 1;
+    const msb: u5 = @intCast(31 - @clz(v));
+    const extra_bits: u5 = msb - 1;
+    const half: u32 = (v >> extra_bits) & 1;
+    const code: u16 = @intCast(2 * (@as(u32, extra_bits) + 1) + half);
+    const extra_val: u32 = v & ((@as(u32, 1) << extra_bits) - 1);
+    return .{ .code = code, .extra_bits = extra_bits, .extra_val = extra_val };
+}
+
+fn vp8lDistCode(pixel_dist: u32, width: u32) u32 {
+    if (pixel_dist == width) return 1;
+    if (pixel_dist == 1) return 2;
+    return pixel_dist + 120;
+}
+
+fn vp8lBitReverse(code: u32, len: u5) u32 {
+    var c = code;
+    var r: u32 = 0;
+    var i: u5 = 0;
+    while (i < len) : (i += 1) {
+        r = (r << 1) | (c & 1);
+        c >>= 1;
+    }
+    return r;
+}
+
+fn vp8lBuildCodeLengths(freqs: []const u32, max_bits: u5, lens: []u8) void {
+    @memset(lens, 0);
+    const n = freqs.len;
+    const MAX_SYMS = 280;
+    std.debug.assert(n <= MAX_SYMS);
+
+    var syms: [MAX_SYMS]u16 = undefined;
+    var active: usize = 0;
+    for (freqs, 0..) |f, i| {
+        if (f > 0) {
+            syms[active] = @intCast(i);
+            active += 1;
+        }
+    }
+    if (active == 0) return;
+    if (active == 1) {
+        lens[syms[0]] = 1;
+        return;
+    }
+    if (active == 2) {
+        lens[syms[0]] = 1;
+        lens[syms[1]] = 1;
+        return;
+    }
+
+    // Build Huffman tree (standard merge of two lowest-weight roots).
+    const MAX_NODES = MAX_SYMS * 2;
+    var weight: [MAX_NODES]u64 = undefined;
+    var parent: [MAX_NODES]i16 = undefined;
+    var alive: [MAX_NODES]bool = undefined;
+
+    for (0..active) |i| {
+        weight[i] = freqs[syms[i]];
+        parent[i] = -1;
+        alive[i] = true;
+    }
+    var node_count: usize = active;
+    var remaining: usize = active;
+    while (remaining > 1) : (remaining -= 1) {
+        var min1: usize = MAX_NODES;
+        var min2: usize = MAX_NODES;
+        for (0..node_count) |i| {
+            if (!alive[i]) continue;
+            if (min1 == MAX_NODES or weight[i] < weight[min1]) {
+                min2 = min1;
+                min1 = i;
+            } else if (min2 == MAX_NODES or weight[i] < weight[min2]) {
+                min2 = i;
+            }
+        }
+        alive[min1] = false;
+        alive[min2] = false;
+        weight[node_count] = weight[min1] + weight[min2];
+        parent[min1] = @intCast(node_count);
+        parent[min2] = @intCast(node_count);
+        parent[node_count] = -1;
+        alive[node_count] = true;
+        node_count += 1;
+    }
+
+    var overflow = false;
+    for (0..active) |i| {
+        var depth: u8 = 0;
+        var cur: i16 = @intCast(i);
+        while (parent[@intCast(cur)] >= 0) {
+            depth += 1;
+            cur = parent[@intCast(cur)];
+        }
+        if (depth > max_bits) {
+            depth = max_bits;
+            overflow = true;
+        }
+        lens[syms[i]] = depth;
+    }
+
+    if (overflow) {
+        // Enforce Kraft inequality sum(2^(max_bits - len)) == 2^max_bits.
+        const target: u64 = @as(u64, 1) << max_bits;
+        var kraft: u64 = 0;
+        for (0..active) |i| {
+            kraft += @as(u64, 1) << @intCast(max_bits - lens[syms[i]]);
+        }
+        while (kraft > target) {
+            // Find lowest-frequency symbol with lens < max_bits and increment its length.
+            var best_idx: usize = MAX_SYMS;
+            for (0..active) |i| {
+                const s = syms[i];
+                if (lens[s] < max_bits) {
+                    if (best_idx == MAX_SYMS or freqs[s] < freqs[syms[best_idx]] or
+                        (freqs[s] == freqs[syms[best_idx]] and lens[s] > lens[syms[best_idx]]))
+                    {
+                        best_idx = i;
+                    }
+                }
+            }
+            const s = syms[best_idx];
+            const old_l: u6 = @intCast(lens[s]);
+            kraft -= @as(u64, 1) << @intCast(max_bits - old_l - 1);
+            lens[s] += 1;
+        }
+        while (kraft < target) {
+            // Find highest-frequency symbol whose length can be decremented without exceeding target.
+            var best_idx: usize = MAX_SYMS;
+            for (0..active) |i| {
+                const s = syms[i];
+                if (lens[s] > 1) {
+                    const delta: u64 = @as(u64, 1) << @intCast(max_bits - lens[s]);
+                    if (kraft + delta <= target) {
+                        if (best_idx == MAX_SYMS or freqs[s] > freqs[syms[best_idx]]) {
+                            best_idx = i;
+                        }
+                    }
+                }
+            }
+            if (best_idx == MAX_SYMS) break;
+            const s = syms[best_idx];
+            const delta: u64 = @as(u64, 1) << @intCast(max_bits - lens[s]);
+            kraft += delta;
+            lens[s] -= 1;
+        }
+    }
+}
+
+fn vp8lAssignCanonicalCodes(lens: []const u8, max_bits: u5, codes: []u32) void {
+    @memset(codes, 0);
+    var bl_count: [16]u32 = @splat(0);
+    for (lens) |l| {
+        if (l > 0) bl_count[l] += 1;
+    }
+    var next_code: [16]u32 = @splat(0);
+    var code: u32 = 0;
+    var b: u5 = 1;
+    while (b <= max_bits) : (b += 1) {
+        code = (code + bl_count[b - 1]) << 1;
+        next_code[b] = code;
+    }
+    for (lens, 0..) |l, s| {
+        if (l > 0) {
+            const c = next_code[l];
+            next_code[l] += 1;
+            codes[s] = vp8lBitReverse(c, @intCast(l));
+        }
+    }
+}
+
+const VP8L_CL_ORDER = [19]u8{
+    17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+};
+
+fn vp8lWritePrefixCode(
+    bw: *Vp8lBitWriter,
+    allocator: Allocator,
+    freqs: []const u32,
+    out_lens: []u8,
+    out_codes: []u32,
+) Allocator.Error!void {
+    @memset(out_lens, 0);
+    @memset(out_codes, 0);
+
+    var active: usize = 0;
+    var sym0: u16 = 0;
+    var sym1: u16 = 0;
+    for (freqs, 0..) |f, i| {
+        if (f > 0) {
+            if (active == 0) sym0 = @intCast(i) else if (active == 1) sym1 = @intCast(i);
+            active += 1;
+        }
+    }
+
+    if (active == 0) {
+        // Empty alphabet -> 1-symbol simple code for symbol 0.
+        try bw.writeBits(allocator, 1, 1); // is_simple
+        try bw.writeBits(allocator, 0, 1); // 1 symbol
+        try bw.writeBits(allocator, 0, 1); // 1-bit symbol
+        try bw.writeBits(allocator, 0, 1); // sym0 = 0
+        return;
+    }
+
+    if (active == 1 and sym0 < 256) {
+        try bw.writeBits(allocator, 1, 1); // is_simple
+        try bw.writeBits(allocator, 0, 1); // 1 symbol
+        if (sym0 <= 1) {
+            try bw.writeBits(allocator, 0, 1);
+            try bw.writeBits(allocator, sym0, 1);
+        } else {
+            try bw.writeBits(allocator, 1, 1);
+            try bw.writeBits(allocator, sym0, 8);
+        }
+        // Single-symbol table consumes 0 bits per occurrence.
+        out_lens[sym0] = 0;
+        out_codes[sym0] = 0;
+        return;
+    }
+
+    if (active == 2 and sym0 < 256 and sym1 < 256) {
+        try bw.writeBits(allocator, 1, 1); // is_simple
+        try bw.writeBits(allocator, 1, 1); // 2 symbols
+        if (sym0 <= 1) {
+            try bw.writeBits(allocator, 0, 1);
+            try bw.writeBits(allocator, sym0, 1);
+        } else {
+            try bw.writeBits(allocator, 1, 1);
+            try bw.writeBits(allocator, sym0, 8);
+        }
+        try bw.writeBits(allocator, sym1, 8);
+        out_lens[sym0] = 1;
+        out_codes[sym0] = 0;
+        out_lens[sym1] = 1;
+        out_codes[sym1] = 1;
+        return;
+    }
+
+    // Normal code-length code.
+    vp8lBuildCodeLengths(freqs, 15, out_lens);
+    vp8lAssignCanonicalCodes(out_lens, 15, out_codes);
+
+    // RLE-encode out_lens into tokens (sym 0..18 + optional extra bits).
+    const RleTok = struct { sym: u8, extra_bits: u5, extra_val: u8 };
+    var rle: [280]RleTok = undefined;
+    var rle_len: usize = 0;
+    var cl_freqs: [19]u32 = @splat(0);
+
+    var i: usize = 0;
+    var prev_nonzero: u8 = 0;
+    while (i < out_lens.len) {
+        const cur = out_lens[i];
+        var run: usize = 1;
+        while (i + run < out_lens.len and out_lens[i + run] == cur) : (run += 1) {}
+        if (cur == 0) {
+            var rem = run;
+            while (rem > 0) {
+                if (rem >= 11) {
+                    const take = @min(rem, 138);
+                    rle[rle_len] = .{ .sym = 18, .extra_bits = 7, .extra_val = @intCast(take - 11) };
+                    rle_len += 1;
+                    cl_freqs[18] += 1;
+                    rem -= take;
+                } else if (rem >= 3) {
+                    const take = @min(rem, 10);
+                    rle[rle_len] = .{ .sym = 17, .extra_bits = 3, .extra_val = @intCast(take - 3) };
+                    rle_len += 1;
+                    cl_freqs[17] += 1;
+                    rem -= take;
+                } else {
+                    rle[rle_len] = .{ .sym = 0, .extra_bits = 0, .extra_val = 0 };
+                    rle_len += 1;
+                    cl_freqs[0] += 1;
+                    rem -= 1;
+                }
+            }
+        } else {
+            rle[rle_len] = .{ .sym = cur, .extra_bits = 0, .extra_val = 0 };
+            rle_len += 1;
+            cl_freqs[cur] += 1;
+            prev_nonzero = cur;
+            var rem = run - 1;
+            while (rem > 0) {
+                if (rem >= 3 and prev_nonzero != 0) {
+                    const take = @min(rem, 6);
+                    rle[rle_len] = .{ .sym = 16, .extra_bits = 2, .extra_val = @intCast(take - 3) };
+                    rle_len += 1;
+                    cl_freqs[16] += 1;
+                    rem -= take;
+                } else {
+                    rle[rle_len] = .{ .sym = cur, .extra_bits = 0, .extra_val = 0 };
+                    rle_len += 1;
+                    cl_freqs[cur] += 1;
+                    rem -= 1;
+                }
+            }
+        }
+        i += run;
+    }
+
+    var cl_lens: [19]u8 = undefined;
+    var cl_codes: [19]u32 = undefined;
+    vp8lBuildCodeLengths(&cl_freqs, 7, &cl_lens);
+    vp8lAssignCanonicalCodes(&cl_lens, 7, &cl_codes);
+
+    var cl_active: usize = 0;
+    for (cl_freqs) |f| {
+        if (f > 0) cl_active += 1;
+    }
+
+    var num_cl: usize = 4;
+    for (VP8L_CL_ORDER, 0..) |sym, idx| {
+        if (cl_lens[sym] > 0 and idx + 1 > num_cl) {
+            num_cl = idx + 1;
+        }
+    }
+
+    try bw.writeBits(allocator, 0, 1); // is_simple = 0
+    try bw.writeBits(allocator, @intCast(num_cl - 4), 4);
+    for (0..num_cl) |k| {
+        try bw.writeBits(allocator, cl_lens[VP8L_CL_ORDER[k]], 3);
+    }
+    try bw.writeBits(allocator, 0, 1); // use_max_symbol = 0
+
+    for (rle[0..rle_len]) |tok| {
+        if (cl_active > 1) {
+            try bw.writeBits(allocator, cl_codes[tok.sym], @intCast(cl_lens[tok.sym]));
+        }
+        if (tok.extra_bits > 0) {
+            try bw.writeBits(allocator, tok.extra_val, tok.extra_bits);
+        }
+    }
+}
+
+/// Encode 8-bit pixels (1/2/3/4 ch) as a true VP8L lossless WebP container,
+/// optionally muxing an `"XMP "` chunk (`VP8X` + `VP8L` + `XMP `) when `xmp` is non-empty.
+pub fn encodeWebpLossless(
+    allocator: Allocator,
+    pixels: []const u8,
+    width: u32,
+    height: u32,
+    channels: u32,
+    xmp: []const u8,
+) CodecError![]u8 {
+    if (width == 0 or height == 0 or width > 16384 or height > 16384) {
+        return error.InvalidDimensions;
+    }
+    if (channels < 1 or channels > 4) {
+        return error.UnsupportedChannels;
+    }
+    const px_count: usize = @as(usize, width) * @as(usize, height);
+    const needed_bytes: usize = std.math.mul(usize, px_count, channels) catch return error.InvalidDimensions;
+    if (pixels.len < needed_bytes) {
+        return error.BufferTooSmall;
+    }
+
+    // Pack pixels as ARGB u32 with SubtractGreen transform applied:
+    // (A << 24) | (((R - G) & 0xFF) << 16) | (G << 8) | ((B - G) & 0xFF).
+    const argb = try allocator.alloc(u32, px_count);
+    defer allocator.free(argb);
+
+    var alpha_is_used = false;
+    for (0..px_count) |idx| {
+        const base = idx * channels;
+        var r: u8 = undefined;
+        var g: u8 = undefined;
+        var b: u8 = undefined;
+        var a: u8 = 255;
+        switch (channels) {
+            1 => {
+                r = pixels[base];
+                g = r;
+                b = r;
+            },
+            2 => {
+                r = pixels[base];
+                g = r;
+                b = r;
+                a = pixels[base + 1];
+            },
+            3 => {
+                r = pixels[base];
+                g = pixels[base + 1];
+                b = pixels[base + 2];
+            },
+            4 => {
+                r = pixels[base];
+                g = pixels[base + 1];
+                b = pixels[base + 2];
+                a = pixels[base + 3];
+            },
+            else => unreachable,
+        }
+        if (a != 255) alpha_is_used = true;
+        const rg: u8 = r -% g;
+        const bg: u8 = b -% g;
+        argb[idx] = (@as(u32, a) << 24) | (@as(u32, rg) << 16) | (@as(u32, g) << 8) | @as(u32, bg);
+    }
+
+    // Tokenize with lightweight LZ77 (RLE + previous-row + 1-probe hash table).
+    const Token = struct {
+        // If len == 0: literal pixel index in `argb` stored in `dist`.
+        // If len > 0: backward reference of `len` pixels at pixel distance `dist`.
+        len: u16,
+        dist: u32,
+    };
+    var tokens: std.ArrayList(Token) = .empty;
+    defer tokens.deinit(allocator);
+    try tokens.ensureTotalCapacity(allocator, @min(px_count, 65536));
+
+    const HASH_BITS = 15;
+    const HASH_SIZE = 1 << HASH_BITS;
+    const hash_table = try allocator.alloc(i32, HASH_SIZE);
+    defer allocator.free(hash_table);
+    @memset(hash_table, -1);
+
+    var g_freqs: [280]u32 = @splat(0);
+    var r_freqs: [256]u32 = @splat(0);
+    var b_freqs: [256]u32 = @splat(0);
+    var a_freqs: [256]u32 = @splat(0);
+    var d_freqs: [40]u32 = @splat(0);
+
+    const MAX_MATCH_LEN: usize = 4096;
+    const MAX_MATCH_DIST: usize = 65536;
+    const w_usize: usize = width;
+
+    var pos: usize = 0;
+    while (pos < px_count) {
+        const cur = argb[pos];
+        const h: usize = @intCast((cur *% 0x1e35a7bd) >> (32 - HASH_BITS));
+        const prev_hash_pos = hash_table[h];
+        hash_table[h] = @intCast(pos);
+
+        var best_len: usize = 0;
+        var best_dist: usize = 0;
+        const max_len = @min(MAX_MATCH_LEN, px_count - pos);
+
+        // Candidate 1: horizontal RLE (dist = 1)
+        if (pos >= 1 and argb[pos - 1] == cur) {
+            var l: usize = 1;
+            while (l < max_len and argb[pos + l] == cur) : (l += 1) {}
+            if (l >= 3) {
+                best_len = l;
+                best_dist = 1;
+            }
+        }
+        // Candidate 2: directly above (dist = width)
+        if (best_len < 64 and pos >= w_usize and argb[pos - w_usize] == cur) {
+            var l: usize = 1;
+            while (l < max_len and argb[pos + l] == argb[pos - w_usize + l]) : (l += 1) {}
+            if (l >= 3 and l > best_len) {
+                best_len = l;
+                best_dist = w_usize;
+            }
+        }
+        // Candidate 3: hash match
+        if (best_len < 64 and prev_hash_pos >= 0) {
+            const cand: usize = @intCast(prev_hash_pos);
+            const dist = pos - cand;
+            if (dist >= 1 and dist <= MAX_MATCH_DIST and argb[cand] == cur) {
+                var l: usize = 1;
+                while (l < max_len and argb[pos + l] == argb[cand + l]) : (l += 1) {}
+                if (l >= 3 and l > best_len) {
+                    best_len = l;
+                    best_dist = dist;
+                }
+            }
+        }
+
+        if (best_len >= 3) {
+            try tokens.append(allocator, .{ .len = @intCast(best_len), .dist = @intCast(best_dist) });
+            const lp = vp8lPrefixCode(@intCast(best_len));
+            const dc = vp8lDistCode(@intCast(best_dist), width);
+            const dp = vp8lPrefixCode(dc);
+            g_freqs[256 + lp.code] += 1;
+            d_freqs[dp.code] += 1;
+
+            // Update hash for skipped positions (sample first few to keep speed high).
+            const update_end = @min(pos + best_len, pos + 8);
+            var u: usize = pos + 1;
+            while (u < update_end) : (u += 1) {
+                const uh: usize = @intCast((argb[u] *% 0x1e35a7bd) >> (32 - HASH_BITS));
+                hash_table[uh] = @intCast(u);
+            }
+            pos += best_len;
+        } else {
+            try tokens.append(allocator, .{ .len = 0, .dist = @intCast(pos) });
+            a_freqs[(cur >> 24) & 0xFF] += 1;
+            r_freqs[(cur >> 16) & 0xFF] += 1;
+            g_freqs[(cur >> 8) & 0xFF] += 1;
+            b_freqs[cur & 0xFF] += 1;
+            pos += 1;
+        }
+    }
+
+    var bw: Vp8lBitWriter = .{};
+    defer bw.deinit(allocator);
+    try bw.buf.ensureTotalCapacity(allocator, @max(64, px_count));
+
+    // 5-byte VP8L signature + header
+    try bw.buf.append(allocator, 0x2F);
+    const header_word: u32 =
+        (width - 1) |
+        ((height - 1) << 14) |
+        (@as(u32, if (alpha_is_used) 1 else 0) << 28);
+    var hdr_le: [4]u8 = undefined;
+    mem.writeInt(u32, &hdr_le, header_word, .little);
+    try bw.buf.appendSlice(allocator, &hdr_le);
+
+    // Transform: SubtractGreen (type 2), then end of transforms (0).
+    try bw.writeBits(allocator, 1, 1);
+    try bw.writeBits(allocator, 2, 2);
+    try bw.writeBits(allocator, 0, 1);
+
+    // No color cache (0), no meta-prefix codes (0).
+    try bw.writeBits(allocator, 0, 1);
+    try bw.writeBits(allocator, 0, 1);
+
+    // Write the 5 canonical Huffman prefix codes.
+    var g_lens: [280]u8 = undefined;
+    var g_codes: [280]u32 = undefined;
+    var r_lens: [256]u8 = undefined;
+    var r_codes: [256]u32 = undefined;
+    var b_lens: [256]u8 = undefined;
+    var b_codes: [256]u32 = undefined;
+    var a_lens: [256]u8 = undefined;
+    var a_codes: [256]u32 = undefined;
+    var d_lens: [40]u8 = undefined;
+    var d_codes: [40]u32 = undefined;
+
+    try vp8lWritePrefixCode(&bw, allocator, &g_freqs, &g_lens, &g_codes);
+    try vp8lWritePrefixCode(&bw, allocator, &r_freqs, &r_lens, &r_codes);
+    try vp8lWritePrefixCode(&bw, allocator, &b_freqs, &b_lens, &b_codes);
+    try vp8lWritePrefixCode(&bw, allocator, &a_freqs, &a_lens, &a_codes);
+    try vp8lWritePrefixCode(&bw, allocator, &d_freqs, &d_lens, &d_codes);
+
+    // Emit image bitstream tokens.
+    for (tokens.items) |tok| {
+        if (tok.len == 0) {
+            const p = argb[tok.dist];
+            const g: usize = (p >> 8) & 0xFF;
+            const r: usize = (p >> 16) & 0xFF;
+            const b: usize = p & 0xFF;
+            const a: usize = (p >> 24) & 0xFF;
+            try bw.writeBits(allocator, g_codes[g], @intCast(g_lens[g]));
+            try bw.writeBits(allocator, r_codes[r], @intCast(r_lens[r]));
+            try bw.writeBits(allocator, b_codes[b], @intCast(b_lens[b]));
+            try bw.writeBits(allocator, a_codes[a], @intCast(a_lens[a]));
+        } else {
+            const lp = vp8lPrefixCode(tok.len);
+            const gsym: usize = 256 + lp.code;
+            try bw.writeBits(allocator, g_codes[gsym], @intCast(g_lens[gsym]));
+            if (lp.extra_bits > 0) {
+                try bw.writeBits(allocator, lp.extra_val, lp.extra_bits);
+            }
+            const dc = vp8lDistCode(tok.dist, width);
+            const dp = vp8lPrefixCode(dc);
+            try bw.writeBits(allocator, d_codes[dp.code], @intCast(d_lens[dp.code]));
+            if (dp.extra_bits > 0) {
+                try bw.writeBits(allocator, dp.extra_val, dp.extra_bits);
+            }
+        }
+    }
+    try bw.flush(allocator);
+
+    const vp8l_payload = bw.buf.items;
+    const pad: usize = vp8l_payload.len & 1;
+    const riff_body_len: usize = 4 + 8 + vp8l_payload.len + pad;
+
+    var simple = try allocator.alloc(u8, 8 + riff_body_len);
+    @memcpy(simple[0..4], "RIFF");
+    mem.writeInt(u32, simple[4..8], @intCast(riff_body_len), .little);
+    @memcpy(simple[8..12], "WEBP");
+    @memcpy(simple[12..16], "VP8L");
+    mem.writeInt(u32, simple[16..20], @intCast(vp8l_payload.len), .little);
+    @memcpy(simple[20 .. 20 + vp8l_payload.len], vp8l_payload);
+    if (pad == 1) simple[20 + vp8l_payload.len] = 0;
+
+    if (xmp.len == 0) {
+        return simple;
+    }
+    defer allocator.free(simple);
+    return webpAttachXmp(allocator, simple, xmp);
 }
 
 // ============================================================================
@@ -522,6 +1471,30 @@ fn paethPredictor(a: u8, b: u8, c: u8) u8 {
     return c;
 }
 
+fn buildPngIccpPayload(allocator: Allocator, icc: []const u8) Allocator.Error!?[]u8 {
+    if (icc.len == 0 or icc.len > MAX_ICC_BYTES) return null;
+    var comp_aw: std.Io.Writer.Allocating = try .initCapacity(allocator, @max(256, icc.len / 2));
+    defer comp_aw.deinit();
+
+    const comp_buf = try allocator.alloc(u8, flate.max_window_len);
+    defer allocator.free(comp_buf);
+    const comp = try allocator.create(flate.Compress);
+    defer allocator.destroy(comp);
+
+    comp.* = flate.Compress.init(&comp_aw.writer, comp_buf, .zlib, .default) catch return null;
+    comp.writer.writeAll(icc) catch return null;
+    comp.finish() catch return null;
+
+    const compressed = comp_aw.written();
+    const profile_name = "ICC Profile";
+    const payload = try allocator.alloc(u8, profile_name.len + 2 + compressed.len);
+    @memcpy(payload[0..profile_name.len], profile_name);
+    payload[profile_name.len] = 0; // NUL terminator
+    payload[profile_name.len + 1] = 0; // compression method: zlib deflate
+    @memcpy(payload[profile_name.len + 2 ..], compressed);
+    return payload;
+}
+
 /// Encode 8-bit pixels (1/2/3/4 ch) to PNG, optionally embedding `iTXt` `"XML:com.adobe.xmp"`.
 pub fn encodePng(
     allocator: Allocator,
@@ -532,6 +1505,22 @@ pub fn encodePng(
     quality: i32,
     png_level: i32,
     xmp: []const u8,
+) CodecError![]u8 {
+    return encodePngWithMetadata(allocator, pixels, width, height, channels, quality, png_level, xmp, &.{}, &.{});
+}
+
+/// Encode 8-bit pixels (1/2/3/4 ch) to PNG, optionally embedding `iCCP`, `eXIf`, and `iTXt` XMP.
+pub fn encodePngWithMetadata(
+    allocator: Allocator,
+    pixels: []const u8,
+    width: u32,
+    height: u32,
+    channels: u32,
+    quality: i32,
+    png_level: i32,
+    xmp: []const u8,
+    exif: []const u8,
+    icc: []const u8,
 ) CodecError![]u8 {
     if (width == 0 or height == 0) return error.InvalidDimensions;
     const c: usize = channels;
@@ -632,7 +1621,7 @@ pub fn encodePng(
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, 64 + xmp.len + idat_bytes.len);
+    try out.ensureTotalCapacity(allocator, 64 + xmp.len + exif.len + icc.len + idat_bytes.len);
 
     try out.appendSlice(allocator, &PNG_SIG);
 
@@ -645,6 +1634,20 @@ pub fn encodePng(
     ihdr[11] = 0; // filter
     ihdr[12] = 0; // interlace
     try writePngChunk(&out, allocator, "IHDR", &ihdr);
+
+    if (icc.len > 0 and icc.len <= MAX_ICC_BYTES) {
+        if (try buildPngIccpPayload(allocator, icc)) |iccp| {
+            defer allocator.free(iccp);
+            try writePngChunk(&out, allocator, "iCCP", iccp);
+        }
+    }
+
+    if (exif.len > 0 and exif.len <= MAX_EXIF_BYTES) {
+        const tiff = stripExifHeader(exif);
+        if (tiff.len > 0) {
+            try writePngChunk(&out, allocator, "eXIf", tiff);
+        }
+    }
 
     if (xmp.len > 0) {
         const kw = "XML:com.adobe.xmp";
@@ -1344,6 +2347,23 @@ pub fn encodeJpeg(
     subsampling: i32,
     xmp: []const u8,
 ) CodecError![]u8 {
+    return encodeJpegWithMetadata(allocator, pixels, width, height, channels, quality, subsampling, xmp, &.{}, &.{});
+}
+
+/// Encode 8-bit pixels (1/3/4 ch; 4ch premultiplied over black -> RGB) to baseline JPEG,
+/// optionally embedding APP1 EXIF, APP1 XMP, and multi-segment APP2 ICC_PROFILE markers.
+pub fn encodeJpegWithMetadata(
+    allocator: Allocator,
+    pixels: []const u8,
+    width: u32,
+    height: u32,
+    channels: u32,
+    quality: i32,
+    subsampling: i32,
+    xmp: []const u8,
+    exif: []const u8,
+    icc: []const u8,
+) CodecError![]u8 {
     if (width == 0 or height == 0 or width > 65535 or height > 65535) {
         return error.InvalidDimensions;
     }
@@ -1376,7 +2396,7 @@ pub fn encodeJpeg(
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, @max(4096, expected / 4) + xmp.len);
+    try out.ensureTotalCapacity(allocator, @max(4096, expected / 4) + xmp.len + exif.len + icc.len);
 
     // SOI
     try out.appendSlice(allocator, &[_]u8{ 0xFF, 0xD8 });
@@ -1386,6 +2406,17 @@ pub fn encodeJpeg(
         0xFF, 0xE0, 0x00, 16, 'J', 'F', 'I', 'F', 0x00, 1, 1, 0, 0, 1, 0, 1, 0, 0,
     });
 
+    // APP1 EXIF
+    if (exif.len > 0 and exif.len <= MAX_EXIF_BYTES) {
+        const tiff = stripExifHeader(exif);
+        if (tiff.len > 0 and tiff.len <= 65533 - 6) {
+            const seg_len: u16 = @intCast(2 + 6 + tiff.len);
+            try out.appendSlice(allocator, &[_]u8{ 0xFF, 0xE1, @intCast(seg_len >> 8), @intCast(seg_len & 0xFF) });
+            try out.appendSlice(allocator, "Exif\x00\x00");
+            try out.appendSlice(allocator, tiff);
+        }
+    }
+
     // APP1 XMP
     if (xmp.len > 0) {
         const payload_len = JPEG_XMP_NAMESPACE.len + xmp.len;
@@ -1394,6 +2425,23 @@ pub fn encodeJpeg(
             try out.appendSlice(allocator, &[_]u8{ 0xFF, 0xE1, @intCast(seg_len >> 8), @intCast(seg_len & 0xFF) });
             try out.appendSlice(allocator, JPEG_XMP_NAMESPACE);
             try out.appendSlice(allocator, xmp);
+        }
+    }
+
+    // APP2 ICC_PROFILE (multi-segment, 65519 bytes per segment, up to 255 segments)
+    if (icc.len > 0 and icc.len <= MAX_ICC_BYTES) {
+        const max_chunk: usize = 65519;
+        const total_chunks = (icc.len + max_chunk - 1) / max_chunk;
+        if (total_chunks <= 255) {
+            for (0..total_chunks) |ci| {
+                const start = ci * max_chunk;
+                const chunk_len = @min(max_chunk, icc.len - start);
+                const seg_len: u16 = @intCast(2 + 14 + chunk_len);
+                try out.appendSlice(allocator, &[_]u8{ 0xFF, 0xE2, @intCast(seg_len >> 8), @intCast(seg_len & 0xFF) });
+                try out.appendSlice(allocator, "ICC_PROFILE\x00");
+                try out.appendSlice(allocator, &[_]u8{ @intCast(ci + 1), @intCast(total_chunks) });
+                try out.appendSlice(allocator, icc[start .. start + chunk_len]);
+            }
         }
     }
 
@@ -2395,6 +3443,68 @@ test "webp attach xmp simple and extended vp8x" {
     try t.expectError(error.InvalidWebp, webpAttachXmp(t.allocator, "not-webp", xmp));
 }
 
+test "webp lossless vp8l encode container structure, alpha flag, and xmp" {
+    const t = std.testing;
+    const xmp = try buildSrXmp(t.allocator, "Real-ESRGANv3-anime-x2", 2, 1730000000);
+    defer t.allocator.free(xmp);
+
+    // 3ch RGB gradient without XMP -> simple RIFF/WEBP/VP8L container, alpha_is_used=0
+    const w: u32 = 17;
+    const h: u32 = 13;
+    var rgb: [w * h * 3]u8 = undefined;
+    for (0..h) |y| {
+        for (0..w) |x| {
+            const idx = (y * w + x) * 3;
+            rgb[idx] = @intCast((x * 15 + y * 3) & 0xFF);
+            rgb[idx + 1] = @intCast((y * 19 + 50) & 0xFF);
+            rgb[idx + 2] = @intCast(((x ^ y) * 17) & 0xFF);
+        }
+    }
+    const webp_rgb = try encodeWebpLossless(t.allocator, &rgb, w, h, 3, "");
+    defer t.allocator.free(webp_rgb);
+    try t.expectEqualStrings("RIFF", webp_rgb[0..4]);
+    try t.expectEqualStrings("WEBP", webp_rgb[8..12]);
+    try t.expectEqualStrings("VP8L", webp_rgb[12..16]);
+    try t.expectEqual(@as(u8, 0x2F), webp_rgb[20]);
+    try t.expectEqual(@as(u8, 0), (webp_rgb[24] >> 4) & 1);
+    const dims = webpBitstreamDims("VP8L", webp_rgb[20..]).?;
+    try t.expectEqual(w, dims[0]);
+    try t.expectEqual(h, dims[1]);
+
+    // 4ch RGBA with transparency + XMP -> VP8X (alpha+XMP flags) + VP8L + XMP
+    var rgba: [w * h * 4]u8 = undefined;
+    for (0..w * h) |i| {
+        rgba[i * 4] = rgb[i * 3];
+        rgba[i * 4 + 1] = rgb[i * 3 + 1];
+        rgba[i * 4 + 2] = rgb[i * 3 + 2];
+        rgba[i * 4 + 3] = @intCast((i * 13) & 0xFF);
+    }
+    const webp_rgba = try encodeWebpLossless(t.allocator, &rgba, w, h, 4, xmp);
+    defer t.allocator.free(webp_rgba);
+    try t.expectEqualStrings("RIFF", webp_rgba[0..4]);
+    try t.expectEqualStrings("WEBP", webp_rgba[8..12]);
+    try t.expectEqualStrings("VP8X", webp_rgba[12..16]);
+    try t.expect((webp_rgba[20] & 0x10) != 0); // alpha flag
+    try t.expect((webp_rgba[20] & 0x04) != 0); // XMP flag
+    try t.expect(mem.indexOf(u8, webp_rgba, "VP8L") != null);
+    try t.expect(mem.indexOf(u8, webp_rgba, "VP8 ") == null);
+    var m = (try probeSrMarker(t.allocator, webp_rgba)).?;
+    defer m.deinit(t.allocator);
+    try t.expectEqualStrings("Real-ESRGANv3-anime-x2", m.model);
+    try t.expectEqual(@as(i32, 2), m.scale);
+
+    // 1x1 solid image edge case (single-symbol simple prefix codes)
+    const px1 = [_]u8{ 42, 128, 200 };
+    const webp_1x1 = try encodeWebpLossless(t.allocator, &px1, 1, 1, 3, "");
+    defer t.allocator.free(webp_1x1);
+    try t.expectEqualStrings("VP8L", webp_1x1[12..16]);
+
+    // Invalid inputs
+    try t.expectError(error.InvalidDimensions, encodeWebpLossless(t.allocator, &px1, 0, 1, 3, ""));
+    try t.expectError(error.UnsupportedChannels, encodeWebpLossless(t.allocator, &px1, 1, 1, 5, ""));
+    try t.expectError(error.BufferTooSmall, encodeWebpLossless(t.allocator, &px1, 2, 2, 3, ""));
+}
+
 test "png 2ch gray-alpha and jpeg 1ch/4ch and autorotate 1..8" {
     const t = std.testing;
 
@@ -2457,4 +3567,202 @@ test "png 2ch gray-alpha and jpeg 1ch/4ch and autorotate 1..8" {
             try t.expectEqual(@as(u32, 2), rh);
         }
     }
+
+    // 256-color gradient exercises normal (non-simple) VP8L prefix codes & RLE code-length order.
+    var grad: [256 * 3]u8 = undefined;
+    for (0..256) |i| {
+        grad[i * 3] = @intCast(i);
+        grad[i * 3 + 1] = @intCast(255 - i);
+        grad[i * 3 + 2] = @intCast((i * 3) & 0xFF);
+    }
+    const vp8l_grad = try encodeWebpLossless(t.allocator, &grad, 256, 1, 3, "");
+    defer t.allocator.free(vp8l_grad);
+    try t.expectEqualStrings("RIFF", vp8l_grad[0..4]);
+    try t.expectEqualStrings("WEBP", vp8l_grad[8..12]);
+    try t.expectEqualStrings("VP8L", vp8l_grad[12..16]);
+    try t.expectEqual(@as(u8, 0x2F), vp8l_grad[20]);
+    const dims_grad = webpBitstreamDims("VP8L", vp8l_grad[20..]) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(u32, 256), dims_grad[0]);
+    try t.expectEqual(@as(u32, 1), dims_grad[1]);
+}
+
+fn makeTestExifTiff(allocator: Allocator, little: bool, orientation: u16) ![]u8 {
+    const model = "Canon EOS R5\x00";
+    const dt = "2026:12:22 06:30:00\x00";
+    const model_off: u32 = 50;
+    const dt_off: u32 = model_off + @as(u32, @intCast(model.len));
+
+    var tiff: std.ArrayList(u8) = .empty;
+    errdefer tiff.deinit(allocator);
+    try tiff.appendSlice(allocator, if (little) "II" else "MM");
+    var b2: [2]u8 = undefined;
+    var b4: [4]u8 = undefined;
+    const endian: std.builtin.Endian = if (little) .little else .big;
+    mem.writeInt(u16, &b2, 42, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u32, &b4, 8, endian);
+    try tiff.appendSlice(allocator, &b4);
+
+    // 3 IFD0 entries: Model (0x0110), Orientation (0x0112), DateTime (0x0132)
+    mem.writeInt(u16, &b2, 3, endian);
+    try tiff.appendSlice(allocator, &b2);
+
+    // Entry 1: Model
+    mem.writeInt(u16, &b2, 0x0110, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u16, &b2, 2, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u32, &b4, @intCast(model.len), endian);
+    try tiff.appendSlice(allocator, &b4);
+    mem.writeInt(u32, &b4, model_off, endian);
+    try tiff.appendSlice(allocator, &b4);
+
+    // Entry 2: Orientation
+    mem.writeInt(u16, &b2, 0x0112, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u16, &b2, 3, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u32, &b4, 1, endian);
+    try tiff.appendSlice(allocator, &b4);
+    mem.writeInt(u16, &b2, orientation, endian);
+    try tiff.appendSlice(allocator, &b2);
+    try tiff.appendSlice(allocator, &[_]u8{ 0, 0 });
+
+    // Entry 3: DateTime
+    mem.writeInt(u16, &b2, 0x0132, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u16, &b2, 2, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u32, &b4, @intCast(dt.len), endian);
+    try tiff.appendSlice(allocator, &b4);
+    mem.writeInt(u32, &b4, dt_off, endian);
+    try tiff.appendSlice(allocator, &b4);
+
+    // Next IFD offset = 0
+    try tiff.appendSlice(allocator, &[_]u8{ 0, 0, 0, 0 });
+    try tiff.appendSlice(allocator, model);
+    try tiff.appendSlice(allocator, dt);
+    return tiff.toOwnedSlice(allocator);
+}
+
+test "exif and icc roundtrip across jpeg png and webp with orientation normalization" {
+    const t = std.testing;
+    const xmp = try buildSrXmp(t.allocator, "NomosUni-SPAN-x2", 2, 1730000555);
+    defer t.allocator.free(xmp);
+
+    var icc: [512]u8 = undefined;
+    for (0..icc.len) |i| icc[i] = @intCast((i * 37 + 11) & 0xFF);
+
+    const px: [4 * 4 * 3]u8 = @splat(120);
+    const simple_webp = [_]u8{
+        'R',  'I',  'F',  'F',
+        18,   0,    0,    0,
+        'W',  'E',  'B',  'P',
+        'V',  'P',  '8',  'L',
+        6,    0,    0,    0,
+        0x2F, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    };
+
+    for ([_]bool{ true, false }) |little| {
+        const exif_rot6 = try makeTestExifTiff(t.allocator, little, 6);
+        defer t.allocator.free(exif_rot6);
+
+        // 1. JPEG encode with Orientation=6 EXIF + ICC + XMP -> extract normalizes Orientation to 1
+        const jpg = try encodeJpegWithMetadata(t.allocator, &px, 4, 4, 3, 92, 444, xmp, exif_rot6, &icc);
+        defer t.allocator.free(jpg);
+
+        var jpg_meta = try extractMetadata(t.allocator, jpg);
+        defer jpg_meta.deinit(t.allocator);
+        try t.expectEqual(@as(u8, 1), orientationFromTiff(jpg_meta.exif));
+        try t.expect(mem.indexOf(u8, jpg_meta.exif, "Canon EOS R5") != null);
+        try t.expect(mem.indexOf(u8, jpg_meta.exif, "2026:12:22 06:30:00") != null);
+        try t.expectEqualSlices(u8, &icc, jpg_meta.icc);
+
+        var m_jpg = (try probeSrMarker(t.allocator, jpg)).?;
+        defer m_jpg.deinit(t.allocator);
+        try t.expectEqualStrings("NomosUni-SPAN-x2", m_jpg.model);
+
+        // 2. PNG encode with normalized EXIF + ICC + XMP -> extract round-trip
+        const png = try encodePngWithMetadata(t.allocator, &px, 4, 4, 3, 90, -1, xmp, jpg_meta.exif, jpg_meta.icc);
+        defer t.allocator.free(png);
+
+        var png_meta = try extractMetadata(t.allocator, png);
+        defer png_meta.deinit(t.allocator);
+        try t.expectEqual(@as(u8, 1), orientationFromTiff(png_meta.exif));
+        try t.expectEqualSlices(u8, jpg_meta.exif, png_meta.exif);
+        try t.expectEqualSlices(u8, &icc, png_meta.icc);
+
+        var m_png = (try probeSrMarker(t.allocator, png)).?;
+        defer m_png.deinit(t.allocator);
+        try t.expectEqualStrings("NomosUni-SPAN-x2", m_png.model);
+
+        // 3. WebP mux with EXIF + ICC + XMP -> extract round-trip
+        const webp = try webpAttachMetadata(t.allocator, &simple_webp, xmp, png_meta.exif, png_meta.icc);
+        defer t.allocator.free(webp);
+
+        var webp_meta = try extractMetadata(t.allocator, webp);
+        defer webp_meta.deinit(t.allocator);
+        try t.expectEqual(@as(u8, 1), orientationFromTiff(webp_meta.exif));
+        try t.expectEqualSlices(u8, jpg_meta.exif, webp_meta.exif);
+        try t.expectEqualSlices(u8, &icc, webp_meta.icc);
+
+        var m_webp = (try probeSrMarker(t.allocator, webp)).?;
+        defer m_webp.deinit(t.allocator);
+        try t.expectEqualStrings("NomosUni-SPAN-x2", m_webp.model);
+    }
+}
+
+test "multi-segment jpeg app2 icc reassembly" {
+    const t = std.testing;
+    // > 65519 * 2 bytes forces 3 APP2 ICC_PROFILE segments
+    const large_icc = try t.allocator.alloc(u8, 140_000);
+    defer t.allocator.free(large_icc);
+    for (0..large_icc.len) |i| {
+        large_icc[i] = @intCast((i * 131 + 17) & 0xFF);
+    }
+
+    const px: [4 * 4 * 3]u8 = @splat(99);
+    const jpg = try encodeJpegWithMetadata(t.allocator, &px, 4, 4, 3, 90, 444, "", &.{}, large_icc);
+    defer t.allocator.free(jpg);
+
+    var meta = try extractMetadata(t.allocator, jpg);
+    defer meta.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), meta.exif.len);
+    try t.expectEqualSlices(u8, large_icc, meta.icc);
+}
+
+test "truncated and corrupt metadata degrades gracefully" {
+    const t = std.testing;
+
+    // Truncated JPEG APP1 EXIF & incomplete APP2 ICC (1 of 2 missing)
+    const bad_jpg = [_]u8{
+        0xFF, 0xD8,
+        0xFF, 0xE1, 0x00, 0x0A, 'E', 'x', 'i', 'f', 0x00, 0x00, 'I',  'I', // truncated TIFF
+        0xFF, 0xE2, 0x00, 0x14, 'I', 'C', 'C', '_', 'P',  'R',  'O',  'F',
+        'I',  'L',  'E',  0x00, 1,   2,   1,   2,   3,    4,    0xFF, 0xD9,
+    };
+    var m1 = try extractMetadata(t.allocator, &bad_jpg);
+    defer m1.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), m1.exif.len);
+    try t.expectEqual(@as(usize, 0), m1.icc.len);
+
+    // PNG with corrupt zlib inside iCCP and truncated eXIf
+    var bad_png: std.ArrayList(u8) = .empty;
+    defer bad_png.deinit(t.allocator);
+    try bad_png.appendSlice(t.allocator, &PNG_SIG);
+    try writePngChunk(&bad_png, t.allocator, "iCCP", "Bad\x00\x00\xFF\xFF\xFF");
+    try writePngChunk(&bad_png, t.allocator, "eXIf", "II\x2A");
+    try writePngChunk(&bad_png, t.allocator, "IEND", &.{});
+
+    var m2 = try extractMetadata(t.allocator, bad_png.items);
+    defer m2.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), m2.exif.len);
+    try t.expectEqual(@as(usize, 0), m2.icc.len);
+
+    // Truncated WebP RIFF header
+    var m3 = try extractMetadata(t.allocator, "RIFF\xFF\x00\x00\x00WEBPEXIF\x99\x00\x00\x00II");
+    defer m3.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), m3.exif.len);
+    try t.expectEqual(@as(usize, 0), m3.icc.len);
 }

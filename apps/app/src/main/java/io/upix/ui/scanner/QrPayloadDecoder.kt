@@ -37,14 +37,12 @@ internal object QrPayloadDecoder {
         private var compactBuf = ByteArray(0)
         private var consecutiveMisses = 0
 
-        @Suppress("UNUSED_PARAMETER")
         fun decode(
             buffer: ByteBuffer,
             width: Int,
             height: Int,
             rowStride: Int,
-            pixelStride: Int,
-            rotationDegrees: Int = 0
+            pixelStride: Int
         ): String? {
             if (width <= 0 || height <= 0) {
                 return null
@@ -84,66 +82,6 @@ internal object QrPayloadDecoder {
         }
     }
 
-    @Suppress("UNUSED_PARAMETER")
-    fun decodeYPlane(
-        yPlane: ByteArray,
-        width: Int,
-        height: Int,
-        rotationDegrees: Int = 0,
-        tryHarder: Boolean = false
-    ): String? {
-        if (width <= 0 || height <= 0) {
-            return null
-        }
-        val source = PlanarYUVLuminanceSource(yPlane, width, height, 0, 0, width, height, false)
-        val bitmap = BinaryBitmap(HybridBinarizer(source))
-        val reader = QRCodeReader()
-        val decodeHints = if (tryHarder) tryHarderHints else fastHints
-        return try {
-            reader.decode(bitmap, decodeHints).text?.trim()?.takeIf { it.isNotEmpty() }
-        } catch (_: ReaderException) {
-            null
-        } finally {
-            reader.reset()
-        }
-    }
-
-    fun compactYPlane(
-        buffer: ByteBuffer,
-        width: Int,
-        height: Int,
-        rowStride: Int,
-        pixelStride: Int
-    ): ByteArray {
-        val out = ByteArray(width * height)
-        compactInto(
-            buffer = buffer,
-            width = width,
-            height = height,
-            rowStride = rowStride,
-            pixelStride = pixelStride,
-            out = out
-        )
-        return out
-    }
-
-    internal fun rotateY(
-        src: ByteArray,
-        width: Int,
-        height: Int,
-        rotationDegrees: Int
-    ): Triple<ByteArray, Int, Int> {
-        val rotation = ((rotationDegrees % 360) + 360) % 360
-        return when (rotation) {
-            90, 180, 270 -> {
-                val dst = ByteArray(width * height)
-                val (outW, outH) = rotateInto(src, width, height, rotation, dst)
-                Triple(dst, outW, outH)
-            }
-            else -> Triple(src, width, height)
-        }
-    }
-
     private fun compactInto(
         buffer: ByteBuffer,
         width: Int,
@@ -170,41 +108,6 @@ internal object QrPayloadDecoder {
                     out[offset++] = src.get(rowStart + col * pixelStride)
                 }
             }
-        }
-    }
-
-    private fun rotateInto(
-        src: ByteArray,
-        width: Int,
-        height: Int,
-        rotation: Int,
-        dst: ByteArray
-    ): Pair<Int, Int> {
-        return when (rotation) {
-            90 -> {
-                for (y in 0 until height) {
-                    for (x in 0 until width) {
-                        dst[x * height + (height - 1 - y)] = src[y * width + x]
-                    }
-                }
-                height to width
-            }
-            180 -> {
-                val last = width * height - 1
-                for (i in 0 until width * height) {
-                    dst[last - i] = src[i]
-                }
-                width to height
-            }
-            270 -> {
-                for (y in 0 until height) {
-                    for (x in 0 until width) {
-                        dst[(width - 1 - x) * height + y] = src[y * width + x]
-                    }
-                }
-                height to width
-            }
-            else -> width to height
         }
     }
 }

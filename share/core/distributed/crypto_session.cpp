@@ -2,6 +2,7 @@
 #include "utils/crypto_sodium.hpp"
 #include <sodium.h>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace upix {
@@ -32,26 +33,32 @@ auto EncryptedSession::seal(const MessageHeader& header,
                             const void* plaintext_payload) const -> std::vector<uint8_t> {
     if (!active_) throw std::runtime_error("EncryptedSession::seal before activate");
     const uint32_t pt_len = header.payload_length;
-    const size_t nonce_len = 24;  // crypto_box_NONCEBYTES == crypto_secretbox_NONCEBYTES
-    const size_t ct_len = pt_len + 16;  // crypto_secretbox_MACBYTES
+    constexpr size_t overhead = crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES;
+    if (static_cast<size_t>(pt_len) > std::numeric_limits<uint32_t>::max() - overhead) {
+        throw std::overflow_error("EncryptedSession::seal payload too large");
+    }
+    const size_t nonce_ct_len = static_cast<size_t>(pt_len) + overhead;
 
     // 修改后的 header:payload_length 改为 nonce+ct 长度,checksum 置 0
     // (明文 CRC 会泄露信息,且 Poly1305 MAC 已提供强完整性校验)
     MessageHeader out_hdr = header;
-    out_hdr.payload_length = static_cast<uint32_t>(nonce_len + ct_len);
+    out_hdr.payload_length = static_cast<uint32_t>(nonce_ct_len);
     out_hdr.checksum = 0;
 
+    // 单次分配完整 wire 帧:14B header + 24B nonce + (pt_len + 16B MAC) ciphertext
+    std::vector<uint8_t> wire(Protocol::HEADER_SIZE + nonce_ct_len);
     // 手工 pack 14B header(小端,与 parse_header 读取顺序一致)
-    std::vector<uint8_t> wire(Protocol::HEADER_SIZE);
-    put_u32(wire.data()+0, out_hdr.magic);
-    put_u16(wire.data()+4, static_cast<uint16_t>(out_hdr.type));
-    put_u32(wire.data()+6, out_hdr.payload_length);
-    put_u32(wire.data()+10, out_hdr.checksum);
+    put_u32(wire.data() + 0, out_hdr.magic);
+    put_u16(wire.data() + 4, static_cast<uint16_t>(out_hdr.type));
+    put_u32(wire.data() + 6, out_hdr.payload_length);
+    put_u32(wire.data() + 10, out_hdr.checksum);
 
-    // 产 nonce+ct,追加
-    auto nonce_ct = sodium::secretbox_seal(
-        key_.data(), static_cast<const uint8_t*>(plaintext_payload), pt_len);
-    wire.insert(wire.end(), nonce_ct.begin(), nonce_ct.end());
+    // 直接写入 nonce+ct,避免额外整帧分配与拷贝
+    sodium::secretbox_seal_into(
+        key_.data(),
+        static_cast<const uint8_t*>(plaintext_payload),
+        pt_len,
+        wire.data() + Protocol::HEADER_SIZE);
     return wire;
 }
 

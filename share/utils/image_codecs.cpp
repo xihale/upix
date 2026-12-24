@@ -1,4 +1,5 @@
 #include "image_internal.hpp"
+#include "jpeg_internal.hpp"
 #include "exif.hpp"
 #include "logger.hpp"
 #include "sr_marker.hpp"
@@ -30,8 +31,8 @@
 
 extern "C" {
 #include <png.h>
-#include <jpeglib.h>
 #include <webp/decode.h>
+#include <webp/demux.h>
 #include <webp/encode.h>
 #include <webp/mux.h>
 #include <libdeflate.h>
@@ -866,16 +867,6 @@ auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int leve
     return true;
 }
 
-// libjpeg's default error_exit calls exit() — on ANY thread that is fatal
-// to the whole process (a corrupt remote submit would take the entire
-// coordinator down mid-batch). Route hard errors through a C++ exception
-// instead; unwinding stops at the try in load_jpeg below, whose guard
-// releases the decompress state. libjpeg frames are plain C (nothing to
-// clean up), so table-based unwinding crosses them safely.
-struct JpegErrorHook {
-    jpeg_error_mgr pub{};
-    std::string message;
-};
 struct DecompressGuard {
     jpeg_decompress_struct* p;
     ~DecompressGuard() { jpeg_destroy_decompress(p); }
@@ -947,10 +938,7 @@ struct StripedPngWriter::Impl {
     std::jthread writer_thread;
 
     void fail_locked(int code, const std::string& msg) {
-        if (!poisoned) {
-            poisoned = true;
-            error = ImageError{code, msg};
-        }
+        record_first_error(poisoned, error, code, msg);
     }
 
     void close_file() noexcept {
@@ -961,20 +949,11 @@ struct StripedPngWriter::Impl {
     }
 
     bool close_file_checked() noexcept {
-        if (file == nullptr) {
-            return true;
-        }
-        bool ok = !std::ferror(file);
-        if (std::fclose(file) != 0) {
-            ok = false;
-        }
-        file = nullptr;
-        return ok;
+        return detail::close_file_checked(file);
     }
 
     void discard_staged_file() noexcept {
-        std::error_code ec;
-        std::filesystem::remove(tmp_path, ec);
+        detail::discard_staged_file(tmp_path);
     }
 
     static void stripe_worker_fn(void* raw_ctx, ZlibSlot& zslot) noexcept {
@@ -1375,19 +1354,8 @@ void StripedPngWriter::write_rows(int y0, int rows, const uint8_t* data) noexcep
         if (impl.poisoned || impl.finished || impl.abort) {
             return;
         }
-        if (data == nullptr) {
-            impl.fail_locked(3, "streaming encoder fed a null band");
-            impl.cv_write.notify_all();
-            return;
-        }
-        if (y0 != impl.next_y) {
-            impl.fail_locked(3, std::string("streaming encoder fed out of order: expected y0=") +
-                                    std::to_string(impl.next_y) + ", got " + std::to_string(y0));
-            impl.cv_write.notify_all();
-            return;
-        }
-        if (y0 + rows > impl.height) {
-            impl.fail_locked(3, "streaming encoder fed rows beyond the image height");
+        if (auto err = validate_streaming_row_band(y0, rows, data, impl.next_y, impl.height)) {
+            impl.fail_locked(err->code, err->message);
             impl.cv_write.notify_all();
             return;
         }
@@ -1710,40 +1678,11 @@ void write_jpeg_metadata_markers(jpeg_compress_struct* cinfo,
     }
 }
 
-auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp,
-                         const EncoderOptions& opts,
-                         const ImageMetadata& metadata)
-    -> expected<std::vector<uint8_t>, ImageError> {
-    const int channels = image.channels();
-    if (channels < 1 || channels > 4) {
-        return std::unexpected(ImageError{15, "JPEG only supports 1 to 4 channels"});
-    }
-
-    const int out_channels = (channels == 1 || channels == 2) ? 1 : 3;
-    const int width = image.width();
-    const int height = image.height();
-    const int clamped_quality = std::clamp(quality, 1, 100);
-
-    jpeg_compress_struct cinfo{};
-    JpegErrorHook hook{};
-    unsigned char* out_buffer = nullptr;
-    size_t out_size = 0;
-
-    // Same exit()-default landmine as the decode side: an encoder
-    // error must come back as ImageError, not kill the process.
-    cinfo.err = &hook.pub;
-    jpeg_std_error(&hook.pub);
-    hook.pub.error_exit = [](j_common_ptr jerr_info) {
-        auto* self = reinterpret_cast<JpegErrorHook*>(jerr_info->err);
-        char buf[JMSG_LENGTH_MAX] = {};
-        (*jerr_info->err->format_message)(jerr_info, buf);
-        self->message = buf;
-        throw std::runtime_error(buf);
-    };
-    jpeg_create_compress(&cinfo);
-    CompressGuard guard{&cinfo};
-    jpeg_mem_dest(&cinfo, &out_buffer, &out_size);
-
+void configure_and_start_jpeg_compress(jpeg_compress_struct& cinfo,
+                                       int width, int height, int out_channels,
+                                       int quality, const std::string& xmp,
+                                       const EncoderOptions& opts,
+                                       const ImageMetadata& metadata) {
     cinfo.image_width = static_cast<JDIMENSION>(width);
     cinfo.image_height = static_cast<JDIMENSION>(height);
     cinfo.input_components = out_channels;
@@ -1766,16 +1705,44 @@ auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp
             cinfo.comp_info[c].v_samp_factor = 1;
         }
     }
-    jpeg_set_quality(&cinfo, clamped_quality, TRUE);
+    jpeg_set_quality(&cinfo, std::clamp(quality, 1, 100), TRUE);
     jpeg_start_compress(&cinfo, TRUE);
 
     write_jpeg_metadata_markers(&cinfo, xmp, metadata);
+}
+
+auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp,
+                         const EncoderOptions& opts,
+                         const ImageMetadata& metadata)
+    -> expected<std::vector<uint8_t>, ImageError> {
+    const int channels = image.channels();
+    if (channels < 1 || channels > 4) {
+        return std::unexpected(ImageError{15, "JPEG only supports 1 to 4 channels"});
+    }
+
+    const int out_channels = (channels == 1 || channels == 2) ? 1 : 3;
+    const int width = image.width();
+    const int height = image.height();
+
+    jpeg_compress_struct cinfo{};
+    JpegErrorHook hook{};
+    unsigned char* out_buffer = nullptr;
+    size_t out_size = 0;
+
+    // Same exit()-default landmine as the decode side: an encoder
+    // error must come back as ImageError, not kill the process.
+    attach_jpeg_error_hook(cinfo, hook);
+    jpeg_create_compress(&cinfo);
+    CompressGuard guard{&cinfo};
+    jpeg_mem_dest(&cinfo, &out_buffer, &out_size);
 
     const size_t src_row_stride =
         static_cast<size_t>(width) * static_cast<size_t>(channels);
     const uint8_t* data = image.data();
 
     try {
+        configure_and_start_jpeg_compress(
+            cinfo, width, height, out_channels, quality, xmp, opts, metadata);
         if (channels == 1 || channels == 3) {
             std::vector<JSAMPROW> row_pointers(static_cast<size_t>(height));
             for (const int y : std::views::iota(0, height)) {
@@ -1856,15 +1823,7 @@ auto load_jpeg(std::span<const uint8_t> buffer, int max_dim) -> expected<Image, 
     jpeg_decompress_struct cinfo{};
     JpegErrorHook hook{};
 
-    cinfo.err = &hook.pub;
-    jpeg_std_error(&hook.pub);
-    hook.pub.error_exit = [](j_common_ptr jerr_info) {
-        auto* self = reinterpret_cast<JpegErrorHook*>(jerr_info->err);
-        char buf[JMSG_LENGTH_MAX] = {};
-        (*jerr_info->err->format_message)(jerr_info, buf);
-        self->message = buf;
-        throw std::runtime_error(buf);
-    };
+    attach_jpeg_error_hook(cinfo, hook);
     jpeg_create_decompress(&cinfo);
     DecompressGuard guard{&cinfo};
 
@@ -2004,6 +1963,74 @@ auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     const int height = features.height;
     const int channels = features.has_alpha ? 4 : 3;
 
+    // Animated WebP containers (VP8X + ANIM/ANMF) cannot be decoded by the
+    // single-frame WebPDecode API (it returns VP8_STATUS_UNSUPPORTED_FEATURE).
+    // Decode frame 0 via WebPAnimDecoder so single-frame callers (Image::load,
+    // thumbnails, static GIF/WebP fallback) succeed cleanly. Static WebP stays
+    // on the zero-copy WebPDecode fast path below.
+    if (features.has_animation != 0) {
+        WebPAnimDecoderOptions dec_opts;
+        if (!WebPAnimDecoderOptionsInit(&dec_opts)) {
+            return std::unexpected(ImageError{7, "WebP anim decoder init failed"});
+        }
+        dec_opts.color_mode = MODE_RGBA;
+        dec_opts.use_threads = 1;
+
+        const WebPData webp_data{buffer.data(), buffer.size()};
+        WebPAnimDecoder* dec = WebPAnimDecoderNew(&webp_data, &dec_opts);
+        if (dec == nullptr) {
+            return std::unexpected(ImageError{7, "WebP animated decode failed"});
+        }
+        struct AnimDecGuard {
+            WebPAnimDecoder* d;
+            ~AnimDecGuard() { WebPAnimDecoderDelete(d); }
+        } guard{dec};
+
+        WebPAnimInfo anim_info{};
+        if (WebPAnimDecoderGetInfo(dec, &anim_info) == 0 ||
+            anim_info.canvas_width == 0 || anim_info.canvas_height == 0 ||
+            anim_info.frame_count == 0) {
+            return std::unexpected(ImageError{7, "Invalid animated WebP info"});
+        }
+        if (anim_info.canvas_width > static_cast<uint32_t>(kMaxImageDimension) ||
+            anim_info.canvas_height > static_cast<uint32_t>(kMaxImageDimension)) {
+            return std::unexpected(ImageError{7, "Animated WebP dimensions out of range"});
+        }
+
+        uint8_t* rgba_buf = nullptr;
+        int timestamp_ms = 0;
+        if (WebPAnimDecoderGetNext(dec, &rgba_buf, &timestamp_ms) == 0 ||
+            rgba_buf == nullptr) {
+            return std::unexpected(ImageError{7, "WebP animated frame decode failed"});
+        }
+
+        const int cw = static_cast<int>(anim_info.canvas_width);
+        const int ch = static_cast<int>(anim_info.canvas_height);
+        const size_t n = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+        int out_channels = channels;
+        if (out_channels != 4) {
+            for (size_t i = 0; i < n; ++i) {
+                if (rgba_buf[i * 4u + 3u] != 255u) {
+                    out_channels = 4;
+                    break;
+                }
+            }
+        }
+        Image img(cw, ch, out_channels);
+        if (out_channels == 4) {
+            std::memcpy(img.data(), rgba_buf, n * 4u);
+        } else {
+            uint8_t* dst = img.data();
+            for (size_t i = 0; i < n; ++i) {
+                dst[i * 3u + 0u] = rgba_buf[i * 4u + 0u];
+                dst[i * 3u + 1u] = rgba_buf[i * 4u + 1u];
+                dst[i * 3u + 2u] = rgba_buf[i * 4u + 2u];
+            }
+        }
+        img.set_metadata(extract_webp_metadata(buffer));
+        return img;
+    }
+
     // Decoder config instead of the one-shot WebPDecodeRGB*: enables
     // multithreaded decode and decodes straight into the Image buffer
     // (the simple API forces an extra full-size copy).
@@ -2028,4 +2055,258 @@ auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     return img;
 }
 
+auto extract_webp_metadata_chunks(std::span<const uint8_t> buffer) -> ImageMetadata {
+    return extract_webp_metadata(buffer);
+}
+
+auto webp_attach_metadata_to_anim(std::vector<uint8_t>& encoded,
+                                  const std::string& xmp,
+                                  const ImageMetadata& metadata) -> bool {
+    const WebPData image{encoded.data(), encoded.size()};
+    WebPMux* mux = WebPMuxCreate(&image, 1);
+    if (mux == nullptr) {
+        return false;
+    }
+    bool ok = true;
+    if (ok && !metadata.icc.empty()) {
+        const WebPData icc_chunk{metadata.icc.data(), metadata.icc.size()};
+        ok = WebPMuxSetChunk(mux, "ICCP", &icc_chunk, 1) == WEBP_MUX_OK;
+    }
+    if (ok && !metadata.exif.empty()) {
+        const auto tiff = exif::strip_exif_header(metadata.exif);
+        if (!tiff.empty()) {
+            const WebPData exif_chunk{tiff.data(), tiff.size()};
+            ok = WebPMuxSetChunk(mux, "EXIF", &exif_chunk, 1) == WEBP_MUX_OK;
+        }
+    }
+    if (ok && !xmp.empty()) {
+        const WebPData xmp_chunk{
+            reinterpret_cast<const uint8_t*>(xmp.data()), xmp.size()};
+        ok = WebPMuxSetChunk(mux, "XMP ", &xmp_chunk, 1) == WEBP_MUX_OK;
+    }
+    WebPData assembled{nullptr, 0};
+    if (ok && WebPMuxAssemble(mux, &assembled) == WEBP_MUX_OK) {
+        encoded.assign(assembled.bytes, assembled.bytes + assembled.size);
+    } else {
+        ok = false;
+    }
+    WebPDataClear(&assembled);
+    WebPMuxDelete(mux);
+    return ok;
+}
+
 } // namespace upix::detail
+
+namespace upix {
+
+namespace {
+
+inline constexpr std::array<uint8_t, 4> kMetadataWireMagic = {'U', 'M', 'D', '1'};
+inline constexpr uint8_t kMetadataFlagHasPngPhys = 0x01u;
+
+void append_le32(std::vector<uint8_t>& out, uint32_t value) {
+    out.push_back(static_cast<uint8_t>(value & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 24) & 0xFFu));
+}
+
+auto read_le32(std::span<const uint8_t> data, size_t& pos, uint32_t& out) -> bool {
+    if (data.size() - pos < 4) {
+        return false;
+    }
+    out = static_cast<uint32_t>(data[pos]) |
+          (static_cast<uint32_t>(data[pos + 1]) << 8) |
+          (static_cast<uint32_t>(data[pos + 2]) << 16) |
+          (static_cast<uint32_t>(data[pos + 3]) << 24);
+    pos += 4;
+    return true;
+}
+
+} // namespace
+
+auto extract_image_metadata(std::span<const uint8_t> data,
+                            bool normalize_orientation) -> ImageMetadata {
+    ImageMetadata meta;
+    if (data.size() < 4) {
+        return meta;
+    }
+    static constexpr uint8_t kPngSig[8] = {137, 'P', 'N', 'G', 13, 10, 26, 10};
+    if (data.size() >= 8 && std::memcmp(data.data(), kPngSig, 8) == 0) {
+        meta = detail::extract_png_metadata(data);
+    } else if (data[0] == 0xFF && data[1] == 0xD8) {
+        meta = detail::extract_jpeg_metadata(data);
+    } else if (data.size() >= 12 &&
+               std::memcmp(data.data(), "RIFF", 4) == 0 &&
+               std::memcmp(data.data() + 8, "WEBP", 4) == 0) {
+        meta = detail::extract_webp_metadata(data);
+    }
+    if (normalize_orientation && !meta.exif.empty()) {
+        exif::normalize_exif_orientation(meta.exif);
+    }
+    return meta;
+}
+
+auto serialize_image_metadata(const ImageMetadata& metadata)
+    -> std::vector<uint8_t> {
+    if (metadata.empty()) {
+        return {};
+    }
+
+    const std::span<const uint8_t> exif_span =
+        metadata.exif.size() <= detail::kMaxExifBytes
+            ? std::span<const uint8_t>(metadata.exif)
+            : std::span<const uint8_t>{};
+    const std::span<const uint8_t> icc_span =
+        metadata.icc.size() <= detail::kMaxIccBytes
+            ? std::span<const uint8_t>(metadata.icc)
+            : std::span<const uint8_t>{};
+    const bool has_phys =
+        metadata.png_phys.has_value() && metadata.png_phys->unit_specifier <= 1;
+
+    std::vector<const PngTextChunk*> valid_texts;
+    size_t total_text_bytes = 0;
+    for (const auto& chunk : metadata.png_text_chunks) {
+        if (valid_texts.size() >= detail::kMaxPngTextChunks) {
+            break;
+        }
+        if (!detail::is_allowed_png_text_type(chunk.type)) {
+            continue;
+        }
+        if (chunk.data.size() > detail::kMaxPngTextChunkBytes ||
+            chunk.data.size() > detail::kMaxTotalPngTextBytes - total_text_bytes) {
+            continue;
+        }
+        total_text_bytes += chunk.data.size();
+        valid_texts.push_back(&chunk);
+    }
+
+    if (exif_span.empty() && icc_span.empty() && !has_phys && valid_texts.empty()) {
+        return {};
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(32 + exif_span.size() + icc_span.size() +
+                total_text_bytes + valid_texts.size() * 8);
+    out.insert(out.end(), kMetadataWireMagic.begin(), kMetadataWireMagic.end());
+    out.push_back(has_phys ? kMetadataFlagHasPngPhys : 0u);
+
+    append_le32(out, static_cast<uint32_t>(exif_span.size()));
+    out.insert(out.end(), exif_span.begin(), exif_span.end());
+
+    append_le32(out, static_cast<uint32_t>(icc_span.size()));
+    out.insert(out.end(), icc_span.begin(), icc_span.end());
+
+    if (has_phys) {
+        append_le32(out, metadata.png_phys->pixels_per_unit_x);
+        append_le32(out, metadata.png_phys->pixels_per_unit_y);
+        out.push_back(metadata.png_phys->unit_specifier);
+    }
+
+    append_le32(out, static_cast<uint32_t>(valid_texts.size()));
+    for (const PngTextChunk* chunk : valid_texts) {
+        out.insert(out.end(), chunk->type.begin(), chunk->type.end());
+        append_le32(out, static_cast<uint32_t>(chunk->data.size()));
+        out.insert(out.end(), chunk->data.begin(), chunk->data.end());
+    }
+
+    return out;
+}
+
+auto deserialize_image_metadata(std::span<const uint8_t> data)
+    -> std::optional<ImageMetadata> {
+    if (data.size() < 4 + 1 + 4 + 4 + 4) {
+        return std::nullopt;
+    }
+    if (std::memcmp(data.data(), kMetadataWireMagic.data(), 4) != 0) {
+        return std::nullopt;
+    }
+    size_t pos = 4;
+    const uint8_t flags = data[pos++];
+    if ((flags & ~kMetadataFlagHasPngPhys) != 0u) {
+        return std::nullopt;
+    }
+
+    ImageMetadata meta;
+
+    uint32_t exif_len = 0;
+    if (!read_le32(data, pos, exif_len) ||
+        exif_len > detail::kMaxExifBytes ||
+        exif_len > data.size() - pos) {
+        return std::nullopt;
+    }
+    if (exif_len > 0) {
+        const auto tiff = exif::strip_exif_header(data.subspan(pos, exif_len));
+        if (!tiff.empty()) {
+            meta.exif.assign(tiff.begin(), tiff.end());
+        }
+        pos += exif_len;
+    }
+
+    uint32_t icc_len = 0;
+    if (!read_le32(data, pos, icc_len) ||
+        icc_len > detail::kMaxIccBytes ||
+        icc_len > data.size() - pos) {
+        return std::nullopt;
+    }
+    if (icc_len > 0) {
+        meta.icc.assign(data.begin() + static_cast<std::ptrdiff_t>(pos),
+                        data.begin() + static_cast<std::ptrdiff_t>(pos + icc_len));
+        pos += icc_len;
+    }
+
+    if ((flags & kMetadataFlagHasPngPhys) != 0u) {
+        uint32_t px_x = 0;
+        uint32_t px_y = 0;
+        if (!read_le32(data, pos, px_x) || !read_le32(data, pos, px_y) ||
+            pos >= data.size()) {
+            return std::nullopt;
+        }
+        const uint8_t unit = data[pos++];
+        if (unit > 1) {
+            return std::nullopt;
+        }
+        meta.png_phys = PngPhys{px_x, px_y, unit};
+    }
+
+    uint32_t text_count = 0;
+    if (!read_le32(data, pos, text_count) ||
+        text_count > detail::kMaxPngTextChunks) {
+        return std::nullopt;
+    }
+
+    size_t total_text_bytes = 0;
+    meta.png_text_chunks.reserve(text_count);
+    for (uint32_t i = 0; i < text_count; ++i) {
+        if (data.size() - pos < 8) {
+            return std::nullopt;
+        }
+        std::array<char, 4> type{};
+        std::memcpy(type.data(), data.data() + pos, 4);
+        pos += 4;
+        uint32_t chunk_len = 0;
+        if (!read_le32(data, pos, chunk_len) ||
+            chunk_len > detail::kMaxPngTextChunkBytes ||
+            chunk_len > detail::kMaxTotalPngTextBytes - total_text_bytes ||
+            chunk_len > data.size() - pos) {
+            return std::nullopt;
+        }
+        if (detail::is_allowed_png_text_type(type)) {
+            PngTextChunk chunk;
+            chunk.type = type;
+            chunk.data.assign(
+                data.begin() + static_cast<std::ptrdiff_t>(pos),
+                data.begin() + static_cast<std::ptrdiff_t>(pos + chunk_len));
+            total_text_bytes += chunk_len;
+            meta.png_text_chunks.push_back(std::move(chunk));
+        }
+        pos += chunk_len;
+    }
+
+    if (pos != data.size()) {
+        return std::nullopt;
+    }
+    return meta;
+}
+
+} // namespace upix

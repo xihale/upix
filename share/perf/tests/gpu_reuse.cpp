@@ -27,6 +27,8 @@
 
 #include "core/engine.hpp"
 #include "core/gpu_precision.hpp"
+#include "core/groupnorm_layer.hpp"
+#include "core/ncnn_gpu_pipeline_internal.hpp"
 #include "core/spirv_pack.hpp"
 #include "core/vulkan_shaders.hpp"
 #include "utils/benchmark.hpp"  // Timer
@@ -59,81 +61,6 @@
 namespace upix::perf {
 
 namespace {
-
-// --- SPIRV shader sources (verbatim copies of the ones compiled in
-// ncnn_engine.cpp — kept local to avoid touching share/core). HWC<->CHW is the
-// only layout conversion the GPU path needs. ---
-constexpr const char* kHwcToChwComp = R"(
-#version 450
-
-#if NCNN_fp16_storage
-#extension GL_EXT_shader_16bit_storage: require
-#define sfp float16_t
-#else
-#define sfp float
-#endif
-
-layout (binding = 0) readonly buffer src_blob { float src_data[]; };
-layout (binding = 1) writeonly buffer dst_blob { sfp dst_data[]; };
-
-layout (push_constant) uniform parameter
-{
-    int w;
-    int h;
-    int channels;
-    int cstep;
-} p;
-
-void main()
-{
-    const int gx = int(gl_GlobalInvocationID.x);
-    const int gy = int(gl_GlobalInvocationID.y);
-    const int gz = int(gl_GlobalInvocationID.z);
-
-    if (gx >= p.w || gy >= p.h || gz >= p.channels)
-        return;
-
-    const int src_idx = (gy * p.w + gx) * p.channels + gz;
-    const int dst_idx = gz * p.cstep + gy * p.w + gx;
-    dst_data[dst_idx] = sfp(src_data[src_idx]);
-}
-)";
-
-constexpr const char* kChwToHwcComp = R"(
-#version 450
-
-#if NCNN_fp16_storage
-#extension GL_EXT_shader_16bit_storage: require
-#define sfp float16_t
-#else
-#define sfp float
-#endif
-
-layout (binding = 0) readonly buffer src_blob { sfp src_data[]; };
-layout (binding = 1) writeonly buffer dst_blob { float dst_data[]; };
-
-layout (push_constant) uniform parameter
-{
-    int w;
-    int h;
-    int channels;
-    int cstep;
-} p;
-
-void main()
-{
-    const int gx = int(gl_GlobalInvocationID.x);
-    const int gy = int(gl_GlobalInvocationID.y);
-    const int gz = int(gl_GlobalInvocationID.z);
-
-    if (gx >= p.w || gy >= p.h || gz >= p.channels)
-        return;
-
-    const int src_idx = gz * p.cstep + gy * p.w + gx;
-    const int dst_idx = (gy * p.w + gx) * p.channels + gz;
-    dst_data[dst_idx] = float(src_data[src_idx]);
-}
-)";
 
 // RAII wrapper for the two ncnn VkAllocators a worker thread acquires. Mirrors
 // VkAllocGuard in ncnn_engine.cpp: acquire on construct, reclaim on destruct.
@@ -211,6 +138,7 @@ auto build_reuse_context(const TestConfig& cfg) -> std::unique_ptr<ReuseContext>
     if (ctx->vkdev == nullptr) return nullptr;
 
     ctx->net = std::make_unique<ncnn::Net>();
+    detail::register_groupnorm_override(*ctx->net);
     ctx->net->set_vulkan_device(ctx->vkdev);
     auto& opt = ctx->net->opt;
     opt.use_vulkan_compute = true;
@@ -237,21 +165,21 @@ auto build_reuse_context(const TestConfig& cfg) -> std::unique_ptr<ReuseContext>
     // Compile + create the two layout pipelines (same shaders as the engine).
     std::vector<uint32_t> spirv_hwc_to_chw;
     std::vector<uint32_t> spirv_chw_to_hwc;
-    if (!spirv_pack::load_or_compile_custom(detail::CustomShader::HwcToChw, kHwcToChwComp,
+    if (!spirv_pack::load_or_compile_custom(detail::CustomShader::HwcToChw, detail::kHwcToChwComp,
                                            ctx->net->opt, spirv_hwc_to_chw) ||
-        !spirv_pack::load_or_compile_custom(detail::CustomShader::ChwToHwc, kChwToHwcComp,
+        !spirv_pack::load_or_compile_custom(detail::CustomShader::ChwToHwc, detail::kChwToHwcComp,
                                            ctx->net->opt, spirv_chw_to_hwc)) {
         LOG_ERROR("Perf", "gpu-reuse: spirv compile failed");
         return nullptr;
     }
     ctx->preproc = std::make_unique<ncnn::Pipeline>(ctx->vkdev);
-    ctx->preproc->set_optimal_local_size_xyz(8, 8, 1);
+    ctx->preproc->set_optimal_local_size_xyz(256, 1, 1);
     if (ctx->preproc->create(spirv_hwc_to_chw.data(), spirv_hwc_to_chw.size() * 4, {}) != 0) {
         LOG_ERROR("Perf", "gpu-reuse: preproc pipeline create failed");
         return nullptr;
     }
     ctx->postproc = std::make_unique<ncnn::Pipeline>(ctx->vkdev);
-    ctx->postproc->set_optimal_local_size_xyz(8, 8, 1);
+    ctx->postproc->set_optimal_local_size_xyz(32, 8, 1);
     if (ctx->postproc->create(spirv_chw_to_hwc.data(), spirv_chw_to_hwc.size() * 4, {}) != 0) {
         LOG_ERROR("Perf", "gpu-reuse: postproc pipeline create failed");
         return nullptr;
@@ -290,29 +218,25 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
 
     ncnn::VkCompute& cmd = *ctx.cmd;
 
-    ncnn::Mat in_cpu(static_cast<int>(in_total), const_cast<float*>(input), 4u);
+    std::vector<ncnn::VkMat> float_upload_staging;
     ncnn::VkMat in_gpu_hwc;
-    cmd.record_clone(in_cpu, in_gpu_hwc, opt);
+    if (!detail::stage_raw_input(cmd, staging_vkallocator,
+                                 input, in_total * sizeof(float), 4u,
+                                 opt, in_gpu_hwc, float_upload_staging)) {
+        cmd.reset();
+        return -1;
+    }
 
     const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
     ncnn::VkMat in_gpu_chw;
     in_gpu_chw.create(width, height, channels, in_elemsize, 1, blob_vkallocator);
+    if (in_gpu_chw.empty()) {
+        cmd.reset();
+        return -1;
+    }
 
-    std::vector<ncnn::VkMat> pre_bindings(2);
-    pre_bindings[0] = in_gpu_hwc;
-    pre_bindings[1] = in_gpu_chw;
-
-    std::vector<ncnn::vk_constant_type> pre_constants(4);
-    pre_constants[0].i = width;
-    pre_constants[1].i = height;
-    pre_constants[2].i = channels;
-    pre_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
-
-    ncnn::VkMat pre_dispatcher;
-    pre_dispatcher.w = width;
-    pre_dispatcher.h = height;
-    pre_dispatcher.c = channels;
-    cmd.record_pipeline(ctx.preproc.get(), pre_bindings, pre_constants, pre_dispatcher);
+    detail::record_hwc_to_chw(cmd, ctx.preproc.get(),
+                              in_gpu_hwc, in_gpu_chw, width, height, channels);
 
     ncnn::Extractor ex = ctx.net->create_extractor();
     ex.set_light_mode(true);
@@ -326,7 +250,10 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
     } else {
         ret = ex.input("data", in_gpu_chw);
     }
-    if (ret != 0) return ret;
+    if (ret != 0) {
+        cmd.reset();
+        return ret;
+    }
 
     ncnn::VkMat out_gpu;
     if (ctx.output_idx >= 0) {
@@ -335,16 +262,27 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
         ret = ex.extract("output", out_gpu, cmd);
         if (ret != 0) ret = ex.extract("out", out_gpu, cmd);
     }
-    if (ret != 0) return ret;
+    if (ret != 0) {
+        cmd.reset();
+        return ret;
+    }
 
     if (out_gpu.elempack != 1) {
         ncnn::VkMat out_unpacked;
         ctx.vkdev->convert_packing(out_gpu, out_unpacked, 1, cmd, opt);
+        if (out_unpacked.data == nullptr) {
+            cmd.reset();
+            return -1;
+        }
         out_gpu = out_unpacked;
     }
 
     ncnn::VkMat out_gpu_hwc;
     out_gpu_hwc.create(static_cast<int>(out_total), 4u, blob_vkallocator);
+    if (out_gpu_hwc.empty()) {
+        cmd.reset();
+        return -1;
+    }
 
     std::vector<ncnn::VkMat> post_bindings(2);
     post_bindings[0] = out_gpu;
@@ -359,11 +297,15 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
     ncnn::VkMat post_dispatcher;
     post_dispatcher.w = out_width;
     post_dispatcher.h = out_height;
-    post_dispatcher.c = channels;
+    post_dispatcher.c = 1;
     cmd.record_pipeline(ctx.postproc.get(), post_bindings, post_constants, post_dispatcher);
 
-    ncnn::Mat out_cpu(static_cast<int>(out_total), output, 4u);
+    ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, output);
     cmd.record_clone(out_gpu_hwc, out_cpu, opt);
+    if (out_cpu.data != static_cast<void*>(output)) {
+        cmd.reset();
+        return -1;
+    }
 
     ret = cmd.submit_and_wait();
     // reset() the command buffer for the next tile instead of destruct/reconstruct.

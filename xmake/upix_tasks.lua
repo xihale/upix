@@ -63,6 +63,17 @@ local function append_avif_flags(args)
     table.insert(args, "--avif-decoder=" .. to_yn(option.get("avif-decoder"), both))
 end
 
+local function append_ccache_flags(args)
+    local ccache = option.get("ccache")
+    if ccache ~= nil then
+        table.insert(args, "--ccache=" .. to_yn(ccache, true))
+    end
+    local compiler_cache = option.get("compiler_cache")
+    if compiler_cache ~= nil then
+        table.insert(args, "--compiler_cache=" .. to_yn(compiler_cache, true))
+    end
+end
+
 local function append_compiler_flags(args, plat, toolchain)
     if plat ~= "linux" or (toolchain and toolchain ~= "gcc") then
         return
@@ -167,6 +178,7 @@ local function configure_host(opts)
     local cfgdir = target_cfgdir(plat, arch, toolchain)
     local args = {"config", "-P", os.projectdir(), "-p", plat, "-a", arch, "-m", mode, "--yes"}
     append_avif_flags(args)
+    append_ccache_flags(args)
     append_compiler_flags(args, plat, toolchain)
     if toolchain then
         table.insert(args, "--toolchain=" .. toolchain)
@@ -271,6 +283,7 @@ function native()
         "--yes"
     }
     append_avif_flags(args)
+    append_ccache_flags(args)
     run_xmake(android_cfgdir(), args)
     run_xmake(android_cfgdir(), {"build", "-P", os.projectdir(), "upix-native"})
 end

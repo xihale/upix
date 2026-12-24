@@ -1,5 +1,6 @@
 #include "app/internal.hpp"
 #include "utils/image.hpp"
+#include "utils/logger.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -151,7 +152,7 @@ VkContext& vk() {
 
 void checkVkResult(VkResult err) {
     if (err == VK_SUCCESS) return;
-    std::fprintf(stderr, "[vulkan] Error: VkResult = %d\n", err);
+    LOG_ERROR("Vulkan", "VkResult = {}", static_cast<int>(err));
     if (err < 0) std::abort();
 }
 
@@ -192,6 +193,12 @@ void setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain
 
     ctx.physicalDevice = SelectGuiPhysicalDevice(ctx.instance);
     ctx.queueFamily = ImGui_ImplVulkanH_SelectQueueFamilyIndex(ctx.physicalDevice);
+    {
+        VkPhysicalDeviceProperties devPropsLimits{};
+        vkGetPhysicalDeviceProperties(ctx.physicalDevice, &devPropsLimits);
+        ctx.optimalBufferCopyOffsetAlignment =
+            std::max<VkDeviceSize>(1, devPropsLimits.limits.optimalBufferCopyOffsetAlignment);
+    }
 
     std::vector<const char*> deviceExtensions;
     if (withSwapchain) {
@@ -267,7 +274,7 @@ void setupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface, int w
     VkBool32 res;
     vkGetPhysicalDeviceSurfaceSupportKHR(ctx.physicalDevice, ctx.queueFamily, wd->Surface, &res);
     if (res != VK_TRUE) {
-        std::fprintf(stderr, "Error: no WSI support on physical device\n");
+        LOG_ERROR("Vulkan", "No WSI support on physical device");
         std::exit(-1);
     }
 
@@ -296,19 +303,8 @@ void cleanupVulkanWindow() {
 
 void cleanupVulkan() {
     auto& ctx = vk();
-    if (ctx.stagingMapped && ctx.stagingMemory) {
-        vkUnmapMemory(ctx.device, ctx.stagingMemory);
-        ctx.stagingMapped = nullptr;
-    }
-    if (ctx.stagingBuffer) {
-        vkDestroyBuffer(ctx.device, ctx.stagingBuffer, ctx.allocator);
-        ctx.stagingBuffer = VK_NULL_HANDLE;
-    }
-    if (ctx.stagingMemory) {
-        vkFreeMemory(ctx.device, ctx.stagingMemory, ctx.allocator);
-        ctx.stagingMemory = VK_NULL_HANDLE;
-    }
-    ctx.stagingCapacity = 0;
+    ctx.pendingUploads.clear();
+    destroyStagingBuffersImmediate();
     if (ctx.linearSampler) {
         vkDestroySampler(ctx.device, ctx.linearSampler, ctx.allocator);
         ctx.linearSampler = VK_NULL_HANDLE;
@@ -363,6 +359,7 @@ void frameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* drawData) {
         err = vkBeginCommandBuffer(fd->CommandBuffer, &info);
         checkVkResult(err);
     }
+    recordPendingTextureUploads(fd->CommandBuffer);
     {
         VkRenderPassBeginInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -450,7 +447,7 @@ void createOffscreenTarget(OffscreenTarget* ot, uint32_t w, uint32_t h) {
     vkGetImageMemoryRequirements(ctx.device, ot->image, &memReq);
     uint32_t memIdx = findMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (memIdx == UINT32_MAX) {
-        std::fprintf(stderr, "[vulkan] Failed to find device local memory for offscreen target\n");
+        LOG_ERROR("Vulkan", "Failed to find device local memory for offscreen target");
         std::abort();
     }
     VkMemoryAllocateInfo allocInfo = {};
@@ -556,6 +553,8 @@ void offscreenFrameRender(OffscreenTarget* ot, ImDrawData* drawData) {
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     checkVkResult(vkBeginCommandBuffer(ot->commandBuffer, &beginInfo));
+
+    recordPendingTextureUploads(ot->commandBuffer);
 
     VkRenderPassBeginInfo rpBegin = {};
     rpBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -713,6 +712,10 @@ bool captureDrawDataToTexture(ImDrawData* drawData, uint32_t w, uint32_t h, VkFo
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     checkVkResult(vkBeginCommandBuffer(ctx.uploadCmd, &beginInfo));
+
+    if (!ctx.pendingUploads.empty()) {
+        recordPendingTextureUploads(ctx.uploadCmd);
+    }
 
     VkRenderPassBeginInfo rpBegin = {};
     rpBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;

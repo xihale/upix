@@ -57,8 +57,12 @@ ActiveModelInfo inspectActiveModel(const upix::gui::Snapshot& snap) {
 
 struct OutputFormatSpec {
     std::string_view effectiveFmt;
+    bool showPngLevel = false;
+    bool showWebpLossless = false;
+    bool showWebpMethod = false;
     bool showQuality = false;
-    bool showChroma = false;
+    bool showJpegChroma = false;
+    bool showAvifChroma = false;
     bool showSpeed = false;
 };
 
@@ -85,11 +89,18 @@ OutputFormatSpec resolveOutputFormat(const upix::gui::Snapshot& snap,
         }
     }
 
-    spec.showQuality = (spec.effectiveFmt == "jpg") ||
-                       (spec.effectiveFmt == "webp" && !snap.webp_lossless) ||
-                       (spec.effectiveFmt == "avif");
-    spec.showChroma = (spec.effectiveFmt == "jpg" || spec.effectiveFmt == "avif");
-    spec.showSpeed = (spec.effectiveFmt == "avif");
+    const bool isPng = (spec.effectiveFmt == "png");
+    const bool isJpeg = (spec.effectiveFmt == "jpg" || spec.effectiveFmt == "jpeg");
+    const bool isWebp = (spec.effectiveFmt == "webp");
+    const bool isAvif = (spec.effectiveFmt == "avif");
+
+    spec.showPngLevel = isPng;
+    spec.showWebpLossless = isWebp;
+    spec.showWebpMethod = isWebp;
+    spec.showQuality = isJpeg || (isWebp && !snap.webp_lossless) || isAvif;
+    spec.showJpegChroma = isJpeg;
+    spec.showAvifChroma = isAvif;
+    spec.showSpeed = isAvif;
     return spec;
 }
 
@@ -139,23 +150,25 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     dl->AddRectFilled(inspRect.p0(), inspRect.p1(), t.panelBg);
 
     // Track parameter signature while in Done/Compare or retryable failure phase to flip CTA to "重新超分" on edits.
-    const bool isDone = (snap.job.phase == upix::gui::JobPhase::Done);
     const bool isPartialFailure = (snap.job.phase == upix::gui::JobPhase::PartialFailure);
     const bool hasRetryableFailures =
         (isPartialFailure || snap.job.phase == upix::gui::JobPhase::Error) &&
         snap.job.missing_model.empty() &&
         snap.failed_count > 0;
     const bool activeSkipped = activeItem && activeItem->skipped;
-    const bool doneReady = isCompare || (isDone && activeSkipped);
+    const bool doneReady = isCompare;
     const bool trackParams = doneReady || hasRetryableFailures;
     const std::string curParamSig = std::format(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:.4f}|{}|{}",
-        snap.model, snap.format, snap.quality, snap.chroma, snap.avif_speed,
-        snap.webp_lossless ? 1 : 0, snap.tile_size,
-        snap.gpu ? 1 : 0, snap.force ? 1 : 0,
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:.4f}|{}|{}|{}|{}|{}",
+        snap.model, snap.format, snap.quality, snap.jpeg_subsampling, snap.avif_subsampling,
+        snap.avif_speed, snap.webp_lossless ? 1 : 0, snap.webp_method, snap.png_level,
+        snap.tile_size, snap.gpu ? 1 : 0, snap.force ? 1 : 0,
         snap.overwrite_original ? 1 : 0,
         snap.output_size_mode, snap.output_scale,
-        snap.output_width, snap.output_height);
+        snap.output_width, snap.output_height,
+        snap.double_upscale ? 1 : 0,
+        snap.filename_template,
+        static_cast<int>(snap.overwrite_policy));
     if (trackParams) {
         if (state.prevJobPhase != snap.job.phase ||
             state.prevDoneOutputs != snap.job.outputs ||
@@ -213,10 +226,20 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const float openImgBtnW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, tr(Key::CommonOpenImage)).x) + dp(24.0f));
     const float copyImgBtnW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, tr(Key::CommonCopyImage)).x) + dp(46.0f));
     const float revealBtnW = std::max(dp(84.0f), std::ceil(calcText(sansFont, bodyFs, tr(Key::CommonRevealFile)).x) + dp(24.0f));
-    const bool skipSameModel = activeSkipped &&
+    const bool skipOutputExists = activeSkipped &&
+        activeItem->skip_reason == upix::SkipReason::OutputExists;
+    const bool skipNeedsOverwrite = skipOutputExists &&
+        !snap.overwrite_original &&
+        snap.overwrite_policy == upix::OverwritePolicy::Skip;
+    const bool skipSameModel = activeSkipped && !skipOutputExists &&
         (activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model);
-    const bool skipNeedsForce = activeSkipped && skipSameModel && !snap.force;
-    const char* rerunLabel = skipNeedsForce ? tr(Key::InspectorCtaForceRerun) : tr(Key::InspectorCtaRerun);
+    const bool skipNeedsForce = activeSkipped && !skipOutputExists && skipSameModel && !snap.force;
+    const std::optional<upix::OverwritePolicy> skipPolicyOverride = skipNeedsOverwrite
+        ? std::optional<upix::OverwritePolicy>(upix::OverwritePolicy::Overwrite)
+        : std::nullopt;
+    const char* rerunLabel = skipNeedsOverwrite
+        ? tr(Key::InspectorCtaOverwriteRerun)
+        : (skipNeedsForce ? tr(Key::InspectorCtaForceRerun) : tr(Key::InspectorCtaRerun));
     const float rerunPriMinW = std::ceil(calcText(mediumFont, bodyFs, rerunLabel).x) + dp(28.0f);
     const char* cmpOpenLabel = (activeItem && activeItem->is_dir) ? tr(Key::CommonOpenDir) : tr(Key::CommonOpenImage);
     const float cmpOpenMinW = std::ceil(calcText(mediumFont, bodyFs, cmpOpenLabel).x) + dp(28.0f);
@@ -326,22 +349,24 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const char* sizeResLabel = nullptr;
     bool sizeResInvalid = false;
     const bool hasActiveDims = activeItem && activeItem->width > 0 && activeItem->height > 0;
+    upix::ProcessingConfig previewCfg;
+    previewCfg.double_upscale = snap.double_upscale;
+    if (sizeModeScale && snap.output_scale > 0.0) {
+        previewCfg.output_scale = snap.output_scale;
+    } else if (sizeModeCustom) {
+        previewCfg.output_width = snap.output_width;
+        previewCfg.output_height = snap.output_height;
+    }
+    const int previewInW = hasActiveDims ? activeItem->width : 1024;
+    const int previewInH = hasActiveDims ? activeItem->height : 768;
+    const auto previewResolved = upix::resolve_output_dimensions(
+        previewInW, previewInH, std::max(1, mod.scale), previewCfg);
     if (hasActiveDims) {
-        upix::ProcessingConfig previewCfg;
-        previewCfg.double_upscale = snap.double_upscale;
-        if (sizeModeScale && snap.output_scale > 0.0) {
-            previewCfg.output_scale = snap.output_scale;
-        } else if (sizeModeCustom) {
-            previewCfg.output_width = snap.output_width;
-            previewCfg.output_height = snap.output_height;
-        }
-        auto resolved = upix::resolve_output_dimensions(
-            activeItem->width, activeItem->height, mod.scale, previewCfg);
-        if (resolved.has_value()) {
+        if (previewResolved.has_value()) {
             sizeResLabel = formatInto(
                 sizeResBuf, "{}×{} → {}×{}",
                 activeItem->width, activeItem->height,
-                resolved->width, resolved->height);
+                previewResolved->width, previewResolved->height);
         } else {
             sizeResLabel = tr(Key::InspectorSizeLimitExceeded);
             sizeResInvalid = true;
@@ -366,6 +391,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const ImVec2 modNameSz = calcText(mediumFont, bodyFs, mod.displayShort);
 
     static StaticTextCache hdr1Cache, hdr2Cache, qlCache, clCache, slCache;
+    static StaticTextCache pngLblCache, webpLosslessCache, webpEffortCache;
     static StaticTextCache sizeLblCache, wLblCache, hLblCache, lockLblCache, doubleLblCache;
     static StaticTextCache resetCache, skipTCache, ovTCache, bkTCache, outStaticCache;
     static StaticTextCache tmplLblCache, policyLblCache;
@@ -382,8 +408,13 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const ImVec2 lockLblSz = sizeModeCustom ? lockLblCache.get(sansFont, smallFs, tr(Key::InspectorLockAspect)) : ImVec2{};
     const ImVec2 doubleLblSz = doubleLblCache.get(sansFont, smallFs, tr(Key::InspectorDoubleUpscale));
 
+    const ImVec2 pngLblSz = fmtSpec.showPngLevel ? pngLblCache.get(sansFont, bodyFs, tr(Key::SettingsPngCompression)) : ImVec2{};
+    const ImVec2 webpLosslessSz = fmtSpec.showWebpLossless ? webpLosslessCache.get(sansFont, bodyFs, tr(Key::SettingsWebpLossless)) : ImVec2{};
+    const ImVec2 webpEffortSz = fmtSpec.showWebpMethod ? webpEffortCache.get(sansFont, bodyFs, tr(Key::SettingsWebpEffort)) : ImVec2{};
     const ImVec2 qlSz = fmtSpec.showQuality ? qlCache.get(sansFont, bodyFs, tr(Key::InspectorQuality)) : ImVec2{};
-    const ImVec2 clSz = fmtSpec.showChroma ? clCache.get(sansFont, bodyFs, tr(Key::SettingsChroma)) : ImVec2{};
+    const ImVec2 clSz = (fmtSpec.showJpegChroma || fmtSpec.showAvifChroma)
+        ? clCache.get(sansFont, bodyFs, tr(Key::SettingsChroma))
+        : ImVec2{};
     const ImVec2 slSz = fmtSpec.showSpeed ? slCache.get(sansFont, bodyFs, tr(Key::SettingsEncodeSpeed)) : ImVec2{};
 
     const float segPad = dp(ctl::geom::SEG_PAD);
@@ -396,13 +427,13 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         const float cellW = std::max(minCellW, std::ceil(maxW + dp(28.0f)));
         return cellW * static_cast<float>(count) + segPad * 2.0f;
     };
-    static constexpr const char* kChromaLabels[2] = {"4:4:4", "4:2:0"};
+    static constexpr const char* kAvifChromaLabels[2] = {"4:2:0", "4:4:4"};
     const char* kSpeedLabels[3] = {
         tr(Key::SettingsSpeedFine),
         tr(Key::SettingsSpeedBalanced),
         tr(Key::SettingsSpeedFast),
     };
-    const float chromaSegW = calcSegW(monoFont, smallFs, kChromaLabels, 2, dp(64.0f));
+    const float avifChromaSegW = calcSegW(monoFont, smallFs, kAvifChromaLabels, 2, dp(64.0f));
     const float speedSegW = calcSegW(sansFont, smallFs, kSpeedLabels, 3, dp(58.0f));
 
     const float resetH = dp(32.0f);
@@ -455,16 +486,17 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
             !upix::infer_format_from_extension(activeItem->name).empty())
                ? std::filesystem::path(activeItem->name).extension().string()
                : std::string(".png"));
-    double previewScale = (snap.output_size_mode == "scale" && snap.output_scale > 0.0)
+    const int safeModScale = std::max(1, mod.scale);
+    double previewScale = (sizeModeScale && snap.output_scale > 0.0)
         ? snap.output_scale
-        : static_cast<double>(std::max(1, mod.scale));
-    int previewW = (activeItem && activeItem->width > 0)
-        ? static_cast<int>(std::lround(activeItem->width * previewScale))
-        : (1024 * std::max(1, mod.scale));
-    int previewH = (activeItem && activeItem->height > 0)
-        ? static_cast<int>(std::lround(activeItem->height * previewScale))
-        : (768 * std::max(1, mod.scale));
-    if (snap.output_size_mode == "custom") {
+        : static_cast<double>(snap.double_upscale ? safeModScale * safeModScale : safeModScale);
+    int previewW = static_cast<int>(std::lround(previewInW * previewScale));
+    int previewH = static_cast<int>(std::lround(previewInH * previewScale));
+    if (previewResolved.has_value()) {
+        previewScale = previewResolved->effective_scale;
+        previewW = previewResolved->width;
+        previewH = previewResolved->height;
+    } else if (sizeModeCustom) {
         if (snap.output_width > 0) previewW = snap.output_width;
         if (snap.output_height > 0) previewH = snap.output_height;
     }
@@ -579,6 +611,23 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Slot doubleSwSlot = doubleRow.slot(
         flex::Fixed(dp(ctl::geom::TOGGLE_W)), flex::Fixed(dp(ctl::geom::TOGGLE_H)));
 
+    auto pngRow = sec2.row({
+        .gap = spSm,
+        .align = flex::Align::Center,
+        .visible = fmtSpec.showPngLevel,
+    });
+    const flex::Slot pngLblSlot = pngRow.slot(flex::Grow(1.0f), flex::Fixed(pngLblSz.y));
+    const flex::Slot pngSelSlot = pngRow.slot(flex::Fixed(dp(116.0f)), flex::Fixed(dp(34.0f)));
+
+    auto webpLosslessRow = sec2.row({
+        .gap = spSm,
+        .align = flex::Align::Center,
+        .visible = fmtSpec.showWebpLossless,
+    });
+    const flex::Slot webpLosslessLblSlot = webpLosslessRow.slot(flex::Grow(1.0f), flex::Fixed(webpLosslessSz.y));
+    const flex::Slot webpLosslessSwSlot = webpLosslessRow.slot(
+        flex::Fixed(dp(ctl::geom::TOGGLE_W)), flex::Fixed(dp(ctl::geom::TOGGLE_H)));
+
     auto qGroup = sec2.col({
         .gap = dp(8.0f),
         .visible = fmtSpec.showQuality,
@@ -591,14 +640,28 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Slot qInSlot = qRow.slot(flex::Fixed(dp(56.0f)), flex::Fixed(dp(26.0f)));
     const flex::Slot qSliderSlot = qGroup.slot(flex::Auto(), flex::Fixed(dp(ctl::geom::SLIDER_H)));
 
-    auto chromaRow = sec2.row({
+    auto webpEffortGroup = sec2.col({
+        .gap = dp(8.0f),
+        .visible = fmtSpec.showWebpMethod,
+    });
+    const flex::Slot webpEffortLblSlot = webpEffortGroup.slot(flex::Auto(), flex::Fixed(webpEffortSz.y));
+    const flex::Slot webpEffortSegSlot = webpEffortGroup.slot(flex::Auto(), flex::Fixed(segHCompact));
+
+    auto jpegChromaGroup = sec2.col({
+        .gap = dp(8.0f),
+        .visible = fmtSpec.showJpegChroma,
+    });
+    const flex::Slot jpegChromaLblSlot = jpegChromaGroup.slot(flex::Auto(), flex::Fixed(clSz.y));
+    const flex::Slot jpegChromaSegSlot = jpegChromaGroup.slot(flex::Auto(), flex::Fixed(segHCompact));
+
+    auto avifChromaRow = sec2.row({
         .gap = spSm,
         .align = flex::Align::Center,
-        .visible = fmtSpec.showChroma,
+        .visible = fmtSpec.showAvifChroma,
     });
-    const flex::Slot chromaLblSlot = chromaRow.slot(flex::Grow(1.0f), flex::Fixed(clSz.y));
-    const flex::Slot chromaSegSlot = chromaRow.slot(flex::Shrink(chromaSegW, 1.0f).min(dp(116.0f)),
-                                                    flex::Fixed(segHCompact));
+    const flex::Slot avifChromaLblSlot = avifChromaRow.slot(flex::Grow(1.0f), flex::Fixed(clSz.y));
+    const flex::Slot avifChromaSegSlot = avifChromaRow.slot(flex::Shrink(avifChromaSegW, 1.0f).min(dp(116.0f)),
+                                                            flex::Fixed(segHCompact));
 
     auto speedRow = sec2.row({
         .gap = spSm,
@@ -703,11 +766,19 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Rect lockSwR = fx.rect(lockSwSlot);
     const flex::Rect doubleLblR = fx.rect(doubleLblSlot);
     const flex::Rect doubleSwR = fx.rect(doubleSwSlot);
+    const flex::Rect pngLblR = fx.rect(pngLblSlot);
+    const flex::Rect pngSelR = fx.rect(pngSelSlot);
+    const flex::Rect webpLosslessLblR = fx.rect(webpLosslessLblSlot);
+    const flex::Rect webpLosslessSwR = fx.rect(webpLosslessSwSlot);
     const flex::Rect qLblR = fx.rect(qLblSlot);
     const flex::Rect qInR = fx.rect(qInSlot);
     const flex::Rect qSliderR = fx.rect(qSliderSlot);
-    const flex::Rect chromaLblR = fx.rect(chromaLblSlot);
-    const flex::Rect chromaSegR = fx.rect(chromaSegSlot);
+    const flex::Rect webpEffortLblR = fx.rect(webpEffortLblSlot);
+    const flex::Rect webpEffortSegR = fx.rect(webpEffortSegSlot);
+    const flex::Rect jpegChromaLblR = fx.rect(jpegChromaLblSlot);
+    const flex::Rect jpegChromaSegR = fx.rect(jpegChromaSegSlot);
+    const flex::Rect avifChromaLblR = fx.rect(avifChromaLblSlot);
+    const flex::Rect avifChromaSegR = fx.rect(avifChromaSegSlot);
     const flex::Rect speedLblR = fx.rect(speedLblSlot);
     const flex::Rect speedSegR = fx.rect(speedSegSlot);
 
@@ -932,6 +1003,37 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         ensureVisibleOnFocus(doubleSwR);
     }
 
+    if (fx.isVisible(pngRow.handle())) {
+        drawTextCenteredY(dl, sansFont, bodyFs, pngLblR.x, pngLblR.y, pngLblR.bottom(),
+                          t.body, tr(Key::SettingsPngCompression));
+        const char* pngLabels[11] = {
+            tr(Key::CommonAuto), "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+        };
+        static constexpr int pngVals[11] = {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        int pngIdx = 0;
+        for (int i = 0; i < 11; ++i) {
+            if (snap.png_level == pngVals[i]) {
+                pngIdx = i;
+                break;
+            }
+        }
+        if (ctl::selectField(dl, ImGui::GetID("##png_level"), pngSelR.p0(), pngSelR.size(),
+                             pngLabels, 11, pngIdx, sansFont, true, smallFs)) {
+            app.setPngLevel(pngVals[pngIdx]);
+        }
+        ensureVisibleOnFocus(pngSelR);
+    }
+
+    if (fx.isVisible(webpLosslessRow.handle())) {
+        drawTextCenteredY(dl, sansFont, bodyFs, webpLosslessLblR.x, webpLosslessLblR.y, webpLosslessLblR.bottom(),
+                          t.body, tr(Key::SettingsWebpLossless));
+        bool nextLossless = snap.webp_lossless;
+        if (ctl::toggleSwitch(dl, ImGui::GetID("##sw_webp_lossless"), webpLosslessSwR.p0(), nextLossless, true)) {
+            app.setWebpLossless(nextLossless);
+        }
+        ensureVisibleOnFocus(webpLosslessSwR);
+    }
+
     if (fx.isVisible(qGroup.handle())) {
         drawTextCenteredY(dl, sansFont, bodyFs, qLblR.x, qLblR.y, qLblR.bottom(), t.body,
                           tr(Key::InspectorQuality));
@@ -946,16 +1048,49 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         ensureVisibleOnFocus(qSliderR);
     }
 
-    if (fx.isVisible(chromaRow.handle())) {
-        drawTextCenteredY(dl, sansFont, bodyFs, chromaLblR.x, chromaLblR.y, chromaLblR.bottom(),
-                          t.body, tr(Key::SettingsChroma));
-        const char* chromaLabels[2] = {"4:4:4", "4:2:0"};
-        const int chromaVals[2] = {444, 420};
-        int chromaIdx = (snap.chroma == 444) ? 0 : 1;
-        if (ctl::segmented(dl, ImGui::GetID("##chroma"), chromaSegR.p0(), chromaSegR.size(),
-                           chromaLabels, 2, chromaIdx, monoFont, smallFs, false, true)) {
-            app.setChroma(chromaVals[chromaIdx]);
+    if (fx.isVisible(webpEffortGroup.handle())) {
+        drawTextCenteredY(dl, sansFont, bodyFs, webpEffortLblR.x, webpEffortLblR.y, webpEffortLblR.bottom(),
+                          t.body, tr(Key::SettingsWebpEffort));
+        const char* effortLabels[4] = {
+            tr(Key::CommonAuto),
+            tr(Key::SettingsSpeedFast),
+            tr(Key::SettingsSpeedBalanced),
+            tr(Key::SettingsSpeedFine),
+        };
+        static constexpr int effortVals[4] = {-1, 0, 4, 6};
+        int effortIdx = (snap.webp_method < 0) ? 0
+                      : (snap.webp_method <= 2 ? 1 : (snap.webp_method <= 4 ? 2 : 3));
+        if (ctl::segmented(dl, ImGui::GetID("##webp_effort"), webpEffortSegR.p0(), webpEffortSegR.size(),
+                           effortLabels, 4, effortIdx, sansFont, smallFs, false, true)) {
+            app.setWebpMethod(effortVals[effortIdx]);
         }
+        ensureVisibleOnFocus(webpEffortSegR);
+    }
+
+    if (fx.isVisible(jpegChromaGroup.handle())) {
+        drawTextCenteredY(dl, sansFont, bodyFs, jpegChromaLblR.x, jpegChromaLblR.y, jpegChromaLblR.bottom(),
+                          t.body, tr(Key::SettingsChroma));
+        static constexpr const char* jpegChromaLabels[3] = {"4:2:0", "4:2:2", "4:4:4"};
+        static constexpr int jpegChromaVals[3] = {420, 422, 444};
+        int chromaIdx = (snap.jpeg_subsampling == 444) ? 2 : (snap.jpeg_subsampling == 422 ? 1 : 0);
+        if (ctl::segmented(dl, ImGui::GetID("##jpeg_chroma"), jpegChromaSegR.p0(), jpegChromaSegR.size(),
+                           jpegChromaLabels, 3, chromaIdx, monoFont, smallFs, false, true)) {
+            app.setJpegSubsampling(jpegChromaVals[chromaIdx]);
+        }
+        ensureVisibleOnFocus(jpegChromaSegR);
+    }
+
+    if (fx.isVisible(avifChromaRow.handle())) {
+        drawTextCenteredY(dl, sansFont, bodyFs, avifChromaLblR.x, avifChromaLblR.y, avifChromaLblR.bottom(),
+                          t.body, tr(Key::SettingsChroma));
+        static constexpr const char* avifChromaLabels[2] = {"4:2:0", "4:4:4"};
+        static constexpr int avifChromaVals[2] = {420, 444};
+        int chromaIdx = (snap.avif_subsampling == 444) ? 1 : 0;
+        if (ctl::segmented(dl, ImGui::GetID("##avif_chroma"), avifChromaSegR.p0(), avifChromaSegR.size(),
+                           avifChromaLabels, 2, chromaIdx, monoFont, smallFs, false, true)) {
+            app.setAvifSubsampling(avifChromaVals[chromaIdx]);
+        }
+        ensureVisibleOnFocus(avifChromaSegR);
     }
 
     if (fx.isVisible(speedRow.handle())) {
@@ -1209,13 +1344,10 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         priLabel = retryFailedLabel;
     } else {
         const size_t doneCnt = snap.done_count;
-        const bool sameModel = activeSkipped &&
-            (activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model);
-        const bool needsForce = activeSkipped && sameModel && !snap.force;
         const bool resuming = !activeSkipped &&
             ((doneCnt > 0) || (snap.job.phase == upix::gui::JobPhase::Cancelled) || isError);
         priLabel = activeSkipped
-            ? (needsForce ? tr(Key::InspectorCtaForceRerun) : tr(Key::InspectorCtaRerun))
+            ? rerunLabel
             : (resuming ? tr(Key::InspectorCtaResume) : tr(Key::InspectorCtaStart));
     }
 
@@ -1320,7 +1452,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         if (priClicked) {
             state.doneParamSig.clear();
             state.prevDoneOutputs.clear();
-            app.startJob(skipNeedsForce);
+            app.startJob(skipNeedsForce, skipPolicyOverride);
         }
         if (hasOut && ctl::secondaryButton(dl, ImGui::GetID("##cta_open_img"), tr(Key::CommonOpenImage), sansFont,
                                            secR.p0(), secR.p1(), nullptr, true)) {
@@ -1341,7 +1473,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
                             "refresh", rerunLabel, sansFont, dp(17.0f), rMd, true, true)) {
             state.doneParamSig.clear();
             state.prevDoneOutputs.clear();
-            app.startJob(skipNeedsForce);
+            app.startJob(skipNeedsForce, skipPolicyOverride);
         }
         break;
     case CtaMode::RetryFailed:
@@ -1358,14 +1490,11 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
                             "refresh", rerunLabel, sansFont, dp(17.0f), rMd, true, true)) {
             state.doneParamSig.clear();
             state.prevDoneOutputs.clear();
-            app.startJob(skipNeedsForce);
+            app.startJob(skipNeedsForce, skipPolicyOverride);
         }
         break;
     case CtaMode::StartOrResume: {
-        const bool sameModel = activeSkipped &&
-            (activeItem->sr_model.empty() || snap.model.empty() || activeItem->sr_model == snap.model);
-        const bool needsForce = activeSkipped && sameModel && !snap.force;
-        if (priClicked) app.startJob(needsForce);
+        if (priClicked) app.startJob(skipNeedsForce, skipPolicyOverride);
         if (hasActiveDone && ctl::secondaryButton(dl, ImGui::GetID("##cta_open_done"), tr(Key::CommonOpenImage), sansFont,
                                                   secR.p0(), secR.p1(), nullptr, true)) {
             openFileInSystem(outPath);
