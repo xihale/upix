@@ -182,7 +182,7 @@ jobs:
             Real-CUGAN-no-denoise-x2
       - name: Serve E2E suite (CPU)
         timeout-minutes: 10
-        run: python3 tests/serve/run.py --binary build/linux/x86_64/release/upix-cli --device cpu
+        run: python3 tests/serve/run.py --binary build/linux/x86_64/release/upix-cli --device cpu --models-dir "$UPIX_MODELS_DIR"
       - name: Model-effect oracle (CPU, golden images)
         timeout-minutes: 5
-        run: python3 tests/model_oracle/run.py --binary build/linux/x86_64/release/upix-cli --require-models
+        run: python3 tests/model_oracle/run.py --binary build/linux/x86_64/release/upix-cli --require-models --models-dir "$UPIX_MODELS_DIR"
