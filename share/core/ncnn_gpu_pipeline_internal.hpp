@@ -305,6 +305,15 @@ struct NetIoIndexes {
 
 NetIoIndexes resolve_net_io_indexes(const ncnn::Net& net);
 
+struct ExtractUnpackOptions {
+    int input_error_code = 207;
+    int extract_error_code = 208;
+    int shape_error_code = 209;
+    int unpack_error_code = 211;
+    const char* unpack_error_message = "Vulkan output unpacking failed";
+    const std::atomic<bool>* cancel_flag = nullptr;
+};
+
 auto extract_and_unpack_tile(ncnn::Net& net,
                              ncnn::VulkanDevice* vkdev,
                              ncnn::VkCompute& cmd,
@@ -315,7 +324,9 @@ auto extract_and_unpack_tile(ncnn::Net& net,
                              const ncnn::VkMat& in_gpu_chw,
                              int expected_w,
                              int expected_h,
-                             int expected_c) -> expected<ncnn::VkMat, EngineError>;
+                             int expected_c,
+                             const ExtractUnpackOptions& options = {})
+    -> expected<ncnn::VkMat, EngineError>;
 
 void record_clear_acc_weight(ncnn::VkCompute& cmd,
                              const ncnn::Pipeline* clear_pipeline,
@@ -338,6 +349,14 @@ void record_hwc_to_chw(ncnn::VkCompute& cmd,
                        const ncnn::Pipeline* hwc_to_chw_pipeline,
                        const ncnn::VkMat& in_gpu_hwc,
                        const ncnn::VkMat& in_gpu_chw,
+                       int width,
+                       int height,
+                       int channels);
+
+void record_chw_to_hwc(ncnn::VkCompute& cmd,
+                       const ncnn::Pipeline* chw_to_hwc_pipeline,
+                       const ncnn::VkMat& in_gpu_chw,
+                       const ncnn::VkMat& out_gpu_hwc,
                        int width,
                        int height,
                        int channels);
