@@ -34,6 +34,9 @@ namespace upix {
 
 class TCPServer;
 class TCPSocket;
+#ifndef _WIN32
+class WakeSignal;
+#endif
 
 struct CoordinatorError {
     int code;
@@ -96,6 +99,17 @@ public:
     auto engine_idle_timeout() const -> std::chrono::seconds;
     void set_engine_factory(IdleEngineSlot::Factory factory);
     bool has_engine() const;
+
+    // Optional override for process_locally() used by loopback unit tests to
+    // drive Coordinator::pump_session_submits without GPU or model weights.
+    using LocalTaskHandler = std::function<expected<std::vector<uint8_t>, CoordinatorError>(
+        const std::string& model_name,
+        int width,
+        int height,
+        int channels,
+        std::function<void(float)> progress_sink,
+        const std::atomic<bool>* cancel_flag)>;
+    void set_local_task_handler(LocalTaskHandler handler);
 
     // Upscale a submitted image on the PC's local engine. `image_data` is raw
     // u8 pixels (width*height*channels). Replaces the old multi-worker
@@ -214,6 +228,11 @@ private:
         std::mutex send_order_m;
         std::condition_variable send_order_cv;
         bool send_ready = false;
+#ifndef _WIN32
+        // Non-owning wake signal owned by pump_session_submits; every worker
+        // thread joins before the signal is destroyed.
+        const WakeSignal* wake_signal = nullptr;
+#endif
     };
 
     // A CLIENT_SUBMIT captured off the session stream while a task was still
@@ -485,6 +504,7 @@ private:
 
     std::function<void(float)> on_task_progress_;
     std::function<void()> on_pending_approval_;
+    LocalTaskHandler local_task_handler_;
 
     // ── Phone pairing approval state ────────────────────────────────────────
     std::mutex approval_mtx_;
