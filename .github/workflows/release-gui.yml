@@ -103,7 +103,7 @@ jobs:
     name: compile (${{ matrix.artifact }})
     needs: [meta, spirv]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -234,12 +234,12 @@ jobs:
             Linux)
               sudo apt-get update -qq
               sudo apt-get install -y -qq \
-                libdeflate-dev libpng-dev libjpeg-dev libwebp-dev \
+                libdeflate-dev libpng-dev libjpeg-dev libwebp-dev libtiff-dev \
                 libcurl4-openssl-dev libzip-dev libomp-dev libvulkan1
               ;;
             macOS)
               HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
-                brew install libpng jpeg webp libzip libomp
+                brew install libpng jpeg webp libtiff libzip libomp
               ;;
           esac
           ./upix --version
