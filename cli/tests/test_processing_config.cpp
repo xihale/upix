@@ -375,21 +375,22 @@ int main() {
         }
     }
 
-    // TIFF and BMP format validation, inference, and extension normalization.
+    // TIFF, BMP, and GIF format validation, inference, and extension normalization.
     {
-        for (const char* fmt : {"tif", "tiff", "bmp"}) {
+        for (const char* fmt : {"tif", "tiff", "bmp", "gif"}) {
             upix::ProcessingConfig cfg;
             cfg.output_format = fmt;
             if (!cfg.validate().empty()) {
                 std::filesystem::remove(config_path);
-                return fail("validate() should accept tif, tiff, and bmp output formats");
+                return fail("validate() should accept tif, tiff, bmp, and gif output formats");
             }
         }
         if (upix::infer_format_from_extension("scan.TIF") != "tiff" ||
             upix::infer_format_from_extension("scan.tiff") != "tiff" ||
-            upix::infer_format_from_extension("tex.BMP") != "bmp") {
+            upix::infer_format_from_extension("tex.BMP") != "bmp" ||
+            upix::infer_format_from_extension("anim.GIF") != "gif") {
             std::filesystem::remove(config_path);
-            return fail("infer_format_from_extension mismatch for tif/tiff/bmp");
+            return fail("infer_format_from_extension mismatch for tif/tiff/bmp/gif");
         }
         upix::ProcessingConfig tif_cfg;
         tif_cfg.output_format = "tif";
@@ -402,6 +403,12 @@ int main() {
         if (upix::resolve_output_path("out.png", bmp_cfg) != std::filesystem::path("out.bmp")) {
             std::filesystem::remove(config_path);
             return fail("resolve_output_path should emit .bmp");
+        }
+        upix::ProcessingConfig gif_cfg;
+        gif_cfg.output_format = "gif";
+        if (upix::resolve_output_path("out.webp", gif_cfg) != std::filesystem::path("out.gif")) {
+            std::filesystem::remove(config_path);
+            return fail("resolve_output_path should emit .gif");
         }
     }
 
@@ -543,6 +550,78 @@ int main() {
         if (!has_cpu) {
             std::filesystem::remove(config_path);
             return fail("list_devices() should include CPU with device_index == -1");
+        }
+    }
+
+    // Bit-depth JSON parsing, CLI precedence, and format resolution.
+    {
+        std::ofstream bd_file(config_path);
+        bd_file << R"({
+            "bit_depth": "16"
+        })";
+        if (!bd_file) {
+            std::filesystem::remove(config_path);
+            return fail("could not write bit_depth config file");
+        }
+    }
+    {
+        args::Process bd_args;
+        bd_args.config_file = config_path.string();
+        auto from_bd_json = resolve_processing_config(bd_args);
+        if (!from_bd_json.has_value() ||
+            from_bd_json->config.bit_depth != upix::BitDepth::Bit16 ||
+            from_bd_json->config.encoder.bit_depth != upix::BitDepth::Bit16 ||
+            !from_bd_json->config.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("bit_depth did not load cleanly from JSON");
+        }
+
+        bd_args.bit_depth = "8";
+        bd_args.bit_depth_explicit = true;
+        auto from_bd_cli = resolve_processing_config(bd_args);
+        if (!from_bd_cli.has_value() ||
+            from_bd_cli->config.bit_depth != upix::BitDepth::Bit8 ||
+            from_bd_cli->config.encoder.bit_depth != upix::BitDepth::Bit8) {
+            std::filesystem::remove(config_path);
+            return fail("explicit CLI --bit-depth did not override JSON bit_depth");
+        }
+    }
+    {
+        {
+            std::ofstream bd_nested(config_path);
+            bd_nested << R"({"encoder": {"bit_depth": "8"}})";
+        }
+        auto loaded_nested = upix::ProcessingConfig::load(config_path);
+        if (!loaded_nested.has_value() ||
+            loaded_nested->bit_depth != upix::BitDepth::Bit8 ||
+            loaded_nested->encoder.bit_depth != upix::BitDepth::Bit8) {
+            std::filesystem::remove(config_path);
+            return fail("nested encoder.bit_depth did not sync to ProcessingConfig::bit_depth");
+        }
+
+        {
+            std::ofstream bd_bad(config_path);
+            bd_bad << R"({"bit_depth": "32"})";
+        }
+        auto loaded_bad_bd = upix::ProcessingConfig::load(config_path);
+        if (loaded_bad_bd.has_value()) {
+            std::filesystem::remove(config_path);
+            return fail("ProcessingConfig::load should reject invalid bit_depth value");
+        }
+
+        if (!upix::format_supports_16bit("png") || !upix::format_supports_16bit(".TIFF") ||
+            !upix::format_supports_16bit("tif") || upix::format_supports_16bit("jpg") ||
+            upix::format_supports_16bit("webp") || upix::format_supports_16bit("bmp")) {
+            std::filesystem::remove(config_path);
+            return fail("format_supports_16bit returned unexpected result");
+        }
+        if (upix::resolve_output_bit_depth(16, upix::BitDepth::Auto, "png") != 16 ||
+            upix::resolve_output_bit_depth(8, upix::BitDepth::Auto, "png") != 8 ||
+            upix::resolve_output_bit_depth(8, upix::BitDepth::Bit16, "tiff") != 16 ||
+            upix::resolve_output_bit_depth(16, upix::BitDepth::Bit8, "png") != 8 ||
+            upix::resolve_output_bit_depth(16, upix::BitDepth::Bit16, "jpg") != 8) {
+            std::filesystem::remove(config_path);
+            return fail("resolve_output_bit_depth returned unexpected result");
         }
     }
 

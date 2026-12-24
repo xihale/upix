@@ -609,6 +609,7 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
     const int in_w = image.width();
     const int in_h = image.height();
     const int in_ch = image.channels();
+    const bool use_u16_pipeline = image.is_16bit();
     int out_w = 0, out_h = 0;
     int used_scale = 0;
     std::string used_model;
@@ -632,7 +633,8 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
         const int64_t out_w64 = static_cast<int64_t>(in_w) * scale;
         const int64_t out_h64 = static_cast<int64_t>(in_h) * scale;
         const uint64_t bytes_per_pixel =
-            static_cast<uint64_t>(std::max(1, in_ch));
+            static_cast<uint64_t>(std::max(1, in_ch)) *
+            static_cast<uint64_t>(use_u16_pipeline ? 2 : 1);
         const bool size_overflow =
             out_w64 > 0 && out_h64 > 0 &&
             static_cast<uint64_t>(out_w64) >
@@ -672,14 +674,15 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
         out_image = Image{};
         const std::string out_format =
             infer_format_from_extension(final_path.string());
-        if (out_format == "png" || out_format == "jpg" || out_format == "jpeg") {
+        if (!use_u16_pipeline &&
+            (out_format == "png" || out_format == "jpg" || out_format == "jpeg")) {
             stream_encoder = StreamingImageEncoder::open(
                 final_path, out_format, out_w, out_h, in_ch,
                 static_cast<int>(req.output_quality), sr_xmp,
                 from_wire(req.encoder), input_metadata);
         }
         if (!stream_encoder) {
-            out_image = Image(out_w, out_h, in_ch);
+            out_image = Image(out_w, out_h, in_ch, use_u16_pipeline ? 16 : 8);
         }
         prepared_model = model_name;
         prepared_scale = scale;
@@ -771,17 +774,24 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
                     static_cast<uint32_t>(prog.completed_tiles),
                     static_cast<uint32_t>(prog.total_tiles));
             };
-            RowBandSink row_band_sink;
-            if (stream_encoder) {
-                row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
-                    enc->write_rows(y0, rows, data);
-                };
+            expected<void, TileProcessorError> res;
+            if (use_u16_pipeline) {
+                res = processor_->process_image_u16_multipass(
+                    image, out_image, engine, tc, /*double_upscale=*/false,
+                    progress_sink, cancel);
+            } else {
+                RowBandSink row_band_sink;
+                if (stream_encoder) {
+                    row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
+                        enc->write_rows(y0, rows, data);
+                    };
+                }
+                res = processor_->process_image_u8(
+                    image.data(), stream_encoder ? nullptr : out_image.data(),
+                    in_w, in_h, in_ch,
+                    engine, tc, progress_sink, cancel, /*enable_alpha_bicubic=*/true,
+                    std::move(row_band_sink));
             }
-            auto res = processor_->process_image_u8(
-                image.data(), stream_encoder ? nullptr : out_image.data(),
-                in_w, in_h, in_ch,
-                engine, tc, progress_sink, cancel, /*enable_alpha_bicubic=*/true,
-                std::move(row_band_sink));
             engine_slot_.touch(std::chrono::steady_clock::now());
             note_gpu_activity();
             if (!res) {

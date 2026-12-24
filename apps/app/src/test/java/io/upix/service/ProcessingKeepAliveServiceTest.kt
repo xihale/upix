@@ -2,16 +2,30 @@ package io.upix.service
 
 import android.app.Notification
 import android.app.NotificationManager
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
 import android.os.Looper
 import android.os.SystemClock
+import androidx.core.content.IntentCompat
+import io.upix.MainActivity
 import io.upix.R
 import io.upix.UpixApplication
 import io.upix.data.model.LocalItemPhase
+import io.upix.handleNotificationCompletionIntent
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -28,24 +42,41 @@ import java.time.Duration
 @RunWith(RobolectricTestRunner::class)
 class ProcessingKeepAliveServiceTest {
 
+    private lateinit var app: UpixApplication
     private lateinit var coordinator: ProcessingForegroundCoordinator
     private var controller: ServiceController<ProcessingKeepAliveService>? = null
 
     @Before
     fun setUp() {
         ShadowPowerManager.reset()
-        val app = RuntimeEnvironment.getApplication() as UpixApplication
+        clearFileProviderCache()
+        app = RuntimeEnvironment.getApplication() as UpixApplication
         coordinator = app.container.processingForegroundCoordinator
+        coordinator.setAppInForeground(false)
         coordinator.onProgress(ForegroundProgressSnapshot(active = false))
+        notificationManager().cancelAll()
     }
 
     @After
     fun tearDown() {
+        coordinator.setAppInForeground(false)
         coordinator.onProgress(ForegroundProgressSnapshot(active = false))
         controller?.destroy()
         controller = null
+        notificationManager().cancelAll()
         ShadowPowerManager.reset()
     }
+
+    private fun clearFileProviderCache() {
+        runCatching {
+            val cacheField = androidx.core.content.FileProvider::class.java.getDeclaredField("sCache")
+            cacheField.isAccessible = true
+            (cacheField.get(null) as? MutableMap<*, *>)?.clear()
+        }
+    }
+
+    private fun notificationManager(): NotificationManager =
+        app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     @Test
     fun localBatchAcquiresOnlyPartialWakeLock() {
@@ -222,6 +253,441 @@ class ProcessingKeepAliveServiceTest {
     }
 
     @Test
+    fun progressNotificationIncludesCancelActionPendingIntent() {
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "task-cancel-ui",
+                modelName = "RealESRGAN x4plus",
+                completedItems = 2,
+                totalItems = 5,
+                currentItemName = "IMG_4028.png"
+            )
+        )
+
+        val service = startService()
+        val notification = Shadows.shadowOf(service).lastForegroundNotification
+        assertNotNull(notification)
+
+        val actions = notification.actions
+        assertNotNull(actions)
+        assertEquals(1, actions.size)
+        assertEquals(app.getString(R.string.notification_action_cancel), actions[0].title.toString())
+
+        val cancelShadowPi = Shadows.shadowOf(actions[0].actionIntent)
+        assertTrue(cancelShadowPi.isService)
+        assertEquals(ProcessingKeepAliveService.ACTION_CANCEL, cancelShadowPi.savedIntent.action)
+        assertEquals(
+            ProcessingKeepAliveService::class.java.name,
+            cancelShadowPi.savedIntent.component?.className
+        )
+    }
+
+    @Test
+    fun actionCancelDispatchesCancelRequestWhenActive() {
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "task-active-cancel"
+            )
+        )
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        var cancelRequests = 0
+        scope.launch {
+            coordinator.cancelRequests.collect {
+                cancelRequests += 1
+            }
+        }
+        try {
+            val service = startService()
+            val cancelIntent = Intent(app, ProcessingKeepAliveService::class.java).apply {
+                action = ProcessingKeepAliveService.ACTION_CANCEL
+            }
+            service.onStartCommand(cancelIntent, 0, 1)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals(1, cancelRequests)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun actionCancelAfterJobFinishedStopsKeepAliveWithoutCrashing() {
+        coordinator.onProgress(ForegroundProgressSnapshot(active = false))
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        var cancelRequests = 0
+        scope.launch {
+            coordinator.cancelRequests.collect {
+                cancelRequests += 1
+            }
+        }
+        try {
+            val cancelIntent = Intent(app, ProcessingKeepAliveService::class.java).apply {
+                action = ProcessingKeepAliveService.ACTION_CANCEL
+            }
+            val serviceController = Robolectric.buildService(
+                ProcessingKeepAliveService::class.java,
+                cancelIntent
+            ).create().startCommand(0, 0)
+            controller = serviceController
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            val service = serviceController.get()
+            assertEquals(0, cancelRequests)
+            assertFalse(service.isWakeLockHeld)
+            assertFalse(service.isWifiLockHeld)
+            assertTrue(Shadows.shadowOf(service).isStoppedBySelf)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun completionNotificationSuppressedWhenAppInForeground() {
+        coordinator.setAppInForeground(true)
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "task-fg"
+            )
+        )
+        startService()
+
+        coordinator.emitCompletion(
+            ForegroundCompletionSnapshot(
+                id = 100L,
+                taskId = "task-fg",
+                completed = true,
+                canceled = false,
+                completedItems = 1,
+                totalItems = 1,
+                failedItems = 0,
+                outputDirectory = "Pictures/Upix",
+                errorMessage = null,
+                outputUri = "content://io.upix.fileprovider/internal_output/fg.png",
+                outputUris = listOf("content://io.upix.fileprovider/internal_output/fg.png")
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        val posted = Shadows.shadowOf(notificationManager())
+            .getNotification(ProcessingKeepAliveService.NOTIFICATION_ID_COMPLETION)
+        assertNull(posted)
+    }
+
+    @Test
+    fun completionNotificationForSingleOutputIncludesOpenAndShareActions() {
+        val outputFile = File(app.filesDir, "Upix/notif_single_out.png").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+        }
+        try {
+            coordinator.setAppInForeground(false)
+            coordinator.onProgress(
+                ForegroundProgressSnapshot(
+                    active = true,
+                    runningTaskId = "task-single"
+                )
+            )
+            startService()
+
+            coordinator.emitCompletion(
+                ForegroundCompletionSnapshot(
+                    id = 200L,
+                    taskId = "task-single",
+                    completed = true,
+                    canceled = false,
+                    completedItems = 1,
+                    totalItems = 1,
+                    failedItems = 0,
+                    outputDirectory = "Pictures/Upix",
+                    errorMessage = null,
+                    outputUri = outputFile.absolutePath,
+                    outputUris = listOf(outputFile.absolutePath)
+                )
+            )
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            val posted = Shadows.shadowOf(notificationManager())
+                .getNotification(ProcessingKeepAliveService.NOTIFICATION_ID_COMPLETION)
+            assertNotNull(posted)
+
+            val contentShadowPi = Shadows.shadowOf(posted!!.contentIntent)
+            assertTrue(contentShadowPi.isActivity)
+            val contentIntent = contentShadowPi.savedIntent
+            assertEquals(MainActivity::class.java.name, contentIntent.component?.className)
+            assertEquals(ProcessingKeepAliveService.ACTION_OPEN_COMPLETION_OUTPUT, contentIntent.action)
+            assertEquals(
+                "task-single",
+                contentIntent.getStringExtra(ProcessingKeepAliveService.EXTRA_NOTIFICATION_TASK_ID)
+            )
+            val contentOutputUri = contentIntent.getStringExtra(
+                ProcessingKeepAliveService.EXTRA_NOTIFICATION_OUTPUT_URI
+            )
+            assertNotNull(contentOutputUri)
+            assertTrue(contentOutputUri!!.startsWith("content://${app.packageName}.fileprovider/"))
+
+            val actions = posted.actions
+            assertNotNull(actions)
+            assertEquals(2, actions.size)
+
+            assertEquals(app.getString(R.string.notification_action_open), actions[0].title.toString())
+            val openShadowPi = Shadows.shadowOf(actions[0].actionIntent)
+            assertTrue(openShadowPi.isActivity)
+            assertEquals(MainActivity::class.java.name, openShadowPi.savedIntent.component?.className)
+            assertEquals(
+                contentOutputUri,
+                openShadowPi.savedIntent.getStringExtra(
+                    ProcessingKeepAliveService.EXTRA_NOTIFICATION_OUTPUT_URI
+                )
+            )
+
+            assertEquals(app.getString(R.string.notification_action_share), actions[1].title.toString())
+            val shareShadowPi = Shadows.shadowOf(actions[1].actionIntent)
+            assertTrue(shareShadowPi.isActivity)
+            val chooserIntent = shareShadowPi.savedIntent
+            assertEquals(Intent.ACTION_CHOOSER, chooserIntent.action)
+            val innerIntent = IntentCompat.getParcelableExtra(
+                chooserIntent,
+                Intent.EXTRA_INTENT,
+                Intent::class.java
+            )
+            assertNotNull(innerIntent)
+            assertEquals(Intent.ACTION_SEND, innerIntent!!.action)
+            assertEquals(
+                Uri.parse(contentOutputUri),
+                IntentCompat.getParcelableExtra(innerIntent, Intent.EXTRA_STREAM, Uri::class.java)
+            )
+            assertTrue((innerIntent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
+        } finally {
+            outputFile.delete()
+        }
+    }
+
+    @Test
+    fun completionNotificationForMultipleOutputsUsesActionSendMultiple() {
+        val output1 = File(app.filesDir, "Upix/notif_batch_1.png").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+        }
+        val output2 = File(app.filesDir, "Upix/notif_batch_2.png").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+        }
+        try {
+            coordinator.setAppInForeground(false)
+            coordinator.onProgress(
+                ForegroundProgressSnapshot(
+                    active = true,
+                    runningTaskId = "task-batch"
+                )
+            )
+            startService()
+
+            coordinator.emitCompletion(
+                ForegroundCompletionSnapshot(
+                    id = 300L,
+                    taskId = "task-batch",
+                    completed = true,
+                    canceled = false,
+                    completedItems = 2,
+                    totalItems = 2,
+                    failedItems = 0,
+                    outputDirectory = "Pictures/Upix",
+                    errorMessage = null,
+                    outputUri = output1.absolutePath,
+                    outputUris = listOf(output1.absolutePath, output2.absolutePath)
+                )
+            )
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            val posted = Shadows.shadowOf(notificationManager())
+                .getNotification(ProcessingKeepAliveService.NOTIFICATION_ID_COMPLETION)
+            assertNotNull(posted)
+            assertEquals(2, posted!!.actions.size)
+
+            val chooserIntent = Shadows.shadowOf(posted.actions[1].actionIntent).savedIntent
+            assertEquals(Intent.ACTION_CHOOSER, chooserIntent.action)
+            val innerIntent = IntentCompat.getParcelableExtra(
+                chooserIntent,
+                Intent.EXTRA_INTENT,
+                Intent::class.java
+            )
+            assertNotNull(innerIntent)
+            assertEquals(Intent.ACTION_SEND_MULTIPLE, innerIntent!!.action)
+            val streams = IntentCompat.getParcelableArrayListExtra(
+                innerIntent,
+                Intent.EXTRA_STREAM,
+                Uri::class.java
+            )
+            assertNotNull(streams)
+            assertEquals(2, streams!!.size)
+        } finally {
+            output1.delete()
+            output2.delete()
+        }
+    }
+
+    @Test
+    fun completionNotificationWithMissingOutputFallsBackToHomeAndOmitsShare() {
+        val missingPath = File(app.filesDir, "Upix/does_not_exist.png").absolutePath
+        coordinator.setAppInForeground(false)
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "task-missing"
+            )
+        )
+        startService()
+
+        coordinator.emitCompletion(
+            ForegroundCompletionSnapshot(
+                id = 400L,
+                taskId = "task-missing",
+                completed = true,
+                canceled = false,
+                completedItems = 1,
+                totalItems = 1,
+                failedItems = 0,
+                outputDirectory = "Pictures/Upix",
+                errorMessage = null,
+                outputUri = missingPath,
+                outputUris = listOf(missingPath)
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        val posted = Shadows.shadowOf(notificationManager())
+            .getNotification(ProcessingKeepAliveService.NOTIFICATION_ID_COMPLETION)
+        assertNotNull(posted)
+        assertEquals(1, posted!!.actions.size)
+        assertEquals(app.getString(R.string.notification_action_open), posted.actions[0].title.toString())
+
+        val openIntent = Shadows.shadowOf(posted.actions[0].actionIntent).savedIntent
+        assertEquals(MainActivity::class.java.name, openIntent.component?.className)
+        assertEquals(
+            "task-missing",
+            openIntent.getStringExtra(ProcessingKeepAliveService.EXTRA_NOTIFICATION_TASK_ID)
+        )
+        assertNull(openIntent.getStringExtra(ProcessingKeepAliveService.EXTRA_NOTIFICATION_OUTPUT_URI))
+    }
+
+    @Test
+    fun failedAndCanceledNotificationsOmitOpenAndShareActions() {
+        coordinator.setAppInForeground(false)
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "task-failed"
+            )
+        )
+        startService()
+
+        coordinator.emitCompletion(
+            ForegroundCompletionSnapshot(
+                id = 500L,
+                taskId = "task-failed",
+                completed = false,
+                canceled = false,
+                completedItems = 0,
+                totalItems = 2,
+                failedItems = 2,
+                outputDirectory = "Pictures/Upix",
+                errorMessage = "OOM"
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        val failedNotification = Shadows.shadowOf(notificationManager())
+            .getNotification(ProcessingKeepAliveService.NOTIFICATION_ID_COMPLETION)
+        assertNotNull(failedNotification)
+        assertTrue(failedNotification!!.actions.isNullOrEmpty())
+
+        coordinator.emitCompletion(
+            ForegroundCompletionSnapshot(
+                id = 501L,
+                taskId = "task-canceled",
+                completed = false,
+                canceled = true,
+                completedItems = 1,
+                totalItems = 2,
+                failedItems = 0,
+                outputDirectory = "Pictures/Upix",
+                errorMessage = null
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        val canceledNotification = Shadows.shadowOf(notificationManager())
+            .getNotification(ProcessingKeepAliveService.NOTIFICATION_ID_COMPLETION)
+        assertNotNull(canceledNotification)
+        assertTrue(canceledNotification!!.actions.isNullOrEmpty())
+    }
+
+    @Test
+    fun notificationDeepLinkOpensViewerAndConsumesIntent() {
+        val viewerComponent = ComponentName("com.example.gallery", "com.example.gallery.ViewActivity")
+        val shadowPm = Shadows.shadowOf(app.packageManager)
+        shadowPm.addActivityIfNotPresent(viewerComponent)
+        val filter = IntentFilter(Intent.ACTION_VIEW).apply {
+            addCategory(Intent.CATEGORY_DEFAULT)
+            addDataType("image/*")
+        }
+        shadowPm.addIntentFilterForActivity(viewerComponent, filter)
+
+        val outputUri = "content://io.upix.fileprovider/internal_output/result.png"
+        val intent = Intent(app, MainActivity::class.java).apply {
+            action = ProcessingKeepAliveService.ACTION_OPEN_COMPLETION_OUTPUT
+            putExtra(ProcessingKeepAliveService.EXTRA_NOTIFICATION_TASK_ID, "task-open")
+            putExtra(ProcessingKeepAliveService.EXTRA_NOTIFICATION_OUTPUT_URI, outputUri)
+        }
+
+        val openedFirst = handleNotificationCompletionIntent(
+            context = app,
+            incomingIntent = intent,
+            logRepository = app.container.logRepository
+        )
+        assertTrue(openedFirst)
+
+        val startedIntent = Shadows.shadowOf(app).nextStartedActivity
+        assertNotNull(startedIntent)
+        assertEquals(Intent.ACTION_VIEW, startedIntent.action)
+        assertEquals(Uri.parse(outputUri), startedIntent.data)
+        assertTrue((startedIntent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
+
+        // Second invocation with the same intent must be ignored after consumption.
+        val openedSecond = handleNotificationCompletionIntent(
+            context = app,
+            incomingIntent = intent,
+            logRepository = app.container.logRepository
+        )
+        assertFalse(openedSecond)
+        assertNull(Shadows.shadowOf(app).nextStartedActivity)
+    }
+
+    @Test
+    fun notificationDeepLinkFallsBackWhenNoViewerExists() {
+        val outputUri = "content://io.upix.fileprovider/internal_output/no_viewer.png"
+        val intent = Intent(app, MainActivity::class.java).apply {
+            action = ProcessingKeepAliveService.ACTION_OPEN_COMPLETION_OUTPUT
+            putExtra(ProcessingKeepAliveService.EXTRA_NOTIFICATION_TASK_ID, "task-no-viewer")
+            putExtra(ProcessingKeepAliveService.EXTRA_NOTIFICATION_OUTPUT_URI, outputUri)
+        }
+
+        val opened = handleNotificationCompletionIntent(
+            context = app,
+            incomingIntent = intent,
+            logRepository = app.container.logRepository
+        )
+
+        assertFalse(opened)
+        assertNull(Shadows.shadowOf(app).nextStartedActivity)
+    }
+
+    @Test
     fun localSetupNotificationIsIndeterminateWithLoadingModelLabel() {
         coordinator.onProgress(
             ForegroundProgressSnapshot(
@@ -342,9 +808,8 @@ class ProcessingKeepAliveServiceTest {
     }
 
     private fun latestProgressNotification(): Notification? {
-        val manager = RuntimeEnvironment.getApplication()
-            .getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        return Shadows.shadowOf(manager).getNotification(1001)
+        return Shadows.shadowOf(notificationManager())
+            .getNotification(ProcessingKeepAliveService.NOTIFICATION_ID_PROGRESS)
     }
 
     private fun startService(): ProcessingKeepAliveService {

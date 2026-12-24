@@ -38,6 +38,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -208,7 +209,11 @@ private fun ModelsHeader(
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
         if (showSummary) {
             Text(
-                text = stringResource(R.string.models_discovered_summary, libraryCount),
+                text = pluralStringResource(
+                    R.plurals.models_discovered_summary,
+                    libraryCount,
+                    libraryCount
+                ),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

@@ -14,6 +14,7 @@ import io.upix.data.repository.ImageProcessingSession
 import io.upix.data.repository.ImageProcessingStore
 import io.upix.data.repository.LogRepository
 import io.upix.data.repository.ModelProvider
+import io.upix.data.repository.QualityEnhancementSettings
 import io.upix.network.CoordinatorClient
 import io.upix.util.StringProvider
 import java.io.File
@@ -117,6 +118,69 @@ class MainViewModelStartupTest {
             assertEquals(userCustom, imageStore.lastEncoderSettings)
         }
 
+    @Test
+    fun startupDefersAndSyncsQualityEnhancementSettingsAndPreservesEarlyUserToggle() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val persistedQuality = QualityEnhancementSettings(ttaMode = true, doubleUpscale = false)
+            val appContext = RuntimeEnvironment.getApplication()
+            val trackedPrefs = TrackedAppSettingsContext(
+                base = appContext,
+                persistedSettings = EncoderSettings(),
+                persistedQualitySettings = persistedQuality
+            )
+            val appSettingsRepository = AppSettingsRepository(trackedPrefs)
+            val modelProvider = FakeModelProvider("/tmp/upix-test-models")
+            val imageStore = FakeImageProcessingStore()
+            val ioDispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+
+            val viewModel = makeViewModel(
+                appContext = appContext,
+                modelProvider = modelProvider,
+                imageStore = imageStore,
+                appSettingsRepository = appSettingsRepository,
+                ioDispatcher = ioDispatcher
+            )
+
+            assertEquals(QualityEnhancementSettings(), viewModel.qualityEnhancementSettings.value)
+            assertEquals(0, trackedPrefs.loadQualityStringCalls)
+
+            ioDispatcher.scheduler.advanceUntilIdle()
+            advanceUntilIdle()
+
+            assertEquals(1, trackedPrefs.loadQualityStringCalls)
+            assertEquals(persistedQuality, viewModel.qualityEnhancementSettings.value)
+            assertEquals(persistedQuality, imageStore.lastQualityEnhancementSettings)
+
+            // Early user toggle before IO completes must not be overwritten by stale disk value.
+            val stalePrefs = TrackedAppSettingsContext(
+                base = appContext,
+                persistedSettings = EncoderSettings(),
+                persistedQualitySettings = QualityEnhancementSettings(ttaMode = false, doubleUpscale = false)
+            )
+            val raceImageStore = FakeImageProcessingStore()
+            val raceIoDispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+            val raceViewModel = makeViewModel(
+                appContext = appContext,
+                modelProvider = FakeModelProvider("/tmp/upix-test-models"),
+                imageStore = raceImageStore,
+                appSettingsRepository = AppSettingsRepository(stalePrefs),
+                ioDispatcher = raceIoDispatcher
+            )
+
+            raceViewModel.setTtaMode(true)
+            raceViewModel.setDoubleUpscale(true)
+            val expected = QualityEnhancementSettings(ttaMode = true, doubleUpscale = true)
+            assertEquals(expected, raceViewModel.qualityEnhancementSettings.value)
+            assertEquals(expected, raceImageStore.lastQualityEnhancementSettings)
+
+            raceIoDispatcher.scheduler.advanceUntilIdle()
+            advanceUntilIdle()
+
+            assertEquals(1, stalePrefs.loadQualityStringCalls)
+            assertEquals(expected, raceViewModel.qualityEnhancementSettings.value)
+            assertEquals(expected, raceImageStore.lastQualityEnhancementSettings)
+        }
+
     private fun makeViewModel(
         appContext: Context,
         modelProvider: ModelProvider,
@@ -172,6 +236,8 @@ class MainViewModelStartupTest {
     private class FakeImageProcessingStore : ImageProcessingStore {
         var lastEncoderSettings: EncoderSettings? = null
             private set
+        var lastQualityEnhancementSettings: QualityEnhancementSettings? = null
+            private set
 
         override fun openSession(
             modelName: String,
@@ -182,32 +248,47 @@ class MainViewModelStartupTest {
         override fun updateEncoderSettings(settings: EncoderSettings) {
             lastEncoderSettings = settings
         }
+
+        override fun updateQualityEnhancementSettings(settings: QualityEnhancementSettings) {
+            lastQualityEnhancementSettings = settings
+        }
     }
 
     private class TrackedAppSettingsContext(
         base: Context,
-        persistedSettings: EncoderSettings
+        persistedSettings: EncoderSettings,
+        persistedQualitySettings: QualityEnhancementSettings? = null
     ) : ContextWrapper(base) {
         var getSharedPreferencesCalls = 0
             private set
         var loadEncoderStringCalls = 0
             private set
+        var loadQualityStringCalls = 0
+            private set
 
         private val rawPrefs: SharedPreferences = base
             .getSharedPreferences("upix_settings_startup_test_${System.nanoTime()}", Context.MODE_PRIVATE)
             .apply {
-                edit()
-                    .putString(
+                edit().apply {
+                    putString(
                         "encoder_settings",
                         testJson.encodeToString(persistedSettings)
                     )
-                    .commit()
+                    if (persistedQualitySettings != null) {
+                        putString(
+                            "quality_enhancement_settings",
+                            testJson.encodeToString(persistedQualitySettings)
+                        )
+                    }
+                }.commit()
             }
 
         private val trackedPrefs = object : SharedPreferences by rawPrefs {
             override fun getString(key: String?, defValue: String?): String? {
                 if (key == "encoder_settings") {
                     loadEncoderStringCalls += 1
+                } else if (key == "quality_enhancement_settings") {
+                    loadQualityStringCalls += 1
                 }
                 return rawPrefs.getString(key, defValue)
             }

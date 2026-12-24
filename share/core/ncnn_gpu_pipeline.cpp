@@ -490,14 +490,8 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(
     {
         size_t budget_mb = get_device_memory_budget_mb();
         if (budget_mb > 0) {
-            const char* device_name = vkdev_ ? vkdev_->info.device_name() : nullptr;
-            const std::string_view name_sv = device_name ? device_name : "";
-            const bool mobile = name_sv.find("Adreno") != std::string_view::npos ||
-                                name_sv.find("Mali") != std::string_view::npos ||
-                                name_sv.find("PowerVR") != std::string_view::npos ||
-                                name_sv.find("Imagination") != std::string_view::npos;
             bool clamped = false;
-            if (mobile) {
+            if (is_mobile_gpu_) {
                 const size_t host_avail_mb = get_memory_info().second;
                 if (host_avail_mb > 0 && host_avail_mb < budget_mb) {
                     budget_mb = host_avail_mb;
@@ -513,6 +507,7 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(
                 static_cast<size_t>(width) * static_cast<size_t>(height) * 64 * 2 * 4 +
                 (in_total + out_total) * 2;
             if (device_need > budget_mb * 1024 * 1024) {
+                invalidate_heap_budget_cache();
                 return std::unexpected(EngineError{kErrOutOfMemory,
                     std::format("out of GPU memory for whole-image Vulkan path: need ~{}MB, budget {}MB{}",
                                 device_need / (1024 * 1024), budget_mb,
@@ -573,14 +568,34 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
 
         ncnn::VkAllocator* blob_vkallocator = vkdev_->acquire_blob_allocator();
         ncnn::VkAllocator* staging_vkallocator = vkdev_->acquire_staging_allocator();
-        detail::VkAllocGuard alloc_guard{vkdev_, blob_vkallocator, staging_vkallocator};
+        const size_t pass_staging_bytes = (in_total + out_total) * sizeof(float);
+        detail::VkAllocGuard alloc_guard{
+            vkdev_, blob_vkallocator, staging_vkallocator, pass_staging_bytes};
 
         ncnn::Option opt = net_->opt;
         opt.blob_vkallocator = blob_vkallocator;
         opt.workspace_vkallocator = blob_vkallocator;
         opt.staging_vkallocator = staging_vkallocator;
 
-        ncnn::VkCompute cmd(vkdev_);
+        if (!cached_compute_cmd_) {
+            cached_compute_cmd_ = std::make_unique<ncnn::VkCompute>(vkdev_);
+        }
+        ncnn::VkCompute& cmd = *cached_compute_cmd_;
+        // Destroy cached VkCompute, drop retained staging buffers, and
+        // invalidate the heap-budget snapshot on any early-exit error or
+        // device loss so subsequent passes start from a clean state.
+        struct PassCleanupGuard {
+            NCNNEngineImpl* self;
+            detail::VkAllocGuard* alloc;
+            bool committed = false;
+            ~PassCleanupGuard() {
+                if (!committed) {
+                    self->cached_compute_cmd_.reset();
+                    self->invalidate_heap_budget_cache();
+                    alloc->force_clear_staging = true;
+                }
+            }
+        } pass_cleanup{this, &alloc_guard};
 
         std::vector<ncnn::VkMat> float_upload_staging;
         ncnn::VkMat in_gpu_hwc;
@@ -659,6 +674,14 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
             return std::unexpected(EngineError{17, std::format("Vulkan submit failed (error {})", ret),
                                                /*transient_gpu=*/true});
         }
+
+        if (cmd.reset() != 0) {
+            cached_compute_cmd_.reset();
+        }
+        if (alloc_guard.will_retain_staging()) {
+            staging_cache_dirty_ = true;
+        }
+        pass_cleanup.committed = true;
 
         return {};
     }

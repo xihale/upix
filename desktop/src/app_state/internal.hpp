@@ -43,10 +43,12 @@ struct PrefsData {
     std::string model = Snapshot::kDefaultModel;
     std::string format = "";
     int quality = 90;
-    int chroma = 420;
+    int jpeg_subsampling = 420;
+    int avif_subsampling = 420;
     int avif_speed = 6;
     bool webp_lossless = false;
-    int png_level = 6;
+    int webp_method = -1;
+    int png_level = -1;
     std::string output_size_mode = "native";
     double output_scale = 2.0;
     int output_width = 0;

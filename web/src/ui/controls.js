@@ -180,6 +180,137 @@ export function rangeRow({ label, min, max, value, step = 1, unit = '', onChange
   };
 }
 
+/**
+ * Shared popover listbox controller for dropdown menus (`selectControl`, `createLangSwitcher`).
+ * Manages manual popover open/close lifecycle, viewport positioning, global dismissal listeners,
+ * and ARIA listbox keyboard navigation over enabled options.
+ */
+export function bindPopoverListbox({
+  trigger,
+  menu,
+  getOptions,
+  getSelectedValue,
+  align = 'left',
+  minWidth = 0,
+}) {
+  function detachListeners() {
+    document.removeEventListener('pointerdown', onOutsidePointer, true);
+    document.removeEventListener('keydown', onEscape, true);
+    window.removeEventListener('resize', onResize);
+    window.removeEventListener('scroll', onScroll, true);
+  }
+
+  function close(restoreFocus = false) {
+    if (!menu.matches(':popover-open')) return;
+    detachListeners();
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.classList.remove('is-open');
+    if (restoreFocus) trigger.focus();
+    closeTopLayer(menu, () => {
+      if (menu.matches(':popover-open')) {
+        try { menu.hidePopover(); } catch { /* ignore */ }
+      }
+    });
+  }
+
+  function open(focusIndex) {
+    if (menu.matches(':popover-open') && !menu.hasAttribute('data-closing')) { close(false); return; }
+    if (!trigger.isConnected) return;
+    menu.removeAttribute('data-closing');
+    const r = trigger.getBoundingClientRect();
+    const width = minWidth ? Math.max(minWidth, r.width) : r.width;
+    const left = align === 'right'
+      ? Math.max(8, Math.min(window.innerWidth - width - 8, r.right - width))
+      : r.left;
+    menu.style.left = `${left}px`;
+    menu.style.width = `${width}px`;
+    menu.style.top = `${r.bottom + 4}px`;
+    try { menu.showPopover(); } catch { /* already open during closing */ }
+    const mh = menu.offsetHeight;
+    const vh = window.innerHeight;
+    const placeBelow = r.bottom + 4 + mh <= vh - 8;
+    const top = placeBelow ? r.bottom + 4 : Math.max(8, r.top - 4 - mh);
+    menu.style.top = `${top}px`;
+    menu.dataset.placement = placeBelow ? 'bottom' : 'top';
+    const horizOrigin = align === 'right' ? 'right' : 'left';
+    menu.style.transformOrigin = `${placeBelow ? 'top' : 'bottom'} ${horizOrigin}`;
+    const options = getOptions();
+    const enabled = options.filter(b => !b.disabled);
+    const selectedValue = getSelectedValue?.();
+    const target = focusIndex != null
+      ? (options[focusIndex] && !options[focusIndex].disabled ? options[focusIndex] : enabled[0])
+      : (enabled.find(b => b.dataset.value === String(selectedValue ?? '')) ?? enabled[0]);
+    target?.focus();
+  }
+
+  const onOutsidePointer = e => {
+    if (!trigger.contains(e.target) && !menu.contains(e.target)) close(false);
+  };
+  const onScroll = e => {
+    if (e.target !== menu) close(false);
+  };
+  const onResize = () => close(false);
+  const onEscape = e => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      close(true);
+    }
+  };
+
+  menu.addEventListener('toggle', e => {
+    const isOpen = e.newState === 'open';
+    trigger.setAttribute('aria-expanded', String(isOpen));
+    trigger.classList.toggle('is-open', isOpen);
+    if (isOpen) {
+      document.addEventListener('pointerdown', onOutsidePointer, true);
+      document.addEventListener('keydown', onEscape, true);
+      window.addEventListener('resize', onResize);
+      window.addEventListener('scroll', onScroll, true);
+    } else {
+      menu.removeAttribute('data-closing');
+      detachListeners();
+    }
+  });
+
+  trigger.addEventListener('click', () => {
+    if (menu.matches(':popover-open')) close(false);
+    else open();
+  });
+  trigger.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      open();
+    } else if (e.key === 'Escape' && menu.matches(':popover-open')) {
+      e.preventDefault();
+      close(true);
+    }
+  });
+
+  menu.addEventListener('keydown', e => {
+    const enabled = getOptions().filter(b => !b.disabled);
+    if (!enabled.length) return;
+    const at = enabled.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      enabled[(at + 1) % enabled.length].focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const prev = at < 0 ? enabled.length - 1 : (at - 1 + enabled.length) % enabled.length;
+      enabled[prev].focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      enabled[0].focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      enabled[enabled.length - 1].focus();
+    } else if (e.key === 'Tab') {
+      close(false);
+    }
+  });
+
+  return { open, close };
+}
+
 /** Custom Geist popover listbox select matching 6px functional chrome. */
 export function selectControl({ label, options, value, onChange }) {
   const menuId = nextId('select');
@@ -219,120 +350,21 @@ export function selectControl({ label, options, value, onChange }) {
     }
   }
 
-  function detachListeners() {
-    document.removeEventListener('pointerdown', onOutsidePointer, true);
-    document.removeEventListener('keydown', onEscape, true);
-    window.removeEventListener('resize', onResize);
-    window.removeEventListener('scroll', onScroll, true);
-  }
-
-  function close(restoreFocus = false) {
-    if (!menu.matches(':popover-open')) return;
-    detachListeners();
-    trigger.setAttribute('aria-expanded', 'false');
-    trigger.classList.remove('is-open');
-    if (restoreFocus) trigger.focus();
-    closeTopLayer(menu, () => {
-      if (menu.matches(':popover-open')) {
-        try { menu.hidePopover(); } catch { /* ignore */ }
-      }
-    });
-  }
+  const popover = bindPopoverListbox({
+    trigger,
+    menu,
+    getOptions: () => optionEls,
+    getSelectedValue: () => current,
+  });
 
   function choose(val) {
     const next = String(val);
     const changed = next !== String(current);
     current = next;
     paint();
-    close(true);
+    popover.close(true);
     if (changed) onChange?.(current);
   }
-
-  function open(focusIndex) {
-    if (menu.matches(':popover-open') && !menu.hasAttribute('data-closing')) { close(false); return; }
-    if (!trigger.isConnected) return;
-    menu.removeAttribute('data-closing');
-    const r = trigger.getBoundingClientRect();
-    menu.style.left = `${r.left}px`;
-    menu.style.width = `${r.width}px`;
-    menu.style.top = `${r.bottom + 4}px`;
-    try { menu.showPopover(); } catch { /* already open during closing */ }
-    const mh = menu.offsetHeight;
-    const vh = window.innerHeight;
-    const placeBelow = r.bottom + 4 + mh <= vh - 8;
-    const top = placeBelow ? r.bottom + 4 : Math.max(8, r.top - 4 - mh);
-    menu.style.top = `${top}px`;
-    menu.dataset.placement = placeBelow ? 'bottom' : 'top';
-    menu.style.transformOrigin = placeBelow ? 'top left' : 'bottom left';
-    const target = focusIndex != null
-      ? optionEls[focusIndex]
-      : (optionEls.find(b => b.dataset.value === String(current) && !b.disabled)
-        ?? optionEls.find(b => !b.disabled));
-    target?.focus();
-  }
-
-  const onOutsidePointer = e => {
-    if (!trigger.contains(e.target) && !menu.contains(e.target)) close(false);
-  };
-  const onScroll = e => {
-    if (e.target !== menu) close(false);
-  };
-  const onResize = () => close(false);
-  const onEscape = e => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      close(true);
-    }
-  };
-  menu.addEventListener('toggle', e => {
-    const isOpen = e.newState === 'open';
-    trigger.setAttribute('aria-expanded', String(isOpen));
-    trigger.classList.toggle('is-open', isOpen);
-    if (isOpen) {
-      document.addEventListener('pointerdown', onOutsidePointer, true);
-      document.addEventListener('keydown', onEscape, true);
-      window.addEventListener('resize', onResize);
-      window.addEventListener('scroll', onScroll, true);
-    } else {
-      menu.removeAttribute('data-closing');
-      detachListeners();
-    }
-  });
-
-  trigger.addEventListener('click', () => {
-    if (menu.matches(':popover-open')) close(false);
-    else open();
-  });
-  trigger.addEventListener('keydown', e => {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      open();
-    } else if (e.key === 'Escape' && menu.matches(':popover-open')) {
-      e.preventDefault();
-      close(true);
-    }
-  });
-
-  menu.addEventListener('keydown', e => {
-    const enabled = optionEls.filter(b => !b.disabled);
-    if (!enabled.length) return;
-    const at = enabled.indexOf(document.activeElement);
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      enabled[(at + 1) % enabled.length].focus();
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      enabled[(at - 1 + enabled.length) % enabled.length].focus();
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      enabled[0].focus();
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      enabled[enabled.length - 1].focus();
-    } else if (e.key === 'Tab') {
-      close(false);
-    }
-  });
 
   function setOptions(opts) {
     const nextSig = JSON.stringify(opts.map(o => [o.value, o.label, !!o.disabled]));

@@ -114,7 +114,8 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
     }
     const ImVec2 pctSz = calcText(mono, monoFs, downloading ? pctText.c_str() : "100%");
     const float pctColW = std::ceil(calcText(mono, monoFs, "100%").x) + dp(2.0f);
-    const float rightClusterW = std::max(dp(56.0f), pctColW + dp(14.0f));
+    const float actionGap = dp(6.0f);
+    const float rightClusterW = std::max(dp(56.0f), pctColW + actionGap + actionBox);
 
     static flex::Context rowCtx;
     flex::Layout fx(rowCtx);
@@ -171,7 +172,7 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
                                            flex::AlignSelf::Center);
 
     auto actionRow = r.row({
-        .gap = dp(6.0f),
+        .gap = actionGap,
         .justify = flex::Justify::End,
         .align = flex::Align::Center,
         .alignSelf = flex::AlignSelf::Center,
@@ -181,7 +182,7 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
     const auto pctSlot = actionRow.slot(flex::Fixed(std::ceil(pctSz.x)), flex::Fixed(pctSz.y),
                                         flex::AlignSelf::Center, {}, downloading);
     const auto btnSlot = actionRow.slot(flex::Fixed(actionBox), flex::Fixed(actionBox),
-                                        flex::AlignSelf::Center, {}, !downloading);
+                                        flex::AlignSelf::Center);
 
     fx.solve(rowRect);
 
@@ -221,6 +222,7 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
             const float fillW = std::max(dp(8.0f), rr.w * frac);
             dl->PushClipRect(rr.p0(), ImVec2(rr.x + fillW, rr.bottom()), true);
             dl->AddRectFilled(rr.p0(), rr.p1(), ctl::detail::withAlpha(t.accent, 0.08f), rMd);
+            dl->AddRectFilled(ImVec2(rr.x, rr.bottom() - dp(2.0f)), ImVec2(rr.x + fillW, rr.bottom()), t.accent);
             dl->PopClipRect();
         }
     }
@@ -274,12 +276,18 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
                           sizeR.y, sizeR.bottom(), t.mute, sizeStr.c_str());
     }
 
-    // Right action column (restrained percentage readout during download)
+    // Right action column (percentage readout + cancel icon during download)
     if (downloading) {
         if (fx.isVisible(pctSlot)) {
             const flex::Rect pctR = fx.rect(pctSlot);
             drawTextCenteredY(dl, mono, monoFs, pctR.x, pctR.y, pctR.bottom(),
-                              t.body, pctText.c_str());
+                              t.accent, pctText.c_str());
+        }
+        const flex::Rect btnR = fx.rect(btnSlot);
+        if (ctl::iconAction(dl, ImGui::GetID("cancel_dl"), btnR.p0(), actionBox,
+                            "x", upix::i18n::tr(upix::i18n::Key::ModelsCancelDownload),
+                            sans, dp(12.5f), actionBox * 0.5f, true, false, true)) {
+            app.cancelModelDownload();
         }
     } else if (installed) {
         const flex::Rect btnR = fx.rect(btnSlot);

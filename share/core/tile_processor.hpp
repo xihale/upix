@@ -89,6 +89,19 @@ public:
         RowBandSink row_band_sink = {}
     ) -> expected<void, TileProcessorError>;
 
+    // Single-pass or two-pass (Double-Upscale) 16-bit orchestration using the
+    // float32 inference pipeline. Accepts either 8-bit or 16-bit input Image
+    // and writes quantized 16-bit samples into `output`.
+    auto process_image_u16_multipass(
+        const Image& input,
+        Image& output,
+        Engine& engine,
+        const TileConfig& config,
+        bool double_upscale,
+        std::function<void(const ProcessingProgress&)> progress_callback = {},
+        const std::atomic<bool>& cancel_flag = {}
+    ) -> expected<void, TileProcessorError>;
+
     // Extract one tile as interleaved floats. `src_channels` is the source
     // pixel stride, `dst_channels` the tile stride; copying only the leading
     // `dst_channels` is how an RGBA source feeds an RGB model (or vice versa)
@@ -114,6 +127,13 @@ public:
     static void bicubic_scale_u8(
         const uint8_t* src, uint32_t src_w, uint32_t src_h,
         uint8_t* dst, uint32_t dst_w, uint32_t dst_h
+    );
+
+    // Bicubic interpolation for a single-channel float32 [0, 1] image (used for
+    // high-bit-depth alpha bypass without 8-bit quantization).
+    static void bicubic_scale_f32(
+        const float* src, uint32_t src_w, uint32_t src_h,
+        float* dst, uint32_t dst_w, uint32_t dst_h
     );
 
     auto blend_tile(

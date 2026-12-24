@@ -39,6 +39,7 @@ using upix::detail::begin_budgeted_blob_pass;
 using upix::detail::coalesce_free_range;
 using upix::detail::end_budgeted_blob_pass;
 using upix::detail::gpu_blob_budget_from;
+using upix::detail::gpu_staging_retention_budget_from;
 using upix::detail::is_budgeted_blob_allocator;
 using upix::detail::register_budgeted_blob_allocator;
 using upix::detail::seed_budgeted_blob_allocator;
@@ -126,6 +127,13 @@ int main() {
         coalesce_free_range(unordered, 128, 128);
         CHECK((unordered == RangeList{{64, 256}}));
     }
+    // Staging retention budget resolution (pure logic, no GPU required).
+    CHECK(gpu_staging_retention_budget_from(nullptr) == 32 * kMB);
+    CHECK(gpu_staging_retention_budget_from("64") == 64 * kMB);
+    CHECK(gpu_staging_retention_budget_from("0") == 0);
+    CHECK(gpu_staging_retention_budget_from("") == 32 * kMB);
+    CHECK(gpu_staging_retention_budget_from("bogus") == 32 * kMB);
+    CHECK(gpu_staging_retention_budget_from("-4") == 32 * kMB);
 
     // ── 2. Allocator cap on a real device ───────────────────────────────────
     // macOS hosted runners segfault inside MoltenVK's create_gpu_instance —
@@ -463,6 +471,45 @@ int main() {
             CHECK(seeded->active_passes() == 1);
         }
         CHECK(seeded->active_passes() == 0);
+
+        // 4b. Bounded staging retention in VkAllocGuard: small pass keeps
+        // staging buffer warm for reuse; oversized pass or force_clear_staging
+        // clears it immediately.
+        {
+            ncnn::VkAllocator* b1 = dev->acquire_blob_allocator();
+            ncnn::VkAllocator* s1 = dev->acquire_staging_allocator();
+            VkBuffer warm_buf = VK_NULL_HANDLE;
+            {
+                VkAllocGuard guard{dev, b1, s1, 4 * kMB};
+                CHECK(guard.will_retain_staging());
+                ncnn::VkBufferMemory* m = s1->fastMalloc(4 * kMB);
+                CHECK(m != nullptr);
+                warm_buf = m->buffer;
+                s1->fastFree(m);
+            }
+            // Re-acquire staging allocator and confirm the warm buffer is reused.
+            ncnn::VkAllocator* b2 = dev->acquire_blob_allocator();
+            ncnn::VkAllocator* s2 = dev->acquire_staging_allocator();
+            {
+                VkAllocGuard guard{dev, b2, s2, 4 * kMB};
+                ncnn::VkBufferMemory* m = s2->fastMalloc(4 * kMB);
+                CHECK(m != nullptr);
+                if (s2 == s1) {
+                    CHECK(m->buffer == warm_buf);
+                }
+                s2->fastFree(m);
+                // Force clear on exit (simulates error/oversized pass).
+                guard.force_clear_staging = true;
+                CHECK(!guard.will_retain_staging());
+            }
+            // Oversized pass (> 32 MB default cap) must not retain staging.
+            ncnn::VkAllocator* b3 = dev->acquire_blob_allocator();
+            ncnn::VkAllocator* s3 = dev->acquire_staging_allocator();
+            {
+                VkAllocGuard guard{dev, b3, s3, 128 * kMB};
+                CHECK(!guard.will_retain_staging());
+            }
+        }
     }
 
     // ── 5. Re-seeding after Vulkan teardown + rebuild (deep-idle/recovery) ───

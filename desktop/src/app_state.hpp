@@ -51,6 +51,7 @@ struct InputItem {
     std::string status_text;
     int status_kind = 0; // 0=pending, 1=running, 2=done, 3=error
     bool skipped = false;
+    upix::SkipReason skip_reason = upix::SkipReason::AlreadySuperResolved;
     std::string sr_model;
     int sr_scale = 0;
     std::string error_message;
@@ -109,7 +110,6 @@ struct HostState {
     int selected_ip_idx = 0;
     int port = 9527;
     int task_percent = -1;
-    std::string active_device;
     std::vector<std::string> logs;
     std::uint64_t logs_seq = 0;
     std::string pending_device;
@@ -134,10 +134,12 @@ struct Snapshot {
     std::string model = kDefaultModel;
     std::string format = "";          // "" (跟随), "png", "jpg", "webp", "avif", "tiff", "bmp"
     int quality = 90;
-    int chroma = 420;                 // 420 / 444
+    int jpeg_subsampling = 420;       // 420 / 422 / 444
+    int avif_subsampling = 420;       // 420 / 444
     int avif_speed = 6;               // 4 (精细), 6 (均衡), 8 (快速)
     bool webp_lossless = false;
-    int png_level = 6;
+    int webp_method = -1;             // -1 (auto) or 0..6
+    int png_level = -1;               // -1 (auto) or 0..9
     std::string output_size_mode = "native"; // "native" | "scale" | "custom"
     double output_scale = 2.0;               // used when output_size_mode == "scale"
     int output_width = 0;                    // used when output_size_mode == "custom" (0 = auto)
@@ -161,6 +163,7 @@ struct Snapshot {
     std::string language = "auto";    // "auto" | "zh-CN" | "en"
 
     std::string models_dir;
+    std::string logs_dir;
     std::string model_source;         // "hf-mirror", "hf", "github"
     std::vector<ModelItem> installed;
     std::vector<ModelFamily> installed_groups;
@@ -184,6 +187,9 @@ struct Snapshot {
     std::size_t failed_count = 0;
     bool has_batch_root = false;
 };
+
+// Resolve the default desktop diagnostic logs directory (adjacent to gui-prefs.json).
+std::string defaultLogsDir();
 
 class AppState {
 public:
@@ -217,7 +223,8 @@ public:
     void clearInputs();
     void removeInput(const std::string& path);
     void setActiveInput(int idx);
-    void startJob(bool forceOverride = false);
+    void startJob(bool forceOverride = false,
+                  std::optional<upix::OverwritePolicy> overwritePolicyOverride = std::nullopt);
     void retryFailedItems(bool forceOverride = false);
     void retryItem(std::uint64_t id, bool forceOverride = false);
     void cancelJob();
@@ -226,8 +233,12 @@ public:
     void setModel(const std::string& m);
     void setFormat(const std::string& f);
     void setQuality(int q);
-    void setChroma(int c);
+    void setPngLevel(int level);
+    void setJpegSubsampling(int subsampling);
+    void setAvifSubsampling(int subsampling);
     void setAvifSpeed(int s);
+    void setWebpLossless(bool lossless);
+    void setWebpMethod(int method);
     void setOutputSizeMode(const std::string& mode);
     void setOutputScale(double scale);
     void setOutputWidth(int width);
@@ -253,6 +264,7 @@ public:
     void refreshModels();
     void importModels(const std::vector<std::string>& paths);
     void downloadModel(const std::string& name);
+    void cancelModelDownload();
     void removeModel(const std::string& name);
     void clearModelsStatus();
 
@@ -270,7 +282,7 @@ public:
 
     void setNotice(const std::string& msg, NoticeSeverity severity = NoticeSeverity::Info);
     void clearNotice();
-    void setPrefsPath(const std::string& path);
+    std::string buildDiagnosticReport() const;
 
 private:
     struct TrackedWorker {
@@ -281,14 +293,14 @@ private:
     enum class JobRunMode { All, FailedOnly, SingleItem };
 
     void initRuntime();
-    void launchJob(JobRunMode mode, std::uint64_t targetItemId, bool forceOverride);
+    void launchJob(JobRunMode mode, std::uint64_t targetItemId, bool forceOverride,
+                   std::optional<upix::OverwritePolicy> overwritePolicyOverride = std::nullopt);
     void post(std::function<void()> fn);
     void spawnWorker(std::function<void(std::shared_ptr<std::atomic<bool>> alive)> fn);
     void reapWorkers();
     void rebuildModelGroups();
     void startModelDownload(const std::string& name, std::optional<upix::RemoteModel> prefetched);
     void loadPrefs();
-    void savePrefs();
     void scheduleSavePrefs();
     void assignNotice(std::string msg, NoticeSeverity severity);
     void publishLocked();
@@ -303,6 +315,7 @@ private:
     std::atomic<bool> dirty_{true};
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     std::shared_ptr<std::atomic<bool>> shutdown_cancel_ = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> download_cancel_;
     std::uint64_t next_input_id_ = 1;
     std::string prefs_path_;
     bool auto_dl_default_attempted_ = false;

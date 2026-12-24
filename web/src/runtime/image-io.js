@@ -482,6 +482,41 @@ export async function encodeOutputImage(
   }
 
   if (fmt === 'webp') {
+    if (webpLossless) {
+      if (encodeWorker) {
+        const workerBytes = await encodeWorker.encodeWebpLossless(
+          pixelsU8,
+          width,
+          height,
+          channels,
+          xmp,
+          signal,
+        );
+        if (workerBytes) {
+          return {
+            blob: new Blob([workerBytes], { type: 'image/webp' }),
+            mimeType: 'image/webp',
+            ext: 'webp',
+          };
+        }
+      }
+      if (signal && signal.aborted) {
+        throw new DOMException(t('common.cancelled'), 'AbortError');
+      }
+      const bytes = wasmBridge.encodeWebpLossless(
+        pixelsU8,
+        width,
+        height,
+        channels,
+        xmp,
+      );
+      return {
+        blob: new Blob([bytes], { type: 'image/webp' }),
+        mimeType: 'image/webp',
+        ext: 'webp',
+      };
+    }
+
     const { canvas, ctx, isOffscreen } = makeCanvas2d(width, height);
     const px = width * height;
     const rgba = new Uint8ClampedArray(px * 4);
@@ -496,7 +531,7 @@ export async function encodeOutputImage(
       }
     }
     ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
-    const q = webpLossless ? 1.0 : Math.max(0.01, Math.min(1.0, quality / 100));
+    const q = Math.max(0.01, Math.min(1.0, quality / 100));
     const rawBlob = await canvasEncodeBlob(canvas, isOffscreen, 'image/webp', q);
 
     // Some browsers silently fall back to `image/png` if WebP encoding is absent.
@@ -616,6 +651,26 @@ export function formatOutputFilename(originalName, modelName, scale, ext, option
   const finalStem = sanitizeFilenamePart(expanded) || safeStem;
   const cleanExt = String(ext || 'png').replace(/^\.+/, '') || 'png';
   return `${finalStem}.${cleanExt}`;
+}
+
+export function sanitizeFilename(filename, fallback = 'image.png') {
+  const splitParts = (raw) => {
+    const str = String(raw ?? '').trim();
+    const match = str.match(/^(.*?)(\.[^./\\]+)$/);
+    return {
+      stem: sanitizeFilenamePart(match ? match[1] : str),
+      ext: sanitizeFilenamePart(match ? match[2].slice(1) : ''),
+    };
+  };
+  const primary = splitParts(filename);
+  const fb = splitParts(fallback);
+  const stem = primary.stem || fb.stem || 'image';
+  const ext = primary.ext || fb.ext;
+  return ext ? `${stem}.${ext}` : stem;
+}
+
+export function appendFilenameSuffix(filename, n) {
+  return String(filename).replace(/(\.[^.]+)?$/, `-${n}$1`);
 }
 
 export function formatBatchZipFilename(date = new Date()) {
