@@ -1,0 +1,751 @@
+#include "image_internal.hpp"
+#include "exif.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <new>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#ifdef UPIX_WITH_TIFF
+extern "C" {
+#include <tiffio.h>
+}
+#endif
+
+namespace upix::detail {
+
+#ifndef UPIX_WITH_TIFF
+
+auto load_tiff(std::span<const uint8_t> /*buffer*/) -> expected<Image, ImageError> {
+    return std::unexpected(ImageError{8, "TIFF support is disabled in this build"});
+}
+
+auto save_tiff_to_memory(const Image& /*image*/, const std::string& /*xmp*/,
+                         const ImageMetadata& /*metadata*/)
+    -> expected<std::vector<uint8_t>, ImageError> {
+    return std::unexpected(ImageError{22, "TIFF support is disabled in this build"});
+}
+
+#else
+
+namespace {
+
+// ── Thread-safe per-handle libtiff error capture ───────────────────────────
+struct TiffErrorState {
+    std::string last_error;
+};
+
+auto tiff_error_handler(TIFF* tif, void* user_data, const char* module,
+                        const char* fmt, va_list ap) -> int {
+    (void)tif;
+    if (user_data != nullptr && fmt != nullptr) {
+        auto* state = static_cast<TiffErrorState*>(user_data);
+        char buf[512];
+        const int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);
+        if (n > 0) {
+            if (!state->last_error.empty()) {
+                state->last_error += "; ";
+            }
+            if (module != nullptr && *module != '\0') {
+                state->last_error += module;
+                state->last_error += ": ";
+            }
+            state->last_error.append(buf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1))));
+        }
+    }
+    return 1;  // handled; do not invoke global handler
+}
+
+auto tiff_warning_handler(TIFF* /*tif*/, void* /*user_data*/, const char* /*module*/,
+                          const char* /*fmt*/, va_list /*ap*/) -> int {
+    return 1;  // suppress stderr spam
+}
+
+struct TiffOptionsDeleter {
+    void operator()(TIFFOpenOptions* opts) const noexcept {
+        if (opts != nullptr) {
+            TIFFOpenOptionsFree(opts);
+        }
+    }
+};
+
+struct TiffDeleter {
+    void operator()(TIFF* tif) const noexcept {
+        if (tif != nullptr) {
+            TIFFClose(tif);
+        }
+    }
+};
+
+using UniqueTiffOptions = std::unique_ptr<TIFFOpenOptions, TiffOptionsDeleter>;
+using UniqueTiff = std::unique_ptr<TIFF, TiffDeleter>;
+
+auto make_tiff_options(TiffErrorState& err_state) -> UniqueTiffOptions {
+    UniqueTiffOptions opts(TIFFOpenOptionsAlloc());
+    if (opts) {
+        TIFFOpenOptionsSetErrorHandlerExtR(opts.get(), tiff_error_handler, &err_state);
+        TIFFOpenOptionsSetWarningHandlerExtR(opts.get(), tiff_warning_handler, nullptr);
+        TIFFOpenOptionsSetMaxSingleMemAlloc(opts.get(), static_cast<tmsize_t>(kMaxDecodedImageBytes));
+    }
+    return opts;
+}
+
+// ── Read-only memory I/O callbacks ─────────────────────────────────────────
+struct TiffMemReader {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    size_t pos = 0;
+};
+
+auto mem_read(thandle_t handle, void* buf, tmsize_t count) -> tmsize_t {
+    if (handle == nullptr || count < 0) {
+        return -1;
+    }
+    auto* r = static_cast<TiffMemReader*>(handle);
+    if (r->pos >= r->size || count == 0) {
+        return 0;
+    }
+    const size_t avail = r->size - r->pos;
+    const size_t to_copy = std::min<size_t>(avail, static_cast<size_t>(count));
+    std::memcpy(buf, r->data + r->pos, to_copy);
+    r->pos += to_copy;
+    return static_cast<tmsize_t>(to_copy);
+}
+
+auto mem_read_write_noop(thandle_t /*handle*/, void* /*buf*/, tmsize_t /*count*/) -> tmsize_t {
+    return -1;
+}
+
+auto mem_read_seek(thandle_t handle, toff_t offset, int whence) -> toff_t {
+    if (handle == nullptr) {
+        return static_cast<toff_t>(-1);
+    }
+    auto* r = static_cast<TiffMemReader*>(handle);
+    int64_t next = 0;
+    switch (whence) {
+        case SEEK_SET:
+            next = static_cast<int64_t>(offset);
+            break;
+        case SEEK_CUR:
+            next = static_cast<int64_t>(r->pos) + static_cast<int64_t>(offset);
+            break;
+        case SEEK_END:
+            next = static_cast<int64_t>(r->size) + static_cast<int64_t>(offset);
+            break;
+        default:
+            return static_cast<toff_t>(-1);
+    }
+    if (next < 0 || static_cast<uint64_t>(next) > r->size) {
+        return static_cast<toff_t>(-1);
+    }
+    r->pos = static_cast<size_t>(next);
+    return static_cast<toff_t>(r->pos);
+}
+
+auto mem_read_close(thandle_t /*handle*/) -> int {
+    return 0;
+}
+
+auto mem_read_size(thandle_t handle) -> toff_t {
+    if (handle == nullptr) {
+        return 0;
+    }
+    return static_cast<toff_t>(static_cast<TiffMemReader*>(handle)->size);
+}
+
+auto mem_map(thandle_t /*handle*/, void** /*base*/, toff_t* /*size*/) -> int {
+    return 0;
+}
+
+void mem_unmap(thandle_t /*handle*/, void* /*base*/, toff_t /*size*/) {}
+
+// ── Read-write memory I/O callbacks ────────────────────────────────────────
+struct TiffMemWriter {
+    std::vector<uint8_t> buf;
+    size_t pos = 0;
+};
+
+auto mem_writer_read(thandle_t handle, void* dst, tmsize_t count) -> tmsize_t {
+    if (handle == nullptr || count < 0) {
+        return -1;
+    }
+    auto* w = static_cast<TiffMemWriter*>(handle);
+    if (w->pos >= w->buf.size() || count == 0) {
+        return 0;
+    }
+    const size_t avail = w->buf.size() - w->pos;
+    const size_t to_copy = std::min<size_t>(avail, static_cast<size_t>(count));
+    std::memcpy(dst, w->buf.data() + w->pos, to_copy);
+    w->pos += to_copy;
+    return static_cast<tmsize_t>(to_copy);
+}
+
+auto mem_writer_write(thandle_t handle, void* src, tmsize_t count) -> tmsize_t {
+    if (handle == nullptr || count < 0) {
+        return -1;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    auto* w = static_cast<TiffMemWriter*>(handle);
+    const size_t n = static_cast<size_t>(count);
+    if (n > kMaxDecodedImageBytes || w->pos > kMaxDecodedImageBytes - n) {
+        return -1;
+    }
+    const size_t end_pos = w->pos + n;
+    if (end_pos > w->buf.size()) {
+        try {
+            w->buf.resize(end_pos);
+        } catch (const std::bad_alloc&) {
+            return -1;
+        }
+    }
+    std::memcpy(w->buf.data() + w->pos, src, n);
+    w->pos = end_pos;
+    return count;
+}
+
+auto mem_writer_seek(thandle_t handle, toff_t offset, int whence) -> toff_t {
+    if (handle == nullptr) {
+        return static_cast<toff_t>(-1);
+    }
+    auto* w = static_cast<TiffMemWriter*>(handle);
+    int64_t next = 0;
+    switch (whence) {
+        case SEEK_SET:
+            next = static_cast<int64_t>(offset);
+            break;
+        case SEEK_CUR:
+            next = static_cast<int64_t>(w->pos) + static_cast<int64_t>(offset);
+            break;
+        case SEEK_END:
+            next = static_cast<int64_t>(w->buf.size()) + static_cast<int64_t>(offset);
+            break;
+        default:
+            return static_cast<toff_t>(-1);
+    }
+    if (next < 0 || static_cast<uint64_t>(next) > kMaxDecodedImageBytes) {
+        return static_cast<toff_t>(-1);
+    }
+    w->pos = static_cast<size_t>(next);
+    return static_cast<toff_t>(w->pos);
+}
+
+auto mem_writer_close(thandle_t /*handle*/) -> int {
+    return 0;
+}
+
+auto mem_writer_size(thandle_t handle) -> toff_t {
+    if (handle == nullptr) {
+        return 0;
+    }
+    return static_cast<toff_t>(static_cast<TiffMemWriter*>(handle)->buf.size());
+}
+
+// ── EXIF IFD0 tag helpers (TIFF <-> ImageMetadata::exif) ───────────────────
+struct ExifTagEntry {
+    uint16_t tag = 0;
+    std::string value;
+};
+
+constexpr std::array<uint16_t, 7> kExifAsciiTags = {
+    TIFFTAG_IMAGEDESCRIPTION,  // 0x010E
+    TIFFTAG_MAKE,              // 0x010F
+    TIFFTAG_MODEL,             // 0x0110
+    TIFFTAG_SOFTWARE,          // 0x0131
+    TIFFTAG_DATETIME,          // 0x0132
+    TIFFTAG_ARTIST,            // 0x013B
+    TIFFTAG_COPYRIGHT,         // 0x8298
+};
+
+auto read_u16_end(const uint8_t* p, bool little) noexcept -> uint16_t {
+    return little
+               ? static_cast<uint16_t>(static_cast<unsigned>(p[0]) | (static_cast<unsigned>(p[1]) << 8))
+               : static_cast<uint16_t>((static_cast<unsigned>(p[0]) << 8) | static_cast<unsigned>(p[1]));
+}
+
+auto read_u32_end(const uint8_t* p, bool little) noexcept -> uint32_t {
+    return little
+               ? (static_cast<uint32_t>(p[0]) |
+                  (static_cast<uint32_t>(p[1]) << 8) |
+                  (static_cast<uint32_t>(p[2]) << 16) |
+                  (static_cast<uint32_t>(p[3]) << 24))
+               : ((static_cast<uint32_t>(p[0]) << 24) |
+                  (static_cast<uint32_t>(p[1]) << 16) |
+                  (static_cast<uint32_t>(p[2]) << 8) |
+                  static_cast<uint32_t>(p[3]));
+}
+
+void push_le16(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+
+void push_le32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+// Build a minimal valid little-endian EXIF TIFF blob from IFD0 ASCII tags
+// present on a decoded TIFF file (plus normalized Orientation=1).
+auto extract_exif_blob_from_tiff(TIFF* tif) -> std::vector<uint8_t> {
+    std::vector<ExifTagEntry> entries;
+    size_t total_str_bytes = 0;
+    for (uint16_t tag : kExifAsciiTags) {
+        const char* val = nullptr;
+        if (TIFFGetField(tif, tag, &val) == 1 && val != nullptr && *val != '\0') {
+            const size_t len = std::strlen(val);
+            if (len > 0 && total_str_bytes + len + 1 <= kMaxExifBytes) {
+                entries.push_back({tag, std::string(val, len)});
+                total_str_bytes += len + 1;
+            }
+        }
+    }
+    if (entries.empty()) {
+        return {};
+    }
+
+    // Keep IFD0 entries sorted by ascending tag id (TIFF spec requirement).
+    std::sort(entries.begin(), entries.end(),
+              [](const ExifTagEntry& a, const ExifTagEntry& b) { return a.tag < b.tag; });
+
+    // Include Orientation (0x0112) = 1 so downstream consumers see upright EXIF.
+    const uint16_t num_entries = static_cast<uint16_t>(entries.size() + 1u);
+    const uint32_t data_start = 8u + 2u + static_cast<uint32_t>(num_entries) * 12u + 4u;
+
+    std::vector<uint8_t> blob;
+    blob.reserve(data_start + total_str_bytes);
+    blob.push_back('I');
+    blob.push_back('I');
+    push_le16(blob, 42u);
+    push_le32(blob, 8u);
+    push_le16(blob, num_entries);
+
+    std::vector<uint8_t> payload;
+    payload.reserve(total_str_bytes);
+    bool wrote_orientation = false;
+
+    auto emit_orientation = [&]() {
+        push_le16(blob, 0x0112u);  // Orientation
+        push_le16(blob, 3u);       // SHORT
+        push_le32(blob, 1u);       // count = 1
+        push_le16(blob, 1u);       // TopLeft
+        push_le16(blob, 0u);
+        wrote_orientation = true;
+    };
+
+    for (const auto& entry : entries) {
+        if (!wrote_orientation && entry.tag > 0x0112u) {
+            emit_orientation();
+        }
+        const uint32_t count = static_cast<uint32_t>(entry.value.size() + 1u);
+        push_le16(blob, entry.tag);
+        push_le16(blob, 2u);  // ASCII
+        push_le32(blob, count);
+        if (count <= 4u) {
+            std::array<uint8_t, 4> inline_val{};
+            std::memcpy(inline_val.data(), entry.value.data(), entry.value.size());
+            blob.insert(blob.end(), inline_val.begin(), inline_val.end());
+        } else {
+            const uint32_t off = data_start + static_cast<uint32_t>(payload.size());
+            push_le32(blob, off);
+            payload.insert(payload.end(), entry.value.begin(), entry.value.end());
+            payload.push_back(0u);
+        }
+    }
+    if (!wrote_orientation) {
+        emit_orientation();
+    }
+
+    push_le32(blob, 0u);  // next IFD offset
+    blob.insert(blob.end(), payload.begin(), payload.end());
+    return blob;
+}
+
+// Parse recognized IFD0 ASCII tags from a raw EXIF TIFF buffer and write them
+// onto the output TIFF handle.
+void apply_exif_blob_to_tiff(TIFF* tif, const std::vector<uint8_t>& raw_exif) {
+    const auto tiff = exif::strip_exif_header(raw_exif);
+    if (tiff.size() < 8u || tiff.size() > kMaxExifBytes) {
+        return;
+    }
+    const bool little = (tiff[0] == 'I' && tiff[1] == 'I');
+    const uint32_t ifd_off = read_u32_end(tiff.data() + 4, little);
+    if (ifd_off > tiff.size() || tiff.size() - ifd_off < 2u) {
+        return;
+    }
+    const uint16_t count = read_u16_end(tiff.data() + ifd_off, little);
+    const size_t max_entries = std::min<size_t>(count, 512u);
+    size_t pos = static_cast<size_t>(ifd_off) + 2u;
+
+    for (size_t i = 0; i < max_entries; ++i, pos += 12u) {
+        if (pos > tiff.size() || tiff.size() - pos < 12u) {
+            break;
+        }
+        const uint16_t tag = read_u16_end(tiff.data() + pos, little);
+        const uint16_t type = read_u16_end(tiff.data() + pos + 2, little);
+        const uint32_t num = read_u32_end(tiff.data() + pos + 4, little);
+        if (type != 2u || num == 0u || num > kMaxExifBytes) {
+            continue;
+        }
+        if (std::find(kExifAsciiTags.begin(), kExifAsciiTags.end(), tag) == kExifAsciiTags.end()) {
+            continue;
+        }
+        const uint8_t* str_ptr = nullptr;
+        if (num <= 4u) {
+            str_ptr = tiff.data() + pos + 8u;
+        } else {
+            const uint32_t val_off = read_u32_end(tiff.data() + pos + 8u, little);
+            if (val_off > tiff.size() || num > tiff.size() - val_off) {
+                continue;
+            }
+            str_ptr = tiff.data() + val_off;
+        }
+        size_t str_len = 0;
+        while (str_len < num && str_ptr[str_len] != 0) {
+            ++str_len;
+        }
+        if (str_len > 0) {
+            std::string val(reinterpret_cast<const char*>(str_ptr), str_len);
+            TIFFSetField(tif, tag, val.c_str());
+        }
+    }
+}
+
+inline auto downconvert_u16_to_u8(uint16_t v) noexcept -> uint8_t {
+    return static_cast<uint8_t>((static_cast<uint32_t>(v) * 255u + 32768u) / 65535u);
+}
+
+inline void unpremultiply_pixel(uint8_t* px, int color_channels, uint8_t alpha) noexcept {
+    if (alpha == 0u || alpha == 255u) {
+        return;
+    }
+    for (int c = 0; c < color_channels; ++c) {
+        const uint32_t v = (static_cast<uint32_t>(px[c]) * 255u + (alpha / 2u)) / alpha;
+        px[c] = static_cast<uint8_t>(std::min<uint32_t>(v, 255u));
+    }
+}
+
+}  // namespace
+
+auto load_tiff(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
+    if (buffer.size() < 8u) {
+        return std::unexpected(ImageError{10, "Truncated TIFF header"});
+    }
+    const bool le = (buffer[0] == 'I' && buffer[1] == 'I' && buffer[2] == 42 && buffer[3] == 0);
+    const bool be = (buffer[0] == 'M' && buffer[1] == 'M' && buffer[2] == 0 && buffer[3] == 42);
+    const bool big_le = (buffer[0] == 'I' && buffer[1] == 'I' && buffer[2] == 43 && buffer[3] == 0);
+    const bool big_be = (buffer[0] == 'M' && buffer[1] == 'M' && buffer[2] == 0 && buffer[3] == 43);
+    if (!le && !be && !big_le && !big_be) {
+        return std::unexpected(ImageError{10, "Invalid TIFF signature"});
+    }
+
+    TiffErrorState err_state;
+    auto opts = make_tiff_options(err_state);
+    TiffMemReader reader{buffer.data(), buffer.size(), 0};
+    UniqueTiff tif(TIFFClientOpenExt(
+        "memory.tiff", "rm", static_cast<thandle_t>(&reader),
+        mem_read, mem_read_write_noop, mem_read_seek,
+        mem_read_close, mem_read_size, mem_map, mem_unmap,
+        opts.get()));
+    if (!tif) {
+        std::string msg = "Failed to open TIFF";
+        if (!err_state.last_error.empty()) {
+            msg += ": " + err_state.last_error;
+        }
+        return std::unexpected(ImageError{10, std::move(msg)});
+    }
+
+    uint32_t width_u32 = 0;
+    uint32_t height_u32 = 0;
+    if (TIFFGetField(tif.get(), TIFFTAG_IMAGEWIDTH, &width_u32) != 1 ||
+        TIFFGetField(tif.get(), TIFFTAG_IMAGELENGTH, &height_u32) != 1 ||
+        width_u32 == 0 || height_u32 == 0 ||
+        width_u32 > static_cast<uint32_t>(kMaxImageDimension) ||
+        height_u32 > static_cast<uint32_t>(kMaxImageDimension)) {
+        return std::unexpected(ImageError{12, "Invalid or oversized TIFF dimensions"});
+    }
+
+    uint16_t samples_per_pixel = 1;
+    uint16_t bits_per_sample = 8;
+    uint16_t photometric = PHOTOMETRIC_MINISBLACK;
+    uint16_t planar_config = PLANARCONFIG_CONTIG;
+    uint16_t sample_format = SAMPLEFORMAT_UINT;
+    uint16_t orientation = ORIENTATION_TOPLEFT;
+    TIFFGetFieldDefaulted(tif.get(), TIFFTAG_SAMPLESPERPIXEL, &samples_per_pixel);
+    TIFFGetFieldDefaulted(tif.get(), TIFFTAG_BITSPERSAMPLE, &bits_per_sample);
+    TIFFGetFieldDefaulted(tif.get(), TIFFTAG_PHOTOMETRIC, &photometric);
+    TIFFGetFieldDefaulted(tif.get(), TIFFTAG_PLANARCONFIG, &planar_config);
+    TIFFGetFieldDefaulted(tif.get(), TIFFTAG_SAMPLEFORMAT, &sample_format);
+    TIFFGetFieldDefaulted(tif.get(), TIFFTAG_ORIENTATION, &orientation);
+
+    uint16_t extra_count = 0;
+    uint16_t* extra_types = nullptr;
+    TIFFGetFieldDefaulted(tif.get(), TIFFTAG_EXTRASAMPLES, &extra_count, &extra_types);
+    const bool has_assoc_alpha =
+        (extra_count > 0 && extra_types != nullptr && extra_types[0] == EXTRASAMPLE_ASSOCALPHA);
+
+    const int width = static_cast<int>(width_u32);
+    const int height = static_cast<int>(height_u32);
+
+    // Extract container metadata (ICC profile + IFD0 EXIF tags) before decode.
+    ImageMetadata meta;
+    uint32_t icc_len = 0;
+    void* icc_ptr = nullptr;
+    if (TIFFGetField(tif.get(), TIFFTAG_ICCPROFILE, &icc_len, &icc_ptr) == 1 &&
+        icc_ptr != nullptr && icc_len > 0 && icc_len <= kMaxIccBytes) {
+        const auto* bytes = static_cast<const uint8_t*>(icc_ptr);
+        meta.icc.assign(bytes, bytes + icc_len);
+    }
+    meta.exif = extract_exif_blob_from_tiff(tif.get());
+
+    // Direct scanline decode for non-tiled contiguous 8-bit/16-bit unsigned
+    // grayscale (1/2 ch) and RGB/RGBA (3/4 ch). Preserves native 1-channel
+    // grayscale and 16->8 down-conversion accurately without RGBA promotion.
+    const bool is_gray_photo =
+        (photometric == PHOTOMETRIC_MINISBLACK || photometric == PHOTOMETRIC_MINISWHITE);
+    const bool is_rgb_photo = (photometric == PHOTOMETRIC_RGB);
+    const bool can_scanline =
+        !TIFFIsTiled(tif.get()) &&
+        planar_config == PLANARCONFIG_CONTIG &&
+        sample_format == SAMPLEFORMAT_UINT &&
+        (bits_per_sample == 8 || bits_per_sample == 16) &&
+        ((is_gray_photo && (samples_per_pixel == 1 || samples_per_pixel == 2)) ||
+         (is_rgb_photo && (samples_per_pixel == 3 || samples_per_pixel == 4)));
+
+    if (can_scanline) {
+        const int channels = static_cast<int>(samples_per_pixel);
+        const uint64_t total_bytes =
+            static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * static_cast<uint64_t>(channels);
+        if (total_bytes == 0 || total_bytes > kMaxDecodedImageBytes) {
+            return std::unexpected(ImageError{12, "TIFF decoded image exceeds memory safety limit"});
+        }
+        const tmsize_t scanline_bytes = TIFFScanlineSize(tif.get());
+        const size_t expected_row =
+            static_cast<size_t>(width) * static_cast<size_t>(channels) *
+            (bits_per_sample == 16 ? 2u : 1u);
+        if (scanline_bytes <= 0 || static_cast<size_t>(scanline_bytes) < expected_row) {
+            return std::unexpected(ImageError{10, "Invalid TIFF scanline size"});
+        }
+
+        Image img;
+        std::vector<uint8_t> row_buf;
+        try {
+            img = Image(width, height, channels);
+            row_buf.resize(static_cast<size_t>(scanline_bytes));
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(ImageError{13, "Out of memory decoding TIFF"});
+        }
+
+        const bool invert_gray = (photometric == PHOTOMETRIC_MINISWHITE);
+        const bool has_alpha = (channels == 2 || channels == 4);
+        const int color_ch = has_alpha ? (channels - 1) : channels;
+
+        for (uint32_t y = 0; y < height_u32; ++y) {
+            if (TIFFReadScanline(tif.get(), row_buf.data(), y, 0) < 0) {
+                std::string msg = "Failed to decode TIFF scanline";
+                if (!err_state.last_error.empty()) {
+                    msg += ": " + err_state.last_error;
+                }
+                return std::unexpected(ImageError{11, std::move(msg)});
+            }
+            uint8_t* dst = img.data() +
+                           static_cast<size_t>(y) * static_cast<size_t>(width) *
+                               static_cast<size_t>(channels);
+            if (bits_per_sample == 8) {
+                std::memcpy(dst, row_buf.data(), static_cast<size_t>(width) * static_cast<size_t>(channels));
+            } else {
+                const auto* src16 = reinterpret_cast<const uint16_t*>(row_buf.data());
+                const size_t n_samples = static_cast<size_t>(width) * static_cast<size_t>(channels);
+                for (size_t i = 0; i < n_samples; ++i) {
+                    dst[i] = downconvert_u16_to_u8(src16[i]);
+                }
+            }
+
+            if (invert_gray) {
+                for (int x = 0; x < width; ++x) {
+                    dst[static_cast<size_t>(x) * static_cast<size_t>(channels)] =
+                        static_cast<uint8_t>(255u - dst[static_cast<size_t>(x) * static_cast<size_t>(channels)]);
+                }
+            }
+            if (has_alpha && has_assoc_alpha) {
+                for (int x = 0; x < width; ++x) {
+                    uint8_t* px = dst + static_cast<size_t>(x) * static_cast<size_t>(channels);
+                    unpremultiply_pixel(px, color_ch, px[color_ch]);
+                }
+            }
+        }
+
+        img.set_metadata(std::move(meta));
+        if (orientation >= 2 && orientation <= 8) {
+            exif::autorotate_image(img, static_cast<int>(orientation));
+        }
+        return img;
+    }
+
+    // General fallback via TIFFReadRGBAImageOriented (handles tiled, planar
+    // separate, palette, YCbCr, CMYK, sub-8-bit, etc.).
+    const uint64_t rgba_bytes =
+        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4u;
+    if (rgba_bytes == 0 || rgba_bytes > kMaxDecodedImageBytes) {
+        return std::unexpected(ImageError{12, "TIFF decoded image exceeds memory safety limit"});
+    }
+    std::vector<uint32_t> raster;
+    try {
+        raster.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(ImageError{13, "Out of memory decoding TIFF"});
+    }
+
+    if (TIFFReadRGBAImageOriented(tif.get(), width_u32, height_u32, raster.data(),
+                                  ORIENTATION_TOPLEFT, 0) == 0) {
+        std::string msg = "Unsupported or corrupt TIFF image";
+        if (!err_state.last_error.empty()) {
+            msg += ": " + err_state.last_error;
+        }
+        return std::unexpected(ImageError{11, std::move(msg)});
+    }
+
+    const bool keep_alpha =
+        (extra_count > 0 && extra_types != nullptr &&
+         (extra_types[0] == EXTRASAMPLE_ASSOCALPHA || extra_types[0] == EXTRASAMPLE_UNASSALPHA)) ||
+        (photometric == PHOTOMETRIC_RGB && samples_per_pixel >= 4);
+    const int out_channels = keep_alpha ? 4 : 3;
+
+    Image img;
+    try {
+        img = Image(width, height, out_channels);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(ImageError{13, "Out of memory allocating TIFF output"});
+    }
+
+    const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    uint8_t* dst = img.data();
+    for (size_t i = 0; i < pixel_count; ++i) {
+        const uint32_t abgr = raster[i];
+        uint8_t* p = dst + i * static_cast<size_t>(out_channels);
+        p[0] = static_cast<uint8_t>(TIFFGetR(abgr));
+        p[1] = static_cast<uint8_t>(TIFFGetG(abgr));
+        p[2] = static_cast<uint8_t>(TIFFGetB(abgr));
+        if (keep_alpha) {
+            p[3] = static_cast<uint8_t>(TIFFGetA(abgr));
+        }
+    }
+    img.set_metadata(std::move(meta));
+    return img;
+}
+
+auto save_tiff_to_memory(const Image& image, const std::string& xmp,
+                         const ImageMetadata& metadata)
+    -> expected<std::vector<uint8_t>, ImageError> {
+    if (!image.valid()) {
+        return std::unexpected(ImageError{20, "Cannot save invalid image as TIFF"});
+    }
+    const int width = image.width();
+    const int height = image.height();
+    const int channels = image.channels();
+    if (channels < 1 || channels > 4) {
+        return std::unexpected(ImageError{21, "Unsupported channel count for TIFF export"});
+    }
+
+    TiffErrorState err_state;
+    auto opts = make_tiff_options(err_state);
+    TiffMemWriter writer;
+
+    {
+        UniqueTiff tif(TIFFClientOpenExt(
+            "memory.tiff", "wm", static_cast<thandle_t>(&writer),
+            mem_writer_read, mem_writer_write, mem_writer_seek,
+            mem_writer_close, mem_writer_size, mem_map, mem_unmap,
+            opts.get()));
+        if (!tif) {
+            std::string msg = "Failed to create TIFF encoder";
+            if (!err_state.last_error.empty()) {
+                msg += ": " + err_state.last_error;
+            }
+            return std::unexpected(ImageError{21, std::move(msg)});
+        }
+
+        const uint16_t photometric = (channels == 1 || channels == 2)
+                                         ? PHOTOMETRIC_MINISBLACK
+                                         : PHOTOMETRIC_RGB;
+
+        TIFFSetField(tif.get(), TIFFTAG_IMAGEWIDTH, static_cast<uint32_t>(width));
+        TIFFSetField(tif.get(), TIFFTAG_IMAGELENGTH, static_cast<uint32_t>(height));
+        TIFFSetField(tif.get(), TIFFTAG_SAMPLESPERPIXEL, static_cast<uint16_t>(channels));
+        TIFFSetField(tif.get(), TIFFTAG_BITSPERSAMPLE, static_cast<uint16_t>(8));
+        TIFFSetField(tif.get(), TIFFTAG_ORIENTATION, static_cast<uint16_t>(ORIENTATION_TOPLEFT));
+        TIFFSetField(tif.get(), TIFFTAG_PLANARCONFIG, static_cast<uint16_t>(PLANARCONFIG_CONTIG));
+        TIFFSetField(tif.get(), TIFFTAG_PHOTOMETRIC, photometric);
+        TIFFSetField(tif.get(), TIFFTAG_COMPRESSION, static_cast<uint16_t>(COMPRESSION_LZW));
+        TIFFSetField(tif.get(), TIFFTAG_PREDICTOR, static_cast<uint16_t>(PREDICTOR_HORIZONTAL));
+        TIFFSetField(tif.get(), TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif.get(), 0));
+
+        if (channels == 2 || channels == 4) {
+            uint16_t extra = EXTRASAMPLE_UNASSALPHA;
+            TIFFSetField(tif.get(), TIFFTAG_EXTRASAMPLES, static_cast<uint16_t>(1), &extra);
+        }
+
+        // Preserve ICC profile, EXIF IFD0 tags, and Upix XMP sr_marker payload.
+        if (!metadata.icc.empty() && metadata.icc.size() <= kMaxIccBytes) {
+            TIFFSetField(tif.get(), TIFFTAG_ICCPROFILE,
+                         static_cast<uint32_t>(metadata.icc.size()),
+                         metadata.icc.data());
+        }
+        if (!metadata.exif.empty()) {
+            apply_exif_blob_to_tiff(tif.get(), metadata.exif);
+        }
+        if (!xmp.empty()) {
+            TIFFSetField(tif.get(), TIFFTAG_XMLPACKET,
+                         static_cast<uint32_t>(xmp.size()),
+                         xmp.data());
+        }
+
+        const size_t row_bytes = static_cast<size_t>(width) * static_cast<size_t>(channels);
+        std::vector<uint8_t> scratch_row(row_bytes);
+        const uint8_t* src_base = image.data();
+
+        for (int y = 0; y < height; ++y) {
+            // libtiff horizontal predictor mutates its input buffer in place,
+            // so pass a scratch copy instead of const image pixels.
+            std::memcpy(scratch_row.data(),
+                        src_base + static_cast<size_t>(y) * row_bytes,
+                        row_bytes);
+            if (TIFFWriteScanline(tif.get(), scratch_row.data(),
+                                  static_cast<uint32_t>(y), 0) < 0) {
+                std::string msg = "Failed to write TIFF scanline";
+                if (!err_state.last_error.empty()) {
+                    msg += ": " + err_state.last_error;
+                }
+                return std::unexpected(ImageError{21, std::move(msg)});
+            }
+        }
+
+        if (TIFFWriteDirectory(tif.get()) == 0) {
+            std::string msg = "Failed to finalize TIFF directory";
+            if (!err_state.last_error.empty()) {
+                msg += ": " + err_state.last_error;
+            }
+            return std::unexpected(ImageError{21, std::move(msg)});
+        }
+    }
+
+    return std::move(writer.buf);
+}
+
+#endif  // UPIX_WITH_TIFF
+
+}  // namespace upix::detail

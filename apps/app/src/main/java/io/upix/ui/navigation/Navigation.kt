@@ -272,6 +272,7 @@ fun UpixNavigation(
                         onCancelDownload = modelsViewModel::cancelDownload,
                         onResolveQueuedBatchOutputUri = processingViewModel::outputUriForQueuedBatch,
                         onResolveQueuedBatchOutputUris = processingViewModel::outputUrisForQueuedBatch,
+                        onResolveQueuedBatchPreviewPair = processingViewModel::previewPairForQueuedBatch,
                         onOpenHelp = {
                             navController.navigate(AppScreen.Help.route)
                         },

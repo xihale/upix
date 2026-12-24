@@ -6,6 +6,10 @@ target("upix-core")
 
     add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "yyjson", "libsodium")
     add_packages("libdeflate")
+    if has_config("tiff") then
+        add_packages("libtiff")
+        add_defines("UPIX_WITH_TIFF", {public = true})
+    end
     -- Model release downloads (core/model_downloader.cpp): desktop + CLI
     -- only — Android fetches models through its own store flow and must not
     -- grow the curl/zip link deps.

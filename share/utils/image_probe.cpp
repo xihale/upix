@@ -2,6 +2,7 @@
 #include "image_avif.hpp"
 #include "logger.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +33,12 @@ auto Image::probe_header_dimensions(const uint8_t* data, size_t size)
     const auto le16 = [](const uint8_t* p) -> uint16_t {
         return static_cast<uint16_t>(static_cast<unsigned>(p[0]) |
                                      (static_cast<unsigned>(p[1]) << 8));
+    };
+    const auto le32 = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) |
+               (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) |
+               (static_cast<uint32_t>(p[3]) << 24);
     };
     const auto be16 = [](const uint8_t* p) -> uint16_t {
         return static_cast<uint16_t>((static_cast<unsigned>(p[0]) << 8) |
@@ -135,6 +142,79 @@ auto Image::probe_header_dimensions(const uint8_t* data, size_t size)
         }
     }
 
+    // BMP ("BM" signature + BITMAPCOREHEADER or BITMAPINFOHEADER+)
+    if (size >= 26 && data[0] == 'B' && data[1] == 'M') {
+        const uint32_t dib_size = le32(data + 14);
+        if (dib_size == 12) {
+            const int w = static_cast<int>(le16(data + 18));
+            const int h = static_cast<int>(le16(data + 20));
+            if (w > 0 && h > 0) {
+                return std::pair<int, int>{w, h};
+            }
+            return std::nullopt;
+        }
+        if (dib_size >= 40) {
+            int32_t w = 0;
+            int32_t h_raw = 0;
+            const uint32_t wu = le32(data + 18);
+            const uint32_t hu = le32(data + 22);
+            std::memcpy(&w, &wu, sizeof(w));
+            std::memcpy(&h_raw, &hu, sizeof(h_raw));
+            if (w > 0 && h_raw != 0 && h_raw != std::numeric_limits<int32_t>::min()) {
+                const int h = static_cast<int>(h_raw < 0 ? -h_raw : h_raw);
+                return std::pair<int, int>{static_cast<int>(w), h};
+            }
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+
+    // TIFF (II\x2A\x00 little-endian or MM\x00\x2A big-endian IFD0 width/height)
+    if (size >= 8 &&
+        ((data[0] == 'I' && data[1] == 'I' && le16(data + 2) == 42u) ||
+         (data[0] == 'M' && data[1] == 'M' && be16(data + 2) == 42u))) {
+        const bool little = (data[0] == 'I');
+        const auto u16 = [&](const uint8_t* p) -> uint16_t {
+            return little ? le16(p) : be16(p);
+        };
+        const auto u32 = [&](const uint8_t* p) -> uint32_t {
+            return little ? le32(p) : be32(p);
+        };
+        const uint32_t ifd_off = u32(data + 4);
+        if (ifd_off <= size && size - ifd_off >= 2u) {
+            const uint16_t num_entries = u16(data + ifd_off);
+            const size_t max_entries = std::min<size_t>(num_entries, 4096u);
+            uint32_t w = 0;
+            uint32_t h = 0;
+            size_t pos = static_cast<size_t>(ifd_off) + 2u;
+            for (size_t i = 0; i < max_entries; ++i, pos += 12u) {
+                if (pos > size || size - pos < 12u) {
+                    break;
+                }
+                const uint16_t tag = u16(data + pos);
+                const uint16_t type = u16(data + pos + 2u);
+                const uint32_t count = u32(data + pos + 4u);
+                if ((tag == 256u || tag == 257u) && count == 1u) {
+                    uint32_t val = 0;
+                    if (type == 3u) {  // SHORT
+                        val = u16(data + pos + 8u);
+                    } else if (type == 4u) {  // LONG
+                        val = u32(data + pos + 8u);
+                    }
+                    if (tag == 256u) w = val;
+                    if (tag == 257u) h = val;
+                    if (w > 0 && h > 0) {
+                        if (w <= static_cast<uint32_t>(std::numeric_limits<int>::max()) &&
+                            h <= static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+                            return std::pair<int, int>{static_cast<int>(w), static_cast<int>(h)};
+                        }
+                        return std::nullopt;
+                    }
+                }
+            }
+        }
+    }
+
     return std::nullopt;
 }
 
@@ -212,6 +292,71 @@ auto probe_jpeg_stream_dimensions(std::ifstream& f)
     return std::nullopt;
 }
 
+auto probe_tiff_stream_dimensions(std::ifstream& f, bool little, uint32_t ifd_off)
+    -> std::optional<std::pair<int, int>> {
+    const auto u16 = [&](const uint8_t* p) -> uint16_t {
+        return little
+                   ? static_cast<uint16_t>(static_cast<unsigned>(p[0]) |
+                                           (static_cast<unsigned>(p[1]) << 8))
+                   : static_cast<uint16_t>((static_cast<unsigned>(p[0]) << 8) |
+                                           static_cast<unsigned>(p[1]));
+    };
+    const auto u32 = [&](const uint8_t* p) -> uint32_t {
+        return little
+                   ? (static_cast<uint32_t>(p[0]) |
+                      (static_cast<uint32_t>(p[1]) << 8) |
+                      (static_cast<uint32_t>(p[2]) << 16) |
+                      (static_cast<uint32_t>(p[3]) << 24))
+                   : ((static_cast<uint32_t>(p[0]) << 24) |
+                      (static_cast<uint32_t>(p[1]) << 16) |
+                      (static_cast<uint32_t>(p[2]) << 8) |
+                      static_cast<uint32_t>(p[3]));
+    };
+
+    f.clear();
+    f.seekg(static_cast<std::streamoff>(ifd_off), std::ios::beg);
+    if (!f) {
+        return std::nullopt;
+    }
+    std::array<uint8_t, 2> count_buf{};
+    f.read(reinterpret_cast<char*>(count_buf.data()), 2);
+    if (f.gcount() != 2) {
+        return std::nullopt;
+    }
+    const uint16_t num_entries = u16(count_buf.data());
+    const size_t max_entries = std::min<size_t>(num_entries, 4096u);
+    std::vector<uint8_t> entries(max_entries * 12u);
+    f.read(reinterpret_cast<char*>(entries.data()), static_cast<std::streamsize>(entries.size()));
+    const size_t got_entries = static_cast<size_t>(f.gcount()) / 12u;
+
+    uint32_t w = 0;
+    uint32_t h = 0;
+    for (size_t i = 0; i < got_entries; ++i) {
+        const uint8_t* e = entries.data() + i * 12u;
+        const uint16_t tag = u16(e);
+        const uint16_t type = u16(e + 2u);
+        const uint32_t count = u32(e + 4u);
+        if ((tag == 256u || tag == 257u) && count == 1u) {
+            uint32_t val = 0;
+            if (type == 3u) {
+                val = u16(e + 8u);
+            } else if (type == 4u) {
+                val = u32(e + 8u);
+            }
+            if (tag == 256u) w = val;
+            if (tag == 257u) h = val;
+            if (w > 0 && h > 0) {
+                if (w <= static_cast<uint32_t>(std::numeric_limits<int>::max()) &&
+                    h <= static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+                    return std::pair<int, int>{static_cast<int>(w), static_cast<int>(h)};
+                }
+                return std::nullopt;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 auto Image::probe_dimensions(const std::filesystem::path& path,
@@ -233,6 +378,25 @@ auto Image::probe_dimensions(const std::filesystem::path& path,
         // past non-SOF segments on the already-open stream without decoding.
         if (got == kProbeHeaderBytes && head[0] == 0xFF && head[1] == 0xD8) {
             if (auto dims = probe_jpeg_stream_dimensions(f)) {
+                return dims;
+            }
+        }
+        // TIFFs commonly write image data first and place IFD0 at the end of
+        // the file (>64 KiB): seek directly to IFD0 on the already-open stream.
+        if (got >= 8 &&
+            ((head[0] == 'I' && head[1] == 'I' && head[2] == 42 && head[3] == 0) ||
+             (head[0] == 'M' && head[1] == 'M' && head[2] == 0 && head[3] == 42))) {
+            const bool little = (head[0] == 'I');
+            const uint32_t ifd_off = little
+                                         ? (static_cast<uint32_t>(head[4]) |
+                                            (static_cast<uint32_t>(head[5]) << 8) |
+                                            (static_cast<uint32_t>(head[6]) << 16) |
+                                            (static_cast<uint32_t>(head[7]) << 24))
+                                         : ((static_cast<uint32_t>(head[4]) << 24) |
+                                            (static_cast<uint32_t>(head[5]) << 16) |
+                                            (static_cast<uint32_t>(head[6]) << 8) |
+                                            static_cast<uint32_t>(head[7]));
+            if (auto dims = probe_tiff_stream_dimensions(f, little, ifd_off)) {
                 return dims;
             }
         }

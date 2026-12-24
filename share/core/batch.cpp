@@ -79,11 +79,89 @@ void sort_tasks_largest_first(
     tasks = std::move(sorted);
 }
 
+auto BatchRunner::claim_unique_output_path(const fs::path& path) const -> fs::path {
+    std::lock_guard<std::mutex> lock(out_path_mtx);
+    auto is_available = [&](const fs::path& candidate) -> bool {
+        const std::string key = candidate.string();
+        if (claimed_out_paths.contains(key)) {
+            return false;
+        }
+        std::error_code ec;
+        return !fs::exists(candidate, ec);
+    };
+    if (is_available(path)) {
+        claimed_out_paths.insert(path.string());
+        return path;
+    }
+    const fs::path dir = path.parent_path();
+    const std::string stem = path.stem().string();
+    const std::string ext = path.extension().string();
+    for (int n = 2; n < 100000; ++n) {
+        fs::path candidate = dir / (stem + "_" + std::to_string(n) + ext);
+        if (is_available(candidate)) {
+            claimed_out_paths.insert(candidate.string());
+            return candidate;
+        }
+    }
+    claimed_out_paths.insert(path.string());
+    return path;
+}
+
 auto BatchRunner::prepare_task(const std::string& in_path,
                                const std::string& out_path) -> PrepareOutcome {
     if (is_cancelled()) {
         return {PrepareStatus::Failed, std::nullopt};
     }
+
+    fs::path effective_out = overwrite_original
+        ? fs::path(in_path)
+        : resolve_output_path(fs::path(out_path), config);
+
+    if (!overwrite_original && !config.filename_template.empty()) {
+        double eff_scale = config.output_scale > 0.0
+            ? config.output_scale
+            : static_cast<double>(std::max(1, model_scale_factor));
+        int out_w = 0;
+        int out_h = 0;
+        if (template_uses_dimensions(config.filename_template)) {
+            if (auto dims = Image::probe_dimensions(in_path, /*allow_full_decode=*/false)) {
+                if (auto res = resolve_output_dimensions(
+                        dims->first, dims->second, std::max(1, model_scale_factor), config)) {
+                    out_w = res->width;
+                    out_h = res->height;
+                    eff_scale = res->effective_scale;
+                }
+            }
+        }
+        const std::string formatted = format_output_filename(
+            config.filename_template,
+            FilenameTemplateContext{
+                .stem = fs::path(in_path).stem().string(),
+                .model = model_name_used,
+                .scale = eff_scale,
+                .width = out_w,
+                .height = out_h,
+            });
+        effective_out = effective_out.parent_path() /
+                        (formatted + effective_out.extension().string());
+    }
+
+    if (!overwrite_original) {
+        if (overwrite_policy == OverwritePolicy::Skip) {
+            std::error_code ex_ec;
+            if (fs::exists(effective_out, ex_ec) && !ex_ec) {
+                skip_count.fetch_add(1);
+                LOG_INFO("Task",
+                         "Skipped (output already exists): {} -> {}",
+                         in_path, effective_out.string());
+                if (callbacks.on_skipped) callbacks.on_skipped(in_path);
+                return {PrepareStatus::Skipped, std::nullopt};
+            }
+        } else if (overwrite_policy == OverwritePolicy::Rename) {
+            effective_out = claim_unique_output_path(effective_out);
+        }
+    }
+
     // Read once: the SR-marker check needs the raw bytes and the
     // decode below reuses them (same extension-based dispatch as
     // Image::load).
@@ -120,7 +198,7 @@ auto BatchRunner::prepare_task(const std::string& in_path,
 
     PreparedTask prepared;
     prepared.in_path = in_path;
-    prepared.out_path = out_path;
+    prepared.out_path = effective_out.string();
     prepared.input_image = std::move(img_res.value());
 
     // Portrait JPEGs: bake the EXIF orientation in right after
@@ -198,6 +276,31 @@ auto BatchRunner::infer_prepared_task(
         return std::nullopt;
     }
     const ResolvedOutputSize resolved_size = resolved_res.value();
+
+    // Refresh {w}/{h} templated output path with exact post-EXIF resolved
+    // dimensions so rotated JPEGs or formats without header-only probing still
+    // get exact target dimensions in the filename.
+    if (!overwrite_original && !config.filename_template.empty() &&
+        template_uses_dimensions(config.filename_template)) {
+        const fs::path current_out(prepared.out_path);
+        const std::string formatted = format_output_filename(
+            config.filename_template,
+            FilenameTemplateContext{
+                .stem = fs::path(prepared.in_path).stem().string(),
+                .model = model_name_used,
+                .scale = resolved_size.effective_scale,
+                .width = resolved_size.width,
+                .height = resolved_size.height,
+            });
+        fs::path refreshed = current_out.parent_path() /
+                             (formatted + current_out.extension().string());
+        if (refreshed != current_out) {
+            if (overwrite_policy == OverwritePolicy::Rename) {
+                refreshed = claim_unique_output_path(refreshed);
+            }
+            prepared.out_path = refreshed.string();
+        }
+    }
 
     const int64_t neural_scale = config.double_upscale
         ? static_cast<int64_t>(scale_factor) * scale_factor
@@ -472,9 +575,20 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
     LOG_INFO("CLI", "Found {} images to process", tasks.size());
 
     // Overwriting originals requires matching each file's own container format;
-    // switching formats would create a sibling instead of overwriting.
+    // switching formats would create a sibling instead of overwriting. Also
+    // ignore filename templates and non-overwrite policies so in-place
+    // replacement stays explicit and unambiguous.
+    const OverwritePolicy effective_policy = overwrite_original
+        ? OverwritePolicy::Overwrite
+        : (request.overwrite_policy != OverwritePolicy::Overwrite
+               ? request.overwrite_policy
+               : config.overwrite_policy);
     if (overwrite_original) {
         config.output_format.clear();
+        config.filename_template.clear();
+        config.overwrite_policy = OverwritePolicy::Overwrite;
+    } else {
+        config.overwrite_policy = effective_policy;
     }
 
     // Largest-first (LPT) scheduling: the biggest image dominates the
@@ -523,12 +637,43 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
     // targeting the same output file) can map two inputs to the SAME output
     // path. Both would be processed, both counted as successes, and one result
     // silently overwritten by the other (nondeterministically, since saves run
-    // in parallel). Refuse the batch up front instead of losing a file.
-    {
+    // in parallel). Refuse the batch up front instead of losing a file, unless
+    // OverwritePolicy::Rename is active to disambiguate targets with _2/_3.
+    if (effective_policy != OverwritePolicy::Rename) {
         std::unordered_map<std::string, std::string> outputs;
         for (const auto& [in_file, out_file] : tasks) {
-            const std::string final_path =
-                upix::resolve_output_path(fs::path(out_file), config).string();
+            fs::path final_p = overwrite_original
+                ? fs::path(in_file)
+                : upix::resolve_output_path(fs::path(out_file), config);
+            if (!overwrite_original && !config.filename_template.empty()) {
+                double eff_scale = config.output_scale > 0.0
+                    ? config.output_scale
+                    : static_cast<double>(std::max(1, selected_model->scale_factor));
+                int out_w = 0;
+                int out_h = 0;
+                if (template_uses_dimensions(config.filename_template)) {
+                    if (auto dims = Image::probe_dimensions(in_file, /*allow_full_decode=*/false)) {
+                        if (auto res = resolve_output_dimensions(
+                                dims->first, dims->second,
+                                std::max(1, selected_model->scale_factor), config)) {
+                            out_w = res->width;
+                            out_h = res->height;
+                            eff_scale = res->effective_scale;
+                        }
+                    }
+                }
+                const std::string formatted = format_output_filename(
+                    config.filename_template,
+                    FilenameTemplateContext{
+                        .stem = fs::path(in_file).stem().string(),
+                        .model = model_name_used,
+                        .scale = eff_scale,
+                        .width = out_w,
+                        .height = out_h,
+                    });
+                final_p = final_p.parent_path() / (formatted + final_p.extension().string());
+            }
+            const std::string final_path = final_p.string();
             const auto [it, inserted] = outputs.emplace(final_path, in_file);
             if (!inserted) {
                 LOG_ERROR("CLI",
@@ -563,9 +708,11 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         .model_name_used = model_name_used,
         .model_total_size = model_total_size,
         .model_input_channels = model_input_channels,
+        .model_scale_factor = std::max(1, selected_model->scale_factor),
         .force = force,
         .overwrite_original = overwrite_original,
         .backup_original = backup_original,
+        .overwrite_policy = effective_policy,
         .batch_start_time = batch_start_time,
     };
 

@@ -122,6 +122,8 @@ int cmd_process(const args::Process& a) {
         config.gpu_id < 0 &&
         !config.auto_tile_size && !config.has_custom_output_size() &&
         !config.tta_mode && !config.double_upscale &&
+        config.filename_template.empty() &&
+        config.overwrite_policy == upix::OverwritePolicy::Overwrite &&
         config.batch_size == upix::kDefaultBatchSize &&
         (!effective.recommend_tile_size ||
          (config.min_tile_size == upix::kDefaultMinTileSize &&
@@ -356,10 +358,15 @@ int cmd_process(const args::Process& a) {
         engine->set_scale_factor(selected_model->scale_factor);
     }
 
-    // No explicit output → derive `img_<model>.png` next to the input.
-    const std::string eff_output =
+    // No explicit output → derive `img_<model>.png` (or templated name) next to
+    // the input. When the template uses {w}/{h}, it is finalized after
+    // resolve_output_dimensions() below.
+    std::string eff_output =
         output_path.empty()
-            ? derive_default_output(input_path, model_name_resolved, false)
+            ? derive_default_output(
+                  input_path, model_name_resolved, false, config.filename_template,
+                  config.output_scale > 0.0 ? config.output_scale
+                                            : static_cast<double>(engine->get_scale_factor()))
             : output_path;
 
     LOG_INFO("Engine", "Model loaded successfully");
@@ -465,9 +472,32 @@ int cmd_process(const args::Process& a) {
     const int effective_marker_scale = std::max(
         1, static_cast<int>(std::lround(resolved_size.effective_scale)));
 
+    // Finalize templated output path with resolved output dimensions ({w}/{h}/{scale}).
+    if (output_path.empty() && !config.filename_template.empty()) {
+        eff_output = derive_default_output(
+            input_path, model_name_resolved, false, config.filename_template,
+            resolved_size.effective_scale, out_width, out_height);
+    }
+
     // Output path + SR marker are needed before processing now: streaming
     // formats embed the marker while the bands arrive.
-    const auto final_output_path = upix::resolve_output_path(eff_output, config);
+    auto final_output_path = upix::resolve_output_path(eff_output, config);
+    if (config.overwrite_policy == upix::OverwritePolicy::Skip) {
+        std::error_code ex_ec;
+        if (fs::exists(final_output_path, ex_ec) && !ex_ec) {
+            LOG_INFO("Engine", "Skipped (output already exists): {} -> {}",
+                     input_path, final_output_path.string());
+            if (machine_output_enabled()) {
+                const std::string name = fs::path(input_path).filename().string();
+                emit_json_line(std::format(
+                    R"({{"t":"skipped","file":"{}","reason":"output_exists"}})",
+                    json_escape(name.empty() ? input_path : name)));
+            }
+            return 0;
+        }
+    } else if (config.overwrite_policy == upix::OverwritePolicy::Rename) {
+        final_output_path = upix::resolve_unique_output_path(final_output_path);
+    }
     // Match the daemon path: an explicit -o into a not-yet-existing directory
     // creates it instead of failing at open() time.
     if (!final_output_path.parent_path().empty()) {

@@ -134,6 +134,8 @@ const char* inferInputFormatLabel(const upix::gui::InputItem* active) {
         if (eqi(ext, "jpg") || eqi(ext, "jpeg")) return "JPEG";
         if (eqi(ext, "webp")) return "WebP";
         if (eqi(ext, "avif")) return "AVIF";
+        if (eqi(ext, "tif") || eqi(ext, "tiff")) return "TIFF";
+        if (eqi(ext, "bmp")) return "BMP";
         return "";
     };
     if (const char* fromPath = extractExtLabel(active->path); fromPath[0] != '\0') {
@@ -309,6 +311,7 @@ void renderEmptyDropzone(ImDrawList* dl, const upix::ui::flex::Rect& stageRect,
 
 void renderFloatingZoomCapsule(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
                                UiViewState& ui, float fitScale, float effScale,
+                               bool isCompare, bool modal,
                                bool& stagePixelated, upix::ui::flex::Rect& outCapsuleR) {
     using namespace upix::ui;
     const auto& t = geist::tokens();
@@ -316,6 +319,17 @@ void renderFloatingZoomCapsule(ImDrawList* dl, const upix::ui::flex::Rect& viewR
     ImFont* sansFont = ui.fontSans ? ui.fontSans : ImGui::GetFont();
     ImFont* mediumFont = ui.fontSansMedium ? ui.fontSansMedium : sansFont;
     ImFont* monoFont = ui.fontMono ? ui.fontMono : sansFont;
+
+    struct ModeBtnSpec {
+        const char* label;
+        CompareMode mode;
+    };
+    const ModeBtnSpec modeBtns[3] = {
+        {upix::i18n::tr(upix::i18n::Key::WbCompareSplit), CompareMode::Split},
+        {upix::i18n::tr(upix::i18n::Key::WbCompareSideBySide), CompareMode::SideBySide},
+        {upix::i18n::tr(upix::i18n::Key::WbCompareLens), CompareMode::Lens},
+    };
+    const char* holdLabel = upix::i18n::tr(upix::i18n::Key::WbCompareHoldOrig);
 
     struct ZoomBtnSpec {
         const char* label;
@@ -349,6 +363,19 @@ void renderFloatingZoomCapsule(ImDrawList* dl, const upix::ui::flex::Rect& viewR
     const float capMargin = dp(kZoomCapsuleMargin);
     const float kCapPadX = dp(3.0f);
     const float kCapGap = dp(2.0f);
+    const float innerH = capH - kCapPadX * 2.0f;
+    const float pillR = innerH * 0.5f;
+
+    float modeWidths[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        modeWidths[i] = std::ceil(calcText(mediumFont, smallFs, modeBtns[i].label).x) + dp(16.0f);
+    }
+    const ImVec2 holdTxtSz = calcText(mediumFont, smallFs, holdLabel);
+    const ImVec2 kbdTxtSz = calcText(monoFont, monoFs, "B");
+    const float kbdBoxW = std::max(dp(16.0f), std::ceil(kbdTxtSz.x) + dp(8.0f));
+    const float kbdBoxH = std::min(innerH - dp(6.0f), std::ceil(kbdTxtSz.y) + dp(4.0f));
+    const float holdBtnW = std::ceil(holdTxtSz.x) + dp(6.0f) + kbdBoxW + dp(16.0f);
+
     float btnWidths[5] = {};
     for (int i = 0; i < 5; ++i) {
         ImFont* bf = btns[i].isMono ? monoFont : sansFont;
@@ -364,17 +391,45 @@ void renderFloatingZoomCapsule(ImDrawList* dl, const upix::ui::flex::Rect& viewR
         .justify = flex::Justify::End,
         .align = flex::Align::Center,
     });
+    const float maxCapW = std::max(dp(180.0f), viewRect.w - capMargin * 2.0f);
     auto capsule = host.row({
         .padding = flex::Edges::xy(kCapPadX, kCapPadX),
         .gap = kCapGap,
         .align = flex::Align::Center,
-        .width = flex::Auto().min(dp(180.0f)),
+        .width = flex::Auto().min(dp(180.0f)).max(maxCapW),
         .height = flex::Fixed(capH),
     });
+
+    flex::Slot modeSlots[3];
+    for (int i = 0; i < 3; ++i) {
+        modeSlots[i] = capsule.slot({
+            .width = flex::Shrink(modeWidths[i], 1.0f).min(dp(34.0f)),
+            .height = flex::Fixed(innerH),
+            .visible = isCompare,
+        });
+    }
+    const flex::Slot sepModeSlot = capsule.slot({
+        .width = flex::Fixed(hairlinePx()),
+        .height = flex::Fixed(dp(16.0f)),
+        .margin = flex::Edges::xy(dp(2.0f), 0.0f),
+        .visible = isCompare,
+    });
+    const flex::Slot holdSlot = capsule.slot({
+        .width = flex::Shrink(holdBtnW, 1.0f).min(dp(44.0f)),
+        .height = flex::Fixed(innerH),
+        .visible = isCompare,
+    });
+    const flex::Slot sepHoldSlot = capsule.slot({
+        .width = flex::Fixed(hairlinePx()),
+        .height = flex::Fixed(dp(16.0f)),
+        .margin = flex::Edges::xy(dp(2.0f), 0.0f),
+        .visible = isCompare,
+    });
+
     flex::Slot bSlots[5];
     for (int i = 0; i < 5; ++i) {
         bSlots[i] = capsule.slot(flex::Shrink(btnWidths[i], 1.0f).min(dp(28.0f)),
-                                 flex::Fixed(capH - kCapPadX * 2.0f));
+                                 flex::Fixed(innerH));
     }
     const flex::Slot sepSlot = capsule.slot({
         .width = flex::Fixed(hairlinePx()),
@@ -382,10 +437,13 @@ void renderFloatingZoomCapsule(ImDrawList* dl, const upix::ui::flex::Rect& viewR
         .margin = flex::Edges::xy(dp(2.0f), 0.0f),
     });
     const flex::Slot pctSlot = capsule.slot(flex::Shrink(pctW, 0.8f).min(dp(42.0f)),
-                                            flex::Fixed(capH - kCapPadX * 2.0f));
+                                            flex::Fixed(innerH));
 
     fx.solve(viewRect);
     outCapsuleR = fx.rect(capsule);
+    const flex::Rect sepModeR = fx.rect(sepModeSlot);
+    const flex::Rect holdR = fx.rect(holdSlot);
+    const flex::Rect sepHoldR = fx.rect(sepHoldSlot);
     const flex::Rect sepR = fx.rect(sepSlot);
     const flex::Rect pctR = fx.rect(pctSlot);
 
@@ -393,18 +451,120 @@ void renderFloatingZoomCapsule(ImDrawList* dl, const upix::ui::flex::Rect& viewR
     ctl::finish(dl, outCapsuleR.p0(), outCapsuleR.p1(), ctl::Finish::Capsule, capR);
     dl->AddRect(outCapsuleR.p0(), outCapsuleR.p1(), t.outline, capR, 0, hairlinePx());
 
+    bool holdBtnHeld = false;
+    if (isCompare) {
+        for (int i = 0; i < 3; ++i) {
+            const flex::Rect r = fx.rect(modeSlots[i]);
+            if (r.w < dp(16.0f)) continue;
+            const ImVec2 p0 = snapPt(r.p0());
+            const ImVec2 p1 = snapPt(r.p1());
+            const bool active = (ui.compareMode == modeBtns[i].mode);
+            ImGui::PushID(100 + i);
+            ImGui::SetCursorScreenPos(p0);
+            const bool clicked = !modal && ImGui::InvisibleButton("##cmode_btn", r.size());
+            const bool hov = !modal && ImGui::IsItemHovered();
+            const bool held = !modal && ImGui::IsItemActive();
+            const bool focused = !modal && ImGui::GetIO().NavVisible && ImGui::IsItemFocused();
+            ctl::hoverCursor(hov);
+            ctl::tooltip(dl, ImGui::GetID("##cmode_tip"), p0, p1,
+                         upix::i18n::tr(upix::i18n::Key::WbCompareModeTip), sansFont, hov, false);
+
+            const ImGuiID bid = ImGui::GetID("##cmode_id");
+            const float hovT = motion::hoverFactor(ctl::detail::salt(bid, 1), hov);
+            const float sc = motion::pressScale(ctl::detail::salt(bid, 2), held, motion::PRESS_SCALE);
+            ImVec2 q0 = p0, q1 = p1;
+            ctl::detail::scaled(p0, p1, sc, q0, q1);
+
+            if (active) {
+                const ImU32 activeBg = motion::mix(t.ink, t.body, hovT * 0.15f);
+                dl->AddRectFilled(q0, q1, activeBg, pillR);
+            } else if (held || hovT > 0.01f) {
+                ctl::hoverWashAlpha(dl, q0, q1, pillR, held ? 1.0f : hovT, held ? 0.14f : 0.09f);
+            }
+            const ImU32 fg = active ? t.bg : motion::mix(t.mute, t.ink, held ? 1.0f : hovT);
+            drawTextFitCentered(dl, active ? mediumFont : sansFont, smallFs,
+                                flex::Rect{q0.x + dp(4.0f), q0.y, std::max(1.0f, q1.x - q0.x - dp(8.0f)), q1.y - q0.y},
+                                fg, modeBtns[i].label,
+                                calcText(active ? mediumFont : sansFont, smallFs, modeBtns[i].label).x);
+            ctl::detail::focusRing(dl, p0, p1, pillR, focused);
+
+            if (clicked) {
+                ui.compareMode = modeBtns[i].mode;
+            }
+            ImGui::PopID();
+        }
+
+        ctl::vHairline(dl, sepModeR.x, sepModeR.y, sepModeR.bottom(), t.outline);
+
+        if (holdR.w >= dp(20.0f)) {
+            const ImVec2 p0 = snapPt(holdR.p0());
+            const ImVec2 p1 = snapPt(holdR.p1());
+            ImGui::SetCursorScreenPos(p0);
+            if (!modal) {
+                ImGui::InvisibleButton("##hold_orig_btn", holdR.size());
+            }
+            const bool hov = !modal && ImGui::IsItemHovered();
+            holdBtnHeld = !modal && ImGui::IsItemActive();
+            const bool focused = !modal && ImGui::GetIO().NavVisible && ImGui::IsItemFocused();
+            ctl::hoverCursor(hov);
+            ctl::tooltip(dl, ImGui::GetID("##hold_orig_tip"), p0, p1,
+                         upix::i18n::tr(upix::i18n::Key::WbCompareHoldTip), sansFont, hov, false);
+
+            const bool active = ui.holdCompareActive || holdBtnHeld;
+            const ImGuiID bid = ImGui::GetID("##hold_orig_id");
+            const float hovT = motion::hoverFactor(ctl::detail::salt(bid, 1), hov);
+            const float sc = motion::pressScale(ctl::detail::salt(bid, 2), holdBtnHeld, motion::PRESS_SCALE);
+            ImVec2 q0 = p0, q1 = p1;
+            ctl::detail::scaled(p0, p1, sc, q0, q1);
+
+            if (active) {
+                const ImU32 activeBg = dark
+                    ? motion::mix(t.segThumb, t.highest, hovT)
+                    : motion::mix(t.container, t.high, hovT);
+                dl->AddRectFilled(q0, q1, activeBg, pillR);
+                dl->AddRect(q0, q1, t.accent, pillR, 0, hairlinePx());
+            } else if (holdBtnHeld || hovT > 0.01f) {
+                ctl::hoverWashAlpha(dl, q0, q1, pillR, holdBtnHeld ? 1.0f : hovT, holdBtnHeld ? 0.14f : 0.09f);
+            }
+
+            const ImU32 fg = active ? t.ink : motion::mix(t.mute, t.ink, holdBtnHeld ? 1.0f : hovT);
+            const float availW = q1.x - q0.x;
+            const bool showKbd = availW >= (holdTxtSz.x + kbdBoxW + dp(14.0f));
+            if (showKbd) {
+                const float contentW = holdTxtSz.x + dp(5.0f) + kbdBoxW;
+                const float startX = q0.x + (availW - contentW) * 0.5f;
+                drawTextCenteredY(dl, active ? mediumFont : sansFont, smallFs, startX, q0.y, q1.y, fg, holdLabel);
+                const float kx0 = snapPx(startX + holdTxtSz.x + dp(5.0f));
+                const float ky0 = snapPx((q0.y + q1.y - kbdBoxH) * 0.5f);
+                const ImVec2 k0(kx0, ky0);
+                const ImVec2 k1(snapPx(kx0 + kbdBoxW), snapPx(ky0 + kbdBoxH));
+                dl->AddRectFilled(k0, k1, dark ? t.high : t.container, dp(3.0f));
+                dl->AddRect(k0, k1, t.outline, dp(3.0f), 0, hairlinePx());
+                drawTextCentered(dl, monoFont, monoFs, k0, k1, active ? t.ink : t.mute, "B");
+            } else {
+                drawTextFitCentered(dl, active ? mediumFont : sansFont, smallFs,
+                                    flex::Rect{q0.x + dp(4.0f), q0.y, std::max(1.0f, availW - dp(8.0f)), q1.y - q0.y},
+                                    fg, holdLabel, holdTxtSz.x);
+            }
+            ctl::detail::focusRing(dl, p0, p1, pillR, focused);
+        }
+
+        ctl::vHairline(dl, sepHoldR.x, sepHoldR.y, sepHoldR.bottom(), t.outline);
+    }
+    ui.holdCompareBtn = holdBtnHeld;
+    ui.holdCompareActive = isCompare && (ui.holdCompareKey || ui.holdCompareBtn);
+
     for (int i = 0; i < 5; ++i) {
         const flex::Rect r = fx.rect(bSlots[i]);
         if (r.w < dp(16.0f)) continue;
         const ImVec2 p0 = snapPt(r.p0());
         const ImVec2 p1 = snapPt(r.p1());
-        const float pillR = (capH - kCapPadX * 2.0f) * 0.5f;
         ImGui::PushID(i);
         ImGui::SetCursorScreenPos(p0);
-        const bool clicked = ImGui::InvisibleButton("##zbtn", r.size());
-        const bool hov = ImGui::IsItemHovered();
-        const bool held = ImGui::IsItemActive();
-        const bool focused = ImGui::GetIO().NavVisible && ImGui::IsItemFocused();
+        const bool clicked = !modal && ImGui::InvisibleButton("##zbtn", r.size());
+        const bool hov = !modal && ImGui::IsItemHovered();
+        const bool held = !modal && ImGui::IsItemActive();
+        const bool focused = !modal && ImGui::GetIO().NavVisible && ImGui::IsItemFocused();
         ctl::hoverCursor(hov);
 
         const ImGuiID bid = ImGui::GetID("##zbtn_id");

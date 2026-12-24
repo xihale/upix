@@ -80,6 +80,7 @@ internal class ProcessingQueueController(
                         retryFailedOnly = false,
                         lastErrorMessage = null,
                         lastOutputUri = null,
+                        lastInputUri = null,
                         outputUris = emptyList()
                     )
                 } else {
@@ -105,6 +106,7 @@ internal class ProcessingQueueController(
                     retryFailedOnly = false,
                     lastErrorMessage = null,
                     lastOutputUri = null,
+                    lastInputUri = null,
                     outputUris = emptyList()
                 )
             }
@@ -268,6 +270,7 @@ internal class ProcessingQueueController(
                     retryFailedOnly = false,
                     lastErrorMessage = null,
                     lastOutputUri = null,
+                    lastInputUri = null,
                     outputUris = emptyList()
                 )
             } else {
@@ -320,6 +323,7 @@ internal class ProcessingQueueController(
                         retryFailedOnly = true,
                         lastErrorMessage = null,
                         lastOutputUri = null,
+                        lastInputUri = null,
                         outputUris = emptyList()
                     )
                 } else {
@@ -444,6 +448,17 @@ internal class ProcessingQueueController(
         }?.resolvedOutputUris.orEmpty()
     }
 
+    fun previewPairForQueuedBatch(batchId: String): PairedPreviewUris? {
+        val normalizedBatchId = normalizeBatchId(batchId) ?: return null
+        val item = viewModel.currentUiState().queueItems.firstOrNull { queueItem ->
+            queueItem.id == normalizedBatchId && queueItem.status == PersistedQueueItemStatus.COMPLETED
+        } ?: return null
+        val outputUri = item.lastOutputUri?.trim()?.ifBlank { null } ?: return null
+        val inputUri = item.lastInputUri?.trim()?.ifBlank { null }
+            ?.takeUnless { it == outputUri }
+        return PairedPreviewUris(outputUri = outputUri, inputUri = inputUri)
+    }
+
     fun pauseBatchQueueForManualRun() {
         if (!viewModel.currentUiState().isQueueRunning) {
             return
@@ -503,6 +518,7 @@ internal class ProcessingQueueController(
                 attempts = item.attempts + 1,
                 lastErrorMessage = null,
                 lastOutputUri = null,
+                lastInputUri = null,
                 outputUris = emptyList()
             )
         }

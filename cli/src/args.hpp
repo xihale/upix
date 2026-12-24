@@ -79,6 +79,11 @@ struct Process {
     bool tta_mode_explicit = false;
     bool double_upscale = false;
     bool double_upscale_explicit = false;
+    std::string filename_template;
+    bool filename_template_explicit = false;
+    bool skip_existing = false;
+    std::string overwrite_policy;
+    bool overwrite_policy_explicit = false;
 };
 
 // `model {list, list-remote, download, import}`. One instance per nested

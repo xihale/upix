@@ -348,6 +348,115 @@ int main() {
         }
     }
 
+    // TIFF and BMP format validation, inference, and extension normalization.
+    {
+        for (const char* fmt : {"tif", "tiff", "bmp"}) {
+            upix::ProcessingConfig cfg;
+            cfg.output_format = fmt;
+            if (!cfg.validate().empty()) {
+                std::filesystem::remove(config_path);
+                return fail("validate() should accept tif, tiff, and bmp output formats");
+            }
+        }
+        if (upix::infer_format_from_extension("scan.TIF") != "tiff" ||
+            upix::infer_format_from_extension("scan.tiff") != "tiff" ||
+            upix::infer_format_from_extension("tex.BMP") != "bmp") {
+            std::filesystem::remove(config_path);
+            return fail("infer_format_from_extension mismatch for tif/tiff/bmp");
+        }
+        upix::ProcessingConfig tif_cfg;
+        tif_cfg.output_format = "tif";
+        if (upix::resolve_output_path("out.png", tif_cfg) != std::filesystem::path("out.tiff")) {
+            std::filesystem::remove(config_path);
+            return fail("resolve_output_path should normalize tif -> .tiff");
+        }
+        upix::ProcessingConfig bmp_cfg;
+        bmp_cfg.output_format = "bmp";
+        if (upix::resolve_output_path("out.png", bmp_cfg) != std::filesystem::path("out.bmp")) {
+            std::filesystem::remove(config_path);
+            return fail("resolve_output_path should emit .bmp");
+        }
+    }
+
+    // filename_template & overwrite_policy JSON loading, validation, and CLI precedence.
+    {
+        std::ofstream policy_file(config_path);
+        policy_file << R"({
+            "filename_template": "{stem}_{model}_x{scale}",
+            "overwrite_policy": "rename"
+        })";
+        if (!policy_file) {
+            std::filesystem::remove(config_path);
+            return fail("could not write policy config file");
+        }
+    }
+    {
+        args::Process policy_args;
+        policy_args.config_file = config_path.string();
+        auto from_json = resolve_processing_config(policy_args);
+        if (from_json.config.filename_template != "{stem}_{model}_x{scale}" ||
+            from_json.config.overwrite_policy != upix::OverwritePolicy::Rename ||
+            !from_json.config.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("filename_template / overwrite_policy did not load from JSON");
+        }
+
+        // Explicit CLI --skip-existing and --filename-template override JSON.
+        policy_args.filename_template = "{stem}_{w}x{h}";
+        policy_args.filename_template_explicit = true;
+        policy_args.skip_existing = true;
+        auto cli_skip = resolve_processing_config(policy_args);
+        if (cli_skip.config.filename_template != "{stem}_{w}x{h}" ||
+            cli_skip.config.overwrite_policy != upix::OverwritePolicy::Skip) {
+            std::filesystem::remove(config_path);
+            return fail("CLI --skip-existing / --filename-template did not override JSON");
+        }
+
+        // Explicit CLI --overwrite-policy overrides JSON.
+        policy_args.skip_existing = false;
+        policy_args.overwrite_policy = "overwrite";
+        policy_args.overwrite_policy_explicit = true;
+        auto cli_ov = resolve_processing_config(policy_args);
+        if (cli_ov.config.overwrite_policy != upix::OverwritePolicy::Overwrite) {
+            std::filesystem::remove(config_path);
+            return fail("CLI --overwrite-policy did not override JSON");
+        }
+    }
+
+    // Invalid JSON overwrite_policy rejected.
+    {
+        std::ofstream bad_policy(config_path);
+        bad_policy << R"({"overwrite_policy": "clobber"})";
+    }
+    if (upix::ProcessingConfig::load(config_path).has_value()) {
+        std::filesystem::remove(config_path);
+        return fail("ProcessingConfig::load should reject unknown overwrite_policy");
+    }
+
+    // Validation rejects path traversal and empty-stem templates.
+    {
+        upix::ProcessingConfig traversal_cfg;
+        traversal_cfg.filename_template = "../{stem}";
+        if (traversal_cfg.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("validate() should reject '..' or path separators in filename_template");
+        }
+
+        upix::ProcessingConfig slash_cfg;
+        slash_cfg.filename_template = "sub/{stem}";
+        if (slash_cfg.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("validate() should reject '/' in filename_template");
+        }
+
+        upix::ProcessingConfig empty_stem_cfg;
+        empty_stem_cfg.filename_template = "   ...  ";
+        if (empty_stem_cfg.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("validate() should reject whitespace/dot-only filename_template");
+        }
+    }
+
     // gpu_id JSON parsing, CLI precedence, validation, and engine selection errors.
     {
         {

@@ -53,6 +53,8 @@ struct PrefsData {
     int output_height = 0;
     bool lock_aspect = true;
     std::string custom_out_dir = "";
+    std::string filename_template = "";
+    upix::OverwritePolicy overwrite_policy = upix::OverwritePolicy::Overwrite;
     bool overwrite_original = false;
     bool backup_original = true;
     bool recursive = false;

@@ -72,17 +72,30 @@ void add_upscale_command(CLI::App& app) {
                   "Never use the warm-engine daemon (process inline)");
     app.add_flag("--reupscale,-f,--force", proc_args.force,
                   "Re-upscale inputs already processed by Upix "
-                  "(skipped by default; existing output files are always overwritten)");
+                  "(skipped by default)");
     auto* tta_opt = app.add_flag("-x,--tta", proc_args.tta_mode,
                                   "Enable 8-way Test-Time Augmentation (TTA) for higher quality");
     auto* double_upscale_opt = app.add_flag("--double-upscale", proc_args.double_upscale,
                                              "Run two sequential neural upscale passes (e.g. 4x -> 16x)");
+    auto* filename_template_opt =
+        app.add_option("--filename-template", proc_args.filename_template,
+                        "Output filename template (tokens: {stem}, {model}, {scale}, {w}, {h})");
+    auto* skip_existing_opt =
+        app.add_flag("--skip-existing", proc_args.skip_existing,
+                      "Skip processing if the output file already exists "
+                      "(shorthand for --overwrite-policy skip)");
+    auto* overwrite_policy_opt =
+        app.add_option("--overwrite-policy", proc_args.overwrite_policy,
+                        "Behavior when output file exists: overwrite, skip, rename")
+            ->check(CLI::IsMember({"overwrite", "skip", "rename"}));
+    skip_existing_opt->excludes(overwrite_policy_opt);
+    overwrite_policy_opt->excludes(skip_existing_opt);
     app.add_option("--output-quality", proc_args.output_quality,
                     "Output quality 0-100, shared by the lossy encoders (default: 90)")
         ->check(CLI::Range(0, 100));
     app.add_option("--output-format", proc_args.output_format,
                     "Output format (default: auto from extension)")
-        ->check(CLI::IsMember({"png", "jpg", "jpeg", "webp", "avif"}));
+        ->check(CLI::IsMember({"png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp"}));
     auto* scale_opt =
         app.add_option("--scale", proc_args.output_scale,
                         "Custom output scale factor relative to input (0.01-16, default: native model scale)")
@@ -138,6 +151,7 @@ void add_upscale_command(CLI::App& app) {
     app.callback([input_opt, tile_size_opt, tile_overlap_opt, batch_size_opt,
                    auto_tile_opt, min_tile_opt, max_tile_opt, jobs_opt,
                    gpu_id_opt, tta_opt, double_upscale_opt,
+                   filename_template_opt, overwrite_policy_opt,
                    scale_opt, width_opt, height_opt, png_level_opt,
                    jpeg_subsampling_opt, webp_method_opt, webp_lossless_opt,
                    avif_speed_opt, avif_subsampling_opt, avif_threads_opt] {
@@ -151,6 +165,8 @@ void add_upscale_command(CLI::App& app) {
         proc_args.gpu_id_explicit = gpu_id_opt->count() > 0;
         proc_args.tta_mode_explicit = tta_opt->count() > 0;
         proc_args.double_upscale_explicit = double_upscale_opt->count() > 0;
+        proc_args.filename_template_explicit = filename_template_opt->count() > 0;
+        proc_args.overwrite_policy_explicit = overwrite_policy_opt->count() > 0;
         proc_args.output_scale_explicit = scale_opt->count() > 0;
         proc_args.output_width_explicit = width_opt->count() > 0;
         proc_args.output_height_explicit = height_opt->count() > 0;

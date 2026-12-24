@@ -132,7 +132,7 @@ struct Snapshot {
     std::vector<InputItem> inputs;
     int active_input = 0;
     std::string model = kDefaultModel;
-    std::string format = "";          // "" (跟随), "png", "jpg", "webp", "avif"
+    std::string format = "";          // "" (跟随), "png", "jpg", "webp", "avif", "tiff", "bmp"
     int quality = 90;
     int chroma = 420;                 // 420 / 444
     int avif_speed = 6;               // 4 (精细), 6 (均衡), 8 (快速)
@@ -144,6 +144,8 @@ struct Snapshot {
     int output_height = 0;                   // used when output_size_mode == "custom" (0 = auto)
     bool lock_aspect = true;
     std::string custom_out_dir = "";  // "" = 原图同目录
+    std::string filename_template = "";
+    upix::OverwritePolicy overwrite_policy = upix::OverwritePolicy::Overwrite;
     bool overwrite_original = false;
     bool backup_original = true;
     bool recursive = false;
@@ -241,6 +243,8 @@ public:
     void setBackupOriginal(bool b);
     void setRecursive(bool r);
     void setCustomOutDir(const std::string& dir);
+    void setFilenameTemplate(const std::string& tmpl);
+    void setOverwritePolicy(upix::OverwritePolicy policy);
     void setDarkMode(bool dark, bool persist = true);
     void setReduceMotion(bool reduce);
     void setLanguage(const std::string& lang, bool persist = true);

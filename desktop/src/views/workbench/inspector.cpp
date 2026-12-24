@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <string>
@@ -77,6 +78,10 @@ OutputFormatSpec resolveOutputFormat(const upix::gui::Snapshot& snap,
             spec.effectiveFmt = "webp";
         } else if (std::string_view(inferredFmt) == "AVIF") {
             spec.effectiveFmt = "avif";
+        } else if (std::string_view(inferredFmt) == "TIFF") {
+            spec.effectiveFmt = "tiff";
+        } else if (std::string_view(inferredFmt) == "BMP") {
+            spec.effectiveFmt = "bmp";
         }
     }
 
@@ -363,6 +368,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     static StaticTextCache hdr1Cache, hdr2Cache, qlCache, clCache, slCache;
     static StaticTextCache sizeLblCache, wLblCache, hLblCache, lockLblCache, doubleLblCache;
     static StaticTextCache resetCache, skipTCache, ovTCache, bkTCache, outStaticCache;
+    static StaticTextCache tmplLblCache, policyLblCache;
     const ImVec2 hdr1Sz = hdr1Cache.get(mediumFont, smallFs, tr(Key::InspectorSecModel));
     const ImVec2 hdr2Sz = hdr2Cache.get(mediumFont, smallFs, tr(Key::InspectorSecOutput));
     const float hdr1RightH = modHeadRight ? calcText(mediumFont, smallFs, modHeadRight).y : 0.0f;
@@ -436,6 +442,44 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const ImVec2 skipTSz = skipTCache.get(sansFont, bodyFs, skipTitle);
     const ImVec2 ovTSz = ovTCache.get(sansFont, bodyFs, ovTitle);
     const ImVec2 bkTSz = snap.overwrite_original ? bkTCache.get(sansFont, bodyFs, bkTitle) : ImVec2{};
+    const ImVec2 tmplLblSz = tmplLblCache.get(sansFont, bodyFs, tr(Key::InspectorFilenameTemplate));
+    const ImVec2 policyLblSz = policyLblCache.get(sansFont, bodyFs, tr(Key::InspectorOverwritePolicy));
+
+    // Compute live filename template preview using the active item (or sample "photo").
+    const std::string previewStem = (activeItem && !activeItem->name.empty())
+        ? std::filesystem::path(activeItem->name).stem().string()
+        : std::string("photo");
+    const std::string previewExt = !snap.format.empty()
+        ? ("." + (snap.format == "jpeg" ? std::string("jpg") : snap.format))
+        : ((activeItem && !activeItem->name.empty() &&
+            !upix::infer_format_from_extension(activeItem->name).empty())
+               ? std::filesystem::path(activeItem->name).extension().string()
+               : std::string(".png"));
+    double previewScale = (snap.output_size_mode == "scale" && snap.output_scale > 0.0)
+        ? snap.output_scale
+        : static_cast<double>(std::max(1, mod.scale));
+    int previewW = (activeItem && activeItem->width > 0)
+        ? static_cast<int>(std::lround(activeItem->width * previewScale))
+        : (1024 * std::max(1, mod.scale));
+    int previewH = (activeItem && activeItem->height > 0)
+        ? static_cast<int>(std::lround(activeItem->height * previewScale))
+        : (768 * std::max(1, mod.scale));
+    if (snap.output_size_mode == "custom") {
+        if (snap.output_width > 0) previewW = snap.output_width;
+        if (snap.output_height > 0) previewH = snap.output_height;
+    }
+    const std::string tmplPreviewText = snap.filename_template.empty()
+        ? (previewStem + "_" + upix::sanitize_model_for_filename(snap.model) + previewExt)
+        : (upix::format_output_filename(
+               snap.filename_template,
+               upix::FilenameTemplateContext{
+                   .stem = previewStem,
+                   .model = snap.model,
+                   .scale = previewScale,
+                   .width = previewW,
+                   .height = previewH,
+               }) + previewExt);
+    const ImVec2 tmplPreviewSz = calcText(monoFont, monoFs, tmplPreviewText.c_str());
 
     // 3. Build unified Inspector Scrollable Body Flexbox tree.
     static flex::Context bodyCtx;
@@ -488,7 +532,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     // Section 2: 输出
     auto sec2 = body.col({.gap = dp(14.0f)});
     const flex::Slot hdr2Slot = sec2.slot(flex::Auto(), flex::Fixed(hdr2H));
-    const flex::Slot fmtSegSlot = sec2.slot(flex::Auto(), flex::Fixed(segHCompact));
+    const flex::Slot fmtSegSlot = sec2.slot(flex::Auto(), flex::Fixed(dp(34.0f)));
 
     // Output sizing group: Native / Scale / Custom + live target resolution readout.
     auto sizeGroup = sec2.col({.gap = dp(8.0f)});
@@ -587,6 +631,15 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         .visible = hasCustom && !dirLocked,
     });
 
+    auto tmplGroup = sec3.col({.gap = dp(6.0f)});
+    const flex::Slot tmplLblSlot = tmplGroup.slot(flex::Auto(), flex::Fixed(tmplLblSz.y));
+    const flex::Slot tmplInSlot = tmplGroup.slot(flex::Auto(), flex::Fixed(dp(34.0f)));
+    const flex::Slot tmplPreviewSlot = tmplGroup.slot(flex::Auto(), flex::Fixed(std::max(monoFs, tmplPreviewSz.y)));
+
+    auto policyGroup = sec3.col({.gap = dp(8.0f)});
+    const flex::Slot policyLblSlot = policyGroup.slot(flex::Auto(), flex::Fixed(policyLblSz.y));
+    const flex::Slot policySegSlot = policyGroup.slot(flex::Auto(), flex::Fixed(segHCompact));
+
     struct SwitchSlots {
         flex::Container row;
         flex::Slot tSlot, swSlot;
@@ -663,6 +716,11 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Rect dirIconR = fx.rect(dirIconSlot);
     const flex::Rect dirPathR = fx.rect(dirPathSlot);
     const flex::Rect dirResetR = fx.rect(dirResetSlot);
+    const flex::Rect tmplLblR = fx.rect(tmplLblSlot);
+    const flex::Rect tmplInR = fx.rect(tmplInSlot);
+    const flex::Rect tmplPreviewR = fx.rect(tmplPreviewSlot);
+    const flex::Rect policyLblR = fx.rect(policyLblSlot);
+    const flex::Rect policySegR = fx.rect(policySegSlot);
     const flex::Rect skipRowR = fx.rect(skipSlots.row);
     const flex::Rect skipTitleR = fx.rect(skipSlots.tSlot);
     const flex::Rect skipSwR = fx.rect(skipSlots.swSlot);
@@ -756,28 +814,21 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     // ── Section 2: 输出 ──
     ctl::eyebrowHeader(dl, mediumFont, hdr2R.p0(), tr(Key::InspectorSecOutput));
 
-    const char* fmtLabels[5] = {tr(Key::CommonFollow), "PNG", "JPEG", "WebP", "AVIF"};
-    const char* fmtVals[5] = {"", "png", "jpg", "webp", "avif"};
+    const char* fmtLabels[7] = {tr(Key::CommonFollow), "PNG", "JPEG", "WebP", "AVIF", "TIFF", "BMP"};
+    static constexpr const char* fmtVals[7] = {"", "png", "jpg", "webp", "avif", "tiff", "bmp"};
     int fmtIdx = 0;
     if (!snap.overwrite_original) {
-        for (int i = 0; i < 5; ++i) {
-            if (snap.format == fmtVals[i]) {
+        const std::string_view curFmt = (snap.format == "tif") ? std::string_view("tiff") : std::string_view(snap.format);
+        for (int i = 0; i < 7; ++i) {
+            if (curFmt == fmtVals[i]) {
                 fmtIdx = i;
                 break;
             }
         }
     }
-    float maxFmtItemW = 0.0f;
-    for (int i = 0; i < 5; ++i) {
-        maxFmtItemW = std::max(maxFmtItemW, calcText(sansFont, labelFs, fmtLabels[i]).x);
-    }
-    const float fmtCellW = (fmtSegR.w - segPad * 2.0f) / 5.0f;
-    const float fmtFontPx = (maxFmtItemW + dp(24.0f) > fmtCellW) ? smallFs : labelFs;
-    const bool fmtChanged = snap.overwrite_original
-        ? ctl::segmentedLocked(dl, ImGui::GetID("##fmt"), fmtSegR.p0(), fmtSegR.size(),
-                               fmtLabels, 5, fmtIdx, sansFont, fmtFontPx, true)
-        : ctl::segmented(dl, ImGui::GetID("##fmt"), fmtSegR.p0(), fmtSegR.size(),
-                         fmtLabels, 5, fmtIdx, sansFont, fmtFontPx, false, true);
+    const bool fmtChanged = ctl::selectField(
+        dl, ImGui::GetID("##fmt"), fmtSegR.p0(), fmtSegR.size(),
+        fmtLabels, 7, fmtIdx, sansFont, !snap.overwrite_original, labelFs);
     if (snap.overwrite_original) {
         ctl::tooltip(dl, ImGui::GetID("fmt_locked_tip"), fmtSegR.p0(), fmtSegR.p1(),
                      tr(Key::InspectorFmtLockedTip), sansFont, ctl::mouseIn(fmtSegR.p0(), fmtSegR.p1()), false);
@@ -973,6 +1024,96 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         if (dirPathClicked) {
             SDL_ShowOpenFolderDialog(onFileDialog, dlgOutDir, window, nullptr, false);
         }
+    }
+
+    // Filename template input + live preview (disabled when overwrite_original is active).
+    {
+        const bool tmplDisabled = dirLocked || isRunning;
+        drawTextCenteredY(dl, sansFont, bodyFs, tmplLblR.x, tmplLblR.y, tmplLblR.bottom(),
+                          tmplDisabled ? t.faint : t.body, tr(Key::InspectorFilenameTemplate));
+
+        static char tmplBuf[256] = {};
+        static std::string tmplSynced;
+        const ImGuiID tmplId = ImGui::GetID("##filename_template");
+        const ImVec2 inP0 = snapPt(tmplInR.p0());
+        const ImVec2 inP1 = snapPt(tmplInR.p1());
+        const float rInput = dp(geist::radius::MD);
+        const float padX = dp(10.0f);
+        const float textPx = snapFontPx(monoFs);
+        const float padY = std::max(0.0f, (inP1.y - inP0.y - textPx) * 0.5f);
+
+        if (tmplSynced != snap.filename_template) {
+            const size_t n = std::min(snap.filename_template.size(), sizeof(tmplBuf) - 1);
+            std::memcpy(tmplBuf, snap.filename_template.data(), n);
+            tmplBuf[n] = '\0';
+            tmplSynced = snap.filename_template;
+        }
+
+        dl->AddRectFilled(inP0, inP1, tmplDisabled ? t.container : t.surface, rInput);
+        ImGui::SetCursorScreenPos(ImVec2(inP0.x + padX, inP0.y));
+        if (monoFont) ImGui::PushFont(monoFont, textPx);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Text, tmplDisabled ? t.faint : t.ink);
+        ImGui::PushStyleColor(ImGuiCol_TextDisabled, t.faint);
+        ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, t.accentSoft);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, padY));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+        ImGui::SetNextItemWidth(std::max(dp(24.0f), (inP1.x - inP0.x) - padX * 2.0f));
+        const bool gate = tmplDisabled || ctl::menuLayerActive();
+        if (gate) ImGui::BeginDisabled();
+        if (ImGui::InputTextWithHint("##filename_template_in",
+                                     tr(Key::InspectorFilenameTemplateHint),
+                                     tmplBuf, sizeof(tmplBuf))) {
+            tmplSynced = tmplBuf;
+            app.setFilenameTemplate(tmplSynced);
+        }
+        if (gate) ImGui::EndDisabled();
+        const bool focused = !gate && (ImGui::IsItemActive() || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible));
+        const bool hovered = !gate && (ImGui::IsItemHovered() || ctl::mouseIn(inP0, inP1));
+        ctl::hoverCursor(hovered, ctl::HitKind::text);
+        const float hovT = motion::hoverFactor(ImGui::GetID("##tmpl_hov"), hovered && !focused);
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor(5);
+        if (monoFont) ImGui::PopFont();
+        ensureVisibleOnFocus(tmplInR);
+
+        if (focused) {
+            ctl::detail::inputFocusHalo(dl, inP0, inP1, rInput, true);
+        } else {
+            dl->AddRect(inP0, inP1,
+                        tmplDisabled ? t.outline : motion::mix(t.outlineInput, t.mute, hovT * 0.45f),
+                        rInput, 0, hairlinePx());
+        }
+        (void)tmplId;
+
+        drawTextFit(dl, monoFont, monoFs, tmplPreviewR,
+                    tmplDisabled ? t.faint : t.mute, tmplPreviewText.c_str(), tmplPreviewSz.x);
+    }
+
+    // Overwrite policy selector (disabled when overwrite_original is active).
+    {
+        const bool policyLocked = dirLocked || isRunning;
+        drawTextCenteredY(dl, sansFont, bodyFs, policyLblR.x, policyLblR.y, policyLblR.bottom(),
+                          policyLocked ? t.faint : t.body, tr(Key::InspectorOverwritePolicy));
+        const char* policyLabels[3] = {
+            tr(Key::InspectorPolicyOverwrite),
+            tr(Key::InspectorPolicySkip),
+            tr(Key::InspectorPolicyRename),
+        };
+        int policyIdx = 0;
+        if (snap.overwrite_policy == upix::OverwritePolicy::Skip) policyIdx = 1;
+        else if (snap.overwrite_policy == upix::OverwritePolicy::Rename) policyIdx = 2;
+        if (ctl::segmented(dl, ImGui::GetID("##overwrite_policy"), policySegR.p0(), policySegR.size(),
+                           policyLabels, 3, policyIdx, sansFont, smallFs, policyLocked, true)) {
+            const upix::OverwritePolicy policies[3] = {
+                upix::OverwritePolicy::Overwrite,
+                upix::OverwritePolicy::Skip,
+                upix::OverwritePolicy::Rename,
+            };
+            app.setOverwritePolicy(policies[policyIdx]);
+        }
+        ensureVisibleOnFocus(policySegR);
     }
 
     const float rowHoverPadX = dp(10.0f);
