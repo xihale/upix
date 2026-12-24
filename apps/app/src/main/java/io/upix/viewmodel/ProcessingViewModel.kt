@@ -200,6 +200,11 @@ class ProcessingViewModel(
         val coordinator = foregroundCoordinator
         if (coordinator != null) {
             viewModelScope.launch {
+                coordinator.cancelRequests.collect {
+                    cancelProcessing()
+                }
+            }
+            viewModelScope.launch {
                 var observedTaskId: String? = null
                 var observedStatus: ProcessingStatus? = null
                 var completionId = 0L
@@ -240,6 +245,8 @@ class ProcessingViewModel(
                         observedStatus == ProcessingStatus.RUNNING
                     ) {
                         completionId += 1
+                        val outcome = state.lastRunOutcome?.takeIf { it.taskId == task.id }
+                        val resolvedOutputUris = outcome?.resolvedOutputUris.orEmpty()
                         coordinator.emitCompletion(
                             ForegroundCompletionSnapshot(
                                 id = completionId,
@@ -250,7 +257,9 @@ class ProcessingViewModel(
                                 totalItems = task.totalItems,
                                 failedItems = task.failedItems,
                                 outputDirectory = task.outputDirectory ?: task.outputDirectoryUri,
-                                errorMessage = task.lastErrorMessage
+                                errorMessage = task.lastErrorMessage,
+                                outputUri = outcome?.outputUri ?: resolvedOutputUris.firstOrNull(),
+                                outputUris = resolvedOutputUris
                             )
                         )
                     }

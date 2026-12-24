@@ -391,4 +391,7 @@
     <string name="notification_failed_content">已完成 %1$d/%2$d：%3$s</string>
     <string name="notification_canceled_title">批次已取消</string>
     <string name="notification_canceled_content">已完成 %1$d/%2$d，可从断点继续</string>
+    <string name="notification_action_cancel">取消</string>
+    <string name="notification_action_open">打开</string>
+    <string name="notification_action_share">分享</string>
 </resources>

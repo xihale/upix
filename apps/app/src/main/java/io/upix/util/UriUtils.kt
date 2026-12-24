@@ -313,7 +313,7 @@ internal fun shareImageOutputs(
     }.getOrDefault(false)
 }
 
-private fun resolveOutputViewUri(
+internal fun resolveOutputViewUri(
     context: Context,
     rawOutput: String
 ): Uri? {
