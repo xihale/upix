@@ -7,10 +7,12 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -94,11 +96,18 @@ struct BatchRunner {
     const std::string& model_name_used;
     size_t model_total_size = 0;
     int model_input_channels = 3;
+    int model_scale_factor = 1;
     bool force = false;
     bool overwrite_original = false;
     bool backup_original = true;
+    OverwritePolicy overwrite_policy = OverwritePolicy::Overwrite;
     std::chrono::steady_clock::time_point batch_start_time;
     std::atomic<size_t> skip_count{0};
+    mutable std::mutex out_path_mtx;
+    mutable std::unordered_set<std::string> claimed_out_paths;
+
+    auto claim_unique_output_path(const std::filesystem::path& path) const
+        -> std::filesystem::path;
 
     auto is_cancelled() const -> bool {
         return cancel.load(std::memory_order_acquire) || stop_token.stop_requested();

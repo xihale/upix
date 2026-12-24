@@ -23,7 +23,10 @@ namespace upix {
 auto gather_directory_tasks(const std::string& input_dir,
                             const std::string& output_dir,
                             std::string& error,
-                            bool recursive)
+                            bool recursive,
+                            std::string_view filename_template,
+                            std::string_view model_name,
+                            double scale)
     -> std::optional<std::vector<std::pair<std::string, std::string>>> {
     if (fs::exists(output_dir) && !fs::is_directory(output_dir)) {
         error = "output path must be a directory when the input is a directory";
@@ -88,7 +91,18 @@ auto gather_directory_tasks(const std::string& input_dir,
                         entry.path().string());
             continue;
         }
-        std::string out_file = (fs::path(output_dir) / rel_path).string();
+        fs::path out_rel = rel_path;
+        if (!filename_template.empty() && !template_uses_dimensions(filename_template)) {
+            const std::string formatted = format_output_filename(
+                filename_template,
+                FilenameTemplateContext{
+                    .stem = entry.path().stem().string(),
+                    .model = model_name,
+                    .scale = scale,
+                });
+            out_rel = rel_path.parent_path() / (formatted + entry.path().extension().string());
+        }
+        std::string out_file = (fs::path(output_dir) / out_rel).string();
         tasks.emplace_back(entry.path().string(), out_file);
     }
 
@@ -131,7 +145,10 @@ auto compute_batch_output_path(const BatchInput& in,
                                const std::string& model_name,
                                const ProcessingConfig& cfg,
                                const std::string& custom_out_dir,
-                               bool overwrite_original) -> std::filesystem::path {
+                               bool overwrite_original,
+                               double scale,
+                               int width,
+                               int height) -> std::filesystem::path {
     const fs::path in_path(in.path);
     if (overwrite_original) {
         return in_path;
@@ -156,17 +173,34 @@ auto compute_batch_output_path(const BatchInput& in,
         }
     }
 
-    if (auto dir = batch_out_dir(in, model_name, custom_out_dir)) {
-        return *dir / (stem + ext);
+    const auto folder_dir = batch_out_dir(in, model_name, custom_out_dir);
+    const fs::path target_dir = folder_dir
+                                    ? *folder_dir
+                                    : (!custom_out_dir.empty()
+                                           ? fs::path(custom_out_dir)
+                                           : in_path.parent_path());
+
+    if (!cfg.filename_template.empty()) {
+        const std::string formatted = format_output_filename(
+            cfg.filename_template,
+            FilenameTemplateContext{
+                .stem = stem,
+                .model = model_name,
+                .scale = scale,
+                .width = width,
+                .height = height,
+            });
+        return target_dir / (formatted + ext);
+    }
+
+    if (folder_dir) {
+        return target_dir / (stem + ext);
     }
     const std::string suffix = model_name.empty()
                                    ? std::string("upix")
                                    : sanitize_model_for_filename(model_name);
     const std::string filename = stem + "_" + suffix + ext;
-    if (!custom_out_dir.empty()) {
-        return fs::path(custom_out_dir) / filename;
-    }
-    return in_path.parent_path() / filename;
+    return target_dir / filename;
 }
 
 auto backup_original_once(const std::filesystem::path& src,

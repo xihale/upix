@@ -10,6 +10,7 @@ import {
   clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems, putWorkspaceItem,
 } from './runtime/workspace-store.js';
 import { WasmBootError } from './runtime/wasm-bridge.js';
+import { formatBatchZipFilename } from './runtime/image-io.js';
 import { formatNumber, t } from './i18n/index.js';
 
 export function createActions({ runtime, store, toast }) {
@@ -296,6 +297,7 @@ export function createActions({ runtime, store, toast }) {
       jpegSubsampling: s.jpegSubsampling,
       pngLevel: s.pngLevel,
       webpLossless: s.webpLossless,
+      filenameTemplate: s.filenameTemplate,
       force: s.force || item.force,
       signal,
     };
@@ -609,7 +611,7 @@ export function createActions({ runtime, store, toast }) {
     });
     try {
       const zip = await runtime.buildZipArchive(entries);
-      downloadBlob(zip, 'upix-batch.zip');
+      downloadBlob(zip, formatBatchZipFilename());
       forgetItems(done.map(item => item.id));
     } catch (error) { toast(t('actions.zipFailed', { error: errorMessage(error) }), 'error'); }
   }

@@ -72,6 +72,11 @@ struct Process {
     bool no_daemon = false;
     bool force = false;               // re-process inputs carrying an SR marker
                                       // (default: such inputs are skipped)
+    std::string filename_template;
+    bool filename_template_explicit = false;
+    bool skip_existing = false;
+    std::string overwrite_policy;
+    bool overwrite_policy_explicit = false;
 };
 
 // `model {list, list-remote, download, import}`. One instance per nested

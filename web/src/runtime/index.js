@@ -482,6 +482,7 @@ class UpixRuntime {
       outputWidth = 0,
       outputHeight = 0,
       resizeFilter = 'lanczos3',
+      filenameTemplate,
       force = false,
       signal,
       onProgress,
@@ -852,8 +853,13 @@ class UpixRuntime {
     const filename = formatOutputFilename(
       fileOrBlob.name || 'image',
       modelPayload.name,
-      effectiveMarkerScale,
+      effectiveScale,
       encoded.ext,
+      {
+        width: targetW,
+        height: targetH,
+        template: filenameTemplate,
+      },
     );
     const elapsedMs = performance.now() - tStart;
 

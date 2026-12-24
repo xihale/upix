@@ -230,6 +230,16 @@ auto resolve_processing_config(const args::Process& a) -> EffectiveProcessingCon
     if (!a.output_format.empty()) {
         config.output_format = upix::normalize_output_format(a.output_format);
     }
+    if (a.filename_template_explicit || !a.filename_template.empty()) {
+        config.filename_template = a.filename_template;
+    }
+    if (a.skip_existing) {
+        config.overwrite_policy = upix::OverwritePolicy::Skip;
+    } else if (a.overwrite_policy_explicit || !a.overwrite_policy.empty()) {
+        if (auto parsed = upix::parse_overwrite_policy(a.overwrite_policy)) {
+            config.overwrite_policy = *parsed;
+        }
+    }
     if (a.output_scale_explicit) {
         config.output_scale = a.output_scale;
         config.output_width = 0;

@@ -46,6 +46,7 @@ const DEFAULT_SETTINGS = {
   outputWidth: 0,
   outputHeight: 0,
   lockAspect: true,
+  filenameTemplate: '{stem}_{model}_x{scale}',
   tileSize: 'auto',
   tileOverlap: 16,
   wasmThreads: 'auto',

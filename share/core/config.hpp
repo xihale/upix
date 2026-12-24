@@ -1,10 +1,11 @@
 #pragma once
 
 #include <algorithm>
-#include <string>
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 #include "utils/expected.hpp"
@@ -32,6 +33,25 @@ inline constexpr int kOutputDimMax = 16384;
 // Supported normalized output formats.
 inline constexpr std::array<std::string_view, 5> kSupportedOutputFormats{
     "png", "jpg", "jpeg", "webp", "avif"};
+
+// Behavior when an output file already exists on disk.
+enum class OverwritePolicy {
+    Overwrite,
+    Skip,
+    Rename,
+};
+
+auto overwrite_policy_to_string(OverwritePolicy policy) -> std::string_view;
+auto parse_overwrite_policy(std::string_view value) -> std::optional<OverwritePolicy>;
+
+// Context for expanding filename templates ({stem}, {model}, {scale}, {w}, {h}).
+struct FilenameTemplateContext {
+    std::string_view stem;
+    std::string_view model;
+    double scale = 0.0;
+    int width = 0;
+    int height = 0;
+};
 
 // Resolved post-upscale target dimensions for a single image.
 struct ResolvedOutputSize {
@@ -63,6 +83,8 @@ struct ProcessingConfig {
     int output_quality = kDefaultOutputQuality;
     std::string output_format;
     EncoderOptions encoder;
+    std::string filename_template;
+    OverwritePolicy overwrite_policy = OverwritePolicy::Overwrite;
 
     // 输出尺寸设置（0 = 使用模型原生倍率，不执行后处理缩放）
     double output_scale = 0.0;
@@ -107,6 +129,23 @@ constexpr auto is_supported_output_format(std::string_view format) -> bool {
 // separators/spaces become '_'). Used to derive default output filenames.
 auto sanitize_model_for_filename(std::string_view model) -> std::string;
 
+// Returns true if `tmpl` references `{w}` or `{h}` output-dimension tokens.
+auto template_uses_dimensions(std::string_view tmpl) -> bool;
+
+// Expand `{stem}`, `{model}`, `{scale}`, `{w}`, and `{h}` tokens in `tmpl`.
+// Unknown tokens are kept verbatim; path separators, `..` traversal segments,
+// control chars, and OS-forbidden chars are stripped while valid Unicode is
+// preserved. Falls back to the sanitized input stem (or "output") if empty.
+auto format_output_filename(
+    std::string_view tmpl,
+    const FilenameTemplateContext& ctx
+) -> std::string;
+
+// Return `path` if it does not exist on disk; otherwise append `_2`, `_3`, ...
+// before the extension until an unused sibling path is found.
+auto resolve_unique_output_path(const std::filesystem::path& path)
+    -> std::filesystem::path;
+
 auto resolve_output_path(
     const std::filesystem::path& requested_path,
     const ProcessingConfig& config
@@ -133,7 +172,11 @@ inline auto infer_format_from_extension(const std::string& path) -> std::string 
 // source for the CLI and for desktop single-file runs.
 inline auto derive_default_output(const std::string& input_path,
                                   const std::string& model_name,
-                                  bool input_is_dir) -> std::string {
+                                  bool input_is_dir,
+                                  std::string_view filename_template = {},
+                                  double scale = 0.0,
+                                  int width = 0,
+                                  int height = 0) -> std::string {
     namespace fs = std::filesystem;
     fs::path in(input_path);
     const std::string tag = "_" + sanitize_model_for_filename(model_name);
@@ -147,9 +190,36 @@ inline auto derive_default_output(const std::string& input_path,
     if (ext.empty() || infer_format_from_extension(in.filename().string()).empty()) {
         ext = ".png";
     }
+    if (!filename_template.empty()) {
+        const std::string formatted = format_output_filename(
+            filename_template,
+            FilenameTemplateContext{
+                .stem = in.stem().string(),
+                .model = model_name,
+                .scale = scale,
+                .width = width,
+                .height = height,
+            });
+        return (in.parent_path() / (formatted + ext)).string();
+    }
     fs::path out = in.parent_path() / (in.stem().string() + tag + ext);
     return out.string();
 }
+
+namespace detail {
+template <typename T>
+struct JsonEnumTraits;
+
+template <>
+struct JsonEnumTraits<OverwritePolicy> {
+    static auto to_string(OverwritePolicy v) -> std::string_view {
+        return overwrite_policy_to_string(v);
+    }
+    static auto parse(std::string_view sv) -> std::optional<OverwritePolicy> {
+        return parse_overwrite_policy(sv);
+    }
+};
+} // namespace detail
 
 } // namespace upix
 

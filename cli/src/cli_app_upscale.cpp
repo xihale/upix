@@ -64,7 +64,20 @@ void add_upscale_command(CLI::App& app) {
                   "Never use the warm-engine daemon (process inline)");
     app.add_flag("--reupscale,-f,--force", proc_args.force,
                   "Re-upscale inputs already processed by Upix "
-                  "(skipped by default; existing output files are always overwritten)");
+                  "(skipped by default)");
+    auto* filename_template_opt =
+        app.add_option("--filename-template", proc_args.filename_template,
+                        "Output filename template (tokens: {stem}, {model}, {scale}, {w}, {h})");
+    auto* skip_existing_opt =
+        app.add_flag("--skip-existing", proc_args.skip_existing,
+                      "Skip processing if the output file already exists "
+                      "(shorthand for --overwrite-policy skip)");
+    auto* overwrite_policy_opt =
+        app.add_option("--overwrite-policy", proc_args.overwrite_policy,
+                        "Behavior when output file exists: overwrite, skip, rename")
+            ->check(CLI::IsMember({"overwrite", "skip", "rename"}));
+    skip_existing_opt->excludes(overwrite_policy_opt);
+    overwrite_policy_opt->excludes(skip_existing_opt);
     app.add_option("--output-quality", proc_args.output_quality,
                     "Output quality 0-100, shared by the lossy encoders (default: 90)")
         ->check(CLI::Range(0, 100));
@@ -125,6 +138,7 @@ void add_upscale_command(CLI::App& app) {
     app.add_option("--config", proc_args.config_file, "Config file path");
     app.callback([input_opt, tile_size_opt, tile_overlap_opt, batch_size_opt,
                    auto_tile_opt, min_tile_opt, max_tile_opt, jobs_opt,
+                   filename_template_opt, overwrite_policy_opt,
                    scale_opt, width_opt, height_opt, png_level_opt,
                    jpeg_subsampling_opt, webp_method_opt, webp_lossless_opt,
                    avif_speed_opt, avif_subsampling_opt, avif_threads_opt] {
@@ -135,6 +149,8 @@ void add_upscale_command(CLI::App& app) {
         proc_args.min_tile_explicit = min_tile_opt->count() > 0;
         proc_args.max_tile_explicit = max_tile_opt->count() > 0;
         proc_args.jobs_explicit = jobs_opt->count() > 0;
+        proc_args.filename_template_explicit = filename_template_opt->count() > 0;
+        proc_args.overwrite_policy_explicit = overwrite_policy_opt->count() > 0;
         proc_args.output_scale_explicit = scale_opt->count() > 0;
         proc_args.output_width_explicit = width_opt->count() > 0;
         proc_args.output_height_explicit = height_opt->count() > 0;

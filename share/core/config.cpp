@@ -37,6 +37,8 @@ struct JsonMeta<ProcessingConfig> {
         JsonField{"output_format", &ProcessingConfig::output_format},
         JsonField{"output_quality", &ProcessingConfig::output_quality},
         JsonField{"encoder", &ProcessingConfig::encoder},
+        JsonField{"filename_template", &ProcessingConfig::filename_template},
+        JsonField{"overwrite_policy", &ProcessingConfig::overwrite_policy},
         JsonField{"output_scale", &ProcessingConfig::output_scale},
         JsonField{"output_width", &ProcessingConfig::output_width},
         JsonField{"output_height", &ProcessingConfig::output_height},
@@ -201,6 +203,34 @@ auto ProcessingConfig::validate() const -> std::vector<std::string> {
         }
     }
 
+    if (overwrite_policy != OverwritePolicy::Overwrite &&
+        overwrite_policy != OverwritePolicy::Skip &&
+        overwrite_policy != OverwritePolicy::Rename) {
+        errors.push_back("overwrite_policy must be one of: overwrite, skip, rename");
+    }
+
+    if (!filename_template.empty()) {
+        if (filename_template.find('\0') != std::string::npos ||
+            filename_template.find('/') != std::string::npos ||
+            filename_template.find('\\') != std::string::npos ||
+            filename_template.find("..") != std::string::npos) {
+            errors.push_back(
+                "filename_template must not contain path separators or '..' traversal");
+        } else {
+            bool has_usable_char = false;
+            for (char raw : filename_template) {
+                const unsigned char ch = static_cast<unsigned char>(raw);
+                if (ch >= 0x80 || (!ascii_isspace(ch) && raw != '.')) {
+                    has_usable_char = true;
+                    break;
+                }
+            }
+            if (!has_usable_char) {
+                errors.push_back("filename_template must not expand to an empty stem");
+            }
+        }
+    }
+
     return errors;
 }
 
@@ -283,6 +313,35 @@ auto resolve_output_dimensions(
     };
 }
 
+auto overwrite_policy_to_string(OverwritePolicy policy) -> std::string_view {
+    switch (policy) {
+        case OverwritePolicy::Overwrite: return "overwrite";
+        case OverwritePolicy::Skip: return "skip";
+        case OverwritePolicy::Rename: return "rename";
+    }
+    return "overwrite";
+}
+
+auto parse_overwrite_policy(std::string_view value) -> std::optional<OverwritePolicy> {
+    size_t start = 0;
+    while (start < value.size() && ascii_isspace(static_cast<unsigned char>(value[start]))) {
+        ++start;
+    }
+    size_t end = value.size();
+    while (end > start && ascii_isspace(static_cast<unsigned char>(value[end - 1]))) {
+        --end;
+    }
+    std::string norm;
+    norm.reserve(end - start);
+    for (size_t i = start; i < end; ++i) {
+        norm += ascii_tolower(static_cast<unsigned char>(value[i]));
+    }
+    if (norm == "overwrite") return OverwritePolicy::Overwrite;
+    if (norm == "skip") return OverwritePolicy::Skip;
+    if (norm == "rename") return OverwritePolicy::Rename;
+    return std::nullopt;
+}
+
 auto sanitize_model_for_filename(std::string_view model) -> std::string {
     std::string out;
     out.reserve(model.size());
@@ -296,6 +355,150 @@ auto sanitize_model_for_filename(std::string_view model) -> std::string {
         }
     }
     return out.empty() ? "model" : out;
+}
+
+auto template_uses_dimensions(std::string_view tmpl) -> bool {
+    return tmpl.find("{w}") != std::string_view::npos ||
+           tmpl.find("{h}") != std::string_view::npos;
+}
+
+namespace {
+
+auto sanitize_filename_stem(std::string_view raw) -> std::string {
+    std::string out;
+    out.reserve(raw.size());
+    for (char c : raw) {
+        const unsigned char ch = static_cast<unsigned char>(c);
+        // Preserve all multi-byte UTF-8 / Unicode bytes verbatim.
+        if (ch >= 0x80) {
+            out += c;
+            continue;
+        }
+        // Strip control chars, path separators, and OS-forbidden characters.
+        if (ch < 0x20 || ch == 0x7F ||
+            c == '/' || c == '\\' || c == ':' || c == '*' ||
+            c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            continue;
+        }
+        out += c;
+    }
+    // Strip any ".." traversal segments.
+    for (;;) {
+        const size_t pos = out.find("..");
+        if (pos == std::string::npos) break;
+        out.erase(pos, 2);
+    }
+    // Trim leading/trailing ASCII whitespace and dots.
+    size_t start = 0;
+    while (start < out.size() &&
+           (ascii_isspace(static_cast<unsigned char>(out[start])) || out[start] == '.')) {
+        ++start;
+    }
+    size_t end = out.size();
+    while (end > start &&
+           (ascii_isspace(static_cast<unsigned char>(out[end - 1])) || out[end - 1] == '.')) {
+        --end;
+    }
+    return out.substr(start, end - start);
+}
+
+auto format_scale_token(double scale) -> std::string {
+    if (!std::isfinite(scale) || scale <= 0.0) {
+        return {};
+    }
+    const double rounded = std::round(scale);
+    if (std::abs(scale - rounded) < 1e-6) {
+        return std::to_string(static_cast<long long>(rounded));
+    }
+    std::string s = std::format("{:.2f}", scale);
+    while (!s.empty() && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+    return s;
+}
+
+} // namespace
+
+auto format_output_filename(
+    std::string_view tmpl,
+    const FilenameTemplateContext& ctx
+) -> std::string {
+    const std::string safe_stem = sanitize_filename_stem(ctx.stem);
+    const std::string fallback_stem = safe_stem.empty() ? std::string("output") : safe_stem;
+    if (tmpl.empty()) {
+        return fallback_stem;
+    }
+
+    const std::string safe_model = sanitize_filename_stem(
+        sanitize_model_for_filename(ctx.model));
+    const std::string scale_str = format_scale_token(ctx.scale);
+    const std::string w_str = ctx.width > 0 ? std::to_string(ctx.width) : std::string{};
+    const std::string h_str = ctx.height > 0 ? std::to_string(ctx.height) : std::string{};
+
+    std::string expanded;
+    expanded.reserve(tmpl.size() + fallback_stem.size() + safe_model.size());
+    size_t i = 0;
+    while (i < tmpl.size()) {
+        if (tmpl[i] == '{') {
+            const size_t close = tmpl.find('}', i + 1);
+            if (close != std::string_view::npos) {
+                const std::string_view token = tmpl.substr(i + 1, close - (i + 1));
+                if (token == "stem") {
+                    expanded += fallback_stem;
+                    i = close + 1;
+                    continue;
+                }
+                if (token == "model") {
+                    expanded += safe_model.empty() ? std::string("model") : safe_model;
+                    i = close + 1;
+                    continue;
+                }
+                if (token == "scale") {
+                    expanded += scale_str;
+                    i = close + 1;
+                    continue;
+                }
+                if (token == "w") {
+                    expanded += w_str;
+                    i = close + 1;
+                    continue;
+                }
+                if (token == "h") {
+                    expanded += h_str;
+                    i = close + 1;
+                    continue;
+                }
+                // Unknown token: keep verbatim.
+                expanded.append(tmpl.substr(i, close - i + 1));
+                i = close + 1;
+                continue;
+            }
+        }
+        expanded += tmpl[i];
+        ++i;
+    }
+
+    std::string cleaned = sanitize_filename_stem(expanded);
+    return cleaned.empty() ? fallback_stem : cleaned;
+}
+
+auto resolve_unique_output_path(const std::filesystem::path& path)
+    -> std::filesystem::path {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(path, ec)) {
+        return path;
+    }
+    const fs::path dir = path.parent_path();
+    const std::string stem = path.stem().string();
+    const std::string ext = path.extension().string();
+    for (int n = 2; n < 100000; ++n) {
+        fs::path candidate = dir / (stem + "_" + std::to_string(n) + ext);
+        ec.clear();
+        if (!fs::exists(candidate, ec)) {
+            return candidate;
+        }
+    }
+    return path;
 }
 
 } // namespace upix

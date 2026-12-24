@@ -29,6 +29,8 @@ struct JsonMeta<upix::gui::detail::PrefsData> {
         JsonField{"output_height", &P::output_height},
         JsonField{"lock_aspect", &P::lock_aspect},
         JsonField{"custom_out_dir", &P::custom_out_dir},
+        JsonField{"filename_template", &P::filename_template},
+        JsonField{"overwrite_policy", &P::overwrite_policy},
         JsonField{"overwrite_original", &P::overwrite_original},
         JsonField{"backup_original", &P::backup_original},
         JsonField{"recursive", &P::recursive},
@@ -102,6 +104,8 @@ void AppState::loadPrefs() {
     snap_.output_height = std::clamp(data.output_height, 0, upix::kOutputDimMax);
     snap_.lock_aspect = data.lock_aspect;
     snap_.custom_out_dir = data.custom_out_dir;
+    snap_.filename_template = data.filename_template;
+    snap_.overwrite_policy = data.overwrite_policy;
     snap_.backup_original = data.backup_original;
     snap_.recursive = data.recursive;
     snap_.gpu = data.gpu;
@@ -135,6 +139,8 @@ void AppState::scheduleSavePrefs() {
     data->output_height = snap_.output_height;
     data->lock_aspect = snap_.lock_aspect;
     data->custom_out_dir = snap_.custom_out_dir;
+    data->filename_template = snap_.filename_template;
+    data->overwrite_policy = snap_.overwrite_policy;
     data->overwrite_original = snap_.overwrite_original;
     data->backup_original = snap_.backup_original;
     data->recursive = snap_.recursive;
@@ -349,6 +355,22 @@ void AppState::setRecursive(bool r) {
 void AppState::setCustomOutDir(const std::string& dir) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.custom_out_dir = dir;
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setFilenameTemplate(const std::string& tmpl) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
+    snap_.filename_template = tmpl;
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setOverwritePolicy(upix::OverwritePolicy policy) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
+    snap_.overwrite_policy = policy;
     scheduleSavePrefs();
     publishLocked();
 }
