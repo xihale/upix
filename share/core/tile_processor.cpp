@@ -195,25 +195,138 @@ void blend_tile_rows_impl(
     }
 }
 
-// Driver for the host-side tiled pipeline. ExtractFn extracts one tile as
-// floats:
-//   std::vector<float>(int image_width, int model_channels, const TileRegion&).
-// FinalizeFn consumes the accumulated float output after blending:
-//   void(std::vector<float>& output_buffer, const std::vector<float>& weight_buffer).
+// In-place tile extraction helpers used by both the public extract_tile* APIs
+// and the run-scoped TileBufferPool inside run_tiled_cpu_pipeline.
+void extract_tile_into(const float* image_data, int image_width,
+                       int src_channels, int dst_channels,
+                       const TileRegion& region, std::vector<float>& dst) {
+    const auto img_w = static_cast<size_t>(image_width);
+    const auto src_ch = static_cast<size_t>(src_channels);
+    const auto dst_ch = static_cast<size_t>(dst_channels);
+    dst.resize(static_cast<size_t>(region.width) * region.height * dst_ch);
+
+    for (uint32_t y = 0; y < region.height; ++y) {
+        const size_t src_idx = (static_cast<size_t>(region.y + y) * img_w + region.x) * src_ch;
+        const size_t dst_idx = static_cast<size_t>(y) * region.width * dst_ch;
+        if (src_channels == dst_channels) {
+            std::memcpy(
+                dst.data() + dst_idx,
+                image_data + src_idx,
+                static_cast<size_t>(region.width) * dst_ch * sizeof(float)
+            );
+        } else {
+            // De-interleave: keep the leading dst_channels of every source
+            // pixel (how an RGBA source feeds an RGB model).
+            for (uint32_t x = 0; x < region.width; ++x) {
+                std::memcpy(
+                    dst.data() + dst_idx + static_cast<size_t>(x) * dst_ch,
+                    image_data + src_idx + static_cast<size_t>(x) * src_ch,
+                    dst_ch * sizeof(float)
+                );
+            }
+        }
+    }
+}
+
+void extract_tile_u8_into(const uint8_t* image_data, int image_width,
+                          int src_channels, int dst_channels,
+                          const TileRegion& region, std::vector<float>& dst) {
+    const auto img_w = static_cast<size_t>(image_width);
+    const auto src_ch = static_cast<size_t>(src_channels);
+    const auto dst_ch = static_cast<size_t>(dst_channels);
+    const size_t tile_values = static_cast<size_t>(region.width) * region.height * dst_ch;
+    dst.resize(tile_values);
+    constexpr float kInv255 = 1.0f / 255.0f;
+
+    for (uint32_t y = 0; y < region.height; ++y) {
+        const size_t src_idx = (static_cast<size_t>(region.y + y) * img_w + region.x) * src_ch;
+        const size_t dst_idx = static_cast<size_t>(y) * region.width * dst_ch;
+        if (src_channels == dst_channels) {
+            for (size_t c = 0, cw = static_cast<size_t>(region.width) * dst_ch; c < cw; ++c) {
+                dst[dst_idx + c] = static_cast<float>(image_data[src_idx + c]) * kInv255;
+            }
+        } else {
+            // De-interleave: convert only the leading dst_channels of each
+            // source pixel (how an RGBA source feeds an RGB model).
+            for (uint32_t x = 0; x < region.width; ++x) {
+                const uint8_t* src_px = image_data + src_idx + static_cast<size_t>(x) * src_ch;
+                float* dst_px = dst.data() + dst_idx + static_cast<size_t>(x) * dst_ch;
+                for (size_t c = 0; c < dst_ch; ++c) {
+                    dst_px[c] = static_cast<float>(src_px[c]) * kInv255;
+                }
+            }
+        }
+    }
+}
+
+// Run-scoped recycle pool for tile float vectors. Lives inside the OOM-restart
+// loop of run_tiled_cpu_pipeline so tile-size restarts drop stale larger
+// buffers before allocating smaller ones.
+struct TileBufferPool {
+    std::mutex mutex;
+    std::vector<std::vector<float>> free_inputs;
+    std::vector<std::vector<float>> free_outputs;
+
+    auto acquire_input(size_t count) -> std::vector<float> {
+        std::vector<float> buf;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!free_inputs.empty()) {
+                buf = std::move(free_inputs.back());
+                free_inputs.pop_back();
+            }
+        }
+        buf.resize(count);
+        return buf;
+    }
+
+    auto acquire_output(size_t count) -> std::vector<float> {
+        std::vector<float> buf;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!free_outputs.empty()) {
+                buf = std::move(free_outputs.back());
+                free_outputs.pop_back();
+            }
+        }
+        buf.resize(count);
+        return buf;
+    }
+
+    void release_inputs(std::vector<std::vector<float>>& bufs) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto& b : bufs) {
+            free_inputs.push_back(std::move(b));
+        }
+        bufs.clear();
+    }
+
+    void release_outputs(std::vector<std::vector<float>>& bufs) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto& b : bufs) {
+            free_outputs.push_back(std::move(b));
+        }
+        bufs.clear();
+    }
+};
+
+// Driver for the host-side tiled pipeline. ExtractFn extracts one tile into a
+// recycled float buffer:
+//   void(int image_width, int model_channels, const TileRegion&, std::vector<float>&).
+// FinalizeFn consumes one completed output row band after blending:
+//   void(const float* band_output, const float* band_weight, int row0, int rows).
 // Only extraction/blending/finalizing are host work — the engine call inside
 // runs on the engine's own device (GPU for a Vulkan engine).
-// UseLoadThread selects the scheduling shape, which differs between the two
-// entry points and is preserved exactly:
-//   true  — three stages: dedicated load thread feeding a bounded ready queue
-//           (capacity 2), main-thread engine processing, blend thread
-//           (float path).
-//   false — two stages: one-ahead batch prefetch via std::jthread on the main
-//           thread, blend thread (u8 path).
+// ReadyQueueCapacity bounds the Load → Proc handoff queue:
+//   2 — float path (deeper prefetch keeps the engine fed).
+//   1 — u8 path (keeps peak tile-buffer working set low).
+// Both paths run two persistent std::jthread stages (load_stage + blend_stage)
+// and recycle tile input/output buffers through a run-scoped TileBufferPool.
 // `model_channels` is the channel count the engine and the blend work in — the
 // model's own count, which is 3 when an RGBA image was split for an RGB model.
 // The output accumulator and the engine call both follow it; the FinalizeFn
 // maps it back onto the caller's real pixel stride.
-template <bool UseLoadThread, typename ExtractFn, typename FinalizeFn>
+template <size_t ReadyQueueCapacity, typename ExtractFn, typename FinalizeFn>
 auto run_tiled_cpu_pipeline(
     TileProcessor& processor,
     Engine& engine,
@@ -286,16 +399,41 @@ auto run_tiled_cpu_pipeline(
         }
         int next_band_to_flush = 0;
 
-        // Host RAM preflight: band working set + the final output buffer the
-        // finalize step writes into — refuse with a clean error instead of
-        // std::bad_alloc mid-run.
+        int init_batch_size = std::max(1, active_config.batch_size);
+        if (allow_vulkan_batch_bump && init_batch_size == 1 &&
+            engine.current_device() == DeviceType::GPU_VULKAN) {
+            // A small implicit batch helps keep GPU busy when callers keep the default batch_size.
+            init_batch_size = 2;
+        }
+        // Proc → blend handoff queue bound (shared with the RAM preflight below).
+        constexpr size_t kMaxQueuedBatches = 2;
+        static_assert(ReadyQueueCapacity >= 1, "ready queue capacity must be at least 1");
+
+        // Host RAM preflight: band working set + bounded pooled tile working set
+        // + the final output buffer the finalize step writes into — refuse with
+        // a clean error instead of std::bad_alloc mid-run.
         {
             const auto [total_mb, avail_mb] = engine.get_memory_info();
             if (avail_mb > 0) {
+                const size_t max_tile_in_floats =
+                    static_cast<size_t>(std::min(active_config.tile_size, input_width)) *
+                    static_cast<size_t>(std::min(active_config.tile_size, input_height)) *
+                    static_cast<size_t>(model_channels);
+                const size_t max_tile_out_floats =
+                    max_tile_in_floats * static_cast<size_t>(scale_factor) *
+                    static_cast<size_t>(scale_factor);
+                const size_t live_input_batches = ReadyQueueCapacity + 2;
+                const size_t live_output_batches = ReadyQueueCapacity + kMaxQueuedBatches + 3;
+                const size_t tile_pool_bytes =
+                    static_cast<size_t>(init_batch_size) *
+                    (live_input_batches * max_tile_in_floats +
+                     live_output_batches * max_tile_out_floats) *
+                    sizeof(float);
                 const size_t host_need =
                     band_ring_slots * static_cast<size_t>(band_rows) *
                         static_cast<size_t>(output_width) *
                         (static_cast<size_t>(model_channels) + 1) * sizeof(float) +
+                    tile_pool_bytes +
                     static_cast<size_t>(output_width) * static_cast<size_t>(output_height) *
                         static_cast<size_t>(model_channels) *
                         static_cast<size_t>(output_bytes_per_value);
@@ -314,15 +452,14 @@ auto run_tiled_cpu_pipeline(
             static_cast<int>(active_regions.size()) * (tta_mode ? tta::kNumTransforms : 1);
         progress.completed_tiles = 0;
 
-        int init_batch_size = std::max(1, active_config.batch_size);
-        if (allow_vulkan_batch_bump && init_batch_size == 1 &&
-            engine.current_device() == DeviceType::GPU_VULKAN) {
-            // A small implicit batch helps keep GPU busy when callers keep the default batch_size.
-            init_batch_size = 2;
-        }
-        // Atomic because the loader / one-ahead prefetch thread reads it while
+        // Atomic because the persistent load_stage thread reads it while
         // the proc thread may downgrade batching to 1 on OOM.
         std::atomic<int> effective_batch_size{init_batch_size};
+
+        // Run-scoped buffer recycle pool declared before blend_stage and
+        // load_stage so both threads join before the pool is destroyed (and
+        // OOM tile-size restarts drop stale larger buffers before restarting).
+        TileBufferPool buffer_pool;
 
         auto build_batch = [&](size_t start_idx) -> std::optional<BatchWork> {
             if (start_idx >= active_regions.size() || cancel_flag) {
@@ -351,15 +488,21 @@ auto run_tiled_cpu_pipeline(
             batch.batch_outputs.reserve(batch_count);
 
             for (size_t j = batch.begin; j < batch.end; ++j) {
-                batch.input_buffers.push_back(
-                    extract_tile_fn(input_width, model_channels, active_regions[j]));
+                const size_t in_count =
+                    static_cast<size_t>(active_regions[j].width) *
+                    static_cast<size_t>(active_regions[j].height) *
+                    static_cast<size_t>(model_channels);
+                std::vector<float> in_buf = buffer_pool.acquire_input(in_count);
+                extract_tile_fn(input_width, model_channels, active_regions[j], in_buf);
+                batch.input_buffers.push_back(std::move(in_buf));
                 batch.batch_inputs.push_back(batch.input_buffers.back().data());
 
-                int tile_out_w = static_cast<int>(active_regions[j].width) * scale_factor;
-                int tile_out_h = static_cast<int>(active_regions[j].height) * scale_factor;
-                batch.output_buffers.emplace_back(
+                const int tile_out_w = static_cast<int>(active_regions[j].width) * scale_factor;
+                const int tile_out_h = static_cast<int>(active_regions[j].height) * scale_factor;
+                const size_t out_count =
                     static_cast<size_t>(tile_out_w) * static_cast<size_t>(tile_out_h) *
-                    static_cast<size_t>(model_channels));
+                    static_cast<size_t>(model_channels);
+                batch.output_buffers.push_back(buffer_pool.acquire_output(out_count));
                 batch.batch_outputs.push_back(batch.output_buffers.back().data());
             }
 
@@ -370,7 +513,6 @@ auto run_tiled_cpu_pipeline(
         // condition_variable_any so a stage stop wakes the wait regardless of the
         // queue predicate. Producer side is bounded (kMaxQueuedBatches) so slow
         // blending cannot make completed float batches pile up unboundedly.
-        constexpr size_t kMaxQueuedBatches = 2;
         std::deque<CompletedBatch> completed_queue;
         std::mutex completed_mutex;
         std::condition_variable_any completed_cv;
@@ -477,6 +619,7 @@ auto run_tiled_cpu_pipeline(
                             slot.band = -1;
                         }
                     }
+                    buffer_pool.release_outputs(completed_batch.output_buffers);
                 }
             } catch (const std::exception& e) {
                 {
@@ -657,6 +800,11 @@ auto run_tiled_cpu_pipeline(
                 }
             }
 
+            // Input tile buffers are no longer read after inference finishes:
+            // recycle them immediately for load_stage's next batch.
+            batch.batch_inputs.clear();
+            buffer_pool.release_inputs(batch.input_buffers);
+
             CompletedBatch completed_batch;
             completed_batch.begin = batch.begin;
             completed_batch.output_buffers = std::move(batch.output_buffers);
@@ -685,141 +833,96 @@ auto run_tiled_cpu_pipeline(
             return true;
         };
 
-        if constexpr (UseLoadThread) {
-            // --- Three-stage pipeline: Load | Proc | Save ---
-            // Load thread extracts tiles, Proc (main thread) processes via engine,
-            // blend thread blends. Bounded queues connect stages to keep all
-            // hardware busy.
+        // --- Three-stage pipeline: Load | Proc | Save ---
+        // Load thread extracts tiles into recycled buffers, Proc (main thread)
+        // processes via engine, blend thread blends and recycles output buffers.
+        // Bounded queues connect stages to keep hardware busy with a bounded
+        // memory footprint (ReadyQueueCapacity = 1 for u8, 2 for float).
+        constexpr size_t kReadyQueueCapacity = ReadyQueueCapacity;
+        std::deque<std::optional<BatchWork>> ready_queue;
+        std::mutex ready_mutex;
+        std::condition_variable_any ready_cv;
+        bool load_done = false;
 
-            // Bounded queue for Load → Proc pipeline (capacity 2: one processing, one ready)
-            constexpr size_t kReadyQueueCapacity = 2;
-            std::deque<std::optional<BatchWork>> ready_queue;
-            std::mutex ready_mutex;
-            std::condition_variable_any ready_cv;
-            bool load_done = false;
-
-            // --- Stage 1: Load thread (tile extraction) ---
-            // Stop-token-aware wait: an exception on the main thread no longer
-            // strands this thread during unwind (~jthread() requests stop and
-            // joins, and condition_variable_any wakes the bounded-queue wait).
-            std::jthread load_stage([&](std::stop_token stop_tok) {
-                size_t next_idx = 0;
-                try {
-                    while (!cancel_flag && !stop_tok.stop_requested()) {
-                        auto batch = build_batch(next_idx);
-                        if (!batch.has_value()) {
-                            break;
-                        }
-                        next_idx = batch->end;
-
-                        {
-                            std::unique_lock<std::mutex> lock(ready_mutex);
-                            ready_cv.wait(lock, stop_tok, [&]() {
-                                return ready_queue.size() < kReadyQueueCapacity || cancel_flag;
-                            });
-                            if (cancel_flag || stop_tok.stop_requested()) break;
-                            ready_queue.emplace_back(std::move(batch));
-                        }
-                        ready_cv.notify_one();
-                    }
-                } catch (const std::exception& e) {
-                    std::lock_guard<std::mutex> lock(ready_mutex);
-                    load_error = e.what();
-                } catch (...) {
-                    std::lock_guard<std::mutex> lock(ready_mutex);
-                    load_error = "unknown exception in tile-load thread";
-                }
-                {
-                    std::lock_guard<std::mutex> lock(ready_mutex);
-                    load_done = true;
-                }
-                ready_cv.notify_one();
-            });
-
-            // --- Stage 2: Proc (main thread) - process batches through engine ---
-            while (!cancel_flag) {
-                std::optional<BatchWork> current_batch;
-                {
-                    std::unique_lock<std::mutex> lock(ready_mutex);
-                    ready_cv.wait(lock, [&]() {
-                        return !ready_queue.empty() || load_done || cancel_flag;
-                    });
-                    if (cancel_flag || (ready_queue.empty() && load_done)) {
+        // --- Stage 1: Load thread (tile extraction) ---
+        // Stop-token-aware wait: an exception on the main thread no longer
+        // strands this thread during unwind (~jthread() requests stop and
+        // joins, and condition_variable_any wakes the bounded-queue wait).
+        std::jthread load_stage([&](std::stop_token stop_tok) {
+            size_t next_idx = 0;
+            try {
+                while (!cancel_flag && !stop_tok.stop_requested()) {
+                    auto batch = build_batch(next_idx);
+                    if (!batch.has_value()) {
                         break;
                     }
-                    if (!ready_queue.empty()) {
-                        current_batch = std::move(ready_queue.front());
-                        ready_queue.pop_front();
+                    next_idx = batch->end;
+
+                    {
+                        std::unique_lock<std::mutex> lock(ready_mutex);
+                        ready_cv.wait(lock, stop_tok, [&]() {
+                            return ready_queue.size() < kReadyQueueCapacity || cancel_flag;
+                        });
+                        if (cancel_flag || stop_tok.stop_requested()) break;
+                        ready_queue.emplace_back(std::move(batch));
                     }
+                    ready_cv.notify_one();
                 }
-                ready_cv.notify_one();  // Signal load thread to fill the queue
-
-                if (!current_batch.has_value()) {
-                    break;
-                }
-
-                if (!process_batch_step(*current_batch)) {
-                    break;
-                }
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lock(ready_mutex);
+                load_error = e.what();
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(ready_mutex);
+                load_error = "unknown exception in tile-load thread";
             }
-
-            // Shutdown pipeline: wake load_stage first if it is sleeping on a
-            // full ready_queue (e.g. cancelled mid-run before draining).
-            {
-                std::lock_guard<std::mutex> lock(completed_mutex);
-                process_done = true;
-            }
-            completed_cv.notify_all();
-            load_stage.request_stop();
-            load_stage.join();
             {
                 std::lock_guard<std::mutex> lock(ready_mutex);
-                if (!load_error.empty() && process_error.empty()) {
-                    process_error = "Tile loading failed: " + load_error;
-                }
+                load_done = true;
             }
-        } else {
-            // --- Two-stage pipeline: one-ahead batch prefetch | blend ---
-            struct BatchPrefetch {
-                std::optional<BatchWork> result;
-                std::exception_ptr exc;
-                std::jthread thread;
-            };
+            ready_cv.notify_one();
+        });
 
-            auto current_batch = build_batch(0);
-            while (current_batch.has_value() && !cancel_flag) {
-                BatchPrefetch next_batch;
-                if (current_batch->end < active_regions.size()) {
-                    size_t next_start = current_batch->end;
-                    next_batch.thread = std::jthread([&, next_start]() {
-                        try {
-                            next_batch.result = build_batch(next_start);
-                        } catch (...) {
-                            next_batch.exc = std::current_exception();
-                        }
-                    });
-                }
-
-                if (!process_batch_step(*current_batch)) {
+        // --- Stage 2: Proc (main thread) - process batches through engine ---
+        while (!cancel_flag) {
+            std::optional<BatchWork> current_batch;
+            {
+                std::unique_lock<std::mutex> lock(ready_mutex);
+                ready_cv.wait(lock, [&]() {
+                    return !ready_queue.empty() || load_done || cancel_flag;
+                });
+                if (cancel_flag || (ready_queue.empty() && load_done)) {
                     break;
                 }
-
-                if (next_batch.thread.joinable()) {
-                    next_batch.thread.join();
-                    if (next_batch.exc) {
-                        std::rethrow_exception(next_batch.exc);
-                    }
-                    current_batch = std::move(next_batch.result);
-                } else {
-                    current_batch = std::nullopt;
+                if (!ready_queue.empty()) {
+                    current_batch = std::move(ready_queue.front());
+                    ready_queue.pop_front();
                 }
             }
+            ready_cv.notify_one();  // Signal load thread to fill the queue
 
-            {
-                std::lock_guard<std::mutex> lock(completed_mutex);
-                process_done = true;
+            if (!current_batch.has_value()) {
+                break;
             }
-            completed_cv.notify_all();
+
+            if (!process_batch_step(*current_batch)) {
+                break;
+            }
+        }
+
+        // Shutdown pipeline: wake load_stage first if it is sleeping on a
+        // full ready_queue (e.g. cancelled mid-run before draining).
+        {
+            std::lock_guard<std::mutex> lock(completed_mutex);
+            process_done = true;
+        }
+        completed_cv.notify_all();
+        load_stage.request_stop();
+        load_stage.join();
+        {
+            std::lock_guard<std::mutex> lock(ready_mutex);
+            if (!load_error.empty() && process_error.empty()) {
+                process_error = "Tile loading failed: " + load_error;
+            }
         }
 
         blend_stage.join();
@@ -1215,13 +1318,13 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
         LOG_INFO("TileProcessor", "Alpha channel bypassed neural network (bicubic)");
     }
 
-    // Host-side float path: dedicated load thread + bounded ready queue (deep
-    // prefetch keeps the engine fed), memcpy tile extraction, float normalize.
-    return run_tiled_cpu_pipeline</*UseLoadThread=*/true>(
+    // Host-side float path: persistent load thread + bounded ready queue
+    // (capacity 2 keeps the engine fed), in-place tile extraction, float normalize.
+    return run_tiled_cpu_pipeline</*ReadyQueueCapacity=*/2>(
         *this, engine, regions, pipeline_config, input_width, input_height, model_channels,
         /*output_bytes_per_value=*/4, progress_callback, cancel_flag,
-        [&](int image_width, int ch, const TileRegion& region) {
-            return extract_tile(input_data, image_width, channels, ch, region);
+        [&](int image_width, int ch, const TileRegion& region, std::vector<float>& dst) {
+            extract_tile_into(input_data, image_width, channels, ch, region, dst);
         },
         [&](const float* band_output, const float* band_weight, int row0, int rows) {
             // Finalize one output row band: same per-pixel math as the old
@@ -1609,19 +1712,20 @@ auto TileProcessor::process_image_u8(
     // `model_channels`, and `alpha_scaler` were computed above before the GPU
     // branch and are reused here.
 
-    // Host-side u8 path: one-ahead batch prefetch (per-tile u8→float extraction keeps
-    // the memory footprint low), u8 normalize/quantize on the way out.
+    // Host-side u8 path: persistent load thread with ready queue capacity 1
+    // (per-tile u8→float extraction into recycled buffers keeps memory footprint
+    // low), u8 normalize/quantize on the way out.
     // Sink mode: bands are quantized into a reusable band-local staging buffer
     // and handed to the consumer in flush order; the whole-frame output term
     // drops out of the host-memory preflight because there is no frame buffer.
     std::vector<uint8_t> band_u8_staging;
-    return run_tiled_cpu_pipeline</*UseLoadThread=*/false>(
+    return run_tiled_cpu_pipeline</*ReadyQueueCapacity=*/1>(
         *this, engine, regions, pipeline_config, input_width, input_height, model_channels,
         /*output_bytes_per_value=*/row_band_sink ? 0 : 1, progress_callback, cancel_flag,
-        [&](int image_width, int ch, const TileRegion& region) {
+        [&](int image_width, int ch, const TileRegion& region, std::vector<float>& dst) {
             // Per-tile u8→float extraction (avoids full-image float copy);
             // drops the alpha channel when the net only wants RGB.
-            return extract_tile_u8(input_data, image_width, channels, ch, region);
+            extract_tile_u8_into(input_data, image_width, channels, ch, region, dst);
         },
         [&](const float* band_output, const float* band_weight, int row0, int rows) {
             // Normalize and convert one output row band to u8, back onto the
@@ -1852,33 +1956,8 @@ auto TileProcessor::process_image_u8_multipass(
 auto TileProcessor::extract_tile(const float* image_data, int image_width,
                                   int src_channels, int dst_channels,
                                   const TileRegion& region) -> std::vector<float> {
-    const auto img_w = static_cast<size_t>(image_width);
-    const auto src_ch = static_cast<size_t>(src_channels);
-    const auto dst_ch = static_cast<size_t>(dst_channels);
-    std::vector<float> tile(static_cast<size_t>(region.width) * region.height * dst_ch);
-
-    for (uint32_t y = 0; y < region.height; ++y) {
-        const size_t src_idx = (static_cast<size_t>(region.y + y) * img_w + region.x) * src_ch;
-        const size_t dst_idx = static_cast<size_t>(y) * region.width * dst_ch;
-        if (src_channels == dst_channels) {
-            std::memcpy(
-                tile.data() + dst_idx,
-                image_data + src_idx,
-                static_cast<size_t>(region.width) * dst_ch * sizeof(float)
-            );
-        } else {
-            // De-interleave: keep the leading dst_channels of every source
-            // pixel (how an RGBA source feeds an RGB model).
-            for (uint32_t x = 0; x < region.width; ++x) {
-                std::memcpy(
-                    tile.data() + dst_idx + static_cast<size_t>(x) * dst_ch,
-                    image_data + src_idx + static_cast<size_t>(x) * src_ch,
-                    dst_ch * sizeof(float)
-                );
-            }
-        }
-    }
-
+    std::vector<float> tile;
+    extract_tile_into(image_data, image_width, src_channels, dst_channels, region, tile);
     return tile;
 }
 
@@ -1887,33 +1966,8 @@ auto TileProcessor::extract_tile(const float* image_data, int image_width,
 auto TileProcessor::extract_tile_u8(const uint8_t* image_data, int image_width,
                                      int src_channels, int dst_channels,
                                      const TileRegion& region) -> std::vector<float> {
-    const auto img_w = static_cast<size_t>(image_width);
-    const auto src_ch = static_cast<size_t>(src_channels);
-    const auto dst_ch = static_cast<size_t>(dst_channels);
-    const size_t tile_values = static_cast<size_t>(region.width) * region.height * dst_ch;
-    std::vector<float> tile(tile_values);
-    constexpr float kInv255 = 1.0f / 255.0f;
-
-    for (uint32_t y = 0; y < region.height; ++y) {
-        const size_t src_idx = (static_cast<size_t>(region.y + y) * img_w + region.x) * src_ch;
-        const size_t dst_idx = static_cast<size_t>(y) * region.width * dst_ch;
-        if (src_channels == dst_channels) {
-            for (size_t c = 0, cw = static_cast<size_t>(region.width) * dst_ch; c < cw; ++c) {
-                tile[dst_idx + c] = static_cast<float>(image_data[src_idx + c]) * kInv255;
-            }
-        } else {
-            // De-interleave: convert only the leading dst_channels of each
-            // source pixel (how an RGBA source feeds an RGB model).
-            for (uint32_t x = 0; x < region.width; ++x) {
-                const uint8_t* src_px = image_data + src_idx + static_cast<size_t>(x) * src_ch;
-                float* dst_px = tile.data() + dst_idx + static_cast<size_t>(x) * dst_ch;
-                for (size_t c = 0; c < dst_ch; ++c) {
-                    dst_px[c] = static_cast<float>(src_px[c]) * kInv255;
-                }
-            }
-        }
-    }
-
+    std::vector<float> tile;
+    extract_tile_u8_into(image_data, image_width, src_channels, dst_channels, region, tile);
     return tile;
 }
 
