@@ -46,8 +46,8 @@ auto parse_overwrite_policy(std::string_view value) -> std::optional<OverwritePo
 
 // Context for expanding filename templates ({stem}, {model}, {scale}, {w}, {h}).
 struct FilenameTemplateContext {
-    std::string_view stem;
-    std::string_view model;
+    std::string_view stem{};
+    std::string_view model{};
     double scale = 0.0;
     int width = 0;
     int height = 0;

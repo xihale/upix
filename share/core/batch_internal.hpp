@@ -101,10 +101,10 @@ struct BatchRunner {
     bool overwrite_original = false;
     bool backup_original = true;
     OverwritePolicy overwrite_policy = OverwritePolicy::Overwrite;
-    std::chrono::steady_clock::time_point batch_start_time;
+    std::chrono::steady_clock::time_point batch_start_time{};
     std::atomic<size_t> skip_count{0};
-    mutable std::mutex out_path_mtx;
-    mutable std::unordered_set<std::string> claimed_out_paths;
+    mutable std::mutex out_path_mtx{};
+    mutable std::unordered_set<std::string> claimed_out_paths{};
 
     auto claim_unique_output_path(const std::filesystem::path& path) const
         -> std::filesystem::path;
