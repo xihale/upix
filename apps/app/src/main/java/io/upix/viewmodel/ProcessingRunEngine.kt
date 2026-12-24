@@ -1,6 +1,7 @@
 package io.upix.viewmodel
 
 import io.upix.R
+import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ProcessingStatus
 import io.upix.data.model.ProcessingTask
 import io.upix.data.model.RemoteItemPhase
@@ -12,6 +13,7 @@ import io.upix.data.repository.ModelProvider
 import io.upix.data.repository.NativeProcessResult
 import io.upix.data.repository.OutputImageFormat
 import io.upix.data.repository.ProcessingCheckpoint
+import io.upix.data.repository.ProcessingCheckpointDelta
 import io.upix.data.repository.ProcessingCheckpointStore
 import io.upix.data.repository.ProcessingFailureDetail
 import io.upix.data.repository.ResolvedImageInput
@@ -202,7 +204,8 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     overwriteOriginal = overwriteOriginal,
                     backupOriginal = backupOriginal,
                     processNestedFolders = processNestedFolders,
-                    progress = 0.0f,
+                    localPhase = if (!effectiveDistributedMode) LocalItemPhase.PREPARING else null,
+                    progress = if (!effectiveDistributedMode) null else 0.0f,
                     status = ProcessingStatus.RUNNING
                 ),
                 isProcessing = true,
@@ -376,7 +379,12 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         skippedItems = srSkippedCount,
                         failureDetails = initialFailureList,
                         totalItems = totalItems,
-                        progress = planner.progressOf(completedCount, totalItems),
+                        localPhase = if (!effectiveDistributedMode) LocalItemPhase.PREPARING else null,
+                        progress = if (!effectiveDistributedMode && completedCount == 0) {
+                            null
+                        } else {
+                            planner.progressOf(completedCount, totalItems)
+                        },
                         status = ProcessingStatus.RUNNING,
                         lastErrorMessage = initialLastError
                     ),
@@ -483,7 +491,9 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
             // (per-round opportunity); waitAll=true suspends until every
             // queued commit is settled (PC-failure exit and terminal state).
             suspend fun drainCompletedCommits(waitAll: Boolean) {
-                var changed = false
+                val deltaCompletedUris = mutableListOf<String>()
+                val deltaFailedItems = mutableListOf<ProcessingFailureDetail>()
+                var deltaLastError: String? = null
                 while (pendingCommits.isNotEmpty()) {
                     val head = pendingCommits.first()
                     if (!waitAll && !head.job.isCompleted) {
@@ -496,6 +506,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         successfulCount += 1
                         pendingByUri.remove(headUri)
                         failureDetailsByUri.remove(headUri)
+                        deltaCompletedUris += headUri
                         val destination = commitResult.getOrNull()
                             ?: head.outputFile.absolutePath
                         if (destination.isNotBlank()) {
@@ -537,14 +548,17 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         val errText = commitResult.exceptionOrNull()?.message
                             ?: stringProvider.getString(R.string.processing_error_save_output)
                         lastError = errText
+                        deltaLastError = errText
                         val previousAttempts =
                             failureDetailsByUri[headUri]?.attempts ?: 0
-                        failureDetailsByUri[headUri] = ProcessingFailureDetail(
+                        val failureDetail = ProcessingFailureDetail(
                             uri = headUri,
                             displayName = head.item.displayName,
                             errorMessage = errText,
                             attempts = previousAttempts + 1
                         )
+                        failureDetailsByUri[headUri] = failureDetail
+                        deltaFailedItems += failureDetail
                         withContext(ioDispatcher) {
                             batchOutputRepository.discardOutputFile(head.outputFile)
                         }
@@ -553,10 +567,17 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             "Failed to store output for ${head.item.displayName}: $lastError (pending=${pendingByUri.size})"
                         )
                     }
-                    changed = true
                 }
-                if (changed) {
-                    saveCheckpointSnapshot()
+                if (deltaCompletedUris.isNotEmpty() || deltaFailedItems.isNotEmpty()) {
+                    checkpointRepository.appendCheckpointDelta(
+                        ProcessingCheckpointDelta(
+                            taskId = taskId,
+                            completedUris = deltaCompletedUris,
+                            failedItems = deltaFailedItems,
+                            lastErrorMessage = deltaLastError,
+                            updatedAtEpochMs = System.currentTimeMillis()
+                        )
+                    )
                     viewModel.updateUiState { state ->
                         val currentTask = state.task ?: return@updateUiState state
                         val orderedFailures = planner.orderedFailureDetails(failureDetailsByUri)
@@ -591,6 +612,21 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                 }
 
                 if (!remoteRouting) {
+                    viewModel.updateUiState { state ->
+                        val currentTask = state.task ?: return@updateUiState state
+                        state.copy(
+                            task = currentTask.copy(
+                                localPhase = LocalItemPhase.LOADING_MODEL,
+                                localItemProgress = null,
+                                localItemEtaSeconds = null,
+                                progress = if (successfulCount > 0) {
+                                    planner.progressOf(successfulCount, totalItems)
+                                } else {
+                                    null
+                                }
+                            )
+                        )
+                    }
                     // openSession 里的 nativeInit/nativeLoadModel 是阻塞调用，
                     // 不响应协程取消；withContext 的 prompt cancellation 会在
                     // 返回处丢弃已赋值的 session，此时若不显式释放，native 引擎
@@ -628,7 +664,11 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                     pendingItems = pendingByUri.size,
                                     failedItems = orderedFailures.size,
                                     failureDetails = orderedFailures,
-                                    lastErrorMessage = errorMessage
+                                    lastErrorMessage = errorMessage,
+                                    localPhase = null,
+                                    localItemProgress = null,
+                                    localItemEtaSeconds = null,
+                                    progress = planner.progressOf(successfulCount, totalItems)
                                 ),
                                 isProcessing = false,
                                 lastRunOutcome = LastRunOutcome(
@@ -702,7 +742,14 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 remotePhase = null,
                                 remoteItemProgress = null,
                                 remoteItemEtaSeconds = null,
-                                progress = planner.progressOf(successfulCount, totalItems)
+                                localPhase = if (!remoteRouting) LocalItemPhase.PREPARING else null,
+                                localItemProgress = null,
+                                localItemEtaSeconds = null,
+                                progress = if (!remoteRouting && successfulCount == 0) {
+                                    null
+                                } else {
+                                    planner.progressOf(successfulCount, totalItems)
+                                }
                             )
                         )
                     }
@@ -834,7 +881,34 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             }
                             val result = sessionForAhead.process(
                                 input = item,
-                                outputFile = outputFile
+                                outputFile = outputFile,
+                                onProgress = { stage, percent, etaSeconds ->
+                                    viewModel.updateUiState { state ->
+                                        val currentTask = state.task
+                                            ?: return@updateUiState state
+                                        val phase: LocalItemPhase
+                                        val itemFraction: Float
+                                        if (stage == 1) {
+                                            phase = LocalItemPhase.ENCODING
+                                            itemFraction = 1.0f
+                                        } else {
+                                            phase = LocalItemPhase.INFERENCE
+                                            itemFraction = (percent / 100.0f)
+                                                .coerceIn(0.0f, 1.0f)
+                                        }
+                                        state.copy(
+                                            task = currentTask.copy(
+                                                localPhase = phase,
+                                                localItemProgress = itemFraction,
+                                                localItemEtaSeconds =
+                                                    if (stage == 0 && etaSeconds > 0) etaSeconds else null,
+                                                progress = combinedRemoteProgress(
+                                                    successfulCount, totalItems, itemFraction
+                                                )
+                                            )
+                                        )
+                                    }
+                                }
                             )
                             decodeAheadJob?.join()
                             result
@@ -889,6 +963,8 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     }
                     val elapsedMs = System.currentTimeMillis() - startedAt
                     val itemUri = item.uri.toString()
+                    var localCompletedUri: String? = null
+                    var localFailedItem: ProcessingFailureDetail? = null
 
                     if (result.isSuccess) {
                         if (remoteRouting) {
@@ -922,6 +998,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 successfulCount += 1
                                 pendingByUri.remove(itemUri)
                                 failureDetailsByUri.remove(itemUri)
+                                localCompletedUri = itemUri
                                 val destination = commitResult.getOrNull()
                                     ?: result.getOrNull()?.outputFile?.absolutePath
                                     ?: outputFile.absolutePath
@@ -964,12 +1041,14 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                     ?: stringProvider.getString(R.string.processing_error_save_output)
                                 lastError = errText
                                 val previousAttempts = failureDetailsByUri[itemUri]?.attempts ?: 0
-                                failureDetailsByUri[itemUri] = ProcessingFailureDetail(
+                                val failureDetail = ProcessingFailureDetail(
                                     uri = itemUri,
                                     displayName = item.displayName,
                                     errorMessage = errText,
                                     attempts = previousAttempts + 1
                                 )
+                                failureDetailsByUri[itemUri] = failureDetail
+                                localFailedItem = failureDetail
                                 withContext(ioDispatcher) {
                                     batchOutputRepository.discardOutputFile(outputFile)
                                 }
@@ -984,12 +1063,14 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             ?: stringProvider.getString(R.string.processing_error_unknown_processing)
                         lastError = errText
                         val previousAttempts = failureDetailsByUri[itemUri]?.attempts ?: 0
-                        failureDetailsByUri[itemUri] = ProcessingFailureDetail(
+                        val failureDetail = ProcessingFailureDetail(
                             uri = itemUri,
                             displayName = item.displayName,
                             errorMessage = errText,
                             attempts = previousAttempts + 1
                         )
+                        failureDetailsByUri[itemUri] = failureDetail
+                        localFailedItem = failureDetail
                         withContext(ioDispatcher) {
                             batchOutputRepository.discardOutputFile(outputFile)
                         }
@@ -998,10 +1079,18 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             "Failed to process ${item.displayName}: $lastError (pending=${pendingByUri.size})"
                         )
                     }
-                    // 远程路径的 checkpoint 已随 commit 收割落盘(有变化才写),
-                    // 不再每轮同步写;本地路径没有收割点,保持每轮快照。
-                    if (!remoteRouting) {
-                        saveCheckpointSnapshot()
+                    // 远程路径的 checkpoint delta 已随 commit 收割追加(有变化才写);
+                    // 本地路径每轮仅追加当前图的增量 delta，避免 O(N^2) 全量重写。
+                    if (!remoteRouting && (localCompletedUri != null || localFailedItem != null)) {
+                        checkpointRepository.appendCheckpointDelta(
+                            ProcessingCheckpointDelta(
+                                taskId = taskId,
+                                completedUris = listOfNotNull(localCompletedUri),
+                                failedItems = listOfNotNull(localFailedItem),
+                                lastErrorMessage = localFailedItem?.errorMessage,
+                                updatedAtEpochMs = System.currentTimeMillis()
+                            )
+                        )
                     }
 
                     viewModel.updateUiState { state ->
@@ -1018,7 +1107,10 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 lastErrorMessage = lastError,
                                 remotePhase = null,
                                 remoteItemProgress = null,
-                                remoteItemEtaSeconds = null
+                                remoteItemEtaSeconds = null,
+                                localPhase = null,
+                                localItemProgress = null,
+                                localItemEtaSeconds = null
                             )
                         )
                     }
@@ -1083,7 +1175,10 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 lastErrorMessage = null,
                                 remotePhase = null,
                                 remoteItemProgress = null,
-                                remoteItemEtaSeconds = null
+                                remoteItemEtaSeconds = null,
+                                localPhase = null,
+                                localItemProgress = null,
+                                localItemEtaSeconds = null
                             ),
                             isProcessing = false,
                             lastRunOutcome = LastRunOutcome(
@@ -1106,6 +1201,9 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         "Task $taskId completed, outputDir=${outputDirectory.displayPath}"
                     )
                 } else {
+                    // 部分完成/存在待重试项退出前做一次全量快照，压缩 journal 并刷新
+                    // checkpointRepository.checkpoint 供 CheckpointSection 展示。
+                    saveCheckpointSnapshot()
                     val hasFailedPending = failureDetailsByUri.isNotEmpty()
                     val terminalStatus = if (hasFailedPending) {
                         ProcessingStatus.FAILED
@@ -1127,7 +1225,10 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 lastErrorMessage = if (hasFailedPending) lastError else null,
                                 remotePhase = null,
                                 remoteItemProgress = null,
-                                remoteItemEtaSeconds = null
+                                remoteItemEtaSeconds = null,
+                                localPhase = null,
+                                localItemProgress = null,
+                                localItemEtaSeconds = null
                             ),
                             isProcessing = false,
                             lastRunOutcome = if (hasFailedPending) {
@@ -1202,7 +1303,10 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             lastErrorMessage = errorMessage,
                             remotePhase = null,
                             remoteItemProgress = null,
-                            remoteItemEtaSeconds = null
+                            remoteItemEtaSeconds = null,
+                            localPhase = null,
+                            localItemProgress = null,
+                            localItemEtaSeconds = null
                         ),
                         isProcessing = false,
                         lastRunOutcome = LastRunOutcome(
@@ -1243,7 +1347,10 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 pendingItems = (currentTask.totalItems - currentTask.completedItems).coerceAtLeast(0),
                                 remotePhase = null,
                                 remoteItemProgress = null,
-                                remoteItemEtaSeconds = null
+                                remoteItemEtaSeconds = null,
+                                localPhase = null,
+                                localItemProgress = null,
+                                localItemEtaSeconds = null
                             ),
                             isProcessing = false
                         )

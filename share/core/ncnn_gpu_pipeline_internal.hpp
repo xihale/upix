@@ -9,10 +9,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <functional>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -65,17 +68,18 @@ TilePadInfo compute_tile_pad(const TileRegion& region,
                              int scale_factor,
                              int model_prepadding);
 
-// Extract a net-input HWC tile from an interleaved host image, replicating
-// (clamping) at the image border when `replicate` is true (pre-padding models)
-// or mirroring otherwise.
+// Extract a net-input HWC tile from an interleaved host image into a caller-owned
+// buffer (reusing its capacity), replicating (clamping) at the image border when
+// `replicate` is true (pre-padding models) or mirroring otherwise.
 template <typename T>
-std::vector<T> extract_tile_hwc(const T* input_data,
-                                int input_width,
-                                int input_height,
-                                int channels,
-                                const TilePadInfo& pad_info,
-                                bool replicate) {
-    std::vector<T> tile_input(
+void extract_tile_hwc(const T* input_data,
+                      int input_width,
+                      int input_height,
+                      int channels,
+                      const TilePadInfo& pad_info,
+                      bool replicate,
+                      std::vector<T>& tile_input) {
+    tile_input.resize(
         static_cast<size_t>(pad_info.net_in_w) *
         static_cast<size_t>(pad_info.net_in_h) * static_cast<size_t>(channels));
     for (int y = 0; y < pad_info.net_in_h; ++y) {
@@ -102,6 +106,18 @@ std::vector<T> extract_tile_hwc(const T* input_data,
                 static_cast<size_t>(channels) * sizeof(T));
         }
     }
+}
+
+template <typename T>
+std::vector<T> extract_tile_hwc(const T* input_data,
+                                int input_width,
+                                int input_height,
+                                int channels,
+                                const TilePadInfo& pad_info,
+                                bool replicate) {
+    std::vector<T> tile_input;
+    extract_tile_hwc(input_data, input_width, input_height, channels, pad_info, replicate,
+                     tile_input);
     return tile_input;
 }
 
@@ -123,20 +139,22 @@ auto build_tile_batch(const T* input_data,
                       int overlap,
                       int scale_factor,
                       int model_prepadding,
-                      const std::atomic<bool>& cancel_flag)
+                      const std::atomic<bool>& cancel_flag,
+                      BatchWork<T>&& reuse_batch)
     -> std::optional<BatchWork<T>> {
     if (start_idx >= regions.size() || cancel_flag) {
         return std::nullopt;
     }
 
-    BatchWork<T> batch;
+    BatchWork<T> batch = std::move(reuse_batch);
     batch.begin = start_idx;
     batch.end = std::min(regions.size(), start_idx + tiles_per_cmd);
-    batch.input_buffers.reserve(batch.end - batch.begin);
+    const size_t batch_count = batch.end - batch.begin;
+    batch.input_buffers.resize(batch_count);
 
     const bool replicate = model_prepadding > 0;
-    for (size_t i = batch.begin; i < batch.end; ++i) {
-        const auto& region = regions[i];
+    for (size_t idx = 0; idx < batch_count; ++idx) {
+        const auto& region = regions[batch.begin + idx];
         const TilePadInfo pad_info = compute_tile_pad(
             region, input_width, input_height, overlap, scale_factor, model_prepadding);
         const size_t tile_in_total =
@@ -145,41 +163,138 @@ auto build_tile_batch(const T* input_data,
         if (tile_in_total == 0) {
             return std::nullopt;
         }
-        batch.input_buffers.emplace_back(
-            extract_tile_hwc(input_data, input_width, input_height, channels,
-                             pad_info, replicate));
+        extract_tile_hwc(input_data, input_width, input_height, channels,
+                         pad_info, replicate, batch.input_buffers[idx]);
     }
 
     return batch;
 }
 
 template <typename T>
-struct BatchPrefetch {
-    std::optional<BatchWork<T>> result;
-    std::exception_ptr exc;
-    std::jthread thread;
+auto build_tile_batch(const T* input_data,
+                      int input_width,
+                      int input_height,
+                      int channels,
+                      const std::vector<TileRegion>& regions,
+                      size_t start_idx,
+                      size_t tiles_per_cmd,
+                      int overlap,
+                      int scale_factor,
+                      int model_prepadding,
+                      const std::atomic<bool>& cancel_flag)
+    -> std::optional<BatchWork<T>> {
+    return build_tile_batch(input_data, input_width, input_height, channels, regions,
+                            start_idx, tiles_per_cmd, overlap, scale_factor,
+                            model_prepadding, cancel_flag, BatchWork<T>{});
+}
+
+// Persistent single-worker batch prefetcher: lazily spawns one std::jthread
+// per instance and reuses it across all start()/finish() cycles. Safe to
+// destroy with in-flight work (stops and joins the worker before returning).
+template <typename T>
+class BatchPrefetch {
+public:
+    BatchPrefetch() = default;
+    BatchPrefetch(const BatchPrefetch&) = delete;
+    BatchPrefetch& operator=(const BatchPrefetch&) = delete;
+
+    ~BatchPrefetch() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
 
     template <typename Builder>
     void start(Builder&& build_fn) {
-        thread = std::jthread([this, fn = std::forward<Builder>(build_fn)]() {
-            try {
-                result = fn();
-            } catch (...) {
-                exc = std::current_exception();
+        ensure_worker_started();
+        if (in_flight_) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [this]() { return done_; });
+            in_flight_ = false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            task_ = std::forward<Builder>(build_fn);
+            result_.reset();
+            exc_ = nullptr;
+            has_task_ = true;
+            done_ = false;
+        }
+        in_flight_ = true;
+        cv_.notify_one();
+    }
+
+    auto finish() -> std::optional<BatchWork<T>> {
+        if (!in_flight_) {
+            return std::nullopt;
+        }
+        in_flight_ = false;
+        std::optional<BatchWork<T>> out;
+        std::exception_ptr err;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [this]() { return done_; });
+            out = std::move(result_);
+            result_.reset();
+            err = std::exchange(exc_, nullptr);
+        }
+        if (err) {
+            std::rethrow_exception(err);
+        }
+        return out;
+    }
+
+private:
+    void ensure_worker_started() {
+        if (thread_.joinable()) {
+            return;
+        }
+        thread_ = std::jthread([this]() {
+            while (true) {
+                std::function<std::optional<BatchWork<T>>()> fn;
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    cv_.wait(lock, [this]() { return has_task_ || stop_; });
+                    if (stop_) {
+                        break;
+                    }
+                    fn = std::move(task_);
+                    task_ = nullptr;
+                    has_task_ = false;
+                }
+                std::optional<BatchWork<T>> res;
+                std::exception_ptr err;
+                try {
+                    res = fn();
+                } catch (...) {
+                    err = std::current_exception();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    result_ = std::move(res);
+                    exc_ = err;
+                    done_ = true;
+                }
+                cv_.notify_one();
             }
         });
     }
 
-    auto finish() -> std::optional<BatchWork<T>> {
-        if (thread.joinable()) {
-            thread.join();
-            if (exc) {
-                std::rethrow_exception(exc);
-            }
-            return std::move(result);
-        }
-        return std::nullopt;
-    }
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::function<std::optional<BatchWork<T>>()> task_;
+    std::optional<BatchWork<T>> result_;
+    std::exception_ptr exc_;
+    bool has_task_ = false;
+    bool done_ = false;
+    bool stop_ = false;
+    bool in_flight_ = false;
+    std::jthread thread_;
 };
 
 #if NCNN_VULKAN
@@ -341,7 +456,7 @@ inline ncnn::VkMat flat_1d_vkmat_prefix(const ncnn::VkMat& src, size_t elems) {
 // still referenced by the hung command before returning submit_stalled=true.
 class WatchdogSubmitter {
 public:
-    WatchdogSubmitter();
+    explicit WatchdogSubmitter(size_t worker_count = 1);
     ~WatchdogSubmitter();
     WatchdogSubmitter(const WatchdogSubmitter&) = delete;
     WatchdogSubmitter& operator=(const WatchdogSubmitter&) = delete;
@@ -351,9 +466,10 @@ public:
     auto wait_inflight(std::future<int>& future) -> expected<int, EngineError>;
 
 private:
-    void ensure_thread_started();
+    void ensure_threads_started();
     struct State;
     std::chrono::seconds timeout_;
+    size_t worker_count_;
     std::unique_ptr<State> state_;
 };
 
