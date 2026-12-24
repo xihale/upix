@@ -11,11 +11,16 @@ runs:
         path: share/core/spirv_pack.bin
         key: spirv-${{ hashFiles('share/core/gpu_precision.hpp', 'share/core/vulkan_shaders.hpp', 'share/core/spirv_pack.cpp', 'share/core/spirv_pack.hpp', 'share/core/spirv_pack.S', 'tools/dump_spirv.cpp', 'packages/n/ncnn/xmake.lua', 'xmake.lua') }}
 
+    # dump-spirv needs a Vulkan ICD even when the pack comes from cache: the
+    # android hook regenerates it whenever a restored pack's mtime predates the
+    # fresh checkout (tar restores the cached mtime), so install the software
+    # driver on every Linux job, not only on cache misses.
+    - name: Install software Vulkan ICD
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers
+
     - name: Generate spirv pack
       if: steps.spirv.outputs.cache-hit != 'true'
       shell: bash
-      run: |
-        if [[ "${RUNNER_OS}" == "Linux" ]]; then
-          sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers
-        fi
-        xmake spirv --force
+      run: xmake spirv --force
