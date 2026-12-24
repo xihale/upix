@@ -60,6 +60,7 @@ jobs:
 
   spirv:
     name: spirv pack (linux)
+    needs: ui-lint
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
