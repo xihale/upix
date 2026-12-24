@@ -108,51 +108,10 @@ bool UploadVulkanTextureFromRgba(std::vector<uint8_t> rgba, int w, int h,
     VulkanTexture tex;
     VkDeviceSize uploadSize = static_cast<VkDeviceSize>(w) * static_cast<VkDeviceSize>(h) * 4;
 
-    VkImageCreateInfo imgInfo = {};
-    imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    imgInfo.imageType = VK_IMAGE_TYPE_2D;
-    imgInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
-    imgInfo.extent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
-    imgInfo.mipLevels = 1;
-    imgInfo.arrayLayers = 1;
-    imgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-    imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-    imgInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    imgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(ctx.device, &imgInfo, ctx.allocator, &tex.image) != VK_SUCCESS) {
-        destroyVulkanTextureImmediate(tex);
-        return false;
-    }
-
-    VkMemoryRequirements imgReq;
-    vkGetImageMemoryRequirements(ctx.device, tex.image, &imgReq);
-    uint32_t imgMemIdx = findMemoryType(imgReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (imgMemIdx == UINT32_MAX) {
-        destroyVulkanTextureImmediate(tex);
-        return false;
-    }
-    VkMemoryAllocateInfo allocInfo = {};
-    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    allocInfo.allocationSize = imgReq.size;
-    allocInfo.memoryTypeIndex = imgMemIdx;
-    if (vkAllocateMemory(ctx.device, &allocInfo, ctx.allocator, &tex.memory) != VK_SUCCESS) {
-        destroyVulkanTextureImmediate(tex);
-        return false;
-    }
-    if (vkBindImageMemory(ctx.device, tex.image, tex.memory, 0) != VK_SUCCESS) {
-        destroyVulkanTextureImmediate(tex);
-        return false;
-    }
-
-    VkImageViewCreateInfo viewInfo = {};
-    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    viewInfo.image = tex.image;
-    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
-    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(ctx.device, &viewInfo, ctx.allocator, &tex.view) != VK_SUCCESS) {
-        destroyVulkanTextureImmediate(tex);
+    if (!createDeviceLocalImage2D(
+            static_cast<uint32_t>(w), static_cast<uint32_t>(h), VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            tex.image, tex.memory, tex.view)) {
         return false;
     }
 
@@ -500,6 +459,55 @@ void UploadSyntheticStageTexture(bool highRes, VulkanTexture& outTex) {
     UploadVulkanTextureFromRgba(std::move(px), W, H, outTex, true);
 }
 
+struct StageSlot {
+    DecodeRequest::Kind kind;
+    const char* fixturePath;
+    bool highResFixture;
+    VulkanTexture& tex;
+    std::string& texPath;
+    std::string& pendingPath;
+    uint64_t& decodeGen;
+};
+
+void applyStageDecodeResult(UiViewState& ui, StageSlot& slot, DecodeResult& res) {
+    if (res.generation != slot.decodeGen || res.path != slot.pendingPath) {
+        return;
+    }
+    if (res.ok && UploadVulkanTextureFromRgba(std::move(res.rgba.pixels), res.rgba.width,
+                                              res.rgba.height, slot.tex, true)) {
+        slot.texPath = res.path;
+    } else {
+        if (slot.tex.valid()) queueDestroyVulkanTexture(slot.tex);
+        slot.texPath.clear();
+        noteTextureFailure(ui.failedTexPaths, res.path);
+    }
+    slot.pendingPath.clear();
+}
+
+void syncStageSlot(UiViewState& ui, StageSlot& slot, const std::string& targetPath, bool syncUpload) {
+    if (targetPath == slot.texPath || !texturePathPending(ui.failedTexPaths, targetPath)) {
+        return;
+    }
+    if (targetPath == slot.fixturePath) {
+        UploadSyntheticStageTexture(slot.highResFixture, slot.tex);
+        slot.texPath = targetPath;
+        slot.pendingPath.clear();
+    } else if (syncUpload) {
+        if (LoadVulkanTextureFromFile(targetPath, slot.tex, kStageTextureMaxDim, true)) {
+            slot.texPath = targetPath;
+        } else {
+            if (slot.tex.valid()) queueDestroyVulkanTexture(slot.tex);
+            slot.texPath.clear();
+            noteTextureFailure(ui.failedTexPaths, targetPath);
+        }
+    } else if (targetPath != slot.pendingPath) {
+        if (slot.tex.valid()) queueDestroyVulkanTexture(slot.tex);
+        slot.texPath.clear();
+        slot.pendingPath = targetPath;
+        slot.decodeGen = decodeManager().enqueueStage(slot.kind, targetPath, kStageTextureMaxDim);
+    }
+}
+
 } // namespace
 
 void destroyVulkanTextureImmediate(VulkanTexture& tex) {
@@ -600,6 +608,11 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
         }
     }
 
+    StageSlot beforeSlot{DecodeRequest::Kind::StageBefore, "__fixture_before__", false,
+                         ui.beforeTex, ui.beforeTexPath, ui.beforePendingPath, ui.beforeDecodeGen};
+    StageSlot afterSlot{DecodeRequest::Kind::StageAfter, "__fixture_after__", true,
+                        ui.afterTex, ui.afterTexPath, ui.afterPendingPath, ui.afterDecodeGen};
+
     bool moreReady = false;
     if (!syncUpload) {
         std::vector<DecodeResult> stageReady;
@@ -607,27 +620,9 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
         decodeManager().drainReady(stageReady, thumbReady, 2, moreReady);
         for (auto& res : stageReady) {
             if (res.kind == DecodeRequest::Kind::StageBefore) {
-                if (res.generation == ui.beforeDecodeGen && res.path == ui.beforePendingPath) {
-                    if (res.ok && UploadVulkanTextureFromRgba(std::move(res.rgba.pixels), res.rgba.width, res.rgba.height, ui.beforeTex, true)) {
-                        ui.beforeTexPath = res.path;
-                    } else {
-                        if (ui.beforeTex.valid()) queueDestroyVulkanTexture(ui.beforeTex);
-                        ui.beforeTexPath.clear();
-                        noteTextureFailure(ui.failedTexPaths, res.path);
-                    }
-                    ui.beforePendingPath.clear();
-                }
+                applyStageDecodeResult(ui, beforeSlot, res);
             } else if (res.kind == DecodeRequest::Kind::StageAfter) {
-                if (res.generation == ui.afterDecodeGen && res.path == ui.afterPendingPath) {
-                    if (res.ok && UploadVulkanTextureFromRgba(std::move(res.rgba.pixels), res.rgba.width, res.rgba.height, ui.afterTex, true)) {
-                        ui.afterTexPath = res.path;
-                    } else {
-                        if (ui.afterTex.valid()) queueDestroyVulkanTexture(ui.afterTex);
-                        ui.afterTexPath.clear();
-                        noteTextureFailure(ui.failedTexPaths, res.path);
-                    }
-                    ui.afterPendingPath.clear();
-                }
+                applyStageDecodeResult(ui, afterSlot, res);
             }
         }
         for (auto& res : thumbReady) {
@@ -673,28 +668,7 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
     }
     if (targetBefore.empty()) targetBefore = "__fixture_before__";
 
-    if (targetBefore != ui.beforeTexPath &&
-        texturePathPending(ui.failedTexPaths, targetBefore)) {
-        if (targetBefore == "__fixture_before__") {
-            UploadSyntheticStageTexture(false, ui.beforeTex);
-            ui.beforeTexPath = targetBefore;
-            ui.beforePendingPath.clear();
-        } else if (syncUpload) {
-            if (LoadVulkanTextureFromFile(targetBefore, ui.beforeTex, kStageTextureMaxDim, true)) {
-                ui.beforeTexPath = targetBefore;
-            } else {
-                if (ui.beforeTex.valid()) queueDestroyVulkanTexture(ui.beforeTex);
-                ui.beforeTexPath.clear();
-                noteTextureFailure(ui.failedTexPaths, targetBefore);
-            }
-        } else if (targetBefore != ui.beforePendingPath) {
-            if (ui.beforeTex.valid()) queueDestroyVulkanTexture(ui.beforeTex);
-            ui.beforeTexPath.clear();
-            ui.beforePendingPath = targetBefore;
-            ui.beforeDecodeGen = decodeManager().enqueueStage(
-                DecodeRequest::Kind::StageBefore, targetBefore, kStageTextureMaxDim);
-        }
-    }
+    syncStageSlot(ui, beforeSlot, targetBefore, syncUpload);
     if (targetAfter.empty()) {
         if (ui.afterTex.valid()) {
             queueDestroyVulkanTexture(ui.afterTex);
@@ -704,27 +678,8 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
             ui.afterPendingPath.clear();
             decodeManager().cancelStage(DecodeRequest::Kind::StageAfter);
         }
-    } else if (targetAfter != ui.afterTexPath &&
-               texturePathPending(ui.failedTexPaths, targetAfter)) {
-        if (targetAfter == "__fixture_after__") {
-            UploadSyntheticStageTexture(true, ui.afterTex);
-            ui.afterTexPath = targetAfter;
-            ui.afterPendingPath.clear();
-        } else if (syncUpload) {
-            if (LoadVulkanTextureFromFile(targetAfter, ui.afterTex, kStageTextureMaxDim, true)) {
-                ui.afterTexPath = targetAfter;
-            } else {
-                if (ui.afterTex.valid()) queueDestroyVulkanTexture(ui.afterTex);
-                ui.afterTexPath.clear();
-                noteTextureFailure(ui.failedTexPaths, targetAfter);
-            }
-        } else if (targetAfter != ui.afterPendingPath) {
-            if (ui.afterTex.valid()) queueDestroyVulkanTexture(ui.afterTex);
-            ui.afterTexPath.clear();
-            ui.afterPendingPath = targetAfter;
-            ui.afterDecodeGen = decodeManager().enqueueStage(
-                DecodeRequest::Kind::StageAfter, targetAfter, kStageTextureMaxDim);
-        }
+    } else {
+        syncStageSlot(ui, afterSlot, targetAfter, syncUpload);
     }
 
     // Populate bounded LRU filmstrip cache only for the visible window + prefetch margin

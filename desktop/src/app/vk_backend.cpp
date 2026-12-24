@@ -165,6 +165,76 @@ uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) {
     return UINT32_MAX;
 }
 
+bool createDeviceLocalImage2D(uint32_t width, uint32_t height, VkFormat format,
+                              VkImageUsageFlags usage, VkImage& outImage,
+                              VkDeviceMemory& outMemory, VkImageView& outView) {
+    outImage = VK_NULL_HANDLE;
+    outMemory = VK_NULL_HANDLE;
+    outView = VK_NULL_HANDLE;
+    if (width == 0 || height == 0) return false;
+
+    auto& ctx = vk();
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    auto cleanup = [&]() {
+        if (view != VK_NULL_HANDLE) vkDestroyImageView(ctx.device, view, ctx.allocator);
+        if (image != VK_NULL_HANDLE) vkDestroyImage(ctx.device, image, ctx.allocator);
+        if (memory != VK_NULL_HANDLE) vkFreeMemory(ctx.device, memory, ctx.allocator);
+    };
+
+    VkImageCreateInfo imgInfo = {};
+    imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imgInfo.imageType = VK_IMAGE_TYPE_2D;
+    imgInfo.format = format;
+    imgInfo.extent = {width, height, 1};
+    imgInfo.mipLevels = 1;
+    imgInfo.arrayLayers = 1;
+    imgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imgInfo.usage = usage;
+    imgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(ctx.device, &imgInfo, ctx.allocator, &image) != VK_SUCCESS) {
+        cleanup();
+        return false;
+    }
+
+    VkMemoryRequirements memReq;
+    vkGetImageMemoryRequirements(ctx.device, image, &memReq);
+    uint32_t memIdx = findMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (memIdx == UINT32_MAX) {
+        cleanup();
+        return false;
+    }
+
+    VkMemoryAllocateInfo allocInfo = {};
+    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocInfo.allocationSize = memReq.size;
+    allocInfo.memoryTypeIndex = memIdx;
+    if (vkAllocateMemory(ctx.device, &allocInfo, ctx.allocator, &memory) != VK_SUCCESS ||
+        vkBindImageMemory(ctx.device, image, memory, 0) != VK_SUCCESS) {
+        cleanup();
+        return false;
+    }
+
+    VkImageViewCreateInfo viewInfo = {};
+    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    viewInfo.image = image;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = format;
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(ctx.device, &viewInfo, ctx.allocator, &view) != VK_SUCCESS) {
+        cleanup();
+        return false;
+    }
+
+    outImage = image;
+    outMemory = memory;
+    outView = view;
+    return true;
+}
+
 void setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain) {
     auto& ctx = vk();
     VkResult err;
@@ -432,41 +502,13 @@ void createOffscreenTarget(OffscreenTarget* ot, uint32_t w, uint32_t h) {
     ot->height = h;
     ot->format = VK_FORMAT_R8G8B8A8_UNORM;
 
-    VkImageCreateInfo imgInfo = {};
-    imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    imgInfo.imageType = VK_IMAGE_TYPE_2D;
-    imgInfo.format = ot->format;
-    imgInfo.extent = {w, h, 1};
-    imgInfo.mipLevels = 1;
-    imgInfo.arrayLayers = 1;
-    imgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-    imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-    imgInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    imgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    checkVkResult(vkCreateImage(ctx.device, &imgInfo, ctx.allocator, &ot->image));
-
-    VkMemoryRequirements memReq;
-    vkGetImageMemoryRequirements(ctx.device, ot->image, &memReq);
-    uint32_t memIdx = findMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (memIdx == UINT32_MAX) {
-        std::fprintf(stderr, "[vulkan] Failed to find device local memory for offscreen target\n");
+    if (!createDeviceLocalImage2D(
+            w, h, ot->format,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            ot->image, ot->memory, ot->view)) {
+        std::fprintf(stderr, "[vulkan] Failed to create 2D image resources for offscreen target\n");
         std::abort();
     }
-    VkMemoryAllocateInfo allocInfo = {};
-    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    allocInfo.allocationSize = memReq.size;
-    allocInfo.memoryTypeIndex = memIdx;
-    checkVkResult(vkAllocateMemory(ctx.device, &allocInfo, ctx.allocator, &ot->memory));
-    checkVkResult(vkBindImageMemory(ctx.device, ot->image, ot->memory, 0));
-
-    VkImageViewCreateInfo viewInfo = {};
-    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    viewInfo.image = ot->image;
-    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    viewInfo.format = ot->format;
-    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    checkVkResult(vkCreateImageView(ctx.device, &viewInfo, ctx.allocator, &ot->view));
 
     VkAttachmentDescription attachment = {};
     attachment.format = ot->format;
@@ -590,48 +632,10 @@ bool captureDrawDataToTexture(ImDrawData* drawData, uint32_t w, uint32_t h, VkFo
     queueDestroyVulkanTexture(outTex);
 
     upix::views::VulkanTexture tex;
-    VkImageCreateInfo imgInfo = {};
-    imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    imgInfo.imageType = VK_IMAGE_TYPE_2D;
-    imgInfo.format = format;
-    imgInfo.extent = {w, h, 1};
-    imgInfo.mipLevels = 1;
-    imgInfo.arrayLayers = 1;
-    imgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-    imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-    imgInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    imgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(ctx.device, &imgInfo, ctx.allocator, &tex.image) != VK_SUCCESS) {
-        destroyVulkanTextureImmediate(tex);
-        return false;
-    }
-
-    VkMemoryRequirements memReq;
-    vkGetImageMemoryRequirements(ctx.device, tex.image, &memReq);
-    uint32_t memIdx = findMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (memIdx == UINT32_MAX) {
-        destroyVulkanTextureImmediate(tex);
-        return false;
-    }
-    VkMemoryAllocateInfo allocInfo = {};
-    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    allocInfo.allocationSize = memReq.size;
-    allocInfo.memoryTypeIndex = memIdx;
-    if (vkAllocateMemory(ctx.device, &allocInfo, ctx.allocator, &tex.memory) != VK_SUCCESS ||
-        vkBindImageMemory(ctx.device, tex.image, tex.memory, 0) != VK_SUCCESS) {
-        destroyVulkanTextureImmediate(tex);
-        return false;
-    }
-
-    VkImageViewCreateInfo viewInfo = {};
-    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    viewInfo.image = tex.image;
-    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    viewInfo.format = format;
-    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(ctx.device, &viewInfo, ctx.allocator, &tex.view) != VK_SUCCESS) {
-        destroyVulkanTextureImmediate(tex);
+    if (!createDeviceLocalImage2D(
+            w, h, format,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            tex.image, tex.memory, tex.view)) {
         return false;
     }
 
