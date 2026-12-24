@@ -66,12 +66,6 @@ std::string AppState::resolvePrefsPath() const {
     return "gui-prefs.json";
 }
 
-void AppState::setPrefsPath(const std::string& path) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    prefs_path_ = path;
-    publishLocked();
-}
-
 void AppState::loadPrefs() {
     const fs::path p = resolvePrefsPath();
     std::ifstream in(p, std::ios::binary);
@@ -172,10 +166,6 @@ void AppState::scheduleSavePrefs() {
         prefs_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
     }
     prefs_cv_.notify_one();
-}
-
-void AppState::savePrefs() {
-    scheduleSavePrefs();
 }
 
 namespace detail {

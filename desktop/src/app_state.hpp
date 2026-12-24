@@ -109,7 +109,6 @@ struct HostState {
     int selected_ip_idx = 0;
     int port = 9527;
     int task_percent = -1;
-    std::string active_device;
     std::vector<std::string> logs;
     std::uint64_t logs_seq = 0;
     std::string pending_device;
@@ -270,7 +269,6 @@ public:
 
     void setNotice(const std::string& msg, NoticeSeverity severity = NoticeSeverity::Info);
     void clearNotice();
-    void setPrefsPath(const std::string& path);
 
 private:
     struct TrackedWorker {
@@ -288,7 +286,6 @@ private:
     void rebuildModelGroups();
     void startModelDownload(const std::string& name, std::optional<upix::RemoteModel> prefetched);
     void loadPrefs();
-    void savePrefs();
     void scheduleSavePrefs();
     void assignNotice(std::string msg, NoticeSeverity severity);
     void publishLocked();

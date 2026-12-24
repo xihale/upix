@@ -806,7 +806,6 @@ int main(int argc, char** argv) {
             if (!upix::ui::motion::reduceMotion()) {
                 ui.tabTransitionActive = true;
                 ui.tabTransitionStartSec = ImGui::GetTime();
-                ui.tabTransitionDir = (ui.activeTab > ui.prevRenderedTab) ? 1 : -1;
             }
             ui.prevRenderedTab = ui.activeTab;
         }

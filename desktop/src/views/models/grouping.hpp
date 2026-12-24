@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstdlib>
 #include <format>
 #include <iterator>
 #include <string>
@@ -122,20 +121,6 @@ inline bool queryMatches(const std::string& qLower, const upix::gui::ModelItem& 
 
 inline bool isMissingSize(const std::string& s) {
     return s.empty() || s == "0.00 MB" || s == "0 MB" || s == "0 B";
-}
-
-inline double parseSizeMB(const std::string& s) {
-    if (s.empty()) return 0.0;
-    char* end = nullptr;
-    const double val = std::strtod(s.c_str(), &end);
-    if (end == s.c_str() || val <= 0.0) return 0.0;
-    while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
-    std::string unit(end);
-    for (char& c : unit) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    if (unit.rfind("GB", 0) == 0) return val * 1024.0;
-    if (unit.rfind("KB", 0) == 0) return val / 1024.0;
-    if (unit.rfind("B", 0) == 0) return val / 1048576.0;
-    return val;
 }
 
 inline std::string_view stripFamilyPrefixForDisplay(const std::string& familyTitle,
