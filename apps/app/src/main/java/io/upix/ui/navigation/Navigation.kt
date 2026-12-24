@@ -78,12 +78,6 @@ fun UpixNavigation(
 
     val scope = rememberCoroutineScope()
 
-    // App 启动即尝试自动重连上次的 PC (1:1 模型)。成功 -> Remote 模式;
-    // 失败/无记录 -> Native 模式。mDNS 自动发现已移除。
-    LaunchedEffect(Unit) {
-        deviceViewModel.tryAutoReconnect()
-    }
-
     val inputSelection = rememberInputSelection(
         mainViewModel = mainViewModel,
         processingViewModel = processingViewModel,

@@ -54,6 +54,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -110,7 +111,7 @@ internal fun QueueBottomSheetContent(
     val pendingQueueCount = remember(queueItems) { countPendingQueueItems(queueItems) }
     val failedQueueCount = remember(queueItems) { countFailedQueueItems(queueItems) }
     // 清空为批量破坏性操作：先弹确认框再执行。
-    var showClearConfirm by remember { mutableStateOf(false) }
+    var showClearConfirm by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
