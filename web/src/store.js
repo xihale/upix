@@ -32,6 +32,7 @@ const THEME_KEY = 'upix.web.theme';
 const MIRROR_KEY = 'upix.web.mirror';
 
 const COMPARE_MODES = ['split', 'side-by-side', 'lens'];
+const FILE_CONFLICT_POLICIES = ['rename', 'overwrite', 'skip'];
 
 const DEFAULT_SETTINGS = {
   modelName: '',
@@ -49,6 +50,7 @@ const DEFAULT_SETTINGS = {
   outputHeight: 0,
   lockAspect: true,
   filenameTemplate: '{stem}_{model}_x{scale}',
+  fileConflictPolicy: 'rename', // 'rename' | 'overwrite' | 'skip'
   tileSize: 'auto',
   tileOverlap: 16,
   wasmThreads: 'auto',
@@ -101,6 +103,9 @@ function loadPersisted() {
       if (key in saved && typeof saved[key] === typeof DEFAULT_SETTINGS[key]) settings[key] = saved[key];
     }
     if (!COMPARE_MODES.includes(settings.compareMode)) settings.compareMode = DEFAULT_SETTINGS.compareMode;
+    if (!FILE_CONFLICT_POLICIES.includes(settings.fileConflictPolicy)) {
+      settings.fileConflictPolicy = DEFAULT_SETTINGS.fileConflictPolicy;
+    }
   } catch { settings = { ...DEFAULT_SETTINGS }; }
   const savedTheme = read(THEME_KEY);
   const theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'system';
@@ -145,6 +150,7 @@ export function createInitialState() {
     activeId: null,
     running: false,
     progress: null,
+    folderExport: null, // { active: true, current, total } | null
 
     lab: { webnn: {}, bench: null },
   };

@@ -14,7 +14,7 @@ import { mountModelPicker } from './modelPicker.js';
 import { t } from '../i18n/index.js';
 import { DEFAULT_FILENAME_TEMPLATE, formatOutputFilename } from '../runtime/image-io.js';
 import {
-  canCopyImageToClipboard, findOutputSizingError, formatOutputSizingError,
+  canCopyImageToClipboard, canSaveToFolder, findOutputSizingError, formatOutputSizingError,
 } from '../actions.js';
 import {
   MAX_WEB_EDGE, RESIZE_ERROR_CODES, resolveOutputDimensions,
@@ -244,6 +244,20 @@ export function mountInspector({ host, store, actions }) {
     templateInput,
     templatePreview);
 
+  const conflictSeg = segmented({
+    label: t('inspector.fileConflicts'),
+    fill: true,
+    size: 'sm',
+    value: store.get().settings.fileConflictPolicy,
+    options: [
+      { value: 'rename', label: t('inspector.conflictRename') },
+      { value: 'overwrite', label: t('inspector.conflictOverwrite') },
+      { value: 'skip', label: t('inspector.conflictSkip') },
+    ],
+    onChange: v => set({ fileConflictPolicy: v }),
+  });
+  const conflictField = stackField(t('inspector.fileConflicts'), conflictSeg.el);
+
   // ── 3. Advanced (collapsed by default) ──────────────────────────────────
   const tileSelect = selectControl({
     label: t('inspector.tileSize'),
@@ -285,8 +299,9 @@ export function mountInspector({ host, store, actions }) {
     type: 'button', class: 'btn btn-cta', 'aria-describedby': 'cta-hint',
     onclick: () => {
       if (ctaMode === 'cancel') { actions.cancelRun(); return; }
+      if (cta.getAttribute('aria-disabled') === 'true') return;
       if (ctaMode === 'save') { actions.downloadItem(store.get().activeId); return; }
-      if (cta.getAttribute('aria-disabled') !== 'true') actions.startProcessing();
+      actions.startProcessing();
     },
   }, ctaLabel);
   const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
@@ -301,23 +316,30 @@ export function mountInspector({ host, store, actions }) {
     type: 'button', class: 'btn btn-secondary', hidden: true,
     onclick: () => actions.downloadItem(store.get().activeId),
   }, t('inspector.saveImage'));
+  const folderLabel = h('span', { class: 'truncate' }, t('inspector.saveToFolder'));
+  const folderBtn = h('button', {
+    type: 'button', class: 'btn btn-secondary btn-folder', hidden: true,
+    onclick: () => actions.saveToFolder(),
+  }, icon('folder', 15), folderLabel);
+  const zipLabel = h('span', { class: 'truncate' }, t('inspector.zipAll'));
   const zipBtn = h('button', {
-    type: 'button', class: 'btn btn-secondary', hidden: true,
+    type: 'button', class: 'btn btn-secondary btn-zip', hidden: true,
     onclick: () => actions.downloadZip(),
-  }, t('inspector.zipAll'));
+  }, zipLabel);
+  const batchExportRow = h('div', { class: 'cta-batch-row', hidden: true }, folderBtn, zipBtn);
   const reupscaleBtn = h('button', {
-    type: 'button', class: 'btn btn-secondary', hidden: true,
+    type: 'button', class: 'btn btn-secondary btn-reupscale', hidden: true,
     title: t('inspector.reUpscaleTitle'),
     onclick: () => actions.startProcessing(),
   }, t('inspector.reUpscale'));
-  const dock = h('div', { class: 'cta-dock' }, cta, copyBtn, saveBtn, zipBtn, reupscaleBtn, ctaHint);
+  const dock = h('div', { class: 'cta-dock' }, cta, copyBtn, saveBtn, batchExportRow, reupscaleBtn, ctaHint);
 
   // No section titles in the workbench inspector: the model trigger and the
   // labelled format control identify themselves. The model head keeps only the
   // download state; selecting an uninstalled model auto-downloads it.
   const modelSec = section(null, modelHeadEnd, modelTrigger, modelBar.el);
   // Keep lossless above quality so toggling it hides quality below without shifting the switch.
-  const outputSec = section(null, null, format.el, sizeField, lossless.el, quality.el, subsampling, pngLevel, templateField, skipUpscaled.el);
+  const outputSec = section(null, null, format.el, sizeField, lossless.el, quality.el, subsampling, pngLevel, templateField, conflictField, skipUpscaled.el);
   const scroll = h('div', { class: 'inspector-scroll' }, modelSec, outputSec, advSection.el);
   host.append(scroll, dock);
 
@@ -376,6 +398,13 @@ export function mountInspector({ host, store, actions }) {
     skipUpscaled.setText({ label: t('inspector.skipUpscaled'), hint: t('inspector.skipUpscaledHint') });
     text(templateLabelEl, t('inspector.filenameTemplate'));
     templateInput.setAttribute('aria-label', t('inspector.filenameTemplate'));
+    text(conflictField.querySelector('.field-label'), t('inspector.fileConflicts'));
+    conflictSeg.setLabel(t('inspector.fileConflicts'));
+    conflictSeg.setOptions([
+      { value: 'rename', label: t('inspector.conflictRename') },
+      { value: 'overwrite', label: t('inspector.conflictOverwrite') },
+      { value: 'skip', label: t('inspector.conflictSkip') },
+    ]);
     advSection.setTitle(t('inspector.secAdvanced'));
     text(saveBtn, t('inspector.saveImage'));
     text(copyLabel, t('inspector.copyImage'));
@@ -552,6 +581,7 @@ export function mountInspector({ host, store, actions }) {
     overlapSeg.set(String(s.tileOverlap));
     fp16.set(s.preferFp16);
     skipUpscaled.set(!s.force);
+    conflictSeg.set(s.fileConflictPolicy);
 
     const tmplVal = s.filenameTemplate ?? DEFAULT_FILENAME_TEMPLATE;
     if (document.activeElement !== templateInput && templateInput.value !== tmplVal) {
@@ -595,7 +625,7 @@ export function mountInspector({ host, store, actions }) {
   });
 
   let lastCtaDlKey = null;
-  store.subscribe(['queue', 'models', 'settings', 'caps', 'running', 'downloads', 'activeId', 'locale'], (s, prev) => {
+  store.subscribe(['queue', 'models', 'settings', 'caps', 'running', 'folderExport', 'downloads', 'activeId', 'locale'], (s, prev) => {
     const m = modelOf(s);
     const dl = m && s.downloads[m.name];
     const downloading = !!dl && !dl.error;
@@ -607,6 +637,7 @@ export function mountInspector({ host, store, actions }) {
       && s.settings === prev.settings
       && s.caps === prev.caps
       && s.running === prev.running
+      && s.folderExport === prev.folderExport
       && s.activeId === prev.activeId
       && s.locale === prev.locale;
     if (onlyDownloadsChanged && ctaDlKey === lastCtaDlKey) return;
@@ -615,6 +646,7 @@ export function mountInspector({ host, store, actions }) {
     const ready = s.queue.filter(i => i.status !== 'probing');
     const pending = ready.filter(i => i.status !== 'done');
     const allDone = s.queue.length > 0 && pending.length === 0;
+    const exportingFolder = Boolean(s.folderExport?.active);
     const nativeScale = m?.scale || 2;
     const blocked = s.caps
       ? (s.settings.backend === 'auto'
@@ -634,7 +666,9 @@ export function mountInspector({ host, store, actions }) {
       ctaHint.hidden = true;
       copyBtn.hidden = true;
       saveBtn.hidden = true;
+      folderBtn.hidden = true;
       zipBtn.hidden = true;
+      batchExportRow.hidden = true;
       reupscaleBtn.hidden = true;
       return;
     }
@@ -646,16 +680,34 @@ export function mountInspector({ host, store, actions }) {
     const syncCopyBtn = (visible) => {
       copyBtn.hidden = !visible;
       if (!visible) return;
-      copyBtn.disabled = !clipboardWritable;
+      copyBtn.disabled = !clipboardWritable || exportingFolder;
       copyBtn.title = clipboardWritable ? t('inspector.copyImageTitle') : t('inspector.copyImageUnsupported');
       text(copyLabel, t('inspector.copyImage'));
     };
 
-    // Partial or full batch ZIP export whenever idle, not downloading, and ≥2 done.
-    zipBtn.hidden = downloading || doneCount < 2;
-    if (!zipBtn.hidden) {
+    // Partial or full batch export whenever idle, not downloading, and ≥2 done.
+    const showBatchExport = (!downloading && doneCount >= 2) || exportingFolder;
+    const showFolderExport = showBatchExport && (canSaveToFolder() || exportingFolder);
+    batchExportRow.hidden = !showBatchExport;
+    folderBtn.hidden = !showFolderExport;
+    zipBtn.hidden = !showBatchExport;
+    if (showFolderExport) {
+      folderBtn.disabled = exportingFolder;
+      if (exportingFolder) {
+        const current = s.folderExport.current;
+        const total = s.folderExport.total;
+        const progressLabel = t('inspector.saveToFolderProgress', { current, total });
+        folderBtn.title = progressLabel;
+        text(folderLabel, progressLabel);
+      } else {
+        folderBtn.title = t('inspector.saveToFolderTitle', { count: doneCount });
+        text(folderLabel, t('inspector.saveToFolderCount', { count: doneCount }));
+      }
+    }
+    if (showBatchExport) {
+      zipBtn.disabled = exportingFolder;
       zipBtn.title = t('inspector.zipTitle', { count: doneCount });
-      text(zipBtn, t('inspector.zipAllCount', { count: doneCount }));
+      text(zipLabel, t('inspector.zipAllCount', { count: doneCount }));
     }
 
     // Batch complete: keep Save image primary and offer Copy image + Re-upscale as secondary.
@@ -665,8 +717,9 @@ export function mountInspector({ host, store, actions }) {
         ? t('inspector.hintInvalidOutputSize')
         : '';
       ctaMode = 'save';
-      cta.classList.remove('is-disabled');
-      cta.removeAttribute('aria-disabled');
+      cta.classList.toggle('is-disabled', exportingFolder);
+      if (exportingFolder) cta.setAttribute('aria-disabled', 'true');
+      else cta.removeAttribute('aria-disabled');
       cta.removeAttribute('aria-label');
       cta.title = t('inspector.saveTitle', { name: active?.name ?? '' });
       text(ctaLabel, t('inspector.saveImage'));
@@ -675,7 +728,7 @@ export function mountInspector({ host, store, actions }) {
       saveBtn.hidden = true;
       syncCopyBtn(hasActiveOutput);
       reupscaleBtn.hidden = false;
-      reupscaleBtn.disabled = !m || downloading || blocked || Boolean(sizingError);
+      reupscaleBtn.disabled = !m || downloading || blocked || exportingFolder || Boolean(sizingError);
       reupscaleBtn.title = t('inspector.reUpscaleTitle');
       text(reupscaleBtn, t('inspector.reUpscale'));
       return;
@@ -696,7 +749,7 @@ export function mountInspector({ host, store, actions }) {
         : sizingError ? t('inspector.hintInvalidOutputSize')
           : !m.installed ? t('inspector.hintDownloadModel') : '')
       : '';
-    const locked = downloading || !s.queue.length || !m || blocked || Boolean(sizingError);
+    const locked = downloading || !s.queue.length || !m || blocked || exportingFolder || Boolean(sizingError);
     cta.classList.toggle('is-disabled', locked);
     if (locked) cta.setAttribute('aria-disabled', 'true');
     else cta.removeAttribute('aria-disabled');
@@ -709,6 +762,7 @@ export function mountInspector({ host, store, actions }) {
     // Mid-batch export: a finished active image can be saved or copied at any time.
     const canExportActive = doneCount > 0 && hasActiveOutput && !downloading;
     saveBtn.hidden = !canExportActive;
+    saveBtn.disabled = exportingFolder;
     syncCopyBtn(canExportActive);
   });
 }

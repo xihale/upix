@@ -100,6 +100,20 @@
 }
 .cta-dock .btn-cta { flex: 1 1 100%; }
 .cta-dock .btn:not(.btn-cta) { flex: 1 1 auto; min-height: 38px; }
+.cta-batch-row {
+  flex: 1 1 100%;
+  display: flex;
+  align-items: stretch;
+  gap: var(--s2);
+}
+.cta-batch-row[hidden] { display: none; }
+.cta-batch-row .btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 10px;
+  font-size: var(--fs-sm);
+}
+.cta-dock .btn-reupscale { flex: 1 1 100%; }
 /* Blocker / download status line dropped under the CTA (see inspector.js). */
 .cta-hint {
   flex: 1 1 100%;
