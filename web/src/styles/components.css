@@ -472,7 +472,7 @@
 /* Empty state: calm architectural dropzone */
 .stage-empty { flex: 1; display: grid; place-items: center; padding: var(--s8); }
 .dropzone {
-  position: relative; width: min(100%, 440px); min-height: 268px;
+  position: relative; width: min(100%, 460px); min-height: 268px;
   display: grid; place-content: center; justify-items: center; gap: 14px;
   padding: var(--s10) var(--s8); text-align: center;
   border-radius: var(--r-md); border: 1px dashed var(--dz-border); background: var(--dz-bg);

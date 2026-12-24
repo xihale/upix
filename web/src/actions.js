@@ -5,6 +5,9 @@ import { downloadBlob, isAbort } from './ui/dom.js';
 import {
   benchRows, errorMessage, getBackends, hasAnyBackend, isImageFile, isModelFile, stripExt,
 } from './ui/format.js';
+import {
+  buildZipEntryName, dedupeArchivePath, isIgnoredMetadataFile, sanitizeRelativePath,
+} from './ui/folder-import.js';
 import { createSampleImage } from './sample.js';
 import {
   clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems, putWorkspaceItem,
@@ -92,6 +95,7 @@ export function createActions({ runtime, store, toast }) {
     return {
       id: item.id,
       name: item.name,
+      relativePath: item.relativePath || '',
       file: item.file,
       probe: item.probe ?? null,
       marker: item.marker ?? null,
@@ -119,6 +123,7 @@ export function createActions({ runtime, store, toast }) {
     if (!records.length) return;
     const items = records.map(rec => ({
       ...rec,
+      relativePath: sanitizeRelativePath(rec.relativePath || rec.file?.webkitRelativePath || ''),
       status: rec.status === 'processing' ? 'queued' : rec.status,
       url: URL.createObjectURL(rec.file),
       result: rec.result
@@ -247,19 +252,40 @@ export function createActions({ runtime, store, toast }) {
   }
 
   // ── queue ────────────────────────────────────────────────────────────────
-  async function addFiles(fileList) {
-    const files = [...fileList];
-    const images = files.filter(isImageFile);
-    const models = files.filter(f => !isImageFile(f) && isModelFile(f));
-    const ignored = files.length - images.length - models.length;
+  async function addFiles(fileList, { fromDirectory = false } = {}) {
+    const entries = [...(fileList ?? [])]
+      .filter(entry => entry && !entry.isDirectory)
+      .map(entry => {
+        if (entry.file) {
+          return {
+            file: entry.file,
+            relativePath: sanitizeRelativePath(entry.relativePath || entry.file.webkitRelativePath || ''),
+          };
+        }
+        return {
+          file: entry,
+          relativePath: sanitizeRelativePath(entry.webkitRelativePath || ''),
+        };
+      })
+      .filter(({ file }) => file && !file.isDirectory && !isIgnoredMetadataFile(file));
+
+    const images = entries.filter(({ file }) => isImageFile(file));
+    const models = entries.filter(({ file }) => !isImageFile(file) && isModelFile(file)).map(({ file }) => file);
+    const ignored = entries.length - images.length - models.length;
     if (ignored > 0) toast(t('actions.ignoredFiles', { count: ignored }), 'warn');
     if (models.length) await importModels(models);
-    if (!images.length) return;
+    if (!images.length) {
+      if (fromDirectory && !models.length && ignored === 0) {
+        toast(t('actions.emptyFolder'), 'info');
+      }
+      return;
+    }
 
-    const items = images.map(file => ({
+    const items = images.map(({ file, relativePath }) => ({
       id: nextId++,
       file,
       name: file.name,
+      relativePath,
       url: URL.createObjectURL(file),
       probe: null,
       marker: null,
@@ -667,9 +693,9 @@ export function createActions({ runtime, store, toast }) {
     if (!done.length) return;
     const used = new Set();
     const entries = done.map(item => {
-      let name = item.result.filename || `${stripExt(item.name)}-upix.png`;
-      for (let n = 2; used.has(name); n++) name = name.replace(/(\.[^.]+)?$/, `-${n}$1`);
-      used.add(name);
+      const leafName = item.result.filename || `${stripExt(item.name)}-upix.png`;
+      const baseName = buildZipEntryName(item.relativePath, leafName);
+      const name = dedupeArchivePath(baseName, used, '-');
       return { name, bytes: item.result.blob };
     });
     try {

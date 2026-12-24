@@ -105,10 +105,11 @@ export default {
     imported: '本地导入',
   },
   stage: {
-    dropTitle: '拖放或粘贴图像',
+    dropTitle: '拖放图像或文件夹',
     chooseImages: '选择图像',
+    selectFolder: '选择文件夹',
     sample: '示例图',
-    formatsHint: 'PNG · JPEG · WebP · AVIF',
+    formatsHint: 'PNG · JPEG · WebP · AVIF · 打包 ZIP 时保留子目录',
     imgBeforeAlt: '原图',
     imgAfterAlt: '超分结果',
     curtainLabel: '前后对比位置',
@@ -156,6 +157,7 @@ export default {
   queue: {
     label: '批量队列',
     addImages: '添加图像',
+    addFolder: '添加文件夹',
     navHintTitle: '上一张 / 下一张 ([ / ])',
     clear: '清空',
     confirmClear: '确认清空',
@@ -314,6 +316,7 @@ export default {
   actions: {
     initFailed: '初始化失败：{error}',
     ignoredFiles: '已忽略 {count} 个不支持文件',
+    emptyFolder: '文件夹中未找到支持的图像',
     noModelSelected: '未选择模型',
     batchDone: '完成 {count} 张',
     batchSkipped: '跳过 {count} 张',
