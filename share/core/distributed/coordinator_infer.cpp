@@ -355,7 +355,7 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
              detail::format_seconds(inf_s), detail::format_seconds(enc_s), out_w, out_h,
              output_format, detail::format_bytes(encoded->size()));
 
-    return *encoded;
+    return std::move(*encoded);
 }
 
 } // namespace upix
