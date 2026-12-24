@@ -3,6 +3,8 @@ package io.upix.ui.screens
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
@@ -414,7 +416,16 @@ private fun SettingsListBody(
         val versionName by produceState<String?>(initialValue = null, context) {
             value = withContext(Dispatchers.IO) {
                 runCatching {
-                    context.packageManager.getPackageInfo(context.packageName, 0).versionName
+                    val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        context.packageManager.getPackageInfo(
+                            context.packageName,
+                            PackageManager.PackageInfoFlags.of(0)
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        context.packageManager.getPackageInfo(context.packageName, 0)
+                    }
+                    packageInfo.versionName
                 }.getOrNull()
             }
         }
