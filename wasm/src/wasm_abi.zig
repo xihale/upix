@@ -495,6 +495,25 @@ pub export fn upix_webp_attach_xmp(
     return setResultBytesOwned(out);
 }
 
+pub export fn upix_encode_webp_lossless(
+    px_ptr: ?[*]const u8,
+    px_len: usize,
+    w: u32,
+    h: u32,
+    c: u32,
+    xmp_ptr: ?[*]const u8,
+    xmp_len: usize,
+) i32 {
+    const px = sliceFromRaw(px_ptr, px_len);
+    const xmp = strFromRaw(xmp_ptr, xmp_len) catch {
+        return setError("invalid UTF-8 XMP in upix_encode_webp_lossless");
+    };
+    const out = codec.encodeWebpLossless(allocator, px, w, h, c, xmp) catch |err| {
+        return setErrorFmt("WebP lossless encode error: {s}", .{@errorName(err)});
+    };
+    return setResultBytesOwned(out);
+}
+
 test "alloc, catalog, sha256, error ABI smoke" {
     const p = upix_alloc(256) orelse return error.OutOfMemory;
     p[0] = 42;

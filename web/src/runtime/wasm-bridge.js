@@ -601,6 +601,27 @@ export class UpixWasmBridge {
     }
   }
 
+  encodeWebpLossless(pixelsU8, width, height, channels, xmp = '') {
+    const px = this.allocBytes(pixelsU8);
+    const x = this.allocString(xmp);
+    try {
+      const rc = this.exports.upix_encode_webp_lossless(
+        px.ptr,
+        px.len,
+        width,
+        height,
+        channels,
+        x.ptr,
+        x.len,
+      );
+      if (rc !== 0) throw new Error(this.readLastError());
+      return this.readResultBytesView();
+    } finally {
+      this.free(px.ptr, px.len);
+      this.free(x.ptr, x.len);
+    }
+  }
+
   webpAttachXmp(webpBytes, xmp) {
     if (!xmp) return webpBytes instanceof Uint8Array ? webpBytes : new Uint8Array(webpBytes);
     const w = this.allocBytes(webpBytes);

@@ -337,7 +337,10 @@ void drawEngineSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const E
 struct EncodingSection {
     SectionSlots sec;
     ControlRowSlots fmt;
+    ControlRowSlots webp_lossless;
     ControlRowSlots quality;
+    ControlRowSlots png_level;
+    ControlRowSlots webp_method;
     ControlRowSlots chroma;
     ControlRowSlots speed;
     ControlRowSlots rec;
@@ -353,10 +356,15 @@ EncodingSection buildEncodingSection(upix::ui::flex::Container& page, const UiVi
     out.sec = addSection(page, sansMed, tr(Key::SettingsSecEncoding));
     ImFont* subFont = subFontFor(ui, sansMed);
 
-    const bool isLosslessOnly = (snap.format == "png" || snap.format == "tiff" ||
-                                 snap.format == "tif" || snap.format == "bmp");
-    const bool showChroma = (snap.format == "jpg" || snap.format == "avif");
-    const bool showSpeed = (snap.format == "avif");
+    const bool isPng = (snap.format == "png");
+    const bool isJpeg = (snap.format == "jpg" || snap.format == "jpeg");
+    const bool isWebp = (snap.format == "webp");
+    const bool isAvif = (snap.format == "avif");
+    const bool isLosslessOnly = (isPng || snap.format == "tiff" ||
+                                 snap.format == "tif" || snap.format == "bmp" ||
+                                 (isWebp && snap.webp_lossless));
+    const bool showChroma = (isJpeg || isAvif);
+    const bool showSpeed = isAvif;
     const float ctrlW = dp(kCtrlW);
     const float selectH = dp(kSelectH);
     const float segH = dp(ctl::geom::SEG_H_COMPACT);
@@ -365,8 +373,14 @@ EncodingSection buildEncodingSection(upix::ui::flex::Container& page, const UiVi
 
     out.fmt = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsDefaultFmt), nullptr,
                             flex::Fixed(ctrlW), flex::Fixed(selectH));
+    out.webp_lossless = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsWebpLossless),
+                                      nullptr, flex::Fixed(toggleW), flex::Fixed(toggleH), isWebp);
     out.quality = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsDefaultQuality),
                                 nullptr, flex::Fixed(ctrlW), flex::Fixed(selectH), true, !isLosslessOnly);
+    out.png_level = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsPngCompression),
+                                  nullptr, flex::Fixed(ctrlW), flex::Fixed(selectH), isPng);
+    out.webp_method = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsWebpEffort),
+                                    nullptr, flex::Fixed(ctrlW), flex::Fixed(selectH), isWebp);
     out.chroma = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsChroma), nullptr,
                                flex::Fixed(ctrlW), flex::Fixed(segH), showChroma);
     out.speed = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsEncodeSpeed), nullptr,
@@ -407,6 +421,16 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
         app.setFormat(kFmtVals[fmtIdx]);
     }
 
+    if (fx.isVisible(s.webp_lossless.row)) {
+        drawRowHover(dl, fx, s.webp_lossless.row, "row-webp-lossless", sc);
+        drawTitleSub(dl, sansMed, subFont, fx, s.webp_lossless.text, tr(Key::SettingsWebpLossless), nullptr);
+        bool lossless = snap.webp_lossless;
+        if (ctl::toggleSwitch(dl, ImGui::GetID("sw-webp-lossless"), fx.p0(s.webp_lossless.control), lossless)) {
+            app.setWebpLossless(lossless);
+        }
+        keepNavFocusInView(fx.rect(s.webp_lossless.control), sc);
+    }
+
     if (fx.isVisible(s.quality.row)) {
         drawRowHover(dl, fx, s.quality.row, "row-quality", sc, s.quality.enabled);
         drawTitleSub(dl, sansMed, subFont, fx, s.quality.text, tr(Key::SettingsDefaultQuality),
@@ -429,16 +453,59 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
         keepNavFocusInView(cr, sc);
     }
 
+    if (fx.isVisible(s.png_level.row)) {
+        const char* kPngLabels[11] = {
+            tr(Key::CommonAuto), "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+        };
+        static constexpr int kPngVals[11] = {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        drawRowHover(dl, fx, s.png_level.row, "row-png-level", sc);
+        drawTitleSub(dl, sansMed, subFont, fx, s.png_level.text, tr(Key::SettingsPngCompression), nullptr);
+        int pngIdx = findOptionIndex(kPngVals, snap.png_level, 0);
+        if (ctl::selectField(dl, ImGui::GetID("sel-png-level"), fx.p0(s.png_level.control),
+                             fx.size(s.png_level.control), kPngLabels, 11, pngIdx, ctlFont, true)) {
+            app.setPngLevel(kPngVals[pngIdx]);
+        }
+    }
+
+    if (fx.isVisible(s.webp_method.row)) {
+        const char* kEffortLabels[4] = {
+            tr(Key::CommonAuto),
+            tr(Key::SettingsSpeedFast),
+            tr(Key::SettingsSpeedBalanced),
+            tr(Key::SettingsSpeedFine),
+        };
+        static constexpr int kEffortVals[4] = {-1, 0, 4, 6};
+        drawRowHover(dl, fx, s.webp_method.row, "row-webp-method", sc);
+        drawTitleSub(dl, sansMed, subFont, fx, s.webp_method.text, tr(Key::SettingsWebpEffort), nullptr);
+        int effortIdx = (snap.webp_method < 0) ? 0
+                      : (snap.webp_method <= 2 ? 1 : (snap.webp_method <= 4 ? 2 : 3));
+        if (ctl::selectField(dl, ImGui::GetID("sel-webp-method"), fx.p0(s.webp_method.control),
+                             fx.size(s.webp_method.control), kEffortLabels, 4, effortIdx, ctlFont, true)) {
+            app.setWebpMethod(kEffortVals[effortIdx]);
+        }
+    }
+
     if (fx.isVisible(s.chroma.row)) {
-        static constexpr const char* kChromaLabels[2] = {"4:4:4", "4:2:0"};
-        static constexpr int kChromaVals[2] = {444, 420};
         drawRowHover(dl, fx, s.chroma.row, "row-chroma", sc);
         drawTitleSub(dl, sansMed, subFont, fx, s.chroma.text, tr(Key::SettingsChroma), nullptr);
-        int cIdx = (snap.chroma == 444) ? 0 : 1;
-        if (ctl::segmented(dl, ImGui::GetID("seg-chroma"), fx.p0(s.chroma.control),
-                           fx.size(s.chroma.control), kChromaLabels, 2, cIdx, ctlFont,
-                           labelFs, false, true)) {
-            app.setChroma(kChromaVals[cIdx]);
+        if (snap.format == "jpg" || snap.format == "jpeg") {
+            static constexpr const char* kJpegChromaLabels[3] = {"4:2:0", "4:2:2", "4:4:4"};
+            static constexpr int kJpegChromaVals[3] = {420, 422, 444};
+            int cIdx = (snap.jpeg_subsampling == 444) ? 2 : (snap.jpeg_subsampling == 422 ? 1 : 0);
+            if (ctl::segmented(dl, ImGui::GetID("seg-jpeg-chroma"), fx.p0(s.chroma.control),
+                               fx.size(s.chroma.control), kJpegChromaLabels, 3, cIdx, monoFont,
+                               labelFs, false, true)) {
+                app.setJpegSubsampling(kJpegChromaVals[cIdx]);
+            }
+        } else {
+            static constexpr const char* kAvifChromaLabels[2] = {"4:2:0", "4:4:4"};
+            static constexpr int kAvifChromaVals[2] = {420, 444};
+            int cIdx = (snap.avif_subsampling == 444) ? 1 : 0;
+            if (ctl::segmented(dl, ImGui::GetID("seg-avif-chroma"), fx.p0(s.chroma.control),
+                               fx.size(s.chroma.control), kAvifChromaLabels, 2, cIdx, monoFont,
+                               labelFs, false, true)) {
+                app.setAvifSubsampling(kAvifChromaVals[cIdx]);
+            }
         }
     }
 

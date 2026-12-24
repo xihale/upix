@@ -69,6 +69,30 @@ self.onmessage = async (event) => {
         },
         [outBytes.buffer],
       );
+      return;
+    }
+
+    if (msg.type === 'encode_webp_lossless') {
+      if (!bridge) {
+        bridge = await UpixWasmBridge.create();
+      }
+      const pixelsU8 = new Uint8Array(msg.pixelsBuffer);
+      bridge.encodeWebpLossless(
+        pixelsU8,
+        msg.width,
+        msg.height,
+        msg.channels,
+        msg.xmp,
+      );
+      const outBytes = bridge.readResultBytesCopy();
+      self.postMessage(
+        {
+          type: 'encoded',
+          reqId: msg.reqId,
+          outBuffer: outBytes.buffer,
+        },
+        [outBytes.buffer],
+      );
     }
   } catch (err) {
     self.postMessage({
