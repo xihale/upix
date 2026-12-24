@@ -30,6 +30,7 @@ Before committing or opening a pull request, run the checks corresponding to eve
 | Native C++ (Core / CLI / Desktop) | `share/`, `cli/`, `desktop/`, `xmake.lua` | `xmake tests` (or `xmake tests -m debug`) |
 | Desktop UI Contracts | `desktop/` | `bash desktop/tests/lint_ui.sh` |
 | Android JVM Unit Tests | `apps/` | `cd apps && ./gradlew testDebugUnitTest -x xmakeNative --no-daemon` |
+| Android APK Build | `apps/`, `tools/dump_spirv.cpp`, `tools/xmake.lua` | `xmake spirv --force`<br>`cd apps && ./gradlew assembleDebug --no-daemon` |
 | Web (ESLint, Unit Tests, WASM + Vite Build, Bundle Budget) | `web/` | `npm --prefix web run lint`<br>`npm --prefix web test`<br>`npm --prefix web run build:wasm && npm --prefix web run build && npm --prefix web run check:bundle` |
 | Zig WASM | `wasm/` | `cd wasm && zig fmt --check .`<br>`cd wasm && zig build test` |
 
@@ -60,3 +61,4 @@ python3 tests/model_oracle/run.py
   - `desktop/tests/lint_ui.sh`
 - Do **not** silence or ignore non-zero exit codes from test or lint commands.
 - Keep cross-platform capability differences in mind (see `CODEMAP.md` section 3) and avoid assuming identical UI exposure across CLI, Desktop, Android, and Web.
+- Pin every external `uses:` reference in `.github/workflows/*.yml` and `.github/actions/*/action.yml` to a full 40-character commit SHA with an inline version comment (e.g., `actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)`), especially for workflows targeting self-hosted runners.

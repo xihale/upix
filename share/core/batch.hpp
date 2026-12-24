@@ -100,8 +100,8 @@ struct BatchCallbacks {
     std::function<void(const std::string& file)> on_current;
     // An output was written ("t":"saved").
     std::function<void(const std::string& path)> on_saved;
-    // Tile progress for the current image. `eta_sec` is the batch-level ETA
-    // (finished images / total images), the number the CLI's stderr line shows.
+    // Tile progress for the current image. `eta_sec` is the per-image ETA
+    // estimated from the current image's start timestamp and tile throughput.
     std::function<void(const ProcessingProgress& prog, int eta_sec)> on_progress;
     // A file was skipped (existing output under OverwritePolicy::Skip, or
     // already super-resolved with the same model).

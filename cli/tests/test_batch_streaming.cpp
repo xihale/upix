@@ -324,7 +324,6 @@ struct RunnerHarness {
             .force = true,
             .overwrite_original = false,
             .backup_original = false,
-            .batch_start_time = std::chrono::steady_clock::now(),
         };
     }
 

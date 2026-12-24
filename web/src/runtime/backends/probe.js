@@ -163,16 +163,34 @@ export async function probeWebNnDevice(deviceType = 'gpu', powerPreference = 'de
   }
 }
 
-export async function probeWebNn() {
+export async function probeWebNn({ eager = true } = {}) {
   if (typeof navigator === 'undefined' || !navigator.ml || typeof MLGraphBuilder === 'undefined') {
     return {
       id: 'webnn',
       available: false,
+      probed: true,
       experimental: true,
       label: 'WebNN',
       deviceName: t('common.disabled'),
       reason: t('runtime.webnnNotEnabled'),
       features: { webnnDevices: { gpu: false, npu: false, cpu: false } },
+    };
+  }
+  if (!eager) {
+    return {
+      id: 'webnn',
+      available: true,
+      probed: false,
+      experimental: true,
+      label: 'WebNN',
+      deviceName: 'WebNN',
+      features: {
+        webnnDevices: {
+          gpu: null,
+          npu: null,
+          cpu: null,
+        },
+      },
     };
   }
 
@@ -191,6 +209,7 @@ export async function probeWebNn() {
   return {
     id: 'webnn',
     available: anyAvailable,
+    probed: true,
     experimental: true,
     label: 'WebNN',
     deviceName: anyAvailable ? `WebNN (${supportedList.join(' / ')})` : t('runtime.webnnNoDevices'),

@@ -364,6 +364,227 @@ void test_bounded_probe_1000_files(const fs::path& tmp) {
     CHECK(res.fit >= 1 && res.fit <= 4);
 }
 
+void test_gpu_auto_workers_and_multi_worker_tile_size() {
+    // 1. 8 GB discrete GPU (8192 MB) + compact model (< 64 KiB .param) + 720p+ tasks:
+    //    probe_gpu_vram_admission reports fit >= 2 and largest_task_mb >= 200 at scale=4.
+    //    Auto-worker selection must choose 2 workers (no longer blocked by the old
+    //    est_tile_size >= 256 && largest_task_mb >= 200 override) and multi-worker
+    //    tile sizing must keep >= 256 (both 256 and 384).
+    std::vector<std::pair<std::string, std::string>> hd_tasks;
+    for (int i = 0; i < 4; ++i) {
+        hd_tasks.emplace_back(std::format("hd_{:02d}.png", i),
+                              std::format("hd_out_{:02d}.png", i));
+    }
+    const detail::GpuVramProbeConfig discrete_8gb_cfg{
+        .budget_mb = 8192,
+        .worker_overhead_mb = 350,
+        .scale = 4,
+        .est_tile_size = 256,
+        .est_overlap = 16,
+        .banded_queue = true,
+    };
+    const auto discrete_8gb_probe = detail::probe_gpu_vram_admission(
+        hd_tasks, discrete_8gb_cfg, [](const fs::path&) -> std::pair<uint32_t, uint32_t> {
+            return {1920u, 1080u};
+        });
+    CHECK(discrete_8gb_probe.ceiling_mb == 5734);
+    CHECK(discrete_8gb_probe.largest_task_mb >= 200);
+    CHECK(discrete_8gb_probe.fit >= 2);
+    CHECK(discrete_8gb_probe.peak_by_workers[1] > 0);
+    CHECK(discrete_8gb_probe.peak_by_workers[1] <= discrete_8gb_probe.ceiling_mb);
+
+    const size_t auto_fit_8gb = detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+        .fit = discrete_8gb_probe.fit,
+        .budget_mb = discrete_8gb_cfg.budget_mb,
+        .worker_overhead_mb = discrete_8gb_cfg.worker_overhead_mb,
+        .param_bytes = 16u * 1024u,  // compact model (< 64 KiB)
+        .banded_queue = true,
+    });
+    CHECK(auto_fit_8gb == 2);
+
+    const int tile_256_8gb = detail::select_gpu_multi_worker_tile_size(
+        detail::GpuMultiWorkerTileConfig{
+            .recommended_tile_size = 256,
+            .min_tile_size = kDefaultMinTileSize,
+            .max_tile_size = kDefaultMaxTileSize,
+            .worker_count = auto_fit_8gb,
+            .banded_queue = true,
+            .budget_mb = discrete_8gb_cfg.budget_mb,
+            .ceiling_mb = discrete_8gb_probe.ceiling_mb,
+            .projected_peak_mb = discrete_8gb_probe.peak_by_workers[auto_fit_8gb - 1],
+        });
+    CHECK(tile_256_8gb == 256);
+
+    const int tile_384_8gb = detail::select_gpu_multi_worker_tile_size(
+        detail::GpuMultiWorkerTileConfig{
+            .recommended_tile_size = 384,
+            .min_tile_size = kDefaultMinTileSize,
+            .max_tile_size = kDefaultMaxTileSize,
+            .worker_count = auto_fit_8gb,
+            .banded_queue = true,
+            .budget_mb = discrete_8gb_cfg.budget_mb,
+            .ceiling_mb = discrete_8gb_probe.ceiling_mb,
+            .projected_peak_mb = discrete_8gb_probe.peak_by_workers[auto_fit_8gb - 1],
+        });
+    CHECK(tile_384_8gb == 384);
+
+    // 2. Heavy RRDB model (param_bytes >= 64 KiB) keeps auto_fit = 1 on 8 GB GPU.
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 4,
+              .budget_mb = 8192,
+              .worker_overhead_mb = 512,
+              .param_bytes = detail::kHeavyModelParamBytes,
+              .banded_queue = true,
+          }) == 1);
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 4,
+              .budget_mb = 8192,
+              .worker_overhead_mb = 512,
+              .param_bytes = detail::kHeavyModelParamBytes + 4096u,
+              .banded_queue = true,
+          }) == 1);
+    // Just below 64 KiB still allows 2 workers.
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 4,
+              .budget_mb = 8192,
+              .worker_overhead_mb = 512,
+              .param_bytes = detail::kHeavyModelParamBytes - 1u,
+              .banded_queue = true,
+          }) == 2);
+
+    // 3. High per-worker overhead (>= budget_mb / 4) keeps auto_fit = 1.
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 2,
+              .budget_mb = 4096,
+              .worker_overhead_mb = 1024,  // == 4096 / 4
+              .param_bytes = 8u * 1024u,
+              .banded_queue = true,
+          }) == 1);
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 2,
+              .budget_mb = 4096,
+              .worker_overhead_mb = 1023,  // < 4096 / 4
+              .param_bytes = 8u * 1024u,
+              .banded_queue = true,
+          }) == 2);
+
+    // Non-banded queue preserves probe fit; fit=1 always stays 1.
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 3,
+              .budget_mb = 8192,
+              .worker_overhead_mb = 4096,
+              .param_bytes = 128u * 1024u,
+              .banded_queue = false,
+          }) == 3);
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 1,
+              .budget_mb = 8192,
+              .worker_overhead_mb = 128,
+              .param_bytes = 8u * 1024u,
+              .banded_queue = true,
+          }) == 1);
+
+    // 4. Tight 4 GB budget under explicit -j 2: projected 2-worker peak exceeds
+    //    ceiling_mb (2867 MB), so tile size steps down to 128.
+    const detail::GpuVramProbeConfig tight_4gb_cfg{
+        .budget_mb = 4096,
+        .worker_overhead_mb = 1050,
+        .scale = 4,
+        .est_tile_size = 256,
+        .est_overlap = 16,
+        .banded_queue = true,
+    };
+    const auto tight_4gb_probe = detail::probe_gpu_vram_admission(
+        hd_tasks, tight_4gb_cfg, [](const fs::path&) -> std::pair<uint32_t, uint32_t> {
+            return {1920u, 1080u};
+        });
+    CHECK(tight_4gb_probe.ceiling_mb == 2867);
+    CHECK(tight_4gb_probe.peak_by_workers[1] > tight_4gb_probe.ceiling_mb);
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 256,
+              .min_tile_size = kDefaultMinTileSize,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 2,
+              .banded_queue = true,
+              .budget_mb = tight_4gb_cfg.budget_mb,
+              .ceiling_mb = tight_4gb_probe.ceiling_mb,
+              .projected_peak_mb = tight_4gb_probe.peak_by_workers[1],
+          }) == 128);
+    // Respects [min_tile_size, max_tile_size] when stepping down.
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 384,
+              .min_tile_size = 160,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 2,
+              .banded_queue = true,
+              .budget_mb = tight_4gb_cfg.budget_mb,
+              .ceiling_mb = tight_4gb_probe.ceiling_mb,
+              .projected_peak_mb = tight_4gb_probe.peak_by_workers[1],
+          }) == 160);
+
+    // 5. Unknown budget (budget_mb == 0) or missing probe projection (projected_peak_mb == 0)
+    //    under worker_count >= 2 steps tile size down to 128.
+    CHECK(detail::select_gpu_auto_workers(detail::GpuAutoWorkerConfig{
+              .fit = 2,
+              .budget_mb = 0,
+              .worker_overhead_mb = 0,
+              .param_bytes = 8u * 1024u,
+              .banded_queue = true,
+          }) == 1);
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 256,
+              .min_tile_size = kDefaultMinTileSize,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 2,
+              .banded_queue = true,
+              .budget_mb = 0,
+              .ceiling_mb = 0,
+              .projected_peak_mb = 0,
+          }) == 128);
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 384,
+              .min_tile_size = kDefaultMinTileSize,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 2,
+              .banded_queue = true,
+              .budget_mb = 8192,
+              .ceiling_mb = 5734,
+              .projected_peak_mb = 0,
+          }) == 128);
+
+    // 6. Single worker, non-banded queue, or already-small tile (<= 128) keeps recommended tile.
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 384,
+              .min_tile_size = kDefaultMinTileSize,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 1,
+              .banded_queue = true,
+              .budget_mb = 0,
+              .ceiling_mb = 0,
+              .projected_peak_mb = 0,
+          }) == 384);
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 256,
+              .min_tile_size = kDefaultMinTileSize,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 2,
+              .banded_queue = false,
+              .budget_mb = 0,
+              .ceiling_mb = 0,
+              .projected_peak_mb = 0,
+          }) == 256);
+    CHECK(detail::select_gpu_multi_worker_tile_size(detail::GpuMultiWorkerTileConfig{
+              .recommended_tile_size = 96,
+              .min_tile_size = kDefaultMinTileSize,
+              .max_tile_size = kDefaultMaxTileSize,
+              .worker_count = 2,
+              .banded_queue = true,
+              .budget_mb = 0,
+              .ceiling_mb = 0,
+              .projected_peak_mb = 0,
+          }) == 96);
+}
+
 void test_gather_and_paths(const fs::path& tmp) {
     const fs::path empty_in = tmp / "empty_in";
     const fs::path empty_out = tmp / "empty_out_should_not_exist";
@@ -777,6 +998,7 @@ int main() {
     test_sort_tasks_largest_first(tmp);
     test_bounded_gpu_vram_probing();
     test_bounded_probe_1000_files(tmp);
+    test_gpu_auto_workers_and_multi_worker_tile_size();
     test_gather_and_paths(tmp);
     test_filename_templates_and_overwrite_policy(tmp);
     test_backup_original_once(tmp);
