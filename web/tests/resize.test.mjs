@@ -127,3 +127,229 @@ test('resizeImageU8 identity copy and error validation', () => {
   assert.throws(() => resizeImageU8(src, 8, 6, 0, 6, 3));
   assert.throws(() => resizeImageU8(src, 8, 6, 8, 6, 5));
 });
+
+function refSinc(x) {
+  if (Math.abs(x) < 1e-8) return 1;
+  const pix = Math.PI * x;
+  return Math.sin(pix) / pix;
+}
+
+function refLanczos3(x) {
+  const ax = Math.abs(x);
+  if (ax >= 3) return 0;
+  return refSinc(ax) * refSinc(ax / 3);
+}
+
+function refBicubic(x) {
+  const ax = Math.abs(x);
+  if (ax < 1) return (1.5 * ax - 2.5) * ax * ax + 1;
+  if (ax < 2) return ((-0.5 * ax + 2.5) * ax - 4) * ax + 2;
+  return 0;
+}
+
+function refBuildTapPlan(srcDim, dstDim, filter) {
+  const isBicubic = filter === 'bicubic';
+  const radius = isBicubic ? 2 : 3;
+  const scale = srcDim / dstDim;
+  const filterScale = Math.max(1, scale);
+  const support = radius * filterScale;
+  const starts = new Int32Array(dstDim);
+  const counts = new Int32Array(dstDim);
+  const offsets = new Int32Array(dstDim);
+  const chunks = [];
+  let total = 0;
+  for (let dst = 0; dst < dstDim; dst += 1) {
+    const center = (dst + 0.5) * scale - 0.5;
+    let first = Math.floor(center - support);
+    let last = Math.ceil(center + support);
+    if (first < 0) first = 0;
+    if (last >= srcDim) last = srcDim - 1;
+    const count = last - first + 1;
+    const w = new Float32Array(count);
+    let sum = 0;
+    for (let k = 0; k < count; k += 1) {
+      const dist = (first + k - center) / filterScale;
+      const val = isBicubic ? refBicubic(dist) : refLanczos3(dist);
+      w[k] = val;
+      sum += val;
+    }
+    offsets[dst] = total;
+    if (Math.abs(sum) > 1e-12) {
+      const invSum = 1 / sum;
+      for (let k = 0; k < count; k += 1) w[k] *= invSum;
+      starts[dst] = first;
+      counts[dst] = count;
+      chunks.push(w);
+      total += count;
+    } else {
+      starts[dst] = Math.max(0, Math.min(srcDim - 1, Math.round(center)));
+      counts[dst] = 1;
+      chunks.push(new Float32Array([1]));
+      total += 1;
+    }
+  }
+  const weights = new Float32Array(total);
+  let pos = 0;
+  for (const chunk of chunks) {
+    weights.set(chunk, pos);
+    pos += chunk.length;
+  }
+  return { starts, counts, offsets, weights };
+}
+
+function refClampU8(v) {
+  if (v <= 0) return 0;
+  if (v >= 255) return 255;
+  return Math.floor(v + 0.5);
+}
+
+function referenceTwoPassResize(srcU8, srcW, srcH, dstW, dstH, channels, filter) {
+  const hasAlpha = channels === 2 || channels === 4;
+  const alphaCh = channels - 1;
+  const planX = refBuildTapPlan(srcW, dstW, filter);
+  const planY = refBuildTapPlan(srcH, dstH, filter);
+
+  const tmp = new Float32Array(dstW * srcH * channels);
+  const srcRowStride = srcW * channels;
+  const tmpRowStride = dstW * channels;
+
+  for (let y = 0; y < srcH; y += 1) {
+    const srcRowOff = y * srcRowStride;
+    const tmpRowOff = y * tmpRowStride;
+    for (let x = 0; x < dstW; x += 1) {
+      const start = planX.starts[x];
+      const count = planX.counts[x];
+      const wOff = planX.offsets[x];
+      let a0 = 0;
+      let a1 = 0;
+      let a2 = 0;
+      let a3 = 0;
+      if (hasAlpha) {
+        for (let k = 0; k < count; k += 1) {
+          const w = planX.weights[wOff + k];
+          const pxOff = srcRowOff + (start + k) * channels;
+          const alpha = srcU8[pxOff + alphaCh];
+          const wa = w * (alpha / 255);
+          if (channels === 4) {
+            a0 += srcU8[pxOff] * wa;
+            a1 += srcU8[pxOff + 1] * wa;
+            a2 += srcU8[pxOff + 2] * wa;
+            a3 += alpha * w;
+          } else {
+            a0 += srcU8[pxOff] * wa;
+            a1 += alpha * w;
+          }
+        }
+      } else {
+        for (let k = 0; k < count; k += 1) {
+          const w = planX.weights[wOff + k];
+          const pxOff = srcRowOff + (start + k) * channels;
+          a0 += srcU8[pxOff] * w;
+          if (channels === 3) {
+            a1 += srcU8[pxOff + 1] * w;
+            a2 += srcU8[pxOff + 2] * w;
+          }
+        }
+      }
+      const dstOff = tmpRowOff + x * channels;
+      tmp[dstOff] = a0;
+      if (channels >= 2) tmp[dstOff + 1] = a1;
+      if (channels >= 3) tmp[dstOff + 2] = a2;
+      if (channels === 4) tmp[dstOff + 3] = a3;
+    }
+  }
+
+  const out = new Uint8Array(dstW * dstH * channels);
+  for (let y = 0; y < dstH; y += 1) {
+    const start = planY.starts[y];
+    const count = planY.counts[y];
+    const wOff = planY.offsets[y];
+    const outRowOff = y * tmpRowStride;
+    for (let x = 0; x < dstW; x += 1) {
+      const xOff = x * channels;
+      let a0 = 0;
+      let a1 = 0;
+      let a2 = 0;
+      let a3 = 0;
+      for (let k = 0; k < count; k += 1) {
+        const w = planY.weights[wOff + k];
+        const pxOff = (start + k) * tmpRowStride + xOff;
+        a0 += tmp[pxOff] * w;
+        if (channels >= 2) a1 += tmp[pxOff + 1] * w;
+        if (channels >= 3) a2 += tmp[pxOff + 2] * w;
+        if (channels === 4) a3 += tmp[pxOff + 3] * w;
+      }
+      const dstOff = outRowOff + xOff;
+      if (hasAlpha) {
+        const rawAlpha = channels === 4 ? a3 : a1;
+        const alphaClamped = Math.max(0, Math.min(255, rawAlpha));
+        const alphaU8 = refClampU8(alphaClamped);
+        if (alphaClamped > 1e-3) {
+          const invA = 255 / alphaClamped;
+          out[dstOff] = refClampU8(a0 * invA);
+          if (channels === 4) {
+            out[dstOff + 1] = refClampU8(a1 * invA);
+            out[dstOff + 2] = refClampU8(a2 * invA);
+          }
+        } else {
+          out[dstOff] = 0;
+          if (channels === 4) {
+            out[dstOff + 1] = 0;
+            out[dstOff + 2] = 0;
+          }
+        }
+        out[dstOff + alphaCh] = alphaU8;
+      } else {
+        out[dstOff] = refClampU8(a0);
+        if (channels === 3) {
+          out[dstOff + 1] = refClampU8(a1);
+          out[dstOff + 2] = refClampU8(a2);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function makePatternImage(w, h, channels) {
+  const buf = new Uint8Array(w * h * channels);
+  const hasAlpha = channels === 2 || channels === 4;
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const off = (y * w + x) * channels;
+      for (let c = 0; c < channels; c += 1) {
+        buf[off + c] = (x * 17 + y * 31 + c * 73 + ((x * y) & 0x3f)) & 0xff;
+      }
+      if (hasAlpha) {
+        // Include fully transparent, semi-transparent, and opaque regions.
+        const region = (x + y * 3) % 7;
+        buf[off + channels - 1] = region === 0 ? 0 : region === 1 ? 1 : region === 2 ? 128 : 255;
+      }
+    }
+  }
+  return buf;
+}
+
+test('streaming resizeImageU8 matches reference two-pass math across 1, 2, 3, and 4 channels', () => {
+  const shapes = [
+    [37, 29, 17, 13], // downscale
+    [13, 11, 29, 23], // upscale
+    [64, 64, 5, 5],   // high downscale ratio (large planY.counts)
+    [31, 19, 11, 27], // mixed aspect ratio (downscale X, upscale Y)
+  ];
+
+  for (const filter of ['lanczos3', 'bicubic']) {
+    for (const channels of [1, 2, 3, 4]) {
+      for (const [srcW, srcH, dstW, dstH] of shapes) {
+        const src = makePatternImage(srcW, srcH, channels);
+        const actual = resizeImageU8(src, srcW, srcH, dstW, dstH, channels, filter);
+        const expected = referenceTwoPassResize(src, srcW, srcH, dstW, dstH, channels, filter);
+        assert.deepEqual(
+          actual,
+          expected,
+          `mismatch for ${filter} ch=${channels} ${srcW}x${srcH}->${dstW}x${dstH}`,
+        );
+      }
+    }
+  }
+});

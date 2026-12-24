@@ -222,6 +222,11 @@ auto run_gpu_pipeline(
         });
     }
 
+    const size_t hw_for_resize =
+        static_cast<size_t>(std::max(1u, std::thread::hardware_concurrency()));
+    const size_t resize_threads_per_save_worker =
+        std::max(size_t{1}, hw_for_resize / kSaveWorkers);
+
     std::vector<std::jthread> save_threads;
     save_threads.reserve(kSaveWorkers);
     for (size_t i = 0; i < kSaveWorkers; ++i) {
@@ -243,7 +248,8 @@ auto run_gpu_pipeline(
                 processed_cv.notify_one();
 
                 const size_t task_index = processed->task_index;
-                if (runner.save_processed_task(std::move(processed.value()))) {
+                if (runner.save_processed_task(std::move(processed.value()),
+                                               resize_threads_per_save_worker)) {
                     if (outcomes != nullptr) {
                         (*outcomes)[task_index] = GpuTaskStatus::Saved;
                     }
