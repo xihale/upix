@@ -27,6 +27,7 @@
 
 #include "core/engine.hpp"
 #include "core/gpu_precision.hpp"
+#include "core/groupnorm_layer.hpp"
 #include "core/ncnn_gpu_pipeline_internal.hpp"
 #include "core/spirv_pack.hpp"
 #include "core/vulkan_shaders.hpp"
@@ -137,6 +138,7 @@ auto build_reuse_context(const TestConfig& cfg) -> std::unique_ptr<ReuseContext>
     if (ctx->vkdev == nullptr) return nullptr;
 
     ctx->net = std::make_unique<ncnn::Net>();
+    detail::register_groupnorm_override(*ctx->net);
     ctx->net->set_vulkan_device(ctx->vkdev);
     auto& opt = ctx->net->opt;
     opt.use_vulkan_compute = true;
