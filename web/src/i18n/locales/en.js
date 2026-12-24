@@ -48,6 +48,10 @@ export default {
     retrying: 'Retrying…',
     detailsLabel: 'Technical details',
   },
+  pwa: {
+    updateAvailable: 'A new version of Upix Web is ready',
+    reload: 'Reload',
+  },
   theme: {
     system: 'System',
     light: 'Light',

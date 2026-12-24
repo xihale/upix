@@ -894,6 +894,22 @@ dialog.sheet {
 .toast.is-success .toast-mark { background: var(--success); }
 .toast.is-error .toast-mark, .toast.is-warn .toast-mark { background: var(--warning); }
 .toast.is-error .toast-mark { background: var(--danger); }
+.toast.is-actionable { gap: 10px; padding-right: 10px; }
+.toast-msg { flex: 1; min-width: 0; }
+.toast-action {
+  flex: none; padding: 3px 10px; border-radius: var(--r-sm);
+  font-size: var(--fs-sm); font-weight: 500; white-space: nowrap;
+  background: var(--on-ink); color: var(--ink);
+  transition: opacity var(--dur-instant);
+}
+.toast-action:hover { opacity: .88; }
+.toast-action:focus-visible, .toast-dismiss:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+.toast-dismiss {
+  flex: none; display: inline-grid; place-items: center; width: 22px; height: 22px;
+  border-radius: var(--r-xs); font-size: 15px; line-height: 1; color: var(--ink-muted);
+  transition: color var(--dur-instant), background var(--dur-instant);
+}
+.toast-dismiss:hover { color: var(--on-ink); background: rgb(255 255 255 / .12); }
 
 @media (max-width: 860px) {
   .toasts { inset: calc(var(--topbar-h) + var(--s3) + env(safe-area-inset-top)) auto auto 50%; }
