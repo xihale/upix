@@ -429,13 +429,19 @@
 .dim-field { display: grid; gap: 4px; }
 .dim-label { font-size: var(--fs-xs); color: var(--ink-muted); }
 .dim-input {
-  width: 100%; height: var(--ctrl-sm, 28px); padding: 0 8px;
+  width: 100%; height: var(--control-h-sm); padding: 0 8px;
   border: 1px solid var(--rule); border-radius: var(--r-sm);
-  background: var(--bg-surface); color: var(--ink); font-size: var(--fs-sm);
+  background: var(--bg-elevated); color: var(--ink); font-size: var(--fs-sm);
+  box-shadow: var(--shadow-whisper);
+  transition: border-color var(--dur-instant), background var(--dur-instant);
 }
+.dim-input:hover { border-color: var(--rule-strong); }
 .dim-input:focus-visible { outline: var(--focus-ring); outline-offset: 1px; border-color: var(--ink-muted); }
+.dim-input.is-invalid,
+.dim-input.is-invalid:hover,
+.dim-input.is-invalid:focus-visible { border-color: var(--danger); }
 .template-preview { font-size: var(--fs-xs, 11px); color: var(--ink-muted); }
-.field-meta.is-error { color: var(--danger, #e5484d); }
+.field-meta.is-error { color: var(--danger); text-align: right; white-space: normal; line-height: 1.3; }
 
 /* ── Determinate progress rule (Vercel blue) ───────────────────────────── */
 .bar { position: relative; height: 3px; border-radius: var(--r-full); background: var(--rule); overflow: hidden; }

@@ -19,6 +19,7 @@
 #include <sys/types.h>  // pid_t
 #endif
 
+#include "utils/expected.hpp"
 #include "utils/image.hpp"
 #include "utils/network.hpp"  // MAX_NETWORK_PAYLOAD
 
@@ -96,9 +97,11 @@ inline auto derive_default_output(const std::string& input_path,
                                        filename_template, scale, width, height);
 }
 
-// Render a progress line to stderr:  45.2% [12/27 tiles, ETA 3.2s]
+// Render a progress line to stderr:  45% (12/27, ETA 3s)
 void print_progress_stderr(const upix::ProcessingProgress& prog,
                            std::chrono::steady_clock::time_point start_time);
+void print_progress_stderr(const upix::ProcessingProgress& prog,
+                           long long eta_sec);
 
 // ── Machine-readable output ─────────────────────────────────────────────────
 // JSON event mode for GUI/script consumers: `--json` on model/daemon/host,
@@ -136,6 +139,8 @@ void emit_json_line(const std::string& json);
 // directory batch — one call site each.
 void report_progress(const upix::ProcessingProgress& prog,
                      std::chrono::steady_clock::time_point start_time);
+void report_progress(const upix::ProcessingProgress& prog,
+                     long long eta_sec);
 
 // Normalize model input channels, preserving RGBA for the tile alpha bypass.
 // Logs and returns false on failure.
@@ -150,7 +155,8 @@ struct EffectiveProcessingConfig {
     upix::ProcessingConfig config;
     bool recommend_tile_size = true;
 };
-auto resolve_processing_config(const args::Process& a) -> EffectiveProcessingConfig;
+auto resolve_processing_config(const args::Process& a)
+    -> upix::expected<EffectiveProcessingConfig, std::string>;
 
 // ── QR / connection card ────────────────────────────────────────────────────
 // Render text as a 2-row-per-line block of Unicode half-blocks.

@@ -12,6 +12,7 @@ import io.upix.R
 import io.upix.data.model.ConnectionState
 import io.upix.data.model.RemoteEndpoint
 import io.upix.data.repository.DeviceRepository
+import io.upix.data.repository.LastPairedPC
 import io.upix.data.repository.LogRepository
 import io.upix.data.repository.PairingRepository
 import io.upix.data.repository.TrustedPC
@@ -62,11 +63,20 @@ class DeviceViewModel(
     private val coordinatorClient: CoordinatorClient,
     private val logRepository: LogRepository,
     private val stringProvider: StringProvider,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val autoReconnectOnInit: Boolean = true,
+    private val lastPairedPcProvider: suspend () -> LastPairedPC? = {
+        pairingRepository.getLastPairedPC()
+    },
+    private val connectHandler: (host: String, port: Int, peerPubKeyB64: String) -> String? = { host, port, pubKey ->
+        coordinatorClient.requestConnection(host, port, pubKey)
+    }
 ) : ViewModel() {
 
     private var connectionJob: Job? = null
     private var connectionGeneration = 0L
+    private var autoReconnectAttempted = false
+    private var userDisconnected = false
 
     // ---- CONTRACT: observable connection state (consumed by UI via collectAsState) ----
 
@@ -77,26 +87,39 @@ class DeviceViewModel(
     // ---- CONTRACT: connection actions ----
 
     /**
-     * App-start auto-reconnect. Read the single last-paired PC and attempt a
-     * strict-MITM reconnect. On success -> CONNECTED (Remote mode). On failure
-     * -> DISCONNECTED (Native mode, surfaced via connectionError). No-op when
-     * no PC has ever been paired.
+     * App-start auto-reconnect (at most once per ViewModel session). Reads the
+     * single last-paired PC and attempts a strict-MITM reconnect. On success ->
+     * CONNECTED (Remote mode). On failure -> silently returns to DISCONNECTED
+     * (Native mode) without posting a persistent error banner. Skipped when
+     * already CONNECTED/CONNECTING, after an explicit [disconnect], or when no
+     * PC has ever been paired.
      */
     fun tryAutoReconnect() {
-        connectionJob?.cancel()
+        if (autoReconnectAttempted || userDisconnected) return
+        val currentState = deviceRepository.connectionState.value
+        if (currentState == ConnectionState.CONNECTED || currentState == ConnectionState.CONNECTING) {
+            return
+        }
+        autoReconnectAttempted = true
         val generation = ++connectionGeneration
         connectionJob = viewModelScope.launch {
             try {
                 // 信任表（Keystore 密封）首次构建 + 读取都在 IO 线程，不碰主线程。
-                val pc = withContext(ioDispatcher) { pairingRepository.getLastPairedPC() }
+                val pc = withContext(ioDispatcher) { lastPairedPcProvider() }
                 if (pc == null) {
                     logRepository.info("DeviceViewModel", "No last paired PC, staying disconnected")
                     return@launch
                 }
-                if (generation != connectionGeneration || !isActive) return@launch
+                if (generation != connectionGeneration || !isActive || userDisconnected) return@launch
+                val stateBeforeConnect = deviceRepository.connectionState.value
+                if (stateBeforeConnect == ConnectionState.CONNECTED ||
+                    stateBeforeConnect == ConnectionState.CONNECTING
+                ) {
+                    return@launch
+                }
                 deviceRepository.setConnecting()
                 val learned = performConnection(pc.host, pc.port, pc.identityPubKey)
-                if (generation != connectionGeneration || !isActive) {
+                if (generation != connectionGeneration || !isActive || userDisconnected) {
                     if (learned != null) coordinatorClient.disconnect()
                     return@launch
                 }
@@ -107,9 +130,10 @@ class DeviceViewModel(
                         "Auto-reconnected to last PC ${pc.host}:${pc.port}"
                     )
                 } else {
-                    onConnectionFailure(
-                        pc.host, pc.port,
-                        stringProvider.getString(R.string.connection_error_auto_reconnect_failed)
+                    deviceRepository.setDisconnected()
+                    logRepository.info(
+                        "DeviceViewModel",
+                        "Background auto-reconnect to ${pc.host}:${pc.port} failed; staying local"
                     )
                 }
             } catch (cancellationException: CancellationException) {
@@ -187,6 +211,7 @@ class DeviceViewModel(
     }
 
     fun disconnect() {
+        userDisconnected = true
         connectionGeneration += 1
         connectionJob?.cancel()
         connectionJob = null
@@ -347,6 +372,9 @@ class DeviceViewModel(
                 wasConnected = isConnected
             }
         }
+        if (autoReconnectOnInit) {
+            tryAutoReconnect()
+        }
     }
 
     /**
@@ -375,7 +403,7 @@ class DeviceViewModel(
         peerPubKeyB64: String
     ): String? {
         return withContext(ioDispatcher) {
-            coordinatorClient.requestConnection(host, port, peerPubKeyB64)
+            connectHandler(host, port, peerPubKeyB64)
         }
     }
 

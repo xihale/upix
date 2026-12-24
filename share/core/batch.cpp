@@ -393,6 +393,7 @@ auto BatchRunner::infer_prepared_task(
             enc->write_rows(y0, rows, data);  // noexcept: poisons on failure
         };
     }
+    const auto image_start_time = std::chrono::steady_clock::now();
     auto result = processor.process_image_u8_multipass(
         prepared.input_image.data(),
         stream_encoder ? nullptr : output_image.data(),
@@ -403,11 +404,17 @@ auto BatchRunner::infer_prepared_task(
             if (!callbacks.on_progress) return;
             long long eta = 0;
             if (prog.completed_tiles > 0 && prog.total_tiles > prog.completed_tiles) {
-                const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::steady_clock::now() - batch_start_time).count();
-                eta = secs * (static_cast<long long>(prog.total_tiles) -
-                              static_cast<long long>(prog.completed_tiles)) /
-                      static_cast<long long>(prog.completed_tiles);
+                const double elapsed = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - image_start_time).count();
+                if (elapsed > 0.1) {
+                    const double tiles_per_sec =
+                        static_cast<double>(prog.completed_tiles) / elapsed;
+                    eta = std::llround(
+                        static_cast<double>(prog.total_tiles - prog.completed_tiles) /
+                        tiles_per_sec);
+                    eta = std::clamp<long long>(
+                        eta, 0, std::numeric_limits<int>::max());
+                }
             }
             callbacks.on_progress(prog, static_cast<int>(eta));
         },
@@ -700,10 +707,6 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         return std::nullopt;
     }
 
-    // Batch-level clock: every producer (CLI stderr line, desktop card) gets
-    // the same ETA basis it had before the seam.
-    const auto batch_start_time = std::chrono::steady_clock::now();
-
     detail::BatchRunner runner{
         .config = config,
         .callbacks = callbacks,
@@ -717,7 +720,6 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         .overwrite_original = overwrite_original,
         .backup_original = backup_original,
         .overwrite_policy = effective_policy,
-        .batch_start_time = batch_start_time,
     };
 
     BatchStats stats;

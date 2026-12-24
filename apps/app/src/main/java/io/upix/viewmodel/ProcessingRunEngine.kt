@@ -1,6 +1,7 @@
 package io.upix.viewmodel
 
 import io.upix.R
+import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ProcessingStatus
 import io.upix.data.model.ProcessingTask
 import io.upix.data.model.RemoteItemPhase
@@ -203,7 +204,8 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     overwriteOriginal = overwriteOriginal,
                     backupOriginal = backupOriginal,
                     processNestedFolders = processNestedFolders,
-                    progress = 0.0f,
+                    localPhase = if (!effectiveDistributedMode) LocalItemPhase.PREPARING else null,
+                    progress = if (!effectiveDistributedMode) null else 0.0f,
                     status = ProcessingStatus.RUNNING
                 ),
                 isProcessing = true,
@@ -377,7 +379,12 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         skippedItems = srSkippedCount,
                         failureDetails = initialFailureList,
                         totalItems = totalItems,
-                        progress = planner.progressOf(completedCount, totalItems),
+                        localPhase = if (!effectiveDistributedMode) LocalItemPhase.PREPARING else null,
+                        progress = if (!effectiveDistributedMode && completedCount == 0) {
+                            null
+                        } else {
+                            planner.progressOf(completedCount, totalItems)
+                        },
                         status = ProcessingStatus.RUNNING,
                         lastErrorMessage = initialLastError
                     ),
@@ -605,6 +612,21 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                 }
 
                 if (!remoteRouting) {
+                    viewModel.updateUiState { state ->
+                        val currentTask = state.task ?: return@updateUiState state
+                        state.copy(
+                            task = currentTask.copy(
+                                localPhase = LocalItemPhase.LOADING_MODEL,
+                                localItemProgress = null,
+                                localItemEtaSeconds = null,
+                                progress = if (successfulCount > 0) {
+                                    planner.progressOf(successfulCount, totalItems)
+                                } else {
+                                    null
+                                }
+                            )
+                        )
+                    }
                     // openSession 里的 nativeInit/nativeLoadModel 是阻塞调用，
                     // 不响应协程取消；withContext 的 prompt cancellation 会在
                     // 返回处丢弃已赋值的 session，此时若不显式释放，native 引擎
@@ -642,7 +664,11 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                     pendingItems = pendingByUri.size,
                                     failedItems = orderedFailures.size,
                                     failureDetails = orderedFailures,
-                                    lastErrorMessage = errorMessage
+                                    lastErrorMessage = errorMessage,
+                                    localPhase = null,
+                                    localItemProgress = null,
+                                    localItemEtaSeconds = null,
+                                    progress = planner.progressOf(successfulCount, totalItems)
                                 ),
                                 isProcessing = false,
                                 lastRunOutcome = LastRunOutcome(
@@ -716,7 +742,14 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 remotePhase = null,
                                 remoteItemProgress = null,
                                 remoteItemEtaSeconds = null,
-                                progress = planner.progressOf(successfulCount, totalItems)
+                                localPhase = if (!remoteRouting) LocalItemPhase.PREPARING else null,
+                                localItemProgress = null,
+                                localItemEtaSeconds = null,
+                                progress = if (!remoteRouting && successfulCount == 0) {
+                                    null
+                                } else {
+                                    planner.progressOf(successfulCount, totalItems)
+                                }
                             )
                         )
                     }
@@ -848,7 +881,34 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             }
                             val result = sessionForAhead.process(
                                 input = item,
-                                outputFile = outputFile
+                                outputFile = outputFile,
+                                onProgress = { stage, percent, etaSeconds ->
+                                    viewModel.updateUiState { state ->
+                                        val currentTask = state.task
+                                            ?: return@updateUiState state
+                                        val phase: LocalItemPhase
+                                        val itemFraction: Float
+                                        if (stage == 1) {
+                                            phase = LocalItemPhase.ENCODING
+                                            itemFraction = 1.0f
+                                        } else {
+                                            phase = LocalItemPhase.INFERENCE
+                                            itemFraction = (percent / 100.0f)
+                                                .coerceIn(0.0f, 1.0f)
+                                        }
+                                        state.copy(
+                                            task = currentTask.copy(
+                                                localPhase = phase,
+                                                localItemProgress = itemFraction,
+                                                localItemEtaSeconds =
+                                                    if (stage == 0 && etaSeconds > 0) etaSeconds else null,
+                                                progress = combinedRemoteProgress(
+                                                    successfulCount, totalItems, itemFraction
+                                                )
+                                            )
+                                        )
+                                    }
+                                }
                             )
                             decodeAheadJob?.join()
                             result
@@ -1047,7 +1107,10 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 lastErrorMessage = lastError,
                                 remotePhase = null,
                                 remoteItemProgress = null,
-                                remoteItemEtaSeconds = null
+                                remoteItemEtaSeconds = null,
+                                localPhase = null,
+                                localItemProgress = null,
+                                localItemEtaSeconds = null
                             )
                         )
                     }
@@ -1112,7 +1175,10 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 lastErrorMessage = null,
                                 remotePhase = null,
                                 remoteItemProgress = null,
-                                remoteItemEtaSeconds = null
+                                remoteItemEtaSeconds = null,
+                                localPhase = null,
+                                localItemProgress = null,
+                                localItemEtaSeconds = null
                             ),
                             isProcessing = false,
                             lastRunOutcome = LastRunOutcome(
@@ -1159,7 +1225,10 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 lastErrorMessage = if (hasFailedPending) lastError else null,
                                 remotePhase = null,
                                 remoteItemProgress = null,
-                                remoteItemEtaSeconds = null
+                                remoteItemEtaSeconds = null,
+                                localPhase = null,
+                                localItemProgress = null,
+                                localItemEtaSeconds = null
                             ),
                             isProcessing = false,
                             lastRunOutcome = if (hasFailedPending) {
@@ -1234,7 +1303,10 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             lastErrorMessage = errorMessage,
                             remotePhase = null,
                             remoteItemProgress = null,
-                            remoteItemEtaSeconds = null
+                            remoteItemEtaSeconds = null,
+                            localPhase = null,
+                            localItemProgress = null,
+                            localItemEtaSeconds = null
                         ),
                         isProcessing = false,
                         lastRunOutcome = LastRunOutcome(
@@ -1275,7 +1347,10 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 pendingItems = (currentTask.totalItems - currentTask.completedItems).coerceAtLeast(0),
                                 remotePhase = null,
                                 remoteItemProgress = null,
-                                remoteItemEtaSeconds = null
+                                remoteItemEtaSeconds = null,
+                                localPhase = null,
+                                localItemProgress = null,
+                                localItemEtaSeconds = null
                             ),
                             isProcessing = false
                         )

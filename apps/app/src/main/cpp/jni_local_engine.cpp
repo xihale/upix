@@ -4,12 +4,15 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <exception>
 #include <format>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <span>
 #include <string>
@@ -56,6 +59,164 @@ private:
     JNIEnv* env_;
     jbyteArray array_;
     jbyte* ptr_;
+};
+
+/// Thread-safe, throttled bridge from native tile callbacks to Kotlin
+/// NCNNEngine.LocalProgressListener.onProgress(stage, percent, etaSeconds).
+class LocalProgressBridge {
+public:
+    static constexpr auto kMinEmitInterval = std::chrono::milliseconds(250);
+
+    LocalProgressBridge(JNIEnv* env, jobject listener) noexcept
+        : owner_env_(env),
+          start_time_(std::chrono::steady_clock::now()) {
+        if (env == nullptr || listener == nullptr) {
+            return;
+        }
+        if (env->GetJavaVM(&jvm_) != JNI_OK || jvm_ == nullptr) {
+            jvm_ = nullptr;
+            return;
+        }
+        jclass local_cls = env->GetObjectClass(listener);
+        if (local_cls == nullptr) {
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+            return;
+        }
+        jmethodID method = env->GetMethodID(local_cls, "onProgress", "(III)V");
+        env->DeleteLocalRef(local_cls);
+        if (method == nullptr) {
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+            return;
+        }
+        jobject global_ref = env->NewGlobalRef(listener);
+        if (global_ref == nullptr) {
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+            return;
+        }
+        on_progress_ = method;
+        global_listener_ = global_ref;
+    }
+
+    ~LocalProgressBridge() {
+        if (global_listener_ != nullptr && owner_env_ != nullptr) {
+            owner_env_->DeleteGlobalRef(global_listener_);
+            global_listener_ = nullptr;
+        }
+    }
+
+    LocalProgressBridge(const LocalProgressBridge&) = delete;
+    LocalProgressBridge& operator=(const LocalProgressBridge&) = delete;
+
+    bool valid() const noexcept {
+        return jvm_ != nullptr && global_listener_ != nullptr && on_progress_ != nullptr;
+    }
+
+    void on_tile_progress(const ProcessingProgress& progress) noexcept {
+        if (!valid() || progress.total_tiles <= 0) {
+            return;
+        }
+        const bool is_final = progress.completed_tiles >= progress.total_tiles;
+        int percent = 0;
+        if (is_final) {
+            percent = 100;
+        } else if (progress.completed_tiles > 0) {
+            percent = std::clamp(
+                static_cast<int>(std::lround(progress.percentage())),
+                1,
+                99
+            );
+        }
+
+        int eta_seconds = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto now = std::chrono::steady_clock::now();
+            if (percent == last_percent_) {
+                return;
+            }
+            if (has_emitted_ && !is_final && (now - last_emit_time_) < kMinEmitInterval) {
+                return;
+            }
+            if (progress.completed_tiles > 0 && progress.completed_tiles < progress.total_tiles) {
+                const double elapsed_sec =
+                    std::chrono::duration<double>(now - start_time_).count();
+                const int remaining_tiles = progress.total_tiles - progress.completed_tiles;
+                if (elapsed_sec > 0.0) {
+                    const double raw_eta =
+                        elapsed_sec * static_cast<double>(remaining_tiles) /
+                        static_cast<double>(progress.completed_tiles);
+                    if (std::isfinite(raw_eta) && raw_eta > 0.0) {
+                        eta_seconds = static_cast<int>(std::min<double>(
+                            std::ceil(raw_eta),
+                            static_cast<double>(std::numeric_limits<int>::max())
+                        ));
+                    }
+                }
+            }
+            last_percent_ = percent;
+            last_emit_time_ = now;
+            has_emitted_ = true;
+        }
+
+        invoke_java(/*stage=*/0, percent, eta_seconds);
+    }
+
+    void on_encoding() noexcept {
+        if (!valid()) {
+            return;
+        }
+        invoke_java(/*stage=*/1, /*percent=*/100, /*eta_seconds=*/0);
+    }
+
+private:
+    void invoke_java(int stage, int percent, int eta_seconds) noexcept {
+        JNIEnv* cb_env = nullptr;
+        bool did_attach = false;
+        const jint get_env_res =
+            jvm_->GetEnv(reinterpret_cast<void**>(&cb_env), JNI_VERSION_1_6);
+        if (get_env_res == JNI_EDETACHED) {
+            if (jvm_->AttachCurrentThread(&cb_env, nullptr) != JNI_OK || cb_env == nullptr) {
+                return;
+            }
+            did_attach = true;
+        } else if (get_env_res != JNI_OK || cb_env == nullptr) {
+            return;
+        }
+
+        if (cb_env->PushLocalFrame(4) == 0) {
+            cb_env->CallVoidMethod(
+                global_listener_,
+                on_progress_,
+                static_cast<jint>(stage),
+                static_cast<jint>(percent),
+                static_cast<jint>(eta_seconds)
+            );
+            if (cb_env->ExceptionCheck()) {
+                cb_env->ExceptionClear();
+            }
+            cb_env->PopLocalFrame(nullptr);
+        }
+
+        if (did_attach) {
+            jvm_->DetachCurrentThread();
+        }
+    }
+
+    JNIEnv* owner_env_ = nullptr;
+    JavaVM* jvm_ = nullptr;
+    jobject global_listener_ = nullptr;
+    jmethodID on_progress_ = nullptr;
+    std::chrono::steady_clock::time_point start_time_;
+    std::mutex mutex_;
+    std::chrono::steady_clock::time_point last_emit_time_{};
+    int last_percent_ = -1;
+    bool has_emitted_ = false;
 };
 
 }  // namespace
@@ -474,7 +635,8 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
     jint output_width_req,
     jint output_height_req,
     jstring resize_filter,
-    jbyteArray metadata_bytes
+    jbyteArray metadata_bytes,
+    jobject progress_listener
 ) {
     (void)thiz;
     if (engine_ptr == 0 || input_image == nullptr) return nullptr;
@@ -585,12 +747,23 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
         // output alive at once (12MP @2x RGB: 144MB + 144MB).
         Image output_image(output_width, output_height, channels);
 
+        LocalProgressBridge progress_bridge(env, progress_listener);
+        std::function<void(const ProcessingProgress&)> progress_cb;
+        if (progress_bridge.valid()) {
+            progress_cb = [&progress_bridge](const ProcessingProgress& progress) {
+                progress_bridge.on_tile_progress(progress);
+            };
+        }
+
+        const std::atomic<bool> cancel_flag{false};
         auto result = engine->process_u8(
             reinterpret_cast<const uint8_t*>(input_data),
             output_image.data(),
             width,
             height,
-            channels
+            channels,
+            cancel_flag,
+            progress_cb
         );
 
         env->ReleaseByteArrayElements(input_image, input_data, JNI_ABORT);
@@ -603,6 +776,8 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
             set_jni_last_error(message);
             return nullptr;
         }
+
+        progress_bridge.on_encoding();
 
         if (resolved_size.needs_resize) {
             LOGI("Resizing output from %dx%d to %dx%d (%s)",

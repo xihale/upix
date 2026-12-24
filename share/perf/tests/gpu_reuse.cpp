@@ -166,20 +166,20 @@ auto build_reuse_context(const TestConfig& cfg) -> std::unique_ptr<ReuseContext>
     std::vector<uint32_t> spirv_hwc_to_chw;
     std::vector<uint32_t> spirv_chw_to_hwc;
     if (!spirv_pack::load_or_compile_custom(detail::CustomShader::HwcToChw, detail::kHwcToChwComp,
-                                            ctx->net->opt, spirv_hwc_to_chw) ||
+                                           ctx->net->opt, spirv_hwc_to_chw) ||
         !spirv_pack::load_or_compile_custom(detail::CustomShader::ChwToHwc, detail::kChwToHwcComp,
-                                            ctx->net->opt, spirv_chw_to_hwc)) {
+                                           ctx->net->opt, spirv_chw_to_hwc)) {
         LOG_ERROR("Perf", "gpu-reuse: spirv compile failed");
         return nullptr;
     }
     ctx->preproc = std::make_unique<ncnn::Pipeline>(ctx->vkdev);
-    ctx->preproc->set_optimal_local_size_xyz(64, 1, 1);
+    ctx->preproc->set_optimal_local_size_xyz(256, 1, 1);
     if (ctx->preproc->create(spirv_hwc_to_chw.data(), spirv_hwc_to_chw.size() * 4, {}) != 0) {
         LOG_ERROR("Perf", "gpu-reuse: preproc pipeline create failed");
         return nullptr;
     }
     ctx->postproc = std::make_unique<ncnn::Pipeline>(ctx->vkdev);
-    ctx->postproc->set_optimal_local_size_xyz(8, 8, 1);
+    ctx->postproc->set_optimal_local_size_xyz(32, 8, 1);
     if (ctx->postproc->create(spirv_chw_to_hwc.data(), spirv_chw_to_hwc.size() * 4, {}) != 0) {
         LOG_ERROR("Perf", "gpu-reuse: postproc pipeline create failed");
         return nullptr;
@@ -223,12 +223,17 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
     if (!detail::stage_raw_input(cmd, staging_vkallocator,
                                  input, in_total * sizeof(float), 4u,
                                  opt, in_gpu_hwc, float_upload_staging)) {
+        cmd.reset();
         return -1;
     }
 
     const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
     ncnn::VkMat in_gpu_chw;
     in_gpu_chw.create(width, height, channels, in_elemsize, 1, blob_vkallocator);
+    if (in_gpu_chw.empty()) {
+        cmd.reset();
+        return -1;
+    }
 
     detail::record_hwc_to_chw(cmd, ctx.preproc.get(),
                               in_gpu_hwc, in_gpu_chw, width, height, channels);
@@ -245,7 +250,10 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
     } else {
         ret = ex.input("data", in_gpu_chw);
     }
-    if (ret != 0) return ret;
+    if (ret != 0) {
+        cmd.reset();
+        return ret;
+    }
 
     ncnn::VkMat out_gpu;
     if (ctx.output_idx >= 0) {
@@ -254,16 +262,27 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
         ret = ex.extract("output", out_gpu, cmd);
         if (ret != 0) ret = ex.extract("out", out_gpu, cmd);
     }
-    if (ret != 0) return ret;
+    if (ret != 0) {
+        cmd.reset();
+        return ret;
+    }
 
     if (out_gpu.elempack != 1) {
         ncnn::VkMat out_unpacked;
         ctx.vkdev->convert_packing(out_gpu, out_unpacked, 1, cmd, opt);
+        if (out_unpacked.data == nullptr) {
+            cmd.reset();
+            return -1;
+        }
         out_gpu = out_unpacked;
     }
 
     ncnn::VkMat out_gpu_hwc;
     out_gpu_hwc.create(static_cast<int>(out_total), 4u, blob_vkallocator);
+    if (out_gpu_hwc.empty()) {
+        cmd.reset();
+        return -1;
+    }
 
     std::vector<ncnn::VkMat> post_bindings(2);
     post_bindings[0] = out_gpu;
@@ -278,11 +297,15 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
     ncnn::VkMat post_dispatcher;
     post_dispatcher.w = out_width;
     post_dispatcher.h = out_height;
-    post_dispatcher.c = channels;
+    post_dispatcher.c = 1;
     cmd.record_pipeline(ctx.postproc.get(), post_bindings, post_constants, post_dispatcher);
 
     ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, output);
     cmd.record_clone(out_gpu_hwc, out_cpu, opt);
+    if (out_cpu.data != static_cast<void*>(output)) {
+        cmd.reset();
+        return -1;
+    }
 
     ret = cmd.submit_and_wait();
     // reset() the command buffer for the next tile instead of destruct/reconstruct.
