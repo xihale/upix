@@ -224,7 +224,8 @@ jobs:
                 libcurl4-openssl-dev libzip-dev libomp-dev libvulkan1
               ;;
             macOS)
-              brew install libdeflate libpng jpeg webp libzip libomp
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+                brew install libpng jpeg webp libzip libomp
               ;;
           esac
           ./upix --version
