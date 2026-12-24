@@ -32,24 +32,28 @@ void add_model_command(CLI::App& app) {
                          g_exit_code = cmd_model(model_list_args); });
 
     model_remote_args.models_dir = default_models_dir();  // env-aware (common.cpp)
-    auto* mremote = model->add_subcommand("list-remote", "List models in the GitHub release");
+    auto* mremote = model->add_subcommand("list-remote", "List models available in the model release");
+    mremote->add_option("--source", model_remote_args.source,
+                        "Download source mirror: hf-mirror, hf, or github (default: locale-aware)");
     mremote->add_option("--repo", model_remote_args.repo,
-                        "GitHub repo owner/name (default: upstream release)");
+                        "Custom GitHub repo owner/name (overrides --source)");
     mremote->add_flag("--json", model_remote_args.json,
-                      "Emit one JSON document: {manifestUrl, remote:[…]}");
+                      "Emit one JSON document: {manifestUrl, source, modelSource, remote:[…]}");
     mremote->callback([] { model_remote_args.subcommand = "list-remote";
                            g_exit_code = cmd_model(model_remote_args); });
 
     model_dl_args.models_dir = default_models_dir();  // env-aware (common.cpp)
-    auto* mdl = model->add_subcommand("download", "Download model(s) from the release");
+    auto* mdl = model->add_subcommand("download", "Download model(s) from the model release");
     mdl->add_option("names", model_dl_args.names, "Model name(s), see list-remote")
         ->required();
     mdl->add_option("--models-dir", model_dl_args.models_dir,
                     "Models directory (default: " + default_models_dir() + ")");
+    mdl->add_option("--source", model_dl_args.source,
+                    "Download source mirror: hf-mirror, hf, or github (default: locale-aware)");
     mdl->add_option("--repo", model_dl_args.repo,
-                    "GitHub repo owner/name (default: upstream release)");
+                    "Custom GitHub repo owner/name (overrides --source)");
     mdl->add_flag("--json", model_dl_args.json,
-                  "Emit JSON download events: {\"t\":\"download\",name,pct}");
+                  "Emit JSON download events: {\"t\":\"download\",name,source,pct}");
     mdl->callback([] { model_dl_args.subcommand = "download";
                        g_exit_code = cmd_model(model_dl_args); });
 
