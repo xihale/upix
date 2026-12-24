@@ -972,6 +972,10 @@ bool is_force_cpu_env() {
                 const char* v = std::getenv("UPIX_GPU_ENABLE_FP16_ARITH");
                 return v != nullptr && std::string(v) == "1";
             }();
+            static const bool disable_gpu_coopmat = []() {
+                const char* v = std::getenv("UPIX_GPU_DISABLE_COOPMAT");
+                return v != nullptr && std::string(v) == "1";
+            }();
 
             auto fallback_cpu = [&](const char* why) {
                 LOG_WARNING("Engine", "{}, falling back to CPU", why);
@@ -980,6 +984,8 @@ bool is_force_cpu_env() {
                 net_->opt.use_fp16_storage = false;
                 net_->opt.use_fp16_arithmetic = false;
                 net_->opt.use_int8_storage = false;
+                net_->opt.use_cooperative_matrix = false;
+                net_->opt.use_subgroup_ops = false;
                 current_device_ = DeviceType::CPU;
                 if (inference_threads_ > 0) {
                     net_->opt.num_threads = inference_threads_;
@@ -994,7 +1000,7 @@ bool is_force_cpu_env() {
                                 "UPIX_GPU_DISABLE_INT8=1 ignored: frozen SPIR-V pack includes int8 storage");
                 }
                 const auto caps = gpu_feature_caps(gpu_info);
-                const auto profile = select_profile(caps, force_fp16_arithmetic);
+                const auto profile = select_profile(caps, force_fp16_arithmetic, disable_gpu_coopmat);
                 if (!profile) {
                     fallback_cpu("GPU lacks frozen SPIR-V pack features");
                 } else {
@@ -1009,13 +1015,15 @@ bool is_force_cpu_env() {
                         "Engine",
                         "Vulkan precision profile={} key=0x{:x} fp16_packed={:d} "
                         "fp16_storage={:d} fp16_arithmetic={:d} int8_storage={:d} "
-                        "local_memory={:d}",
+                        "local_memory={:d} cooperative_matrix={:d} subgroup_ops={:d}",
                         profile_name(*profile), option_key(net_->opt),
                         net_->opt.use_fp16_packed,
                         net_->opt.use_fp16_storage,
                         net_->opt.use_fp16_arithmetic,
                         net_->opt.use_int8_storage,
-                        net_->opt.use_shader_local_memory);
+                        net_->opt.use_shader_local_memory,
+                        net_->opt.use_cooperative_matrix,
+                        net_->opt.use_subgroup_ops);
                 }
             }
         } else {

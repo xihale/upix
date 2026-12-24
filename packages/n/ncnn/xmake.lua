@@ -17,6 +17,7 @@ package("ncnn")
     add_configs("c_api",         {description = "Build ncnn with C api", default = false, type = "boolean"})
     add_configs("online_spirv",  {description = "Compile SPIR-V online with glslang", default = true, type = "boolean"})
     add_configs("skip_device_defines", {description = "Omit live GpuInfo macros from SPIR-V", default = false, type = "boolean"})
+    add_configs("portable_coopmat_define", {description = "Define portable VK_KHR_cooperative_matrix macro under skip_device_defines", default = false, type = "boolean"})
     -- x86 kernel dispatch variants: "auto" probes the build host's CPU and
     -- skips compiling variants it could never dispatch to (they are
     -- runtime-dispatched, so this is dead weight). Falls back to upstream
@@ -113,13 +114,13 @@ package("ncnn")
 
         must_replace("CMakeLists.txt",
             'option(NCNN_VULKAN "vulkan compute support" OFF)',
-            'option(NCNN_VULKAN "vulkan compute support" OFF)\noption(NCNN_ONLINE_SPIRV "compile spirv online via glslang" ON)\noption(NCNN_SKIP_DEVICE_DEFINES "omit live GpuInfo macros from spirv compile" OFF)')
+            'option(NCNN_VULKAN "vulkan compute support" OFF)\noption(NCNN_ONLINE_SPIRV "compile spirv online via glslang" ON)\noption(NCNN_SKIP_DEVICE_DEFINES "omit live GpuInfo macros from spirv compile" OFF)\noption(NCNN_PORTABLE_COOPMAT_DEFINE "define portable VK_KHR_cooperative_matrix macro under skip_device_defines" OFF)')
         must_replace("CMakeLists.txt",
             "if(NCNN_VULKAN)\n    if(NCNN_SYSTEM_GLSLANG)",
             "if(NCNN_VULKAN AND NCNN_ONLINE_SPIRV)\n    if(NCNN_SYSTEM_GLSLANG)")
         must_replace("src/platform.h.in",
             "#cmakedefine01 NCNN_VULKAN",
-            "#cmakedefine01 NCNN_VULKAN\n#cmakedefine01 NCNN_ONLINE_SPIRV\n#cmakedefine01 NCNN_SKIP_DEVICE_DEFINES")
+            "#cmakedefine01 NCNN_VULKAN\n#cmakedefine01 NCNN_ONLINE_SPIRV\n#cmakedefine01 NCNN_SKIP_DEVICE_DEFINES\n#cmakedefine01 NCNN_PORTABLE_COOPMAT_DEFINE")
         must_replace("src/CMakeLists.txt",
 [[    # link in-house glslang
     target_include_directories(ncnn PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../>)
@@ -243,6 +244,12 @@ int compile_spirv_module(const char* comp_string, const Option& opt, std::vector
 [[    // fill device macros
     {]],
 [[#if NCNN_SKIP_DEVICE_DEFINES
+#if NCNN_PORTABLE_COOPMAT_DEFINE
+    if (opt.use_cooperative_matrix)
+    {
+        device_defines.append("VK_KHR_cooperative_matrix", 1);
+    }
+#endif
 #else
     // fill device macros
     {]])
@@ -447,6 +454,7 @@ pthread_once_t ncnn::KMPGlobal::is_initialized = PTHREAD_ONCE_INIT;
         table.insert(configs, "-DNCNN_VULKAN=" .. (package:config("vulkan") and "ON" or "OFF"))
         table.insert(configs, "-DNCNN_ONLINE_SPIRV=" .. ((package:config("vulkan") and package:config("online_spirv")) and "ON" or "OFF"))
         table.insert(configs, "-DNCNN_SKIP_DEVICE_DEFINES=" .. (package:config("skip_device_defines") and "ON" or "OFF"))
+        table.insert(configs, "-DNCNN_PORTABLE_COOPMAT_DEFINE=" .. (package:config("portable_coopmat_define") and "ON" or "OFF"))
         if package:config("x86_isa") == "auto" and os.host() == "linux"
                 and package:is_plat("linux") and package:is_arch("x86_64", "x64") and not package:is_cross() then
             -- try's return protocol differs between scopes; assign via closure.
