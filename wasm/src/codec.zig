@@ -2199,8 +2199,8 @@ fn makeTestJpegWithExif(allocator: Allocator, little_endian: bool, orientation: 
     }
 
     const px = [_]u8{
-        255, 0,   0,   0,   255, 0,
-        0,   0,   255, 255, 255, 0,
+        255, 0, 0,   0,   255, 0,
+        0,   0, 255, 255, 255, 0,
     };
     const base_jpg = try encodeJpeg(allocator, &px, 2, 2, 3, 95, 444, "");
     defer allocator.free(base_jpg);
@@ -2441,7 +2441,7 @@ test "png 2ch gray-alpha and jpeg 1ch/4ch and autorotate 1..8" {
         const w: u32 = 4;
         const h: u32 = 2;
         const orig = [_]u8{
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+            1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12,
             13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
         };
         var buf = try t.allocator.dupe(u8, &orig);

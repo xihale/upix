@@ -87,6 +87,10 @@ jobs:
 
       - uses: ./.github/actions/setup-zig
 
+      - name: Check Zig formatting
+        working-directory: wasm
+        run: zig fmt --check .
+
       - name: Run Zig unit and parity tests
         working-directory: wasm
         run: zig build test
