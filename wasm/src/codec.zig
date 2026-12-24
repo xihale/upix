@@ -811,6 +811,635 @@ pub fn webpAttachXmp(allocator: Allocator, webp_bytes: []const u8, xmp: []const 
 }
 
 // ============================================================================
+// WebP Lossless (VP8L) Encoder (Pure Zig, RFC 9649)
+// ============================================================================
+
+const Vp8lBitWriter = struct {
+    buf: std.ArrayList(u8) = .empty,
+    bit_buf: u64 = 0,
+    bit_count: u6 = 0,
+
+    fn deinit(self: *Vp8lBitWriter, allocator: Allocator) void {
+        self.buf.deinit(allocator);
+    }
+
+    fn writeBits(self: *Vp8lBitWriter, allocator: Allocator, val: u32, nbits: u5) Allocator.Error!void {
+        if (nbits == 0) return;
+        const mask: u64 = (@as(u64, 1) << nbits) - 1;
+        self.bit_buf |= (@as(u64, val) & mask) << self.bit_count;
+        self.bit_count += nbits;
+        while (self.bit_count >= 8) {
+            try self.buf.append(allocator, @intCast(self.bit_buf & 0xFF));
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+        }
+    }
+
+    fn flush(self: *Vp8lBitWriter, allocator: Allocator) Allocator.Error!void {
+        if (self.bit_count > 0) {
+            try self.buf.append(allocator, @intCast(self.bit_buf & 0xFF));
+            self.bit_buf = 0;
+            self.bit_count = 0;
+        }
+    }
+};
+
+const Vp8lPrefix = struct {
+    code: u16,
+    extra_bits: u5,
+    extra_val: u32,
+};
+
+fn vp8lPrefixCode(val: u32) Vp8lPrefix {
+    if (val <= 4) {
+        return .{ .code = @intCast(val - 1), .extra_bits = 0, .extra_val = 0 };
+    }
+    const v: u32 = val - 1;
+    const msb: u5 = @intCast(31 - @clz(v));
+    const extra_bits: u5 = msb - 1;
+    const half: u32 = (v >> extra_bits) & 1;
+    const code: u16 = @intCast(2 * (@as(u32, extra_bits) + 1) + half);
+    const extra_val: u32 = v & ((@as(u32, 1) << extra_bits) - 1);
+    return .{ .code = code, .extra_bits = extra_bits, .extra_val = extra_val };
+}
+
+fn vp8lDistCode(pixel_dist: u32, width: u32) u32 {
+    if (pixel_dist == width) return 1;
+    if (pixel_dist == 1) return 2;
+    return pixel_dist + 120;
+}
+
+fn vp8lBitReverse(code: u32, len: u5) u32 {
+    var c = code;
+    var r: u32 = 0;
+    var i: u5 = 0;
+    while (i < len) : (i += 1) {
+        r = (r << 1) | (c & 1);
+        c >>= 1;
+    }
+    return r;
+}
+
+fn vp8lBuildCodeLengths(freqs: []const u32, max_bits: u5, lens: []u8) void {
+    @memset(lens, 0);
+    const n = freqs.len;
+    const MAX_SYMS = 280;
+    std.debug.assert(n <= MAX_SYMS);
+
+    var syms: [MAX_SYMS]u16 = undefined;
+    var active: usize = 0;
+    for (freqs, 0..) |f, i| {
+        if (f > 0) {
+            syms[active] = @intCast(i);
+            active += 1;
+        }
+    }
+    if (active == 0) return;
+    if (active == 1) {
+        lens[syms[0]] = 1;
+        return;
+    }
+    if (active == 2) {
+        lens[syms[0]] = 1;
+        lens[syms[1]] = 1;
+        return;
+    }
+
+    // Build Huffman tree (standard merge of two lowest-weight roots).
+    const MAX_NODES = MAX_SYMS * 2;
+    var weight: [MAX_NODES]u64 = undefined;
+    var parent: [MAX_NODES]i16 = undefined;
+    var alive: [MAX_NODES]bool = undefined;
+
+    for (0..active) |i| {
+        weight[i] = freqs[syms[i]];
+        parent[i] = -1;
+        alive[i] = true;
+    }
+    var node_count: usize = active;
+    var remaining: usize = active;
+    while (remaining > 1) : (remaining -= 1) {
+        var min1: usize = MAX_NODES;
+        var min2: usize = MAX_NODES;
+        for (0..node_count) |i| {
+            if (!alive[i]) continue;
+            if (min1 == MAX_NODES or weight[i] < weight[min1]) {
+                min2 = min1;
+                min1 = i;
+            } else if (min2 == MAX_NODES or weight[i] < weight[min2]) {
+                min2 = i;
+            }
+        }
+        alive[min1] = false;
+        alive[min2] = false;
+        weight[node_count] = weight[min1] + weight[min2];
+        parent[min1] = @intCast(node_count);
+        parent[min2] = @intCast(node_count);
+        parent[node_count] = -1;
+        alive[node_count] = true;
+        node_count += 1;
+    }
+
+    var overflow = false;
+    for (0..active) |i| {
+        var depth: u8 = 0;
+        var cur: i16 = @intCast(i);
+        while (parent[@intCast(cur)] >= 0) {
+            depth += 1;
+            cur = parent[@intCast(cur)];
+        }
+        if (depth > max_bits) {
+            depth = max_bits;
+            overflow = true;
+        }
+        lens[syms[i]] = depth;
+    }
+
+    if (overflow) {
+        // Enforce Kraft inequality sum(2^(max_bits - len)) == 2^max_bits.
+        const target: u64 = @as(u64, 1) << max_bits;
+        var kraft: u64 = 0;
+        for (0..active) |i| {
+            kraft += @as(u64, 1) << @intCast(max_bits - lens[syms[i]]);
+        }
+        while (kraft > target) {
+            // Find lowest-frequency symbol with lens < max_bits and increment its length.
+            var best_idx: usize = MAX_SYMS;
+            for (0..active) |i| {
+                const s = syms[i];
+                if (lens[s] < max_bits) {
+                    if (best_idx == MAX_SYMS or freqs[s] < freqs[syms[best_idx]] or
+                        (freqs[s] == freqs[syms[best_idx]] and lens[s] > lens[syms[best_idx]]))
+                    {
+                        best_idx = i;
+                    }
+                }
+            }
+            const s = syms[best_idx];
+            const old_l: u6 = @intCast(lens[s]);
+            kraft -= @as(u64, 1) << @intCast(max_bits - old_l - 1);
+            lens[s] += 1;
+        }
+        while (kraft < target) {
+            // Find highest-frequency symbol whose length can be decremented without exceeding target.
+            var best_idx: usize = MAX_SYMS;
+            for (0..active) |i| {
+                const s = syms[i];
+                if (lens[s] > 1) {
+                    const delta: u64 = @as(u64, 1) << @intCast(max_bits - lens[s]);
+                    if (kraft + delta <= target) {
+                        if (best_idx == MAX_SYMS or freqs[s] > freqs[syms[best_idx]]) {
+                            best_idx = i;
+                        }
+                    }
+                }
+            }
+            if (best_idx == MAX_SYMS) break;
+            const s = syms[best_idx];
+            const delta: u64 = @as(u64, 1) << @intCast(max_bits - lens[s]);
+            kraft += delta;
+            lens[s] -= 1;
+        }
+    }
+}
+
+fn vp8lAssignCanonicalCodes(lens: []const u8, max_bits: u5, codes: []u32) void {
+    @memset(codes, 0);
+    var bl_count: [16]u32 = @splat(0);
+    for (lens) |l| {
+        if (l > 0) bl_count[l] += 1;
+    }
+    var next_code: [16]u32 = @splat(0);
+    var code: u32 = 0;
+    var b: u5 = 1;
+    while (b <= max_bits) : (b += 1) {
+        code = (code + bl_count[b - 1]) << 1;
+        next_code[b] = code;
+    }
+    for (lens, 0..) |l, s| {
+        if (l > 0) {
+            const c = next_code[l];
+            next_code[l] += 1;
+            codes[s] = vp8lBitReverse(c, @intCast(l));
+        }
+    }
+}
+
+const VP8L_CL_ORDER = [19]u8{
+    17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+};
+
+fn vp8lWritePrefixCode(
+    bw: *Vp8lBitWriter,
+    allocator: Allocator,
+    freqs: []const u32,
+    out_lens: []u8,
+    out_codes: []u32,
+) Allocator.Error!void {
+    @memset(out_lens, 0);
+    @memset(out_codes, 0);
+
+    var active: usize = 0;
+    var sym0: u16 = 0;
+    var sym1: u16 = 0;
+    for (freqs, 0..) |f, i| {
+        if (f > 0) {
+            if (active == 0) sym0 = @intCast(i) else if (active == 1) sym1 = @intCast(i);
+            active += 1;
+        }
+    }
+
+    if (active == 0) {
+        // Empty alphabet -> 1-symbol simple code for symbol 0.
+        try bw.writeBits(allocator, 1, 1); // is_simple
+        try bw.writeBits(allocator, 0, 1); // 1 symbol
+        try bw.writeBits(allocator, 0, 1); // 1-bit symbol
+        try bw.writeBits(allocator, 0, 1); // sym0 = 0
+        return;
+    }
+
+    if (active == 1 and sym0 < 256) {
+        try bw.writeBits(allocator, 1, 1); // is_simple
+        try bw.writeBits(allocator, 0, 1); // 1 symbol
+        if (sym0 <= 1) {
+            try bw.writeBits(allocator, 0, 1);
+            try bw.writeBits(allocator, sym0, 1);
+        } else {
+            try bw.writeBits(allocator, 1, 1);
+            try bw.writeBits(allocator, sym0, 8);
+        }
+        // Single-symbol table consumes 0 bits per occurrence.
+        out_lens[sym0] = 0;
+        out_codes[sym0] = 0;
+        return;
+    }
+
+    if (active == 2 and sym0 < 256 and sym1 < 256) {
+        try bw.writeBits(allocator, 1, 1); // is_simple
+        try bw.writeBits(allocator, 1, 1); // 2 symbols
+        if (sym0 <= 1) {
+            try bw.writeBits(allocator, 0, 1);
+            try bw.writeBits(allocator, sym0, 1);
+        } else {
+            try bw.writeBits(allocator, 1, 1);
+            try bw.writeBits(allocator, sym0, 8);
+        }
+        try bw.writeBits(allocator, sym1, 8);
+        out_lens[sym0] = 1;
+        out_codes[sym0] = 0;
+        out_lens[sym1] = 1;
+        out_codes[sym1] = 1;
+        return;
+    }
+
+    // Normal code-length code.
+    vp8lBuildCodeLengths(freqs, 15, out_lens);
+    vp8lAssignCanonicalCodes(out_lens, 15, out_codes);
+
+    // RLE-encode out_lens into tokens (sym 0..18 + optional extra bits).
+    const RleTok = struct { sym: u8, extra_bits: u5, extra_val: u8 };
+    var rle: [280]RleTok = undefined;
+    var rle_len: usize = 0;
+    var cl_freqs: [19]u32 = @splat(0);
+
+    var i: usize = 0;
+    var prev_nonzero: u8 = 0;
+    while (i < out_lens.len) {
+        const cur = out_lens[i];
+        var run: usize = 1;
+        while (i + run < out_lens.len and out_lens[i + run] == cur) : (run += 1) {}
+        if (cur == 0) {
+            var rem = run;
+            while (rem > 0) {
+                if (rem >= 11) {
+                    const take = @min(rem, 138);
+                    rle[rle_len] = .{ .sym = 18, .extra_bits = 7, .extra_val = @intCast(take - 11) };
+                    rle_len += 1;
+                    cl_freqs[18] += 1;
+                    rem -= take;
+                } else if (rem >= 3) {
+                    const take = @min(rem, 10);
+                    rle[rle_len] = .{ .sym = 17, .extra_bits = 3, .extra_val = @intCast(take - 3) };
+                    rle_len += 1;
+                    cl_freqs[17] += 1;
+                    rem -= take;
+                } else {
+                    rle[rle_len] = .{ .sym = 0, .extra_bits = 0, .extra_val = 0 };
+                    rle_len += 1;
+                    cl_freqs[0] += 1;
+                    rem -= 1;
+                }
+            }
+        } else {
+            rle[rle_len] = .{ .sym = cur, .extra_bits = 0, .extra_val = 0 };
+            rle_len += 1;
+            cl_freqs[cur] += 1;
+            prev_nonzero = cur;
+            var rem = run - 1;
+            while (rem > 0) {
+                if (rem >= 3 and prev_nonzero != 0) {
+                    const take = @min(rem, 6);
+                    rle[rle_len] = .{ .sym = 16, .extra_bits = 2, .extra_val = @intCast(take - 3) };
+                    rle_len += 1;
+                    cl_freqs[16] += 1;
+                    rem -= take;
+                } else {
+                    rle[rle_len] = .{ .sym = cur, .extra_bits = 0, .extra_val = 0 };
+                    rle_len += 1;
+                    cl_freqs[cur] += 1;
+                    rem -= 1;
+                }
+            }
+        }
+        i += run;
+    }
+
+    var cl_lens: [19]u8 = undefined;
+    var cl_codes: [19]u32 = undefined;
+    vp8lBuildCodeLengths(&cl_freqs, 7, &cl_lens);
+    vp8lAssignCanonicalCodes(&cl_lens, 7, &cl_codes);
+
+    var cl_active: usize = 0;
+    for (cl_freqs) |f| {
+        if (f > 0) cl_active += 1;
+    }
+
+    var num_cl: usize = 4;
+    for (VP8L_CL_ORDER, 0..) |sym, idx| {
+        if (cl_lens[sym] > 0 and idx + 1 > num_cl) {
+            num_cl = idx + 1;
+        }
+    }
+
+    try bw.writeBits(allocator, 0, 1); // is_simple = 0
+    try bw.writeBits(allocator, @intCast(num_cl - 4), 4);
+    for (0..num_cl) |k| {
+        try bw.writeBits(allocator, cl_lens[VP8L_CL_ORDER[k]], 3);
+    }
+    try bw.writeBits(allocator, 0, 1); // use_max_symbol = 0
+
+    for (rle[0..rle_len]) |tok| {
+        if (cl_active > 1) {
+            try bw.writeBits(allocator, cl_codes[tok.sym], @intCast(cl_lens[tok.sym]));
+        }
+        if (tok.extra_bits > 0) {
+            try bw.writeBits(allocator, tok.extra_val, tok.extra_bits);
+        }
+    }
+}
+
+/// Encode 8-bit pixels (1/2/3/4 ch) as a true VP8L lossless WebP container,
+/// optionally muxing an `"XMP "` chunk (`VP8X` + `VP8L` + `XMP `) when `xmp` is non-empty.
+pub fn encodeWebpLossless(
+    allocator: Allocator,
+    pixels: []const u8,
+    width: u32,
+    height: u32,
+    channels: u32,
+    xmp: []const u8,
+) CodecError![]u8 {
+    if (width == 0 or height == 0 or width > 16384 or height > 16384) {
+        return error.InvalidDimensions;
+    }
+    if (channels < 1 or channels > 4) {
+        return error.UnsupportedChannels;
+    }
+    const px_count: usize = @as(usize, width) * @as(usize, height);
+    const needed_bytes: usize = std.math.mul(usize, px_count, channels) catch return error.InvalidDimensions;
+    if (pixels.len < needed_bytes) {
+        return error.BufferTooSmall;
+    }
+
+    // Pack pixels as ARGB u32 with SubtractGreen transform applied:
+    // (A << 24) | (((R - G) & 0xFF) << 16) | (G << 8) | ((B - G) & 0xFF).
+    const argb = try allocator.alloc(u32, px_count);
+    defer allocator.free(argb);
+
+    var alpha_is_used = false;
+    for (0..px_count) |idx| {
+        const base = idx * channels;
+        var r: u8 = undefined;
+        var g: u8 = undefined;
+        var b: u8 = undefined;
+        var a: u8 = 255;
+        switch (channels) {
+            1 => {
+                r = pixels[base];
+                g = r;
+                b = r;
+            },
+            2 => {
+                r = pixels[base];
+                g = r;
+                b = r;
+                a = pixels[base + 1];
+            },
+            3 => {
+                r = pixels[base];
+                g = pixels[base + 1];
+                b = pixels[base + 2];
+            },
+            4 => {
+                r = pixels[base];
+                g = pixels[base + 1];
+                b = pixels[base + 2];
+                a = pixels[base + 3];
+            },
+            else => unreachable,
+        }
+        if (a != 255) alpha_is_used = true;
+        const rg: u8 = r -% g;
+        const bg: u8 = b -% g;
+        argb[idx] = (@as(u32, a) << 24) | (@as(u32, rg) << 16) | (@as(u32, g) << 8) | @as(u32, bg);
+    }
+
+    // Tokenize with lightweight LZ77 (RLE + previous-row + 1-probe hash table).
+    const Token = struct {
+        // If len == 0: literal pixel index in `argb` stored in `dist`.
+        // If len > 0: backward reference of `len` pixels at pixel distance `dist`.
+        len: u16,
+        dist: u32,
+    };
+    var tokens: std.ArrayList(Token) = .empty;
+    defer tokens.deinit(allocator);
+    try tokens.ensureTotalCapacity(allocator, @min(px_count, 65536));
+
+    const HASH_BITS = 15;
+    const HASH_SIZE = 1 << HASH_BITS;
+    const hash_table = try allocator.alloc(i32, HASH_SIZE);
+    defer allocator.free(hash_table);
+    @memset(hash_table, -1);
+
+    var g_freqs: [280]u32 = @splat(0);
+    var r_freqs: [256]u32 = @splat(0);
+    var b_freqs: [256]u32 = @splat(0);
+    var a_freqs: [256]u32 = @splat(0);
+    var d_freqs: [40]u32 = @splat(0);
+
+    const MAX_MATCH_LEN: usize = 4096;
+    const MAX_MATCH_DIST: usize = 65536;
+    const w_usize: usize = width;
+
+    var pos: usize = 0;
+    while (pos < px_count) {
+        const cur = argb[pos];
+        const h: usize = @intCast((cur *% 0x1e35a7bd) >> (32 - HASH_BITS));
+        const prev_hash_pos = hash_table[h];
+        hash_table[h] = @intCast(pos);
+
+        var best_len: usize = 0;
+        var best_dist: usize = 0;
+        const max_len = @min(MAX_MATCH_LEN, px_count - pos);
+
+        // Candidate 1: horizontal RLE (dist = 1)
+        if (pos >= 1 and argb[pos - 1] == cur) {
+            var l: usize = 1;
+            while (l < max_len and argb[pos + l] == cur) : (l += 1) {}
+            if (l >= 3) {
+                best_len = l;
+                best_dist = 1;
+            }
+        }
+        // Candidate 2: directly above (dist = width)
+        if (best_len < 64 and pos >= w_usize and argb[pos - w_usize] == cur) {
+            var l: usize = 1;
+            while (l < max_len and argb[pos + l] == argb[pos - w_usize + l]) : (l += 1) {}
+            if (l >= 3 and l > best_len) {
+                best_len = l;
+                best_dist = w_usize;
+            }
+        }
+        // Candidate 3: hash match
+        if (best_len < 64 and prev_hash_pos >= 0) {
+            const cand: usize = @intCast(prev_hash_pos);
+            const dist = pos - cand;
+            if (dist >= 1 and dist <= MAX_MATCH_DIST and argb[cand] == cur) {
+                var l: usize = 1;
+                while (l < max_len and argb[pos + l] == argb[cand + l]) : (l += 1) {}
+                if (l >= 3 and l > best_len) {
+                    best_len = l;
+                    best_dist = dist;
+                }
+            }
+        }
+
+        if (best_len >= 3) {
+            try tokens.append(allocator, .{ .len = @intCast(best_len), .dist = @intCast(best_dist) });
+            const lp = vp8lPrefixCode(@intCast(best_len));
+            const dc = vp8lDistCode(@intCast(best_dist), width);
+            const dp = vp8lPrefixCode(dc);
+            g_freqs[256 + lp.code] += 1;
+            d_freqs[dp.code] += 1;
+
+            // Update hash for skipped positions (sample first few to keep speed high).
+            const update_end = @min(pos + best_len, pos + 8);
+            var u: usize = pos + 1;
+            while (u < update_end) : (u += 1) {
+                const uh: usize = @intCast((argb[u] *% 0x1e35a7bd) >> (32 - HASH_BITS));
+                hash_table[uh] = @intCast(u);
+            }
+            pos += best_len;
+        } else {
+            try tokens.append(allocator, .{ .len = 0, .dist = @intCast(pos) });
+            a_freqs[(cur >> 24) & 0xFF] += 1;
+            r_freqs[(cur >> 16) & 0xFF] += 1;
+            g_freqs[(cur >> 8) & 0xFF] += 1;
+            b_freqs[cur & 0xFF] += 1;
+            pos += 1;
+        }
+    }
+
+    var bw: Vp8lBitWriter = .{};
+    defer bw.deinit(allocator);
+    try bw.buf.ensureTotalCapacity(allocator, @max(64, px_count));
+
+    // 5-byte VP8L signature + header
+    try bw.buf.append(allocator, 0x2F);
+    const header_word: u32 =
+        (width - 1) |
+        ((height - 1) << 14) |
+        (@as(u32, if (alpha_is_used) 1 else 0) << 28);
+    var hdr_le: [4]u8 = undefined;
+    mem.writeInt(u32, &hdr_le, header_word, .little);
+    try bw.buf.appendSlice(allocator, &hdr_le);
+
+    // Transform: SubtractGreen (type 2), then end of transforms (0).
+    try bw.writeBits(allocator, 1, 1);
+    try bw.writeBits(allocator, 2, 2);
+    try bw.writeBits(allocator, 0, 1);
+
+    // No color cache (0), no meta-prefix codes (0).
+    try bw.writeBits(allocator, 0, 1);
+    try bw.writeBits(allocator, 0, 1);
+
+    // Write the 5 canonical Huffman prefix codes.
+    var g_lens: [280]u8 = undefined;
+    var g_codes: [280]u32 = undefined;
+    var r_lens: [256]u8 = undefined;
+    var r_codes: [256]u32 = undefined;
+    var b_lens: [256]u8 = undefined;
+    var b_codes: [256]u32 = undefined;
+    var a_lens: [256]u8 = undefined;
+    var a_codes: [256]u32 = undefined;
+    var d_lens: [40]u8 = undefined;
+    var d_codes: [40]u32 = undefined;
+
+    try vp8lWritePrefixCode(&bw, allocator, &g_freqs, &g_lens, &g_codes);
+    try vp8lWritePrefixCode(&bw, allocator, &r_freqs, &r_lens, &r_codes);
+    try vp8lWritePrefixCode(&bw, allocator, &b_freqs, &b_lens, &b_codes);
+    try vp8lWritePrefixCode(&bw, allocator, &a_freqs, &a_lens, &a_codes);
+    try vp8lWritePrefixCode(&bw, allocator, &d_freqs, &d_lens, &d_codes);
+
+    // Emit image bitstream tokens.
+    for (tokens.items) |tok| {
+        if (tok.len == 0) {
+            const p = argb[tok.dist];
+            const g: usize = (p >> 8) & 0xFF;
+            const r: usize = (p >> 16) & 0xFF;
+            const b: usize = p & 0xFF;
+            const a: usize = (p >> 24) & 0xFF;
+            try bw.writeBits(allocator, g_codes[g], @intCast(g_lens[g]));
+            try bw.writeBits(allocator, r_codes[r], @intCast(r_lens[r]));
+            try bw.writeBits(allocator, b_codes[b], @intCast(b_lens[b]));
+            try bw.writeBits(allocator, a_codes[a], @intCast(a_lens[a]));
+        } else {
+            const lp = vp8lPrefixCode(tok.len);
+            const gsym: usize = 256 + lp.code;
+            try bw.writeBits(allocator, g_codes[gsym], @intCast(g_lens[gsym]));
+            if (lp.extra_bits > 0) {
+                try bw.writeBits(allocator, lp.extra_val, lp.extra_bits);
+            }
+            const dc = vp8lDistCode(tok.dist, width);
+            const dp = vp8lPrefixCode(dc);
+            try bw.writeBits(allocator, d_codes[dp.code], @intCast(d_lens[dp.code]));
+            if (dp.extra_bits > 0) {
+                try bw.writeBits(allocator, dp.extra_val, dp.extra_bits);
+            }
+        }
+    }
+    try bw.flush(allocator);
+
+    const vp8l_payload = bw.buf.items;
+    const pad: usize = vp8l_payload.len & 1;
+    const riff_body_len: usize = 4 + 8 + vp8l_payload.len + pad;
+
+    var simple = try allocator.alloc(u8, 8 + riff_body_len);
+    @memcpy(simple[0..4], "RIFF");
+    mem.writeInt(u32, simple[4..8], @intCast(riff_body_len), .little);
+    @memcpy(simple[8..12], "WEBP");
+    @memcpy(simple[12..16], "VP8L");
+    mem.writeInt(u32, simple[16..20], @intCast(vp8l_payload.len), .little);
+    @memcpy(simple[20 .. 20 + vp8l_payload.len], vp8l_payload);
+    if (pad == 1) simple[20 + vp8l_payload.len] = 0;
+
+    if (xmp.len == 0) {
+        return simple;
+    }
+    defer allocator.free(simple);
+    return webpAttachXmp(allocator, simple, xmp);
+}
+
+// ============================================================================
 // PNG Encoder & Decoder (Pure Zig, std.compress.flate)
 // ============================================================================
 
@@ -2814,6 +3443,68 @@ test "webp attach xmp simple and extended vp8x" {
     try t.expectError(error.InvalidWebp, webpAttachXmp(t.allocator, "not-webp", xmp));
 }
 
+test "webp lossless vp8l encode container structure, alpha flag, and xmp" {
+    const t = std.testing;
+    const xmp = try buildSrXmp(t.allocator, "Real-ESRGANv3-anime-x2", 2, 1730000000);
+    defer t.allocator.free(xmp);
+
+    // 3ch RGB gradient without XMP -> simple RIFF/WEBP/VP8L container, alpha_is_used=0
+    const w: u32 = 17;
+    const h: u32 = 13;
+    var rgb: [w * h * 3]u8 = undefined;
+    for (0..h) |y| {
+        for (0..w) |x| {
+            const idx = (y * w + x) * 3;
+            rgb[idx] = @intCast((x * 15 + y * 3) & 0xFF);
+            rgb[idx + 1] = @intCast((y * 19 + 50) & 0xFF);
+            rgb[idx + 2] = @intCast(((x ^ y) * 17) & 0xFF);
+        }
+    }
+    const webp_rgb = try encodeWebpLossless(t.allocator, &rgb, w, h, 3, "");
+    defer t.allocator.free(webp_rgb);
+    try t.expectEqualStrings("RIFF", webp_rgb[0..4]);
+    try t.expectEqualStrings("WEBP", webp_rgb[8..12]);
+    try t.expectEqualStrings("VP8L", webp_rgb[12..16]);
+    try t.expectEqual(@as(u8, 0x2F), webp_rgb[20]);
+    try t.expectEqual(@as(u8, 0), (webp_rgb[24] >> 4) & 1);
+    const dims = webpBitstreamDims("VP8L", webp_rgb[20..]).?;
+    try t.expectEqual(w, dims[0]);
+    try t.expectEqual(h, dims[1]);
+
+    // 4ch RGBA with transparency + XMP -> VP8X (alpha+XMP flags) + VP8L + XMP
+    var rgba: [w * h * 4]u8 = undefined;
+    for (0..w * h) |i| {
+        rgba[i * 4] = rgb[i * 3];
+        rgba[i * 4 + 1] = rgb[i * 3 + 1];
+        rgba[i * 4 + 2] = rgb[i * 3 + 2];
+        rgba[i * 4 + 3] = @intCast((i * 13) & 0xFF);
+    }
+    const webp_rgba = try encodeWebpLossless(t.allocator, &rgba, w, h, 4, xmp);
+    defer t.allocator.free(webp_rgba);
+    try t.expectEqualStrings("RIFF", webp_rgba[0..4]);
+    try t.expectEqualStrings("WEBP", webp_rgba[8..12]);
+    try t.expectEqualStrings("VP8X", webp_rgba[12..16]);
+    try t.expect((webp_rgba[20] & 0x10) != 0); // alpha flag
+    try t.expect((webp_rgba[20] & 0x04) != 0); // XMP flag
+    try t.expect(mem.indexOf(u8, webp_rgba, "VP8L") != null);
+    try t.expect(mem.indexOf(u8, webp_rgba, "VP8 ") == null);
+    var m = (try probeSrMarker(t.allocator, webp_rgba)).?;
+    defer m.deinit(t.allocator);
+    try t.expectEqualStrings("Real-ESRGANv3-anime-x2", m.model);
+    try t.expectEqual(@as(i32, 2), m.scale);
+
+    // 1x1 solid image edge case (single-symbol simple prefix codes)
+    const px1 = [_]u8{ 42, 128, 200 };
+    const webp_1x1 = try encodeWebpLossless(t.allocator, &px1, 1, 1, 3, "");
+    defer t.allocator.free(webp_1x1);
+    try t.expectEqualStrings("VP8L", webp_1x1[12..16]);
+
+    // Invalid inputs
+    try t.expectError(error.InvalidDimensions, encodeWebpLossless(t.allocator, &px1, 0, 1, 3, ""));
+    try t.expectError(error.UnsupportedChannels, encodeWebpLossless(t.allocator, &px1, 1, 1, 5, ""));
+    try t.expectError(error.BufferTooSmall, encodeWebpLossless(t.allocator, &px1, 2, 2, 3, ""));
+}
+
 test "png 2ch gray-alpha and jpeg 1ch/4ch and autorotate 1..8" {
     const t = std.testing;
 
@@ -2876,6 +3567,23 @@ test "png 2ch gray-alpha and jpeg 1ch/4ch and autorotate 1..8" {
             try t.expectEqual(@as(u32, 2), rh);
         }
     }
+
+    // 256-color gradient exercises normal (non-simple) VP8L prefix codes & RLE code-length order.
+    var grad: [256 * 3]u8 = undefined;
+    for (0..256) |i| {
+        grad[i * 3] = @intCast(i);
+        grad[i * 3 + 1] = @intCast(255 - i);
+        grad[i * 3 + 2] = @intCast((i * 3) & 0xFF);
+    }
+    const vp8l_grad = try encodeWebpLossless(t.allocator, &grad, 256, 1, 3, "");
+    defer t.allocator.free(vp8l_grad);
+    try t.expectEqualStrings("RIFF", vp8l_grad[0..4]);
+    try t.expectEqualStrings("WEBP", vp8l_grad[8..12]);
+    try t.expectEqualStrings("VP8L", vp8l_grad[12..16]);
+    try t.expectEqual(@as(u8, 0x2F), vp8l_grad[20]);
+    const dims_grad = webpBitstreamDims("VP8L", vp8l_grad[20..]) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(u32, 256), dims_grad[0]);
+    try t.expectEqual(@as(u32, 1), dims_grad[1]);
 }
 
 fn makeTestExifTiff(allocator: Allocator, little: bool, orientation: u16) ![]u8 {
