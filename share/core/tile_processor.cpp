@@ -571,6 +571,68 @@ auto run_tiled_cpu_pipeline(
         std::vector<std::vector<float>> tta_out_buffers;
         std::vector<const float*> tta_in_ptrs;
         std::vector<float*> tta_out_ptrs;
+        // Bounded multi-orientation TTA sub-batch limit: starts at one same-shape
+        // 4-orientation group per spatial tile in the batch, and halves on OOM.
+        size_t tta_max_subbatch = static_cast<size_t>(std::max(1, init_batch_size)) * 4u;
+
+        auto run_tta_batch_with_oom_fallback = [&](const std::vector<const float*>& inputs,
+                                                   const std::vector<float*>& outputs,
+                                                   int tile_w, int tile_h) -> bool {
+            auto run_slice = [&](auto&& self, size_t offset, size_t count) -> bool {
+                if (cancel_flag) {
+                    return false;
+                }
+                const size_t limit = std::max<size_t>(1, tta_max_subbatch);
+                if (count > limit) {
+                    for (size_t pos = 0; pos < count; ) {
+                        const size_t cur_limit = std::max<size_t>(1, tta_max_subbatch);
+                        const size_t step = std::min(cur_limit, count - pos);
+                        if (!self(self, offset + pos, step)) {
+                            return false;
+                        }
+                        pos += step;
+                    }
+                    return true;
+                }
+
+                expected<void, EngineError> result;
+                if (offset == 0 && count == inputs.size()) {
+                    result = engine.process_batch(
+                        inputs, outputs, tile_w, tile_h, model_channels, cancel_flag);
+                } else {
+                    std::vector<const float*> sub_in(
+                        inputs.begin() + static_cast<std::ptrdiff_t>(offset),
+                        inputs.begin() + static_cast<std::ptrdiff_t>(offset + count));
+                    std::vector<float*> sub_out(
+                        outputs.begin() + static_cast<std::ptrdiff_t>(offset),
+                        outputs.begin() + static_cast<std::ptrdiff_t>(offset + count));
+                    result = engine.process_batch(
+                        sub_in, sub_out, tile_w, tile_h, model_channels, cancel_flag);
+                }
+
+                if (!result.has_value()) {
+                    const EngineError& err = result.error();
+                    if (is_oom_error(err) && !err.submit_stalled) {
+                        effective_batch_size.store(1, std::memory_order_relaxed);
+                        if (count > 1) {
+                            const size_t half = std::max<size_t>(1, count / 2);
+                            tta_max_subbatch = std::min(tta_max_subbatch, half);
+                            LOG_WARNING("TileProcessor",
+                                "TTA tile batch of {} out of memory, retrying with sub-batch size {}",
+                                count, half);
+                            return self(self, offset, half) &&
+                                   self(self, offset + half, count - half);
+                        }
+                        record_engine_failure(err, /*is_single_tile_oom=*/true);
+                        return false;
+                    }
+                    record_engine_failure(err, /*is_single_tile_oom=*/false);
+                    return false;
+                }
+                return true;
+            };
+            return run_slice(run_slice, 0, inputs.size());
+        };
 
         // Shared batch processing + bounded handoff to blend_stage for both
         // scheduling modes (UseLoadThread and !UseLoadThread). Returns false
@@ -594,65 +656,111 @@ auto run_tiled_cpu_pipeline(
                     static_cast<size_t>(out_w) * static_cast<size_t>(out_h) *
                     static_cast<size_t>(model_channels);
 
-                if (tta_in_buffers.size() < batch_count) {
-                    tta_in_buffers.resize(batch_count);
-                    tta_out_buffers.resize(batch_count);
-                }
-                tta_in_ptrs.resize(batch_count);
-                tta_out_ptrs.resize(batch_count);
-                for (size_t i = 0; i < batch_count; ++i) {
-                    if (tta_in_buffers[i].size() < in_floats) {
-                        tta_in_buffers[i].resize(in_floats);
-                    }
-                    if (tta_out_buffers[i].size() < out_floats) {
-                        tta_out_buffers[i].resize(out_floats);
-                    }
-                }
+                // Group the 8 dihedral transforms into 2 same-shape batches:
+                //   Group 0: {0, 2, 4, 6} -> shape (tile_w, tile_h)
+                //   Group 1: {1, 3, 5, 7} -> shape (tile_h, tile_w)
+                // Orientation-major ordering guarantees t=0 writes directly into
+                // batch.output_buffers before t=2,4,6 accumulate, and t=7 runs
+                // last so the final 1/8 scaling is fused into its accumulation.
+                constexpr std::array<std::array<int, 4>, 2> kOrientationGroups{{
+                    {{0, 2, 4, 6}},
+                    {{1, 3, 5, 7}},
+                }};
+                constexpr float kInvTransforms =
+                    1.0f / static_cast<float>(tta::kNumTransforms);
+                const auto& last_region = active_regions[batch.end - 1];
 
-                for (int t = 0; t < tta::kNumTransforms; ++t) {
+                struct TtaItem {
+                    int t;
+                    size_t tile;
+                };
+                std::vector<TtaItem> group_items;
+                group_items.reserve(4 * batch_count);
+
+                for (const auto& group : kOrientationGroups) {
                     if (cancel_flag) {
                         return false;
                     }
-                    if (t == 0) {
-                        if (!run_engine_batch_with_oom_fallback(
-                                batch.batch_inputs, batch.batch_outputs, tile_w, tile_h)) {
+                    const auto [tw, th] = tta::transformed_dims(group[0], tile_w, tile_h);
+                    group_items.clear();
+                    for (int t : group) {
+                        for (size_t i = 0; i < batch_count; ++i) {
+                            group_items.push_back(TtaItem{t, i});
+                        }
+                    }
+
+                    for (size_t chunk_start = 0; chunk_start < group_items.size(); ) {
+                        if (cancel_flag) {
                             return false;
                         }
-                    } else {
-                        const auto [tw, th] = tta::transformed_dims(t, tile_w, tile_h);
-                        for (size_t i = 0; i < batch_count; ++i) {
-                            tta::apply_transform_hwc(
-                                batch.input_buffers[i].data(),
-                                tta_in_buffers[i].data(),
-                                tile_w, tile_h, model_channels, t);
-                            tta_in_ptrs[i] = tta_in_buffers[i].data();
-                            tta_out_ptrs[i] = tta_out_buffers[i].data();
+                        const size_t chunk_limit = std::max<size_t>(1, tta_max_subbatch);
+                        const size_t chunk_len =
+                            std::min(chunk_limit, group_items.size() - chunk_start);
+
+                        size_t scratch_needed = 0;
+                        for (size_t k = 0; k < chunk_len; ++k) {
+                            if (group_items[chunk_start + k].t != 0) {
+                                ++scratch_needed;
+                            }
                         }
-                        if (!run_engine_batch_with_oom_fallback(
+                        if (tta_in_buffers.size() < scratch_needed) {
+                            tta_in_buffers.resize(scratch_needed);
+                            tta_out_buffers.resize(scratch_needed);
+                        }
+                        for (size_t s = 0; s < scratch_needed; ++s) {
+                            if (tta_in_buffers[s].size() < in_floats) {
+                                tta_in_buffers[s].resize(in_floats);
+                            }
+                            if (tta_out_buffers[s].size() < out_floats) {
+                                tta_out_buffers[s].resize(out_floats);
+                            }
+                        }
+
+                        tta_in_ptrs.resize(chunk_len);
+                        tta_out_ptrs.resize(chunk_len);
+                        size_t slot = 0;
+                        for (size_t k = 0; k < chunk_len; ++k) {
+                            const TtaItem item = group_items[chunk_start + k];
+                            if (item.t == 0) {
+                                tta_in_ptrs[k] = batch.input_buffers[item.tile].data();
+                                tta_out_ptrs[k] = batch.output_buffers[item.tile].data();
+                            } else {
+                                tta::apply_transform_hwc(
+                                    batch.input_buffers[item.tile].data(),
+                                    tta_in_buffers[slot].data(),
+                                    tile_w, tile_h, model_channels, item.t);
+                                tta_in_ptrs[k] = tta_in_buffers[slot].data();
+                                tta_out_ptrs[k] = tta_out_buffers[slot].data();
+                                ++slot;
+                            }
+                        }
+
+                        if (!run_tta_batch_with_oom_fallback(
                                 tta_in_ptrs, tta_out_ptrs, tw, th)) {
                             return false;
                         }
-                        for (size_t i = 0; i < batch_count; ++i) {
-                            tta::accumulate_inverse_transform_hwc(
-                                tta_out_buffers[i].data(),
-                                batch.output_buffers[i].data(),
-                                out_w, out_h, model_channels, t);
+
+                        for (size_t k = 0; k < chunk_len; ++k) {
+                            const TtaItem item = group_items[chunk_start + k];
+                            if (item.t != 0) {
+                                const float final_scale =
+                                    (item.t == 7) ? kInvTransforms : 1.0f;
+                                tta::accumulate_inverse_transform_hwc(
+                                    tta_out_ptrs[k],
+                                    batch.output_buffers[item.tile].data(),
+                                    out_w, out_h, model_channels, item.t, final_scale);
+                            }
+                            if (item.tile + 1 == batch_count) {
+                                progress.completed_tiles += static_cast<int>(batch_count);
+                                progress.current_tile_x = last_region.x;
+                                progress.current_tile_y = last_region.y;
+                                if (progress_callback) {
+                                    progress_callback(progress);
+                                }
+                            }
                         }
-                    }
 
-                    progress.completed_tiles += static_cast<int>(batch_count);
-                    const auto& last_region = active_regions[batch.end - 1];
-                    progress.current_tile_x = last_region.x;
-                    progress.current_tile_y = last_region.y;
-                    if (progress_callback) {
-                        progress_callback(progress);
-                    }
-                }
-
-                constexpr float kInvTransforms = 1.0f / static_cast<float>(tta::kNumTransforms);
-                for (size_t i = 0; i < batch_count; ++i) {
-                    for (float& v : batch.output_buffers[i]) {
-                        v *= kInvTransforms;
+                        chunk_start += chunk_len;
                     }
                 }
             }

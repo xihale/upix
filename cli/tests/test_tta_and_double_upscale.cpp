@@ -135,21 +135,57 @@ private:
 };
 
 void test_dihedral_invertibility() {
-    for (auto [w, h] : std::vector<std::pair<int, int>>{{8, 8}, {7, 5}, {5, 9}, {1, 4}}) {
+    for (int ch : {1, 3, 4}) {
+        for (auto [w, h] : std::vector<std::pair<int, int>>{
+                 {8, 8}, {7, 5}, {5, 9}, {1, 4}, {33, 31}, {65, 19}}) {
+            std::vector<float> src(static_cast<size_t>(w) * static_cast<size_t>(h) *
+                                   static_cast<size_t>(ch));
+            for (size_t i = 0; i < src.size(); ++i) {
+                src[i] = static_cast<float>(i + 1) * 0.01f;
+            }
+            std::vector<float> tmp(src.size());
+            std::vector<float> acc(src.size());
+            for (int t = 0; t < tta::kNumTransforms; ++t) {
+                std::fill(tmp.begin(), tmp.end(), -1.0f);
+                std::fill(acc.begin(), acc.end(), 0.0f);
+                tta::apply_transform_hwc(src.data(), tmp.data(), w, h, ch, t);
+                tta::accumulate_inverse_transform_hwc(tmp.data(), acc.data(), w, h, ch, t);
+                for (size_t i = 0; i < src.size(); ++i) {
+                    CHECK(std::fabs(acc[i] - src[i]) < 1e-6f);
+                }
+
+                // Verify fused final_scale path matches (init + src) * scale.
+                constexpr float kInit = 0.25f;
+                constexpr float kScale = 0.125f;
+                std::fill(acc.begin(), acc.end(), kInit);
+                tta::accumulate_inverse_transform_hwc(
+                    tmp.data(), acc.data(), w, h, ch, t, kScale);
+                for (size_t i = 0; i < src.size(); ++i) {
+                    const float expected = (kInit + src[i]) * kScale;
+                    CHECK(std::fabs(acc[i] - expected) < 1e-5f);
+                }
+            }
+        }
+    }
+
+    // Large odd-dimension tile exceeding kParallelPixelThreshold (131072) to
+    // exercise the multi-threaded worker pool and partial edge blocks.
+    {
+        constexpr int w = 385;
+        constexpr int h = 383;
         constexpr int ch = 3;
-        std::vector<float> src(static_cast<size_t>(w) * static_cast<size_t>(h) * ch);
+        std::vector<float> src(static_cast<size_t>(w) * h * ch);
         for (size_t i = 0; i < src.size(); ++i) {
-            src[i] = static_cast<float>(i + 1) * 0.01f;
+            src[i] = static_cast<float>((i * 17) % 1009) * 0.001f;
         }
         std::vector<float> tmp(src.size());
         std::vector<float> acc(src.size());
         for (int t = 0; t < tta::kNumTransforms; ++t) {
-            std::fill(tmp.begin(), tmp.end(), -1.0f);
             std::fill(acc.begin(), acc.end(), 0.0f);
             tta::apply_transform_hwc(src.data(), tmp.data(), w, h, ch, t);
-            tta::accumulate_inverse_transform_hwc(tmp.data(), acc.data(), w, h, ch, t);
+            tta::accumulate_inverse_transform_hwc(tmp.data(), acc.data(), w, h, ch, t, 0.125f);
             for (size_t i = 0; i < src.size(); ++i) {
-                CHECK(std::fabs(acc[i] - src[i]) < 1e-6f);
+                CHECK(std::fabs(acc[i] - src[i] * 0.125f) < 1e-5f);
             }
         }
     }
@@ -354,12 +390,164 @@ void test_double_upscale_multipass() {
     CHECK(engine_cancel.process_calls.load() == 1);
 }
 
+class BatchTrackingStubEngine final : public Engine {
+public:
+    explicit BatchTrackingStubEngine(int scale_factor, int model_channels = 3,
+                                     size_t oom_above_batch = 0)
+        : inner_(scale_factor, model_channels, /*advertise_gpu_u8=*/true),
+          oom_above_batch_(oom_above_batch) {}
+
+    auto initialize(DeviceType d, int gpu = -1) -> expected<void, EngineError> override {
+        return inner_.initialize(d, gpu);
+    }
+    auto list_devices() -> std::vector<DeviceCapability> override { return inner_.list_devices(); }
+    auto load_model(const std::string& p, const std::string& b)
+        -> expected<void, EngineError> override {
+        return inner_.load_model(p, b);
+    }
+    auto process(const float* input, float* output, int width, int height,
+                 int channels, const std::atomic<bool>& cancel_flag)
+        -> expected<void, EngineError> override {
+        return inner_.process(input, output, width, height, channels, cancel_flag);
+    }
+
+    auto process_batch(const std::vector<const float*>& inputs,
+                       const std::vector<float*>& outputs,
+                       int width, int height, int channels,
+                       const std::atomic<bool>& cancel_flag)
+        -> expected<void, EngineError> override {
+        batch_sizes.push_back(inputs.size());
+        if (oom_above_batch_ > 0 && inputs.size() > oom_above_batch_) {
+            oom_injections++;
+            return std::unexpected(EngineError{kErrOutOfMemory, "Simulated GPU out of memory"});
+        }
+        return inner_.process_batch(inputs, outputs, width, height, channels, cancel_flag);
+    }
+
+    bool supports_gpu_tile_pipeline() const override { return true; }
+    bool supports_gpu_tile_pipeline_u8() const override { return true; }
+    bool supports_gpu_tile_pipeline_u8_queue() const override { return true; }
+    auto benchmark(int n) -> float override { return inner_.benchmark(n); }
+    void unload_model() override { inner_.unload_model(); }
+    auto current_device() const -> DeviceType override { return DeviceType::GPU_VULKAN; }
+    bool is_initialized() const override { return true; }
+    std::string model_name() const override { return "batch-track-stub"; }
+    int get_scale_factor() const override { return inner_.get_scale_factor(); }
+    int model_input_channels() const override { return inner_.model_input_channels(); }
+    auto get_memory_info() const -> std::pair<size_t, size_t> override { return {0, 0}; }
+
+    int total_process_calls() const { return inner_.process_calls.load(); }
+
+    std::vector<size_t> batch_sizes;
+    int oom_injections = 0;
+
+private:
+    AsymmetricStubEngine inner_;
+    size_t oom_above_batch_ = 0;
+};
+
+void test_tta_batching_and_oom_fallback() {
+    constexpr int ch = 3;
+    constexpr int scale = 2;
+    TileProcessor processor;
+    std::atomic<bool> cancel{false};
+
+    // 1. Square single tile: process_batch should be called 2 times (4 orientations
+    //    per same-shape submit) instead of 8 serial calls.
+    {
+        constexpr int w = 16;
+        constexpr int h = 16;
+        std::vector<float> input(static_cast<size_t>(w) * h * ch);
+        for (size_t i = 0; i < input.size(); ++i) {
+            input[i] = static_cast<float>((i * 41 + 7) % 251) / 255.0f;
+        }
+        TileConfig cfg;
+        cfg.tile_size = 16;
+        cfg.overlap = 0;
+        cfg.batch_size = 1;
+        cfg.tta_mode = true;
+
+        BatchTrackingStubEngine engine(scale, ch);
+        std::vector<float> output(static_cast<size_t>(w * scale) * (h * scale) * ch, 0.0f);
+        auto res = processor.process_image(
+            input.data(), output.data(), w, h, ch, engine, cfg, {}, cancel);
+        CHECK(res.has_value());
+        CHECK(engine.batch_sizes.size() == 2);
+        CHECK(engine.batch_sizes[0] == 4);
+        CHECK(engine.batch_sizes[1] == 4);
+        CHECK(engine.total_process_calls() == 8);
+    }
+
+    // 2. Non-square single tile: 2 same-shape groups ({0,2,4,6} and {1,3,5,7}).
+    {
+        constexpr int w = 11;
+        constexpr int h = 7;
+        std::vector<float> input(static_cast<size_t>(w) * h * ch);
+        for (size_t i = 0; i < input.size(); ++i) {
+            input[i] = static_cast<float>((i * 37) % 251) / 255.0f;
+        }
+        TileConfig cfg;
+        cfg.tile_size = 16;
+        cfg.overlap = 0;
+        cfg.batch_size = 1;
+        cfg.tta_mode = true;
+
+        BatchTrackingStubEngine engine(scale, ch);
+        std::vector<float> output(static_cast<size_t>(w * scale) * (h * scale) * ch, 0.0f);
+        auto res = processor.process_image(
+            input.data(), output.data(), w, h, ch, engine, cfg, {}, cancel);
+        CHECK(res.has_value());
+        CHECK(engine.batch_sizes.size() == 2);
+        CHECK(engine.batch_sizes[0] == 4);
+        CHECK(engine.batch_sizes[1] == 4);
+        CHECK(engine.total_process_calls() == 8);
+    }
+
+    // 3. Simulated OOM fallback: multi-tile run where batches > 2 (and then > 1)
+    //    fail with kErrOutOfMemory must degrade cleanly and match the no-OOM output.
+    {
+        constexpr int w = 12;
+        constexpr int h = 10;
+        std::vector<float> input(static_cast<size_t>(w) * h * ch);
+        for (size_t i = 0; i < input.size(); ++i) {
+            input[i] = static_cast<float>((i * 53 + 13) % 251) / 255.0f;
+        }
+        TileConfig cfg;
+        cfg.tile_size = 6;
+        cfg.overlap = 0;
+        cfg.batch_size = 2;
+        cfg.tta_mode = true;
+
+        BatchTrackingStubEngine ref_eng(scale, ch, /*oom_above_batch=*/0);
+        std::vector<float> ref_out(static_cast<size_t>(w * scale) * (h * scale) * ch, 0.0f);
+        auto ref_res = processor.process_image(
+            input.data(), ref_out.data(), w, h, ch, ref_eng, cfg, {}, cancel);
+        CHECK(ref_res.has_value());
+        // 4 tiles (2x2) with batch_size=2 => 2 batches x 2 orientation groups = 4 submits (< 32).
+        CHECK(ref_eng.batch_sizes.size() < 8 * 4);
+
+        for (size_t oom_cap : {size_t{2}, size_t{1}}) {
+            BatchTrackingStubEngine oom_eng(scale, ch, /*oom_above_batch=*/oom_cap);
+            std::vector<float> oom_out(ref_out.size(), 0.0f);
+            auto oom_res = processor.process_image(
+                input.data(), oom_out.data(), w, h, ch, oom_eng, cfg, {}, cancel);
+            CHECK(oom_res.has_value());
+            CHECK(oom_eng.oom_injections >= 1);
+            CHECK(oom_eng.total_process_calls() == 8 * 4);
+            for (size_t i = 0; i < ref_out.size(); ++i) {
+                CHECK(std::fabs(oom_out[i] - ref_out[i]) < 1e-5f);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     test_dihedral_invertibility();
     test_tta_averaging_and_gpu_bypass();
     test_tta_rgba_streaming_and_cancel();
+    test_tta_batching_and_oom_fallback();
     test_double_upscale_multipass();
     std::println("test_tta_and_double_upscale: PASS");
     return 0;
