@@ -45,7 +45,9 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
     }
 
     std::string error;
-    auto tasks = upix::gather_directory_tasks(input_path, output_path, error);
+    auto tasks = upix::gather_directory_tasks(
+        input_path, output_path, error, /*recursive=*/true,
+        config.filename_template, a.model_name, config.output_scale);
     if (!tasks.has_value()) {
         LOG_ERROR("CLI", "{}", error);
         return 1;
@@ -64,6 +66,7 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
     request.config = config;
     request.recommend_tile_size = effective.recommend_tile_size;
     request.force = a.force;
+    request.overwrite_policy = config.overwrite_policy;
     request.use_gpu = a.use_gpu || (!a.use_cpu && config.gpu_id >= 0);
     request.jobs = a.jobs;
     request.jobs_explicit = a.jobs_explicit;

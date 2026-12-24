@@ -163,6 +163,9 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         req.force = forceOverride || runSnap.force;
         req.overwrite_original = runSnap.overwrite_original;
         req.backup_original = runSnap.backup_original;
+        req.overwrite_policy = runSnap.overwrite_original
+            ? upix::OverwritePolicy::Overwrite
+            : runSnap.overwrite_policy;
         req.recommend_tile_size = (runSnap.tile_size <= 0);
         req.config.use_gpu = runSnap.gpu;
         req.config.gpu_id = runSnap.gpu ? runSnap.gpu_id : -1;
@@ -170,6 +173,10 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         req.config.tile_size = (runSnap.tile_size > 0) ? runSnap.tile_size : 256;
         req.config.tile_overlap = upix::kDefaultTileOverlap;
         req.config.output_quality = runSnap.quality;
+        req.config.overwrite_policy = req.overwrite_policy;
+        if (!runSnap.overwrite_original) {
+            req.config.filename_template = runSnap.filename_template;
+        }
         if (!runSnap.overwrite_original && !runSnap.format.empty()) {
             req.config.output_format = upix::normalize_output_format(runSnap.format);
         }
@@ -222,7 +229,9 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                     std::string outDir = runSnap.custom_out_dir.empty()
                         ? upix::derive_default_output(inp.path, req.model_name, true)
                         : runSnap.custom_out_dir;
-                    auto tasks = upix::gather_directory_tasks(inp.path, outDir, err, runSnap.recursive);
+                    auto tasks = upix::gather_directory_tasks(
+                        inp.path, outDir, err, runSnap.recursive,
+                        req.config.filename_template, req.model_name, req.config.output_scale);
                     if (!tasks) {
                         hadGatherError = true;
                         lastGatherErr = err;
@@ -245,9 +254,18 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                     }
                 }
             } else {
+                double previewScale = req.config.output_scale;
+                if (previewScale <= 0.0) {
+                    for (const auto& m : runSnap.installed) {
+                        if (m.name == req.model_name && m.scale > 0) {
+                            previewScale = static_cast<double>(m.scale);
+                            break;
+                        }
+                    }
+                }
                 std::string outPath = upix::compute_batch_output_path(
                     upix::BatchInput{inp.path, ""}, req.model_name, req.config,
-                    runSnap.custom_out_dir, runSnap.overwrite_original).string();
+                    runSnap.custom_out_dir, runSnap.overwrite_original, previewScale).string();
                 if (!runSnap.overwrite_original) {
                     outPath = detail::uniqueOutputPath(outPath, reservedOutputs);
                 }

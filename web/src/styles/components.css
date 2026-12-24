@@ -430,6 +430,7 @@
   background: var(--bg-surface); color: var(--ink); font-size: var(--fs-sm);
 }
 .dim-input:focus-visible { outline: var(--focus-ring); outline-offset: 1px; border-color: var(--ink-muted); }
+.template-preview { font-size: var(--fs-xs, 11px); color: var(--ink-muted); }
 .field-meta.is-error { color: var(--danger, #e5484d); }
 
 /* ── Determinate progress rule (Vercel blue) ───────────────────────────── */

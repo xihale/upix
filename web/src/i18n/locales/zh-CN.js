@@ -189,6 +189,7 @@ export default {
     sizeAutoPlaceholder: '自动',
     lockAspect: '锁定宽高比',
     outputFormat: '输出格式',
+    filenameTemplate: '文件名模板',
     formatFollow: '跟随',
     quality: '质量',
     lossless: '无损',

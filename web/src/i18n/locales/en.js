@@ -189,6 +189,7 @@ export default {
     sizeAutoPlaceholder: 'Auto',
     lockAspect: 'Lock aspect ratio',
     outputFormat: 'Output format',
+    filenameTemplate: 'Filename template',
     formatFollow: 'Match',
     quality: 'Quality',
     lossless: 'Lossless',
