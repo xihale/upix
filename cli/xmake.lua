@@ -161,6 +161,8 @@ local HOST_TEST_SPECS = {
     -- GroupNorm Vulkan layer: CPU vs GPU parity for pack1/pack4/pack8,
     -- affine=0/1, 1D/2D/3D, multi-tile command buffers, and shared pipeline reuse.
     test_gpu_groupnorm = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- ncnn OpenMP blocktime and Android CPU powersave / thread-sizing contract.
+    test_ncnn_runtime_threading = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
 }
 
 for _, name in ipairs(host_test_targets) do

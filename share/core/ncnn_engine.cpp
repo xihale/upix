@@ -18,6 +18,8 @@
 #include "spirv_pack.hpp"
 #endif
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -827,6 +829,32 @@ NCNNEngineImpl::~NCNNEngineImpl() { unload_model(); }
 
 namespace {
 
+std::optional<int> parse_non_negative_int(const char* raw) {
+    if (raw == nullptr || *raw == '\0') {
+        return std::nullopt;
+    }
+    const char* p = raw;
+    while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p))) {
+        ++p;
+    }
+    if (*p == '\0' || *p == '-') {
+        return std::nullopt;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const long value = std::strtol(p, &end, 10);
+    if (end == p || errno == ERANGE) {
+        return std::nullopt;
+    }
+    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
+        ++end;
+    }
+    if (*end != '\0' || value < 0 || value > std::numeric_limits<int>::max()) {
+        return std::nullopt;
+    }
+    return static_cast<int>(value);
+}
+
 bool is_force_cpu_env() {
     const char* force_cpu = std::getenv("UPIX_FORCE_CPU");
     return force_cpu != nullptr && force_cpu[0] != '\0' &&
@@ -834,6 +862,47 @@ bool is_force_cpu_env() {
 }
 
 } // namespace
+
+namespace detail {
+
+int resolve_openmp_blocktime(bool is_android, int default_blocktime,
+                             const char* env_value_or_null) {
+    const int fallback = is_android ? 0 : default_blocktime;
+    if (const auto parsed = parse_non_negative_int(env_value_or_null)) {
+        return *parsed;
+    }
+    return fallback;
+}
+
+std::optional<int> resolve_cpu_powersave(bool is_android,
+                                         const char* env_value_or_null) {
+    const std::optional<int> fallback = is_android ? std::optional<int>{2} : std::nullopt;
+    if (const auto parsed = parse_non_negative_int(env_value_or_null)) {
+        if (*parsed >= 0 && *parsed <= 2) {
+            return *parsed;
+        }
+    }
+    return fallback;
+}
+
+int resolve_cpu_num_threads(bool is_android, int inference_threads,
+                            std::optional<int> powersave, int big_cpu_count,
+                            int little_cpu_count, int default_threads) {
+    if (inference_threads > 0) {
+        return inference_threads;
+    }
+    if (is_android && powersave.has_value()) {
+        if (*powersave == 2 && big_cpu_count > 0) {
+            return big_cpu_count;
+        }
+        if (*powersave == 1 && little_cpu_count > 0) {
+            return little_cpu_count;
+        }
+    }
+    return default_threads;
+}
+
+} // namespace detail
 
     auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id)
         -> expected<void, EngineError> {
@@ -935,6 +1004,34 @@ bool is_force_cpu_env() {
 
         model_loaded_ = false;
 
+#if defined(__ANDROID__)
+        constexpr bool kIsAndroid = true;
+#else
+        constexpr bool kIsAndroid = false;
+#endif
+        const ncnn::Option default_opt;
+        net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
+            kIsAndroid, default_opt.openmp_blocktime, std::getenv("UPIX_OPENMP_BLOCKTIME"));
+
+        auto configure_cpu_options = [&]() {
+            const auto powersave = detail::resolve_cpu_powersave(
+                kIsAndroid, std::getenv("UPIX_CPU_POWERSAVE"));
+            if (powersave.has_value()) {
+                const int ps_ret = ncnn::set_cpu_powersave(*powersave);
+                if (ps_ret != 0) {
+                    LOG_WARNING("Engine", "ncnn::set_cpu_powersave({}) returned {}", *powersave, ps_ret);
+                }
+            }
+            const int default_threads =
+                (kIsAndroid && powersave.has_value() && *powersave == 0)
+                    ? ncnn::get_cpu_count()
+                    : default_opt.num_threads;
+            net_->opt.num_threads = detail::resolve_cpu_num_threads(
+                kIsAndroid, inference_threads_, powersave,
+                ncnn::get_big_cpu_count(), ncnn::get_little_cpu_count(),
+                default_threads);
+        };
+
         // Set Vulkan device if using GPU
 #if NCNN_VULKAN
         // fp16 is a ~2x throughput win on most mobile/integrated GPUs and the
@@ -987,9 +1084,7 @@ bool is_force_cpu_env() {
                 net_->opt.use_cooperative_matrix = false;
                 net_->opt.use_subgroup_ops = false;
                 current_device_ = DeviceType::CPU;
-                if (inference_threads_ > 0) {
-                    net_->opt.num_threads = inference_threads_;
-                }
+                configure_cpu_options();
             };
 
             if (disable_gpu_fp16) {
@@ -1034,10 +1129,8 @@ bool is_force_cpu_env() {
             net_->opt.use_int8_storage = false;
             // CPU engines created by EnginePool divide the machine's physical
             // cores across sibling engines; standalone engines keep ncnn's
-            // default (one thread per logical CPU).
-            if (inference_threads_ > 0) {
-                net_->opt.num_threads = inference_threads_;
-            }
+            // default on desktop and target big cores on Android.
+            configure_cpu_options();
         }
 #else
         net_->opt.use_vulkan_compute = false;
@@ -1045,10 +1138,15 @@ bool is_force_cpu_env() {
         net_->opt.use_fp16_storage = false;
         net_->opt.use_fp16_arithmetic = false;
         net_->opt.use_int8_storage = false;
-        if (inference_threads_ > 0) {
-            net_->opt.num_threads = inference_threads_;
-        }
+        configure_cpu_options();
 #endif
+
+        LOG_INFO("Engine",
+                 "Runtime threading: device={} num_threads={} openmp_blocktime={}ms cpu_powersave={}",
+                 current_device_ == DeviceType::GPU_VULKAN ? "gpu" : "cpu",
+                 net_->opt.num_threads,
+                 net_->opt.openmp_blocktime,
+                 ncnn::get_cpu_powersave());
 
 #if NCNN_VULKAN
         const uint32_t frozen_key = option_key(net_->opt);
