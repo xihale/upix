@@ -1020,6 +1020,31 @@ int main() {
         }
     }
 
+    // 14. Model download cancellation clears downloading state and sets neutral status without error notice
+    {
+        setEnvVar("UPIX_FAKE", "1");
+        const fs::path cancelPrefsFile = tmpRoot / "cancel_dl_prefs.json";
+        upix::gui::AppState app(cancelPrefsFile.string());
+        app.applyFixture("models");
+        {
+            auto s = app.snapshot();
+            CHECK(s.downloading == "BSRGAN-x4");
+            CHECK(s.download_pct == 60);
+        }
+        const int noticeSeqBefore = app.snapshot().notice_seq;
+        app.cancelModelDownload();
+        {
+            auto s = app.snapshot();
+            CHECK(s.downloading.empty());
+            CHECK(s.download_pct == -1);
+            CHECK(!s.models_status.empty());
+            CHECK(s.notice_seq == noticeSeqBefore);
+        }
+        app.clearModelsStatus();
+        CHECK(app.snapshot().models_status.empty());
+        unsetEnvVar("UPIX_FAKE");
+    }
+
     fs::remove_all(tmpRoot, ec);
     std::println("test_app_state_jobs: PASS");
     return 0;

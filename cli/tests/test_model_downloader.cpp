@@ -1,5 +1,6 @@
 // End-to-end checks for staged model downloads through curl's file:// protocol.
 // Run: xmake build test_model_downloader && cli/build/test_model_downloader
+#include <atomic>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -168,6 +169,58 @@ int main() {
         !no_stage_residue(models_dir)) {
         std::println("nonregular destination was changed or left stage residue");
         return 1;
+    }
+
+    // Pre-cancelled download aborts immediately without installing or leaving staging residue.
+    {
+        fs::path cancel_dir = tmp / "models-cancel-pre";
+        fs::create_directories(cancel_dir);
+        bool progress_called = false;
+        auto pre_cancelled = upix::download_model(
+            valid, cancel_dir.string(),
+            [&](const upix::DownloadProgress&) { progress_called = true; },
+            kPolicy,
+            []() { return true; });
+        if (pre_cancelled.ok || !pre_cancelled.cancelled || progress_called ||
+            fs::exists(cancel_dir / "foo.param") || fs::exists(cancel_dir / "foo.bin") ||
+            !no_stage_residue(cancel_dir)) {
+            std::println(stderr, "pre-cancelled download did not abort cleanly");
+            return 1;
+        }
+    }
+
+    // Mid-transfer cancellation aborts libcurl write callback, sets cancelled=true,
+    // preserves untouched destination, and cleans up staging directory.
+    {
+        fs::path cancel_dir = tmp / "models-cancel-mid";
+        fs::create_directories(cancel_dir);
+        // Build a large enough payload (>64 KB uncompressed) to span multiple libcurl write chunks.
+        std::string big_bin(256 * 1024, '\0');
+        for (std::size_t i = 0; i < big_bin.size(); ++i) {
+            big_bin[i] = static_cast<char>((i * 31u + 17u) & 0xFFu);
+        }
+        fs::path big_zip = tmp / "big.zip";
+        if (!make_zip(big_zip, {{"bar.param", "param-big"}, {"bar.bin", big_bin}})) {
+            std::println(stderr, "big zip build failed");
+            return 1;
+        }
+        std::atomic<bool> cancel_flag{false};
+        int progress_calls = 0;
+        auto mid_cancelled = upix::download_model(
+            model_for("bar", big_zip), cancel_dir.string(),
+            [&](const upix::DownloadProgress&) {
+                ++progress_calls;
+                cancel_flag.store(true, std::memory_order_release);
+            },
+            kPolicy,
+            [&]() { return cancel_flag.load(std::memory_order_acquire); });
+        if (mid_cancelled.ok || !mid_cancelled.cancelled || progress_calls < 1 ||
+            fs::exists(cancel_dir / "bar.param") || fs::exists(cancel_dir / "bar.bin") ||
+            !no_stage_residue(cancel_dir)) {
+            std::println(stderr, "mid-transfer cancel failed: ok={} cancelled={} calls={} msg={}",
+                         mid_cancelled.ok, mid_cancelled.cancelled, progress_calls, mid_cancelled.message);
+            return 1;
+        }
     }
 
     // Verify 3-source contract: parsing, IDs, fallback chains, and manifest_url.

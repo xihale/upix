@@ -290,21 +290,9 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     const auto& groups = gCachedGroups;
 
     const bool hasDownload = !snap.downloading.empty();
-    bool downloadingRowVisible = false;
-    if (hasDownload) {
-        for (const auto& g : groups) {
-            for (const auto& item : g.items) {
-                if (item.remote && item.name == snap.downloading) {
-                    downloadingRowVisible = true;
-                    break;
-                }
-            }
-            if (downloadingRowVisible) break;
-        }
-    }
     const bool hasStatus = !snap.models_status.empty() && snap.models_status != gDismissedBannerStatus;
     if (snap.models_status.empty()) gDismissedBannerStatus.clear();
-    const bool showBanner = (!hasDownload && hasStatus) || (hasDownload && !downloadingRowVisible);
+    const bool showBanner = hasDownload || hasStatus;
 
     if (snap.remote_error.empty()) gDismissedRemoteError.clear();
     const bool showCatalogErrorCard = groups.empty() && !snap.remote_error.empty() &&
@@ -332,7 +320,11 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     const float errBannerH = std::max(dp(44.0f), std::ceil(std::max(errBannerMsgSz.y, errBannerBtnH)) + dp(14.0f));
 
     const char* emptyTitle = tr(hasFilter ? Key::ModelsEmptyFiltered : Key::ModelsEmptyCatalog);
-    const float bannerH = std::max(dp(40.0f), std::ceil(std::max(msz.y, psz.y)) + dp(16.0f));
+    const char* cancelLabel = tr(Key::ModelsCancel);
+    const float cancelBtnH = std::max(dp(28.0f), std::ceil(calcText(sansMed, labelFs, cancelLabel).y) + dp(10.0f));
+    const float cancelBtnW = std::max(dp(64.0f), std::ceil(calcText(sansMed, labelFs, cancelLabel).x) + dp(22.0f));
+    const float closeSz = dp(28.0f);
+    const float bannerH = std::max(dp(40.0f), std::ceil(std::max({msz.y, psz.y, hasDownload ? cancelBtnH : closeSz})) + dp(16.0f));
 
     // Pass 1: Build ONE unified page flex tree.
     static flex::Context pageCtx;
@@ -376,7 +368,6 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     // 3. Conditional Download / Status Banner
     const float progressH = dp(ctl::geom::PROGRESS_H);
-    const float closeSz = dp(28.0f);
     auto banner = page.row({
         .padding = flex::Edges::only(dp(14.0f), dp(6.0f), dp(8.0f), dp(6.0f)),
         .gap = dp(10.0f),
@@ -398,7 +389,10 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
         .visible = hasDownload,
     });
     const auto pctTextSlot = pctBox.slot(flex::Fixed(std::ceil(psz.x)), flex::Fixed(psz.y));
-    const auto closeSlot = banner.slot(flex::Fixed(closeSz), flex::Fixed(closeSz));
+    const auto cancelSlot = banner.slot(flex::Fixed(cancelBtnW), flex::Fixed(cancelBtnH),
+                                        flex::AlignSelf::Center, {}, hasDownload);
+    const auto closeSlot = banner.slot(flex::Fixed(closeSz), flex::Fixed(closeSz),
+                                       flex::AlignSelf::Center, {}, !hasDownload);
 
     // 3b. Conditional Inline Remote Catalog Error Banner (when installed models exist)
     auto errBanner = page.row({
@@ -533,8 +527,13 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
             }
         }
 
-        if (ctl::iconAction(cdl, ImGui::GetID("models.clear_status"), pageFx.p0(closeSlot), closeSz,
-                            "x", tr(Key::ModelsCloseBanner), sans, dp(11.5f), rMd, true, false)) {
+        if (hasDownload) {
+            if (ctl::secondaryButton(cdl, ImGui::GetID("models.cancel_download"), cancelLabel, sansMed,
+                                     pageFx.p0(cancelSlot), pageFx.p1(cancelSlot), nullptr, true, false, labelFs)) {
+                app.cancelModelDownload();
+            }
+        } else if (ctl::iconAction(cdl, ImGui::GetID("models.clear_status"), pageFx.p0(closeSlot), closeSz,
+                                   "x", tr(Key::ModelsCloseBanner), sans, dp(11.5f), rMd, true, false)) {
             gDismissedBannerStatus = snap.models_status;
             app.clearModelsStatus();
         }
