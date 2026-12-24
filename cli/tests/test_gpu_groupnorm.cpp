@@ -304,14 +304,14 @@ int run_parity_suite(ncnn::VulkanDevice* dev, const ncnn::Option& base_opt, cons
         upix::detail::GroupNormLayer layer;
         CHECK(setup_layer(layer, dev, opt, 4, 32, 1e-5f, 1, 9001u));
 
-        constexpr int kTiles = 4;
+        constexpr size_t kTiles = 4;
         std::vector<ncnn::Mat> cpu_refs(kTiles);
         std::vector<ncnn::Mat> upload_keep_alives(kTiles);
         std::vector<ncnn::VkMat> gpu_blobs(kTiles);
         std::vector<ncnn::Mat> packed_outs(kTiles);
 
         ncnn::VkCompute cmd(dev);
-        for (int t = 0; t < kTiles; ++t) {
+        for (size_t t = 0; t < kTiles; ++t) {
             ncnn::Mat tile = make_input_blob(3, 32, 48, 32, 5000u + static_cast<uint32_t>(t) * 97u);
             // Scale each tile differently so aliasing would produce large errors.
             const float scale = 0.5f + static_cast<float>(t) * 1.5f;
@@ -332,12 +332,12 @@ int run_parity_suite(ncnn::VulkanDevice* dev, const ncnn::Option& base_opt, cons
         }
         CHECK(cmd.submit_and_wait() == 0);
 
-        for (int t = 0; t < kTiles; ++t) {
+        for (size_t t = 0; t < kTiles; ++t) {
             ncnn::Mat gpu_out;
             finish_unpack_to_pack1(packed_outs[t], 8, gpu_out);
             const float diff = max_abs_diff(cpu_refs[t], gpu_out);
             if (diff > tol) {
-                std::fprintf(stderr, "FAIL [%s] multi_tile[%d]: max_abs_diff=%g > tol=%g\n",
+                std::fprintf(stderr, "FAIL [%s] multi_tile[%zu]: max_abs_diff=%g > tol=%g\n",
                              profile_tag, t, static_cast<double>(diff), static_cast<double>(tol));
                 layer.destroy_pipeline(opt);
                 return 1;
