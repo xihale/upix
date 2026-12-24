@@ -48,6 +48,10 @@ export default {
     retrying: '重试中…',
     detailsLabel: '技术详情',
   },
+  pwa: {
+    updateAvailable: 'Upix Web 新版本已就绪',
+    reload: '立即更新',
+  },
   theme: {
     system: '跟随系统',
     light: '浅色',
