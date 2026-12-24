@@ -59,10 +59,21 @@ class AppSettingsRepository(context: Context) {
         prefs.edit { putString(KEY_QUALITY_ENHANCEMENT_SETTINGS, json.encodeToString(settings)) }
     }
 
+    /** 读取持久化的模型下载镜像源；无记录或无效时回退至地区默认源。 */
+    fun loadModelSource(): ModelSource {
+        val stored = prefs.getString(KEY_MODEL_SOURCE, null)
+        return ModelSource.fromId(stored) ?: ModelSource.defaultForLocale()
+    }
+
+    fun saveModelSource(source: ModelSource) {
+        prefs.edit { putString(KEY_MODEL_SOURCE, source.id) }
+    }
+
     private companion object {
         const val PREFS_NAME = "upix_settings"
         const val KEY_ENCODER_SETTINGS = "encoder_settings"
         const val KEY_OUTPUT_SIZING_SETTINGS = "output_sizing_settings"
         const val KEY_QUALITY_ENHANCEMENT_SETTINGS = "quality_enhancement_settings"
+        const val KEY_MODEL_SOURCE = "model_source"
     }
 }

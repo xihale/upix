@@ -18,6 +18,15 @@ object NCNNEngine {
      * format as [nativeCapabilities]; empty = nothing learned / no PC.
      */
     external fun nativePeerCapabilities(): String
+    /**
+     * Local on-device processing progress callback (native engine -> Kotlin).
+     * [stage]: 0 = tile inference ([percent] 0..100, [etaSeconds] >= 0, 0 = unknown),
+     * 1 = encoding output.
+     */
+    fun interface LocalProgressListener {
+        fun onProgress(stage: Int, percent: Int, etaSeconds: Int)
+    }
+
     external fun nativeProcessImage(
         enginePtr: Long,
         inputImage: ByteArray,
@@ -37,8 +46,10 @@ object NCNNEngine {
         outputWidth: Int,
         outputHeight: Int,
         resizeFilter: String,
-        ttaMode: Boolean,
-        doubleUpscale: Boolean
+        metadataBytes: ByteArray?,
+        progressListener: LocalProgressListener? = null,
+        ttaMode: Boolean = false,
+        doubleUpscale: Boolean = false
     ): ByteArray?
 
     fun processImage(
@@ -54,6 +65,8 @@ object NCNNEngine {
         outputWidth: Int = 0,
         outputHeight: Int = 0,
         resizeFilter: String = "lanczos",
+        metadataBytes: ByteArray? = null,
+        progressListener: LocalProgressListener? = null,
         ttaMode: Boolean = false,
         doubleUpscale: Boolean = false
     ): ByteArray? = nativeProcessImage(
@@ -75,6 +88,8 @@ object NCNNEngine {
         outputWidth = outputWidth,
         outputHeight = outputHeight,
         resizeFilter = resizeFilter,
+        metadataBytes = metadataBytes,
+        progressListener = progressListener,
         ttaMode = ttaMode,
         doubleUpscale = doubleUpscale
     )
@@ -192,15 +207,25 @@ object NCNNEngine {
      * unavailable). [format] selects the decoder (jpg/png/webp/avif).
      * [exifOrientation] is the raw EXIF code (1-8, 1 = none) for formats whose
      * EXIF only Kotlin can parse (png/webp); JPEG orientation is parsed
-     * natively. [outMeta] receives `[width, height, channels]`; returns the
-     * pixel bytes or null.
+     * natively. [outMeta] receives `[width, height, channels]`; optional
+     * [outImageMetadata] (length >= 1) receives serialized `ImageMetadata`
+     * bytes (or null when none). Returns the pixel bytes or null.
      */
     external fun nativeDecodeImage(
         encodedImage: ByteArray,
         format: String,
         exifOrientation: Int,
-        outMeta: LongArray
+        outMeta: LongArray,
+        outImageMetadata: Array<ByteArray?>? = null
     ): ByteArray?
+
+    /**
+     * Extracts and serializes container metadata (EXIF with Orientation reset
+     * to 1, ICC profile, PNG metadata chunks) from encoded image bytes without
+     * decoding pixels. Used by the BitmapFactory fallback decode route; returns
+     * null when no supported metadata is present or on parse error.
+     */
+    external fun nativeExtractMetadata(encodedImage: ByteArray): ByteArray?
 
     external fun nativeGetScaleFactor(enginePtr: Long): Int
     external fun nativeRelease(enginePtr: Long)

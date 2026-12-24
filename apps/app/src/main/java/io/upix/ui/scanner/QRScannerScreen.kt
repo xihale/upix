@@ -64,7 +64,6 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -96,7 +95,6 @@ fun QRScannerScreen(
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
-    val resources = LocalResources.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val permissionDeniedMessage = stringResource(R.string.scanner_permission_denied)
     val scanFailedMessage = stringResource(R.string.scanner_scan_failed)
@@ -245,9 +243,7 @@ fun QRScannerScreen(
                             }
                         }
                     } catch (throwable: Throwable) {
-                        val message = throwable.message
-                            ?.let { raw -> resources.getString(R.string.scanner_scan_failed_detail, raw) }
-                            ?: scanFailedMessage
+                        val message = resolveScannerDecodeError(throwable, scanFailedMessage)
                         mainExecutor.execute {
                             if (!disposed.get()) {
                                 scanError = message
@@ -292,9 +288,7 @@ fun QRScannerScreen(
                 }
             },
             onError = { throwable ->
-                scanError = throwable.message
-                    ?.let { raw -> resources.getString(R.string.scanner_camera_failed_detail, raw) }
-                    ?: cameraFailedMessage
+                scanError = resolveScannerCameraError(throwable, cameraFailedMessage)
             }
         )
 
@@ -476,6 +470,22 @@ private fun decodeQrPayload(
         pixelStride = plane.pixelStride,
         rotationDegrees = imageProxy.imageInfo.rotationDegrees
     )
+}
+
+internal fun resolveScannerDecodeError(
+    throwable: Throwable,
+    localizedMessage: String
+): String {
+    Log.w(TAG, "QR decode failed", throwable)
+    return localizedMessage
+}
+
+internal fun resolveScannerCameraError(
+    throwable: Throwable,
+    localizedMessage: String
+): String {
+    Log.e(TAG, "Failed to bind camera use cases", throwable)
+    return localizedMessage
 }
 
 internal fun createAnalysisResolutionSelector(): ResolutionSelector =

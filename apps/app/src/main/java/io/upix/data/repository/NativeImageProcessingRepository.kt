@@ -513,6 +513,12 @@ class NativeImageProcessingRepository(
         override fun process(
             input: ResolvedImageInput,
             outputFile: File
+        ): Result<NativeProcessResult> = process(input, outputFile, null)
+
+        override fun process(
+            input: ResolvedImageInput,
+            outputFile: File,
+            onProgress: ((stage: Int, percent: Int, etaSeconds: Int) -> Unit)?
         ): Result<NativeProcessResult> = runCatching {
             val activeEnginePtr = enginePtr
             require(activeEnginePtr != 0L) { "Native session already closed" }
@@ -561,6 +567,11 @@ class NativeImageProcessingRepository(
                     "quality=${settings.normalizedQuality}"
             )
 
+            val progressListener = onProgress?.let { callback ->
+                NCNNEngine.LocalProgressListener { stage, percent, etaSeconds ->
+                    callback(stage, percent, etaSeconds)
+                }
+            }
             val outputBytes = NCNNEngine.processImage(
                 enginePtr = activeEnginePtr,
                 inputImage = decoded.rgbBytes,
@@ -574,6 +585,8 @@ class NativeImageProcessingRepository(
                 outputWidth = sizing.effectiveOutputWidth,
                 outputHeight = sizing.effectiveOutputHeight,
                 resizeFilter = sizing.resizeFilter.wireValue,
+                metadataBytes = decoded.metadataBytes,
+                progressListener = progressListener,
                 ttaMode = ttaMode,
                 doubleUpscale = doubleUpscale
             )

@@ -5,6 +5,9 @@
 #include "utils/exif.hpp"
 #include "utils/logger.hpp"
 #include "utils/network.hpp"
+#ifndef _WIN32
+#include "utils/wake_signal.hpp"
+#endif
 #include "utils/crypto.hpp"
 #include "utils/crypto_sodium.hpp"
 #include <algorithm>
@@ -67,7 +70,7 @@ auto Coordinator::send_encrypted(WorkerConnection& conn, MessageType type,
 auto Coordinator::recv_encrypted(WorkerConnection& conn)
     -> std::optional<std::pair<MessageHeader, std::vector<uint8_t>>> {
     if (!conn.session.active()) return std::nullopt;
-    std::vector<uint8_t> hdr_buf(Protocol::HEADER_SIZE);
+    std::array<uint8_t, Protocol::HEADER_SIZE> hdr_buf{};
     auto hdr_recv = conn.socket->receive_all(hdr_buf.data(), hdr_buf.size());
     if (!hdr_recv.has_value()) return std::nullopt;
     auto parsed = Protocol::parse_header(hdr_buf);
@@ -93,7 +96,7 @@ auto Coordinator::recv_encrypted_poll(WorkerConnection& conn, int poll_ms,
     // tick must never abandon a partially received frame while the peer is
     // merely slow — that would corrupt the stream framing).
     conn.socket->set_recv_timeout(poll_ms);
-    std::vector<uint8_t> hdr_buf(Protocol::HEADER_SIZE);
+    std::array<uint8_t, Protocol::HEADER_SIZE> hdr_buf{};
     size_t got = 0;
     while (got < Protocol::HEADER_SIZE) {
         // Single-shot receive() per call: the io lock is taken and released
@@ -301,6 +304,22 @@ uint32_t Coordinator::declared_chunk_len(const CapturedSubmit& cap) {
     return p.input_data_length;
 }
 
+void Coordinator::stage_chunk_data(CapturedSubmit& cap,
+                                   std::vector<uint8_t>&& chunk,
+                                   uint32_t want) {
+    if (chunk.empty()) {
+        return;
+    }
+    if (cap.staged_data.empty()) {
+        if (chunk.size() == want) {
+            cap.staged_data = std::move(chunk);
+            return;
+        }
+        cap.staged_data.reserve(want);
+    }
+    cap.staged_data.insert(cap.staged_data.end(), chunk.begin(), chunk.end());
+}
+
 // EXIF sniff → decode → channel normalize → orientation bake. Byte-identical
 // to what run_client_task has always built inline; factored out so the
 // submit-ahead prefetch thread can produce the same input state while the
@@ -366,26 +385,27 @@ void Coordinator::start_ahead_decode(CapturedSubmit& cap) {
     AheadDecode* state = cap.ahead.get();
     ClientTaskSubmit task{};
     const size_t header_size = parse_submit_header(cap.payload, task);
-    // Source snapshot: staged chunks for chunked submits, the payload tail
-    // for legacy inline ones. Either way a copy — the entry keeps owning its
-    // bytes because reassembly/serving reads them again later.
+    // Transfer ownership of staged_data into the prefetch worker for chunked
+    // submits (once cap.ahead != nullptr, staged_data has moved out). Legacy
+    // inline submits still copy the payload tail.
     std::vector<uint8_t> source;
     if (cap.staged_data.empty() && header_size > 0 &&
         cap.payload.size() > header_size) {
         source.assign(cap.payload.begin() + static_cast<std::ptrdiff_t>(header_size),
                       cap.payload.end());
     } else {
-        source = cap.staged_data;
+        source = std::move(cap.staged_data);
+        cap.staged_data.clear();
     }
-    const auto bytes = std::make_shared<const std::vector<uint8_t>>(
-        std::move(source));
     state->worker = std::make_unique<std::jthread>(
-        [this, state, task, bytes](std::stop_token) {
+        [this, state, task, bytes = std::move(source)](std::stop_token) mutable {
             std::vector<uint8_t> pixels;
             ImageMetadata metadata;
             int w = 0, h = 0, c = 0;
             const auto err = prepare_task_input(
-                task, *bytes, pixels, w, h, c, metadata);
+                task, bytes, pixels, w, h, c, metadata);
+            bytes.clear();
+            bytes.shrink_to_fit();
             {
                 std::lock_guard<std::mutex> lk(state->mtx);
                 if (err) {
@@ -448,6 +468,9 @@ void Coordinator::maybe_launch_head_prefetch(
 }
 
 bool Coordinator::capture_input_complete(const CapturedSubmit& cap) {
+    if (cap.ahead != nullptr) {
+        return true;
+    }
     if (cap.payload.size() == sizeof(ClientTaskSubmit) ||
         cap.payload.size() == kLegacyClientTaskSubmitSize) {
         // Chunked framing: complete once staged bytes reach the declared len.
@@ -462,7 +485,7 @@ bool Coordinator::capture_input_complete(const CapturedSubmit& cap) {
     return true;
 }
 
-bool Coordinator::assemble_capture(const CapturedSubmit& cap,
+bool Coordinator::assemble_capture(CapturedSubmit& cap,
                                    ClientTaskSubmit& task_out,
                                    std::vector<uint8_t>& input_out,
                                    std::string& err) {
@@ -474,13 +497,21 @@ bool Coordinator::assemble_capture(const CapturedSubmit& cap,
     const uint32_t data_len = task_out.input_data_length;
 
     if (cap.payload.size() == header_size) {
-        // Chunked: staged_data must hold exactly the declared payload.
+        // Chunked: staged_data holds the declared payload unless ownership
+        // already transferred to cap.ahead.
         if (data_len == 0 || data_len > MAX_NETWORK_PAYLOAD) {
             err = "invalid chunked submit size";
             return false;
         }
-        input_out.resize(data_len);
-        std::memcpy(input_out.data(), cap.staged_data.data(), data_len);
+        if (cap.ahead != nullptr) {
+            input_out.clear();
+            return true;
+        }
+        input_out = std::move(cap.staged_data);
+        cap.staged_data.clear();
+        if (input_out.size() > data_len) {
+            input_out.resize(data_len);
+        }
         return true;
     }
 
@@ -490,6 +521,10 @@ bool Coordinator::assemble_capture(const CapturedSubmit& cap,
         header_size + data_len > cap.payload.size()) {
         err.clear();
         return false;
+    }
+    if (cap.ahead != nullptr) {
+        input_out.clear();
+        return true;
     }
     input_out.assign(cap.payload.begin() + static_cast<std::ptrdiff_t>(header_size),
                      cap.payload.end());
@@ -502,6 +537,15 @@ bool Coordinator::pump_session_submits(
     CapturedSubmit&& first) {
     std::deque<CapturedSubmit> captures;
     captures.push_back(std::move(first));
+#ifndef _WIN32
+    // Declared BEFORE inflight so every worker jthread joins before wake is
+    // destroyed, even on early return or exception unwind.
+    WakeSignal wake;
+    const bool use_event_wait = wake.valid();
+    if (use_event_wait) {
+        conn.socket->set_recv_timeout(detail::SESSION_FRAME_TIMEOUT_MS);
+    }
+#endif
     std::vector<std::unique_ptr<LiveTask>> inflight;
 
     // Every exit path joins workers BEFORE returning — they reference conn.
@@ -547,12 +591,29 @@ bool Coordinator::pump_session_submits(
     };
 
     for (;;) {
-        // Shutdown must not orphan workers spinning on an dead socket: flip
-        // cancel every iteration and bail out as soon as a joinable wake-up
-        // (any Timeout/Error tick reaches here within TASK_FRAME_POLL_MS).
+#ifndef _WIN32
+        // Drain BEFORE inspecting st.stop_requested(), run.done, and
+        // run.progress_pct: any worker signal arriving after this drain makes
+        // wake.fd() readable again so wait_readable() cannot lose a wakeup.
+        if (use_event_wait) {
+            wake.drain();
+        }
+#endif
+        // Shutdown must not orphan workers spinning on a dead socket: flip
+        // cancel every iteration and bail out immediately on stop().
         if (st.stop_requested()) {
             cancel_all_and_join();
             return false;
+        }
+
+        // Reap finished tasks BEFORE spawning so freed worker slots are
+        // immediately refilled from any ready capture without blocking again.
+        for (auto it = inflight.begin(); it != inflight.end();) {
+            if ((*it)->run->done.load(std::memory_order_acquire)) {
+                it = inflight.erase(it);
+            } else {
+                ++it;
+            }
         }
 
         // A head capture shorter than the submit struct can never become
@@ -588,12 +649,15 @@ bool Coordinator::pump_session_submits(
                 return false;  // broken legacy framing: drop the connection
             }
             LOG_INFO("Coordinator", "Serving staged submit: {} ({})",
-                     detail::format_bytes(input.size()),
+                     detail::format_bytes(task.input_data_length),
                      (cap.payload.size() == sizeof(ClientTaskSubmit) ||
                       cap.payload.size() == kLegacyClientTaskSubmitSize)
                          ? "chunked" : "inline");
 
             auto live = std::make_unique<LiveTask>();
+#ifndef _WIN32
+            live->run->wake_signal = use_event_wait ? &wake : nullptr;
+#endif
             auto predecoded = std::move(cap.ahead);
             auto* run_ptr = live->run.get();
             live->thread = std::jthread(
@@ -609,14 +673,6 @@ bool Coordinator::pump_session_submits(
         // worker slots are occupied, start its prefetch decode immediately.
         maybe_launch_head_prefetch(captures);
 
-        // Reap finished tasks and exit once nothing is left to serve.
-        for (auto it = inflight.begin(); it != inflight.end();) {
-            if ((*it)->run->done.load()) {
-                it = inflight.erase(it);
-            } else {
-                ++it;
-            }
-        }
         grant_front_send();
         if (inflight.empty() && captures.empty()) {
             // Batch lull: hand control back to the session loop's blocking
@@ -631,7 +687,7 @@ bool Coordinator::pump_session_submits(
         if (transport_ok && !inflight.empty()) {
             const int pending_pct =
                 inflight.front()->run->progress_pct.exchange(
-                    -1, std::memory_order_relaxed);
+                    -1, std::memory_order_acq_rel);
             if (pending_pct >= 0) {
                 const bool perf_timer = std::getenv("UPIX_PIPELINE_TIMER") != nullptr;
                 TaskProgress msg{};
@@ -654,24 +710,52 @@ bool Coordinator::pump_session_submits(
         }
 
         std::optional<std::pair<MessageHeader, std::vector<uint8_t>>> frame;
-        const auto pf_t0 = std::chrono::steady_clock::now();
-        const auto poll = recv_encrypted_poll(conn, detail::TASK_FRAME_POLL_MS, frame);
-        if (std::getenv("UPIX_PIPELINE_TIMER") != nullptr &&
-            std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - pf_t0).count() > 500) {
-            LOG_INFO("Coordinator",
-                     "[PERF] poll tick took {:.1f} ms",
-                     std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - pf_t0).count());
-        }
-        if (poll == FramePoll::Timeout) {
-            continue;
-        }
-        if (poll == FramePoll::Error) {
-            LOG_WARNING("Coordinator",
-                        "Connection lost while task(s) were running; canceling");
-            cancel_all_and_join();
-            return false;
+#ifndef _WIN32
+        if (use_event_wait) {
+            const auto wr = conn.socket->wait_readable(wake.fd(), -1);
+            if (wr == TCPSocket::WaitResult::Wakeup ||
+                wr == TCPSocket::WaitResult::Timeout) {
+                continue;
+            }
+            if (wr == TCPSocket::WaitResult::Error) {
+                LOG_WARNING("Coordinator",
+                            "Connection lost while task(s) were running; canceling");
+                cancel_all_and_join();
+                return false;
+            }
+            if (st.stop_requested()) {
+                cancel_all_and_join();
+                return false;
+            }
+            frame = recv_encrypted(conn);
+            if (!frame) {
+                LOG_WARNING("Coordinator",
+                            "Connection lost while task(s) were running; canceling");
+                cancel_all_and_join();
+                return false;
+            }
+        } else
+#endif
+        {
+            const auto pf_t0 = std::chrono::steady_clock::now();
+            const auto poll = recv_encrypted_poll(conn, detail::TASK_FRAME_POLL_MS, frame);
+            if (std::getenv("UPIX_PIPELINE_TIMER") != nullptr &&
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - pf_t0).count() > 500) {
+                LOG_INFO("Coordinator",
+                         "[PERF] poll tick took {:.1f} ms",
+                         std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - pf_t0).count());
+            }
+            if (poll == FramePoll::Timeout) {
+                continue;
+            }
+            if (poll == FramePoll::Error) {
+                LOG_WARNING("Coordinator",
+                            "Connection lost while task(s) were running; canceling");
+                cancel_all_and_join();
+                return false;
+            }
         }
 
         if (st.stop_requested()) {
@@ -688,16 +772,14 @@ bool Coordinator::pump_session_submits(
         // mismatch / sender bug): answer a PER-TASK error and abandon only
         // that capture so the peer can fall back to a legacy single-frame
         // submit on this live session. Never drop the connection here.
-        if (!captures.empty()) {
+        if (!captures.empty() && !captures.front().ahead) {
             const uint32_t want = declared_chunk_len(captures.front());
-            const size_t& have = captures.front().staged_data.size();
+            const size_t have = captures.front().staged_data.size();
             if (want > 0 && have < want) {
                 CapturedSubmit& head = captures.front();
                 if (frame->first.type == MessageType::MSG_CLIENT_DATA &&
                     frame->second.size() <= want - have) {
-                    head.staged_data.insert(head.staged_data.end(),
-                                            frame->second.begin(),
-                                            frame->second.end());
+                    stage_chunk_data(head, std::move(frame->second), want);
                     maybe_launch_head_prefetch(captures);
                     continue;
                 }
@@ -743,19 +825,18 @@ bool Coordinator::pump_session_submits(
         }
 
         if (frame->first.type == MessageType::MSG_CLIENT_DATA && !captures.empty() &&
-            declared_chunk_len(captures.back()) > 0 &&
-            frame->second.size() <=
-                declared_chunk_len(captures.back()) -
-                    captures.back().staged_data.size()) {
-            captures.back().staged_data.insert(captures.back().staged_data.end(),
-                                               frame->second.begin(),
-                                               frame->second.end());
-            // Tail entry fully staged while the GPU may still be busy: start
-            // the prefetch decode now so its inference begins without paying
-            // input prep. Only completions get one — deeper prefetches would
-            // pin decoded frames in RAM for no latency gain.
-            maybe_launch_head_prefetch(captures);
-            continue;
+            !captures.back().ahead) {
+            const uint32_t want = declared_chunk_len(captures.back());
+            if (want > 0 &&
+                frame->second.size() <= want - captures.back().staged_data.size()) {
+                stage_chunk_data(captures.back(), std::move(frame->second), want);
+                // Tail entry fully staged while the GPU may still be busy: start
+                // the prefetch decode now so its inference begins without paying
+                // input prep. Only completions get one — deeper prefetches would
+                // pin decoded frames in RAM for no latency gain.
+                maybe_launch_head_prefetch(captures);
+                continue;
+            }
         }
 
         // A frame that cannot belong to any open capture slot (non-submit,
@@ -812,7 +893,14 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
     // Ensure done is set even if anything below throws unexpectedly.
     struct DoneGuard {
         ClientTaskRun& run;
-        ~DoneGuard() { run.done.store(true); }
+        ~DoneGuard() {
+            run.done.store(true, std::memory_order_release);
+#ifndef _WIN32
+            if (run.wake_signal != nullptr) {
+                run.wake_signal->signal();
+            }
+#endif
+        }
     } done_guard{run};
 
     try {
@@ -842,6 +930,10 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
         std::vector<uint8_t> image_data;
         ImageMetadata input_metadata;
         if (predecoded) {
+            if (!compressed_input.empty()) {
+                compressed_input.clear();
+                compressed_input.shrink_to_fit();
+            }
             std::unique_lock<std::mutex> lk(predecoded->mtx);
             predecoded->cv.wait(lk, [&] { return predecoded->ready; });
             if (!predecoded->ok) {
@@ -890,11 +982,11 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
             if (pct == last_sent_pct) {
                 return;
             }
+            last_sent_pct = pct;
             // Publish only: the handler thread transmits progress frames
-            // from its poll loop. Direct sends here convoyed against the
+            // from its event loop. Direct sends here convoyed against the
             // polled reader on the shared io_mutex (~10 s per frame).
             // ETA math mirrors the CLI's linear projection.
-            run.progress_pct.store(pct, std::memory_order_relaxed);
             if (pct > 0 && pct < 100) {
                 const double elapsed =
                     std::chrono::duration<double>(
@@ -903,6 +995,12 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
                     static_cast<uint32_t>(elapsed / pct * (100 - pct)),
                     std::memory_order_relaxed);
             }
+            run.progress_pct.store(pct, std::memory_order_release);
+#ifndef _WIN32
+            if (run.wake_signal != nullptr) {
+                run.wake_signal->signal();
+            }
+#endif
         };
 
         auto process_result = process_locally(
