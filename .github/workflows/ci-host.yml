@@ -106,7 +106,7 @@ jobs:
           name: host-bins-linux-x86_64
           path: |
             build/linux/x86_64/release/upix-cli
-            build/linux/x86_64/release/test_local_socket
+            build/linux/x86_64/release/test_*
             desktop/build/upix
             cli/build/test_*
             desktop/build/tests/test_*
@@ -128,9 +128,14 @@ jobs:
           name: host-bins-linux-x86_64
       - name: Make binaries executable
         run: |
-          chmod +x \
-            build/linux/x86_64/release/test_local_socket \
-            desktop/build/upix cli/build/test_* desktop/build/tests/test_*
+          set -euo pipefail
+          shopt -s nullglob
+          chmod +x desktop/build/upix
+          for f in build/linux/x86_64/release/test_* cli/build/test_* desktop/build/tests/test_*; do
+            if [[ -f "$f" ]]; then
+              chmod +x "$f"
+            fi
+          done
       - name: Install runtime libs
         run: |
           sudo apt-get update -qq
@@ -141,10 +146,26 @@ jobs:
       - name: Run host unit tests
         run: |
           set -euo pipefail
-          build/linux/x86_64/release/test_local_socket
-          for t in cli/build/test_* desktop/build/tests/test_*; do
-            [[ -x "$t" ]] && "$t"
-          done
+          shopt -s nullglob
+          run_suite() {
+            local name="$1"
+            shift
+            local count=0
+            for t in "$@"; do
+              if [[ -f "$t" && -x "$t" ]]; then
+                echo "=== [$name] $t ==="
+                "$t"
+                count=$((count + 1))
+              fi
+            done
+            if (( count == 0 )); then
+              echo "::error::No executable test binaries matched for suite '$name'" >&2
+              exit 1
+            fi
+          }
+          run_suite "share" build/linux/x86_64/release/test_*
+          run_suite "cli" cli/build/test_*
+          run_suite "desktop" desktop/build/tests/test_*
 
   e2e-oracle:
     name: serve E2E & oracle (linux-x86_64)
