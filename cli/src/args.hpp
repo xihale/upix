@@ -75,6 +75,10 @@ struct Process {
     bool no_daemon = false;
     bool force = false;               // re-process inputs carrying an SR marker
                                       // (default: such inputs are skipped)
+    bool tta_mode = false;
+    bool tta_mode_explicit = false;
+    bool double_upscale = false;
+    bool double_upscale_explicit = false;
     std::string filename_template;
     bool filename_template_explicit = false;
     bool skip_existing = false;

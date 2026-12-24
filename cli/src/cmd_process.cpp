@@ -121,6 +121,7 @@ int cmd_process(const args::Process& a) {
     const bool daemon_supports_config =
         config.gpu_id < 0 &&
         !config.auto_tile_size && !config.has_custom_output_size() &&
+        !config.tta_mode && !config.double_upscale &&
         config.filename_template.empty() &&
         config.overwrite_policy == upix::OverwritePolicy::Overwrite &&
         config.batch_size == upix::kDefaultBatchSize &&
@@ -432,6 +433,7 @@ int cmd_process(const args::Process& a) {
     tile_config.tile_size = config.tile_size;
     tile_config.overlap = config.tile_overlap;
     tile_config.batch_size = config.batch_size;
+    tile_config.tta_mode = config.tta_mode;
 
     const auto resolved_res = upix::resolve_output_dimensions(
         image.width(), image.height(), scale, config);
@@ -444,8 +446,11 @@ int cmd_process(const args::Process& a) {
     // 64-bit math, then range-check BEFORE the narrowing cast (same rule as the
     // batch path): an overflowed int would size the output Image from a bogus
     // value instead of failing loudly.
-    const int64_t out_w64 = static_cast<int64_t>(image.width()) * scale;
-    const int64_t out_h64 = static_cast<int64_t>(image.height()) * scale;
+    const int64_t neural_scale = config.double_upscale
+        ? static_cast<int64_t>(scale) * scale
+        : static_cast<int64_t>(scale);
+    const int64_t out_w64 = static_cast<int64_t>(image.width()) * neural_scale;
+    const int64_t out_h64 = static_cast<int64_t>(image.height()) * neural_scale;
     const uint64_t bytes_per_pixel =
         static_cast<uint64_t>(std::max(1, image.channels()));
     const bool size_overflow =
@@ -560,10 +565,11 @@ int cmd_process(const args::Process& a) {
             };
         }
         upix::TileProcessor processor;
-        auto process_result = processor.process_image_u8(
+        auto process_result = processor.process_image_u8_multipass(
             image.data(), streaming ? nullptr : output_image.data(),
             image.width(), image.height(), image.channels(),
             *engine, tile_config,
+            config.double_upscale,
             [&](const upix::ProcessingProgress& progress) {
                 // Human: always print progress to stderr with ETA.
                 // Machine: one JSON event per update on stdout.

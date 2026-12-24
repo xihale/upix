@@ -61,6 +61,8 @@ struct PrefsData {
     bool gpu = true;
     int gpu_id = -1;
     int tile_size = 0;
+    bool tta_mode = false;
+    bool double_upscale = false;
     bool force = false;
     bool dark_mode = true;
     bool reduce_motion = false;

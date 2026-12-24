@@ -73,6 +73,10 @@ void add_upscale_command(CLI::App& app) {
     app.add_flag("--reupscale,-f,--force", proc_args.force,
                   "Re-upscale inputs already processed by Upix "
                   "(skipped by default)");
+    auto* tta_opt = app.add_flag("-x,--tta", proc_args.tta_mode,
+                                  "Enable 8-way Test-Time Augmentation (TTA) for higher quality");
+    auto* double_upscale_opt = app.add_flag("--double-upscale", proc_args.double_upscale,
+                                             "Run two sequential neural upscale passes (e.g. 4x -> 16x)");
     auto* filename_template_opt =
         app.add_option("--filename-template", proc_args.filename_template,
                         "Output filename template (tokens: {stem}, {model}, {scale}, {w}, {h})");
@@ -146,7 +150,8 @@ void add_upscale_command(CLI::App& app) {
     app.add_option("--config", proc_args.config_file, "Config file path");
     app.callback([input_opt, tile_size_opt, tile_overlap_opt, batch_size_opt,
                    auto_tile_opt, min_tile_opt, max_tile_opt, jobs_opt,
-                   gpu_id_opt, filename_template_opt, overwrite_policy_opt,
+                   gpu_id_opt, tta_opt, double_upscale_opt,
+                   filename_template_opt, overwrite_policy_opt,
                    scale_opt, width_opt, height_opt, png_level_opt,
                    jpeg_subsampling_opt, webp_method_opt, webp_lossless_opt,
                    avif_speed_opt, avif_subsampling_opt, avif_threads_opt] {
@@ -158,6 +163,8 @@ void add_upscale_command(CLI::App& app) {
         proc_args.max_tile_explicit = max_tile_opt->count() > 0;
         proc_args.jobs_explicit = jobs_opt->count() > 0;
         proc_args.gpu_id_explicit = gpu_id_opt->count() > 0;
+        proc_args.tta_mode_explicit = tta_opt->count() > 0;
+        proc_args.double_upscale_explicit = double_upscale_opt->count() > 0;
         proc_args.filename_template_explicit = filename_template_opt->count() > 0;
         proc_args.overwrite_policy_explicit = overwrite_policy_opt->count() > 0;
         proc_args.output_scale_explicit = scale_opt->count() > 0;

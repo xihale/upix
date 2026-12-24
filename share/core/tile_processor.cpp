@@ -1,6 +1,9 @@
 #include "tile_processor.hpp"
+#include "config.hpp"
 #include "engine.hpp"
 #include "band_geometry.hpp"
+#include "tta.hpp"
+#include "utils/image.hpp"
 #include "utils/logger.hpp"
 #include <cmath>
 #include <algorithm>
@@ -305,8 +308,10 @@ auto run_tiled_cpu_pipeline(
             }
         }
 
+        const bool tta_mode = active_config.tta_mode;
         ProcessingProgress progress;
-        progress.total_tiles = static_cast<int>(active_regions.size());
+        progress.total_tiles =
+            static_cast<int>(active_regions.size()) * (tta_mode ? tta::kNumTransforms : 1);
         progress.completed_tiles = 0;
 
         int init_batch_size = std::max(1, active_config.batch_size);
@@ -444,10 +449,12 @@ auto run_tiled_cpu_pipeline(
                                 x_weight_scratch, y_weight_scratch);
                         }
 
-                        progress.completed_tiles++;
-                        progress.current_tile_x = region.x;
-                        progress.current_tile_y = region.y;
-                        if (progress_callback) progress_callback(progress);
+                        if (!tta_mode) {
+                            progress.completed_tiles++;
+                            progress.current_tile_x = region.x;
+                            progress.current_tile_y = region.y;
+                            if (progress_callback) progress_callback(progress);
+                        }
 
                         // Every region intersecting a band whose last intersecting
                         // region index is ≤ the just-blended index has now been
@@ -496,18 +503,20 @@ auto run_tiled_cpu_pipeline(
             oom_at_batch1 = is_single_tile_oom;
         };
 
-        auto run_single_tiles = [&](BatchWork& batch) -> bool {
-            for (size_t i = 0; i < batch.batch_inputs.size(); ++i) {
+        auto run_single_tiles = [&](const std::vector<const float*>& inputs,
+                                    const std::vector<float*>& outputs,
+                                    int tile_w, int tile_h) -> bool {
+            for (size_t i = 0; i < inputs.size(); ++i) {
                 if (cancel_flag) {
                     return false;
                 }
-                std::vector<const float*> single_in{batch.batch_inputs[i]};
-                std::vector<float*> single_out{batch.batch_outputs[i]};
+                std::vector<const float*> single_in{inputs[i]};
+                std::vector<float*> single_out{outputs[i]};
                 auto single_result = engine.process_batch(
                     single_in,
                     single_out,
-                    static_cast<int>(batch.width),
-                    static_cast<int>(batch.height),
+                    tile_w,
+                    tile_h,
                     model_channels,
                     cancel_flag
                 );
@@ -521,44 +530,129 @@ auto run_tiled_cpu_pipeline(
             return true;
         };
 
+        auto run_engine_batch_with_oom_fallback = [&](const std::vector<const float*>& inputs,
+                                                      const std::vector<float*>& outputs,
+                                                      int tile_w, int tile_h) -> bool {
+            const int cur_batch_limit = effective_batch_size.load(std::memory_order_relaxed);
+            if (cur_batch_limit == 1 && inputs.size() > 1) {
+                // Already downgraded to batch_size=1 on an earlier batch; split
+                // this prefetched multi-tile batch without incurring another OOM.
+                return run_single_tiles(inputs, outputs, tile_w, tile_h);
+            }
+            auto result = engine.process_batch(
+                inputs,
+                outputs,
+                tile_w,
+                tile_h,
+                model_channels,
+                cancel_flag
+            );
+            if (!result.has_value()) {
+                const EngineError& err = result.error();
+                if (is_oom_error(err) && !err.submit_stalled) {
+                    effective_batch_size.store(1, std::memory_order_relaxed);
+                    if (inputs.size() > 1) {
+                        LOG_WARNING("TileProcessor",
+                            "Tile batch of {} out of memory, retrying individually with batch_size=1",
+                            inputs.size());
+                        return run_single_tiles(inputs, outputs, tile_w, tile_h);
+                    }
+                    record_engine_failure(err, /*is_single_tile_oom=*/true);
+                    return false;
+                }
+                record_engine_failure(err, /*is_single_tile_oom=*/false);
+                return false;
+            }
+            return true;
+        };
+
+        // Reusable per-batch TTA scratch buffers (tile-sized only, never full-frame).
+        std::vector<std::vector<float>> tta_in_buffers;
+        std::vector<std::vector<float>> tta_out_buffers;
+        std::vector<const float*> tta_in_ptrs;
+        std::vector<float*> tta_out_ptrs;
+
         // Shared batch processing + bounded handoff to blend_stage for both
         // scheduling modes (UseLoadThread and !UseLoadThread). Returns false
         // when the proc loop should break (error, cancel, or blend stopped).
         auto process_batch_step = [&](BatchWork& batch) -> bool {
-            const int cur_batch_limit = effective_batch_size.load(std::memory_order_relaxed);
-            if (cur_batch_limit == 1 && batch.batch_inputs.size() > 1) {
-                // Already downgraded to batch_size=1 on an earlier batch; split
-                // this prefetched multi-tile batch without incurring another OOM.
-                if (!run_single_tiles(batch)) {
+            const int tile_w = static_cast<int>(batch.width);
+            const int tile_h = static_cast<int>(batch.height);
+            if (!tta_mode) {
+                if (!run_engine_batch_with_oom_fallback(
+                        batch.batch_inputs, batch.batch_outputs, tile_w, tile_h)) {
                     return false;
                 }
             } else {
-                auto result = engine.process_batch(
-                    batch.batch_inputs,
-                    batch.batch_outputs,
-                    static_cast<int>(batch.width),
-                    static_cast<int>(batch.height),
-                    model_channels,
-                    cancel_flag
-                );
-                if (!result.has_value()) {
-                    const EngineError& err = result.error();
-                    if (is_oom_error(err) && !err.submit_stalled) {
-                        effective_batch_size.store(1, std::memory_order_relaxed);
-                        if (batch.batch_inputs.size() > 1) {
-                            LOG_WARNING("TileProcessor",
-                                "Tile batch of {} out of memory, retrying individually with batch_size=1",
-                                batch.batch_inputs.size());
-                            if (!run_single_tiles(batch)) {
-                                return false;
-                            }
-                        } else {
-                            record_engine_failure(err, /*is_single_tile_oom=*/true);
+                const size_t batch_count = batch.batch_inputs.size();
+                const int out_w = tile_w * scale_factor;
+                const int out_h = tile_h * scale_factor;
+                const size_t in_floats =
+                    static_cast<size_t>(tile_w) * static_cast<size_t>(tile_h) *
+                    static_cast<size_t>(model_channels);
+                const size_t out_floats =
+                    static_cast<size_t>(out_w) * static_cast<size_t>(out_h) *
+                    static_cast<size_t>(model_channels);
+
+                if (tta_in_buffers.size() < batch_count) {
+                    tta_in_buffers.resize(batch_count);
+                    tta_out_buffers.resize(batch_count);
+                }
+                tta_in_ptrs.resize(batch_count);
+                tta_out_ptrs.resize(batch_count);
+                for (size_t i = 0; i < batch_count; ++i) {
+                    if (tta_in_buffers[i].size() < in_floats) {
+                        tta_in_buffers[i].resize(in_floats);
+                    }
+                    if (tta_out_buffers[i].size() < out_floats) {
+                        tta_out_buffers[i].resize(out_floats);
+                    }
+                }
+
+                for (int t = 0; t < tta::kNumTransforms; ++t) {
+                    if (cancel_flag) {
+                        return false;
+                    }
+                    if (t == 0) {
+                        if (!run_engine_batch_with_oom_fallback(
+                                batch.batch_inputs, batch.batch_outputs, tile_w, tile_h)) {
                             return false;
                         }
                     } else {
-                        record_engine_failure(err, /*is_single_tile_oom=*/false);
-                        return false;
+                        const auto [tw, th] = tta::transformed_dims(t, tile_w, tile_h);
+                        for (size_t i = 0; i < batch_count; ++i) {
+                            tta::apply_transform_hwc(
+                                batch.input_buffers[i].data(),
+                                tta_in_buffers[i].data(),
+                                tile_w, tile_h, model_channels, t);
+                            tta_in_ptrs[i] = tta_in_buffers[i].data();
+                            tta_out_ptrs[i] = tta_out_buffers[i].data();
+                        }
+                        if (!run_engine_batch_with_oom_fallback(
+                                tta_in_ptrs, tta_out_ptrs, tw, th)) {
+                            return false;
+                        }
+                        for (size_t i = 0; i < batch_count; ++i) {
+                            tta::accumulate_inverse_transform_hwc(
+                                tta_out_buffers[i].data(),
+                                batch.output_buffers[i].data(),
+                                out_w, out_h, model_channels, t);
+                        }
+                    }
+
+                    progress.completed_tiles += static_cast<int>(batch_count);
+                    const auto& last_region = active_regions[batch.end - 1];
+                    progress.current_tile_x = last_region.x;
+                    progress.current_tile_y = last_region.y;
+                    if (progress_callback) {
+                        progress_callback(progress);
+                    }
+                }
+
+                constexpr float kInvTransforms = 1.0f / static_cast<float>(tta::kNumTransforms);
+                for (size_t i = 0; i < batch_count; ++i) {
+                    for (float& v : batch.output_buffers[i]) {
+                        v *= kInvTransforms;
                     }
                 }
             }
@@ -1044,7 +1138,8 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
 
     auto regions = compute_tile_layout(input_width, input_height, pipeline_config);
 
-    if (engine.supports_gpu_tile_pipeline() &&
+    if (!pipeline_config.tta_mode &&
+        engine.supports_gpu_tile_pipeline() &&
         !(channels == 4 && engine.model_input_channels() == 3)) {
         if (engine.current_device() == DeviceType::GPU_VULKAN && pipeline_config.batch_size == 1) {
             // Keep the device fed when the caller left the default batch size.
@@ -1254,6 +1349,7 @@ auto TileProcessor::process_image_u8(
     }
 
     const bool can_run_gpu_u8 =
+        !pipeline_config.tta_mode &&
         engine.supports_gpu_tile_pipeline_u8() &&
         (!row_band_sink || engine.supports_gpu_tile_pipeline_u8_queue()) &&
         (!alpha_bicubic || (scale_factor > 0 && alpha_scaler.has_value()));
@@ -1594,6 +1690,163 @@ auto TileProcessor::process_image_u8(
                 row_band_sink(row0, rows, sink_staging);
             }
         });
+}
+
+auto TileProcessor::process_image_u8_multipass(
+    const uint8_t* input_data,
+    uint8_t* output_data,
+    int input_width,
+    int input_height,
+    int channels,
+    Engine& engine,
+    const TileConfig& config,
+    bool double_upscale,
+    std::function<void(const ProcessingProgress&)> progress_callback,
+    const std::atomic<bool>& cancel_flag,
+    bool enable_alpha_bicubic,
+    RowBandSink row_band_sink
+) -> expected<void, TileProcessorError> {
+    if (!double_upscale) {
+        return process_image_u8(
+            input_data, output_data, input_width, input_height, channels,
+            engine, config, std::move(progress_callback), cancel_flag,
+            enable_alpha_bicubic, std::move(row_band_sink));
+    }
+
+    if (input_data == nullptr || (output_data == nullptr && !row_band_sink)) {
+        return std::unexpected(TileProcessorError{3, "Null image buffer for u8 processing"});
+    }
+    if (input_width <= 0 || input_height <= 0 || channels <= 0) {
+        return std::unexpected(TileProcessorError{4, "Invalid image dimensions"});
+    }
+
+    const int scale = engine.get_scale_factor();
+    if (scale <= 0) {
+        return std::unexpected(TileProcessorError{4, "Invalid model scale factor for two-pass upscaling"});
+    }
+
+    const int64_t mid_w64 = static_cast<int64_t>(input_width) * scale;
+    const int64_t mid_h64 = static_cast<int64_t>(input_height) * scale;
+    if (mid_w64 <= 0 || mid_h64 <= 0 ||
+        mid_w64 > std::numeric_limits<int>::max() ||
+        mid_h64 > std::numeric_limits<int>::max()) {
+        return std::unexpected(TileProcessorError{4, "Intermediate two-pass dimensions exceed integer range"});
+    }
+    if (mid_w64 > kOutputDimMax || mid_h64 > kOutputDimMax) {
+        return std::unexpected(TileProcessorError{
+            4,
+            std::format("Intermediate two-pass dimensions {}x{} exceed maximum edge limit ({} px)",
+                        mid_w64, mid_h64, kOutputDimMax)});
+    }
+    if (mid_w64 > std::numeric_limits<int64_t>::max() / scale ||
+        mid_h64 > std::numeric_limits<int64_t>::max() / scale) {
+        return std::unexpected(TileProcessorError{4, "Two-pass output dimensions exceed integer range"});
+    }
+    const int64_t final_w64 = mid_w64 * scale;
+    const int64_t final_h64 = mid_h64 * scale;
+    if (final_w64 <= 0 || final_h64 <= 0 ||
+        final_w64 > std::numeric_limits<int>::max() ||
+        final_h64 > std::numeric_limits<int>::max()) {
+        return std::unexpected(TileProcessorError{4, "Two-pass output dimensions exceed integer range"});
+    }
+    if (final_w64 > kOutputDimMax || final_h64 > kOutputDimMax) {
+        return std::unexpected(TileProcessorError{
+            4,
+            std::format("Two-pass output dimensions {}x{} exceed maximum edge limit ({} px)",
+                        final_w64, final_h64, kOutputDimMax)});
+    }
+
+    const uint64_t bpp = static_cast<uint64_t>(channels);
+    const auto overflows_size = [bpp](int64_t w, int64_t h) -> bool {
+        const uint64_t wu = static_cast<uint64_t>(w);
+        const uint64_t hu = static_cast<uint64_t>(h);
+        return hu > std::numeric_limits<size_t>::max() / bpp ||
+               wu > std::numeric_limits<size_t>::max() / (hu * bpp);
+    };
+    if (overflows_size(mid_w64, mid_h64) || overflows_size(final_w64, final_h64)) {
+        return std::unexpected(TileProcessorError{4, "Two-pass buffer size exceeds addressable memory"});
+    }
+
+    if (cancel_flag.load(std::memory_order_relaxed)) {
+        return std::unexpected(TileProcessorError{2, "Processing cancelled"});
+    }
+
+    const int mid_w = static_cast<int>(mid_w64);
+    const int mid_h = static_cast<int>(mid_h64);
+
+    Image mid_image;
+    try {
+        mid_image = Image(mid_w, mid_h, channels);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(TileProcessorError{
+            kErrOutOfMemory,
+            std::format("Failed to allocate {}x{} intermediate buffer for two-pass upscaling",
+                        mid_w, mid_h)});
+    }
+
+    TileConfig norm_cfg = config;
+    norm_cfg.tile_size = std::max(1, norm_cfg.tile_size);
+    norm_cfg.overlap = std::clamp(norm_cfg.overlap, 0, norm_cfg.tile_size - 1);
+    norm_cfg.batch_size = std::max(1, norm_cfg.batch_size);
+    const int tta_mult = norm_cfg.tta_mode ? tta::kNumTransforms : 1;
+    const int pass1_units =
+        static_cast<int>(compute_tile_layout(input_width, input_height, norm_cfg).size()) * tta_mult;
+    const int pass2_units =
+        static_cast<int>(compute_tile_layout(mid_w, mid_h, norm_cfg).size()) * tta_mult;
+
+    int last_reported = 0;
+    int pass1_completed = 0;
+
+    std::function<void(const ProcessingProgress&)> pass1_cb;
+    if (progress_callback) {
+        pass1_cb = [&](const ProcessingProgress& p) {
+            const int p1_total = std::max(pass1_units, p.total_tiles);
+            ProcessingProgress combined;
+            combined.total_tiles = p1_total + pass2_units;
+            combined.completed_tiles = std::max(last_reported, std::min(p.completed_tiles, p1_total));
+            combined.current_tile_x = p.current_tile_x;
+            combined.current_tile_y = p.current_tile_y;
+            last_reported = combined.completed_tiles;
+            pass1_completed = combined.completed_tiles;
+            progress_callback(combined);
+        };
+    }
+
+    LOG_INFO("TileProcessor", "Two-pass upscale: Pass 1 ({}x{} -> {}x{})",
+             input_width, input_height, mid_w, mid_h);
+    auto pass1_res = process_image_u8(
+        input_data, mid_image.data(), input_width, input_height, channels,
+        engine, config, std::move(pass1_cb), cancel_flag,
+        enable_alpha_bicubic, RowBandSink{});
+    if (!pass1_res.has_value()) {
+        return pass1_res;
+    }
+
+    if (cancel_flag.load(std::memory_order_relaxed)) {
+        return std::unexpected(TileProcessorError{2, "Processing cancelled"});
+    }
+
+    const int pass1_base = std::max(pass1_units, pass1_completed);
+    std::function<void(const ProcessingProgress&)> pass2_cb;
+    if (progress_callback) {
+        pass2_cb = [&](const ProcessingProgress& p) {
+            const int p2_total = std::max(pass2_units, p.total_tiles);
+            ProcessingProgress combined;
+            combined.total_tiles = pass1_base + p2_total;
+            combined.completed_tiles = std::max(last_reported, pass1_base + p.completed_tiles);
+            combined.current_tile_x = p.current_tile_x;
+            combined.current_tile_y = p.current_tile_y;
+            last_reported = combined.completed_tiles;
+            progress_callback(combined);
+        };
+    }
+
+    LOG_INFO("TileProcessor", "Two-pass upscale: Pass 2 ({}x{} -> {}x{})",
+             mid_w, mid_h, static_cast<int>(final_w64), static_cast<int>(final_h64));
+    return process_image_u8(
+        mid_image.data(), output_data, mid_w, mid_h, channels,
+        engine, config, std::move(pass2_cb), cancel_flag,
+        enable_alpha_bicubic, std::move(row_band_sink));
 }
 
 auto TileProcessor::extract_tile(const float* image_data, int image_width,

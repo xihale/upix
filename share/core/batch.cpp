@@ -258,6 +258,7 @@ auto BatchRunner::infer_prepared_task(
     tile_config.tile_size = local_config.tile_size;
     tile_config.overlap = local_config.tile_overlap;
     tile_config.batch_size = local_config.batch_size;
+    tile_config.tta_mode = local_config.tta_mode;
 
     // 64-bit math, then range-check BEFORE the narrowing cast: an
     // overflowed int would make Image() allocate a bogus (often
@@ -301,8 +302,11 @@ auto BatchRunner::infer_prepared_task(
         }
     }
 
-    const int64_t out_w64 = static_cast<int64_t>(prepared.width) * scale_factor;
-    const int64_t out_h64 = static_cast<int64_t>(prepared.height) * scale_factor;
+    const int64_t neural_scale = config.double_upscale
+        ? static_cast<int64_t>(scale_factor) * scale_factor
+        : static_cast<int64_t>(scale_factor);
+    const int64_t out_w64 = static_cast<int64_t>(prepared.width) * neural_scale;
+    const int64_t out_h64 = static_cast<int64_t>(prepared.height) * neural_scale;
     const uint64_t bytes_per_pixel = static_cast<uint64_t>(
         std::max(1, prepared.channels));
     const bool size_overflow =
@@ -389,11 +393,12 @@ auto BatchRunner::infer_prepared_task(
             enc->write_rows(y0, rows, data);  // noexcept: poisons on failure
         };
     }
-    auto result = processor.process_image_u8(
+    auto result = processor.process_image_u8_multipass(
         prepared.input_image.data(),
         stream_encoder ? nullptr : output_image.data(),
         prepared.width, prepared.height, prepared.channels,
         eng, tile_config,
+        config.double_upscale,
         [&](const ProcessingProgress& prog) {
             if (!callbacks.on_progress) return;
             long long eta = 0;

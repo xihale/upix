@@ -944,6 +944,25 @@ int main() {
         else unsetEnvVar("HOME");
     }
 
+    // 13. TTA Mode and Double-Upscale persist in gui-prefs.json across AppState reloads
+    {
+        const fs::path ttaPrefsFile = tmpRoot / "tta_double_prefs.json";
+        {
+            upix::gui::AppState app(ttaPrefsFile.string());
+            CHECK(!app.snapshot().tta_mode);
+            CHECK(!app.snapshot().double_upscale);
+            app.setTtaMode(true);
+            app.setDoubleUpscale(true);
+            CHECK(app.snapshot().tta_mode);
+            CHECK(app.snapshot().double_upscale);
+        }
+        {
+            upix::gui::AppState reloaded(ttaPrefsFile.string());
+            CHECK(reloaded.snapshot().tta_mode);
+            CHECK(reloaded.snapshot().double_upscale);
+        }
+    }
+
     fs::remove_all(tmpRoot, ec);
     std::println("test_app_state_jobs: PASS");
     return 0;

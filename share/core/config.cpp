@@ -44,6 +44,8 @@ struct JsonMeta<ProcessingConfig> {
         JsonField{"output_width", &ProcessingConfig::output_width},
         JsonField{"output_height", &ProcessingConfig::output_height},
         JsonField{"resize_filter", &ProcessingConfig::resize_filter},
+        JsonField{"tta_mode", &ProcessingConfig::tta_mode},
+        JsonField{"double_upscale", &ProcessingConfig::double_upscale},
     };
 };
 
@@ -256,26 +258,55 @@ auto resolve_output_dimensions(
         return std::unexpected(cfg_errors.front());
     }
 
-    const int64_t native_w64 = static_cast<int64_t>(input_width) * native_scale;
-    const int64_t native_h64 = static_cast<int64_t>(input_height) * native_scale;
-    if (native_w64 <= 0 || native_h64 <= 0 ||
-        native_w64 > std::numeric_limits<int>::max() ||
-        native_h64 > std::numeric_limits<int>::max()) {
+    const int64_t pass1_w64 = static_cast<int64_t>(input_width) * native_scale;
+    const int64_t pass1_h64 = static_cast<int64_t>(input_height) * native_scale;
+    if (pass1_w64 <= 0 || pass1_h64 <= 0 ||
+        pass1_w64 > std::numeric_limits<int>::max() ||
+        pass1_h64 > std::numeric_limits<int>::max()) {
         return std::unexpected("native upscaled dimensions exceed integer range");
+    }
+
+    int64_t native_w64 = pass1_w64;
+    int64_t native_h64 = pass1_h64;
+    int64_t neural_scale64 = native_scale;
+    if (config.double_upscale) {
+        if (pass1_w64 > kOutputDimMax || pass1_h64 > kOutputDimMax) {
+            return std::unexpected(std::format(
+                "intermediate two-pass dimensions {}x{} exceed maximum edge limit ({} px)",
+                pass1_w64, pass1_h64, kOutputDimMax));
+        }
+        if (native_scale > std::numeric_limits<int64_t>::max() / native_scale ||
+            pass1_w64 > std::numeric_limits<int64_t>::max() / native_scale ||
+            pass1_h64 > std::numeric_limits<int64_t>::max() / native_scale) {
+            return std::unexpected("two-pass upscaled dimensions exceed integer range");
+        }
+        neural_scale64 = static_cast<int64_t>(native_scale) * native_scale;
+        native_w64 = pass1_w64 * native_scale;
+        native_h64 = pass1_h64 * native_scale;
+        if (native_w64 <= 0 || native_h64 <= 0 ||
+            native_w64 > std::numeric_limits<int>::max() ||
+            native_h64 > std::numeric_limits<int>::max()) {
+            return std::unexpected("two-pass upscaled dimensions exceed integer range");
+        }
+        if (native_w64 > kOutputDimMax || native_h64 > kOutputDimMax) {
+            return std::unexpected(std::format(
+                "two-pass upscaled dimensions {}x{} exceed maximum edge limit ({} px)",
+                native_w64, native_h64, kOutputDimMax));
+        }
     }
 
     if (!config.has_custom_output_size()) {
         return ResolvedOutputSize{
             .width = static_cast<int>(native_w64),
             .height = static_cast<int>(native_h64),
-            .effective_scale = static_cast<double>(native_scale),
+            .effective_scale = static_cast<double>(neural_scale64),
             .needs_resize = false,
         };
     }
 
     int64_t dst_w64 = 0;
     int64_t dst_h64 = 0;
-    double effective_scale = static_cast<double>(native_scale);
+    double effective_scale = static_cast<double>(neural_scale64);
 
     if (config.output_scale > 0.0) {
         dst_w64 = std::max<int64_t>(

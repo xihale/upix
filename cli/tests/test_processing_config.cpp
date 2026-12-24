@@ -256,6 +256,96 @@ int main() {
             std::filesystem::remove(config_path);
             return fail("resolve_output_dimensions should reject >16384 px edge");
         }
+
+        // Double-upscale: 4x model -> 16x native two-pass output without resize.
+        upix::ProcessingConfig dbl_cfg;
+        dbl_cfg.double_upscale = true;
+        auto dbl16 = upix::resolve_output_dimensions(512, 256, 4, dbl_cfg);
+        if (!dbl16 || dbl16->width != 8192 || dbl16->height != 4096 ||
+            dbl16->needs_resize || dbl16->effective_scale != 16.0) {
+            std::filesystem::remove(config_path);
+            return fail("double_upscale 4x->16x resolve_output_dimensions mismatch");
+        }
+
+        // Double-upscale + --scale 8 on 4x model: two passes (16x) then Lanczos downscale to 8x.
+        upix::ProcessingConfig dbl_s8_cfg;
+        dbl_s8_cfg.double_upscale = true;
+        dbl_s8_cfg.output_scale = 8.0;
+        auto dbl8 = upix::resolve_output_dimensions(512, 256, 4, dbl_s8_cfg);
+        if (!dbl8 || dbl8->width != 4096 || dbl8->height != 2048 ||
+            !dbl8->needs_resize || dbl8->effective_scale != 8.0) {
+            std::filesystem::remove(config_path);
+            return fail("double_upscale + scale 8 should set needs_resize");
+        }
+
+        // Double-upscale + --scale 16 on 4x model: matches two-pass native, so no resize.
+        upix::ProcessingConfig dbl_s16_cfg;
+        dbl_s16_cfg.double_upscale = true;
+        dbl_s16_cfg.output_scale = 16.0;
+        auto dbl_eq = upix::resolve_output_dimensions(512, 256, 4, dbl_s16_cfg);
+        if (!dbl_eq || dbl_eq->width != 8192 || dbl_eq->height != 4096 ||
+            dbl_eq->needs_resize) {
+            std::filesystem::remove(config_path);
+            return fail("double_upscale + scale 16 on 4x model should bypass resize");
+        }
+
+        // Double-upscale rejects inputs whose two-pass dimensions exceed 16384 px.
+        upix::ProcessingConfig dbl_huge_cfg;
+        dbl_huge_cfg.double_upscale = true;
+        auto dbl_huge = upix::resolve_output_dimensions(1025, 512, 4, dbl_huge_cfg);
+        if (dbl_huge.has_value()) {
+            std::filesystem::remove(config_path);
+            return fail("double_upscale should reject >16384 px two-pass output");
+        }
+
+        // Double-upscale + --scale 8 still rejects if the intermediate 16x pass exceeds 16384 px.
+        upix::ProcessingConfig dbl_huge_s8_cfg;
+        dbl_huge_s8_cfg.double_upscale = true;
+        dbl_huge_s8_cfg.output_scale = 8.0;
+        auto dbl_huge_s8 = upix::resolve_output_dimensions(1025, 512, 4, dbl_huge_s8_cfg);
+        if (dbl_huge_s8.has_value()) {
+            std::filesystem::remove(config_path);
+            return fail("double_upscale + scale 8 should reject when 16x neural pass > 16384 px");
+        }
+    }
+
+    // tta_mode and double_upscale JSON parsing and CLI override precedence.
+    {
+        std::ofstream tta_file(config_path);
+        tta_file << R"({
+            "tta_mode": true,
+            "double_upscale": true
+        })";
+        if (!tta_file) {
+            std::filesystem::remove(config_path);
+            return fail("could not write TTA/double-upscale config file");
+        }
+    }
+    {
+        auto loaded = upix::ProcessingConfig::load(config_path);
+        if (!loaded.has_value() || !loaded->tta_mode || !loaded->double_upscale) {
+            std::filesystem::remove(config_path);
+            return fail("tta_mode / double_upscale did not load from JSON");
+        }
+
+        args::Process tta_args;
+        tta_args.config_file = config_path.string();
+        auto from_json = resolve_processing_config(tta_args);
+        if (!from_json.config.tta_mode || !from_json.config.double_upscale) {
+            std::filesystem::remove(config_path);
+            return fail("resolve_processing_config did not preserve JSON tta_mode/double_upscale");
+        }
+
+        args::Process cli_only;
+        cli_only.tta_mode = true;
+        cli_only.tta_mode_explicit = true;
+        cli_only.double_upscale = true;
+        cli_only.double_upscale_explicit = true;
+        auto from_cli = resolve_processing_config(cli_only);
+        if (!from_cli.config.tta_mode || !from_cli.config.double_upscale) {
+            std::filesystem::remove(config_path);
+            return fail("resolve_processing_config did not apply explicit CLI tta_mode/double_upscale");
+        }
     }
 
     // TIFF and BMP format validation, inference, and extension normalization.
