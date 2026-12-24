@@ -172,11 +172,27 @@
     <string name="models_import_error_invalid_extension">%1$s: only .param, .bin, and .zip are supported</string>
     <string name="models_import_error_mkdir_failed">Failed to create model directory: %1$s</string>
 
-    <!-- Remote model download (GitHub "models" release, see scripts/publish_models.py) -->
+    <!-- Remote model download (multi-source mirror catalog, see scripts/publish_models.py) -->
     <string name="models_remote_title">Download models</string>
+    <string name="models_remote_source_cd">Download mirror</string>
+    <string name="models_remote_source_hf_mirror">HF-Mirror</string>
+    <string name="models_remote_source_hf">Hugging Face</string>
+    <string name="models_remote_source_github">GitHub</string>
+    <string name="models_remote_source_fallback_hint">Automatic fallback enabled if primary mirror fails</string>
     <string name="models_remote_loading">Fetching model catalog…</string>
     <string name="models_remote_empty">Remote model catalog is empty</string>
-    <string name="models_remote_error">Failed to fetch model catalog</string>
+    <string name="models_remote_error_title">Couldn\'t load model catalog</string>
+    <string name="models_remote_error">Check your internet connection and try again.</string>
+    <string name="models_remote_error_timeout">Connection timed out. Check your internet connection and try again.</string>
+    <string name="models_remote_error_http">Model server returned an error (HTTP %1$d). Please try again later.</string>
+    <string name="models_remote_error_manifest">Couldn\'t read the model catalog. Please try again later.</string>
+    <string name="models_download_error_generic">Download failed. Please try again.</string>
+    <string name="models_download_error_timeout">Download timed out. Check your connection and try again.</string>
+    <string name="models_download_error_network">Network error during download. Please try again.</string>
+    <string name="models_download_error_http">Download unavailable from server (HTTP %1$d). Please try again later.</string>
+    <string name="models_download_error_checksum">Downloaded file failed verification. Please try again.</string>
+    <string name="models_download_error_archive">Downloaded model package is invalid or corrupted.</string>
+    <string name="models_download_error_storage">Couldn\'t save the model to device storage. Check available space and try again.</string>
     <string name="models_remote_installed">Installed</string>
     <string name="models_remote_retry">Retry</string>
 
@@ -226,6 +242,12 @@
     <string name="processing_remote_phase_inference">PC processing %1$d%%</string>
     <string name="processing_remote_phase_inference_eta">PC processing %1$d%% · ETA %2$ds</string>
     <string name="processing_remote_phase_encoding">PC encoding output…</string>
+    <!-- Local per-image phase (streamed native engine tile progress) -->
+    <string name="processing_local_phase_preparing">Preparing…</string>
+    <string name="processing_local_phase_loading_model">Loading model…</string>
+    <string name="processing_local_phase_inference">Upscaling %1$d%%</string>
+    <string name="processing_local_phase_inference_eta">Upscaling %1$d%% · ETA %2$ds</string>
+    <string name="processing_local_phase_encoding">Encoding output…</string>
     <!-- Processing run messages (resolved by ProcessingRunPlanner / ProcessingRunEngine) -->
     <string name="processing_remote_fallback">PC processing failed; batch stopped (checkpoint saved)</string>
     <string name="processing_error_model_not_found">Model not found: %1$s</string>
@@ -236,8 +258,8 @@
     <string name="processing_error_unknown_failure">Unknown error</string>
     <string name="processing_error_remote_upload_failed">Remote upload failed</string>
     <string name="processing_error_pc_failed">PC processing failed: %1$s</string>
-    <string name="processing_error_avif_native_decode_with_reason">Failed to decode AVIF (native): %1$s (%2$s)</string>
-    <string name="processing_error_avif_native_decode">Failed to decode AVIF (native): %1$s</string>
+    <string name="processing_error_avif_native_decode_with_reason">Failed to decode AVIF: %1$s (%2$s)</string>
+    <string name="processing_error_avif_native_decode">Failed to decode AVIF: %1$s</string>
     <string name="processing_error_avif_requires_android_12">Failed to decode AVIF (requires Android 12 or later): %1$s</string>
     <string name="processing_error_avif_decode">Failed to decode AVIF: %1$s</string>
 
@@ -245,14 +267,14 @@
     <string name="remote_error_not_connected">PC is not connected</string>
     <string name="remote_error_transfer_failed">Transfer failed</string>
     <string name="remote_error_canceled">Canceled (PC stopped processing)</string>
-    <string name="remote_error_avif_encode_hint">%1$s (Remote AVIF requires libavif on the PC, e.g. pacman -S libavif)</string>
+    <string name="remote_error_avif_encode_hint">%1$s (Remote AVIF requires AVIF support on your PC)</string>
     <string name="remote_error_task_failed">PC task failed: %1$s</string>
     <string name="remote_error_pc_unreachable_reason">PC unreachable: %1$s</string>
     <string name="remote_error_pc_unreachable">PC unreachable</string>
-    <string name="remote_error_session_closed">Distributed session is closed</string>
-    <string name="remote_error_output_not_decodable">Distributed output is not decodable</string>
-    <string name="remote_error_persist_output_failed">Failed to save distributed output</string>
-    <string name="remote_error_avif_decode_unsupported">PC does not support AVIF decoding: install libavif on the PC (e.g. pacman -S libavif) and try again</string>
+    <string name="remote_error_session_closed">PC session is closed</string>
+    <string name="remote_error_output_not_decodable">Remote output is not decodable</string>
+    <string name="remote_error_persist_output_failed">Failed to save remote output</string>
+    <string name="remote_error_avif_decode_unsupported">PC does not support AVIF decoding. Enable AVIF support on your PC and try again.</string>
     <string name="remote_error_read_input_failed">Failed to read image input: %1$s</string>
     <string name="remote_error_input_not_decodable">Input is not a decodable image: %1$s</string>
     <string name="remote_error_upload_failed">Upload failed</string>
@@ -344,9 +366,7 @@
     <string name="scanner_hint">Point at the QR code on your PC screen</string>
     <string name="scanner_permission_denied">Camera permission denied; unable to scan QR code.</string>
     <string name="scanner_scan_failed">Scan failed, please try again.</string>
-    <string name="scanner_scan_failed_detail">Scan failed (%1$s). Please try again.</string>
     <string name="scanner_camera_failed">Failed to start camera.</string>
-    <string name="scanner_camera_failed_detail">Failed to start camera (%1$s).</string>
     <string name="scanner_open_settings">Open settings</string>
 
     <!-- Confirmations / feedback (audit contract keys) -->

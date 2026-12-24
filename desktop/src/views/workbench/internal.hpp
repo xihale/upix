@@ -89,11 +89,14 @@ struct ModelPickerState {
     char search[128] = {};
     float scroll = 0.0f;
     float scrollTarget = 0.0f;
+    std::string dismissedRemoteError;
+    bool showSourceSwitcher = false;
 
     void reset() {
         search[0] = '\0';
         scroll = 0.0f;
         scrollTarget = 0.0f;
+        showSourceSwitcher = false;
     }
 };
 

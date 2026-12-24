@@ -41,7 +41,8 @@ namespace upix {
         std::string stream = std::format(
             "stage={}, initialized={}, model_loaded={}, gpu_layout_ready={}, gpu_u8_ready={},"
             " gpu_crop_ready={}, gpu_crop_u8_ready={}, gpu_tile_ready={}, pre_u8={}, post_u8={},"
-            " quant_u8={}, fp16_packed={}, fp16_storage={}, fp16_arith={}, int8_storage={}",
+            " quant_u8={}, fp16_packed={}, fp16_storage={}, fp16_arith={}, int8_storage={},"
+            " cooperative_matrix={}, subgroup_ops={}",
             stage, initialized_ ? 1 : 0, model_loaded_ ? 1 : 0,
             gpu_layout_pipeline_ready_ ? 1 : 0, gpu_layout_u8_pipeline_ready_ ? 1 : 0,
             gpu_crop_pipeline_ready_ ? 1 : 0, gpu_crop_u8_pipeline_ready_ ? 1 : 0,
@@ -50,7 +51,8 @@ namespace upix {
             postproc_chw_to_hwc_u8_ != nullptr ? 1 : 0,
             quantize_hwc_to_u8_ != nullptr ? 1 : 0,
             net_->opt.use_fp16_packed ? 1 : 0, net_->opt.use_fp16_storage ? 1 : 0,
-            net_->opt.use_fp16_arithmetic ? 1 : 0, net_->opt.use_int8_storage ? 1 : 0);
+            net_->opt.use_fp16_arithmetic ? 1 : 0, net_->opt.use_int8_storage ? 1 : 0,
+            net_->opt.use_cooperative_matrix ? 1 : 0, net_->opt.use_subgroup_ops ? 1 : 0);
 
         if (vkdev_ != nullptr) {
             stream += std::format(", heap_budget_mb={}", vkdev_->get_heap_budget());
@@ -317,7 +319,7 @@ namespace upix {
             bc[14].i = 0;                            // y_start
             bc[15].i = TH;                           // clipped_h
             ncnn::VkMat bd;
-            bd.w = TW; bd.h = TH; bd.c = 1;
+            bd.w = (TW + 1) / 2; bd.h = TH; bd.c = 1;
             cmd3.record_pipeline(blend_tile_pipeline_.get(), bb, bc, bd);
 
             // Part 4: normalize+quantize over the blended result.
@@ -441,7 +443,7 @@ namespace upix {
         }
 
         preproc_hwc_to_chw_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-        preproc_hwc_to_chw_->set_optimal_local_size_xyz(64, 1, 1);
+        preproc_hwc_to_chw_->set_optimal_local_size_xyz(256, 1, 1);
         if (preproc_hwc_to_chw_->create(spirv_hwc_to_chw.data(), spirv_hwc_to_chw.size() * 4, {}) != 0) {
             LOG_WARNING("Engine", "Failed to create Vulkan HWC->CHW pipeline");
             preproc_hwc_to_chw_.reset();
@@ -449,7 +451,7 @@ namespace upix {
         }
 
         postproc_chw_to_hwc_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-        postproc_chw_to_hwc_->set_optimal_local_size_xyz(8, 8, 1);
+        postproc_chw_to_hwc_->set_optimal_local_size_xyz(32, 8, 1);
         if (postproc_chw_to_hwc_->create(spirv_chw_to_hwc.data(), spirv_chw_to_hwc.size() * 4, {}) != 0) {
             LOG_WARNING("Engine", "Failed to create Vulkan CHW->HWC pipeline");
             postproc_chw_to_hwc_.reset();
@@ -462,7 +464,7 @@ namespace upix {
         quantize_hwc_to_u8_.reset();
         if (u8_shader_ready) {
             preproc_hwc_u8_to_chw_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-            preproc_hwc_u8_to_chw_->set_optimal_local_size_xyz(64, 1, 1);
+            preproc_hwc_u8_to_chw_->set_optimal_local_size_xyz(256, 1, 1);
             if (preproc_hwc_u8_to_chw_->create(spirv_hwc_u8_to_chw.data(), spirv_hwc_u8_to_chw.size() * 4, {}) != 0) {
                 LOG_WARNING("Engine", "Failed to create Vulkan HWC-u8->CHW pipeline");
                 preproc_hwc_u8_to_chw_.reset();
@@ -471,7 +473,7 @@ namespace upix {
 
             if (u8_shader_ready) {
                 postproc_chw_to_hwc_u8_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-                postproc_chw_to_hwc_u8_->set_optimal_local_size_xyz(64, 1, 1);
+                postproc_chw_to_hwc_u8_->set_optimal_local_size_xyz(256, 1, 1);
                 if (postproc_chw_to_hwc_u8_->create(spirv_chw_to_hwc_u8.data(), spirv_chw_to_hwc_u8.size() * 4, {}) != 0) {
                     LOG_WARNING("Engine", "Failed to create Vulkan CHW->HWC-u8 pipeline");
                     postproc_chw_to_hwc_u8_.reset();
@@ -530,7 +532,7 @@ namespace upix {
         }
 
         preproc_hwc_crop_to_chw_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-        preproc_hwc_crop_to_chw_->set_optimal_local_size_xyz(16, 16, 1);
+        preproc_hwc_crop_to_chw_->set_optimal_local_size_xyz(32, 8, 1);
         if (preproc_hwc_crop_to_chw_->create(spirv_crop.data(), spirv_crop.size() * 4, {}) != 0) {
             LOG_WARNING("Engine", "Failed to create Vulkan HWC crop pipeline");
             preproc_hwc_crop_to_chw_.reset();
@@ -540,7 +542,7 @@ namespace upix {
         preproc_hwc_crop_u8_to_chw_.reset();
         if (crop_u8_ready) {
             preproc_hwc_crop_u8_to_chw_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-            preproc_hwc_crop_u8_to_chw_->set_optimal_local_size_xyz(16, 16, 1);
+            preproc_hwc_crop_u8_to_chw_->set_optimal_local_size_xyz(32, 8, 1);
             if (preproc_hwc_crop_u8_to_chw_->create(spirv_crop_u8.data(), spirv_crop_u8.size() * 4, {}) != 0) {
                 LOG_WARNING("Engine", "Failed to create Vulkan HWC-u8 crop pipeline");
                 preproc_hwc_crop_u8_to_chw_.reset();
@@ -606,7 +608,7 @@ namespace upix {
         }
 
         blend_tile_pipeline_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-        blend_tile_pipeline_->set_optimal_local_size_xyz(16, 16, 1);
+        blend_tile_pipeline_->set_optimal_local_size_xyz(32, 8, 1);
         if (blend_tile_pipeline_->create(spirv_blend.data(), spirv_blend.size() * 4, {}) != 0) {
             LOG_WARNING("Engine", "Failed to create Vulkan tile blend pipeline");
             blend_tile_pipeline_.reset();

@@ -9,7 +9,7 @@ runs:
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4 (v4.3.0)
       with:
         path: share/core/spirv_pack.bin
-        key: spirv-${{ hashFiles('share/core/vulkan_shaders.hpp', 'share/core/spirv_pack.cpp', 'share/core/spirv_pack.hpp', 'share/core/spirv_pack.S', 'tools/dump_spirv.cpp', 'packages/n/ncnn/xmake.lua', 'xmake.lua') }}
+        key: spirv-${{ hashFiles('share/core/gpu_precision.hpp', 'share/core/vulkan_shaders.hpp', 'share/core/spirv_pack.cpp', 'share/core/spirv_pack.hpp', 'share/core/spirv_pack.S', 'tools/dump_spirv.cpp', 'packages/n/ncnn/xmake.lua', 'xmake.lua') }}
 
     - name: Generate spirv pack
       if: steps.spirv.outputs.cache-hit != 'true'

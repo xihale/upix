@@ -4,7 +4,8 @@
 import { h, reconcile, text } from './dom.js';
 import { icon } from './icons.js';
 import { downloadProgress, formatBytes, groupModelsByFamily, matchesModelQuery } from './format.js';
-import { progressBar, recBadge, scaleBadge, sceneBadges } from './controls.js';
+import { getModelHint, isCuratedPick } from './modelCatalogMeta.js';
+import { pickBadge, progressBar, scaleBadge, sceneBadges } from './controls.js';
 import { closeDialogMorph, openDialogMorph } from './motion.js';
 import { getLocale, t } from '../i18n/index.js';
 
@@ -89,10 +90,15 @@ export function mountModelPicker({ store, actions }) {
     const dot = h('i', { class: 'pick-dot', 'aria-hidden': 'true' });
     const name = h('span', { class: 'pick-name mono truncate' });
     const tags = h('span', { class: 'pick-tags' });
+    const desc = h('span', { class: 'pick-desc' });
     const meta = h('span', { class: 'pick-meta mono' });
     const bar = progressBar(t('common.downloadProgress'));
     const select = h('button', { type: 'button', class: 'pick-select', role: 'option' },
-      dot, h('span', { class: 'pick-main' }, name, tags), meta);
+      dot,
+      h('span', { class: 'pick-main' },
+        h('span', { class: 'pick-head' }, name, tags),
+        desc),
+      meta);
     const pctEl = h('span', { class: 'pick-pct mono', hidden: true });
     const cancelBtn = h('button', {
       type: 'button', class: 'icon-btn icon-btn-sm', title: t('common.cancel'), hidden: true,
@@ -119,17 +125,20 @@ export function mountModelPicker({ store, actions }) {
           bar.set(dlState.pct);
           text(pctEl, dlState.label);
         }
+        const pick = isCuratedPick(model);
         const sig = [
-          getLocale(), model.name, model.installed, model.scale, model.recommended, selected, dlState.busy, dlState.error,
+          getLocale(), model.name, model.installed, model.scale, pick, selected, dlState.busy, dlState.error,
         ].join('|');
         if (sig === lastSig) return;
         lastSig = sig;
         bar.setLabel(t('common.downloadProgress'));
         text(name, model.shortName || model.name);
+        const hint = getModelHint(model);
+        text(desc, hint);
         select.setAttribute('aria-selected', String(selected));
         el.classList.toggle('is-selected', selected);
-        select.title = model.name;
-        tags.replaceChildren(scaleBadge(model.scale), ...sceneBadges(model.scene), ...(model.recommended ? [recBadge()] : []));
+        select.title = hint ? `${model.name} — ${hint}` : model.name;
+        tags.replaceChildren(scaleBadge(model.scale), ...sceneBadges(model.scene), ...(pick ? [pickBadge()] : []));
         text(meta, formatBytes(model.sizeBytes));
         pctEl.hidden = !dlState.busy;
         cancelBtn.hidden = !dlState.busy;

@@ -43,6 +43,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,7 +112,7 @@ internal fun ParameterCard(
     onToggleProcessNestedFolders: (Boolean) -> Unit,
     onToggleSkipSrMarkedInputs: (Boolean) -> Unit = {}
 ) {
-    var advancedExpanded by remember { mutableStateOf(false) }
+    var advancedExpanded by rememberSaveable { mutableStateOf(false) }
     // 覆盖原图开启时输出写回原路径，输出目录与输出格式均不生效：整组锁定。
     val overwriteUsable = overwriteSwitchEnabled(
         outputFormatFollowsOriginal = outputFormatFollowsOriginal,

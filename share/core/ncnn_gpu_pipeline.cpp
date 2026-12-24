@@ -250,8 +250,8 @@ void record_hwc_to_chw(ncnn::VkCompute& cmd,
     pre_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
 
     ncnn::VkMat pre_dispatcher;
-    pre_dispatcher.w = (channels * static_cast<int>(in_gpu_chw.cstep) + 1) / 2;
-    pre_dispatcher.h = 1;
+    pre_dispatcher.w = (width * height + 1) / 2;
+    pre_dispatcher.h = channels;
     pre_dispatcher.c = 1;
     cmd.record_pipeline(hwc_to_chw_pipeline, pre_bindings, pre_constants, pre_dispatcher);
 }
@@ -276,7 +276,7 @@ void record_chw_to_hwc(ncnn::VkCompute& cmd,
     ncnn::VkMat post_dispatcher;
     post_dispatcher.w = width;
     post_dispatcher.h = height;
-    post_dispatcher.c = channels;
+    post_dispatcher.c = 1;
     cmd.record_pipeline(chw_to_hwc_pipeline, post_bindings, post_constants, post_dispatcher);
 }
 
@@ -317,7 +317,7 @@ void record_blend_tile(ncnn::VkCompute& cmd,
     blend_constants[15].i = clipped_h;
 
     ncnn::VkMat blend_dispatcher;
-    blend_dispatcher.w = params.tile_out_inner_w;
+    blend_dispatcher.w = (params.tile_out_inner_w + 1) / 2;
     blend_dispatcher.h = clipped_h;
     blend_dispatcher.c = 1;
     cmd.record_pipeline(blend_pipeline, blend_bindings, blend_constants, blend_dispatcher);
@@ -673,47 +673,58 @@ struct WatchdogSubmitter::State {
     std::mutex mutex;
     std::condition_variable_any cv;
     std::deque<Job> jobs;
-    std::jthread thread;
+    std::vector<std::jthread> threads;
 };
 
-WatchdogSubmitter::WatchdogSubmitter()
-    : timeout_(gpu_submit_watchdog_from_env()) {}
+WatchdogSubmitter::WatchdogSubmitter(size_t worker_count)
+    : timeout_(gpu_submit_watchdog_from_env()),
+      worker_count_(std::max<size_t>(1, worker_count)) {}
 
-WatchdogSubmitter::~WatchdogSubmitter() = default;
+WatchdogSubmitter::~WatchdogSubmitter() {
+    if (state_) {
+        for (auto& thread : state_->threads) {
+            thread.request_stop();
+        }
+        state_->cv.notify_all();
+    }
+}
 
-void WatchdogSubmitter::ensure_thread_started() {
+void WatchdogSubmitter::ensure_threads_started() {
     if (state_) {
         return;
     }
     state_ = std::make_unique<State>();
-    state_->thread = std::jthread([&st = *state_](std::stop_token stop_tok) {
-        while (true) {
-            State::Job job{};
-            {
-                std::unique_lock<std::mutex> lock(st.mutex);
-                st.cv.wait(lock, stop_tok, [&] { return !st.jobs.empty(); });
-                if (stop_tok.stop_requested() || st.jobs.empty()) {
-                    // Discard any unpopped jobs on stop so a cancelled/wedged
-                    // GPU never gets a second submit; resolve promises so
-                    // wait_inflight() never trips on broken_promise.
-                    std::deque<State::Job> discarded;
-                    discarded.swap(st.jobs);
-                    lock.unlock();
-                    for (auto& dj : discarded) {
-                        dj.result.set_value(-1);
+    state_->threads.reserve(worker_count_);
+    for (size_t i = 0; i < worker_count_; ++i) {
+        state_->threads.emplace_back([&st = *state_](std::stop_token stop_tok) {
+            while (true) {
+                State::Job job{};
+                {
+                    std::unique_lock<std::mutex> lock(st.mutex);
+                    st.cv.wait(lock, stop_tok, [&] { return !st.jobs.empty(); });
+                    if (stop_tok.stop_requested() || st.jobs.empty()) {
+                        // Discard any unpopped jobs on stop so a cancelled/wedged
+                        // GPU never gets a second submit; resolve promises so
+                        // wait_inflight() never trips on broken_promise.
+                        std::deque<State::Job> discarded;
+                        discarded.swap(st.jobs);
+                        lock.unlock();
+                        for (auto& dj : discarded) {
+                            dj.result.set_value(-1);
+                        }
+                        return;
                     }
-                    return;
+                    job = std::move(st.jobs.front());
+                    st.jobs.pop_front();
                 }
-                job = std::move(st.jobs.front());
-                st.jobs.pop_front();
+                job.result.set_value(job.cmd->submit_and_wait());
             }
-            job.result.set_value(job.cmd->submit_and_wait());
-        }
-    });
+        });
+    }
 }
 
 auto WatchdogSubmitter::submit_async(ncnn::VkCompute& cmd) -> std::future<int> {
-    ensure_thread_started();
+    ensure_threads_started();
     std::promise<int> promise;
     std::future<int> future = promise.get_future();
     {
@@ -733,12 +744,21 @@ auto WatchdogSubmitter::wait_inflight(std::future<int>& future) -> expected<int,
     }
 
     LOG_ERROR("Engine",
-              "Vulkan submit stalled for {}s (watchdog) — the submit thread is "
+              "Vulkan submit stalled for {}s (watchdog) — the submit threads are "
               "abandoned and the GPU stack must be rebuilt by restarting the process",
               timeout_.count());
-    state_->thread.request_stop();
-    state_->thread.detach();
-    (void)state_.release();
+    if (state_) {
+        for (auto& thread : state_->threads) {
+            thread.request_stop();
+        }
+        state_->cv.notify_all();
+        for (auto& thread : state_->threads) {
+            if (thread.joinable()) {
+                thread.detach();
+            }
+        }
+        (void)state_.release();
+    }
     return std::unexpected(EngineError{
         kErrSubmitStalled,
         "Vulkan submit stalled (watchdog) — GPU restart required",

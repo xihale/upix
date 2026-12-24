@@ -248,4 +248,23 @@ class QRScannerLifecycleTest {
         nowNs += 50_000_000L
         assertFalse(throttle.shouldProcess())
     }
+
+    @Test
+    fun scannerErrorHelpers_returnLocalizedCopyWithoutLeakingRawExceptions() {
+        val decodeError = resolveScannerDecodeError(
+            throwable = IllegalArgumentException("com.google.zxing.ChecksumException: bad parity"),
+            localizedMessage = "Scan failed, please try again."
+        )
+        assertEquals("Scan failed, please try again.", decodeError)
+        assertFalse(decodeError.contains("zxing"))
+        assertFalse(decodeError.contains("ChecksumException"))
+
+        val cameraError = resolveScannerCameraError(
+            throwable = IllegalStateException("androidx.camera.core.CameraUnavailableException: CAMERA_IN_USE"),
+            localizedMessage = "Failed to start camera."
+        )
+        assertEquals("Failed to start camera.", cameraError)
+        assertFalse(cameraError.contains("androidx.camera"))
+        assertFalse(cameraError.contains("CAMERA_IN_USE"))
+    }
 }
