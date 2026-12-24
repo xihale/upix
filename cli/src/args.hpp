@@ -91,6 +91,7 @@ struct Process {
 struct Model {
     std::string subcommand;         // list / list-remote / download / import
     std::string models_dir;         // pre-filled by cli_app.cpp from default_models_dir()
+    std::string source;             // "hf-mirror" / "hf" / "github", empty = locale default
     std::string repo;               // "owner/name", empty = default upstream
     std::vector<std::string> names; // download: model names from the manifest
     std::vector<std::string> files; // import: local .param/.bin paths

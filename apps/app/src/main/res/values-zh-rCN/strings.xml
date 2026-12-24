@@ -172,8 +172,13 @@
     <string name="models_import_error_invalid_extension">%1$s：仅支持 .param/.bin/.zip</string>
     <string name="models_import_error_mkdir_failed">无法创建模型目录：%1$s</string>
 
-    <!-- Remote model download (GitHub "models" release, see scripts/publish_models.py) -->
+    <!-- Remote model download (multi-source mirror catalog, see scripts/publish_models.py) -->
     <string name="models_remote_title">下载模型</string>
+    <string name="models_remote_source_cd">下载镜像源</string>
+    <string name="models_remote_source_hf_mirror">HF-Mirror</string>
+    <string name="models_remote_source_hf">Hugging Face</string>
+    <string name="models_remote_source_github">GitHub</string>
+    <string name="models_remote_source_fallback_hint">主镜像失败时自动回退至备用源</string>
     <string name="models_remote_loading">正在获取模型列表…</string>
     <string name="models_remote_empty">远程模型列表为空</string>
     <string name="models_remote_error">获取模型列表失败</string>

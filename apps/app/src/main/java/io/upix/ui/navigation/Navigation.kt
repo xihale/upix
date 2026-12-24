@@ -281,7 +281,8 @@ fun UpixNavigation(
                         onSelectOutputSizeMode = mainViewModel::setOutputSizeMode,
                         onSelectOutputScale = mainViewModel::setOutputScale,
                         onChangeOutputDimensions = mainViewModel::setOutputDimensions,
-                        onSelectResizeFilter = mainViewModel::setResizeFilter
+                        onSelectResizeFilter = mainViewModel::setResizeFilter,
+                        onSelectModelSource = modelsViewModel::selectModelSource
                     )
                 )
             }
@@ -348,7 +349,8 @@ fun UpixNavigation(
                                     onRefreshRemoteModels = modelsViewModel::refreshRemoteModels,
                                     onDownloadRemoteModel = modelsViewModel::downloadRemoteModel,
                                     onDismissDownloadError = modelsViewModel::dismissDownloadError,
-                                    onCancelDownload = modelsViewModel::cancelDownload
+                                    onCancelDownload = modelsViewModel::cancelDownload,
+                                    onSelectModelSource = modelsViewModel::selectModelSource
                                 )
                             }
                             SettingsDetail.LOGS -> {
@@ -402,7 +404,8 @@ fun UpixNavigation(
                     onRefreshRemoteModels = modelsViewModel::refreshRemoteModels,
                     onDownloadRemoteModel = modelsViewModel::downloadRemoteModel,
                     onDismissDownloadError = modelsViewModel::dismissDownloadError,
-                    onCancelDownload = modelsViewModel::cancelDownload
+                    onCancelDownload = modelsViewModel::cancelDownload,
+                    onSelectModelSource = modelsViewModel::selectModelSource
                 )
             }
         }
@@ -476,6 +479,8 @@ private fun HelpRouteContent(
             onRefresh = modelsViewModel::refreshRemoteModels,
             onDownload = modelsViewModel::downloadRemoteModel,
             onDismiss = { showRemoteModelsSheet = false },
+            selectedSource = modelsUiState.selectedSource,
+            onSelectSource = modelsViewModel::selectModelSource,
             onDismissError = modelsViewModel::dismissDownloadError,
             onCancelDownload = modelsViewModel::cancelDownload
         )

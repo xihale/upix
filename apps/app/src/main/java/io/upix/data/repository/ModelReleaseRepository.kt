@@ -13,6 +13,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.TimeZone
 import java.util.zip.ZipInputStream
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocket
@@ -25,16 +26,89 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
- * GitHub "models" release 客户端：拉取 manifest.json 并下载/校验/安装模型。
+ * Shared 3-source model mirror contract matching `share/core/model_downloader.{hpp,cpp}`.
+ */
+enum class ModelSource(
+    val id: String,
+    val baseUrl: String
+) {
+    HF_MIRROR(
+        id = "hf-mirror",
+        baseUrl = "https://hf-mirror.com/xihale/upix-models/resolve/main"
+    ),
+    HUGGING_FACE(
+        id = "hf",
+        baseUrl = "https://huggingface.co/xihale/upix-models/resolve/main"
+    ),
+    GITHUB(
+        id = "github",
+        baseUrl = "https://github.com/xihale/upix/releases/download/models"
+    );
+
+    fun manifestUrl(): String = "$baseUrl/manifest.json"
+
+    fun modelZipUrl(modelName: String): String = "$baseUrl/$modelName.zip"
+
+    /** Ordered primary -> fallback chain matching `upix::model_source_chain`. */
+    fun fallbackChain(): List<ModelSource> = when (this) {
+        HF_MIRROR -> listOf(HF_MIRROR, HUGGING_FACE, GITHUB)
+        HUGGING_FACE -> listOf(HUGGING_FACE, GITHUB)
+        GITHUB -> listOf(GITHUB, HUGGING_FACE)
+    }
+
+    companion object {
+        fun fromId(id: String?): ModelSource? {
+            val normalized = id?.trim()?.lowercase(Locale.ROOT) ?: return null
+            return when (normalized) {
+                "hf-mirror" -> HF_MIRROR
+                "hf", "huggingface" -> HUGGING_FACE
+                "github" -> GITHUB
+                else -> null
+            }
+        }
+
+        fun isChinaLocale(
+            locale: Locale = Locale.getDefault(),
+            timeZoneId: String = TimeZone.getDefault().id
+        ): Boolean {
+            if (isChinaTimeZone(timeZoneId)) return true
+            if (locale.country.equals("CN", ignoreCase = true)) return true
+            val tag = locale.toLanguageTag()
+            return tag.contains("zh-CN", ignoreCase = true) ||
+                tag.contains("zh-Hans", ignoreCase = true)
+        }
+
+        fun defaultForLocale(
+            locale: Locale = Locale.getDefault(),
+            timeZoneId: String = TimeZone.getDefault().id
+        ): ModelSource = if (isChinaLocale(locale, timeZoneId)) HF_MIRROR else HUGGING_FACE
+
+        fun isOfficialModelUrl(url: String): Boolean =
+            url.isBlank() || entries.any { url.startsWith(it.baseUrl) }
+
+        private fun isChinaTimeZone(tz: String): Boolean =
+            tz.contains("Asia/Shanghai", ignoreCase = true) ||
+                tz.contains("Asia/Chongqing", ignoreCase = true) ||
+                tz.contains("Asia/Harbin", ignoreCase = true) ||
+                tz.contains("Asia/Urumqi", ignoreCase = true) ||
+                tz.contains("/PRC", ignoreCase = true) ||
+                tz.equals("PRC", ignoreCase = true)
+    }
+}
+
+/**
+ * 多源模型发布客户端：支持 HF-Mirror / Hugging Face / GitHub 自动回退，
+ * 拉取 manifest.json 并下载/校验/安装模型。
  *
- * 与 CLI (cli/src/model_downloader.cpp) 共享同一发布布局：
+ * 与核心实现 (share/core/model_downloader.cpp) 共享同一发布布局：
  *   manifest.json          — {"version":1,"models":[{name,scale,size_bytes,sha256,url}]}
  *   <model-name>.zip       — DEFLATE zip：<name>.param + <name>.bin
  *
- * 网络策略（国内环境）：固定 IP 表（见 GITHUB_FIXED_IPS）直连，TLS 默认
- * 携带 SNI 会被 GFW 掐断（表现为超时），故用自研裸 HTTPS 客户端剥离 SNI。
- * 证书判断完整保留：握手链校验走系统信任库，平台默认主机名验证器
- * 核对证书与目标域名，不匹配即失败，绝不关闭校验。
+ * 网络策略：
+ *   - HF-Mirror 与 Hugging Face 走标准 Android HttpsURLConnection（完整系统 TLS 校验）；
+ *   - GitHub 端点优先走 RawHttpsFetcher（固定 IP + SNI 剥离以绕过国内阻断，仍保留完整
+ *     证书链与 HostnameVerifier 校验），失败时自动回退标准 HttpsURLConnection；
+ *   - 任意主源失败时沿 ModelSource.fallbackChain() 自动切换到下一镜像。
  *
  * 下载流式写入 models 目录下的 .part 临时文件，校验 sha256 后解压到 .part
  * 暂存名，成对校验通过才改名就位。就位时旧文件先在同目录内改名成 .bak 备份，
@@ -45,24 +119,41 @@ import org.json.JSONObject
  * 故同一模型的下载必须由调用方串行化——现有调用方 ModelsViewModel 已用
  * per-model 门闩（downloads/downloadJobs）保证，不同模型之间互不干扰。
  */
-class ModelReleaseRepository(
-    private val logRepository: LogRepository
+class ModelReleaseRepository internal constructor(
+    private val logRepository: LogRepository,
+    private val sourceBaseUrlOverride: ((ModelSource) -> String)? = null
 ) {
-    /** manifest 拉取失败（网络/解析/版本）时返回 null，message 为用户可读原因。 */
-    suspend fun fetchRemoteModels(): Result<List<RemoteModel>> = withContext(Dispatchers.IO) {
+    constructor(logRepository: LogRepository) : this(logRepository, null)
+
+    /** 按主源及回退链拉取 manifest.json；全部镜像失败时返回 Failure。 */
+    suspend fun fetchRemoteModels(
+        primarySource: ModelSource = ModelSource.defaultForLocale()
+    ): Result<List<RemoteModel>> = withContext(Dispatchers.IO) {
         runCatching {
-            try {
-                return@runCatching parseManifest(httpGetText(MANIFEST_URL))
-            } catch (throwable: Throwable) {
-                logRepository.debug(
-                    "ModelReleaseRepository",
-                    "Manifest fetch attempt failed: ${throwable.message}"
-                )
-                throw throwable
+            var lastError: Throwable? = null
+            for (source in primarySource.fallbackChain()) {
+                coroutineContext.ensureActive()
+                val url = "${baseUrlFor(source)}/manifest.json"
+                try {
+                    val models = parseManifest(httpGetText(url, source))
+                    logRepository.info(
+                        "ModelReleaseRepository",
+                        "Manifest fetched from ${source.id}"
+                    )
+                    return@runCatching models
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (throwable: Throwable) {
+                    lastError = throwable
+                    logRepository.debug(
+                        "ModelReleaseRepository",
+                        "Manifest fetch from ${source.id} failed: ${throwable.message}"
+                    )
+                }
             }
-        }.onSuccess {
-            logRepository.info("ModelReleaseRepository", "Manifest fetched")
+            throw lastError ?: IOException("failed to fetch manifest")
         }.onFailure { throwable ->
+            if (throwable is CancellationException) throw throwable
             logRepository.error("ModelReleaseRepository", "Fetch manifest failed: ${throwable.message}")
         }
     }
@@ -76,13 +167,14 @@ class ModelReleaseRepository(
     suspend fun downloadModel(
         model: RemoteModel,
         modelsDirectory: File,
+        primarySource: ModelSource = ModelSource.defaultForLocale(),
         onProgress: (Long, Long) -> Unit
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             if (!modelsDirectory.exists() && !modelsDirectory.mkdirs()) {
                 throw IOException("cannot create ${modelsDirectory.absolutePath}")
             }
-            return@runCatching downloadAndInstall(model, modelsDirectory, onProgress)
+            return@runCatching downloadAndInstall(model, modelsDirectory, primarySource, onProgress)
         }.onFailure { throwable ->
             // 取消不是下载失败：让 CancellationException 穿透 Result 边界重新抛出，
             // 调用方协程才能走标准取消清理（.part 已在 downloadAndInstall 内删除）。
@@ -91,73 +183,111 @@ class ModelReleaseRepository(
         }
     }
 
+    private fun baseUrlFor(source: ModelSource): String =
+        sourceBaseUrlOverride?.invoke(source) ?: source.baseUrl
+
+    private fun isOfficialOrOverriddenUrl(url: String): Boolean {
+        if (ModelSource.isOfficialModelUrl(url)) return true
+        val override = sourceBaseUrlOverride ?: return false
+        return ModelSource.entries.any { url.startsWith(override(it)) }
+    }
+
     /** 失败路径专用：删除本次事务创建的暂存文件；文件不存在时 delete 返回 false，无副作用。 */
     private fun deleteStagingFiles(staged: List<Pair<File, File>>) {
         staged.forEach { (stagingFile, _) -> stagingFile.delete() }
     }
 
-    /** 单次尝试：下载→sha256 校验→解压→就位，任一步失败抛异常并清理本次事务的临时/暂存文件（就位阶段还会回滚旧文件）。 */
+    /** 下载（支持镜像回退）→sha256 校验→解压→就位，任一步失败抛异常并清理本次事务的临时/暂存文件（就位阶段还会回滚旧文件）。 */
     private suspend fun downloadAndInstall(
         model: RemoteModel,
         modelsDirectory: File,
+        primarySource: ModelSource,
         onProgress: (Long, Long) -> Unit
     ): String {
-        // 1. 流式下载到 .part 临时文件。
+        val candidates: List<Pair<ModelSource, String>> = if (isOfficialOrOverriddenUrl(model.url)) {
+            primarySource.fallbackChain().map { source ->
+                source to "${baseUrlFor(source)}/${model.name}.zip"
+            }
+        } else {
+            listOf(primarySource to model.url)
+        }
+
+        // 1 & 2. 按镜像链流式下载到 .part 临时文件并校验 sha256；失败自动回退下一镜像。
         val zipFile = File(modelsDirectory, "${model.name}.zip.part")
-        val digest = MessageDigest.getInstance("SHA-256")
-        var downloaded = 0L
-        var total = 0L
-        try {
-            RawHttpsFetcher().get(URL(model.url)).use { response ->
-                if (response.status != HttpURLConnection.HTTP_OK) {
-                    throw IOException("HTTP ${response.status} for ${model.url}")
-                }
-                total = response.header("content-length")?.toLongOrNull() ?: 0L
-                response.body.use { input ->
-                    zipFile.outputStream().use { output ->
-                        val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
-                        var lastEmittedBytes = 0L
-                        var lastEmitNanos = System.nanoTime()
-                        while (true) {
-                            // 协作式取消：让 cancelDownload 能中止阻塞读取；抛出后
-                            // 由下方 catch 删除 .part 再向上传播。
-                            coroutineContext.ensureActive()
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            output.write(buffer, 0, read)
-                            digest.update(buffer, 0, read)
-                            downloaded += read
-                            // 进度节流：总量已知时累计 ≥1% 才上报；总量未知（无
-                            // Content-Length，total==0）仅按时间间隔上报。避免每个
-                            // 64KB 块都触发调用方的整表状态更新。
-                            val now = System.nanoTime()
-                            val percentReached = total > 0L &&
-                                (downloaded - lastEmittedBytes) * 100L >= total
-                            val intervalReached = now - lastEmitNanos >= PROGRESS_EMIT_INTERVAL_NS
-                            if (percentReached || intervalReached) {
-                                onProgress(downloaded, total)
-                                lastEmittedBytes = downloaded
-                                lastEmitNanos = now
+        val expected = model.sha256.lowercase(Locale.ROOT)
+        var lastError: Throwable? = null
+        var downloadedOk = false
+
+        for ((source, candidateUrl) in candidates) {
+            coroutineContext.ensureActive()
+            val digest = MessageDigest.getInstance("SHA-256")
+            var downloaded = 0L
+            var total = 0L
+            try {
+                openUrl(URL(candidateUrl), source).use { response ->
+                    if (response.status != HttpURLConnection.HTTP_OK) {
+                        throw IOException("HTTP ${response.status} for $candidateUrl")
+                    }
+                    total = response.contentLength
+                    response.body.use { input ->
+                        zipFile.outputStream().use { output ->
+                            val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
+                            var lastEmittedBytes = 0L
+                            var lastEmitNanos = System.nanoTime()
+                            while (true) {
+                                // 协作式取消：让 cancelDownload 能中止阻塞读取；抛出后
+                                // 由下方 catch 删除 .part 再向上传播。
+                                coroutineContext.ensureActive()
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                output.write(buffer, 0, read)
+                                digest.update(buffer, 0, read)
+                                downloaded += read
+                                // 进度节流：总量已知时累计 ≥1% 才上报；总量未知（无
+                                // Content-Length，total==0）仅按时间间隔上报。避免每个
+                                // 64KB 块都触发调用方的整表状态更新。
+                                val now = System.nanoTime()
+                                val percentReached = total > 0L &&
+                                    (downloaded - lastEmittedBytes) * 100L >= total
+                                val intervalReached = now - lastEmitNanos >= PROGRESS_EMIT_INTERVAL_NS
+                                if (percentReached || intervalReached) {
+                                    onProgress(downloaded, total)
+                                    lastEmittedBytes = downloaded
+                                    lastEmitNanos = now
+                                }
                             }
                         }
                     }
                 }
+
+                // 收尾上报：节流可能吞掉最后一次更新，循环结束后强制补发最终值（校验前），
+                // 保证进度条走到头。
+                onProgress(downloaded, total)
+
+                // sha256 校验（与 manifest 互验，manifest 由发布脚本生成）。
+                val actual = digest.digest().toHexString()
+                if (actual != expected) {
+                    zipFile.delete()
+                    throw IOException("sha256 mismatch: expected $expected, got $actual")
+                }
+
+                downloadedOk = true
+                break
+            } catch (ce: CancellationException) {
+                zipFile.delete()
+                throw ce
+            } catch (throwable: Throwable) {
+                zipFile.delete()
+                lastError = throwable
+                logRepository.debug(
+                    "ModelReleaseRepository",
+                    "Download ${model.name} from ${source.id} failed: ${throwable.message}"
+                )
             }
-        } catch (throwable: Throwable) {
-            zipFile.delete()
-            throw throwable
         }
 
-        // 收尾上报：节流可能吞掉最后一次更新，循环结束后强制补发最终值（校验前），
-        // 保证进度条走到头。
-        onProgress(downloaded, total)
-
-        // 2. sha256 校验（与 manifest 互验，manifest 由发布脚本生成）。
-        val actual = digest.digest().toHexString()
-        val expected = model.sha256.lowercase(Locale.ROOT)
-        if (actual != expected) {
-            zipFile.delete()
-            throw IOException("sha256 mismatch: expected $expected, got $actual")
+        if (!downloadedOk) {
+            throw lastError ?: IOException("download failed for ${model.name}")
         }
 
         // 3. 先解压到 .part 暂存名，两组文件都写全、且同名成对后再改名就位。
@@ -261,8 +391,8 @@ class ModelReleaseRepository(
         return model.name
     }
 
-    private fun httpGetText(url: String): String {
-        RawHttpsFetcher().get(URL(url)).use { response ->
+    private fun httpGetText(url: String, source: ModelSource): String {
+        openUrl(URL(url), source).use { response ->
             if (response.status != HttpURLConnection.HTTP_OK) {
                 throw IOException("HTTP ${response.status} for $url")
             }
@@ -271,7 +401,94 @@ class ModelReleaseRepository(
     }
 
     /**
-     * 裸 HTTPS 客户端。绕过 HttpURLConnection 的原因：其内部 TLS 升级会按
+     * 按镜像源选择传输通道：
+     *   - HF_MIRROR / HUGGING_FACE 始终使用标准 Android HttpsURLConnection（完整系统 TLS 校验）；
+     *   - GITHUB 的 https 端点优先使用 RawHttpsFetcher（固定 IP + SNI 剥离），失败后自动回退标准 HTTPS。
+     */
+    private fun openUrl(url: URL, source: ModelSource): HttpResponse {
+        if (source == ModelSource.GITHUB && url.protocol == "https") {
+            return try {
+                RawHttpsFetcher().get(url)
+            } catch (rawFailure: IOException) {
+                logRepository.debug(
+                    "ModelReleaseRepository",
+                    "RawHttpsFetcher failed for $url, falling back to standard HTTPS: ${rawFailure.message}"
+                )
+                StandardHttpsFetcher().get(url)
+            }
+        }
+        return StandardHttpsFetcher().get(url)
+    }
+
+    private interface HttpResponse : AutoCloseable {
+        val status: Int
+        val contentLength: Long
+        val body: InputStream
+    }
+
+    /**
+     * 标准 Android HttpsURLConnection 客户端（保留完整系统证书链与 HostnameVerifier 校验）。
+     * 手动跟随 3xx 重定向以支持跨主机跳转并在每一跳强制校检协议。
+     */
+    private class StandardHttpsFetcher {
+        class Response(
+            override val status: Int,
+            override val contentLength: Long,
+            override val body: InputStream,
+            private val connection: HttpURLConnection
+        ) : HttpResponse {
+            override fun close() {
+                runCatching { body.close() }
+                runCatching { connection.disconnect() }
+            }
+        }
+
+        fun get(url: URL, redirectsLeft: Int = MAX_REDIRECTS): Response {
+            if (redirectsLeft < 0) throw IOException("too many redirects for $url")
+            val host = requireNotNull(url.host)
+            val loopbackHttp = url.protocol != "https" &&
+                (host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1")
+            if (!loopbackHttp && url.protocol != "https") {
+                throw IllegalArgumentException("only https is supported: $url")
+            }
+
+            val connection = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "upix-android/0.1")
+                setRequestProperty("Accept", "*/*")
+            }
+
+            try {
+                val status = connection.responseCode
+                if (status in 300..399) {
+                    val location = connection.getHeaderField("Location")
+                        ?: throw IOException("redirect without Location ($status)")
+                    connection.disconnect()
+                    return get(URL(url, location), redirectsLeft - 1)
+                }
+                val contentLength = connection.contentLengthLong.takeIf { it > 0L } ?: 0L
+                val stream = if (status in 200..299) {
+                    connection.inputStream
+                } else {
+                    connection.errorStream ?: java.io.ByteArrayInputStream(ByteArray(0))
+                }
+                return Response(status, contentLength, stream, connection)
+            } catch (throwable: Throwable) {
+                runCatching { connection.disconnect() }
+                throw throwable
+            }
+        }
+
+        private companion object {
+            const val MAX_REDIRECTS = 5
+        }
+    }
+
+    /**
+     * GitHub 专用裸 HTTPS 客户端。绕过 HttpURLConnection 的原因：其内部 TLS 升级会按
      * 真实主机名回填 SNI，GFW 据此掐断连接（表现为超时），自定义
      * SSLSocketFactory 无法阻止。这里自己完成 TCP→TLS→HTTP：
      *   - TCP 直连固定 IP 表地址（绕过 DNS 污染）；
@@ -282,11 +499,14 @@ class ModelReleaseRepository(
      */
     private class RawHttpsFetcher {
         class Response(
-            val status: Int,
+            override val status: Int,
             val headers: Map<String, String>,
-            val body: InputStream,
+            override val body: InputStream,
             private val socket: Socket
-        ) : AutoCloseable {
+        ) : HttpResponse {
+            override val contentLength: Long
+                get() = header("content-length")?.toLongOrNull() ?: 0L
+
             override fun close() {
                 runCatching { body.close() }
                 runCatching { socket.close() }
@@ -460,13 +680,6 @@ class ModelReleaseRepository(
         joinToString("") { "%02x".format(it) }
 
     private companion object {
-        // 与 CLI 的 kDefaultModelRepo 保持一致（cli/src/model_downloader.hpp）。
-        const val MANIFEST_URL =
-            "https://github.com/xihale/upix/releases/download/models/manifest.json"
-
-        /** 连接策略：默认固定 IP 直连 + SNI 剥离，不做无谓的直连尝试。 */
-        val CONNECT_STRATEGIES = listOf(true)
-
         const val CONNECT_TIMEOUT_MS = 8_000
         const val READ_TIMEOUT_MS = 15_000
         const val DOWNLOAD_BUFFER_BYTES = 64 * 1024

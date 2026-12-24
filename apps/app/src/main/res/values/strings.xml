@@ -172,8 +172,13 @@
     <string name="models_import_error_invalid_extension">%1$s: only .param, .bin, and .zip are supported</string>
     <string name="models_import_error_mkdir_failed">Failed to create model directory: %1$s</string>
 
-    <!-- Remote model download (GitHub "models" release, see scripts/publish_models.py) -->
+    <!-- Remote model download (multi-source mirror catalog, see scripts/publish_models.py) -->
     <string name="models_remote_title">Download models</string>
+    <string name="models_remote_source_cd">Download mirror</string>
+    <string name="models_remote_source_hf_mirror">HF-Mirror</string>
+    <string name="models_remote_source_hf">Hugging Face</string>
+    <string name="models_remote_source_github">GitHub</string>
+    <string name="models_remote_source_fallback_hint">Automatic fallback enabled if primary mirror fails</string>
     <string name="models_remote_loading">Fetching model catalog…</string>
     <string name="models_remote_empty">Remote model catalog is empty</string>
     <string name="models_remote_error">Failed to fetch model catalog</string>

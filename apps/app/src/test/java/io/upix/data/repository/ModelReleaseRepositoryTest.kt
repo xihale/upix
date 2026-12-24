@@ -308,4 +308,148 @@ class ModelReleaseRepositoryTest {
             installedFileNames(dir)
         )
     }
+
+    // --- ModelSource contract & mirror fallback ----------------------------
+
+    @Test
+    fun modelSource_matchesSharedContract() {
+        assertEquals(ModelSource.HF_MIRROR, ModelSource.fromId("hf-mirror"))
+        assertEquals(ModelSource.HUGGING_FACE, ModelSource.fromId("hf"))
+        assertEquals(ModelSource.HUGGING_FACE, ModelSource.fromId("huggingface"))
+        assertEquals(ModelSource.GITHUB, ModelSource.fromId("github"))
+        assertEquals(null, ModelSource.fromId("unknown"))
+
+        assertEquals(
+            listOf(ModelSource.HF_MIRROR, ModelSource.HUGGING_FACE, ModelSource.GITHUB),
+            ModelSource.HF_MIRROR.fallbackChain()
+        )
+        assertEquals(
+            listOf(ModelSource.HUGGING_FACE, ModelSource.GITHUB),
+            ModelSource.HUGGING_FACE.fallbackChain()
+        )
+        assertEquals(
+            listOf(ModelSource.GITHUB, ModelSource.HUGGING_FACE),
+            ModelSource.GITHUB.fallbackChain()
+        )
+
+        assertEquals(
+            ModelSource.HF_MIRROR,
+            ModelSource.defaultForLocale(java.util.Locale.SIMPLIFIED_CHINESE, "UTC")
+        )
+        assertEquals(
+            ModelSource.HF_MIRROR,
+            ModelSource.defaultForLocale(java.util.Locale.US, "Asia/Shanghai")
+        )
+        assertEquals(
+            ModelSource.HUGGING_FACE,
+            ModelSource.defaultForLocale(java.util.Locale.US, "UTC")
+        )
+    }
+
+    @Test
+    fun fetchRemoteModels_fallsBackAcrossMirrorChainWhenPrimaryFails() {
+        val requestedPaths = mutableListOf<String>()
+        val server = HttpServer.create(InetSocketAddress(0), 0)
+        val manifestJson = """
+            {"version": 1, "models": [
+              {"name": "foo-x2", "scale": 2, "size_bytes": 42,
+               "sha256": "aa", "url": "https://hf-mirror.com/xihale/upix-models/resolve/main/foo-x2.zip"}
+            ]}
+        """.trimIndent().toByteArray()
+        server.createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            requestedPaths += path
+            if (path == "/hf-mirror/manifest.json") {
+                exchange.sendResponseHeaders(503, -1)
+                exchange.close()
+            } else if (path == "/hf/manifest.json") {
+                exchange.sendResponseHeaders(200, manifestJson.size.toLong())
+                exchange.responseBody.use { it.write(manifestJson) }
+            } else {
+                exchange.sendResponseHeaders(404, -1)
+                exchange.close()
+            }
+        }
+        server.start()
+        val port = server.address.port
+        val repo = ModelReleaseRepository(LogRepository()) { source ->
+            "http://127.0.0.1:$port/${source.id}"
+        }
+
+        val result = runBlocking { repo.fetchRemoteModels(ModelSource.HF_MIRROR) }
+
+        server.stop(0)
+        assertTrue("expected fallback success, got: ${result.exceptionOrNull()}", result.isSuccess)
+        assertEquals(listOf("foo-x2"), result.getOrThrow().map { it.name })
+        assertEquals(
+            listOf("/hf-mirror/manifest.json", "/hf/manifest.json"),
+            requestedPaths
+        )
+    }
+
+    @Test
+    fun downloadModel_fallsBackAcrossMirrorChainOnHttpAndShaFailure() {
+        val validZip = zipBytes("fallback-param", byteArrayOf(7, 8, 9))
+        val badZip = zipBytes("corrupted-param", byteArrayOf(0))
+        val requestedPaths = mutableListOf<String>()
+        val server = HttpServer.create(InetSocketAddress(0), 0)
+        server.createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            requestedPaths += path
+            when (path) {
+                "/hf-mirror/model-x2.zip" -> {
+                    exchange.sendResponseHeaders(502, -1)
+                    exchange.close()
+                }
+                "/hf/model-x2.zip" -> {
+                    exchange.sendResponseHeaders(200, badZip.size.toLong())
+                    exchange.responseBody.use { it.write(badZip) }
+                }
+                "/github/model-x2.zip" -> {
+                    exchange.sendResponseHeaders(200, validZip.size.toLong())
+                    exchange.responseBody.use { it.write(validZip) }
+                }
+                else -> {
+                    exchange.sendResponseHeaders(404, -1)
+                    exchange.close()
+                }
+            }
+        }
+        server.start()
+        val port = server.address.port
+        val repo = ModelReleaseRepository(LogRepository()) { source ->
+            "http://127.0.0.1:$port/${source.id}"
+        }
+        val dir = File.createTempFile("models", "").let { it.delete(); it.apply { mkdirs() } }
+        val model = RemoteModel(
+            name = "model-x2",
+            scale = 2,
+            sizeBytes = validZip.size.toLong(),
+            sha256 = sha256(validZip),
+            url = ModelSource.HF_MIRROR.modelZipUrl("model-x2")
+        )
+
+        val result = runBlocking {
+            repo.downloadModel(model, dir, ModelSource.HF_MIRROR) { _, _ -> }
+        }
+
+        server.stop(0)
+        assertTrue("expected fallback install success, got: ${result.exceptionOrNull()}", result.isSuccess)
+        assertEquals("fallback-param", File(dir, "model.param").readText())
+        assertEquals(3, File(dir, "model.bin").length())
+        assertEquals(
+            listOf("/hf-mirror/model-x2.zip", "/hf/model-x2.zip", "/github/model-x2.zip"),
+            requestedPaths
+        )
+    }
+
+    @Test
+    fun appSettingsRepository_persistsSelectedModelSource() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val settings = AppSettingsRepository(context)
+        settings.saveModelSource(ModelSource.GITHUB)
+        assertEquals(ModelSource.GITHUB, settings.loadModelSource())
+        settings.saveModelSource(ModelSource.HF_MIRROR)
+        assertEquals(ModelSource.HF_MIRROR, settings.loadModelSource())
+    }
 }

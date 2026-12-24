@@ -45,6 +45,7 @@ import io.upix.R
 import io.upix.data.model.ModelInfo
 import io.upix.data.model.ModelLibraryEntry
 import io.upix.data.model.RemoteModel
+import io.upix.data.repository.ModelSource
 import io.upix.ui.components.ModelCard
 import io.upix.ui.components.RemoteModelsSheet
 import io.upix.ui.theme.LocalScreenMargin
@@ -83,7 +84,8 @@ fun ModelsScreen(
     onRefreshRemoteModels: () -> Unit,
     onDownloadRemoteModel: (RemoteModel) -> Unit,
     onDismissDownloadError: (String) -> Unit,
-    onCancelDownload: (String) -> Unit
+    onCancelDownload: (String) -> Unit,
+    onSelectModelSource: (ModelSource) -> Unit = {}
 ) {
     var showRemoteDialog by rememberSaveable { mutableStateOf(false) }
     // 删除为不可恢复操作：卡片只登记目标，实际删除前统一弹确认框。
@@ -160,6 +162,8 @@ fun ModelsScreen(
             onRefresh = onRefreshRemoteModels,
             onDownload = onDownloadRemoteModel,
             onDismiss = { showRemoteDialog = false },
+            selectedSource = remoteUiState.selectedSource,
+            onSelectSource = onSelectModelSource,
             onDismissError = onDismissDownloadError,
             onCancelDownload = onCancelDownload
         )
