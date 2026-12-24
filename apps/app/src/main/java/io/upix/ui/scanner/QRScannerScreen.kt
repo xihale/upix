@@ -467,8 +467,7 @@ private fun decodeQrPayload(
         width = imageProxy.width,
         height = imageProxy.height,
         rowStride = plane.rowStride,
-        pixelStride = plane.pixelStride,
-        rotationDegrees = imageProxy.imageInfo.rotationDegrees
+        pixelStride = plane.pixelStride
     )
 }
 

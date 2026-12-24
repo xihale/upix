@@ -3,6 +3,8 @@ package io.upix.ui.screens
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
@@ -84,9 +86,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import io.upix.R
 import io.upix.data.repository.EncoderSettings
+import io.upix.data.repository.QualityEnhancementSettings
 import io.upix.ui.components.SelectSheetItem
 import io.upix.ui.components.UpixTopAppBar
 import io.upix.ui.components.SectionHeader
@@ -129,6 +133,9 @@ fun SettingsScreen(
     onOpenLogs: () -> Unit,
     onOpenHelp: () -> Unit,
     onOpenEncoder: () -> Unit = {},
+    qualityEnhancementSettings: QualityEnhancementSettings = QualityEnhancementSettings(),
+    onToggleTtaMode: (Boolean) -> Unit = {},
+    onToggleDoubleUpscale: (Boolean) -> Unit = {},
     detailPaneContent: (@Composable (SettingsDetail) -> Unit)? = null
 ) {
     val windowSizeClass = currentWindowAdaptiveInfo().windowSizeClass
@@ -181,7 +188,10 @@ fun SettingsScreen(
                     onOpenModels = { openDetail(SettingsDetail.MODELS) },
                     onOpenLogs = { openDetail(SettingsDetail.LOGS) },
                     onOpenHelp = { openDetail(SettingsDetail.HELP) },
-                    onOpenEncoder = { openDetail(SettingsDetail.ENCODER) }
+                    onOpenEncoder = { openDetail(SettingsDetail.ENCODER) },
+                    qualityEnhancementSettings = qualityEnhancementSettings,
+                    onToggleTtaMode = onToggleTtaMode,
+                    onToggleDoubleUpscale = onToggleDoubleUpscale
                 )
             }
         }
@@ -214,7 +224,10 @@ fun SettingsScreen(
                         onOpenModels = onOpenModels,
                         onOpenLogs = onOpenLogs,
                         onOpenHelp = onOpenHelp,
-                        onOpenEncoder = onOpenEncoder
+                        onOpenEncoder = onOpenEncoder,
+                        qualityEnhancementSettings = qualityEnhancementSettings,
+                        onToggleTtaMode = onToggleTtaMode,
+                        onToggleDoubleUpscale = onToggleDoubleUpscale
                     )
                 }
             }
@@ -342,7 +355,10 @@ private fun SettingsListBody(
     onOpenModels: () -> Unit,
     onOpenLogs: () -> Unit,
     onOpenHelp: () -> Unit,
-    onOpenEncoder: () -> Unit
+    onOpenEncoder: () -> Unit,
+    qualityEnhancementSettings: QualityEnhancementSettings,
+    onToggleTtaMode: (Boolean) -> Unit,
+    onToggleDoubleUpscale: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
     var showLanguageSheet by rememberSaveable { mutableStateOf(false) }
@@ -408,13 +424,50 @@ private fun SettingsListBody(
         )
     }
 
+    SettingsSection(title = stringResource(R.string.config_quality_enhancement_title)) {
+        SettingsSwitchRow(
+            title = stringResource(R.string.config_tta_mode),
+            subtitle = stringResource(R.string.config_tta_mode_subtitle),
+            badge = stringResource(R.string.config_tta_cost_badge),
+            checked = qualityEnhancementSettings.ttaMode,
+            testTag = "settings_tta_mode_switch",
+            onCheckedChange = onToggleTtaMode
+        )
+        SettingsSwitchRow(
+            title = stringResource(R.string.config_double_upscale),
+            subtitle = stringResource(R.string.config_double_upscale_subtitle),
+            badge = stringResource(R.string.config_double_upscale_cost_badge),
+            checked = qualityEnhancementSettings.doubleUpscale,
+            testTag = "settings_double_upscale_switch",
+            onCheckedChange = onToggleDoubleUpscale
+        )
+        Text(
+            text = stringResource(R.string.config_quality_enhancement_helper),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(
+                horizontal = Spacing.lg,
+                vertical = Spacing.xs
+            )
+        )
+    }
+
     SettingsSection(title = stringResource(R.string.settings_section_about)) {
         // getPackageInfo 是 PackageManager binder IPC：异步在 IO 线程读取，
         // 组合期不再阻塞主线程；加载中先以「-」占位。
         val versionName by produceState<String?>(initialValue = null, context) {
             value = withContext(Dispatchers.IO) {
                 runCatching {
-                    context.packageManager.getPackageInfo(context.packageName, 0).versionName
+                    val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        context.packageManager.getPackageInfo(
+                            context.packageName,
+                            PackageManager.PackageInfoFlags.of(0)
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        context.packageManager.getPackageInfo(context.packageName, 0)
+                    }
+                    packageInfo.versionName
                 }.getOrNull()
             }
         }
@@ -803,18 +856,21 @@ private fun SettingsSliderRow(
     }
 }
 
-/** 标题 +（可选）提示 + 尾部开关的设置行。整行可切换且 TalkBack 仅播报单个 Switch。 */
+/** 标题 +（可选）徽标 +（可选）提示 + 尾部开关的设置行。整行可切换且 TalkBack 仅播报单个 Switch。 */
 @Composable
 private fun SettingsSwitchRow(
     title: String,
     subtitle: String? = null,
+    badge: String? = null,
     checked: Boolean,
+    testTag: String? = null,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
+            .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
             .clip(MaterialTheme.shapes.small)
             .toggleable(
                 value = checked,
@@ -822,10 +878,35 @@ private fun SettingsSwitchRow(
                 onValueChange = onCheckedChange
             )
             .padding(horizontal = Spacing.lg, vertical = Spacing.sm),
-        verticalAlignment = Alignment.CenterVertically
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(text = title, style = MaterialTheme.typography.bodyLarge)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+            ) {
+                Text(text = title, style = MaterialTheme.typography.bodyLarge)
+                if (badge != null) {
+                    val badgeStyle = if (badge.any { it.code > 0x7F }) {
+                        MaterialTheme.typography.labelSmall
+                    } else {
+                        MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+                    }
+                    Surface(
+                        shape = MaterialTheme.shapes.extraSmall,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    ) {
+                        Text(
+                            text = badge,
+                            style = badgeStyle,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
             if (subtitle != null) {
                 Text(
                     text = subtitle,

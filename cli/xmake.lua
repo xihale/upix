@@ -3,7 +3,7 @@
 -- (or imported locally with `upix model import`).
 target("upix-cli")
     set_kind("binary")
-    set_rules("upix.host_isa", "upix.upx")
+    add_rules("upix.host_isa", "upix.upx")
 
     -- Single source of truth: root xmake.lua's set_version() feeds the
     -- CLI11 --version output via UPIX_VERSION (cli_app.cpp). The
@@ -121,6 +121,7 @@ local HOST_TEST_SPECS = {
     test_image_tiff_bmp = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_image_resize = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_image_alpha_codecs = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    test_animated_codecs = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_batch_paths = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_batch_resize_offload = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_tile_band_pipeline = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},

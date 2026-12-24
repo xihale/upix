@@ -47,6 +47,18 @@ class AppSettingsRepository(context: Context) {
         prefs.edit { putString(KEY_OUTPUT_SIZING_SETTINGS, json.encodeToString(settings)) }
     }
 
+    /** 读取持久化的画质增强参数（TTA / 双轮超分）；无记录或损坏时回退默认值（均关闭）。 */
+    fun loadQualityEnhancementSettings(): QualityEnhancementSettings {
+        val stored = prefs.getString(KEY_QUALITY_ENHANCEMENT_SETTINGS, null)
+            ?: return QualityEnhancementSettings()
+        return runCatching { json.decodeFromString<QualityEnhancementSettings>(stored) }
+            .getOrDefault(QualityEnhancementSettings())
+    }
+
+    fun saveQualityEnhancementSettings(settings: QualityEnhancementSettings) {
+        prefs.edit { putString(KEY_QUALITY_ENHANCEMENT_SETTINGS, json.encodeToString(settings)) }
+    }
+
     /** 读取持久化的模型下载镜像源；无记录或无效时回退至地区默认源。 */
     fun loadModelSource(): ModelSource {
         val stored = prefs.getString(KEY_MODEL_SOURCE, null)
@@ -61,6 +73,7 @@ class AppSettingsRepository(context: Context) {
         const val PREFS_NAME = "upix_settings"
         const val KEY_ENCODER_SETTINGS = "encoder_settings"
         const val KEY_OUTPUT_SIZING_SETTINGS = "output_sizing_settings"
+        const val KEY_QUALITY_ENHANCEMENT_SETTINGS = "quality_enhancement_settings"
         const val KEY_MODEL_SOURCE = "model_source"
     }
 }

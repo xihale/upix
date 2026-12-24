@@ -167,6 +167,12 @@ android {
         }
     }
 
+    lint {
+        warningsAsErrors = true
+        abortOnError = true
+        lintConfig = file("lint.xml")
+    }
+
     ndkVersion = "29.0.14206865"
 }
 

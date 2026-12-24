@@ -14,6 +14,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
@@ -23,6 +24,9 @@ import io.upix.R
 import io.upix.UpixApplication
 import io.upix.data.model.LocalItemPhase
 import io.upix.util.AppLocale
+import io.upix.util.buildShareImageChooserIntent
+import io.upix.util.buildShareMultipleImagesChooserIntent
+import io.upix.util.resolveOutputViewUri
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -105,8 +109,16 @@ class ProcessingKeepAliveService : Service() {
     // ServiceCompat 内部按 SDK 分派 type 参数（<29 忽略），常量内联无害。
     @android.annotation.SuppressLint("InlinedApi")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 5 秒窗口内必须 startForeground：用协调器当前快照立即挂出前台通知。
         val snapshot = coordinator.state.value
+        if (intent?.action == ACTION_CANCEL) {
+            if (snapshot.active) {
+                coordinator.requestCancel()
+            } else {
+                stopKeepAlive()
+            }
+            return START_NOT_STICKY
+        }
+        // 5 秒窗口内必须 startForeground：用协调器当前快照立即挂出前台通知。
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID_PROGRESS,
@@ -228,6 +240,12 @@ class ProcessingKeepAliveService : Service() {
     private fun localizedGetString(@StringRes resId: Int, vararg formatArgs: Any): String =
         AppLocale.localizedContext(this).getString(resId, *formatArgs)
 
+    private fun localizedGetQuantityString(
+        @PluralsRes resId: Int,
+        quantity: Int,
+        vararg formatArgs: Any
+    ): String = AppLocale.localizedContext(this).resources.getQuantityString(resId, quantity, *formatArgs)
+
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -325,6 +343,11 @@ class ProcessingKeepAliveService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setContentIntent(mainActivityPendingIntent())
+            .addAction(
+                0,
+                localizedGetString(R.string.notification_action_cancel),
+                cancelPendingIntent()
+            )
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
         if (!snapshot.remoteMode) {
             val overallPercent = snapshot.overallProgressPercent
@@ -340,14 +363,18 @@ class ProcessingKeepAliveService : Service() {
     }
 
     private fun notifyCompletion(completion: ForegroundCompletionSnapshot) {
+        if (coordinator.isAppInForeground.value) {
+            return
+        }
         val titleRes = when {
             completion.completed -> R.string.notification_completed_title
             completion.canceled -> R.string.notification_canceled_title
             else -> R.string.notification_failed_title
         }
         val content = when {
-            completion.completed -> localizedGetString(
-                R.string.notification_completed_content,
+            completion.completed -> localizedGetQuantityString(
+                R.plurals.notification_completed_content,
+                completion.completedItems,
                 completion.completedItems,
                 completion.outputDirectory ?: localizedGetString(R.string.app_name)
             )
@@ -365,15 +392,109 @@ class ProcessingKeepAliveService : Service() {
                 completion.errorMessage ?: localizedGetString(R.string.processing_error_unknown_failure)
             )
         }
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(localizedGetString(titleRes))
             .setContentText(content)
             .setStyle(NotificationCompat.BigTextStyle().bigText(content))
             .setAutoCancel(true)
-            .setContentIntent(mainActivityPendingIntent())
-            .build()
-        notificationManager().notify(NOTIFICATION_ID_COMPLETION, notification)
+
+        if (completion.completed) {
+            val resolvedUris = resolveCompletionOutputUris(completion)
+            val primaryOutputUri = resolvedUris.firstOrNull()?.toString()
+            builder.setContentIntent(
+                completionContentPendingIntent(
+                    requestCode = REQUEST_CODE_COMPLETION_CONTENT,
+                    taskId = completion.taskId,
+                    outputUri = primaryOutputUri
+                )
+            )
+            builder.addAction(
+                0,
+                localizedGetString(R.string.notification_action_open),
+                completionContentPendingIntent(
+                    requestCode = REQUEST_CODE_OPEN,
+                    taskId = completion.taskId,
+                    outputUri = primaryOutputUri
+                )
+            )
+            if (resolvedUris.isNotEmpty()) {
+                val localizedContext = AppLocale.localizedContext(this)
+                val shareIntent = if (resolvedUris.size == 1) {
+                    buildShareImageChooserIntent(
+                        context = localizedContext,
+                        shareUri = resolvedUris.first()
+                    )
+                } else {
+                    buildShareMultipleImagesChooserIntent(
+                        context = localizedContext,
+                        shareUris = resolvedUris
+                    )
+                }
+                val sharePendingIntent = PendingIntent.getActivity(
+                    this,
+                    REQUEST_CODE_SHARE,
+                    shareIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(
+                    0,
+                    localizedGetString(R.string.notification_action_share),
+                    sharePendingIntent
+                )
+            }
+        } else {
+            builder.setContentIntent(mainActivityPendingIntent())
+        }
+
+        notificationManager().notify(NOTIFICATION_ID_COMPLETION, builder.build())
+    }
+
+    private fun resolveCompletionOutputUris(completion: ForegroundCompletionSnapshot) =
+        buildList {
+            completion.outputUris.forEach { raw ->
+                val trimmed = raw.trim()
+                if (trimmed.isNotBlank()) {
+                    add(trimmed)
+                }
+            }
+            completion.outputUri?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
+        }
+            .distinct()
+            .mapNotNull { raw -> resolveOutputViewUri(context = this, rawOutput = raw) }
+            .distinct()
+
+    private fun cancelPendingIntent(): PendingIntent {
+        val intent = Intent(this, ProcessingKeepAliveService::class.java).apply {
+            action = ACTION_CANCEL
+        }
+        return PendingIntent.getService(
+            this,
+            REQUEST_CODE_CANCEL,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun completionContentPendingIntent(
+        requestCode: Int,
+        taskId: String,
+        outputUri: String?
+    ): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            action = ACTION_OPEN_COMPLETION_OUTPUT
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(EXTRA_NOTIFICATION_TASK_ID, taskId)
+            if (!outputUri.isNullOrBlank()) {
+                putExtra(EXTRA_NOTIFICATION_OUTPUT_URI, outputUri)
+            }
+        }
+        return PendingIntent.getActivity(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
     }
 
     private fun mainActivityPendingIntent(): PendingIntent {
@@ -382,7 +503,7 @@ class ProcessingKeepAliveService : Service() {
         }
         return PendingIntent.getActivity(
             this,
-            0,
+            REQUEST_CODE_MAIN_ACTIVITY,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -392,10 +513,20 @@ class ProcessingKeepAliveService : Service() {
         getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     companion object {
+        internal const val ACTION_CANCEL = "io.upix.service.action.CANCEL_PROCESSING"
+        internal const val ACTION_OPEN_COMPLETION_OUTPUT = "io.upix.action.OPEN_COMPLETION_OUTPUT"
+        internal const val EXTRA_NOTIFICATION_OUTPUT_URI = "io.upix.extra.NOTIFICATION_OUTPUT_URI"
+        internal const val EXTRA_NOTIFICATION_TASK_ID = "io.upix.extra.NOTIFICATION_TASK_ID"
+
         private const val TAG = "ProcessingKeepAlive"
         private const val CHANNEL_ID = "processing_keepalive"
-        private const val NOTIFICATION_ID_PROGRESS = 1001
-        private const val NOTIFICATION_ID_COMPLETION = 1002
+        internal const val NOTIFICATION_ID_PROGRESS = 1001
+        internal const val NOTIFICATION_ID_COMPLETION = 1002
+        private const val REQUEST_CODE_MAIN_ACTIVITY = 0
+        private const val REQUEST_CODE_CANCEL = 1
+        private const val REQUEST_CODE_COMPLETION_CONTENT = 2
+        private const val REQUEST_CODE_OPEN = 3
+        private const val REQUEST_CODE_SHARE = 4
         private const val WAKE_LOCK_TAG = "upix:processing-keepalive"
         private const val WIFI_LOCK_TAG = "upix:processing-wifilock"
         private const val PROGRESS_NOTIFY_MIN_INTERVAL_MS = 1_000L

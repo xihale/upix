@@ -103,10 +103,11 @@ export default {
     imported: 'Imported',
   },
   stage: {
-    dropTitle: 'Drop or paste images',
+    dropTitle: 'Drop images or folders',
     chooseImages: 'Choose images',
+    selectFolder: 'Select folder',
     sample: 'Sample',
-    formatsHint: 'PNG · JPEG · WebP · AVIF',
+    formatsHint: 'PNG · JPEG · WebP · AVIF · Subfolders preserved in ZIP',
     demoGalleryLabel: 'Demo images',
     demoTry: 'Or try a demo image',
     demoPhoto: 'Photo',
@@ -168,6 +169,7 @@ export default {
   queue: {
     label: 'Batch queue',
     addImages: 'Add images',
+    addFolder: 'Add folder',
     navHintTitle: 'Previous / next image ([ / ])',
     clear: 'Clear',
     confirmClear: 'Confirm',
@@ -340,6 +342,7 @@ export default {
   },
   actions: {
     ignoredFiles: 'Ignored {count, plural, one {# unsupported file} other {# unsupported files}}',
+    emptyFolder: 'No supported images found in folder',
     noModelSelected: 'No model selected',
     batchDone: '{count} done',
     batchSkipped: '{count} skipped',
