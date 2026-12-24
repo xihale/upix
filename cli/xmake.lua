@@ -151,6 +151,8 @@ local HOST_TEST_SPECS = {
     -- Blob allocator budget cap: pure budget-resolution checks + allocator
     -- cap/reuse/clear behavior on a real device (skips loudly without one).
     test_gpu_blob_budget = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- ncnn OpenMP blocktime and Android CPU powersave / thread-sizing contract.
+    test_ncnn_runtime_threading = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
 }
 
 for _, name in ipairs(host_test_targets) do
