@@ -181,12 +181,16 @@ int main() {
     CHECK(current_locale() == Locale::En);
     CHECK(std::string_view(tr(Key::TabSettings)) == "Settings");
     CHECK(std::string_view(tr(Key::WbErrDismiss)) == "Dismiss");
+    CHECK(std::string_view(tr(Key::WbSkippedOutputExistsNotice)) == "Skipped · output file already exists");
+    CHECK(std::string_view(tr(Key::InspectorCtaOverwriteRerun)) == "Overwrite & Re-upscale");
 
     set_preference("zh-CN");
     CHECK(preference() == LangPref::ZhCn);
     CHECK(current_locale() == Locale::ZhCn);
     CHECK(std::string_view(tr(Key::TabSettings)) == "设置");
     CHECK(std::string_view(tr(Key::WbErrDismiss)) == "忽略");
+    CHECK(std::string_view(tr(Key::WbSkippedOutputExistsNotice)) == "已跳过 · 输出文件已存在");
+    CHECK(std::string_view(tr(Key::InspectorCtaOverwriteRerun)) == "覆盖并重新超分");
 
     set_preference("auto");
     CHECK(preference() == LangPref::Auto);

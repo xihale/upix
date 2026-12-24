@@ -90,6 +90,11 @@ struct BatchRequest {
     bool jobs_explicit = false;
 };
 
+enum class SkipReason {
+    AlreadySuperResolved,
+    OutputExists,
+};
+
 struct BatchCallbacks {
     // A file entered the engine ("t":"current" for machine consumers).
     std::function<void(const std::string& file)> on_current;
@@ -98,8 +103,9 @@ struct BatchCallbacks {
     // Tile progress for the current image. `eta_sec` is the batch-level ETA
     // (finished images / total images), the number the CLI's stderr line shows.
     std::function<void(const ProcessingProgress& prog, int eta_sec)> on_progress;
-    // A marked input was skipped (per-file note; the CLI batch only logs it).
-    std::function<void(const std::string& path)> on_skipped;
+    // A file was skipped (existing output under OverwritePolicy::Skip, or
+    // already super-resolved with the same model).
+    std::function<void(const std::string& path, SkipReason reason)> on_skipped;
     // A per-file error occurred (prepare/infer/backup/save failure).
     std::function<void(const std::string& path, const std::string& reason)> on_error;
 };
