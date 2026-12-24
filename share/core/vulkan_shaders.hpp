@@ -11,7 +11,9 @@
 // creation time; they are intentionally left untouched here.
 
 #include <platform.h>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 
 #if NCNN_VULKAN
@@ -32,16 +34,25 @@ void begin_budgeted_blob_pass(ncnn::VkAllocator* allocator);
 void end_budgeted_blob_pass(ncnn::VkAllocator* allocator);
 void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator);
 
+// Defined in ncnn_engine.cpp. Staging retention cap in bytes, configured via
+// UPIX_GPU_STAGING_BUDGET_MB (0 = always clear on VkAllocGuard exit; default
+// 32 MB covers typical tile passes while clearing oversized full-frame passes).
+size_t gpu_staging_retention_budget_from(const char* env_value_or_null);
+size_t gpu_staging_retention_budget_bytes();
+
 // RAII wrapper that returns blob/staging allocators to their device on scope
 // exit. Used by every Vulkan code path that acquires allocators for a tile pass.
 struct VkAllocGuard {
     ncnn::VulkanDevice* dev = nullptr;
     ncnn::VkAllocator* blob = nullptr;
     ncnn::VkAllocator* staging = nullptr;
+    size_t staging_pass_bytes = std::numeric_limits<size_t>::max();
+    bool force_clear_staging = false;
 
     VkAllocGuard() = default;
-    VkAllocGuard(ncnn::VulkanDevice* d, ncnn::VkAllocator* b, ncnn::VkAllocator* s)
-        : dev(d), blob(b), staging(s) {
+    VkAllocGuard(ncnn::VulkanDevice* d, ncnn::VkAllocator* b, ncnn::VkAllocator* s,
+                 size_t staging_bytes = std::numeric_limits<size_t>::max())
+        : dev(d), blob(b), staging(s), staging_pass_bytes(staging_bytes) {
         if (dev != nullptr && blob != nullptr) {
             begin_budgeted_blob_pass(blob);
         }
@@ -51,17 +62,25 @@ struct VkAllocGuard {
     VkAllocGuard(VkAllocGuard&&) = delete;
     VkAllocGuard& operator=(VkAllocGuard&&) = delete;
 
+    bool will_retain_staging() const {
+        if (staging == nullptr || force_clear_staging) {
+            return false;
+        }
+        const size_t cap = gpu_staging_retention_budget_bytes();
+        return cap > 0 && staging_pass_bytes <= cap;
+    }
+
     ~VkAllocGuard() {
         if (dev != nullptr) {
-            // Staging buffers are full-frame host-mapped coherent memory that
-            // ncnn caches by size bucket and never shrinks; without this the
-            // largest frame ever staged stays resident (and mapped) for the
-            // process lifetime. Clearing here — submits are done and the
-            // allocator is exclusively ours until reclaim — keeps per-image
-            // RSS flat. Blob buffers are VRAM-backed on dGPU and worth
-            // reusing across images, so they are kept (trimmed only when a
-            // blob budget is configured; see trim_budgeted_blob_allocator).
-            if (staging) staging->clear();
+            // Retain host-mapped coherent staging buffers across consecutive
+            // tile passes when the pass stays within the configured retention
+            // cap (UPIX_GPU_STAGING_BUDGET_MB). Oversized full-frame passes,
+            // error exits (force_clear_staging), or cap == 0 clear immediately
+            // so host RSS stays bounded; unload_model() clears any retained
+            // staging buffers when the engine goes idle.
+            if (staging && !will_retain_staging()) {
+                staging->clear();
+            }
             if (blob) {
                 end_budgeted_blob_pass(blob);
                 trim_budgeted_blob_allocator(blob);

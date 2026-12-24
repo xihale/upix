@@ -14,6 +14,8 @@
 #include <allocator.h> // VkAllocator complete base type (BudgetedVkBlobAllocator below)
 #include <gpu.h>       // VulkanDevice complete type
 #endif
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -24,6 +26,7 @@
 namespace ncnn {
 class Net;
 class VulkanDevice;
+class VkCompute;
 class Pipeline;
 class VkAllocator;
 class VkBufferMemory;
@@ -94,10 +97,17 @@ public:
     size_t bound_bytes() const;
     size_t bound_image_bytes() const;
     size_t total_bound_bytes() const;
+    size_t total_bound_bytes_relaxed() const {
+        return bound_bytes_.load(std::memory_order_acquire) +
+               bound_image_bytes_.load(std::memory_order_acquire);
+    }
 
     size_t active_passes() const;
     void begin_pass();
     void end_pass();
+
+    void on_register();
+    void on_unregister();
 
     // Release fully-free blocks (buffer + image) back to the driver until the
     // bound total is at or under the budget. ONLY valid at a quiescent point —
@@ -134,9 +144,10 @@ private:
     std::vector<BufferBlock> buffer_blocks_;
     std::vector<ImageBlock> image_blocks_;
     size_t budget_bytes_ = 0;
-    size_t bound_bytes_ = 0;
-    size_t bound_image_bytes_ = 0;
-    size_t active_passes_ = 0;
+    std::atomic<size_t> bound_bytes_{0};
+    std::atomic<size_t> bound_image_bytes_{0};
+    std::atomic<size_t> active_passes_{0};
+    bool registered_ = false;
     bool device_seeded_ = false;
 };
 
@@ -212,10 +223,15 @@ private:
         int channels, const std::atomic<bool>& cancel_flag) -> expected<void, EngineError>;
     auto try_init_vulkan(int gpu_id) -> expected<void, EngineError>;
     void detect_model_info(const std::string& param_path);
+#if NCNN_VULKAN
+    void invalidate_heap_budget_cache() const;
+    void clear_retained_staging_allocators();
+#endif
 
     std::unique_ptr<ncnn::Net> net_;
 #if NCNN_VULKAN
     ncnn::VulkanDevice* vkdev_ = nullptr;
+    std::unique_ptr<ncnn::VkCompute> cached_compute_cmd_;
     std::unique_ptr<ncnn::Pipeline> preproc_hwc_to_chw_;
     std::unique_ptr<ncnn::Pipeline> preproc_hwc_u8_to_chw_;
     std::unique_ptr<ncnn::Pipeline> preproc_hwc_crop_to_chw_;
@@ -232,6 +248,10 @@ private:
     bool gpu_crop_pipeline_ready_ = false;
     bool gpu_crop_u8_pipeline_ready_ = false;
     bool gpu_tile_pipeline_ready_ = false;
+    bool is_mobile_gpu_ = false;
+    bool staging_cache_dirty_ = false;
+    mutable std::atomic<size_t> cached_heap_budget_mb_{0};
+    mutable std::atomic<int64_t> cached_heap_budget_ts_ns_{0};
 #endif
     DeviceType current_device_ = DeviceType::CPU;
     bool initialized_ = false;
