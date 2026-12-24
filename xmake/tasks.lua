@@ -21,6 +21,8 @@ task("gui")
             {nil, "toolchain",    "kv", nil,       "Toolchain (defaults to zigcc when cross-compiling)."},
             {nil, "cc",           "kv", nil,       "C compiler."},
             {nil, "cxx",          "kv", nil,       "C++ compiler."},
+            {nil, "ccache",       "kv", nil,       "Enable ccache wrapper (y or n)."},
+            {nil, "compiler_cache", "kv", nil,     "Enable ccache wrapper (y or n)."},
         }
     }
 
@@ -45,6 +47,8 @@ task("cli")
             {nil, "toolchain",    "kv", nil,       "Toolchain (defaults to zigcc when cross-compiling)."},
             {nil, "cc",           "kv", nil,       "C compiler."},
             {nil, "cxx",          "kv", nil,       "C++ compiler."},
+            {nil, "ccache",       "kv", nil,       "Enable ccache wrapper (y or n)."},
+            {nil, "compiler_cache", "kv", nil,     "Enable ccache wrapper (y or n)."},
         }
     }
 
@@ -60,6 +64,8 @@ task("spirv")
             {'f', "force", "k",  nil, "Regenerate even if spirv_pack.bin already exists."},
             {nil, "cc",    "kv", nil, "C compiler."},
             {nil, "cxx",   "kv", nil, "C++ compiler."},
+            {nil, "ccache", "kv", nil, "Enable ccache wrapper (y or n)."},
+            {nil, "compiler_cache", "kv", nil, "Enable ccache wrapper (y or n)."},
         }
     }
 
@@ -79,6 +85,8 @@ task("native")
             {nil, "avif-decoder", "kv", nil,         "Explicit --avif-decoder (y or n)."},
             {nil, "sdk",          "kv", nil,         "Android SDK directory."},
             {nil, "ndk",          "kv", nil,         "Android NDK directory."},
+            {nil, "ccache",       "kv", nil,         "Enable ccache wrapper (y or n)."},
+            {nil, "compiler_cache", "kv", nil,       "Enable ccache wrapper (y or n)."},
         }
     }
 
@@ -116,5 +124,7 @@ task("tests")
             {nil, "toolchain",    "kv", nil,       "Toolchain (defaults to zigcc when cross-compiling)."},
             {nil, "cc",           "kv", nil,       "C compiler."},
             {nil, "cxx",          "kv", nil,       "C++ compiler."},
+            {nil, "ccache",       "kv", nil,       "Enable ccache wrapper (y or n)."},
+            {nil, "compiler_cache", "kv", nil,     "Enable ccache wrapper (y or n)."},
         }
     }
