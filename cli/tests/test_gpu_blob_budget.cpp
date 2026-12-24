@@ -9,14 +9,16 @@
 //
 // What this test checks:
 //   1. budget resolution logic (pure): UPIX_GPU_BLOB_BUDGET_MB override wins,
-//      0 disables, malformed input falls back to the default
-//      min(heap_budget, 1024) MB with a 1024 MB floor for unknown heaps;
+//      0 disables, malformed input falls back to the VRAM-proportional default
+//      (50% of heap_budget_mb clamped to [256, 4096] MB, never exceeding
+//      heap_budget_mb, with a 1024 MB fallback for unknown heaps);
 //   2. on a real Vulkan device (SKIP loudly when absent): the budgeted
 //      allocator keeps its bound-block total at or under the budget once the
 //      working set drops below it, succeeds on live allocations beyond the
 //      budget (soft cap — inference must never fail just because the cache
-//      cap is tight), reuses freed blocks (no perf cliff), and releases
-//      everything on clear().
+//      cap is tight), reuses freed blocks (no perf cliff), protects active
+//      passes, enforces fair per-queue share + hysteresis across queues, and
+//      releases everything on clear().
 //
 // Built as `test_gpu_blob_budget`.
 #include "core/ncnn_engine_impl.hpp"
@@ -67,21 +69,31 @@ int skip(const char* reason) {
 
 int main() {
     // ── 1. Budget resolution (pure logic, no GPU required) ──────────────────
-    // Default: min(heap_budget, 1024) MB.
-    CHECK(gpu_blob_budget_from(4604, nullptr) == 1024 * kMB);
-    CHECK(gpu_blob_budget_from(8192, nullptr) == 1024 * kMB);
-    CHECK(gpu_blob_budget_from(700, nullptr) == 700 * kMB);
-    CHECK(gpu_blob_budget_from(1600, nullptr) == 1024 * kMB);
-    // Unknown heap (query failed, e.g. no VK_EXT_memory_budget): 1024 MB floor.
+    // Default: 50% of heap_budget_mb clamped to [256, 4096] MB, never
+    // exceeding heap_budget_mb.
+    CHECK(gpu_blob_budget_from(128, nullptr) == 128 * kMB);
+    CHECK(gpu_blob_budget_from(256, nullptr) == 256 * kMB);
+    CHECK(gpu_blob_budget_from(400, nullptr) == 256 * kMB);
+    CHECK(gpu_blob_budget_from(512, nullptr) == 256 * kMB);
+    CHECK(gpu_blob_budget_from(700, nullptr) == 350 * kMB);
+    CHECK(gpu_blob_budget_from(1024, nullptr) == 512 * kMB);
+    CHECK(gpu_blob_budget_from(1600, nullptr) == 800 * kMB);
+    CHECK(gpu_blob_budget_from(2048, nullptr) == 1024 * kMB);
+    CHECK(gpu_blob_budget_from(4604, nullptr) == 2302 * kMB);
+    CHECK(gpu_blob_budget_from(8192, nullptr) == 4096 * kMB);
+    CHECK(gpu_blob_budget_from(16384, nullptr) == 4096 * kMB);
+    // Unknown heap (query failed, e.g. no VK_EXT_memory_budget): 1024 MB fallback.
     CHECK(gpu_blob_budget_from(0, nullptr) == 1024 * kMB);
     // Environment override wins, including budgets above the heap.
     CHECK(gpu_blob_budget_from(4604, "256") == 256 * kMB);
     CHECK(gpu_blob_budget_from(700, "2048") == 2048 * kMB);
     CHECK(gpu_blob_budget_from(4604, "0") == 0); // 0 = disable the cap
-    // Malformed / negative values fall back to the default.
-    CHECK(gpu_blob_budget_from(4604, "") == 1024 * kMB);
-    CHECK(gpu_blob_budget_from(4604, "bogus") == 1024 * kMB);
-    CHECK(gpu_blob_budget_from(4604, "-7") == 1024 * kMB);
+    // Malformed / negative values fall back to the VRAM-proportional default.
+    CHECK(gpu_blob_budget_from(4604, "") == 2302 * kMB);
+    CHECK(gpu_blob_budget_from(4604, "bogus") == 2302 * kMB);
+    CHECK(gpu_blob_budget_from(4604, "-7") == 2302 * kMB);
+    CHECK(gpu_blob_budget_from(8192, "bogus") == 4096 * kMB);
+    CHECK(gpu_blob_budget_from(0, "-1") == 1024 * kMB);
 
     // ── 2. Allocator cap on a real device ───────────────────────────────────
     // macOS hosted runners segfault inside MoltenVK's create_gpu_instance —
@@ -306,6 +318,102 @@ int main() {
         CHECK(q1.active_passes() == 0);
         CHECK(q2.active_passes() == 0);
         CHECK(q0.total_bound_bytes() + q1.total_bound_bytes() + q2.total_bound_bytes() <= budget);
+
+        q0.clear();
+        q1.clear();
+        q2.clear();
+
+        // 3e. Direct trim_to_budget() quiescence: never evict while active_passes > 0.
+        begin_budgeted_blob_pass(&q0);
+        CHECK(alloc_and_free_blocks(q0, 6)); // 96 MB > 64 MB budget, active pass
+        q0.trim_to_budget();
+        CHECK(q0.bound_bytes() == 6 * tile16); // strictly untouched while active
+        end_budgeted_blob_pass(&q0);
+        q0.trim_to_budget();
+        CHECK(q0.bound_bytes() <= budget);
+        q0.clear();
+    }
+
+    // ── 3f. Fair per-queue share, multi-worker retention, and hysteresis ────
+    {
+        struct ScopedReg {
+            BudgetedVkBlobAllocator* a;
+            explicit ScopedReg(BudgetedVkBlobAllocator* ptr) : a(ptr) {
+                register_budgeted_blob_allocator(a);
+            }
+            ~ScopedReg() { unregister_budgeted_blob_allocator(a); }
+        };
+
+        auto alloc_and_free_blocks = [&](BudgetedVkBlobAllocator& a, int count) {
+            std::vector<ncnn::VkBufferMemory*> ptrs;
+            ptrs.reserve(static_cast<size_t>(count));
+            for (int i = 0; i < count; ++i) {
+                ncnn::VkBufferMemory* p = a.fastMalloc(tile16);
+                if (p == nullptr) return false;
+                ptrs.push_back(p);
+            }
+            for (ncnn::VkBufferMemory* p : ptrs) {
+                a.fastFree(p);
+            }
+            return true;
+        };
+
+        // 3f-1. Multi-worker retention within scaled budget: two workers whose
+        // combined warm blocks fit within global_budget experience zero evictions.
+        const size_t scaled_budget = 128 * kMB; // 8 x 16 MB blocks; hysteresis = 16 MB
+        BudgetedVkBlobAllocator w0(dev, scaled_budget);
+        BudgetedVkBlobAllocator w1(dev, scaled_budget);
+        BudgetedVkBlobAllocator w2(dev, scaled_budget);
+        ScopedReg rw0(&w0);
+        ScopedReg rw1(&w1);
+        ScopedReg rw2(&w2);
+
+        begin_budgeted_blob_pass(&w0);
+        CHECK(alloc_and_free_blocks(w0, 4)); // 64 MB active
+        begin_budgeted_blob_pass(&w1);
+        CHECK(alloc_and_free_blocks(w1, 4)); // 64 MB finishing; total = 128 MB <= budget
+        end_budgeted_blob_pass(&w1);
+        trim_budgeted_blob_allocator(&w1);
+
+        CHECK(w0.bound_bytes() == 4 * tile16); // active worker untouched
+        CHECK(w1.bound_bytes() == 4 * tile16); // finishing worker keeps all warm blocks
+        end_budgeted_blob_pass(&w0);
+        trim_budgeted_blob_allocator(&w0);
+        CHECK(w0.bound_bytes() == 4 * tile16);
+        CHECK(w1.bound_bytes() == 4 * tile16);
+
+        // 3f-2. Hysteresis: minor single-block overshoot (144 MB = 128 + 16 MB)
+        // does not trigger eviction; 2-block overshoot (160 MB) trims back to <= 128 MB.
+        w0.clear();
+        w1.clear();
+        begin_budgeted_blob_pass(&w0);
+        CHECK(alloc_and_free_blocks(w0, 9)); // 144 MB = budget + 1 block (hysteresis)
+        end_budgeted_blob_pass(&w0);
+        trim_budgeted_blob_allocator(&w0);
+        CHECK(w0.bound_bytes() == 9 * tile16); // no thrash on single-block overshoot
+
+        begin_budgeted_blob_pass(&w0);
+        CHECK(alloc_and_free_blocks(w0, 10)); // 160 MB > budget + hysteresis
+        end_budgeted_blob_pass(&w0);
+        trim_budgeted_blob_allocator(&w0);
+        CHECK(w0.bound_bytes() <= scaled_budget);
+        w0.clear();
+
+        // 3f-3. Fair per-queue share: over-share idle queue (w0 = 96 MB) is
+        // evicted first while at/below-share idle queue (w1 = 32 MB) and
+        // finishing queue (w2 = 32 MB) keep their warm blocks.
+        // Total = 160 MB > 128 MB + 16 MB hysteresis; fair_share = 128 / 3 = 42 MB.
+        CHECK(alloc_and_free_blocks(w0, 6)); // 96 MB idle, over fair share
+        CHECK(alloc_and_free_blocks(w1, 2)); // 32 MB idle, at/below fair share
+        begin_budgeted_blob_pass(&w2);
+        CHECK(alloc_and_free_blocks(w2, 2)); // 32 MB finishing, at/below fair share
+        end_budgeted_blob_pass(&w2);
+        trim_budgeted_blob_allocator(&w2);
+
+        CHECK(w0.bound_bytes() + w1.bound_bytes() + w2.bound_bytes() <= scaled_budget);
+        CHECK(w1.bound_bytes() == 2 * tile16); // at-share idle queue preserved
+        CHECK(w2.bound_bytes() == 2 * tile16); // finishing queue preserved
+        CHECK(w0.bound_bytes() == 4 * tile16); // only over-share queue evicted (96 -> 64 MB)
     }
 
     // ── 4. VkAllocGuard active-pass tracking on seeded device allocators ────
