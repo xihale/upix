@@ -2,8 +2,8 @@
 // resolution for Web post-upscale resizing.
 
 export const MAX_WEB_EDGE = 16384;
-const MAX_WEB_PIXELS = 100_000_000;
-const MAX_OUTPUT_SCALE = 16;
+export const MAX_WEB_PIXELS = 100_000_000;
+export const MAX_OUTPUT_SCALE = 16;
 
 export const RESIZE_ERROR_CODES = Object.freeze({
   INVALID_INPUT: 'INVALID_INPUT',

@@ -5,12 +5,15 @@ import { downloadBlob, isAbort } from './ui/dom.js';
 import {
   benchRows, errorMessage, getBackends, hasAnyBackend, isImageFile, isModelFile, stripExt,
 } from './ui/format.js';
-import { createSampleImage } from './sample.js';
+import {
+  buildZipEntryName, dedupeArchivePath, isIgnoredMetadataFile, sanitizeRelativePath,
+} from './ui/folder-import.js';
+import { getDemoSample, loadSampleFile } from './sample.js';
 import {
   clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems, putWorkspaceItem,
 } from './runtime/workspace-store.js';
 import { WasmBootError } from './runtime/wasm-bridge.js';
-import { formatBatchZipFilename } from './runtime/image-io.js';
+import { appendFilenameSuffix, formatBatchZipFilename, sanitizeFilename } from './runtime/image-io.js';
 import {
   MAX_OUTPUT_SCALE, MAX_WEB_EDGE, MAX_WEB_PIXELS, RESIZE_ERROR_CODES, resolveOutputDimensions,
 } from './runtime/resize.js';
@@ -78,6 +81,43 @@ export function canCopyImageToClipboard() {
     && typeof globalThis.ClipboardItem === 'function';
 }
 
+export function canSaveToFolder() {
+  return typeof globalThis.window !== 'undefined'
+    && typeof globalThis.window.showDirectoryPicker === 'function';
+}
+
+async function entryExistsInDir(dirHandle, filename) {
+  try {
+    await dirHandle.getFileHandle(filename, { create: false });
+    return true;
+  } catch (error) {
+    if (error?.name === 'NotFoundError') return false;
+    if (error?.name === 'TypeMismatchError') return true;
+    throw error;
+  }
+}
+
+export async function resolveFolderFilename(dirHandle, rawFilename, policy = 'rename', reserved = new Set()) {
+  const baseName = sanitizeFilename(rawFilename, 'image.png');
+  if (policy === 'overwrite') {
+    reserved.add(baseName);
+    return { action: 'write', filename: baseName };
+  }
+  if (policy === 'skip') {
+    if (reserved.has(baseName) || await entryExistsInDir(dirHandle, baseName)) {
+      return { action: 'skip', filename: baseName };
+    }
+    reserved.add(baseName);
+    return { action: 'write', filename: baseName };
+  }
+  let candidate = baseName;
+  for (let n = 2; reserved.has(candidate) || await entryExistsInDir(dirHandle, candidate); n += 1) {
+    candidate = appendFilenameSuffix(baseName, n);
+  }
+  reserved.add(candidate);
+  return { action: 'write', filename: candidate };
+}
+
 async function blobToPng(blob) {
   if (blob.type === 'image/png') return blob;
   if (typeof globalThis.createImageBitmap !== 'function') {
@@ -120,6 +160,7 @@ export function createActions({ runtime, store, toast }) {
   const downloadAborts = new Map();
   const downloadProgress = new Map();
   let runAbort = null;
+  let folderExportActive = false;
   let nextId = 1;
   let progressFrame = 0;
   let pendingProgress = null;
@@ -151,6 +192,7 @@ export function createActions({ runtime, store, toast }) {
     return {
       id: item.id,
       name: item.name,
+      relativePath: item.relativePath || '',
       file: item.file,
       probe: item.probe ?? null,
       marker: item.marker ?? null,
@@ -178,6 +220,7 @@ export function createActions({ runtime, store, toast }) {
     if (!records.length) return;
     const items = records.map(rec => ({
       ...rec,
+      relativePath: sanitizeRelativePath(rec.relativePath || rec.file?.webkitRelativePath || ''),
       status: rec.status === 'processing' ? 'queued' : rec.status,
       url: URL.createObjectURL(rec.file),
       result: rec.result
@@ -306,19 +349,40 @@ export function createActions({ runtime, store, toast }) {
   }
 
   // ── queue ────────────────────────────────────────────────────────────────
-  async function addFiles(fileList) {
-    const files = [...fileList];
-    const images = files.filter(isImageFile);
-    const models = files.filter(f => !isImageFile(f) && isModelFile(f));
-    const ignored = files.length - images.length - models.length;
+  async function addFiles(fileList, { fromDirectory = false } = {}) {
+    const entries = [...(fileList ?? [])]
+      .filter(entry => entry && !entry.isDirectory)
+      .map(entry => {
+        if (entry.file) {
+          return {
+            file: entry.file,
+            relativePath: sanitizeRelativePath(entry.relativePath || entry.file.webkitRelativePath || ''),
+          };
+        }
+        return {
+          file: entry,
+          relativePath: sanitizeRelativePath(entry.webkitRelativePath || ''),
+        };
+      })
+      .filter(({ file }) => file && !file.isDirectory && !isIgnoredMetadataFile(file));
+
+    const images = entries.filter(({ file }) => isImageFile(file));
+    const models = entries.filter(({ file }) => !isImageFile(file) && isModelFile(file)).map(({ file }) => file);
+    const ignored = entries.length - images.length - models.length;
     if (ignored > 0) toast(t('actions.ignoredFiles', { count: ignored }), 'warn');
     if (models.length) await importModels(models);
-    if (!images.length) return;
+    if (!images.length) {
+      if (fromDirectory && !models.length && ignored === 0) {
+        toast(t('actions.emptyFolder'), 'info');
+      }
+      return;
+    }
 
-    const items = images.map(file => ({
+    const items = images.map(({ file, relativePath }) => ({
       id: nextId++,
       file,
       name: file.name,
+      relativePath,
       url: URL.createObjectURL(file),
       probe: null,
       marker: null,
@@ -738,13 +802,14 @@ export function createActions({ runtime, store, toast }) {
   }
 
   async function downloadZip() {
+    if (folderExportActive) return;
     const done = get().queue.filter(i => i.status === 'done' && i.result?.blob);
     if (!done.length) return;
     const used = new Set();
     const entries = done.map(item => {
-      let name = item.result.filename || `${stripExt(item.name)}-upix.png`;
-      for (let n = 2; used.has(name); n++) name = name.replace(/(\.[^.]+)?$/, `-${n}$1`);
-      used.add(name);
+      const leafName = item.result.filename || `${stripExt(item.name)}-upix.png`;
+      const baseName = buildZipEntryName(item.relativePath, leafName);
+      const name = dedupeArchivePath(baseName, used, '-');
       return { name, bytes: item.result.blob };
     });
     try {
@@ -754,7 +819,101 @@ export function createActions({ runtime, store, toast }) {
     } catch (error) { toast(t('actions.zipFailed', { error: errorMessage(error) }), 'error'); }
   }
 
-  const loadSample = async () => addFiles([await createSampleImage()]);
+  async function saveToFolder() {
+    if (folderExportActive || !canSaveToFolder()) return false;
+    const done = get().queue.filter(i => i.status === 'done' && i.result?.blob);
+    if (!done.length) return false;
+
+    folderExportActive = true;
+    let dirHandle;
+    try {
+      dirHandle = await globalThis.window.showDirectoryPicker({ mode: 'readwrite' });
+    } catch (error) {
+      folderExportActive = false;
+      if (isAbort(error)) return false;
+      toast(t('actions.folderExportFailed', { error: errorMessage(error) }), 'error');
+      return false;
+    }
+
+    const policy = get().settings?.fileConflictPolicy || 'rename';
+    const reserved = new Set();
+    let written = 0;
+    let skipped = 0;
+    let failed = 0;
+    let firstError = '';
+
+    try {
+      for (const [index, item] of done.entries()) {
+        store.set({ folderExport: { active: true, current: index + 1, total: done.length } });
+        const rawName = item.result.filename || `${stripExt(item.name)}-upix.png`;
+        try {
+          const resolved = await resolveFolderFilename(dirHandle, rawName, policy, reserved);
+          if (resolved.action === 'skip') {
+            skipped += 1;
+            continue;
+          }
+          const fileHandle = await dirHandle.getFileHandle(resolved.filename, { create: true });
+          const writable = await fileHandle.createWritable();
+          try {
+            await writable.write(item.result.blob);
+            await writable.close();
+          } catch (writeError) {
+            await writable.abort?.().catch(() => {});
+            throw writeError;
+          }
+          written += 1;
+          forgetItems([item.id]);
+        } catch (error) {
+          failed += 1;
+          if (!firstError) firstError = errorMessage(error);
+          if (
+            isAbort(error)
+            || error?.name === 'QuotaExceededError'
+            || error?.name === 'NotAllowedError'
+            || error?.name === 'SecurityError'
+          ) {
+            failed += done.length - index - 1;
+            break;
+          }
+        }
+      }
+    } finally {
+      folderExportActive = false;
+      store.set({ folderExport: null });
+    }
+
+    if (failed > 0 && written === 0) {
+      toast(t('actions.folderExportFailed', { error: firstError || t('common.unknownError') }), 'error');
+      return false;
+    }
+    if (failed > 0) {
+      toast(t('actions.folderExportPartial', {
+        written,
+        failed,
+        error: firstError || t('common.unknownError'),
+      }), 'warn');
+      return false;
+    }
+    if (skipped > 0 && written === 0) {
+      toast(t('actions.folderExportAllSkipped', { skipped }), 'info');
+      return true;
+    }
+    if (skipped > 0) {
+      toast(t('actions.folderExportSavedSkipped', { written, skipped }), 'success');
+      return true;
+    }
+    toast(t('actions.folderExportSaved', { count: written }), 'success');
+    return true;
+  }
+
+  async function loadSample(demoId) {
+    const demo = getDemoSample(demoId);
+    if (demo.recommendedModel && findModel(demo.recommendedModel)) {
+      selectModel(demo.recommendedModel);
+    }
+    const file = await loadSampleFile(demo.id);
+    return addFiles([file]);
+  }
 
   // ── lab ──────────────────────────────────────────────────────────────────
   async function probeWebNn(device) {
@@ -822,7 +981,7 @@ export function createActions({ runtime, store, toast }) {
   return {
     init, retryInit, refreshCaps, refreshModels, setSettings, addFiles, removeItem, clearQueue, selectItem, setItemForce,
     startProcessing, retryItem, retryOnWasm, cancelRun, downloadModel, cancelDownload, dismissDownloadError, deleteModel, clearCache,
-    importModels, selectModel, setMirror, downloadItem, copyItem, downloadZip, loadSample, probeWebNn, probeAllWebNn,
+    importModels, selectModel, setMirror, downloadItem, copyItem, downloadZip, saveToFolder, loadSample, probeWebNn, probeAllWebNn,
     runBenchmark, handleVisibilityChange, dispose,
   };
 }

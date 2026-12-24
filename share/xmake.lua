@@ -21,7 +21,7 @@ target("upix-core")
     -- image.cpp post-muxes XMP via libwebpmux; xmake-repo does not always
     -- propagate that extra lib to dependents on macosx (MSVC builds libwebpmux.lib).
     if not is_plat("windows") then
-        add_links("webpmux")
+        add_links("webpmux", "webpdemux")
     end
     -- Optional AVIF codecs (root xmake.lua options): the defines gate the
     -- static-libavif branch of utils/image_avif.cpp; the package provides

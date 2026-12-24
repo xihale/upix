@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
+import androidx.core.os.BundleCompat
 import java.io.File
 import java.io.FileNotFoundException
 import java.util.concurrent.Callable
@@ -812,7 +813,7 @@ class BatchOutputRepositorySafCacheTest {
         override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
             return when (method) {
                 "android:createDocument" -> {
-                    val parentUri = extras?.getParcelable<Uri>("uri")
+                    val parentUri = extras?.let { BundleCompat.getParcelable(it, "uri", Uri::class.java) }
                         ?: throw IllegalArgumentException("Missing parent uri")
                     val parentId = DocumentsContract.getDocumentId(parentUri)
                     val mimeType = extras.getString(DocumentsContract.Document.COLUMN_MIME_TYPE)
@@ -838,7 +839,7 @@ class BatchOutputRepositorySafCacheTest {
                     Bundle().apply { putParcelable("uri", createdUri) }
                 }
                 "android:deleteDocument" -> {
-                    val docUri = extras?.getParcelable<Uri>("uri")
+                    val docUri = extras?.let { BundleCompat.getParcelable(it, "uri", Uri::class.java) }
                         ?: throw IllegalArgumentException("Missing document uri")
                     val docId = DocumentsContract.getDocumentId(docUri)
                     synchronized(lock) {

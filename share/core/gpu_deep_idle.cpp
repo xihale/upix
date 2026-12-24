@@ -1,9 +1,7 @@
 #include "core/gpu_deep_idle.hpp"
 
 #include <atomic>
-#include <cerrno>
 #include <condition_variable>
-#include <cstdlib>
 #include <mutex>
 #include <stop_token>
 #include <thread>
@@ -20,8 +18,6 @@
 namespace upix {
 
 namespace {
-constexpr auto kMinSweepInterval = std::chrono::seconds{1};
-constexpr auto kMaxSweepInterval = std::chrono::seconds{15};
 // Same ceiling as the GUI daemon's idle preference (host.cpp clamps to
 // [0, 86400]).
 constexpr long long kMaxIdleSecs = 86400;
@@ -53,76 +49,14 @@ void note_engine_alive(int delta) {
     }
 }
 
-GpuDeepIdlePolicy::GpuDeepIdlePolicy(std::chrono::seconds idle_timeout)
-    : idle_timeout_(idle_timeout) {}
-
-void GpuDeepIdlePolicy::note_used(std::chrono::steady_clock::time_point now) {
-    last_used_ = now;
-    used_ = true;
-}
-
-bool GpuDeepIdlePolicy::expired(std::chrono::steady_clock::time_point now) const {
-    if (!enabled() || !used_) {
-        return false;
-    }
-    // A negative duration (synthetic times in tests) is simply "not expired".
-    return now - last_used_ >= idle_timeout_;
-}
-
-std::optional<std::chrono::milliseconds> GpuDeepIdlePolicy::remaining(
-    std::chrono::steady_clock::time_point now) const {
-    if (!enabled() || !used_) {
-        return std::nullopt;
-    }
-    // `now` may precede last_used_ in tests that feed synthetic times; the
-    // full window is still ahead then.
-    const auto left = idle_timeout_ - (now - last_used_);
-    if (left <= std::chrono::seconds::zero()) {
-        return std::chrono::milliseconds{0};
-    }
-    // Round up so an event-driven sleeper never wakes a sub-millisecond early
-    // and busy-loops until the deadline.
-    return std::chrono::ceil<std::chrono::milliseconds>(left);
-}
-
-std::chrono::milliseconds GpuDeepIdlePolicy::sweep_interval() const {
-    if (!enabled()) {
-        return std::chrono::milliseconds{0};
-    }
-    auto interval = std::chrono::duration_cast<std::chrono::seconds>(
-        idle_timeout_ / 4);
-    if (interval < kMinSweepInterval) {
-        interval = kMinSweepInterval;
-    }
-    if (interval > kMaxSweepInterval) {
-        interval = kMaxSweepInterval;
-    }
-    return std::chrono::duration_cast<std::chrono::milliseconds>(interval);
-}
-
 std::chrono::seconds GpuDeepIdlePolicy::idle_timeout_from_env() {
-    constexpr const char* kVar = "UPIX_GPU_DEEP_IDLE_SECS";
-    const char* raw = std::getenv(kVar);
-    if (raw == nullptr || raw[0] == '\0') {
-        return kDefaultIdleTimeout;
-    }
-    errno = 0;
-    char* end = nullptr;
-    const long long secs = std::strtoll(raw, &end, 10);
-    const bool parsed = end != raw && errno == 0 && *end == '\0';
-    if (!parsed || secs < 0) {
-        LOG_WARNING("Engine",
-                    "Ignoring invalid {}={} (expected seconds >= 0, 0 = keep the "
-                    "Vulkan stack for the process lifetime); using the {}s default",
-                    kVar, raw, kDefaultIdleTimeout.count());
-        return kDefaultIdleTimeout;
-    }
-    if (secs == 0) {
-        LOG_INFO("Engine",
-                 "{} = 0: the global Vulkan stack stays for the process lifetime",
-                 kVar);
-    }
-    return std::chrono::seconds{std::min(secs, kMaxIdleSecs)};
+    return parse_idle_timeout_from_env(
+        "UPIX_GPU_DEEP_IDLE_SECS",
+        kDefaultIdleTimeout,
+        /*max_seconds=*/kMaxIdleSecs,
+        "Engine",
+        "keep the Vulkan stack for the process lifetime",
+        "the global Vulkan stack stays for the process lifetime");
 }
 
 GpuDeepIdlePolicy& gpu_deep_idle_policy() {

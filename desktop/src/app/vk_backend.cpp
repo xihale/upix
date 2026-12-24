@@ -1,5 +1,6 @@
 #include "app/internal.hpp"
 #include "utils/image.hpp"
+#include "utils/logger.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -151,7 +152,7 @@ VkContext& vk() {
 
 void checkVkResult(VkResult err) {
     if (err == VK_SUCCESS) return;
-    std::fprintf(stderr, "[vulkan] Error: VkResult = %d\n", err);
+    LOG_ERROR("Vulkan", "VkResult = {}", static_cast<int>(err));
     if (err < 0) std::abort();
 }
 
@@ -273,7 +274,7 @@ void setupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface, int w
     VkBool32 res;
     vkGetPhysicalDeviceSurfaceSupportKHR(ctx.physicalDevice, ctx.queueFamily, wd->Surface, &res);
     if (res != VK_TRUE) {
-        std::fprintf(stderr, "Error: no WSI support on physical device\n");
+        LOG_ERROR("Vulkan", "No WSI support on physical device");
         std::exit(-1);
     }
 
@@ -446,7 +447,7 @@ void createOffscreenTarget(OffscreenTarget* ot, uint32_t w, uint32_t h) {
     vkGetImageMemoryRequirements(ctx.device, ot->image, &memReq);
     uint32_t memIdx = findMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (memIdx == UINT32_MAX) {
-        std::fprintf(stderr, "[vulkan] Failed to find device local memory for offscreen target\n");
+        LOG_ERROR("Vulkan", "Failed to find device local memory for offscreen target");
         std::abort();
     }
     VkMemoryAllocateInfo allocInfo = {};

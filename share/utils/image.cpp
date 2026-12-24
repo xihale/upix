@@ -196,6 +196,9 @@ auto Image::load_from_memory(const std::string& format,
         if (fmt == "tif" || fmt == "tiff") {
             return detail::load_tiff(data);
         }
+        if (fmt == "gif") {
+            return detail::load_gif(data);
+        }
         if (fmt == "avif" || avif_codec::looks_like_avif(
                                         data.data(), data.size())) {
             return avif_codec::load(data);
@@ -707,6 +710,10 @@ auto Image::save_to_memory(const std::string& format, int quality,
 
         if (output_format == "tif" || output_format == "tiff") {
             return detail::save_tiff_to_memory(*this, xmp, effective_meta);
+        }
+
+        if (output_format == "gif") {
+            return detail::save_gif_to_memory(*this, xmp);
         }
 
         return std::unexpected(ImageError{22, "Unsupported save format: " + output_format});

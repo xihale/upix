@@ -728,18 +728,75 @@ int main() {
     // 10. Partial JSON with unknown keys and out-of-range values clamps cleanly
     {
         writeDummyFile(prefsFile,
-                       R"({"unknown_future_key":123,"quality":999,"chroma":999,"avif_speed":99,"png_level":-3,"webp_lossless":true,"host_port":70000,"daemon_idle_secs":-5,"model_source":"github"})");
+                       R"({"unknown_future_key":123,"quality":999,"chroma":999,"avif_speed":99,"png_level":-3,"webp_lossless":true,"webp_method":99,"host_port":70000,"daemon_idle_secs":-5,"model_source":"github"})");
         upix::gui::AppState app4(prefsFile.string());
         auto s4 = app4.snapshot();
         CHECK(s4.model == upix::gui::Snapshot::kDefaultModel);
         CHECK(s4.quality == 100);
-        CHECK(s4.chroma == 420);
+        CHECK(s4.jpeg_subsampling == 420);
+        CHECK(s4.avif_subsampling == 420);
         CHECK(s4.avif_speed == 10);
-        CHECK(s4.png_level == 0);
+        CHECK(s4.png_level == -1);
         CHECK(s4.webp_lossless == true);
+        CHECK(s4.webp_method == 6);
         CHECK(s4.host.port == 9527);
         CHECK(s4.daemon.idle_secs == 0);
         CHECK(s4.model_source == "github");
+    }
+
+    // 10b. Canonical defaults, -1 PNG level preservation, JPEG 4:2:2, WebP method, and legacy chroma migration
+    {
+        upix::gui::Snapshot defaults;
+        CHECK(defaults.png_level == -1);
+        CHECK(defaults.jpeg_subsampling == 420);
+        CHECK(defaults.avif_subsampling == 420);
+        CHECK(defaults.webp_lossless == false);
+        CHECK(defaults.webp_method == -1);
+
+        // Legacy gui-prefs.json with chroma=444 and png_level=-1 migrates both subsampling fields and preserves -1
+        writeDummyFile(prefsFile, R"({"chroma":444,"png_level":-1,"webp_method":-1})");
+        {
+            upix::gui::AppState appMig(prefsFile.string());
+            auto sm = appMig.snapshot();
+            CHECK(sm.jpeg_subsampling == 444);
+            CHECK(sm.avif_subsampling == 444);
+            CHECK(sm.png_level == -1);
+            CHECK(sm.webp_method == -1);
+
+            // Set explicit values via new setters and persist
+            appMig.setPngLevel(7);
+            appMig.setJpegSubsampling(422);
+            appMig.setAvifSubsampling(444);
+            appMig.setWebpLossless(true);
+            appMig.setWebpMethod(4);
+            auto su = appMig.snapshot();
+            CHECK(su.png_level == 7);
+            CHECK(su.jpeg_subsampling == 422);
+            CHECK(su.avif_subsampling == 444);
+            CHECK(su.webp_lossless == true);
+            CHECK(su.webp_method == 4);
+
+            // Out-of-range setter values clamp cleanly
+            appMig.setPngLevel(-5);
+            CHECK(appMig.snapshot().png_level == -1);
+            appMig.setWebpMethod(-4);
+            CHECK(appMig.snapshot().webp_method == -1);
+            appMig.setJpegSubsampling(422);
+            appMig.setAvifSubsampling(422); // AVIF only supports 420/444
+            CHECK(appMig.snapshot().jpeg_subsampling == 422);
+            CHECK(appMig.snapshot().avif_subsampling == 420);
+        }
+
+        // Reload persisted values after destructor flush
+        {
+            upix::gui::AppState appReload(prefsFile.string());
+            auto sr = appReload.snapshot();
+            CHECK(sr.png_level == -1);
+            CHECK(sr.jpeg_subsampling == 422);
+            CHECK(sr.avif_subsampling == 420);
+            CHECK(sr.webp_lossless == true);
+            CHECK(sr.webp_method == -1);
+        }
     }
 
     // 11. Notice toast wait duration & delayed-wakeup dt clamping
@@ -972,6 +1029,31 @@ int main() {
             CHECK(reloaded.snapshot().tta_mode);
             CHECK(reloaded.snapshot().double_upscale);
         }
+    }
+
+    // 14. Model download cancellation clears downloading state and sets neutral status without error notice
+    {
+        setEnvVar("UPIX_FAKE", "1");
+        const fs::path cancelPrefsFile = tmpRoot / "cancel_dl_prefs.json";
+        upix::gui::AppState app(cancelPrefsFile.string());
+        app.applyFixture("models");
+        {
+            auto s = app.snapshot();
+            CHECK(s.downloading == "BSRGAN-x4");
+            CHECK(s.download_pct == 60);
+        }
+        const int noticeSeqBefore = app.snapshot().notice_seq;
+        app.cancelModelDownload();
+        {
+            auto s = app.snapshot();
+            CHECK(s.downloading.empty());
+            CHECK(s.download_pct == -1);
+            CHECK(!s.models_status.empty());
+            CHECK(s.notice_seq == noticeSeqBefore);
+        }
+        app.clearModelsStatus();
+        CHECK(app.snapshot().models_status.empty());
+        unsetEnvVar("UPIX_FAKE");
     }
 
     fs::remove_all(tmpRoot, ec);

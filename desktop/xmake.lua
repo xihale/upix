@@ -1,7 +1,7 @@
 -- Desktop GUI target (SDL3 + Vulkan + Dear ImGui, direct linkage to share/).
 target("upix")
     set_kind("binary")
-    set_rules("upix.host_isa", "upix.upx")
+    add_rules("upix.host_isa", "upix.upx")
 
     on_load(function (target)
         import("core.project.project")
@@ -330,6 +330,15 @@ target("test_i18n")
     if is_plat("macosx") then
         add_frameworks("CoreFoundation")
     end
+    set_targetdir("$(projectdir)/desktop/build/tests")
+
+-- Headless diagnostic logger sink (ring buffer, rotation, SGR strip) & report formatting test
+target("test_diagnostics")
+    set_kind("binary")
+    set_default(false)
+    add_tests("default", {rundir = "$(projectdir)"})
+    add_includedirs("src", "$(projectdir)/share")
+    add_files("tests/test_diagnostics.cpp")
     set_targetdir("$(projectdir)/desktop/build/tests")
 
 -- Headless desktop event-loop wait policy & minimized/restore state test

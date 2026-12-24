@@ -1,4 +1,5 @@
 #include "image_internal.hpp"
+#include "jpeg_internal.hpp"
 #include "exif.hpp"
 #include "logger.hpp"
 #include "sr_marker.hpp"
@@ -30,8 +31,8 @@
 
 extern "C" {
 #include <png.h>
-#include <jpeglib.h>
 #include <webp/decode.h>
+#include <webp/demux.h>
 #include <webp/encode.h>
 #include <webp/mux.h>
 #include <libdeflate.h>
@@ -866,16 +867,6 @@ auto save_png_libdeflate(const Image& image, std::vector<uint8_t>& out, int leve
     return true;
 }
 
-// libjpeg's default error_exit calls exit() — on ANY thread that is fatal
-// to the whole process (a corrupt remote submit would take the entire
-// coordinator down mid-batch). Route hard errors through a C++ exception
-// instead; unwinding stops at the try in load_jpeg below, whose guard
-// releases the decompress state. libjpeg frames are plain C (nothing to
-// clean up), so table-based unwinding crosses them safely.
-struct JpegErrorHook {
-    jpeg_error_mgr pub{};
-    std::string message;
-};
 struct DecompressGuard {
     jpeg_decompress_struct* p;
     ~DecompressGuard() { jpeg_destroy_decompress(p); }
@@ -947,10 +938,7 @@ struct StripedPngWriter::Impl {
     std::jthread writer_thread;
 
     void fail_locked(int code, const std::string& msg) {
-        if (!poisoned) {
-            poisoned = true;
-            error = ImageError{code, msg};
-        }
+        record_first_error(poisoned, error, code, msg);
     }
 
     void close_file() noexcept {
@@ -961,20 +949,11 @@ struct StripedPngWriter::Impl {
     }
 
     bool close_file_checked() noexcept {
-        if (file == nullptr) {
-            return true;
-        }
-        bool ok = !std::ferror(file);
-        if (std::fclose(file) != 0) {
-            ok = false;
-        }
-        file = nullptr;
-        return ok;
+        return detail::close_file_checked(file);
     }
 
     void discard_staged_file() noexcept {
-        std::error_code ec;
-        std::filesystem::remove(tmp_path, ec);
+        detail::discard_staged_file(tmp_path);
     }
 
     static void stripe_worker_fn(void* raw_ctx, ZlibSlot& zslot) noexcept {
@@ -1375,19 +1354,8 @@ void StripedPngWriter::write_rows(int y0, int rows, const uint8_t* data) noexcep
         if (impl.poisoned || impl.finished || impl.abort) {
             return;
         }
-        if (data == nullptr) {
-            impl.fail_locked(3, "streaming encoder fed a null band");
-            impl.cv_write.notify_all();
-            return;
-        }
-        if (y0 != impl.next_y) {
-            impl.fail_locked(3, std::string("streaming encoder fed out of order: expected y0=") +
-                                    std::to_string(impl.next_y) + ", got " + std::to_string(y0));
-            impl.cv_write.notify_all();
-            return;
-        }
-        if (y0 + rows > impl.height) {
-            impl.fail_locked(3, "streaming encoder fed rows beyond the image height");
+        if (auto err = validate_streaming_row_band(y0, rows, data, impl.next_y, impl.height)) {
+            impl.fail_locked(err->code, err->message);
             impl.cv_write.notify_all();
             return;
         }
@@ -1710,40 +1678,11 @@ void write_jpeg_metadata_markers(jpeg_compress_struct* cinfo,
     }
 }
 
-auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp,
-                         const EncoderOptions& opts,
-                         const ImageMetadata& metadata)
-    -> expected<std::vector<uint8_t>, ImageError> {
-    const int channels = image.channels();
-    if (channels < 1 || channels > 4) {
-        return std::unexpected(ImageError{15, "JPEG only supports 1 to 4 channels"});
-    }
-
-    const int out_channels = (channels == 1 || channels == 2) ? 1 : 3;
-    const int width = image.width();
-    const int height = image.height();
-    const int clamped_quality = std::clamp(quality, 1, 100);
-
-    jpeg_compress_struct cinfo{};
-    JpegErrorHook hook{};
-    unsigned char* out_buffer = nullptr;
-    size_t out_size = 0;
-
-    // Same exit()-default landmine as the decode side: an encoder
-    // error must come back as ImageError, not kill the process.
-    cinfo.err = &hook.pub;
-    jpeg_std_error(&hook.pub);
-    hook.pub.error_exit = [](j_common_ptr jerr_info) {
-        auto* self = reinterpret_cast<JpegErrorHook*>(jerr_info->err);
-        char buf[JMSG_LENGTH_MAX] = {};
-        (*jerr_info->err->format_message)(jerr_info, buf);
-        self->message = buf;
-        throw std::runtime_error(buf);
-    };
-    jpeg_create_compress(&cinfo);
-    CompressGuard guard{&cinfo};
-    jpeg_mem_dest(&cinfo, &out_buffer, &out_size);
-
+void configure_and_start_jpeg_compress(jpeg_compress_struct& cinfo,
+                                       int width, int height, int out_channels,
+                                       int quality, const std::string& xmp,
+                                       const EncoderOptions& opts,
+                                       const ImageMetadata& metadata) {
     cinfo.image_width = static_cast<JDIMENSION>(width);
     cinfo.image_height = static_cast<JDIMENSION>(height);
     cinfo.input_components = out_channels;
@@ -1766,16 +1705,44 @@ auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp
             cinfo.comp_info[c].v_samp_factor = 1;
         }
     }
-    jpeg_set_quality(&cinfo, clamped_quality, TRUE);
+    jpeg_set_quality(&cinfo, std::clamp(quality, 1, 100), TRUE);
     jpeg_start_compress(&cinfo, TRUE);
 
     write_jpeg_metadata_markers(&cinfo, xmp, metadata);
+}
+
+auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp,
+                         const EncoderOptions& opts,
+                         const ImageMetadata& metadata)
+    -> expected<std::vector<uint8_t>, ImageError> {
+    const int channels = image.channels();
+    if (channels < 1 || channels > 4) {
+        return std::unexpected(ImageError{15, "JPEG only supports 1 to 4 channels"});
+    }
+
+    const int out_channels = (channels == 1 || channels == 2) ? 1 : 3;
+    const int width = image.width();
+    const int height = image.height();
+
+    jpeg_compress_struct cinfo{};
+    JpegErrorHook hook{};
+    unsigned char* out_buffer = nullptr;
+    size_t out_size = 0;
+
+    // Same exit()-default landmine as the decode side: an encoder
+    // error must come back as ImageError, not kill the process.
+    attach_jpeg_error_hook(cinfo, hook);
+    jpeg_create_compress(&cinfo);
+    CompressGuard guard{&cinfo};
+    jpeg_mem_dest(&cinfo, &out_buffer, &out_size);
 
     const size_t src_row_stride =
         static_cast<size_t>(width) * static_cast<size_t>(channels);
     const uint8_t* data = image.data();
 
     try {
+        configure_and_start_jpeg_compress(
+            cinfo, width, height, out_channels, quality, xmp, opts, metadata);
         if (channels == 1 || channels == 3) {
             std::vector<JSAMPROW> row_pointers(static_cast<size_t>(height));
             for (const int y : std::views::iota(0, height)) {
@@ -1856,15 +1823,7 @@ auto load_jpeg(std::span<const uint8_t> buffer, int max_dim) -> expected<Image, 
     jpeg_decompress_struct cinfo{};
     JpegErrorHook hook{};
 
-    cinfo.err = &hook.pub;
-    jpeg_std_error(&hook.pub);
-    hook.pub.error_exit = [](j_common_ptr jerr_info) {
-        auto* self = reinterpret_cast<JpegErrorHook*>(jerr_info->err);
-        char buf[JMSG_LENGTH_MAX] = {};
-        (*jerr_info->err->format_message)(jerr_info, buf);
-        self->message = buf;
-        throw std::runtime_error(buf);
-    };
+    attach_jpeg_error_hook(cinfo, hook);
     jpeg_create_decompress(&cinfo);
     DecompressGuard guard{&cinfo};
 
@@ -2004,6 +1963,74 @@ auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     const int height = features.height;
     const int channels = features.has_alpha ? 4 : 3;
 
+    // Animated WebP containers (VP8X + ANIM/ANMF) cannot be decoded by the
+    // single-frame WebPDecode API (it returns VP8_STATUS_UNSUPPORTED_FEATURE).
+    // Decode frame 0 via WebPAnimDecoder so single-frame callers (Image::load,
+    // thumbnails, static GIF/WebP fallback) succeed cleanly. Static WebP stays
+    // on the zero-copy WebPDecode fast path below.
+    if (features.has_animation != 0) {
+        WebPAnimDecoderOptions dec_opts;
+        if (!WebPAnimDecoderOptionsInit(&dec_opts)) {
+            return std::unexpected(ImageError{7, "WebP anim decoder init failed"});
+        }
+        dec_opts.color_mode = MODE_RGBA;
+        dec_opts.use_threads = 1;
+
+        const WebPData webp_data{buffer.data(), buffer.size()};
+        WebPAnimDecoder* dec = WebPAnimDecoderNew(&webp_data, &dec_opts);
+        if (dec == nullptr) {
+            return std::unexpected(ImageError{7, "WebP animated decode failed"});
+        }
+        struct AnimDecGuard {
+            WebPAnimDecoder* d;
+            ~AnimDecGuard() { WebPAnimDecoderDelete(d); }
+        } guard{dec};
+
+        WebPAnimInfo anim_info{};
+        if (WebPAnimDecoderGetInfo(dec, &anim_info) == 0 ||
+            anim_info.canvas_width == 0 || anim_info.canvas_height == 0 ||
+            anim_info.frame_count == 0) {
+            return std::unexpected(ImageError{7, "Invalid animated WebP info"});
+        }
+        if (anim_info.canvas_width > static_cast<uint32_t>(kMaxImageDimension) ||
+            anim_info.canvas_height > static_cast<uint32_t>(kMaxImageDimension)) {
+            return std::unexpected(ImageError{7, "Animated WebP dimensions out of range"});
+        }
+
+        uint8_t* rgba_buf = nullptr;
+        int timestamp_ms = 0;
+        if (WebPAnimDecoderGetNext(dec, &rgba_buf, &timestamp_ms) == 0 ||
+            rgba_buf == nullptr) {
+            return std::unexpected(ImageError{7, "WebP animated frame decode failed"});
+        }
+
+        const int cw = static_cast<int>(anim_info.canvas_width);
+        const int ch = static_cast<int>(anim_info.canvas_height);
+        const size_t n = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+        int out_channels = channels;
+        if (out_channels != 4) {
+            for (size_t i = 0; i < n; ++i) {
+                if (rgba_buf[i * 4u + 3u] != 255u) {
+                    out_channels = 4;
+                    break;
+                }
+            }
+        }
+        Image img(cw, ch, out_channels);
+        if (out_channels == 4) {
+            std::memcpy(img.data(), rgba_buf, n * 4u);
+        } else {
+            uint8_t* dst = img.data();
+            for (size_t i = 0; i < n; ++i) {
+                dst[i * 3u + 0u] = rgba_buf[i * 4u + 0u];
+                dst[i * 3u + 1u] = rgba_buf[i * 4u + 1u];
+                dst[i * 3u + 2u] = rgba_buf[i * 4u + 2u];
+            }
+        }
+        img.set_metadata(extract_webp_metadata(buffer));
+        return img;
+    }
+
     // Decoder config instead of the one-shot WebPDecodeRGB*: enables
     // multithreaded decode and decodes straight into the Image buffer
     // (the simple API forces an extra full-size copy).
@@ -2026,6 +2053,46 @@ auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     }
     img.set_metadata(extract_webp_metadata(buffer));
     return img;
+}
+
+auto extract_webp_metadata_chunks(std::span<const uint8_t> buffer) -> ImageMetadata {
+    return extract_webp_metadata(buffer);
+}
+
+auto webp_attach_metadata_to_anim(std::vector<uint8_t>& encoded,
+                                  const std::string& xmp,
+                                  const ImageMetadata& metadata) -> bool {
+    const WebPData image{encoded.data(), encoded.size()};
+    WebPMux* mux = WebPMuxCreate(&image, 1);
+    if (mux == nullptr) {
+        return false;
+    }
+    bool ok = true;
+    if (ok && !metadata.icc.empty()) {
+        const WebPData icc_chunk{metadata.icc.data(), metadata.icc.size()};
+        ok = WebPMuxSetChunk(mux, "ICCP", &icc_chunk, 1) == WEBP_MUX_OK;
+    }
+    if (ok && !metadata.exif.empty()) {
+        const auto tiff = exif::strip_exif_header(metadata.exif);
+        if (!tiff.empty()) {
+            const WebPData exif_chunk{tiff.data(), tiff.size()};
+            ok = WebPMuxSetChunk(mux, "EXIF", &exif_chunk, 1) == WEBP_MUX_OK;
+        }
+    }
+    if (ok && !xmp.empty()) {
+        const WebPData xmp_chunk{
+            reinterpret_cast<const uint8_t*>(xmp.data()), xmp.size()};
+        ok = WebPMuxSetChunk(mux, "XMP ", &xmp_chunk, 1) == WEBP_MUX_OK;
+    }
+    WebPData assembled{nullptr, 0};
+    if (ok && WebPMuxAssemble(mux, &assembled) == WEBP_MUX_OK) {
+        encoded.assign(assembled.bytes, assembled.bytes + assembled.size);
+    } else {
+        ok = false;
+    }
+    WebPDataClear(&assembled);
+    WebPMuxDelete(mux);
+    return ok;
 }
 
 } // namespace upix::detail
