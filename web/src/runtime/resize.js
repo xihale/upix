@@ -2,8 +2,8 @@
 // resolution for Web post-upscale resizing.
 
 export const MAX_WEB_EDGE = 16384;
-export const MAX_WEB_PIXELS = 100_000_000;
-export const MAX_OUTPUT_SCALE = 16;
+const MAX_WEB_PIXELS = 100_000_000;
+const MAX_OUTPUT_SCALE = 16;
 
 /**
  * Resolve post-upscale target dimensions from input size, native model scale,
