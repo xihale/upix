@@ -34,6 +34,9 @@ target("upix-cli")
     if has_config("avif-encoder") or has_config("avif-decoder") then
         add_packages("libavif")
     end
+    if has_config("tiff") then
+        add_packages("libtiff")
+    end
 
     add_files(
         "src/main.cpp",
@@ -70,6 +73,10 @@ table.sort(host_test_targets)
 -- Package sets shared by several test binaries.
 local TEST_CODEC_PKGS = {"libwebp", "libpng", "libjpeg", "libdeflate"}
 local TEST_ENGINE_PKGS = {"ncnn~runtime", "libsodium", "libwebp", "libpng", "libjpeg", "libdeflate"}
+if has_config("tiff") then
+    table.insert(TEST_CODEC_PKGS, "libtiff")
+    table.insert(TEST_ENGINE_PKGS, "libtiff")
+end
 
 local HOST_TEST_SPECS = {
     test_crypto = {deps = {"upix-core"}, packages = {"libsodium"}},
@@ -110,6 +117,7 @@ local HOST_TEST_SPECS = {
     test_model_catalog = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_model_scene = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_image_avif = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, avif = true, syslinks = {"dl"}},
+    test_image_tiff_bmp = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_image_resize = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_image_alpha_codecs = {deps = {"upix-core"}, packages = TEST_CODEC_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_batch_paths = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
@@ -162,6 +170,9 @@ for _, name in ipairs(host_test_targets) do
             end
             if spec.avif and (has_config("avif-encoder") or has_config("avif-decoder")) then
                 add_packages("libavif")
+            end
+            if spec.deps and table.contains(spec.deps, "upix-core") and has_config("tiff") then
+                add_packages("libtiff")
             end
             if spec.syslinks and is_plat("linux", "bsd") then
                 add_syslinks(spec.syslinks)

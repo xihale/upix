@@ -51,8 +51,8 @@ auto gather_directory_tasks(const std::string& input_dir,
     // Gather image files. Must mirror the decoders Image::load actually ships
     // (share/utils/image.cpp). Skip `upix_*` output and `upix_orig/` backup
     // directories so re-running a folder never re-ingests prior results or backups.
-    static constexpr std::array<std::string_view, 5> kExtensions = {
-        ".png", ".jpg", ".jpeg", ".webp", ".avif"
+    static constexpr std::array<std::string_view, 8> kExtensions = {
+        ".png", ".jpg", ".jpeg", ".webp", ".avif", ".tif", ".tiff", ".bmp"
     };
     std::vector<std::pair<std::string, std::string>> tasks;
     std::error_code iter_ec;
@@ -160,13 +160,20 @@ auto compute_batch_output_path(const BatchInput& in,
     std::string ext;
     const std::string norm_fmt = normalize_output_format(cfg.output_format);
     if (!norm_fmt.empty()) {
-        ext = "." + (norm_fmt == "jpeg" ? std::string("jpg") : norm_fmt);
+        if (norm_fmt == "jpeg") {
+            ext = ".jpg";
+        } else if (norm_fmt == "tif") {
+            ext = ".tiff";
+        } else {
+            ext = "." + norm_fmt;
+        }
     } else {
         std::string raw_ext = in_path.extension().string();
         std::transform(raw_ext.begin(), raw_ext.end(), raw_ext.begin(),
                        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
         if (raw_ext == ".png" || raw_ext == ".jpg" || raw_ext == ".jpeg" ||
-            raw_ext == ".webp" || raw_ext == ".avif") {
+            raw_ext == ".webp" || raw_ext == ".avif" || raw_ext == ".tif" ||
+            raw_ext == ".tiff" || raw_ext == ".bmp") {
             ext = raw_ext;
         } else {
             ext = ".png";

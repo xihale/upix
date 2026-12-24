@@ -132,7 +132,7 @@ struct Snapshot {
     std::vector<InputItem> inputs;
     int active_input = 0;
     std::string model = kDefaultModel;
-    std::string format = "";          // "" (跟随), "png", "jpg", "webp", "avif"
+    std::string format = "";          // "" (跟随), "png", "jpg", "webp", "avif", "tiff", "bmp"
     int quality = 90;
     int chroma = 420;                 // 420 / 444
     int avif_speed = 6;               // 4 (精细), 6 (均衡), 8 (快速)

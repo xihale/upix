@@ -20,13 +20,13 @@ upix-cli ./photos ./photos_out -m Real-ESRGAN-x4plus -j 4 --auto-tile
 | `--models <dir>` | 指定模型目录 | 见第 5 节默认路径规则 |
 | `--gpu` / `--cpu` | 强制使用 GPU 或纯 CPU（互斥；`--cpu` 不走 GPU 热引擎） | 自动（优先 GPU） |
 | `--no-daemon` | 单图模式禁用常驻热引擎，直接进程内推理 | `false` |
-| `-f, --force` | 强制重处理已带 `sr_marker` XMP 标记的图像 | `false`（默认跳过） |
+| `-f, --force` | 强制重处理已带 `sr_marker` XMP 标记的图像（BMP 格式不写入 XMP 标记，不参与幂等跳过检测） | `false`（默认跳过） |
 | `--tile-size <N>` | 分块尺寸（16–8192） | `256` |
 | `--tile-overlap <N>` | 分块重叠像素（0–1024） | `16` |
 | `--auto-tile` | 根据显存自动选择分块尺寸（范围 `--min-tile` 64 至 `--max-tile` 512） | `false` |
 | `--batch-size <N>` | 单次推理批大小（1–64） | `1` |
 | `-j, --jobs <N>` | 目录模式并发工作数（1–1024） | `1`（GPU 目录未指定时按显存估算） |
-| `--output-format <fmt>` | 输出格式：`png` / `jpg` / `jpeg` / `webp` / `avif` | 按扩展名自动推断 |
+| `--output-format <fmt>` | 输出格式：`png` / `jpg` / `jpeg` / `webp` / `avif` / `tif` / `tiff` / `bmp` | 按扩展名自动推断 |
 | `--output-quality <0-100>` | 有损编码质量 | `90` |
 | `--config <path>` | 从 JSON 配置文件加载默认参数（显式 CLI 标志优先覆盖） | 无 |
 

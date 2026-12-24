@@ -19,7 +19,8 @@ namespace detail {
 bool isSupportedImage(const fs::path& p) {
     std::string ext = p.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".avif";
+    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" ||
+           ext == ".avif" || ext == ".tif" || ext == ".tiff" || ext == ".bmp";
 }
 
 bool shouldSkipUpixDir(const fs::path& p) {

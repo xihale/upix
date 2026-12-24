@@ -67,6 +67,9 @@ constexpr auto normalize_output_extension(std::string_view format) -> std::strin
     if (format == "jpeg") {
         return "jpg";
     }
+    if (format == "tif") {
+        return "tiff";
+    }
     return std::string(format);
 }
 
@@ -160,7 +163,7 @@ auto ProcessingConfig::validate() const -> std::vector<std::string> {
     }
     const std::string normalized_format = normalize_output_format(output_format);
     if (!normalized_format.empty() && !is_supported_output_format(normalized_format)) {
-        errors.push_back("output_format must be one of: png, jpg, jpeg, webp, avif");
+        errors.push_back("output_format must be one of: png, jpg, jpeg, webp, avif, tif, tiff, bmp");
     }
 
     if (encoder.png_level < -1 || encoder.png_level > 9) {

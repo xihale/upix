@@ -281,6 +281,21 @@ option("avif-decoder")
     set_description("Link libavif+dav1d for AVIF decoding (default: dlopen/system decode)")
 option_end()
 
+-- TIFF codec: enabled on host builds, opt-in on Android to keep APK size bounded.
+if is_plat("android") then
+    option("tiff")
+        set_default(false)
+        set_showmenu(true)
+        set_description("Link libtiff for TIFF decode/encode on Android (opt-in to bound APK size)")
+    option_end()
+else
+    option("tiff")
+        set_default(true)
+        set_showmenu(true)
+        set_description("Link libtiff for TIFF decode/encode")
+    option_end()
+end
+
 option("gui")
     set_default(true)
     set_showmenu(true)
@@ -320,6 +335,12 @@ add_requires("libwebp >=1.6.0", {configs = {libwebpmux = true}})
 add_requires("libpng", "libjpeg", "libsodium")
 add_requires("yyjson 0.13.0")
 add_requires("libdeflate", {system = is_plat("linux") and not is_cross()})
+-- libtiff: security floor >=4.5.1 (CVE fixes + thread-safe TIFFOpenOptions);
+-- zlib enables Deflate-compressed TIFFs while unused codecs (JBIG/LZMA/LERC/
+-- ZSTD/WebP-in-TIFF) remain disabled.
+if has_config("tiff") then
+    add_requires("libtiff >=4.5.1", {configs = {zlib = true, jpeg = false, zstd = false, webp = false}})
+end
 -- One libavif require with the merged codec set (aom/dav1d) so both options
 -- share a single package install. Must stay in table-config form: variadic
 -- configs get swallowed (see libwebp note above / memory of the SR work).
