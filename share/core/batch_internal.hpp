@@ -174,6 +174,41 @@ auto probe_gpu_vram_admission(
     const DimensionSniffer& sniffer = sniff_image_dimensions)
     -> GpuVramProbeResult;
 
+inline constexpr size_t kHeavyModelParamBytes = size_t{64} * 1024;
+inline constexpr int kMultiWorkerTightTileCap = 128;
+
+struct GpuAutoWorkerConfig {
+    size_t fit = 1;
+    size_t budget_mb = 0;
+    size_t worker_overhead_mb = 0;
+    size_t param_bytes = 0;
+    bool banded_queue = true;
+};
+
+// Pure auto-worker selection rule for GPU batch execution when `-j` is omitted.
+// Keeps heavy models (>= 64 KiB .param) and high per-worker overhead setups
+// (>= 25% of VRAM budget) on 1 worker; otherwise allows up to 2 banded-queue
+// workers when VRAM admission (`fit`) permits.
+auto select_gpu_auto_workers(const GpuAutoWorkerConfig& cfg) -> size_t;
+
+struct GpuMultiWorkerTileConfig {
+    int recommended_tile_size = kDefaultTileSize;
+    int min_tile_size = kDefaultMinTileSize;
+    int max_tile_size = kDefaultMaxTileSize;
+    size_t worker_count = 1;
+    bool banded_queue = true;
+    size_t budget_mb = 0;
+    size_t ceiling_mb = 0;
+    size_t projected_peak_mb = 0;
+};
+
+// Pure multi-worker tile-sizing rule for GPU batch execution. Keeps the
+// recommended tile size when `worker_count >= 2` has confirmed VRAM headroom
+// under the 70% ceiling; steps down to kMultiWorkerTightTileCap (clamped to
+// [min_tile_size, max_tile_size]) when budget_mb == 0 or projected peak exceeds
+// ceiling_mb.
+auto select_gpu_multi_worker_tile_size(const GpuMultiWorkerTileConfig& cfg) -> int;
+
 // Unified prepare/SR/save bounded-queue pipeline used by both single-engine
 // (1 engine) and multi-engine (N engines) GPU batch execution. Returns the
 // number of tasks successfully saved. When `outcomes` is given it is resized
