@@ -437,6 +437,28 @@ pub export fn upix_build_sr_xmp(
     return setResultBytesOwned(xmp);
 }
 
+pub export fn upix_extract_metadata(bytes_ptr: ?[*]const u8, bytes_len: usize) i32 {
+    const bytes = sliceFromRaw(bytes_ptr, bytes_len);
+    var meta = codec.extractMetadata(allocator, bytes) catch |err| {
+        return setErrorFmt("extract metadata error: {s}", .{@errorName(err)});
+    };
+    defer meta.deinit(allocator);
+
+    const total = 8 + meta.exif.len + meta.icc.len;
+    const out = allocator.alloc(u8, total) catch {
+        return setError("OOM serializing extracted metadata");
+    };
+    std.mem.writeInt(u32, out[0..4], @intCast(meta.exif.len), .little);
+    std.mem.writeInt(u32, out[4..8], @intCast(meta.icc.len), .little);
+    if (meta.exif.len > 0) {
+        @memcpy(out[8 .. 8 + meta.exif.len], meta.exif);
+    }
+    if (meta.icc.len > 0) {
+        @memcpy(out[8 + meta.exif.len .. total], meta.icc);
+    }
+    return setResultBytesOwned(out);
+}
+
 pub export fn upix_encode_png(
     px_ptr: ?[*]const u8,
     px_len: usize,
@@ -447,12 +469,18 @@ pub export fn upix_encode_png(
     png_level: i32,
     xmp_ptr: ?[*]const u8,
     xmp_len: usize,
+    exif_ptr: ?[*]const u8,
+    exif_len: usize,
+    icc_ptr: ?[*]const u8,
+    icc_len: usize,
 ) i32 {
     const px = sliceFromRaw(px_ptr, px_len);
     const xmp = strFromRaw(xmp_ptr, xmp_len) catch {
         return setError("invalid UTF-8 XMP in upix_encode_png");
     };
-    const out = codec.encodePng(allocator, px, w, h, c, quality, png_level, xmp) catch |err| {
+    const exif = sliceFromRaw(exif_ptr, exif_len);
+    const icc = sliceFromRaw(icc_ptr, icc_len);
+    const out = codec.encodePngWithMetadata(allocator, px, w, h, c, quality, png_level, xmp, exif, icc) catch |err| {
         return setErrorFmt("PNG encode error: {s}", .{@errorName(err)});
     };
     return setResultBytesOwned(out);
@@ -468,13 +496,41 @@ pub export fn upix_encode_jpeg(
     subsampling: i32,
     xmp_ptr: ?[*]const u8,
     xmp_len: usize,
+    exif_ptr: ?[*]const u8,
+    exif_len: usize,
+    icc_ptr: ?[*]const u8,
+    icc_len: usize,
 ) i32 {
     const px = sliceFromRaw(px_ptr, px_len);
     const xmp = strFromRaw(xmp_ptr, xmp_len) catch {
         return setError("invalid UTF-8 XMP in upix_encode_jpeg");
     };
-    const out = codec.encodeJpeg(allocator, px, w, h, c, quality, subsampling, xmp) catch |err| {
+    const exif = sliceFromRaw(exif_ptr, exif_len);
+    const icc = sliceFromRaw(icc_ptr, icc_len);
+    const out = codec.encodeJpegWithMetadata(allocator, px, w, h, c, quality, subsampling, xmp, exif, icc) catch |err| {
         return setErrorFmt("JPEG encode error: {s}", .{@errorName(err)});
+    };
+    return setResultBytesOwned(out);
+}
+
+pub export fn upix_webp_attach_metadata(
+    webp_ptr: ?[*]const u8,
+    webp_len: usize,
+    xmp_ptr: ?[*]const u8,
+    xmp_len: usize,
+    exif_ptr: ?[*]const u8,
+    exif_len: usize,
+    icc_ptr: ?[*]const u8,
+    icc_len: usize,
+) i32 {
+    const webp = sliceFromRaw(webp_ptr, webp_len);
+    const xmp = strFromRaw(xmp_ptr, xmp_len) catch {
+        return setError("invalid UTF-8 XMP in upix_webp_attach_metadata");
+    };
+    const exif = sliceFromRaw(exif_ptr, exif_len);
+    const icc = sliceFromRaw(icc_ptr, icc_len);
+    const out = codec.webpAttachMetadata(allocator, webp, xmp, exif, icc) catch |err| {
+        return setErrorFmt("WebP attach metadata error: {s}", .{@errorName(err)});
     };
     return setResultBytesOwned(out);
 }
@@ -485,14 +541,7 @@ pub export fn upix_webp_attach_xmp(
     xmp_ptr: ?[*]const u8,
     xmp_len: usize,
 ) i32 {
-    const webp = sliceFromRaw(webp_ptr, webp_len);
-    const xmp = strFromRaw(xmp_ptr, xmp_len) catch {
-        return setError("invalid UTF-8 XMP in upix_webp_attach_xmp");
-    };
-    const out = codec.webpAttachXmp(allocator, webp, xmp) catch |err| {
-        return setErrorFmt("WebP attach XMP error: {s}", .{@errorName(err)});
-    };
-    return setResultBytesOwned(out);
+    return upix_webp_attach_metadata(webp_ptr, webp_len, xmp_ptr, xmp_len, null, 0, null, 0);
 }
 
 pub export fn upix_encode_webp_lossless(

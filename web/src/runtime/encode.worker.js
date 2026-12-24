@@ -25,6 +25,9 @@ self.onmessage = async (event) => {
         bridge = await UpixWasmBridge.create();
       }
       const pixelsU8 = new Uint8Array(msg.pixelsBuffer);
+      const metadata = (msg.exifBytes || msg.iccBytes)
+        ? { exif: msg.exifBytes || null, icc: msg.iccBytes || null }
+        : null;
       bridge.encodePng(
         pixelsU8,
         msg.width,
@@ -33,6 +36,7 @@ self.onmessage = async (event) => {
         msg.quality,
         msg.pngLevel,
         msg.xmp,
+        metadata,
       );
       const outBytes = bridge.readResultBytesCopy();
       self.postMessage(
@@ -51,6 +55,9 @@ self.onmessage = async (event) => {
         bridge = await UpixWasmBridge.create();
       }
       const pixelsU8 = new Uint8Array(msg.pixelsBuffer);
+      const metadata = (msg.exifBytes || msg.iccBytes)
+        ? { exif: msg.exifBytes || null, icc: msg.iccBytes || null }
+        : null;
       bridge.encodeJpeg(
         pixelsU8,
         msg.width,
@@ -59,6 +66,7 @@ self.onmessage = async (event) => {
         msg.quality,
         msg.jpegSubsampling,
         msg.xmp,
+        metadata,
       );
       const outBytes = bridge.readResultBytesCopy();
       self.postMessage(

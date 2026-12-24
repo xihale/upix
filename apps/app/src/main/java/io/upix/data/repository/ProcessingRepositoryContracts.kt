@@ -155,6 +155,9 @@ interface ProcessingCheckpointStore {
     /** Off-main-thread save: serialization + disk write run on Dispatchers.IO. */
     suspend fun persistCheckpoint(checkpoint: ProcessingCheckpoint)
 
+    /** Off-main-thread append: writes an incremental delta to the checkpoint journal. */
+    suspend fun appendCheckpointDelta(delta: ProcessingCheckpointDelta)
+
     /** Off-main-thread read: disk IO must not run on the main thread. */
     suspend fun loadCheckpoint(): ProcessingCheckpoint?
 

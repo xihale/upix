@@ -59,14 +59,20 @@ auto ed25519_verify(const std::array<uint8_t, 32>& public_key,
                                        public_key.data()) == 0;
 }
 
+void secretbox_seal_into(const uint8_t key[32],
+                         const uint8_t* plaintext, size_t len,
+                         uint8_t* out) {
+    uint8_t* nonce = out;
+    uint8_t* ct = out + crypto_secretbox_NONCEBYTES;
+    randombytes_buf(nonce, crypto_secretbox_NONCEBYTES);
+    crypto_secretbox_easy(ct, plaintext, len, nonce, key);
+}
+
 auto secretbox_seal(const uint8_t key[32],
                     const uint8_t* plaintext, size_t len)
     -> std::vector<uint8_t> {
     std::vector<uint8_t> out(crypto_secretbox_NONCEBYTES + len + crypto_secretbox_MACBYTES);
-    uint8_t* nonce = out.data();
-    uint8_t* ct = out.data() + crypto_secretbox_NONCEBYTES;
-    randombytes_buf(nonce, crypto_secretbox_NONCEBYTES);
-    crypto_secretbox_easy(ct, plaintext, len, nonce, key);
+    secretbox_seal_into(key, plaintext, len, out.data());
     return out;
 }
 

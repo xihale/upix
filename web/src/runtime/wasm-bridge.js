@@ -555,9 +555,43 @@ export class UpixWasmBridge {
     }
   }
 
-  encodePng(pixelsU8, width, height, channels, quality = 90, pngLevel = -1, xmp = '') {
+  extractMetadata(fileBytes) {
+    if (!fileBytes || fileBytes.byteLength === 0 || typeof this.exports.upix_extract_metadata !== 'function') {
+      return { exif: null, icc: null };
+    }
+    const b = this.allocBytes(fileBytes);
+    try {
+      const rc = this.exports.upix_extract_metadata(b.ptr, b.len);
+      if (rc !== 0) {
+        console.warn('[Upix] extractMetadata failed:', this.readLastError());
+        return { exif: null, icc: null };
+      }
+      const view = this.readResultBytesView();
+      if (view.byteLength < 8) {
+        return { exif: null, icc: null };
+      }
+      const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);
+      const exifLen = dv.getUint32(0, true);
+      const iccLen = dv.getUint32(4, true);
+      if (8 + exifLen + iccLen > view.byteLength) {
+        return { exif: null, icc: null };
+      }
+      const exif = exifLen > 0 ? view.slice(8, 8 + exifLen) : null;
+      const icc = iccLen > 0 ? view.slice(8 + exifLen, 8 + exifLen + iccLen) : null;
+      return { exif, icc };
+    } catch (err) {
+      console.warn('[Upix] extractMetadata error:', err);
+      return { exif: null, icc: null };
+    } finally {
+      this.free(b.ptr, b.len);
+    }
+  }
+
+  encodePng(pixelsU8, width, height, channels, quality = 90, pngLevel = -1, xmp = '', metadata = null) {
     const px = this.allocBytes(pixelsU8);
     const x = this.allocString(xmp);
+    const exif = this.allocBytes(metadata?.exif);
+    const icc = this.allocBytes(metadata?.icc);
     try {
       const rc = this.exports.upix_encode_png(
         px.ptr,
@@ -569,18 +603,26 @@ export class UpixWasmBridge {
         pngLevel,
         x.ptr,
         x.len,
+        exif.ptr,
+        exif.len,
+        icc.ptr,
+        icc.len,
       );
       if (rc !== 0) throw new Error(this.readLastError());
       return this.readResultBytesView();
     } finally {
       this.free(px.ptr, px.len);
       this.free(x.ptr, x.len);
+      this.free(exif.ptr, exif.len);
+      this.free(icc.ptr, icc.len);
     }
   }
 
-  encodeJpeg(pixelsU8, width, height, channels, quality = 92, subsampling = 420, xmp = '') {
+  encodeJpeg(pixelsU8, width, height, channels, quality = 92, subsampling = 420, xmp = '', metadata = null) {
     const px = this.allocBytes(pixelsU8);
     const x = this.allocString(xmp);
+    const exif = this.allocBytes(metadata?.exif);
+    const icc = this.allocBytes(metadata?.icc);
     try {
       const rc = this.exports.upix_encode_jpeg(
         px.ptr,
@@ -592,12 +634,18 @@ export class UpixWasmBridge {
         subsampling,
         x.ptr,
         x.len,
+        exif.ptr,
+        exif.len,
+        icc.ptr,
+        icc.len,
       );
       if (rc !== 0) throw new Error(this.readLastError());
       return this.readResultBytesView();
     } finally {
       this.free(px.ptr, px.len);
       this.free(x.ptr, x.len);
+      this.free(exif.ptr, exif.len);
+      this.free(icc.ptr, icc.len);
     }
   }
 
@@ -622,17 +670,35 @@ export class UpixWasmBridge {
     }
   }
 
-  webpAttachXmp(webpBytes, xmp) {
-    if (!xmp) return webpBytes instanceof Uint8Array ? webpBytes : new Uint8Array(webpBytes);
+  webpAttachMetadata(webpBytes, xmp = '', metadata = null) {
+    const hasExif = Boolean(metadata?.exif?.byteLength);
+    const hasIcc = Boolean(metadata?.icc?.byteLength);
+    if (!xmp && !hasExif && !hasIcc) {
+      return webpBytes instanceof Uint8Array ? webpBytes : new Uint8Array(webpBytes);
+    }
     const w = this.allocBytes(webpBytes);
     const x = this.allocString(xmp);
+    const exif = this.allocBytes(metadata?.exif);
+    const icc = this.allocBytes(metadata?.icc);
     try {
-      const rc = this.exports.upix_webp_attach_xmp(w.ptr, w.len, x.ptr, x.len);
-      if (rc !== 0) return webpBytes instanceof Uint8Array ? webpBytes : new Uint8Array(webpBytes);
+      const fn = this.exports.upix_webp_attach_metadata;
+      const rc = typeof fn === 'function'
+        ? fn(w.ptr, w.len, x.ptr, x.len, exif.ptr, exif.len, icc.ptr, icc.len)
+        : this.exports.upix_webp_attach_xmp(w.ptr, w.len, x.ptr, x.len);
+      if (rc !== 0) {
+        console.warn('[Upix] webpAttachMetadata failed:', this.readLastError());
+        return webpBytes instanceof Uint8Array ? webpBytes : new Uint8Array(webpBytes);
+      }
       return this.readResultBytesView();
     } finally {
       this.free(w.ptr, w.len);
       this.free(x.ptr, x.len);
+      this.free(exif.ptr, exif.len);
+      this.free(icc.ptr, icc.len);
     }
+  }
+
+  webpAttachXmp(webpBytes, xmp) {
+    return this.webpAttachMetadata(webpBytes, xmp, null);
   }
 }

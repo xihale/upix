@@ -36,6 +36,11 @@ auto ed25519_verify(const std::array<uint8_t, 32>& public_key,
                     const uint8_t* msg, size_t len) -> bool;
 
 // crypto_secretbox (XSalsa20-Poly1305)
+// secretbox_seal_into: 将 nonce(24) + ciphertext(len + 16 MAC) 直接写入调用方缓冲区 out
+// (out 至少需要 crypto_secretbox_NONCEBYTES + len + crypto_secretbox_MACBYTES 字节)
+void secretbox_seal_into(const uint8_t key[32],
+                         const uint8_t* plaintext, size_t len,
+                         uint8_t* out);
 // seal: 产出 nonce(24) + ciphertext(plaintext_len + 16 MAC)
 auto secretbox_seal(const uint8_t key[32],
                     const uint8_t* plaintext, size_t len)

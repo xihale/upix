@@ -1,0 +1,124 @@
+name: GPU Bench (Self-hosted)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "share/**"
+      - "cli/**"
+      - "tools/**"
+      - "tests/**"
+      - "xmake/**"
+      - "xmake.lua"
+      - ".github/workflows/gpu-bench.yml"
+  push:
+    branches: [main]
+    paths:
+      - "share/**"
+      - "cli/**"
+      - "tools/**"
+      - "tests/**"
+      - "xmake/**"
+      - "xmake.lua"
+      - ".github/workflows/gpu-bench.yml"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Benchmark profile: fast (~1.5m) or full (~4m, 4 model families + tile=512 + 10s)"
+        required: false
+        default: "fast"
+        type: choice
+        options:
+          - fast
+          - full
+      duration:
+        description: "Optional override for per-probe measurement duration (e.g. 10s)"
+        required: false
+        default: ""
+        type: string
+      run_heavy:
+        description: "Run heavy x4 model efficiency probe"
+        required: false
+        default: "true"
+        type: string
+      run_tests:
+        description: "Build & run GPU unit tests before probes"
+        required: false
+        default: "true"
+        type: string
+
+# Debounce burst pushes/PR updates on the same ref: newer commits cancel stale runs.
+concurrency:
+  group: gpu-bench-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  gpu-bench:
+    name: RTX 4060 Verify & Power Efficiency
+    # Security guard: allow only same-repo PRs, main pushes, or manual dispatch.
+    if: >
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, bench, rtx4060-laptop]
+    timeout-minutes: 45
+
+    env:
+      CUDA_VISIBLE_DEVICES: "0"
+      UPIX_MODELS_DIR: /home/xihale/.local/share/upix/models
+      BENCH_PROFILE: ${{ inputs.profile || 'fast' }}
+      DURATION: ${{ inputs.duration || (inputs.profile == 'full' && '10s' || '5s') }}
+      WARMUP: ${{ inputs.profile == 'full' && '2s' || '1s' }}
+      SAMPLE_MS: "50"
+      RUN_HEAVY: ${{ inputs.run_heavy || 'true' }}
+      RUN_TESTS: ${{ inputs.run_tests || 'true' }}
+      DEBOUNCE_S: ${{ github.event_name == 'workflow_dispatch' && '0' || '20' }}
+      BASELINE_DIR: ${{ inputs.profile == 'full' && '/home/xihale/.cache/upix-bench/main-full' || '/home/xihale/.cache/upix-bench/main' }}
+      UPDATE_BASELINE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && 'true' || 'false' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run GPU verification & power-efficiency suite
+        env:
+          UPIX_DIR: ${{ github.workspace }}
+          OUT_DIR: ${{ github.workspace }}/results
+        run: bash tools/gpu_bench/run_suite.sh
+
+      - name: Post or update sticky PR comment
+        if: >
+          always() &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ ! -f results/summary.md ]; then
+            echo "results/summary.md missing; skipping PR comment"
+            exit 0
+          fi
+          EXISTING_ID="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
+            --jq '.[] | select(.body | contains("<!-- upix-gpu-bench -->")) | .id' | tail -n 1 || true)"
+          if [ -n "$EXISTING_ID" ]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" \
+              -F body=@results/summary.md >/dev/null
+            echo "Updated sticky PR comment #${EXISTING_ID}"
+          else
+            gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+              -F body=@results/summary.md >/dev/null
+            echo "Created sticky PR comment on PR #${PR_NUMBER}"
+          fi
+
+      - name: Upload bench report & raw samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-bench-${{ github.run_id }}
+          path: results/
+          retention-days: 30

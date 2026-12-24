@@ -2029,3 +2029,217 @@ auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
 }
 
 } // namespace upix::detail
+
+namespace upix {
+
+namespace {
+
+inline constexpr std::array<uint8_t, 4> kMetadataWireMagic = {'U', 'M', 'D', '1'};
+inline constexpr uint8_t kMetadataFlagHasPngPhys = 0x01u;
+
+void append_le32(std::vector<uint8_t>& out, uint32_t value) {
+    out.push_back(static_cast<uint8_t>(value & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 24) & 0xFFu));
+}
+
+auto read_le32(std::span<const uint8_t> data, size_t& pos, uint32_t& out) -> bool {
+    if (data.size() - pos < 4) {
+        return false;
+    }
+    out = static_cast<uint32_t>(data[pos]) |
+          (static_cast<uint32_t>(data[pos + 1]) << 8) |
+          (static_cast<uint32_t>(data[pos + 2]) << 16) |
+          (static_cast<uint32_t>(data[pos + 3]) << 24);
+    pos += 4;
+    return true;
+}
+
+} // namespace
+
+auto extract_image_metadata(std::span<const uint8_t> data,
+                            bool normalize_orientation) -> ImageMetadata {
+    ImageMetadata meta;
+    if (data.size() < 4) {
+        return meta;
+    }
+    static constexpr uint8_t kPngSig[8] = {137, 'P', 'N', 'G', 13, 10, 26, 10};
+    if (data.size() >= 8 && std::memcmp(data.data(), kPngSig, 8) == 0) {
+        meta = detail::extract_png_metadata(data);
+    } else if (data[0] == 0xFF && data[1] == 0xD8) {
+        meta = detail::extract_jpeg_metadata(data);
+    } else if (data.size() >= 12 &&
+               std::memcmp(data.data(), "RIFF", 4) == 0 &&
+               std::memcmp(data.data() + 8, "WEBP", 4) == 0) {
+        meta = detail::extract_webp_metadata(data);
+    }
+    if (normalize_orientation && !meta.exif.empty()) {
+        exif::normalize_exif_orientation(meta.exif);
+    }
+    return meta;
+}
+
+auto serialize_image_metadata(const ImageMetadata& metadata)
+    -> std::vector<uint8_t> {
+    if (metadata.empty()) {
+        return {};
+    }
+
+    const std::span<const uint8_t> exif_span =
+        metadata.exif.size() <= detail::kMaxExifBytes
+            ? std::span<const uint8_t>(metadata.exif)
+            : std::span<const uint8_t>{};
+    const std::span<const uint8_t> icc_span =
+        metadata.icc.size() <= detail::kMaxIccBytes
+            ? std::span<const uint8_t>(metadata.icc)
+            : std::span<const uint8_t>{};
+    const bool has_phys =
+        metadata.png_phys.has_value() && metadata.png_phys->unit_specifier <= 1;
+
+    std::vector<const PngTextChunk*> valid_texts;
+    size_t total_text_bytes = 0;
+    for (const auto& chunk : metadata.png_text_chunks) {
+        if (valid_texts.size() >= detail::kMaxPngTextChunks) {
+            break;
+        }
+        if (!detail::is_allowed_png_text_type(chunk.type)) {
+            continue;
+        }
+        if (chunk.data.size() > detail::kMaxPngTextChunkBytes ||
+            chunk.data.size() > detail::kMaxTotalPngTextBytes - total_text_bytes) {
+            continue;
+        }
+        total_text_bytes += chunk.data.size();
+        valid_texts.push_back(&chunk);
+    }
+
+    if (exif_span.empty() && icc_span.empty() && !has_phys && valid_texts.empty()) {
+        return {};
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(32 + exif_span.size() + icc_span.size() +
+                total_text_bytes + valid_texts.size() * 8);
+    out.insert(out.end(), kMetadataWireMagic.begin(), kMetadataWireMagic.end());
+    out.push_back(has_phys ? kMetadataFlagHasPngPhys : 0u);
+
+    append_le32(out, static_cast<uint32_t>(exif_span.size()));
+    out.insert(out.end(), exif_span.begin(), exif_span.end());
+
+    append_le32(out, static_cast<uint32_t>(icc_span.size()));
+    out.insert(out.end(), icc_span.begin(), icc_span.end());
+
+    if (has_phys) {
+        append_le32(out, metadata.png_phys->pixels_per_unit_x);
+        append_le32(out, metadata.png_phys->pixels_per_unit_y);
+        out.push_back(metadata.png_phys->unit_specifier);
+    }
+
+    append_le32(out, static_cast<uint32_t>(valid_texts.size()));
+    for (const PngTextChunk* chunk : valid_texts) {
+        out.insert(out.end(), chunk->type.begin(), chunk->type.end());
+        append_le32(out, static_cast<uint32_t>(chunk->data.size()));
+        out.insert(out.end(), chunk->data.begin(), chunk->data.end());
+    }
+
+    return out;
+}
+
+auto deserialize_image_metadata(std::span<const uint8_t> data)
+    -> std::optional<ImageMetadata> {
+    if (data.size() < 4 + 1 + 4 + 4 + 4) {
+        return std::nullopt;
+    }
+    if (std::memcmp(data.data(), kMetadataWireMagic.data(), 4) != 0) {
+        return std::nullopt;
+    }
+    size_t pos = 4;
+    const uint8_t flags = data[pos++];
+    if ((flags & ~kMetadataFlagHasPngPhys) != 0u) {
+        return std::nullopt;
+    }
+
+    ImageMetadata meta;
+
+    uint32_t exif_len = 0;
+    if (!read_le32(data, pos, exif_len) ||
+        exif_len > detail::kMaxExifBytes ||
+        exif_len > data.size() - pos) {
+        return std::nullopt;
+    }
+    if (exif_len > 0) {
+        const auto tiff = exif::strip_exif_header(data.subspan(pos, exif_len));
+        if (!tiff.empty()) {
+            meta.exif.assign(tiff.begin(), tiff.end());
+        }
+        pos += exif_len;
+    }
+
+    uint32_t icc_len = 0;
+    if (!read_le32(data, pos, icc_len) ||
+        icc_len > detail::kMaxIccBytes ||
+        icc_len > data.size() - pos) {
+        return std::nullopt;
+    }
+    if (icc_len > 0) {
+        meta.icc.assign(data.begin() + static_cast<std::ptrdiff_t>(pos),
+                        data.begin() + static_cast<std::ptrdiff_t>(pos + icc_len));
+        pos += icc_len;
+    }
+
+    if ((flags & kMetadataFlagHasPngPhys) != 0u) {
+        uint32_t px_x = 0;
+        uint32_t px_y = 0;
+        if (!read_le32(data, pos, px_x) || !read_le32(data, pos, px_y) ||
+            pos >= data.size()) {
+            return std::nullopt;
+        }
+        const uint8_t unit = data[pos++];
+        if (unit > 1) {
+            return std::nullopt;
+        }
+        meta.png_phys = PngPhys{px_x, px_y, unit};
+    }
+
+    uint32_t text_count = 0;
+    if (!read_le32(data, pos, text_count) ||
+        text_count > detail::kMaxPngTextChunks) {
+        return std::nullopt;
+    }
+
+    size_t total_text_bytes = 0;
+    meta.png_text_chunks.reserve(text_count);
+    for (uint32_t i = 0; i < text_count; ++i) {
+        if (data.size() - pos < 8) {
+            return std::nullopt;
+        }
+        std::array<char, 4> type{};
+        std::memcpy(type.data(), data.data() + pos, 4);
+        pos += 4;
+        uint32_t chunk_len = 0;
+        if (!read_le32(data, pos, chunk_len) ||
+            chunk_len > detail::kMaxPngTextChunkBytes ||
+            chunk_len > detail::kMaxTotalPngTextBytes - total_text_bytes ||
+            chunk_len > data.size() - pos) {
+            return std::nullopt;
+        }
+        if (detail::is_allowed_png_text_type(type)) {
+            PngTextChunk chunk;
+            chunk.type = type;
+            chunk.data.assign(
+                data.begin() + static_cast<std::ptrdiff_t>(pos),
+                data.begin() + static_cast<std::ptrdiff_t>(pos + chunk_len));
+            total_text_bytes += chunk_len;
+            meta.png_text_chunks.push_back(std::move(chunk));
+        }
+        pos += chunk_len;
+    }
+
+    if (pos != data.size()) {
+        return std::nullopt;
+    }
+    return meta;
+}
+
+} // namespace upix

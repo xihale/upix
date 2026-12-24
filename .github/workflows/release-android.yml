@@ -59,7 +59,8 @@ jobs:
       - uses: ./.github/actions/setup-android
         with:
           install-ndk: "true"
-      - uses: ./.github/actions/setup-xmake
+      - id: setup-xmake
+        uses: ./.github/actions/setup-xmake
         with:
           cache-kind: android
       - uses: ./.github/actions/spirv-pack
@@ -95,6 +96,12 @@ jobs:
       - name: ccache stats
         if: always()
         run: ccache -s || true
+      - name: Save xmake packages cache
+        if: always()
+        uses: ./.github/actions/save-xmake-cache
+        with:
+          cache-hit: ${{ steps.setup-xmake.outputs.cache-hit }}
+          cache-primary-key: ${{ steps.setup-xmake.outputs.cache-primary-key }}
 
   smoke:
     name: smoke (android-arm64-v8a)

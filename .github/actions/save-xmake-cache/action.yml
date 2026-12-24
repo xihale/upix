@@ -1,0 +1,64 @@
+name: save-xmake-cache
+description: Save ~/.xmake/packages after build steps complete (or save partial progress on failure/cancellation).
+
+inputs:
+  cache-hit:
+    description: "cache-hit output from setup-xmake."
+    required: false
+    default: ""
+  cache-primary-key:
+    description: "cache-primary-key output from setup-xmake."
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Check xmake packages cache state
+      id: check
+      if: always()
+      shell: bash
+      env:
+        CACHE_HIT: ${{ inputs.cache-hit }}
+        PRIMARY_KEY: ${{ inputs.cache-primary-key }}
+        JOB_STATUS: ${{ job.status }}
+        RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+
+        if [[ "${CACHE_HIT}" == "true" ]]; then
+          echo "Exact xmake package cache hit; skipping save."
+          printf 'should-save=false\n' >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        if [[ -z "${PRIMARY_KEY}" ]]; then
+          echo "xmake cache primary key is empty; skipping save."
+          printf 'should-save=false\n' >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        pkg_dir="${HOME}/.xmake/packages"
+        if [[ ! -d "$pkg_dir" ]] || [[ -z "$(ls -A "$pkg_dir" 2>/dev/null)" ]]; then
+          echo "${pkg_dir} does not exist or is empty; skipping save."
+          printf 'should-save=false\n' >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        if [[ "${JOB_STATUS}" == "success" ]]; then
+          save_key="${PRIMARY_KEY}"
+        else
+          save_key="${PRIMARY_KEY}-partial-${RUN_ID}-${RUN_ATTEMPT}"
+        fi
+
+        echo "Saving xmake packages cache with key: ${save_key} (job.status=${JOB_STATUS})"
+        printf 'should-save=true\n' >> "$GITHUB_OUTPUT"
+        printf 'save-key=%s\n' "$save_key" >> "$GITHUB_OUTPUT"
+
+    - name: Save xmake packages cache
+      if: always() && steps.check.outputs.should-save == 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4 (v4.3.0)
+      with:
+        path: ~/.xmake/packages
+        key: ${{ steps.check.outputs.save-key }}

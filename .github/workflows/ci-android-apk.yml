@@ -1,7 +1,8 @@
 name: CI android-apk
 
 # Runs on pull requests and pushes to main (path-filtered), plus manual dispatch.
-# Cross-compile android-arm64-v8a debug APK; inspect separately.
+# Cross-compile android-arm64-v8a debug APK and inspect it in the same job to
+# avoid extra runner startup and artifact transfer overhead.
 on:
   push:
     branches: [main]
@@ -21,6 +22,7 @@ on:
       - "apps/gradle.properties"
       - "apps/build.gradle.kts"
       - ".github/actions/setup-xmake/**"
+      - ".github/actions/save-xmake-cache/**"
       - ".github/actions/setup-android/**"
       - ".github/actions/spirv-pack/**"
       - ".github/workflows/ci-android-apk.yml"
@@ -42,6 +44,7 @@ on:
       - "apps/gradle.properties"
       - "apps/build.gradle.kts"
       - ".github/actions/setup-xmake/**"
+      - ".github/actions/save-xmake-cache/**"
       - ".github/actions/setup-android/**"
       - ".github/actions/spirv-pack/**"
       - ".github/workflows/ci-android-apk.yml"
@@ -56,45 +59,27 @@ permissions:
 
 jobs:
   build:
-    name: compile (android-arm64-v8a)
+    name: android apk (arm64-v8a)
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
       - uses: ./.github/actions/setup-android
         with:
           install-ndk: "true"
-      - uses: ./.github/actions/setup-xmake
+      - id: setup-xmake
+        uses: ./.github/actions/setup-xmake
         with:
           cache-kind: android
       - uses: ./.github/actions/spirv-pack
       - name: assembleDebug
         working-directory: apps
-        run: ./gradlew assembleDebug --no-daemon
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4 (v4.6.2)
-        with:
-          name: upix-debug-apk
-          path: apps/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 3
-      - name: ccache stats
-        if: always()
-        run: ccache -s || true
-
-  test:
-    name: inspect APK
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4 (v4.3.0)
-        with:
-          name: upix-debug-apk
-      - name: APK contains native lib
+        run: ./gradlew assembleDebug --no-daemon --build-cache
+      - name: Inspect APK
         run: |
           set -euo pipefail
-          apk="$(find . -name 'app-debug.apk' -print -quit)"
-          [[ -n "$apk" ]] || { echo "APK missing from artifact"; exit 1; }
+          apk="apps/app/build/outputs/apk/debug/app-debug.apk"
+          [[ -f "$apk" ]] || { echo "APK missing at $apk"; exit 1; }
           unzip -l "$apk" | grep -F 'lib/arm64-v8a/libupix-native.so'
           # ABI 不允许混装：包内 lib/ 下只准出现 arm64-v8a 一条。
           abis="$(unzip -Z1 "$apk" 'lib/*' | cut -d/ -f2 | sort -u)"
@@ -102,3 +87,12 @@ jobs:
             echo "ABI mixing: expected only arm64-v8a, got: $abis" >&2
             exit 1
           }
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
+      - name: Save xmake packages cache
+        if: always()
+        uses: ./.github/actions/save-xmake-cache
+        with:
+          cache-hit: ${{ steps.setup-xmake.outputs.cache-hit }}
+          cache-primary-key: ${{ steps.setup-xmake.outputs.cache-primary-key }}
