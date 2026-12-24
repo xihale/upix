@@ -51,6 +51,11 @@ bool Coordinator::has_engine() const {
     return engine_slot_.has_engine();
 }
 
+void Coordinator::set_local_task_handler(LocalTaskHandler handler) {
+    std::lock_guard<std::mutex> lk(engine_mutex_);
+    local_task_handler_ = std::move(handler);
+}
+
 // Lazily create + initialize the local engine (GPU → CPU fallback) and ensure
 // `model_name` is loaded. Idempotent. Mirrors share/core/serve/daemon.cpp.
 // Caller holds engine_mutex_ (see the header): creation is serialized with
@@ -178,6 +183,16 @@ auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
 
     if (canceled()) {
         return std::unexpected(CoordinatorError{7, "canceled"});
+    }
+
+    LocalTaskHandler override_handler;
+    {
+        std::lock_guard<std::mutex> lk(engine_mutex_);
+        override_handler = local_task_handler_;
+    }
+    if (override_handler) {
+        return override_handler(model_name, width, height, channels,
+                                std::move(progress_sink), cancel_flag);
     }
 
     // Inference is serialized under engine_mutex_ (Vulkan is not concurrency-safe).

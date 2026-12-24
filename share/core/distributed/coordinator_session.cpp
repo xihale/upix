@@ -5,6 +5,9 @@
 #include "utils/exif.hpp"
 #include "utils/logger.hpp"
 #include "utils/network.hpp"
+#ifndef _WIN32
+#include "utils/wake_signal.hpp"
+#endif
 #include "utils/crypto.hpp"
 #include "utils/crypto_sodium.hpp"
 #include <algorithm>
@@ -67,7 +70,7 @@ auto Coordinator::send_encrypted(WorkerConnection& conn, MessageType type,
 auto Coordinator::recv_encrypted(WorkerConnection& conn)
     -> std::optional<std::pair<MessageHeader, std::vector<uint8_t>>> {
     if (!conn.session.active()) return std::nullopt;
-    std::vector<uint8_t> hdr_buf(Protocol::HEADER_SIZE);
+    std::array<uint8_t, Protocol::HEADER_SIZE> hdr_buf{};
     auto hdr_recv = conn.socket->receive_all(hdr_buf.data(), hdr_buf.size());
     if (!hdr_recv.has_value()) return std::nullopt;
     auto parsed = Protocol::parse_header(hdr_buf);
@@ -93,7 +96,7 @@ auto Coordinator::recv_encrypted_poll(WorkerConnection& conn, int poll_ms,
     // tick must never abandon a partially received frame while the peer is
     // merely slow — that would corrupt the stream framing).
     conn.socket->set_recv_timeout(poll_ms);
-    std::vector<uint8_t> hdr_buf(Protocol::HEADER_SIZE);
+    std::array<uint8_t, Protocol::HEADER_SIZE> hdr_buf{};
     size_t got = 0;
     while (got < Protocol::HEADER_SIZE) {
         // Single-shot receive() per call: the io lock is taken and released
@@ -534,6 +537,15 @@ bool Coordinator::pump_session_submits(
     CapturedSubmit&& first) {
     std::deque<CapturedSubmit> captures;
     captures.push_back(std::move(first));
+#ifndef _WIN32
+    // Declared BEFORE inflight so every worker jthread joins before wake is
+    // destroyed, even on early return or exception unwind.
+    WakeSignal wake;
+    const bool use_event_wait = wake.valid();
+    if (use_event_wait) {
+        conn.socket->set_recv_timeout(detail::SESSION_FRAME_TIMEOUT_MS);
+    }
+#endif
     std::vector<std::unique_ptr<LiveTask>> inflight;
 
     // Every exit path joins workers BEFORE returning — they reference conn.
@@ -579,12 +591,29 @@ bool Coordinator::pump_session_submits(
     };
 
     for (;;) {
-        // Shutdown must not orphan workers spinning on an dead socket: flip
-        // cancel every iteration and bail out as soon as a joinable wake-up
-        // (any Timeout/Error tick reaches here within TASK_FRAME_POLL_MS).
+#ifndef _WIN32
+        // Drain BEFORE inspecting st.stop_requested(), run.done, and
+        // run.progress_pct: any worker signal arriving after this drain makes
+        // wake.fd() readable again so wait_readable() cannot lose a wakeup.
+        if (use_event_wait) {
+            wake.drain();
+        }
+#endif
+        // Shutdown must not orphan workers spinning on a dead socket: flip
+        // cancel every iteration and bail out immediately on stop().
         if (st.stop_requested()) {
             cancel_all_and_join();
             return false;
+        }
+
+        // Reap finished tasks BEFORE spawning so freed worker slots are
+        // immediately refilled from any ready capture without blocking again.
+        for (auto it = inflight.begin(); it != inflight.end();) {
+            if ((*it)->run->done.load(std::memory_order_acquire)) {
+                it = inflight.erase(it);
+            } else {
+                ++it;
+            }
         }
 
         // A head capture shorter than the submit struct can never become
@@ -626,6 +655,9 @@ bool Coordinator::pump_session_submits(
                          ? "chunked" : "inline");
 
             auto live = std::make_unique<LiveTask>();
+#ifndef _WIN32
+            live->run->wake_signal = use_event_wait ? &wake : nullptr;
+#endif
             auto predecoded = std::move(cap.ahead);
             auto* run_ptr = live->run.get();
             live->thread = std::jthread(
@@ -641,14 +673,6 @@ bool Coordinator::pump_session_submits(
         // worker slots are occupied, start its prefetch decode immediately.
         maybe_launch_head_prefetch(captures);
 
-        // Reap finished tasks and exit once nothing is left to serve.
-        for (auto it = inflight.begin(); it != inflight.end();) {
-            if ((*it)->run->done.load()) {
-                it = inflight.erase(it);
-            } else {
-                ++it;
-            }
-        }
         grant_front_send();
         if (inflight.empty() && captures.empty()) {
             // Batch lull: hand control back to the session loop's blocking
@@ -663,7 +687,7 @@ bool Coordinator::pump_session_submits(
         if (transport_ok && !inflight.empty()) {
             const int pending_pct =
                 inflight.front()->run->progress_pct.exchange(
-                    -1, std::memory_order_relaxed);
+                    -1, std::memory_order_acq_rel);
             if (pending_pct >= 0) {
                 const bool perf_timer = std::getenv("UPIX_PIPELINE_TIMER") != nullptr;
                 TaskProgress msg{};
@@ -686,24 +710,52 @@ bool Coordinator::pump_session_submits(
         }
 
         std::optional<std::pair<MessageHeader, std::vector<uint8_t>>> frame;
-        const auto pf_t0 = std::chrono::steady_clock::now();
-        const auto poll = recv_encrypted_poll(conn, detail::TASK_FRAME_POLL_MS, frame);
-        if (std::getenv("UPIX_PIPELINE_TIMER") != nullptr &&
-            std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - pf_t0).count() > 500) {
-            LOG_INFO("Coordinator",
-                     "[PERF] poll tick took {:.1f} ms",
-                     std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - pf_t0).count());
-        }
-        if (poll == FramePoll::Timeout) {
-            continue;
-        }
-        if (poll == FramePoll::Error) {
-            LOG_WARNING("Coordinator",
-                        "Connection lost while task(s) were running; canceling");
-            cancel_all_and_join();
-            return false;
+#ifndef _WIN32
+        if (use_event_wait) {
+            const auto wr = conn.socket->wait_readable(wake.fd(), -1);
+            if (wr == TCPSocket::WaitResult::Wakeup ||
+                wr == TCPSocket::WaitResult::Timeout) {
+                continue;
+            }
+            if (wr == TCPSocket::WaitResult::Error) {
+                LOG_WARNING("Coordinator",
+                            "Connection lost while task(s) were running; canceling");
+                cancel_all_and_join();
+                return false;
+            }
+            if (st.stop_requested()) {
+                cancel_all_and_join();
+                return false;
+            }
+            frame = recv_encrypted(conn);
+            if (!frame) {
+                LOG_WARNING("Coordinator",
+                            "Connection lost while task(s) were running; canceling");
+                cancel_all_and_join();
+                return false;
+            }
+        } else
+#endif
+        {
+            const auto pf_t0 = std::chrono::steady_clock::now();
+            const auto poll = recv_encrypted_poll(conn, detail::TASK_FRAME_POLL_MS, frame);
+            if (std::getenv("UPIX_PIPELINE_TIMER") != nullptr &&
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - pf_t0).count() > 500) {
+                LOG_INFO("Coordinator",
+                         "[PERF] poll tick took {:.1f} ms",
+                         std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - pf_t0).count());
+            }
+            if (poll == FramePoll::Timeout) {
+                continue;
+            }
+            if (poll == FramePoll::Error) {
+                LOG_WARNING("Coordinator",
+                            "Connection lost while task(s) were running; canceling");
+                cancel_all_and_join();
+                return false;
+            }
         }
 
         if (st.stop_requested()) {
@@ -841,7 +893,14 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
     // Ensure done is set even if anything below throws unexpectedly.
     struct DoneGuard {
         ClientTaskRun& run;
-        ~DoneGuard() { run.done.store(true); }
+        ~DoneGuard() {
+            run.done.store(true, std::memory_order_release);
+#ifndef _WIN32
+            if (run.wake_signal != nullptr) {
+                run.wake_signal->signal();
+            }
+#endif
+        }
     } done_guard{run};
 
     try {
@@ -923,11 +982,11 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
             if (pct == last_sent_pct) {
                 return;
             }
+            last_sent_pct = pct;
             // Publish only: the handler thread transmits progress frames
-            // from its poll loop. Direct sends here convoyed against the
+            // from its event loop. Direct sends here convoyed against the
             // polled reader on the shared io_mutex (~10 s per frame).
             // ETA math mirrors the CLI's linear projection.
-            run.progress_pct.store(pct, std::memory_order_relaxed);
             if (pct > 0 && pct < 100) {
                 const double elapsed =
                     std::chrono::duration<double>(
@@ -936,6 +995,12 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
                     static_cast<uint32_t>(elapsed / pct * (100 - pct)),
                     std::memory_order_relaxed);
             }
+            run.progress_pct.store(pct, std::memory_order_release);
+#ifndef _WIN32
+            if (run.wake_signal != nullptr) {
+                run.wake_signal->signal();
+            }
+#endif
         };
 
         auto process_result = process_locally(
