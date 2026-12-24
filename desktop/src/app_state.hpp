@@ -163,6 +163,7 @@ struct Snapshot {
     std::string language = "auto";    // "auto" | "zh-CN" | "en"
 
     std::string models_dir;
+    std::string logs_dir;
     std::string model_source;         // "hf-mirror", "hf", "github"
     std::vector<ModelItem> installed;
     std::vector<ModelFamily> installed_groups;
@@ -186,6 +187,9 @@ struct Snapshot {
     std::size_t failed_count = 0;
     bool has_batch_root = false;
 };
+
+// Resolve the default desktop diagnostic logs directory (adjacent to gui-prefs.json).
+std::string defaultLogsDir();
 
 class AppState {
 public:
@@ -277,6 +281,7 @@ public:
     void setNotice(const std::string& msg, NoticeSeverity severity = NoticeSeverity::Info);
     void clearNotice();
     void setPrefsPath(const std::string& path);
+    std::string buildDiagnosticReport() const;
 
 private:
     struct TrackedWorker {

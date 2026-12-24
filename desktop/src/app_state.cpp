@@ -1,5 +1,7 @@
 #include "app_state/internal.hpp"
+#include "diagnostics.hpp"
 #include "i18n.hpp"
+#include "utils/logger.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -22,6 +24,7 @@ void AppState::initRuntime() {
     snap_.version = UPIX_VERSION;
 #endif
     snap_.models_dir = upix::default_models_dir();
+    snap_.logs_dir = defaultLogsDir();
     snap_.model_source = std::string(upix::model_source_id(upix::default_model_source()));
     loadPrefs();
     upix::i18n::set_preference(snap_.language);
@@ -255,6 +258,22 @@ void AppState::clearNotice() {
     publishLocked();
 }
 
+std::string AppState::buildDiagnosticReport() const {
+    const Snapshot cur = snapshot();
+    DiagnosticInfo info;
+    info.version = cur.version;
+    info.gpu = cur.gpu;
+    info.gpu_id = cur.gpu_id;
+    info.gpu_devices.reserve(cur.gpu_devices.size());
+    for (const auto& d : cur.gpu_devices) {
+        info.gpu_devices.push_back({d.device_index, d.name, d.memory_mb});
+    }
+    info.tile_size = cur.tile_size;
+    info.models_dir = cur.models_dir;
+    info.logs_dir = cur.logs_dir;
+    return formatDiagnosticReport(info, upix::Logger::instance().recent_lines());
+}
+
 void AppState::applyFixture(const std::string& state) {
     std::lock_guard<std::mutex> lk(mtx_);
     const std::string keepLang = snap_.language;
@@ -264,6 +283,7 @@ void AppState::applyFixture(const std::string& state) {
     snap_.version = UPIX_VERSION;
 #endif
     snap_.models_dir = "/home/xihale/.local/share/upix/models";
+    snap_.logs_dir = "/home/xihale/.config/upix/logs";
     snap_.model = "AnimeSharp-x4";
     snap_.installed = {
         {"Real-ESRGANv3-anime-x2", "anime-x2", 2, "1.8 MB", "动漫", false, false},

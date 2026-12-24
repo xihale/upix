@@ -57,6 +57,16 @@ namespace upix::gui {
 
 namespace fs = std::filesystem;
 
+std::string defaultLogsDir() {
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
+        return (fs::path(xdg) / "upix" / "logs").string();
+    }
+    if (const char* home = upix::user_home(); home && *home) {
+        return (fs::path(home) / ".config" / "upix" / "logs").string();
+    }
+    return "logs";
+}
+
 std::string AppState::resolvePrefsPath() const {
     if (!prefs_path_.empty()) return prefs_path_;
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
