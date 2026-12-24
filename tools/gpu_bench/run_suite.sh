@@ -55,6 +55,7 @@ echo "[suite] configuring & building release targets..." | tee -a "$LOG_FILE"
 if ! (
   cd "$UPIX_DIR"
   xmake f -p linux -a x86_64 -m release -y
+  xmake build dump-spirv
   if [ "$RUN_TESTS" = "true" ]; then
     xmake tests --build -p linux -a x86_64
   fi
