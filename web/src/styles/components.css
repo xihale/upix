@@ -31,6 +31,14 @@
 .btn-secondary:hover:not(:disabled) { background: var(--bg); border-color: var(--rule-strong); }
 .btn-secondary:active:not(:disabled) { background: var(--bg-subtle); }
 .btn-secondary:disabled { border: var(--border-hairline); }
+.btn-copy { padding: 0 10px; }
+.btn-kbd {
+  margin-left: 2px;
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  color: var(--ink-muted);
+}
+.btn-copy:disabled .btn-kbd { color: var(--ink-disabled); }
 
 /* Quiet / Danger quiet */
 .btn-quiet { color: var(--ink-secondary); }

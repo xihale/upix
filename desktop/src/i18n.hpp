@@ -48,6 +48,7 @@ enum class Key {
     CommonDirectory,
     CommonOpenDir,
     CommonOpenImage,
+    CommonCopyImage,
     CommonRevealFile,
     SceneAll,
     SceneAnime,
@@ -199,6 +200,8 @@ enum class Key {
 
     // Notices / Status / Errors / Daemon / Host logs / Fixtures
     NoticeClipboardEmpty,
+    NoticeImageCopied,
+    NoticeCopyImageFailed,
     NoticeJobRunning,
     NoticeNoImagesInDir,
     NoticeIgnoredFilesFmt,
