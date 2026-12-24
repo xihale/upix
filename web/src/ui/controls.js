@@ -465,8 +465,8 @@ export function sceneBadges(scene) {
   return sceneLabels(scene).map(label => h('span', { class: 'tag-meta' }, label));
 }
 
-export function recBadge() {
-  return h('span', { class: 'tag-meta tag-rec' }, t('common.recommended'));
+export function pickBadge() {
+  return h('span', { class: 'pick-pill' }, t('models.pickBadge'));
 }
 
 export function statusDot(kind) {

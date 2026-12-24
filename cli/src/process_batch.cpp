@@ -2,7 +2,6 @@
 // scheduling/validation/encode decision lives in the core; this file maps
 // callbacks to the CLI's machine-event stream and stderr lines.
 #include <atomic>
-#include <chrono>
 #include <filesystem>
 #include <format>
 #include <string>
@@ -98,11 +97,8 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
             emit_json_line(skipped_event(path));
         }
     };
-    // The original batch path passed ONE batch-start clock to every progress
-    // report; keep that basis so the stderr ETA drifts exactly as before.
-    const auto batch_start = std::chrono::steady_clock::now();
-    callbacks.on_progress = [&batch_start](const upix::ProcessingProgress& prog, int) {
-        report_progress(prog, batch_start);
+    callbacks.on_progress = [](const upix::ProcessingProgress& prog, int eta_sec) {
+        report_progress(prog, static_cast<long long>(eta_sec));
     };
 
     auto stats = upix::run_batch(request, callbacks, g_cancel_requested,

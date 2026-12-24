@@ -129,7 +129,8 @@ public:
         int width,
         int height,
         int channels,
-        const std::atomic<bool>& cancel_flag = {}
+        const std::atomic<bool>& cancel_flag = {},
+        std::function<void(const ProcessingProgress&)> progress_callback = {}
     ) -> expected<void, EngineError> {
         (void)input;
         (void)output;
@@ -137,6 +138,7 @@ public:
         (void)height;
         (void)channels;
         (void)cancel_flag;
+        (void)progress_callback;
         return std::unexpected(EngineError{102, "u8 process path not supported"});
     }
 

@@ -155,6 +155,9 @@ interface ProcessingCheckpointStore {
     /** Off-main-thread save: serialization + disk write run on Dispatchers.IO. */
     suspend fun persistCheckpoint(checkpoint: ProcessingCheckpoint)
 
+    /** Off-main-thread append: writes an incremental delta to the checkpoint journal. */
+    suspend fun appendCheckpointDelta(delta: ProcessingCheckpointDelta)
+
     /** Off-main-thread read: disk IO must not run on the main thread. */
     suspend fun loadCheckpoint(): ProcessingCheckpoint?
 
@@ -176,6 +179,18 @@ interface ImageProcessingSession : AutoCloseable {
         input: ResolvedImageInput,
         outputFile: File
     ): Result<NativeProcessResult>
+
+    /**
+     * Progress-aware processing overload: [onProgress] receives
+     * `(stage, percent, etaSeconds)` where `stage == 0` is tile inference and
+     * `stage == 1` is output encoding. Defaults to calling [process] without
+     * progress so existing implementations and test doubles remain compatible.
+     */
+    fun process(
+        input: ResolvedImageInput,
+        outputFile: File,
+        onProgress: ((stage: Int, percent: Int, etaSeconds: Int) -> Unit)?
+    ): Result<NativeProcessResult> = process(input, outputFile)
 
     /**
      * 预取提示：提前解码 [input]，让下一张图的解码与当前图的推理/编码

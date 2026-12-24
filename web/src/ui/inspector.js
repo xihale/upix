@@ -7,13 +7,18 @@ import {
   getOutputFormats, hasAnyBackend, inferInputFormat, isFollowOutputFormat, normalizeOutputFormat,
 } from './format.js';
 import {
-  accordion, progressBar, rangeRow, recBadge, scaleBadge, sceneBadges, section, segmented, selectControl, stackField, switchRow,
+  accordion, pickBadge, progressBar, rangeRow, scaleBadge, sceneBadges, section, segmented, selectControl, stackField, switchRow,
 } from './controls.js';
+import { getModelHint, isCuratedPick } from './modelCatalogMeta.js';
 import { mountModelPicker } from './modelPicker.js';
 import { t } from '../i18n/index.js';
 import { DEFAULT_FILENAME_TEMPLATE, formatOutputFilename } from '../runtime/image-io.js';
-import { canCopyImageToClipboard } from '../actions.js';
-import { MAX_WEB_EDGE, resolveOutputDimensions } from '../runtime/resize.js';
+import {
+  canCopyImageToClipboard, findOutputSizingError, formatOutputSizingError,
+} from '../actions.js';
+import {
+  MAX_WEB_EDGE, RESIZE_ERROR_CODES, resolveOutputDimensions,
+} from '../runtime/resize.js';
 
 export function mountInspector({ host, store, actions }) {
   host.classList.add('inspector');
@@ -25,13 +30,14 @@ export function mountInspector({ host, store, actions }) {
   const modelHeadEnd = h('span', { class: 'sec-end' }, modelState);
 
   const modelName = h('span', { class: 'model-name mono truncate' });
+  const modelDesc = h('span', { class: 'model-desc', hidden: true });
   const modelTags = h('span', { class: 'model-tags' });
   const modelTrigger = h('button', {
     type: 'button', class: 'model-trigger', 'aria-haspopup': 'dialog',
     title: t('inspector.selectModelTitle'),
     onclick: () => picker.open(modelTrigger),
   },
-  h('span', { class: 'model-main' }, modelName, modelTags),
+  h('span', { class: 'model-main' }, modelName, modelDesc, modelTags),
   icon('chevron-down', 14, 'model-chevron'));
   const modelBar = progressBar(t('common.downloadProgress'));
 
@@ -91,18 +97,20 @@ export function mountInspector({ host, store, actions }) {
       placeholder: t('inspector.sizeAutoPlaceholder'),
       'aria-label': labelText,
     });
-    input.addEventListener('change', () => {
+    const parseValue = () => {
       const raw = input.value.trim();
-      if (!raw) {
-        onVal(0);
-        return;
-      }
+      if (!raw) return 0;
       const n = Math.floor(Number(raw));
-      if (Number.isFinite(n) && n > 0) {
-        onVal(Math.min(MAX_WEB_EDGE, n));
-      } else {
-        onVal(0);
-      }
+      if (Number.isFinite(n) && n > 0) return Math.min(MAX_WEB_EDGE, n);
+      return 0;
+    };
+    input.addEventListener('input', () => {
+      onVal(parseValue());
+    });
+    input.addEventListener('change', () => {
+      const next = parseValue();
+      input.value = next > 0 ? String(next) : '';
+      onVal(next);
     });
     return {
       el: h('label', { class: 'dim-field' }, labelEl, input),
@@ -111,6 +119,12 @@ export function mountInspector({ host, store, actions }) {
       set(v) {
         const next = v > 0 ? String(v) : '';
         if (document.activeElement !== input && input.value !== next) input.value = next;
+      },
+      setInvalid(invalid) {
+        const isInvalid = Boolean(invalid);
+        input.classList.toggle('is-invalid', isInvalid);
+        if (isInvalid) input.setAttribute('aria-invalid', 'true');
+        else input.removeAttribute('aria-invalid');
       },
       setLabel(nextLabel) {
         text(labelEl, nextLabel);
@@ -149,7 +163,27 @@ export function mountInspector({ host, store, actions }) {
   const lockAspect = switchRow({
     label: t('inspector.lockAspect'),
     checked: store.get().settings.lockAspect,
-    onChange: v => set({ lockAspect: v }),
+    onChange: v => {
+      const patch = { lockAspect: v };
+      if (v) {
+        const s = store.get();
+        const active = s.queue.find(i => i.id === s.activeId);
+        if (s.settings.outputSizeMode === 'custom' && active?.probe?.width > 0 && active?.probe?.height > 0) {
+          if (s.settings.outputWidth > 0) {
+            patch.outputHeight = Math.min(
+              MAX_WEB_EDGE,
+              Math.max(1, Math.round((active.probe.height * s.settings.outputWidth) / active.probe.width)),
+            );
+          } else if (s.settings.outputHeight > 0) {
+            patch.outputWidth = Math.min(
+              MAX_WEB_EDGE,
+              Math.max(1, Math.round((active.probe.width * s.settings.outputHeight) / active.probe.height)),
+            );
+          }
+        }
+      }
+      set(patch);
+    },
   });
   const customDimsWrap = h('div', { class: 'size-custom-wrap' },
     h('div', { class: 'dim-row' }, widthInput.el, heightInput.el),
@@ -354,14 +388,19 @@ export function mountInspector({ host, store, actions }) {
   store.subscribe(['models', 'settings', 'downloads', 'modelsLoading', 'locale'], s => {
     const m = modelOf(s);
     const dl = m && s.downloads[m.name];
+    const hint = m ? getModelHint(m) : '';
+    const pick = m ? isCuratedPick(m) : false;
     text(modelName, m ? (m.shortName || m.name) : s.modelsLoading ? t('common.loading') : t('inspector.selectModel'));
-    modelName.title = m?.name ?? '';
+    modelName.title = m ? (hint ? `${m.name} — ${hint}` : m.name) : '';
+    text(modelDesc, hint);
+    modelDesc.hidden = !hint;
+    modelDesc.title = hint;
     const badgeKey = m
-      ? `${s.locale}|${m.name}|${m.scale}|${Array.isArray(m.scene) ? m.scene.join(',') : (m.scene ?? '')}|${m.recommended ? 1 : 0}`
+      ? `${s.locale}|${m.name}|${m.scale}|${Array.isArray(m.scene) ? m.scene.join(',') : (m.scene ?? '')}|${pick ? 1 : 0}`
       : '';
     if (badgeKey !== lastBadgeKey) {
       lastBadgeKey = badgeKey;
-      modelTags.replaceChildren(...(m ? [scaleBadge(m.scale), ...sceneBadges(m.scene), ...(m.recommended ? [recBadge()] : [])] : []));
+      modelTags.replaceChildren(...(m ? [scaleBadge(m.scale), ...sceneBadges(m.scene), ...(pick ? [pickBadge()] : [])] : []));
     }
     modelBar.el.hidden = !(dl && !dl.error);
     if (!m) {
@@ -420,6 +459,7 @@ export function mountInspector({ host, store, actions }) {
     advSection.setSummary(summaryParts.join(' · '));
   });
 
+  let lastSyncedActiveKey = null;
   store.subscribe(['settings', 'queue', 'activeId', 'models', 'locale'], ({ settings: s, queue, activeId, models }) => {
     format.set(s.outputFormat);
     const follow = isFollowOutputFormat(s.outputFormat);
@@ -429,6 +469,35 @@ export function mountInspector({ host, store, actions }) {
     const effectiveFmt = follow
       ? (srcFmt ? normalizeOutputFormat(srcFmt) : '')
       : normalizeOutputFormat(s.outputFormat);
+
+    // Resync linked custom dimension when switching active images with lockAspect enabled.
+    if (s.outputSizeMode === 'custom' && s.lockAspect && active?.probe?.width > 0 && active?.probe?.height > 0) {
+      const activeKey = `${activeId}:${active.probe.width}x${active.probe.height}`;
+      if (activeKey !== lastSyncedActiveKey) {
+        lastSyncedActiveKey = activeKey;
+        if (s.outputWidth > 0) {
+          const linkedH = Math.min(
+            MAX_WEB_EDGE,
+            Math.max(1, Math.round((active.probe.height * s.outputWidth) / active.probe.width)),
+          );
+          if (linkedH !== s.outputHeight) {
+            set({ outputHeight: linkedH });
+            return;
+          }
+        } else if (s.outputHeight > 0) {
+          const linkedW = Math.min(
+            MAX_WEB_EDGE,
+            Math.max(1, Math.round((active.probe.width * s.outputHeight) / active.probe.height)),
+          );
+          if (linkedW !== s.outputWidth) {
+            set({ outputWidth: linkedW });
+            return;
+          }
+        }
+      }
+    } else if (!active?.probe || s.outputSizeMode !== 'custom') {
+      lastSyncedActiveKey = null;
+    }
 
     // Output sizing state + live target resolution readout.
     sizeModeSeg.set(s.outputSizeMode);
@@ -453,13 +522,20 @@ export function mountInspector({ host, store, actions }) {
         text(sizeReadout, `${active.probe.width}×${active.probe.height} → ${res.width}×${res.height}`);
         sizeReadout.classList.remove('is-error');
         sizeReadout.hidden = false;
+        widthInput.setInvalid(false);
+        heightInput.setInvalid(false);
       } catch (err) {
-        text(sizeReadout, err.message);
+        text(sizeReadout, formatOutputSizingError(err));
         sizeReadout.classList.add('is-error');
         sizeReadout.hidden = false;
+        const customMode = s.outputSizeMode === 'custom';
+        widthInput.setInvalid(customMode && err?.code !== RESIZE_ERROR_CODES.INVALID_HEIGHT);
+        heightInput.setInvalid(customMode && err?.code !== RESIZE_ERROR_CODES.INVALID_WIDTH);
       }
     } else {
       sizeReadout.hidden = true;
+      widthInput.setInvalid(false);
+      heightInput.setInvalid(false);
     }
 
 
@@ -536,8 +612,10 @@ export function mountInspector({ host, store, actions }) {
     if (onlyDownloadsChanged && ctaDlKey === lastCtaDlKey) return;
     lastCtaDlKey = ctaDlKey;
     const doneCount = s.queue.filter(i => i.status === 'done').length;
-    const pending = s.queue.filter(i => i.status !== 'done' && i.status !== 'probing');
+    const ready = s.queue.filter(i => i.status !== 'probing');
+    const pending = ready.filter(i => i.status !== 'done');
     const allDone = s.queue.length > 0 && pending.length === 0;
+    const nativeScale = m?.scale || 2;
     const blocked = s.caps
       ? (s.settings.backend === 'auto'
         ? !hasAnyBackend(s.caps)
@@ -582,17 +660,22 @@ export function mountInspector({ host, store, actions }) {
 
     // Batch complete: keep Save image primary and offer Copy image + Re-upscale as secondary.
     if (allDone) {
+      const sizingError = findOutputSizingError(ready, s.settings, nativeScale);
+      const reupscaleHint = !downloading && m && !blocked && sizingError
+        ? t('inspector.hintInvalidOutputSize')
+        : '';
       ctaMode = 'save';
       cta.classList.remove('is-disabled');
       cta.removeAttribute('aria-disabled');
       cta.removeAttribute('aria-label');
       cta.title = t('inspector.saveTitle', { name: active?.name ?? '' });
       text(ctaLabel, t('inspector.saveImage'));
-      ctaHint.hidden = true;
+      text(ctaHint, reupscaleHint);
+      ctaHint.hidden = !reupscaleHint;
       saveBtn.hidden = true;
       syncCopyBtn(hasActiveOutput);
       reupscaleBtn.hidden = false;
-      reupscaleBtn.disabled = !m || downloading || blocked;
+      reupscaleBtn.disabled = !m || downloading || blocked || Boolean(sizingError);
       reupscaleBtn.title = t('inspector.reUpscaleTitle');
       text(reupscaleBtn, t('inspector.reUpscale'));
       return;
@@ -601,6 +684,7 @@ export function mountInspector({ host, store, actions }) {
     // Otherwise the dock is the run control.
     ctaMode = 'run';
     reupscaleBtn.hidden = true;
+    const sizingError = findOutputSizingError(pending, s.settings, nativeScale);
     const resuming = doneCount > 0 && pending.length > 0;
     const action = resuming ? t('inspector.ctaResume') : t('inspector.ctaStart');
     const buttonText = downloading ? (dl.phase === 'verify' ? t('inspector.ctaVerifyingModel') : t('inspector.ctaDownloadingModel'))
@@ -608,9 +692,11 @@ export function mountInspector({ host, store, actions }) {
         : !m ? t('inspector.ctaSelectModel')
           : blocked ? t('inspector.ctaBackendUnavailable') : action;
     const hint = !downloading && s.queue.length && m
-      ? (blocked ? t('inspector.hintSwitchBackend') : !m.installed ? t('inspector.hintDownloadModel') : '')
+      ? (blocked ? t('inspector.hintSwitchBackend')
+        : sizingError ? t('inspector.hintInvalidOutputSize')
+          : !m.installed ? t('inspector.hintDownloadModel') : '')
       : '';
-    const locked = downloading || !s.queue.length || !m || blocked;
+    const locked = downloading || !s.queue.length || !m || blocked || Boolean(sizingError);
     cta.classList.toggle('is-disabled', locked);
     if (locked) cta.setAttribute('aria-disabled', 'true');
     else cta.removeAttribute('aria-disabled');
