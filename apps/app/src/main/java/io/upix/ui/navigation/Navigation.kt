@@ -276,7 +276,11 @@ fun UpixNavigation(
                             navController.navigate(AppScreen.Help.route)
                         },
                         onDismissLastRunOutcome = processingViewModel::dismissLastRunOutcome,
-                        onClearAutoUploadError = mainViewModel::clearAutoUploadError
+                        onClearAutoUploadError = mainViewModel::clearAutoUploadError,
+                        onSelectOutputSizeMode = mainViewModel::setOutputSizeMode,
+                        onSelectOutputScale = mainViewModel::setOutputScale,
+                        onChangeOutputDimensions = mainViewModel::setOutputDimensions,
+                        onSelectResizeFilter = mainViewModel::setResizeFilter
                     )
                 )
             }

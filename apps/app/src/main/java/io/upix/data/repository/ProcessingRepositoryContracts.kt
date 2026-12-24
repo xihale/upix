@@ -180,4 +180,7 @@ interface ImageProcessingStore {
 
     /** Run-time encoder settings; default no-op for test doubles. */
     fun updateEncoderSettings(settings: EncoderSettings) {}
+
+    /** Run-time output sizing settings; default no-op for test doubles. */
+    fun updateOutputSizingSettings(settings: OutputSizingSettings) {}
 }

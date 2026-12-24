@@ -1,7 +1,10 @@
 package io.upix.ui.screens
 
+import android.content.Context
+import android.graphics.BitmapFactory
 import android.widget.Toast
 import androidx.activity.compose.ReportDrawn
+import androidx.exifinterface.media.ExifInterface
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -45,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -59,12 +63,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import io.upix.R
 import io.upix.data.model.ConnectionState
 import io.upix.data.model.ModelInfo
 import io.upix.data.model.RemoteEndpoint
 import io.upix.data.model.RemoteModel
 import io.upix.data.repository.OutputImageFormat
+import io.upix.data.repository.OutputResizeFilter
+import io.upix.data.repository.OutputSizeMode
 import io.upix.data.repository.PersistedQueueItemStatus
 import io.upix.ui.components.UpixTopAppBar
 import io.upix.ui.components.RemoteModelsSheet
@@ -89,6 +96,9 @@ import io.upix.ui.theme.ValueMono
 import io.upix.viewmodel.MainUiState
 import io.upix.viewmodel.ModelsUiState
 import io.upix.viewmodel.ProcessingUiState
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Home「聚焦工作台」：图片舞台是唯一视觉焦点，UI 退后。
@@ -135,7 +145,11 @@ data class HomeCallbacks(
     val onResolveQueuedBatchOutputUris: (String) -> List<String> = { emptyList() },
     val onOpenHelp: () -> Unit = {},
     val onDismissLastRunOutcome: () -> Unit = {},
-    val onClearAutoUploadError: () -> Unit = {}
+    val onClearAutoUploadError: () -> Unit = {},
+    val onSelectOutputSizeMode: (OutputSizeMode) -> Unit = {},
+    val onSelectOutputScale: (Double) -> Unit = {},
+    val onChangeOutputDimensions: (Int, Int) -> Unit = { _, _ -> },
+    val onSelectResizeFilter: (OutputResizeFilter) -> Unit = {}
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -191,7 +205,11 @@ fun HomeScreen(
         onResolveQueuedBatchOutputUris,
         onOpenHelp,
         onDismissLastRunOutcome,
-        onClearAutoUploadError
+        onClearAutoUploadError,
+        onSelectOutputSizeMode,
+        onSelectOutputScale,
+        onChangeOutputDimensions,
+        onSelectResizeFilter
     ) = callbacks
     val selectModelLabel = stringResource(R.string.home_model_select)
     val snackbarConnectingMessage = stringResource(R.string.home_snackbar_connecting)
@@ -227,6 +245,7 @@ fun HomeScreen(
 
     var showModelSheet by rememberSaveable { mutableStateOf(false) }
     var showFormatSheet by rememberSaveable { mutableStateOf(false) }
+    var showResizeFilterSheet by rememberSaveable { mutableStateOf(false) }
     var showRemoteModelsSheet by rememberSaveable { mutableStateOf(false) }
     var returnToModelPickerOnRemoteDismiss by rememberSaveable { mutableStateOf(false) }
     var queueSheetVisible by rememberSaveable { mutableStateOf(false) }
@@ -242,6 +261,16 @@ fun HomeScreen(
         }
     }
     val context = LocalContext.current
+    val firstInputSource = selectedInputs.firstOrNull()
+    val previewInputSize by produceState<Pair<Int, Int>?>(initialValue = null, key1 = firstInputSource) {
+        value = if (firstInputSource.isNullOrBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                readPreviewImageDimensions(context, firstInputSource)
+            }
+        }
+    }
     val openOutputFailedMessage = stringResource(R.string.queue_open_output_failed)
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -421,8 +450,17 @@ fun HomeScreen(
                 outputFormatFollowsOriginal = state.outputImageFormat == OutputImageFormat.FOLLOW,
                 outputFormatFollowLabel = followFormatLabel,
                 availableScales = availableScales,
+                outputSizingSettings = state.outputSizingSettings,
+                previewInputSize = previewInputSize,
+                showLegacyPcSizingWarning = state.useRemote &&
+                    !state.peerSupportsCustomSizing &&
+                    state.outputSizingSettings.requiresCustomSizingFor(state.selectedModel?.scaleFactor ?: 1),
                 onPickModel = { showModelSheet = true },
                 onPickScale = onSelectScale,
+                onSelectOutputSizeMode = onSelectOutputSizeMode,
+                onSelectOutputScale = onSelectOutputScale,
+                onChangeOutputDimensions = onChangeOutputDimensions,
+                onPickResizeFilter = { showResizeFilterSheet = true },
                 onPickFormat = { showFormatSheet = true },
                 onSelectOutputFolder = onSelectOutputFolder,
                 onToggleOverwriteOriginal = onToggleOverwriteOriginal,
@@ -535,6 +573,42 @@ fun HomeScreen(
                 ) {
                     showFormatSheet = false
                     onSelectOutputFormat(format)
+                }
+            }
+            Spacer(modifier = Modifier.height(Spacing.xl))
+        }
+    }
+
+    if (showResizeFilterSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showResizeFilterSheet = false },
+            sheetState = rememberBottomSheetState(
+                initialValue = SheetValue.Hidden,
+                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
+            ),
+            shape = MaterialTheme.shapes.extraLarge,
+            containerColor = MaterialTheme.colorScheme.surface,
+            scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
+        ) {
+            Text(
+                text = stringResource(R.string.home_select_resize_filter_sheet_title),
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.padding(horizontal = Spacing.xl, vertical = Spacing.sm)
+            )
+            OutputResizeFilter.entries.forEach { filter ->
+                val label = stringResource(
+                    when (filter) {
+                        OutputResizeFilter.LANCZOS3 -> R.string.config_resize_filter_lanczos3
+                        OutputResizeFilter.BICUBIC -> R.string.config_resize_filter_bicubic
+                    }
+                )
+                SelectSheetItem(
+                    label = label,
+                    selected = state.outputSizingSettings.resizeFilter == filter,
+                    labelStyle = ValueMono
+                ) {
+                    showResizeFilterSheet = false
+                    onSelectResizeFilter(filter)
                 }
             }
             Spacer(modifier = Modifier.height(Spacing.xl))
@@ -741,4 +815,61 @@ private fun outputFormatLabel(format: OutputImageFormat, followLabel: String): S
     OutputImageFormat.JPG -> "JPG"
     OutputImageFormat.WEBP -> "WebP"
     OutputImageFormat.AVIF -> "AVIF"
+}
+
+/**
+ * Reads display-oriented pixel dimensions (respecting EXIF orientation) for a single image
+ * source so ParameterCard can render a live input -> output resolution preview.
+ */
+private fun readPreviewImageDimensions(context: Context, rawSource: String): Pair<Int, Int>? {
+    val source = rawSource.trim()
+    if (source.isEmpty() || source.contains("/tree/")) return null
+
+    fun openStream(): java.io.InputStream? = when {
+        source.startsWith("/") -> {
+            val file = File(source)
+            if (file.isFile) file.inputStream() else null
+        }
+        else -> {
+            val uri = source.toUri()
+            when (uri.scheme?.lowercase()) {
+                null -> {
+                    val file = File(source)
+                    if (file.isFile) file.inputStream() else null
+                }
+                "file" -> {
+                    val path = uri.path ?: return null
+                    val file = File(path)
+                    if (file.isFile) file.inputStream() else null
+                }
+                else -> context.contentResolver.openInputStream(uri)
+            }
+        }
+    }
+
+    return runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        openStream()?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, bounds)
+        } ?: return null
+        val rawW = bounds.outWidth
+        val rawH = bounds.outHeight
+        if (rawW <= 0 || rawH <= 0) return null
+
+        val orientation = runCatching {
+            openStream()?.use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val swapsAxes = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+            orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+            orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+            orientation == ExifInterface.ORIENTATION_TRANSVERSE
+
+        if (swapsAxes) rawH to rawW else rawW to rawH
+    }.getOrNull()
 }

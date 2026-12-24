@@ -107,6 +107,11 @@ auto send_distributed_submit(
     const std::string& output_format,
     int output_quality,
     const upix::EncoderOptions& encoder_opts,
+    double output_scale,
+    int output_width,
+    int output_height,
+    const std::string& resize_filter,
+    bool peer_supports_custom_sizing,
     bool allow_chunked
 ) -> upix::expected<void, std::string> {
     if (input_len == 0 || input_len > MAX_SUBMIT_INPUT_BYTES) {
@@ -127,12 +132,28 @@ auto send_distributed_submit(
     submit_request.output_quality = static_cast<uint32_t>(std::clamp(output_quality, 1, 100));
     submit_request.encoder = to_wire(encoder_opts);
     submit_request.input_data_length = static_cast<uint32_t>(input_len);
+    if (peer_supports_custom_sizing) {
+        submit_request.output_scale = static_cast<float>(
+            std::clamp(output_scale, 0.0, upix::kOutputScaleMax));
+        submit_request.output_width = static_cast<uint32_t>(
+            std::clamp(output_width, 0, upix::kOutputDimMax));
+        submit_request.output_height = static_cast<uint32_t>(
+            std::clamp(output_height, 0, upix::kOutputDimMax));
+        submit_request.resize_filter = upix::to_wire_resize_filter(resize_filter);
+    }
+
+    // Legacy PCs without CONNECT_RESPONSE.custom_sizing validate exact 140-byte
+    // ClientTaskSubmit framing; send only the legacy prefix to keep native-scale
+    // offload working seamlessly.
+    const size_t submit_struct_size = peer_supports_custom_sizing
+        ? sizeof(submit_request)
+        : upix::kLegacyClientTaskSubmitSize;
 
     const bool chunked = allow_chunked && input_len > SINGLE_FRAME_SUBMIT_BYTES;
     if (!chunked) {
-        std::vector<uint8_t> plaintext(sizeof(submit_request) + input_len);
-        std::memcpy(plaintext.data(), &submit_request, sizeof(submit_request));
-        std::memcpy(plaintext.data() + sizeof(submit_request), input_data, input_len);
+        std::vector<uint8_t> plaintext(submit_struct_size + input_len);
+        std::memcpy(plaintext.data(), &submit_request, submit_struct_size);
+        std::memcpy(plaintext.data() + submit_struct_size, input_data, input_len);
 
         upix::MessageHeader submit_header{};
         submit_header.type = upix::MessageType::MSG_CLIENT_SUBMIT;
@@ -150,7 +171,7 @@ auto send_distributed_submit(
     {
         upix::MessageHeader submit_header{};
         submit_header.type = upix::MessageType::MSG_CLIENT_SUBMIT;
-        submit_header.payload_length = static_cast<uint32_t>(sizeof(submit_request));
+        submit_header.payload_length = static_cast<uint32_t>(submit_struct_size);
         auto submit_wire = session.seal(submit_header, &submit_request);
         if (!socket.send_all(submit_wire.data(), submit_wire.size()).has_value()) {
             return std::unexpected("Distributed submit send failed");
@@ -457,6 +478,10 @@ Java_io_upix_nativelib_NCNNEngine_nativeSendDistributedTask(
     jint avif_speed,
     jint avif_subsampling,
     jint avif_threads,
+    jdouble output_scale,
+    jint output_width,
+    jint output_height,
+    jstring resize_filter,
     jboolean allow_chunked
 ) {
     (void)thiz;
@@ -514,6 +539,14 @@ Java_io_upix_nativelib_NCNNEngine_nativeSendDistributedTask(
             avif_threads
         );
 
+        std::string resize_filter_str = "lanczos";
+        if (resize_filter != nullptr) {
+            if (auto raw_filter = read_jstring(env, resize_filter);
+                raw_filter && !raw_filter->empty()) {
+                resize_filter_str = *raw_filter;
+            }
+        }
+
         auto sent = send_distributed_submit(
             session_state->socket,
             *session_state->session,
@@ -526,6 +559,11 @@ Java_io_upix_nativelib_NCNNEngine_nativeSendDistributedTask(
             output_format_str,
             static_cast<int>(output_quality),
             encoder_opts,
+            static_cast<double>(output_scale),
+            static_cast<int>(output_width),
+            static_cast<int>(output_height),
+            resize_filter_str,
+            g_peer_custom_sizing.load(),
             allow_chunked == JNI_TRUE);
         if (!sent) {
             set_jni_last_error(sent.error());
