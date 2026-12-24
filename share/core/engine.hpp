@@ -27,6 +27,7 @@ struct DeviceCapability {
     int compute_units;
     size_t memory_mb;
     float benchmark_score;
+    int device_index = -1;
 };
 
 struct EngineError {
@@ -104,7 +105,8 @@ public:
     Engine() noexcept { note_engine_alive(1); }
     virtual ~Engine() { note_engine_alive(-1); }
 
-    virtual auto initialize(DeviceType preferred = DeviceType::GPU_VULKAN)
+    virtual auto initialize(DeviceType preferred = DeviceType::GPU_VULKAN,
+                            int gpu_id = -1)
         -> expected<void, EngineError> = 0;
 
     virtual auto list_devices() -> std::vector<DeviceCapability> = 0;

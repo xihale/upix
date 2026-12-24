@@ -44,7 +44,7 @@ public:
         if (destroyed_ != nullptr) *destroyed_ = 1;
     }
 
-    auto initialize(upix::DeviceType preferred) -> upix::expected<void, upix::EngineError> override {
+    auto initialize(upix::DeviceType preferred, int = -1) -> upix::expected<void, upix::EngineError> override {
         device_ = preferred;
         return {};
     }

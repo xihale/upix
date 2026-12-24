@@ -30,4 +30,19 @@ export function mountWorkbench({ root, store, actions }) {
     event.preventDefault();
     actions.addFiles(files);
   });
+
+  // Copy active upscaled output via Ctrl/⌘ + C when not editing or selecting text.
+  window.addEventListener('keydown', event => {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+    if (event.key.toLowerCase() !== 'c') return;
+    const s = store.get();
+    if (s.tab !== 'workbench' || s.running) return;
+    if (event.target?.closest?.('input, textarea, select, [contenteditable]')) return;
+    const sel = window.getSelection?.();
+    if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
+    const active = s.queue.find(i => i.id === s.activeId);
+    if (!active || active.status !== 'done' || !active.result?.blob || active.result.skipped) return;
+    event.preventDefault();
+    actions.copyItem(active.id);
+  });
 }

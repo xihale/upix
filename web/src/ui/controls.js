@@ -532,13 +532,47 @@ export function createToaster(host) {
       syncTopLayer();
     });
   };
-  return function toast(message, kind = 'info') {
-    const item = h('button', { type: 'button', class: `toast is-${kind}`, onclick: () => dismiss(item) },
-      h('i', { class: 'toast-mark', 'aria-hidden': 'true' }),
-      h('span', {}, message));
+  return function toast(message, kind = 'info', options = undefined) {
+    const persistent = Boolean(options?.persistent);
+    const hasAction = Boolean(options?.actionLabel && typeof options?.onAction === 'function');
+    let item;
+    if (hasAction) {
+      item = h('div', { class: `toast is-${kind} is-actionable`, role: 'status' },
+        h('i', { class: 'toast-mark', 'aria-hidden': 'true' }),
+        h('span', { class: 'toast-msg' }, message),
+        h('button', {
+          type: 'button',
+          class: 'toast-action',
+          onclick: () => {
+            dismiss(item);
+            options.onAction();
+          },
+        }, options.actionLabel),
+        h('button', {
+          type: 'button',
+          class: 'toast-dismiss',
+          'aria-label': options.dismissLabel || 'Close',
+          onclick: () => dismiss(item),
+        }, '×'));
+    } else {
+      item = h('button', { type: 'button', class: `toast is-${kind}`, onclick: () => dismiss(item) },
+        h('i', { class: 'toast-mark', 'aria-hidden': 'true' }),
+        h('span', {}, message));
+    }
+    if (persistent) item.dataset.persistent = 'true';
     host.append(item);
-    while (host.children.length > 3) host.firstElementChild.remove();
+    while (host.children.length > 3) {
+      const removable = [...host.children].find(el => el.dataset.persistent !== 'true') || host.firstElementChild;
+      if (!removable || removable === item) break;
+      removable.remove();
+    }
     syncTopLayer();
-    setTimeout(() => dismiss(item), kind === 'error' ? 7000 : 4000);
+    if (!persistent) {
+      const duration = typeof options?.duration === 'number'
+        ? options.duration
+        : (kind === 'error' ? 7000 : 4000);
+      if (duration > 0) setTimeout(() => dismiss(item), duration);
+    }
+    return () => dismiss(item);
   };
 }

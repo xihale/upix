@@ -319,7 +319,7 @@ add_requires("ncnn~runtime 20260526", {configs = {vulkan = true, online_spirv = 
 add_requires("libwebp >=1.6.0", {configs = {libwebpmux = true}})
 add_requires("libpng", "libjpeg", "libsodium")
 add_requires("yyjson 0.13.0")
-add_requires("libdeflate", {system = not is_plat("android") and not is_cross()})
+add_requires("libdeflate", {system = is_plat("linux") and not is_cross()})
 -- One libavif require with the merged codec set (aom/dav1d) so both options
 -- share a single package install. Must stay in table-config form: variadic
 -- configs get swallowed (see libwebp note above / memory of the SR work).

@@ -35,8 +35,21 @@ class AppSettingsRepository(context: Context) {
         prefs.edit { putString(KEY_ENCODER_SETTINGS, json.encodeToString(settings)) }
     }
 
+    /** 读取持久化的输出尺寸参数；无记录或损坏时回退默认值（原生倍率 + Lanczos3）。 */
+    fun loadOutputSizingSettings(): OutputSizingSettings {
+        val stored = prefs.getString(KEY_OUTPUT_SIZING_SETTINGS, null)
+            ?: return OutputSizingSettings()
+        return runCatching { json.decodeFromString<OutputSizingSettings>(stored) }
+            .getOrDefault(OutputSizingSettings())
+    }
+
+    fun saveOutputSizingSettings(settings: OutputSizingSettings) {
+        prefs.edit { putString(KEY_OUTPUT_SIZING_SETTINGS, json.encodeToString(settings)) }
+    }
+
     private companion object {
         const val PREFS_NAME = "upix_settings"
         const val KEY_ENCODER_SETTINGS = "encoder_settings"
+        const val KEY_OUTPUT_SIZING_SETTINGS = "output_sizing_settings"
     }
 }

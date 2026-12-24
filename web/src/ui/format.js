@@ -13,6 +13,15 @@ export function formatBytes(bytes) {
   return `${formatNumber(value, { maximumFractionDigits: maxDigits })} ${units[i]}`;
 }
 
+export function formatSizeDelta(outputBytes, inputBytes) {
+  if (!Number.isFinite(outputBytes) || outputBytes < 0) return '';
+  const sizeText = formatBytes(outputBytes);
+  if (!Number.isFinite(inputBytes) || inputBytes <= 0) return sizeText;
+  const pct = Math.round(((outputBytes - inputBytes) / inputBytes) * 100);
+  const sign = pct > 0 ? '+' : '';
+  return `${sizeText} (${sign}${pct}%)`;
+}
+
 export function formatDims(w, h) {
   return `${w}×${h}`;
 }

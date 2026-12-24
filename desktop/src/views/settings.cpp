@@ -16,7 +16,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <string>
+#include <vector>
 
 namespace upix::views {
 namespace {
@@ -192,6 +194,7 @@ void keepNavFocusInView(const upix::ui::flex::Rect& r, const ScrollCtx& sc) {
 struct EngineSection {
     SectionSlots sec;
     ControlRowSlots gpu;
+    ControlRowSlots gpu_device;
     ControlRowSlots tile;
     ControlRowSlots tta;
     ControlRowSlots daemon;
@@ -212,6 +215,9 @@ EngineSection buildEngineSection(upix::ui::flex::Container& page, const UiViewSt
     out.gpu = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsComputeDevice),
                             nullptr, flex::Fixed(ctrlW),
                             flex::Fixed(dp(ctl::geom::SEG_H_COMPACT)));
+    out.gpu_device = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsGpuDevice),
+                                   nullptr, flex::Fixed(ctrlW), flex::Fixed(selectH),
+                                   true, snap.gpu);
     out.tile = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsTileSize), nullptr,
                              flex::Fixed(ctrlW), flex::Fixed(selectH));
     out.tta = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsTtaMode), nullptr,
@@ -245,6 +251,40 @@ void drawEngineSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const E
     if (ctl::segmented(dl, ImGui::GetID("seg-gpu"), fx.p0(s.gpu.control), fx.size(s.gpu.control),
                        kDevLabels, 2, devIdx, ctlFont, labelFs, false, true)) {
         app.setGpu(devIdx == 0);
+    }
+
+    std::vector<std::string> gpuLabels;
+    std::vector<int> gpuVals;
+    gpuLabels.reserve(1 + snap.gpu_devices.size());
+    gpuVals.reserve(1 + snap.gpu_devices.size());
+    gpuLabels.emplace_back(tr(Key::CommonAuto));
+    gpuVals.push_back(-1);
+    for (const auto& d : snap.gpu_devices) {
+        gpuLabels.push_back(std::format("{}: {}", d.device_index, d.name));
+        gpuVals.push_back(d.device_index);
+    }
+    std::vector<const char*> gpuLabelPtrs;
+    gpuLabelPtrs.reserve(gpuLabels.size());
+    for (const auto& lbl : gpuLabels) {
+        gpuLabelPtrs.push_back(lbl.c_str());
+    }
+    int gpuIdx = 0;
+    if (snap.gpu_id >= 0) {
+        for (size_t i = 1; i < gpuVals.size(); ++i) {
+            if (gpuVals[i] == snap.gpu_id) {
+                gpuIdx = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    drawRowHover(dl, fx, s.gpu_device.row, "row-gpu-device", sc, s.gpu_device.enabled);
+    drawTitleSub(dl, sansMed, subFont, fx, s.gpu_device.text, tr(Key::SettingsGpuDevice),
+                 nullptr, s.gpu_device.enabled);
+    if (ctl::selectField(dl, ImGui::GetID("sel-gpu-device"), fx.p0(s.gpu_device.control),
+                         fx.size(s.gpu_device.control), gpuLabelPtrs.data(),
+                         static_cast<int>(gpuLabelPtrs.size()), gpuIdx, ctlFont,
+                         s.gpu_device.enabled)) {
+        app.setGpuId(gpuVals[static_cast<size_t>(gpuIdx)]);
     }
 
     const char* kTileLabels[4] = {tr(Key::CommonAuto), "512", "256", "128"};

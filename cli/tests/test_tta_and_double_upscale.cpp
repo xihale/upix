@@ -41,7 +41,7 @@ public:
           model_channels_(model_channels),
           advertise_gpu_u8_(advertise_gpu_u8) {}
 
-    auto initialize(DeviceType) -> expected<void, EngineError> override { return {}; }
+    auto initialize(DeviceType, int = -1) -> expected<void, EngineError> override { return {}; }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
     auto load_model(const std::string&, const std::string&)
         -> expected<void, EngineError> override {

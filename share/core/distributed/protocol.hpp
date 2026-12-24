@@ -1,9 +1,11 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "utils/encoder_options.hpp"
@@ -161,6 +163,26 @@ inline auto from_wire(const EncoderOptionsWire& w) -> EncoderOptions {
 // initial release. Both structs only ever grow at the tail, and receivers
 // validate exact frame sizes (payload_length / paths_bytes checks), so a
 // version-mismatched pair fails loudly instead of misparsing.
+// Fixed-width wire representation of upix::ResizeFilter for ClientTaskSubmit.
+enum class ResizeFilterWire : uint32_t {
+    Lanczos3 = 0,
+    Bicubic = 1,
+};
+
+inline auto to_wire_resize_filter(std::string_view name) noexcept -> uint32_t {
+    if (name == "bicubic" || name == "Bicubic" || name == "BICUBIC") {
+        return static_cast<uint32_t>(ResizeFilterWire::Bicubic);
+    }
+    return static_cast<uint32_t>(ResizeFilterWire::Lanczos3);
+}
+
+inline auto from_wire_resize_filter(uint32_t wire) noexcept -> std::string_view {
+    if (wire == static_cast<uint32_t>(ResizeFilterWire::Bicubic)) {
+        return "bicubic";
+    }
+    return "lanczos";
+}
+
 struct ClientTaskSubmit {
     char model_name[64];      // empty = PC's first available model
     char input_format[16];    // "jpg"/"png"/"webp"/"avif" (from source mime/name)
@@ -170,7 +192,19 @@ struct ClientTaskSubmit {
     uint32_t output_quality;  // 0 -> PC defaults to 90
     uint32_t input_data_length;  // total input bytes (inline OR across DATA chunks)
     EncoderOptionsWire encoder;
+    // Tail-appended custom output sizing fields (present when the peer
+    // advertises ClientConnectResponse::custom_sizing != 0). Natural 4-byte
+    // alignment on arm64 and x86_64. Older peers use the 140-byte prefix
+    // (kLegacyClientTaskSubmitSize) with native model scale.
+    float output_scale;       // 0.0f = native model scale, or (0, 16]
+    uint32_t output_width;    // 0 = auto, or 1..16384
+    uint32_t output_height;   // 0 = auto, or 1..16384
+    uint32_t resize_filter;   // ResizeFilterWire (0 = lanczos3, 1 = bicubic)
 };
+inline constexpr size_t kLegacyClientTaskSubmitSize =
+    offsetof(ClientTaskSubmit, output_scale);
+static_assert(kLegacyClientTaskSubmitSize == 140);
+static_assert(sizeof(ClientTaskSubmit) == 156);
 
 // Chunk size for MSG_CLIENT_DATA continuation frames, both directions:
 // chunked CLIENT_SUBMIT uploads (phone→PC) and >MAX_NETWORK_PAYLOAD result
@@ -221,13 +255,19 @@ struct ClientConnectRequest {
 //             encode/transfer overlaps with N+1's inference (the GPU no
 //             longer idles between images). Receivers use a legacy size
 //             floor of 4 bytes; older PCs omit the byte (= no pipelining).
+//   custom_sizing  1 = coordinator supports the tail-appended sizing fields
+//             in ClientTaskSubmit (output_scale/output_width/output_height/
+//             resize_filter). Older PCs omit this byte; the phone falls back
+//             to sending kLegacyClientTaskSubmitSize (140 bytes).
 struct ClientConnectResponse {
     uint8_t approved;
     uint8_t trusted;
     uint8_t avif_decode;
     uint8_t avif_encode;
     uint8_t pipeline_depth;
+    uint8_t custom_sizing;
 };
+static_assert(sizeof(ClientConnectResponse) == 6);
 
 // ── Shared model library messages ───────────────────────────────────────────
 // All structs use natural alignment with fixed-width fields, so the layouts

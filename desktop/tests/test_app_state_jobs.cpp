@@ -286,6 +286,10 @@ int main() {
         app.setHostPort(9600);
         CHECK(app.snapshot().host.port == 9600);
         app.setGpu(false);
+        app.setGpuId(-5);
+        CHECK(app.snapshot().gpu_id == -1);
+        app.setGpuId(2);
+        CHECK(app.snapshot().gpu_id == 2);
         app.setTileSize(256);
         app.setDarkMode(false);
         app.setReduceMotion(true);
@@ -671,6 +675,7 @@ int main() {
         app.setQuality(85);
         app.setHostPort(9600);
         app.setGpu(false);
+        app.setGpuId(2);
         app.setTileSize(256);
         app.setDarkMode(false);
         app.setReduceMotion(true);
@@ -689,6 +694,7 @@ int main() {
         CHECK(loaded.format == "webp");
         CHECK(loaded.quality == 85);
         CHECK(loaded.gpu == false);
+        CHECK(loaded.gpu_id == 2);
         CHECK(loaded.tile_size == 256);
         CHECK(loaded.dark_mode == false);
         CHECK(loaded.reduce_motion == true);

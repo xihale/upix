@@ -283,18 +283,22 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     )
                 }
                 checkpointRepository.clearCheckpoint()
-                val existingOutputUri = withContext(ioDispatcher) {
-                    batchOutputRepository.firstReadyOutputUri(
+                val existingOutputUris = withContext(ioDispatcher) {
+                    batchOutputRepository.readyOutputUris(
                         outputDirectory = outputDirectory,
                         inputs = allImages
                     )
                 }
-                if (!queueItemId.isNullOrBlank() && !existingOutputUri.isNullOrBlank()) {
+                val existingOutputUri = existingOutputUris.firstOrNull()
+                if (!queueItemId.isNullOrBlank() && existingOutputUris.isNotEmpty()) {
                     viewModel.updateUiState { state ->
                         state.copy(
                             queueItems = state.queueItems.map { item ->
                                 if (item.id == queueItemId) {
-                                    item.copy(lastOutputUri = existingOutputUri)
+                                    item.copy(
+                                        lastOutputUri = existingOutputUri,
+                                        outputUris = existingOutputUris
+                                    )
                                 } else {
                                     item
                                 }
@@ -330,6 +334,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             totalItems = totalItems,
                             failedItems = 0,
                             outputUri = existingOutputUri,
+                            outputUris = existingOutputUris,
                             lastErrorMessage = null
                         )
                     )
@@ -406,6 +411,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
             // scope 终止，暂存文件名是确定性的，下次 run 原地覆盖。
             val pendingCommits = mutableListOf<QueuedCommit>()
             val commitLimiter = Semaphore(1)
+            val committedOutputs = LinkedHashSet<String>()
 
             // Persists a checkpoint reflecting the run's current progress. The
             // run-invariant fields are captured here; the mutable progress
@@ -482,6 +488,9 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         failureDetailsByUri.remove(headUri)
                         val destination = commitResult.getOrNull()
                             ?: head.outputFile.absolutePath
+                        if (destination.isNotBlank()) {
+                            committedOutputs.add(destination)
+                        }
                         logRepository.info(
                             "ProcessingViewModel",
                             "Processed ${head.item.displayName} -> $destination (${head.elapsedMs}ms committed async, done=$successfulCount/$totalItems, pending=${pendingByUri.size})"
@@ -492,7 +501,15 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 state.copy(
                                     queueItems = state.queueItems.map { queueItem ->
                                         if (queueItem.id == queueItemId) {
-                                            queueItem.copy(lastOutputUri = dest)
+                                            val updatedOutputs = if (dest.isNotBlank() && dest !in queueItem.outputUris) {
+                                                queueItem.outputUris + dest
+                                            } else {
+                                                queueItem.outputUris
+                                            }
+                                            queueItem.copy(
+                                                lastOutputUri = dest,
+                                                outputUris = updatedOutputs
+                                            )
                                         } else {
                                             queueItem
                                         }
@@ -892,6 +909,9 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 val destination = commitResult.getOrNull()
                                     ?: result.getOrNull()?.outputFile?.absolutePath
                                     ?: outputFile.absolutePath
+                                if (destination.isNotBlank()) {
+                                    committedOutputs.add(destination)
+                                }
                                 logRepository.info(
                                     "ProcessingViewModel",
                                     "Processed ${item.displayName} -> $destination (${elapsedMs}ms, done=$successfulCount/$totalItems, pending=${pendingByUri.size})"
@@ -901,7 +921,15 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                         state.copy(
                                             queueItems = state.queueItems.map { queueItem ->
                                                 if (queueItem.id == queueItemId) {
-                                                    queueItem.copy(lastOutputUri = destination)
+                                                    val updatedOutputs = if (destination.isNotBlank() && destination !in queueItem.outputUris) {
+                                                        queueItem.outputUris + destination
+                                                    } else {
+                                                        queueItem.outputUris
+                                                    }
+                                                    queueItem.copy(
+                                                        lastOutputUri = destination,
+                                                        outputUris = updatedOutputs
+                                                    )
                                                 } else {
                                                     queueItem
                                                 }
@@ -980,20 +1008,29 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
 
                 if (pendingByUri.isEmpty()) {
                     checkpointRepository.clearCheckpoint()
-                    // Record the first ready output so the outcome card and queue
-                    // sheet can preview/open the result immediately.
-                    val outputUri = withContext(ioDispatcher) {
-                        batchOutputRepository.firstReadyOutputUri(
+                    // Collect all ready outputs so the outcome card and queue
+                    // sheet can browse, preview, and share every image in the batch.
+                    val readyOutputUris = withContext(ioDispatcher) {
+                        batchOutputRepository.readyOutputUris(
                             outputDirectory = outputDirectory,
                             inputs = allImages
                         )
                     }
-                    if (!queueItemId.isNullOrBlank() && outputUri != null) {
+                    val finalOutputUris = when {
+                        readyOutputUris.size >= committedOutputs.size && readyOutputUris.isNotEmpty() -> readyOutputUris
+                        committedOutputs.isNotEmpty() -> committedOutputs.toList()
+                        else -> readyOutputUris
+                    }
+                    val outputUri = finalOutputUris.firstOrNull()
+                    if (!queueItemId.isNullOrBlank() && finalOutputUris.isNotEmpty()) {
                         viewModel.updateUiState { state ->
                             state.copy(
                                 queueItems = state.queueItems.map { item ->
                                     if (item.id == queueItemId) {
-                                        item.copy(lastOutputUri = outputUri)
+                                        item.copy(
+                                            lastOutputUri = outputUri,
+                                            outputUris = finalOutputUris
+                                        )
                                     } else {
                                         item
                                     }
@@ -1027,6 +1064,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                 totalItems = totalItems,
                                 failedItems = 0,
                                 outputUri = outputUri,
+                                outputUris = finalOutputUris,
                                 lastErrorMessage = null
                             )
                         )

@@ -148,6 +148,8 @@ struct Snapshot {
     bool backup_original = true;
     bool recursive = false;
     bool gpu = true;
+    int gpu_id = -1;                  // -1 = auto, >= 0 = explicit Vulkan GPU index
+    std::vector<upix::DeviceCapability> gpu_devices;
     int tile_size = 0;                // 0 = 自动, 512, 256, 128
     bool tta_mode = false;
     bool double_upscale = false;
@@ -231,6 +233,7 @@ public:
     void setLockAspect(bool lock);
     void setTileSize(int ts);
     void setGpu(bool g);
+    void setGpuId(int id);
     void setTtaMode(bool enabled);
     void setDoubleUpscale(bool enabled);
     void setForce(bool f);

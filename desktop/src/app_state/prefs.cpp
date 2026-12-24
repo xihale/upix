@@ -33,6 +33,7 @@ struct JsonMeta<upix::gui::detail::PrefsData> {
         JsonField{"backup_original", &P::backup_original},
         JsonField{"recursive", &P::recursive},
         JsonField{"gpu", &P::gpu},
+        JsonField{"gpu_id", &P::gpu_id},
         JsonField{"tile_size", &P::tile_size},
         JsonField{"tta_mode", &P::tta_mode},
         JsonField{"double_upscale", &P::double_upscale},
@@ -107,6 +108,7 @@ void AppState::loadPrefs() {
     snap_.backup_original = data.backup_original;
     snap_.recursive = data.recursive;
     snap_.gpu = data.gpu;
+    snap_.gpu_id = (data.gpu_id >= -1) ? data.gpu_id : -1;
     snap_.tile_size = data.tile_size;
     snap_.tta_mode = data.tta_mode;
     snap_.double_upscale = data.double_upscale;
@@ -143,6 +145,7 @@ void AppState::scheduleSavePrefs() {
     data->backup_original = snap_.backup_original;
     data->recursive = snap_.recursive;
     data->gpu = snap_.gpu;
+    data->gpu_id = snap_.gpu_id;
     data->tile_size = snap_.tile_size;
     data->tta_mode = snap_.tta_mode;
     data->double_upscale = snap_.double_upscale;
@@ -316,6 +319,13 @@ void AppState::setTileSize(int ts) {
 void AppState::setGpu(bool g) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.gpu = g;
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setGpuId(int id) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.gpu_id = (id >= -1) ? id : -1;
     scheduleSavePrefs();
     publishLocked();
 }

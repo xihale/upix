@@ -9,6 +9,7 @@ import io.upix.util.AppLocale
 import io.upix.data.repository.EncoderSettings
 import io.upix.data.repository.LogRepository
 import io.upix.data.repository.NativeProcessResult
+import io.upix.data.repository.OutputSizingSettings
 import io.upix.data.repository.ResolvedImageInput
 import io.upix.data.repository.decodeEncodedImageBounds
 import io.upix.data.repository.isAvifName
@@ -315,6 +316,7 @@ class CoordinatorClient(
         private val inputBytes: ByteArray,
         private val outputFormat: String,
         private val settings: EncoderSettings,
+        private val sizingSettings: OutputSizingSettings,
         private val modelName: String,
         private val tileSize: Int,
         private val tileOverlap: Int
@@ -341,6 +343,10 @@ class CoordinatorClient(
                             outputFormat = outputFormat,
                             outputQuality = settings.normalizedQuality,
                             encoderSettings = settings,
+                            outputScale = sizingSettings.effectiveOutputScale,
+                            outputWidth = sizingSettings.effectiveOutputWidth,
+                            outputHeight = sizingSettings.effectiveOutputHeight,
+                            resizeFilter = sizingSettings.resizeFilter.wireValue,
                             allowChunked = false
                         )
                     }
@@ -583,6 +589,14 @@ class CoordinatorClient(
             )
 
         val settings = encoderSettings
+        val sizing = outputSizingSettings
+        if (sizing.hasCustomOutputSize && !PeerCapabilities.customSizing) {
+            logRepository.warning(
+                "CoordinatorClient",
+                "Paired PC coordinator does not advertise custom sizing; " +
+                    "falling back to legacy submit framing (native model scale)"
+            )
+        }
         // 0 is the protocol's "auto" sentinel: pass it through untouched so
         // the PC picks the tile (TileSizeOptimizer, cached per model); any
         // explicit size is clamped to the 16px protocol minimum.
@@ -599,6 +613,7 @@ class CoordinatorClient(
             inputBytes = inputBytes,
             outputFormat = outputFormat,
             settings = settings,
+            sizingSettings = sizing,
             modelName = modelName,
             tileSize = normalizedTileSize,
             tileOverlap = normalizedOverlap
@@ -617,6 +632,10 @@ class CoordinatorClient(
                     outputFormat = outputFormat,
                     outputQuality = settings.normalizedQuality,
                     encoderSettings = settings,
+                    outputScale = sizing.effectiveOutputScale,
+                    outputWidth = sizing.effectiveOutputWidth,
+                    outputHeight = sizing.effectiveOutputHeight,
+                    resizeFilter = sizing.resizeFilter.wireValue,
                     allowChunked = allowChunked
                 )
             } catch (e: UnsatisfiedLinkError) {
@@ -902,12 +921,19 @@ class CoordinatorClient(
         val peerPubKeyB64: String
     )
 
-    // 高级编码参数由 MainViewModel 推送（与本地编码同一来源）；快照语义。
+    // 高级编码与输出尺寸参数由 MainViewModel 推送（与本地编码同一来源）；快照语义。
     @Volatile
     private var encoderSettings = EncoderSettings()
 
+    @Volatile
+    private var outputSizingSettings = OutputSizingSettings()
+
     fun updateEncoderSettings(settings: EncoderSettings) {
         encoderSettings = settings
+    }
+
+    fun updateOutputSizingSettings(settings: OutputSizingSettings) {
+        outputSizingSettings = settings
     }
 
     private companion object {

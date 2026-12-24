@@ -21,6 +21,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -42,7 +43,11 @@ std::mutex g_vulkan_init_mutex;
 } // namespace detail
 #endif
 
-    bool NCNNEngineImpl::try_init_vulkan() {
+    auto NCNNEngineImpl::try_init_vulkan(int gpu_id) -> expected<void, EngineError> {
+        if (gpu_id < -1) {
+            return std::unexpected(EngineError{
+                10, std::format("Invalid Vulkan GPU index {} (expected -1 for auto or >= 0)", gpu_id)});
+        }
 #if NCNN_VULKAN
         int max_attempts = 6;
         if (const char* retries_env = std::getenv("UPIX_GPU_INIT_RETRIES")) {
@@ -66,6 +71,7 @@ std::mutex g_vulkan_init_mutex;
 
         for (int attempt = 1; attempt <= max_attempts; ++attempt) {
             bool attempt_ok = false;
+            std::optional<EngineError> fatal_error;
             {
                 // ncnn GPU instance creation/destruction is process-global. Serialize retries
                 // so one engine does not tear down Vulkan state while another is probing.
@@ -85,42 +91,65 @@ std::mutex g_vulkan_init_mutex;
                     // therefore never discover a device that was absent on the
                     // first pass — it only adds ~4.4s of sleeps and six warnings
                     // before the CPU fallback runs.
-                    LOG_WARNING("Engine", "No Vulkan device present; not retrying");
+                    if (gpu_id >= 0) {
+                        fatal_error = EngineError{
+                            10, std::format("Vulkan GPU index {} requested, but no Vulkan GPUs are available",
+                                            gpu_id)};
+                    } else {
+                        LOG_WARNING("Engine", "No Vulkan device present; not retrying");
+                    }
                     break;
                 }
                 if (gpu_count > 0) {
-                    int best_gpu_idx = -1;
-                    int best_score = std::numeric_limits<int>::min();
+                    int target_gpu_idx = -1;
 
-                    for (int i = 0; i < gpu_count; ++i) {
-                        const auto& info = ncnn::get_gpu_info(i);
-                        const std::string gpu_name = info.device_name() ? info.device_name() : ("GPU-" + std::to_string(i));
+                    if (gpu_id >= 0) {
+                        if (gpu_id >= gpu_count) {
+                            fatal_error = EngineError{
+                                10, std::format("Vulkan GPU index {} is out of range (available: 0..{})",
+                                                gpu_id, gpu_count - 1)};
+                            break;
+                        }
+                        target_gpu_idx = gpu_id;
+                        const auto& info = ncnn::get_gpu_info(target_gpu_idx);
+                        const std::string gpu_name = info.device_name()
+                            ? info.device_name()
+                            : ("GPU-" + std::to_string(target_gpu_idx));
+                        LOG_INFO("Engine", "Using explicit Vulkan GPU #{} name={} type={} compute_queues={}",
+                                 target_gpu_idx, gpu_name, info.type(), info.compute_queue_count());
+                    } else {
+                        int best_score = std::numeric_limits<int>::min();
 
-                        int score = 0;
-                        // Prefer discrete GPU strongly, then integrated.
-                        if (info.type() == 0) score += 10000;
-                        else if (info.type() == 1) score += 1000;
-                        else score += 100;
+                        for (int i = 0; i < gpu_count; ++i) {
+                            const auto& info = ncnn::get_gpu_info(i);
+                            const std::string gpu_name = info.device_name() ? info.device_name() : ("GPU-" + std::to_string(i));
 
-                        score += static_cast<int>(info.compute_queue_count()) * 10;
-                        if (info.support_fp16_arithmetic()) score += 100;
-                        if (info.support_fp16_storage()) score += 50;
-                        if (info.support_fp16_packed()) score += 50;
+                            int score = 0;
+                            // Prefer discrete GPU strongly, then integrated.
+                            if (info.type() == 0) score += 10000;
+                            else if (info.type() == 1) score += 1000;
+                            else score += 100;
 
-                        LOG_INFO("Engine", "Vulkan candidate #{} name={} type={} compute_queues={} score={}",
-                                 i, gpu_name, info.type(), info.compute_queue_count(), score);
+                            score += static_cast<int>(info.compute_queue_count()) * 10;
+                            if (info.support_fp16_arithmetic()) score += 100;
+                            if (info.support_fp16_storage()) score += 50;
+                            if (info.support_fp16_packed()) score += 50;
 
-                        if (score > best_score) {
-                            best_score = score;
-                            best_gpu_idx = i;
+                            LOG_INFO("Engine", "Vulkan candidate #{} name={} type={} compute_queues={} score={}",
+                                     i, gpu_name, info.type(), info.compute_queue_count(), score);
+
+                            if (score > best_score) {
+                                best_score = score;
+                                target_gpu_idx = i;
+                            }
                         }
                     }
 
-                    if (best_gpu_idx >= 0) {
-                        vkdev_ = ncnn::get_gpu_device(best_gpu_idx);
+                    if (target_gpu_idx >= 0) {
+                        vkdev_ = ncnn::get_gpu_device(target_gpu_idx);
                         if (vkdev_ != nullptr) {
                             spirv_pack::register_ncnn_lookup();
-                            LOG_INFO("Engine", "Selected Vulkan GPU index {}", best_gpu_idx);
+                            LOG_INFO("Engine", "Selected Vulkan GPU index {}", target_gpu_idx);
                             attempt_ok = true;
                         }
                     }
@@ -129,7 +158,10 @@ std::mutex g_vulkan_init_mutex;
             }
 
             if (attempt_ok) {
-                return true;
+                return {};
+            }
+            if (fatal_error.has_value()) {
+                return std::unexpected(std::move(*fatal_error));
             }
 
             if (attempt < max_attempts) {
@@ -139,8 +171,15 @@ std::mutex g_vulkan_init_mutex;
                 retry_delay_ms = std::min(retry_delay_ms * 2, 1500);
             }
         }
+        if (gpu_id >= 0) {
+            return std::unexpected(EngineError{
+                10, std::format("Failed to initialize requested Vulkan GPU index {}", gpu_id)});
+        }
+        return std::unexpected(EngineError{10, "Vulkan GPU not available"});
+#else
+        (void)gpu_id;
+        return std::unexpected(EngineError{10, "Vulkan support is not enabled in this build"});
 #endif
-        return false;
     }
 
     void NCNNEngineImpl::detect_model_info(const std::string& param_path) {

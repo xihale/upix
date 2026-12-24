@@ -71,6 +71,8 @@ desktop/Testing/
 # committed on purpose — they are the regression baseline, not build output.
 !tests/model_oracle/golden/*.png
 # Web app (web/) & Zig WASM (wasm/) build outputs and local deps
+!web/public/pwa-*.png
+!web/public/apple-touch-icon.png
 web/node_modules/
 web/dist/
 web/public/wasm/*.wasm

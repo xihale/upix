@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
@@ -43,9 +45,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -68,8 +72,11 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Constraints
@@ -82,6 +89,7 @@ import io.upix.data.repository.FolderInputInfo
 import io.upix.data.thumbnails.decodeQueueThumbnailWithLimit
 import io.upix.ui.theme.ExpandSizeSpec
 import io.upix.ui.theme.Spacing
+import io.upix.ui.theme.ValueMono
 import io.upix.ui.theme.pressable
 import io.upix.ui.theme.valueStyleFor
 import kotlin.math.abs
@@ -557,32 +565,35 @@ private fun StageActionTile(
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
 internal fun PreviewBottomSheet(
-    source: String,
-    isCorrupted: Boolean,
+    sources: List<String>,
+    initialIndex: Int = 0,
+    corruptedSources: Set<String> = emptySet(),
     onShare: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
-    val context = LocalContext.current
+    if (sources.isEmpty()) {
+        return
+    }
     // 全出血铺满屏宽：固定 960px 档会被拉伸发糊，解码目标至少取窗口物理宽度。
     val previewTargetPx = maxOf(
         PREVIEW_THUMBNAIL_TARGET_SIZE_PX,
         LocalWindowInfo.current.containerSize.width
     )
-    val previewResult by produceState(
-        initialValue = ThumbnailResult(bitmap = null, settled = false),
-        source
-    ) {
-        value = ThumbnailResult(
-            bitmap = runCatching {
-                decodeQueueThumbnailWithLimit(
-                    context = context,
-                    source = source,
-                    targetSizePx = previewTargetPx
-                )
-            }.getOrNull(),
-            settled = true
-        )
+    val safeInitialIndex = initialIndex.coerceIn(0, sources.lastIndex)
+    val pagerState = rememberPagerState(
+        initialPage = safeInitialIndex,
+        pageCount = { sources.size }
+    )
+    val zoomedPages = remember(sources) { mutableStateMapOf<Int, Boolean>() }
+    val decodedDimensions = remember(sources) { mutableStateMapOf<String, IntSize>() }
+    val currentPage = if (sources.size > 1) {
+        pagerState.currentPage.coerceIn(0, sources.lastIndex)
+    } else {
+        0
     }
+    val currentSource = sources[currentPage]
+    val currentIsCorrupted = currentSource in corruptedSources
+    val isCurrentPageZoomed = zoomedPages[currentPage] == true
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -594,178 +605,58 @@ internal fun PreviewBottomSheet(
         containerColor = MaterialTheme.colorScheme.surface,
         scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
     ) {
-        // 照片查看器：图片铺满 sheet 宽，视口高度封顶；双指缩放（1-6x）+
-        // 拖动平移 + 双击切换放大。长图（高 > 视口）在 1x 即可上下滑动查看。
-        val result = previewResult
-        val bitmap = result.bitmap
-        var scale by remember(source) { mutableFloatStateOf(1f) }
-        var offset by remember(source) { mutableStateOf(Offset.Zero) }
-        var viewport by remember(source) { mutableStateOf(IntSize.Zero) }
-        var contentSize by remember(source) { mutableStateOf(IntSize.Zero) }
-
-        // 平移夹取：内容缩放尺寸超出视口的范围内才允许偏移。
-        fun clampOffset(candidate: Offset): Offset {
-            if (bitmap == null || viewport.width == 0 || viewport.height == 0) {
-                return Offset.Zero
-            }
-            val maxX = (((contentSize.width * scale) - viewport.width) / 2f).coerceAtLeast(0f)
-            val maxY = (((contentSize.height * scale) - viewport.height) / 2f).coerceAtLeast(0f)
-            return Offset(
-                x = candidate.x.coerceIn(-maxX, maxX),
-                y = candidate.y.coerceIn(-maxY, maxY)
-            )
-        }
-
         Column(modifier = Modifier.fillMaxWidth()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 240.dp, max = 520.dp)
-                    .clipToBounds()
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                    .onSizeChanged { viewport = it }
-                    .pointerInput(source) {
-                        // detectTransformGestures 的按需消费版本：原实现从第一个 move
-                        // 起就消费全部事件，sheet 的下滑关闭永远拿不到手势。这里仅当
-                        // 「未放大（scale ≤ 1）且单指」时完全不消费，把纯拖拽让渡给
-                        // sheet；捏合缩放与放大后的单指平移仍照旧消费，缩放行为不变。
-                        val touchSlop = viewConfiguration.touchSlop
-                        awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false)
-                            var zoom = 1f
-                            var pan = Offset.Zero
-                            var pastTouchSlop = false
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                if (event.changes.any { change -> change.isConsumed }) {
-                                    break
-                                }
-                                val pressed = event.changes.filter { change -> change.pressed }
-                                if (pressed.isEmpty()) {
-                                    break
-                                }
-                                val multiTouch = pressed.size >= 2
-                                // 让渡条件：单指且未放大（1x 下 pan 本就被夹取为 0）。
-                                val passThrough = !multiTouch && scale <= 1f
-                                val panChange = Offset(
-                                    x = pressed.map { change ->
-                                        change.position.x - change.previousPosition.x
-                                    }.average().toFloat(),
-                                    y = pressed.map { change ->
-                                        change.position.y - change.previousPosition.y
-                                    }.average().toFloat()
-                                )
-                                val spread = if (multiTouch) {
-                                    (pressed[0].position - pressed[1].position).getDistance()
-                                } else {
-                                    0f
-                                }
-                                val zoomChange = if (multiTouch) {
-                                    val previousSpread = (
-                                        pressed[0].previousPosition -
-                                            pressed[1].previousPosition
-                                        ).getDistance()
-                                    if (previousSpread > 0f) spread / previousSpread else 1f
-                                } else {
-                                    1f
-                                }
-                                if (!pastTouchSlop) {
-                                    zoom *= zoomChange
-                                    pan += panChange
-                                    // 与 detectTransformGestures 相同的触达判定。
-                                    val zoomMotion = abs(1f - zoom) * spread
-                                    if (zoomMotion > touchSlop || pan.getDistance() > touchSlop) {
-                                        pastTouchSlop = true
-                                    }
-                                }
-                                if (!passThrough) {
-                                    // 触达阈值前也保持消费：否则 sheet 的拖拽可能在
-                                    // 捏合越过阈值之前先抢占指针（原实现即全程消费）。
-                                    if (pastTouchSlop) {
-                                        if (zoomChange != 1f) {
-                                            scale = (scale * zoomChange).coerceIn(1f, 6f)
-                                        }
-                                        if (panChange != Offset.Zero) {
-                                            offset = clampOffset(offset + panChange)
-                                        }
-                                    }
-                                    event.changes.forEach { change ->
-                                        if (change.position != change.previousPosition) {
-                                            change.consume()
-                                        }
-                                    }
-                                }
-                                // passThrough：不消费也不更新图片状态，sheet 自行决定
-                                // 是否把这次拖拽接管为下滑关闭。
-                            }
-                        }
-                    }
-                    .pointerInput(source) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                if (scale > 1f) {
-                                    scale = 1f
-                                    offset = Offset.Zero
-                                } else {
-                                    scale = 2.5f
-                                    offset = clampOffset(Offset.Zero)
-                                }
-                            }
-                        )
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                when {
-                    // 解码中：只留背景，避免「暂无预览」闪现。
-                    !result.settled -> Unit
-                    bitmap != null -> Image(
-                        bitmap = bitmap,
-                        contentDescription = null,
+            Box(modifier = Modifier.fillMaxWidth()) {
+                if (sources.size > 1) {
+                    HorizontalPager(
+                        state = pagerState,
+                        userScrollEnabled = !isCurrentPageZoomed,
                         modifier = Modifier
-                            // 无限高测子项：长图拿到完整固有高度布局，居中放入
-                            // 视口，溢出由外层 clipToBounds 裁掉。否则父级
-                            // heightIn(max) 会把布局压到 520dp，绘制区与平移夹取
-                            // 不一致，滑动尽头露出井底色。
-                            .layout { measurable, constraints ->
-                                val placeable = measurable.measure(
-                                    constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
-                                )
-                                val reported = minOf(placeable.height, constraints.maxHeight)
-                                layout(constraints.maxWidth, reported) {
-                                    // 居中放置：clampOffset 按「内容中心对称 ± 视口」
-                                    // 夹取，放置也必须围绕同一中心，否则平移窗口会
-                                    // 滑出位图边界（露灰）或永远看不到某端。
-                                    placeable.placeRelative(
-                                        (constraints.maxWidth - placeable.width) / 2,
-                                        (reported - placeable.height) / 2
-                                    )
-                                }
-                            }
-                            .onSizeChanged { contentSize = it }
-                            .graphicsLayer {
-                                scaleX = scale
-                                scaleY = scale
-                                translationX = offset.x
-                                translationY = offset.y
-                            },
-                        contentScale = ContentScale.FillWidth
+                            .fillMaxWidth()
+                            .testTag("preview_pager")
+                    ) { page ->
+                        val pageSource = sources[page]
+                        PreviewImagePage(
+                            source = pageSource,
+                            isCorrupted = pageSource in corruptedSources,
+                            previewTargetPx = previewTargetPx,
+                            onZoomedChanged = { zoomed -> zoomedPages[page] = zoomed },
+                            onDimensionsDecoded = { dims -> decodedDimensions[pageSource] = dims }
+                        )
+                    }
+                    val pageIndicatorCd = stringResource(
+                        R.string.preview_page_indicator_cd,
+                        currentPage + 1,
+                        sources.size
                     )
-                    else -> Text(
-                        text = if (isCorrupted) {
-                            stringResource(R.string.hero_image_corrupted)
-                        } else {
-                            stringResource(R.string.hero_no_preview)
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (isCorrupted) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.65f),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(Spacing.md)
+                            .semantics { contentDescription = pageIndicatorCd }
+                            .testTag("preview_page_indicator")
+                    ) {
+                        Text(
+                            text = "${currentPage + 1}/${sources.size}",
+                            style = ValueMono,
+                            color = MaterialTheme.colorScheme.inverseOnSurface,
+                            modifier = Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs)
+                        )
+                    }
+                } else {
+                    PreviewImagePage(
+                        source = currentSource,
+                        isCorrupted = currentIsCorrupted,
+                        previewTargetPx = previewTargetPx,
+                        onZoomedChanged = { zoomed -> zoomedPages[0] = zoomed },
+                        onDimensionsDecoded = { dims -> decodedDimensions[currentSource] = dims }
                     )
                 }
             }
-            val isFolderSource = FolderInputInfo.isFolderSource(source)
+            val isFolderSource = FolderInputInfo.isFolderSource(currentSource)
+            val currentDimensions = decodedDimensions[currentSource]
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -776,13 +667,13 @@ internal fun PreviewBottomSheet(
                 Column(modifier = Modifier.weight(1f)) {
                     // 文件夹源：信息栏明示「文件夹 · N 张图片」（封面图只是首图），
                     // 不再展示首图文件名与尺寸造成「只选了一张」的误读。
-                    val folderCount by produceFolderImageCount(source)
+                    val folderCount by produceFolderImageCount(currentSource)
                     val infoText = if (isFolderSource) {
                         folderCount?.let { count ->
                             stringResource(R.string.hero_folder_badge_count, count)
                         } ?: stringResource(R.string.hero_folder_badge)
                     } else {
-                        previewDisplayName(source)
+                        previewDisplayName(currentSource)
                     }
                     Text(
                         text = infoText,
@@ -791,16 +682,16 @@ internal fun PreviewBottomSheet(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (bitmap != null && !isFolderSource) {
+                    if (currentDimensions != null && !isFolderSource) {
                         Text(
-                            text = "${bitmap.width} \u00d7 ${bitmap.height}",
+                            text = "${currentDimensions.width} \u00d7 ${currentDimensions.height}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-                if (!isFolderSource && !isCorrupted && onShare != null) {
-                    IconButton(onClick = { onShare(source) }) {
+                if (!isFolderSource && !currentIsCorrupted && onShare != null) {
+                    IconButton(onClick = { onShare(currentSource) }) {
                         Icon(
                             imageVector = Icons.Outlined.Share,
                             contentDescription = stringResource(R.string.common_share)
@@ -817,6 +708,211 @@ internal fun PreviewBottomSheet(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PreviewImagePage(
+    source: String,
+    isCorrupted: Boolean,
+    previewTargetPx: Int,
+    onZoomedChanged: (Boolean) -> Unit,
+    onDimensionsDecoded: (IntSize) -> Unit
+) {
+    val context = LocalContext.current
+    val previewResult by produceState(
+        initialValue = ThumbnailResult(bitmap = null, settled = false),
+        source
+    ) {
+        value = ThumbnailResult(
+            bitmap = runCatching {
+                decodeQueueThumbnailWithLimit(
+                    context = context,
+                    source = source,
+                    targetSizePx = previewTargetPx
+                )
+            }.getOrNull(),
+            settled = true
+        )
+    }
+    // 照片查看器：图片铺满 sheet 宽，视口高度封顶；双指缩放（1-6x）+
+    // 拖动平移 + 双击切换放大。长图（高 > 视口）在 1x 即可上下滑动查看。
+    val result = previewResult
+    val bitmap = result.bitmap
+    var scale by remember(source) { mutableFloatStateOf(1f) }
+    var offset by remember(source) { mutableStateOf(Offset.Zero) }
+    var viewport by remember(source) { mutableStateOf(IntSize.Zero) }
+    var contentSize by remember(source) { mutableStateOf(IntSize.Zero) }
+
+    LaunchedEffect(source, scale > 1f) {
+        onZoomedChanged(scale > 1f)
+    }
+    LaunchedEffect(source, bitmap) {
+        if (bitmap != null) {
+            onDimensionsDecoded(IntSize(bitmap.width, bitmap.height))
+        }
+    }
+
+    // 平移夹取：内容缩放尺寸超出视口的范围内才允许偏移。
+    fun clampOffset(candidate: Offset): Offset {
+        if (bitmap == null || viewport.width == 0 || viewport.height == 0) {
+            return Offset.Zero
+        }
+        val maxX = (((contentSize.width * scale) - viewport.width) / 2f).coerceAtLeast(0f)
+        val maxY = (((contentSize.height * scale) - viewport.height) / 2f).coerceAtLeast(0f)
+        return Offset(
+            x = candidate.x.coerceIn(-maxX, maxX),
+            y = candidate.y.coerceIn(-maxY, maxY)
+        )
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 240.dp, max = 520.dp)
+            .clipToBounds()
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            .onSizeChanged { viewport = it }
+            .pointerInput(source) {
+                // detectTransformGestures 的按需消费版本：原实现从第一个 move
+                // 起就消费全部事件，sheet 的下滑关闭与 pager 横向翻页永远拿不到手势。
+                // 这里仅当「未放大（scale ≤ 1）且单指」时完全不消费，把纯拖拽让渡给
+                // pager / sheet；捏合缩放与放大后的单指平移仍照旧消费，缩放行为不变。
+                val touchSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var zoom = 1f
+                    var pan = Offset.Zero
+                    var pastTouchSlop = false
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        if (event.changes.any { change -> change.isConsumed }) {
+                            break
+                        }
+                        val pressed = event.changes.filter { change -> change.pressed }
+                        if (pressed.isEmpty()) {
+                            break
+                        }
+                        val multiTouch = pressed.size >= 2
+                        // 让渡条件：单指且未放大（1x 下 pan 本就被夹取为 0）。
+                        val passThrough = !multiTouch && scale <= 1f
+                        val panChange = Offset(
+                            x = pressed.map { change ->
+                                change.position.x - change.previousPosition.x
+                            }.average().toFloat(),
+                            y = pressed.map { change ->
+                                change.position.y - change.previousPosition.y
+                            }.average().toFloat()
+                        )
+                        val spread = if (multiTouch) {
+                            (pressed[0].position - pressed[1].position).getDistance()
+                        } else {
+                            0f
+                        }
+                        val zoomChange = if (multiTouch) {
+                            val previousSpread = (
+                                pressed[0].previousPosition -
+                                    pressed[1].previousPosition
+                                ).getDistance()
+                            if (previousSpread > 0f) spread / previousSpread else 1f
+                        } else {
+                            1f
+                        }
+                        if (!pastTouchSlop) {
+                            zoom *= zoomChange
+                            pan += panChange
+                            // 与 detectTransformGestures 相同的触达判定。
+                            val zoomMotion = abs(1f - zoom) * spread
+                            if (zoomMotion > touchSlop || pan.getDistance() > touchSlop) {
+                                pastTouchSlop = true
+                            }
+                        }
+                        if (!passThrough) {
+                            // 触达阈值前也保持消费：否则 sheet 的拖拽可能在
+                            // 捏合越过阈值之前先抢占指针（原实现即全程消费）。
+                            if (pastTouchSlop) {
+                                if (zoomChange != 1f) {
+                                    scale = (scale * zoomChange).coerceIn(1f, 6f)
+                                }
+                                if (panChange != Offset.Zero) {
+                                    offset = clampOffset(offset + panChange)
+                                }
+                            }
+                            event.changes.forEach { change ->
+                                if (change.position != change.previousPosition) {
+                                    change.consume()
+                                }
+                            }
+                        }
+                        // passThrough：不消费也不更新图片状态，pager / sheet 自行决定
+                        // 是否把这次拖拽接管为翻页或下滑关闭。
+                    }
+                }
+            }
+            .pointerInput(source) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (scale > 1f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                        } else {
+                            scale = 2.5f
+                            offset = clampOffset(Offset.Zero)
+                        }
+                    }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        when {
+            // 解码中：只留背景，避免「暂无预览」闪现。
+            !result.settled -> Unit
+            bitmap != null -> Image(
+                bitmap = bitmap,
+                contentDescription = null,
+                modifier = Modifier
+                    // 无限高测子项：长图拿到完整固有高度布局，居中放入
+                    // 视口，溢出由外层 clipToBounds 裁掉。否则父级
+                    // heightIn(max) 会把布局压到 520dp，绘制区与平移夹取
+                    // 不一致，滑动尽头露出井底色。
+                    .layout { measurable, constraints ->
+                        val placeable = measurable.measure(
+                            constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
+                        )
+                        val reported = minOf(placeable.height, constraints.maxHeight)
+                        layout(constraints.maxWidth, reported) {
+                            // 居中放置：clampOffset 按「内容中心对称 ± 视口」
+                            // 夹取，放置也必须围绕同一中心，否则平移窗口会
+                            // 滑出位图边界（露灰）或永远看不到某端。
+                            placeable.placeRelative(
+                                (constraints.maxWidth - placeable.width) / 2,
+                                (reported - placeable.height) / 2
+                            )
+                        }
+                    }
+                    .onSizeChanged { contentSize = it }
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x
+                        translationY = offset.y
+                    },
+                contentScale = ContentScale.FillWidth
+            )
+            else -> Text(
+                text = if (isCorrupted) {
+                    stringResource(R.string.hero_image_corrupted)
+                } else {
+                    stringResource(R.string.hero_no_preview)
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (isCorrupted) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
         }
     }
 }
