@@ -2,14 +2,15 @@
 set -euo pipefail
 
 # High-observability GPU verification & power-efficiency benchmark suite for upix.
-# Designed for automated optimization Loops:
+# Designed for automated optimization Loops (e.g. Stitch):
 #   - optional debounce sleep (cancelled automatically by concurrency group on burst push)
 #   - preflight / postflight environment & noise flags
-#   - build (dump-spirv -> tests -> upix-perf-tool)
+#   - quiet build redirected to $OUT_DIR/build.log (tail printed only on failure; keeps CI logs well under 64 KiB)
 #   - correctness gate (GPU unit tests)
 #   - multi-probe matrix (gpu-efficiency light+heavy, gpu-concurrency, gpu-reuse)
-#   - single-execution Linux `perf stat` user-space counters (no double-run on failure)
-#   - structured bench-report.json (with cross-case insights) + concise Markdown summary
+#   - automatic `main` baseline cache + PR delta comparison
+#   - single-execution Linux `perf stat` user-space counters
+#   - structured bench-report.json + compact summary.md (with embedded core JSON)
 
 UPIX_DIR="${UPIX_DIR:-$PWD}"
 OUT_DIR="${OUT_DIR:-$PWD/results}"
@@ -25,7 +26,8 @@ RUN_HEAVY="${RUN_HEAVY:-true}"
 RUN_CONCURRENCY="${RUN_CONCURRENCY:-true}"
 RUN_REUSE="${RUN_REUSE:-true}"
 DEBOUNCE_S="${DEBOUNCE_S:-0}"
-BASELINE_DIR="${BASELINE_DIR:-}"
+BASELINE_DIR="${BASELINE_DIR:-$HOME/.cache/upix-bench/main}"
+UPDATE_BASELINE="${UPDATE_BASELINE:-false}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$OUT_DIR"
@@ -43,7 +45,9 @@ fi
 START_TS="$(date +%s)"
 COMMIT_SHA="$(git -C "$UPIX_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
 COMMIT_REF="${GITHUB_REF_NAME:-$(git -C "$UPIX_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)}"
+BUILD_LOG="$OUT_DIR/build.log"
 LOG_FILE="$OUT_DIR/suite.log"
+: > "$BUILD_LOG"
 : > "$LOG_FILE"
 
 bash "$SCRIPT_DIR/preflight.sh" "$OUT_DIR/env_pre.json" pre | tee -a "$LOG_FILE"
@@ -52,8 +56,8 @@ STATUS="ok"
 CORRECTNESS_PASSED="true"
 FAILED_STEP=""
 
-# 1. Build (generate spirv_pack via dump-spirv before targets that depend on upix-core)
-echo "[suite] configuring & building release targets..." | tee -a "$LOG_FILE"
+# 1. Build silently into build.log so Stitch's 64 KiB log viewer always sees the final report.
+echo "[suite] configuring & building release targets (full log: results/build.log)..."
 if ! (
   cd "$UPIX_DIR"
   xmake f -p linux -a x86_64 -m release -y
@@ -62,14 +66,20 @@ if ! (
     xmake tests --build -p linux -a x86_64
   fi
   xmake build upix-perf-tool
-) 2>&1 | tee -a "$LOG_FILE"; then
+) >> "$BUILD_LOG" 2>&1; then
   STATUS="failed"
   FAILED_STEP="build"
+  echo "[suite] BUILD FAILED — last 100 lines of results/build.log:"
+  tail -n 100 "$BUILD_LOG" || true
+else
+  echo "[suite] build succeeded ($(wc -l < "$BUILD_LOG") log lines saved to results/build.log)"
 fi
 
 # 2. Correctness gate
 if [ "$STATUS" = "ok" ] && [ "$RUN_TESTS" = "true" ]; then
-  echo "[suite] running GPU unit tests..." | tee -a "$LOG_FILE"
+  echo "[suite] running GPU unit tests..."
+  TEST_LOG="$OUT_DIR/tests.log"
+  : > "$TEST_LOG"
   if ! (
     cd "$UPIX_DIR"
     for t in build/linux/x86_64/release/test_gpu_* build/linux/x86_64/release/test_tile_u8_gpu_route; do
@@ -78,10 +88,14 @@ if [ "$STATUS" = "ok" ] && [ "$RUN_TESTS" = "true" ]; then
         "$t"
       fi
     done
-  ) 2>&1 | tee -a "$LOG_FILE"; then
+  ) >> "$TEST_LOG" 2>&1; then
     STATUS="failed"
     CORRECTNESS_PASSED="false"
     FAILED_STEP="gpu-tests"
+    echo "[suite] GPU TESTS FAILED — last 80 lines of results/tests.log:"
+    tail -n 80 "$TEST_LOG" || true
+  else
+    echo "[suite] GPU unit tests passed"
   fi
 fi
 
@@ -98,7 +112,7 @@ run_case() {
   local extra_flag="${4:-}"
 
   if [ ! -f "$MODELS_DIR/${model}.param" ]; then
-    echo "[suite] skip $case_id: model '$model' not found in $MODELS_DIR" | tee -a "$LOG_FILE"
+    echo "[suite] skip $case_id: model '$model' not found in $MODELS_DIR"
     return 0
   fi
 
@@ -123,7 +137,7 @@ run_case() {
     cmd+=($extra_flag)
   fi
 
-  echo "[suite] running $case_id ($probe, model=$model, tile=$TILE_SIZE, dur=$DURATION)" | tee -a "$LOG_FILE"
+  echo "[suite] running $case_id ($probe, model=$model, tile=$TILE_SIZE, dur=$DURATION)"
   local rc=0
   set +e
   if [ "$HAVE_PERF" = "true" ]; then
@@ -154,14 +168,13 @@ if [ "$STATUS" = "ok" ] && [ -x "$PERF_BIN" ]; then
     STATUS="failed"; FAILED_STEP="eff-light"
   fi
   if [ "$RUN_HEAVY" = "true" ] && [ "$STATUS" = "ok" ]; then
-    run_case "eff-heavy" "gpu-efficiency" "$HEAVY_MODEL" || echo "[suite] warn: eff-heavy exited non-zero" | tee -a "$LOG_FILE"
+    run_case "eff-heavy" "gpu-efficiency" "$HEAVY_MODEL" || echo "[suite] warn: eff-heavy exited non-zero"
   fi
   if [ "$RUN_CONCURRENCY" = "true" ] && [ "$STATUS" = "ok" ]; then
-    run_case "concurrency-2" "gpu-concurrency" "$LIGHT_MODEL" || echo "[suite] warn: concurrency-2 exited non-zero" | tee -a "$LOG_FILE"
+    run_case "concurrency-2" "gpu-concurrency" "$LIGHT_MODEL" || echo "[suite] warn: concurrency-2 exited non-zero"
   fi
   if [ "$RUN_REUSE" = "true" ] && [ "$STATUS" = "ok" ]; then
-    # gpu-reuse exits non-zero when its A/B correctness gate fails; record diagnostic without failing build gate.
-    run_case "reuse-1" "gpu-reuse" "$LIGHT_MODEL" || echo "[suite] info: reuse-1 exited non-zero (see reuse-1.json)" | tee -a "$LOG_FILE"
+    run_case "reuse-1" "gpu-reuse" "$LIGHT_MODEL" || echo "[suite] info: reuse-1 exited non-zero (see reuse-1.json)"
   fi
 fi
 
@@ -169,14 +182,15 @@ bash "$SCRIPT_DIR/preflight.sh" "$OUT_DIR/env_post.json" post | tee -a "$LOG_FIL
 END_TS="$(date +%s)"
 DURATION_S="$((END_TS - START_TS))"
 
-# 4. Aggregate report + cross-case insights + Markdown summary
-python3 - "$OUT_DIR" "$STATUS" "$CORRECTNESS_PASSED" "$FAILED_STEP" "$COMMIT_REF" "$COMMIT_SHA" "$DURATION_S" <<'PY'
+# 4. Aggregate report + cross-case insights + compact Markdown summary for PR comments & Stitch
+python3 - "$OUT_DIR" "$STATUS" "$CORRECTNESS_PASSED" "$FAILED_STEP" "$COMMIT_REF" "$COMMIT_SHA" "$DURATION_S" "$BASELINE_DIR" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 out_dir = Path(sys.argv[1])
-status, corr_passed, failed_step, ref, sha, dur_s = sys.argv[2:]
+status, corr_passed, failed_step, ref, sha, dur_s, baseline_dir_s = sys.argv[2:]
+baseline_dir = Path(baseline_dir_s) if baseline_dir_s else None
 
 pre = json.loads((out_dir / "env_pre.json").read_text()) if (out_dir / "env_pre.json").exists() else {}
 post = json.loads((out_dir / "env_post.json").read_text()) if (out_dir / "env_post.json").exists() else {}
@@ -201,12 +215,20 @@ c2_tpj = c2.get("efficiency", {}).get("tiles_per_joule")
 if el_tpj and c2_tpj:
     insights["concurrency_2_vs_1_efficiency_gain_pct"] = round((c2_tpj - el_tpj) / el_tpj * 100.0, 2)
 
+baseline_sha = None
+if baseline_dir and (baseline_dir / "bench-report.json").exists():
+    try:
+        baseline_sha = json.loads((baseline_dir / "bench-report.json").read_text()).get("target_sha")
+    except Exception:
+        pass
+
 report = {
-    "schema_version": 3,
+    "schema_version": 4,
     "status": status,
     "failed_step": failed_step or None,
     "target_ref": ref,
     "target_sha": sha,
+    "baseline_sha": baseline_sha,
     "duration_s": int(dur_s),
     "correctness": {"passed": corr_passed == "true"},
     "runner": {
@@ -231,10 +253,15 @@ report = {
 
 (out_dir / "bench-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
 
+def fmt_delta(d, key):
+    v = d.get(key)
+    return f"{v:+.1f}%" if isinstance(v, (int, float)) else "-"
+
 lines = [
+    "<!-- upix-gpu-bench -->",
     f"## GPU Bench Report (`{status}` in {dur_s}s)",
     "",
-    f"- **Commit**: `{ref}` (`{sha[:12]}`)",
+    f"- **Commit**: `{ref}` (`{sha[:12]}`)" + (f" vs baseline `{baseline_sha[:12]}`" if baseline_sha else ""),
     f"- **GPU**: `{report['runner']['gpu']}` (driver `{report['runner']['driver']}`, AC=`{report['runner']['power_ac']}`)",
     f"- **Temp**: `{pre_t}C` -> `{post_t}C` (delta `{temp_delta}C`) | **Noisy**: `{report['noise_flags']['noisy']}`",
     f"- **Correctness**: `{report['correctness']['passed']}`" + (f" (failed at `{failed_step}`)" if failed_step else ""),
@@ -247,8 +274,8 @@ lines.append("")
 
 if cases:
     lines += [
-        "| Case | Status | Tiles/s | Med ms | p95 ms | CV% | Avg W | GPU% | J/tile | Tiles/J | IPC (P/E) | Hints |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+        "| Case | Status | Tiles/s | Δ tps | Med ms | p95 ms | CV% | Avg W | GPU% | J/tile | Tiles/J | Δ tiles/J | IPC (P/E) | Hints |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ]
     for name, c in cases.items():
         st = c.get("status", "ok")
@@ -257,18 +284,67 @@ if cases:
         util = c.get("gpu_util_pct", {})
         eff = c.get("efficiency", {})
         ps = c.get("perf_stat", {})
+        delta = c.get("delta_vs_baseline", {})
         ipc = f"{ps['ipc_core_u']}/{ps['ipc_atom_u']}" if ("ipc_core_u" in ps and "ipc_atom_u" in ps) else str(ps.get("ipc_u", "-"))
         hints = ", ".join(h.split(":")[0] for h in c.get("bottleneck_hints", [])) or "-"
         lines.append(
-            f"| `{name}` | `{st}` | {c.get('tiles_per_sec', '-')} | {lat.get('median', '-')} | {lat.get('p95', '-')} "
-            f"| {lat.get('cv_pct', '-')} | {pwr.get('avg', '-')} | {util.get('avg', '-')} "
-            f"| {eff.get('energy_j_per_tile', '-')} | {eff.get('tiles_per_joule', '-')} | {ipc} | {hints} |"
+            f"| `{name}` | `{st}` | {c.get('tiles_per_sec', '-')} | {fmt_delta(delta, 'tiles_per_sec_pct')} "
+            f"| {lat.get('median', '-')} | {lat.get('p95', '-')} | {lat.get('cv_pct', '-')} "
+            f"| {pwr.get('avg', '-')} | {util.get('avg', '-')} "
+            f"| {eff.get('energy_j_per_tile', '-')} | {eff.get('tiles_per_joule', '-')} | {fmt_delta(delta, 'tiles_per_joule_pct')} "
+            f"| {ipc} | {hints} |"
         )
     lines.append("")
 
-(out_dir / "summary.md").write_text("\n".join(lines) + "\n")
-print("\n".join(lines))
+# Compact JSON block for machine consumers (Stitch reading PR comments)
+compact = {
+    "status": status,
+    "sha": sha[:12],
+    "baseline_sha": baseline_sha[:12] if baseline_sha else None,
+    "noisy": report["noise_flags"]["noisy"],
+    "temp_c": [pre_t, post_t],
+    "insights": insights,
+    "cases": {
+        name: {
+            "status": c.get("status", "ok"),
+            "tps": c.get("tiles_per_sec"),
+            "p50_ms": c.get("latency_ms", {}).get("median"),
+            "p95_ms": c.get("latency_ms", {}).get("p95"),
+            "cv_pct": c.get("latency_ms", {}).get("cv_pct"),
+            "avg_w": c.get("power_w", {}).get("avg"),
+            "gpu_pct": c.get("gpu_util_pct", {}).get("avg"),
+            "j_per_tile": c.get("efficiency", {}).get("energy_j_per_tile"),
+            "tiles_per_j": c.get("efficiency", {}).get("tiles_per_joule"),
+            "delta": c.get("delta_vs_baseline", {}),
+            "hints": [h.split(":")[0] for h in c.get("bottleneck_hints", [])],
+        }
+        for name, c in cases.items()
+    },
+}
+lines += [
+    "<details><summary>Compact JSON</summary>",
+    "",
+    "```json",
+    json.dumps(compact, indent=2, ensure_ascii=False),
+    "```",
+    "</details>",
+]
+
+summary_text = "\n".join(lines) + "\n"
+(out_dir / "summary.md").write_text(summary_text)
+print(summary_text)
 PY
+
+# 5. Update cached `main` baseline only when explicitly enabled and run succeeded
+if [ "$UPDATE_BASELINE" = "true" ] && [ "$STATUS" = "ok" ] && [ -n "$BASELINE_DIR" ]; then
+  mkdir -p "$BASELINE_DIR"
+  for f in bench-report.json eff-light.json eff-heavy.json concurrency-2.json reuse-1.json; do
+    if [ -f "$OUT_DIR/$f" ]; then
+      cp "$OUT_DIR/$f" "$BASELINE_DIR/$f"
+    fi
+  done
+  echo "[suite] updated main baseline cache at $BASELINE_DIR"
+fi
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$OUT_DIR/summary.md" ]; then
   cat "$OUT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"

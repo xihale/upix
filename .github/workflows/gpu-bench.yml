@@ -46,6 +46,7 @@ concurrency:
 
 permissions:
   contents: read
+  pull-requests: write
 
 jobs:
   gpu-bench:
@@ -66,6 +67,8 @@ jobs:
       RUN_HEAVY: ${{ inputs.run_heavy || 'true' }}
       RUN_TESTS: ${{ inputs.run_tests || 'true' }}
       DEBOUNCE_S: ${{ github.event_name == 'workflow_dispatch' && '0' || '20' }}
+      BASELINE_DIR: /home/xihale/.cache/upix-bench/main
+      UPDATE_BASELINE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
 
     steps:
       - name: Checkout repository
@@ -76,6 +79,32 @@ jobs:
           UPIX_DIR: ${{ github.workspace }}
           OUT_DIR: ${{ github.workspace }}/results
         run: bash tools/gpu_bench/run_suite.sh
+
+      - name: Post or update sticky PR comment
+        if: >
+          always() &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ ! -f results/summary.md ]; then
+            echo "results/summary.md missing; skipping PR comment"
+            exit 0
+          fi
+          EXISTING_ID="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
+            --jq '.[] | select(.body | contains("<!-- upix-gpu-bench -->")) | .id' | tail -n 1 || true)"
+          if [ -n "$EXISTING_ID" ]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" \
+              -F body=@results/summary.md >/dev/null
+            echo "Updated sticky PR comment #${EXISTING_ID}"
+          else
+            gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+              -F body=@results/summary.md >/dev/null
+            echo "Created sticky PR comment on PR #${PR_NUMBER}"
+          fi
 
       - name: Upload bench report & raw samples
         if: always()
