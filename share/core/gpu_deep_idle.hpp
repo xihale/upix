@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace upix {
 
@@ -51,6 +52,12 @@ public:
     // True when enabled, used at least once, and `idle_timeout()` has passed
     // since the last recorded activity.
     bool expired(std::chrono::steady_clock::time_point now) const;
+
+    // Time left until `expired(now)` turns true: the exact deadline for an
+    // event-driven caller to sleep until instead of polling. nullopt when
+    // disabled or never used; 0ms once the window has already elapsed.
+    auto remaining(std::chrono::steady_clock::time_point now) const
+        -> std::optional<std::chrono::milliseconds>;
 
     // Wake interval for the reaper: a quarter of the timeout clamped to
     // [1s, 15s]; {0} when disabled.

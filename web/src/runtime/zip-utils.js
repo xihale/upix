@@ -35,7 +35,7 @@ function crc32Done(crc) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-export function crc32(bytes) {
+function crc32(bytes) {
   return crc32Done(crc32Feed(crc32Init(), bytes));
 }
 

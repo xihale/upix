@@ -1,7 +1,7 @@
 name: CI android-unit
 
 # Runs on pull requests and pushes to main (path-filtered), plus manual dispatch.
-# Compile and test are separate jobs. No NDK / xmake.
+# Single-job JVM unit tests + Android Lint (no NDK / xmake, no build artifact roundtrip).
 on:
   push:
     branches: [main]
@@ -43,38 +43,8 @@ permissions:
   contents: read
 
 jobs:
-  compile:
-    name: compile
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
-      - uses: ./.github/actions/setup-android
-        with:
-          install-ndk: "false"
-      - name: Compile unit-test sources
-        working-directory: apps
-        run: ./gradlew compileDebugUnitTestSources bundleDebugClassesToRuntimeJar -x xmakeNative --no-daemon
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4 (v4.6.2)
-        with:
-          name: android-unit-build
-          path: apps/app/build
-          if-no-files-found: error
-          retention-days: 3
-      - name: Run Android Lint
-        working-directory: apps
-        run: ./gradlew :app:lintDebug -x xmakeNative --no-daemon
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4 (v4.6.2)
-        if: failure()
-        with:
-          name: android-lint-report
-          path: apps/app/build/reports/lint-results-debug.*
-          if-no-files-found: ignore
-          retention-days: 3
-
-  test:
-    name: run tests
-    needs: compile
+  test-and-lint:
+    name: unit tests & lint
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -89,19 +59,13 @@ jobs:
           key: robolectric-${{ runner.os }}-${{ hashFiles('apps/gradle/libs.versions.toml', 'apps/app/src/test/resources/robolectric.properties') }}
           restore-keys: |
             robolectric-${{ runner.os }}-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4 (v4.3.0)
-        with:
-          name: android-unit-build
-          path: apps/app/build
-      - name: Run unit tests (no compile)
+      - name: Run unit tests and Android Lint
         working-directory: apps
-        run: |
-          ./gradlew testDebugUnitTest -x xmakeNative \
-            -x compileDebugUnitTestSources \
-            -x compileDebugKotlin \
-            -x compileDebugJavaWithJavac \
-            -x compileDebugUnitTestKotlin \
-            -x compileDebugUnitTestJavaWithJavac \
-            -x bundleDebugClassesToRuntimeJar \
-            -x bundleDebugClassesToCompileJar \
-            --no-daemon
+        run: ./gradlew testDebugUnitTest :app:lintDebug -x xmakeNative --no-daemon --build-cache
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4 (v4.6.2)
+        if: failure()
+        with:
+          name: android-lint-report
+          path: apps/app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+          retention-days: 3

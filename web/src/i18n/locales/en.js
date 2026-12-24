@@ -36,7 +36,6 @@ export default {
     brandLabel: 'Upix Web',
     workbench: 'Workbench',
     models: 'Models',
-    runtime: 'Engine',
     tabTitle: '{label} (Ctrl/⌘ + {index})',
   },
   boot: {
@@ -46,7 +45,6 @@ export default {
     engineStatus: 'Engine status',
     retry: 'Retry',
     retrying: 'Retrying…',
-    detailsLabel: 'Technical details',
   },
   pwa: {
     updateAvailable: 'A new version of Upix Web is ready',
@@ -273,7 +271,6 @@ export default {
     deleteCurrentTip: 'Cannot remove the active model',
     retryDownloadAria: 'Retry download {name}',
     downloadAria: 'Download {name}',
-    remoteUnavailLocalOnly: 'Remote catalog unavailable; showing local catalog only',
     remoteErrorLocalOnly: '{error}; showing local catalog only',
     runtimeUnavailable: 'Model catalog is unavailable while the processing engine is offline.',
   },
@@ -312,7 +309,6 @@ export default {
     },
   },
   actions: {
-    initFailed: 'Init failed: {error}',
     ignoredFiles: 'Ignored {count, plural, one {# unsupported file} other {# unsupported files}}',
     noModelSelected: 'No model selected',
     batchDone: '{count} done',
@@ -339,7 +335,6 @@ export default {
     workerModelNotLoaded: 'Worker model not loaded',
     workerFailed: 'Worker execution failed',
     workerExited: 'Web Worker exited unexpectedly',
-    wasmLoadFailed: 'Failed to load WebAssembly module ({status} {url})',
     wasmFetchFailed: 'Could not reach the Upix WebAssembly engine file. Check your connection or deployment.',
     wasmHttpError: 'The server could not deliver the Upix engine (HTTP {status}).',
     wasmInvalidPayload: 'The server returned an invalid WebAssembly file instead of the Upix engine.',

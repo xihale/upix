@@ -250,8 +250,8 @@ export function mountRuntimeLab({ root, store, actions }) {
   store.subscribe(['caps', 'capsLoading', 'lab', 'locale'], renderCaps);
   store.subscribe(['caps', 'lab', 'settings', 'locale'], renderBench);
 
-  // Track the last active primary tab for the Back button, and auto-probe
-  // WebNN devices once on first visit to the Engine view.
+  // Track the last active primary tab for the Back button, and run one eager
+  // capability probe on first visit to the Engine view.
   let deviceProbed = false;
   store.subscribe(['tab'], ({ tab }) => {
     if (TABS.some(entry => entry.value === tab)) {
@@ -261,6 +261,5 @@ export function mountRuntimeLab({ root, store, actions }) {
     if (tab !== 'runtime' || deviceProbed) return;
     deviceProbed = true;
     actions.refreshCaps({ refresh: true, probeGpu: true });
-    actions.probeAllWebNn();
   });
 }

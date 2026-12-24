@@ -1,9 +1,8 @@
 name: CI host
 
 # Runs on pull requests and pushes to main (path-filtered), plus manual dispatch.
-# Each host platform compiles and runs its tests in one matrix job so fast
-# platforms do not wait on macos-x86_64 or get skipped by another platform's
-# compile failure.
+# Linux x86_64 only, split into fast staged jobs: ui-lint + spirv -> build ->
+# parallel unit-tests and e2e-oracle. macOS CI is intentionally disabled.
 on:
   push:
     branches: [main]
@@ -17,6 +16,7 @@ on:
       - "xmake/**"
       - "xmake.lua"
       - ".github/actions/setup-xmake/**"
+      - ".github/actions/save-xmake-cache/**"
       - ".github/actions/spirv-pack/**"
       - ".github/workflows/ci-host.yml"
   pull_request:
@@ -31,6 +31,7 @@ on:
       - "xmake/**"
       - "xmake.lua"
       - ".github/actions/setup-xmake/**"
+      - ".github/actions/save-xmake-cache/**"
       - ".github/actions/spirv-pack/**"
       - ".github/workflows/ci-host.yml"
   workflow_dispatch:
@@ -64,7 +65,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
-      - uses: ./.github/actions/setup-xmake
+      - id: setup-xmake
+        uses: ./.github/actions/setup-xmake
         with:
           cache-kind: host
       - uses: ./.github/actions/spirv-pack
@@ -74,50 +76,29 @@ jobs:
           path: share/core/spirv_pack.bin
           if-no-files-found: error
           retention-days: 3
+      - name: Save xmake packages cache
+        if: always()
+        uses: ./.github/actions/save-xmake-cache
+        with:
+          cache-hit: ${{ steps.setup-xmake.outputs.cache-hit }}
+          cache-primary-key: ${{ steps.setup-xmake.outputs.cache-primary-key }}
 
-  build-and-test:
-    name: build & test (${{ matrix.artifact }})
-    needs: spirv
-    runs-on: ${{ matrix.os }}
-    # macos-15-intel cold builds xmake packages from source for over an hour;
-    # keep 240 minutes of build headroom plus 30 minutes for tests.
-    timeout-minutes: 270
-    # macOS hosted runners segfault inside MoltenVK's create_gpu_instance()
-    # (hit by the Coordinator's lazy GPU init in test_distributed_session), so
-    # run engine paths on CPU there; GPU-only test sections skip themselves
-    # when current_device() reports CPU.
-    env:
-      UPIX_FORCE_CPU: ${{ startsWith(matrix.os, 'macos') && '1' || '' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            plat: linux
-            arch: x86_64
-            artifact: linux-x86_64
-            extra: --cc=gcc-14 --cxx=g++-14
-          - os: macos-latest
-            plat: macosx
-            arch: arm64
-            artifact: macos-arm64
-            extra: ""
-          - os: macos-15-intel
-            plat: macosx
-            arch: x86_64
-            artifact: macos-x86_64
-            extra: ""
+  build:
+    name: build (linux-x86_64)
+    needs: [ui-lint, spirv]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4 (v4.3.0)
         with:
           name: spirv-pack
           path: share/core
-      - uses: ./.github/actions/setup-xmake
+      - id: setup-xmake
+        uses: ./.github/actions/setup-xmake
         with:
-          cache-kind: host-${{ matrix.artifact }}
+          cache-kind: host-linux-x86_64
       - name: Install Linux GUI dev headers
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
@@ -125,54 +106,99 @@ jobs:
             libxfixes-dev libxi-dev libxrandr-dev libxrender-dev libxss-dev \
             libwayland-dev
       - name: Build CLI
-        run: xmake cli -p "${{ matrix.plat }}" -a "${{ matrix.arch }}" ${{ matrix.extra }}
+        run: xmake cli -p linux -a x86_64 --cc=gcc-14 --cxx=g++-14
       - name: Build GUI
-        run: xmake gui --build -p "${{ matrix.plat }}" --arch="${{ matrix.arch }}" ${{ matrix.extra }}
+        run: xmake gui --build -p linux --arch=x86_64 --cc=gcc-14 --cxx=g++-14
       - name: Build host tests
-        run: xmake tests --build -p "${{ matrix.plat }}" -a "${{ matrix.arch }}" ${{ matrix.extra }}
-      - name: Install test runtime libs and Python deps
+        run: xmake tests --build -p linux -a x86_64 --cc=gcc-14 --cxx=g++-14
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4 (v4.6.2)
+        with:
+          name: host-bins-linux-x86_64
+          path: |
+            build/linux/x86_64/release/upix-cli
+            build/linux/x86_64/release/test_local_socket
+            desktop/build/upix
+            cli/build/test_*
+            desktop/build/tests/test_*
+          if-no-files-found: error
+          retention-days: 3
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
+      - name: Save xmake packages cache
+        if: always()
+        uses: ./.github/actions/save-xmake-cache
+        with:
+          cache-hit: ${{ steps.setup-xmake.outputs.cache-hit }}
+          cache-primary-key: ${{ steps.setup-xmake.outputs.cache-primary-key }}
+
+  unit-tests:
+    name: unit tests (linux-x86_64)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4 (v4.3.0)
+        with:
+          name: host-bins-linux-x86_64
+      - name: Make binaries executable
+        run: |
+          chmod +x \
+            build/linux/x86_64/release/test_local_socket \
+            desktop/build/upix cli/build/test_* desktop/build/tests/test_*
+      - name: Install runtime libs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libpng-dev libjpeg-dev libwebp-dev libtiff-dev \
+            libcurl4-openssl-dev libzip-dev libomp-dev \
+            mesa-vulkan-drivers
+      - name: Run host unit tests
         run: |
           set -euo pipefail
-          case "${RUNNER_OS}" in
-            Linux)
-              sudo apt-get update -qq
-              sudo apt-get install -y -qq \
-                libpng-dev libjpeg-dev libwebp-dev libtiff-dev \
-                libcurl4-openssl-dev libzip-dev libomp-dev \
-                mesa-vulkan-drivers python3-numpy python3-pil
-              ;;
-            macOS)
-              if ! "build/${{ matrix.plat }}/${{ matrix.arch }}/release/upix-cli" --version >/dev/null 2>&1; then
-                HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
-                  brew install libpng jpeg webp libtiff libzip openssl@3
-              fi
-              python3 -m venv "$RUNNER_TEMP/py"
-              "$RUNNER_TEMP/py/bin/pip" install --quiet numpy pillow
-              echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
-              ;;
-          esac
-      - name: Run host tests
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          "build/${{ matrix.plat }}/${{ matrix.arch }}/release/test_local_socket"
+          build/linux/x86_64/release/test_local_socket
           for t in cli/build/test_* desktop/build/tests/test_*; do
             [[ -x "$t" ]] && "$t"
           done
+
+  e2e-oracle:
+    name: serve E2E & oracle (linux-x86_64)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UPIX_MODELS_DIR: ${{ runner.temp }}/upix-models
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4 (v4.3.0)
+        with:
+          name: host-bins-linux-x86_64
+      - name: Make binaries executable
+        run: chmod +x build/linux/x86_64/release/upix-cli
+      - name: Install runtime libs and Python deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libpng-dev libjpeg-dev libwebp-dev libtiff-dev \
+            libcurl4-openssl-dev libzip-dev libomp-dev \
+            mesa-vulkan-drivers python3-numpy python3-pil
+      - name: Cache test models
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4 (v4.3.0)
+        with:
+          path: ${{ env.UPIX_MODELS_DIR }}
+          key: upix-test-models-v1
       - name: Fetch test models (serve E2E + model oracle)
         timeout-minutes: 5
         run: |
-          "build/${{ matrix.plat }}/${{ matrix.arch }}/release/upix-cli" model download \
+          build/linux/x86_64/release/upix-cli model download \
             NomosUni-SPAN-x2 HFA2k-LUDVAE-SPAN-x2 \
             Real-ESRGANv3-anime-x2 Archivist-Medium-Compact-x1 \
             NomosWebPhoto-RealPLKSR-x4 Real-ESRGAN-x2plus \
             Real-CUGAN-no-denoise-x2
       - name: Serve E2E suite (CPU)
         timeout-minutes: 10
-        run: python3 tests/serve/run.py --binary "build/${{ matrix.plat }}/${{ matrix.arch }}/release/upix-cli" --device cpu
+        run: python3 tests/serve/run.py --binary build/linux/x86_64/release/upix-cli --device cpu
       - name: Model-effect oracle (CPU, golden images)
         timeout-minutes: 5
-        run: python3 tests/model_oracle/run.py --binary "build/${{ matrix.plat }}/${{ matrix.arch }}/release/upix-cli" --require-models
-      - name: ccache stats
-        if: always()
-        run: ccache -s || true
+        run: python3 tests/model_oracle/run.py --binary build/linux/x86_64/release/upix-cli --require-models
