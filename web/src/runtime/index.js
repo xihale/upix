@@ -334,11 +334,16 @@ class UpixRuntime {
     }
   }
 
-  async getCapabilities({ refresh = false, probeGpu = false } = {}) {
+  async getCapabilities({ refresh = false, probeGpu = false, probeWebNn: shouldProbeWebNn = probeGpu } = {}) {
     if (this.cachedCapabilities && !refresh) {
-      if (probeGpu && this.cachedCapabilities.webgpu?.probed === false) {
-        const webgpu = await probeWebGpu({ eager: true });
-        this.cachedCapabilities = { ...this.cachedCapabilities, webgpu };
+      const upgradeGpu = probeGpu && this.cachedCapabilities.webgpu?.probed === false;
+      const upgradeWebNn = shouldProbeWebNn && this.cachedCapabilities.webnn?.probed === false;
+      if (upgradeGpu || upgradeWebNn) {
+        const [webgpu, webnn] = await Promise.all([
+          upgradeGpu ? probeWebGpu({ eager: true }) : this.cachedCapabilities.webgpu,
+          upgradeWebNn ? probeWebNn({ eager: true }) : this.cachedCapabilities.webnn,
+        ]);
+        this.cachedCapabilities = { ...this.cachedCapabilities, webgpu, webnn };
       }
       return this.cachedCapabilities;
     }
@@ -354,7 +359,7 @@ class UpixRuntime {
 
     const [webgpu, webnn] = await Promise.all([
       probeWebGpu({ eager: probeGpu }),
-      probeWebNn(),
+      probeWebNn({ eager: shouldProbeWebNn }),
     ]);
 
     const hwThreads = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
@@ -521,7 +526,10 @@ class UpixRuntime {
 
     const reqBackend = (backend || 'auto').toLowerCase();
     const explicitBackend = reqBackend === 'webgpu' || reqBackend === 'webnn' || reqBackend === 'wasm';
-    const caps = await this.getCapabilities({ probeGpu: reqBackend !== 'wasm' });
+    const caps = await this.getCapabilities({
+      probeGpu: reqBackend === 'webgpu' || reqBackend === 'auto',
+      probeWebNn: reqBackend === 'webnn' || reqBackend === 'auto',
+    });
     let backendUsed;
     if (explicitBackend) {
       // Explicit `backend: 'webgpu' | 'webnn' | 'wasm'` (e.g. bench-webnn.mjs): never rerouted.
