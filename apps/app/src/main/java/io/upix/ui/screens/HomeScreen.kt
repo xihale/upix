@@ -43,8 +43,10 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -118,6 +120,7 @@ data class HomeCallbacks(
     val onOpenQueuedBatchOutput: (String) -> Unit,
     val onShareQueuedBatchOutput: (String) -> Unit = {},
     val onShareImageSource: (String) -> Unit = {},
+    val onShareImageSources: (List<String>) -> Unit = {},
     val onRemoveQueuedBatch: (String) -> Unit,
     val onClearBatchQueue: () -> Unit,
     val onCancelProcessing: () -> Unit,
@@ -129,6 +132,7 @@ data class HomeCallbacks(
     val onRestoreBackup: () -> Unit = {},
     val onCancelDownload: (String) -> Unit = {},
     val onResolveQueuedBatchOutputUri: (String) -> String? = { null },
+    val onResolveQueuedBatchOutputUris: (String) -> List<String> = { emptyList() },
     val onOpenHelp: () -> Unit = {},
     val onDismissLastRunOutcome: () -> Unit = {},
     val onClearAutoUploadError: () -> Unit = {}
@@ -172,6 +176,7 @@ fun HomeScreen(
         onOpenQueuedBatchOutput,
         onShareQueuedBatchOutput,
         onShareImageSource,
+        onShareImageSources,
         onRemoveQueuedBatch,
         onClearBatchQueue,
         onCancelProcessing,
@@ -183,6 +188,7 @@ fun HomeScreen(
         onRestoreBackup,
         onCancelDownload,
         onResolveQueuedBatchOutputUri,
+        onResolveQueuedBatchOutputUris,
         onOpenHelp,
         onDismissLastRunOutcome,
         onClearAutoUploadError
@@ -224,7 +230,10 @@ fun HomeScreen(
     var showRemoteModelsSheet by rememberSaveable { mutableStateOf(false) }
     var returnToModelPickerOnRemoteDismiss by rememberSaveable { mutableStateOf(false) }
     var queueSheetVisible by rememberSaveable { mutableStateOf(false) }
-    var previewSource by rememberSaveable { mutableStateOf<String?>(null) }
+    var previewSources by rememberSaveable(stateSaver = PreviewSourcesSaver) {
+        mutableStateOf<List<String>>(emptyList())
+    }
+    var previewInitialIndex by rememberSaveable { mutableIntStateOf(0) }
 
     // 仅在用户主动打开远程目录且列表为空时拉取，启动主页时不主动联网。
     LaunchedEffect(showRemoteModelsSheet) {
@@ -325,7 +334,10 @@ fun HomeScreen(
                 onAddFolder = onSelectImageFolder,
                 onClearInput = onClearInputSources,
                 onRemoveInput = onRemoveInputSource,
-                onPreviewInput = { source -> previewSource = source },
+                onPreviewInput = { source ->
+                    previewInitialIndex = 0
+                    previewSources = listOf(source)
+                },
                 overlay = {
                     StageProcessingOverlay(
                         visible = isProcessing,
@@ -349,13 +361,26 @@ fun HomeScreen(
                         processingUiState.canRetryFailedOnly
                     LastRunOutcomeCard(
                         outcome = outcome,
-                        onPreview = {
-                            val uri = outcome.batchId?.let(onResolveQueuedBatchOutputUri)
-                                ?: outcome.outputUri
-                            if (uri.isNullOrBlank()) {
+                        onPreview = { index ->
+                            val resolved = outcome.batchId?.let(onResolveQueuedBatchOutputUris).orEmpty()
+                                .ifEmpty { outcome.resolvedOutputUris }
+                                .ifEmpty { listOfNotNull(outcome.batchId?.let(onResolveQueuedBatchOutputUri)) }
+                            if (resolved.isEmpty()) {
                                 Toast.makeText(context, openOutputFailedMessage, Toast.LENGTH_SHORT).show()
                             } else {
-                                previewSource = uri
+                                previewInitialIndex = index.coerceIn(0, resolved.lastIndex)
+                                previewSources = resolved
+                            }
+                        },
+                        onShare = {
+                            val batchId = outcome.batchId
+                            if (batchId != null) {
+                                onShareQueuedBatchOutput(batchId)
+                            } else {
+                                val resolved = outcome.resolvedOutputUris
+                                if (resolved.isNotEmpty()) {
+                                    onShareImageSources(resolved)
+                                }
                             }
                         },
                         onOpenOutput = {
@@ -538,13 +563,15 @@ fun HomeScreen(
                 onCancelProcessing = onCancelProcessing,
                 onRetryQueuedBatch = onRetryQueuedBatch,
                 onRetryQueuedBatchFailedOnly = onRetryQueuedBatchFailedOnly,
-                // 点卡片本体 = 应用内预览输出图；仅 FolderOpen 图标才外部分享/打开。
-                onPreviewQueuedBatchOutput = { batchId ->
-                    val uri = onResolveQueuedBatchOutputUri(batchId)
-                    if (uri.isNullOrBlank()) {
+                // 点卡片本体或缩略图 = 应用内预览输出图（支持多图翻页）；仅 FolderOpen 图标才外部打开。
+                onPreviewQueuedBatchOutput = { batchId, index ->
+                    val resolved = onResolveQueuedBatchOutputUris(batchId)
+                        .ifEmpty { listOfNotNull(onResolveQueuedBatchOutputUri(batchId)) }
+                    if (resolved.isEmpty()) {
                         Toast.makeText(context, openOutputFailedMessage, Toast.LENGTH_SHORT).show()
                     } else {
-                        previewSource = uri
+                        previewInitialIndex = index.coerceIn(0, resolved.lastIndex)
+                        previewSources = resolved
                     }
                 },
                 onOpenQueuedBatchOutput = onOpenQueuedBatchOutput,
@@ -556,13 +583,17 @@ fun HomeScreen(
         }
     }
 
-    previewSource?.let { source ->
-        // 输入图与已完成输出图共用同一预览 sheet；输出为单图 URI，非损坏态。
+    if (previewSources.isNotEmpty()) {
+        // 输入图与已完成输出图共用同一预览 sheet；多图批次支持左右翻页浏览。
         PreviewBottomSheet(
-            source = source,
-            isCorrupted = source in corruptedSources,
+            sources = previewSources,
+            initialIndex = previewInitialIndex,
+            corruptedSources = corruptedSources,
             onShare = onShareImageSource,
-            onDismiss = { previewSource = null }
+            onDismiss = {
+                previewSources = emptyList()
+                previewInitialIndex = 0
+            }
         )
     }
 
@@ -591,6 +622,11 @@ fun HomeScreen(
         )
     }
 }
+
+private val PreviewSourcesSaver = listSaver<List<String>, String>(
+    save = { it },
+    restore = { it }
+)
 
 /**
  * 底部悬浮 Dock 占位推导：[DockCtaHeight]（56dp）+ [Spacing.lg] 悬浮间距 +

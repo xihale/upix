@@ -34,6 +34,15 @@ class ShareFlowTest {
     fun setUp() {
         appContext = RuntimeEnvironment.getApplication()
         logRepository = LogRepository()
+        clearFileProviderCache()
+    }
+
+    private fun clearFileProviderCache() {
+        runCatching {
+            val cacheField = androidx.core.content.FileProvider::class.java.getDeclaredField("sCache")
+            cacheField.isAccessible = true
+            (cacheField.get(null) as? MutableMap<*, *>)?.clear()
+        }
     }
 
     @Test
@@ -208,6 +217,119 @@ class ShareFlowTest {
         } finally {
             outputFile.delete()
         }
+    }
+
+    @Test
+    fun `buildShareMultipleImagesChooserIntent builds ACTION_SEND_MULTIPLE with ClipData and read grant`() {
+        val shareUris = listOf(
+            Uri.parse("content://io.upix.fileprovider/internal_output/out_1.png"),
+            Uri.parse("content://io.upix.fileprovider/internal_output/out_2.png"),
+            Uri.parse("content://io.upix.fileprovider/internal_output/out_3.png")
+        )
+
+        val chooserIntent = buildShareMultipleImagesChooserIntent(appContext, shareUris)
+
+        assertEquals(Intent.ACTION_CHOOSER, chooserIntent.action)
+        assertTrue((chooserIntent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
+        val innerIntent = IntentCompat.getParcelableExtra(chooserIntent, Intent.EXTRA_INTENT, Intent::class.java)
+        assertNotNull(innerIntent)
+        assertEquals(Intent.ACTION_SEND_MULTIPLE, innerIntent!!.action)
+        assertEquals("image/*", innerIntent.type)
+        val streams = IntentCompat.getParcelableArrayListExtra(innerIntent, Intent.EXTRA_STREAM, Uri::class.java)
+        assertEquals(shareUris, streams)
+        assertNotNull(innerIntent.clipData)
+        assertEquals(3, innerIntent.clipData!!.itemCount)
+        assertEquals(shareUris[0], innerIntent.clipData!!.getItemAt(0).uri)
+        assertEquals(shareUris[1], innerIntent.clipData!!.getItemAt(1).uri)
+        assertEquals(shareUris[2], innerIntent.clipData!!.getItemAt(2).uri)
+        assertTrue((innerIntent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
+    }
+
+    @Test
+    fun `buildShareMultipleImagesChooserIntent falls back to ACTION_SEND for single URI`() {
+        val singleUri = Uri.parse("content://io.upix.fileprovider/internal_output/only_one.png")
+
+        val chooserIntent = buildShareMultipleImagesChooserIntent(appContext, listOf(singleUri))
+
+        val innerIntent = IntentCompat.getParcelableExtra(chooserIntent, Intent.EXTRA_INTENT, Intent::class.java)
+        assertNotNull(innerIntent)
+        assertEquals(Intent.ACTION_SEND, innerIntent!!.action)
+        assertEquals(singleUri, IntentCompat.getParcelableExtra(innerIntent, Intent.EXTRA_STREAM, Uri::class.java))
+    }
+
+    @Test
+    fun `shareImageOutputs skips missing files and shares remaining valid outputs via ACTION_SEND_MULTIPLE`() {
+        val output1 = File(appContext.filesDir, "Upix/batch_share_1.png").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+        }
+        val output2 = File(appContext.filesDir, "Upix/batch_share_2.png").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+        }
+        val missingPath = File(appContext.filesDir, "Upix/batch_share_missing.png").absolutePath
+        try {
+            val shared = shareImageOutputs(
+                context = appContext,
+                rawOutputs = listOf(output1.absolutePath, missingPath, output2.absolutePath),
+                logRepository = logRepository
+            )
+
+            assertTrue(shared)
+            val startedIntent = shadowOf(RuntimeEnvironment.getApplication()).nextStartedActivity
+            assertNotNull(startedIntent)
+            assertEquals(Intent.ACTION_CHOOSER, startedIntent.action)
+            val innerIntent = IntentCompat.getParcelableExtra(startedIntent, Intent.EXTRA_INTENT, Intent::class.java)
+            assertNotNull(innerIntent)
+            assertEquals(Intent.ACTION_SEND_MULTIPLE, innerIntent!!.action)
+            val streams = IntentCompat.getParcelableArrayListExtra(innerIntent, Intent.EXTRA_STREAM, Uri::class.java)
+            assertNotNull(streams)
+            assertEquals(2, streams!!.size)
+            assertTrue(streams.all { it.authority == "${appContext.packageName}.fileprovider" })
+        } finally {
+            output1.delete()
+            output2.delete()
+        }
+    }
+
+    @Test
+    fun `shareImageOutputs falls back to ACTION_SEND when only one output resolves`() {
+        val output1 = File(appContext.filesDir, "Upix/batch_single_valid.png").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+        }
+        val missingPath = File(appContext.filesDir, "Upix/batch_single_missing.png").absolutePath
+        try {
+            val shared = shareImageOutputs(
+                context = appContext,
+                rawOutputs = listOf(missingPath, output1.absolutePath),
+                logRepository = logRepository
+            )
+
+            assertTrue(shared)
+            val startedIntent = shadowOf(RuntimeEnvironment.getApplication()).nextStartedActivity
+            assertNotNull(startedIntent)
+            val innerIntent = IntentCompat.getParcelableExtra(startedIntent, Intent.EXTRA_INTENT, Intent::class.java)
+            assertNotNull(innerIntent)
+            assertEquals(Intent.ACTION_SEND, innerIntent!!.action)
+        } finally {
+            output1.delete()
+        }
+    }
+
+    @Test
+    fun `shareImageOutputs returns false when zero outputs resolve`() {
+        val missing1 = File(appContext.filesDir, "Upix/none_1.png").absolutePath
+        val missing2 = File(appContext.filesDir, "Upix/none_2.png").absolutePath
+
+        val shared = shareImageOutputs(
+            context = appContext,
+            rawOutputs = listOf(missing1, missing2),
+            logRepository = logRepository
+        )
+
+        assertFalse(shared)
+        assertTrue(logRepository.logs.value.any { it.message.contains("Cannot resolve any share output URIs") })
     }
 
     @Test

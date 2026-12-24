@@ -105,6 +105,11 @@ interface BatchOutputStore {
         inputs: List<ResolvedImageInput>
     ): String?
 
+    fun readyOutputUris(
+        outputDirectory: BatchOutputDirectory,
+        inputs: List<ResolvedImageInput>
+    ): List<String> = listOfNotNull(firstReadyOutputUri(outputDirectory, inputs))
+
     fun hasBackup(input: ResolvedImageInput): Boolean
 
     fun restoreBackup(input: ResolvedImageInput): Result<Unit>

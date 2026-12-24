@@ -6,6 +6,7 @@ import io.upix.data.repository.LogRepository
 import io.upix.data.repository.PersistedQueueItemStatus
 import io.upix.util.openImageOutput
 import io.upix.util.shareImageOutput
+import io.upix.util.shareImageOutputs
 import io.upix.viewmodel.MainUiState
 import io.upix.viewmodel.MainViewModel
 import io.upix.viewmodel.ProcessingUiState
@@ -174,17 +175,46 @@ internal fun shareQueuedBatchOutput(
     logRepository: LogRepository,
     scope: CoroutineScope
 ) {
-    val outputUri = processingViewModel.outputUriForQueuedBatch(batchId)
-    if (outputUri.isNullOrBlank()) {
+    val outputUris = processingViewModel.outputUrisForQueuedBatch(batchId)
+    if (outputUris.isEmpty()) {
         logRepository.warning("UpixApp", "No completed output found to share for batch=$batchId")
         notifyShareOutputFailed(context)
     } else {
-        shareImageSource(
+        shareImageSources(
             context = context,
-            rawSource = outputUri,
+            rawSources = outputUris,
             logRepository = logRepository,
             scope = scope
         )
+    }
+}
+
+internal fun shareImageSources(
+    context: Context,
+    rawSources: List<String>,
+    logRepository: LogRepository,
+    scope: CoroutineScope
+) {
+    val normalizedSources = rawSources
+        .map { source -> source.trim() }
+        .filter { source -> source.isNotBlank() }
+        .distinct()
+    if (normalizedSources.isEmpty()) {
+        logRepository.warning("UpixApp", "Cannot share empty image sources")
+        notifyShareOutputFailed(context)
+        return
+    }
+    scope.launch {
+        val shared = withContext(Dispatchers.IO) {
+            shareImageOutputs(
+                context = context,
+                rawOutputs = normalizedSources,
+                logRepository = logRepository
+            )
+        }
+        if (!shared) {
+            notifyShareOutputFailed(context)
+        }
     }
 }
 
