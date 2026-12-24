@@ -1,19 +1,26 @@
 package io.upix.ui.components
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -24,6 +31,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
@@ -36,6 +44,7 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.upix.R
@@ -71,7 +80,6 @@ fun RemoteModelsSheet(
     onDismissError: (String) -> Unit = {},
     onCancelDownload: (String) -> Unit = {}
 ) {
-    val groups = remember(remoteModels) { groupByFamilyPrefix(remoteModels) { it.name } }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberBottomSheetState(
@@ -82,6 +90,38 @@ fun RemoteModelsSheet(
         containerColor = MaterialTheme.colorScheme.surface,
         scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
     ) {
+        RemoteModelsSheetContent(
+            remoteModels = remoteModels,
+            installedModelNames = installedModelNames,
+            downloads = downloads,
+            isLoading = isLoading,
+            errorMessage = errorMessage,
+            onRefresh = onRefresh,
+            onDownload = onDownload,
+            selectedSource = selectedSource,
+            onSelectSource = onSelectSource,
+            onDismissError = onDismissError,
+            onCancelDownload = onCancelDownload
+        )
+    }
+}
+
+@Composable
+internal fun RemoteModelsSheetContent(
+    remoteModels: List<RemoteModel>,
+    installedModelNames: Set<String>,
+    downloads: Map<String, RemoteModelDownloadState>,
+    isLoading: Boolean,
+    errorMessage: String?,
+    onRefresh: () -> Unit,
+    onDownload: (RemoteModel) -> Unit,
+    selectedSource: ModelSource = ModelSource.defaultForLocale(),
+    onSelectSource: (ModelSource) -> Unit = {},
+    onDismissError: (String) -> Unit = {},
+    onCancelDownload: (String) -> Unit = {}
+) {
+    val groups = remember(remoteModels) { groupByFamilyPrefix(remoteModels) { it.name } }
+    Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -119,15 +159,33 @@ fun RemoteModelsSheet(
                 .padding(horizontal = Spacing.xl)
                 .padding(bottom = Spacing.md)
         )
-        if (errorMessage != null) {
-            Text(
-                text = errorMessage,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
+        if (remoteModels.isNotEmpty() && errorMessage != null) {
+            Surface(
                 modifier = Modifier
+                    .fillMaxWidth()
                     .padding(horizontal = Spacing.xl)
-                    .padding(bottom = Spacing.sm)
-            )
+                    .padding(bottom = Spacing.md),
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.sm),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.ErrorOutline,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
         }
         // 分组列表限高约七成窗口，与模型选择 sheet 一致。
         val listMaxHeight = with(LocalDensity.current) {
@@ -151,6 +209,13 @@ fun RemoteModelsSheet(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = Spacing.lg)
+                    )
+                }
+
+                remoteModels.isEmpty() && errorMessage != null -> item(key = "error") {
+                    RemoteCatalogErrorCard(
+                        message = errorMessage,
+                        onRetry = onRefresh
                     )
                 }
 
@@ -185,6 +250,71 @@ fun RemoteModelsSheet(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteCatalogErrorCard(
+    message: String,
+    onRetry: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(Spacing.xl),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .background(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.CloudOff,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+            Text(
+                text = stringResource(R.string.models_remote_error_title),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(top = Spacing.sm)
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+            Button(
+                onClick = onRetry,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = Spacing.md)
+                    .heightIn(min = 48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(Spacing.sm))
+                Text(text = stringResource(R.string.models_remote_retry))
             }
         }
     }

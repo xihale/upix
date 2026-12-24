@@ -307,6 +307,70 @@ class ModelReleaseRepositoryTest {
             setOf("model.param"),
             installedFileNames(dir)
         )
+        val failure = result.exceptionOrNull() as? ModelReleaseException
+        assertEquals(ModelReleaseFailureReason.STORAGE_ERROR, failure?.reason)
+    }
+
+    @Test
+    fun downloadModel_classifiesHttp404AsHttpStatus() {
+        val server = HttpServer.create(InetSocketAddress(0), 0)
+        server.createContext("/") { exchange ->
+            exchange.sendResponseHeaders(404, -1)
+            exchange.close()
+        }
+        server.start()
+        val url = "http://127.0.0.1:${server.address.port}/missing.zip"
+        val dir = File.createTempFile("models", "").let { it.delete(); it.apply { mkdirs() } }
+        val model = RemoteModel("model-x2", 2, 100L, "deadbeef", url)
+
+        val result = runBlocking { repository.downloadModel(model, dir) { _, _ -> } }
+
+        server.stop(0)
+        assertTrue(result.isFailure)
+        val failure = result.exceptionOrNull() as? ModelReleaseException
+        assertEquals(ModelReleaseFailureReason.HTTP_STATUS, failure?.reason)
+        assertEquals(404, failure?.httpStatus)
+    }
+
+    @Test
+    fun downloadModel_classifiesSha256MismatchAndInvalidArchive() {
+        val zip = zipBytes("magic-param", byteArrayOf(1, 2, 3))
+        val (server, url) = serveOnce(zip)
+        val dir = File.createTempFile("models", "").let { it.delete(); it.apply { mkdirs() } }
+        val badHashModel = RemoteModel("model-x2", 2, zip.size.toLong(), "deadbeef", url)
+
+        val hashResult = runBlocking { repository.downloadModel(badHashModel, dir) { _, _ -> } }
+        server.stop(0)
+
+        val hashFailure = hashResult.exceptionOrNull() as? ModelReleaseException
+        assertEquals(ModelReleaseFailureReason.CHECKSUM_MISMATCH, hashFailure?.reason)
+
+        val badZip = zipBytesWithEntries(listOf("only.param" to "x".toByteArray()))
+        val (server2, url2) = serveOnce(badZip)
+        val badArchiveModel = RemoteModel("model-x2", 2, badZip.size.toLong(), sha256(badZip), url2)
+
+        val archiveResult = runBlocking { repository.downloadModel(badArchiveModel, dir) { _, _ -> } }
+        server2.stop(0)
+
+        val archiveFailure = archiveResult.exceptionOrNull() as? ModelReleaseException
+        assertEquals(ModelReleaseFailureReason.INVALID_ARCHIVE, archiveFailure?.reason)
+    }
+
+    @Test
+    fun parseManifest_classifiesInvalidJsonAndUnsupportedVersionAsInvalidManifest() {
+        try {
+            parseManifest("not json")
+            fail("expected ModelReleaseException")
+        } catch (expected: ModelReleaseException) {
+            assertEquals(ModelReleaseFailureReason.INVALID_MANIFEST, expected.reason)
+        }
+
+        try {
+            parseManifest("""{"version": 2, "models": []}""")
+            fail("expected ModelReleaseException")
+        } catch (expected: ModelReleaseException) {
+            assertEquals(ModelReleaseFailureReason.INVALID_MANIFEST, expected.reason)
+        }
     }
 
     // --- ModelSource contract & mirror fallback ----------------------------

@@ -184,7 +184,7 @@ export class EncodeWorkerManager {
     }
   }
 
-  async encodePng(pixelsU8, width, height, channels, quality = 90, pngLevel = -1, xmp = '', signal) {
+  async encodePng(pixelsU8, width, height, channels, quality = 90, pngLevel = -1, xmp = '', signal, metadata = null) {
     return this.runEncode(
       {
         type: 'encode_png',
@@ -194,13 +194,15 @@ export class EncodeWorkerManager {
         quality,
         pngLevel,
         xmp,
+        exifBytes: metadata?.exif || null,
+        iccBytes: metadata?.icc || null,
       },
       pixelsU8,
       signal,
     );
   }
 
-  async encodeJpeg(pixelsU8, width, height, channels, quality = 92, jpegSubsampling = 420, xmp = '', signal) {
+  async encodeJpeg(pixelsU8, width, height, channels, quality = 92, jpegSubsampling = 420, xmp = '', signal, metadata = null) {
     return this.runEncode(
       {
         type: 'encode_jpeg',
@@ -210,6 +212,8 @@ export class EncodeWorkerManager {
         quality,
         jpegSubsampling,
         xmp,
+        exifBytes: metadata?.exif || null,
+        iccBytes: metadata?.icc || null,
       },
       pixelsU8,
       signal,

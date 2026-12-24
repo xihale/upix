@@ -8,6 +8,7 @@ import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -23,7 +24,33 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import org.json.JSONException
 import org.json.JSONObject
+
+/** Typed failure categories for remote catalog fetches and model downloads. */
+enum class ModelReleaseFailureReason {
+    NETWORK_TIMEOUT,
+    NETWORK_ERROR,
+    HTTP_STATUS,
+    INVALID_MANIFEST,
+    CHECKSUM_MISMATCH,
+    INVALID_ARCHIVE,
+    STORAGE_ERROR
+}
+
+/**
+ * Structured failure thrown by [ModelReleaseRepository].
+ *
+ * Extends [IOException] so diagnostic messages remain logged verbatim in [LogRepository]
+ * while callers map [reason] / [httpStatus] to localized user-facing copy without exposing
+ * URLs, filesystem paths, or SHA-256 digests.
+ */
+class ModelReleaseException(
+    val reason: ModelReleaseFailureReason,
+    val httpStatus: Int? = null,
+    diagnosticMessage: String,
+    cause: Throwable? = null
+) : IOException(diagnosticMessage, cause)
 
 /**
  * Shared 3-source model mirror contract matching `share/core/model_downloader.{hpp,cpp}`.
@@ -119,14 +146,14 @@ enum class ModelSource(
  * 故同一模型的下载必须由调用方串行化——现有调用方 ModelsViewModel 已用
  * per-model 门闩（downloads/downloadJobs）保证，不同模型之间互不干扰。
  */
-class ModelReleaseRepository internal constructor(
+open class ModelReleaseRepository internal constructor(
     private val logRepository: LogRepository,
     private val sourceBaseUrlOverride: ((ModelSource) -> String)? = null
 ) {
     constructor(logRepository: LogRepository) : this(logRepository, null)
 
-    /** 按主源及回退链拉取 manifest.json；全部镜像失败时返回 Failure。 */
-    suspend fun fetchRemoteModels(
+    /** 按主源及回退链拉取 manifest.json；全部镜像失败时返回 [ModelReleaseException] 供上层映射本地化文案。 */
+    open suspend fun fetchRemoteModels(
         primarySource: ModelSource = ModelSource.defaultForLocale()
     ): Result<List<RemoteModel>> = withContext(Dispatchers.IO) {
         runCatching {
@@ -135,7 +162,17 @@ class ModelReleaseRepository internal constructor(
                 coroutineContext.ensureActive()
                 val url = "${baseUrlFor(source)}/manifest.json"
                 try {
-                    val models = parseManifest(httpGetText(url, source))
+                    val body = httpGetText(url, source)
+                    val models = try {
+                        parseManifest(body)
+                    } catch (throwable: Throwable) {
+                        if (throwable is ModelReleaseException) throw throwable
+                        throw ModelReleaseException(
+                            reason = ModelReleaseFailureReason.INVALID_MANIFEST,
+                            diagnosticMessage = throwable.message ?: "invalid manifest",
+                            cause = throwable
+                        )
+                    }
                     logRepository.info(
                         "ModelReleaseRepository",
                         "Manifest fetched from ${source.id}"
@@ -144,14 +181,18 @@ class ModelReleaseRepository internal constructor(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (throwable: Throwable) {
-                    lastError = throwable
+                    val classified = classifyNetworkFailure(throwable)
+                    lastError = classified
                     logRepository.debug(
                         "ModelReleaseRepository",
-                        "Manifest fetch from ${source.id} failed: ${throwable.message}"
+                        "Manifest fetch from ${source.id} failed: ${classified.message}"
                     )
                 }
             }
-            throw lastError ?: IOException("failed to fetch manifest")
+            throw lastError ?: ModelReleaseException(
+                reason = ModelReleaseFailureReason.NETWORK_ERROR,
+                diagnosticMessage = "failed to fetch manifest"
+            )
         }.onFailure { throwable ->
             if (throwable is CancellationException) throw throwable
             logRepository.error("ModelReleaseRepository", "Fetch manifest failed: ${throwable.message}")
@@ -164,7 +205,7 @@ class ModelReleaseRepository internal constructor(
      * （总量未知仅按时间），循环结束后校验前补发一次最终值。协程取消时
      * 抛 CancellationException（.part 已清理）。成功返回安装后的模型名。
      */
-    suspend fun downloadModel(
+    open suspend fun downloadModel(
         model: RemoteModel,
         modelsDirectory: File,
         primarySource: ModelSource = ModelSource.defaultForLocale(),
@@ -172,7 +213,10 @@ class ModelReleaseRepository internal constructor(
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             if (!modelsDirectory.exists() && !modelsDirectory.mkdirs()) {
-                throw IOException("cannot create ${modelsDirectory.absolutePath}")
+                throw ModelReleaseException(
+                    reason = ModelReleaseFailureReason.STORAGE_ERROR,
+                    diagnosticMessage = "cannot create ${modelsDirectory.absolutePath}"
+                )
             }
             return@runCatching downloadAndInstall(model, modelsDirectory, primarySource, onProgress)
         }.onFailure { throwable ->
@@ -226,11 +270,25 @@ class ModelReleaseRepository internal constructor(
             try {
                 openUrl(URL(candidateUrl), source).use { response ->
                     if (response.status != HttpURLConnection.HTTP_OK) {
-                        throw IOException("HTTP ${response.status} for $candidateUrl")
+                        throw ModelReleaseException(
+                            reason = ModelReleaseFailureReason.HTTP_STATUS,
+                            httpStatus = response.status,
+                            diagnosticMessage = "HTTP ${response.status} for $candidateUrl"
+                        )
                     }
                     total = response.contentLength
                     response.body.use { input ->
-                        zipFile.outputStream().use { output ->
+                        val output = try {
+                            zipFile.outputStream()
+                        } catch (storageFailure: IOException) {
+                            throw ModelReleaseException(
+                                reason = ModelReleaseFailureReason.STORAGE_ERROR,
+                                diagnosticMessage = storageFailure.message
+                                    ?: "cannot open ${zipFile.absolutePath}",
+                                cause = storageFailure
+                            )
+                        }
+                        output.use { out ->
                             val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
                             var lastEmittedBytes = 0L
                             var lastEmitNanos = System.nanoTime()
@@ -240,7 +298,16 @@ class ModelReleaseRepository internal constructor(
                                 coroutineContext.ensureActive()
                                 val read = input.read(buffer)
                                 if (read < 0) break
-                                output.write(buffer, 0, read)
+                                try {
+                                    out.write(buffer, 0, read)
+                                } catch (storageFailure: IOException) {
+                                    throw ModelReleaseException(
+                                        reason = ModelReleaseFailureReason.STORAGE_ERROR,
+                                        diagnosticMessage = storageFailure.message
+                                            ?: "failed writing ${zipFile.absolutePath}",
+                                        cause = storageFailure
+                                    )
+                                }
                                 digest.update(buffer, 0, read)
                                 downloaded += read
                                 // 进度节流：总量已知时累计 ≥1% 才上报；总量未知（无
@@ -268,7 +335,10 @@ class ModelReleaseRepository internal constructor(
                 val actual = digest.digest().toHexString()
                 if (actual != expected) {
                     zipFile.delete()
-                    throw IOException("sha256 mismatch: expected $expected, got $actual")
+                    throw ModelReleaseException(
+                        reason = ModelReleaseFailureReason.CHECKSUM_MISMATCH,
+                        diagnosticMessage = "sha256 mismatch: expected $expected, got $actual"
+                    )
                 }
 
                 downloadedOk = true
@@ -278,16 +348,23 @@ class ModelReleaseRepository internal constructor(
                 throw ce
             } catch (throwable: Throwable) {
                 zipFile.delete()
-                lastError = throwable
+                val classified = classifyNetworkFailure(throwable)
+                if (classified.reason == ModelReleaseFailureReason.STORAGE_ERROR) {
+                    throw classified
+                }
+                lastError = classified
                 logRepository.debug(
                     "ModelReleaseRepository",
-                    "Download ${model.name} from ${source.id} failed: ${throwable.message}"
+                    "Download ${model.name} from ${source.id} failed: ${classified.message}"
                 )
             }
         }
 
         if (!downloadedOk) {
-            throw lastError ?: IOException("download failed for ${model.name}")
+            throw lastError ?: ModelReleaseException(
+                reason = ModelReleaseFailureReason.NETWORK_ERROR,
+                diagnosticMessage = "download failed for ${model.name}"
+            )
         }
 
         // 3. 先解压到 .part 暂存名，两组文件都写全、且同名成对后再改名就位。
@@ -297,6 +374,7 @@ class ModelReleaseRepository internal constructor(
         val staged = mutableListOf<Pair<File, File>>()
         try {
             ZipInputStream(zipFile.inputStream().buffered()).use { zip ->
+                val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
                 var entry = zip.nextEntry
                 while (entry != null) {
                     val name = entry.name.replace('\\', '/').trim('/')
@@ -309,7 +387,32 @@ class ModelReleaseRepository internal constructor(
                         // 先登记再写：写中途失败（磁盘满、zip 截断）时，失败路径
                         // 才知道该删哪个文件——否则刚写的半截暂存会留在目录里。
                         staged += stagingFile to File(modelsDirectory, base)
-                        stagingFile.outputStream().use { output -> zip.copyTo(output) }
+                        val output = try {
+                            stagingFile.outputStream()
+                        } catch (storageFailure: IOException) {
+                            throw ModelReleaseException(
+                                reason = ModelReleaseFailureReason.STORAGE_ERROR,
+                                diagnosticMessage = storageFailure.message
+                                    ?: "cannot open ${stagingFile.absolutePath}",
+                                cause = storageFailure
+                            )
+                        }
+                        output.use { out ->
+                            while (true) {
+                                val read = zip.read(buffer)
+                                if (read < 0) break
+                                try {
+                                    out.write(buffer, 0, read)
+                                } catch (storageFailure: IOException) {
+                                    throw ModelReleaseException(
+                                        reason = ModelReleaseFailureReason.STORAGE_ERROR,
+                                        diagnosticMessage = storageFailure.message
+                                            ?: "failed writing ${stagingFile.absolutePath}",
+                                        cause = storageFailure
+                                    )
+                                }
+                            }
+                        }
                     }
                     zip.closeEntry()
                     entry = zip.nextEntry
@@ -317,7 +420,14 @@ class ModelReleaseRepository internal constructor(
             }
         } catch (extractionFailure: Throwable) {
             deleteStagingFiles(staged)
-            throw extractionFailure
+            if (extractionFailure is CancellationException || extractionFailure is ModelReleaseException) {
+                throw extractionFailure
+            }
+            throw ModelReleaseException(
+                reason = ModelReleaseFailureReason.INVALID_ARCHIVE,
+                diagnosticMessage = extractionFailure.message ?: "failed to extract model archive",
+                cause = extractionFailure
+            )
         } finally {
             zipFile.delete()
         }
@@ -331,9 +441,11 @@ class ModelReleaseRepository internal constructor(
             .size
         if (staged.size != 2 || paramCount != 1 || binCount != 1 || pairedNameCount != 1) {
             deleteStagingFiles(staged)
-            throw IOException(
-                "zip did not contain one .param + one .bin with the same name " +
-                    "(got ${staged.size} entries: ${staged.map { (_, installedFile) -> installedFile.name }})"
+            throw ModelReleaseException(
+                reason = ModelReleaseFailureReason.INVALID_ARCHIVE,
+                diagnosticMessage =
+                    "zip did not contain one .param + one .bin with the same name " +
+                        "(got ${staged.size} entries: ${staged.map { (_, installedFile) -> installedFile.name }})"
             )
         }
 
@@ -347,8 +459,10 @@ class ModelReleaseRepository internal constructor(
                     if (!installedFile.isFile) {
                         // 非普通文件（目录等）不能改名当备份：它会挡住 install，
                         // 就算成功挪走也会作为备份残留在目录里。
-                        throw IOException(
-                            "cannot install ${installedFile.name}: occupied by a non-regular file"
+                        throw ModelReleaseException(
+                            reason = ModelReleaseFailureReason.STORAGE_ERROR,
+                            diagnosticMessage =
+                                "cannot install ${installedFile.name}: occupied by a non-regular file"
                         )
                     }
                     val backupFile = File(modelsDirectory, "${installedFile.name}$BACKUP_SUFFIX")
@@ -380,7 +494,14 @@ class ModelReleaseRepository internal constructor(
                 }
             }
             deleteStagingFiles(staged)
-            throw installFailure
+            if (installFailure is CancellationException || installFailure is ModelReleaseException) {
+                throw installFailure
+            }
+            throw ModelReleaseException(
+                reason = ModelReleaseFailureReason.STORAGE_ERROR,
+                diagnosticMessage = installFailure.message ?: "failed to install model files",
+                cause = installFailure
+            )
         }
         backups.forEach { (backupFile, _) -> backupFile.delete() }
 
@@ -394,11 +515,30 @@ class ModelReleaseRepository internal constructor(
     private fun httpGetText(url: String, source: ModelSource): String {
         openUrl(URL(url), source).use { response ->
             if (response.status != HttpURLConnection.HTTP_OK) {
-                throw IOException("HTTP ${response.status} for $url")
+                throw ModelReleaseException(
+                    reason = ModelReleaseFailureReason.HTTP_STATUS,
+                    httpStatus = response.status,
+                    diagnosticMessage = "HTTP ${response.status} for $url"
+                )
             }
             return response.body.bufferedReader().use { it.readText() }
         }
     }
+
+    private fun classifyNetworkFailure(throwable: Throwable): ModelReleaseException =
+        when (throwable) {
+            is ModelReleaseException -> throwable
+            is SocketTimeoutException -> ModelReleaseException(
+                reason = ModelReleaseFailureReason.NETWORK_TIMEOUT,
+                diagnosticMessage = throwable.message ?: "network timeout",
+                cause = throwable
+            )
+            else -> ModelReleaseException(
+                reason = ModelReleaseFailureReason.NETWORK_ERROR,
+                diagnosticMessage = throwable.message ?: throwable::class.simpleName.orEmpty(),
+                cause = throwable
+            )
+        }
 
     /**
      * 按镜像源选择传输通道：
@@ -750,23 +890,42 @@ internal fun readIsoLine(input: InputStream): String? {
     }
 }
 
-/** 解析 manifest.json 文本；版本不支持或字段缺失时抛 IOException。 */
+/** 解析 manifest.json 文本；版本不支持或字段缺失时抛 [ModelReleaseException]。 */
 internal fun parseManifest(body: String): List<RemoteModel> {
-    val root = JSONObject(body)
+    val root = try {
+        JSONObject(body)
+    } catch (e: JSONException) {
+        throw ModelReleaseException(
+            reason = ModelReleaseFailureReason.INVALID_MANIFEST,
+            diagnosticMessage = e.message ?: "malformed manifest json",
+            cause = e
+        )
+    }
     val version = root.optInt("version", 0)
     if (version != 1) {
-        throw IOException("unsupported manifest version $version (this build understands version 1)")
+        throw ModelReleaseException(
+            reason = ModelReleaseFailureReason.INVALID_MANIFEST,
+            diagnosticMessage = "unsupported manifest version $version (this build understands version 1)"
+        )
     }
-    return root.getJSONArray("models").let { array ->
-        List(array.length()) { index ->
-            val entry = array.getJSONObject(index)
-            RemoteModel(
-                name = entry.getString("name"),
-                scale = entry.optInt("scale", 2),
-                sizeBytes = entry.optLong("size_bytes", 0L),
-                sha256 = entry.getString("sha256"),
-                url = entry.getString("url")
-            )
+    return try {
+        root.getJSONArray("models").let { array ->
+            List(array.length()) { index ->
+                val entry = array.getJSONObject(index)
+                RemoteModel(
+                    name = entry.getString("name"),
+                    scale = entry.optInt("scale", 2),
+                    sizeBytes = entry.optLong("size_bytes", 0L),
+                    sha256 = entry.getString("sha256"),
+                    url = entry.getString("url")
+                )
+            }
         }
+    } catch (e: JSONException) {
+        throw ModelReleaseException(
+            reason = ModelReleaseFailureReason.INVALID_MANIFEST,
+            diagnosticMessage = e.message ?: "missing required manifest field",
+            cause = e
+        )
     }
 }

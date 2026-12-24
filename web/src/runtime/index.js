@@ -187,9 +187,12 @@ class UpixRuntime {
     this.modelMetaCache = new Map(); // modelName -> { scale, modelChannels, binLen }
     this.idleTimeoutMs = config.idleTimeoutMs === undefined ? DEFAULT_IDLE_TIMEOUT_MS : config.idleTimeoutMs;
     this.hiddenTimeoutMs = config.hiddenTimeoutMs === undefined ? DEFAULT_HIDDEN_TIMEOUT_MS : config.hiddenTimeoutMs;
+    this._now = typeof config.now === 'function' ? config.now : () => Date.now();
     this._activeJobs = 0;
     this._idleTimer = null;
     this._documentHidden = false;
+    this._hasWarmResources = false;
+    this._lastActivityAt = null;
   }
 
   _clearIdleTimer() {
@@ -197,6 +200,28 @@ class UpixRuntime {
       clearTimeout(this._idleTimer);
       this._idleTimer = null;
     }
+  }
+
+  _remainingIdleDelayMs() {
+    if (!Number.isFinite(this.idleTimeoutMs) || this.idleTimeoutMs < 0) {
+      return this.idleTimeoutMs;
+    }
+    if (this._lastActivityAt === null) {
+      return this.idleTimeoutMs;
+    }
+    const elapsedMs = Math.max(0, this._now() - this._lastActivityAt);
+    return Math.max(0, this.idleTimeoutMs - elapsedMs);
+  }
+
+  _hiddenIdleDelayMs() {
+    const remainingVisibleMs = this._remainingIdleDelayMs();
+    const hasHidden = Number.isFinite(this.hiddenTimeoutMs) && this.hiddenTimeoutMs >= 0;
+    const hasVisible = Number.isFinite(remainingVisibleMs) && remainingVisibleMs >= 0;
+    if (hasHidden && hasVisible) {
+      return Math.min(this.hiddenTimeoutMs, remainingVisibleMs);
+    }
+    if (hasHidden) return this.hiddenTimeoutMs;
+    return remainingVisibleMs;
   }
 
   _scheduleIdleReap(delayMs) {
@@ -214,13 +239,20 @@ class UpixRuntime {
 
   _beginActivity() {
     this._activeJobs += 1;
+    this._hasWarmResources = true;
+    this._lastActivityAt = null;
     this._clearIdleTimer();
   }
 
   _endActivity() {
     this._activeJobs = Math.max(0, this._activeJobs - 1);
     if (this._activeJobs === 0) {
-      this._scheduleIdleReap(this._documentHidden ? this.hiddenTimeoutMs : this.idleTimeoutMs);
+      this._lastActivityAt = this._now();
+      if (!this._hasWarmResources) {
+        this._clearIdleTimer();
+        return;
+      }
+      this._scheduleIdleReap(this._documentHidden ? this._hiddenIdleDelayMs() : this.idleTimeoutMs);
     }
   }
 
@@ -235,12 +267,17 @@ class UpixRuntime {
 
   handleVisibilityChange(hidden = typeof document !== 'undefined' ? document.hidden : false) {
     this._documentHidden = Boolean(hidden);
-    if (this._documentHidden) {
-      if (this._activeJobs === 0) {
-        this._scheduleIdleReap(this.hiddenTimeoutMs);
-      }
-    } else {
+    if (this._activeJobs > 0) {
+      return;
+    }
+    if (!this._hasWarmResources) {
       this._clearIdleTimer();
+      return;
+    }
+    if (this._documentHidden) {
+      this._scheduleIdleReap(this._hiddenIdleDelayMs());
+    } else {
+      this._scheduleIdleReap(this._remainingIdleDelayMs());
     }
   }
 
@@ -334,11 +371,16 @@ class UpixRuntime {
     }
   }
 
-  async getCapabilities({ refresh = false, probeGpu = false } = {}) {
+  async getCapabilities({ refresh = false, probeGpu = false, probeWebNn: shouldProbeWebNn = probeGpu } = {}) {
     if (this.cachedCapabilities && !refresh) {
-      if (probeGpu && this.cachedCapabilities.webgpu?.probed === false) {
-        const webgpu = await probeWebGpu({ eager: true });
-        this.cachedCapabilities = { ...this.cachedCapabilities, webgpu };
+      const upgradeGpu = probeGpu && this.cachedCapabilities.webgpu?.probed === false;
+      const upgradeWebNn = shouldProbeWebNn && this.cachedCapabilities.webnn?.probed === false;
+      if (upgradeGpu || upgradeWebNn) {
+        const [webgpu, webnn] = await Promise.all([
+          upgradeGpu ? probeWebGpu({ eager: true }) : this.cachedCapabilities.webgpu,
+          upgradeWebNn ? probeWebNn({ eager: true }) : this.cachedCapabilities.webnn,
+        ]);
+        this.cachedCapabilities = { ...this.cachedCapabilities, webgpu, webnn };
       }
       return this.cachedCapabilities;
     }
@@ -354,7 +396,7 @@ class UpixRuntime {
 
     const [webgpu, webnn] = await Promise.all([
       probeWebGpu({ eager: probeGpu }),
-      probeWebNn(),
+      probeWebNn({ eager: shouldProbeWebNn }),
     ]);
 
     const hwThreads = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
@@ -521,7 +563,10 @@ class UpixRuntime {
 
     const reqBackend = (backend || 'auto').toLowerCase();
     const explicitBackend = reqBackend === 'webgpu' || reqBackend === 'webnn' || reqBackend === 'wasm';
-    const caps = await this.getCapabilities({ probeGpu: reqBackend !== 'wasm' });
+    const caps = await this.getCapabilities({
+      probeGpu: reqBackend === 'webgpu' || reqBackend === 'auto',
+      probeWebNn: reqBackend === 'webnn' || reqBackend === 'auto',
+    });
     let backendUsed;
     if (explicitBackend) {
       // Explicit `backend: 'webgpu' | 'webnn' | 'wasm'` (e.g. bench-webnn.mjs): never rerouted.
@@ -556,7 +601,14 @@ class UpixRuntime {
     });
 
     const decoded = await decodeInputImage(fileOrBlob, this.wasm, { metadataOnly: false });
-    const { width: inW, height: inH, channels: srcChannels, srMarker, format: inputFormat } = decoded;
+    const {
+      width: inW,
+      height: inH,
+      channels: srcChannels,
+      srMarker,
+      format: inputFormat,
+      metadata: inputMetadata = null,
+    } = decoded;
 
     const sameMarkerModel = !srMarker?.model || !modelName || srMarker.model === modelName;
     if (!force && srMarker && sameMarkerModel) {
@@ -846,6 +898,7 @@ class UpixRuntime {
         webpLossless,
         signal,
         encodeWorker: this.encodeWorker,
+        metadata: inputMetadata,
       },
       xmp,
     );
@@ -996,6 +1049,8 @@ class UpixRuntime {
     if (this.webgpuBackend) this.webgpuBackend.dispose();
     if (this.webnnBackend) this.webnnBackend.dispose();
     releaseSharedDecodeSurface();
+    this._hasWarmResources = false;
+    this._lastActivityAt = null;
     return true;
   }
 
@@ -1006,6 +1061,8 @@ class UpixRuntime {
     if (this.webgpuBackend) this.webgpuBackend.dispose();
     if (this.webnnBackend) this.webnnBackend.dispose();
     releaseSharedDecodeSurface();
+    this._hasWarmResources = false;
+    this._lastActivityAt = null;
   }
 }
 

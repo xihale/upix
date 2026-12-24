@@ -12,10 +12,13 @@ import io.upix.data.model.RemoteModel
 import io.upix.data.repository.AppSettingsRepository
 import io.upix.data.repository.LogRepository
 import io.upix.data.repository.ModelProvider
+import io.upix.data.repository.ModelReleaseException
+import io.upix.data.repository.ModelReleaseFailureReason
 import io.upix.data.repository.ModelReleaseRepository
 import io.upix.data.repository.ModelSource
 import io.upix.util.StringProvider
 import java.io.File
+import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -101,11 +104,14 @@ class ModelsViewModel(
                 }
                 .onFailure { throwable ->
                     if (throwable is CancellationException) throw throwable
+                    logRepository.error(
+                        "ModelsViewModel",
+                        "Failed to fetch remote models: ${throwable.message ?: throwable::class.simpleName}"
+                    )
                     _uiState.update {
                         it.copy(
                             isLoadingRemote = false,
-                            remoteError = throwable.message
-                                ?: stringProvider.getString(R.string.models_remote_error)
+                            remoteError = mapCatalogError(throwable)
                         )
                     }
                 }
@@ -144,12 +150,16 @@ class ModelsViewModel(
                     .onFailure { throwable ->
                         // 取消不是失败：重新抛给外层 catch 做取消清理，不落 failed 态。
                         if (throwable is CancellationException) throw throwable
+                        logRepository.error(
+                            "ModelsViewModel",
+                            "Failed to download ${model.name}: ${throwable.message ?: throwable::class.simpleName}"
+                        )
                         _uiState.update { state ->
                             state.copy(
                                 downloads = state.downloads + (
                                     model.name to RemoteModelDownloadState(
                                         failed = true,
-                                        errorMessage = throwable.message
+                                        errorMessage = mapDownloadError(throwable)
                                     )
                                 )
                             )
@@ -187,6 +197,65 @@ class ModelsViewModel(
     fun dismissDownloadError(modelName: String) {
         _uiState.update { state ->
             state.copy(downloads = state.downloads - modelName)
+        }
+    }
+
+    private fun mapCatalogError(throwable: Throwable): String {
+        val typed = throwable as? ModelReleaseException
+        return when (typed?.reason) {
+            ModelReleaseFailureReason.NETWORK_TIMEOUT ->
+                stringProvider.getString(R.string.models_remote_error_timeout)
+            ModelReleaseFailureReason.HTTP_STATUS -> {
+                val status = typed.httpStatus
+                if (status != null) {
+                    stringProvider.getString(R.string.models_remote_error_http, status)
+                } else {
+                    stringProvider.getString(R.string.models_remote_error)
+                }
+            }
+            ModelReleaseFailureReason.INVALID_MANIFEST ->
+                stringProvider.getString(R.string.models_remote_error_manifest)
+            ModelReleaseFailureReason.NETWORK_ERROR,
+            ModelReleaseFailureReason.CHECKSUM_MISMATCH,
+            ModelReleaseFailureReason.INVALID_ARCHIVE,
+            ModelReleaseFailureReason.STORAGE_ERROR ->
+                stringProvider.getString(R.string.models_remote_error)
+            null -> if (throwable is SocketTimeoutException) {
+                stringProvider.getString(R.string.models_remote_error_timeout)
+            } else {
+                stringProvider.getString(R.string.models_remote_error)
+            }
+        }
+    }
+
+    private fun mapDownloadError(throwable: Throwable): String {
+        val typed = throwable as? ModelReleaseException
+        return when (typed?.reason) {
+            ModelReleaseFailureReason.NETWORK_TIMEOUT ->
+                stringProvider.getString(R.string.models_download_error_timeout)
+            ModelReleaseFailureReason.NETWORK_ERROR ->
+                stringProvider.getString(R.string.models_download_error_network)
+            ModelReleaseFailureReason.HTTP_STATUS -> {
+                val status = typed.httpStatus
+                if (status != null) {
+                    stringProvider.getString(R.string.models_download_error_http, status)
+                } else {
+                    stringProvider.getString(R.string.models_download_error_generic)
+                }
+            }
+            ModelReleaseFailureReason.CHECKSUM_MISMATCH ->
+                stringProvider.getString(R.string.models_download_error_checksum)
+            ModelReleaseFailureReason.INVALID_ARCHIVE ->
+                stringProvider.getString(R.string.models_download_error_archive)
+            ModelReleaseFailureReason.STORAGE_ERROR ->
+                stringProvider.getString(R.string.models_download_error_storage)
+            ModelReleaseFailureReason.INVALID_MANIFEST ->
+                stringProvider.getString(R.string.models_download_error_generic)
+            null -> if (throwable is SocketTimeoutException) {
+                stringProvider.getString(R.string.models_download_error_timeout)
+            } else {
+                stringProvider.getString(R.string.models_download_error_generic)
+            }
         }
     }
 

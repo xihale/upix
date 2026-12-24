@@ -25,6 +25,7 @@ void Coordinator::set_engine_idle_timeout(std::chrono::seconds idle_timeout) {
         std::lock_guard<std::mutex> lk(engine_mutex_);
         engine_slot_.set_policy(EngineIdlePolicy(idle_timeout));
     }
+    engine_reaper_cv_.notify_one();
     if (idle_timeout.count() > 0) {
         LOG_INFO("Coordinator", "Engine idle release enabled ({}s of inactivity)",
                  idle_timeout.count());
@@ -106,14 +107,12 @@ bool Coordinator::release_engine_if_idle() {
 
 void Coordinator::engine_reaper_loop(std::stop_token st) {
     std::unique_lock<std::mutex> lk(engine_mutex_);
-    if (engine_slot_.policy().sweep_interval().count() <= 0) {
+    if (!engine_slot_.policy().enabled()) {
         return;  // policy disabled after the reaper was armed
     }
     LOG_INFO("Coordinator",
-             "Engine idle reaper started (release after {}s idle, sweep every "
-             "{} ms)",
-             engine_slot_.policy().idle_timeout().count(),
-             engine_slot_.policy().sweep_interval().count());
+             "Engine idle reaper started (release after {}s idle)",
+             engine_slot_.policy().idle_timeout().count());
 
     while (!st.stop_requested()) {
         // Park indefinitely with zero periodic wakeups while no engine is
@@ -121,21 +120,35 @@ void Coordinator::engine_reaper_loop(std::stop_token st) {
         // an engine becomes active, and stop_token wakes us immediately on stop().
         if (!engine_slot_.has_engine()) {
             engine_reaper_cv_.wait(lk, st, [this] {
-                return engine_slot_.has_engine();
+                return engine_slot_.has_engine() || !engine_slot_.policy().enabled();
             });
             if (st.stop_requested()) {
                 break;
             }
+            if (!engine_slot_.policy().enabled()) {
+                break;
+            }
         }
-        const auto interval = engine_slot_.policy().sweep_interval();
-        if (interval.count() <= 0) {
-            break;
+        const auto wait = engine_slot_.policy().remaining(std::chrono::steady_clock::now());
+        if (!wait) {
+            if (!engine_slot_.policy().enabled()) {
+                break;
+            }
+            engine_reaper_cv_.wait(lk, st, [this] {
+                return !engine_slot_.has_engine() || !engine_slot_.policy().enabled() ||
+                       engine_slot_.policy().remaining(std::chrono::steady_clock::now()).has_value();
+            });
+            continue;
         }
-        // Sleep for one sweep interval (or until stop_requested()) while
-        // engine_mutex_ is released so inference is never blocked.
-        engine_reaper_cv_.wait_for(lk, st, interval, [] { return false; });
-        if (st.stop_requested()) {
-            break;
+        if (wait->count() > 0) {
+            // Sleep directly until the exact expiration deadline (or until
+            // stop_requested()) while engine_mutex_ is released so inference
+            // is never blocked. If activity extends the deadline, the next
+            // iteration recomputes remaining(now) without releasing early.
+            engine_reaper_cv_.wait_for(lk, st, *wait, [this] {
+                return !engine_slot_.has_engine() || !engine_slot_.policy().enabled();
+            });
+            continue;
         }
         lk.unlock();
         release_engine_if_idle();
