@@ -5,10 +5,27 @@ export const MAX_WEB_EDGE = 16384;
 const MAX_WEB_PIXELS = 100_000_000;
 const MAX_OUTPUT_SCALE = 16;
 
+export const RESIZE_ERROR_CODES = Object.freeze({
+  INVALID_INPUT: 'INVALID_INPUT',
+  INVALID_SCALE: 'INVALID_SCALE',
+  INVALID_WIDTH: 'INVALID_WIDTH',
+  INVALID_HEIGHT: 'INVALID_HEIGHT',
+  CONFLICTING_OPTIONS: 'CONFLICTING_OPTIONS',
+  EXCEEDS_MAX_EDGE: 'EXCEEDS_MAX_EDGE',
+  EXCEEDS_MAX_PIXELS: 'EXCEEDS_MAX_PIXELS',
+});
+
+function createResizeError(code, message, details = {}) {
+  const err = new Error(message);
+  err.code = code;
+  err.details = details;
+  return err;
+}
+
 /**
  * Resolve post-upscale target dimensions from input size, native model scale,
- * and optional user sizing settings. Throws an Error on invalid, conflicting,
- * or out-of-bounds sizing parameters.
+ * and optional user sizing settings. Throws an Error with structured `code`
+ * and `details` on invalid, conflicting, or out-of-bounds sizing parameters.
  */
 export function resolveOutputDimensions({
   inW,
@@ -22,7 +39,11 @@ export function resolveOutputDimensions({
   const h0 = Math.floor(Number(inH));
   const s0 = Math.floor(Number(nativeScale));
   if (!Number.isFinite(w0) || w0 <= 0 || !Number.isFinite(h0) || h0 <= 0 || !Number.isFinite(s0) || s0 <= 0) {
-    throw new Error('Invalid input dimensions or native model scale');
+    throw createResizeError(
+      RESIZE_ERROR_CODES.INVALID_INPUT,
+      'Invalid input dimensions or native model scale',
+      { inW: w0, inH: h0, nativeScale: s0 },
+    );
   }
 
   const reqScale = outputScale == null || outputScale === '' ? 0 : Number(outputScale);
@@ -30,16 +51,32 @@ export function resolveOutputDimensions({
   const reqH = outputHeight == null || outputHeight === '' ? 0 : Number(outputHeight);
 
   if (!Number.isFinite(reqScale) || reqScale < 0 || reqScale > MAX_OUTPUT_SCALE) {
-    throw new Error(`outputScale must be 0 (native) or between (0, ${MAX_OUTPUT_SCALE}]`);
+    throw createResizeError(
+      RESIZE_ERROR_CODES.INVALID_SCALE,
+      `outputScale must be 0 (native) or between (0, ${MAX_OUTPUT_SCALE}]`,
+      { scale: reqScale, maxScale: MAX_OUTPUT_SCALE },
+    );
   }
   if (!Number.isFinite(reqW) || reqW < 0 || !Number.isInteger(reqW) || reqW > MAX_WEB_EDGE) {
-    throw new Error(`outputWidth must be an integer between 0 and ${MAX_WEB_EDGE}`);
+    throw createResizeError(
+      RESIZE_ERROR_CODES.INVALID_WIDTH,
+      `outputWidth must be an integer between 0 and ${MAX_WEB_EDGE}`,
+      { width: reqW, maxEdge: MAX_WEB_EDGE },
+    );
   }
   if (!Number.isFinite(reqH) || reqH < 0 || !Number.isInteger(reqH) || reqH > MAX_WEB_EDGE) {
-    throw new Error(`outputHeight must be an integer between 0 and ${MAX_WEB_EDGE}`);
+    throw createResizeError(
+      RESIZE_ERROR_CODES.INVALID_HEIGHT,
+      `outputHeight must be an integer between 0 and ${MAX_WEB_EDGE}`,
+      { height: reqH, maxEdge: MAX_WEB_EDGE },
+    );
   }
   if (reqScale > 0 && (reqW > 0 || reqH > 0)) {
-    throw new Error('outputScale cannot be combined with outputWidth or outputHeight');
+    throw createResizeError(
+      RESIZE_ERROR_CODES.CONFLICTING_OPTIONS,
+      'outputScale cannot be combined with outputWidth or outputHeight',
+      { outputScale: reqScale, outputWidth: reqW, outputHeight: reqH },
+    );
   }
 
   const nativeW = w0 * s0;
@@ -77,10 +114,24 @@ export function resolveOutputDimensions({
   }
 
   if (dstW > MAX_WEB_EDGE || dstH > MAX_WEB_EDGE) {
-    throw new Error(`Target dimensions ${dstW}×${dstH} exceed maximum edge limit (${MAX_WEB_EDGE} px)`);
+    throw createResizeError(
+      RESIZE_ERROR_CODES.EXCEEDS_MAX_EDGE,
+      `Target dimensions ${dstW}×${dstH} exceed maximum edge limit (${MAX_WEB_EDGE} px)`,
+      { width: dstW, height: dstH, maxEdge: MAX_WEB_EDGE },
+    );
   }
   if (dstW * dstH > MAX_WEB_PIXELS) {
-    throw new Error(`Target resolution ${dstW}×${dstH} exceeds maximum pixel limit (100 MP)`);
+    throw createResizeError(
+      RESIZE_ERROR_CODES.EXCEEDS_MAX_PIXELS,
+      `Target resolution ${dstW}×${dstH} exceeds maximum pixel limit (100 MP)`,
+      {
+        width: dstW,
+        height: dstH,
+        pixels: dstW * dstH,
+        maxPixels: MAX_WEB_PIXELS,
+        maxMegapixels: MAX_WEB_PIXELS / 1_000_000,
+      },
+    );
   }
 
   return {
