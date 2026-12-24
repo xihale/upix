@@ -7,8 +7,9 @@ import {
   getOutputFormats, hasAnyBackend, inferInputFormat, isFollowOutputFormat, normalizeOutputFormat,
 } from './format.js';
 import {
-  accordion, progressBar, rangeRow, recBadge, scaleBadge, sceneBadges, section, segmented, selectControl, stackField, switchRow,
+  accordion, pickBadge, progressBar, rangeRow, scaleBadge, sceneBadges, section, segmented, selectControl, stackField, switchRow,
 } from './controls.js';
+import { getModelHint, isCuratedPick } from './modelCatalogMeta.js';
 import { mountModelPicker } from './modelPicker.js';
 import { t } from '../i18n/index.js';
 import { DEFAULT_FILENAME_TEMPLATE, formatOutputFilename } from '../runtime/image-io.js';
@@ -25,13 +26,14 @@ export function mountInspector({ host, store, actions }) {
   const modelHeadEnd = h('span', { class: 'sec-end' }, modelState);
 
   const modelName = h('span', { class: 'model-name mono truncate' });
+  const modelDesc = h('span', { class: 'model-desc', hidden: true });
   const modelTags = h('span', { class: 'model-tags' });
   const modelTrigger = h('button', {
     type: 'button', class: 'model-trigger', 'aria-haspopup': 'dialog',
     title: t('inspector.selectModelTitle'),
     onclick: () => picker.open(modelTrigger),
   },
-  h('span', { class: 'model-main' }, modelName, modelTags),
+  h('span', { class: 'model-main' }, modelName, modelDesc, modelTags),
   icon('chevron-down', 14, 'model-chevron'));
   const modelBar = progressBar(t('common.downloadProgress'));
 
@@ -354,14 +356,19 @@ export function mountInspector({ host, store, actions }) {
   store.subscribe(['models', 'settings', 'downloads', 'modelsLoading', 'locale'], s => {
     const m = modelOf(s);
     const dl = m && s.downloads[m.name];
+    const hint = m ? getModelHint(m) : '';
+    const pick = m ? isCuratedPick(m) : false;
     text(modelName, m ? (m.shortName || m.name) : s.modelsLoading ? t('common.loading') : t('inspector.selectModel'));
-    modelName.title = m?.name ?? '';
+    modelName.title = m ? (hint ? `${m.name} — ${hint}` : m.name) : '';
+    text(modelDesc, hint);
+    modelDesc.hidden = !hint;
+    modelDesc.title = hint;
     const badgeKey = m
-      ? `${s.locale}|${m.name}|${m.scale}|${Array.isArray(m.scene) ? m.scene.join(',') : (m.scene ?? '')}|${m.recommended ? 1 : 0}`
+      ? `${s.locale}|${m.name}|${m.scale}|${Array.isArray(m.scene) ? m.scene.join(',') : (m.scene ?? '')}|${pick ? 1 : 0}`
       : '';
     if (badgeKey !== lastBadgeKey) {
       lastBadgeKey = badgeKey;
-      modelTags.replaceChildren(...(m ? [scaleBadge(m.scale), ...sceneBadges(m.scene), ...(m.recommended ? [recBadge()] : [])] : []));
+      modelTags.replaceChildren(...(m ? [scaleBadge(m.scale), ...sceneBadges(m.scene), ...(pick ? [pickBadge()] : [])] : []));
     }
     modelBar.el.hidden = !(dl && !dl.error);
     if (!m) {

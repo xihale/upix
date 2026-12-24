@@ -44,8 +44,9 @@ namespace detail {
 extern std::mutex g_vulkan_init_mutex;
 
 // Blob-cache budget in bytes. UPIX_GPU_BLOB_BUDGET_MB wins (0 disables the
-// cap, malformed falls back); default = min(heap_budget_mb, 1024) MB with a
-// 1024 MB floor when the heap query failed (heap_budget_mb == 0).
+// cap, malformed/negative falls back); default = 50% of heap_budget_mb clamped
+// to [256, 4096] MB and bounded by heap_budget_mb, with a 1024 MB fallback
+// when the heap query failed (heap_budget_mb == 0).
 size_t gpu_blob_budget_from(size_t heap_budget_mb, const char* env_value_or_null);
 
 // Idempotent per VulkanDevice instance: drain the device's blob-allocator
@@ -60,9 +61,10 @@ void seed_budgeted_blob_allocator(const ncnn::VulkanDevice* dev);
 
 // Called by VkAllocGuard's constructor/destructor to track active GPU passes
 // per seeded allocator and, at the proven-quiescent point of a pipeline pass
-// (all submits waited), release fully-free blocks down to both the
-// allocator's own cap and the shared global cap across all seeded allocators
-// without evicting from any allocator with an active pass.
+// (all submits waited), enforce the shared global cap across all seeded
+// allocators with hysteresis and a fair per-queue floor: over-share idle
+// queues are evicted first, and active allocators (active_passes > 0) are
+// never evicted.
 void begin_budgeted_blob_pass(ncnn::VkAllocator* allocator);
 void end_budgeted_blob_pass(ncnn::VkAllocator* allocator);
 void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator);
@@ -110,9 +112,10 @@ public:
     void on_unregister();
 
     // Release fully-free blocks (buffer + image) back to the driver until the
-    // bound total is at or under the budget. ONLY valid at a quiescent point —
-    // every submit that references this allocator's memory must have completed
-    // (VkAllocGuard destructor). Mid-pass frees are a device-loss hazard.
+    // bound total is at or under the budget, ONLY when active_passes_ == 0.
+    // ONLY valid at a quiescent point — every submit that references this
+    // allocator's memory must have completed (VkAllocGuard destructor).
+    // Mid-pass frees are a device-loss hazard.
     void trim_to_budget();
 
     // Evicts a single fully-free block (buffer first, then image) ONLY when

@@ -43,13 +43,31 @@ runs:
             -dname "CN=Android Debug,O=Android,C=US"
         fi
 
-    - name: Install pinned NDK
+    - name: Resolve pinned NDK version
+      id: ndk-ver
       if: inputs.install-ndk == 'true'
       shell: bash
       run: |
         ndk="$(sed -n 's/^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
           apps/app/build.gradle.kts | head -n1)"
         [[ -n "$ndk" ]] || { echo "ndkVersion not found in apps/app/build.gradle.kts" >&2; exit 1; }
-        sdkmanager --install "ndk;${ndk}"
+        echo "version=${ndk}" >> "$GITHUB_OUTPUT"
         echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ndk}" >> "$GITHUB_ENV"
         echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${ndk}" >> "$GITHUB_ENV"
+
+    - name: Cache pinned NDK
+      id: ndk-cache
+      if: inputs.install-ndk == 'true'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4 (v4.3.0)
+      with:
+        path: ${{ env.ANDROID_HOME }}/ndk/${{ steps.ndk-ver.outputs.version }}
+        key: android-ndk-${{ runner.os }}-${{ runner.arch }}-${{ steps.ndk-ver.outputs.version }}
+
+    - name: Install pinned NDK
+      if: inputs.install-ndk == 'true' && steps.ndk-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        ndk="${{ steps.ndk-ver.outputs.version }}"
+        if [[ ! -f "${ANDROID_HOME}/ndk/${ndk}/source.properties" ]]; then
+          sdkmanager --install "ndk;${ndk}"
+        fi
