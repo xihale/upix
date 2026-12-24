@@ -27,6 +27,7 @@
 
 #include "core/engine.hpp"
 #include "core/gpu_precision.hpp"
+#include "core/ncnn_gpu_pipeline_internal.hpp"
 #include "core/spirv_pack.hpp"
 #include "core/vulkan_shaders.hpp"
 #include "utils/benchmark.hpp"  // Timer
@@ -215,29 +216,25 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
 
     ncnn::VkCompute& cmd = *ctx.cmd;
 
-    ncnn::Mat in_cpu(static_cast<int>(in_total), const_cast<float*>(input), 4u);
+    std::vector<ncnn::VkMat> float_upload_staging;
     ncnn::VkMat in_gpu_hwc;
-    cmd.record_clone(in_cpu, in_gpu_hwc, opt);
+    if (!detail::stage_raw_input(cmd, staging_vkallocator,
+                                 input, in_total * sizeof(float), 4u,
+                                 opt, in_gpu_hwc, float_upload_staging)) {
+        cmd.reset();
+        return -1;
+    }
 
     const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
     ncnn::VkMat in_gpu_chw;
     in_gpu_chw.create(width, height, channels, in_elemsize, 1, blob_vkallocator);
+    if (in_gpu_chw.empty()) {
+        cmd.reset();
+        return -1;
+    }
 
-    std::vector<ncnn::VkMat> pre_bindings(2);
-    pre_bindings[0] = in_gpu_hwc;
-    pre_bindings[1] = in_gpu_chw;
-
-    std::vector<ncnn::vk_constant_type> pre_constants(4);
-    pre_constants[0].i = width;
-    pre_constants[1].i = height;
-    pre_constants[2].i = channels;
-    pre_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
-
-    ncnn::VkMat pre_dispatcher;
-    pre_dispatcher.w = (width * height + 1) / 2;
-    pre_dispatcher.h = channels;
-    pre_dispatcher.c = 1;
-    cmd.record_pipeline(ctx.preproc.get(), pre_bindings, pre_constants, pre_dispatcher);
+    detail::record_hwc_to_chw(cmd, ctx.preproc.get(),
+                              in_gpu_hwc, in_gpu_chw, width, height, channels);
 
     ncnn::Extractor ex = ctx.net->create_extractor();
     ex.set_light_mode(true);
@@ -251,7 +248,10 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
     } else {
         ret = ex.input("data", in_gpu_chw);
     }
-    if (ret != 0) return ret;
+    if (ret != 0) {
+        cmd.reset();
+        return ret;
+    }
 
     ncnn::VkMat out_gpu;
     if (ctx.output_idx >= 0) {
@@ -260,16 +260,27 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
         ret = ex.extract("output", out_gpu, cmd);
         if (ret != 0) ret = ex.extract("out", out_gpu, cmd);
     }
-    if (ret != 0) return ret;
+    if (ret != 0) {
+        cmd.reset();
+        return ret;
+    }
 
     if (out_gpu.elempack != 1) {
         ncnn::VkMat out_unpacked;
         ctx.vkdev->convert_packing(out_gpu, out_unpacked, 1, cmd, opt);
+        if (out_unpacked.data == nullptr) {
+            cmd.reset();
+            return -1;
+        }
         out_gpu = out_unpacked;
     }
 
     ncnn::VkMat out_gpu_hwc;
     out_gpu_hwc.create(static_cast<int>(out_total), 4u, blob_vkallocator);
+    if (out_gpu_hwc.empty()) {
+        cmd.reset();
+        return -1;
+    }
 
     std::vector<ncnn::VkMat> post_bindings(2);
     post_bindings[0] = out_gpu;
@@ -287,8 +298,12 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
     post_dispatcher.c = 1;
     cmd.record_pipeline(ctx.postproc.get(), post_bindings, post_constants, post_dispatcher);
 
-    ncnn::Mat out_cpu(static_cast<int>(out_total), output, 4u);
+    ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, output);
     cmd.record_clone(out_gpu_hwc, out_cpu, opt);
+    if (out_cpu.data != static_cast<void*>(output)) {
+        cmd.reset();
+        return -1;
+    }
 
     ret = cmd.submit_and_wait();
     // reset() the command buffer for the next tile instead of destruct/reconstruct.

@@ -41,7 +41,8 @@ namespace upix {
         std::string stream = std::format(
             "stage={}, initialized={}, model_loaded={}, gpu_layout_ready={}, gpu_u8_ready={},"
             " gpu_crop_ready={}, gpu_crop_u8_ready={}, gpu_tile_ready={}, pre_u8={}, post_u8={},"
-            " quant_u8={}, fp16_packed={}, fp16_storage={}, fp16_arith={}, int8_storage={}",
+            " quant_u8={}, fp16_packed={}, fp16_storage={}, fp16_arith={}, int8_storage={},"
+            " cooperative_matrix={}, subgroup_ops={}",
             stage, initialized_ ? 1 : 0, model_loaded_ ? 1 : 0,
             gpu_layout_pipeline_ready_ ? 1 : 0, gpu_layout_u8_pipeline_ready_ ? 1 : 0,
             gpu_crop_pipeline_ready_ ? 1 : 0, gpu_crop_u8_pipeline_ready_ ? 1 : 0,
@@ -50,7 +51,8 @@ namespace upix {
             postproc_chw_to_hwc_u8_ != nullptr ? 1 : 0,
             quantize_hwc_to_u8_ != nullptr ? 1 : 0,
             net_->opt.use_fp16_packed ? 1 : 0, net_->opt.use_fp16_storage ? 1 : 0,
-            net_->opt.use_fp16_arithmetic ? 1 : 0, net_->opt.use_int8_storage ? 1 : 0);
+            net_->opt.use_fp16_arithmetic ? 1 : 0, net_->opt.use_int8_storage ? 1 : 0,
+            net_->opt.use_cooperative_matrix ? 1 : 0, net_->opt.use_subgroup_ops ? 1 : 0);
 
         if (vkdev_ != nullptr) {
             stream += std::format(", heap_budget_mb={}", vkdev_->get_heap_budget());

@@ -44,6 +44,8 @@ struct Process {
     bool output_width_explicit = false;
     int output_height = 0;          // 0 = auto
     bool output_height_explicit = false;
+    std::string resize_filter = "lanczos";
+    bool resize_filter_explicit = false;
     // Per-format encoder knobs (see upix::EncoderOptions). Same override
     // semantics as output_quality: *_explicit is set by cli_app.cpp when the
     // flag was given, and only explicit flags override the config file.
@@ -118,7 +120,7 @@ struct Daemon {
     bool force_cpu = false;
     bool foreground = false;
     int idle_timeout_s = 600;       // exit after this many idle seconds (0 = never)
-    bool json = false;              // status: one-shot JSON document on stdout
+    bool json = false;              // stop/status: one-shot JSON document on stdout
 };
 
 // `completions <bash|zsh|fish>` — emit a shell completion script to stdout,

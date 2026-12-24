@@ -13,6 +13,22 @@ pub const NAMESPACE_URN: []const u8 = "urn:upix:sr:1";
 pub const JPEG_XMP_NAMESPACE: []const u8 = "http://ns.adobe.com/xap/1.0/\x00";
 const ATTRIBUTE_WINDOW_BYTES: usize = 512;
 
+// Caps matching share/utils/image_internal.hpp so hostile or truncated
+// containers degrade gracefully without unbounded WASM allocations.
+pub const MAX_EXIF_BYTES: usize = 4 << 20; // 4 MiB
+pub const MAX_ICC_BYTES: usize = 16 << 20; // 16 MiB
+
+pub const ImageMetadata = struct {
+    exif: []u8 = &.{},
+    icc: []u8 = &.{},
+
+    pub fn deinit(self: *ImageMetadata, allocator: Allocator) void {
+        if (self.exif.len > 0) allocator.free(self.exif);
+        if (self.icc.len > 0) allocator.free(self.icc);
+        self.* = .{};
+    }
+};
+
 pub const CodecError = error{
     OutOfMemory,
     InvalidDimensions,
@@ -218,6 +234,267 @@ fn readU32(p: []const u8, little: bool) u32 {
     return if (little) mem.readInt(u32, p[0..4], .little) else mem.readInt(u32, p[0..4], .big);
 }
 
+/// Strip an optional 6-byte `"Exif\0\0"` prefix and validate the TIFF header
+/// (`"II\x2A\x00"` or `"MM\x00\x2A"`, >= 8 bytes). Returns empty slice if invalid.
+pub fn stripExifHeader(raw_in: []const u8) []const u8 {
+    var raw = raw_in;
+    if (raw.len >= 6 and mem.eql(u8, raw[0..6], "Exif\x00\x00")) {
+        raw = raw[6..];
+    }
+    if (raw.len < 8) return &.{};
+    const is_le = raw[0] == 'I' and raw[1] == 'I' and mem.readInt(u16, raw[2..4], .little) == 42;
+    const is_be = raw[0] == 'M' and raw[1] == 'M' and mem.readInt(u16, raw[2..4], .big) == 42;
+    if (!is_le and !is_be) return &.{};
+    return raw;
+}
+
+/// Reset the IFD0 Orientation tag (0x0112) to value 1 in place inside a raw
+/// EXIF TIFF buffer, preserving the TIFF's endianness.
+pub fn normalizeExifOrientation(tiff: []u8) bool {
+    if (tiff.len < 8) return false;
+    const little: bool = if (tiff[0] == 'I' and tiff[1] == 'I')
+        true
+    else if (tiff[0] == 'M' and tiff[1] == 'M')
+        false
+    else
+        return false;
+
+    if (readU16(tiff[2..4], little) != 42) return false;
+    const ifd_off: usize = readU32(tiff[4..8], little);
+    if (ifd_off + 2 > tiff.len) return false;
+    const entries: usize = readU16(tiff[ifd_off .. ifd_off + 2], little);
+    const dir_bytes = std.math.mul(usize, entries, 12) catch return false;
+    if (ifd_off + 2 + dir_bytes > tiff.len) return false;
+
+    var i: usize = 0;
+    while (i < entries) : (i += 1) {
+        const e = tiff[ifd_off + 2 + 12 * i ..];
+        if (readU16(e[0..2], little) == 0x0112 and
+            readU16(e[2..4], little) == 3 and
+            readU32(e[4..8], little) >= 1)
+        {
+            const cur = readU16(e[8..10], little);
+            if (cur == 1) return false;
+            if (little) {
+                e[8] = 0x01;
+                e[9] = 0x00;
+            } else {
+                e[8] = 0x00;
+                e[9] = 0x01;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+fn zlibInflateBounded(allocator: Allocator, src: []const u8, max_out: usize) Allocator.Error!?[]u8 {
+    if (src.len == 0 or max_out == 0) return null;
+    var in_reader: std.Io.Reader = .fixed(src);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    const decomp_buf = try allocator.alloc(u8, flate.max_window_len);
+    defer allocator.free(decomp_buf);
+    const decomp = try allocator.create(flate.Decompress);
+    defer allocator.destroy(decomp);
+    decomp.* = .init(&in_reader, .zlib, decomp_buf);
+
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = decomp.reader.readSliceShort(&chunk) catch {
+            out.deinit(allocator);
+            return null;
+        };
+        if (n == 0) break;
+        if (n > max_out - out.items.len) {
+            out.deinit(allocator);
+            return null;
+        }
+        try out.appendSlice(allocator, chunk[0..n]);
+    }
+    if (out.items.len == 0) {
+        out.deinit(allocator);
+        return null;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn extractPngMetadata(allocator: Allocator, buffer: []const u8) Allocator.Error!ImageMetadata {
+    var meta = ImageMetadata{};
+    errdefer meta.deinit(allocator);
+    if (buffer.len < 8 or !mem.eql(u8, buffer[0..8], &PNG_SIG)) return meta;
+
+    var pos: usize = 8;
+    while (pos + 12 <= buffer.len) {
+        const clen: usize = mem.readInt(u32, buffer[pos..][0..4], .big);
+        const ctype = buffer[pos + 4 .. pos + 8];
+        if (clen > buffer.len - (pos + 12)) break;
+        const payload = buffer[pos + 8 .. pos + 8 + clen];
+        pos += 12 + clen;
+
+        if (mem.eql(u8, ctype, "IEND")) break;
+        if (mem.eql(u8, ctype, "eXIf")) {
+            if (meta.exif.len == 0 and payload.len <= MAX_EXIF_BYTES) {
+                const tiff = stripExifHeader(payload);
+                if (tiff.len > 0) {
+                    meta.exif = try allocator.dupe(u8, tiff);
+                }
+            }
+        } else if (mem.eql(u8, ctype, "iCCP")) {
+            if (meta.icc.len == 0 and payload.len >= 3) {
+                const max_name = @min(payload.len, 80);
+                var nul: usize = 0;
+                while (nul < max_name and payload[nul] != 0) : (nul += 1) {}
+                if (nul >= 1 and nul + 2 < payload.len and payload[nul] == 0 and payload[nul + 1] == 0) {
+                    if (try zlibInflateBounded(allocator, payload[nul + 2 ..], MAX_ICC_BYTES)) |inflated| {
+                        meta.icc = inflated;
+                    }
+                }
+            }
+        }
+    }
+    return meta;
+}
+
+fn extractJpegMetadata(allocator: Allocator, buffer: []const u8) Allocator.Error!ImageMetadata {
+    var meta = ImageMetadata{};
+    errdefer meta.deinit(allocator);
+    if (buffer.len < 4 or buffer[0] != 0xFF or buffer[1] != 0xD8) return meta;
+
+    var icc_total: u8 = 0;
+    var icc_chunks: [255][]const u8 = @splat(&.{});
+    var icc_seen: [255]bool = @splat(false);
+    var icc_accum_bytes: usize = 0;
+    var icc_corrupt = false;
+
+    var pos: usize = 2;
+    while (pos + 4 <= buffer.len) {
+        if (buffer[pos] != 0xFF) break;
+        var m = pos + 1;
+        while (m < buffer.len and buffer[m] == 0xFF) : (m += 1) {}
+        if (m >= buffer.len) break;
+        const marker = buffer[m];
+        if (marker == 0x01 or (marker >= 0xD0 and marker <= 0xD8)) {
+            pos = m + 1;
+            continue;
+        }
+        if (marker == 0xDA or marker == 0xD9) break;
+        if (buffer.len - m < 3) break;
+        const seg_len: usize = mem.readInt(u16, buffer[m + 1 ..][0..2], .big);
+        if (seg_len < 2) break;
+        const payload_len = seg_len - 2;
+        const seg_start = m + 3;
+        if (payload_len > buffer.len - seg_start) break;
+        const payload = buffer[seg_start .. seg_start + payload_len];
+
+        if (marker == 0xE1 and meta.exif.len == 0 and payload.len >= 6 and
+            mem.eql(u8, payload[0..6], "Exif\x00\x00") and
+            payload.len - 6 <= MAX_EXIF_BYTES)
+        {
+            const tiff = stripExifHeader(payload[6..]);
+            if (tiff.len > 0) {
+                meta.exif = try allocator.dupe(u8, tiff);
+            }
+        } else if (marker == 0xE2 and !icc_corrupt and payload.len >= 14 and
+            mem.eql(u8, payload[0..12], "ICC_PROFILE\x00"))
+        {
+            const seq = payload[12];
+            const total = payload[13];
+            if (seq >= 1 and total >= 1 and seq <= total) {
+                if (icc_total == 0) {
+                    icc_total = total;
+                }
+                if (total != icc_total) {
+                    icc_corrupt = true;
+                } else if (!icc_seen[seq - 1]) {
+                    const part_len = payload.len - 14;
+                    if (part_len > MAX_ICC_BYTES - icc_accum_bytes) {
+                        icc_corrupt = true;
+                    } else {
+                        icc_chunks[seq - 1] = payload[14..];
+                        icc_seen[seq - 1] = true;
+                        icc_accum_bytes += part_len;
+                    }
+                }
+            }
+        }
+        pos = seg_start + payload_len;
+    }
+
+    if (!icc_corrupt and icc_total > 0 and icc_accum_bytes > 0) {
+        var complete = true;
+        for (0..icc_total) |i| {
+            if (!icc_seen[i]) {
+                complete = false;
+                break;
+            }
+        }
+        if (complete) {
+            const assembled = try allocator.alloc(u8, icc_accum_bytes);
+            var dst_off: usize = 0;
+            for (0..icc_total) |i| {
+                const part = icc_chunks[i];
+                @memcpy(assembled[dst_off .. dst_off + part.len], part);
+                dst_off += part.len;
+            }
+            meta.icc = assembled;
+        }
+    }
+    return meta;
+}
+
+fn extractWebpMetadata(allocator: Allocator, buffer: []const u8) Allocator.Error!ImageMetadata {
+    var meta = ImageMetadata{};
+    errdefer meta.deinit(allocator);
+    if (buffer.len < 20 or !mem.eql(u8, buffer[0..4], "RIFF") or !mem.eql(u8, buffer[8..12], "WEBP")) {
+        return meta;
+    }
+    const riff_size: usize = mem.readInt(u32, buffer[4..8], .little);
+    const body_end = @min(riff_size +| 8, buffer.len);
+    var offset: usize = 12;
+
+    while (offset + 8 <= body_end) {
+        const ctype = buffer[offset .. offset + 4];
+        const csize: usize = mem.readInt(u32, buffer[offset + 4 ..][0..4], .little);
+        const payload_start = offset + 8;
+        const payload_end = std.math.add(usize, payload_start, csize) catch break;
+        if (payload_end > body_end) break;
+        const payload = buffer[payload_start..payload_end];
+        const padded_end = @min(payload_end + (csize & 1), body_end);
+
+        if (mem.eql(u8, ctype, "EXIF") and meta.exif.len == 0 and payload.len > 0 and payload.len <= MAX_EXIF_BYTES) {
+            const tiff = stripExifHeader(payload);
+            if (tiff.len > 0) {
+                meta.exif = try allocator.dupe(u8, tiff);
+            }
+        } else if (mem.eql(u8, ctype, "ICCP") and meta.icc.len == 0 and payload.len > 0 and payload.len <= MAX_ICC_BYTES) {
+            meta.icc = try allocator.dupe(u8, payload);
+        }
+        offset = padded_end;
+    }
+    return meta;
+}
+
+/// Extract raw EXIF TIFF bytes and uncompressed ICC profile bytes from JPEG,
+/// PNG, or WebP containers, resetting IFD0 Orientation to 1 in place.
+/// Enforces `MAX_EXIF_BYTES` / `MAX_ICC_BYTES` and degrades gracefully on
+/// corrupt or unsupported inputs.
+pub fn extractMetadata(allocator: Allocator, buffer: []const u8) Allocator.Error!ImageMetadata {
+    var meta = ImageMetadata{};
+    if (buffer.len >= 8 and mem.eql(u8, buffer[0..8], &PNG_SIG)) {
+        meta = try extractPngMetadata(allocator, buffer);
+    } else if (buffer.len >= 4 and buffer[0] == 0xFF and buffer[1] == 0xD8) {
+        meta = try extractJpegMetadata(allocator, buffer);
+    } else if (buffer.len >= 20 and mem.eql(u8, buffer[0..4], "RIFF") and mem.eql(u8, buffer[8..12], "WEBP")) {
+        meta = try extractWebpMetadata(allocator, buffer);
+    }
+    if (meta.exif.len > 0) {
+        _ = normalizeExifOrientation(meta.exif);
+    }
+    return meta;
+}
+
 fn orientationFromTiff(tiff: []const u8) u8 {
     if (tiff.len < 8) return 1;
     const little: bool = if (tiff[0] == 'I' and tiff[1] == 'I')
@@ -369,9 +646,19 @@ fn webpBitstreamDims(ctype: []const u8, p: []const u8) ?struct { u32, u32 } {
     return null;
 }
 
-/// Attach or replace an `"XMP "` metadata chunk inside an encoded WebP RIFF container.
-pub fn webpAttachXmp(allocator: Allocator, webp_bytes: []const u8, xmp: []const u8) CodecError![]u8 {
-    if (xmp.len == 0) {
+/// Attach or replace `"XMP "`, `"EXIF"`, and `"ICCP"` metadata chunks inside an
+/// encoded WebP RIFF container (RFC 9649 §2.5 chunk order).
+pub fn webpAttachMetadata(
+    allocator: Allocator,
+    webp_bytes: []const u8,
+    xmp: []const u8,
+    exif_in: []const u8,
+    icc_in: []const u8,
+) CodecError![]u8 {
+    const exif_tiff = if (exif_in.len > 0 and exif_in.len <= MAX_EXIF_BYTES) stripExifHeader(exif_in) else &[_]u8{};
+    const icc = if (icc_in.len > 0 and icc_in.len <= MAX_ICC_BYTES) icc_in else &[_]u8{};
+
+    if (xmp.len == 0 and exif_tiff.len == 0 and icc.len == 0) {
         return allocator.dupe(u8, webp_bytes);
     }
     if (webp_bytes.len < 20 or !mem.eql(u8, webp_bytes[0..4], "RIFF") or !mem.eql(u8, webp_bytes[8..12], "WEBP")) {
@@ -387,6 +674,7 @@ pub fn webpAttachXmp(allocator: Allocator, webp_bytes: []const u8, xmp: []const 
     var has_alpha = false;
     var iccp_chunk: ?[]const u8 = null;
     var exif_chunk: ?[]const u8 = null;
+    var xmp_chunk: ?[]const u8 = null;
     var image_chunks: std.ArrayList([]const u8) = .empty;
     defer image_chunks.deinit(allocator);
     var first_image_ctype: ?[]const u8 = null;
@@ -424,7 +712,7 @@ pub fn webpAttachXmp(allocator: Allocator, webp_bytes: []const u8, xmp: []const 
             }
             try image_chunks.append(allocator, full_chunk);
         } else if (mem.eql(u8, ctype, "XMP ")) {
-            // Replaced below.
+            xmp_chunk = full_chunk;
         } else {
             try image_chunks.append(allocator, full_chunk);
         }
@@ -442,14 +730,19 @@ pub fn webpAttachXmp(allocator: Allocator, webp_bytes: []const u8, xmp: []const 
         return error.InvalidDimensions;
     }
 
-    var flags: u8 = vp8x_flags | 0x04;
+    const has_iccp = icc.len > 0 or iccp_chunk != null;
+    const has_exif = exif_tiff.len > 0 or exif_chunk != null;
+    const has_xmp = xmp.len > 0 or xmp_chunk != null;
+
+    var flags: u8 = vp8x_flags & ~@as(u8, 0x20 | 0x08 | 0x04);
     if (has_alpha) flags |= 0x10;
-    if (iccp_chunk != null) flags |= 0x20;
-    if (exif_chunk != null) flags |= 0x08;
+    if (has_iccp) flags |= 0x20;
+    if (has_exif) flags |= 0x08;
+    if (has_xmp) flags |= 0x04;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, webp_bytes.len + xmp.len + 32);
+    try out.ensureTotalCapacity(allocator, webp_bytes.len + xmp.len + exif_tiff.len + icc.len + 64);
 
     try out.appendSlice(allocator, "RIFF");
     try out.appendSlice(allocator, &[_]u8{ 0, 0, 0, 0 });
@@ -475,19 +768,46 @@ pub fn webpAttachXmp(allocator: Allocator, webp_bytes: []const u8, xmp: []const 
         @intCast((h1 >> 16) & 0xFF),
     });
 
-    if (iccp_chunk) |iccp| try out.appendSlice(allocator, iccp);
-    for (image_chunks.items) |chunk| try out.appendSlice(allocator, chunk);
-    if (exif_chunk) |exif| try out.appendSlice(allocator, exif);
+    if (icc.len > 0) {
+        try out.appendSlice(allocator, "ICCP");
+        mem.writeInt(u32, &le32, @intCast(icc.len), .little);
+        try out.appendSlice(allocator, &le32);
+        try out.appendSlice(allocator, icc);
+        if ((icc.len & 1) == 1) try out.append(allocator, 0);
+    } else if (iccp_chunk) |iccp| {
+        try out.appendSlice(allocator, iccp);
+    }
 
-    try out.appendSlice(allocator, "XMP ");
-    mem.writeInt(u32, &le32, @intCast(xmp.len), .little);
-    try out.appendSlice(allocator, &le32);
-    try out.appendSlice(allocator, xmp);
-    if ((xmp.len & 1) == 1) try out.append(allocator, 0);
+    for (image_chunks.items) |chunk| try out.appendSlice(allocator, chunk);
+
+    if (exif_tiff.len > 0) {
+        try out.appendSlice(allocator, "EXIF");
+        mem.writeInt(u32, &le32, @intCast(exif_tiff.len), .little);
+        try out.appendSlice(allocator, &le32);
+        try out.appendSlice(allocator, exif_tiff);
+        if ((exif_tiff.len & 1) == 1) try out.append(allocator, 0);
+    } else if (exif_chunk) |exif| {
+        try out.appendSlice(allocator, exif);
+    }
+
+    if (xmp.len > 0) {
+        try out.appendSlice(allocator, "XMP ");
+        mem.writeInt(u32, &le32, @intCast(xmp.len), .little);
+        try out.appendSlice(allocator, &le32);
+        try out.appendSlice(allocator, xmp);
+        if ((xmp.len & 1) == 1) try out.append(allocator, 0);
+    } else if (xmp_chunk) |existing_xmp| {
+        try out.appendSlice(allocator, existing_xmp);
+    }
 
     const final_riff_size: u32 = @intCast(out.items.len - 8);
     mem.writeInt(u32, out.items[4..8], final_riff_size, .little);
     return out.toOwnedSlice(allocator);
+}
+
+/// Attach or replace an `"XMP "` metadata chunk inside an encoded WebP RIFF container.
+pub fn webpAttachXmp(allocator: Allocator, webp_bytes: []const u8, xmp: []const u8) CodecError![]u8 {
+    return webpAttachMetadata(allocator, webp_bytes, xmp, &.{}, &.{});
 }
 
 // ============================================================================
@@ -522,6 +842,30 @@ fn paethPredictor(a: u8, b: u8, c: u8) u8 {
     return c;
 }
 
+fn buildPngIccpPayload(allocator: Allocator, icc: []const u8) Allocator.Error!?[]u8 {
+    if (icc.len == 0 or icc.len > MAX_ICC_BYTES) return null;
+    var comp_aw: std.Io.Writer.Allocating = try .initCapacity(allocator, @max(256, icc.len / 2));
+    defer comp_aw.deinit();
+
+    const comp_buf = try allocator.alloc(u8, flate.max_window_len);
+    defer allocator.free(comp_buf);
+    const comp = try allocator.create(flate.Compress);
+    defer allocator.destroy(comp);
+
+    comp.* = flate.Compress.init(&comp_aw.writer, comp_buf, .zlib, .default) catch return null;
+    comp.writer.writeAll(icc) catch return null;
+    comp.finish() catch return null;
+
+    const compressed = comp_aw.written();
+    const profile_name = "ICC Profile";
+    const payload = try allocator.alloc(u8, profile_name.len + 2 + compressed.len);
+    @memcpy(payload[0..profile_name.len], profile_name);
+    payload[profile_name.len] = 0; // NUL terminator
+    payload[profile_name.len + 1] = 0; // compression method: zlib deflate
+    @memcpy(payload[profile_name.len + 2 ..], compressed);
+    return payload;
+}
+
 /// Encode 8-bit pixels (1/2/3/4 ch) to PNG, optionally embedding `iTXt` `"XML:com.adobe.xmp"`.
 pub fn encodePng(
     allocator: Allocator,
@@ -532,6 +876,22 @@ pub fn encodePng(
     quality: i32,
     png_level: i32,
     xmp: []const u8,
+) CodecError![]u8 {
+    return encodePngWithMetadata(allocator, pixels, width, height, channels, quality, png_level, xmp, &.{}, &.{});
+}
+
+/// Encode 8-bit pixels (1/2/3/4 ch) to PNG, optionally embedding `iCCP`, `eXIf`, and `iTXt` XMP.
+pub fn encodePngWithMetadata(
+    allocator: Allocator,
+    pixels: []const u8,
+    width: u32,
+    height: u32,
+    channels: u32,
+    quality: i32,
+    png_level: i32,
+    xmp: []const u8,
+    exif: []const u8,
+    icc: []const u8,
 ) CodecError![]u8 {
     if (width == 0 or height == 0) return error.InvalidDimensions;
     const c: usize = channels;
@@ -632,7 +992,7 @@ pub fn encodePng(
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, 64 + xmp.len + idat_bytes.len);
+    try out.ensureTotalCapacity(allocator, 64 + xmp.len + exif.len + icc.len + idat_bytes.len);
 
     try out.appendSlice(allocator, &PNG_SIG);
 
@@ -645,6 +1005,20 @@ pub fn encodePng(
     ihdr[11] = 0; // filter
     ihdr[12] = 0; // interlace
     try writePngChunk(&out, allocator, "IHDR", &ihdr);
+
+    if (icc.len > 0 and icc.len <= MAX_ICC_BYTES) {
+        if (try buildPngIccpPayload(allocator, icc)) |iccp| {
+            defer allocator.free(iccp);
+            try writePngChunk(&out, allocator, "iCCP", iccp);
+        }
+    }
+
+    if (exif.len > 0 and exif.len <= MAX_EXIF_BYTES) {
+        const tiff = stripExifHeader(exif);
+        if (tiff.len > 0) {
+            try writePngChunk(&out, allocator, "eXIf", tiff);
+        }
+    }
 
     if (xmp.len > 0) {
         const kw = "XML:com.adobe.xmp";
@@ -1344,6 +1718,23 @@ pub fn encodeJpeg(
     subsampling: i32,
     xmp: []const u8,
 ) CodecError![]u8 {
+    return encodeJpegWithMetadata(allocator, pixels, width, height, channels, quality, subsampling, xmp, &.{}, &.{});
+}
+
+/// Encode 8-bit pixels (1/3/4 ch; 4ch premultiplied over black -> RGB) to baseline JPEG,
+/// optionally embedding APP1 EXIF, APP1 XMP, and multi-segment APP2 ICC_PROFILE markers.
+pub fn encodeJpegWithMetadata(
+    allocator: Allocator,
+    pixels: []const u8,
+    width: u32,
+    height: u32,
+    channels: u32,
+    quality: i32,
+    subsampling: i32,
+    xmp: []const u8,
+    exif: []const u8,
+    icc: []const u8,
+) CodecError![]u8 {
     if (width == 0 or height == 0 or width > 65535 or height > 65535) {
         return error.InvalidDimensions;
     }
@@ -1376,7 +1767,7 @@ pub fn encodeJpeg(
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, @max(4096, expected / 4) + xmp.len);
+    try out.ensureTotalCapacity(allocator, @max(4096, expected / 4) + xmp.len + exif.len + icc.len);
 
     // SOI
     try out.appendSlice(allocator, &[_]u8{ 0xFF, 0xD8 });
@@ -1386,6 +1777,17 @@ pub fn encodeJpeg(
         0xFF, 0xE0, 0x00, 16, 'J', 'F', 'I', 'F', 0x00, 1, 1, 0, 0, 1, 0, 1, 0, 0,
     });
 
+    // APP1 EXIF
+    if (exif.len > 0 and exif.len <= MAX_EXIF_BYTES) {
+        const tiff = stripExifHeader(exif);
+        if (tiff.len > 0 and tiff.len <= 65533 - 6) {
+            const seg_len: u16 = @intCast(2 + 6 + tiff.len);
+            try out.appendSlice(allocator, &[_]u8{ 0xFF, 0xE1, @intCast(seg_len >> 8), @intCast(seg_len & 0xFF) });
+            try out.appendSlice(allocator, "Exif\x00\x00");
+            try out.appendSlice(allocator, tiff);
+        }
+    }
+
     // APP1 XMP
     if (xmp.len > 0) {
         const payload_len = JPEG_XMP_NAMESPACE.len + xmp.len;
@@ -1394,6 +1796,23 @@ pub fn encodeJpeg(
             try out.appendSlice(allocator, &[_]u8{ 0xFF, 0xE1, @intCast(seg_len >> 8), @intCast(seg_len & 0xFF) });
             try out.appendSlice(allocator, JPEG_XMP_NAMESPACE);
             try out.appendSlice(allocator, xmp);
+        }
+    }
+
+    // APP2 ICC_PROFILE (multi-segment, 65519 bytes per segment, up to 255 segments)
+    if (icc.len > 0 and icc.len <= MAX_ICC_BYTES) {
+        const max_chunk: usize = 65519;
+        const total_chunks = (icc.len + max_chunk - 1) / max_chunk;
+        if (total_chunks <= 255) {
+            for (0..total_chunks) |ci| {
+                const start = ci * max_chunk;
+                const chunk_len = @min(max_chunk, icc.len - start);
+                const seg_len: u16 = @intCast(2 + 14 + chunk_len);
+                try out.appendSlice(allocator, &[_]u8{ 0xFF, 0xE2, @intCast(seg_len >> 8), @intCast(seg_len & 0xFF) });
+                try out.appendSlice(allocator, "ICC_PROFILE\x00");
+                try out.appendSlice(allocator, &[_]u8{ @intCast(ci + 1), @intCast(total_chunks) });
+                try out.appendSlice(allocator, icc[start .. start + chunk_len]);
+            }
         }
     }
 
@@ -2457,4 +2876,185 @@ test "png 2ch gray-alpha and jpeg 1ch/4ch and autorotate 1..8" {
             try t.expectEqual(@as(u32, 2), rh);
         }
     }
+}
+
+fn makeTestExifTiff(allocator: Allocator, little: bool, orientation: u16) ![]u8 {
+    const model = "Canon EOS R5\x00";
+    const dt = "2026:12:22 06:30:00\x00";
+    const model_off: u32 = 50;
+    const dt_off: u32 = model_off + @as(u32, @intCast(model.len));
+
+    var tiff: std.ArrayList(u8) = .empty;
+    errdefer tiff.deinit(allocator);
+    try tiff.appendSlice(allocator, if (little) "II" else "MM");
+    var b2: [2]u8 = undefined;
+    var b4: [4]u8 = undefined;
+    const endian: std.builtin.Endian = if (little) .little else .big;
+    mem.writeInt(u16, &b2, 42, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u32, &b4, 8, endian);
+    try tiff.appendSlice(allocator, &b4);
+
+    // 3 IFD0 entries: Model (0x0110), Orientation (0x0112), DateTime (0x0132)
+    mem.writeInt(u16, &b2, 3, endian);
+    try tiff.appendSlice(allocator, &b2);
+
+    // Entry 1: Model
+    mem.writeInt(u16, &b2, 0x0110, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u16, &b2, 2, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u32, &b4, @intCast(model.len), endian);
+    try tiff.appendSlice(allocator, &b4);
+    mem.writeInt(u32, &b4, model_off, endian);
+    try tiff.appendSlice(allocator, &b4);
+
+    // Entry 2: Orientation
+    mem.writeInt(u16, &b2, 0x0112, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u16, &b2, 3, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u32, &b4, 1, endian);
+    try tiff.appendSlice(allocator, &b4);
+    mem.writeInt(u16, &b2, orientation, endian);
+    try tiff.appendSlice(allocator, &b2);
+    try tiff.appendSlice(allocator, &[_]u8{ 0, 0 });
+
+    // Entry 3: DateTime
+    mem.writeInt(u16, &b2, 0x0132, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u16, &b2, 2, endian);
+    try tiff.appendSlice(allocator, &b2);
+    mem.writeInt(u32, &b4, @intCast(dt.len), endian);
+    try tiff.appendSlice(allocator, &b4);
+    mem.writeInt(u32, &b4, dt_off, endian);
+    try tiff.appendSlice(allocator, &b4);
+
+    // Next IFD offset = 0
+    try tiff.appendSlice(allocator, &[_]u8{ 0, 0, 0, 0 });
+    try tiff.appendSlice(allocator, model);
+    try tiff.appendSlice(allocator, dt);
+    return tiff.toOwnedSlice(allocator);
+}
+
+test "exif and icc roundtrip across jpeg png and webp with orientation normalization" {
+    const t = std.testing;
+    const xmp = try buildSrXmp(t.allocator, "NomosUni-SPAN-x2", 2, 1730000555);
+    defer t.allocator.free(xmp);
+
+    var icc: [512]u8 = undefined;
+    for (0..icc.len) |i| icc[i] = @intCast((i * 37 + 11) & 0xFF);
+
+    const px: [4 * 4 * 3]u8 = @splat(120);
+    const simple_webp = [_]u8{
+        'R',  'I',  'F',  'F',
+        18,   0,    0,    0,
+        'W',  'E',  'B',  'P',
+        'V',  'P',  '8',  'L',
+        6,    0,    0,    0,
+        0x2F, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    };
+
+    for ([_]bool{ true, false }) |little| {
+        const exif_rot6 = try makeTestExifTiff(t.allocator, little, 6);
+        defer t.allocator.free(exif_rot6);
+
+        // 1. JPEG encode with Orientation=6 EXIF + ICC + XMP -> extract normalizes Orientation to 1
+        const jpg = try encodeJpegWithMetadata(t.allocator, &px, 4, 4, 3, 92, 444, xmp, exif_rot6, &icc);
+        defer t.allocator.free(jpg);
+
+        var jpg_meta = try extractMetadata(t.allocator, jpg);
+        defer jpg_meta.deinit(t.allocator);
+        try t.expectEqual(@as(u8, 1), orientationFromTiff(jpg_meta.exif));
+        try t.expect(mem.indexOf(u8, jpg_meta.exif, "Canon EOS R5") != null);
+        try t.expect(mem.indexOf(u8, jpg_meta.exif, "2026:12:22 06:30:00") != null);
+        try t.expectEqualSlices(u8, &icc, jpg_meta.icc);
+
+        var m_jpg = (try probeSrMarker(t.allocator, jpg)).?;
+        defer m_jpg.deinit(t.allocator);
+        try t.expectEqualStrings("NomosUni-SPAN-x2", m_jpg.model);
+
+        // 2. PNG encode with normalized EXIF + ICC + XMP -> extract round-trip
+        const png = try encodePngWithMetadata(t.allocator, &px, 4, 4, 3, 90, -1, xmp, jpg_meta.exif, jpg_meta.icc);
+        defer t.allocator.free(png);
+
+        var png_meta = try extractMetadata(t.allocator, png);
+        defer png_meta.deinit(t.allocator);
+        try t.expectEqual(@as(u8, 1), orientationFromTiff(png_meta.exif));
+        try t.expectEqualSlices(u8, jpg_meta.exif, png_meta.exif);
+        try t.expectEqualSlices(u8, &icc, png_meta.icc);
+
+        var m_png = (try probeSrMarker(t.allocator, png)).?;
+        defer m_png.deinit(t.allocator);
+        try t.expectEqualStrings("NomosUni-SPAN-x2", m_png.model);
+
+        // 3. WebP mux with EXIF + ICC + XMP -> extract round-trip
+        const webp = try webpAttachMetadata(t.allocator, &simple_webp, xmp, png_meta.exif, png_meta.icc);
+        defer t.allocator.free(webp);
+
+        var webp_meta = try extractMetadata(t.allocator, webp);
+        defer webp_meta.deinit(t.allocator);
+        try t.expectEqual(@as(u8, 1), orientationFromTiff(webp_meta.exif));
+        try t.expectEqualSlices(u8, jpg_meta.exif, webp_meta.exif);
+        try t.expectEqualSlices(u8, &icc, webp_meta.icc);
+
+        var m_webp = (try probeSrMarker(t.allocator, webp)).?;
+        defer m_webp.deinit(t.allocator);
+        try t.expectEqualStrings("NomosUni-SPAN-x2", m_webp.model);
+    }
+}
+
+test "multi-segment jpeg app2 icc reassembly" {
+    const t = std.testing;
+    // > 65519 * 2 bytes forces 3 APP2 ICC_PROFILE segments
+    const large_icc = try t.allocator.alloc(u8, 140_000);
+    defer t.allocator.free(large_icc);
+    for (0..large_icc.len) |i| {
+        large_icc[i] = @intCast((i * 131 + 17) & 0xFF);
+    }
+
+    const px: [4 * 4 * 3]u8 = @splat(99);
+    const jpg = try encodeJpegWithMetadata(t.allocator, &px, 4, 4, 3, 90, 444, "", &.{}, large_icc);
+    defer t.allocator.free(jpg);
+
+    var meta = try extractMetadata(t.allocator, jpg);
+    defer meta.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), meta.exif.len);
+    try t.expectEqualSlices(u8, large_icc, meta.icc);
+}
+
+test "truncated and corrupt metadata degrades gracefully" {
+    const t = std.testing;
+
+    // Truncated JPEG APP1 EXIF & incomplete APP2 ICC (1 of 2 missing)
+    const bad_jpg = [_]u8{
+        0xFF, 0xD8,
+        0xFF, 0xE1, 0x00, 0x0A, 'E', 'x', 'i', 'f', 0x00, 0x00, 'I',  'I', // truncated TIFF
+        0xFF, 0xE2, 0x00, 0x14, 'I', 'C', 'C', '_', 'P',  'R',  'O',  'F',
+        'I',  'L',  'E',  0x00, 1,   2,   1,   2,   3,    4,    0xFF, 0xD9,
+    };
+    var m1 = try extractMetadata(t.allocator, &bad_jpg);
+    defer m1.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), m1.exif.len);
+    try t.expectEqual(@as(usize, 0), m1.icc.len);
+
+    // PNG with corrupt zlib inside iCCP and truncated eXIf
+    var bad_png: std.ArrayList(u8) = .empty;
+    defer bad_png.deinit(t.allocator);
+    try bad_png.appendSlice(t.allocator, &PNG_SIG);
+    try writePngChunk(&bad_png, t.allocator, "iCCP", "Bad\x00\x00\xFF\xFF\xFF");
+    try writePngChunk(&bad_png, t.allocator, "eXIf", "II\x2A");
+    try writePngChunk(&bad_png, t.allocator, "IEND", &.{});
+
+    var m2 = try extractMetadata(t.allocator, bad_png.items);
+    defer m2.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), m2.exif.len);
+    try t.expectEqual(@as(usize, 0), m2.icc.len);
+
+    // Truncated WebP RIFF header
+    var m3 = try extractMetadata(t.allocator, "RIFF\xFF\x00\x00\x00WEBPEXIF\x99\x00\x00\x00II");
+    defer m3.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), m3.exif.len);
+    try t.expectEqual(@as(usize, 0), m3.icc.len);
 }

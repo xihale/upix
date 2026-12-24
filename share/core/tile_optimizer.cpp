@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -67,14 +68,54 @@ auto TileSizeOptimizer::benchmark_tile_size(
 
         std::atomic<bool> cancel = false;
 
-        auto bench_result = benchmark("tile_bench", [&]() {
-            // fire-and-forget: benchmark measures timing only; on failure
-            // success stays false and the tile size is rejected below.
-            (void)engine.process(input.data(), output.data(),
-                                 tile_size, tile_size, 3, cancel);
-        }, iterations, warmup);
+        for (int i = 0; i < warmup; ++i) {
+            auto r = engine.process(input.data(), output.data(),
+                                    tile_size, tile_size, 3, cancel);
+            if (!r) {
+                LOG_WARNING("TileOptimizer",
+                            "Benchmark warmup failed for tile_size={}: {} (code={})",
+                            tile_size, r.error().message, r.error().code);
+                result.success = false;
+                return result;
+            }
+        }
 
-        result.tiles_per_second = 1000.0f / static_cast<float>(bench_result.avg_time_ms);
+        double total_ms = 0.0;
+        for (int i = 0; i < iterations; ++i) {
+            Timer timer;
+            auto r = engine.process(input.data(), output.data(),
+                                    tile_size, tile_size, 3, cancel);
+            if (!r) {
+                LOG_WARNING("TileOptimizer",
+                            "Benchmark failed for tile_size={}: {} (code={})",
+                            tile_size, r.error().message, r.error().code);
+                result.success = false;
+                return result;
+            }
+            total_ms += timer.elapsed_ms();
+        }
+
+        const double avg_time_ms = iterations > 0
+            ? total_ms / static_cast<double>(iterations)
+            : 0.0;
+        if (!std::isfinite(avg_time_ms) || avg_time_ms <= 0.0) {
+            LOG_WARNING("TileOptimizer",
+                        "Benchmark produced non-positive avg_time_ms={} for tile_size={}",
+                        avg_time_ms, tile_size);
+            result.success = false;
+            return result;
+        }
+
+        const float tps = 1000.0f / static_cast<float>(avg_time_ms);
+        if (!std::isfinite(tps) || tps <= 0.0f) {
+            LOG_WARNING("TileOptimizer",
+                        "Benchmark produced invalid tiles_per_second={} for tile_size={}",
+                        tps, tile_size);
+            result.success = false;
+            return result;
+        }
+
+        result.tiles_per_second = tps;
         result.success = true;
 
         // 估算内存使用
@@ -93,7 +134,11 @@ auto TileSizeOptimizer::benchmark_tile_size(
 
 auto TileSizeOptimizer::profile_device(Engine& engine) -> DevicePerformanceProfile {
     DevicePerformanceProfile profile;
-    profile.available_memory_mb = engine.get_memory_info().second;
+    if (engine.current_device() == DeviceType::GPU_VULKAN) {
+        profile.available_memory_mb = engine.get_device_memory_budget_mb();
+    } else {
+        profile.available_memory_mb = engine.get_memory_info().second;
+    }
 
     return profile;
 }
@@ -134,6 +179,7 @@ namespace {
 // measurement polluted by load, or a machine that genuinely changed under the
 // same fingerprint, cannot persist forever.
 constexpr int64_t kProbeTtlSec = 14 * 24 * 3600;
+constexpr int kTileCacheVersion = 2;
 
 struct TileBenchKey {
     std::string hw;          // Engine::hardware_id(); empty = unknown device
@@ -260,7 +306,7 @@ auto tile_bench_load_once() -> void {
     yyjson_val* root = yyjson_doc_get_root(doc.get());
 
     int version = 0;
-    if (!detail::read_json_field(root, "version", version, parse_err) || version != 1) {
+    if (!detail::read_json_field(root, "version", version, parse_err) || version != kTileCacheVersion) {
         if (!parse_err.empty()) {
             LOG_DEBUG("TileOptimizer", "Auto-tile cache unreadable ({}), starting fresh",
                       parse_err);
@@ -307,7 +353,7 @@ auto tile_bench_save() -> void {
     }
     yyjson_mut_val* root = yyjson_mut_obj(doc.get());
     yyjson_mut_doc_set_root(doc.get(), root);
-    yyjson_mut_obj_add_int(doc.get(), root, "version", 1);
+    yyjson_mut_obj_add_int(doc.get(), root, "version", kTileCacheVersion);
     yyjson_mut_val* entries = yyjson_mut_arr(doc.get());
     yyjson_mut_obj_add_val(doc.get(), root, "entries", entries);
 
@@ -454,7 +500,17 @@ auto TileSizeOptimizer::find_optimal_tile_size(
         auto& cache = tile_bench_cache();
         const int64_t now_sec = unix_now_sec();
 
+        const int scale = engine.get_scale_factor();
+
         for (int size : test_sizes) {
+            const size_t estimated_mem_mb = calculate_tile_memory(size, 3, scale, model);
+            if (memory_known && estimated_mem_mb > usable_memory_mb) {
+                LOG_WARNING("TileOptimizer",
+                            "  Skipping tile_size={}: estimated memory {}MB exceeds usable {}MB",
+                            size, estimated_mem_mb, usable_memory_mb);
+                continue;
+            }
+
             auto key = TileBenchKey{hw, model.model_name, device, size};
             auto it = cache.find(key);
             const bool revalidate = it != cache.end() && it->second.success

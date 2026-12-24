@@ -38,20 +38,20 @@ int main() {
 
     args::Process args;
     auto defaults = resolve_processing_config(args);
-    if (!defaults.recommend_tile_size ||
-        defaults.config.tile_size != upix::kDefaultTileSize ||
-        defaults.config.tile_overlap != upix::kDefaultTileOverlap ||
-        defaults.config.batch_size != upix::kDefaultBatchSize) {
+    if (!defaults || !defaults->recommend_tile_size ||
+        defaults->config.tile_size != upix::kDefaultTileSize ||
+        defaults->config.tile_overlap != upix::kDefaultTileOverlap ||
+        defaults->config.batch_size != upix::kDefaultBatchSize) {
         std::filesystem::remove(config_path);
         return fail("no-config defaults or recommendation changed");
     }
 
     args.config_file = config_path.string();
     auto from_file = resolve_processing_config(args);
-    if (from_file.recommend_tile_size || from_file.config.tile_size != 64 ||
-        from_file.config.tile_overlap != 0 || from_file.config.batch_size != 3 ||
-        from_file.config.output_format != "webp" ||
-        from_file.config.output_quality != 77) {
+    if (!from_file || from_file->recommend_tile_size || from_file->config.tile_size != 64 ||
+        from_file->config.tile_overlap != 0 || from_file->config.batch_size != 3 ||
+        from_file->config.output_format != "webp" ||
+        from_file->config.output_quality != 77) {
         std::filesystem::remove(config_path);
         return fail("JSON values were not retained without CLI overrides");
     }
@@ -70,12 +70,12 @@ int main() {
     args.max_tile_explicit = true;
     args.output_format = "jpg";
     auto overridden = resolve_processing_config(args);
-    if (overridden.recommend_tile_size || overridden.config.tile_size != 128 ||
-        overridden.config.tile_overlap != 12 || overridden.config.batch_size != 4 ||
-        !overridden.config.auto_tile_size || overridden.config.min_tile_size != 128 ||
-        overridden.config.max_tile_size != 256 ||
-        overridden.config.output_format != "jpg" ||
-        overridden.config.output_quality != 77) {
+    if (!overridden || overridden->recommend_tile_size || overridden->config.tile_size != 128 ||
+        overridden->config.tile_overlap != 12 || overridden->config.batch_size != 4 ||
+        !overridden->config.auto_tile_size || overridden->config.min_tile_size != 128 ||
+        overridden->config.max_tile_size != 256 ||
+        overridden->config.output_format != "jpg" ||
+        overridden->config.output_quality != 77) {
         std::filesystem::remove(config_path);
         return fail("explicit CLI values did not override JSON while preserving other keys");
     }
@@ -84,7 +84,8 @@ int main() {
     pinned.tile_size = 192;
     pinned.tile_size_explicit = true;
     auto explicit_tile = resolve_processing_config(pinned);
-    if (explicit_tile.recommend_tile_size || explicit_tile.config.tile_size != 192) {
+    if (!explicit_tile || explicit_tile->recommend_tile_size ||
+        explicit_tile->config.tile_size != 192) {
         std::filesystem::remove(config_path);
         return fail("explicit tile size did not suppress the derived recommendation");
     }
@@ -133,6 +134,21 @@ int main() {
         std::filesystem::remove(config_path);
         return fail("ProcessingConfig::load should reject wrong field type");
     }
+    {
+        args::Process bad_cfg_args;
+        bad_cfg_args.config_file = config_path.string();
+        if (resolve_processing_config(bad_cfg_args).has_value()) {
+            std::filesystem::remove(config_path);
+            return fail("resolve_processing_config should fail on malformed --config");
+        }
+
+        args::Process missing_cfg_args;
+        missing_cfg_args.config_file = (config_path.string() + ".does-not-exist");
+        if (resolve_processing_config(missing_cfg_args).has_value()) {
+            std::filesystem::remove(config_path);
+            return fail("resolve_processing_config should fail on missing --config");
+        }
+    }
 
     // Output sizing JSON parsing, CLI precedence, validation, and dimension resolution.
     {
@@ -150,9 +166,9 @@ int main() {
         args::Process size_args;
         size_args.config_file = config_path.string();
         auto from_size_json = resolve_processing_config(size_args);
-        if (from_size_json.config.output_scale != 2.0 ||
-            from_size_json.config.resize_filter != "bicubic" ||
-            !from_size_json.config.has_custom_output_size()) {
+        if (!from_size_json || from_size_json->config.output_scale != 2.0 ||
+            from_size_json->config.resize_filter != "bicubic" ||
+            !from_size_json->config.has_custom_output_size()) {
             std::filesystem::remove(config_path);
             return fail("output_scale / resize_filter did not load from JSON");
         }
@@ -161,11 +177,22 @@ int main() {
         size_args.output_width = 3840;
         size_args.output_width_explicit = true;
         auto cli_width = resolve_processing_config(size_args);
-        if (cli_width.config.output_scale != 0.0 ||
-            cli_width.config.output_width != 3840 ||
-            !cli_width.config.validate().empty()) {
+        if (!cli_width || cli_width->config.output_scale != 0.0 ||
+            cli_width->config.output_width != 3840 ||
+            cli_width->config.resize_filter != "bicubic" ||
+            !cli_width->config.validate().empty()) {
             std::filesystem::remove(config_path);
             return fail("explicit CLI --width did not override JSON output_scale");
+        }
+
+        // Explicit CLI --resize-filter overrides JSON resize_filter.
+        size_args.resize_filter = "lanczos3";
+        size_args.resize_filter_explicit = true;
+        auto cli_filter = resolve_processing_config(size_args);
+        if (!cli_filter || cli_filter->config.resize_filter != "lanczos3" ||
+            !cli_filter->config.validate().empty()) {
+            std::filesystem::remove(config_path);
+            return fail("explicit CLI --resize-filter did not override JSON resize_filter");
         }
     }
 
@@ -331,7 +358,7 @@ int main() {
         args::Process tta_args;
         tta_args.config_file = config_path.string();
         auto from_json = resolve_processing_config(tta_args);
-        if (!from_json.config.tta_mode || !from_json.config.double_upscale) {
+        if (!from_json || !from_json->config.tta_mode || !from_json->config.double_upscale) {
             std::filesystem::remove(config_path);
             return fail("resolve_processing_config did not preserve JSON tta_mode/double_upscale");
         }
@@ -342,7 +369,7 @@ int main() {
         cli_only.double_upscale = true;
         cli_only.double_upscale_explicit = true;
         auto from_cli = resolve_processing_config(cli_only);
-        if (!from_cli.config.tta_mode || !from_cli.config.double_upscale) {
+        if (!from_cli || !from_cli->config.tta_mode || !from_cli->config.double_upscale) {
             std::filesystem::remove(config_path);
             return fail("resolve_processing_config did not apply explicit CLI tta_mode/double_upscale");
         }
@@ -394,9 +421,9 @@ int main() {
         args::Process policy_args;
         policy_args.config_file = config_path.string();
         auto from_json = resolve_processing_config(policy_args);
-        if (from_json.config.filename_template != "{stem}_{model}_x{scale}" ||
-            from_json.config.overwrite_policy != upix::OverwritePolicy::Rename ||
-            !from_json.config.validate().empty()) {
+        if (!from_json || from_json->config.filename_template != "{stem}_{model}_x{scale}" ||
+            from_json->config.overwrite_policy != upix::OverwritePolicy::Rename ||
+            !from_json->config.validate().empty()) {
             std::filesystem::remove(config_path);
             return fail("filename_template / overwrite_policy did not load from JSON");
         }
@@ -406,8 +433,8 @@ int main() {
         policy_args.filename_template_explicit = true;
         policy_args.skip_existing = true;
         auto cli_skip = resolve_processing_config(policy_args);
-        if (cli_skip.config.filename_template != "{stem}_{w}x{h}" ||
-            cli_skip.config.overwrite_policy != upix::OverwritePolicy::Skip) {
+        if (!cli_skip || cli_skip->config.filename_template != "{stem}_{w}x{h}" ||
+            cli_skip->config.overwrite_policy != upix::OverwritePolicy::Skip) {
             std::filesystem::remove(config_path);
             return fail("CLI --skip-existing / --filename-template did not override JSON");
         }
@@ -417,7 +444,7 @@ int main() {
         policy_args.overwrite_policy = "overwrite";
         policy_args.overwrite_policy_explicit = true;
         auto cli_ov = resolve_processing_config(policy_args);
-        if (cli_ov.config.overwrite_policy != upix::OverwritePolicy::Overwrite) {
+        if (!cli_ov || cli_ov->config.overwrite_policy != upix::OverwritePolicy::Overwrite) {
             std::filesystem::remove(config_path);
             return fail("CLI --overwrite-policy did not override JSON");
         }
@@ -470,7 +497,8 @@ int main() {
         args::Process gpu_args;
         gpu_args.config_file = config_path.string();
         auto from_gpu_json = resolve_processing_config(gpu_args);
-        if (from_gpu_json.config.gpu_id != 1 || !from_gpu_json.config.validate().empty()) {
+        if (!from_gpu_json || from_gpu_json->config.gpu_id != 1 ||
+            !from_gpu_json->config.validate().empty()) {
             std::filesystem::remove(config_path);
             return fail("gpu_id did not load cleanly from JSON");
         }
@@ -478,7 +506,7 @@ int main() {
         gpu_args.gpu_id = 0;
         gpu_args.gpu_id_explicit = true;
         auto from_gpu_cli = resolve_processing_config(gpu_args);
-        if (from_gpu_cli.config.gpu_id != 0) {
+        if (!from_gpu_cli || from_gpu_cli->config.gpu_id != 0) {
             std::filesystem::remove(config_path);
             return fail("explicit CLI --gpu-id did not override JSON gpu_id");
         }

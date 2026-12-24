@@ -1,7 +1,5 @@
 // Tiny DOM toolkit: hyperscript, keyed list reconciliation, a few helpers.
 
-import { t } from '../i18n/index.js';
-
 export function h(tag, props, ...children) {
   const el = document.createElement(tag);
   if (props) {
@@ -26,7 +24,7 @@ export function h(tag, props, ...children) {
   return el;
 }
 
-export function append(parent, children) {
+function append(parent, children) {
   for (const child of children.flat(Infinity)) {
     if (child == null || child === false) continue;
     parent.append(child instanceof Node ? child : document.createTextNode(String(child)));
@@ -41,11 +39,6 @@ export function replace(parent, ...children) {
 
 export function text(el, value) {
   if (el.textContent !== value) el.textContent = value;
-}
-
-export function attr(el, name, value) {
-  if (value == null || value === false) el.removeAttribute(name);
-  else el.setAttribute(name, value === true ? '' : String(value));
 }
 
 /**
@@ -78,19 +71,6 @@ export function reconcile(parent, items, getKey, create, cache) {
 
 export function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
-}
-
-export function sleep(ms, signal) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(abortError());
-    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
-    const onAbort = () => { clearTimeout(timer); reject(abortError()); };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-function abortError() {
-  return new DOMException(t('common.cancelled'), 'AbortError');
 }
 
 export function isAbort(error) {

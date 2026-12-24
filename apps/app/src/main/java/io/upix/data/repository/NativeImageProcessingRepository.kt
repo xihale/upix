@@ -538,7 +538,8 @@ class NativeImageProcessingRepository(
                 outputScale = sizing.effectiveOutputScale,
                 outputWidth = sizing.effectiveOutputWidth,
                 outputHeight = sizing.effectiveOutputHeight,
-                resizeFilter = sizing.resizeFilter.wireValue
+                resizeFilter = sizing.resizeFilter.wireValue,
+                metadataBytes = decoded.metadataBytes
             )
             requireNotNull(outputBytes) {
                 "Native engine returned empty result: ${input.displayName}, " +
