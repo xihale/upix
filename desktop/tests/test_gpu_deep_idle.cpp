@@ -157,7 +157,14 @@ void test_policy_unit() {
     GpuDeepIdlePolicy policy;
     const auto t0 = steady_clock::now();
     EXPECT(!policy.expired(t0));                                   // never used
+    EXPECT(!policy.remaining(t0).has_value());                     // never used
     policy.note_used(t0);
+    EXPECT(!policy.expired(t0 - std::chrono::seconds{5}));         // backward synthetic time
+    EXPECT(policy.remaining(t0) == std::chrono::milliseconds{300000});
+    EXPECT(policy.remaining(t0 + std::chrono::seconds{50}) == std::chrono::milliseconds{250000});
+    EXPECT(policy.remaining(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout) ==
+           std::chrono::milliseconds{0});
+    EXPECT(policy.remaining(t0 + std::chrono::hours{1}) == std::chrono::milliseconds{0});
     EXPECT(!policy.expired(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout - std::chrono::seconds{1}));
     EXPECT(policy.expired(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout));
     EXPECT(policy.expired(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout + std::chrono::hours{1}));
@@ -167,10 +174,11 @@ void test_policy_unit() {
     EXPECT(!policy.expired(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout + std::chrono::seconds{299}));
     EXPECT(policy.expired(t0 + GpuDeepIdlePolicy::kDefaultIdleTimeout + std::chrono::seconds{300}));
 
-    // Disabled: never expires, sweep interval zero.
+    // Disabled: never expires, remaining empty, sweep interval zero.
     GpuDeepIdlePolicy off{std::chrono::seconds{0}};
     EXPECT(!off.enabled());
     off.note_used(t0);
+    EXPECT(!off.remaining(t0).has_value());
     EXPECT(!off.expired(t0 + std::chrono::hours{24}));
     EXPECT(off.sweep_interval() == std::chrono::milliseconds{0});
 
