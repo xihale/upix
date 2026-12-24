@@ -22,6 +22,7 @@ const PATHS = {
   globe: '<circle cx="12" cy="12" r="8.5"/><ellipse cx="12" cy="12" rx="3.5" ry="8.5"/><path d="M4 9.5h16M4 14.5h16"/>',
   more: '<circle cx="6" cy="12" r="1.25" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.25" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.25" fill="currentColor" stroke="none"/>',
   sliders: '<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="var(--bg-elevated)"/><circle cx="15" cy="17" r="2" fill="var(--bg-elevated)"/>',
+  folder: '<path d="M3 6h6.5l2 2.5H21v11H3z"/>',
 };
 
 const template = document.createElement('template');
