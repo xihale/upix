@@ -435,7 +435,6 @@ void AppState::applyFixture(const std::string& state) {
             "{\"v\":2,\"ip\":\"192.168.0.126\",\"port\":9527,\"fp\":\"EC61F2B66D4C25C4\","
             "\"pk\":\"dGVzdCBwdWJsaWMga2V5IDMyIGJ5dGVzISE=\"}";
         snap_.host.task_percent = 78;
-        snap_.host.active_device = "Pixel 9 Pro";
         snap_.host.logs = {
             std::string("12:28:04|HOST|") + upix::i18n::fmt(upix::i18n::Key::HostLogListeningFmt, std::string_view("192.168.0.126:9527")) + "|",
             std::string("12:28:11|CODEC|") + upix::i18n::tr(upix::i18n::Key::FixtureHostLogCodecSummary) + "|" + upix::i18n::tr(upix::i18n::Key::FixtureHostLogCodecDetail),
