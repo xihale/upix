@@ -14,6 +14,7 @@ import {
 } from '../src/runtime/backends/webnn.js';
 import { WasmCpuBackend } from '../src/runtime/backends/wasm-cpu.js';
 import { EncodeWorkerManager } from '../src/runtime/encode-worker.js';
+import { WorkerRpcSlot } from '../src/runtime/worker-rpc-slot.js';
 import { resizeImageU8 } from '../src/runtime/resize.js';
 import {
   DEFAULT_HIDDEN_TIMEOUT_MS,
@@ -1216,4 +1217,146 @@ test('EncodeWorkerManager.resizeImage offloads to worker, handles AbortSignal ca
     manager.dispose();
     assert.equal(workers[1].terminated, true);
   });
+});
+
+test('WorkerRpcSlot resolves responses, rejects worker errors, and handles onerror/onmessageerror/postMessage/terminate', async () => {
+  function createFakeWorker(postMessageImpl) {
+    return {
+      onmessage: null,
+      onerror: null,
+      onmessageerror: null,
+      posted: [],
+      terminateCalls: 0,
+      postMessage(msg, transfer) {
+        this.posted.push({ msg, transfer });
+        if (postMessageImpl) {
+          postMessageImpl.call(this, msg, transfer);
+        }
+      },
+      terminate() {
+        this.terminateCalls += 1;
+      },
+    };
+  }
+
+  // 1. Normal request resolution, transfer forwarding, and ignoring unknown reqIds.
+  {
+    const worker = createFakeWorker();
+    const slot = new WorkerRpcSlot(worker);
+    const buf = new ArrayBuffer(4);
+    const pending = slot.request({ type: 'ping', payload: 42 }, [buf]);
+
+    assert.equal(worker.posted.length, 1);
+    assert.equal(worker.posted[0].msg.reqId, 1);
+    assert.equal(worker.posted[0].msg.type, 'ping');
+    assert.deepEqual(worker.posted[0].transfer, [buf]);
+    assert.equal(slot.pending.size, 1);
+
+    // Unknown reqId or empty payload is ignored without settling the active request.
+    worker.onmessage({ data: { reqId: 999, type: 'pong' } });
+    worker.onmessage({});
+    assert.equal(slot.pending.size, 1);
+
+    worker.onmessage({ data: { reqId: 1, type: 'pong', value: 'ok' } });
+    const res = await pending;
+    assert.deepEqual(res, { reqId: 1, type: 'pong', value: 'ok' });
+    assert.equal(slot.pending.size, 0);
+  }
+
+  // 2. Worker error payload rejects with Error(data.message || fallback).
+  {
+    const worker = createFakeWorker();
+    const slot = new WorkerRpcSlot(worker);
+
+    const p1 = slot.request({ type: 'job' });
+    worker.onmessage({ data: { reqId: 1, type: 'error', message: 'boom from worker' } });
+    await assert.rejects(p1, { name: 'Error', message: 'boom from worker' });
+    assert.equal(slot.pending.size, 0);
+
+    const p2 = slot.request({ type: 'job' });
+    worker.onmessage({ data: { reqId: 2, type: 'error' } });
+    await assert.rejects(p2, (err) => err instanceof Error && err.message.length > 0);
+    assert.equal(slot.pending.size, 0);
+  }
+
+  // 3. onerror rejects all pending requests, clears pending, and invokes optional onFatalError.
+  {
+    const workerWithHook = createFakeWorker();
+    const fatalSlots = [];
+    const slotWithHook = new WorkerRpcSlot(workerWithHook, (failed) => {
+      fatalSlots.push(failed);
+    });
+    const p1 = slotWithHook.request({ type: 'a' });
+    const p2 = slotWithHook.request({ type: 'b' });
+
+    workerWithHook.onerror({ message: 'worker crashed' });
+    await assert.rejects(p1, { name: 'Error', message: 'worker crashed' });
+    await assert.rejects(p2, { name: 'Error', message: 'worker crashed' });
+    assert.equal(slotWithHook.pending.size, 0);
+    assert.deepEqual(fatalSlots, [slotWithHook]);
+
+    // Omitting onFatalError does not throw on onerror.
+    const workerNoHook = createFakeWorker();
+    const slotNoHook = new WorkerRpcSlot(workerNoHook);
+    const p3 = slotNoHook.request({ type: 'c' });
+    workerNoHook.onerror({});
+    await assert.rejects(p3, (err) => err instanceof Error && err.message.length > 0);
+    assert.equal(slotNoHook.pending.size, 0);
+  }
+
+  // 4. onmessageerror rejects all pending requests, clears pending, and invokes optional onFatalError.
+  {
+    const workerWithHook = createFakeWorker();
+    const fatalSlots = [];
+    const slotWithHook = new WorkerRpcSlot(workerWithHook, (failed) => {
+      fatalSlots.push(failed);
+    });
+    const p1 = slotWithHook.request({ type: 'a' });
+    const p2 = slotWithHook.request({ type: 'b' });
+
+    workerWithHook.onmessageerror();
+    await assert.rejects(p1, (err) => err instanceof Error && err.message.length > 0);
+    await assert.rejects(p2, (err) => err instanceof Error && err.message.length > 0);
+    assert.equal(slotWithHook.pending.size, 0);
+    assert.deepEqual(fatalSlots, [slotWithHook]);
+
+    // Omitting onFatalError does not throw on onmessageerror.
+    const workerNoHook = createFakeWorker();
+    const slotNoHook = new WorkerRpcSlot(workerNoHook);
+    const p3 = slotNoHook.request({ type: 'c' });
+    workerNoHook.onmessageerror();
+    await assert.rejects(p3, (err) => err instanceof Error && err.message.length > 0);
+    assert.equal(slotNoHook.pending.size, 0);
+  }
+
+  // 5. Synchronous postMessage throw rejects cleanly and removes pending entry.
+  {
+    const worker = createFakeWorker(() => {
+      throw new TypeError('detached buffer');
+    });
+    const slot = new WorkerRpcSlot(worker);
+    await assert.rejects(slot.request({ type: 'bad' }), {
+      name: 'TypeError',
+      message: 'detached buffer',
+    });
+    assert.equal(slot.pending.size, 0);
+  }
+
+  // 6. terminate() rejects pending with AbortError, is idempotent, and blocks subsequent request().
+  {
+    const worker = createFakeWorker();
+    const slot = new WorkerRpcSlot(worker);
+    const inflight = slot.request({ type: 'work' });
+
+    slot.terminate();
+    slot.terminate();
+    assert.equal(slot.terminated, true);
+    assert.equal(slot.pending.size, 0);
+    assert.equal(worker.terminateCalls, 1);
+    await assert.rejects(inflight, { name: 'AbortError' });
+
+    await assert.rejects(slot.request({ type: 'after-terminate' }), { name: 'AbortError' });
+    assert.equal(slot.pending.size, 0);
+    assert.equal(worker.posted.length, 1);
+  }
 });
