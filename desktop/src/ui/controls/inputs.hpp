@@ -166,13 +166,6 @@ inline bool segmented(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
     return changed;
 }
 
-// Locked segmented variant (dim, non-interactive).
-inline bool segmentedLocked(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
-                            const char* const* labels, int count, int& current, ImFont* font,
-                            float fontPx = 0.0f, bool compact = false) {
-    return segmented(dl, id, pos, size, labels, count, current, font, fontPx, true, compact);
-}
-
 // ---------------------------------------------------------------------------
 // Select (dropdown): 34px recessed trigger with a leading label and trailing
 // chevron, opening a floating option list on the foreground popup layer.

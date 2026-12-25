@@ -497,10 +497,10 @@ int main() {
         // one row each (name, HitKind, enableable, lockable, allowWhileMenuOpen,
         // pressApplies, clickEngages, own-menu cleanup, state reset, draw lambda).
         // A future control inherits every invariant above by adding one row.
-        // Display-only components (eyebrowHeader, familyGroupChip, sectionHeader,
-        // metaChip, recChip, badge, kbd, tooltip, progressBar) have no interaction
-        // surface to drive; scrollThumb and modalDismiss keep dedicated
-        // parametrized drivers below.
+        // Display-only components (eyebrowHeader, familyGroupChip, metaChip,
+        // recChip, badge, tooltip, progressBar) have no interaction surface to
+        // drive; scrollThumb and modalDismiss keep dedicated parametrized
+        // drivers below.
         const ControlRow kControlRegistry[] = {
             {.name = "ghostButton", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
              .draw =
