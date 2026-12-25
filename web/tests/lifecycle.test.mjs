@@ -14,6 +14,8 @@ import {
 } from '../src/runtime/backends/webnn.js';
 import { WasmCpuBackend } from '../src/runtime/backends/wasm-cpu.js';
 import { EncodeWorkerManager } from '../src/runtime/encode-worker.js';
+import { UpixModelStore } from '../src/runtime/model-store.js';
+import { UpixWasmBridge } from '../src/runtime/wasm-bridge.js';
 import { resizeImageU8 } from '../src/runtime/resize.js';
 import {
   DEFAULT_HIDDEN_TIMEOUT_MS,
@@ -1216,4 +1218,423 @@ test('EncodeWorkerManager.resizeImage offloads to worker, handles AbortSignal ca
     manager.dispose();
     assert.equal(workers[1].terminated, true);
   });
+});
+
+// Minimal valid WebAssembly module exporting a 1-page memory:
+// (module (memory (export "memory") 1))
+const MINIMAL_WASM_BYTES = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d,
+  0x01, 0x00, 0x00, 0x00,
+  0x05, 0x03, 0x01, 0x00, 0x01,
+  0x07, 0x0a, 0x01, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+]);
+
+function createFakeIdb() {
+  const stores = {
+    models: new Map(),
+    meta: new Map(),
+  };
+  const db = {
+    transaction(storeName) {
+      const map = stores[storeName];
+      const tx = {
+        oncomplete: null,
+        onerror: null,
+        error: null,
+        objectStore() {
+          return {
+            get(key) {
+              const req = { result: null, onsuccess: null, onerror: null };
+              globalThis.queueMicrotask(() => {
+                req.result = map.has(key) ? map.get(key) : undefined;
+                req.onsuccess?.();
+                tx.oncomplete?.();
+              });
+              return req;
+            },
+            put(value) {
+              const key = storeName === 'models' ? value.name : value.key;
+              map.set(key, value);
+              globalThis.queueMicrotask(() => tx.oncomplete?.());
+            },
+            delete(key) {
+              map.delete(key);
+              globalThis.queueMicrotask(() => tx.oncomplete?.());
+            },
+            clear() {
+              map.clear();
+              globalThis.queueMicrotask(() => tx.oncomplete?.());
+            },
+            openCursor() {
+              const entries = [...map.values()];
+              let idx = 0;
+              const req = { result: null, onsuccess: null, onerror: null };
+              const step = () => {
+                globalThis.queueMicrotask(() => {
+                  if (idx < entries.length) {
+                    const value = entries[idx];
+                    idx += 1;
+                    req.result = { value, continue: step };
+                    req.onsuccess?.();
+                  } else {
+                    req.result = null;
+                    req.onsuccess?.();
+                    tx.oncomplete?.();
+                  }
+                });
+              };
+              step();
+              return req;
+            },
+          };
+        },
+      };
+      return tx;
+    },
+  };
+  return { db, stores };
+}
+
+test('UpixWasmBridge.dispose frees scratch buffers, clears references, is idempotent, and preserves compiled module cache', async () => {
+  const deallocs = [];
+  const fakeInstance = {
+    exports: {
+      memory: new globalThis.WebAssembly.Memory({ initial: 1 }),
+      upix_dealloc(ptr, len) {
+        deallocs.push([ptr, len]);
+      },
+      upix_model_free() {},
+    },
+  };
+  const fakeModule = { tag: 'mod' };
+  const bridge = new UpixWasmBridge(fakeInstance, fakeModule);
+  bridge.inferInPtr = 128;
+  bridge.inferInCap = 256;
+  bridge.inferOutPtr = 512;
+  bridge.inferOutCap = 1024;
+
+  bridge.dispose();
+  assert.deepEqual(deallocs, [[128, 256], [512, 1024]]);
+  assert.equal(bridge.inferInPtr, 0);
+  assert.equal(bridge.inferInCap, 0);
+  assert.equal(bridge.inferOutPtr, 0);
+  assert.equal(bridge.inferOutCap, 0);
+  assert.equal(bridge.instance, null);
+  assert.equal(bridge.module, null);
+  assert.equal(bridge.exports, null);
+  assert.equal(bridge.memory, null);
+
+  // Idempotent second dispose and safe free/freeModel after dispose.
+  bridge.dispose();
+  bridge.free(64, 64);
+  bridge.freeModel(1);
+  assert.deepEqual(deallocs, [[128, 256], [512, 1024]]);
+
+  // Verify UpixWasmBridge.create() reuses cachedCompiledModulePromise without re-fetching.
+  let fetchCount = 0;
+  const fakeFetch = async () => {
+    fetchCount += 1;
+    return new globalThis.Response(MINIMAL_WASM_BYTES, {
+      status: 200,
+      headers: { 'content-type': 'application/wasm' },
+    });
+  };
+  await withPatchedGlobals({ fetch: fakeFetch }, async () => {
+    const first = await UpixWasmBridge.create();
+    assert.equal(fetchCount, 1);
+    assert.ok(first.instance instanceof globalThis.WebAssembly.Instance);
+    assert.ok(first.module instanceof globalThis.WebAssembly.Module);
+    assert.ok(first.memory instanceof globalThis.WebAssembly.Memory);
+
+    const firstModule = first.module;
+    const firstMemory = first.memory;
+    first.dispose();
+    assert.equal(first.memory, null);
+
+    const second = await UpixWasmBridge.create();
+    assert.equal(fetchCount, 1);
+    assert.notEqual(second, first);
+    assert.equal(second.module, firstModule);
+    assert.notEqual(second.memory, firstMemory);
+    second.dispose();
+  });
+});
+
+test('UpixModelStore.evictPayloadCache clears in-memory weights while preserving IndexedDB records', async () => {
+  const { db, stores } = createFakeIdb();
+  let currentWasm = {
+    loadModel() {
+      return { meta: { scale_factor: 2 }, dispose() {} };
+    },
+    classifyModel(name) {
+      return { short_name: name, family: 'imported', scale: 2, scene: 'custom', recommended: false };
+    },
+  };
+  const store = new UpixModelStore(() => currentWasm);
+  store.dbPromise = Promise.resolve(db);
+
+  const weights = new Uint8Array([10, 20, 30, 40]);
+  await store.saveVerifiedPair('demo-model', '7767517\n1 1\n', weights, { source: 'imported', sha256: 'abc' });
+  assert.equal(store.payloadCache.size, 1);
+  assert.equal(stores.models.has('demo-model'), true);
+
+  // Evict memory cache only: IndexedDB retains the record.
+  store.evictPayloadCache();
+  assert.equal(store.payloadCache.size, 0);
+  assert.equal(stores.models.has('demo-model'), true);
+
+  // Subsequent getModelPayload reloads cleanly from IndexedDB.
+  const reloaded = await store.getModelPayload('demo-model');
+  assert.equal(reloaded.name, 'demo-model');
+  assert.deepEqual(reloaded.binBytes, weights);
+  assert.equal(store.payloadCache.size, 1);
+
+  // Bridge getter observes updates without retaining old bridge references.
+  const nextWasm = { tag: 'fresh' };
+  currentWasm = nextWasm;
+  assert.equal(store.wasm, nextWasm);
+});
+
+test('UpixRuntime recycles WASM and payloadCache on releaseIdleResources and dispose, and lazily resumes all entry points', async () => {
+  const createdBridges = [];
+  const disposedBridges = [];
+  const origCreate = UpixWasmBridge.create;
+  const cachedModule = await globalThis.WebAssembly.compile(MINIMAL_WASM_BYTES);
+
+  const makeMockBridge = (id) => {
+    const bridge = {
+      id,
+      module: cachedModule,
+      disposed: false,
+      dispose() {
+        this.disposed = true;
+        this.module = null;
+        disposedBridges.push(id);
+      },
+      getCatalog() {
+        return [{ name: 'test-model', short_name: 'test', family: 'compact', scale: 2, scene: 'anime', recommended: true }];
+      },
+      classifyModel(name) {
+        return { short_name: name, family: 'imported', scale: 2, scene: 'custom', recommended: false };
+      },
+      sha256Hex() {
+        return 'deadbeef';
+      },
+      loadModel() {
+        return {
+          handle: id,
+          meta: { scale_factor: 2, input_channels: 3 },
+          dispose() {},
+        };
+      },
+      probeSrMarker() {
+        return { model: 'test-model', scale: 2 };
+      },
+      inferTileCpu(_h, input, w, h, ch, scale) {
+        return new Float32Array((w * scale) * (h * scale) * ch);
+      },
+    };
+    createdBridges.push(bridge);
+    return bridge;
+  };
+
+  let bridgeSeq = 0;
+  UpixWasmBridge.create = async () => {
+    bridgeSeq += 1;
+    return makeMockBridge(bridgeSeq);
+  };
+
+  class FakeOffscreenCanvas {
+    constructor(w, h) {
+      this.width = w;
+      this.height = h;
+    }
+    getContext() {
+      return {
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => ({
+          data: new Uint8ClampedArray(w * h * 4).fill(255),
+        }),
+      };
+    }
+  }
+
+  const { db, stores } = createFakeIdb();
+  const fakeBlob = new globalThis.Blob(['urn:upix:sr:1'], { type: 'image/png' });
+
+  try {
+    await withPatchedGlobals(
+      {
+        Worker: undefined,
+        OffscreenCanvas: FakeOffscreenCanvas,
+        createImageBitmap: async () => ({ width: 8, height: 8, close() {} }),
+        navigator: { hardwareConcurrency: 2 },
+        fetch: async () => new globalThis.Response(JSON.stringify({ version: 1, models: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      },
+      async () => {
+        const rt = createUpixRuntime({ idleTimeoutMs: 60_000, hiddenTimeoutMs: 15_000 });
+        await rt.init();
+        rt.modelStore.dbPromise = Promise.resolve(db);
+        rt.modelStore.localDevModels = new Map();
+        const cpuBackend = await rt.getCpuBackend();
+
+        assert.equal(createdBridges.length, 1);
+        assert.equal(rt.wasm.id, 1);
+        assert.equal(rt.modelStore.wasm.id, 1);
+        assert.equal(rt.encodeWorker.hostBridge.id, 1);
+        assert.equal(cpuBackend.hostBridge.id, 1);
+
+        // Seed a model in IndexedDB + payloadCache.
+        await rt.modelStore.saveVerifiedPair('test-model', '7767517\n1 1\n', new Uint8Array([1, 2, 3, 4]), { source: 'imported' });
+        assert.equal(rt.modelStore.payloadCache.size, 1);
+        assert.equal(stores.models.has('test-model'), true);
+
+        // Idle teardown disposes WASM, clears initPromise, evicts payloadCache, keeps IDB intact.
+        assert.equal(rt.releaseIdleResources(), true);
+        assert.equal(rt.wasm, null);
+        assert.equal(rt.initPromise, null);
+        assert.equal(rt.modelStore.payloadCache.size, 0);
+        assert.equal(rt.modelStore.wasm, null);
+        assert.equal(rt.encodeWorker.hostBridge, null);
+        assert.equal(cpuBackend.hostBridge, null);
+        assert.deepEqual(disposedBridges, [1]);
+        assert.equal(stores.models.has('test-model'), true);
+
+        // 1. probeImage lazily re-instantiates WASM.
+        const probed = await rt.probeImage(fakeBlob);
+        assert.equal(probed.width, 8);
+        assert.equal(rt.wasm.id, 2);
+        assert.equal(rt.modelStore.wasm.id, 2);
+        assert.equal(rt.encodeWorker.hostBridge.id, 2);
+        assert.equal(cpuBackend.hostBridge.id, 2);
+
+        // 2. processImage lazily re-instantiates WASM after idle teardown.
+        assert.equal(rt.releaseIdleResources(), true);
+        assert.equal(rt.wasm, null);
+        const procRes = await rt.processImage(fakeBlob, { backend: 'wasm', modelName: 'test-model' });
+        assert.equal(procRes.skipped, true);
+        assert.equal(rt.wasm.id, 3);
+
+        // 3. benchmark lazily re-instantiates WASM after idle teardown.
+        assert.equal(rt.releaseIdleResources(), true);
+        assert.equal(rt.wasm, null);
+        const benchRes = await rt.benchmark({ backend: 'wasm', modelName: 'test-model', tileSize: 8, wasmThreads: 1 });
+        assert.equal(benchRes.backend, 'wasm');
+        assert.equal(benchRes.modelName, 'test-model');
+        assert.equal(rt.wasm.id, 4);
+
+        // 4. listModels lazily re-instantiates WASM after idle teardown.
+        assert.equal(rt.releaseIdleResources(), true);
+        assert.equal(rt.wasm, null);
+        const listed = await rt.listModels();
+        assert.equal(listed.models.length, 1);
+        assert.equal(listed.models[0].installed, true);
+        assert.equal(rt.wasm.id, 5);
+
+        // 5. importModelFiles lazily re-instantiates WASM after idle teardown.
+        assert.equal(rt.releaseIdleResources(), true);
+        assert.equal(rt.wasm, null);
+        const imported = await rt.importModelFiles([
+          { name: 'custom-x2.param', async text() { return '7767517\n1 1\n'; } },
+          { name: 'custom-x2.bin', async arrayBuffer() { return new Uint8Array([5, 6, 7, 8]).buffer; } },
+        ]);
+        assert.equal(imported.length, 1);
+        assert.equal(imported[0].name, 'custom-x2');
+        assert.equal(rt.wasm.id, 6);
+
+        // 6. downloadModel lazily re-instantiates WASM after idle teardown.
+        assert.equal(rt.releaseIdleResources(), true);
+        assert.equal(rt.wasm, null);
+        rt.modelStore.localDevModels = new Map([['test-model', { sizeBytes: 4 }]]);
+        const downloaded = await rt.downloadModel('test-model');
+        assert.equal(downloaded.name, 'test-model');
+        assert.equal(rt.wasm.id, 7);
+
+        // 7. dispose() performs the same WASM and payloadCache cleanup (pagehide path).
+        assert.equal(rt.modelStore.payloadCache.size, 1);
+        rt.dispose();
+        assert.equal(rt.wasm, null);
+        assert.equal(rt.initPromise, null);
+        assert.equal(rt.modelStore.payloadCache.size, 0);
+        assert.equal(createdBridges[6].disposed, true);
+        assert.equal(stores.models.has('test-model'), true);
+      },
+    );
+  } finally {
+    UpixWasmBridge.create = origCreate;
+    releaseSharedDecodeSurface();
+  }
+});
+
+test('UpixRuntime protects active model operations from premature idle disposal and discards orphaned init on dispose', async () => {
+  const origCreate = UpixWasmBridge.create;
+  let releaseInit;
+  const bridges = [];
+
+  try {
+    // 1. Active listModels/downloadModel prevents releaseIdleResources() from disposing WASM mid-operation.
+    let releaseList;
+    const rt = createUpixRuntime({ idleTimeoutMs: 60_000, hiddenTimeoutMs: 15_000 });
+    const fakeBridge = {
+      disposed: false,
+      dispose() {
+        this.disposed = true;
+      },
+    };
+    rt.wasm = fakeBridge;
+    rt.modelStore = {
+      payloadCache: new Map([['m1', { name: 'm1' }]]),
+      evictPayloadCache() {
+        this.payloadCache.clear();
+      },
+      async listModels() {
+        await new Promise((resolve) => { releaseList = resolve; });
+        return { models: [], storageUsedBytes: 0 };
+      },
+    };
+
+    const listPromise = rt.listModels();
+    await delay(5);
+    assert.equal(rt.releaseIdleResources(), false);
+    assert.equal(fakeBridge.disposed, false);
+    assert.equal(rt.wasm, fakeBridge);
+    assert.equal(rt.modelStore.payloadCache.size, 1);
+
+    releaseList();
+    await listPromise;
+    assert.equal(rt.releaseIdleResources(), true);
+    assert.equal(fakeBridge.disposed, true);
+    assert.equal(rt.wasm, null);
+    assert.equal(rt.modelStore.payloadCache.size, 0);
+
+    // 2. dispose() during in-flight init() disposes the late-arriving bridge instead of leaking it.
+    UpixWasmBridge.create = () => new Promise((resolve) => {
+      releaseInit = () => {
+        const b = {
+          disposed: false,
+          dispose() {
+            this.disposed = true;
+          },
+        };
+        bridges.push(b);
+        resolve(b);
+      };
+    });
+
+    const rtRace = createUpixRuntime();
+    const pendingInit = rtRace.init();
+    rtRace.dispose();
+    releaseInit();
+    await pendingInit;
+
+    assert.equal(bridges.length, 1);
+    assert.equal(bridges[0].disposed, true);
+    assert.equal(rtRace.wasm, null);
+    assert.equal(rtRace.initPromise, null);
+  } finally {
+    UpixWasmBridge.create = origCreate;
+  }
 });
