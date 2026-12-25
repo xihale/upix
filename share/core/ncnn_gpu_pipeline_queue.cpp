@@ -9,6 +9,7 @@
 #endif
 #include "tile_types.hpp"
 #include "band_geometry.hpp"
+#include "tta.hpp"
 #include "utils/logger.hpp"
 #include <net.h>
 #if NCNN_VULKAN
@@ -17,6 +18,7 @@
 #include <pipeline.h>
 #endif
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -596,29 +598,42 @@ namespace upix {
         // command-buffer bloat while preserving full double-buffered overlap.
         size_t max_keepalive_per_tile = 1;
         size_t max_tile_in_pixels = 1;
+        bool any_tta = false;
         for (const auto& task : tasks) {
+            const size_t tta_mult =
+                task.config.tta_mode ? static_cast<size_t>(tta::kNumTransforms) : size_t{1};
+            if (task.config.tta_mode) {
+                any_tta = true;
+            }
             const size_t t_in = static_cast<size_t>(task.config.tile_size) +
                                 2u * static_cast<size_t>(std::max(0, task.config.overlap)) +
                                 2u * static_cast<size_t>(std::max(0, model_prepadding_));
             const size_t t_out = t_in * static_cast<size_t>(std::max(1, scale_factor_));
             const size_t in_px = t_in * t_in;
+            const size_t in_buf_mult = task.config.tta_mode ? size_t{2} : size_t{1};
             const size_t tile_bytes =
-                (in_px + t_out * t_out) * static_cast<size_t>(task.channels) * in_elemsize;
+                (in_px * in_buf_mult + t_out * t_out * tta_mult) *
+                static_cast<size_t>(task.channels) * in_elemsize;
             max_keepalive_per_tile = std::max(max_keepalive_per_tile, tile_bytes);
-            max_tile_in_pixels = std::max(max_tile_in_pixels, in_px);
+            max_tile_in_pixels = std::max(max_tile_in_pixels, in_px * tta_mult);
         }
         const size_t avail_mb = get_device_memory_budget_mb();
         const size_t avail_bytes = (avail_mb > 0 ? avail_mb : size_t{1024}) * 1024ull * 1024ull;
         const size_t chunk_vram_cap = std::min<size_t>(256ull * 1024ull * 1024ull, avail_bytes / 4);
+        const size_t tta_scale = any_tta ? static_cast<size_t>(tta::kNumTransforms) : size_t{1};
+        const size_t min_cap = any_tta ? size_t{1} : size_t{2};
+        const size_t max_cap = std::max<size_t>(1, size_t{16} / tta_scale);
         const size_t vram_tiles_cap = std::clamp<size_t>(
-            chunk_vram_cap / max_keepalive_per_tile, 2, 16);
+            chunk_vram_cap / max_keepalive_per_tile, min_cap, max_cap);
         const size_t layer_count = std::max<size_t>(1, net_->layers().size());
-        const size_t dispatch_cap = std::clamp<size_t>(8000 / layer_count, 4, 16);
+        const size_t dispatch_cap = std::clamp<size_t>(
+            8000 / (layer_count * tta_scale), any_tta ? size_t{1} : size_t{4}, max_cap);
         const size_t pixel_cap = std::clamp<size_t>(
-            (size_t{512} * 1024) / max_tile_in_pixels, 2, 16);
+            (size_t{512} * 1024) / max_tile_in_pixels, min_cap, max_cap);
         const size_t adaptive_cap = std::min({vram_tiles_cap, dispatch_cap, pixel_cap});
-        const size_t submit_budget = std::max<size_t>(
-            adaptive_cap, std::min<size_t>(states.size(), 16));
+        const size_t submit_budget = any_tta
+            ? adaptive_cap
+            : std::max<size_t>(adaptive_cap, std::min<size_t>(states.size(), 16));
 
         const detail::NetIoIndexes net_io = detail::resolve_net_io_indexes(*net_);
 
@@ -629,7 +644,9 @@ namespace upix {
                                        ncnn::VkMat& in_gpu_chw,
                                        std::vector<ncnn::VkMat>& batch_output_keepalive,
                                        int tile_in_w,
-                                       int tile_in_h) -> expected<void, EngineError> {
+                                       int tile_in_h,
+                                       int transform_id = 0,
+                                       float weight_scale = 1.0f) -> expected<void, EngineError> {
             const int channels = state.task->channels;
             const int tile_out_full_w = tile_in_w * scale_factor_;
             const int tile_out_full_h = tile_in_h * scale_factor_;
@@ -641,9 +658,11 @@ namespace upix {
                 return std::unexpected(EngineError{206, "Invalid tile dimensions"});
             }
 
+            const auto [expected_out_w, expected_out_h] =
+                tta::transformed_dims(transform_id, tile_out_full_w, tile_out_full_h);
             auto out_res = detail::extract_and_unpack_tile(
                 *net_, vkdev_, cmd, blob_vkallocator, staging_vkallocator,
-                opt, net_io, in_gpu_chw, tile_out_full_w, tile_out_full_h, channels);
+                opt, net_io, in_gpu_chw, expected_out_w, expected_out_h, channels);
             if (!out_res.has_value()) {
                 return std::unexpected(out_res.error());
             }
@@ -665,6 +684,8 @@ namespace upix {
             blend_params.tile_out_full_h = tile_out_full_h;
             blend_params.src_offset_x = src_offset_x;
             blend_params.src_offset_y = src_offset_y;
+            blend_params.transform_id = transform_id;
+            blend_params.weight_scale = weight_scale;
 
             const int first_band =
                 band_geometry::first_band(region.y, scale_factor_, state.band_rows);
@@ -762,7 +783,7 @@ namespace upix {
         };
 
         for (auto& cs : chunk_slots) {
-            cs.keepalive.reserve(submit_budget);
+            cs.keepalive.reserve(submit_budget * tta_scale);
             cs.submitted_tiles.assign(states.size(), 0);
             cs.last_tile_xy.assign(states.size(), {0u, 0u});
         }
@@ -838,8 +859,9 @@ namespace upix {
 
             // Fence signaled: return in_chw_used back to this slot's scratch pool
             // and release out_gpu keepalives before resetting the command buffer.
+            const size_t pool_cap = submit_budget * (any_tta ? size_t{2} : size_t{1});
             for (auto& m : cs.in_chw_used) {
-                if (cs.in_chw_pool.size() < submit_budget) {
+                if (cs.in_chw_pool.size() < pool_cap) {
                     cs.in_chw_pool.push_back(std::move(m));
                 }
             }
@@ -958,25 +980,70 @@ namespace upix {
                             bslot.inflight_chunk_slot = static_cast<int>(slot_idx);
                         }
 
-                        auto in_chw_res = acquire_slot_in_chw(
-                            cs, pad_info.net_in_w, pad_info.net_in_h, state.task->channels);
-                        if (!in_chw_res.has_value()) {
-                            return fail_with_drain(in_chw_res.error());
-                        }
-                        ncnn::VkMat in_gpu_chw = std::move(in_chw_res.value());
+                        if (!state.task->config.tta_mode) {
+                            auto in_chw_res = acquire_slot_in_chw(
+                                cs, pad_info.net_in_w, pad_info.net_in_h, state.task->channels);
+                            if (!in_chw_res.has_value()) {
+                                return fail_with_drain(in_chw_res.error());
+                            }
+                            ncnn::VkMat in_gpu_chw = std::move(in_chw_res.value());
 
-                        detail::record_crop_to_chw(
-                            cmd, preproc_hwc_crop_u8_to_chw_.get(),
-                            state.in_gpu_full, in_gpu_chw,
-                            state.task->input_width, state.task->input_height,
-                            state.task->channels, pad_info, model_prepadding_ > 0);
+                            detail::record_crop_to_chw(
+                                cmd, preproc_hwc_crop_u8_to_chw_.get(),
+                                state.in_gpu_full, in_gpu_chw,
+                                state.task->input_width, state.task->input_height,
+                                state.task->channels, pad_info, model_prepadding_ > 0, 0);
 
-                        auto record_result = record_tile_outputs(cmd, state, region, pad_info, in_gpu_chw,
-                                                                 cs.keepalive, tile_in_w, tile_in_h);
-                        if (!record_result.has_value()) {
-                            return fail_with_drain(record_result.error());
+                            auto record_result = record_tile_outputs(
+                                cmd, state, region, pad_info, in_gpu_chw,
+                                cs.keepalive, tile_in_w, tile_in_h, 0, 1.0f);
+                            if (!record_result.has_value()) {
+                                return fail_with_drain(record_result.error());
+                            }
+                            cs.in_chw_used.emplace_back(std::move(in_gpu_chw));
+                        } else {
+                            // Group even-shape {0,2,4,6} then odd-shape {1,3,5,7} so
+                            // orientations share at most two scratch in_gpu_chw buffers
+                            // (one when square) and keep intermediate shapes contiguous.
+                            constexpr std::array<int, tta::kNumTransforms> kTtaOrder{
+                                0, 2, 4, 6, 1, 3, 5, 7};
+                            constexpr float kTtaWeightScale =
+                                1.0f / static_cast<float>(tta::kNumTransforms);
+                            const bool is_square = (pad_info.net_in_w == pad_info.net_in_h);
+                            ncnn::VkMat in_gpu_chw_even;
+                            ncnn::VkMat in_gpu_chw_odd;
+                            for (int t : kTtaOrder) {
+                                const bool use_odd = tta::swaps_dimensions(t) && !is_square;
+                                ncnn::VkMat& in_chw = use_odd ? in_gpu_chw_odd : in_gpu_chw_even;
+                                if (in_chw.empty()) {
+                                    const auto [net_w, net_h] =
+                                        tta::transformed_dims(t, pad_info.net_in_w, pad_info.net_in_h);
+                                    auto in_chw_res = acquire_slot_in_chw(
+                                        cs, net_w, net_h, state.task->channels);
+                                    if (!in_chw_res.has_value()) {
+                                        return fail_with_drain(in_chw_res.error());
+                                    }
+                                    in_chw = std::move(in_chw_res.value());
+                                }
+                                detail::record_crop_to_chw(
+                                    cmd, preproc_hwc_crop_u8_to_chw_.get(),
+                                    state.in_gpu_full, in_chw,
+                                    state.task->input_width, state.task->input_height,
+                                    state.task->channels, pad_info, model_prepadding_ > 0, t);
+                                auto record_result = record_tile_outputs(
+                                    cmd, state, region, pad_info, in_chw,
+                                    cs.keepalive, tile_in_w, tile_in_h, t, kTtaWeightScale);
+                                if (!record_result.has_value()) {
+                                    return fail_with_drain(record_result.error());
+                                }
+                            }
+                            if (!in_gpu_chw_even.empty()) {
+                                cs.in_chw_used.emplace_back(std::move(in_gpu_chw_even));
+                            }
+                            if (!in_gpu_chw_odd.empty()) {
+                                cs.in_chw_used.emplace_back(std::move(in_gpu_chw_odd));
+                            }
                         }
-                        cs.in_chw_used.emplace_back(std::move(in_gpu_chw));
 
                         state.region_cursor++;
                         cs.submitted_tiles[rr_cursor]++;

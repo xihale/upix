@@ -9,6 +9,7 @@
 #endif
 #include "tile_types.hpp"
 #include "band_geometry.hpp"
+#include "tta.hpp"
 #include <net.h>
 #if NCNN_VULKAN
 #include <gpu.h>
@@ -163,6 +164,9 @@ namespace upix {
         }
 
         bool use_gpu_crop = gpu_crop_pipeline_ready_;
+        if (config.tta_mode && !use_gpu_crop) {
+            return std::unexpected(EngineError{201, "GPU float TTA requires GPU crop pipeline"});
+        }
         ncnn::VkMat in_gpu_full;
         if (use_gpu_crop) {
             ncnn::VkCompute cmd(vkdev_);
@@ -214,7 +218,9 @@ namespace upix {
                                        ncnn::VkMat& in_gpu_chw,
                                        std::vector<ncnn::VkMat>& batch_keepalive,
                                        int tile_in_w,
-                                       int tile_in_h) -> expected<void, EngineError> {
+                                       int tile_in_h,
+                                       int transform_id = 0,
+                                       float weight_scale = 1.0f) -> expected<void, EngineError> {
             const int tile_out_full_w = tile_in_w * scale_factor_;
             const int tile_out_full_h = tile_in_h * scale_factor_;
             const int tile_out_inner_w = static_cast<int>(region.width) * scale_factor_;
@@ -225,9 +231,11 @@ namespace upix {
                 return std::unexpected(EngineError{206, "Invalid tile dimensions"});
             }
 
+            const auto [expected_out_w, expected_out_h] =
+                tta::transformed_dims(transform_id, tile_out_full_w, tile_out_full_h);
             auto out_res = detail::extract_and_unpack_tile(
                 *net_, vkdev_, cmd, blob_vkallocator, staging_vkallocator,
-                opt, net_io, in_gpu_chw, tile_out_full_w, tile_out_full_h, channels);
+                opt, net_io, in_gpu_chw, expected_out_w, expected_out_h, channels);
             if (!out_res.has_value()) {
                 return std::unexpected(out_res.error());
             }
@@ -251,6 +259,8 @@ namespace upix {
             blend_params.tile_out_full_h = tile_out_full_h;
             blend_params.src_offset_x = src_offset_x;
             blend_params.src_offset_y = src_offset_y;
+            blend_params.transform_id = transform_id;
+            blend_params.weight_scale = weight_scale;
 
             if (full_image_accumulator) {
                 blend_params.dst_row0 = 0;
@@ -289,7 +299,6 @@ namespace upix {
                                               slot.acc, slot.weight, blend_params);
                 }
             }
-            batch_keepalive.emplace_back(in_gpu_chw);
             batch_keepalive.emplace_back(std::move(out_gpu));
 
             return {};
@@ -362,7 +371,10 @@ namespace upix {
             }
 
             const size_t heap_budget_mb = static_cast<size_t>(vkdev_->get_heap_budget());
-            const size_t max_tiles_per_submit = (heap_budget_mb > 2000) ? 64 : 16;
+            const size_t base_max_tiles = (heap_budget_mb > 2000) ? 64 : 16;
+            const size_t max_tiles_per_submit = config.tta_mode
+                ? std::max<size_t>(1, base_max_tiles / static_cast<size_t>(tta::kNumTransforms))
+                : base_max_tiles;
 
             for (size_t pass_id = 0; pass_id < 4; ++pass_id) {
                 const auto& p_indices = pass_indices[pass_id];
@@ -379,7 +391,7 @@ namespace upix {
 
                     ncnn::VkCompute cmd(vkdev_);
                     std::vector<ncnn::VkMat> batch_keepalive;
-                    batch_keepalive.reserve(chunk_size * 2);
+                    batch_keepalive.reserve(chunk_size * (config.tta_mode ? size_t{10} : size_t{2}));
 
                     for (size_t i = pass_cursor; i < chunk_end; ++i) {
                         size_t r_idx = p_indices[i];
@@ -396,23 +408,64 @@ namespace upix {
                             return std::unexpected(EngineError{206, "Invalid tile dimensions"});
                         }
 
-                        // Net input: blend-space tile grown by model_prepadding_.
-                        ncnn::VkMat in_gpu_chw;
-                        in_gpu_chw.create(pad_info.net_in_w, pad_info.net_in_h, channels, in_elemsize, 1, blob_vkallocator);
-                        if (auto oom = detail::check_vkmat_allocated(in_gpu_chw, "tile net input")) {
-                            return std::unexpected(*oom);
-                        }
+                        if (!config.tta_mode) {
+                            // Net input: blend-space tile grown by model_prepadding_.
+                            ncnn::VkMat in_gpu_chw;
+                            in_gpu_chw.create(pad_info.net_in_w, pad_info.net_in_h, channels, in_elemsize, 1, blob_vkallocator);
+                            if (auto oom = detail::check_vkmat_allocated(in_gpu_chw, "tile net input")) {
+                                return std::unexpected(*oom);
+                            }
 
-                        detail::record_crop_to_chw(
-                            cmd, preproc_hwc_crop_to_chw_.get(),
-                            in_gpu_full, in_gpu_chw,
-                            input_width, input_height, channels,
-                            pad_info, model_prepadding_ > 0);
+                            detail::record_crop_to_chw(
+                                cmd, preproc_hwc_crop_to_chw_.get(),
+                                in_gpu_full, in_gpu_chw,
+                                input_width, input_height, channels,
+                                pad_info, model_prepadding_ > 0, 0);
 
-                        auto record_result = record_tile_outputs(cmd, region, pad_info, in_gpu_chw, batch_keepalive,
-                                                                 tile_in_w, tile_in_h);
-                        if (!record_result.has_value()) {
-                            return std::unexpected(record_result.error());
+                            auto record_result = record_tile_outputs(
+                                cmd, region, pad_info, in_gpu_chw, batch_keepalive,
+                                tile_in_w, tile_in_h, 0, 1.0f);
+                            if (!record_result.has_value()) {
+                                return std::unexpected(record_result.error());
+                            }
+                            batch_keepalive.emplace_back(std::move(in_gpu_chw));
+                        } else {
+                            constexpr std::array<int, tta::kNumTransforms> kTtaOrder{
+                                0, 2, 4, 6, 1, 3, 5, 7};
+                            constexpr float kTtaWeightScale =
+                                1.0f / static_cast<float>(tta::kNumTransforms);
+                            const bool is_square = (pad_info.net_in_w == pad_info.net_in_h);
+                            ncnn::VkMat in_gpu_chw_even;
+                            ncnn::VkMat in_gpu_chw_odd;
+                            for (int t : kTtaOrder) {
+                                const bool use_odd = tta::swaps_dimensions(t) && !is_square;
+                                ncnn::VkMat& in_chw = use_odd ? in_gpu_chw_odd : in_gpu_chw_even;
+                                if (in_chw.empty()) {
+                                    const auto [net_w, net_h] =
+                                        tta::transformed_dims(t, pad_info.net_in_w, pad_info.net_in_h);
+                                    in_chw.create(net_w, net_h, channels, in_elemsize, 1, blob_vkallocator);
+                                    if (auto oom = detail::check_vkmat_allocated(in_chw, "tile net input")) {
+                                        return std::unexpected(*oom);
+                                    }
+                                }
+                                detail::record_crop_to_chw(
+                                    cmd, preproc_hwc_crop_to_chw_.get(),
+                                    in_gpu_full, in_chw,
+                                    input_width, input_height, channels,
+                                    pad_info, model_prepadding_ > 0, t);
+                                auto record_result = record_tile_outputs(
+                                    cmd, region, pad_info, in_chw, batch_keepalive,
+                                    tile_in_w, tile_in_h, t, kTtaWeightScale);
+                                if (!record_result.has_value()) {
+                                    return std::unexpected(record_result.error());
+                                }
+                            }
+                            if (!in_gpu_chw_even.empty()) {
+                                batch_keepalive.emplace_back(std::move(in_gpu_chw_even));
+                            }
+                            if (!in_gpu_chw_odd.empty()) {
+                                batch_keepalive.emplace_back(std::move(in_gpu_chw_odd));
+                            }
                         }
                         // Flush bands that became final with this tile: their last
                         // intersecting region was just blended, so accumulate + weight are
@@ -552,6 +605,7 @@ namespace upix {
                     if (!record_result.has_value()) {
                         return std::unexpected(record_result.error());
                     }
+                    batch_keepalive.emplace_back(std::move(in_gpu_chw));
                     batch_keepalive.emplace_back(in_gpu_hwc);
                     // Flush bands that became final with this tile: their last
                     // intersecting region was just blended, so accumulate + weight are

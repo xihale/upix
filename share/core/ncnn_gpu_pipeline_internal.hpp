@@ -343,7 +343,8 @@ void record_crop_to_chw(ncnn::VkCompute& cmd,
                         int input_height,
                         int channels,
                         const TilePadInfo& pad_info,
-                        bool border_replicate);
+                        bool border_replicate,
+                        int transform_id = 0);
 
 void record_hwc_to_chw(ncnn::VkCompute& cmd,
                        const ncnn::Pipeline* hwc_to_chw_pipeline,
@@ -377,6 +378,8 @@ struct BlendTileParams {
     int dst_row0 = 0;
     int clip_y0 = 0;
     int clip_y1 = 0;
+    int transform_id = 0;
+    float weight_scale = 1.0f;
 };
 
 void record_blend_tile(ncnn::VkCompute& cmd,

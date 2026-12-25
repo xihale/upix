@@ -212,6 +212,7 @@ layout (push_constant) uniform parameter
     int tile_h;
     int dst_cstep;
     int border_replicate;
+    int transform_id;
 } p;
 
 int map_coord(int pos, int tile_off, int limit)
@@ -228,33 +229,52 @@ int map_coord(int pos, int tile_off, int limit)
     return (limit - 1) - abs(v - (limit - 1));
 }
 
+ivec2 inv_dihedral(int dx, int dy, int w, int h, int t)
+{
+    if (t == 0) return ivec2(dx, dy);
+    if (t == 1) return ivec2(dy, h - 1 - dx);
+    if (t == 2) return ivec2(w - 1 - dx, h - 1 - dy);
+    if (t == 3) return ivec2(w - 1 - dy, dx);
+    if (t == 4) return ivec2(w - 1 - dx, dy);
+    if (t == 5) return ivec2(w - 1 - dy, h - 1 - dx);
+    if (t == 6) return ivec2(dx, h - 1 - dy);
+    return ivec2(dy, dx);
+}
+
 void main()
 {
     const int gx = int(gl_GlobalInvocationID.x);
     const int gy = int(gl_GlobalInvocationID.y);
-    if (gy >= p.tile_h)
+    const bool swap_wh = (p.transform_id & 1) != 0;
+    const int dst_w = swap_wh ? p.tile_h : p.tile_w;
+    const int dst_h = swap_wh ? p.tile_w : p.tile_h;
+    if (gy >= dst_h)
         return;
 
-    const int odd_row = (p.tile_w & 1) & (gy & 1);
+    const int odd_row = (dst_w & 1) & (gy & 1);
     const int x0 = gx * 2 + odd_row;
-    if (x0 >= p.tile_w)
+    if (x0 >= dst_w)
         return;
 
-    const int e0 = gy * p.tile_w + x0;
-    const int sx0 = map_coord(x0, p.tile_x, p.src_w);
-    const int sy0 = map_coord(gy, p.tile_y, p.src_h);
+    const int e0 = gy * dst_w + x0;
+    const ivec2 t0 = inv_dihedral(x0, gy, p.tile_w, p.tile_h, p.transform_id);
+    const int sx0 = map_coord(t0.x, p.tile_x, p.src_w);
+    const int sy0 = map_coord(t0.y, p.tile_y, p.src_h);
     const int base0 = (sy0 * p.src_w + sx0) * p.channels;
 
     bool has1 = false;
     int base1 = 0;
-    if (x0 + 1 < p.tile_w) {
+    if (x0 + 1 < dst_w) {
         has1 = true;
-        const int sx1 = map_coord(x0 + 1, p.tile_x, p.src_w);
-        base1 = (sy0 * p.src_w + sx1) * p.channels;
-    } else if (gy + 1 < p.tile_h) {
+        const ivec2 t1 = inv_dihedral(x0 + 1, gy, p.tile_w, p.tile_h, p.transform_id);
+        const int sx1 = map_coord(t1.x, p.tile_x, p.src_w);
+        const int sy1 = map_coord(t1.y, p.tile_y, p.src_h);
+        base1 = (sy1 * p.src_w + sx1) * p.channels;
+    } else if (gy + 1 < dst_h) {
         has1 = true;
-        const int sx1 = map_coord(0, p.tile_x, p.src_w);
-        const int sy1 = map_coord(gy + 1, p.tile_y, p.src_h);
+        const ivec2 t1 = inv_dihedral(0, gy + 1, p.tile_w, p.tile_h, p.transform_id);
+        const int sx1 = map_coord(t1.x, p.tile_x, p.src_w);
+        const int sy1 = map_coord(t1.y, p.tile_y, p.src_h);
         base1 = (sy1 * p.src_w + sx1) * p.channels;
     }
 
@@ -292,6 +312,7 @@ layout (push_constant) uniform parameter
     int tile_h;
     int dst_cstep;
     int border_replicate;
+    int transform_id;
 } p;
 
 int map_coord(int pos, int tile_off, int limit)
@@ -305,33 +326,52 @@ int map_coord(int pos, int tile_off, int limit)
     return (limit - 1) - abs(v - (limit - 1));
 }
 
+ivec2 inv_dihedral(int dx, int dy, int w, int h, int t)
+{
+    if (t == 0) return ivec2(dx, dy);
+    if (t == 1) return ivec2(dy, h - 1 - dx);
+    if (t == 2) return ivec2(w - 1 - dx, h - 1 - dy);
+    if (t == 3) return ivec2(w - 1 - dy, dx);
+    if (t == 4) return ivec2(w - 1 - dx, dy);
+    if (t == 5) return ivec2(w - 1 - dy, h - 1 - dx);
+    if (t == 6) return ivec2(dx, h - 1 - dy);
+    return ivec2(dy, dx);
+}
+
 void main()
 {
     const int gx = int(gl_GlobalInvocationID.x);
     const int gy = int(gl_GlobalInvocationID.y);
-    if (gy >= p.tile_h)
+    const bool swap_wh = (p.transform_id & 1) != 0;
+    const int dst_w = swap_wh ? p.tile_h : p.tile_w;
+    const int dst_h = swap_wh ? p.tile_w : p.tile_h;
+    if (gy >= dst_h)
         return;
 
-    const int odd_row = (p.tile_w & 1) & (gy & 1);
+    const int odd_row = (dst_w & 1) & (gy & 1);
     const int x0 = gx * 2 + odd_row;
-    if (x0 >= p.tile_w)
+    if (x0 >= dst_w)
         return;
 
-    const int e0 = gy * p.tile_w + x0;
-    const int sx0 = map_coord(x0, p.tile_x, p.src_w);
-    const int sy0 = map_coord(gy, p.tile_y, p.src_h);
+    const int e0 = gy * dst_w + x0;
+    const ivec2 t0 = inv_dihedral(x0, gy, p.tile_w, p.tile_h, p.transform_id);
+    const int sx0 = map_coord(t0.x, p.tile_x, p.src_w);
+    const int sy0 = map_coord(t0.y, p.tile_y, p.src_h);
     const int base0 = (sy0 * p.src_w + sx0) * p.channels;
 
     bool has1 = false;
     int base1 = 0;
-    if (x0 + 1 < p.tile_w) {
+    if (x0 + 1 < dst_w) {
         has1 = true;
-        const int sx1 = map_coord(x0 + 1, p.tile_x, p.src_w);
-        base1 = (sy0 * p.src_w + sx1) * p.channels;
-    } else if (gy + 1 < p.tile_h) {
+        const ivec2 t1 = inv_dihedral(x0 + 1, gy, p.tile_w, p.tile_h, p.transform_id);
+        const int sx1 = map_coord(t1.x, p.tile_x, p.src_w);
+        const int sy1 = map_coord(t1.y, p.tile_y, p.src_h);
+        base1 = (sy1 * p.src_w + sx1) * p.channels;
+    } else if (gy + 1 < dst_h) {
         has1 = true;
-        const int sx1 = map_coord(0, p.tile_x, p.src_w);
-        const int sy1 = map_coord(gy + 1, p.tile_y, p.src_h);
+        const ivec2 t1 = inv_dihedral(0, gy + 1, p.tile_w, p.tile_h, p.transform_id);
+        const int sx1 = map_coord(t1.x, p.tile_x, p.src_w);
+        const int sy1 = map_coord(t1.y, p.tile_y, p.src_h);
         base1 = (sy1 * p.src_w + sx1) * p.channels;
     }
 
@@ -526,7 +566,21 @@ layout (push_constant) uniform parameter
     int dst_row0;
     int y_start;
     int clipped_h;
+    int transform_id;
+    float weight_scale;
 } p;
+
+ivec2 fwd_dihedral(int x, int y, int w, int h, int t)
+{
+    if (t == 0) return ivec2(x, y);
+    if (t == 1) return ivec2(h - 1 - y, x);
+    if (t == 2) return ivec2(w - 1 - x, h - 1 - y);
+    if (t == 3) return ivec2(y, w - 1 - x);
+    if (t == 4) return ivec2(w - 1 - x, y);
+    if (t == 5) return ivec2(h - 1 - y, w - 1 - x);
+    if (t == 6) return ivec2(x, h - 1 - y);
+    return ivec2(y, x);
+}
 
 float blend_weight(int pos, int size, int overlap, int tile_start, int full_size)
 {
@@ -567,18 +621,29 @@ void main()
     if (!valid0 && !valid1)
         return;
 
-    const float wy = blend_weight(gy, p.tile_h, p.overlap, p.out_y, p.out_h);
+    const float wy = blend_weight(gy, p.tile_h, p.overlap, p.out_y, p.out_h) * p.weight_scale;
     const float w0 = valid0 ? blend_weight(gx0, p.tile_w, p.overlap, p.out_x, p.out_w) * wy : 0.0;
     const float w1 = valid1 ? blend_weight(gx1, p.tile_w, p.overlap, p.out_x, p.out_w) * wy : 0.0;
 
-    const int src_xy0 = src_y * p.src_w + src_x0;
+    const int src_row_w = ((p.transform_id & 1) != 0) ? p.src_h : p.src_w;
+    int src_xy0 = 0;
+    if (valid0) {
+        const ivec2 tf0 = fwd_dihedral(src_x0, src_y, p.src_w, p.src_h, p.transform_id);
+        src_xy0 = tf0.y * src_row_w + tf0.x;
+    }
+    int src_xy1 = 0;
+    if (valid1) {
+        const ivec2 tf1 = fwd_dihedral(src_x1, src_y, p.src_w, p.src_h, p.transform_id);
+        src_xy1 = tf1.y * src_row_w + tf1.x;
+    }
+
     const int dst_row_base = (out_py - p.dst_row0) * p.out_w;
     const int dst_pixel0 = dst_row_base + out_px0;
     const int dst_pixel1 = dst_row_base + out_px1;
     const int dst_base0 = dst_pixel0 * p.channels;
     const int dst_base1 = dst_pixel1 * p.channels;
 
-    if (valid0 && valid1 && ((src_xy0 & 1) == 0) && ((p.src_cstep & 1) == 0)) {
+    if (valid0 && valid1 && (src_xy1 == src_xy0 + 1) && ((src_xy0 & 1) == 0) && ((p.src_cstep & 1) == 0)) {
         const int word_xy = src_xy0 >> 1;
         const int cstep_words = p.src_cstep >> 1;
         for (int c = 0; c < p.channels; ++c) {
@@ -587,7 +652,6 @@ void main()
             dst_data[dst_base1 + c] += v.y * w1;
         }
     } else {
-        const int src_xy1 = src_xy0 + 1;
         for (int c = 0; c < p.channels; ++c) {
             if (valid0) {
                 const int idx0 = c * p.src_cstep + src_xy0;
