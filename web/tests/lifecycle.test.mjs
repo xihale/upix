@@ -226,6 +226,27 @@ test('probeWebGpu defers high-performance adapter request when eager is false', 
   });
 });
 
+test('probeWebGpu defaults deviceName to WebGPU GPU when adapter omits info', async () => {
+  const fakeNavigator = {
+    gpu: {
+      async requestAdapter() {
+        return {
+          features: new Set(),
+          limits: {},
+        };
+      },
+    },
+  };
+
+  await withPatchedGlobals({ navigator: fakeNavigator }, async () => {
+    const result = await probeWebGpu({ eager: true });
+    assert.equal(result.available, true);
+    assert.equal(result.probed, true);
+    assert.equal(result.deviceName, 'WebGPU GPU');
+    assert.equal(result.features.fp16, false);
+  });
+});
+
 test('UpixRuntime defers GPU adapter probe on startup and falls back to wasm when no adapter exists', async () => {
   const requests = [];
   const fakeNavigator = {
