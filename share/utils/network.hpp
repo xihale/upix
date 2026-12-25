@@ -76,6 +76,8 @@ public:
     // Close connection
     void close();
 
+    [[nodiscard]] auto handle() const -> intptr_t { return sock_; }
+
     // Announce shutdown in both directions of a live connection WITHOUT
     // releasing the descriptor: a thread parked in recv()/receive_all() sees
     // EOF and a thread parked in send()/send_all() fails, instead of waiting
