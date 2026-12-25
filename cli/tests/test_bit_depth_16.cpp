@@ -427,6 +427,92 @@ void test_16bit_memory_safety_cap() {
     }
 }
 
+void test_streaming_u16_error_cases(const fs::path& tmp) {
+    const Image src = make_u16_pattern(16, 12, 3);
+    const size_t row_samples = static_cast<size_t>(16) * static_cast<size_t>(3);
+
+    // Null band on 16-bit streaming PNG writer
+    {
+        const fs::path path = tmp / "u16_err_null.png";
+        auto enc = StreamingImageEncoder::open(path, "png", 16, 12, 3, 90, {}, {}, {}, 16);
+        CHECK(enc != nullptr);
+        enc->write_rows_u16(0, 4, nullptr);
+        auto fin = enc->finish();
+        CHECK(!fin.has_value());
+        if (!fin.has_value()) {
+            CHECK(fin.error().code == 3);
+            CHECK(fin.error().message == "streaming encoder fed a null band");
+        }
+        enc.reset();
+        CHECK(!fs::exists(path));
+    }
+
+    // Out-of-order rows on 16-bit streaming PNG writer
+    {
+        const fs::path path = tmp / "u16_err_order.png";
+        auto enc = StreamingImageEncoder::open(path, "png", 16, 12, 3, 90, {}, {}, {}, 16);
+        CHECK(enc != nullptr);
+        enc->write_rows_u16(5, 3, src.data16() + 5u * row_samples);
+        auto fin = enc->finish();
+        CHECK(!fin.has_value());
+        if (!fin.has_value()) {
+            CHECK(fin.error().code == 3);
+            CHECK(fin.error().message == "streaming encoder fed out of order: expected y0=0, got 5");
+        }
+        enc.reset();
+        CHECK(!fs::exists(path));
+    }
+
+    // Height overflow on 16-bit streaming PNG writer
+    {
+        const fs::path path = tmp / "u16_err_overflow.png";
+        auto enc = StreamingImageEncoder::open(path, "png", 16, 12, 3, 90, {}, {}, {}, 16);
+        CHECK(enc != nullptr);
+        enc->write_rows_u16(0, 8, src.data16());
+        enc->write_rows_u16(8, 5, src.data16() + 8u * row_samples);
+        auto fin = enc->finish();
+        CHECK(!fin.has_value());
+        if (!fin.has_value()) {
+            CHECK(fin.error().code == 3);
+            CHECK(fin.error().message == "streaming encoder fed rows beyond the image height");
+        }
+        enc.reset();
+        CHECK(!fs::exists(path));
+    }
+
+    // 16-bit write to an 8-bit streaming PNG writer
+    {
+        const fs::path path = tmp / "u16_err_8bit_writer.png";
+        auto enc = StreamingImageEncoder::open(path, "png", 16, 12, 3, 90, {}, {}, {}, 8);
+        CHECK(enc != nullptr);
+        enc->write_rows_u16(0, 4, src.data16());
+        auto fin = enc->finish();
+        CHECK(!fin.has_value());
+        if (!fin.has_value()) {
+            CHECK(fin.error().code == 3);
+            CHECK(fin.error().message == "streaming encoder fed 16-bit rows to an 8-bit writer");
+        }
+        enc.reset();
+        CHECK(!fs::exists(path));
+    }
+
+    // Bit-depth mismatch must take precedence over row-band validation
+    {
+        const fs::path path = tmp / "u16_err_8bit_writer_precedence.png";
+        auto enc = StreamingImageEncoder::open(path, "png", 16, 12, 3, 90, {}, {}, {}, 8);
+        CHECK(enc != nullptr);
+        enc->write_rows_u16(5, 4, nullptr);
+        auto fin = enc->finish();
+        CHECK(!fin.has_value());
+        if (!fin.has_value()) {
+            CHECK(fin.error().code == 3);
+            CHECK(fin.error().message == "streaming encoder fed 16-bit rows to an 8-bit writer");
+        }
+        enc.reset();
+        CHECK(!fs::exists(path));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -441,6 +527,7 @@ int main() {
     test_u16_resize_and_premultiplied_alpha();
     test_u8_only_format_fallbacks_and_rounding();
     test_16bit_memory_safety_cap();
+    test_streaming_u16_error_cases(tmp);
 
     fs::remove_all(tmp, ec);
 
