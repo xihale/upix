@@ -1,15 +1,22 @@
 #include "ui/controls.hpp"
 #include "ui/flex.hpp"
 #include "ui/geist.hpp"
+#include "ui/icon_svg.hpp"
+#include "ui/icons.hpp"
 #include "ui/motion.hpp"
+
+#include "imgui_internal.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <print>
+#include <string>
 
 #define CHECK(expr)                                                                 \
     do {                                                                            \
@@ -1310,6 +1317,125 @@ int main() {
         ImGui::End();
         ImGui::EndFrame();
         ImGui::DestroyContext(spinCtx);
+    }
+
+    // 14. SVG negative cache & procedural-first icon dispatch:
+    //     - Missing and unparseable SVG names probe disk once (across sizes/DPI).
+    //     - Built-in procedural icons bypass SVG loading even if a matching .svg exists.
+    //     - Valid and aliased SVG icons still load and render.
+    //     - Negative cache is bounded (256 entries) against unbounded dynamic names.
+    {
+        namespace fs = std::filesystem;
+        const fs::path origCwd = fs::current_path();
+        const fs::path tempRoot = fs::temp_directory_path() / "upix_test_svg_cache_probe";
+        const fs::path tempIcons = tempRoot / "icons";
+        std::error_code ec;
+        fs::remove_all(tempRoot, ec);
+        fs::create_directories(tempIcons, ec);
+        CHECK(!ec);
+
+        struct CleanupGuard {
+            fs::path savedCwd;
+            fs::path dirToRemove;
+            ~CleanupGuard() {
+                std::error_code ignore;
+                fs::current_path(savedCwd, ignore);
+                fs::remove_all(dirToRemove, ignore);
+            }
+        } cleanup{origCwd, tempRoot};
+
+        constexpr const char* kMinimalSvg =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" "
+            "viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\">"
+            "<line x1=\"4\" y1=\"12\" x2=\"20\" y2=\"12\"/></svg>";
+
+        auto writeSvg = [&](const std::string& iconName, const char* content) {
+            std::ofstream ofs(tempIcons / (iconName + ".svg"), std::ios::binary | std::ios::trunc);
+            CHECK(ofs.good());
+            ofs << content;
+            ofs.flush();
+            CHECK(ofs.good());
+        };
+
+        ImGuiContext* svgCtx = ImGui::CreateContext();
+        ImGuiIO& svgIo = ImGui::GetIO();
+        svgIo.DisplaySize = ImVec2(240.0f, 240.0f);
+        svgIo.DeltaTime = 1.0f / 60.0f;
+        svgIo.Fonts->AddFontDefault();
+        svgIo.Fonts->Build();
+
+        ImGui::NewFrame();
+        ImGui::Begin("##svg_cache_probe");
+        ImDrawList* svgDl = ImGui::GetWindowDrawList();
+        const ImVec2 center(60.0f, 60.0f);
+        const ImU32 white = hex(0xFFFFFF);
+
+        fs::current_path(tempRoot);
+
+        // 14a. Missing SVG is negatively cached by resolved name across sizes.
+        CHECK(!svg::drawSvgIconIfAvailable(svgDl, "missing-probe-icon", center, 16.0f, white, 1.5f));
+        writeSvg("missing-probe-icon", kMinimalSvg);
+        CHECK(!svg::drawSvgIconIfAvailable(svgDl, "missing-probe-icon", center, 16.0f, white, 1.5f));
+        CHECK(!svg::drawSvgIconIfAvailable(svgDl, "missing-probe-icon", center, 32.0f, white, 1.5f));
+
+        // 14b. Unparseable SVG is also negatively cached.
+        writeSvg("broken-probe-icon", "not-valid-svg");
+        CHECK(!svg::drawSvgIconIfAvailable(svgDl, "broken-probe-icon", center, 16.0f, white, 1.5f));
+        writeSvg("broken-probe-icon", kMinimalSvg);
+        CHECK(!svg::drawSvgIconIfAvailable(svgDl, "broken-probe-icon", center, 16.0f, white, 1.5f));
+
+        // 14c. Procedural icons dispatch before SVG lookup even if matching .svg files exist.
+        const char* const kProceduralIcons[] = {
+            "zoom-1x", "spinner", "play-outline", "win-minimize",
+            "win-maximize", "win-restore", "export",
+        };
+        for (const char* icon : kProceduralIcons) {
+            writeSvg(icon, kMinimalSvg);
+        }
+        const int texBeforeProc = svgCtx->UserTextures.Size;
+        for (const char* icon : kProceduralIcons) {
+            const int vtxBefore = svgDl->VtxBuffer.Size;
+            drawIcon(svgDl, icon, center, 16.0f, white);
+            CHECK(svgDl->VtxBuffer.Size > vtxBefore);
+        }
+        CHECK(svgCtx->UserTextures.Size == texBeforeProc);
+
+        // 14d. Valid SVG icons still load, register a texture, and render (cache hit on repeat).
+        writeSvg("valid-probe-icon", kMinimalSvg);
+        const int texBeforeValid = svgCtx->UserTextures.Size;
+        const int vtxBeforeValid = svgDl->VtxBuffer.Size;
+        CHECK(svg::drawSvgIconIfAvailable(svgDl, "valid-probe-icon", center, 16.0f, white, 1.5f));
+        CHECK(svgCtx->UserTextures.Size == texBeforeValid + 1);
+        CHECK(svgDl->VtxBuffer.Size > vtxBeforeValid);
+        // Repeat at same size hits live texture cache without registering another texture.
+        CHECK(svg::drawSvgIconIfAvailable(svgDl, "valid-probe-icon", center, 16.0f, white, 1.5f));
+        CHECK(svgCtx->UserTextures.Size == texBeforeValid + 1);
+
+        // 14e. Real bundled SVG assets and alias mappings render via drawIcon().
+        const fs::path bundledAssets = origCwd / "desktop" / "assets";
+        if (fs::exists(bundledAssets / "icons" / "folder.svg")) {
+            fs::current_path(bundledAssets);
+            const int texBeforeBundled = svgCtx->UserTextures.Size;
+            drawIcon(svgDl, "folder", center, 16.0f, white);
+            CHECK(svgCtx->UserTextures.Size == texBeforeBundled + 1);
+            drawIcon(svgDl, "alert", center, 16.0f, white); // alias -> alert-circle.svg
+            CHECK(svgCtx->UserTextures.Size == texBeforeBundled + 2);
+            fs::current_path(tempRoot);
+        }
+
+        // 14f. Negative cache is capped at 256 entries so dynamic names stay bounded.
+        for (int i = 0; i < 300; ++i) {
+            const std::string dynName = "missing-cap-" + std::to_string(i);
+            CHECK(!svg::drawSvgIconIfAvailable(svgDl, dynName.c_str(), center, 16.0f, white, 1.5f));
+        }
+        writeSvg("missing-cap-0", kMinimalSvg);
+        writeSvg("missing-cap-299", kMinimalSvg);
+        CHECK(!svg::drawSvgIconIfAvailable(svgDl, "missing-cap-0", center, 16.0f, white, 1.5f));
+        CHECK(svg::drawSvgIconIfAvailable(svgDl, "missing-cap-299", center, 16.0f, white, 1.5f));
+
+        ImGui::End();
+        ImGui::EndFrame();
+        ImGui::DestroyContext(svgCtx);
     }
 
     std::println("test_gui_math_and_motion: PASS");
