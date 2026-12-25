@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import io.upix.R
 import io.upix.nativelib.NCNNEngine
+import io.upix.nativelib.NativeEngineState
 import io.upix.nativelib.NativeCapabilities
 import io.upix.util.AppLocale
 import java.io.File
@@ -168,6 +169,8 @@ class NativeImageProcessingRepository(
             )
             return null
         }
+
+        NativeEngineState.markLocalEngineInitialized()
 
         val loadSuccess = runCatching {
             NCNNEngine.nativeLoadModel(enginePtr, modelBasePath)

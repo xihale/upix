@@ -20,6 +20,7 @@
 
 #include "core/config.hpp"
 #include "core/engine.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "core/tile_processor.hpp"
 #include "utils/exif.hpp"
 #include "utils/image.hpp"
@@ -1025,11 +1026,34 @@ Java_io_upix_nativelib_NCNNEngine_nativeRelease(
 
         auto* engine = reinterpret_cast<Engine*>(engine_ptr);
         delete engine;
+        trim_process_memory();
         LOGI("Engine released");
     } catch (const std::exception& exception) {
         set_jni_last_error(std::format("nativeRelease failed: {}", exception.what()));
     } catch (...) {
         set_jni_last_error("nativeRelease failed: unknown native error");
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeReleaseGpuMemory(
+    JNIEnv* env,
+    jobject thiz
+) {
+    (void)env;
+    (void)thiz;
+    try {
+        const bool released = deep_idle_force_release_gpu();
+        trim_process_memory();
+        LOGI("nativeReleaseGpuMemory: released=%d, liveEngines=%d",
+             released ? 1 : 0, live_engine_count());
+        return released ? JNI_TRUE : JNI_FALSE;
+    } catch (const std::exception& exception) {
+        set_jni_last_error(std::format("nativeReleaseGpuMemory failed: {}", exception.what()));
+        return JNI_FALSE;
+    } catch (...) {
+        set_jni_last_error("nativeReleaseGpuMemory failed: unknown native error");
+        return JNI_FALSE;
     }
 }
 
