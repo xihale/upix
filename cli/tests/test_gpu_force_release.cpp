@@ -5,7 +5,7 @@
 //   - deep_idle_force_release_gpu() tears down the global Vulkan stack once all
 //     engines are destroyed, is idempotent, and re-arms on subsequent init.
 //
-// Built as `test_gpu_deep_idle`.
+// Built as `test_gpu_force_release`.
 #include "core/engine.hpp"
 #include "core/gpu_deep_idle.hpp"
 #include "core/ncnn_engine_impl.hpp"
@@ -80,7 +80,9 @@ void test_live_engine_guard_blocks_force_release() {
         DummyEngine engine;
         CHECK(live_engine_count() == 1);
         {
+#if NCNN_VULKAN
             std::lock_guard<std::mutex> lock(detail::g_vulkan_init_mutex);
+#endif
             note_gpu_stack_present();
         }
         CHECK(!is_gpu_stack_torn_down());
@@ -136,6 +138,6 @@ int main() {
     test_force_release_before_gpu_stack_init();
     test_live_engine_guard_blocks_force_release();
     test_force_release_after_engine_destroyed();
-    std::println("test_gpu_deep_idle: PASS");
+    std::println("test_gpu_force_release: PASS");
     return 0;
 }
