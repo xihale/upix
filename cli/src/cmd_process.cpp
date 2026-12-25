@@ -70,6 +70,97 @@ void log_missing_model_hint() {
               "(see `upix model list-remote` or `upix model list`)");
 }
 
+auto validate_processing_config(const upix::ProcessingConfig& config) -> bool {
+    const auto errors = config.validate();
+    if (!errors.empty()) {
+        LOG_ERROR("Config", "Configuration errors:");
+        for (const auto& err : errors) {
+            LOG_ERROR("Config", "  - {}", err);
+        }
+        return false;
+    }
+    return true;
+}
+
+auto make_tile_config(const upix::ProcessingConfig& config) -> upix::TileConfig {
+    upix::TileConfig tile_config;
+    tile_config.tile_size = config.tile_size;
+    tile_config.overlap = config.tile_overlap;
+    tile_config.batch_size = config.batch_size;
+    tile_config.tta_mode = config.tta_mode;
+    return tile_config;
+}
+
+auto resolve_output_size_or_log(int width, int height, int scale,
+                                const upix::ProcessingConfig& config)
+    -> std::optional<upix::ResolvedOutputSize> {
+    const auto resolved_res = upix::resolve_output_dimensions(width, height, scale, config);
+    if (!resolved_res.has_value()) {
+        LOG_ERROR("Engine", "Invalid output dimensions: {}", resolved_res.error());
+        return std::nullopt;
+    }
+    return resolved_res.value();
+}
+
+struct PreparedOutputTarget {
+    fs::path final_output_path;
+    std::string sr_xmp;
+    std::string out_format;
+    bool skipped = false;
+};
+
+auto prepare_output_target(const std::string& input_path,
+                           const std::string& output_path,
+                           const std::string& model_name_resolved,
+                           const upix::ProcessingConfig& config,
+                           const upix::ResolvedOutputSize& resolved_size,
+                           std::string eff_output) -> PreparedOutputTarget {
+    PreparedOutputTarget target;
+
+    // Finalize templated output path with resolved output dimensions ({w}/{h}/{scale}).
+    if (output_path.empty() && !config.filename_template.empty()) {
+        eff_output = derive_default_output(
+            input_path, model_name_resolved, false, config.filename_template,
+            resolved_size.effective_scale, resolved_size.width, resolved_size.height);
+    }
+
+    auto final_output_path = upix::resolve_output_path(eff_output, config);
+    if (config.overwrite_policy == upix::OverwritePolicy::Skip) {
+        std::error_code ex_ec;
+        if (fs::exists(final_output_path, ex_ec) && !ex_ec) {
+            LOG_INFO("Engine", "Skipped (output already exists): {} -> {}",
+                     input_path, final_output_path.string());
+            if (machine_output_enabled()) {
+                const std::string name = fs::path(input_path).filename().string();
+                emit_json_line(std::format(
+                    R"({{"t":"skipped","file":"{}","reason":"output_exists"}})",
+                    json_escape(name.empty() ? input_path : name)));
+            }
+            target.final_output_path = std::move(final_output_path);
+            target.skipped = true;
+            return target;
+        }
+    } else if (config.overwrite_policy == upix::OverwritePolicy::Rename) {
+        final_output_path = upix::resolve_unique_output_path(final_output_path);
+    }
+
+    // Match the daemon path: an explicit -o into a not-yet-existing directory
+    // creates it instead of failing at open() time.
+    if (!final_output_path.parent_path().empty()) {
+        std::error_code mk_ec;
+        fs::create_directories(final_output_path.parent_path(), mk_ec);
+    }
+
+    const int effective_marker_scale = std::max(
+        1, static_cast<int>(std::lround(resolved_size.effective_scale)));
+    target.sr_xmp = upix::sr_marker::build_xmp(
+        model_name_resolved, effective_marker_scale,
+        static_cast<int64_t>(std::time(nullptr)));
+    target.out_format = infer_format_from_extension(final_output_path.string());
+    target.final_output_path = std::move(final_output_path);
+    return target;
+}
+
 }  // namespace
 
 int cmd_process(const args::Process& a) {
@@ -405,64 +496,28 @@ int cmd_process(const args::Process& a) {
             }
         }
 
-        auto errors = config.validate();
-        if (!errors.empty()) {
-            LOG_ERROR("Config", "Configuration errors:");
-            for (const auto& err : errors) {
-                LOG_ERROR("Config", "  - {}", err);
-            }
+        if (!validate_processing_config(config)) {
             return 1;
         }
 
-        const auto resolved_res = upix::resolve_output_dimensions(
+        const auto resolved_size_opt = resolve_output_size_or_log(
             anim_info.width, anim_info.height, scale, config);
-        if (!resolved_res.has_value()) {
-            LOG_ERROR("Engine", "Invalid output dimensions: {}", resolved_res.error());
+        if (!resolved_size_opt.has_value()) {
             return 1;
         }
-        const upix::ResolvedOutputSize resolved_size = resolved_res.value();
+        const upix::ResolvedOutputSize resolved_size = resolved_size_opt.value();
 
-        if (output_path.empty() && !config.filename_template.empty()) {
-            eff_output = derive_default_output(
-                input_path, model_name_resolved, false, config.filename_template,
-                resolved_size.effective_scale, resolved_size.width, resolved_size.height);
+        const auto output_target = prepare_output_target(
+            input_path, output_path, model_name_resolved, config, resolved_size,
+            std::move(eff_output));
+        if (output_target.skipped) {
+            return 0;
         }
+        const auto& final_output_path = output_target.final_output_path;
+        const auto& sr_xmp = output_target.sr_xmp;
+        const auto& out_format = output_target.out_format;
 
-        auto final_output_path = upix::resolve_output_path(eff_output, config);
-        if (config.overwrite_policy == upix::OverwritePolicy::Skip) {
-            std::error_code ex_ec;
-            if (fs::exists(final_output_path, ex_ec) && !ex_ec) {
-                LOG_INFO("Engine", "Skipped (output already exists): {} -> {}",
-                         input_path, final_output_path.string());
-                if (machine_output_enabled()) {
-                    const std::string name = fs::path(input_path).filename().string();
-                    emit_json_line(std::format(
-                        R"({{"t":"skipped","file":"{}","reason":"output_exists"}})",
-                        json_escape(name.empty() ? input_path : name)));
-                }
-                return 0;
-            }
-        } else if (config.overwrite_policy == upix::OverwritePolicy::Rename) {
-            final_output_path = upix::resolve_unique_output_path(final_output_path);
-        }
-        if (!final_output_path.parent_path().empty()) {
-            std::error_code mk_ec;
-            std::filesystem::create_directories(final_output_path.parent_path(), mk_ec);
-        }
-
-        const int effective_marker_scale = std::max(
-            1, static_cast<int>(std::lround(resolved_size.effective_scale)));
-        const auto sr_xmp = upix::sr_marker::build_xmp(
-            model_name_resolved, effective_marker_scale,
-            static_cast<int64_t>(std::time(nullptr)));
-        const std::string out_format =
-            infer_format_from_extension(final_output_path.string());
-
-        upix::TileConfig tile_config;
-        tile_config.tile_size = config.tile_size;
-        tile_config.overlap = config.tile_overlap;
-        tile_config.batch_size = config.batch_size;
-        tile_config.tta_mode = config.tta_mode;
+        const upix::TileConfig tile_config = make_tile_config(config);
 
         const auto process_start_time = std::chrono::steady_clock::now();
         auto anim_res = upix::upscale_animated_from_memory(
@@ -638,29 +693,19 @@ int cmd_process(const args::Process& a) {
     }
 
     // 验证配置
-    auto errors = config.validate();
-    if (!errors.empty()) {
-        LOG_ERROR("Config", "Configuration errors:");
-        for (const auto& err : errors) {
-            LOG_ERROR("Config", "  - {}", err);
-        }
+    if (!validate_processing_config(config)) {
         return 1;
     }
 
     // 使用 TileProcessor 进行瓦片处理 (created per attempt inside the retry loop)
-    upix::TileConfig tile_config;
-    tile_config.tile_size = config.tile_size;
-    tile_config.overlap = config.tile_overlap;
-    tile_config.batch_size = config.batch_size;
-    tile_config.tta_mode = config.tta_mode;
+    const upix::TileConfig tile_config = make_tile_config(config);
 
-    const auto resolved_res = upix::resolve_output_dimensions(
+    const auto resolved_size_opt = resolve_output_size_or_log(
         image.width(), image.height(), scale, config);
-    if (!resolved_res.has_value()) {
-        LOG_ERROR("Engine", "Invalid output dimensions: {}", resolved_res.error());
+    if (!resolved_size_opt.has_value()) {
         return 1;
     }
-    const upix::ResolvedOutputSize resolved_size = resolved_res.value();
+    const upix::ResolvedOutputSize resolved_size = resolved_size_opt.value();
 
     // 64-bit math, then range-check BEFORE the narrowing cast (same rule as the
     // batch path): an overflowed int would size the output Image from a bogus
@@ -690,47 +735,18 @@ int cmd_process(const args::Process& a) {
     const int native_height = static_cast<int>(out_h64);
     const int out_width = resolved_size.width;
     const int out_height = resolved_size.height;
-    const int effective_marker_scale = std::max(
-        1, static_cast<int>(std::lround(resolved_size.effective_scale)));
-
-    // Finalize templated output path with resolved output dimensions ({w}/{h}/{scale}).
-    if (output_path.empty() && !config.filename_template.empty()) {
-        eff_output = derive_default_output(
-            input_path, model_name_resolved, false, config.filename_template,
-            resolved_size.effective_scale, out_width, out_height);
-    }
 
     // Output path + SR marker are needed before processing now: streaming
     // formats embed the marker while the bands arrive.
-    auto final_output_path = upix::resolve_output_path(eff_output, config);
-    if (config.overwrite_policy == upix::OverwritePolicy::Skip) {
-        std::error_code ex_ec;
-        if (fs::exists(final_output_path, ex_ec) && !ex_ec) {
-            LOG_INFO("Engine", "Skipped (output already exists): {} -> {}",
-                     input_path, final_output_path.string());
-            if (machine_output_enabled()) {
-                const std::string name = fs::path(input_path).filename().string();
-                emit_json_line(std::format(
-                    R"({{"t":"skipped","file":"{}","reason":"output_exists"}})",
-                    json_escape(name.empty() ? input_path : name)));
-            }
-            return 0;
-        }
-    } else if (config.overwrite_policy == upix::OverwritePolicy::Rename) {
-        final_output_path = upix::resolve_unique_output_path(final_output_path);
+    const auto output_target = prepare_output_target(
+        input_path, output_path, model_name_resolved, config, resolved_size,
+        std::move(eff_output));
+    if (output_target.skipped) {
+        return 0;
     }
-    // Match the daemon path: an explicit -o into a not-yet-existing directory
-    // creates it instead of failing at open() time.
-    if (!final_output_path.parent_path().empty()) {
-        std::error_code mk_ec;
-        std::filesystem::create_directories(final_output_path.parent_path(), mk_ec);
-    }
-    const auto sr_xmp = upix::sr_marker::build_xmp(
-        model_name_resolved, effective_marker_scale,
-        static_cast<int64_t>(std::time(nullptr)));
-
-    const std::string resolved_out_format =
-        infer_format_from_extension(final_output_path.string());
+    const auto& final_output_path = output_target.final_output_path;
+    const auto& sr_xmp = output_target.sr_xmp;
+    const auto& resolved_out_format = output_target.out_format;
     const bool use_u16_pipeline =
         image.is_16bit() ||
         (config.encoder.bit_depth == upix::BitDepth::Bit16 &&
