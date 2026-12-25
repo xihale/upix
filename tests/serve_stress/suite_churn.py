@@ -8,8 +8,7 @@ import socket
 import threading
 import time
 
-from lib import (MSG_SERVE_REQUEST, frame, raw_roundtrip, send_request,
-                 serve_request)
+from lib import (MSG_SERVE_REQUEST, frame, send_request, serve_request)
 
 MODEL = b"NomosUni-SPAN-x2"
 
@@ -24,7 +23,6 @@ def run(ctx, corpus_imgs, work_dir, checks):
     sock = ctx.daemon.sock
     out = os.path.join(work_dir, "out")
     os.makedirs(out, exist_ok=True)
-    canary = _canary(corpus_imgs, os.path.join(out, "churn_canary.png"))
 
     def alive():
         return ctx.daemon.alive()
@@ -166,7 +164,7 @@ def run(ctx, corpus_imgs, work_dir, checks):
         s.sendall(frame(MSG_SERVE_REQUEST, _canary(
             corpus_imgs, os.path.join(out, "churn_reuse1.png"))))
         # drain first response
-        from lib import HEADER, _recv_exact, MAGIC, MSG_SERVE_RESPONSE
+        from lib import HEADER, _recv_exact, MSG_SERVE_RESPONSE
         magic, mtype, plen = HEADER.unpack(_recv_exact(s, 14)[:10])
         while mtype != MSG_SERVE_RESPONSE:
             _recv_exact(s, plen)
