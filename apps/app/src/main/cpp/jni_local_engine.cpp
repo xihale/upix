@@ -941,6 +941,50 @@ Java_io_upix_nativelib_NCNNEngine_nativeGetScaleFactor(
     }
 }
 
+JNIEXPORT jint JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeGetCurrentDevice(
+    JNIEnv* env,
+    jobject thiz,
+    jlong engine_ptr
+) {
+    (void)env;
+    (void)thiz;
+    try {
+        if (engine_ptr == 0) return 0;
+
+        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
+        return engine->current_device() == DeviceType::GPU_VULKAN ? 1 : 0;
+    } catch (const std::exception& exception) {
+        set_jni_last_error(std::format("nativeGetCurrentDevice failed: {}", exception.what()));
+        return 0;
+    } catch (...) {
+        set_jni_last_error("nativeGetCurrentDevice failed: unknown native error");
+        return 0;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeGetHardwareId(
+    JNIEnv* env,
+    jobject thiz,
+    jlong engine_ptr
+) {
+    (void)thiz;
+    try {
+        if (engine_ptr == 0) return env->NewStringUTF("");
+
+        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
+        const std::string hw_id = engine->hardware_id();
+        return env->NewStringUTF(hw_id.c_str());
+    } catch (const std::exception& exception) {
+        set_jni_last_error(std::format("nativeGetHardwareId failed: {}", exception.what()));
+        return nullptr;
+    } catch (...) {
+        set_jni_last_error("nativeGetHardwareId failed: unknown native error");
+        return nullptr;
+    }
+}
+
 JNIEXPORT jstring JNICALL
 Java_io_upix_nativelib_NCNNEngine_nativeDebugBlobScan(
     JNIEnv* env,

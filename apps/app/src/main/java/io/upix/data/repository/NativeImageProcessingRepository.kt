@@ -1,8 +1,11 @@
 package io.upix.data.repository
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Build
+import androidx.core.content.pm.PackageInfoCompat
 import io.upix.R
 import io.upix.nativelib.NCNNEngine
 import io.upix.nativelib.NativeCapabilities
@@ -23,10 +26,108 @@ data class NativeProcessResult(
     val outputHeight: Int,
 )
 
-class NativeImageProcessingRepository(
+internal interface NativeEngineBackend {
+    fun init(deviceType: Int): Long
+    fun loadModel(enginePtr: Long, modelBasePath: String): Boolean
+    fun getScaleFactor(enginePtr: Long): Int
+    fun getCurrentDevice(enginePtr: Long): Int
+    fun getHardwareId(enginePtr: Long): String?
+    fun getLastError(): String?
+    fun processImage(
+        enginePtr: Long,
+        inputImage: ByteArray,
+        width: Int,
+        height: Int,
+        channels: Int,
+        outputFormat: String,
+        outputQuality: Int,
+        encoderSettings: EncoderSettings = EncoderSettings(),
+        outputScale: Double = 0.0,
+        outputWidth: Int = 0,
+        outputHeight: Int = 0,
+        resizeFilter: String = "lanczos",
+        metadataBytes: ByteArray? = null,
+        progressListener: NCNNEngine.LocalProgressListener? = null,
+        ttaMode: Boolean = false,
+        doubleUpscale: Boolean = false
+    ): ByteArray?
+    fun release(enginePtr: Long)
+}
+
+private object DefaultNativeEngineBackend : NativeEngineBackend {
+    override fun init(deviceType: Int): Long = NCNNEngine.nativeInit(deviceType)
+
+    override fun loadModel(enginePtr: Long, modelBasePath: String): Boolean =
+        NCNNEngine.nativeLoadModel(enginePtr, modelBasePath)
+
+    override fun getScaleFactor(enginePtr: Long): Int =
+        NCNNEngine.nativeGetScaleFactor(enginePtr)
+
+    override fun getCurrentDevice(enginePtr: Long): Int =
+        NCNNEngine.nativeGetCurrentDevice(enginePtr)
+
+    override fun getHardwareId(enginePtr: Long): String? =
+        NCNNEngine.nativeGetHardwareId(enginePtr)
+
+    override fun getLastError(): String? = NCNNEngine.nativeGetLastError()
+
+    override fun processImage(
+        enginePtr: Long,
+        inputImage: ByteArray,
+        width: Int,
+        height: Int,
+        channels: Int,
+        outputFormat: String,
+        outputQuality: Int,
+        encoderSettings: EncoderSettings,
+        outputScale: Double,
+        outputWidth: Int,
+        outputHeight: Int,
+        resizeFilter: String,
+        metadataBytes: ByteArray?,
+        progressListener: NCNNEngine.LocalProgressListener?,
+        ttaMode: Boolean,
+        doubleUpscale: Boolean
+    ): ByteArray? = NCNNEngine.processImage(
+        enginePtr = enginePtr,
+        inputImage = inputImage,
+        width = width,
+        height = height,
+        channels = channels,
+        outputFormat = outputFormat,
+        outputQuality = outputQuality,
+        encoderSettings = encoderSettings,
+        outputScale = outputScale,
+        outputWidth = outputWidth,
+        outputHeight = outputHeight,
+        resizeFilter = resizeFilter,
+        metadataBytes = metadataBytes,
+        progressListener = progressListener,
+        ttaMode = ttaMode,
+        doubleUpscale = doubleUpscale
+    )
+
+    override fun release(enginePtr: Long) = NCNNEngine.nativeRelease(enginePtr)
+}
+
+class NativeImageProcessingRepository internal constructor(
     context: Context,
-    private val logRepository: LogRepository
+    private val logRepository: LogRepository,
+    private val engineBackend: NativeEngineBackend,
+    private val validationCache: GpuValidationCache,
+    private val appVersionCodeProvider: () -> Long
 ) : ImageProcessingStore {
+    constructor(
+        context: Context,
+        logRepository: LogRepository
+    ) : this(
+        context = context,
+        logRepository = logRepository,
+        engineBackend = DefaultNativeEngineBackend,
+        validationCache = GpuValidationCache(context.applicationContext, logRepository),
+        appVersionCodeProvider = { resolveAppVersionCode(context.applicationContext) }
+    )
+
     private val appContext = context.applicationContext
 
     // 高级编码参数：MainViewModel 在初始化/设置变更时推送；快照语义，
@@ -79,17 +180,104 @@ class NativeImageProcessingRepository(
         ttaMode: Boolean,
         doubleUpscale: Boolean
     ): ImageProcessingSession? {
-        val requestedDeviceType = if (preferGpu) DEVICE_TYPE_GPU else DEVICE_TYPE_CPU
-        var selectedHandle = createEngineHandle(
+        if (!preferGpu) {
+            val cpuHandle = createEngineHandle(
+                modelName = modelName,
+                modelBasePath = modelBasePath,
+                deviceType = DEVICE_TYPE_CPU
+            ) ?: return null
+            return createSession(
+                handle = cpuHandle,
+                modelName = modelName,
+                ttaMode = ttaMode,
+                doubleUpscale = doubleUpscale,
+                onNativeGpuFailure = null
+            )
+        }
+
+        val gpuEnginePtr = initEngine(
             modelName = modelName,
-            modelBasePath = modelBasePath,
-            deviceType = requestedDeviceType
+            deviceType = DEVICE_TYPE_GPU
         ) ?: return null
 
-        if (preferGpu) {
+        val actualDevice = queryCurrentDevice(gpuEnginePtr)
+        if (actualDevice != DEVICE_TYPE_GPU) {
+            logRepository.info(
+                "NativeImageProcessingRepository",
+                "Native engine fell back to CPU during init for $modelName, skipping GPU validation"
+            )
+            val cpuHandle = loadModelIntoEngine(
+                enginePtr = gpuEnginePtr,
+                modelName = modelName,
+                modelBasePath = modelBasePath,
+                deviceType = DEVICE_TYPE_CPU
+            ) ?: return null
+            return createSession(
+                handle = cpuHandle,
+                modelName = modelName,
+                ttaMode = ttaMode,
+                doubleUpscale = doubleUpscale,
+                onNativeGpuFailure = null
+            )
+        }
+
+        val hardwareId = queryHardwareId(gpuEnginePtr)
+        val cacheKey = GpuValidationCacheKey.fromModelFiles(
+            hardwareId = hardwareId,
+            appVersionCode = appVersionCodeProvider(),
+            modelBasePath = modelBasePath
+        )
+        val cachedVerdict = cacheKey?.let { validationCache.get(it) }
+
+        if (cachedVerdict == GpuValidationVerdict.FAIL) {
+            logRepository.info(
+                "NativeImageProcessingRepository",
+                "GPU validation cache hit (FAIL) for $modelName, skipping GPU probes and opening CPU session"
+            )
+            releaseEngine(
+                enginePtr = gpuEnginePtr,
+                errorPrefix = "Failed to release cached-fail GPU engine"
+            )
+            val cpuHandle = createEngineHandle(
+                modelName = modelName,
+                modelBasePath = modelBasePath,
+                deviceType = DEVICE_TYPE_CPU
+            ) ?: return null
+            return createSession(
+                handle = cpuHandle,
+                modelName = modelName,
+                ttaMode = ttaMode,
+                doubleUpscale = doubleUpscale,
+                onNativeGpuFailure = null
+            )
+        }
+
+        var selectedHandle = loadModelIntoEngine(
+            enginePtr = gpuEnginePtr,
+            modelName = modelName,
+            modelBasePath = modelBasePath,
+            deviceType = DEVICE_TYPE_GPU
+        ) ?: return null
+
+        var onNativeGpuFailure: (() -> Unit)? = null
+        if (cachedVerdict == GpuValidationVerdict.PASS) {
+            logRepository.info(
+                "NativeImageProcessingRepository",
+                "GPU validation cache hit (PASS) for $modelName, skipping GPU probes"
+            )
+            onNativeGpuFailure = evictCallbackFor(cacheKey = cacheKey, modelName = modelName)
+        } else {
             val validationResult = validateGpuSession(
                 gpuHandle = selectedHandle
             )
+            if (cacheKey != null) {
+                val verdict = if (validationResult.isStable) {
+                    GpuValidationVerdict.PASS
+                } else {
+                    GpuValidationVerdict.FAIL
+                }
+                validationCache.put(cacheKey, verdict)
+            }
             if (!validationResult.isStable) {
                 logRepository.warning(
                     "NativeImageProcessingRepository",
@@ -112,27 +300,60 @@ class NativeImageProcessingRepository(
                     "NativeImageProcessingRepository",
                     "GPU output validation passed"
                 )
+                onNativeGpuFailure = cacheKey?.let { key ->
+                    evictCallbackFor(cacheKey = key, modelName = modelName)
+                }
             }
         }
 
+        return createSession(
+            handle = selectedHandle,
+            modelName = modelName,
+            ttaMode = ttaMode,
+            doubleUpscale = doubleUpscale,
+            onNativeGpuFailure = onNativeGpuFailure
+        )
+    }
+
+    private fun createSession(
+        handle: NativeEngineHandle,
+        modelName: String,
+        ttaMode: Boolean,
+        doubleUpscale: Boolean,
+        onNativeGpuFailure: (() -> Unit)?
+    ): NativeImageProcessingSession {
         logRepository.info(
             "NativeImageProcessingRepository",
-            "Native session ready: model=$modelName, scale=${selectedHandle.scaleFactor}, " +
-                "mode=${deviceLabel(selectedHandle.deviceType)}, " +
+            "Native session ready: model=$modelName, scale=${handle.scaleFactor}, " +
+                "mode=${deviceLabel(handle.deviceType)}, " +
                 "tta=$ttaMode, doubleUpscale=$doubleUpscale"
         )
 
         return NativeImageProcessingSession(
             context = appContext,
             logRepository = logRepository,
-            enginePtr = selectedHandle.enginePtr,
-            scaleFactor = selectedHandle.scaleFactor,
+            engineBackend = engineBackend,
+            enginePtr = handle.enginePtr,
+            scaleFactor = handle.scaleFactor,
             // 编码、输出尺寸与画质增强参数在 session 建立时快照：run 中途改设置不影响进行中的批次。
             encoderSettings = encoderSettings,
             outputSizingSettings = outputSizingSettings,
             ttaMode = ttaMode,
-            doubleUpscale = doubleUpscale
+            doubleUpscale = doubleUpscale,
+            onNativeGpuFailure = onNativeGpuFailure
         )
+    }
+
+    private fun evictCallbackFor(
+        cacheKey: GpuValidationCacheKey,
+        modelName: String
+    ): () -> Unit = {
+        if (validationCache.evict(cacheKey)) {
+            logRepository.warning(
+                "NativeImageProcessingRepository",
+                "Evicted cached GPU validation entry for $modelName after native GPU processing failure"
+            )
+        }
     }
 
     private data class NativeEngineHandle(
@@ -146,13 +367,12 @@ class NativeImageProcessingRepository(
         val reason: String
     )
 
-    private fun createEngineHandle(
+    private fun initEngine(
         modelName: String,
-        modelBasePath: String,
         deviceType: Int
-    ): NativeEngineHandle? {
+    ): Long? {
         val enginePtr = runCatching {
-            NCNNEngine.nativeInit(deviceType)
+            engineBackend.init(deviceType)
         }.getOrElse { throwable ->
             logRepository.error(
                 "NativeImageProcessingRepository",
@@ -169,8 +389,46 @@ class NativeImageProcessingRepository(
             return null
         }
 
+        return enginePtr
+    }
+
+    private fun queryCurrentDevice(enginePtr: Long): Int {
+        return runCatching {
+            engineBackend.getCurrentDevice(enginePtr)
+        }.getOrDefault(DEVICE_TYPE_GPU)
+    }
+
+    private fun queryHardwareId(enginePtr: Long): String {
+        return runCatching {
+            engineBackend.getHardwareId(enginePtr).orEmpty().trim()
+        }.getOrDefault("")
+    }
+
+    private fun createEngineHandle(
+        modelName: String,
+        modelBasePath: String,
+        deviceType: Int
+    ): NativeEngineHandle? {
+        val enginePtr = initEngine(
+            modelName = modelName,
+            deviceType = deviceType
+        ) ?: return null
+        return loadModelIntoEngine(
+            enginePtr = enginePtr,
+            modelName = modelName,
+            modelBasePath = modelBasePath,
+            deviceType = deviceType
+        )
+    }
+
+    private fun loadModelIntoEngine(
+        enginePtr: Long,
+        modelName: String,
+        modelBasePath: String,
+        deviceType: Int
+    ): NativeEngineHandle? {
         val loadSuccess = runCatching {
-            NCNNEngine.nativeLoadModel(enginePtr, modelBasePath)
+            engineBackend.loadModel(enginePtr, modelBasePath)
         }.getOrElse { throwable ->
             logRepository.error(
                 "NativeImageProcessingRepository",
@@ -180,7 +438,7 @@ class NativeImageProcessingRepository(
         }
         if (!loadSuccess) {
             val nativeError = runCatching {
-                NCNNEngine.nativeGetLastError().orEmpty()
+                engineBackend.getLastError().orEmpty()
             }.getOrDefault("")
             releaseEngine(
                 enginePtr = enginePtr,
@@ -201,7 +459,7 @@ class NativeImageProcessingRepository(
         // 0 若被 coerceAtLeast(1) 夹成 1，outputWidth = width * 1 与 native 真实
         // 倍率不符，整批都会以「Output dimensions mismatch」失败——按默认倍率兜底。
         val rawScaleFactor = runCatching {
-            NCNNEngine.nativeGetScaleFactor(enginePtr)
+            engineBackend.getScaleFactor(enginePtr)
         }.getOrDefault(DEFAULT_SCALE_FACTOR)
         val scaleFactor = if (rawScaleFactor <= 0) DEFAULT_SCALE_FACTOR else rawScaleFactor
 
@@ -217,7 +475,7 @@ class NativeImageProcessingRepository(
         errorPrefix: String
     ) {
         runCatching {
-            NCNNEngine.nativeRelease(enginePtr)
+            engineBackend.release(enginePtr)
         }.onFailure { throwable ->
             logRepository.warning(
                 "NativeImageProcessingRepository",
@@ -366,7 +624,7 @@ class NativeImageProcessingRepository(
         height: Int
     ): ByteArray? {
         val result = runCatching {
-            NCNNEngine.processImage(
+            engineBackend.processImage(
                 enginePtr = enginePtr,
                 inputImage = inputBytes,
                 width = width,
@@ -389,7 +647,7 @@ class NativeImageProcessingRepository(
         val output = result.getOrNull()
         if (output == null) {
             val nativeError = runCatching {
-                NCNNEngine.nativeGetLastError().orEmpty()
+                engineBackend.getLastError().orEmpty()
             }.getOrDefault("")
             logRepository.warning(
                 "NativeImageProcessingRepository",
@@ -465,12 +723,14 @@ class NativeImageProcessingRepository(
     private class NativeImageProcessingSession(
         private val context: Context,
         private val logRepository: LogRepository,
+        private val engineBackend: NativeEngineBackend,
         private var enginePtr: Long,
         private var scaleFactor: Int,
         private val encoderSettings: EncoderSettings,
         private val outputSizingSettings: OutputSizingSettings,
         private val ttaMode: Boolean,
-        private val doubleUpscale: Boolean
+        private val doubleUpscale: Boolean,
+        private val onNativeGpuFailure: (() -> Unit)?
     ) : ImageProcessingSession {
         // depth-1 解码预取槽：处理第 N 张时后台解码第 N+1 张，推理期间
         // GPU/CPU 忙而解码线程空闲，重叠后每张图省一次解码墙钟。单槽即可
@@ -572,26 +832,34 @@ class NativeImageProcessingRepository(
                     callback(stage, percent, etaSeconds)
                 }
             }
-            val outputBytes = NCNNEngine.processImage(
-                enginePtr = activeEnginePtr,
-                inputImage = decoded.rgbBytes,
-                width = decoded.width,
-                height = decoded.height,
-                channels = RGB_CHANNELS,
-                outputFormat = outputFormat,
-                outputQuality = settings.normalizedQuality,
-                encoderSettings = settings,
-                outputScale = sizing.effectiveOutputScale,
-                outputWidth = sizing.effectiveOutputWidth,
-                outputHeight = sizing.effectiveOutputHeight,
-                resizeFilter = sizing.resizeFilter.wireValue,
-                metadataBytes = decoded.metadataBytes,
-                progressListener = progressListener,
-                ttaMode = ttaMode,
-                doubleUpscale = doubleUpscale
-            )
+            val outputBytes = try {
+                engineBackend.processImage(
+                    enginePtr = activeEnginePtr,
+                    inputImage = decoded.rgbBytes,
+                    width = decoded.width,
+                    height = decoded.height,
+                    channels = RGB_CHANNELS,
+                    outputFormat = outputFormat,
+                    outputQuality = settings.normalizedQuality,
+                    encoderSettings = settings,
+                    outputScale = sizing.effectiveOutputScale,
+                    outputWidth = sizing.effectiveOutputWidth,
+                    outputHeight = sizing.effectiveOutputHeight,
+                    resizeFilter = sizing.resizeFilter.wireValue,
+                    metadataBytes = decoded.metadataBytes,
+                    progressListener = progressListener,
+                    ttaMode = ttaMode,
+                    doubleUpscale = doubleUpscale
+                )
+            } catch (throwable: Throwable) {
+                onNativeGpuFailure?.invoke()
+                throw throwable
+            }
+            if (outputBytes == null) {
+                onNativeGpuFailure?.invoke()
+            }
             requireNotNull(outputBytes) {
-                val nativeError = runCatching { NCNNEngine.nativeGetLastError().orEmpty() }
+                val nativeError = runCatching { engineBackend.getLastError().orEmpty() }
                     .getOrDefault("")
                     .trim()
                 if (nativeError.isNotEmpty()) {
@@ -609,12 +877,17 @@ class NativeImageProcessingRepository(
 
             val outputWidth = resolvedSize.width
             val outputHeight = resolvedSize.height
-            validateEncodedOutput(
-                encodedBytes = outputBytes,
-                expectedWidth = outputWidth,
-                expectedHeight = outputHeight,
-                displayName = input.displayName
-            )
+            try {
+                validateEncodedOutput(
+                    encodedBytes = outputBytes,
+                    expectedWidth = outputWidth,
+                    expectedHeight = outputHeight,
+                    displayName = input.displayName
+                )
+            } catch (throwable: Throwable) {
+                onNativeGpuFailure?.invoke()
+                throw throwable
+            }
 
             writeOutputBytes(
                 file = outputFile,
@@ -635,7 +908,7 @@ class NativeImageProcessingRepository(
                 return
             }
             runCatching {
-                NCNNEngine.nativeRelease(enginePtr)
+                engineBackend.release(enginePtr)
             }.onFailure { throwable ->
                 logRepository.warning(
                     "NativeImageProcessingRepository",
@@ -800,5 +1073,20 @@ class NativeImageProcessingRepository(
         private const val GPU_VALIDATION_MIN_STD_DEV = 8.0
         private const val FILE_WRITE_LOCK_STRIPE_COUNT = 64
         private val FILE_WRITE_LOCK_STRIPES: Array<Any> = Array(FILE_WRITE_LOCK_STRIPE_COUNT) { Any() }
+
+        private fun resolveAppVersionCode(context: Context): Long {
+            return runCatching {
+                val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.packageManager.getPackageInfo(
+                        context.packageName,
+                        PackageManager.PackageInfoFlags.of(0)
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.packageManager.getPackageInfo(context.packageName, 0)
+                }
+                PackageInfoCompat.getLongVersionCode(packageInfo)
+            }.getOrDefault(0L)
+        }
     }
 }
