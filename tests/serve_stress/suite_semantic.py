@@ -12,7 +12,7 @@ import time
 
 from PIL import Image
 
-from lib import (Checks, Daemon, MSG_SERVE_REQUEST, MSG_SERVE_RESPONSE, frame,
+from lib import (Daemon, MSG_SERVE_REQUEST, MSG_SERVE_RESPONSE, frame,
                  send_request, serve_request, encoder_wire, raw_roundtrip,
                  split_frames, parse_response)
 
