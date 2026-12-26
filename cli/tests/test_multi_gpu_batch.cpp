@@ -71,10 +71,10 @@ public:
             const int sy = y / scale_;
             for (int x = 0; x < ow; ++x) {
                 const int sx = x / scale_;
-                const size_t src = (static_cast<size_t>(sy) * w + sx) * c;
-                const size_t dst = (static_cast<size_t>(y) * ow + x) * c;
+                const size_t src = (static_cast<size_t>(sy) * static_cast<size_t>(w) + static_cast<size_t>(sx)) * static_cast<size_t>(c);
+                const size_t dst = (static_cast<size_t>(y) * static_cast<size_t>(ow) + static_cast<size_t>(x)) * static_cast<size_t>(c);
                 for (int ch = 0; ch < c; ++ch) {
-                    out[dst + ch] = in[src + ch];
+                    out[dst + static_cast<size_t>(ch)] = in[src + static_cast<size_t>(ch)];
                 }
             }
         }
@@ -98,10 +98,10 @@ public:
             const int sy = y / scale_;
             for (int x = 0; x < ow; ++x) {
                 const int sx = x / scale_;
-                const size_t src = (static_cast<size_t>(sy) * w + sx) * c;
-                const size_t dst = (static_cast<size_t>(y) * ow + x) * c;
+                const size_t src = (static_cast<size_t>(sy) * static_cast<size_t>(w) + static_cast<size_t>(sx)) * static_cast<size_t>(c);
+                const size_t dst = (static_cast<size_t>(y) * static_cast<size_t>(ow) + static_cast<size_t>(x)) * static_cast<size_t>(c);
                 for (int ch = 0; ch < c; ++ch) {
-                    out[dst + ch] = in[src + ch];
+                    out[dst + static_cast<size_t>(ch)] = in[src + static_cast<size_t>(ch)];
                 }
             }
         }
@@ -130,7 +130,7 @@ auto make_test_png(const fs::path& path, int w, int h) -> bool {
     upix::Image img(w, h, 3);
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
-            const size_t idx = (static_cast<size_t>(y) * w + x) * 3;
+            const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3;
             img.data()[idx + 0] = static_cast<uint8_t>((x * 13) & 0xFF);
             img.data()[idx + 1] = static_cast<uint8_t>((y * 17) & 0xFF);
             img.data()[idx + 2] = 96;

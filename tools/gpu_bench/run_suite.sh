@@ -68,12 +68,10 @@ FAILED_STEP=""
 # 1. Build silently into build.log so Stitch's 64 KiB log viewer always sees the final report.
 echo "[suite] configuring & building release targets (full log: results/build.log)..."
 if ! (
-  cd "$UPIX_DIR"
-  xmake f -p linux -a x86_64 -m release -y
-  xmake build dump-spirv
-  if [ "$RUN_TESTS" = "true" ]; then
-    xmake tests --build -p linux -a x86_64
-  fi
+  cd "$UPIX_DIR" &&
+  xmake f -p linux -a x86_64 -m release -y &&
+  xmake build dump-spirv &&
+  { [ "$RUN_TESTS" != "true" ] || xmake tests --build -p linux -a x86_64; } &&
   xmake build upix-perf-tool
 ) >> "$BUILD_LOG" 2>&1; then
   STATUS="failed"
@@ -90,13 +88,23 @@ if [ "$STATUS" = "ok" ] && [ "$RUN_TESTS" = "true" ]; then
   TEST_LOG="$OUT_DIR/tests.log"
   : > "$TEST_LOG"
   if ! (
-    cd "$UPIX_DIR"
-    for t in build/linux/x86_64/release/test_gpu_* build/linux/x86_64/release/test_tile_u8_gpu_route; do
-      if [ -x "$t" ]; then
-        echo "[suite] test: $t"
-        "$t"
-      fi
+    cd "$UPIX_DIR" || exit 1
+    shopt -s nullglob
+    count=0
+    for dir in cli/build desktop/build/tests build/linux/x86_64/release; do
+      for t in "$dir"/test_gpu_* "$dir"/test_tile_u8_gpu_route; do
+        if [[ -f "$t" && -x "$t" ]]; then
+          echo "[suite] test: $t"
+          "$t" || exit 1
+          count=$((count + 1))
+        fi
+      done
     done
+    if (( count == 0 )); then
+      echo "[suite] ERROR: no executable GPU unit test binaries matched in cli/build, desktop/build/tests, or build/linux/x86_64/release" >&2
+      exit 1
+    fi
+    echo "[suite] executed $count GPU unit test(s)"
   ) >> "$TEST_LOG" 2>&1; then
     STATUS="failed"
     CORRECTNESS_PASSED="false"
@@ -104,7 +112,8 @@ if [ "$STATUS" = "ok" ] && [ "$RUN_TESTS" = "true" ]; then
     echo "[suite] GPU TESTS FAILED — last 80 lines of results/tests.log:"
     tail -n 80 "$TEST_LOG" || true
   else
-    echo "[suite] GPU unit tests passed"
+    TEST_COUNT="$(grep -c '^\[suite\] test: ' "$TEST_LOG" || true)"
+    echo "[suite] GPU unit tests passed (${TEST_COUNT} executed)"
   fi
 fi
 
