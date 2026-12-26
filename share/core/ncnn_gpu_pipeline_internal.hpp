@@ -7,6 +7,7 @@
 #include "tile_types.hpp"
 #include <platform.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -15,12 +16,15 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #if NCNN_VULKAN
+#include "vulkan_shaders.hpp"
 #include <gpu.h>
 #include <command.h>
 #include <mat.h>
@@ -297,7 +301,120 @@ private:
     std::jthread thread_;
 };
 
+struct BlendTileParams {
+    int tile_out_inner_w = 0;
+    int tile_out_inner_h = 0;
+    int channels = 0;
+    int out_width = 0;
+    int out_height = 0;
+    int out_x = 0;
+    int out_y = 0;
+    int overlap_scaled = 0;
+    int tile_out_full_w = 0;
+    int tile_out_full_h = 0;
+    int src_offset_x = 0;
+    int src_offset_y = 0;
+    int dst_row0 = 0;
+    int clip_y0 = 0;
+    int clip_y1 = 0;
+};
+
+// Populate the 12 tile-geometry fields of BlendTileParams (window fields remain 0).
+inline BlendTileParams make_blend_tile_params(const TileRegion& region, const TilePadInfo& pad_info, int channels,
+                                              int out_width, int out_height, int overlap, int scale_factor) {
+    BlendTileParams p;
+    p.tile_out_inner_w = static_cast<int>(region.width) * scale_factor;
+    p.tile_out_inner_h = static_cast<int>(region.height) * scale_factor;
+    p.channels = channels;
+    p.out_width = out_width;
+    p.out_height = out_height;
+    p.out_x = static_cast<int>(region.x) * scale_factor;
+    p.out_y = static_cast<int>(region.y) * scale_factor;
+    p.overlap_scaled = overlap * scale_factor;
+    p.tile_out_full_w = pad_info.in_w * scale_factor;
+    p.tile_out_full_h = pad_info.in_h * scale_factor;
+    p.src_offset_x = pad_info.pad_left * scale_factor;
+    p.src_offset_y = pad_info.pad_top * scale_factor;
+    return p;
+}
+
+// Partition tile indices into 4 disjoint parity passes (gx % 2, gy % 2) when
+// overlap > 0, or place all indices in pass 0 when overlap <= 0.
+std::array<std::vector<size_t>, 4> partition_disjoint_tile_passes(
+    const std::vector<TileRegion>& regions, const TileConfig& config);
+
+constexpr size_t max_tiles_per_submit_for_heap(size_t heap_budget_mb) noexcept {
+    return (heap_budget_mb > 2000) ? 64u : 16u;
+}
+
+inline void report_tile_progress_step(const TileRegion& region, ProcessingProgress& progress,
+                                      const std::function<void(const ProcessingProgress&)>& progress_callback) {
+    progress.completed_tiles++;
+    progress.current_tile_x = region.x;
+    progress.current_tile_y = region.y;
+    if (progress_callback) progress_callback(progress);
+}
+
+inline void report_tile_progress_range(const std::vector<TileRegion>& regions, size_t begin, size_t end,
+                                       ProcessingProgress& progress,
+                                       const std::function<void(const ProcessingProgress&)>& progress_callback) {
+    for (size_t i = begin; i < end; ++i) report_tile_progress_step(regions[i], progress, progress_callback);
+}
+
+inline void report_tile_progress_indexed(const std::vector<TileRegion>& regions, const std::vector<size_t>& indices,
+                                         size_t begin, size_t end, ProcessingProgress& progress,
+                                         const std::function<void(const ProcessingProgress&)>& progress_callback) {
+    for (size_t i = begin; i < end; ++i) report_tile_progress_step(regions[indices[i]], progress, progress_callback);
+}
+
+template <typename T, typename ProcessBatchFn>
+auto run_prefetched_tile_batches(const T* input_data, int input_width, int input_height, int channels,
+                                 const std::vector<TileRegion>& regions, const TileConfig& config, int scale_factor,
+                                 int model_prepadding, const std::atomic<bool>& cancel_flag,
+                                 ProcessBatchFn&& process_batch) -> expected<void, EngineError> {
+    const size_t tiles_per_cmd = static_cast<size_t>(std::max(1, config.batch_size));
+    auto build_batch = [&](size_t start_idx, BatchWork<T>&& storage) {
+        return build_tile_batch(input_data, input_width, input_height, channels, regions, start_idx, tiles_per_cmd,
+                                config.overlap, scale_factor, model_prepadding, cancel_flag, std::move(storage));
+    };
+    // Declare spare_batch before prefetch so ~BatchPrefetch() joins before spare_batch is destroyed.
+    BatchWork<T> spare_batch;
+    BatchPrefetch<T> prefetch;
+    auto current_batch = build_batch(0, BatchWork<T>{});
+    while (current_batch.has_value()) {
+        if (current_batch->end < regions.size()) {
+            const size_t next_start = current_batch->end;
+            prefetch.start([&, next_start]() { return build_batch(next_start, std::move(spare_batch)); });
+        }
+        if (auto res = process_batch(*current_batch); !res.has_value()) return std::unexpected(res.error());
+        auto next_batch = prefetch.finish();
+        spare_batch = std::move(*current_batch);
+        current_batch = std::move(next_batch);
+    }
+    return {};
+}
+
 #if NCNN_VULKAN
+// Acquires blob + staging allocators, owns VkAllocGuard, and wires ncnn::Option.
+struct VkPipelineContext {
+    ncnn::VkAllocator* blob = nullptr;
+    ncnn::VkAllocator* staging = nullptr;
+    VkAllocGuard alloc_guard;
+    ncnn::Option opt;
+
+    VkPipelineContext(ncnn::VulkanDevice* vkdev, const ncnn::Option& base_opt,
+                      size_t staging_pass_bytes = std::numeric_limits<size_t>::max())
+        : blob(vkdev->acquire_blob_allocator()), staging(vkdev->acquire_staging_allocator()),
+          alloc_guard(vkdev, blob, staging, staging_pass_bytes), opt(base_opt) {
+        opt.blob_vkallocator = blob;
+        opt.workspace_vkallocator = blob;
+        opt.staging_vkallocator = staging;
+    }
+    VkPipelineContext(const VkPipelineContext&) = delete;
+    VkPipelineContext& operator=(const VkPipelineContext&) = delete;
+    void disarm() { alloc_guard.dev = nullptr; }
+};
+
 struct NetIoIndexes {
     int input_idx = -1;
     int output_idx = -1;
@@ -361,30 +478,36 @@ void record_chw_to_hwc(ncnn::VkCompute& cmd,
                        int height,
                        int channels);
 
-struct BlendTileParams {
-    int tile_out_inner_w = 0;
-    int tile_out_inner_h = 0;
-    int channels = 0;
-    int out_width = 0;
-    int out_height = 0;
-    int out_x = 0;
-    int out_y = 0;
-    int overlap_scaled = 0;
-    int tile_out_full_w = 0;
-    int tile_out_full_h = 0;
-    int src_offset_x = 0;
-    int src_offset_y = 0;
-    int dst_row0 = 0;
-    int clip_y0 = 0;
-    int clip_y1 = 0;
-};
-
 void record_blend_tile(ncnn::VkCompute& cmd,
                        const ncnn::Pipeline* blend_pipeline,
                        const ncnn::VkMat& out_gpu,
                        const ncnn::VkMat& acc,
                        const ncnn::VkMat& weight,
                        const BlendTileParams& params);
+
+struct ExtractedTile {
+    ncnn::VkMat out_gpu;
+    BlendTileParams blend_params;
+};
+
+auto extract_tile_for_blend(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,
+                            const VkPipelineContext& vk_ctx, const NetIoIndexes& io, const ncnn::VkMat& in_gpu_chw,
+                            const TileRegion& region, const TilePadInfo& pad_info, int channels, int out_width,
+                            int out_height, int overlap, int scale_factor) -> expected<ExtractedTile, EngineError>;
+
+struct PreparedTile {
+    TilePadInfo pad_info;
+    ncnn::VkMat in_gpu_chw;
+};
+
+auto allocate_tile_net_input(const TileRegion& region, int input_width, int input_height, int channels, int overlap,
+                             int scale_factor, int model_prepadding, size_t in_elemsize,
+                             ncnn::VkAllocator* blob_vkallocator) -> expected<PreparedTile, EngineError>;
+
+auto prepare_gpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* crop_pipeline, const ncnn::VkMat& in_gpu_full,
+                           const TileRegion& region, int input_width, int input_height, int channels, int overlap,
+                           int scale_factor, int model_prepadding, size_t in_elemsize,
+                           ncnn::VkAllocator* blob_vkallocator) -> expected<PreparedTile, EngineError>;
 
 bool stage_raw_input(ncnn::VkCompute& cmd,
                      ncnn::VkAllocator* staging_vkallocator,
@@ -416,6 +539,34 @@ auto check_gpu_memory_budget(const NCNNEngineImpl& engine, size_t need_bytes,
 
 auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
     -> std::optional<EngineError>;
+
+template <typename T>
+auto prepare_cpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* hwc_to_chw_pipeline, const T* tile_input_data,
+                           const TileRegion& region, int input_width, int input_height, int channels, int overlap,
+                           int scale_factor, int model_prepadding, size_t in_elemsize, VkPipelineContext& vk_ctx,
+                           std::vector<ncnn::VkMat>& batch_keepalive) -> expected<PreparedTile, EngineError> {
+    auto prep = allocate_tile_net_input(region, input_width, input_height, channels, overlap, scale_factor,
+                                        model_prepadding, in_elemsize, vk_ctx.blob);
+    if (!prep.has_value()) return std::unexpected(prep.error());
+    const size_t net_in_total = static_cast<size_t>(prep->pad_info.net_in_w) *
+                                static_cast<size_t>(prep->pad_info.net_in_h) * static_cast<size_t>(channels);
+    ncnn::VkMat in_gpu_hwc;
+    if constexpr (std::is_same_v<T, float>) {
+        if (!stage_raw_input(cmd, vk_ctx.staging, tile_input_data, net_in_total * sizeof(float), 4u, vk_ctx.opt,
+                             in_gpu_hwc, batch_keepalive)) {
+            return std::unexpected(EngineError{210, "Vulkan input upload failed (staging)"});
+        }
+    } else {
+        if (!stage_u8_input(cmd, vk_ctx.staging, tile_input_data, net_in_total, vk_ctx.opt, in_gpu_hwc,
+                            batch_keepalive)) {
+            return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
+        }
+    }
+    record_hwc_to_chw(cmd, hwc_to_chw_pipeline, in_gpu_hwc, prep->in_gpu_chw,
+                      prep->pad_info.net_in_w, prep->pad_info.net_in_h, channels);
+    batch_keepalive.emplace_back(std::move(in_gpu_hwc));
+    return prep;
+}
 
 // A 1-D ncnn::Mat over a host buffer that holds exactly `elems` elements.
 //
