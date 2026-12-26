@@ -40,4 +40,19 @@ class UpixApplication : Application() {
         container.warmUpNativeIdentityAsync()
         Log.i(TAG, "Upix Application started")
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::container.isInitialized) {
+            container.memoryTrimCoordinator.onTrimMemory(level)
+        }
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (::container.isInitialized) {
+            container.memoryTrimCoordinator.onLowMemory()
+        }
+    }
 }

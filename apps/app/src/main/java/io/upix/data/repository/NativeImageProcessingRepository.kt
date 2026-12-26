@@ -8,6 +8,7 @@ import android.os.Build
 import androidx.core.content.pm.PackageInfoCompat
 import io.upix.R
 import io.upix.nativelib.NCNNEngine
+import io.upix.nativelib.NativeEngineState
 import io.upix.nativelib.NativeCapabilities
 import io.upix.util.AppLocale
 import java.io.File
@@ -389,6 +390,7 @@ class NativeImageProcessingRepository internal constructor(
             return null
         }
 
+        NativeEngineState.markLocalEngineInitialized()
         return enginePtr
     }
 
