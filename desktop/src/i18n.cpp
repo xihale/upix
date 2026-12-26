@@ -174,7 +174,6 @@ constexpr std::array<Entry, key_count()> kEntries = {{
     {Key::WbCompareHoldOrig, "Original", "原图"},
     {Key::WbCompareHoldTip, "Hold to view original (B or \\)", "按住查看原图 (B 或 \\)"},
     {Key::WbCompareModeTip, "Switch comparison mode (M)", "切换对比模式 (M)"},
-    {Key::WbCompareUpscaled, "Upscaled", "超分"},
     {Key::WbDropTitle, "Drop or paste images", "拖放或粘贴图像"},
     {Key::WbSelectImages, "Select Images", "选择图像"},
     {Key::WbSelectFolder, "Select Folder", "选择文件夹"},

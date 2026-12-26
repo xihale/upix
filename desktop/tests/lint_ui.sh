@@ -54,7 +54,6 @@
 # r4-exempt: fitTextEllipsis: text measure helper
 # r4-exempt: flatSection: display-only container (no interaction surface)
 # r4-exempt: focusRing: draw primitive
-# r4-exempt: groupCard: display-only container (no interaction surface)
 # r4-exempt: hairlineRule: visual primitive
 # r4-exempt: hHairline: visual primitive
 # r4-exempt: hoverWashAlpha: draw primitive constant
@@ -68,7 +67,6 @@
 # r4-exempt: recChipWidth: text measure helper
 # r4-exempt: salt: id helper
 # r4-exempt: scaled: dpi helper
-# r4-exempt: segmentedLocked: locked preset of segmented
 # r4-exempt: selectionSpring: motion helper
 # r4-exempt: shade: color helper
 # r4-exempt: shadowBlack: color helper

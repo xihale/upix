@@ -94,12 +94,6 @@ struct Len {
         return copy;
     }
 
-    constexpr Len basis(float px) const {
-        Len copy = *this;
-        copy.size = std::max(0.0f, px);
-        return copy;
-    }
-
     constexpr Len grow(float w = 1.0f) const {
         Len copy = *this;
         copy.growWeight = std::max(0.0f, w);
