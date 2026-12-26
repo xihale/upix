@@ -190,26 +190,36 @@ jobs:
         with:
           name: cli-${{ matrix.artifact }}
       - name: Unpack and --version
+        env:
+          VER: ${{ needs.meta.outputs.version }}
         run: |
+          set -euo pipefail
           tar xzf upix-cli-*.tar.gz
           chmod +x upix-cli
-          if ./upix-cli --version; then
-            exit 0
+          if ! version_out="$(./upix-cli --version)"; then
+            # Dynamic deps if the binary is not fully static.
+            case "${RUNNER_OS}" in
+              Linux)
+                sudo apt-get update -qq
+                sudo apt-get install -y -qq \
+                  libdeflate-dev libpng-dev libjpeg-dev libwebp-dev libtiff-dev \
+                  libcurl4-openssl-dev libzip-dev libomp-dev
+                ;;
+              macOS)
+                HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+                  brew install libpng jpeg webp libtiff libzip libomp
+                ;;
+            esac
+            version_out="$(./upix-cli --version)"
           fi
-          # Dynamic deps if the binary is not fully static.
-          case "${RUNNER_OS}" in
-            Linux)
-              sudo apt-get update -qq
-              sudo apt-get install -y -qq \
-                libdeflate-dev libpng-dev libjpeg-dev libwebp-dev libtiff-dev \
-                libcurl4-openssl-dev libzip-dev libomp-dev
-              ;;
-            macOS)
-              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
-                brew install libpng jpeg webp libtiff libzip libomp
-              ;;
-          esac
-          ./upix-cli --version
+          printf '%s\n' "$version_out"
+          actual_ver=""
+          read -r actual_ver _ <<< "$version_out" || true
+          expected_ver="v${VER}"
+          if [[ "$actual_ver" != "$expected_ver" ]]; then
+            echo "CLI version mismatch: expected '${expected_ver}', got '${actual_ver:-<empty>}' (full output: '${version_out}')" >&2
+            exit 1
+          fi
 
   publish:
     name: upload release

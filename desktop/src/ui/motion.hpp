@@ -313,10 +313,6 @@ inline float smoothScroll(ImGuiID id, float target, float durationMs = 150.0f) {
     return target;
 }
 
-inline ImU32 wash(ImU32 base, ImU32 over, bool hovered) {
-    return hovered ? over : base;
-}
-
 inline ImU32 mix(ImU32 a, ImU32 b, float t) {
     t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
     const auto ca = ImGui::ColorConvertU32ToFloat4(a);

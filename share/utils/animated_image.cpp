@@ -485,16 +485,6 @@ auto load_animated_from_memory(std::string_view format,
     return anim;
 }
 
-auto load_animated(const std::filesystem::path& path, uint64_t max_total_pixels)
-    -> expected<AnimatedImage, ImageError> {
-    auto raw = Image::load_raw(path);
-    if (!raw.has_value()) {
-        return std::unexpected(raw.error());
-    }
-    return load_animated_from_memory(path.extension().string(), raw.value(),
-                                     max_total_pixels);
-}
-
 auto save_animated_to_memory(const AnimatedImage& anim,
                              std::string_view format,
                              int quality,
@@ -521,21 +511,6 @@ auto save_animated_to_memory(const AnimatedImage& anim,
         }
     }
     return enc.finish();
-}
-
-auto save_animated(const AnimatedImage& anim,
-                   const std::filesystem::path& path,
-                   int quality,
-                   const std::string& xmp,
-                   const EncoderOptions& opts,
-                   const ImageMetadata& metadata)
-    -> expected<void, ImageError> {
-    auto encoded = save_animated_to_memory(anim, path.extension().string(),
-                                           quality, xmp, opts, metadata);
-    if (!encoded.has_value()) {
-        return std::unexpected(encoded.error());
-    }
-    return detail::write_file(path, encoded.value());
 }
 
 } // namespace upix

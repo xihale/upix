@@ -14,8 +14,7 @@ import struct
 import time
 import zlib
 
-from lib import (MSG_SERVE_REQUEST, frame, send_request, serve_request,
-                 encoder_wire)
+from lib import (MSG_SERVE_REQUEST, frame, send_request, serve_request)
 
 SIZEOF_SERVE_REQUEST = 64 + 16 + 4 + 4 + 4 + 4 + 4 + 28  # 128
 
@@ -27,8 +26,6 @@ def _explicit_cases():
         b"/nonexistent/in.png", b"/nonexistent/out.png"))
 
     hdr = struct.pack("<IHI", 0x53534358, MSG_SERVE_REQUEST, 128)
-    good_crc = struct.pack("<I", zlib.crc32(
-        hdr + serve_request(b"", b"")[:128]) & 0xFFFFFFFF)
 
     cases = []
     # header type field sweep (dispatcher branch)

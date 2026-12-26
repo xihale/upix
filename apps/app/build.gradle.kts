@@ -16,13 +16,24 @@ android {
         targetSdk = libs.versions.targetSdk.get().toInt()
         // Android release channel — independent of the CLI version (root
         // xmake.lua). Release tags: android-v*.
-        versionCode = 2
-        versionName = "0.1.1"
+        val versionCodeOverride = findProperty("upix.versionCode")
+            ?.toString()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { raw ->
+                raw.toIntOrNull()?.takeIf { it > 0 }
+                    ?: throw GradleException(
+                        "Invalid upix.versionCode='$raw': must be a positive integer."
+                    )
+            }
+        val versionNameOverride = findProperty("upix.versionName")
+            ?.toString()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        versionCode = versionCodeOverride ?: 2
+        versionName = versionNameOverride ?: "0.1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        vectorDrawables {
-            useSupportLibrary = true
-        }
         ndk {
             abiFilters += "arm64-v8a"
         }

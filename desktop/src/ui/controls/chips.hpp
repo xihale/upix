@@ -116,51 +116,6 @@ inline float familyGroupChip(ImDrawList* dl, ImFont* font, ImVec2 pos, const cha
     return w;
 }
 
-// 12px section label, muted ink (optionally rendered as Web mono uppercase eyebrow).
-inline void sectionHeader(ImDrawList* dl, ImFont* font, ImVec2 pos, const char* label,
-                          bool eyebrow = false, float width = 0.0f,
-                          const char* rightText = nullptr) {
-    if (eyebrow) {
-        eyebrowHeader(dl, font, pos, width, label, rightText);
-        return;
-    }
-    const auto& t = geist::tokens();
-    const char* safeLabel = label ? label : "";
-    const bool hasRight = rightText && rightText[0] != '\0' && width > 0.0f;
-    const float fs = dp(geist::type::BODY_SMALL);
-    const ImVec2 lsz = calcText(font, fs, safeLabel);
-    const ImVec2 rsz = hasRight ? calcText(font, fs, rightText) : ImVec2(0.0f, 0.0f);
-    const float rowH = std::max({fs, lsz.y, rsz.y});
-    pos = snapPt(pos);
-
-    static flex::Context ctx;
-    flex::Layout fx(ctx);
-    auto row = fx.row({
-        .gap = hasRight ? dp(8.0f) : 0.0f,
-        .align = flex::Align::Center,
-        .width = (width > 0.0f) ? flex::Fixed(width) : flex::Auto(),
-        .height = flex::Fixed(rowH),
-    });
-    const flex::Len leftW = (width > 0.0f)
-        ? flex::Grow(1.0f).min(dp(16.0f))
-        : flex::Fixed(std::ceil(lsz.x));
-    const flex::Slot leftSlot = row.slot(leftW, flex::Fixed(rowH));
-    const flex::Slot rightSlot = row.slot(flex::Fixed(std::ceil(rsz.x)), flex::Fixed(rowH),
-                                          flex::AlignSelf::Center, {}, hasRight);
-    fx.solve(flex::Rect{pos.x, pos.y, (width > 0.0f) ? width : flex::kUnbounded, rowH});
-
-    const flex::Rect lr = fx.rect(leftSlot);
-    if (width > 0.0f) {
-        ellipsisTextCentered(dl, font, fs, lr.x, lr.y, lr.bottom(), lr.w, t.body, safeLabel);
-    } else {
-        drawTextCenteredY(dl, font, fs, lr.x, lr.y, lr.bottom(), t.body, safeLabel);
-    }
-    if (fx.isVisible(rightSlot)) {
-        const flex::Rect rr = fx.rect(rightSlot);
-        drawTextCenteredY(dl, font, fs, rr.x, rr.y, rr.bottom(), t.mute, rightText);
-    }
-}
-
 inline float metaChipWidth(ImFont* font, const char* label, bool hasDot = false, float padX = dp(5.0f)) {
     const ImVec2 ts = calcText(font, dp(geist::type::BODY_SMALL), label ? label : "");
     const float dotW = hasDot ? (dp(6.0f) + dp(5.0f)) : 0.0f;
@@ -320,34 +275,6 @@ inline void tooltip(ImDrawList* /*dl*/, ImGuiID id, ImVec2 anchor0, ImVec2 ancho
     ImDrawList* fg = ImGui::GetForegroundDrawList();
     finish(fg, box.p0(), box.p1(), Finish::Menu, dp(geist::radius::MD));
     drawTextCentered(fg, font, fs, lr.p0(), lr.p1(), t.ink, label);
-}
-
-// kbd keycap: h22, px7, radius 4, Raised + hairline, 11px. Returns width.
-inline float kbd(ImDrawList* dl, ImFont* font, const char* label, ImVec2 p0) {
-    const char* safeLabel = label ? label : "";
-    const float fs = dp(geom::LABEL);
-    const float r = dp(geom::KBD_R);
-    const ImVec2 ts = calcText(font, fs, safeLabel);
-    p0 = snapPt(p0);
-
-    static flex::Context ctx;
-    flex::Layout fx(ctx);
-    auto row = fx.row({
-        .padding = flex::Edges::xy(dp(geom::KBD_PX), 0.0f),
-        .justify = flex::Justify::Center,
-        .align = flex::Align::Center,
-        .height = flex::Fixed(dp(geom::KBD_H)),
-    });
-    const flex::Slot lblSlot = row.slot(flex::Fixed(std::ceil(ts.x)), flex::Fixed(ts.y));
-    const flex::Rect box = fx.solveAuto(p0);
-
-    if (dl) {
-        finish(dl, box.p0(), box.p1(), Finish::Raised, r);
-        dl->AddRect(box.p0(), box.p1(), geist::tokens().outline, r, 0, hairlinePx());
-        const flex::Rect lr = fx.rect(lblSlot);
-        drawTextCentered(dl, font, fs, lr.p0(), lr.p1(), geist::tokens().body, safeLabel);
-    }
-    return box.w;
 }
 
 // Thin bar: 4px track (hairline ink), Vercel-blue fill, width on the layout spring.
