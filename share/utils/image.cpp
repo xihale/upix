@@ -186,25 +186,6 @@ auto Image::to_8bit() const -> Image {
     return out;
 }
 
-auto Image::to_16bit() const -> Image {
-    if (!valid()) {
-        return {};
-    }
-    Image out(width_, height_, channels_, 16);
-    const size_t n = sample_count();
-    if (bit_depth_ == 16) {
-        std::copy_n(data16_.data(), n, out.data16());
-    } else {
-        const uint8_t* src = data_.data();
-        uint16_t* dst = out.data16();
-        for (size_t i = 0; i < n; ++i) {
-            dst[i] = upconvert_u8_to_u16(src[i]);
-        }
-    }
-    out.set_metadata(metadata_);
-    return out;
-}
-
 auto Image::load(const std::filesystem::path& path)
     -> expected<Image, ImageError> {
     auto file_data = load_raw(path);
