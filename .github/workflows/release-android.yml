@@ -11,6 +11,12 @@ on:
         required: true
         type: string
         default: "0.1.0"
+      prerelease:
+        description: "Mark GitHub release as pre-release (auto detects -beta/-alpha/-rc)."
+        required: false
+        type: choice
+        options: ["auto", "true", "false"]
+        default: "auto"
 
 # Least privilege: only `publish` needs write; every other job reads.
 permissions:
@@ -27,12 +33,14 @@ jobs:
     timeout-minutes: 2
     outputs:
       version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
     steps:
       - id: v
         env:
           # Dispatch inputs are attacker-influenced text: keep them out of the
           # script body (shell injection) and off `$GITHUB_OUTPUT` unvalidated.
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/android-v* ]]; then
@@ -46,7 +54,20 @@ jobs:
             echo "invalid version: '${version}' (allowed: A-Za-z0-9._-)" >&2
             exit 1
           }
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          if [[ "${INPUT_PRERELEASE}" == "true" || "${INPUT_PRERELEASE}" == "false" ]]; then
+            prerelease="${INPUT_PRERELEASE}"
+          else
+            shopt -s nocasematch
+            if [[ "$version" == *-* || "$version" =~ (alpha|beta|rc|pre|dev|preview) ]]; then
+              prerelease="true"
+            else
+              prerelease="false"
+            fi
+          fi
+          {
+            printf 'version=%s\n' "$version"
+            printf 'prerelease=%s\n' "$prerelease"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: compile (android-arm64-v8a)
@@ -178,6 +199,8 @@ jobs:
         with:
           tag_name: android-v${{ needs.meta.outputs.version }}
           name: Upix Android ${{ needs.meta.outputs.version }}
+          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.meta.outputs.prerelease == 'true' && 'false' || 'true' }}
           files: |
             upix-android-*-arm64-v8a.apk
             SHA256SUMS
