@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
     bool customSize = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-v") == 0) {
-            std::printf("upix %s\n", UPIX_VERSION);
+            std::fputs("upix " UPIX_VERSION "\n", stdout);
             return 0;
         } else if (std::strcmp(argv[i], "--serve-daemon") == 0) {
             upix::ServeDaemonOptions opts;

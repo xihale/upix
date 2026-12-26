@@ -97,11 +97,12 @@ jobs:
           echo "UPIX_RELEASE_STORE_FILE=$RUNNER_TEMP/upix-release.jks" >> "$GITHUB_ENV"
       - name: assembleRelease
         env:
+          VER: ${{ needs.meta.outputs.version }}
           UPIX_RELEASE_STORE_PASSWORD: ${{ secrets.UPIX_RELEASE_STORE_PASSWORD }}
           UPIX_RELEASE_KEY_ALIAS: ${{ secrets.UPIX_RELEASE_KEY_ALIAS }}
           UPIX_RELEASE_KEY_PASSWORD: ${{ secrets.UPIX_RELEASE_KEY_PASSWORD }}
         working-directory: apps
-        run: ./gradlew assembleRelease --no-daemon
+        run: ./gradlew assembleRelease -Pupix.versionName="${VER}" --no-daemon
       - name: Name APK
         env:
           VER: ${{ needs.meta.outputs.version }}
@@ -126,7 +127,7 @@ jobs:
 
   smoke:
     name: smoke (android-arm64-v8a)
-    needs: build
+    needs: [meta, build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -138,6 +139,8 @@ jobs:
         with:
           name: android-apk
       - name: Verify signed APK
+        env:
+          VER: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
           apk="$(ls upix-android-*-arm64-v8a.apk)"
@@ -174,6 +177,29 @@ jobs:
           fi
           if grep -Fiq 'CN=Android Debug' <<< "$verify_output"; then
             echo "APK is signed with a debug certificate (CN=Android Debug)" >&2
+            exit 1
+          fi
+          aapt2=""
+          if [[ -n "$sdk_root" && -d "$sdk_root/build-tools" ]]; then
+            aapt2="$(
+              shopt -s nullglob
+              candidates=("$sdk_root"/build-tools/*/aapt2)
+              if (( ${#candidates[@]} > 0 )); then
+                printf '%s\n' "${candidates[@]}" | sort -V | tail -n 1
+              fi
+            )"
+          fi
+          if [[ -z "$aapt2" ]]; then
+            aapt2="$(command -v aapt2 || true)"
+          fi
+          if [[ -z "$aapt2" || ! -x "$aapt2" ]]; then
+            echo "aapt2 not found under '${sdk_root:-<unset>}/build-tools' or PATH" >&2
+            exit 1
+          fi
+          badging="$("$aapt2" dump badging "$apk")"
+          apk_version="$(sed -nE "/^package:/ { s/.* versionName='([^']*)'.*/\1/p; q; }" <<< "$badging")"
+          if [[ "$apk_version" != "$VER" ]]; then
+            echo "APK versionName mismatch: expected '${VER}', got '${apk_version:-<missing>}'" >&2
             exit 1
           fi
 
