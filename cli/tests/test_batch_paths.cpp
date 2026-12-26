@@ -1000,6 +1000,89 @@ void test_bicubic_separable() {
             CHECK(std::abs(static_cast<int>(got) - static_cast<int>(ref)) <= 1);
         }
     }
+
+    // Float32: constant stays constant.
+    {
+        std::vector<float> fsrc(16 * 16, 0.537f);
+        std::vector<float> fdst(32 * 32, -1.0f);
+        TileProcessor::bicubic_scale_f32(fsrc.data(), 16, 16, fdst.data(), 32, 32);
+        for (float v : fdst) {
+            CHECK(std::isfinite(v));
+            CHECK(std::abs(v - 0.537f) <= 1e-5f);
+        }
+    }
+
+    // Float32: sharp step edge clamps Catmull-Rom negative-lobe overshoot/undershoot to [0, 1].
+    {
+        constexpr uint32_t step_sw = 16, step_sh = 16, step_dw = 64, step_dh = 64;
+        std::vector<float> fsrc(step_sw * step_sh, 0.0f);
+        for (uint32_t y = 0; y < step_sh; ++y) {
+            for (uint32_t x = step_sw / 2; x < step_sw; ++x) {
+                fsrc[static_cast<size_t>(y) * step_sw + x] = 1.0f;
+            }
+        }
+        std::vector<float> fdst(step_dw * step_dh, -1.0f);
+        TileProcessor::bicubic_scale_f32(fsrc.data(), step_sw, step_sh,
+                                         fdst.data(), step_dw, step_dh);
+        bool saw_zero = false;
+        bool saw_one = false;
+        for (float v : fdst) {
+            CHECK(std::isfinite(v));
+            CHECK(v >= 0.0f && v <= 1.0f);
+            if (v == 0.0f) saw_zero = true;
+            if (v == 1.0f) saw_one = true;
+        }
+        CHECK(saw_zero && saw_one);
+    }
+
+    // Float32: separable matches naive 2D Catmull-Rom on non-integer ratio.
+    {
+        std::vector<float> fsrc(sw * sh);
+        for (size_t i = 0; i < fsrc.size(); ++i) {
+            fsrc[i] = static_cast<float>((i * 73 + 19) % 256) / 255.0f;
+        }
+        std::vector<float> fdst(dw * dh, -1.0f);
+        TileProcessor::bicubic_scale_f32(fsrc.data(), sw, sh, fdst.data(), dw, dh);
+
+        for (uint32_t dy = 0; dy < dh; ++dy) {
+            const float sy = (static_cast<float>(dy) + 0.5f) * sy_ratio - 0.5f;
+            const int sy0 = static_cast<int>(std::floor(sy));
+            for (uint32_t dx = 0; dx < dw; ++dx) {
+                const float sx = (static_cast<float>(dx) + 0.5f) * sx_ratio - 0.5f;
+                const int sx0 = static_cast<int>(std::floor(sx));
+                float sum = 0.0f, wsum = 0.0f;
+                for (int m = -1; m <= 2; ++m) {
+                    const int cy = std::clamp(sy0 + m, 0, static_cast<int>(sh) - 1);
+                    const float wy = bicubic_kernel_ref(sy - static_cast<float>(sy0 + m));
+                    for (int n = -1; n <= 2; ++n) {
+                        const int cx = std::clamp(sx0 + n, 0, static_cast<int>(sw) - 1);
+                        const float wx = bicubic_kernel_ref(sx - static_cast<float>(sx0 + n));
+                        const float w = wx * wy;
+                        sum += fsrc[static_cast<size_t>(cy) * sw + static_cast<size_t>(cx)] * w;
+                        wsum += w;
+                    }
+                }
+                const float ref = std::clamp(std::abs(wsum) > 1e-6f ? sum / wsum : 0.0f,
+                                             0.0f, 1.0f);
+                const float got = fdst[static_cast<size_t>(dy) * static_cast<size_t>(dw) +
+                                       static_cast<size_t>(dx)];
+                CHECK(std::isfinite(got));
+                CHECK(std::abs(got - ref) <= 1e-5f);
+            }
+        }
+    }
+
+    // Null buffers and zero dimensions are safe no-ops for both u8 and f32.
+    {
+        uint8_t u8_dummy = 42;
+        float f32_dummy = 0.25f;
+        TileProcessor::bicubic_scale_u8(nullptr, 4, 4, &u8_dummy, 4, 4);
+        TileProcessor::bicubic_scale_u8(&u8_dummy, 0, 4, &u8_dummy, 4, 4);
+        TileProcessor::bicubic_scale_f32(nullptr, 4, 4, &f32_dummy, 4, 4);
+        TileProcessor::bicubic_scale_f32(&f32_dummy, 4, 0, &f32_dummy, 4, 4);
+        CHECK(u8_dummy == 42);
+        CHECK(f32_dummy == 0.25f);
+    }
 }
 
 }  // namespace

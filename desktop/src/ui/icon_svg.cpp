@@ -24,9 +24,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifndef FIXTURE_DIR
@@ -49,7 +52,15 @@ constexpr const char* kAliases[][2] = {
 
 constexpr float kLucideViewbox = 24.0f; // lucide viewBox is 0 0 24 24
 constexpr size_t kMaxLiveTextures = 192;      // kinds × sizes in rotation
+constexpr size_t kMaxMissingEntries = 256;    // cap negative cache for dynamic names
 constexpr int kMaxTexPx = 1024;               // memory bound: 1024² RGBA = 4 MiB
+
+struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+};
 
 const char* resolveAlias(const char* kind) {
     for (const auto& a : kAliases) {
@@ -96,7 +107,14 @@ struct SvgTexCache {
         uint64_t lastUseFrame = 0;
     };
     std::unordered_map<std::string, Entry> live; // "name@sizePx"
+    std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> missing; // resolved names
     std::vector<ImTextureData*> retiring;
+
+    void recordMissing(std::string_view name) {
+        if (missing.size() < kMaxMissingEntries) {
+            missing.emplace(name);
+        }
+    }
 
     void sweep() {
         for (size_t i = 0; i < retiring.size();) {
@@ -155,11 +173,15 @@ bool drawSvgIconIfAvailable(ImDrawList* dl, const char* kind, ImVec2 center,
     SvgTexCache& c = cache();
     c.sweep();
 
+    const std::string_view resolved = resolveAlias(kind);
+    if (c.missing.contains(resolved)) return false;
+
     int sizePx = std::max(1, static_cast<int>(std::ceil(size)));
     if (sizePx > kMaxTexPx) sizePx = kMaxTexPx;
 
-    const std::string name = resolveAlias(kind);
-    std::string key = name;
+    std::string key;
+    key.reserve(resolved.size() + 12);
+    key.append(resolved);
     key += '@';
     key += std::to_string(sizePx);
 
@@ -170,15 +192,18 @@ bool drawSvgIconIfAvailable(ImDrawList* dl, const char* kind, ImVec2 center,
         return true;
     }
 
-    // Cache miss: load + recolor + parse + raster. Any failure returns false so
-    // the caller falls back to the hand-drawn branch. Silent by design — this
-    // runs every frame until an SVG exists.
+    // Cache miss: load + recolor + parse + raster. Missing or unparseable
+    // assets are negatively cached by resolved icon name so later frames
+    // return immediately without re-probing the filesystem.
     std::string path = FIXTURE_DIR;
     path += "/icons/";
-    path += name;
+    path.append(resolved);
     path += ".svg";
     std::string src;
-    if (!readWholeFile(path.c_str(), src)) return false;
+    if (!readWholeFile(path.c_str(), src)) {
+        c.recordMissing(resolved);
+        return false;
+    }
 
     // The raster is a white alpha mask: theme/hover tinting happens via the
     // AddImage tint at draw time.
@@ -187,7 +212,10 @@ bool drawSvgIconIfAvailable(ImDrawList* dl, const char* kind, ImVec2 center,
 
     std::unique_ptr<NSVGimage, NsvgImageDeleter> image(
         nsvgParse(src.data(), "px", 96.0f)); // parses in place, mutating src bytes
-    if (!image || image->width <= 0.0f || image->height <= 0.0f) return false;
+    if (!image || image->width <= 0.0f || image->height <= 0.0f) {
+        c.recordMissing(resolved);
+        return false;
+    }
 
     std::unique_ptr<NSVGrasterizer, NsvgRasterizerDeleter> rast(nsvgCreateRasterizer());
     if (!rast) return false;

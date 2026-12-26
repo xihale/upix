@@ -86,6 +86,23 @@ TilePadInfo compute_tile_pad(const TileRegion& region,
     return info;
 }
 
+std::array<std::vector<size_t>, 4> partition_disjoint_tile_passes(
+    const std::vector<TileRegion>& regions, const TileConfig& config) {
+    const int tile_step = std::max(1, config.tile_size - config.overlap);
+    std::array<std::vector<size_t>, 4> pass_indices;
+    if (config.overlap > 0) {
+        for (size_t i = 0; i < regions.size(); ++i) {
+            const int gx = static_cast<int>(regions[i].x) / tile_step;
+            const int gy = static_cast<int>(regions[i].y) / tile_step;
+            pass_indices[static_cast<size_t>(((gy & 1) << 1) | (gx & 1))].push_back(i);
+        }
+    } else {
+        pass_indices[0].reserve(regions.size());
+        for (size_t i = 0; i < regions.size(); ++i) pass_indices[0].push_back(i);
+    }
+    return pass_indices;
+}
+
 #if NCNN_VULKAN
 NetIoIndexes resolve_net_io_indexes(const ncnn::Net& net) {
     NetIoIndexes io;
@@ -321,6 +338,47 @@ void record_blend_tile(ncnn::VkCompute& cmd,
     blend_dispatcher.h = clipped_h;
     blend_dispatcher.c = 1;
     cmd.record_pipeline(blend_pipeline, blend_bindings, blend_constants, blend_dispatcher);
+}
+
+auto extract_tile_for_blend(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,
+                            const VkPipelineContext& vk_ctx, const NetIoIndexes& io, const ncnn::VkMat& in_gpu_chw,
+                            const TileRegion& region, const TilePadInfo& pad_info, int channels, int out_width,
+                            int out_height, int overlap, int scale_factor) -> expected<ExtractedTile, EngineError> {
+    BlendTileParams blend_params = make_blend_tile_params(
+        region, pad_info, channels, out_width, out_height, overlap, scale_factor);
+    if (blend_params.tile_out_full_w <= 0 || blend_params.tile_out_full_h <= 0) {
+        return std::unexpected(EngineError{206, "Invalid tile dimensions"});
+    }
+    auto out_res = extract_and_unpack_tile(net, vkdev, cmd, vk_ctx.blob, vk_ctx.staging, vk_ctx.opt, io, in_gpu_chw,
+                                           blend_params.tile_out_full_w, blend_params.tile_out_full_h, channels);
+    if (!out_res.has_value()) return std::unexpected(out_res.error());
+    return ExtractedTile{std::move(out_res.value()), blend_params};
+}
+
+auto allocate_tile_net_input(const TileRegion& region, int input_width, int input_height, int channels, int overlap,
+                             int scale_factor, int model_prepadding, size_t in_elemsize,
+                             ncnn::VkAllocator* blob_vkallocator) -> expected<PreparedTile, EngineError> {
+    const TilePadInfo pad_info = compute_tile_pad(
+        region, input_width, input_height, overlap, scale_factor, model_prepadding);
+    if (static_cast<size_t>(pad_info.in_w) * static_cast<size_t>(pad_info.in_h) * static_cast<size_t>(channels) == 0) {
+        return std::unexpected(EngineError{206, "Invalid tile dimensions"});
+    }
+    ncnn::VkMat in_gpu_chw;
+    in_gpu_chw.create(pad_info.net_in_w, pad_info.net_in_h, channels, in_elemsize, 1, blob_vkallocator);
+    if (auto oom = check_vkmat_allocated(in_gpu_chw, "tile net input")) return std::unexpected(*oom);
+    return PreparedTile{pad_info, std::move(in_gpu_chw)};
+}
+
+auto prepare_gpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* crop_pipeline, const ncnn::VkMat& in_gpu_full,
+                           const TileRegion& region, int input_width, int input_height, int channels, int overlap,
+                           int scale_factor, int model_prepadding, size_t in_elemsize,
+                           ncnn::VkAllocator* blob_vkallocator) -> expected<PreparedTile, EngineError> {
+    auto prep = allocate_tile_net_input(region, input_width, input_height, channels, overlap, scale_factor,
+                                        model_prepadding, in_elemsize, blob_vkallocator);
+    if (!prep.has_value()) return std::unexpected(prep.error());
+    record_crop_to_chw(cmd, crop_pipeline, in_gpu_full, prep->in_gpu_chw, input_width, input_height, channels,
+                       prep->pad_info, model_prepadding > 0);
+    return prep;
 }
 
 // Raw upload, bypassing VkCompute::record_upload entirely. record_upload's
@@ -566,16 +624,11 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
             return std::unexpected(EngineError{13, "Image too large for Vulkan layout path"});
         }
 
-        ncnn::VkAllocator* blob_vkallocator = vkdev_->acquire_blob_allocator();
-        ncnn::VkAllocator* staging_vkallocator = vkdev_->acquire_staging_allocator();
         const size_t pass_staging_bytes = (in_total + out_total) * sizeof(float);
-        detail::VkAllocGuard alloc_guard{
-            vkdev_, blob_vkallocator, staging_vkallocator, pass_staging_bytes};
-
-        ncnn::Option opt = net_->opt;
-        opt.blob_vkallocator = blob_vkallocator;
-        opt.workspace_vkallocator = blob_vkallocator;
-        opt.staging_vkallocator = staging_vkallocator;
+        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt, pass_staging_bytes};
+        ncnn::VkAllocator* blob_vkallocator = vk_ctx.blob;
+        ncnn::VkAllocator* staging_vkallocator = vk_ctx.staging;
+        ncnn::Option& opt = vk_ctx.opt;
 
         if (!cached_compute_cmd_) {
             cached_compute_cmd_ = std::make_unique<ncnn::VkCompute>(vkdev_);
@@ -595,7 +648,7 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
                     alloc->force_clear_staging = true;
                 }
             }
-        } pass_cleanup{this, &alloc_guard};
+        } pass_cleanup{this, &vk_ctx.alloc_guard};
 
         std::vector<ncnn::VkMat> float_upload_staging;
         ncnn::VkMat in_gpu_hwc;
@@ -678,7 +731,7 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
         if (cmd.reset() != 0) {
             cached_compute_cmd_.reset();
         }
-        if (alloc_guard.will_retain_staging()) {
+        if (vk_ctx.alloc_guard.will_retain_staging()) {
             staging_cache_dirty_ = true;
         }
         pass_cleanup.committed = true;

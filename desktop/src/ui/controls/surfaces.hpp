@@ -360,12 +360,7 @@ inline ImVec4 flatSection(ImDrawList* dl, ImVec2 p0, ImVec2 p1,
     return ImVec4(p0.x, p0.y, p1.x, p1.y);
 }
 
-// Grouping card: radius 12, Card finish (fill + hairline + whisper).
-inline ImVec4 groupCard(ImDrawList* dl, ImVec2 p0, ImVec2 p1) {
-    return finish(dl, p0, p1, Finish::Card, dp(geom::CARD_R));
-}
-
-// Row chrome inside a groupCard (44px+ min height, title + optional subtitle).
+// Row chrome inside a card section (44px+ min height, title + optional subtitle).
 // Returns {rowBottomY, rightAnchorX, centerY, hovered, clicked} via CardRowResult.
 struct CardRowResult {
     float bottomY = 0.0f;

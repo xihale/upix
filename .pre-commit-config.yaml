@@ -20,6 +20,12 @@ repos:
       - id: shellcheck
         exclude: ^apps/gradlew$
 
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: 580f4ecf88124e8226fb96231fe92f115d14b339  # v0.17.8
+    hooks:
+      - id: ruff-check
+        args: [--select, "E4,E7,E9,F"]
+
   - repo: local
     hooks:
       - id: desktop-ui-lint

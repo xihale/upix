@@ -66,7 +66,7 @@ export async function loadSampleFile(demoId, { fetchImpl = globalThis.fetch, fal
 }
 
 // Offline fallback: generates a 192×128 Geist resolution plate on the fly.
-export async function createSampleImage() {
+async function createSampleImage() {
   const w = 192;
   const h = 128;
   const canvas = document.createElement('canvas');
