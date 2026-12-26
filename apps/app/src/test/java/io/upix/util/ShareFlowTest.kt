@@ -1,6 +1,5 @@
 package io.upix.util
 
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -335,10 +334,14 @@ class ShareFlowTest {
     @Test
     fun `manifest configures MainActivity as singleTask with SEND and SEND_MULTIPLE image filters`() {
         val pm = appContext.packageManager
-        val component = ComponentName(appContext, MainActivity::class.java)
-        val activityInfo = pm.getActivityInfo(component, PackageManager.GET_META_DATA)
+        val packageInfo = pm.getPackageInfo(
+            appContext.packageName,
+            PackageManager.PackageInfoFlags.of(PackageManager.GET_ACTIVITIES.toLong())
+        )
+        val activityInfo = packageInfo.activities?.firstOrNull { it.name == MainActivity::class.java.name }
 
-        assertEquals(ActivityInfo.LAUNCH_SINGLE_TASK, activityInfo.launchMode)
+        assertNotNull(activityInfo)
+        assertEquals(ActivityInfo.LAUNCH_SINGLE_TASK, activityInfo!!.launchMode)
 
         val singleSend = Intent(Intent.ACTION_SEND).apply {
             type = "image/jpeg"
@@ -348,8 +351,8 @@ class ShareFlowTest {
             type = "image/*"
             `package` = appContext.packageName
         }
-        val singleResolved = pm.queryIntentActivities(singleSend, 0)
-        val multiResolved = pm.queryIntentActivities(multiSend, 0)
+        val singleResolved = pm.queryIntentActivities(singleSend, PackageManager.ResolveInfoFlags.of(0L))
+        val multiResolved = pm.queryIntentActivities(multiSend, PackageManager.ResolveInfoFlags.of(0L))
 
         assertTrue(singleResolved.any { it.activityInfo.name == MainActivity::class.java.name })
         assertTrue(multiResolved.any { it.activityInfo.name == MainActivity::class.java.name })

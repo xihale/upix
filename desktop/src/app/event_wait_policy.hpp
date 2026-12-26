@@ -1,8 +1,9 @@
-// app/event_wait_policy.hpp — pure event-loop wait and minimized-state policy.
+// app/event_wait_policy.hpp — pure event-loop wait and window-visibility policy.
 //
-// Keeps the interactive SDL main loop from spinning at 62.5 Hz when minimized
-// while preserving immediate redraws on restore, active toast timers when
-// visible, and non-blocking polling during screenshot capture or animations.
+// Keeps the interactive SDL main loop from spinning at 62.5 Hz when minimized,
+// occluded, or hidden while preserving immediate redraws on return to visible,
+// active toast timers when visible, and non-blocking polling during screenshot
+// capture or animations.
 #pragma once
 
 #include <algorithm>
@@ -32,15 +33,19 @@ struct EventWaitInput {
     int redrawFrames = 0;
     bool hasShotPath = false;
     bool minimized = false;
+    bool occluded = false;
+    bool hidden = false;
     bool noticeToastTimerActive = false;
     double noticeToastRemainingSec = 0.0;
 };
+
+inline constexpr bool isWindowNonVisible(const EventWaitInput& in) { return in.minimized || in.occluded || in.hidden; }
 
 inline EventWaitDecision decideEventWait(const EventWaitInput& in) {
     if (in.hasShotPath) {
         return {EventWaitMode::Poll, 0};
     }
-    if (in.minimized) {
+    if (isWindowNonVisible(in)) {
         return {EventWaitMode::WaitTimeout, kMinimizedWaitTimeoutMs};
     }
     if (in.redrawFrames > 0) {
@@ -60,22 +65,27 @@ inline EventWaitDecision decideEventWait(const EventWaitInput& in) {
     return {EventWaitMode::WaitTimeout, kIdleWaitTimeoutMs};
 }
 
-// Updates minimized tracking after SDL event processing.
-// Returns true when the current frame should be skipped (window is minimized),
-// clearing redrawFrames so the next iteration blocks in SDL_WaitEventTimeout.
-// When leaving the minimized state, raises redrawFrames to at least 2 so the
-// window redraws immediately even if the display server omits an expose event.
-inline bool updateMinimizedState(bool isMinimized, bool& wasMinimized, int& redrawFrames) {
-    if (isMinimized) {
-        wasMinimized = true;
+// Updates combined non-visible (minimized, occluded, or hidden) tracking after
+// SDL event processing. Returns true when the current frame should be skipped,
+// clearing redrawFrames so the next iteration blocks in SDL_WaitEvent /
+// SDL_WaitEventTimeout. When returning to visible, raises redrawFrames to at
+// least 2 so the window redraws immediately even if the display server omits
+// an expose event.
+inline bool updateWindowVisibilityState(bool isNonVisible, bool& wasNonVisible, int& redrawFrames) {
+    if (isNonVisible) {
+        wasNonVisible = true;
         redrawFrames = 0;
         return true;
     }
-    if (wasMinimized) {
-        wasMinimized = false;
+    if (wasNonVisible) {
+        wasNonVisible = false;
         redrawFrames = std::max(redrawFrames, 2);
     }
     return false;
+}
+
+inline bool updateMinimizedState(bool isMinimized, bool& wasMinimized, int& redrawFrames) {
+    return updateWindowVisibilityState(isMinimized, wasMinimized, redrawFrames);
 }
 
 } // namespace upix::app

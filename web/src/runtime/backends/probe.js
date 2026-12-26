@@ -88,7 +88,7 @@ export async function probeWebGpu({ eager = true } = {}) {
         reason: t('runtime.noGpuAdapterReason'),
       };
     }
-    const info = adapter.info || (typeof adapter.requestAdapterInfo === 'function' ? await adapter.requestAdapterInfo().catch(() => ({})) : {});
+    const info = adapter.info || {};
     const deviceName = formatGpuDeviceName(info);
     const fp16 = adapter.features ? adapter.features.has('shader-f16') : false;
     const limits = adapter.limits || {};

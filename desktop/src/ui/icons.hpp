@@ -89,17 +89,16 @@ inline void drawBrandMark(ImDrawList* dl, ImVec2 p0, float size) {
 
 inline void drawIcon(ImDrawList* dl, const char* kind, ImVec2 center, float size, ImU32 col, float stroke = dp(1.5f)) {
     if (!dl || !kind || !kind[0]) return;
-    if (svg::drawSvgIconIfAvailable(dl, kind, center, size, col, stroke)) return;
     auto pt = [&](float vx, float vy) -> ImVec2 {
         return ImVec2(center.x + (vx - 12.0f) / 24.0f * size,
                       center.y + (vy - 12.0f) / 24.0f * size);
     };
     const float unit = size / 24.0f;
 
-    // Static kinds render from desktop/assets/icons/<kind>.svg through the
-    // drawSvgIconIfAvailable shim above. The remaining branches are dynamic
-    // (spinner) or custom glyphs with no upstream Lucide file, and require the
-    // assets directory to ship alongside the binary.
+    // Built-in dynamic (spinner) and custom procedural glyphs with no upstream
+    // Lucide SVG file are dispatched first so persistent UI controls never hit
+    // the SVG cache or filesystem. Static kinds fall through to
+    // desktop/assets/icons/<kind>.svg via drawSvgIconIfAvailable().
     if (std::strcmp(kind, "zoom-1x") == 0) {
         dl->AddRect(pt(3.5f, 5.5f), pt(20.5f, 18.5f), col, 3.0f * unit, 0, stroke);
         dl->AddLine(pt(8.5f, 9.0f), pt(8.5f, 15.0f), col, stroke);
@@ -132,6 +131,8 @@ inline void drawIcon(ImDrawList* dl, const char* kind, ImVec2 center, float size
         dl->AddLine(pt(12, 15), pt(12, 3), col, stroke);
         ImVec2 a[3] = {pt(7, 8), pt(12, 3), pt(17, 8)};
         dl->AddPolyline(a, 3, col, ImDrawFlags_None, stroke);
+    } else {
+        (void)svg::drawSvgIconIfAvailable(dl, kind, center, size, col, stroke);
     }
 }
 

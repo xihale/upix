@@ -229,6 +229,8 @@ object NCNNEngine {
     external fun nativeExtractMetadata(encodedImage: ByteArray): ByteArray?
 
     external fun nativeGetScaleFactor(enginePtr: Long): Int
+    external fun nativeGetCurrentDevice(enginePtr: Long): Int
+    external fun nativeGetHardwareId(enginePtr: Long): String?
     external fun nativeRelease(enginePtr: Long)
 
     /**

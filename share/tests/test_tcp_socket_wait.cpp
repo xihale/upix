@@ -15,6 +15,9 @@ int main() {
 #else
 
 #include "utils/wake_signal.hpp"
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -85,6 +88,42 @@ auto make_loopback_pair(uint16_t seed_offset) -> LoopbackPair {
     server.stop();
     pair.ok = accepted.load() && pair.peer != nullptr;
     return pair;
+}
+
+void check_keepalive_options(int fd, const char* label) {
+    check(fd >= 0, (std::string(label) + ": valid socket fd").c_str());
+    if (fd < 0) return;
+
+    int keepalive = 0;
+    socklen_t len = sizeof(keepalive);
+    check(::getsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, &len) == 0 && keepalive != 0,
+          (std::string(label) + ": SO_KEEPALIVE enabled").c_str());
+
+#ifdef TCP_KEEPIDLE
+    int idle = 0;
+    len = sizeof(idle);
+    check(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, &len) == 0 && idle == 60,
+          (std::string(label) + ": TCP_KEEPIDLE == 60").c_str());
+#elif defined(TCP_KEEPALIVE)
+    int idle = 0;
+    len = sizeof(idle);
+    check(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, &len) == 0 && idle == 60,
+          (std::string(label) + ": TCP_KEEPALIVE == 60").c_str());
+#endif
+
+#ifdef TCP_KEEPINTVL
+    int interval = 0;
+    len = sizeof(interval);
+    check(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, &len) == 0 && interval == 10,
+          (std::string(label) + ": TCP_KEEPINTVL == 10").c_str());
+#endif
+
+#ifdef TCP_KEEPCNT
+    int count = 0;
+    len = sizeof(count);
+    check(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, &len) == 0 && count == 5,
+          (std::string(label) + ": TCP_KEEPCNT == 5").c_str());
+#endif
 }
 
 }  // namespace
@@ -244,6 +283,58 @@ int main() {
         TCPSocket closed;
         check(closed.wait_readable(-1, 100) == TCPSocket::WaitResult::Error,
               "wait_readable returns Error on closed socket");
+    }
+
+    // 7. Relaxed TCP keepalive options on connected and accepted sockets.
+    {
+        auto pair = make_loopback_pair(500);
+        check(pair.ok, "setup loopback pair (keepalive test)");
+        if (pair.ok) {
+            check_keepalive_options(static_cast<int>(pair.client.handle()), "TCPSocket::connect");
+            check_keepalive_options(static_cast<int>(pair.peer->handle()), "TCPServer::accept");
+        }
+    }
+
+    // 8. Relaxed TCP keepalive options on connect_with_timeout sockets.
+    {
+        TCPServer server;
+        const uint16_t base =
+            static_cast<uint16_t>(35000 + ((static_cast<uint32_t>(::getpid()) * 37u + 600u) % 20000u));
+        uint16_t bound_port = 0;
+        for (uint16_t i = 0; i < 64; ++i) {
+            const uint16_t candidate = static_cast<uint16_t>(base + i);
+            if (server.listen(candidate).has_value()) {
+                bound_port = candidate;
+                break;
+            }
+        }
+        check(bound_port != 0, "bind loopback server (connect_with_timeout keepalive test)");
+        if (bound_port != 0) {
+            std::unique_ptr<TCPSocket> peer;
+            std::jthread accept_thread([&] {
+                for (int attempt = 0; attempt < 20; ++attempt) {
+                    auto res = server.accept();
+                    if (res.has_value()) {
+                        peer = std::move(*res);
+                        return;
+                    }
+                    if (res.error().code != EAGAIN) {
+                        return;
+                    }
+                }
+            });
+            TCPSocket client;
+            const bool connected = client.connect_with_timeout("127.0.0.1", bound_port, 2000);
+            if (!connected) {
+                server.stop();
+            }
+            accept_thread.join();
+            server.stop();
+            check(connected && peer != nullptr, "connect_with_timeout establishes loopback pair");
+            if (connected) {
+                check_keepalive_options(static_cast<int>(client.handle()), "TCPSocket::connect_with_timeout");
+            }
+        }
     }
 
     std::printf("RESULT: %s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);
