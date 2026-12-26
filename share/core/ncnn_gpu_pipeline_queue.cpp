@@ -66,14 +66,10 @@ namespace upix {
                 "UPIX_TEST_INJECT_SUBMIT_STALL)"});
         }
 
-        ncnn::VkAllocator* blob_vkallocator = vkdev_->acquire_blob_allocator();
-        ncnn::VkAllocator* staging_vkallocator = vkdev_->acquire_staging_allocator();
-        detail::VkAllocGuard alloc_guard{vkdev_, blob_vkallocator, staging_vkallocator};
-
-        ncnn::Option opt = net_->opt;
-        opt.blob_vkallocator = blob_vkallocator;
-        opt.workspace_vkallocator = blob_vkallocator;
-        opt.staging_vkallocator = staging_vkallocator;
+        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt};
+        ncnn::VkAllocator* blob_vkallocator = vk_ctx.blob;
+        ncnn::VkAllocator* staging_vkallocator = vk_ctx.staging;
+        ncnn::Option& opt = vk_ctx.opt;
 
         struct QueueTaskState {
             const GPUTileTaskU8* task = nullptr;
@@ -322,7 +318,7 @@ namespace upix {
                     leaked->mats.push_back(std::move(slot.u8));
                 }
             }
-            alloc_guard.dev = nullptr;
+            vk_ctx.disarm();
         };
 
         size_t last_submitted_slot = 1;
@@ -643,50 +639,21 @@ namespace upix {
                                        const detail::TilePadInfo& pad_info,
                                        ncnn::VkMat& in_gpu_chw,
                                        std::vector<ncnn::VkMat>& batch_output_keepalive,
-                                       int tile_in_w,
-                                       int tile_in_h,
                                        int transform_id = 0,
                                        float weight_scale = 1.0f) -> expected<void, EngineError> {
-            const int channels = state.task->channels;
-            const int tile_out_full_w = tile_in_w * scale_factor_;
-            const int tile_out_full_h = tile_in_h * scale_factor_;
-            const int tile_out_inner_w = static_cast<int>(region.width) * scale_factor_;
-            const int tile_out_inner_h = static_cast<int>(region.height) * scale_factor_;
-            const int src_offset_x = pad_info.pad_left * scale_factor_;
-            const int src_offset_y = pad_info.pad_top * scale_factor_;
-            if (tile_out_full_w <= 0 || tile_out_full_h <= 0) {
-                return std::unexpected(EngineError{206, "Invalid tile dimensions"});
+            auto extracted = detail::extract_tile_for_blend(
+                *net_, vkdev_, cmd, vk_ctx, net_io, in_gpu_chw, region, pad_info,
+                state.task->channels, state.out_width, state.out_height,
+                state.task->config.overlap, scale_factor_, transform_id, weight_scale);
+            if (!extracted.has_value()) {
+                return std::unexpected(extracted.error());
             }
-
-            const auto [expected_out_w, expected_out_h] =
-                tta::transformed_dims(transform_id, tile_out_full_w, tile_out_full_h);
-            auto out_res = detail::extract_and_unpack_tile(
-                *net_, vkdev_, cmd, blob_vkallocator, staging_vkallocator,
-                opt, net_io, in_gpu_chw, expected_out_w, expected_out_h, channels);
-            if (!out_res.has_value()) {
-                return std::unexpected(out_res.error());
-            }
-            ncnn::VkMat out_gpu = std::move(out_res.value());
+            ncnn::VkMat out_gpu = std::move(extracted->out_gpu);
+            detail::BlendTileParams& blend_params = extracted->blend_params;
 
             // Blend into every band the tile's output rect intersects. The
             // shader's out_x/out_y/out_w/out_h stay absolute (they drive the
             // weight ramps); dst_row0/y_start/clipped_h clip to the band window.
-            detail::BlendTileParams blend_params;
-            blend_params.tile_out_inner_w = tile_out_inner_w;
-            blend_params.tile_out_inner_h = tile_out_inner_h;
-            blend_params.channels = channels;
-            blend_params.out_width = state.out_width;
-            blend_params.out_height = state.out_height;
-            blend_params.out_x = static_cast<int>(region.x) * scale_factor_;
-            blend_params.out_y = static_cast<int>(region.y) * scale_factor_;
-            blend_params.overlap_scaled = state.task->config.overlap * scale_factor_;
-            blend_params.tile_out_full_w = tile_out_full_w;
-            blend_params.tile_out_full_h = tile_out_full_h;
-            blend_params.src_offset_x = src_offset_x;
-            blend_params.src_offset_y = src_offset_y;
-            blend_params.transform_id = transform_id;
-            blend_params.weight_scale = weight_scale;
-
             const int first_band =
                 band_geometry::first_band(region.y, scale_factor_, state.band_rows);
             const int last_band =
@@ -996,7 +963,7 @@ namespace upix {
 
                             auto record_result = record_tile_outputs(
                                 cmd, state, region, pad_info, in_gpu_chw,
-                                cs.keepalive, tile_in_w, tile_in_h, 0, 1.0f);
+                                cs.keepalive, 0, 1.0f);
                             if (!record_result.has_value()) {
                                 return fail_with_drain(record_result.error());
                             }
@@ -1032,7 +999,7 @@ namespace upix {
                                     state.task->channels, pad_info, model_prepadding_ > 0, t);
                                 auto record_result = record_tile_outputs(
                                     cmd, state, region, pad_info, in_chw,
-                                    cs.keepalive, tile_in_w, tile_in_h, t, kTtaWeightScale);
+                                    cs.keepalive, t, kTtaWeightScale);
                                 if (!record_result.has_value()) {
                                     return fail_with_drain(record_result.error());
                                 }

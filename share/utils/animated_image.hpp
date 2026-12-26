@@ -5,7 +5,6 @@
 #include "utils/image.hpp"
 
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <span>
 #include <string>
@@ -120,10 +119,6 @@ auto load_animated_from_memory(std::string_view format,
                                uint64_t max_total_pixels = 0)
     -> expected<AnimatedImage, ImageError>;
 
-auto load_animated(const std::filesystem::path& path,
-                   uint64_t max_total_pixels = 0)
-    -> expected<AnimatedImage, ImageError>;
-
 auto save_animated_to_memory(const AnimatedImage& anim,
                              std::string_view format,
                              int quality = 90,
@@ -131,13 +126,5 @@ auto save_animated_to_memory(const AnimatedImage& anim,
                              const EncoderOptions& opts = {},
                              const ImageMetadata& metadata = {})
     -> expected<std::vector<uint8_t>, ImageError>;
-
-auto save_animated(const AnimatedImage& anim,
-                   const std::filesystem::path& path,
-                   int quality = 90,
-                   const std::string& xmp = {},
-                   const EncoderOptions& opts = {},
-                   const ImageMetadata& metadata = {})
-    -> expected<void, ImageError>;
 
 } // namespace upix

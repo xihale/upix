@@ -15,28 +15,18 @@
 #include <string>
 #include <vector>
 
-#ifndef _WIN32
-#include <sys/types.h>  // pid_t
-#endif
-
 #include "utils/expected.hpp"
 #include "utils/image.hpp"
-#include "utils/network.hpp"  // MAX_NETWORK_PAYLOAD
 
 #include "core/config.hpp"
 #include "core/distributed/connection_card.hpp"
 #include "core/model_manager.hpp"
-#include "core/serve/daemon_control.hpp"
 
 namespace upix {
-class ServeDaemon;
 struct ProcessingProgress;
 }  // namespace upix
 
 namespace args { struct Process; }
-
-// Maximum payload size for network messages (100 MB).
-using upix::MAX_NETWORK_PAYLOAD;
 
 // ── Global run-state ────────────────────────────────────────────────────────
 // Set false by signal handlers; long-running loops (process, host, daemon)
@@ -44,15 +34,8 @@ using upix::MAX_NETWORK_PAYLOAD;
 extern std::atomic<bool> g_running;
 extern std::atomic<bool> g_cancel_requested;
 
-// Used by the `daemon` subcommand so SIGINT/SIGTERM (e.g. from `daemon stop`)
-// actually wake the daemon's accept() loop. signal_handler only sets g_running,
-// which ServeDaemon::run() does not observe. Set to the running daemon by the
-// daemon start path; null otherwise.
-extern upix::ServeDaemon* g_daemon;
-
 // ── Signal handlers ─────────────────────────────────────────────────────────
 void signal_handler(int);
-void daemon_signal_handler(int);
 
 // Install SIGINT/SIGTERM handlers bridged to a process-wide std::stop_source
 // (via an async-signal-safe self-pipe relay on POSIX or SetConsoleCtrlHandler
@@ -65,18 +48,6 @@ auto cli_cancel_stop_token() -> std::stop_token;
 // desktop and the daemon resolve the same path without asking the CLI.
 inline auto default_models_dir() -> std::string {
     return upix::default_models_dir();
-}
-
-// Is `pid` a live process that is actually our serve daemon? Verifies the
-// executable (and on Linux the command line) so pid files can be trusted.
-// Lives in share now (core/serve/daemon_control.hpp) — the desktop's status
-// page and the CLI trust the same check.
-#ifdef _WIN32
-inline auto pid_is_upix_daemon(upix::pid_t pid) -> bool {
-#else
-inline auto pid_is_upix_daemon(pid_t pid) -> bool {
-#endif
-    return upix::pid_is_upix_daemon(pid);
 }
 
 // ── Image / format helpers ──────────────────────────────────────────────────
@@ -98,8 +69,6 @@ inline auto derive_default_output(const std::string& input_path,
 }
 
 // Render a progress line to stderr:  45% (12/27, ETA 3s)
-void print_progress_stderr(const upix::ProcessingProgress& prog,
-                           std::chrono::steady_clock::time_point start_time);
 void print_progress_stderr(const upix::ProcessingProgress& prog,
                            long long eta_sec);
 

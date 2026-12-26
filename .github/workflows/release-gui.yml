@@ -220,31 +220,41 @@ jobs:
       - name: Unpack and verify GUI binary
         env:
           ARTIFACT: ${{ matrix.artifact }}
+          VER: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
           if [[ "$ARTIFACT" == windows-* ]]; then
             unzip -q upix-gui-*.zip
             file upix.exe | grep -E "PE32\+ executable.*x86-64"
+            if ! strings upix.exe | grep -Fx "upix ${VER}"; then
+              echo "Windows GUI binary version mismatch: expected embedded string 'upix ${VER}'" >&2
+              exit 1
+            fi
             exit 0
           fi
           tar xzf upix-gui-*.tar.gz
           chmod +x upix
-          if ./upix --version; then
-            exit 0
+          if ! version_out="$(./upix --version)"; then
+            case "${RUNNER_OS}" in
+              Linux)
+                sudo apt-get update -qq
+                sudo apt-get install -y -qq \
+                  libdeflate-dev libpng-dev libjpeg-dev libwebp-dev libtiff-dev \
+                  libcurl4-openssl-dev libzip-dev libomp-dev libvulkan1
+                ;;
+              macOS)
+                HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+                  brew install libpng jpeg webp libtiff libzip libomp
+                ;;
+            esac
+            version_out="$(./upix --version)"
           fi
-          case "${RUNNER_OS}" in
-            Linux)
-              sudo apt-get update -qq
-              sudo apt-get install -y -qq \
-                libdeflate-dev libpng-dev libjpeg-dev libwebp-dev libtiff-dev \
-                libcurl4-openssl-dev libzip-dev libomp-dev libvulkan1
-              ;;
-            macOS)
-              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
-                brew install libpng jpeg webp libtiff libzip libomp
-              ;;
-          esac
-          ./upix --version
+          printf '%s\n' "$version_out"
+          expected_ver="upix ${VER}"
+          if [[ "$version_out" != "$expected_ver" ]]; then
+            echo "GUI version mismatch: expected '${expected_ver}', got '${version_out:-<empty>}'" >&2
+            exit 1
+          fi
 
   publish:
     name: upload release

@@ -47,12 +47,10 @@
 #include "core/config.hpp"
 #include "core/distributed/identity.hpp"
 #include "core/tile_processor.hpp"  // ProcessingProgress
-#include "core/serve/daemon.hpp"    // ServeDaemon (forward-declared in header)
 
 // ── Global run-state ────────────────────────────────────────────────────────
 std::atomic<bool> g_running{true};
 std::atomic<bool> g_cancel_requested{false};
-upix::ServeDaemon* g_daemon = nullptr;
 
 // ── Signal handlers ─────────────────────────────────────────────────────────
 namespace {
@@ -290,12 +288,6 @@ auto resolve_processing_config(const args::Process& a)
     effective.recommend_tile_size = !loaded && !a.tile_size_explicit &&
                                     !config.auto_tile_size;
     return effective;
-}
-
-void daemon_signal_handler(int) {
-    g_running = false;
-    g_cancel_requested = true;
-    if (g_daemon) g_daemon->stop();
 }
 
 // ── Defaults ────────────────────────────────────────────────────────────────
@@ -554,11 +546,6 @@ void print_progress_stderr(const upix::ProcessingProgress& prog,
         std::fflush(stderr);
         state.last_emit = now;
     }
-}
-
-void print_progress_stderr(const upix::ProcessingProgress& prog,
-                           std::chrono::steady_clock::time_point start_time) {
-    print_progress_stderr(prog, progress_eta_seconds(prog, start_time));
 }
 
 // Internal helper: convert an image's channel count (1/2/3/4) to a target count.

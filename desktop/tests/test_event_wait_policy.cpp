@@ -203,6 +203,138 @@ int main() {
         CHECK(redrawFrames == 4);
     }
 
+    // 7. Occluded and hidden windows block for 1000 ms even with pending redraws
+    //    or active notice toast timers.
+    {
+        const auto dOccludedRedraw = decideEventWait({
+            .redrawFrames = 2,
+            .hasShotPath = false,
+            .minimized = false,
+            .occluded = true,
+            .hidden = false,
+            .noticeToastTimerActive = false,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(dOccludedRedraw.mode == EventWaitMode::WaitTimeout);
+        CHECK(dOccludedRedraw.timeoutMs == kMinimizedWaitTimeoutMs);
+
+        const auto dOccludedToast = decideEventWait({
+            .redrawFrames = 0,
+            .hasShotPath = false,
+            .minimized = false,
+            .occluded = true,
+            .hidden = false,
+            .noticeToastTimerActive = true,
+            .noticeToastRemainingSec = 0.02,
+        });
+        CHECK(dOccludedToast.mode == EventWaitMode::WaitTimeout);
+        CHECK(dOccludedToast.timeoutMs == kMinimizedWaitTimeoutMs);
+
+        const auto dHiddenRedraw = decideEventWait({
+            .redrawFrames = 3,
+            .hasShotPath = false,
+            .minimized = false,
+            .occluded = false,
+            .hidden = true,
+            .noticeToastTimerActive = false,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(dHiddenRedraw.mode == EventWaitMode::WaitTimeout);
+        CHECK(dHiddenRedraw.timeoutMs == kMinimizedWaitTimeoutMs);
+
+        const auto dHiddenToast = decideEventWait({
+            .redrawFrames = 2,
+            .hasShotPath = false,
+            .minimized = false,
+            .occluded = false,
+            .hidden = true,
+            .noticeToastTimerActive = true,
+            .noticeToastRemainingSec = 0.5,
+        });
+        CHECK(dHiddenToast.mode == EventWaitMode::WaitTimeout);
+        CHECK(dHiddenToast.timeoutMs == kMinimizedWaitTimeoutMs);
+
+        const auto dCombined = decideEventWait({
+            .redrawFrames = 2,
+            .hasShotPath = false,
+            .minimized = false,
+            .occluded = true,
+            .hidden = true,
+            .noticeToastTimerActive = true,
+            .noticeToastRemainingSec = 0.05,
+        });
+        CHECK(dCombined.mode == EventWaitMode::WaitTimeout);
+        CHECK(dCombined.timeoutMs == kMinimizedWaitTimeoutMs);
+    }
+
+    // 8. Screenshot capture (--shot) still polls non-blockingly when occluded or hidden.
+    {
+        const auto dOccludedShot = decideEventWait({
+            .redrawFrames = 0,
+            .hasShotPath = true,
+            .minimized = false,
+            .occluded = true,
+            .hidden = false,
+            .noticeToastTimerActive = true,
+            .noticeToastRemainingSec = 0.05,
+        });
+        CHECK(dOccludedShot.mode == EventWaitMode::Poll);
+
+        const auto dHiddenShot = decideEventWait({
+            .redrawFrames = 0,
+            .hasShotPath = true,
+            .minimized = false,
+            .occluded = false,
+            .hidden = true,
+            .noticeToastTimerActive = false,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(dHiddenShot.mode == EventWaitMode::Poll);
+    }
+
+    // 9. Combined visibility guard (occluded/hidden/minimized) clears redrawFrames
+    //    while non-visible and triggers an immediate redraw on return to visible.
+    {
+        bool wasNonVisible = false;
+        int redrawFrames = 2;
+
+        // Visible -> occluded: clears redrawFrames and skips frame.
+        const EventWaitInput occludedIn{.occluded = true};
+        CHECK(isWindowNonVisible(occludedIn));
+        CHECK(updateWindowVisibilityState(isWindowNonVisible(occludedIn), wasNonVisible, redrawFrames));
+        CHECK(wasNonVisible);
+        CHECK(redrawFrames == 0);
+
+        // Background wakeup raises redrawFrames while occluded -> hidden transition:
+        // stays non-visible and clears redrawFrames again.
+        redrawFrames = 2;
+        const EventWaitInput hiddenIn{.hidden = true};
+        CHECK(isWindowNonVisible(hiddenIn));
+        CHECK(updateWindowVisibilityState(isWindowNonVisible(hiddenIn), wasNonVisible, redrawFrames));
+        CHECK(wasNonVisible);
+        CHECK(redrawFrames == 0);
+
+        // Returning to visible with redrawFrames == 0 raises redrawFrames to 2.
+        const EventWaitInput visibleIn{};
+        CHECK(!isWindowNonVisible(visibleIn));
+        CHECK(!updateWindowVisibilityState(isWindowNonVisible(visibleIn), wasNonVisible, redrawFrames));
+        CHECK(!wasNonVisible);
+        CHECK(redrawFrames == 2);
+
+        // Subsequent visible frame does not bump redrawFrames again.
+        redrawFrames = 0;
+        CHECK(!updateWindowVisibilityState(isWindowNonVisible(visibleIn), wasNonVisible, redrawFrames));
+        CHECK(!wasNonVisible);
+        CHECK(redrawFrames == 0);
+
+        // Returning to visible when redrawFrames > 2 preserves the higher count.
+        CHECK(updateWindowVisibilityState(isWindowNonVisible(occludedIn), wasNonVisible, redrawFrames));
+        redrawFrames = 5;
+        CHECK(!updateWindowVisibilityState(isWindowNonVisible(visibleIn), wasNonVisible, redrawFrames));
+        CHECK(!wasNonVisible);
+        CHECK(redrawFrames == 5);
+    }
+
     std::printf("test_event_wait_policy: PASS\n");
     return 0;
 }

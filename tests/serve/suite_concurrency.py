@@ -53,7 +53,6 @@ def run(daemon, corpus, work_dir, checks: Checks, model_b=MODEL_A):
     out = os.path.join(work_dir, "out")
     os.makedirs(out, exist_ok=True)
     inp = corpus["std256.png"]
-    failures = []
 
     def req(model, fmt, outp, timeout=300):
         return send_request(sock, serve_request(

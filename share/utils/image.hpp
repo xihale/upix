@@ -178,7 +178,6 @@ public:
     }
 
     auto to_8bit() const -> Image;
-    auto to_16bit() const -> Image;
 
     // Extracted or attached raw container metadata (EXIF, ICC, PNG pHYs/text).
     const ImageMetadata& metadata() const noexcept { return metadata_; }

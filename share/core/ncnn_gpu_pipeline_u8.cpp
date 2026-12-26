@@ -34,7 +34,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <ranges>
 #include <stop_token>
 #include <thread>
 #include <utility>
@@ -75,14 +74,10 @@ namespace upix {
             return std::unexpected(EngineError{203, "Output image too large for Vulkan tile pipeline"});
         }
 
-        ncnn::VkAllocator* blob_vkallocator = vkdev_->acquire_blob_allocator();
-        ncnn::VkAllocator* staging_vkallocator = vkdev_->acquire_staging_allocator();
-        detail::VkAllocGuard alloc_guard{vkdev_, blob_vkallocator, staging_vkallocator};
-
-        ncnn::Option opt = net_->opt;
-        opt.blob_vkallocator = blob_vkallocator;
-        opt.workspace_vkallocator = blob_vkallocator;
-        opt.staging_vkallocator = staging_vkallocator;
+        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt};
+        ncnn::VkAllocator* blob_vkallocator = vk_ctx.blob;
+        ncnn::VkAllocator* staging_vkallocator = vk_ctx.staging;
+        ncnn::Option& opt = vk_ctx.opt;
 
         // OOM preflight (full-output accumulator + weight map + u8 download
         // staging + per-tile working set) — before any big allocation. The
@@ -177,48 +172,20 @@ namespace upix {
                                        const detail::TilePadInfo& pad_info,
                                        ncnn::VkMat& in_gpu_chw,
                                        std::vector<ncnn::VkMat>& batch_keepalive,
-                                       int tile_in_w,
-                                       int tile_in_h,
                                        int transform_id = 0,
                                        float weight_scale = 1.0f) -> expected<void, EngineError> {
-            const int tile_out_full_w = tile_in_w * scale_factor_;
-            const int tile_out_full_h = tile_in_h * scale_factor_;
-            const int tile_out_inner_w = static_cast<int>(region.width) * scale_factor_;
-            const int tile_out_inner_h = static_cast<int>(region.height) * scale_factor_;
-            const int src_offset_x = pad_info.pad_left * scale_factor_;
-            const int src_offset_y = pad_info.pad_top * scale_factor_;
-            if (tile_out_full_w <= 0 || tile_out_full_h <= 0) {
-                return std::unexpected(EngineError{206, "Invalid tile dimensions"});
+            auto extracted = detail::extract_tile_for_blend(
+                *net_, vkdev_, cmd, vk_ctx, net_io, in_gpu_chw, region, pad_info,
+                channels, out_width, out_height, config.overlap, scale_factor_,
+                transform_id, weight_scale);
+            if (!extracted.has_value()) {
+                return std::unexpected(extracted.error());
             }
-
-            const auto [expected_out_w, expected_out_h] =
-                tta::transformed_dims(transform_id, tile_out_full_w, tile_out_full_h);
-            auto out_res = detail::extract_and_unpack_tile(
-                *net_, vkdev_, cmd, blob_vkallocator, staging_vkallocator,
-                opt, net_io, in_gpu_chw, expected_out_w, expected_out_h, channels);
-            if (!out_res.has_value()) {
-                return std::unexpected(out_res.error());
-            }
-            ncnn::VkMat out_gpu = std::move(out_res.value());
-
-            detail::BlendTileParams blend_params;
-            blend_params.tile_out_inner_w = tile_out_inner_w;
-            blend_params.tile_out_inner_h = tile_out_inner_h;
-            blend_params.channels = channels;
-            blend_params.out_width = out_width;
-            blend_params.out_height = out_height;
-            blend_params.out_x = static_cast<int>(region.x) * scale_factor_;
-            blend_params.out_y = static_cast<int>(region.y) * scale_factor_;
-            blend_params.overlap_scaled = config.overlap * scale_factor_;
-            blend_params.tile_out_full_w = tile_out_full_w;
-            blend_params.tile_out_full_h = tile_out_full_h;
-            blend_params.src_offset_x = src_offset_x;
-            blend_params.src_offset_y = src_offset_y;
+            ncnn::VkMat out_gpu = std::move(extracted->out_gpu);
+            detail::BlendTileParams& blend_params = extracted->blend_params;
             blend_params.dst_row0 = 0;  // full image
             blend_params.clip_y0 = 0;
             blend_params.clip_y1 = out_height;
-            blend_params.transform_id = transform_id;
-            blend_params.weight_scale = weight_scale;
             detail::record_blend_tile(cmd, blend_tile_pipeline_.get(), out_gpu,
                                       out_gpu_hwc, out_gpu_weight, blend_params);
             batch_keepalive.emplace_back(std::move(out_gpu));
@@ -268,27 +235,9 @@ namespace upix {
         if (use_gpu_crop) {
             LOG_INFO("Engine", "Using GPU tile pipeline with 4-pass disjoint tile batching");
 
-            const int tile_step = std::max(1, config.tile_size - config.overlap);
-            std::array<std::vector<size_t>, 4> pass_indices;
-            if (config.overlap > 0) {
-                // views::enumerate is unavailable on NDK29 libc++; index+range
-                // pattern keeps the same pairing portably.
-                for (auto i : std::views::iota(size_t{0}, regions.size())) {
-                    const auto& reg = regions[i];
-                    int gx = static_cast<int>(reg.x) / tile_step;
-                    int gy = static_cast<int>(reg.y) / tile_step;
-                    const size_t pass_id = static_cast<size_t>(((gy & 1) << 1) | (gx & 1));
-                    pass_indices[pass_id].push_back(i);
-                }
-            } else {
-                pass_indices[0].reserve(regions.size());
-                for (auto i : std::views::iota(size_t{0}, regions.size())) {
-                    pass_indices[0].push_back(i);
-                }
-            }
-
-            const size_t heap_budget_mb = static_cast<size_t>(vkdev_->get_heap_budget());
-            const size_t base_max_tiles = (heap_budget_mb > 2000) ? 64 : 16;
+            const auto pass_indices = detail::partition_disjoint_tile_passes(regions, config);
+            const size_t base_max_tiles = detail::max_tiles_per_submit_for_heap(
+                static_cast<size_t>(vkdev_->get_heap_budget()));
             const size_t max_tiles_per_submit = config.tta_mode
                 ? std::max<size_t>(1, base_max_tiles / static_cast<size_t>(tta::kNumTransforms))
                 : base_max_tiles;
@@ -440,7 +389,7 @@ namespace upix {
                 leaked->mats.push_back(std::move(in_gpu_full));
                 submit_state->thread.request_stop();
                 submit_state->thread.detach();
-                alloc_guard.dev = nullptr;  // disarm VkAllocGuard: leak the allocators
+                vk_ctx.disarm();  // disarm VkAllocGuard: leak the allocators
                 (void)submit_state.release();  // the detached thread's mutex/cv/deque/promise
             };
 
@@ -502,16 +451,9 @@ namespace upix {
                                 out_total);
                 }
 
-                for (size_t i = slot.chunk_begin; i < slot.chunk_end; ++i) {
-                    size_t r_idx = (*slot.indices)[i];
-                    const auto& region = regions[r_idx];
-                    progress.completed_tiles++;
-                    progress.current_tile_x = region.x;
-                    progress.current_tile_y = region.y;
-                    if (progress_callback) {
-                        progress_callback(progress);
-                    }
-                }
+                detail::report_tile_progress_indexed(
+                    regions, *slot.indices, slot.chunk_begin, slot.chunk_end,
+                    progress, progress_callback);
                 total_completed_tiles += slot.chunk_end - slot.chunk_begin;
 
                 // Fence signalled — the chunk's buffers may be recycled now.
@@ -563,40 +505,28 @@ namespace upix {
                     for (size_t i = pass_cursor; i < chunk_end; ++i) {
                         size_t r_idx = p_indices[i];
                         const auto& region = regions[r_idx];
-                        const detail::TilePadInfo pad_info = detail::compute_tile_pad(
-                            region, input_width, input_height, config.overlap,
-                            scale_factor_, model_prepadding_);
-                        const int tile_in_w = pad_info.in_w;
-                        const int tile_in_h = pad_info.in_h;
-                        const size_t tile_in_total =
-                            static_cast<size_t>(tile_in_w) * static_cast<size_t>(tile_in_h) *
-                            static_cast<size_t>(channels);
-                        if (tile_in_total == 0) {
-                            return std::unexpected(EngineError{206, "Invalid tile dimensions"});
-                        }
-
                         if (!config.tta_mode) {
-                            // Net input: blend-space tile grown by model_prepadding_.
-                            ncnn::VkMat in_gpu_chw;
-                            in_gpu_chw.create(pad_info.net_in_w, pad_info.net_in_h, channels, in_elemsize, 1, blob_vkallocator);
-                            if (auto oom = detail::check_vkmat_allocated(in_gpu_chw, "tile net input")) {
-                                return std::unexpected(*oom);
+                            auto prep = detail::prepare_gpu_crop_tile(
+                                cmd, preproc_hwc_crop_u8_to_chw_.get(), in_gpu_full, region,
+                                input_width, input_height, channels, config.overlap,
+                                scale_factor_, model_prepadding_, in_elemsize, blob_vkallocator);
+                            if (!prep.has_value()) {
+                                return std::unexpected(prep.error());
                             }
-
-                            detail::record_crop_to_chw(
-                                cmd, preproc_hwc_crop_u8_to_chw_.get(),
-                                in_gpu_full, in_gpu_chw,
-                                input_width, input_height, channels,
-                                pad_info, model_prepadding_ > 0, 0);
-
                             auto record_result = record_tile_outputs(
-                                cmd, region, pad_info, in_gpu_chw, slot.keepalive,
-                                tile_in_w, tile_in_h, 0, 1.0f);
+                                cmd, region, prep->pad_info, prep->in_gpu_chw, slot.keepalive);
                             if (!record_result.has_value()) {
                                 return std::unexpected(record_result.error());
                             }
-                            slot.keepalive.emplace_back(std::move(in_gpu_chw));
+                            slot.keepalive.emplace_back(std::move(prep->in_gpu_chw));
                         } else {
+                            const detail::TilePadInfo pad_info = detail::compute_tile_pad(
+                                region, input_width, input_height, config.overlap,
+                                scale_factor_, model_prepadding_);
+                            if (static_cast<size_t>(pad_info.in_w) * static_cast<size_t>(pad_info.in_h) *
+                                    static_cast<size_t>(channels) == 0) {
+                                return std::unexpected(EngineError{206, "Invalid tile dimensions"});
+                            }
                             constexpr std::array<int, tta::kNumTransforms> kTtaOrder{
                                 0, 2, 4, 6, 1, 3, 5, 7};
                             constexpr float kTtaWeightScale =
@@ -622,7 +552,7 @@ namespace upix {
                                     pad_info, model_prepadding_ > 0, t);
                                 auto record_result = record_tile_outputs(
                                     cmd, region, pad_info, in_chw, slot.keepalive,
-                                    tile_in_w, tile_in_h, t, kTtaWeightScale);
+                                    t, kTtaWeightScale);
                                 if (!record_result.has_value()) {
                                     return std::unexpected(record_result.error());
                                 }
@@ -679,120 +609,68 @@ namespace upix {
                 return std::unexpected(flushed.error());
             }
         } else {
-            const size_t tiles_per_cmd = static_cast<size_t>(std::max(1, config.batch_size));
-            auto build_batch = [&](size_t start_idx, detail::BatchWork<uint8_t>&& storage) {
-                return detail::build_tile_batch(
-                    input_data, input_width, input_height, channels, regions,
-                    start_idx, tiles_per_cmd, config.overlap, scale_factor_,
-                    model_prepadding_, cancel_flag, std::move(storage));
-            };
-
-            // Declare spare_batch before prefetch so ~BatchPrefetch() joins the
-            // persistent worker before spare_batch is destroyed on early returns.
-            detail::BatchWork<uint8_t> spare_batch;
-            detail::BatchPrefetch<uint8_t> prefetch;
-            auto current_batch = build_batch(0, detail::BatchWork<uint8_t>{});
-            while (current_batch.has_value()) {
-                if (current_batch->end < regions.size()) {
-                    const size_t next_start = current_batch->end;
-                    prefetch.start([&, next_start]() {
-                        return build_batch(next_start, std::move(spare_batch));
-                    });
-                }
-
-                ncnn::VkCompute cmd(vkdev_);
-                std::vector<ncnn::VkMat> batch_keepalive;
-                batch_keepalive.reserve(current_batch->input_buffers.size() * 3);
-                for (size_t idx = 0; idx < current_batch->input_buffers.size(); ++idx) {
-                    const size_t region_idx = current_batch->begin + idx;
-                    const auto& region = regions[region_idx];
-                    const detail::TilePadInfo pad_info = detail::compute_tile_pad(
-                        region, input_width, input_height, config.overlap,
-                        scale_factor_, model_prepadding_);
-                    const int tile_in_w = pad_info.in_w;
-                    const int tile_in_h = pad_info.in_h;
-                    const size_t tile_in_total =
-                        static_cast<size_t>(tile_in_w) * static_cast<size_t>(tile_in_h) *
-                        static_cast<size_t>(channels);
-                    if (tile_in_total == 0) {
-                        return std::unexpected(EngineError{206, "Invalid tile dimensions"});
+            auto batch_res = detail::run_prefetched_tile_batches<uint8_t>(
+                input_data, input_width, input_height, channels, regions, config,
+                scale_factor_, model_prepadding_, cancel_flag,
+                [&](const detail::BatchWork<uint8_t>& current_batch) -> expected<void, EngineError> {
+                    ncnn::VkCompute cmd(vkdev_);
+                    std::vector<ncnn::VkMat> batch_keepalive;
+                    batch_keepalive.reserve(current_batch.input_buffers.size() * 3);
+                    for (size_t idx = 0; idx < current_batch.input_buffers.size(); ++idx) {
+                        const size_t region_idx = current_batch.begin + idx;
+                        const auto& region = regions[region_idx];
+                        auto prep = detail::prepare_cpu_crop_tile<uint8_t>(
+                            cmd, preproc_hwc_u8_to_chw_.get(), current_batch.input_buffers[idx].data(),
+                            region, input_width, input_height, channels, config.overlap,
+                            scale_factor_, model_prepadding_, in_elemsize, vk_ctx, batch_keepalive);
+                        if (!prep.has_value()) {
+                            return std::unexpected(prep.error());
+                        }
+                        auto record_result = record_tile_outputs(
+                            cmd, region, prep->pad_info, prep->in_gpu_chw, batch_keepalive);
+                        if (!record_result.has_value()) {
+                            return std::unexpected(record_result.error());
+                        }
                     }
 
-                    // Net input: blend-space tile grown by model_prepadding_.
-                    const size_t net_in_total =
-                        static_cast<size_t>(pad_info.net_in_w) *
-                        static_cast<size_t>(pad_info.net_in_h) * static_cast<size_t>(channels);
-                    ncnn::VkMat in_gpu_hwc;
-                    if (!detail::stage_u8_input(cmd, staging_vkallocator,
-                                        current_batch->input_buffers[idx].data(), net_in_total,
-                                        opt, in_gpu_hwc, batch_keepalive)) {
-                        return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
-                    }
-
-                    ncnn::VkMat in_gpu_chw;
-                    in_gpu_chw.create(pad_info.net_in_w, pad_info.net_in_h, channels, in_elemsize, 1, blob_vkallocator);
-                    if (auto oom = detail::check_vkmat_allocated(in_gpu_chw, "tile net input")) {
-                        return std::unexpected(*oom);
-                    }
-
-                    detail::record_hwc_to_chw(
-                        cmd, preproc_hwc_u8_to_chw_.get(),
-                        in_gpu_hwc, in_gpu_chw,
-                        pad_info.net_in_w, pad_info.net_in_h, channels);
-                    auto record_result = record_tile_outputs(cmd, region, pad_info, in_gpu_chw, batch_keepalive,
-                                                             tile_in_w, tile_in_h);
-                    if (!record_result.has_value()) {
-                        return std::unexpected(record_result.error());
-                    }
-                    batch_keepalive.emplace_back(std::move(in_gpu_chw));
-                    batch_keepalive.emplace_back(in_gpu_hwc);
-                }
-
-                ncnn::VkMat out_gpu_u8;
-                ncnn::Mat u8_scratch;
-                const bool is_last_batch = (current_batch->end == regions.size());
-                if (is_last_batch) {
-                    out_gpu_u8.create((static_cast<int>(out_total) + 3) / 4, 4u, blob_vkallocator);
-                    if (auto oom = detail::check_vkmat_allocated(out_gpu_u8, "u8 tile download staging")) {
-                        return std::unexpected(*oom);
-                    }
-                    record_normalize_quantize_download(cmd, out_gpu_u8, u8_scratch);
-                }
-
-                int submit_ret = cmd.submit_and_wait();
-                if (submit_ret != 0) {
+                    ncnn::VkMat out_gpu_u8;
+                    ncnn::Mat u8_scratch;
+                    const bool is_last_batch = (current_batch.end == regions.size());
                     if (is_last_batch) {
-                        // Device-lost aftermath (phenotype A): retryable after
-                        // a stack rebuild (see core/gpu_retry.hpp).
-                        return std::unexpected(EngineError{214, std::format("Vulkan normalize+quantize/download failed (error {})", submit_ret),
+                        out_gpu_u8.create((static_cast<int>(out_total) + 3) / 4, 4u, blob_vkallocator);
+                        if (auto oom = detail::check_vkmat_allocated(out_gpu_u8, "u8 tile download staging")) {
+                            return std::unexpected(*oom);
+                        }
+                        record_normalize_quantize_download(cmd, out_gpu_u8, u8_scratch);
+                    }
+
+                    int submit_ret = cmd.submit_and_wait();
+                    if (submit_ret != 0) {
+                        if (is_last_batch) {
+                            // Device-lost aftermath (phenotype A): retryable after
+                            // a stack rebuild (see core/gpu_retry.hpp).
+                            return std::unexpected(EngineError{214, std::format("Vulkan normalize+quantize/download failed (error {})", submit_ret),
+                                                               /*transient_gpu=*/true});
+                        }
+                        return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret),
                                                            /*transient_gpu=*/true});
                     }
-                    return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret),
-                                                       /*transient_gpu=*/true});
-                }
-                if (is_last_batch) {
-                    if (u8_scratch.data == nullptr) {
-                        return std::unexpected(EngineError{kErrOutOfMemory,
-                            "out of host memory for u8 download scratch"});
+                    if (is_last_batch) {
+                        if (u8_scratch.data == nullptr) {
+                            return std::unexpected(EngineError{kErrOutOfMemory,
+                                "out of host memory for u8 download scratch"});
+                        }
+                        output_downloaded = true;
+                        std::memcpy(output_data, static_cast<const uint8_t*>(u8_scratch.data),
+                                    out_total);
                     }
-                    output_downloaded = true;
-                    std::memcpy(output_data, static_cast<const uint8_t*>(u8_scratch.data),
-                                out_total);
-                }
 
-                for (size_t i = current_batch->begin; i < current_batch->end; ++i) {
-                    const auto& region = regions[i];
-                    progress.completed_tiles++;
-                    progress.current_tile_x = region.x;
-                    progress.current_tile_y = region.y;
-                    if (progress_callback) {
-                        progress_callback(progress);
-                    }
-                }
-
-                auto next_batch = prefetch.finish();
-                spare_batch = std::move(*current_batch);
-                current_batch = std::move(next_batch);
+                    detail::report_tile_progress_range(
+                        regions, current_batch.begin, current_batch.end, progress, progress_callback);
+                    return {};
+                });
+            if (!batch_res.has_value()) {
+                return std::unexpected(batch_res.error());
             }
         }
 

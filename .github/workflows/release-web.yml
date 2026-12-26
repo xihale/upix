@@ -182,8 +182,10 @@ jobs:
           tag_name: ${{ needs.meta.outputs.tag_name }}
           name: Upix Web ${{ needs.meta.outputs.version }}
           prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.meta.outputs.prerelease == 'true' && 'false' || 'true' }}
           body_path: dist-release/RELEASE_NOTES.md
           files: |
             dist-release/upix-web-*.tar.gz
             dist-release/SHA256SUMS
           fail_on_unmatched_files: true
+          target_commitish: ${{ github.sha }}

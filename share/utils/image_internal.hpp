@@ -80,7 +80,7 @@ inline void discard_staged_file(const std::filesystem::path& tmp_path) noexcept 
     std::filesystem::remove(tmp_path, ec);
 }
 
-inline auto validate_streaming_row_band(int y0, int rows, const uint8_t* data,
+inline auto validate_streaming_row_band(int y0, int rows, const void* data,
                                         int next_y, int height)
     -> std::optional<ImageError> {
     if (data == nullptr) {
