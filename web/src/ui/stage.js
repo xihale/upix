@@ -235,16 +235,10 @@ export function mountStage({ host, dropTarget, store, actions }) {
   let viewportW = 0;
   let viewportH = 0;
   let capsuleH = 0;
-  let lastCanvasW = -1;
-  let lastCanvasH = -1;
   let lastAppliedScale = NaN;
   let lastAppliedMode = '';
   let lastAppliedDpr = NaN;
   let lastAppliedZoomed = null;
-  let lastLoupeW = -1;
-  let lastLoupeH = -1;
-  let lastCropW = -1;
-  let lastCropH = -1;
   let lastSplitPct = -1;
   let wasLensMode = false;
   let wasSplitMode = false;
@@ -252,7 +246,16 @@ export function mountStage({ host, dropTarget, store, actions }) {
   let pendingDrag = null;
   let pendingLensHover = null;
   let pendingWheel = null;
+  const sizeCache = new WeakMap();
   const dpr = () => window.devicePixelRatio || 1;
+
+  function setBoxSize(el, w, h) {
+    const prev = sizeCache.get(el);
+    if (prev && prev[0] === w && prev[1] === h) return;
+    el.style.width = `${w}px`;
+    el.style.height = `${h}px`;
+    sizeCache.set(el, [w, h]);
+  }
 
   function activeItem() {
     const { queue, activeId } = store.get();
@@ -327,25 +330,12 @@ export function mountStage({ host, dropTarget, store, actions }) {
       mag: 2,
       pad: 8,
     });
-    if (geom.width !== lastLoupeW || geom.height !== lastLoupeH) {
-      lensLoupe.style.width = `${geom.width}px`;
-      lensLoupe.style.height = `${geom.height}px`;
-      lastLoupeW = geom.width;
-      lastLoupeH = geom.height;
-    }
+    setBoxSize(lensLoupe, geom.width, geom.height);
     lensLoupe.style.transform = `translate(${geom.left}px, ${geom.top}px)`;
-    const cropSizeChanged = geom.cropW !== lastCropW || geom.cropH !== lastCropH;
     const imgTransform = `translate(${geom.imgLeft}px, ${geom.imgTop}px)`;
     for (const img of [lensImgBefore, lensImgAfter]) {
-      if (cropSizeChanged) {
-        img.style.width = `${geom.cropW}px`;
-        img.style.height = `${geom.cropH}px`;
-      }
+      setBoxSize(img, geom.cropW, geom.cropH);
       img.style.transform = imgTransform;
-    }
-    if (cropSizeChanged) {
-      lastCropW = geom.cropW;
-      lastCropH = geom.cropH;
     }
   }
 
@@ -354,18 +344,10 @@ export function mountStage({ host, dropTarget, store, actions }) {
     const d = dpr();
     const x = Math.round(tx * d) / d;
     const y = Math.round(ty * d) / d;
-    const canvasSizeChanged = base.w !== lastCanvasW || base.h !== lastCanvasH;
     const transform = `translate(${x}px, ${y}px) scale(${scale})`;
     for (const c of [canvasBefore, canvasAfter]) {
-      if (canvasSizeChanged) {
-        c.style.width = `${base.w}px`;
-        c.style.height = `${base.h}px`;
-      }
+      setBoxSize(c, base.w, base.h);
       c.style.transform = transform;
-    }
-    if (canvasSizeChanged) {
-      lastCanvasW = base.w;
-      lastCanvasH = base.h;
     }
     if (scale !== lastAppliedScale || mode !== lastAppliedMode || d !== lastAppliedDpr) {
       const pct = scale * d * 100;
@@ -388,19 +370,21 @@ export function mountStage({ host, dropTarget, store, actions }) {
     updateLens();
   }
 
-  function readViewportRect() {
-    const r = viewport.getBoundingClientRect();
-    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  function clearDrag() {
+    drag = null;
+    delete viewport.dataset.dragging;
   }
 
-  function cancelPendingInput() {
+  function cancelRaf() {
     if (inputRafId) {
       cancelAnimationFrame(inputRafId);
       inputRafId = 0;
     }
-    pendingDrag = null;
-    pendingLensHover = null;
-    pendingWheel = null;
+  }
+
+  function cancelPendingInput() {
+    cancelRaf();
+    pendingDrag = pendingLensHover = pendingWheel = null;
   }
 
   function layout() {
@@ -408,7 +392,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
     viewportH = viewport.clientHeight;
     capsuleH = zoomGroup.offsetHeight;
     if (drag && (drag.kind === 'curtain' || drag.kind === 'lens')) {
-      drag.rect = readViewportRect();
+      drag.rect = viewport.getBoundingClientRect();
     }
     if (!base) return;
     const vw = paneWidth();
@@ -435,10 +419,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
     const nowSplit = isSplitMode();
     if ((wasLensMode && !nowLens) || (wasSplitMode && !nowSplit)) {
       cancelPendingInput();
-      if ((drag?.kind === 'lens' && !nowLens) || (drag?.kind === 'curtain' && !nowSplit)) {
-        drag = null;
-        delete viewport.dataset.dragging;
-      }
+      if ((drag?.kind === 'lens' && !nowLens) || (drag?.kind === 'curtain' && !nowSplit)) clearDrag();
     }
     wasLensMode = nowLens;
     wasSplitMode = nowSplit;
@@ -529,7 +510,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
     if (!base) return;
 
     const activeLensHover = !!lensHover && !drag && isLensMode();
-    const rect = (wheel || activeLensHover) ? readViewportRect() : null;
+    const rect = (wheel || activeLensHover) ? viewport.getBoundingClientRect() : null;
 
     if (activeLensHover && rect) {
       updateLensPtr(lensHover.clientX, lensHover.clientY, rect);
@@ -579,23 +560,11 @@ export function mountStage({ host, dropTarget, store, actions }) {
 
   viewport.addEventListener('pointerdown', event => {
     if (!base || (event.pointerType === 'mouse' && event.button !== 0)) return;
-    pendingDrag = null;
-    pendingLensHover = null;
-    if (isLensMode()) {
-      if (event.pointerType === 'touch' || !isZoomed()) {
-        const rect = readViewportRect();
-        drag = { kind: 'lens', rect };
-        viewport.setPointerCapture(event.pointerId);
-        viewport.dataset.dragging = 'lens';
-        setLensFromCoords(event.clientX, event.clientY, rect);
-        event.preventDefault();
-        return;
-      }
-      drag = { kind: 'pan', x: event.clientX, y: event.clientY, tx, ty };
-    } else if (isSplitMode()) {
-      const onCurtain = !!event.target.closest('.curtain-hit, .curtain-handle');
-      if (onCurtain || !isZoomed()) drag = { kind: 'curtain', rect: readViewportRect() };
-      else drag = { kind: 'pan', x: event.clientX, y: event.clientY, tx, ty };
+    pendingDrag = pendingLensHover = null;
+    if (isLensMode() && (event.pointerType === 'touch' || !isZoomed())) {
+      drag = { kind: 'lens', rect: viewport.getBoundingClientRect() };
+    } else if (isSplitMode() && (event.target.closest('.curtain-hit, .curtain-handle') || !isZoomed())) {
+      drag = { kind: 'curtain', rect: viewport.getBoundingClientRect() };
     } else if (isZoomed()) {
       drag = { kind: 'pan', x: event.clientX, y: event.clientY, tx, ty };
     } else {
@@ -603,7 +572,9 @@ export function mountStage({ host, dropTarget, store, actions }) {
     }
     viewport.setPointerCapture(event.pointerId);
     viewport.dataset.dragging = drag.kind;
-    if (drag.kind === 'curtain') {
+    if (drag.kind === 'lens') {
+      setLensFromCoords(event.clientX, event.clientY, drag.rect);
+    } else if (drag.kind === 'curtain') {
       handle.focus({ preventScroll: true });
       if (drag.rect.width > 0) setSplit((event.clientX - drag.rect.left) / drag.rect.width);
     }
@@ -626,12 +597,8 @@ export function mountStage({ host, dropTarget, store, actions }) {
       pendingDrag = null;
       applyDragMove(clientX, clientY);
     }
-    drag = null;
-    delete viewport.dataset.dragging;
-    if (inputRafId && !pendingWheel && !pendingLensHover && !pendingDrag) {
-      cancelAnimationFrame(inputRafId);
-      inputRafId = 0;
-    }
+    clearDrag();
+    if (!pendingWheel && !pendingLensHover && !pendingDrag) cancelRaf();
   };
   viewport.addEventListener('pointerup', endDrag);
   viewport.addEventListener('pointercancel', endDrag);
@@ -760,8 +727,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
     viewport.dataset.pixelated = String(settings.pixelated);
     if (!item) {
       cancelPendingInput();
-      drag = null;
-      delete viewport.dataset.dragging;
+      clearDrag();
       for (const { demo, btn } of demoCards) {
         btn.dataset.active = String(settings.modelName === demo.recommendedModel);
       }
@@ -783,8 +749,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
     const prevAfter = shown.after;
     if (shown.id !== item.id) {
       cancelPendingInput();
-      drag = null;
-      delete viewport.dataset.dragging;
+      clearDrag();
       mode = 'fit';
       setSplit(0.5);
       lensPtr = null;
