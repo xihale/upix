@@ -68,14 +68,18 @@ public:
                 const int x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, width - 1);
                 const int x1 = std::clamp(x0 + 1, 0, width - 1);
                 const float fx = std::clamp(sx - static_cast<float>(x0), 0.0f, 1.0f);
+                const auto w = static_cast<size_t>(width);
+                const auto ow = static_cast<size_t>(out_w);
+                const auto ch = static_cast<size_t>(channels);
                 for (int c = 0; c < channels; ++c) {
-                    const float p00 = input_data[(static_cast<size_t>(y0) * width + x0) * channels + c];
-                    const float p10 = input_data[(static_cast<size_t>(y0) * width + x1) * channels + c];
-                    const float p01 = input_data[(static_cast<size_t>(y1) * width + x0) * channels + c];
-                    const float p11 = input_data[(static_cast<size_t>(y1) * width + x1) * channels + c];
+                    const auto cc = static_cast<size_t>(c);
+                    const float p00 = input_data[(static_cast<size_t>(y0) * w + static_cast<size_t>(x0)) * ch + cc];
+                    const float p10 = input_data[(static_cast<size_t>(y0) * w + static_cast<size_t>(x1)) * ch + cc];
+                    const float p01 = input_data[(static_cast<size_t>(y1) * w + static_cast<size_t>(x0)) * ch + cc];
+                    const float p11 = input_data[(static_cast<size_t>(y1) * w + static_cast<size_t>(x1)) * ch + cc];
                     const float top = p00 + (p10 - p00) * fx;
                     const float bot = p01 + (p11 - p01) * fx;
-                    output_data[(static_cast<size_t>(dy) * out_w + dx) * channels + c] =
+                    output_data[(static_cast<size_t>(dy) * ow + static_cast<size_t>(dx)) * ch + cc] =
                         top + (bot - top) * fy;
                 }
             }
