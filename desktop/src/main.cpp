@@ -66,6 +66,24 @@ bool ParseSizeArg(const char* s, int& outW, int& outH) {
     return true;
 }
 
+struct WindowVisibilityFlags {
+    bool minimized = false;
+    bool occluded = false;
+    bool hidden = false;
+
+    bool isNonVisible() const { return minimized || occluded || hidden; }
+};
+
+WindowVisibilityFlags queryWindowVisibility(SDL_Window* window) {
+    if (!window) return {};
+    const SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+    return {
+        .minimized = (flags & SDL_WINDOW_MINIMIZED) != 0,
+        .occluded = (flags & SDL_WINDOW_OCCLUDED) != 0,
+        .hidden = (flags & SDL_WINDOW_HIDDEN) != 0,
+    };
+}
+
 constexpr double kNoticeAutoDismissSec = upix::app::kNoticeAutoDismissSec;
 constexpr double kNoticeFadeOutSec = upix::app::kNoticeFadeOutSec;
 
@@ -505,7 +523,7 @@ int main(int argc, char** argv) {
 
     bool done = false;
     bool shotOk = true;
-    bool wasMinimized = false;
+    bool wasNonVisible = false;
     int redrawFrames = 4;
     int renderedCount = 0;
     const int benchWarmup = 10;
@@ -531,11 +549,11 @@ int main(int argc, char** argv) {
         if (!offscreen) {
             SDL_Event event;
             bool gotEvent = false;
-            const bool minimizedBeforeWait =
-                window && ((SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0);
+            const auto visibilityBeforeWait = queryWindowVisibility(window);
+            const bool nonVisibleBeforeWait = visibilityBeforeWait.isNonVisible();
             double sinceLastTick = 0.0;
             double toastRemainingSec = 0.0;
-            if (!minimizedBeforeWait && ui.noticeToastTimerActive) {
+            if (!nonVisibleBeforeWait && ui.noticeToastTimerActive) {
                 sinceLastTick =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ui.noticeToastLastTick).count();
                 toastRemainingSec = std::max(0.0, kNoticeAutoDismissSec - (ui.noticeToastElapsedSec + sinceLastTick));
@@ -543,13 +561,15 @@ int main(int argc, char** argv) {
             const auto waitDecision = upix::app::decideEventWait({
                 .redrawFrames = redrawFrames,
                 .hasShotPath = !shotPath.empty(),
-                .minimized = minimizedBeforeWait,
+                .minimized = visibilityBeforeWait.minimized,
+                .occluded = visibilityBeforeWait.occluded,
+                .hidden = visibilityBeforeWait.hidden,
                 .noticeToastTimerActive = ui.noticeToastTimerActive,
                 .noticeToastRemainingSec = toastRemainingSec,
             });
             if (waitDecision.mode == upix::app::EventWaitMode::Poll) {
                 gotEvent = SDL_PollEvent(&event);
-            } else if (!minimizedBeforeWait && ui.noticeToastTimerActive) {
+            } else if (!nonVisibleBeforeWait && ui.noticeToastTimerActive) {
                 const Sint32 waitMs = upix::app::computeNoticeToastWaitMs(
                     ui.noticeToastElapsedSec, sinceLastTick, ui.noticeToastFading);
                 gotEvent = SDL_WaitEventTimeout(&event, waitMs);
@@ -708,9 +728,8 @@ int main(int argc, char** argv) {
 
             if (done) break;
 
-            const bool isMinimized =
-                window && ((SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0);
-            if (upix::app::updateMinimizedState(isMinimized, wasMinimized, redrawFrames)) {
+            const bool isNonVisible = queryWindowVisibility(window).isNonVisible();
+            if (upix::app::updateWindowVisibilityState(isNonVisible, wasNonVisible, redrawFrames)) {
                 continue;
             }
 
