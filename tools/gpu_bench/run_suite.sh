@@ -68,13 +68,10 @@ FAILED_STEP=""
 # 1. Build silently into build.log so Stitch's 64 KiB log viewer always sees the final report.
 echo "[suite] configuring & building release targets (full log: results/build.log)..."
 if ! (
-  set -e
-  cd "$UPIX_DIR"
-  xmake f -p linux -a x86_64 -m release -y
-  xmake build dump-spirv
-  if [ "$RUN_TESTS" = "true" ]; then
-    xmake tests --build -p linux -a x86_64
-  fi
+  cd "$UPIX_DIR" &&
+  xmake f -p linux -a x86_64 -m release -y &&
+  xmake build dump-spirv &&
+  { [ "$RUN_TESTS" != "true" ] || xmake tests --build -p linux -a x86_64; } &&
   xmake build upix-perf-tool
 ) >> "$BUILD_LOG" 2>&1; then
   STATUS="failed"

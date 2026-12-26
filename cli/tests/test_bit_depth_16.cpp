@@ -125,7 +125,7 @@ auto make_u16_pattern(int w, int h, int ch) -> Image {
                     (static_cast<uint32_t>(x) * 1021u +
                      static_cast<uint32_t>(y) * 2053u +
                      static_cast<uint32_t>(c) * 16381u + 137u) & 0xFFFFu;
-                dst[(static_cast<size_t>(y) * w + x) * ch + c] = static_cast<uint16_t>(v);
+                dst[(static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * static_cast<size_t>(ch) + static_cast<size_t>(c)] = static_cast<uint16_t>(v);
             }
         }
     }
@@ -234,7 +234,7 @@ void test_u16_gradient_upscale_and_alpha_bypass() {
             for (int x = 0; x < 64; ++x) {
                 const uint16_t v = static_cast<uint16_t>(
                     (static_cast<uint32_t>(y * 64 + x) * 65535u) / 1023u);
-                const size_t idx = (static_cast<size_t>(y) * 64 + x) * 3;
+                const size_t idx = (static_cast<size_t>(y) * 64 + static_cast<size_t>(x)) * 3;
                 p[idx + 0] = v;
                 p[idx + 1] = static_cast<uint16_t>(65535u - v);
                 p[idx + 2] = static_cast<uint16_t>(v / 2u);
@@ -255,7 +255,7 @@ void test_u16_gradient_upscale_and_alpha_bypass() {
         CHECK(output.width() == 128 && output.height() == 32 && output.channels() == 3);
 
         std::set<uint16_t> distinct_r;
-        for (size_t i = 0; i < static_cast<size_t>(output.width()) * output.height(); ++i) {
+        for (size_t i = 0; i < static_cast<size_t>(output.width()) * static_cast<size_t>(output.height()); ++i) {
             distinct_r.insert(output.data16()[i * 3]);
         }
         CHECK(distinct_r.size() > 256);
@@ -277,7 +277,7 @@ void test_u16_gradient_upscale_and_alpha_bypass() {
             for (int x = 0; x < 64; ++x) {
                 const uint16_t alpha = static_cast<uint16_t>(
                     (static_cast<uint32_t>(y * 64 + x) * 65535u) / 1023u);
-                const size_t idx = (static_cast<size_t>(y) * 64 + x) * 4;
+                const size_t idx = (static_cast<size_t>(y) * 64 + static_cast<size_t>(x)) * 4;
                 p[idx + 0] = 30000;
                 p[idx + 1] = 40000;
                 p[idx + 2] = 50000;
@@ -297,7 +297,7 @@ void test_u16_gradient_upscale_and_alpha_bypass() {
         CHECK(output.valid() && output.bit_depth() == 16 && output.channels() == 4);
 
         std::set<uint16_t> distinct_alpha;
-        for (size_t i = 0; i < static_cast<size_t>(output.width()) * output.height(); ++i) {
+        for (size_t i = 0; i < static_cast<size_t>(output.width()) * static_cast<size_t>(output.height()); ++i) {
             distinct_alpha.insert(output.data16()[i * 4 + 3]);
         }
         CHECK(distinct_alpha.size() > 256);
@@ -313,7 +313,7 @@ void test_u16_resize_and_premultiplied_alpha() {
             for (int x = 0; x < 64; ++x) {
                 const uint16_t v = static_cast<uint16_t>(
                     (static_cast<uint32_t>(y * 64 + x) * 65535u) / 1023u);
-                const size_t idx = (static_cast<size_t>(y) * 64 + x) * 3;
+                const size_t idx = (static_cast<size_t>(y) * 64 + static_cast<size_t>(x)) * 3;
                 p[idx + 0] = v;
                 p[idx + 1] = v;
                 p[idx + 2] = v;
@@ -335,7 +335,7 @@ void test_u16_resize_and_premultiplied_alpha() {
         uint16_t* p = rgba.data16();
         for (int y = 0; y < 8; ++y) {
             for (int x = 0; x < 16; ++x) {
-                const size_t idx = (static_cast<size_t>(y) * 16 + x) * 4;
+                const size_t idx = (static_cast<size_t>(y) * 16 + static_cast<size_t>(x)) * 4;
                 if (x < 8) {
                     p[idx + 0] = 65535;
                     p[idx + 1] = 0;
