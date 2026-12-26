@@ -37,6 +37,10 @@ namespace upix {
 
 namespace {
 
+constexpr int kTcpKeepaliveIdleSec = 60;
+constexpr int kTcpKeepaliveIntervalSec = 10;
+[[maybe_unused]] constexpr int kTcpKeepaliveProbeCount = 5;
+
 #ifdef _WIN32
 
 // WinSock lifecycle: one WSAStartup per process, refcount-safe to call from
@@ -82,17 +86,17 @@ auto sock_poll(pollfd* fds, int n, int timeout_ms) -> int {
     return ::WSAPoll(fds, static_cast<ULONG>(n), timeout_ms);
 }
 
-// Aggressive keepalive parity with the POSIX TCP_KEEPIDLE/INTVL/CNT tuning:
+// Relaxed keepalive parity with the POSIX TCP_KEEPIDLE/INTVL/CNT tuning:
 // SIO_KEEPALIVE_VALS carries only (onoff, time_ms, interval_ms) — no probe
-// count, Vista+ default count applies. idle=10s, interval=3s.
+// count, Vista+ default count applies. idle=60s, interval=10s.
 void apply_tcp_keepalive(sock_t s) {
     BOOL enabled = TRUE;
     (void)::setsockopt(s, SOL_SOCKET, SO_KEEPALIVE,
                        reinterpret_cast<const char*>(&enabled), sizeof(enabled));
     tcp_keepalive ka{};
     ka.onoff = 1;
-    ka.keepalivetime = 10'000;
-    ka.keepaliveinterval = 3'000;
+    ka.keepalivetime = static_cast<u_long>(kTcpKeepaliveIdleSec * 1000);
+    ka.keepaliveinterval = static_cast<u_long>(kTcpKeepaliveIntervalSec * 1000);
     DWORD ret = 0;
     (void)::WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), nullptr, 0,
                      &ret, nullptr, nullptr);
@@ -113,15 +117,18 @@ void apply_tcp_keepalive(sock_t s) {
     int enabled = 1;
     setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled));
 #ifdef TCP_KEEPIDLE
-    int idle = 10;
+    int idle = kTcpKeepaliveIdleSec;
     setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#elif defined(TCP_KEEPALIVE)
+    int idle = kTcpKeepaliveIdleSec;
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
 #endif
 #ifdef TCP_KEEPINTVL
-    int interval = 3;
+    int interval = kTcpKeepaliveIntervalSec;
     setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
 #endif
 #ifdef TCP_KEEPCNT
-    int count = 5;
+    int count = kTcpKeepaliveProbeCount;
     setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
 #endif
 }
