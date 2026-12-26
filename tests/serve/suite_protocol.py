@@ -5,8 +5,6 @@ daemon liveness only; one canary at the end proves the daemon still serves."""
 import os
 import socket
 import struct
-import threading
-import zlib
 
 from lib import (Checks, Daemon, MSG_SERVE_REQUEST, frame, raw_roundtrip,
                  send_request, serve_request)
@@ -30,8 +28,6 @@ def run(daemon: Daemon, corpus, work_dir, checks: Checks):
                              str(inp).encode(), str(outp).encode())
 
     # ── malformed frames (each maps to one validation branch) ───────────────
-    hdr10 = struct.pack("<IHI", 0x53534358, MSG_SERVE_REQUEST, 8)
-    crc = zlib.crc32(hdr10 + b"\0" * 8) & 0xFFFFFFFF
     cases = [
         # unknown bytes: header parser must reject, not crash
         ("garbage-bytes", b"\xde\xad\xbe\xef" * 100),

@@ -162,7 +162,6 @@ enum class Key {
     WbCompareHoldOrig,
     WbCompareHoldTip,
     WbCompareModeTip,
-    WbCompareUpscaled,
     WbDropTitle,
     WbSelectImages,
     WbSelectFolder,

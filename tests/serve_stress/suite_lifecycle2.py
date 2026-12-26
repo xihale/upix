@@ -5,11 +5,10 @@ the socket-unlink orphan scenario. Manages its own daemon instances."""
 
 import os
 import signal
-import socket
 import subprocess
 import time
 
-from lib import Checks, Daemon, send_request, serve_request
+from lib import Daemon, send_request, serve_request
 
 MODEL = b"NomosUni-SPAN-x2"
 
@@ -58,8 +57,8 @@ def run(ctx, corpus_imgs, work_dir, checks):
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     r2 = subprocess.Popen([binary, "daemon", "stop"], env=d.env(),
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    o1 = r1.communicate(timeout=60)
-    o2 = r2.communicate(timeout=60)
+    r1.communicate(timeout=60)
+    r2.communicate(timeout=60)
     deadline = time.time() + 15
     while d.alive() and time.time() < deadline:
         time.sleep(0.3)

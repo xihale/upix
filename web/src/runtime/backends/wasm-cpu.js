@@ -1,6 +1,7 @@
 // WASM (CPU) SIMD128 multi-Worker tile backend (`WasmCpuBackend`).
 
 import { supportsWasmSimd128 } from '../wasm-bridge.js';
+import { WorkerRpcSlot } from '../worker-rpc-slot.js';
 import { getLocale, t } from '../../i18n/index.js';
 import {
   MAX_WASM_WORKERS,
@@ -10,55 +11,6 @@ import {
 } from './probe.js';
 
 export { MAX_WASM_WORKERS, defaultThreadCount, systemThreadMax };
-
-class WorkerSlot {
-  constructor(worker) {
-    this.worker = worker;
-    this.loadedModelName = '';
-    this.pending = new Map();
-    this.nextReqId = 1;
-    this.terminated = false;
-
-    this.worker.onmessage = (ev) => {
-      const data = ev.data || {};
-      const entry = this.pending.get(data.reqId);
-      if (!entry) return;
-      this.pending.delete(data.reqId);
-      if (data.type === 'error') {
-        entry.reject(new Error(data.message || t('runtime.workerFailed')));
-      } else {
-        entry.resolve(data);
-      }
-    };
-
-    this.worker.onerror = (err) => {
-      const msg = err?.message || t('runtime.workerExited');
-      for (const entry of this.pending.values()) {
-        entry.reject(new Error(msg));
-      }
-      this.pending.clear();
-    };
-  }
-
-  request(payload, transfer = []) {
-    const reqId = this.nextReqId;
-    this.nextReqId += 1;
-    return new Promise((resolve, reject) => {
-      this.pending.set(reqId, { resolve, reject });
-      this.worker.postMessage({ ...payload, reqId }, transfer);
-    });
-  }
-
-  terminate() {
-    if (this.terminated) return;
-    this.terminated = true;
-    for (const entry of this.pending.values()) {
-      entry.reject(new DOMException(t('common.cancelled'), 'AbortError'));
-    }
-    this.pending.clear();
-    this.worker.terminate();
-  }
-}
 
 export class WasmCpuBackend {
   constructor(hostBridgeOrGetter) {
@@ -102,7 +54,8 @@ export class WasmCpuBackend {
     try {
       for (let i = 0; i < needed; i += 1) {
         const w = new Worker(new URL('../cpu.worker.js', import.meta.url), { type: 'module' });
-        const slot = new WorkerSlot(w);
+        const slot = new WorkerRpcSlot(w);
+        slot.loadedModelName = '';
         pendingSlots.push(slot);
         this.pendingSlots.add(slot);
       }

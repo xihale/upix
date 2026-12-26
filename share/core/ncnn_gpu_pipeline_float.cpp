@@ -25,7 +25,6 @@
 #include <functional>
 #include <limits>
 #include <optional>
-#include <ranges>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -65,14 +64,10 @@ namespace upix {
             return std::unexpected(EngineError{203, "Output image too large for Vulkan tile pipeline"});
         }
 
-        ncnn::VkAllocator* blob_vkallocator = vkdev_->acquire_blob_allocator();
-        ncnn::VkAllocator* staging_vkallocator = vkdev_->acquire_staging_allocator();
-        detail::VkAllocGuard alloc_guard{vkdev_, blob_vkallocator, staging_vkallocator};
-
-        ncnn::Option opt = net_->opt;
-        opt.blob_vkallocator = blob_vkallocator;
-        opt.workspace_vkallocator = blob_vkallocator;
-        opt.staging_vkallocator = staging_vkallocator;
+        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt};
+        ncnn::VkAllocator* blob_vkallocator = vk_ctx.blob;
+        ncnn::VkAllocator* staging_vkallocator = vk_ctx.staging;
+        ncnn::Option& opt = vk_ctx.opt;
 
         // Row-band merging (mirrors tile_processor.cpp's host pipeline): the
         // full-image float accumulator + weight map were the dominant VRAM
@@ -212,46 +207,21 @@ namespace upix {
                                        const TileRegion& region,
                                        const detail::TilePadInfo& pad_info,
                                        ncnn::VkMat& in_gpu_chw,
-                                       std::vector<ncnn::VkMat>& batch_keepalive,
-                                       int tile_in_w,
-                                       int tile_in_h) -> expected<void, EngineError> {
-            const int tile_out_full_w = tile_in_w * scale_factor_;
-            const int tile_out_full_h = tile_in_h * scale_factor_;
-            const int tile_out_inner_w = static_cast<int>(region.width) * scale_factor_;
-            const int tile_out_inner_h = static_cast<int>(region.height) * scale_factor_;
-            const int src_offset_x = pad_info.pad_left * scale_factor_;
-            const int src_offset_y = pad_info.pad_top * scale_factor_;
-            if (tile_out_full_w <= 0 || tile_out_full_h <= 0) {
-                return std::unexpected(EngineError{206, "Invalid tile dimensions"});
+                                       std::vector<ncnn::VkMat>& batch_keepalive) -> expected<void, EngineError> {
+            auto extracted = detail::extract_tile_for_blend(
+                *net_, vkdev_, cmd, vk_ctx, net_io, in_gpu_chw, region, pad_info,
+                channels, out_width, out_height, config.overlap, scale_factor_);
+            if (!extracted.has_value()) {
+                return std::unexpected(extracted.error());
             }
-
-            auto out_res = detail::extract_and_unpack_tile(
-                *net_, vkdev_, cmd, blob_vkallocator, staging_vkallocator,
-                opt, net_io, in_gpu_chw, tile_out_full_w, tile_out_full_h, channels);
-            if (!out_res.has_value()) {
-                return std::unexpected(out_res.error());
-            }
-            ncnn::VkMat out_gpu = std::move(out_res.value());
+            ncnn::VkMat out_gpu = std::move(extracted->out_gpu);
+            detail::BlendTileParams& blend_params = extracted->blend_params;
 
             // Blend into the destination window: the full-image accumulator in
             // the parity-pass branch, or every band the tile's output rect
             // intersects in the sequential branches. The shader's
             // out_x/out_y/out_w/out_h stay absolute (they drive the weight
             // ramps); dst_row0/clip_y select the destination window.
-            detail::BlendTileParams blend_params;
-            blend_params.tile_out_inner_w = tile_out_inner_w;
-            blend_params.tile_out_inner_h = tile_out_inner_h;
-            blend_params.channels = channels;
-            blend_params.out_width = out_width;
-            blend_params.out_height = out_height;
-            blend_params.out_x = static_cast<int>(region.x) * scale_factor_;
-            blend_params.out_y = static_cast<int>(region.y) * scale_factor_;
-            blend_params.overlap_scaled = config.overlap * scale_factor_;
-            blend_params.tile_out_full_w = tile_out_full_w;
-            blend_params.tile_out_full_h = tile_out_full_h;
-            blend_params.src_offset_x = src_offset_x;
-            blend_params.src_offset_y = src_offset_y;
-
             if (full_image_accumulator) {
                 blend_params.dst_row0 = 0;
                 blend_params.clip_y0 = 0;
@@ -342,27 +312,9 @@ namespace upix {
         }
 
         if (use_gpu_crop) {
-            const int tile_step = std::max(1, config.tile_size - config.overlap);
-            std::array<std::vector<size_t>, 4> pass_indices;
-            if (config.overlap > 0) {
-                // views::enumerate is unavailable on NDK29 libc++; index+range
-                // pattern keeps the same pairing portably.
-                for (auto i : std::views::iota(size_t{0}, regions.size())) {
-                    const auto& reg = regions[i];
-                    int gx = static_cast<int>(reg.x) / tile_step;
-                    int gy = static_cast<int>(reg.y) / tile_step;
-                    const size_t pass_id = static_cast<size_t>(((gy & 1) << 1) | (gx & 1));
-                    pass_indices[pass_id].push_back(i);
-                }
-            } else {
-                pass_indices[0].reserve(regions.size());
-                for (auto i : std::views::iota(size_t{0}, regions.size())) {
-                    pass_indices[0].push_back(i);
-                }
-            }
-
-            const size_t heap_budget_mb = static_cast<size_t>(vkdev_->get_heap_budget());
-            const size_t max_tiles_per_submit = (heap_budget_mb > 2000) ? 64 : 16;
+            const auto pass_indices = detail::partition_disjoint_tile_passes(regions, config);
+            const size_t max_tiles_per_submit = detail::max_tiles_per_submit_for_heap(
+                static_cast<size_t>(vkdev_->get_heap_budget()));
 
             for (size_t pass_id = 0; pass_id < 4; ++pass_id) {
                 const auto& p_indices = pass_indices[pass_id];
@@ -384,33 +336,16 @@ namespace upix {
                     for (size_t i = pass_cursor; i < chunk_end; ++i) {
                         size_t r_idx = p_indices[i];
                         const auto& region = regions[r_idx];
-                        const detail::TilePadInfo pad_info = detail::compute_tile_pad(
-                            region, input_width, input_height, config.overlap,
-                            scale_factor_, model_prepadding_);
-                        const int tile_in_w = pad_info.in_w;
-                        const int tile_in_h = pad_info.in_h;
-                        const size_t tile_in_total =
-                            static_cast<size_t>(tile_in_w) * static_cast<size_t>(tile_in_h) *
-                            static_cast<size_t>(channels);
-                        if (tile_in_total == 0) {
-                            return std::unexpected(EngineError{206, "Invalid tile dimensions"});
+                        auto prep = detail::prepare_gpu_crop_tile(
+                            cmd, preproc_hwc_crop_to_chw_.get(), in_gpu_full, region,
+                            input_width, input_height, channels, config.overlap,
+                            scale_factor_, model_prepadding_, in_elemsize, blob_vkallocator);
+                        if (!prep.has_value()) {
+                            return std::unexpected(prep.error());
                         }
 
-                        // Net input: blend-space tile grown by model_prepadding_.
-                        ncnn::VkMat in_gpu_chw;
-                        in_gpu_chw.create(pad_info.net_in_w, pad_info.net_in_h, channels, in_elemsize, 1, blob_vkallocator);
-                        if (auto oom = detail::check_vkmat_allocated(in_gpu_chw, "tile net input")) {
-                            return std::unexpected(*oom);
-                        }
-
-                        detail::record_crop_to_chw(
-                            cmd, preproc_hwc_crop_to_chw_.get(),
-                            in_gpu_full, in_gpu_chw,
-                            input_width, input_height, channels,
-                            pad_info, model_prepadding_ > 0);
-
-                        auto record_result = record_tile_outputs(cmd, region, pad_info, in_gpu_chw, batch_keepalive,
-                                                                 tile_in_w, tile_in_h);
+                        auto record_result = record_tile_outputs(
+                            cmd, region, prep->pad_info, prep->in_gpu_chw, batch_keepalive);
                         if (!record_result.has_value()) {
                             return std::unexpected(record_result.error());
                         }
@@ -438,16 +373,8 @@ namespace upix {
                         return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret)});
                     }
 
-                    for (size_t i = pass_cursor; i < chunk_end; ++i) {
-                        size_t r_idx = p_indices[i];
-                        const auto& region = regions[r_idx];
-                        progress.completed_tiles++;
-                        progress.current_tile_x = region.x;
-                        progress.current_tile_y = region.y;
-                        if (progress_callback) {
-                            progress_callback(progress);
-                        }
-                    }
+                    detail::report_tile_progress_indexed(
+                        regions, p_indices, pass_cursor, chunk_end, progress, progress_callback);
 
                     pass_cursor = chunk_end;
                 }
@@ -486,108 +413,56 @@ namespace upix {
                 }
             }
         } else {
-            const size_t tiles_per_cmd = static_cast<size_t>(std::max(1, config.batch_size));
-            auto build_batch = [&](size_t start_idx, detail::BatchWork<float>&& storage) {
-                return detail::build_tile_batch(
-                    input_data, input_width, input_height, channels, regions,
-                    start_idx, tiles_per_cmd, config.overlap, scale_factor_,
-                    model_prepadding_, cancel_flag, std::move(storage));
-            };
-
-            // Declare spare_batch before prefetch so ~BatchPrefetch() joins the
-            // persistent worker before spare_batch is destroyed on early returns.
-            detail::BatchWork<float> spare_batch;
-            detail::BatchPrefetch<float> prefetch;
-            auto current_batch = build_batch(0, detail::BatchWork<float>{});
-            while (current_batch.has_value()) {
-                if (current_batch->end < regions.size()) {
-                    const size_t next_start = current_batch->end;
-                    prefetch.start([&, next_start]() {
-                        return build_batch(next_start, std::move(spare_batch));
-                    });
-                }
-
-                ncnn::VkCompute cmd(vkdev_);
-                std::vector<ncnn::VkMat> batch_keepalive;
-                batch_keepalive.reserve(current_batch->input_buffers.size() * 3);
-                for (size_t idx = 0; idx < current_batch->input_buffers.size(); ++idx) {
-                    const size_t region_idx = current_batch->begin + idx;
-                    const auto& region = regions[region_idx];
-                    const detail::TilePadInfo pad_info = detail::compute_tile_pad(
-                        region, input_width, input_height, config.overlap,
-                        scale_factor_, model_prepadding_);
-                    const int tile_in_w = pad_info.in_w;
-                    const int tile_in_h = pad_info.in_h;
-                    const size_t tile_in_total =
-                        static_cast<size_t>(tile_in_w) * static_cast<size_t>(tile_in_h) *
-                        static_cast<size_t>(channels);
-                    if (tile_in_total == 0) {
-                        return std::unexpected(EngineError{206, "Invalid tile dimensions"});
-                    }
-
-                    // Net input: blend-space tile grown by model_prepadding_.
-                    const size_t net_in_total =
-                        static_cast<size_t>(pad_info.net_in_w) *
-                        static_cast<size_t>(pad_info.net_in_h) * static_cast<size_t>(channels);
-                    ncnn::VkMat in_gpu_hwc;
-                    if (!detail::stage_raw_input(cmd, staging_vkallocator,
-                                         current_batch->input_buffers[idx].data(),
-                                         net_in_total * sizeof(float), 4u,
-                                         opt, in_gpu_hwc, batch_keepalive)) {
-                        return std::unexpected(EngineError{210, "Vulkan input upload failed (staging)"});
-                    }
-
-                    ncnn::VkMat in_gpu_chw;
-                    in_gpu_chw.create(pad_info.net_in_w, pad_info.net_in_h, channels, in_elemsize, 1, blob_vkallocator);
-                    if (auto oom = detail::check_vkmat_allocated(in_gpu_chw, "tile net input")) {
-                        return std::unexpected(*oom);
-                    }
-
-                    detail::record_hwc_to_chw(
-                        cmd, preproc_hwc_to_chw_.get(),
-                        in_gpu_hwc, in_gpu_chw,
-                        pad_info.net_in_w, pad_info.net_in_h, channels);
-                    auto record_result = record_tile_outputs(cmd, region, pad_info, in_gpu_chw, batch_keepalive,
-                                                             tile_in_w, tile_in_h);
-                    if (!record_result.has_value()) {
-                        return std::unexpected(record_result.error());
-                    }
-                    batch_keepalive.emplace_back(in_gpu_hwc);
-                    // Flush bands that became final with this tile: their last
-                    // intersecting region was just blended, so accumulate + weight are
-                    // final. Normalize and download straight into the caller's output at
-                    // the band's row offset — same shaders and math as the old
-                    // full-image finalize, dispatched band-sized.
-                    while (next_band_to_flush < band_count &&
-                           band_geometry::is_final(band_last_region, next_band_to_flush,
-                                                   static_cast<int>(region_idx))) {
-                        const int b = next_band_to_flush++;
-                        if (auto flushed = flush_float_band(
-                                cmd, b, "tile band flush before its last region");
-                            !flushed.has_value()) {
-                            return std::unexpected(flushed.error());
+            auto batch_res = detail::run_prefetched_tile_batches<float>(
+                input_data, input_width, input_height, channels, regions, config,
+                scale_factor_, model_prepadding_, cancel_flag,
+                [&](const detail::BatchWork<float>& current_batch) -> expected<void, EngineError> {
+                    ncnn::VkCompute cmd(vkdev_);
+                    std::vector<ncnn::VkMat> batch_keepalive;
+                    batch_keepalive.reserve(current_batch.input_buffers.size() * 3);
+                    for (size_t idx = 0; idx < current_batch.input_buffers.size(); ++idx) {
+                        const size_t region_idx = current_batch.begin + idx;
+                        const auto& region = regions[region_idx];
+                        auto prep = detail::prepare_cpu_crop_tile<float>(
+                            cmd, preproc_hwc_to_chw_.get(), current_batch.input_buffers[idx].data(),
+                            region, input_width, input_height, channels, config.overlap,
+                            scale_factor_, model_prepadding_, in_elemsize, vk_ctx, batch_keepalive);
+                        if (!prep.has_value()) {
+                            return std::unexpected(prep.error());
+                        }
+                        auto record_result = record_tile_outputs(
+                            cmd, region, prep->pad_info, prep->in_gpu_chw, batch_keepalive);
+                        if (!record_result.has_value()) {
+                            return std::unexpected(record_result.error());
+                        }
+                        // Flush bands that became final with this tile: their last
+                        // intersecting region was just blended, so accumulate + weight are
+                        // final. Normalize and download straight into the caller's output at
+                        // the band's row offset — same shaders and math as the old
+                        // full-image finalize, dispatched band-sized.
+                        while (next_band_to_flush < band_count &&
+                               band_geometry::is_final(band_last_region, next_band_to_flush,
+                                                       static_cast<int>(region_idx))) {
+                            const int b = next_band_to_flush++;
+                            if (auto flushed = flush_float_band(
+                                    cmd, b, "tile band flush before its last region");
+                                !flushed.has_value()) {
+                                return std::unexpected(flushed.error());
+                            }
                         }
                     }
-                }
 
-                int submit_ret = cmd.submit_and_wait();
-                if (submit_ret != 0) {
-                    return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret)});
-                }
-
-                for (size_t i = current_batch->begin; i < current_batch->end; ++i) {
-                    const auto& region = regions[i];
-                    progress.completed_tiles++;
-                    progress.current_tile_x = region.x;
-                    progress.current_tile_y = region.y;
-                    if (progress_callback) {
-                        progress_callback(progress);
+                    int submit_ret = cmd.submit_and_wait();
+                    if (submit_ret != 0) {
+                        return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret)});
                     }
-                }
 
-                auto next_batch = prefetch.finish();
-                spare_batch = std::move(*current_batch);
-                current_batch = std::move(next_batch);
+                    detail::report_tile_progress_range(
+                        regions, current_batch.begin, current_batch.end, progress, progress_callback);
+                    return {};
+                });
+            if (!batch_res.has_value()) {
+                return std::unexpected(batch_res.error());
             }
         }
 

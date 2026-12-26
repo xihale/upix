@@ -1,11 +1,8 @@
 // Lazily initialized, reusable dedicated Web Worker manager for WASM PNG/JPEG encoding
 // and post-upscale image resizing.
 
-import { getLocale, t } from '../i18n/index.js';
-
-function createAbortError() {
-  return new DOMException(t('common.cancelled'), 'AbortError');
-}
+import { getLocale } from '../i18n/index.js';
+import { WorkerRpcSlot, createAbortError } from './worker-rpc-slot.js';
 
 function toTransferableBuffer(pixelsU8) {
   if (
@@ -15,72 +12,6 @@ function toTransferableBuffer(pixelsU8) {
     return pixelsU8.buffer;
   }
   return pixelsU8.slice().buffer;
-}
-
-class EncodeWorkerSlot {
-  constructor(worker, onFatalError) {
-    this.worker = worker;
-    this.pending = new Map();
-    this.nextReqId = 1;
-    this.terminated = false;
-
-    this.worker.onmessage = (ev) => {
-      const data = ev.data || {};
-      const entry = this.pending.get(data.reqId);
-      if (!entry) return;
-      this.pending.delete(data.reqId);
-      if (data.type === 'error') {
-        entry.reject(new Error(data.message || t('runtime.workerFailed')));
-      } else {
-        entry.resolve(data);
-      }
-    };
-
-    const failAll = (msg) => {
-      for (const entry of this.pending.values()) {
-        entry.reject(new Error(msg));
-      }
-      this.pending.clear();
-      if (typeof onFatalError === 'function') {
-        onFatalError(this);
-      }
-    };
-
-    this.worker.onerror = (err) => {
-      failAll(err?.message || t('runtime.workerExited'));
-    };
-
-    this.worker.onmessageerror = () => {
-      failAll(t('runtime.workerFailed'));
-    };
-  }
-
-  request(payload, transfer = []) {
-    if (this.terminated) {
-      return Promise.reject(createAbortError());
-    }
-    const reqId = this.nextReqId;
-    this.nextReqId += 1;
-    return new Promise((resolve, reject) => {
-      this.pending.set(reqId, { resolve, reject });
-      try {
-        this.worker.postMessage({ ...payload, reqId }, transfer);
-      } catch (err) {
-        this.pending.delete(reqId);
-        reject(err);
-      }
-    });
-  }
-
-  terminate() {
-    if (this.terminated) return;
-    this.terminated = true;
-    for (const entry of this.pending.values()) {
-      entry.reject(createAbortError());
-    }
-    this.pending.clear();
-    this.worker.terminate();
-  }
 }
 
 export class EncodeWorkerManager {
@@ -117,7 +48,7 @@ export class EncodeWorkerManager {
           const worker = new Worker(new URL('./encode.worker.js', import.meta.url), {
             type: 'module',
           });
-          createdSlot = new EncodeWorkerSlot(worker, (failedSlot) => {
+          createdSlot = new WorkerRpcSlot(worker, (failedSlot) => {
             if (this.slot === failedSlot) {
               this.slot = null;
               this.initPromise = null;

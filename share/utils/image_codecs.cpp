@@ -44,18 +44,16 @@ namespace upix::detail {
 
 namespace {
 
-// Wrap the encoded WebP into the extended (VP8X) container and attach
-// ICCP, EXIF, and XMP chunks via libwebpmux post-pass — the Picture/encode API
-// cannot carry metadata. Returns false (encoded untouched) on mux errors;
-// callers degrade gracefully.
-auto webp_attach_metadata(std::vector<uint8_t>& encoded, const std::string& xmp,
-                          const ImageMetadata& metadata) -> bool {
-    WebPMux* mux = WebPMuxNew();
+// Attach ICCP, EXIF, and XMP chunks to an initialized WebPMux, assemble into
+// encoded, and release libwebpmux resources. When ok is false, skips chunk
+// attachment and assembly, leaves encoded untouched, frees mux, and returns false.
+auto webp_mux_attach_and_assemble(WebPMux* mux, bool ok,
+                                  std::vector<uint8_t>& encoded,
+                                  const std::string& xmp,
+                                  const ImageMetadata& metadata) -> bool {
     if (mux == nullptr) {
         return false;
     }
-    const WebPData image{encoded.data(), encoded.size()};
-    bool ok = WebPMuxSetImage(mux, &image, 1) == WEBP_MUX_OK;
     if (ok && !metadata.icc.empty()) {
         const WebPData icc_chunk{metadata.icc.data(), metadata.icc.size()};
         ok = WebPMuxSetChunk(mux, "ICCP", &icc_chunk, 1) == WEBP_MUX_OK;
@@ -81,6 +79,73 @@ auto webp_attach_metadata(std::vector<uint8_t>& encoded, const std::string& xmp,
     WebPDataClear(&assembled);
     WebPMuxDelete(mux);
     return ok;
+}
+
+// Wrap the encoded WebP into the extended (VP8X) container and attach
+// ICCP, EXIF, and XMP chunks via libwebpmux post-pass — the Picture/encode API
+// cannot carry metadata. Returns false (encoded untouched) on mux errors;
+// callers degrade gracefully.
+auto webp_attach_metadata(std::vector<uint8_t>& encoded, const std::string& xmp,
+                          const ImageMetadata& metadata) -> bool {
+    WebPMux* mux = WebPMuxNew();
+    if (mux == nullptr) {
+        return false;
+    }
+    const WebPData image{encoded.data(), encoded.size()};
+    const bool ok = WebPMuxSetImage(mux, &image, 1) == WEBP_MUX_OK;
+    return webp_mux_attach_and_assemble(mux, ok, encoded, xmp, metadata);
+}
+
+template <typename ImplT, typename CopyRowsFn>
+void write_striped_png_rows(ImplT& impl, int y0, int rows, const void* data,
+                            bool require_16bit, CopyRowsFn&& copy_rows) noexcept {
+    {
+        std::lock_guard<std::mutex> lk(impl.mtx);
+        if (impl.poisoned || impl.finished || impl.abort) {
+            return;
+        }
+        if (require_16bit && impl.bit_depth != 16) {
+            impl.fail_locked(3, "streaming encoder fed 16-bit rows to an 8-bit writer");
+            impl.cv_write.notify_all();
+            return;
+        }
+        if (auto err = validate_streaming_row_band(y0, rows, data, impl.next_y, impl.height)) {
+            impl.fail_locked(err->code, err->message);
+            impl.cv_write.notify_all();
+            return;
+        }
+        impl.next_y = y0 + rows;
+    }
+
+    int offset_rows = 0;
+    while (offset_rows < rows) {
+        {
+            std::lock_guard<std::mutex> lk(impl.mtx);
+            if (impl.poisoned || impl.abort) {
+                return;
+            }
+        }
+        const int take = std::min(rows - offset_rows, impl.stripe_rows - impl.accum_rows);
+        try {
+            const size_t needed = static_cast<size_t>(impl.stripe_rows) * impl.stride;
+            if (impl.accum_raw.size() < needed) {
+                impl.accum_raw.resize(needed);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(impl.mtx);
+            impl.fail_locked(5, "Out of memory buffering PNG stripe");
+            impl.cv_write.notify_all();
+            return;
+        }
+        uint8_t* dst =
+            impl.accum_raw.data() + static_cast<size_t>(impl.accum_rows) * impl.stride;
+        copy_rows(dst, offset_rows, take);
+        impl.accum_rows += take;
+        offset_rows += take;
+        if (impl.accum_rows == impl.stripe_rows) {
+            impl.flush_accum_stripe();
+        }
+    }
 }
 
 auto be16(const uint8_t* p) -> uint16_t {
@@ -1405,49 +1470,14 @@ void StripedPngWriter::write_rows(int y0, int rows, const uint8_t* data) noexcep
         return;
     }
     Impl& impl = *impl_;
-    {
-        std::lock_guard<std::mutex> lk(impl.mtx);
-        if (impl.poisoned || impl.finished || impl.abort) {
-            return;
-        }
-        if (auto err = validate_streaming_row_band(y0, rows, data, impl.next_y, impl.height)) {
-            impl.fail_locked(err->code, err->message);
-            impl.cv_write.notify_all();
-            return;
-        }
-        impl.next_y = y0 + rows;
-    }
-
-    int offset_rows = 0;
-    while (offset_rows < rows) {
-        {
-            std::lock_guard<std::mutex> lk(impl.mtx);
-            if (impl.poisoned || impl.abort) {
-                return;
-            }
-        }
-        const int take = std::min(rows - offset_rows, impl.stripe_rows - impl.accum_rows);
-        try {
-            const size_t needed = static_cast<size_t>(impl.stripe_rows) * impl.stride;
-            if (impl.accum_raw.size() < needed) {
-                impl.accum_raw.resize(needed);
-            }
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(impl.mtx);
-            impl.fail_locked(5, "Out of memory buffering PNG stripe");
-            impl.cv_write.notify_all();
-            return;
-        }
-        std::memcpy(
-            impl.accum_raw.data() + static_cast<size_t>(impl.accum_rows) * impl.stride,
-            data + static_cast<size_t>(offset_rows) * impl.stride,
-            static_cast<size_t>(take) * impl.stride);
-        impl.accum_rows += take;
-        offset_rows += take;
-        if (impl.accum_rows == impl.stripe_rows) {
-            impl.flush_accum_stripe();
-        }
-    }
+    write_striped_png_rows(
+        impl, y0, rows, data, /*require_16bit=*/false,
+        [data, stride = impl.stride](uint8_t* dst, int offset_rows, int take) {
+            std::memcpy(
+                dst,
+                data + static_cast<size_t>(offset_rows) * stride,
+                static_cast<size_t>(take) * stride);
+        });
 }
 
 void StripedPngWriter::write_rows_u16(int y0, int rows, const uint16_t* data) noexcept {
@@ -1455,67 +1485,16 @@ void StripedPngWriter::write_rows_u16(int y0, int rows, const uint16_t* data) no
         return;
     }
     Impl& impl = *impl_;
-    {
-        std::lock_guard<std::mutex> lk(impl.mtx);
-        if (impl.poisoned || impl.finished || impl.abort) {
-            return;
-        }
-        if (impl.bit_depth != 16) {
-            impl.fail_locked(3, "streaming encoder fed 16-bit rows to an 8-bit writer");
-            impl.cv_write.notify_all();
-            return;
-        }
-        if (data == nullptr) {
-            impl.fail_locked(3, "streaming encoder fed a null band");
-            impl.cv_write.notify_all();
-            return;
-        }
-        if (y0 != impl.next_y) {
-            impl.fail_locked(3, std::string("streaming encoder fed out of order: expected y0=") +
-                                    std::to_string(impl.next_y) + ", got " + std::to_string(y0));
-            impl.cv_write.notify_all();
-            return;
-        }
-        if (y0 + rows > impl.height) {
-            impl.fail_locked(3, "streaming encoder fed rows beyond the image height");
-            impl.cv_write.notify_all();
-            return;
-        }
-        impl.next_y = y0 + rows;
-    }
-
     const size_t row_samples =
         static_cast<size_t>(impl.width) * static_cast<size_t>(impl.channels);
-    int offset_rows = 0;
-    while (offset_rows < rows) {
-        {
-            std::lock_guard<std::mutex> lk(impl.mtx);
-            if (impl.poisoned || impl.abort) {
-                return;
-            }
-        }
-        const int take = std::min(rows - offset_rows, impl.stripe_rows - impl.accum_rows);
-        try {
-            const size_t needed = static_cast<size_t>(impl.stripe_rows) * impl.stride;
-            if (impl.accum_raw.size() < needed) {
-                impl.accum_raw.resize(needed);
-            }
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(impl.mtx);
-            impl.fail_locked(5, "Out of memory buffering PNG stripe");
-            impl.cv_write.notify_all();
-            return;
-        }
-        copy_u16_to_be_bytes(
-            data + static_cast<size_t>(offset_rows) * row_samples,
-            impl.accum_raw.data() + static_cast<size_t>(impl.accum_rows) * impl.stride,
-            static_cast<size_t>(take) * row_samples);
-        impl.accum_rows += take;
-        offset_rows += take;
-        if (impl.accum_rows == impl.stripe_rows) {
-            impl.flush_accum_stripe();
-        }
-    }
+    write_striped_png_rows(
+        impl, y0, rows, data, /*require_16bit=*/true,
+        [data, row_samples](uint8_t* dst, int offset_rows, int take) {
+            copy_u16_to_be_bytes(
+                data + static_cast<size_t>(offset_rows) * row_samples,
+                dst,
+                static_cast<size_t>(take) * row_samples);
+        });
 }
 
 auto StripedPngWriter::finish() -> expected<void, ImageError> {
@@ -2254,32 +2233,7 @@ auto webp_attach_metadata_to_anim(std::vector<uint8_t>& encoded,
     if (mux == nullptr) {
         return false;
     }
-    bool ok = true;
-    if (ok && !metadata.icc.empty()) {
-        const WebPData icc_chunk{metadata.icc.data(), metadata.icc.size()};
-        ok = WebPMuxSetChunk(mux, "ICCP", &icc_chunk, 1) == WEBP_MUX_OK;
-    }
-    if (ok && !metadata.exif.empty()) {
-        const auto tiff = exif::strip_exif_header(metadata.exif);
-        if (!tiff.empty()) {
-            const WebPData exif_chunk{tiff.data(), tiff.size()};
-            ok = WebPMuxSetChunk(mux, "EXIF", &exif_chunk, 1) == WEBP_MUX_OK;
-        }
-    }
-    if (ok && !xmp.empty()) {
-        const WebPData xmp_chunk{
-            reinterpret_cast<const uint8_t*>(xmp.data()), xmp.size()};
-        ok = WebPMuxSetChunk(mux, "XMP ", &xmp_chunk, 1) == WEBP_MUX_OK;
-    }
-    WebPData assembled{nullptr, 0};
-    if (ok && WebPMuxAssemble(mux, &assembled) == WEBP_MUX_OK) {
-        encoded.assign(assembled.bytes, assembled.bytes + assembled.size);
-    } else {
-        ok = false;
-    }
-    WebPDataClear(&assembled);
-    WebPMuxDelete(mux);
-    return ok;
+    return webp_mux_attach_and_assemble(mux, true, encoded, xmp, metadata);
 }
 
 } // namespace upix::detail

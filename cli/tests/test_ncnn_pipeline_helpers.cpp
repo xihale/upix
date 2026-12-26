@@ -6,6 +6,9 @@
 //      and border mirror for both float and uint8_t interleaved HWC buffers.
 //   3. detail::build_tile_batch & detail::BatchPrefetch: prefetch execution,
 //      cancellation, zero-area tile rejection, and exception propagation.
+//   4. detail::partition_disjoint_tile_passes & detail::max_tiles_per_submit_for_heap.
+//   5. detail::make_blend_tile_params.
+//   6. detail::report_tile_progress_{range,indexed} & detail::run_prefetched_tile_batches.
 //
 // Built as `test_ncnn_pipeline_helpers`.
 
@@ -346,6 +349,240 @@ int test_batch_prefetch() {
     return 0;
 }
 
+int test_partition_disjoint_tile_passes() {
+    // 1. 4x3 grid with overlap > 0 -> 4 disjoint parity passes.
+    {
+        upix::TileConfig cfg;
+        cfg.tile_size = 64;
+        cfg.overlap = 8;  // tile_step = 56
+        std::vector<upix::TileRegion> regions;
+        for (uint32_t gy = 0; gy < 3; ++gy) {
+            for (uint32_t gx = 0; gx < 4; ++gx) {
+                regions.push_back(upix::TileRegion{gx * 56, gy * 56, 64, 64, 8});
+            }
+        }
+        const auto passes = upix::detail::partition_disjoint_tile_passes(regions, cfg);
+        std::vector<bool> seen(regions.size(), false);
+        size_t total = 0;
+        for (size_t p = 0; p < 4; ++p) {
+            for (size_t idx : passes[p]) {
+                CHECK(idx < regions.size());
+                CHECK(!seen[idx]);
+                seen[idx] = true;
+                total++;
+                const int gx = static_cast<int>(regions[idx].x) / 56;
+                const int gy = static_cast<int>(regions[idx].y) / 56;
+                const size_t expected_pass = static_cast<size_t>(((gy & 1) << 1) | (gx & 1));
+                CHECK(p == expected_pass);
+            }
+        }
+        CHECK(total == regions.size());
+        // Pass 0: (0,0),(2,0),(0,2),(2,2) -> 4; Pass 1: (1,0),(3,0),(1,2),(3,2) -> 4;
+        // Pass 2: (0,1),(2,1) -> 2; Pass 3: (1,1),(3,1) -> 2.
+        CHECK(passes[0].size() == 4);
+        CHECK(passes[1].size() == 4);
+        CHECK(passes[2].size() == 2);
+        CHECK(passes[3].size() == 2);
+    }
+
+    // 2. overlap == 0 -> all indices in pass 0 in original order, others empty.
+    {
+        upix::TileConfig cfg;
+        cfg.tile_size = 64;
+        cfg.overlap = 0;
+        std::vector<upix::TileRegion> regions = {
+            {0, 0, 64, 64, 0},
+            {64, 0, 64, 64, 0},
+            {0, 64, 64, 64, 0},
+            {64, 64, 64, 64, 0},
+        };
+        const auto passes = upix::detail::partition_disjoint_tile_passes(regions, cfg);
+        CHECK(passes[0].size() == 4);
+        for (size_t i = 0; i < 4; ++i) {
+            CHECK(passes[0][i] == i);
+        }
+        CHECK(passes[1].empty());
+        CHECK(passes[2].empty());
+        CHECK(passes[3].empty());
+    }
+
+    // 3. tile_size <= overlap clamps tile_step to 1 (no div-by-zero); empty regions ok.
+    {
+        upix::TileConfig cfg;
+        cfg.tile_size = 8;
+        cfg.overlap = 8;
+        std::vector<upix::TileRegion> regions = {
+            {0, 0, 8, 8, 8},
+            {1, 0, 8, 8, 8},
+            {0, 1, 8, 8, 8},
+            {1, 1, 8, 8, 8},
+        };
+        const auto passes = upix::detail::partition_disjoint_tile_passes(regions, cfg);
+        CHECK(passes[0].size() == 1 && passes[0][0] == 0);
+        CHECK(passes[1].size() == 1 && passes[1][0] == 1);
+        CHECK(passes[2].size() == 1 && passes[2][0] == 2);
+        CHECK(passes[3].size() == 1 && passes[3][0] == 3);
+
+        const auto empty_passes = upix::detail::partition_disjoint_tile_passes({}, cfg);
+        for (const auto& p : empty_passes) {
+            CHECK(p.empty());
+        }
+    }
+
+    return 0;
+}
+
+int test_max_tiles_per_submit_for_heap() {
+    CHECK(upix::detail::max_tiles_per_submit_for_heap(0) == 16);
+    CHECK(upix::detail::max_tiles_per_submit_for_heap(1024) == 16);
+    CHECK(upix::detail::max_tiles_per_submit_for_heap(2000) == 16);
+    CHECK(upix::detail::max_tiles_per_submit_for_heap(2001) == 64);
+    CHECK(upix::detail::max_tiles_per_submit_for_heap(4096) == 64);
+    CHECK(upix::detail::max_tiles_per_submit_for_heap(16384) == 64);
+    return 0;
+}
+
+int test_make_blend_tile_params() {
+    // Border tile (top-left) with overlap=8, scale=2, prepadding=0.
+    {
+        const upix::TileRegion reg{0, 0, 32, 24, 8};
+        const auto pad = upix::detail::compute_tile_pad(reg, 100, 80, 8, 2, 0);
+        const auto p = upix::detail::make_blend_tile_params(reg, pad, 3, 200, 160, 8, 2);
+        CHECK(p.tile_out_inner_w == 64);
+        CHECK(p.tile_out_inner_h == 48);
+        CHECK(p.channels == 3);
+        CHECK(p.out_width == 200);
+        CHECK(p.out_height == 160);
+        CHECK(p.out_x == 0);
+        CHECK(p.out_y == 0);
+        CHECK(p.overlap_scaled == 16);
+        CHECK(p.tile_out_full_w == pad.in_w * 2);
+        CHECK(p.tile_out_full_h == pad.in_h * 2);
+        CHECK(p.src_offset_x == pad.pad_left * 2);
+        CHECK(p.src_offset_y == pad.pad_top * 2);
+        CHECK(p.dst_row0 == 0);
+        CHECK(p.clip_y0 == 0);
+        CHECK(p.clip_y1 == 0);
+    }
+
+    // Interior tile with scale=4 and model_prepadding=18 (blend space ignores prepad).
+    {
+        const upix::TileRegion reg{24, 16, 31, 29, 6};
+        const auto pad = upix::detail::compute_tile_pad(reg, 128, 96, 6, 4, 18);
+        const auto p = upix::detail::make_blend_tile_params(reg, pad, 4, 512, 384, 6, 4);
+        CHECK(p.tile_out_inner_w == 124);
+        CHECK(p.tile_out_inner_h == 116);
+        CHECK(p.channels == 4);
+        CHECK(p.out_width == 512);
+        CHECK(p.out_height == 384);
+        CHECK(p.out_x == 96);
+        CHECK(p.out_y == 64);
+        CHECK(p.overlap_scaled == 24);
+        CHECK(p.tile_out_full_w == 32 * 4);
+        CHECK(p.tile_out_full_h == 30 * 4);
+        CHECK(p.src_offset_x == 0);
+        CHECK(p.src_offset_y == 0);
+    }
+
+    return 0;
+}
+
+int test_report_tile_progress() {
+    const std::vector<upix::TileRegion> regions = {
+        {0, 0, 32, 32, 4},
+        {28, 0, 32, 32, 4},
+        {0, 28, 32, 32, 4},
+        {28, 28, 32, 32, 4},
+    };
+
+    // 1. Contiguous range reporting across two batches.
+    {
+        upix::ProcessingProgress progress;
+        progress.total_tiles = 4;
+        std::vector<upix::ProcessingProgress> seen;
+        auto cb = [&](const upix::ProcessingProgress& p) { seen.push_back(p); };
+
+        upix::detail::report_tile_progress_range(regions, 0, 2, progress, cb);
+        upix::detail::report_tile_progress_range(regions, 2, 2, progress, cb);  // empty
+        upix::detail::report_tile_progress_range(regions, 2, 4, progress, cb);
+
+        CHECK(seen.size() == 4);
+        CHECK(progress.completed_tiles == 4);
+        for (size_t i = 0; i < 4; ++i) {
+            CHECK(seen[i].completed_tiles == static_cast<int>(i + 1));
+            CHECK(seen[i].total_tiles == 4);
+            CHECK(seen[i].current_tile_x == regions[i].x);
+            CHECK(seen[i].current_tile_y == regions[i].y);
+        }
+    }
+
+    // 2. Indexed reporting with out-of-order pass indices + null callback safety.
+    {
+        const std::vector<size_t> indices = {3, 1, 2, 0};
+        upix::ProcessingProgress progress;
+        progress.total_tiles = 4;
+        std::vector<upix::ProcessingProgress> seen;
+        auto cb = [&](const upix::ProcessingProgress& p) { seen.push_back(p); };
+
+        upix::detail::report_tile_progress_indexed(regions, indices, 0, 2, progress, cb);
+        CHECK(seen.size() == 2);
+        CHECK(seen[0].completed_tiles == 1 && seen[0].current_tile_x == 28 && seen[0].current_tile_y == 28);
+        CHECK(seen[1].completed_tiles == 2 && seen[1].current_tile_x == 28 && seen[1].current_tile_y == 0);
+
+        // Null callback still advances progress without crashing.
+        upix::detail::report_tile_progress_indexed(regions, indices, 2, 4, progress, {});
+        CHECK(progress.completed_tiles == 4);
+        CHECK(progress.current_tile_x == 0 && progress.current_tile_y == 0);
+    }
+
+    return 0;
+}
+
+int test_run_prefetched_tile_batches() {
+    constexpr int W = 8;
+    constexpr int H = 8;
+    constexpr int C = 3;
+    std::vector<float> img(static_cast<size_t>(W * H * C), 0.5f);
+    std::vector<upix::TileRegion> regions = {
+        {0, 0, 4, 4, 0},
+        {4, 0, 4, 4, 0},
+        {0, 4, 4, 4, 0},
+        {4, 4, 4, 4, 0},
+    };
+    upix::TileConfig cfg;
+    cfg.tile_size = 4;
+    cfg.overlap = 0;
+    cfg.batch_size = 2;
+    std::atomic<bool> cancel{false};
+
+    // Full multi-batch run.
+    std::vector<std::pair<size_t, size_t>> batches;
+    auto res = upix::detail::run_prefetched_tile_batches<float>(
+        img.data(), W, H, C, regions, cfg, 2, 0, cancel,
+        [&](const upix::detail::BatchWork<float>& batch) -> upix::expected<void, upix::EngineError> {
+            batches.emplace_back(batch.begin, batch.end);
+            return {};
+        });
+    CHECK(res.has_value());
+    CHECK(batches.size() == 2);
+    CHECK(batches[0].first == 0 && batches[0].second == 2);
+    CHECK(batches[1].first == 2 && batches[1].second == 4);
+
+    // Error propagation stops before subsequent batches.
+    size_t calls = 0;
+    auto err_res = upix::detail::run_prefetched_tile_batches<float>(
+        img.data(), W, H, C, regions, cfg, 2, 0, cancel,
+        [&](const upix::detail::BatchWork<float>&) -> upix::expected<void, upix::EngineError> {
+            calls++;
+            return std::unexpected(upix::EngineError{210, "simulated failure"});
+        });
+    CHECK(!err_res.has_value());
+    CHECK(err_res.error().code == 210);
+    CHECK(calls == 1);
+
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -353,6 +590,11 @@ int main() {
     if (test_extract_tile_hwc_float() != 0) return 1;
     if (test_extract_tile_hwc_u8() != 0) return 1;
     if (test_batch_prefetch() != 0) return 1;
+    if (test_partition_disjoint_tile_passes() != 0) return 1;
+    if (test_max_tiles_per_submit_for_heap() != 0) return 1;
+    if (test_make_blend_tile_params() != 0) return 1;
+    if (test_report_tile_progress() != 0) return 1;
+    if (test_run_prefetched_tile_batches() != 0) return 1;
     std::println("test_ncnn_pipeline_helpers: all OK");
     return 0;
 }
