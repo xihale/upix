@@ -10,6 +10,7 @@
 #include "vulkan_shaders.hpp"
 #endif
 #include "tile_types.hpp"
+#include "tta.hpp"
 #include "utils/logger.hpp"
 #include <net.h>
 #if NCNN_VULKAN
@@ -226,12 +227,16 @@ void record_crop_to_chw(ncnn::VkCompute& cmd,
                         int input_height,
                         int channels,
                         const TilePadInfo& pad_info,
-                        bool border_replicate) {
+                        bool border_replicate,
+                        int transform_id) {
+    const int t = transform_id & 7;
+    const auto [dst_w, dst_h] = tta::transformed_dims(t, pad_info.net_in_w, pad_info.net_in_h);
+
     std::vector<ncnn::VkMat> pre_bindings(2);
     pre_bindings[0] = in_gpu_full;
     pre_bindings[1] = in_gpu_chw;
 
-    std::vector<ncnn::vk_constant_type> pre_constants(9);
+    std::vector<ncnn::vk_constant_type> pre_constants(10);
     pre_constants[0].i = input_width;
     pre_constants[1].i = input_height;
     pre_constants[2].i = channels;
@@ -241,10 +246,11 @@ void record_crop_to_chw(ncnn::VkCompute& cmd,
     pre_constants[6].i = pad_info.net_in_h;
     pre_constants[7].i = static_cast<int>(in_gpu_chw.cstep);
     pre_constants[8].i = border_replicate ? 1 : 0;
+    pre_constants[9].i = t;
 
     ncnn::VkMat pre_dispatcher;
-    pre_dispatcher.w = (pad_info.net_in_w + 1) / 2;
-    pre_dispatcher.h = pad_info.net_in_h;
+    pre_dispatcher.w = (dst_w + 1) / 2;
+    pre_dispatcher.h = dst_h;
     pre_dispatcher.c = 1;
     cmd.record_pipeline(crop_pipeline, pre_bindings, pre_constants, pre_dispatcher);
 }
@@ -315,7 +321,7 @@ void record_blend_tile(ncnn::VkCompute& cmd,
     blend_bindings[1] = acc;
     blend_bindings[2] = weight;
 
-    std::vector<ncnn::vk_constant_type> blend_constants(16);
+    std::vector<ncnn::vk_constant_type> blend_constants(18);
     blend_constants[0].i = params.tile_out_inner_w;
     blend_constants[1].i = params.tile_out_inner_h;
     blend_constants[2].i = params.channels;
@@ -332,6 +338,8 @@ void record_blend_tile(ncnn::VkCompute& cmd,
     blend_constants[13].i = params.dst_row0;
     blend_constants[14].i = y_start;
     blend_constants[15].i = clipped_h;
+    blend_constants[16].i = params.transform_id & 7;
+    blend_constants[17].f = params.weight_scale;
 
     ncnn::VkMat blend_dispatcher;
     blend_dispatcher.w = (params.tile_out_inner_w + 1) / 2;
@@ -343,14 +351,19 @@ void record_blend_tile(ncnn::VkCompute& cmd,
 auto extract_tile_for_blend(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,
                             const VkPipelineContext& vk_ctx, const NetIoIndexes& io, const ncnn::VkMat& in_gpu_chw,
                             const TileRegion& region, const TilePadInfo& pad_info, int channels, int out_width,
-                            int out_height, int overlap, int scale_factor) -> expected<ExtractedTile, EngineError> {
+                            int out_height, int overlap, int scale_factor,
+                            int transform_id, float weight_scale) -> expected<ExtractedTile, EngineError> {
     BlendTileParams blend_params = make_blend_tile_params(
         region, pad_info, channels, out_width, out_height, overlap, scale_factor);
     if (blend_params.tile_out_full_w <= 0 || blend_params.tile_out_full_h <= 0) {
         return std::unexpected(EngineError{206, "Invalid tile dimensions"});
     }
+    blend_params.transform_id = transform_id;
+    blend_params.weight_scale = weight_scale;
+    const auto [expected_out_w, expected_out_h] =
+        tta::transformed_dims(transform_id, blend_params.tile_out_full_w, blend_params.tile_out_full_h);
     auto out_res = extract_and_unpack_tile(net, vkdev, cmd, vk_ctx.blob, vk_ctx.staging, vk_ctx.opt, io, in_gpu_chw,
-                                           blend_params.tile_out_full_w, blend_params.tile_out_full_h, channels);
+                                           expected_out_w, expected_out_h, channels);
     if (!out_res.has_value()) return std::unexpected(out_res.error());
     return ExtractedTile{std::move(out_res.value()), blend_params};
 }

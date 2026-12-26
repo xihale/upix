@@ -2304,6 +2304,19 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
 #endif
     }
 
+    bool NCNNEngineImpl::supports_gpu_tile_pipeline_tta() const {
+#if NCNN_VULKAN
+        return (!model_has_border_crop_ || model_prepadding_ > 0) &&
+               current_device_ == DeviceType::GPU_VULKAN &&
+               vkdev_ != nullptr &&
+               gpu_tile_pipeline_ready_ &&
+               gpu_crop_pipeline_ready_ &&
+               (!gpu_layout_u8_pipeline_ready_ || gpu_crop_u8_pipeline_ready_);
+#else
+        return false;
+#endif
+    }
+
     auto NCNNEngineImpl::benchmark(int test_tile_size) -> float {
         if (!initialized_ || !model_loaded_) return 0.0f;
 

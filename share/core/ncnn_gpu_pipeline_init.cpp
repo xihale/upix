@@ -307,7 +307,7 @@ namespace upix {
             bb[0] = tile_f16;
             bb[1] = acc;
             bb[2] = wgt;
-            std::vector<ncnn::vk_constant_type> bc(16);
+            std::vector<ncnn::vk_constant_type> bc(18);
             bc[0].i = TW; bc[1].i = TH; bc[2].i = C;
             bc[3].i = TW; bc[4].i = TH;             // out_w/h
             bc[5].i = 0;  bc[6].i = 0;              // out_x/y
@@ -318,6 +318,8 @@ namespace upix {
             bc[13].i = 0;                            // dst_row0 (full image)
             bc[14].i = 0;                            // y_start
             bc[15].i = TH;                           // clipped_h
+            bc[16].i = 0;                            // transform_id
+            bc[17].f = 1.0f;                         // weight_scale
             ncnn::VkMat bd;
             bd.w = (TW + 1) / 2; bd.h = TH; bd.c = 1;
             cmd3.record_pipeline(blend_tile_pipeline_.get(), bb, bc, bd);

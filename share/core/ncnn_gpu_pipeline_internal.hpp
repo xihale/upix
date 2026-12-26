@@ -317,6 +317,8 @@ struct BlendTileParams {
     int dst_row0 = 0;
     int clip_y0 = 0;
     int clip_y1 = 0;
+    int transform_id = 0;
+    float weight_scale = 1.0f;
 };
 
 // Populate the 12 tile-geometry fields of BlendTileParams (window fields remain 0).
@@ -460,7 +462,8 @@ void record_crop_to_chw(ncnn::VkCompute& cmd,
                         int input_height,
                         int channels,
                         const TilePadInfo& pad_info,
-                        bool border_replicate);
+                        bool border_replicate,
+                        int transform_id = 0);
 
 void record_hwc_to_chw(ncnn::VkCompute& cmd,
                        const ncnn::Pipeline* hwc_to_chw_pipeline,
@@ -493,7 +496,8 @@ struct ExtractedTile {
 auto extract_tile_for_blend(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,
                             const VkPipelineContext& vk_ctx, const NetIoIndexes& io, const ncnn::VkMat& in_gpu_chw,
                             const TileRegion& region, const TilePadInfo& pad_info, int channels, int out_width,
-                            int out_height, int overlap, int scale_factor) -> expected<ExtractedTile, EngineError>;
+                            int out_height, int overlap, int scale_factor,
+                            int transform_id = 0, float weight_scale = 1.0f) -> expected<ExtractedTile, EngineError>;
 
 struct PreparedTile {
     TilePadInfo pad_info;

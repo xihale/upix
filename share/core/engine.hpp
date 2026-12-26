@@ -290,6 +290,7 @@ public:
     virtual bool supports_gpu_tile_pipeline() const { return false; }
     virtual bool supports_gpu_tile_pipeline_u8() const { return false; }
     virtual bool supports_gpu_tile_pipeline_u8_queue() const { return false; }
+    virtual bool supports_gpu_tile_pipeline_tta() const { return false; }
 
     virtual auto process_tiles_gpu(
         const float* input_data,

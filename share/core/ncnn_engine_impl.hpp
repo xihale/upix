@@ -235,6 +235,7 @@ public:
     bool supports_gpu_tile_pipeline() const override;
     bool supports_gpu_tile_pipeline_u8() const override;
     bool supports_gpu_tile_pipeline_u8_queue() const override;
+    bool supports_gpu_tile_pipeline_tta() const override;
 
     auto process_tiles_gpu_u8_queue(const std::vector<GPUTileTaskU8>& tasks,
                                     const std::atomic<bool>& cancel_flag)

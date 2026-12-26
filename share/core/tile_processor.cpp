@@ -1361,7 +1361,7 @@ auto TileProcessor::process_image(const float* input_data, float* output_data,
 
     auto regions = compute_tile_layout(input_width, input_height, pipeline_config);
 
-    if (!pipeline_config.tta_mode &&
+    if ((!pipeline_config.tta_mode || engine.supports_gpu_tile_pipeline_tta()) &&
         engine.supports_gpu_tile_pipeline() &&
         !(channels == 4 && engine.model_input_channels() == 3)) {
         if (engine.current_device() == DeviceType::GPU_VULKAN && pipeline_config.batch_size == 1) {
@@ -1570,7 +1570,7 @@ auto TileProcessor::process_image_u8(
     }
 
     const bool can_run_gpu_u8 =
-        !pipeline_config.tta_mode &&
+        (!pipeline_config.tta_mode || engine.supports_gpu_tile_pipeline_tta()) &&
         engine.supports_gpu_tile_pipeline_u8() &&
         (!row_band_sink || engine.supports_gpu_tile_pipeline_u8_queue()) &&
         (!alpha_bicubic || (scale_factor > 0 && alpha_scaler.has_value()));
