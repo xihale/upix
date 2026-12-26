@@ -13,14 +13,26 @@ import {
 export { MAX_WASM_WORKERS, defaultThreadCount, systemThreadMax };
 
 export class WasmCpuBackend {
-  constructor(hostBridge) {
-    this.hostBridge = hostBridge;
+  constructor(hostBridgeOrGetter) {
+    this._getHostBridge = typeof hostBridgeOrGetter === 'function'
+      ? hostBridgeOrGetter
+      : () => hostBridgeOrGetter;
     this.simd128 = supportsWasmSimd128();
     this.slots = [];
     this.pendingSlots = new Set();
     this.poolGeneration = 0;
     this.fallbackSession = null;
     this.workersSupported = typeof Worker !== 'undefined';
+  }
+
+  get hostBridge() {
+    return this._getHostBridge();
+  }
+
+  set hostBridge(hostBridgeOrGetter) {
+    this._getHostBridge = typeof hostBridgeOrGetter === 'function'
+      ? hostBridgeOrGetter
+      : () => hostBridgeOrGetter;
   }
 
   getDeviceName(threads = defaultThreadCount()) {

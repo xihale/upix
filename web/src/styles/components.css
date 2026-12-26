@@ -755,7 +755,11 @@
 }
 
 /* Precision comparison curtain with blue center index */
-.curtain { position: absolute; top: 0; bottom: 0; left: calc(var(--split) * 100%); width: 0; pointer-events: none; z-index: 1; }
+.curtain {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 100%;
+  transform: translate3d(calc(var(--split) * 100%), 0, 0);
+  will-change: transform; pointer-events: none; z-index: 1;
+}
 .curtain-line {
   position: absolute; top: 0; bottom: 0; left: -.5px; width: 1px;
   background: var(--ink); box-shadow: 0 0 0 1px var(--curtain-halo);

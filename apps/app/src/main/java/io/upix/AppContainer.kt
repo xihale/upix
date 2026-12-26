@@ -2,6 +2,7 @@ package io.upix
 
 import android.content.Context
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import io.upix.data.repository.AppSettingsRepository
 import io.upix.data.repository.BatchOutputRepository
 import io.upix.data.repository.DeviceRepository
@@ -64,6 +65,24 @@ class AppContainer(context: Context) {
     // 批处理前台保活协调器：ProcessingViewModel 推进度进来，
     // ProcessingKeepAliveService 收集同一 StateFlow 渲染通知（见 service/ 包）。
     val processingForegroundCoordinator by lazy { ProcessingForegroundCoordinator(appContext) }
+
+    @Volatile
+    private var customMemoryTrimCoordinator: AppMemoryTrimCoordinator? = null
+
+    private val defaultMemoryTrimCoordinator by lazy {
+        AppMemoryTrimCoordinator(
+            scope = appScope,
+            ioDispatcher = ioDispatcher
+        )
+    }
+
+    val memoryTrimCoordinator: AppMemoryTrimCoordinator
+        get() = customMemoryTrimCoordinator ?: defaultMemoryTrimCoordinator
+
+    @VisibleForTesting
+    internal fun setMemoryTrimCoordinatorForTesting(coordinator: AppMemoryTrimCoordinator?) {
+        customMemoryTrimCoordinator = coordinator
+    }
 
     /**
      * 幂等加载/创建 Ed25519 长效身份密钥（存于 app 私有 filesDir/identity）。
