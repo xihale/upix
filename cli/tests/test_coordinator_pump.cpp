@@ -44,6 +44,7 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <expected>
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -312,9 +313,8 @@ int main(int argc, char** argv) {
         std::vector<std::chrono::steady_clock::time_point> lead_done_at(kBatchSize);
 
         env.coordinator.set_local_task_handler(
-            [&](const std::string& model_name, int, int, int,
-                std::function<void(float)>, const std::atomic<bool>*)
-                -> expected<std::vector<uint8_t>, CoordinatorError> {
+            [&](const std::string& model_name, int, int, int, std::function<void(float)>,
+                const std::atomic<bool>*) -> std::expected<std::vector<uint8_t>, CoordinatorError> {
                 const int idx = std::stoi(model_name);
                 if (idx % 2 == 0) {
                     std::this_thread::sleep_for(kLeadWork);
@@ -403,10 +403,8 @@ int main(int argc, char** argv) {
         std::vector<std::pair<int, std::chrono::steady_clock::time_point>> emitted;
 
         env.coordinator.set_local_task_handler(
-            [&](const std::string&, int, int, int,
-                std::function<void(float)> progress_sink,
-                const std::atomic<bool>*)
-                -> expected<std::vector<uint8_t>, CoordinatorError> {
+            [&](const std::string&, int, int, int, std::function<void(float)> progress_sink,
+                const std::atomic<bool>*) -> std::expected<std::vector<uint8_t>, CoordinatorError> {
                 // Sleep briefly so the pump is already parked in wait_readable.
                 std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
@@ -489,9 +487,8 @@ int main(int argc, char** argv) {
         std::atomic<bool> task_started{false};
 
         env.coordinator.set_local_task_handler(
-            [&](const std::string& model_name, int, int, int,
-                std::function<void(float)>, const std::atomic<bool>* cancel_flag)
-                -> expected<std::vector<uint8_t>, CoordinatorError> {
+            [&](const std::string& model_name, int, int, int, std::function<void(float)>,
+                const std::atomic<bool>* cancel_flag) -> std::expected<std::vector<uint8_t>, CoordinatorError> {
                 if (model_name == "cancel_me") {
                     task_started.store(true, std::memory_order_release);
                     for (int i = 0; i < 400; ++i) {
@@ -549,9 +546,8 @@ int main(int argc, char** argv) {
         std::atomic<bool> saw_cancel{false};
 
         env.coordinator.set_local_task_handler(
-            [&](const std::string&, int, int, int,
-                std::function<void(float)>, const std::atomic<bool>* cancel_flag)
-                -> expected<std::vector<uint8_t>, CoordinatorError> {
+            [&](const std::string&, int, int, int, std::function<void(float)>,
+                const std::atomic<bool>* cancel_flag) -> std::expected<std::vector<uint8_t>, CoordinatorError> {
                 task_started.store(true, std::memory_order_release);
                 for (int i = 0; i < 400; ++i) {
                     if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {

@@ -13,6 +13,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <expected>
 
 namespace upix::detail {
 
@@ -58,9 +59,8 @@ struct GifGce {
 
 // Decompress GIF LZW image sub-blocks starting at `pos` (right after
 // min_code_size byte) into `out_indices` of size `expected_pixels`.
-auto decode_lzw(std::span<const uint8_t> data, size_t& pos,
-                uint8_t min_code_size, size_t expected_pixels,
-                std::vector<uint8_t>& out_indices) -> expected<void, ImageError> {
+auto decode_lzw(std::span<const uint8_t> data, size_t& pos, uint8_t min_code_size, size_t expected_pixels,
+                std::vector<uint8_t>& out_indices) -> std::expected<void, ImageError> {
     if (min_code_size < 2 || min_code_size > 11) {
         return std::unexpected(ImageError{7, "Invalid GIF LZW minimum code size"});
     }
@@ -216,8 +216,8 @@ auto decode_lzw(std::span<const uint8_t> data, size_t& pos,
 
 class GifAnimatedDecoder final : public AnimatedDecoder {
 public:
-    static auto create(std::span<const uint8_t> data, uint64_t max_total_pixels)
-        -> expected<std::unique_ptr<AnimatedDecoder>, ImageError> {
+    static auto create(std::span<const uint8_t> data,
+                       uint64_t max_total_pixels) -> std::expected<std::unique_ptr<AnimatedDecoder>, ImageError> {
         if (!has_gif_signature(data)) {
             return std::unexpected(ImageError{7, "Invalid GIF header"});
         }
@@ -284,7 +284,7 @@ public:
     auto metadata() const -> const ImageMetadata& override { return metadata_; }
     auto has_more_frames() const -> bool override { return decoded_frames_ < frame_count_; }
 
-    auto next_frame() -> expected<AnimationFrame, ImageError> override {
+    auto next_frame() -> std::expected<AnimationFrame, ImageError> override {
         if (decoded_frames_ >= frame_count_) {
             return std::unexpected(ImageError{7, "No more GIF frames"});
         }
@@ -913,9 +913,8 @@ void write_lzw_image_data(std::vector<uint8_t>& out,
 
 class GifAnimatedEncoder final : public AnimatedEncoder {
 public:
-    static auto create(int width, int height, int loop_count,
-                       const std::string& xmp, bool write_netscape_loop)
-        -> expected<std::unique_ptr<AnimatedEncoder>, ImageError> {
+    static auto create(int width, int height, int loop_count, const std::string& xmp,
+                       bool write_netscape_loop) -> std::expected<std::unique_ptr<AnimatedEncoder>, ImageError> {
         if (width <= 0 || height <= 0 || width > 65535 || height > 65535) {
             return std::unexpected(ImageError{
                 18, "GIF dimensions must be within 1..65535"});
@@ -965,8 +964,7 @@ public:
         return enc;
     }
 
-    auto add_frame(const Image& frame, int delay_ms)
-        -> expected<void, ImageError> override {
+    auto add_frame(const Image& frame, int delay_ms) -> std::expected<void, ImageError> override {
         if (finished_) {
             return std::unexpected(ImageError{19, "GIF encoder already finished"});
         }
@@ -1015,7 +1013,7 @@ public:
         return {};
     }
 
-    auto finish() -> expected<std::vector<uint8_t>, ImageError> override {
+    auto finish() -> std::expected<std::vector<uint8_t>, ImageError> override {
         if (finished_) {
             return std::unexpected(ImageError{19, "GIF encoder already finished"});
         }
@@ -1154,18 +1152,17 @@ auto probe_gif_animation(std::span<const uint8_t> data) -> AnimationInfo {
     return info;
 }
 
-auto open_gif_decoder(std::span<const uint8_t> data, uint64_t max_total_pixels)
-    -> expected<std::unique_ptr<AnimatedDecoder>, ImageError> {
+auto open_gif_decoder(std::span<const uint8_t> data,
+                      uint64_t max_total_pixels) -> std::expected<std::unique_ptr<AnimatedDecoder>, ImageError> {
     return GifAnimatedDecoder::create(data, max_total_pixels);
 }
 
-auto open_gif_encoder(int width, int height, int loop_count,
-                      const std::string& xmp, bool write_netscape_loop)
-    -> expected<std::unique_ptr<AnimatedEncoder>, ImageError> {
+auto open_gif_encoder(int width, int height, int loop_count, const std::string& xmp,
+                      bool write_netscape_loop) -> std::expected<std::unique_ptr<AnimatedEncoder>, ImageError> {
     return GifAnimatedEncoder::create(width, height, loop_count, xmp, write_netscape_loop);
 }
 
-auto load_gif(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
+auto load_gif(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError> {
     auto dec = GifAnimatedDecoder::create(buffer, 0);
     if (!dec.has_value()) {
         return std::unexpected(dec.error());
@@ -1177,8 +1174,7 @@ auto load_gif(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     return std::move(frame->image);
 }
 
-auto save_gif_to_memory(const Image& image, const std::string& xmp)
-    -> expected<std::vector<uint8_t>, ImageError> {
+auto save_gif_to_memory(const Image& image, const std::string& xmp) -> std::expected<std::vector<uint8_t>, ImageError> {
     auto enc = GifAnimatedEncoder::create(image.width(), image.height(), 0, xmp,
                                           /*write_netscape_loop=*/false);
     if (!enc.has_value()) {

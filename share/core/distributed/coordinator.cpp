@@ -69,8 +69,7 @@ void Coordinator::resolve_approval(uint64_t id, bool approved) {
     approval_futures_.erase(it);
 }
 
-auto Coordinator::start(uint16_t port, IdentityKey& identity)
-    -> expected<void, CoordinatorError> {
+auto Coordinator::start(uint16_t port, IdentityKey& identity) -> std::expected<void, CoordinatorError> {
     std::lock_guard<std::mutex> start_lock(stop_mutex_);
 
     if (running_) {

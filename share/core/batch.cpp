@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <expected>
 
 #include "utils/animated_image.hpp"
 #include "utils/exif.hpp"
@@ -537,7 +538,7 @@ auto BatchRunner::infer_prepared_task(
     };
 
     TileProcessor processor;
-    expected<void, TileProcessorError> result;
+    std::expected<void, TileProcessorError> result;
     if (use_u16_pipeline) {
         result = processor.process_image_u16_multipass(
             prepared.input_image, output_image,

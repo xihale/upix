@@ -18,8 +18,7 @@ std::chrono::seconds EngineIdlePolicy::idle_timeout_from_env() {
 IdleEngineSlot::IdleEngineSlot(Factory factory, EngineIdlePolicy policy)
     : factory_(std::move(factory)), policy_(policy) {}
 
-auto IdleEngineSlot::acquire(std::chrono::steady_clock::time_point now)
-    -> expected<Engine*, std::string> {
+auto IdleEngineSlot::acquire(std::chrono::steady_clock::time_point now) -> std::expected<Engine*, std::string> {
     if (engine_ == nullptr) {
         // A stale last-use time would otherwise make the freshly created
         // engine look idle the moment it returns.

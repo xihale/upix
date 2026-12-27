@@ -34,6 +34,7 @@
 #include <optional>
 #include <unordered_map>
 #include <utility>
+#include <expected>
 
 // Platform-specific memory detection
 #if defined(__linux__)
@@ -1049,46 +1050,45 @@ int resolve_cpu_num_threads(bool is_android, int inference_threads,
 
 } // namespace detail
 
-    auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id)
-        -> expected<void, EngineError> {
+auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expected<void, EngineError> {
 
-        if (gpu_id < -1) {
-            return std::unexpected(EngineError{
-                10, std::format("Invalid Vulkan GPU index {} (expected -1 for auto or >= 0)", gpu_id)});
-        }
-
-        // CI/headless escape hatch: UPIX_FORCE_CPU=1 skips Vulkan probing
-        // entirely (macOS hosted runners segfault inside MoltenVK's
-        // create_gpu_instance during host tests). Report CPU so GPU-only
-        // test sections skip themselves; explicit gpu_id >= 0 still fails
-        // rather than silently ignoring the user's device request.
-        if (is_force_cpu_env()) {
-            if (preferred == DeviceType::GPU_VULKAN && gpu_id >= 0) {
-                return std::unexpected(EngineError{
-                    10, std::format("Vulkan GPU index {} requested, but UPIX_FORCE_CPU is enabled", gpu_id)});
-            }
-            preferred = DeviceType::CPU;
-        }
-
-        if (preferred == DeviceType::GPU_VULKAN) {
-            auto vk = try_init_vulkan(gpu_id);
-            if (vk.has_value()) {
-                current_device_ = DeviceType::GPU_VULKAN;
-                initialized_ = true;
-                LOG_INFO("Engine", "Initialized with Vulkan GPU support");
-                return {};
-            }
-            if (gpu_id >= 0) {
-                return std::unexpected(std::move(vk.error()));
-            }
-            LOG_WARNING("Engine", "Vulkan not available, falling back to CPU");
-        }
-
-        current_device_ = DeviceType::CPU;
-        initialized_ = true;
-        LOG_INFO("Engine", "Initialized with CPU");
-        return {};
+    if (gpu_id < -1) {
+        return std::unexpected(
+            EngineError{10, std::format("Invalid Vulkan GPU index {} (expected -1 for auto or >= 0)", gpu_id)});
     }
+
+    // CI/headless escape hatch: UPIX_FORCE_CPU=1 skips Vulkan probing
+    // entirely (macOS hosted runners segfault inside MoltenVK's
+    // create_gpu_instance during host tests). Report CPU so GPU-only
+    // test sections skip themselves; explicit gpu_id >= 0 still fails
+    // rather than silently ignoring the user's device request.
+    if (is_force_cpu_env()) {
+        if (preferred == DeviceType::GPU_VULKAN && gpu_id >= 0) {
+            return std::unexpected(
+                EngineError{10, std::format("Vulkan GPU index {} requested, but UPIX_FORCE_CPU is enabled", gpu_id)});
+        }
+        preferred = DeviceType::CPU;
+    }
+
+    if (preferred == DeviceType::GPU_VULKAN) {
+        auto vk = try_init_vulkan(gpu_id);
+        if (vk.has_value()) {
+            current_device_ = DeviceType::GPU_VULKAN;
+            initialized_ = true;
+            LOG_INFO("Engine", "Initialized with Vulkan GPU support");
+            return {};
+        }
+        if (gpu_id >= 0) {
+            return std::unexpected(std::move(vk.error()));
+        }
+        LOG_WARNING("Engine", "Vulkan not available, falling back to CPU");
+    }
+
+    current_device_ = DeviceType::CPU;
+    initialized_ = true;
+    LOG_INFO("Engine", "Initialized with CPU");
+    return {};
+}
 
     auto NCNNEngineImpl::list_devices() -> std::vector<DeviceCapability> {
         std::vector<DeviceCapability> devices;
@@ -1130,8 +1130,8 @@ int resolve_cpu_num_threads(bool is_android, int inference_threads,
         return devices;
     }
 
-    auto NCNNEngineImpl::load_model(const std::string& param_path, const std::string& bin_path)
-        -> expected<void, EngineError> {
+    auto NCNNEngineImpl::load_model(const std::string& param_path,
+                                    const std::string& bin_path) -> std::expected<void, EngineError> {
 
         if (!initialized_) {
             return std::unexpected(EngineError{1, "Engine not initialized"});
@@ -1420,8 +1420,7 @@ int resolve_cpu_num_threads(bool is_android, int inference_threads,
     }
 
     auto NCNNEngineImpl::process(const float* input, float* output, int width, int height, int channels,
-                 const std::atomic<bool>& cancel_flag)
-        -> expected<void, EngineError> {
+                                 const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> {
 
         if (!initialized_) {
             return std::unexpected(EngineError{1, "Engine not initialized"});
@@ -1657,8 +1656,7 @@ std::vector<float> u8_to_float_buffer(const uint8_t* input, size_t count) {
 }
 
 // Whole-buffer float ([0,1]) → u8 conversion with non-finite rejection.
-auto float_to_u8_checked(const float* input, uint8_t* output, size_t count)
-    -> expected<void, EngineError> {
+auto float_to_u8_checked(const float* input, uint8_t* output, size_t count) -> std::expected<void, EngineError> {
     for (size_t i = 0; i < count; ++i) {
         const float value = input[i];
         if (!std::isfinite(value)) {
@@ -1683,25 +1681,24 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
 
 } // namespace
 
-    auto NCNNEngineImpl::process_u8(const uint8_t* input, uint8_t* output, int width, int height, int channels,
-                    const std::atomic<bool>& cancel_flag,
-                    std::function<void(const ProcessingProgress&)> progress_callback)
-        -> expected<void, EngineError> {
-        if (!initialized_) {
-            return std::unexpected(EngineError{1, "Engine not initialized"});
-        }
-        if (!model_loaded_) {
-            return std::unexpected(EngineError{2, "No model loaded"});
-        }
-        if (input == nullptr || output == nullptr) {
-            return std::unexpected(EngineError{18, "Null input/output buffer"});
-        }
-        if (width <= 0 || height <= 0 || channels <= 0) {
-            return std::unexpected(EngineError{11, "Invalid input dimensions"});
-        }
-        if (cancel_flag) {
-            return std::unexpected(EngineError{3, "Processing cancelled"});
-        }
+auto NCNNEngineImpl::process_u8(
+    const uint8_t* input, uint8_t* output, int width, int height, int channels, const std::atomic<bool>& cancel_flag,
+    std::function<void(const ProcessingProgress&)> progress_callback) -> std::expected<void, EngineError> {
+    if (!initialized_) {
+        return std::unexpected(EngineError{1, "Engine not initialized"});
+    }
+    if (!model_loaded_) {
+        return std::unexpected(EngineError{2, "No model loaded"});
+    }
+    if (input == nullptr || output == nullptr) {
+        return std::unexpected(EngineError{18, "Null input/output buffer"});
+    }
+    if (width <= 0 || height <= 0 || channels <= 0) {
+        return std::unexpected(EngineError{11, "Invalid input dimensions"});
+    }
+    if (cancel_flag) {
+        return std::unexpected(EngineError{3, "Processing cancelled"});
+    }
 
 #if NCNN_VULKAN
         if (current_device_ == DeviceType::GPU_VULKAN &&
@@ -1958,7 +1955,7 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
         }
 
         return float_to_u8_checked(output_float.data(), output, out_total);
-    }
+}
 
     auto NCNNEngineImpl::debug_blob_scan(const uint8_t* input, int width, int height, int channels)
         -> std::string {
@@ -2139,14 +2136,9 @@ auto check_host_memory(size_t need_bytes, const std::pair<size_t, size_t>& mem_i
         return report;
     }
 
-    auto NCNNEngineImpl::process_batch(
-        const std::vector<const float*>& inputs,
-        const std::vector<float*>& outputs,
-        int width,
-        int height,
-        int channels,
-        const std::atomic<bool>& cancel_flag
-    ) -> expected<void, EngineError> {
+    auto NCNNEngineImpl::process_batch(const std::vector<const float*>& inputs, const std::vector<float*>& outputs,
+                                       int width, int height, int channels,
+                                       const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> {
 #if NCNN_VULKAN
         if (current_device_ == DeviceType::GPU_VULKAN && vkdev_ != nullptr && gpu_layout_pipeline_ready_) {
             if (inputs.size() != outputs.size()) {

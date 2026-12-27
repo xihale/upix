@@ -2,7 +2,7 @@
 
 #include <mutex>
 #include <optional>
-#include "expected.hpp"
+#include <expected>
 #include "network_error.hpp"  // NetworkError (used in expected return types)
 
 namespace upix {
@@ -23,17 +23,13 @@ namespace upix {
 // lives here, platform-independent.
 class StreamSocket {
 public:
-    auto send(const void* data, size_t size)
-        -> expected<size_t, NetworkError>;
+    auto send(const void* data, size_t size) -> std::expected<size_t, NetworkError>;
 
-    auto send_all(const void* data, size_t size)
-        -> expected<void, NetworkError>;
+    auto send_all(const void* data, size_t size) -> std::expected<void, NetworkError>;
 
-    auto receive(void* buffer, size_t max_size)
-        -> expected<size_t, NetworkError>;
+    auto receive(void* buffer, size_t max_size) -> std::expected<size_t, NetworkError>;
 
-    auto receive_all(void* buffer, size_t size)
-        -> expected<void, NetworkError>;
+    auto receive_all(void* buffer, size_t size) -> std::expected<void, NetworkError>;
 
     // Best-effort wake for a peer thread blocked in receive_all (e.g. a GUI
     // thread cancelling a worker): on POSIX ::shutdown() reliably interrupts

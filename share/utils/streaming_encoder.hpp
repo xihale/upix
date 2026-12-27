@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <expected>
 
 #include "utils/encoder_options.hpp"
 #include "utils/image.hpp"
@@ -63,7 +64,7 @@ public:
 
     // Flush and publish (rename the staged file onto `path`). Call exactly
     // once; fails when the encoder was poisoned or the feed was incomplete.
-    auto finish() -> expected<void, ImageError>;
+    auto finish() -> std::expected<void, ImageError>;
 
 private:
     StreamingImageEncoder() = default;

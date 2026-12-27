@@ -43,7 +43,7 @@ auto normalize_image_format(std::string_view format) -> std::string {
     return {normalized.begin(), normalized.end()};
 }
 
-auto read_file(const std::filesystem::path& path) -> expected<std::vector<uint8_t>, ImageError> {
+auto read_file(const std::filesystem::path& path) -> std::expected<std::vector<uint8_t>, ImageError> {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
         return std::unexpected(ImageError{1, "Cannot open file: " + path.string()});
@@ -86,7 +86,7 @@ auto staging_path_for(const std::filesystem::path& path) -> std::filesystem::pat
 }
 
 auto publish_staged_file(const std::filesystem::path& tmp,
-                         const std::filesystem::path& path) -> expected<void, ImageError> {
+                         const std::filesystem::path& path) -> std::expected<void, ImageError> {
     std::error_code ec;
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
@@ -97,7 +97,7 @@ auto publish_staged_file(const std::filesystem::path& tmp,
     return {};
 }
 
-auto write_file(const std::filesystem::path& path, std::span<const uint8_t> data) -> expected<void, ImageError> {
+auto write_file(const std::filesystem::path& path, std::span<const uint8_t> data) -> std::expected<void, ImageError> {
     // Publish via rename: two writers can target the same output path
     // concurrently (two daemon connections deriving one default name, or a
     // daemon racing an inline run), and in-place ofstream writes would
@@ -186,8 +186,7 @@ auto Image::to_8bit() const -> Image {
     return out;
 }
 
-auto Image::load(const std::filesystem::path& path)
-    -> expected<Image, ImageError> {
+auto Image::load(const std::filesystem::path& path) -> std::expected<Image, ImageError> {
     auto file_data = load_raw(path);
     if (!file_data.has_value()) {
         return std::unexpected(file_data.error());
@@ -197,8 +196,7 @@ auto Image::load(const std::filesystem::path& path)
     return load_from_memory(ext, file_data.value());
 }
 
-auto Image::load_raw(const std::filesystem::path& path)
-    -> expected<std::vector<uint8_t>, ImageError> {
+auto Image::load_raw(const std::filesystem::path& path) -> std::expected<std::vector<uint8_t>, ImageError> {
     std::error_code exists_ec;
     const bool present = std::filesystem::exists(path, exists_ec);
     if (exists_ec || !present) {
@@ -208,8 +206,7 @@ auto Image::load_raw(const std::filesystem::path& path)
 }
 
 auto Image::load_from_memory(const std::string& format,
-                             std::span<const uint8_t> data)
-    -> expected<Image, ImageError> {
+                             std::span<const uint8_t> data) -> std::expected<Image, ImageError> {
     try {
         const std::string fmt = detail::normalize_image_format(format);
         if (fmt == "png") {
@@ -241,8 +238,7 @@ auto Image::load_from_memory(const std::string& format,
 }
 
 auto Image::load_from_memory(const std::string& format,
-                             const std::vector<uint8_t>& data)
-    -> expected<Image, ImageError> {
+                             const std::vector<uint8_t>& data) -> std::expected<Image, ImageError> {
     return load_from_memory(format, std::span<const uint8_t>{data});
 }
 
@@ -516,9 +512,8 @@ auto parse_resize_filter(std::string_view name) -> ResizeFilter {
     return ResizeFilter::Lanczos3;
 }
 
-auto resize_image(const Image& source, int dst_width, int dst_height,
-                  ResizeFilter filter, size_t max_threads)
-    -> expected<Image, ImageError> {
+auto resize_image(const Image& source, int dst_width, int dst_height, ResizeFilter filter,
+                  size_t max_threads) -> std::expected<Image, ImageError> {
     if (!source.valid()) {
         return std::unexpected(ImageError{30, "Cannot resize invalid source image"});
     }
@@ -712,8 +707,7 @@ auto resize_image(const Image& source, int dst_width, int dst_height,
     return out;
 }
 
-auto Image::load_scaled(const std::filesystem::path& path, int max_dim)
-    -> expected<Image, ImageError> {
+auto Image::load_scaled(const std::filesystem::path& path, int max_dim) -> std::expected<Image, ImageError> {
     auto file_data = load_raw(path);
     if (!file_data.has_value()) {
         return std::unexpected(file_data.error());
@@ -721,14 +715,13 @@ auto Image::load_scaled(const std::filesystem::path& path, int max_dim)
     return load_from_memory_scaled(path.extension().string(), *file_data, max_dim);
 }
 
-auto Image::load_from_memory_scaled(const std::string& format,
-                                    const std::vector<uint8_t>& data, int max_dim)
-    -> expected<Image, ImageError> {
+auto Image::load_from_memory_scaled(const std::string& format, const std::vector<uint8_t>& data,
+                                    int max_dim) -> std::expected<Image, ImageError> {
     // JPEG does the reduction inside the decoder (see load_jpeg); the other
     // formats have no cheap decode-time scaling here, so they decode at full
     // size and are box-downsampled below. avif has no in-memory scaled entry
     // point in this build, so it takes the same fallback.
-    expected<Image, ImageError> decoded = [&]() -> expected<Image, ImageError> {
+    std::expected<Image, ImageError> decoded = [&]() -> std::expected<Image, ImageError> {
         const std::string fmt = detail::normalize_image_format(format);
         if ((fmt == "jpg" || fmt == "jpeg") && max_dim > 0) {
             try {
@@ -749,10 +742,8 @@ auto Image::load_from_memory_scaled(const std::string& format,
     return decoded;
 }
 
-auto Image::save(const std::filesystem::path& path, int quality,
-                 const std::string& xmp, const EncoderOptions& opts,
-                 const ImageMetadata& metadata) const
-    -> expected<void, ImageError> {
+auto Image::save(const std::filesystem::path& path, int quality, const std::string& xmp, const EncoderOptions& opts,
+                 const ImageMetadata& metadata) const -> std::expected<void, ImageError> {
     const ImageMetadata& effective_meta = metadata.empty() ? metadata_ : metadata;
     // Very large PNG outputs go straight to disk row-by-row instead of
     // materializing the whole compressed file (plus the fast path's ~2x raw
@@ -773,10 +764,8 @@ auto Image::save(const std::filesystem::path& path, int quality,
     return detail::write_file(path, *encoded);
 }
 
-auto Image::save_to_memory(const std::string& format, int quality,
-                           const std::string& xmp, const EncoderOptions& opts,
-                           const ImageMetadata& metadata) const
-    -> expected<std::vector<uint8_t>, ImageError> {
+auto Image::save_to_memory(const std::string& format, int quality, const std::string& xmp, const EncoderOptions& opts,
+                           const ImageMetadata& metadata) const -> std::expected<std::vector<uint8_t>, ImageError> {
     const ImageMetadata& effective_meta = metadata.empty() ? metadata_ : metadata;
     const std::string normalized_format = detail::normalize_image_format(format);
     const std::string output_format = normalized_format.empty() ? "png" : normalized_format;

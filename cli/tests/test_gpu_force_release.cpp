@@ -18,6 +18,7 @@
 #include <print>
 #include <string>
 #include <vector>
+#include <expected>
 
 #if NCNN_VULKAN
 #include <gpu.h>
@@ -37,16 +38,14 @@ namespace {
 
 class DummyEngine final : public Engine {
 public:
-    auto initialize(DeviceType preferred, int = -1) -> expected<void, EngineError> override {
+    auto initialize(DeviceType preferred, int = -1) -> std::expected<void, EngineError> override {
         device_ = preferred;
         return {};
     }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-    auto load_model(const std::string&, const std::string&) -> expected<void, EngineError> override {
-        return {};
-    }
-    auto process(const float*, float*, int, int, int, const std::atomic<bool>&)
-        -> expected<void, EngineError> override {
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
+    auto process(const float*, float*, int, int, int,
+                 const std::atomic<bool>&) -> std::expected<void, EngineError> override {
         return {};
     }
     auto benchmark(int) -> float override { return 1.0f; }

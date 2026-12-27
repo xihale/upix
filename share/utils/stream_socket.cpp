@@ -43,8 +43,7 @@ auto fd_receive_some(int fd, uint8_t* buffer, size_t max_size, size_t& received)
 }
 #endif
 
-auto StreamSocket::send(const void* data, size_t size)
-    -> expected<size_t, NetworkError> {
+auto StreamSocket::send(const void* data, size_t size) -> std::expected<size_t, NetworkError> {
     std::lock_guard<std::recursive_mutex> lock(tx_mutex_);
     if (sock_ < 0) {
         return std::unexpected(NetworkError{EBADF, "Socket not connected"});
@@ -56,8 +55,7 @@ auto StreamSocket::send(const void* data, size_t size)
     return sent;
 }
 
-auto StreamSocket::send_all(const void* data, size_t size)
-    -> expected<void, NetworkError> {
+auto StreamSocket::send_all(const void* data, size_t size) -> std::expected<void, NetworkError> {
     std::lock_guard<std::recursive_mutex> lock(tx_mutex_);
     if (sock_ < 0) {
         return std::unexpected(NetworkError{EBADF, "Socket not connected"});
@@ -79,8 +77,7 @@ auto StreamSocket::send_all(const void* data, size_t size)
     return {};
 }
 
-auto StreamSocket::receive(void* buffer, size_t max_size)
-    -> expected<size_t, NetworkError> {
+auto StreamSocket::receive(void* buffer, size_t max_size) -> std::expected<size_t, NetworkError> {
     std::lock_guard<std::recursive_mutex> lock(rx_mutex_);
     if (sock_ < 0) {
         return std::unexpected(NetworkError{EBADF, "Socket not connected"});
@@ -96,8 +93,7 @@ auto StreamSocket::receive(void* buffer, size_t max_size)
     return received;
 }
 
-auto StreamSocket::receive_all(void* buffer, size_t size)
-    -> expected<void, NetworkError> {
+auto StreamSocket::receive_all(void* buffer, size_t size) -> std::expected<void, NetworkError> {
     std::lock_guard<std::recursive_mutex> lock(rx_mutex_);
     if (sock_ < 0) {
         return std::unexpected(NetworkError{EBADF, "Socket not connected"});

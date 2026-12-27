@@ -24,6 +24,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <expected>
 
 namespace fs = std::filesystem;
 
@@ -45,18 +46,16 @@ public:
     explicit MultiGpuStubEngine(int scale = 2, bool fail_transient = false)
         : scale_(scale), fail_transient_(fail_transient) {}
 
-    auto initialize(upix::DeviceType /*preferred*/, int /*gpu_id*/ = -1)
-        -> upix::expected<void, upix::EngineError> override {
+    auto initialize(upix::DeviceType /*preferred*/,
+                    int /*gpu_id*/ = -1) -> std::expected<void, upix::EngineError> override {
         return {};
     }
     auto list_devices() -> std::vector<upix::DeviceCapability> override { return {}; }
-    auto load_model(const std::string&, const std::string&)
-        -> upix::expected<void, upix::EngineError> override {
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, upix::EngineError> override {
         return {};
     }
     auto process(const float* in, float* out, int w, int h, int c,
-                 const std::atomic<bool>& /*cancel*/)
-        -> upix::expected<void, upix::EngineError> override {
+                 const std::atomic<bool>& /*cancel*/) -> std::expected<void, upix::EngineError> override {
         ++calls_;
         if (delay_ms_ > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
@@ -80,10 +79,9 @@ public:
         }
         return {};
     }
-    auto process_u8(const uint8_t* in, uint8_t* out, int w, int h, int c,
-                    const std::atomic<bool>& /*cancel*/,
+    auto process_u8(const uint8_t* in, uint8_t* out, int w, int h, int c, const std::atomic<bool>& /*cancel*/,
                     std::function<void(const upix::ProcessingProgress&)> /*progress_callback*/)
-        -> upix::expected<void, upix::EngineError> override {
+        -> std::expected<void, upix::EngineError> override {
         ++calls_;
         if (delay_ms_ > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));

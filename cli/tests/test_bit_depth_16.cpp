@@ -27,6 +27,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <expected>
 
 namespace fs = std::filesystem;
 using namespace upix;
@@ -50,12 +51,11 @@ public:
     explicit Bilinear2xMockEngine(int model_ch = 3, int scale = 2)
         : model_ch_(model_ch), scale_(scale) {}
 
-    auto initialize(DeviceType, int) -> expected<void, EngineError> override { return {}; }
+    auto initialize(DeviceType, int) -> std::expected<void, EngineError> override { return {}; }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-    auto load_model(const std::string&, const std::string&) -> expected<void, EngineError> override { return {}; }
-    auto process(const float* input_data, float* output_data,
-                 int width, int height, int channels,
-                 const std::atomic<bool>&) -> expected<void, EngineError> override {
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
+    auto process(const float* input_data, float* output_data, int width, int height, int channels,
+                 const std::atomic<bool>&) -> std::expected<void, EngineError> override {
         const int out_w = width * scale_;
         const int out_h = height * scale_;
         for (int dy = 0; dy < out_h; ++dy) {

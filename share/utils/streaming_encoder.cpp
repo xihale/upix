@@ -415,7 +415,7 @@ void StreamingImageEncoder::write_rows_u16(int y0, int rows, const uint16_t* dat
     impl.cv_data.notify_all();
 }
 
-auto StreamingImageEncoder::finish() -> expected<void, ImageError> {
+auto StreamingImageEncoder::finish() -> std::expected<void, ImageError> {
     if (!impl_) {
         return std::unexpected(ImageError{4, "streaming encoder not initialized"});
     }

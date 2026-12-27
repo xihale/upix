@@ -11,19 +11,11 @@
 namespace upix {
 
 auto upscale_animated_from_memory(
-    std::string_view input_format,
-    std::span<const uint8_t> raw_bytes,
-    std::string_view output_format,
-    std::string_view input_label,
-    Engine& engine,
-    const ProcessingConfig& config,
-    const TileConfig& tile_config,
-    int model_input_channels,
-    const std::string& sr_xmp,
-    std::function<void(const ProcessingProgress&)> progress_callback,
-    const std::atomic<bool>& cancel_flag,
-    uint64_t max_total_pixels)
-    -> expected<AnimatedUpscaleResult, AnimatedUpscaleError> {
+    std::string_view input_format, std::span<const uint8_t> raw_bytes, std::string_view output_format,
+    std::string_view input_label, Engine& engine, const ProcessingConfig& config, const TileConfig& tile_config,
+    int model_input_channels, const std::string& sr_xmp,
+    std::function<void(const ProcessingProgress&)> progress_callback, const std::atomic<bool>& cancel_flag,
+    uint64_t max_total_pixels) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError> {
     auto dec_res = AnimatedDecoder::open(input_format, raw_bytes, max_total_pixels);
     if (!dec_res.has_value()) {
         return std::unexpected(AnimatedUpscaleError{

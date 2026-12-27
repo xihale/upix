@@ -9,7 +9,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
-#include "utils/expected.hpp"
+#include <expected>
 #include "utils/encoder_options.hpp"
 #include "engine.hpp"
 
@@ -129,8 +129,7 @@ struct ProcessingConfig {
     }
 
     // 从 JSON 文件加载
-    static auto load(const std::filesystem::path& path)
-        -> expected<ProcessingConfig, std::string>;
+    static auto load(const std::filesystem::path& path) -> std::expected<ProcessingConfig, std::string>;
 
     // 序列化为 JSON 字符串
     auto to_json() const -> std::string;
@@ -150,7 +149,7 @@ struct ParsedGpuSpec {
 // (`0..kGpuIdMax`), a comma-separated list of unique non-negative integers
 // (`0,1,2`), or `auto`. Rejects empty tokens, negative indices in lists,
 // duplicates, and out-of-range indices.
-auto parse_gpu_id_spec(std::string_view spec) -> expected<ParsedGpuSpec, std::string>;
+auto parse_gpu_id_spec(std::string_view spec) -> std::expected<ParsedGpuSpec, std::string>;
 
 // Resolve target Vulkan GPU device indices from ProcessingConfig and the
 // enumerated devices. Validates explicit indices against available Vulkan GPUs;
@@ -158,19 +157,14 @@ auto parse_gpu_id_spec(std::string_view spec) -> expected<ParsedGpuSpec, std::st
 // integrated/other Vulkan GPUs when no discrete GPU is present); for default
 // single-GPU auto (`gpu_id == -1`, `gpu_ids` empty, `!auto_multi_gpu`), returns
 // `{-1}`.
-auto resolve_batch_gpu_targets(
-    const ProcessingConfig& config,
-    std::span<const DeviceCapability> devices) -> expected<std::vector<int>, std::string>;
+auto resolve_batch_gpu_targets(const ProcessingConfig& config, std::span<const DeviceCapability> devices)
+    -> std::expected<std::vector<int>, std::string>;
 
 // Resolve target output dimensions from input size, native model scale, and
 // ProcessingConfig sizing fields. When resolved dimensions match the native
 // model output, `needs_resize` is false so streaming encoders stay active.
-auto resolve_output_dimensions(
-    int input_width,
-    int input_height,
-    int native_scale,
-    const ProcessingConfig& config
-) -> expected<ResolvedOutputSize, std::string>;
+auto resolve_output_dimensions(int input_width, int input_height, int native_scale,
+                               const ProcessingConfig& config) -> std::expected<ResolvedOutputSize, std::string>;
 
 // Output format helpers shared by CLI / Android.
 auto normalize_output_format(std::string_view format) -> std::string;

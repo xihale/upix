@@ -85,13 +85,13 @@ public:
     std::vector<int> queue_tile_sizes;
     std::vector<int> float_tile_sizes;
 
-    auto initialize(DeviceType, int = -1) -> expected<void, EngineError> override { return {}; }
+    auto initialize(DeviceType, int = -1) -> std::expected<void, EngineError> override { return {}; }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
     auto load_model(const std::string&, const std::string&)
-        -> expected<void, EngineError> override { return {}; }
+        -> std::expected<void, EngineError> override { return {}; }
 
     auto process(const float* in, float* out, int w, int h, int c, const std::atomic<bool>&)
-        -> expected<void, EngineError> override {
+        -> std::expected<void, EngineError> override {
         host_process_calls++;
         (void)in;
         if (out != nullptr) {
@@ -120,7 +120,7 @@ public:
                            const std::vector<TileRegion>&, const TileConfig& config,
                            std::function<void(const ProcessingProgress&)>,
                            const std::atomic<bool>&)
-        -> expected<void, EngineError> override {
+        -> std::expected<void, EngineError> override {
         float_gpu_calls++;
         saw_tta_in_float = config.tta_mode;
         float_tile_sizes.push_back(config.tile_size);
@@ -137,7 +137,7 @@ public:
 
     auto process_tiles_gpu_u8_queue(const std::vector<GPUTileTaskU8>& tasks,
                                     const std::atomic<bool>&)
-        -> expected<void, EngineError> override {
+        -> std::expected<void, EngineError> override {
         u8_queue_calls++;
         if (!tasks.empty()) {
             const auto& task = tasks.front();
@@ -181,7 +181,7 @@ public:
                               const std::vector<TileRegion>&, const TileConfig& config,
                               std::function<void(const ProcessingProgress&)>,
                               const std::atomic<bool>&)
-        -> expected<void, EngineError> override {
+        -> std::expected<void, EngineError> override {
         u8_legacy_calls++;
         saw_tta_in_legacy = config.tta_mode;
         if (output != nullptr) {

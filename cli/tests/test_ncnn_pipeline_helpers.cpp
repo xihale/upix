@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#include <expected>
 
 namespace {
 
@@ -559,7 +560,7 @@ int test_run_prefetched_tile_batches() {
     std::vector<std::pair<size_t, size_t>> batches;
     auto res = upix::detail::run_prefetched_tile_batches<float>(
         img.data(), W, H, C, regions, cfg, 2, 0, cancel,
-        [&](const upix::detail::BatchWork<float>& batch) -> upix::expected<void, upix::EngineError> {
+        [&](const upix::detail::BatchWork<float>& batch) -> std::expected<void, upix::EngineError> {
             batches.emplace_back(batch.begin, batch.end);
             return {};
         });
@@ -572,7 +573,7 @@ int test_run_prefetched_tile_batches() {
     size_t calls = 0;
     auto err_res = upix::detail::run_prefetched_tile_batches<float>(
         img.data(), W, H, C, regions, cfg, 2, 0, cancel,
-        [&](const upix::detail::BatchWork<float>&) -> upix::expected<void, upix::EngineError> {
+        [&](const upix::detail::BatchWork<float>&) -> std::expected<void, upix::EngineError> {
             calls++;
             return std::unexpected(upix::EngineError{210, "simulated failure"});
         });

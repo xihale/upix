@@ -23,6 +23,7 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <expected>
 
 using namespace upix;  // NOLINT
 
@@ -88,17 +89,14 @@ auto make_endpoint(const std::filesystem::path& dir, std::string_view name)
 
 class FakeServeEngine final : public Engine {
 public:
-    auto initialize(DeviceType preferred, int = -1) -> expected<void, EngineError> override {
+    auto initialize(DeviceType preferred, int = -1) -> std::expected<void, EngineError> override {
         device_ = preferred;
         return {};
     }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-    auto load_model(const std::string&, const std::string&)
-        -> expected<void, EngineError> override {
-        return {};
-    }
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
     auto process(const float*, float* output, int width, int height, int channels,
-                 const std::atomic<bool>&) -> expected<void, EngineError> override {
+                 const std::atomic<bool>&) -> std::expected<void, EngineError> override {
         const size_t n = static_cast<size_t>(width) * 2 * static_cast<size_t>(height) * 2 *
                          static_cast<size_t>(channels);
         std::fill_n(output, n, 0.5f);
@@ -522,11 +520,10 @@ int main(int argc, char* argv[]) {
         ServeDaemon daemon;
         daemon.set_idle_timeout(0);  // --idle-secs=0: never exit, still unload engine
         daemon.set_engine_idle_timeout(std::chrono::seconds{1});
-        daemon.set_engine_factory(
-            [&]() -> expected<std::unique_ptr<Engine>, std::string> {
-                create_count.fetch_add(1, std::memory_order_relaxed);
-                return std::make_unique<FakeServeEngine>();
-            });
+        daemon.set_engine_factory([&]() -> std::expected<std::unique_ptr<Engine>, std::string> {
+            create_count.fetch_add(1, std::memory_order_relaxed);
+            return std::make_unique<FakeServeEngine>();
+        });
 
         std::string start_err;
         CHECK(daemon.start(sock_path, fake_models.string(), "fake-serve-x2",
@@ -592,10 +589,9 @@ int main(int argc, char* argv[]) {
             ServeDaemon daemon_off;
             daemon_off.set_idle_timeout(0);
             daemon_off.set_engine_idle_timeout(std::chrono::seconds{1});
-            daemon_off.set_engine_factory(
-                []() -> expected<std::unique_ptr<Engine>, std::string> {
-                    return std::make_unique<FakeServeEngine>();
-                });
+            daemon_off.set_engine_factory([]() -> std::expected<std::unique_ptr<Engine>, std::string> {
+                return std::make_unique<FakeServeEngine>();
+            });
             CHECK(daemon_off.start(sock_off, fake_models.string(), "fake-serve-x2",
                                    ServeDevice::CPU, &start_err) == 0);
             CHECK(GpuDeepIdleReaper::active_handles() == 1);

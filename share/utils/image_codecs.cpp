@@ -39,6 +39,7 @@ extern "C" {
 #include <webp/mux.h>
 #include <libdeflate.h>
 #include <zlib.h>
+#include <expected>
 }
 
 namespace upix::detail {
@@ -1329,12 +1330,9 @@ struct StripedPngWriter::Impl {
     }
 };
 
-auto StripedPngWriter::open(const std::filesystem::path& final_path,
-                            int width, int height, int channels,
-                            int level, const std::string& xmp,
-                            const ImageMetadata& metadata,
-                            int bit_depth)
-    -> expected<std::unique_ptr<StripedPngWriter>, ImageError> {
+auto StripedPngWriter::open(const std::filesystem::path& final_path, int width, int height, int channels, int level,
+                            const std::string& xmp, const ImageMetadata& metadata,
+                            int bit_depth) -> std::expected<std::unique_ptr<StripedPngWriter>, ImageError> {
     if (width <= 0 || height <= 0) {
         return std::unexpected(ImageError{3, "Invalid PNG dimensions"});
     }
@@ -1498,7 +1496,7 @@ void StripedPngWriter::write_rows_u16(int y0, int rows, const uint16_t* data) no
         });
 }
 
-auto StripedPngWriter::finish() -> expected<void, ImageError> {
+auto StripedPngWriter::finish() -> std::expected<void, ImageError> {
     if (!impl_) {
         return std::unexpected(ImageError{4, "streaming encoder not initialized"});
     }
@@ -1561,10 +1559,8 @@ auto png_libdeflate_level(int quality, const EncoderOptions& opts) -> int {
     return zlib_level == 0 ? 1 : std::clamp(zlib_level, 1, 9);
 }
 
-auto save_png_to_memory(const Image& image, int quality, const std::string& xmp,
-                        const EncoderOptions& opts,
-                        const ImageMetadata& metadata)
-    -> expected<std::vector<uint8_t>, ImageError> {
+auto save_png_to_memory(const Image& image, int quality, const std::string& xmp, const EncoderOptions& opts,
+                        const ImageMetadata& metadata) -> std::expected<std::vector<uint8_t>, ImageError> {
     // libdeflate-backed writer for 8-bit and 16-bit 1-4 channel images
     // (2.6x faster than libpng+zlib, ~8% smaller files). Failures are
     // compressor-alloc/zero-size-compress cases (OOM-class); return the
@@ -1583,10 +1579,8 @@ auto save_png_to_memory(const Image& image, int quality, const std::string& xmp,
 // kPngStreamingThresholdBytes): delegates to the same parallel striped
 // writer as StreamingImageEncoder so both paths produce identical output
 // with bounded O(stripes) RAM.
-auto save_png_streaming(const Image& image, const std::filesystem::path& path, int level,
-                        const std::string& xmp,
-                        const ImageMetadata& metadata,
-                        const EncoderOptions& opts) -> expected<void, ImageError> {
+auto save_png_streaming(const Image& image, const std::filesystem::path& path, int level, const std::string& xmp,
+                        const ImageMetadata& metadata, const EncoderOptions& opts) -> std::expected<void, ImageError> {
     const int target_bit_depth = resolve_output_bit_depth(image.bit_depth(), opts.bit_depth, "png");
     auto writer = StripedPngWriter::open(
         path, image.width(), image.height(), image.channels(), level, xmp, metadata,
@@ -1640,7 +1634,7 @@ auto save_png_streaming(const Image& image, const std::filesystem::path& path, i
     return (*writer)->finish();
 }
 
-auto load_png(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
+auto load_png(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError> {
     struct PngReadContext {
         const uint8_t* data;
         size_t size;
@@ -1878,10 +1872,8 @@ void configure_and_start_jpeg_compress(jpeg_compress_struct& cinfo,
     write_jpeg_metadata_markers(&cinfo, xmp, metadata);
 }
 
-auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp,
-                         const EncoderOptions& opts,
-                         const ImageMetadata& metadata)
-    -> expected<std::vector<uint8_t>, ImageError> {
+auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp, const EncoderOptions& opts,
+                         const ImageMetadata& metadata) -> std::expected<std::vector<uint8_t>, ImageError> {
     const int channels = image.channels();
     if (channels < 1 || channels > 4) {
         return std::unexpected(ImageError{15, "JPEG only supports 1 to 4 channels"});
@@ -1986,7 +1978,7 @@ auto jpeg_scale_denom(int width, int height, int max_dim) -> int {
 
 } // namespace
 
-auto load_jpeg(std::span<const uint8_t> buffer, int max_dim) -> expected<Image, ImageError> {
+auto load_jpeg(std::span<const uint8_t> buffer, int max_dim) -> std::expected<Image, ImageError> {
     jpeg_decompress_struct cinfo{};
     JpegErrorHook hook{};
 
@@ -2046,10 +2038,8 @@ auto load_jpeg(std::span<const uint8_t> buffer, int max_dim) -> expected<Image, 
     }
 }
 
-auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp,
-                         const EncoderOptions& opts,
-                         const ImageMetadata& metadata)
-    -> expected<std::vector<uint8_t>, ImageError> {
+auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp, const EncoderOptions& opts,
+                         const ImageMetadata& metadata) -> std::expected<std::vector<uint8_t>, ImageError> {
     const int width = image.width();
     const int height = image.height();
     const int channels = image.channels();
@@ -2119,7 +2109,7 @@ auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp
     return encoded;
 }
 
-auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
+auto load_webp(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError> {
     WebPBitstreamFeatures features{};
     if (WebPGetFeatures(buffer.data(), buffer.size(), &features) != VP8_STATUS_OK ||
         features.width <= 0 || features.height <= 0) {

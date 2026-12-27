@@ -200,8 +200,7 @@ auto cli_cancel_stop_token() -> std::stop_token {
     return CliCancelSignalRelay::instance().stop_token();
 }
 
-auto resolve_processing_config(const args::Process& a)
-    -> upix::expected<EffectiveProcessingConfig, std::string> {
+auto resolve_processing_config(const args::Process& a) -> std::expected<EffectiveProcessingConfig, std::string> {
     EffectiveProcessingConfig effective;
     auto& config = effective.config;
     bool loaded = false;
