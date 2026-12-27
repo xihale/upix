@@ -366,7 +366,7 @@ local ncnn_x86_isa = (has_config("native_isa") and is_plat("linux") and is_arch(
 -- binaries (release tarballs, dump-spirv) run directly with no rpath into
 -- xmake package dirs, so the real libomp shared runtime must not be a
 -- dependency. Android keeps real libomp (packaged inside the APK).
-add_requires("ncnn~runtime 20260526", {configs = {vulkan = true, online_spirv = false, x86_isa = ncnn_x86_isa, simpleomp = not is_plat("android")}})
+add_requires("ncnn~runtime 20260526", {configs = {vulkan = true, online_spirv = false, overlay_rev = "2", x86_isa = ncnn_x86_isa, simpleomp = not is_plat("android")}})
 -- Version policy (component audit 2026-09-15): anything statically embedded
 -- in the Android APK must not resolve to a silently ancient version — xrepo
 -- ships libwebp 1.3.0 to this day (missing the CVE-2023-4863 fix), which the
@@ -408,7 +408,7 @@ end
 
 if not is_plat("android") then
     if not is_cross() then
-        add_requires("ncnn~glslang 20260526", {configs = {vulkan = true, online_spirv = true, skip_device_defines = true, portable_coopmat_define = true, x86_isa = ncnn_x86_isa, simpleomp = true}})
+        add_requires("ncnn~glslang 20260526", {configs = {vulkan = true, online_spirv = true, skip_device_defines = true, portable_coopmat_define = true, overlay_rev = "2", x86_isa = ncnn_x86_isa, simpleomp = true}})
     end
     add_requires("qr-code-generator-cpp")
     add_requires("cli11")

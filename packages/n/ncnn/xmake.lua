@@ -18,6 +18,10 @@ package("ncnn")
     add_configs("online_spirv",  {description = "Compile SPIR-V online with glslang", default = true, type = "boolean"})
     add_configs("skip_device_defines", {description = "Omit live GpuInfo macros from SPIR-V", default = false, type = "boolean"})
     add_configs("portable_coopmat_define", {description = "Define portable VK_KHR_cooperative_matrix macro under skip_device_defines", default = false, type = "boolean"})
+    -- Bump overlay_rev whenever patches in on_install() change so xmake's
+    -- package buildhash invalidates stale cached installs on CI (restore-keys)
+    -- and persistent self-hosted runners (xmake hashes configs, not on_install).
+    add_configs("overlay_rev",   {description = "Local ncnn overlay patch revision", default = "2", type = "string"})
     -- x86 kernel dispatch variants: "auto" probes the build host's CPU and
     -- skips compiling variants it could never dispatch to (they are
     -- runtime-dispatched, so this is dead weight). Falls back to upstream
