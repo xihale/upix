@@ -856,7 +856,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                                       static_cast<size_t>(state.task->channels);
             const size_t active_u8_words = (band_bytes + 3u) / 4u;
             const ncnn::VkMat download_src =
-                (rows < state.band_rows)
+                (active_u8_words < static_cast<size_t>(state.band_u8_words))
                     ? detail::flat_1d_vkmat_prefix(slot.u8, active_u8_words)
                     : slot.u8;
             ncnn::Mat band_scratch = detail::record_u8_download(cmd, download_src, opt);
@@ -1032,7 +1032,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     }
 
                     // Check logical ring-slot availability before touching the
-                    // command buffer so a chunk never overwrites an un-flushed band.
+                    // command buffer so a chunk never overwrites an un-flushed band
+                    // or a band slot whose u8 download is still deferred in this
+                    // same VkCompute command buffer (on mappable/ReBAR VRAM,
+                    // record_clone reads slot.u8 on CPU after submit_and_wait).
                     const int first_band =
                         band_geometry::first_band(region.y, scale_factor_, state.band_rows);
                     const int last_band = band_geometry::last_band(
@@ -1041,7 +1044,8 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     for (int b = first_band; b <= last_band; ++b) {
                         const QueueTaskState::BandSlot& bslot =
                             state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
-                        if (bslot.band >= 0 && bslot.band != b) {
+                        if (bslot.band != b &&
+                            (bslot.band >= 0 || (bslot.inflight_slot_mask & slot_bit) != 0)) {
                             band_conflict = true;
                             break;
                         }

@@ -654,6 +654,36 @@ void test_vulkan_u8_queue_pooling_and_band_prefix(const char* self_exe) {
         CHECK(out == expected_outputs[0]);
     }
 
+    // Single-task 3-band ring-wrap regression check (96x176, tile=64, overlap=8
+    // -> 3 bands on a 2-slot ring): band 2 must not overwrite band 0's slot.u8
+    // inside the same VkCompute before band 0's deferred download completes.
+    {
+        constexpr int kWrapW = 96;
+        constexpr int kWrapH = 176;
+        constexpr int kWrapC = 3;
+        TileConfig wrap_cfg{64, 8, 1};
+        const auto wrap_in = make_u8_image(kWrapW, kWrapH, kWrapC, 7);
+        const auto wrap_regions = TileProcessor{}.compute_tile_layout(kWrapW, kWrapH, wrap_cfg);
+        const size_t wrap_out_bytes = static_cast<size_t>(kWrapW * scale) *
+                                      static_cast<size_t>(kWrapH * scale) *
+                                      static_cast<size_t>(kWrapC);
+        std::vector<uint8_t> wrap_legacy(wrap_out_bytes, 0);
+        CHECK(engine->process_tiles_gpu_u8(
+            wrap_in.data(), wrap_legacy.data(), kWrapW, kWrapH, kWrapC,
+            wrap_regions, wrap_cfg, nullptr, no_cancel).has_value());
+        std::vector<uint8_t> wrap_queue(wrap_out_bytes, 0);
+        GPUTileTaskU8 task;
+        task.input_data = wrap_in.data();
+        task.output_data = wrap_queue.data();
+        task.input_width = kWrapW;
+        task.input_height = kWrapH;
+        task.channels = kWrapC;
+        task.regions = &wrap_regions;
+        task.config = wrap_cfg;
+        CHECK(engine->process_tiles_gpu_u8_queue({task}, no_cancel).has_value());
+        CHECK(wrap_queue == wrap_legacy);
+    }
+
     engine->unload_model();
     std::println("2. Vulkan U8 queue pooling, reuse, unload, and trailing band prefix: OK");
 
