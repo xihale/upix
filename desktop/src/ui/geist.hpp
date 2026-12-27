@@ -221,9 +221,6 @@ struct Tokens {
     ImU32 faint;          // placeholder / disabled ink (--ink-disabled)
     ImU32 ctaDisabledBg;  // disabled CTA background
     ImU32 ctaDisabledFg;  // disabled CTA foreground
-    // primary action aliases (solid ink, NOT colored)
-    ImU32 primary;
-    ImU32 onPrimary;
     // the single accent
     ImU32 accent;         // Vercel blue
     ImU32 accentHover;
@@ -288,8 +285,6 @@ inline const Tokens& tokens() {
         /*faint*/           hex(0x52525B),
         /*ctaDisabledBg*/   hex(0x18181C),
         /*ctaDisabledFg*/   hex(0x63636E),
-        /*primary*/         hex(0xEDEDEF),
-        /*onPrimary*/       hex(0x09090B),
         /*accent*/          hex(0x3291FF),
         /*accentHover*/     hex(0x66B2FF),
         /*accentSoft*/      rgba(50, 145, 255, 51),
@@ -347,8 +342,6 @@ inline const Tokens& tokens() {
         /*faint*/           hex(0xA3A3A3),
         /*ctaDisabledBg*/   hex(0xF3F3F3),
         /*ctaDisabledFg*/   hex(0x999999),
-        /*primary*/         hex(0x171717),
-        /*onPrimary*/       hex(0xFFFFFF),
         /*accent*/          hex(0x0070F3),
         /*accentHover*/     hex(0x0761D1),
         /*accentSoft*/      hex(0xD3E5FF),

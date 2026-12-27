@@ -1,5 +1,5 @@
-// ui/controls/buttons.hpp — Geist action buttons: ghost, chip, primary CTA,
-// secondary, quiet, icon-only, and two-step destructive confirm buttons.
+// ui/controls/buttons.hpp — Geist action buttons: primary CTA, secondary,
+// quiet, icon-only, and two-step destructive confirm buttons.
 #pragma once
 
 #include "ui/controls/chips.hpp"
@@ -39,104 +39,6 @@ inline void disarmConfirm(ImGuiID id) {
         it->second.armed = false;
         it->second.remainingSec = 0.0f;
     }
-}
-
-// ---------------------------------------------------------------------------
-// Quiet ghost chip (h24, px8, radius 6): no fill until hover (container),
-// muted 11px label. Press spring 0.97. Disabled: faint text, no press.
-// ---------------------------------------------------------------------------
-inline bool ghostButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* font,
-                        ImVec2 p0, float alignW = 0.0f, bool enabled = true) {
-    const auto& t = geist::tokens();
-    const char* safeLabel = label ? label : "";
-    const float fs = dp(geom::LABEL);
-    const float r = dp(geist::radius::MD);
-    const ImVec2 ts = calcText(font, fs, safeLabel);
-    p0 = snapPt(p0);
-
-    static flex::Context ctx;
-    flex::Layout fx(ctx);
-    auto row = fx.row({
-        .padding = flex::Edges::xy(dp(geom::GHOST_PX), 0.0f),
-        .justify = flex::Justify::Center,
-        .align = flex::Align::Center,
-        .width = (alignW > 0.0f) ? flex::Fixed(alignW) : flex::Auto(),
-        .height = flex::Fixed(dp(geom::GHOST_H)),
-    });
-    const flex::Slot lblSlot = row.slot(flex::Shrink(std::ceil(ts.x), 1.0f).min(0.0f), flex::Fixed(ts.y));
-    const flex::Rect box = fx.solveAuto(p0);
-    const flex::Rect lr = fx.rect(lblSlot);
-
-    const detail::Hit h = detail::hit(id, box.p0(), box.p1(), enabled);
-    const float hovT = motion::hoverFactor(detail::salt(id, 5), enabled && h.hovered);
-    const float press = motion::pressScale(id, h.held, motion::PRESS_SCALE);
-    ImVec2 q0, q1;
-    detail::scaled(box.p0(), box.p1(), enabled ? press : 1.0f, q0, q1);
-    if (dl) {
-        if (enabled && (h.held || hovT > 0.01f)) {
-            hoverWashAlpha(dl, q0, q1, r, h.held ? 1.0f : hovT, h.held ? 0.13f : 0.09f);
-        }
-        const ImU32 ink = enabled ? motion::mix(t.mute, t.ink, h.held ? 1.0f : hovT) : t.faint;
-        if (ts.x > lr.w) {
-            const std::string fitted = fitTextEllipsis(font, fs, safeLabel, lr.w);
-            drawTextCentered(dl, font, fs, q0, q1, ink, fitted.c_str());
-        } else {
-            drawTextCentered(dl, font, fs, q0, q1, ink, safeLabel);
-        }
-        detail::focusRing(dl, box.p0(), box.p1(), r, h.focused);
-    }
-    return h.clicked;
-}
-
-// Chip button (h24, px8, radius 6): container fill + hairline, 11px ink.
-// Hover eases toward `high`. Press spring 0.97.
-inline bool chipButton(ImDrawList* dl, ImGuiID id, const char* label, ImFont* font,
-                       ImVec2 p0, float alignW = 0.0f, bool enabled = true) {
-    const auto& t = geist::tokens();
-    const char* safeLabel = label ? label : "";
-    const float fs = dp(geom::LABEL);
-    const float r = dp(geist::radius::MD);
-    const ImVec2 ts = calcText(font, fs, safeLabel);
-    p0 = snapPt(p0);
-
-    static flex::Context ctx;
-    flex::Layout fx(ctx);
-    auto row = fx.row({
-        .padding = flex::Edges::xy(dp(geom::GHOST_PX), 0.0f),
-        .justify = flex::Justify::Center,
-        .align = flex::Align::Center,
-        .width = (alignW > 0.0f) ? flex::Fixed(alignW) : flex::Auto(),
-        .height = flex::Fixed(dp(geom::GHOST_H)),
-    });
-    const flex::Slot lblSlot = row.slot(flex::Shrink(std::ceil(ts.x), 1.0f).min(0.0f), flex::Fixed(ts.y));
-    const flex::Rect box = fx.solveAuto(p0);
-    const flex::Rect lr = fx.rect(lblSlot);
-
-    const detail::Hit h = detail::hit(id, box.p0(), box.p1(), enabled);
-    const float hovT = motion::hoverFactor(detail::salt(id, 5), enabled && h.hovered);
-    const float press = motion::pressScale(detail::salt(id, 1), h.held, motion::PRESS_SCALE);
-    ImVec2 q0, q1;
-    detail::scaled(box.p0(), box.p1(), enabled ? press : 1.0f, q0, q1);
-    if (dl) {
-        if (!enabled) {
-            finish(dl, q0, q1, Finish::Raised, r);
-            dl->AddRect(q0, q1, t.outline, r, 0, hairlinePx());
-        } else {
-            const ImU32 activeBg = (geist::mode() == geist::Mode::Dark) ? t.highest : t.high;
-            const ImU32 bg = h.held ? activeBg : motion::mix(t.container, t.high, hovT);
-            dl->AddRectFilled(q0, q1, bg, r);
-            dl->AddRect(q0, q1, motion::mix(t.outline, t.outlineStrong, h.held ? 1.0f : hovT), r, 0, hairlinePx());
-        }
-        const ImU32 ink = enabled ? t.ink : t.mute;
-        if (ts.x > lr.w) {
-            const std::string fitted = fitTextEllipsis(font, fs, safeLabel, lr.w);
-            drawTextCentered(dl, font, fs, q0, q1, ink, fitted.c_str());
-        } else {
-            drawTextCentered(dl, font, fs, q0, q1, ink, safeLabel);
-        }
-        detail::focusRing(dl, box.p0(), box.p1(), r, h.focused);
-    }
-    return h.clicked;
 }
 
 // Main CTA. Solid ink, NO scale (§2.2) — PRESS spring sinks 1 physical pixel

@@ -1,5 +1,5 @@
 // ui/controls/surfaces.hpp — Geist Finish surfaces, layered shadows, cards,
-// card rows, and scrollbar indicators.
+// and scrollbar indicators.
 #pragma once
 
 #include "ui/controls/primitives.hpp"
@@ -358,82 +358,6 @@ inline ImVec4 flatSection(ImDrawList* dl, ImVec2 p0, ImVec2 p1,
     if ((f >> IM_COL32_A_SHIFT) > 0) dl->AddRectFilled(p0, p1, f, radius);
     if ((b >> IM_COL32_A_SHIFT) > 0) dl->AddRect(p0, p1, b, radius, 0, hairlinePx());
     return ImVec4(p0.x, p0.y, p1.x, p1.y);
-}
-
-// Row chrome inside a card section (44px+ min height, title + optional subtitle).
-// Returns {rowBottomY, rightAnchorX, centerY, hovered, clicked} via CardRowResult.
-struct CardRowResult {
-    float bottomY = 0.0f;
-    float rightAnchorX = 0.0f;
-    float centerY = 0.0f;
-    bool hovered = false;
-    bool clicked = false;
-};
-
-inline CardRowResult cardRow(ImDrawList* dl, ImGuiID id, ImVec2 p0, float width,
-                             const char* title, const char* subtitle, ImFont* font,
-                             bool interactive = false, float rightReserveW = 0.0f) {
-    const auto& t = geist::tokens();
-    p0 = snapPt(p0);
-    const char* safeTitle = title ? title : "";
-    const bool hasSub = subtitle && subtitle[0] != '\0';
-    const float bodyFs = dp(geist::type::BODY);
-    const float subFs = dp(geom::ROW_SUB);
-    const float rowPadX = dp(geom::ROW_PX);
-    const float rowPadY = dp(geom::ROW_PY);
-    const float rowRadius = dp(geist::radius::MD);
-    const ImVec2 tsz = calcText(font, bodyFs, safeTitle);
-    const ImVec2 ssz = hasSub ? calcText(font, subFs, subtitle) : ImVec2(0.0f, 0.0f);
-
-    static flex::Context ctx;
-    flex::Layout fx(ctx);
-    auto row = fx.row({
-        .padding = flex::Edges::xy(rowPadX, rowPadY),
-        .gap = 0.0f,
-        .align = flex::Align::Center,
-        .width = flex::Fixed(std::max(0.0f, width)),
-        .height = flex::Auto().min(dp(geom::ROW_MIN_H)),
-    });
-    auto textCol = row.col({
-        .gap = dp(3.0f),
-        .width = flex::Grow(1.0f).min(dp(40.0f)),
-        .height = flex::Auto(),
-    });
-    const flex::Slot titleSlot = textCol.slot(flex::Grow(1.0f), flex::Fixed(tsz.y));
-    const flex::Slot subSlot = textCol.slot(flex::Grow(1.0f), flex::Fixed(ssz.y),
-                                            flex::AlignSelf::Auto, {}, hasSub);
-    const flex::Slot rightSlot = row.slot(flex::Fixed(std::max(0.0f, rightReserveW)),
-                                          flex::Fixed(0.0f), flex::AlignSelf::Center, {},
-                                          rightReserveW > 0.0f);
-    const flex::Rect rowR = fx.solveWidth(p0, width);
-    (void)rightSlot;
-
-    CardRowResult res;
-    res.bottomY = rowR.bottom();
-    res.rightAnchorX = rowR.right() - rowPadX;
-    res.centerY = rowR.midY();
-
-    if (interactive) {
-        const detail::Hit hitRes = detail::hit(id, rowR.p0(), rowR.p1(), true);
-        res.hovered = hitRes.hovered;
-        res.clicked = hitRes.clicked;
-        const float hovT = motion::hoverFactor(detail::salt(id, 1), hitRes.hovered);
-        if (hitRes.held || hovT > 0.01f) {
-            const flex::Rect washR = rowR.inset(dp(2.0f));
-            hoverWashAlpha(dl, washR.p0(), washR.p1(), rowRadius,
-                           hitRes.held ? 1.0f : hovT,
-                           hitRes.held ? (geom::HOVER_WASH * 1.4f) : geom::HOVER_WASH);
-        }
-        detail::focusRing(dl, rowR.p0(), rowR.p1(), rowRadius, hitRes.focused);
-    }
-
-    const flex::Rect tr = fx.rect(titleSlot);
-    ellipsisTextCentered(dl, font, bodyFs, tr.x, tr.y, tr.bottom(), tr.w, t.ink, safeTitle);
-    if (fx.isVisible(subSlot)) {
-        const flex::Rect sr = fx.rect(subSlot);
-        ellipsisTextCentered(dl, font, subFs, sr.x, sr.y, sr.bottom(), sr.w, t.mute, subtitle);
-    }
-    return res;
 }
 
 // Subtle 3px inset scrollbar thumb (6px vertical margin, min 28px tall, 1.5px radius).

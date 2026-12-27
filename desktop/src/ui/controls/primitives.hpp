@@ -263,12 +263,8 @@ using upix::ui::hasNonAsciiUtf8;
 
 // Geometry from ui.rs / web theme.css. Draw hairlines with hairlinePx(), not the literal 1.
 namespace geom {
-inline constexpr float GHOST_H = 28.0f;
-inline constexpr float GHOST_PX = 10.0f;
 inline constexpr float LABEL = geist::type::LABEL;
 inline constexpr float ROW_MIN_H = 52.0f;
-inline constexpr float ROW_PX = 16.0f;
-inline constexpr float ROW_PY = 10.0f;
 inline constexpr float ROW_GAP = 12.0f;
 inline constexpr float ROW_SUB = geist::type::BODY_SMALL;
 inline constexpr float ICON = 20.0f;

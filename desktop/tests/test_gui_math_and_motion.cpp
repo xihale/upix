@@ -509,24 +509,6 @@ int main() {
         // drive; scrollThumb and modalDismiss keep dedicated parametrized
         // drivers below.
         const ControlRow kControlRegistry[] = {
-            {.name = "ghostButton", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
-             .draw =
-                 [&](MatrixProbe& p, bool en, bool, bool menu) {
-                     p.target = ImVec2(70.0f, 44.0f);
-                     p.fired |= ctl::ghostButton(ImGui::GetWindowDrawList(), 20001, "Ghost",
-                                                 ImGui::GetFont(), ImVec2(30.0f, 30.0f), 80.0f, en);
-                     p.hovered = !menu && ImGui::IsItemHovered();
-                     p.hoverValid = true;
-                 }},
-            {.name = "chipButton", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
-             .draw =
-                 [&](MatrixProbe& p, bool en, bool, bool menu) {
-                     p.target = ImVec2(70.0f, 44.0f);
-                     p.fired |= ctl::chipButton(ImGui::GetWindowDrawList(), 20002, "Filter",
-                                                ImGui::GetFont(), ImVec2(30.0f, 30.0f), 80.0f, en);
-                     p.hovered = !menu && ImGui::IsItemHovered();
-                     p.hoverValid = true;
-                 }},
             {.name = "primaryCta", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
              .draw =
                  [&](MatrixProbe& p, bool en, bool, bool menu) {
@@ -669,17 +651,6 @@ int main() {
                      p.fired |= ctl::toggle(ImGui::GetWindowDrawList(), 20015, ImVec2(30.0f, 30.0f),
                                             toggleChecked, en);
                      p.hovered = !menu && ImGui::IsItemHovered();
-                     p.hoverValid = true;
-                 }},
-            {.name = "cardRow", .kind = ctl::HitKind::click, .enableable = true, .lockable = false,
-             .draw =
-                 [&](MatrixProbe& p, bool en, bool, bool menu) {
-                     p.target = ImVec2(130.0f, 56.0f);
-                     const ctl::CardRowResult cr = ctl::cardRow(ImGui::GetWindowDrawList(), 20014,
-                                                                ImVec2(30.0f, 30.0f), 200.0f, "Title",
-                                                                "Sub", ImGui::GetFont(), en);
-                     p.fired |= cr.clicked;
-                     p.hovered = (en && !menu) && ImGui::IsItemHovered(); // inert rows submit no item
                      p.hoverValid = true;
                  }},
         };
@@ -910,8 +881,8 @@ int main() {
         // Hover exclusivity: two controls far apart in the same frame — at most
         // one hovered, and the cursor decision always names the hovered one.
         {
-            const ControlRow& ghostRow = findRow("ghostButton");
-            bool hGhost = false;
+            const ControlRow& btnRow = findRow("secondaryButton");
+            bool hBtn = false;
             bool hField = false;
             ImGuiMouseCursor exclCur = ImGuiMouseCursor_Arrow;
             auto dualFrame = [&](const ImVec2& at) {
@@ -921,8 +892,8 @@ int main() {
                 ImGui::SetNextWindowSize(kProbeWinSize);
                 ImGui::Begin("matrix", nullptr, kProbeWindowFlags);
                 MatrixProbe pa;
-                ghostRow.draw(pa, true, false, false);
-                hGhost = pa.hovered;
+                btnRow.draw(pa, true, false, false);
+                hBtn = pa.hovered;
                 int exclValue = 50;
                 ctl::qualityField(nullptr, 20012, ImVec2(200.0f, 30.0f), exclValue, 0, 100, nullptr, true);
                 hField = ImGui::IsItemHovered();
@@ -931,16 +902,16 @@ int main() {
                 ImGui::EndFrame();
             };
             resetInput();
-            dualFrame(ImVec2(70.0f, 44.0f)); // over the ghost button only
-            CHECK(hGhost && !hField);
+            dualFrame(ImVec2(100.0f, 53.0f)); // over the secondary button only
+            CHECK(hBtn && !hField);
             CHECK(exclCur == ImGuiMouseCursor_Hand);
             resetInput();
             dualFrame(ImVec2(228.0f, 43.0f)); // over the quality field's input only
-            CHECK(!hGhost && hField);
+            CHECK(!hBtn && hField);
             CHECK(exclCur == ImGuiMouseCursor_TextInput);
             resetInput();
             dualFrame(kAway); // over neither
-            CHECK(!hGhost && !hField);
+            CHECK(!hBtn && !hField);
             CHECK(exclCur == ImGuiMouseCursor_Arrow);
         }
 
