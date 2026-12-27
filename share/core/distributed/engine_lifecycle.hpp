@@ -30,7 +30,7 @@
 
 #include "core/engine.hpp"
 #include "core/idle_policy.hpp"
-#include "utils/expected.hpp"
+#include <expected>
 
 namespace upix {
 
@@ -64,8 +64,7 @@ public:
 // flight while the engine is being destroyed.
 class IdleEngineSlot {
 public:
-    using Factory =
-        std::function<expected<std::unique_ptr<Engine>, std::string>()>;
+    using Factory = std::function<std::expected<std::unique_ptr<Engine>, std::string>()>;
 
     IdleEngineSlot(Factory factory, EngineIdlePolicy policy);
     ~IdleEngineSlot() = default;
@@ -75,8 +74,7 @@ public:
     // The live engine, created on first use and recreated after a release.
     // On factory failure nothing is cached (a retry may succeed) and the
     // factory's error is returned.
-    auto acquire(std::chrono::steady_clock::time_point now)
-        -> expected<Engine*, std::string>;
+    auto acquire(std::chrono::steady_clock::time_point now) -> std::expected<Engine*, std::string>;
 
     // Record activity on the current engine; no-op when there is none.
     void touch(std::chrono::steady_clock::time_point now);

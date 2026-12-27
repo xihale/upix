@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <vector>
+#include <expected>
 
 namespace upix::detail {
 
@@ -83,7 +84,7 @@ struct BitfieldChannel {
     }
 };
 
-auto check_bmp_allocation(int width, int height, int channels) -> expected<void, ImageError> {
+auto check_bmp_allocation(int width, int height, int channels) -> std::expected<void, ImageError> {
     if (width <= 0 || height <= 0 || width > kMaxImageDimension || height > kMaxImageDimension) {
         return std::unexpected(ImageError{12, "BMP dimensions out of supported range"});
     }
@@ -97,7 +98,7 @@ auto check_bmp_allocation(int width, int height, int channels) -> expected<void,
 
 }  // namespace
 
-auto load_bmp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
+auto load_bmp(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError> {
     // 14-byte BITMAPFILEHEADER + at least 12-byte BITMAPCOREHEADER.
     if (buffer.size() < 26 || buffer[0] != 'B' || buffer[1] != 'M') {
         return std::unexpected(ImageError{10, "Invalid BMP signature or truncated header"});
@@ -373,7 +374,7 @@ auto load_bmp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     return img;
 }
 
-auto save_bmp_to_memory(const Image& image) -> expected<std::vector<uint8_t>, ImageError> {
+auto save_bmp_to_memory(const Image& image) -> std::expected<std::vector<uint8_t>, ImageError> {
     if (!image.valid()) {
         return std::unexpected(ImageError{20, "Cannot save invalid image as BMP"});
     }

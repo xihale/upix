@@ -329,24 +329,16 @@ struct TileBufferPool {
 // The output accumulator and the engine call both follow it; the FinalizeFn
 // maps it back onto the caller's real pixel stride.
 template <size_t ReadyQueueCapacity, typename ExtractFn, typename FinalizeFn>
-auto run_tiled_cpu_pipeline(
-    TileProcessor& processor,
-    Engine& engine,
-    const std::vector<TileRegion>& initial_regions,
-    const TileConfig& initial_config,
-    int input_width,
-    int input_height,
-    int model_channels,
-    int output_bytes_per_value,
-    const std::function<void(const ProcessingProgress&)>& progress_callback,
-    const std::atomic<bool>& cancel_flag,
-    ExtractFn extract_tile_fn,
-    // Consumes one completed output band: acc/weight are band-local buffers
-    // covering rows [row0, row0 + rows) of the output; the final store/normalize
-    // for those rows happens here. Called from the blend thread while bands
-    // complete, in strict top-to-bottom order.
-    FinalizeFn finalize_fn
-) -> expected<void, TileProcessorError> {
+auto run_tiled_cpu_pipeline(TileProcessor& processor, Engine& engine, const std::vector<TileRegion>& initial_regions,
+                            const TileConfig& initial_config, int input_width, int input_height, int model_channels,
+                            int output_bytes_per_value,
+                            const std::function<void(const ProcessingProgress&)>& progress_callback,
+                            const std::atomic<bool>& cancel_flag, ExtractFn extract_tile_fn,
+                            // Consumes one completed output band: acc/weight are band-local buffers
+                            // covering rows [row0, row0 + rows) of the output; the final store/normalize
+                            // for those rows happens here. Called from the blend thread while bands
+                            // complete, in strict top-to-bottom order.
+                            FinalizeFn finalize_fn) -> std::expected<void, TileProcessorError> {
     const int scale_factor = engine.get_scale_factor();
     const int output_width = input_width * scale_factor;
     const int output_height = input_height * scale_factor;
@@ -740,7 +732,7 @@ auto run_tiled_cpu_pipeline(
                     return true;
                 }
 
-                expected<void, EngineError> result;
+                std::expected<void, EngineError> result;
                 if (offset == 0 && count == inputs.size()) {
                     result = engine.process_batch(
                         inputs, outputs, tile_w, tile_h, model_channels, cancel_flag);
@@ -1511,12 +1503,10 @@ auto step_gpu_oom_ladder(
 
 } // namespace
 
-auto TileProcessor::process_image(const float* input_data, float* output_data,
-                                    int input_width, int input_height, int channels,
-                                    Engine& engine, const TileConfig& config,
-                                    std::function<void(const ProcessingProgress&)> progress_callback,
-                                    const std::atomic<bool>& cancel_flag)
-    -> expected<void, TileProcessorError> {
+auto TileProcessor::process_image(const float* input_data, float* output_data, int input_width, int input_height,
+                                  int channels, Engine& engine, const TileConfig& config,
+                                  std::function<void(const ProcessingProgress&)> progress_callback,
+                                  const std::atomic<bool>& cancel_flag) -> std::expected<void, TileProcessorError> {
     return process_image_impl(
         input_data, output_data, input_width, input_height, channels, channels,
         engine, config, std::move(progress_callback), cancel_flag, nullptr);
@@ -1534,7 +1524,7 @@ auto TileProcessor::process_image_impl(
     std::function<void(const ProcessingProgress&)> progress_callback,
     const std::atomic<bool>& cancel_flag,
     const DirectAlphaSourceF32* direct_alpha
-) -> expected<void, TileProcessorError> {
+) -> std::expected<void, TileProcessorError> {
 
     if (input_data == nullptr || output_data == nullptr) {
         return std::unexpected(TileProcessorError{3, "Null image buffer for processing"});
@@ -1689,19 +1679,11 @@ auto TileProcessor::process_image_impl(
         });
 }
 
-auto TileProcessor::process_image_u8(
-    const uint8_t* input_data,
-    uint8_t* output_data,
-    int input_width,
-    int input_height,
-    int channels,
-    Engine& engine,
-    const TileConfig& config,
-    std::function<void(const ProcessingProgress&)> progress_callback,
-    const std::atomic<bool>& cancel_flag,
-    bool enable_alpha_bicubic,
-    RowBandSink row_band_sink
-) -> expected<void, TileProcessorError> {
+auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_data, int input_width, int input_height,
+                                     int channels, Engine& engine, const TileConfig& config,
+                                     std::function<void(const ProcessingProgress&)> progress_callback,
+                                     const std::atomic<bool>& cancel_flag, bool enable_alpha_bicubic,
+                                     RowBandSink row_band_sink) -> std::expected<void, TileProcessorError> {
     return process_image_u8_impl(
         input_data, output_data, input_width, input_height, channels, channels,
         engine, config, std::move(progress_callback), cancel_flag,
@@ -1722,7 +1704,7 @@ auto TileProcessor::process_image_u8_impl(
     bool enable_alpha_bicubic,
     RowBandSink row_band_sink,
     const DirectAlphaSourceU8* direct_alpha
-) -> expected<void, TileProcessorError> {
+) -> std::expected<void, TileProcessorError> {
     if (input_data == nullptr || (output_data == nullptr && !row_band_sink)) {
         return std::unexpected(TileProcessorError{3, "Null image buffer for u8 processing"});
     }
@@ -2165,20 +2147,12 @@ auto TileProcessor::process_image_u8_impl(
         });
 }
 
-auto TileProcessor::process_image_u8_multipass(
-    const uint8_t* input_data,
-    uint8_t* output_data,
-    int input_width,
-    int input_height,
-    int channels,
-    Engine& engine,
-    const TileConfig& config,
-    bool double_upscale,
-    std::function<void(const ProcessingProgress&)> progress_callback,
-    const std::atomic<bool>& cancel_flag,
-    bool enable_alpha_bicubic,
-    RowBandSink row_band_sink
-) -> expected<void, TileProcessorError> {
+auto TileProcessor::process_image_u8_multipass(const uint8_t* input_data, uint8_t* output_data, int input_width,
+                                               int input_height, int channels, Engine& engine, const TileConfig& config,
+                                               bool double_upscale,
+                                               std::function<void(const ProcessingProgress&)> progress_callback,
+                                               const std::atomic<bool>& cancel_flag, bool enable_alpha_bicubic,
+                                               RowBandSink row_band_sink) -> std::expected<void, TileProcessorError> {
     if (!double_upscale) {
         return process_image_u8(
             input_data, output_data, input_width, input_height, channels,
@@ -2338,14 +2312,9 @@ auto TileProcessor::process_image_u8_multipass(
 }
 
 auto TileProcessor::process_image_u16_multipass(
-    const Image& input,
-    Image& output,
-    Engine& engine,
-    const TileConfig& config,
-    bool double_upscale,
+    const Image& input, Image& output, Engine& engine, const TileConfig& config, bool double_upscale,
     std::function<void(const ProcessingProgress&)> progress_callback,
-    const std::atomic<bool>& cancel_flag
-) -> expected<void, TileProcessorError> {
+    const std::atomic<bool>& cancel_flag) -> std::expected<void, TileProcessorError> {
     if (!input.valid()) {
         return std::unexpected(TileProcessorError{3, "Null image buffer for 16-bit processing"});
     }

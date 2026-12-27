@@ -11,8 +11,7 @@
 
 namespace upix {
 
-auto initialize_engine(SetupDevice device, int gpu_id)
-    -> expected<std::unique_ptr<Engine>, std::string> {
+auto initialize_engine(SetupDevice device, int gpu_id) -> std::expected<std::unique_ptr<Engine>, std::string> {
     auto engine = create_ncnn_engine();
 
     // ── initialize ───────────────────────────────────────────────────────────
@@ -77,12 +76,8 @@ auto switch_model(
     return true;
 }
 
-auto setup_engine(
-    SetupDevice device,
-    std::string_view models_dir,
-    std::string_view model_name,
-    int gpu_id
-) -> expected<EngineSetupResult, std::string> {
+auto setup_engine(SetupDevice device, std::string_view models_dir, std::string_view model_name,
+                  int gpu_id) -> std::expected<EngineSetupResult, std::string> {
     EngineSetupResult result;
 
     // ── scan_models ──────────────────────────────────────────────────────────

@@ -25,6 +25,7 @@
 #include <print>
 #include <string>
 #include <vector>
+#include <expected>
 
 #include "args.hpp"
 #include "cli_app.hpp"
@@ -821,7 +822,7 @@ int cmd_process(const args::Process& a) {
             }
         };
         upix::TileProcessor processor;
-        upix::expected<void, upix::TileProcessorError> process_result;
+        std::expected<void, upix::TileProcessorError> process_result;
         if (use_u16_pipeline) {
             process_result = processor.process_image_u16_multipass(
                 image, output_image,

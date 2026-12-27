@@ -9,7 +9,7 @@
 #include "core/model_manager.hpp"
 #include "core/tile_processor.hpp"
 #include "core/config.hpp"
-#include "utils/expected.hpp"
+#include <expected>
 #include "utils/image.hpp"
 #include <array>
 #include <deque>
@@ -84,8 +84,7 @@ public:
 
     // The coordinator's long-term Ed25519 identity signs the ECDH handshake
     // transcript; the TrustStore contains only explicitly approved phones.
-    auto start(uint16_t port, IdentityKey& identity)
-        -> expected<void, CoordinatorError>;
+    auto start(uint16_t port, IdentityKey& identity) -> std::expected<void, CoordinatorError>;
 
     void stop();
     bool is_running() const;
@@ -102,12 +101,8 @@ public:
 
     // Optional override for process_locally() used by loopback unit tests to
     // drive Coordinator::pump_session_submits without GPU or model weights.
-    using LocalTaskHandler = std::function<expected<std::vector<uint8_t>, CoordinatorError>(
-        const std::string& model_name,
-        int width,
-        int height,
-        int channels,
-        std::function<void(float)> progress_sink,
+    using LocalTaskHandler = std::function<std::expected<std::vector<uint8_t>, CoordinatorError>(
+        const std::string& model_name, int width, int height, int channels, std::function<void(float)> progress_sink,
         const std::atomic<bool>* cancel_flag)>;
     void set_local_task_handler(LocalTaskHandler handler);
 
@@ -117,20 +112,12 @@ public:
     // `cancel_flag` (optional) is wired straight into TileProcessor: setting
     // it aborts inference at the next tile boundary (returns error "canceled"
     // semantics are the caller's business — the flag is only read here).
-    auto process_locally(
-        const std::vector<uint8_t>& image_data,
-        int width,
-        int height,
-        int channels,
-        const std::string& model_name,
-        const ProcessingConfig& config,
-        const std::string& output_format,
-        int output_quality,
-        const EncoderOptions& encoder_opts = {},
-        std::function<void(float)> progress_sink = nullptr,
-        const std::atomic<bool>* cancel_flag = nullptr,
-        const ImageMetadata& metadata = {}
-    ) -> expected<std::vector<uint8_t>, CoordinatorError>;
+    auto process_locally(const std::vector<uint8_t>& image_data, int width, int height, int channels,
+                         const std::string& model_name, const ProcessingConfig& config,
+                         const std::string& output_format, int output_quality, const EncoderOptions& encoder_opts = {},
+                         std::function<void(float)> progress_sink = nullptr,
+                         const std::atomic<bool>* cancel_flag = nullptr,
+                         const ImageMetadata& metadata = {}) -> std::expected<std::vector<uint8_t>, CoordinatorError>;
 
     auto& on_task_progress() { return on_task_progress_; }
     auto& on_pending_approval() { return on_pending_approval_; }

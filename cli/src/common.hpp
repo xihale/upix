@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-#include "utils/expected.hpp"
+#include <expected>
 #include "utils/image.hpp"
 
 #include "core/config.hpp"
@@ -124,8 +124,7 @@ struct EffectiveProcessingConfig {
     upix::ProcessingConfig config;
     bool recommend_tile_size = true;
 };
-auto resolve_processing_config(const args::Process& a)
-    -> upix::expected<EffectiveProcessingConfig, std::string>;
+auto resolve_processing_config(const args::Process& a) -> std::expected<EffectiveProcessingConfig, std::string>;
 
 // ── QR / connection card ────────────────────────────────────────────────────
 // Render text as a 2-row-per-line block of Unicode half-blocks.

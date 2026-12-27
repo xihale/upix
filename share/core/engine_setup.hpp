@@ -8,7 +8,7 @@
 
 #include "core/engine.hpp"
 #include "core/model_manager.hpp"
-#include "utils/expected.hpp"
+#include <expected>
 
 namespace upix {
 
@@ -32,8 +32,7 @@ enum class SetupDevice {
 // the GPU→CPU fallback for GPU_THEN_CPU). Returns the ready engine or a
 // human-readable error string. Used by setup_engine and by callers that keep
 // the engine alive across requests (e.g. the coordinator's lazy init).
-auto initialize_engine(SetupDevice device, int gpu_id = -1)
-    -> expected<std::unique_ptr<Engine>, std::string>;
+auto initialize_engine(SetupDevice device, int gpu_id = -1) -> std::expected<std::unique_ptr<Engine>, std::string>;
 
 // Lazy model (re)load shared by the coordinator and the serve daemon: keep the
 // currently loaded model when `model_name` is empty or already loaded;
@@ -51,12 +50,11 @@ auto switch_model(
 // Returns the ready engine + scanned models + selected model, or a human-readable
 // error string describing which step failed. Caller decides how to surface the
 // error (LOG + return code, throw, etc.).
-auto setup_engine(
-    SetupDevice device,
-    std::string_view models_dir,    // empty → "./models"
-    std::string_view model_name,    // empty → first available
-    int gpu_id = -1                 // -1 = auto, >= 0 = explicit Vulkan GPU index
-) -> expected<EngineSetupResult, std::string>;
+auto setup_engine(SetupDevice device,
+                  std::string_view models_dir, // empty → "./models"
+                  std::string_view model_name, // empty → first available
+                  int gpu_id = -1              // -1 = auto, >= 0 = explicit Vulkan GPU index
+                  ) -> std::expected<EngineSetupResult, std::string>;
 
 // Import-time sanity probe: one tiny synthetic forward on a throwaway CPU
 // engine, requiring finite outputs. Non-finite values are the signature of a

@@ -682,23 +682,32 @@ class ProcessingViewModel(
     }
 
     fun cancelProcessing() {
-        // 只取消不清引用：job 由该 run 自己的 finally（校验代际后）清理。
-        // 取消期间 isProcessingJobActive() 仍为 true，新 run 不会与收尾交错。
-        processingJob?.cancel()
-        // 远程在途任务：单取消协程解不开阻塞的 JNI 接收。发协议级取消
-        // （MSG_TASK_CANCEL），PC 立即停算，接收线程随后以"已取消"返回。
-        coordinatorClient?.cancelRemoteTask()
         _uiState.update { state ->
             val currentTask = state.task ?: return@update state.copy(isProcessing = false)
             state.copy(
                 task = currentTask.copy(
                     status = ProcessingStatus.CANCELED,
                     currentItemName = null,
-                    pendingItems = (currentTask.totalItems - currentTask.completedItems).coerceAtLeast(0)
+                    pendingItems = (currentTask.totalItems - currentTask.completedItems).coerceAtLeast(0),
+                    remotePhase = null,
+                    remoteItemProgress = null,
+                    remoteItemEtaSeconds = null,
+                    localPhase = null,
+                    localItemProgress = null,
+                    localItemEtaSeconds = null
                 ),
                 isProcessing = false
             )
         }
+        // 只取消不清引用：job 由该 run 自己的 finally（校验代际后）清理。
+        // 取消期间 isProcessingJobActive() 仍为 true，新 run 不会与收尾交错。
+        processingJob?.cancel()
+        // 本地推理：通过每个会话独立的原生原子取消标志通知 TileProcessor 在下一个
+        // tile/TTA/双通边界退出，并跳过后续缩放、编码和落盘。
+        runEngine.cancelActiveLocalSession()
+        // 远程在途任务：单取消协程解不开阻塞的 JNI 接收。发协议级取消
+        // （MSG_TASK_CANCEL），PC 立即停算，接收线程随后以"已取消"返回。
+        coordinatorClient?.cancelRemoteTask()
         val task = _uiState.value.task
         if (task != null) {
             logRepository.warning(

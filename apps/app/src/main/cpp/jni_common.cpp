@@ -26,12 +26,9 @@ thread_local std::string g_jni_last_error;
 std::mutex g_identity_mutex;
 std::shared_ptr<const upix::IdentityKey> g_identity;
 
-auto finish_encrypted_frame(
-    upix::TCPSocket& socket,
-    upix::EncryptedSession& session,
-    const std::vector<uint8_t>& hdr_buf,
-    std::string_view label
-) -> upix::expected<DecryptedFrame, std::string> {
+auto finish_encrypted_frame(upix::TCPSocket& socket, upix::EncryptedSession& session,
+                            const std::vector<uint8_t>& hdr_buf,
+                            std::string_view label) -> std::expected<DecryptedFrame, std::string> {
     auto parsed = upix::Protocol::parse_header(hdr_buf);
     if (!parsed) {
         return std::unexpected(std::format("{} header invalid", label));
@@ -102,7 +99,7 @@ auto build_encoder_options(
     return opts;
 }
 
-auto read_jstring(JNIEnv* env, jstring value) -> upix::expected<std::string, std::string> {
+auto read_jstring(JNIEnv* env, jstring value) -> std::expected<std::string, std::string> {
     if (value == nullptr) {
         return std::unexpected("Java string is null");
     }
@@ -115,13 +112,10 @@ auto read_jstring(JNIEnv* env, jstring value) -> upix::expected<std::string, std
     return out;
 }
 
-auto run_client_handshake(
-    upix::TCPSocket& socket,
-    const std::array<uint8_t, 32>& peer_identity_pubkey,
-    const upix::IdentityKey& local_identity,
-    bool tofu_mode,
-    std::array<uint8_t, 32>* learned_peer_pub
-) -> upix::expected<upix::EncryptedSession, std::string> {
+auto run_client_handshake(upix::TCPSocket& socket, const std::array<uint8_t, 32>& peer_identity_pubkey,
+                          const upix::IdentityKey& local_identity, bool tofu_mode,
+                          std::array<uint8_t, 32>* learned_peer_pub)
+    -> std::expected<upix::EncryptedSession, std::string> {
     upix::sodium::init();
 
     // (1) Generate ephemeral X25519 keypair, send KEY_HELLO (plaintext).
@@ -242,12 +236,8 @@ auto run_client_handshake(
     return session;
 }
 
-auto perform_connect_request(
-    upix::TCPSocket& socket,
-    upix::EncryptedSession& session,
-    const std::string& device_name,
-    const std::string& own_fingerprint
-) -> upix::expected<void, std::string> {
+auto perform_connect_request(upix::TCPSocket& socket, upix::EncryptedSession& session, const std::string& device_name,
+                             const std::string& own_fingerprint) -> std::expected<void, std::string> {
     g_peer_avif_decode.store(false);
     g_peer_avif_encode.store(false);
     g_peer_pipeline_depth.store(0);
@@ -302,10 +292,8 @@ auto perform_connect_request(
     return {};
 }
 
-auto recv_encrypted_frame(
-    upix::TCPSocket& socket,
-    upix::EncryptedSession& session
-) -> upix::expected<DecryptedFrame, std::string> {
+auto recv_encrypted_frame(upix::TCPSocket& socket,
+                          upix::EncryptedSession& session) -> std::expected<DecryptedFrame, std::string> {
     std::vector<uint8_t> hdr_buf(upix::Protocol::HEADER_SIZE);
     if (!socket.receive_all(hdr_buf.data(), hdr_buf.size()).has_value()) {
         return std::unexpected("response header receive failed");
@@ -313,11 +301,8 @@ auto recv_encrypted_frame(
     return finish_encrypted_frame(socket, session, hdr_buf, "response");
 }
 
-auto open_paired_link(
-    const std::string& host,
-    uint16_t port,
-    const std::array<uint8_t, 32>& peer_pk
-) -> upix::expected<PairedLink, std::string> {
+auto open_paired_link(const std::string& host, uint16_t port,
+                      const std::array<uint8_t, 32>& peer_pk) -> std::expected<PairedLink, std::string> {
     auto identity = identity_snapshot();
     if (!identity) {
         return std::unexpected("identity not loaded; call loadIdentity first");
@@ -345,12 +330,8 @@ auto open_paired_link(
     return link;
 }
 
-auto send_sealed(
-    PairedLink& link,
-    upix::MessageType type,
-    const void* payload,
-    size_t len
-) -> upix::expected<void, std::string> {
+auto send_sealed(PairedLink& link, upix::MessageType type, const void* payload,
+                 size_t len) -> std::expected<void, std::string> {
     upix::MessageHeader header{};
     header.type = type;
     header.payload_length = static_cast<uint32_t>(len);
@@ -365,12 +346,8 @@ auto send_sealed(
     }
 }
 
-auto resolve_endpoint_params(
-    JNIEnv* env,
-    jstring host,
-    jint port,
-    jstring peer_pubkey_b64
-) -> upix::expected<EndpointParams, std::string> {
+auto resolve_endpoint_params(JNIEnv* env, jstring host, jint port,
+                             jstring peer_pubkey_b64) -> std::expected<EndpointParams, std::string> {
     if (host == nullptr) {
         return std::unexpected("model library op: host is null");
     }

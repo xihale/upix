@@ -7,6 +7,7 @@
 #include <span>
 #include <utility>
 #include <vector>
+#include <expected>
 
 namespace upix::avif_codec {
 
@@ -23,11 +24,9 @@ auto sniff_dimensions(const uint8_t* data, size_t size) -> std::pair<uint32_t, u
 // use exports avifImageSetMetadataXMP (silently unmarked otherwise).
 // `opts` carries the AVIF knobs (speed / subsampling / threads); defaults
 // reproduce the historical behavior (speed 6, YUV420, all cores).
-auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError>;
-auto save(const Image& image, int quality, const std::string& xmp = {},
-          const EncoderOptions& opts = {},
-          const ImageMetadata& metadata = {})
-    -> expected<std::vector<uint8_t>, ImageError>;
+auto load(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError>;
+auto save(const Image& image, int quality, const std::string& xmp = {}, const EncoderOptions& opts = {},
+          const ImageMetadata& metadata = {}) -> std::expected<std::vector<uint8_t>, ImageError>;
 
 // Quiet, cached probes: does the system libavif load with usable decode /
 // encode symbols? Same acceptance rules as load()/save() but they never log,

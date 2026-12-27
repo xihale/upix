@@ -47,7 +47,7 @@ void ModelManager::set_models_directory(const std::filesystem::path& dir) {
     models_dir_ = dir;
 }
 
-auto ModelManager::scan_models() -> expected<std::vector<ModelInfo>, ModelManagerError> {
+auto ModelManager::scan_models() -> std::expected<std::vector<ModelInfo>, ModelManagerError> {
     models_.clear();
 
     std::error_code exists_ec;
@@ -153,8 +153,7 @@ auto ModelManager::get_model(const std::string& name) const -> std::optional<Mod
     return std::nullopt;
 }
 
-auto ModelManager::parse_param_file(const std::filesystem::path& path)
-    -> expected<ModelInfo, ModelManagerError> {
+auto ModelManager::parse_param_file(const std::filesystem::path& path) -> std::expected<ModelInfo, ModelManagerError> {
 
     std::ifstream file(path);
     if (!file) {

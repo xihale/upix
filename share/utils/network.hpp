@@ -7,7 +7,7 @@
 #include <array>
 #include <mutex>
 #include <optional>
-#include "expected.hpp"
+#include <expected>
 #include "network_error.hpp"  // NetworkError
 #include "stream_socket.hpp"
 
@@ -34,8 +34,7 @@ public:
     TCPSocket& operator=(TCPSocket&& other) noexcept;
 
     // Connect to a server
-    auto connect(const std::string& host, uint16_t port)
-        -> expected<void, NetworkError>;
+    auto connect(const std::string& host, uint16_t port) -> std::expected<void, NetworkError>;
 
     // Connect with a bounded timeout: non-blocking connect + poll, then
     // restore blocking mode on success. Host resolution goes through
@@ -118,11 +117,9 @@ public:
     TCPServer& operator=(const TCPServer&) = delete;
 
     // Start listening on port
-    auto listen(uint16_t port, int backlog = 10)
-        -> expected<void, NetworkError>;
+    auto listen(uint16_t port, int backlog = 10) -> std::expected<void, NetworkError>;
 
-    auto accept()
-        -> expected<std::unique_ptr<TCPSocket>, NetworkError>;
+    auto accept() -> std::expected<std::unique_ptr<TCPSocket>, NetworkError>;
 
     // Wake a thread blocked in accept() without closing the listener socket.
     // Safe to call concurrently with accept().

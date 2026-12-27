@@ -30,6 +30,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <expected>
 
 namespace upix {
 
@@ -43,11 +44,11 @@ std::mutex g_vulkan_init_mutex;
 } // namespace detail
 #endif
 
-    auto NCNNEngineImpl::try_init_vulkan(int gpu_id) -> expected<void, EngineError> {
-        if (gpu_id < -1) {
-            return std::unexpected(EngineError{
-                10, std::format("Invalid Vulkan GPU index {} (expected -1 for auto or >= 0)", gpu_id)});
-        }
+auto NCNNEngineImpl::try_init_vulkan(int gpu_id) -> std::expected<void, EngineError> {
+    if (gpu_id < -1) {
+        return std::unexpected(
+            EngineError{10, std::format("Invalid Vulkan GPU index {} (expected -1 for auto or >= 0)", gpu_id)});
+    }
 #if NCNN_VULKAN
         int max_attempts = 6;
         if (const char* retries_env = std::getenv("UPIX_GPU_INIT_RETRIES")) {
@@ -188,7 +189,7 @@ std::mutex g_vulkan_init_mutex;
         (void)gpu_id;
         return std::unexpected(EngineError{10, "Vulkan support is not enabled in this build"});
 #endif
-    }
+}
 
     void NCNNEngineImpl::detect_model_info(const std::string& param_path) {
         // Reset per-model state: the same engine can load a second model after

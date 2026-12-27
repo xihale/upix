@@ -67,6 +67,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <expected>
 
 namespace fs = std::filesystem;
 using namespace upix;
@@ -239,13 +240,11 @@ public:
     StubEngine(int scale_factor, int model_input_channels)
         : scale_factor_(scale_factor), model_input_channels_(model_input_channels) {}
 
-    auto initialize(DeviceType, int = -1) -> expected<void, EngineError> override { return {}; }
+    auto initialize(DeviceType, int = -1) -> std::expected<void, EngineError> override { return {}; }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-    auto load_model(const std::string&, const std::string&)
-        -> expected<void, EngineError> override { return {}; }
-    auto process(const float* input, float* output, int width, int height,
-                 int channels, const std::atomic<bool>& cancel_flag)
-        -> expected<void, EngineError> override {
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
+    auto process(const float* input, float* output, int width, int height, int channels,
+                 const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override {
         if (on_process_enter_) {
             if (!on_process_enter_()) {
                 return std::unexpected(EngineError{3, "Processing cancelled"});

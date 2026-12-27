@@ -1,5 +1,5 @@
--- Project-level xmake custom tasks: `xmake gui`, `xmake cli`, `xmake native`,
--- `xmake apk`, `xmake spirv`, `xmake tests`.
+-- Project-level xmake custom tasks: `xmake gui`, `xmake cli`, `xmake perf`,
+-- `xmake native`, `xmake apk`, `xmake spirv`, `xmake tests`.
 
 task("gui")
     set_category("plugin")
@@ -44,6 +44,31 @@ task("cli")
             {nil, "native-isa",   "kv", nil,       "Tune for host CPU SIMD (y or n)."},
             {nil, "gui",          "kv", nil,       "Include desktop GUI deps/targets (y or n)."},
             {nil, "upx",          "k",  nil,       "Pack release executable with UPX."},
+            {nil, "toolchain",    "kv", nil,       "Toolchain (defaults to zigcc when cross-compiling)."},
+            {nil, "cc",           "kv", nil,       "C compiler."},
+            {nil, "cxx",          "kv", nil,       "C++ compiler."},
+            {nil, "ccache",       "kv", nil,       "Enable ccache wrapper (y or n)."},
+            {nil, "compiler_cache", "kv", nil,     "Enable ccache wrapper (y or n)."},
+        }
+    }
+
+task("perf")
+    set_category("plugin")
+    on_run(function ()
+        import("upix_tasks").perf()
+    end)
+    set_menu {
+        usage = "xmake perf [options]",
+        description = "Build the upix-perf performance probe binary.",
+        options = {
+            {'m', "mode",         "kv", "release", "Build mode (release or debug)."},
+            {'p', "plat",         "kv", nil,       "Target platform (default: host)."},
+            {'a', "arch",         "kv", nil,       "Target architecture (default: host)."},
+            {nil, "avif",         "k",  nil,       "Bundle static libavif (encoder + decoder)."},
+            {nil, "avif-encoder", "kv", nil,       "Explicit --avif-encoder (y or n)."},
+            {nil, "avif-decoder", "kv", nil,       "Explicit --avif-decoder (y or n)."},
+            {nil, "native-isa",   "kv", nil,       "Tune for host CPU SIMD (y or n)."},
+            {nil, "gui",          "kv", nil,       "Include desktop GUI deps/targets (y or n)."},
             {nil, "toolchain",    "kv", nil,       "Toolchain (defaults to zigcc when cross-compiling)."},
             {nil, "cc",           "kv", nil,       "C compiler."},
             {nil, "cxx",          "kv", nil,       "C++ compiler."},

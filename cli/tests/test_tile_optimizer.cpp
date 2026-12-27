@@ -33,6 +33,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <expected>
 
 using namespace upix;
 
@@ -112,13 +113,12 @@ public:
 
     std::map<int, int> calls_by_tile;
 
-    auto initialize(DeviceType, int = -1) -> expected<void, EngineError> override { return {}; }
+    auto initialize(DeviceType, int = -1) -> std::expected<void, EngineError> override { return {}; }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-    auto load_model(const std::string&, const std::string&)
-        -> expected<void, EngineError> override { return {}; }
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
 
-    auto process(const float*, float*, int width, int height, int, const std::atomic<bool>&)
-        -> expected<void, EngineError> override {
+    auto process(const float*, float*, int width, int height, int,
+                 const std::atomic<bool>&) -> std::expected<void, EngineError> override {
         CHECK(width == height);
         const int call_idx = ++calls_by_tile[width];
 

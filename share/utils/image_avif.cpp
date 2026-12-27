@@ -1,4 +1,5 @@
 #include "image_avif.hpp"
+#include "codec_threads.hpp"
 #include "image_internal.hpp"
 #include "exif.hpp"
 #include "logger.hpp"
@@ -115,8 +116,7 @@ auto walk_boxes(std::span<const uint8_t> data, size_t begin, size_t end,
 
 // Thread count shared by the encoder (parallel tiles) and RGB conversions.
 auto codec_threads() -> int {
-    const unsigned hw = std::thread::hardware_concurrency();
-    return hw > 0 ? static_cast<int>(hw) : 4;
+    return effective_codec_threads();
 }
 
 // AVIF chroma subsampling from EncoderOptions, degrading anything outside
@@ -150,7 +150,7 @@ auto sniff_dimensions(const uint8_t* data, size_t size) -> std::pair<uint32_t, u
 
 #if defined(UPIX_WITH_AVIF_DECODER)
 
-auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
+auto load(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError> {
     avifDecoder* decoder = avifDecoderCreate();
     avifImage* image = avifImageCreateEmpty();
     if (!decoder || !image) {
@@ -227,7 +227,7 @@ auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
 
 #else  // !UPIX_WITH_AVIF_DECODER
 
-auto load(std::span<const uint8_t>) -> expected<Image, ImageError> {
+auto load(std::span<const uint8_t>) -> std::expected<Image, ImageError> {
     return std::unexpected(
         ImageError{24, "AVIF decode not built in (rebuild with --avif-decoder=y)"});
 }
@@ -236,9 +236,8 @@ auto load(std::span<const uint8_t>) -> expected<Image, ImageError> {
 
 #if defined(UPIX_WITH_AVIF_ENCODER)
 
-auto save(const Image& image, int quality, const std::string& xmp,
-          const EncoderOptions& opts, const ImageMetadata& metadata)
-    -> expected<std::vector<uint8_t>, ImageError> {
+auto save(const Image& image, int quality, const std::string& xmp, const EncoderOptions& opts,
+          const ImageMetadata& metadata) -> std::expected<std::vector<uint8_t>, ImageError> {
     if (image.channels() != 3 && image.channels() != 4) {
         return std::unexpected(ImageError{18, "AVIF save requires 3 or 4 channels"});
     }
@@ -302,8 +301,7 @@ auto save(const Image& image, int quality, const std::string& xmp,
     encoder->speed = std::clamp(opts.avif_speed, 0, 10);
     // Without threads the encoder is single-threaded: a 4500² still takes ~13 s
     // where parallel tiles take ~2.4 s on the same machine.
-    encoder->maxThreads =
-        opts.avif_threads > 0 ? opts.avif_threads : codec_threads();
+    encoder->maxThreads = resolve_avif_encoder_threads(opts.avif_threads);
 
     avifRWData output = AVIF_DATA_EMPTY;
     const avifResult write_result = avifEncoderWrite(encoder, avif_image, &output);
@@ -329,8 +327,7 @@ auto save(const Image& image, int quality, const std::string& xmp,
 #else  // !UPIX_WITH_AVIF_ENCODER
 
 auto save(const Image&, int, const std::string&, const EncoderOptions&,
-          const ImageMetadata&)
-    -> expected<std::vector<uint8_t>, ImageError> {
+          const ImageMetadata&) -> std::expected<std::vector<uint8_t>, ImageError> {
     return std::unexpected(
         ImageError{27, "AVIF encode not built in (rebuild with --avif-encoder=y)"});
 }
@@ -659,7 +656,8 @@ auto load_api() -> const AvifApi& {
 
 }  // namespace
 
-auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {    const AvifApi& api = load_api();
+auto load(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError> {
+    const AvifApi& api = load_api();
     if (!api.decode_ready()) {
         return std::unexpected(ImageError{24, missing_library_message()});
     }
@@ -774,9 +772,8 @@ auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {    c
     return out;
 }
 
-auto save(const Image& image, int quality, const std::string& xmp,
-          const EncoderOptions& opts, const ImageMetadata& metadata)
-    -> expected<std::vector<uint8_t>, ImageError> {
+auto save(const Image& image, int quality, const std::string& xmp, const EncoderOptions& opts,
+          const ImageMetadata& metadata) -> std::expected<std::vector<uint8_t>, ImageError> {
     if (image.channels() != 3 && image.channels() != 4) {
         return std::unexpected(ImageError{18, "AVIF save requires 3 or 4 channels"});
     }
@@ -849,8 +846,7 @@ auto save(const Image& image, int quality, const std::string& xmp,
     overlay->speed = std::clamp(opts.avif_speed, 0, 10);
     // Without threads the encoder is single-threaded: a 4500² still takes ~13 s
     // where `avifenc -j N` (parallel tiles) takes ~2.4 s on the same machine.
-    overlay->max_threads =
-        opts.avif_threads > 0 ? opts.avif_threads : codec_threads();
+    overlay->max_threads = resolve_avif_encoder_threads(opts.avif_threads);
 
     AvifRWData output{nullptr, 0};
     const avifResult write_result = api.encoder_write(encoder, avif_image, &output);
