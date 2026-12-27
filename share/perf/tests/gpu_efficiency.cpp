@@ -43,39 +43,137 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
     tile_timer.start();
 
     // Warmup: run until warmup window elapses (discard timing).
+    const size_t stream_depth = engine.float_stream_depth();
+    std::atomic<bool> cancel{false};
     Timer warm_timer;
-    while (cfg.warmup_s > 0 && warm_timer.elapsed_seconds() < cfg.warmup_s) {
-        auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
-        std::atomic<bool> cancel{false};
-        auto res = engine.process(tp.input.get(), tp.output.get(),
-                                  cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
-        if (!res) {
-            LOG_ERROR("Perf", "warmup process failed: {}", res.error().message);
-            break;
+    if (stream_depth > 1) {
+        std::vector<TensorPair> warm_tps;
+        warm_tps.reserve(stream_depth);
+        for (size_t s = 0; s < stream_depth; ++s) {
+            warm_tps.push_back(wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale));
+        }
+        size_t warm_in_flight = 0;
+        size_t warm_tail = 0;
+        while (cfg.warmup_s > 0 && warm_timer.elapsed_seconds() < cfg.warmup_s) {
+            if (warm_in_flight == stream_depth) {
+                auto ares = engine.await_next_float();
+                --warm_in_flight;
+                if (!ares) {
+                    LOG_ERROR("Perf", "warmup await failed: {}", ares.error().message);
+                    break;
+                }
+            }
+            auto& tp = warm_tps[warm_tail];
+            auto sres = engine.submit_float_async(tp.input.get(), tp.output.get(),
+                                                  cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
+            if (!sres) {
+                LOG_ERROR("Perf", "warmup submit failed: {}", sres.error().message);
+                break;
+            }
+            warm_tail = (warm_tail + 1) % stream_depth;
+            ++warm_in_flight;
+        }
+        if (auto fres = engine.flush_float_stream(); !fres) {
+            LOG_ERROR("Perf", "warmup flush failed: {}", fres.error().message);
+        }
+    } else {
+        while (cfg.warmup_s > 0 && warm_timer.elapsed_seconds() < cfg.warmup_s) {
+            auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
+            auto res = engine.process(tp.input.get(), tp.output.get(),
+                                      cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
+            if (!res) {
+                LOG_ERROR("Perf", "warmup process failed: {}", res.error().message);
+                break;
+            }
         }
     }
 
     // Timed phase.
     Timer phase_timer;
     int i = 0;
-    auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
-    std::atomic<bool> cancel{false};
-    while (true) {
-        tile_timer.tic();
-        auto res = engine.process(tp.input.get(), tp.output.get(),
-                                  cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
-        double ms = tile_timer.toc();
-        if (!res) {
-            LOG_ERROR("Perf", "process failed: {}", res.error().message);
-            break;
+    if (stream_depth > 1) {
+        std::vector<TensorPair> tps;
+        tps.reserve(stream_depth);
+        for (size_t s = 0; s < stream_depth; ++s) {
+            tps.push_back(wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale));
         }
-        r.tile_ms.push_back(ms);
-        rep.emit_tile(i, ms);
-        ++i;
-        if (cfg.iterations > 0) {
-            if (i >= cfg.iterations) break;
-        } else {
-            if (phase_timer.elapsed_seconds() >= cfg.duration_s) break;
+        std::vector<std::chrono::steady_clock::time_point> submit_ts(stream_depth);
+        size_t head = 0;
+        size_t tail = 0;
+        size_t in_flight = 0;
+        int submitted = 0;
+        bool failed = false;
+
+        auto retire_one = [&]() -> bool {
+            auto ares = engine.await_next_float();
+            const auto done_ts = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(
+                done_ts - submit_ts[head]).count();
+            head = (head + 1) % stream_depth;
+            --in_flight;
+            if (!ares) {
+                LOG_ERROR("Perf", "pipelined await failed: {}", ares.error().message);
+                failed = true;
+                return false;
+            }
+            r.tile_ms.push_back(ms);
+            rep.emit_tile(i, ms);
+            ++i;
+            return true;
+        };
+
+        while (true) {
+            if (cfg.iterations > 0 && submitted >= cfg.iterations) {
+                break;
+            }
+            if (cfg.iterations <= 0 && phase_timer.elapsed_seconds() >= cfg.duration_s) {
+                break;
+            }
+            if (in_flight == stream_depth) {
+                if (!retire_one()) {
+                    break;
+                }
+            }
+            submit_ts[tail] = std::chrono::steady_clock::now();
+            auto& tp = tps[tail];
+            auto sres = engine.submit_float_async(tp.input.get(), tp.output.get(),
+                                                  cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
+            if (!sres) {
+                LOG_ERROR("Perf", "pipelined submit failed: {}", sres.error().message);
+                failed = true;
+                break;
+            }
+            tail = (tail + 1) % stream_depth;
+            ++in_flight;
+            ++submitted;
+        }
+        while (in_flight > 0) {
+            if (!retire_one()) {
+                break;
+            }
+        }
+        if (failed) {
+            (void)engine.flush_float_stream();
+        }
+    } else {
+        auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
+        while (true) {
+            tile_timer.tic();
+            auto res = engine.process(tp.input.get(), tp.output.get(),
+                                      cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
+            double ms = tile_timer.toc();
+            if (!res) {
+                LOG_ERROR("Perf", "process failed: {}", res.error().message);
+                break;
+            }
+            r.tile_ms.push_back(ms);
+            rep.emit_tile(i, ms);
+            ++i;
+            if (cfg.iterations > 0) {
+                if (i >= cfg.iterations) break;
+            } else {
+                if (phase_timer.elapsed_seconds() >= cfg.duration_s) break;
+            }
         }
     }
     r.wall_ms = phase_timer.elapsed_ms();

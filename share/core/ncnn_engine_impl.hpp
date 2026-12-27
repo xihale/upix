@@ -80,6 +80,23 @@ extern std::mutex g_vulkan_init_mutex;
 // when the heap query failed (heap_budget_mb == 0).
 size_t gpu_blob_budget_from(size_t heap_budget_mb, const char* env_value_or_null);
 
+// Cached environment-variable budget helpers (UPIX_GPU_STAGING_BUDGET_MB and
+// UPIX_GPU_FORCE_BUDGET_MB). Cached on first query to avoid per-tile getenv;
+// tests can call reset_gpu_env_budget_caches() after changing env vars.
+std::optional<size_t> gpu_force_budget_mb_from(const char* env_value_or_null);
+std::optional<size_t> cached_gpu_force_budget_mb();
+void reset_gpu_env_budget_caches();
+
+struct NetIoIndexes {
+    int input_idx = -1;
+    int output_idx = -1;
+};
+
+struct FloatStreamState;
+struct FloatStreamStateDeleter {
+    void operator()(FloatStreamState* ptr) const noexcept;
+};
+
 // Insert [offset, offset + capacity) into a block's free-range list, coalescing
 // with adjacent left, right, or both ranges in upstream ncnn merge order.
 void coalesce_free_range(std::list<std::pair<size_t, size_t>>& ranges,
@@ -206,6 +223,12 @@ public:
         -> expected<void, EngineError> override;
     auto process(const float* input, float* output, int width, int height, int channels,
                  const std::atomic<bool>& cancel_flag) -> expected<void, EngineError> override;
+    size_t float_stream_depth() const override;
+    auto submit_float_async(const float* input, float* output, int width, int height, int channels,
+                            const std::atomic<bool>& cancel_flag = {})
+        -> expected<void, EngineError> override;
+    auto await_next_float() -> expected<void, EngineError> override;
+    auto flush_float_stream() -> expected<void, EngineError> override;
     auto process_u8(const uint8_t* input, uint8_t* output, int width, int height, int channels,
                     const std::atomic<bool>& cancel_flag = {},
                     std::function<void(const ProcessingProgress&)> progress_callback = {})
@@ -262,19 +285,26 @@ private:
     bool init_gpu_tile_pipelines();
     auto process_vulkan_with_gpu_layout(const float* input, float* output, int width, int height,
         int channels, const std::atomic<bool>& cancel_flag) -> expected<void, EngineError>;
-    auto process_vulkan_with_gpu_layout_run(const float* input, float* output, int width, int height,
-        int channels, const std::atomic<bool>& cancel_flag) -> expected<void, EngineError>;
     auto try_init_vulkan(int gpu_id) -> expected<void, EngineError>;
     void detect_model_info(const std::string& param_path);
 #if NCNN_VULKAN
     void invalidate_heap_budget_cache() const;
     void clear_retained_staging_allocators();
+    bool ensure_pinned_float_allocators();
+    void quiescent_cleanup_pinned_float_allocators(bool force_clear_staging = false);
+    void release_pinned_float_allocators();
+    void teardown_float_stream_state();
 #endif
 
     std::unique_ptr<ncnn::Net> net_;
 #if NCNN_VULKAN
     ncnn::VulkanDevice* vkdev_ = nullptr;
-    std::unique_ptr<ncnn::VkCompute> cached_compute_cmd_;
+    ncnn::VkAllocator* pinned_blob_allocator_ = nullptr;
+    ncnn::VkAllocator* pinned_staging_allocator_ = nullptr;
+    bool pinned_blob_pass_active_ = false;
+    bool pinned_staging_needs_clear_ = false;
+    detail::NetIoIndexes cached_net_io_{};
+    std::unique_ptr<detail::FloatStreamState, detail::FloatStreamStateDeleter> float_stream_;
     std::unique_ptr<ncnn::Pipeline> preproc_hwc_to_chw_;
     std::unique_ptr<ncnn::Pipeline> preproc_hwc_u8_to_chw_;
     std::unique_ptr<ncnn::Pipeline> preproc_hwc_crop_to_chw_;

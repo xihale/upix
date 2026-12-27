@@ -19,8 +19,10 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <format>
@@ -496,7 +498,8 @@ auto check_vkmat_allocated(const ncnn::VkMat& mat, std::string_view what)
 #endif
 } // namespace detail
 
-    namespace {
+#if NCNN_VULKAN
+namespace {
 
 // Replicate-border pad an HWC interleaved float buffer by `pad` pixels.
 void replicate_pad_hwc(const float* src, int w, int h, int c, int pad,
@@ -535,215 +538,697 @@ void replicate_pad_hwc(const float* src, int w, int h, int c, int pad,
 
 }  // namespace
 
+namespace detail {
+
+struct FloatStreamSlot {
+    std::unique_ptr<ncnn::VkCompute> cmd;
+    std::vector<ncnn::VkMat> staging_keepalive;
+    std::vector<ncnn::VkMat> device_keepalive;
+    std::vector<float> prepad_scratch;
+    std::future<int> pending_future;
+    bool pending = false;
+    size_t staging_pass_bytes = 0;
+};
+
+struct FloatStreamState {
+    // Slots are declared BEFORE submitter so ~WatchdogSubmitter() always joins
+    // its worker threads before any slot's VkCompute or VkMats are destroyed.
+    FloatStreamSlot slots[2];
+    WatchdogSubmitter submitter;
+    size_t head = 0;
+    size_t tail = 0;
+    size_t inflight = 0;
+    bool stalled = false;
+
+    FloatStreamState() : submitter(2) {}
+};
+
+void FloatStreamStateDeleter::operator()(FloatStreamState* ptr) const noexcept {
+    delete ptr;
+}
+
+} // namespace detail
+
+namespace {
+
+// TEST-ONLY (default off): inject a simulated VK_ERROR_DEVICE_LOST (-4) or
+// hung fence stall on slot 0 or slot 1 of the two-deep float stream. Parsed
+// once per process (no per-tile getenv).
+int parse_test_slot_env(const char* name) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') {
+        return -1;
+    }
+    if (raw[0] == '0' && raw[1] == '\0') {
+        return 0;
+    }
+    if (raw[0] == '1' && raw[1] == '\0') {
+        return 1;
+    }
+    return -1;
+}
+
+int test_inject_float_stream_fail_slot() {
+    static const int slot = parse_test_slot_env("UPIX_TEST_INJECT_FLOAT_STREAM_FAIL");
+    return slot;
+}
+
+int test_inject_float_stream_stall_slot() {
+    static const int slot = parse_test_slot_env("UPIX_TEST_INJECT_FLOAT_STREAM_STALL");
+    return slot;
+}
+
+} // namespace
+
+bool NCNNEngineImpl::ensure_pinned_float_allocators() {
+    if (vkdev_ == nullptr) {
+        return false;
+    }
+    if (pinned_blob_allocator_ == nullptr) {
+        pinned_blob_allocator_ = vkdev_->acquire_blob_allocator();
+    }
+    if (pinned_staging_allocator_ == nullptr) {
+        pinned_staging_allocator_ = vkdev_->acquire_staging_allocator();
+    }
+    return pinned_blob_allocator_ != nullptr && pinned_staging_allocator_ != nullptr;
+}
+
+void NCNNEngineImpl::quiescent_cleanup_pinned_float_allocators(bool force_clear_staging) {
+    if (force_clear_staging) {
+        pinned_staging_needs_clear_ = true;
+    }
+    if (pinned_staging_needs_clear_ && pinned_staging_allocator_ != nullptr) {
+        pinned_staging_allocator_->clear();
+        pinned_staging_needs_clear_ = false;
+    }
+    if (pinned_blob_pass_active_ && pinned_blob_allocator_ != nullptr) {
+        detail::end_budgeted_blob_pass(pinned_blob_allocator_);
+        detail::trim_budgeted_blob_allocator(pinned_blob_allocator_);
+        pinned_blob_pass_active_ = false;
+    }
+}
+
+void NCNNEngineImpl::release_pinned_float_allocators() {
+    if (pinned_staging_allocator_ != nullptr) {
+        pinned_staging_allocator_->clear();
+        if (vkdev_ != nullptr) {
+            vkdev_->reclaim_staging_allocator(pinned_staging_allocator_);
+        }
+        pinned_staging_allocator_ = nullptr;
+    }
+    if (pinned_blob_allocator_ != nullptr) {
+        if (pinned_blob_pass_active_) {
+            detail::end_budgeted_blob_pass(pinned_blob_allocator_);
+            pinned_blob_pass_active_ = false;
+        }
+        detail::trim_budgeted_blob_allocator(pinned_blob_allocator_);
+        if (vkdev_ != nullptr) {
+            vkdev_->reclaim_blob_allocator(pinned_blob_allocator_);
+        }
+        pinned_blob_allocator_ = nullptr;
+    }
+    pinned_staging_needs_clear_ = false;
+}
+
+void NCNNEngineImpl::teardown_float_stream_state() {
+    if (!float_stream_) {
+        return;
+    }
+    if (!float_stream_->stalled && float_stream_->inflight > 0) {
+        (void)flush_float_stream();
+    }
+    // If a watchdog stall occurred, abandon_float_stream_on_stall already
+    // moved all live VkCompute / VkMat objects to a leaked heap context,
+    // detached the submitter threads, and disarmed pinned allocators, so
+    // resetting float_stream_ here is safe.
+    float_stream_.reset();
+}
+
+size_t NCNNEngineImpl::float_stream_depth() const {
+    if (current_device_ == DeviceType::GPU_VULKAN && vkdev_ != nullptr && gpu_layout_pipeline_ready_) {
+        return 2;
+    }
+    return 1;
+}
+
+namespace {
+
+auto check_whole_image_device_preflight(const NCNNEngineImpl& engine,
+                                        bool is_mobile_gpu,
+                                        int width,
+                                        int height,
+                                        int channels,
+                                        int scale_factor) -> std::optional<EngineError> {
+    size_t budget_mb = engine.get_device_memory_budget_mb();
+    if (budget_mb == 0) {
+        return std::nullopt;
+    }
+    bool clamped = false;
+    if (is_mobile_gpu) {
+        const size_t host_avail_mb = engine.get_memory_info().second;
+        if (host_avail_mb > 0 && host_avail_mb < budget_mb) {
+            budget_mb = host_avail_mb;
+            clamped = true;
+        }
+    }
+    const size_t in_total =
+        static_cast<size_t>(width) * static_cast<size_t>(height) *
+        static_cast<size_t>(channels);
+    const size_t out_total =
+        in_total * static_cast<size_t>(scale_factor) * static_cast<size_t>(scale_factor);
+    const size_t device_need =
+        static_cast<size_t>(width) * static_cast<size_t>(height) * 64 * 2 * 4 +
+        (in_total + out_total) * 2;
+    if (device_need > budget_mb * 1024 * 1024) {
+        return EngineError{kErrOutOfMemory,
+            std::format("out of GPU memory for whole-image Vulkan path: need ~{}MB, budget {}MB{}",
+                        device_need / (1024 * 1024), budget_mb,
+                        clamped ? " (clamped to host availability)" : "")};
+    }
+    return std::nullopt;
+}
+
+void abandon_stalled_float_stream(detail::FloatStreamState& stream,
+                                  ncnn::VkAllocator*& pinned_blob,
+                                  ncnn::VkAllocator*& pinned_staging,
+                                  bool& pinned_blob_pass_active,
+                                  bool& pinned_staging_needs_clear) {
+    struct StalledFloatStreamContext {
+        std::vector<std::unique_ptr<ncnn::VkCompute>> cmds;
+        std::vector<ncnn::VkMat> mats;
+    };
+    auto* leaked = new StalledFloatStreamContext();
+    for (auto& s : stream.slots) {
+        s.pending = false;
+        if (s.cmd) {
+            leaked->cmds.push_back(std::move(s.cmd));
+        }
+        for (auto& m : s.staging_keepalive) {
+            leaked->mats.push_back(std::move(m));
+        }
+        for (auto& m : s.device_keepalive) {
+            leaked->mats.push_back(std::move(m));
+        }
+        s.staging_keepalive.clear();
+        s.device_keepalive.clear();
+    }
+    (void)leaked;
+    stream.inflight = 0;
+    stream.stalled = true;
+    // Abandon-and-leak policy: detached submit threads may still reference
+    // buffers carved from the pinned allocators, so disarm without clearing,
+    // trimming, or reclaiming them.
+    pinned_blob = nullptr;
+    pinned_staging = nullptr;
+    pinned_blob_pass_active = false;
+    pinned_staging_needs_clear = false;
+}
+
+} // namespace
+
 auto NCNNEngineImpl::process_vulkan_with_gpu_layout(
     const float* input, float* output, int width, int height,
     int channels, const std::atomic<bool>& cancel_flag)
     -> expected<void, EngineError> {
-    // Whole-image device preflight: the widest live blobs are the body
-    // features (~64ch fp16 at input resolution, a few of them) plus the
-    // fp16 in/out images. On mobile GPUs the driver heap budget reports
-    // the whole unified RAM pool, not what is actually free — clamp it to
-    // host availability so oversized frames fail here with a clean OOM
-    // error (callers fall back) instead of dying mid-graph inside ncnn.
-    {
-        size_t budget_mb = get_device_memory_budget_mb();
-        if (budget_mb > 0) {
-            bool clamped = false;
-            if (is_mobile_gpu_) {
-                const size_t host_avail_mb = get_memory_info().second;
-                if (host_avail_mb > 0 && host_avail_mb < budget_mb) {
-                    budget_mb = host_avail_mb;
-                    clamped = true;
-                }
-            }
-            const size_t in_total =
-                static_cast<size_t>(width) * static_cast<size_t>(height) *
-                static_cast<size_t>(channels);
-            const size_t out_total =
-                in_total * static_cast<size_t>(scale_factor_) * static_cast<size_t>(scale_factor_);
-            const size_t device_need =
-                static_cast<size_t>(width) * static_cast<size_t>(height) * 64 * 2 * 4 +
-                (in_total + out_total) * 2;
-            if (device_need > budget_mb * 1024 * 1024) {
-                invalidate_heap_budget_cache();
-                return std::unexpected(EngineError{kErrOutOfMemory,
-                    std::format("out of GPU memory for whole-image Vulkan path: need ~{}MB, budget {}MB{}",
-                                device_need / (1024 * 1024), budget_mb,
-                                clamped ? " (clamped to host availability)" : "")});
+    if (vkdev_ == nullptr || preproc_hwc_to_chw_ == nullptr || postproc_chw_to_hwc_ == nullptr) {
+        return std::unexpected(EngineError{10, "Vulkan layout pipeline not initialized"});
+    }
+    if (channels <= 0 || width <= 0 || height <= 0) {
+        return std::unexpected(EngineError{11, "Invalid input dimensions"});
+    }
+    if (channels != 1 && channels != 3 && channels != 4) {
+        return std::unexpected(EngineError{12, "Unsupported channel count for Vulkan layout path"});
+    }
+    if (cancel_flag) {
+        return std::unexpected(EngineError{3, "Processing cancelled"});
+    }
+
+    if (float_stream_) {
+        if (float_stream_->stalled) {
+            return std::unexpected(EngineError{
+                kErrSubmitStalled,
+                "Vulkan submit stalled (watchdog) — GPU restart required",
+                /*transient_gpu=*/false,
+                /*submit_stalled=*/true,
+            });
+        }
+        if (float_stream_->inflight > 0) {
+            if (auto drained = flush_float_stream(); !drained.has_value()) {
+                return drained;
             }
         }
     }
 
-    // Pre-padding models: replicate-pad the frame so the model's internal
-    // border crops cancel out. The model then emits exactly width*scale for
-    // the ORIGINAL frame, straight into the caller's buffer.
-    const int pad = model_prepadding_;
-    if (pad > 0) {
-        std::vector<float> padded;
-        replicate_pad_hwc(input, width, height, channels, pad, padded);
-        return process_vulkan_with_gpu_layout_run(
-            padded.data(), output, width + 2 * pad, height + 2 * pad, channels, cancel_flag);
+    if (auto oom = check_whole_image_device_preflight(
+            *this, is_mobile_gpu_, width, height, channels, scale_factor_)) {
+        invalidate_heap_budget_cache();
+        return std::unexpected(*oom);
     }
-    return process_vulkan_with_gpu_layout_run(input, output, width, height, channels, cancel_flag);
+
+    if (!float_stream_) {
+        float_stream_.reset(new detail::FloatStreamState());
+    }
+    detail::FloatStreamSlot& slot = float_stream_->slots[0];
+
+    const int pad = model_prepadding_;
+    const float* eff_input = input;
+    int eff_w = width;
+    int eff_h = height;
+    if (pad > 0) {
+        replicate_pad_hwc(input, width, height, channels, pad, slot.prepad_scratch);
+        eff_input = slot.prepad_scratch.data();
+        eff_w = width + 2 * pad;
+        eff_h = height + 2 * pad;
+    }
+
+    const int out_width = width * scale_factor_;
+    const int out_height = height * scale_factor_;
+    const size_t in_total =
+        static_cast<size_t>(eff_w) * static_cast<size_t>(eff_h) *
+        static_cast<size_t>(channels);
+    const size_t out_total =
+        static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+        static_cast<size_t>(channels);
+    if (in_total > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        out_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return std::unexpected(EngineError{13, "Image too large for Vulkan layout path"});
+    }
+
+    if (!ensure_pinned_float_allocators()) {
+        return std::unexpected(EngineError{kErrOutOfMemory, "Failed to acquire Vulkan allocators"});
+    }
+    if (!pinned_blob_pass_active_) {
+        detail::begin_budgeted_blob_pass(pinned_blob_allocator_);
+        pinned_blob_pass_active_ = true;
+    }
+
+    ncnn::Option opt = net_->opt;
+    opt.blob_vkallocator = pinned_blob_allocator_;
+    opt.workspace_vkallocator = pinned_blob_allocator_;
+    opt.staging_vkallocator = pinned_staging_allocator_;
+
+    if (!slot.cmd) {
+        slot.cmd = std::make_unique<ncnn::VkCompute>(vkdev_);
+    }
+    slot.staging_keepalive.clear();
+    slot.device_keepalive.clear();
+
+    struct PassCleanupGuard {
+        NCNNEngineImpl* self;
+        detail::FloatStreamSlot* slot_ptr;
+        bool committed = false;
+        ~PassCleanupGuard() {
+            if (!committed) {
+                slot_ptr->cmd.reset();
+                slot_ptr->staging_keepalive.clear();
+                slot_ptr->device_keepalive.clear();
+                self->invalidate_heap_budget_cache();
+                self->quiescent_cleanup_pinned_float_allocators(/*force_clear_staging=*/true);
+            }
+        }
+    } pass_cleanup{this, &slot};
+
+    ncnn::VkCompute& cmd = *slot.cmd;
+    ncnn::VkMat in_gpu_hwc;
+    if (!detail::stage_raw_input(cmd, pinned_staging_allocator_,
+                                 eff_input, in_total * sizeof(float), 4u,
+                                 opt, in_gpu_hwc, slot.staging_keepalive)) {
+        return std::unexpected(EngineError{14, "Vulkan input upload failed (staging)"});
+    }
+
+    const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
+    ncnn::VkMat in_gpu_chw;
+    in_gpu_chw.create(eff_w, eff_h, channels, in_elemsize, 1, pinned_blob_allocator_);
+    if (auto oom = detail::check_vkmat_allocated(in_gpu_chw, "whole-image net input")) {
+        return std::unexpected(*oom);
+    }
+
+    detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(),
+                              in_gpu_hwc, in_gpu_chw, eff_w, eff_h, channels);
+
+    if (cancel_flag) {
+        return std::unexpected(EngineError{3, "Processing cancelled"});
+    }
+
+    auto out_res = detail::extract_and_unpack_tile(
+        *net_, vkdev_, cmd, pinned_blob_allocator_, pinned_staging_allocator_,
+        opt, cached_net_io_, in_gpu_chw, out_width, out_height, channels,
+        detail::ExtractUnpackOptions{
+            .input_error_code = 14,
+            .extract_error_code = 15,
+            .shape_error_code = 16,
+            .unpack_error_code = 211,
+            .cancel_flag = &cancel_flag,
+        });
+    if (!out_res.has_value()) {
+        return std::unexpected(out_res.error());
+    }
+    ncnn::VkMat out_gpu = std::move(out_res.value());
+
+    ncnn::VkMat out_gpu_hwc;
+    out_gpu_hwc.create(static_cast<int>(out_total), 4u, pinned_blob_allocator_);
+    if (auto oom = detail::check_vkmat_allocated(out_gpu_hwc, "whole-image output staging")) {
+        return std::unexpected(*oom);
+    }
+
+    detail::record_chw_to_hwc(cmd, postproc_chw_to_hwc_.get(),
+                              out_gpu, out_gpu_hwc, out_width, out_height, channels);
+
+    if (cancel_flag) {
+        return std::unexpected(EngineError{3, "Processing cancelled"});
+    }
+
+    ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, output);
+    cmd.record_clone(out_gpu_hwc, out_cpu, opt);
+    if (out_cpu.data != static_cast<void*>(output)) {
+        return std::unexpected(EngineError{215,
+            "Vulkan output staging replaced the caller's buffer"});
+    }
+
+    const int ret = cmd.submit_and_wait();
+    if (ret != 0) {
+        return std::unexpected(EngineError{17, std::format("Vulkan submit failed (error {})", ret),
+                                           /*transient_gpu=*/true});
+    }
+
+    slot.staging_keepalive.clear();
+    slot.device_keepalive.clear();
+    if (cmd.reset() != 0) {
+        slot.cmd.reset();
+    }
+
+    const size_t pass_staging_bytes = (in_total + out_total) * sizeof(float);
+    const size_t staging_cap = detail::gpu_staging_retention_budget_bytes();
+    const bool retain_staging = staging_cap > 0 && pass_staging_bytes <= staging_cap;
+    if (retain_staging) {
+        staging_cache_dirty_ = true;
+    }
+    quiescent_cleanup_pinned_float_allocators(/*force_clear_staging=*/!retain_staging);
+    pass_cleanup.committed = true;
+
+    return {};
 }
 
-auto NCNNEngineImpl::process_vulkan_with_gpu_layout_run(
-        const float* input,
-        float* output,
-        int width,
-        int height,
-        int channels,
-        const std::atomic<bool>& cancel_flag
-    ) -> expected<void, EngineError> {
-        if (vkdev_ == nullptr || preproc_hwc_to_chw_ == nullptr || postproc_chw_to_hwc_ == nullptr) {
-            return std::unexpected(EngineError{10, "Vulkan layout pipeline not initialized"});
-        }
-        if (channels <= 0 || width <= 0 || height <= 0) {
-            return std::unexpected(EngineError{11, "Invalid input dimensions"});
-        }
-        if (channels != 1 && channels != 3 && channels != 4) {
-            return std::unexpected(EngineError{12, "Unsupported channel count for Vulkan layout path"});
-        }
-        if (cancel_flag) {
-            return std::unexpected(EngineError{3, "Processing cancelled"});
-        }
+auto NCNNEngineImpl::submit_float_async(
+    const float* input, float* output, int width, int height,
+    int channels, const std::atomic<bool>& cancel_flag)
+    -> expected<void, EngineError> {
+    if (!initialized_) {
+        return std::unexpected(EngineError{1, "Engine not initialized"});
+    }
+    if (!model_loaded_) {
+        return std::unexpected(EngineError{2, "No model loaded"});
+    }
+    if (cancel_flag) {
+        return std::unexpected(EngineError{3, "Processing cancelled"});
+    }
+    if (input == nullptr || output == nullptr) {
+        return std::unexpected(EngineError{18, "Null input/output buffer"});
+    }
+    if (width <= 0 || height <= 0 || channels <= 0) {
+        return std::unexpected(EngineError{11, "Invalid input dimensions"});
+    }
 
-        // On pre-padded frames (model_prepadding_ > 0) `width`/`height` include
-        // the 2*pad margin the model will crop internally, so the emitted frame
-        // corresponds to the caller's original (width - 2*pad) * scale.
-        const int out_width = (width - 2 * model_prepadding_) * scale_factor_;
-        const int out_height = (height - 2 * model_prepadding_) * scale_factor_;
-        const size_t in_total =
-            static_cast<size_t>(width) * static_cast<size_t>(height) *
-            static_cast<size_t>(channels);
-        const size_t out_total =
-            static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
-            static_cast<size_t>(channels);
-        if (in_total > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-            out_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
-            return std::unexpected(EngineError{13, "Image too large for Vulkan layout path"});
-        }
+    if (current_device_ != DeviceType::GPU_VULKAN || vkdev_ == nullptr || !gpu_layout_pipeline_ready_) {
+        return Engine::submit_float_async(input, output, width, height, channels, cancel_flag);
+    }
+    if (channels != 1 && channels != 3 && channels != 4) {
+        return std::unexpected(EngineError{12, "Unsupported channel count for Vulkan layout path"});
+    }
 
-        const size_t pass_staging_bytes = (in_total + out_total) * sizeof(float);
-        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt, pass_staging_bytes};
-        ncnn::VkAllocator* blob_vkallocator = vk_ctx.blob;
-        ncnn::VkAllocator* staging_vkallocator = vk_ctx.staging;
-        ncnn::Option& opt = vk_ctx.opt;
+    if (!float_stream_) {
+        float_stream_.reset(new detail::FloatStreamState());
+    }
+    detail::FloatStreamState& stream = *float_stream_;
+    if (stream.stalled) {
+        return std::unexpected(EngineError{
+            kErrSubmitStalled,
+            "Vulkan submit stalled (watchdog) — GPU restart required",
+            /*transient_gpu=*/false,
+            /*submit_stalled=*/true,
+        });
+    }
+    if (stream.inflight >= 2) {
+        return std::unexpected(EngineError{19, "Float stream queue full (await_next_float required)"});
+    }
 
-        if (!cached_compute_cmd_) {
-            cached_compute_cmd_ = std::make_unique<ncnn::VkCompute>(vkdev_);
-        }
-        ncnn::VkCompute& cmd = *cached_compute_cmd_;
-        // Destroy cached VkCompute, drop retained staging buffers, and
-        // invalidate the heap-budget snapshot on any early-exit error or
-        // device loss so subsequent passes start from a clean state.
-        struct PassCleanupGuard {
-            NCNNEngineImpl* self;
-            detail::VkAllocGuard* alloc;
-            bool committed = false;
-            ~PassCleanupGuard() {
-                if (!committed) {
-                    self->cached_compute_cmd_.reset();
-                    self->invalidate_heap_budget_cache();
-                    alloc->force_clear_staging = true;
+    if (auto oom = check_whole_image_device_preflight(
+            *this, is_mobile_gpu_, width, height, channels, scale_factor_)) {
+        invalidate_heap_budget_cache();
+        return std::unexpected(*oom);
+    }
+
+    const size_t slot_idx = stream.tail;
+    detail::FloatStreamSlot& slot = stream.slots[slot_idx];
+
+    const int pad = model_prepadding_;
+    const float* eff_input = input;
+    int eff_w = width;
+    int eff_h = height;
+    if (pad > 0) {
+        replicate_pad_hwc(input, width, height, channels, pad, slot.prepad_scratch);
+        eff_input = slot.prepad_scratch.data();
+        eff_w = width + 2 * pad;
+        eff_h = height + 2 * pad;
+    }
+
+    const int out_width = width * scale_factor_;
+    const int out_height = height * scale_factor_;
+    const size_t in_total =
+        static_cast<size_t>(eff_w) * static_cast<size_t>(eff_h) *
+        static_cast<size_t>(channels);
+    const size_t out_total =
+        static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
+        static_cast<size_t>(channels);
+    if (in_total > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        out_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return std::unexpected(EngineError{13, "Image too large for Vulkan layout path"});
+    }
+
+    if (!ensure_pinned_float_allocators()) {
+        return std::unexpected(EngineError{kErrOutOfMemory, "Failed to acquire Vulkan allocators"});
+    }
+    if (!pinned_blob_pass_active_) {
+        detail::begin_budgeted_blob_pass(pinned_blob_allocator_);
+        pinned_blob_pass_active_ = true;
+    }
+
+    ncnn::Option opt = net_->opt;
+    opt.blob_vkallocator = pinned_blob_allocator_;
+    opt.workspace_vkallocator = pinned_blob_allocator_;
+    opt.staging_vkallocator = pinned_staging_allocator_;
+
+    if (!slot.cmd) {
+        slot.cmd = std::make_unique<ncnn::VkCompute>(vkdev_);
+    }
+    slot.staging_keepalive.clear();
+    slot.device_keepalive.clear();
+    slot.staging_pass_bytes = (in_total + out_total) * sizeof(float);
+
+    struct RecordCleanupGuard {
+        NCNNEngineImpl* self;
+        detail::FloatStreamState* stream_ptr;
+        detail::FloatStreamSlot* slot_ptr;
+        bool committed = false;
+        ~RecordCleanupGuard() {
+            if (!committed) {
+                slot_ptr->cmd.reset();
+                slot_ptr->staging_keepalive.clear();
+                slot_ptr->device_keepalive.clear();
+                self->invalidate_heap_budget_cache();
+                self->pinned_staging_needs_clear_ = true;
+                if (stream_ptr->inflight == 0) {
+                    self->quiescent_cleanup_pinned_float_allocators(/*force_clear_staging=*/true);
                 }
             }
-        } pass_cleanup{this, &vk_ctx.alloc_guard};
-
-        std::vector<ncnn::VkMat> float_upload_staging;
-        ncnn::VkMat in_gpu_hwc;
-        if (!detail::stage_raw_input(cmd, staging_vkallocator,
-                             input, in_total * sizeof(float), 4u,
-                             opt, in_gpu_hwc, float_upload_staging)) {
-            return std::unexpected(EngineError{14, "Vulkan input upload failed (staging)"});
         }
+    } record_cleanup{this, &stream, &slot};
 
-        const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
-        ncnn::VkMat in_gpu_chw;
-        in_gpu_chw.create(width, height, channels, in_elemsize, 1, blob_vkallocator);
-        if (auto oom = detail::check_vkmat_allocated(in_gpu_chw, "whole-image net input")) {
-            return std::unexpected(*oom);
-        }
+    ncnn::VkCompute& cmd = *slot.cmd;
+    ncnn::VkMat in_gpu_hwc;
+    if (!detail::stage_raw_input(cmd, pinned_staging_allocator_,
+                                 eff_input, in_total * sizeof(float), 4u,
+                                 opt, in_gpu_hwc, slot.staging_keepalive)) {
+        return std::unexpected(EngineError{kErrOutOfMemory, "out of GPU memory staging Vulkan float input"});
+    }
 
-        detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(),
-                                  in_gpu_hwc, in_gpu_chw, width, height, channels);
+    const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
+    ncnn::VkMat in_gpu_chw;
+    in_gpu_chw.create(eff_w, eff_h, channels, in_elemsize, 1, pinned_blob_allocator_);
+    if (auto oom = detail::check_vkmat_allocated(in_gpu_chw, "float stream net input")) {
+        return std::unexpected(*oom);
+    }
 
-        if (cancel_flag) {
-            return std::unexpected(EngineError{3, "Processing cancelled"});
-        }
+    detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(),
+                              in_gpu_hwc, in_gpu_chw, eff_w, eff_h, channels);
 
-        const detail::NetIoIndexes net_io = detail::resolve_net_io_indexes(*net_);
-        auto out_res = detail::extract_and_unpack_tile(
-            *net_, vkdev_, cmd, blob_vkallocator, staging_vkallocator,
-            opt, net_io, in_gpu_chw, out_width, out_height, channels,
-            detail::ExtractUnpackOptions{
-                .input_error_code = 14,
-                .extract_error_code = 15,
-                .shape_error_code = 16,
-                .unpack_error_code = 211,
-                .cancel_flag = &cancel_flag,
-            });
-        if (!out_res.has_value()) {
-            return std::unexpected(out_res.error());
-        }
-        ncnn::VkMat out_gpu = std::move(out_res.value());
+    if (cancel_flag) {
+        return std::unexpected(EngineError{3, "Processing cancelled"});
+    }
 
-        ncnn::VkMat out_gpu_hwc;
-        // out_total elements, not a cstep-padded count: ncnn's VkMat::create()
-        // already allocates the buffer by its own cstep, so the GPU side needs
-        // no padding. Padding the element count here instead changed w, which
-        // broke record_clone's create_like() pointer match below and silently
-        // dropped the whole frame.
-        out_gpu_hwc.create(static_cast<int>(out_total), 4u, blob_vkallocator);
-        if (auto oom = detail::check_vkmat_allocated(out_gpu_hwc, "whole-image output staging")) {
-            return std::unexpected(*oom);
-        }
+    auto out_res = detail::extract_and_unpack_tile(
+        *net_, vkdev_, cmd, pinned_blob_allocator_, pinned_staging_allocator_,
+        opt, cached_net_io_, in_gpu_chw, out_width, out_height, channels,
+        detail::ExtractUnpackOptions{
+            .input_error_code = 14,
+            .extract_error_code = 15,
+            .shape_error_code = 16,
+            .unpack_error_code = kErrOutOfMemory,
+            .unpack_error_message = "out of GPU memory unpacking Vulkan output",
+            .cancel_flag = &cancel_flag,
+        });
+    if (!out_res.has_value()) {
+        return std::unexpected(out_res.error());
+    }
+    ncnn::VkMat out_gpu = std::move(out_res.value());
 
-        detail::record_chw_to_hwc(cmd, postproc_chw_to_hwc_.get(),
-                                  out_gpu, out_gpu_hwc, out_width, out_height, channels);
+    ncnn::VkMat out_gpu_hwc;
+    out_gpu_hwc.create(static_cast<int>(out_total), 4u, pinned_blob_allocator_);
+    if (auto oom = detail::check_vkmat_allocated(out_gpu_hwc, "float stream output staging")) {
+        return std::unexpected(*oom);
+    }
 
-        if (cancel_flag) {
-            return std::unexpected(EngineError{3, "Processing cancelled"});
-        }
+    detail::record_chw_to_hwc(cmd, postproc_chw_to_hwc_.get(),
+                              out_gpu, out_gpu_hwc, out_width, out_height, channels);
 
-        // Flat 1-D Mat: ncnn writes total() elements, and a plain
-        // Mat(w, ptr, 4u) reports total() == cstep (w rounded up to 16
-        // bytes), which writes up to 3 elements past the output buffer.
-        ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, output);
-        cmd.record_clone(out_gpu_hwc, out_cpu, opt);
-        if (out_cpu.data != static_cast<void*>(output)) {
-            return std::unexpected(EngineError{215,
-                "Vulkan output staging replaced the caller's buffer"});
-        }
+    if (cancel_flag) {
+        return std::unexpected(EngineError{3, "Processing cancelled"});
+    }
 
-        const int ret = cmd.submit_and_wait();
-        if (ret != 0) {
-            // Device-lost aftermath (phenotype A): this is the whole-image /
-            // per-batch float pipeline's only submit point, and the host-side
-            // banded fallback lands here too. Marked transient so the
-            // device-loss retry (core/gpu_retry.hpp) picks the file up; a
-            // real Xid-13 loss surfaced exactly through this unmarked error
-            // and the file was misclassified as permanent.
-            return std::unexpected(EngineError{17, std::format("Vulkan submit failed (error {})", ret),
-                                               /*transient_gpu=*/true});
-        }
+    ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, output);
+    cmd.record_clone(out_gpu_hwc, out_cpu, opt);
+    if (out_cpu.data != static_cast<void*>(output)) {
+        return std::unexpected(EngineError{215,
+            "Vulkan output staging replaced the caller's buffer"});
+    }
 
-        if (cmd.reset() != 0) {
-            cached_compute_cmd_.reset();
-        }
-        if (vk_ctx.alloc_guard.will_retain_staging()) {
-            staging_cache_dirty_ = true;
-        }
-        pass_cleanup.committed = true;
+    slot.device_keepalive.reserve(4);
+    slot.device_keepalive.push_back(std::move(in_gpu_hwc));
+    slot.device_keepalive.push_back(std::move(in_gpu_chw));
+    slot.device_keepalive.push_back(std::move(out_gpu));
+    slot.device_keepalive.push_back(std::move(out_gpu_hwc));
 
+    // TEST-ONLY fault injection hooks (default -1 = disabled).
+    if (test_inject_float_stream_stall_slot() == static_cast<int>(slot_idx)) {
+        slot.pending_future = stream.submitter.submit_async_fn([]() -> int {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+            return -1;
+        });
+    } else if (test_inject_float_stream_fail_slot() == static_cast<int>(slot_idx)) {
+        slot.pending_future = stream.submitter.submit_async_fn([]() -> int {
+            return -4; // VK_ERROR_DEVICE_LOST
+        });
+    } else {
+        slot.pending_future = stream.submitter.submit_async(cmd);
+    }
+
+    slot.pending = true;
+    stream.tail = (stream.tail + 1) & 1;
+    ++stream.inflight;
+    record_cleanup.committed = true;
+    return {};
+}
+
+auto NCNNEngineImpl::await_next_float() -> expected<void, EngineError> {
+    if (current_device_ != DeviceType::GPU_VULKAN || vkdev_ == nullptr || !gpu_layout_pipeline_ready_) {
+        return Engine::await_next_float();
+    }
+    if (!float_stream_) {
         return {};
     }
+    detail::FloatStreamState& stream = *float_stream_;
+    if (stream.stalled) {
+        return std::unexpected(EngineError{
+            kErrSubmitStalled,
+            "Vulkan submit stalled (watchdog) — GPU restart required",
+            /*transient_gpu=*/false,
+            /*submit_stalled=*/true,
+        });
+    }
+    if (stream.inflight == 0) {
+        return {};
+    }
+
+    const size_t slot_idx = stream.head;
+    detail::FloatStreamSlot& slot = stream.slots[slot_idx];
+    stream.head = (stream.head + 1) & 1;
+    --stream.inflight;
+
+    auto wait_res = stream.submitter.wait_inflight(slot.pending_future);
+    if (!wait_res.has_value()) {
+        abandon_stalled_float_stream(stream, pinned_blob_allocator_, pinned_staging_allocator_,
+                                     pinned_blob_pass_active_, pinned_staging_needs_clear_);
+        return std::unexpected(wait_res.error());
+    }
+
+    slot.pending = false;
+    slot.staging_keepalive.clear();
+    slot.device_keepalive.clear();
+
+    const int submit_ret = wait_res.value();
+    const size_t staging_cap = detail::gpu_staging_retention_budget_bytes();
+    const bool retain_staging = (submit_ret == 0) && staging_cap > 0 && slot.staging_pass_bytes <= staging_cap;
+    if (!retain_staging) {
+        pinned_staging_needs_clear_ = true;
+    } else {
+        staging_cache_dirty_ = true;
+    }
+
+    if (submit_ret != 0) {
+        slot.cmd.reset();
+        invalidate_heap_budget_cache();
+        if (stream.inflight == 0) {
+            quiescent_cleanup_pinned_float_allocators(/*force_clear_staging=*/true);
+        }
+        return std::unexpected(EngineError{
+            17,
+            std::format("Vulkan submit failed (error {})", submit_ret),
+            /*transient_gpu=*/true,
+        });
+    }
+
+    if (slot.cmd && slot.cmd->reset() != 0) {
+        slot.cmd.reset();
+    }
+    if (stream.inflight == 0) {
+        quiescent_cleanup_pinned_float_allocators(/*force_clear_staging=*/false);
+    }
+    return {};
+}
+
+auto NCNNEngineImpl::flush_float_stream() -> expected<void, EngineError> {
+    if (current_device_ != DeviceType::GPU_VULKAN || vkdev_ == nullptr || !gpu_layout_pipeline_ready_) {
+        return Engine::flush_float_stream();
+    }
+    if (!float_stream_) {
+        return {};
+    }
+    std::optional<EngineError> first_err;
+    while (float_stream_->inflight > 0) {
+        auto res = await_next_float();
+        if (!res.has_value()) {
+            if (res.error().submit_stalled) {
+                return res;
+            }
+            if (!first_err.has_value()) {
+                first_err = std::move(res.error());
+            }
+        }
+    }
+    if (first_err.has_value()) {
+        return std::unexpected(std::move(*first_err));
+    }
+    return {};
+}
 
 namespace detail {
 
 struct WatchdogSubmitter::State {
     struct Job {
         ncnn::VkCompute* cmd = nullptr;
+        std::function<int()> fn;
         std::promise<int> result;
     };
     std::mutex mutex;
@@ -753,7 +1238,11 @@ struct WatchdogSubmitter::State {
 };
 
 WatchdogSubmitter::WatchdogSubmitter(size_t worker_count)
-    : timeout_(gpu_submit_watchdog_from_env()),
+    : timeout_(std::chrono::duration_cast<std::chrono::milliseconds>(gpu_submit_watchdog_from_env())),
+      worker_count_(std::max<size_t>(1, worker_count)) {}
+
+WatchdogSubmitter::WatchdogSubmitter(size_t worker_count, std::chrono::milliseconds timeout_override)
+    : timeout_(timeout_override),
       worker_count_(std::max<size_t>(1, worker_count)) {}
 
 WatchdogSubmitter::~WatchdogSubmitter() {
@@ -793,7 +1282,8 @@ void WatchdogSubmitter::ensure_threads_started() {
                     job = std::move(st.jobs.front());
                     st.jobs.pop_front();
                 }
-                job.result.set_value(job.cmd->submit_and_wait());
+                const int rc = job.fn ? job.fn() : job.cmd->submit_and_wait();
+                job.result.set_value(rc);
             }
         });
     }
@@ -805,7 +1295,19 @@ auto WatchdogSubmitter::submit_async(ncnn::VkCompute& cmd) -> std::future<int> {
     std::future<int> future = promise.get_future();
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
-        state_->jobs.push_back(State::Job{&cmd, std::move(promise)});
+        state_->jobs.push_back(State::Job{&cmd, {}, std::move(promise)});
+    }
+    state_->cv.notify_one();
+    return future;
+}
+
+auto WatchdogSubmitter::submit_async_fn(std::function<int()> fn) -> std::future<int> {
+    ensure_threads_started();
+    std::promise<int> promise;
+    std::future<int> future = promise.get_future();
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->jobs.push_back(State::Job{nullptr, std::move(fn), std::move(promise)});
     }
     state_->cv.notify_one();
     return future;
@@ -820,7 +1322,7 @@ auto WatchdogSubmitter::wait_inflight(std::future<int>& future) -> expected<int,
     }
 
     LOG_ERROR("Engine",
-              "Vulkan submit stalled for {}s (watchdog) — the submit threads are "
+              "Vulkan submit stalled for {}ms (watchdog) — the submit threads are "
               "abandoned and the GPU stack must be rebuilt by restarting the process",
               timeout_.count());
     if (state_) {
@@ -852,5 +1354,25 @@ auto WatchdogSubmitter::submit(ncnn::VkCompute& cmd) -> expected<int, EngineErro
 }
 
 } // namespace detail
+#else
+size_t NCNNEngineImpl::float_stream_depth() const {
+    return Engine::float_stream_depth();
+}
+
+auto NCNNEngineImpl::submit_float_async(
+    const float* input, float* output, int width, int height,
+    int channels, const std::atomic<bool>& cancel_flag)
+    -> expected<void, EngineError> {
+    return Engine::submit_float_async(input, output, width, height, channels, cancel_flag);
+}
+
+auto NCNNEngineImpl::await_next_float() -> expected<void, EngineError> {
+    return Engine::await_next_float();
+}
+
+auto NCNNEngineImpl::flush_float_stream() -> expected<void, EngineError> {
+    return Engine::flush_float_stream();
+}
+#endif // NCNN_VULKAN
 
 } // namespace upix

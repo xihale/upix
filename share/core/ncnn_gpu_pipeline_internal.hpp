@@ -4,6 +4,7 @@
 // split GPU pipeline translation units (ncnn_gpu_pipeline*.cpp).
 
 #include "engine.hpp"
+#include "ncnn_engine_impl.hpp"
 #include "tile_types.hpp"
 #include <platform.h>
 #include <algorithm>
@@ -429,11 +430,6 @@ struct VkPipelineContext {
     void disarm() { alloc_guard.dev = nullptr; }
 };
 
-struct NetIoIndexes {
-    int input_idx = -1;
-    int output_idx = -1;
-};
-
 NetIoIndexes resolve_net_io_indexes(const ncnn::Net& net);
 
 struct ExtractUnpackOptions {
@@ -641,18 +637,20 @@ inline ncnn::VkMat flat_1d_vkmat_prefix(const ncnn::VkMat& src, size_t elems) {
 class WatchdogSubmitter {
 public:
     explicit WatchdogSubmitter(size_t worker_count = 1);
+    WatchdogSubmitter(size_t worker_count, std::chrono::milliseconds timeout_override);
     ~WatchdogSubmitter();
     WatchdogSubmitter(const WatchdogSubmitter&) = delete;
     WatchdogSubmitter& operator=(const WatchdogSubmitter&) = delete;
 
     auto submit(ncnn::VkCompute& cmd) -> expected<int, EngineError>;
     auto submit_async(ncnn::VkCompute& cmd) -> std::future<int>;
+    auto submit_async_fn(std::function<int()> fn) -> std::future<int>;
     auto wait_inflight(std::future<int>& future) -> expected<int, EngineError>;
 
 private:
     void ensure_threads_started();
     struct State;
-    std::chrono::seconds timeout_;
+    std::chrono::milliseconds timeout_;
     size_t worker_count_;
     std::unique_ptr<State> state_;
 };
