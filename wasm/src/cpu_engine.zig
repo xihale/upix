@@ -11,17 +11,6 @@ const bicubic = @import("bicubic.zig");
 
 const Vec4 = @Vector(4, f32);
 
-pub const EngineError = error{
-    NotInitialized,
-    NoModelLoaded,
-    InvalidDimensions,
-    InputBufferTooSmall,
-    OutputBufferTooSmall,
-    InvalidGraph,
-    UnsupportedLayer,
-    OutOfMemory,
-};
-
 inline fn loadVec4(ptr: [*]const f32) Vec4 {
     return @as(*align(@alignOf(f32)) const Vec4, @ptrCast(ptr)).*;
 }
@@ -2767,7 +2756,6 @@ inline fn reflectIndex(idx_in: isize, len: isize) usize {
 
 pub const WasmCpuEngine = struct {
     allocator: std.mem.Allocator,
-    initialized: bool,
     graph_data: ?ncnn.NcnnGraph,
     plan: ?ExecPlan,
     workspace: Workspace,
@@ -2777,7 +2765,6 @@ pub const WasmCpuEngine = struct {
     pub fn init(allocator: std.mem.Allocator) WasmCpuEngine {
         return .{
             .allocator = allocator,
-            .initialized = true,
             .graph_data = null,
             .plan = null,
             .workspace = Workspace.init(allocator),
@@ -2816,10 +2803,6 @@ pub const WasmCpuEngine = struct {
         param_text: []const u8,
         bin_bytes: []const u8,
     ) !void {
-        if (!self.initialized) {
-            self.setErr("Engine not initialized", .{});
-            return error.NotInitialized;
-        }
         var parsed = ncnn.parseNcnnModel(self.allocator, model_name, param_text, bin_bytes) catch |err| {
             self.setErr("ncnn parse failed: {s}", .{@errorName(err)});
             return err;
@@ -2838,11 +2821,6 @@ pub const WasmCpuEngine = struct {
     pub fn graph(self: *const WasmCpuEngine) ?*const ncnn.NcnnGraph {
         if (self.graph_data) |*g| return g;
         return null;
-    }
-
-    pub fn scaleFactorDetected(self: *const WasmCpuEngine) bool {
-        if (self.graph()) |g| return g.meta.scale_detected;
-        return false;
     }
 
     pub fn getScaleFactor(self: *const WasmCpuEngine) i32 {
@@ -2864,10 +2842,6 @@ pub const WasmCpuEngine = struct {
         height: i32,
         channels: i32,
     ) !void {
-        if (!self.initialized) {
-            self.setErr("Engine not initialized", .{});
-            return error.NotInitialized;
-        }
         const g = self.graph() orelse {
             self.setErr("No model loaded", .{});
             return error.NoModelLoaded;
