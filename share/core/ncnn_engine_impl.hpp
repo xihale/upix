@@ -160,10 +160,6 @@ public:
     size_t bound_bytes() const;
     size_t bound_image_bytes() const;
     size_t total_bound_bytes() const;
-    size_t total_bound_bytes_relaxed() const {
-        return bound_bytes_.load(std::memory_order_acquire) +
-               bound_image_bytes_.load(std::memory_order_acquire);
-    }
 
     size_t active_passes() const;
     void begin_pass();

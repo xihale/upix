@@ -20,10 +20,6 @@ bool load_embedded();
 std::span<const uint32_t> find(uint32_t kind, uint32_t id, uint32_t opt_key);
 bool copy(uint32_t kind, uint32_t id, uint32_t opt_key, std::vector<uint32_t>& out);
 
-inline std::span<const uint32_t> find_custom(detail::CustomShader id, uint32_t opt_key) {
-    return find(kKindCustom, static_cast<uint32_t>(id), opt_key);
-}
-
 inline bool copy_custom(detail::CustomShader id, uint32_t opt_key, std::vector<uint32_t>& out) {
     return copy(kKindCustom, static_cast<uint32_t>(id), opt_key, out);
 }

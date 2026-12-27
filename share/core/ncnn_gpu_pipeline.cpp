@@ -527,21 +527,6 @@ void replicate_pad_hwc(const float* src, int w, int h, int c, int pad,
     }
 }
 
-// Crop a fixed replicate border from an HWC interleaved float buffer.
-// (kept for future pre-padding variants that emit oversized frames)
-[[maybe_unused]] void crop_hwc_border(const float* src, int w, int h, int c, int pad, float* dst) {
-    const int ow = w - 2 * pad;
-    const int oh = h - 2 * pad;
-    const auto w_u = static_cast<size_t>(w);
-    const auto ow_u = static_cast<size_t>(ow);
-    const auto c_u = static_cast<size_t>(c);
-    for (int y = 0; y < oh; ++y) {
-        std::memcpy(dst + static_cast<size_t>(y) * ow_u * c_u,
-                    src + (static_cast<size_t>(y + pad) * w_u + static_cast<size_t>(pad)) * c_u,
-                    ow_u * c_u * sizeof(float));
-    }
-}
-
 }  // namespace
 
 namespace detail {

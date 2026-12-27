@@ -47,9 +47,7 @@ enum class ModelSource {
     GitHub,       // https://github.com/xihale/upix/releases/download/models
 };
 
-// Default release endpoint: the "models" tag of the upstream repo.
-inline constexpr std::string_view kDefaultModelRepo = "xihale/upix";
-inline constexpr std::string_view kHfModelRepo = "xihale/upix-models";
+// Official model download base URLs.
 inline constexpr std::string_view kHfMirrorBaseUrl =
     "https://hf-mirror.com/xihale/upix-models/resolve/main";
 inline constexpr std::string_view kHfBaseUrl =
