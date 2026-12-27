@@ -149,6 +149,9 @@ local HOST_TEST_SPECS = {
     -- on a real Vulkan device for non-prepadding models (skips loudly when
     -- GPU or model is absent).
     test_gpu_batch_parity = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- Async 2-deep Vulkan float stream: env budget caching, 2-worker watchdog
+    -- submitter, sync fallback, and Vulkan FIFO/batch/lifecycle/fault tests.
+    test_gpu_float_stream = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- Retry classification (pure): the transient/stall decision table + the
     -- UPIX_GPU_RETRY_MAX / UPIX_GPU_SUBMIT_WATCHDOG_SECS parsing. No GPU.
     test_gpu_retry_classifier = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
