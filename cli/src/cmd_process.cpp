@@ -162,6 +162,93 @@ auto prepare_output_target(const std::string& input_path,
     return target;
 }
 
+struct SingleImageEngineSetup {
+    upix::EngineSetupResult engine_setup;
+    std::string model_name_resolved;
+    int model_input_channels = 3;
+    int scale = 1;
+    std::string eff_output;
+};
+
+auto setup_single_image_engine(const args::Process& a, EffectiveProcessingConfig& effective, bool force_cpu, int gpu_id,
+                               bool log_model_ready) -> std::optional<SingleImageEngineSetup> {
+    auto& config = effective.config;
+    auto setup = upix::setup_engine(
+        force_cpu ? upix::SetupDevice::CPU
+                  : (a.use_gpu ? upix::SetupDevice::GPU_THEN_CPU : upix::SetupDevice::ENGINE_DEFAULT),
+        a.models_dir, a.model_name, gpu_id);
+    if (!setup) {
+        LOG_ERROR("Engine", "{}", setup.error());
+        log_missing_model_hint();
+        return std::nullopt;
+    }
+
+    SingleImageEngineSetup result;
+    result.engine_setup = std::move(*setup);
+    const auto* selected_model = result.engine_setup.selected;
+    auto& engine = result.engine_setup.engine;
+
+    if (a.model_name.empty()) {
+        LOG_INFO("Engine", "No model specified, using first available: {}", selected_model->name);
+    }
+    result.model_name_resolved = selected_model->name;
+    result.model_input_channels = std::max(1, selected_model->input_channels);
+    LOG_INFO("Engine", "Using model: {} ({}x)", result.model_name_resolved, selected_model->scale_factor);
+    if (!engine->scale_factor_detected()) {
+        engine->set_scale_factor(selected_model->scale_factor);
+    }
+
+    result.scale = engine->get_scale_factor();
+    if (log_model_ready) {
+        LOG_INFO("Engine", "Model loaded successfully");
+        LOG_INFO("Engine", "Scale factor: {}x", result.scale);
+    }
+
+    if (effective.recommend_tile_size) {
+        config.tile_size = std::clamp(engine->get_recommended_tile_size(), config.min_tile_size, config.max_tile_size);
+        LOG_INFO("Engine", "Auto-selected tile size: {}", config.tile_size);
+    }
+
+    result.eff_output =
+        a.output_path.empty()
+            ? derive_default_output(a.input_path, result.model_name_resolved, false, config.filename_template,
+                                    config.output_scale > 0.0 ? config.output_scale : static_cast<double>(result.scale))
+            : a.output_path;
+    return result;
+}
+
+void infer_output_format_if_empty(upix::ProcessingConfig& config, const std::string& eff_output) {
+    if (config.output_format.empty()) {
+        std::string inferred = infer_format_from_extension(eff_output);
+        if (!inferred.empty()) {
+            config.output_format = upix::normalize_output_format(inferred);
+            LOG_INFO("Config", "Auto-detected output format: {}", inferred);
+        }
+    }
+}
+
+struct ResolvedSingleImageSetup {
+    upix::ResolvedOutputSize resolved_size;
+    upix::TileConfig tile_config;
+};
+
+auto validate_and_resolve_single_image_setup(const upix::ProcessingConfig& config, int width, int height,
+                                             int scale) -> std::optional<ResolvedSingleImageSetup> {
+    if (!validate_processing_config(config)) {
+        return std::nullopt;
+    }
+
+    const auto resolved_size_opt = resolve_output_size_or_log(width, height, scale, config);
+    if (!resolved_size_opt.has_value()) {
+        return std::nullopt;
+    }
+
+    return ResolvedSingleImageSetup{
+        .resolved_size = resolved_size_opt.value(),
+        .tile_config = make_tile_config(config),
+    };
+}
+
 }  // namespace
 
 int cmd_process(const args::Process& a) {
@@ -447,78 +534,31 @@ int cmd_process(const args::Process& a) {
         LOG_INFO("Engine", "Animated image detected: {}x{} ({} frames, loop={})",
                  anim_info.width, anim_info.height, anim_info.frame_count, anim_info.loop_count);
 
-        auto setup = upix::setup_engine(
-            force_cpu ? upix::SetupDevice::CPU
-                      : (a.use_gpu ? upix::SetupDevice::GPU_THEN_CPU
-                                   : upix::SetupDevice::ENGINE_DEFAULT),
-            models_dir,
-            model_name,
-            config.gpu_id
-        );
-        if (!setup) {
-            LOG_ERROR("Engine", "{}", setup.error());
-            log_missing_model_hint();
+        auto engine_state_opt =
+            setup_single_image_engine(a, effective, force_cpu, config.gpu_id, /*log_model_ready=*/false);
+        if (!engine_state_opt.has_value()) {
             return 1;
         }
-        const auto* selected_model = setup->selected;
-        auto engine = std::move(setup->engine);
-        upix::ModelManager manager = std::move(setup->models);
-        if (model_name.empty()) {
-            LOG_INFO("Engine", "No model specified, using first available: {}", selected_model->name);
-        }
-        const std::string model_name_resolved = selected_model->name;
-        const int model_input_channels = std::max(1, selected_model->input_channels);
-        LOG_INFO("Engine", "Using model: {} ({}x)", model_name_resolved,
-                 selected_model->scale_factor);
-        if (!engine->scale_factor_detected()) {
-            engine->set_scale_factor(selected_model->scale_factor);
-        }
+        auto& engine_state = *engine_state_opt;
+        infer_output_format_if_empty(config, engine_state.eff_output);
 
-        const int scale = engine->get_scale_factor();
-        if (effective.recommend_tile_size) {
-            config.tile_size = std::clamp(engine->get_recommended_tile_size(),
-                                          config.min_tile_size, config.max_tile_size);
-            LOG_INFO("Engine", "Auto-selected tile size: {}", config.tile_size);
-        }
-
-        std::string eff_output =
-            output_path.empty()
-                ? derive_default_output(
-                      input_path, model_name_resolved, false, config.filename_template,
-                      config.output_scale > 0.0 ? config.output_scale
-                                                : static_cast<double>(scale))
-                : output_path;
-
-        if (config.output_format.empty()) {
-            std::string inferred = infer_format_from_extension(eff_output);
-            if (!inferred.empty()) {
-                config.output_format = upix::normalize_output_format(inferred);
-                LOG_INFO("Config", "Auto-detected output format: {}", inferred);
-            }
-        }
-
-        if (!validate_processing_config(config)) {
+        const auto resolved_setup_opt =
+            validate_and_resolve_single_image_setup(config, anim_info.width, anim_info.height, engine_state.scale);
+        if (!resolved_setup_opt.has_value()) {
             return 1;
         }
-
-        const auto resolved_size_opt = resolve_output_size_or_log(
-            anim_info.width, anim_info.height, scale, config);
-        if (!resolved_size_opt.has_value()) {
-            return 1;
-        }
-        const upix::ResolvedOutputSize resolved_size = resolved_size_opt.value();
-
-        const auto output_target = prepare_output_target(
-            input_path, output_path, model_name_resolved, config, resolved_size,
-            std::move(eff_output));
+        const auto output_target =
+            prepare_output_target(input_path, output_path, engine_state.model_name_resolved, config,
+                                  resolved_setup_opt->resolved_size, std::move(engine_state.eff_output));
         if (output_target.skipped) {
             return 0;
         }
         const auto& final_output_path = output_target.final_output_path;
         const auto& sr_xmp = output_target.sr_xmp;
         const auto& out_format = output_target.out_format;
-
-        const upix::TileConfig tile_config = make_tile_config(config);
+        auto& engine = engine_state.engine_setup.engine;
+        const auto& tile_config = resolved_setup_opt->tile_config;
+        const int model_input_channels = engine_state.model_input_channels;
 
         const auto process_start_time = std::chrono::steady_clock::now();
         auto anim_res = upix::upscale_animated_from_memory(
@@ -596,82 +636,30 @@ int cmd_process(const args::Process& a) {
     LOG_INFO("Engine", "Image loaded: {}x{} ({} channels)",
              image.width(), image.height(), image.channels());
 
-    // Engine init + model load via the shared recipe. ENGINE_DEFAULT mirrors the
-    // original `engine->initialize()` (no arg): try GPU, fall back to CPU.
-    // --cpu / config use_gpu=false select the CPU-only strategy; --gpu makes
-    // the GPU-first strategy explicit (identical to the default, but it must
-    // not be silently ignored).
-    auto setup = upix::setup_engine(
-        force_cpu ? upix::SetupDevice::CPU
-                  : (a.use_gpu ? upix::SetupDevice::GPU_THEN_CPU
-                               : upix::SetupDevice::ENGINE_DEFAULT),
-        models_dir,
-        model_name,
-        selected_single_gpu_id
-    );
-    if (!setup) {
-        LOG_ERROR("Engine", "{}", setup.error());
-        log_missing_model_hint();
+    // Keep `engine_state_opt` alive for the full still branch because its
+    // ModelManager owns the vector `selected_model` points into (used again by
+    // GPU device-loss recovery below).
+    auto engine_state_opt =
+        setup_single_image_engine(a, effective, force_cpu, selected_single_gpu_id, /*log_model_ready=*/true);
+    if (!engine_state_opt.has_value()) {
         return 1;
     }
-    const auto* selected_model = setup->selected;  // capture pointer before moves
-    auto engine = std::move(setup->engine);
-    // `manager` owns the scanned model vector that `selected_model` points into;
-    // keep it alive for the whole function (used again at line ~289 below).
-    upix::ModelManager manager = std::move(setup->models);
-    if (model_name.empty()) {
-        LOG_INFO("Engine", "No model specified, using first available: {}", selected_model->name);
-    }
-    std::string model_name_resolved = selected_model->name;
-    int model_input_channels = std::max(1, selected_model->input_channels);
-    LOG_INFO("Engine", "Using model: {} ({}x)", model_name_resolved,
-             selected_model->scale_factor);
-    // Fall back to the filename-parsed scale only when the engine could not
-    // detect it from the param graph — a detected value describes what the
-    // net actually outputs; the filename is just a convention.
-    if (!engine->scale_factor_detected()) {
-        engine->set_scale_factor(selected_model->scale_factor);
-    }
-
-    // No explicit output → derive `img_<model>.png` (or templated name) next to
-    // the input. When the template uses {w}/{h}, it is finalized after
-    // resolve_output_dimensions() below.
-    std::string eff_output =
-        output_path.empty()
-            ? derive_default_output(
-                  input_path, model_name_resolved, false, config.filename_template,
-                  config.output_scale > 0.0 ? config.output_scale
-                                            : static_cast<double>(engine->get_scale_factor()))
-            : output_path;
-
-    LOG_INFO("Engine", "Model loaded successfully");
-
-    int scale = engine->get_scale_factor();
-    LOG_INFO("Engine", "Scale factor: {}x", scale);
-
-    if (effective.recommend_tile_size) {
-        config.tile_size = std::clamp(engine->get_recommended_tile_size(),
-                                      config.min_tile_size, config.max_tile_size);
-        LOG_INFO("Engine", "Auto-selected tile size: {}", config.tile_size);
-    }
+    auto& engine_state = *engine_state_opt;
+    const auto* selected_model = engine_state.engine_setup.selected;
+    auto& engine = engine_state.engine_setup.engine;
+    const std::string& model_name_resolved = engine_state.model_name_resolved;
+    const int scale = engine_state.scale;
+    std::string& eff_output = engine_state.eff_output;
 
     int input_channels_before = image.channels();
-    if (!normalize_channels_for_model(image, model_input_channels, input_path)) {
+    if (!normalize_channels_for_model(image, engine_state.model_input_channels, input_path)) {
         return 1;
     }
     if (image.channels() != input_channels_before) {
-        LOG_INFO("Engine", "Adjusted input channels: {} -> {}",
-                 input_channels_before, image.channels());
+        LOG_INFO("Engine", "Adjusted input channels: {} -> {}", input_channels_before, image.channels());
     }
 
-    if (config.output_format.empty()) {
-        // Auto-infer output format from output file extension
-        std::string inferred = infer_format_from_extension(eff_output);
-        if (!inferred.empty()) {
-            config.output_format = upix::normalize_output_format(inferred);
-            LOG_INFO("Config", "Auto-detected output format: {}", inferred);
-        }
-    }
+    infer_output_format_if_empty(config, eff_output);
 
     // 如果启用自动调优，运行基准测试选择最优 tile size
     if (config.auto_tile_size) {
@@ -693,20 +681,13 @@ int cmd_process(const args::Process& a) {
         LOG_INFO("Config", "Optimal tile size determined: {}", config.tile_size);
     }
 
-    // 验证配置
-    if (!validate_processing_config(config)) {
+    const auto resolved_setup_opt =
+        validate_and_resolve_single_image_setup(config, image.width(), image.height(), scale);
+    if (!resolved_setup_opt.has_value()) {
         return 1;
     }
-
-    // 使用 TileProcessor 进行瓦片处理 (created per attempt inside the retry loop)
-    const upix::TileConfig tile_config = make_tile_config(config);
-
-    const auto resolved_size_opt = resolve_output_size_or_log(
-        image.width(), image.height(), scale, config);
-    if (!resolved_size_opt.has_value()) {
-        return 1;
-    }
-    const upix::ResolvedOutputSize resolved_size = resolved_size_opt.value();
+    const auto& tile_config = resolved_setup_opt->tile_config;
+    const auto& resolved_size = resolved_setup_opt->resolved_size;
 
     // 64-bit math, then range-check BEFORE the narrowing cast (same rule as the
     // batch path): an overflowed int would size the output Image from a bogus
