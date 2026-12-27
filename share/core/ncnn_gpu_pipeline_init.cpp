@@ -20,13 +20,91 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace upix {
+
+#if NCNN_VULKAN
+namespace detail {
+
+namespace {
+
+struct CustomPipelineCacheKey {
+    const ncnn::VulkanDevice* vkdev;
+    uint32_t opt_key;
+    CustomShader shader;
+
+    bool operator==(const CustomPipelineCacheKey& o) const {
+        return vkdev == o.vkdev && opt_key == o.opt_key && shader == o.shader;
+    }
+};
+
+struct CustomPipelineCacheKeyHash {
+    size_t operator()(const CustomPipelineCacheKey& k) const {
+        size_t h = std::hash<const void*>{}(k.vkdev);
+        h ^= std::hash<uint32_t>{}(k.opt_key) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= std::hash<uint32_t>{}(static_cast<uint32_t>(k.shader)) + 0x9e3779b97f4a7c15ULL +
+             (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+} // namespace
+
+std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
+    const ncnn::VulkanDevice* vkdev,
+    const ncnn::Option& opt,
+    CustomShader shader,
+    const char* src,
+    int local_size_x,
+    int local_size_y,
+    int local_size_z) {
+    if (vkdev == nullptr || src == nullptr) {
+        return nullptr;
+    }
+
+    static std::mutex cache_mutex;
+    static std::unordered_map<CustomPipelineCacheKey, std::weak_ptr<ncnn::Pipeline>,
+                              CustomPipelineCacheKeyHash>
+        cache;
+
+    const CustomPipelineCacheKey key{vkdev, option_key(opt), shader};
+    std::lock_guard<std::mutex> lock(cache_mutex);
+
+    if (auto it = cache.find(key); it != cache.end()) {
+        if (auto existing = it->second.lock()) {
+            return existing;
+        }
+        cache.erase(it);
+    }
+
+    std::vector<uint32_t> spv;
+    if (!spirv_pack::load_or_compile_custom(shader, src, opt, spv)) {
+        LOG_WARNING("Engine", "Failed to compile Vulkan custom shader id={} key=0x{:x}",
+                    static_cast<uint32_t>(shader), key.opt_key);
+        return nullptr;
+    }
+
+    auto pipe = std::make_shared<ncnn::Pipeline>(vkdev);
+    pipe->set_optimal_local_size_xyz(local_size_x, local_size_y, local_size_z);
+    if (pipe->create(spv.data(), spv.size() * 4, {}) != 0) {
+        LOG_WARNING("Engine", "Failed to create Vulkan custom pipeline id={} key=0x{:x}",
+                    static_cast<uint32_t>(shader), key.opt_key);
+        return nullptr;
+    }
+
+    cache.emplace(key, pipe);
+    return pipe;
+}
+
+} // namespace detail
+#endif
 
     auto NCNNEngineImpl::format_vulkan_runtime_snapshot(
         std::string_view stage,
@@ -89,7 +167,7 @@ namespace upix {
             LOG_WARNING("Engine", "SELFTEST pipelines unavailable");
             return;
         }
-        constexpr int W = 5, H = 3, C = 3;
+        constexpr int C = 3;
         ncnn::VkAllocator* blob = vkdev_->acquire_blob_allocator();
         ncnn::VkAllocator* staging = vkdev_->acquire_staging_allocator();
         detail::VkAllocGuard guard{vkdev_, blob, staging};
@@ -98,66 +176,73 @@ namespace upix {
         opt.workspace_vkallocator = blob;
         opt.staging_vkallocator = staging;
 
-        std::vector<float> src(static_cast<size_t>(W) * H * C);
-        for (size_t i = 0; i < src.size(); ++i) {
-            src[i] = static_cast<float>(i % 251) / 251.0f;
-        }
-
-        ncnn::VkCompute cmd(vkdev_);
-        std::vector<ncnn::VkMat> keep;
-        ncnn::VkMat in_hwc;
-        if (!detail::stage_raw_input(cmd, staging, src.data(), src.size() * sizeof(float), 4u,
-                             opt, in_hwc, keep)) {
-            LOG_WARNING("Engine", "SELFTEST aborted: input staging allocation failed");
-            return;
-        }
-
-        ncnn::VkMat chw;
-        chw.create(W, H, C, 2u, 1, blob);
-        if (auto oom = detail::check_vkmat_allocated(chw, "selftest chw")) {
-            LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
-            return;
-        }
-        detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(), in_hwc, chw, W, H, C);
-
-        ncnn::VkMat out_hwc;
-        out_hwc.create(W, H, C, 4u, 1, blob);
-        if (auto oom = detail::check_vkmat_allocated(out_hwc, "selftest out_hwc")) {
-            LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
-            return;
-        }
-        detail::record_chw_to_hwc(cmd, postproc_chw_to_hwc_.get(), chw, out_hwc, W, H, C);
-
-        ncnn::Mat hwc_dl;
-        cmd.record_clone(out_hwc, hwc_dl, opt);
-        ncnn::Mat chw_dl;
-        cmd.record_clone(chw, chw_dl, opt);
-        const int rc = cmd.submit_and_wait();
-
-        int bad = 0;
-        double mx = 0.0;
-        if (rc == 0 && hwc_dl.data != nullptr && chw_dl.data != nullptr) {
-            const auto* got = static_cast<const float*>(hwc_dl.data);
-            for (int i = 0; i < W * H * C; ++i) {
-                const double d = std::fabs(static_cast<double>(got[i]) - src[static_cast<size_t>(i)]);
-                if (d > 1.0 / 512.0) {
-                    if (bad < 6) {
-                        LOG_INFO("Engine", "SELFTEST mismatch i={} got={:.5f} want={:.5f}", i, got[i], src[static_cast<size_t>(i)]);
-                    }
-                    ++bad;
-                }
-                mx = std::max(mx, d);
+        auto run_roundtrip = [&](int W, int H) {
+            std::vector<float> src(static_cast<size_t>(W) * H * C);
+            for (size_t i = 0; i < src.size(); ++i) {
+                src[i] = static_cast<float>(i % 251) / 251.0f;
             }
-        } else {
-            LOG_WARNING("Engine", "SELFTEST submit rc={} data null", rc);
-            bad = -1;
-        }
-        LOG_INFO("Engine",
-                 "SELFTEST roundtrip w={}x{}x{} cstep={} bad={} maxabs={:.5f} => {}",
-                 W, H, C, chw.cstep, bad, mx, bad == 0 ? "PASS" : "FAIL");
 
-        // Part 2: crop-u8 kernel with an identity window (mirror border on an
-        // exact-size window is the identity map).
+            ncnn::VkCompute cmd(vkdev_);
+            std::vector<ncnn::VkMat> keep;
+            ncnn::VkMat in_hwc;
+            if (!detail::stage_raw_input(cmd, staging, src.data(), src.size() * sizeof(float), 4u,
+                                 opt, in_hwc, keep)) {
+                LOG_WARNING("Engine", "SELFTEST aborted: input staging allocation failed");
+                return;
+            }
+
+            ncnn::VkMat chw;
+            chw.create(W, H, C, 2u, 1, blob);
+            if (auto oom = detail::check_vkmat_allocated(chw, "selftest chw")) {
+                LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
+                return;
+            }
+            detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(), in_hwc, chw, W, H, C);
+
+            ncnn::VkMat out_hwc;
+            out_hwc.create(W, H, C, 4u, 1, blob);
+            if (auto oom = detail::check_vkmat_allocated(out_hwc, "selftest out_hwc")) {
+                LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
+                return;
+            }
+            detail::record_chw_to_hwc(cmd, postproc_chw_to_hwc_.get(), chw, out_hwc, W, H, C);
+
+            ncnn::Mat hwc_dl;
+            cmd.record_clone(out_hwc, hwc_dl, opt);
+            ncnn::Mat chw_dl;
+            cmd.record_clone(chw, chw_dl, opt);
+            const int rc = cmd.submit_and_wait();
+
+            int bad = 0;
+            double mx = 0.0;
+            if (rc == 0 && hwc_dl.data != nullptr && chw_dl.data != nullptr) {
+                const auto* got = static_cast<const float*>(hwc_dl.data);
+                for (int i = 0; i < W * H * C; ++i) {
+                    const double d = std::fabs(static_cast<double>(got[i]) - src[static_cast<size_t>(i)]);
+                    if (d > 1.0 / 512.0) {
+                        if (bad < 6) {
+                            LOG_INFO("Engine", "SELFTEST mismatch i={} got={:.5f} want={:.5f}", i, got[i], src[static_cast<size_t>(i)]);
+                        }
+                        ++bad;
+                    }
+                    mx = std::max(mx, d);
+                }
+            } else {
+                LOG_WARNING("Engine", "SELFTEST submit rc={} data null", rc);
+                bad = -1;
+            }
+            LOG_INFO("Engine",
+                     "SELFTEST roundtrip w={}x{}x{} cstep={} bad={} maxabs={:.5f} => {}",
+                     W, H, C, chw.cstep, bad, mx, bad == 0 ? "PASS" : "FAIL");
+        };
+
+        run_roundtrip(5, 3);
+        run_roundtrip(8, 4);
+
+        constexpr int W = 5, H = 3;
+
+        // Part 2: crop-u8 kernel with both mirror and replicate borders
+        // (including out-of-bounds overhang so border handling is exercised).
         if (preproc_hwc_crop_u8_to_chw_ == nullptr) {
             LOG_WARNING("Engine", "SELFTEST crop-u8 pipeline unavailable");
             return;
@@ -166,73 +251,71 @@ namespace upix {
         for (size_t i = 0; i < src8.size(); ++i) {
             src8[i] = static_cast<uint8_t>((i * 37) % 256);
         }
-        ncnn::VkCompute cmd2(vkdev_);
-        std::vector<ncnn::VkMat> keep2;
-        ncnn::VkMat u8_full;
-        if (!detail::stage_u8_input(cmd2, staging, src8.data(), src8.size(), opt, u8_full, keep2)) {
-            LOG_WARNING("Engine", "SELFTEST aborted: u8 staging allocation failed");
-            return;
-        }
-        ncnn::VkMat chw2;
-        chw2.create(W, H, C, 2u, 1, blob);
-        if (auto oom = detail::check_vkmat_allocated(chw2, "selftest u8 chw")) {
-            LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
-            return;
-        }
-        detail::TilePadInfo crop_pad{};
-        crop_pad.net_tile_x = 0;
-        crop_pad.net_tile_y = 0;
-        crop_pad.net_in_w = W;
-        crop_pad.net_in_h = H;
-        detail::record_crop_to_chw(cmd2, preproc_hwc_crop_u8_to_chw_.get(), u8_full, chw2, W, H, C,
-                                   crop_pad, /*border_replicate=*/false);
-        ncnn::Mat chw2_dl;
-        cmd2.record_clone(chw2, chw2_dl, opt);
-        const int rc2 = cmd2.submit_and_wait();
-        if (rc2 == 0 && chw2_dl.data != nullptr) {
-            const auto* w16dbg = static_cast<const uint16_t*>(chw2_dl.data);
-            std::string hex;
-            for (int i = 0; i < 8; ++i) {
-                hex += std::format("{:04x} ", w16dbg[i]);
+        size_t selftest_cstep = 0;
+        for (bool border_replicate : {false, true}) {
+            ncnn::VkCompute cmd2(vkdev_);
+            std::vector<ncnn::VkMat> keep2;
+            ncnn::VkMat u8_full;
+            if (!detail::stage_u8_input(cmd2, staging, src8.data(), src8.size(), opt, u8_full, keep2)) {
+                LOG_WARNING("Engine", "SELFTEST aborted: u8 staging allocation failed");
+                return;
             }
-            LOG_INFO("Engine", "SELFTEST crop-u8 first halves: {}", hex);
-        }
-        int bad2 = -2;
-        if (rc2 == 0 && chw2_dl.data != nullptr) {
-            // create_like may resize to f16 dims — byte layout is identical.
-            bad2 = 0;
-            const auto* w16 = static_cast<const uint16_t*>(chw2_dl.data);
-            for (int c = 0; c < C && bad2 < 6; ++c) {
-                for (int off = 0; off < W * H && bad2 < 6; ++off) {
-                    const int e = c * static_cast<int>(chw2.cstep) + off;
-                    // chw2_dl is an f16-typed Mat: u16 index e IS element e.
-                    const uint32_t bits = w16[e];
-                    const uint32_t sgn = (bits >> 15) & 1u;
-                    const uint32_t exp = (bits >> 10) & 0x1Fu;
-                    const uint32_t man = bits & 0x3FFu;
-                    float v;
-                    if (exp == 0) v = std::ldexp(static_cast<float>(man), -24);
-                    else v = std::ldexp(1.0f + static_cast<float>(man) / 1024.0f,
-                                        static_cast<int>(exp) - 15);
-                    if (sgn) v = -v;
-                    const float want =
-                        static_cast<float>(src8[(static_cast<size_t>(off) * C) + static_cast<size_t>(c)]) /
-                        255.0f;
-                    if (std::fabs(v - want) > 2.0f / 255.0f) {
-                        LOG_INFO("Engine", "SELFTEST crop-u8 mismatch e={} got={:.5f} want={:.5f} bits={:04x}",
-                                 e, v, want, bits);
-                        ++bad2;
+            detail::TilePadInfo crop_pad{};
+            crop_pad.net_tile_x = -1;
+            crop_pad.net_tile_y = -1;
+            crop_pad.net_in_w = W + 2;
+            crop_pad.net_in_h = H + 2;
+            ncnn::VkMat chw2;
+            chw2.create(crop_pad.net_in_w, crop_pad.net_in_h, C, 2u, 1, blob);
+            if (auto oom = detail::check_vkmat_allocated(chw2, "selftest u8 chw")) {
+                LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
+                return;
+            }
+            selftest_cstep = chw2.cstep;
+            detail::record_crop_to_chw(cmd2, preproc_hwc_crop_u8_to_chw_.get(), u8_full, chw2, W, H, C,
+                                       crop_pad, border_replicate);
+            ncnn::Mat chw2_dl;
+            cmd2.record_clone(chw2, chw2_dl, opt);
+            const int rc2 = cmd2.submit_and_wait();
+            int bad2 = -2;
+            if (rc2 == 0 && chw2_dl.data != nullptr) {
+                bad2 = 0;
+                const auto* w16 = static_cast<const uint16_t*>(chw2_dl.data);
+                const std::vector<uint8_t> want_hwc =
+                    detail::extract_tile_hwc(src8.data(), W, H, C, crop_pad, border_replicate);
+                const int plane = crop_pad.net_in_w * crop_pad.net_in_h;
+                for (int c = 0; c < C && bad2 < 6; ++c) {
+                    for (int off = 0; off < plane && bad2 < 6; ++off) {
+                        const int e = c * static_cast<int>(chw2.cstep) + off;
+                        const uint32_t bits = w16[e];
+                        const uint32_t sgn = (bits >> 15) & 1u;
+                        const uint32_t exp = (bits >> 10) & 0x1Fu;
+                        const uint32_t man = bits & 0x3FFu;
+                        float v;
+                        if (exp == 0) v = std::ldexp(static_cast<float>(man), -24);
+                        else v = std::ldexp(1.0f + static_cast<float>(man) / 1024.0f,
+                                            static_cast<int>(exp) - 15);
+                        if (sgn) v = -v;
+                        const float want =
+                            static_cast<float>(want_hwc[(static_cast<size_t>(off) * C) + static_cast<size_t>(c)]) /
+                            255.0f;
+                        if (std::fabs(v - want) > 2.0f / 255.0f) {
+                            LOG_INFO("Engine", "SELFTEST crop-u8(rep={}) mismatch e={} got={:.5f} want={:.5f} bits={:04x}",
+                                     border_replicate ? 1 : 0, e, v, want, bits);
+                            ++bad2;
+                        }
                     }
                 }
             }
+            LOG_INFO("Engine", "SELFTEST crop-u8(rep={}) cstep={} => {}",
+                     border_replicate ? 1 : 0, chw2.cstep, bad2 == 0 ? "PASS" : "FAIL");
         }
-        LOG_INFO("Engine", "SELFTEST crop-u8 cstep={} => {}", chw2.cstep,
-                 bad2 == 0 ? "PASS" : "FAIL");
 
         // Part 3: BlendTile lane-read over a synthetic f16 net-output plane.
-        if (blend_tile_pipeline_ != nullptr && normalize_quantize_output_pipeline_ != nullptr) {
+        if (blend_tile_pipeline_ != nullptr && normalize_quantize_output_pipeline_ != nullptr &&
+            clear_output_pipeline_ != nullptr) {
             constexpr int TW = 5, TH = 3;
-            const int cs = static_cast<int>(chw2.cstep);
+            const int cs = static_cast<int>(selftest_cstep);
             std::vector<float> tile_vals(static_cast<size_t>(C) * static_cast<size_t>(cs));
             for (int c = 0; c < C; ++c) {
                 for (int off = 0; off < TW * TH; ++off) {
@@ -290,19 +373,9 @@ namespace upix {
                 return;
             }
             // Zero the accumulators: blend accumulates with +=.
-            {
-                std::vector<ncnn::VkMat> cb(1);
-                cb[0] = acc;
-                std::vector<ncnn::vk_constant_type> cc(1);
-                cc[0].i = TW * TH * C;
-                ncnn::VkMat cd;
-                cd.w = TW * TH * C; cd.h = 1; cd.c = 1;
-                cmd3.record_pipeline(clear_output_pipeline_.get(), cb, cc, cd);
-                cb[0] = wgt;
-                cc[0].i = TW * TH;
-                cd.w = TW * TH;
-                cmd3.record_pipeline(clear_output_pipeline_.get(), cb, cc, cd);
-            }
+            detail::record_clear_acc_weight(
+                cmd3, clear_output_pipeline_.get(),
+                acc, TW * TH * C, wgt, TW * TH);
             std::vector<ncnn::VkMat> bb(3);
             bb[0] = tile_f16;
             bb[1] = acc;
@@ -392,109 +465,28 @@ namespace upix {
             return false;
         }
 
-        static std::vector<uint32_t> spirv_hwc_to_chw;
-        static std::vector<uint32_t> spirv_hwc_u8_to_chw;
-        static std::vector<uint32_t> spirv_chw_to_hwc;
-        static std::vector<uint32_t> spirv_chw_to_hwc_u8;
-        static std::vector<uint32_t> spirv_hwc_to_u8;
-        static std::mutex spirv_mutex;
-
-        bool u8_shader_ready = true;
-        {
-            std::lock_guard<std::mutex> lock(spirv_mutex);
-            if (spirv_hwc_to_chw.empty()) {
-                if (!spirv_pack::load_or_compile_custom(detail::CustomShader::HwcToChw,
-                                                        detail::kHwcToChwComp, net_->opt,
-                                                        spirv_hwc_to_chw)) {
-                    LOG_WARNING("Engine", "Failed to compile Vulkan HWC->CHW shader");
-                    return false;
-                }
-            }
-            if (spirv_chw_to_hwc.empty()) {
-                if (!spirv_pack::load_or_compile_custom(detail::CustomShader::ChwToHwc,
-                                                        detail::kChwToHwcComp, net_->opt,
-                                                        spirv_chw_to_hwc)) {
-                    LOG_WARNING("Engine", "Failed to compile Vulkan CHW->HWC shader");
-                    return false;
-                }
-            }
-            if (spirv_hwc_u8_to_chw.empty()) {
-                if (!spirv_pack::load_or_compile_custom(detail::CustomShader::HwcU8ToChw,
-                                                        detail::kHwcU8ToChwComp, net_->opt,
-                                                        spirv_hwc_u8_to_chw)) {
-                    LOG_WARNING("Engine", "Failed to compile Vulkan HWC-u8->CHW shader");
-                    u8_shader_ready = false;
-                }
-            }
-            if (spirv_chw_to_hwc_u8.empty()) {
-                if (!spirv_pack::load_or_compile_custom(detail::CustomShader::ChwToHwcU8,
-                                                        detail::kChwToHwcU8Comp, net_->opt,
-                                                        spirv_chw_to_hwc_u8)) {
-                    LOG_WARNING("Engine", "Failed to compile Vulkan CHW->HWC-u8 shader");
-                    u8_shader_ready = false;
-                }
-            }
-            if (spirv_hwc_to_u8.empty()) {
-                if (!spirv_pack::load_or_compile_custom(detail::CustomShader::HwcFloatToU8,
-                                                        detail::kHwcFloatToU8Comp, net_->opt,
-                                                        spirv_hwc_to_u8)) {
-                    LOG_WARNING("Engine", "Failed to compile Vulkan HWC-float->u8 shader");
-                    u8_shader_ready = false;
-                }
-            }
+        preproc_hwc_to_chw_ = detail::acquire_custom_pipeline(
+            vkdev_, net_->opt, detail::CustomShader::HwcToChw, detail::kHwcToChwComp, 256, 1, 1);
+        if (preproc_hwc_to_chw_ == nullptr) {
+            return false;
         }
 
-        preproc_hwc_to_chw_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-        preproc_hwc_to_chw_->set_optimal_local_size_xyz(256, 1, 1);
-        if (preproc_hwc_to_chw_->create(spirv_hwc_to_chw.data(), spirv_hwc_to_chw.size() * 4, {}) != 0) {
-            LOG_WARNING("Engine", "Failed to create Vulkan HWC->CHW pipeline");
+        postproc_chw_to_hwc_ = detail::acquire_custom_pipeline(
+            vkdev_, net_->opt, detail::CustomShader::ChwToHwc, detail::kChwToHwcComp, 32, 8, 1);
+        if (postproc_chw_to_hwc_ == nullptr) {
             preproc_hwc_to_chw_.reset();
             return false;
         }
 
-        postproc_chw_to_hwc_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-        postproc_chw_to_hwc_->set_optimal_local_size_xyz(32, 8, 1);
-        if (postproc_chw_to_hwc_->create(spirv_chw_to_hwc.data(), spirv_chw_to_hwc.size() * 4, {}) != 0) {
-            LOG_WARNING("Engine", "Failed to create Vulkan CHW->HWC pipeline");
-            postproc_chw_to_hwc_.reset();
-            preproc_hwc_to_chw_.reset();
-            return false;
-        }
+        preproc_hwc_u8_to_chw_ = detail::acquire_custom_pipeline(
+            vkdev_, net_->opt, detail::CustomShader::HwcU8ToChw, detail::kHwcU8ToChwComp, 256, 1, 1);
+        postproc_chw_to_hwc_u8_ = detail::acquire_custom_pipeline(
+            vkdev_, net_->opt, detail::CustomShader::ChwToHwcU8, detail::kChwToHwcU8Comp, 256, 1, 1);
+        quantize_hwc_to_u8_ = detail::acquire_custom_pipeline(
+            vkdev_, net_->opt, detail::CustomShader::HwcFloatToU8, detail::kHwcFloatToU8Comp, 256, 1, 1);
 
-        preproc_hwc_u8_to_chw_.reset();
-        postproc_chw_to_hwc_u8_.reset();
-        quantize_hwc_to_u8_.reset();
-        if (u8_shader_ready) {
-            preproc_hwc_u8_to_chw_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-            preproc_hwc_u8_to_chw_->set_optimal_local_size_xyz(256, 1, 1);
-            if (preproc_hwc_u8_to_chw_->create(spirv_hwc_u8_to_chw.data(), spirv_hwc_u8_to_chw.size() * 4, {}) != 0) {
-                LOG_WARNING("Engine", "Failed to create Vulkan HWC-u8->CHW pipeline");
-                preproc_hwc_u8_to_chw_.reset();
-                u8_shader_ready = false;
-            }
-
-            if (u8_shader_ready) {
-                postproc_chw_to_hwc_u8_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-                postproc_chw_to_hwc_u8_->set_optimal_local_size_xyz(256, 1, 1);
-                if (postproc_chw_to_hwc_u8_->create(spirv_chw_to_hwc_u8.data(), spirv_chw_to_hwc_u8.size() * 4, {}) != 0) {
-                    LOG_WARNING("Engine", "Failed to create Vulkan CHW->HWC-u8 pipeline");
-                    postproc_chw_to_hwc_u8_.reset();
-                    u8_shader_ready = false;
-                }
-            }
-
-            if (u8_shader_ready) {
-                quantize_hwc_to_u8_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-                quantize_hwc_to_u8_->set_optimal_local_size_xyz(256, 1, 1);
-                if (quantize_hwc_to_u8_->create(spirv_hwc_to_u8.data(), spirv_hwc_to_u8.size() * 4, {}) != 0) {
-                    LOG_WARNING("Engine", "Failed to create Vulkan HWC-float->u8 pipeline");
-                    quantize_hwc_to_u8_.reset();
-                    u8_shader_ready = false;
-                }
-            }
-        }
-
-        if (!u8_shader_ready) {
+        if (preproc_hwc_u8_to_chw_ == nullptr || postproc_chw_to_hwc_u8_ == nullptr ||
+            quantize_hwc_to_u8_ == nullptr) {
             preproc_hwc_u8_to_chw_.reset();
             postproc_chw_to_hwc_u8_.reset();
             quantize_hwc_to_u8_.reset();
@@ -508,48 +500,14 @@ namespace upix {
             return false;
         }
 
-        static std::vector<uint32_t> spirv_crop;
-        static std::vector<uint32_t> spirv_crop_u8;
-        static std::mutex spirv_mutex;
-
-        bool crop_u8_ready = true;
-        {
-            std::lock_guard<std::mutex> lock(spirv_mutex);
-            if (spirv_crop.empty()) {
-                if (!spirv_pack::load_or_compile_custom(detail::CustomShader::HwcCropToChw,
-                                                        detail::kHwcCropToChwComp, net_->opt,
-                                                        spirv_crop)) {
-                    LOG_WARNING("Engine", "Failed to compile Vulkan HWC crop shader");
-                    return false;
-                }
-            }
-            if (spirv_crop_u8.empty()) {
-                if (!spirv_pack::load_or_compile_custom(detail::CustomShader::HwcCropU8ToChw,
-                                                        detail::kHwcCropU8ToChwComp, net_->opt,
-                                                        spirv_crop_u8)) {
-                    LOG_WARNING("Engine", "Failed to compile Vulkan HWC-u8 crop shader");
-                    crop_u8_ready = false;
-                }
-            }
-        }
-
-        preproc_hwc_crop_to_chw_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-        preproc_hwc_crop_to_chw_->set_optimal_local_size_xyz(32, 8, 1);
-        if (preproc_hwc_crop_to_chw_->create(spirv_crop.data(), spirv_crop.size() * 4, {}) != 0) {
-            LOG_WARNING("Engine", "Failed to create Vulkan HWC crop pipeline");
-            preproc_hwc_crop_to_chw_.reset();
+        preproc_hwc_crop_to_chw_ = detail::acquire_custom_pipeline(
+            vkdev_, net_->opt, detail::CustomShader::HwcCropToChw, detail::kHwcCropToChwComp, 32, 8, 1);
+        if (preproc_hwc_crop_to_chw_ == nullptr) {
             return false;
         }
 
-        preproc_hwc_crop_u8_to_chw_.reset();
-        if (crop_u8_ready) {
-            preproc_hwc_crop_u8_to_chw_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-            preproc_hwc_crop_u8_to_chw_->set_optimal_local_size_xyz(32, 8, 1);
-            if (preproc_hwc_crop_u8_to_chw_->create(spirv_crop_u8.data(), spirv_crop_u8.size() * 4, {}) != 0) {
-                LOG_WARNING("Engine", "Failed to create Vulkan HWC-u8 crop pipeline");
-                preproc_hwc_crop_u8_to_chw_.reset();
-            }
-        }
+        preproc_hwc_crop_u8_to_chw_ = detail::acquire_custom_pipeline(
+            vkdev_, net_->opt, detail::CustomShader::HwcCropU8ToChw, detail::kHwcCropU8ToChwComp, 32, 8, 1);
 
         return true;
     }
@@ -559,80 +517,32 @@ namespace upix {
             return false;
         }
 
-        static std::vector<uint32_t> spirv_clear;
-        static std::vector<uint32_t> spirv_blend;
-        static std::vector<uint32_t> spirv_normalize;
-        static std::vector<uint32_t> spirv_normalize_quantize;
-        static std::mutex spirv_mutex;
-
-        {
-            std::lock_guard<std::mutex> lock(spirv_mutex);
-            if (spirv_clear.empty()) {
-                if (!spirv_pack::load_or_compile_custom(detail::CustomShader::Clear, detail::kClearComp,
-                                                        net_->opt, spirv_clear)) {
-                    LOG_WARNING("Engine", "Failed to compile Vulkan clear shader");
-                    return false;
-                }
-            }
-            if (spirv_blend.empty()) {
-                if (!spirv_pack::load_or_compile_custom(detail::CustomShader::BlendTile,
-                                                        detail::kBlendTileComp, net_->opt,
-                                                        spirv_blend)) {
-                    LOG_WARNING("Engine", "Failed to compile Vulkan blend shader");
-                    return false;
-                }
-            }
-            if (spirv_normalize.empty()) {
-                if (!spirv_pack::load_or_compile_custom(detail::CustomShader::NormalizeByWeight,
-                                                        detail::kNormalizeByWeightComp, net_->opt,
-                                                        spirv_normalize)) {
-                    LOG_WARNING("Engine", "Failed to compile Vulkan normalize shader");
-                    return false;
-                }
-            }
-            if (spirv_normalize_quantize.empty()) {
-                if (!spirv_pack::load_or_compile_custom(
-                        detail::CustomShader::NormalizeQuantizeByWeight,
-                        detail::kNormalizeQuantizeByWeightComp, net_->opt,
-                        spirv_normalize_quantize)) {
-                    LOG_WARNING("Engine", "Failed to compile Vulkan normalize+quantize shader");
-                    return false;
-                }
-            }
+        clear_output_pipeline_ = detail::acquire_custom_pipeline(
+            vkdev_, net_->opt, detail::CustomShader::Clear, detail::kClearComp, 256, 1, 1);
+        if (clear_output_pipeline_ == nullptr) {
+            return false;
         }
 
-        clear_output_pipeline_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-        clear_output_pipeline_->set_optimal_local_size_xyz(256, 1, 1);
-        if (clear_output_pipeline_->create(spirv_clear.data(), spirv_clear.size() * 4, {}) != 0) {
-            LOG_WARNING("Engine", "Failed to create Vulkan clear pipeline");
+        blend_tile_pipeline_ = detail::acquire_custom_pipeline(
+            vkdev_, net_->opt, detail::CustomShader::BlendTile, detail::kBlendTileComp, 32, 8, 1);
+        if (blend_tile_pipeline_ == nullptr) {
             clear_output_pipeline_.reset();
             return false;
         }
 
-        blend_tile_pipeline_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-        blend_tile_pipeline_->set_optimal_local_size_xyz(32, 8, 1);
-        if (blend_tile_pipeline_->create(spirv_blend.data(), spirv_blend.size() * 4, {}) != 0) {
-            LOG_WARNING("Engine", "Failed to create Vulkan tile blend pipeline");
+        normalize_output_pipeline_ = detail::acquire_custom_pipeline(
+            vkdev_, net_->opt, detail::CustomShader::NormalizeByWeight, detail::kNormalizeByWeightComp,
+            256, 1, 1);
+        if (normalize_output_pipeline_ == nullptr) {
             blend_tile_pipeline_.reset();
             clear_output_pipeline_.reset();
             return false;
         }
 
-        normalize_output_pipeline_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-        normalize_output_pipeline_->set_optimal_local_size_xyz(256, 1, 1);
-        if (normalize_output_pipeline_->create(spirv_normalize.data(), spirv_normalize.size() * 4, {}) != 0) {
-            LOG_WARNING("Engine", "Failed to create Vulkan normalize pipeline");
-            normalize_output_pipeline_.reset();
-            blend_tile_pipeline_.reset();
-            clear_output_pipeline_.reset();
-            return false;
-        }
-
-        normalize_quantize_output_pipeline_ = std::make_unique<ncnn::Pipeline>(vkdev_);
-        normalize_quantize_output_pipeline_->set_optimal_local_size_xyz(256, 1, 1);
-        if (normalize_quantize_output_pipeline_->create(spirv_normalize_quantize.data(), spirv_normalize_quantize.size() * 4, {}) != 0) {
-            LOG_WARNING("Engine", "Failed to create Vulkan normalize+quantize pipeline");
-            normalize_quantize_output_pipeline_.reset();
+        normalize_quantize_output_pipeline_ = detail::acquire_custom_pipeline(
+            vkdev_, net_->opt, detail::CustomShader::NormalizeQuantizeByWeight,
+            detail::kNormalizeQuantizeByWeightComp, 256, 1, 1);
+        if (normalize_quantize_output_pipeline_ == nullptr) {
             normalize_output_pipeline_.reset();
             blend_tile_pipeline_.reset();
             clear_output_pipeline_.reset();
