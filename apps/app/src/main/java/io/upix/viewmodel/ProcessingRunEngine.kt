@@ -62,6 +62,13 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
     private val defaultDispatcher: CoroutineDispatcher,
     private val stringProvider: StringProvider
 ) {
+    @Volatile
+    private var activeLocalSession: ImageProcessingSession? = null
+
+    internal fun cancelActiveLocalSession() {
+        activeLocalSession?.cancel()
+    }
+
     fun startProcessingInternal(
         imagePath: String,
         modelName: String,
@@ -620,10 +627,18 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             )
                         }
                     } catch (cancellationException: CancellationException) {
-                        openedSession?.close()
+                        withContext(NonCancellable + defaultDispatcher) {
+                            openedSession?.cancel()
+                            openedSession?.close()
+                        }
                         throw cancellationException
                     }
                     processingSession = openedSession
+                    activeLocalSession = openedSession
+                    if (!isActive) {
+                        openedSession?.cancel()
+                        throw CancellationException("Local processing canceled")
+                    }
 
                     if (processingSession == null) {
                         val errorMessage = stringProvider.getString(
@@ -839,39 +854,52 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             val decodeAheadJob = runImages.getOrNull(itemIndex + 1)?.let { next ->
                                 async(ioDispatcher) { sessionForAhead.prefetch(next) }
                             }
-                            val result = sessionForAhead.process(
-                                input = item,
-                                outputFile = outputFile,
-                                onProgress = { stage, percent, etaSeconds ->
-                                    viewModel.updateUiState { state ->
-                                        val currentTask = state.task
-                                            ?: return@updateUiState state
-                                        val phase: LocalItemPhase
-                                        val itemFraction: Float
-                                        if (stage == 1) {
-                                            phase = LocalItemPhase.ENCODING
-                                            itemFraction = 1.0f
-                                        } else {
-                                            phase = LocalItemPhase.INFERENCE
-                                            itemFraction = (percent / 100.0f)
-                                                .coerceIn(0.0f, 1.0f)
-                                        }
-                                        state.copy(
-                                            task = currentTask.copy(
-                                                localPhase = phase,
-                                                localItemProgress = itemFraction,
-                                                localItemEtaSeconds =
-                                                    if (stage == 0 && etaSeconds > 0) etaSeconds else null,
-                                                progress = combinedRemoteProgress(
-                                                    successfulCount, totalItems, itemFraction
+                            try {
+                                val result = sessionForAhead.process(
+                                    input = item,
+                                    outputFile = outputFile,
+                                    onProgress = { stage, percent, etaSeconds ->
+                                        viewModel.updateUiState { state ->
+                                            val currentTask = state.task
+                                                ?: return@updateUiState state
+                                            if (currentTask.status == ProcessingStatus.CANCELED || !state.isProcessing) {
+                                                return@updateUiState state
+                                            }
+                                            val phase: LocalItemPhase
+                                            val itemFraction: Float
+                                            if (stage == 1) {
+                                                phase = LocalItemPhase.ENCODING
+                                                itemFraction = 1.0f
+                                            } else {
+                                                phase = LocalItemPhase.INFERENCE
+                                                itemFraction = (percent / 100.0f)
+                                                    .coerceIn(0.0f, 1.0f)
+                                            }
+                                            state.copy(
+                                                task = currentTask.copy(
+                                                    localPhase = phase,
+                                                    localItemProgress = itemFraction,
+                                                    localItemEtaSeconds =
+                                                        if (stage == 0 && etaSeconds > 0) etaSeconds else null,
+                                                    progress = combinedRemoteProgress(
+                                                        successfulCount, totalItems, itemFraction
+                                                    )
                                                 )
                                             )
-                                        )
+                                        }
                                     }
+                                )
+                                if (!isActive || result.exceptionOrNull() is CancellationException) {
+                                    decodeAheadJob?.cancel()
+                                } else {
+                                    decodeAheadJob?.join()
                                 }
-                            )
-                            decodeAheadJob?.join()
-                            result
+                                result
+                            } finally {
+                                if (!isActive) {
+                                    decodeAheadJob?.cancel()
+                                }
+                            }
                         }
                     }
 
@@ -1140,6 +1168,9 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                 // 主线程上会卡顿（慢设备上可能 ANR）。NonCancellable 保证取消
                 // 后也一定执行（Session.close() 本身幂等）。
                 withContext(NonCancellable + defaultDispatcher) {
+                    if (activeLocalSession === processingSession) {
+                        activeLocalSession = null
+                    }
                     processingSession?.close()
                     if (remoteRouting) {
                         coordinatorClient?.endRemoteSession()

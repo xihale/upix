@@ -12,6 +12,7 @@
 #include <exception>
 #include <format>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <span>
@@ -63,14 +64,27 @@ private:
     jbyte* ptr_;
 };
 
+/// Per-session wrapper for local on-device inference, matching DistributedSession
+/// in jni_remote_session.cpp. Owns the native Engine and a sticky lock-free
+/// cancel flag polled by TileProcessor and LocalProgressBridge.
+struct LocalEngineSession {
+    std::unique_ptr<Engine> engine;
+    std::atomic<bool> cancel_requested{false};
+};
+
 /// Thread-safe, throttled bridge from native tile callbacks to Kotlin
 /// NCNNEngine.LocalProgressListener.onProgress(stage, percent, etaSeconds).
 class LocalProgressBridge {
 public:
     static constexpr auto kMinEmitInterval = std::chrono::milliseconds(250);
 
-    LocalProgressBridge(JNIEnv* env, jobject listener) noexcept
+    LocalProgressBridge(
+        JNIEnv* env,
+        jobject listener,
+        const std::atomic<bool>* cancel_requested = nullptr
+    ) noexcept
         : owner_env_(env),
+          cancel_requested_(cancel_requested),
           start_time_(std::chrono::steady_clock::now()) {
         if (env == nullptr || listener == nullptr) {
             return;
@@ -119,8 +133,13 @@ public:
         return jvm_ != nullptr && global_listener_ != nullptr && on_progress_ != nullptr;
     }
 
+    bool is_canceled() const noexcept {
+        return cancel_requested_ != nullptr &&
+            cancel_requested_->load(std::memory_order_acquire);
+    }
+
     void on_tile_progress(const ProcessingProgress& progress) noexcept {
-        if (!valid() || progress.total_tiles <= 0) {
+        if (!valid() || is_canceled() || progress.total_tiles <= 0) {
             return;
         }
         const bool is_final = progress.completed_tiles >= progress.total_tiles;
@@ -166,11 +185,14 @@ public:
             has_emitted_ = true;
         }
 
+        if (is_canceled()) {
+            return;
+        }
         invoke_java(/*stage=*/0, percent, eta_seconds);
     }
 
     void on_encoding() noexcept {
-        if (!valid()) {
+        if (!valid() || is_canceled()) {
             return;
         }
         invoke_java(/*stage=*/1, /*percent=*/100, /*eta_seconds=*/0);
@@ -214,6 +236,7 @@ private:
     JavaVM* jvm_ = nullptr;
     jobject global_listener_ = nullptr;
     jmethodID on_progress_ = nullptr;
+    const std::atomic<bool>* cancel_requested_ = nullptr;
     std::chrono::steady_clock::time_point start_time_;
     std::mutex mutex_;
     std::chrono::steady_clock::time_point last_emit_time_{};
@@ -255,9 +278,12 @@ Java_io_upix_nativelib_NCNNEngine_nativeInit(
             LOGW("GPU unavailable, falling back to CPU for engine processing");
         }
 
+        auto session = std::make_unique<LocalEngineSession>();
+        session->engine = std::move(engine);
+
         set_jni_last_error("");
         LOGI("Engine initialized with device type: %d", device_type);
-        return reinterpret_cast<jlong>(engine.release());
+        return reinterpret_cast<jlong>(session.release());
     } catch (const std::exception& exception) {
         set_jni_last_error(std::format("nativeInit failed: {}", exception.what()));
         return 0;
@@ -281,7 +307,12 @@ Java_io_upix_nativelib_NCNNEngine_nativeLoadModel(
             return JNI_FALSE;
         }
 
-        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
+        auto* session = reinterpret_cast<LocalEngineSession*>(engine_ptr);
+        if (session->engine == nullptr) {
+            set_jni_last_error("nativeLoadModel called with uninitialized engine session");
+            return JNI_FALSE;
+        }
+        Engine* engine = session->engine.get();
         auto base_path = read_jstring(env, model_path);
         if (!base_path) {
             set_jni_last_error("Failed to read model path string from Java");
@@ -649,7 +680,18 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
         return nullptr;
     }
 
-    auto* engine = reinterpret_cast<Engine*>(engine_ptr);
+    auto* session = reinterpret_cast<LocalEngineSession*>(engine_ptr);
+    if (session->engine == nullptr) {
+        set_jni_last_error("nativeProcessImage called with uninitialized engine session");
+        return nullptr;
+    }
+    if (session->cancel_requested.load(std::memory_order_acquire)) {
+        const std::string message = "Local processing canceled";
+        LOGI("%s", message.c_str());
+        set_jni_last_error(message);
+        return nullptr;
+    }
+    Engine* engine = session->engine.get();
 
     ProcessingConfig output_config;
     output_config.output_quality = std::clamp(static_cast<int>(output_quality), 1, 100);
@@ -761,7 +803,7 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
         // upload path reads past), and the encoder then reads that same block.
         Image output_image(output_width, output_height, channels);
 
-        LocalProgressBridge progress_bridge(env, progress_listener);
+        LocalProgressBridge progress_bridge(env, progress_listener, &session->cancel_requested);
         std::function<void(const ProcessingProgress&)> progress_cb;
         if (progress_bridge.valid()) {
             progress_cb = [&progress_bridge](const ProcessingProgress& progress) {
@@ -776,7 +818,6 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
         tile_config.tta_mode = output_config.tta_mode;
 
         TileProcessor processor;
-        const std::atomic<bool> cancel_flag{false};
         auto result = processor.process_image_u8_multipass(
             reinterpret_cast<const uint8_t*>(input_data),
             output_image.data(),
@@ -787,16 +828,30 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
             tile_config,
             output_config.double_upscale,
             progress_cb,
-            cancel_flag
+            session->cancel_requested
         );
 
         env->ReleaseByteArrayElements(input_image, input_data, JNI_ABORT);
         input_data = nullptr;
 
         if (!result.has_value()) {
+            if (result.error().code == 2 ||
+                session->cancel_requested.load(std::memory_order_acquire)) {
+                const std::string message = "Local processing canceled";
+                LOGI("%s", message.c_str());
+                set_jni_last_error(message);
+                return nullptr;
+            }
             const std::string message = std::format(
                 "Engine processing failed: {}", result.error().message);
             LOGE("%s", message.c_str());
+            set_jni_last_error(message);
+            return nullptr;
+        }
+
+        if (session->cancel_requested.load(std::memory_order_acquire)) {
+            const std::string message = "Local processing canceled";
+            LOGI("%s", message.c_str());
             set_jni_last_error(message);
             return nullptr;
         }
@@ -822,6 +877,13 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
                 return nullptr;
             }
             output_image = std::move(resized.value());
+        }
+
+        if (session->cancel_requested.load(std::memory_order_acquire)) {
+            const std::string message = "Local processing canceled";
+            LOGI("%s", message.c_str());
+            set_jni_last_error(message);
+            return nullptr;
         }
 
         // Same SR marker the CLI writes, so phone-side outputs are
@@ -920,6 +982,23 @@ Java_io_upix_nativelib_NCNNEngine_nativeProcessImage(
     }
 }
 
+// Request cancellation of any in-flight local inference on this session.
+// Lock-free, thread-safe, and non-blocking: sets the per-session sticky cancel
+// flag with release ordering so TileProcessor exits at the next tile/TTA/pass
+// boundary and LocalProgressBridge stops emitting callbacks immediately.
+JNIEXPORT void JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeCancelLocalTask(
+    JNIEnv* env,
+    jobject thiz,
+    jlong engine_ptr
+) {
+    (void)env;
+    (void)thiz;
+    if (engine_ptr == 0) return;
+    auto* session = reinterpret_cast<LocalEngineSession*>(engine_ptr);
+    session->cancel_requested.store(true, std::memory_order_release);
+}
+
 JNIEXPORT jint JNICALL
 Java_io_upix_nativelib_NCNNEngine_nativeGetScaleFactor(
     JNIEnv* env,
@@ -931,8 +1010,9 @@ Java_io_upix_nativelib_NCNNEngine_nativeGetScaleFactor(
     try {
         if (engine_ptr == 0) return 2;
 
-        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
-        return engine->get_scale_factor();
+        auto* session = reinterpret_cast<LocalEngineSession*>(engine_ptr);
+        if (session->engine == nullptr) return 2;
+        return session->engine->get_scale_factor();
     } catch (const std::exception& exception) {
         set_jni_last_error(std::format("nativeGetScaleFactor failed: {}", exception.what()));
         return 0;
@@ -953,8 +1033,9 @@ Java_io_upix_nativelib_NCNNEngine_nativeGetCurrentDevice(
     try {
         if (engine_ptr == 0) return 0;
 
-        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
-        return engine->current_device() == DeviceType::GPU_VULKAN ? 1 : 0;
+        auto* session = reinterpret_cast<LocalEngineSession*>(engine_ptr);
+        if (session->engine == nullptr) return 0;
+        return session->engine->current_device() == DeviceType::GPU_VULKAN ? 1 : 0;
     } catch (const std::exception& exception) {
         set_jni_last_error(std::format("nativeGetCurrentDevice failed: {}", exception.what()));
         return 0;
@@ -974,8 +1055,9 @@ Java_io_upix_nativelib_NCNNEngine_nativeGetHardwareId(
     try {
         if (engine_ptr == 0) return env->NewStringUTF("");
 
-        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
-        const std::string hw_id = engine->hardware_id();
+        auto* session = reinterpret_cast<LocalEngineSession*>(engine_ptr);
+        if (session->engine == nullptr) return env->NewStringUTF("");
+        const std::string hw_id = session->engine->hardware_id();
         return env->NewStringUTF(hw_id.c_str());
     } catch (const std::exception& exception) {
         set_jni_last_error(std::format("nativeGetHardwareId failed: {}", exception.what()));
@@ -1016,13 +1098,17 @@ Java_io_upix_nativelib_NCNNEngine_nativeDebugBlobScan(
     }
     std::string report;
     try {
-        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
-        report = engine->debug_blob_scan(
-            reinterpret_cast<const uint8_t*>(input_data),
-            width,
-            height,
-            channels
-        );
+        auto* session = reinterpret_cast<LocalEngineSession*>(engine_ptr);
+        if (session->engine == nullptr) {
+            report = "nativeDebugBlobScan failed: uninitialized engine session";
+        } else {
+            report = session->engine->debug_blob_scan(
+                reinterpret_cast<const uint8_t*>(input_data),
+                width,
+                height,
+                channels
+            );
+        }
     } catch (const std::exception& exception) {
         report = std::format("nativeDebugBlobScan failed: {}", exception.what());
     } catch (...) {
@@ -1068,8 +1154,8 @@ Java_io_upix_nativelib_NCNNEngine_nativeRelease(
     try {
         if (engine_ptr == 0) return;
 
-        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
-        delete engine;
+        auto* session = reinterpret_cast<LocalEngineSession*>(engine_ptr);
+        delete session;
         trim_process_memory();
         LOGI("Engine released");
     } catch (const std::exception& exception) {

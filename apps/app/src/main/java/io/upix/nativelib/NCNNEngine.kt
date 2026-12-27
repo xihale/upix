@@ -53,6 +53,14 @@ object NCNNEngine {
         doubleUpscale: Boolean = false
     ): ByteArray?
 
+    /**
+     * Signals cancellation for an in-flight local inference on [enginePtr].
+     * Lock-free, thread-safe, and non-blocking: sets the per-session native
+     * atomic cancel flag with release memory ordering so TileProcessor halts at
+     * the next tile, TTA, or two-pass boundary. Safe to call with 0.
+     */
+    external fun nativeCancelLocalTask(enginePtr: Long)
+
     fun processImage(
         enginePtr: Long,
         inputImage: ByteArray,
