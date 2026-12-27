@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,6 +14,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
@@ -29,6 +32,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -130,6 +135,60 @@ private fun stripFamilyPrefix(name: String, prefix: String): String {
         return name.removePrefix(withDash)
     }
     return name.substringAfterLast('-')
+}
+
+/**
+ * 家族分组列表：约七成窗口高封顶的 [LazyColumn]，统一外边距与组间距，
+ * 按家族组渲染可选 [SectionHeader] + [ModelFamilyCard]。提供 [stateContent]
+ * 时优先渲染状态项（加载中、错误重试、空态），否则渲染分组条目。
+ */
+@Composable
+internal fun <T> ModelFamilyList(
+    groups: List<ModelFamilyGroup<T>>,
+    itemKey: (T) -> String,
+    stateKey: String? = null,
+    stateContent: (@Composable () -> Unit)? = null,
+    rowContent: @Composable (FamilyEntry<T>) -> Unit
+) {
+    // 分组列表限高约七成窗口：内容再多 sheet 也不吞满全屏，组内滚动可达。
+    val listMaxHeight = with(LocalDensity.current) {
+        (LocalWindowInfo.current.containerSize.height * 0.7f).toDp()
+    }
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = listMaxHeight),
+        contentPadding = PaddingValues(
+            start = Spacing.xl,
+            end = Spacing.xl,
+            bottom = Spacing.xl
+        ),
+        verticalArrangement = Arrangement.spacedBy(Spacing.md)
+    ) {
+        if (stateContent != null) {
+            item(key = stateKey ?: "state") {
+                stateContent()
+            }
+        } else {
+            items(
+                items = groups,
+                key = { group ->
+                    group.label ?: "__ungrouped__${group.items.firstOrNull()?.value?.let(itemKey).orEmpty()}"
+                }
+            ) { group ->
+                Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                    if (group.label != null) {
+                        SectionHeader(text = group.label)
+                    }
+                    ModelFamilyCard {
+                        group.items.forEach { entry ->
+                            rowContent(entry)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**

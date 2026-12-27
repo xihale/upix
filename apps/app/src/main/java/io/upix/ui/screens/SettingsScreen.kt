@@ -42,21 +42,17 @@ import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
 import androidx.compose.material3.adaptive.layout.ListDetailPaneScaffoldRole
@@ -92,6 +88,7 @@ import io.upix.R
 import io.upix.data.repository.EncoderSettings
 import io.upix.data.repository.QualityEnhancementSettings
 import io.upix.ui.components.SelectSheetItem
+import io.upix.ui.components.UpixModalBottomSheet
 import io.upix.ui.components.UpixTopAppBar
 import io.upix.ui.components.SectionHeader
 import io.upix.util.AppLanguage
@@ -502,23 +499,13 @@ private fun SettingsListBody(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun LanguagePickerSheet(
     currentLanguage: AppLanguage,
     onSelect: (AppLanguage) -> Unit,
     onDismiss: () -> Unit
 ) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberBottomSheetState(
-            initialValue = SheetValue.Hidden,
-            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
-        ),
-        shape = MaterialTheme.shapes.extraLarge,
-        containerColor = MaterialTheme.colorScheme.surface,
-        scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
-    ) {
+    UpixModalBottomSheet(onDismissRequest = onDismiss) {
         Text(
             text = stringResource(R.string.settings_language_sheet_title),
             style = MaterialTheme.typography.titleMedium,
