@@ -35,14 +35,11 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.SheetValue
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -74,6 +71,7 @@ import io.upix.data.repository.OutputImageFormat
 import io.upix.data.repository.OutputResizeFilter
 import io.upix.data.repository.OutputSizeMode
 import io.upix.data.repository.PersistedQueueItemStatus
+import io.upix.ui.components.UpixModalBottomSheet
 import io.upix.ui.components.UpixTopAppBar
 import io.upix.ui.components.RemoteModelsSheet
 import io.upix.ui.components.SelectSheetItem
@@ -582,16 +580,7 @@ fun HomeScreen(
 
     if (showFormatSheet) {
         val followLabel = stringResource(R.string.config_output_format_follow)
-        ModalBottomSheet(
-            onDismissRequest = { showFormatSheet = false },
-            sheetState = rememberBottomSheetState(
-                initialValue = SheetValue.Hidden,
-                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
-            ),
-            shape = MaterialTheme.shapes.extraLarge,
-            containerColor = MaterialTheme.colorScheme.surface,
-            scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
-        ) {
+        UpixModalBottomSheet(onDismissRequest = { showFormatSheet = false }) {
             Text(
                 text = stringResource(R.string.home_select_output_format_sheet_title),
                 style = MaterialTheme.typography.titleMedium,
@@ -619,16 +608,7 @@ fun HomeScreen(
     }
 
     if (showResizeFilterSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showResizeFilterSheet = false },
-            sheetState = rememberBottomSheetState(
-                initialValue = SheetValue.Hidden,
-                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
-            ),
-            shape = MaterialTheme.shapes.extraLarge,
-            containerColor = MaterialTheme.colorScheme.surface,
-            scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
-        ) {
+        UpixModalBottomSheet(onDismissRequest = { showResizeFilterSheet = false }) {
             Text(
                 text = stringResource(R.string.home_select_resize_filter_sheet_title),
                 style = MaterialTheme.typography.titleMedium,
@@ -655,16 +635,7 @@ fun HomeScreen(
     }
 
     if (queueSheetVisible) {
-        // 新版 BottomSheet API：skipPartiallyExpanded=true 等价于启用集不含 PartiallyExpanded。
-        val queueSheetState = rememberBottomSheetState(
-            initialValue = SheetValue.Hidden,
-            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
-        )
-        ModalBottomSheet(
-            sheetState = queueSheetState,
-            shape = MaterialTheme.shapes.extraLarge,
-            containerColor = MaterialTheme.colorScheme.surface,
-            scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f),
+        UpixModalBottomSheet(
             onDismissRequest = {
                 queueSheetVisible = false
             }

@@ -4,7 +4,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,8 +11,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudDownload
@@ -21,26 +18,20 @@ import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -65,7 +56,6 @@ import io.upix.viewmodel.RemoteModelDownloadState
  * ModalBottomSheet，不再用 AlertDialog。
  */
 @Composable
-@OptIn(ExperimentalMaterial3Api::class)
 fun RemoteModelsSheet(
     remoteModels: List<RemoteModel>,
     installedModelNames: Set<String>,
@@ -80,16 +70,7 @@ fun RemoteModelsSheet(
     onDismissError: (String) -> Unit = {},
     onCancelDownload: (String) -> Unit = {}
 ) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberBottomSheetState(
-            initialValue = SheetValue.Hidden,
-            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
-        ),
-        shape = MaterialTheme.shapes.extraLarge,
-        containerColor = MaterialTheme.colorScheme.surface,
-        scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
-    ) {
+    UpixModalBottomSheet(onDismissRequest = onDismiss) {
         RemoteModelsSheetContent(
             remoteModels = remoteModels,
             installedModelNames = installedModelNames,
@@ -122,18 +103,7 @@ internal fun RemoteModelsSheetContent(
 ) {
     val groups = remember(remoteModels) { groupByFamilyPrefix(remoteModels) { it.name } }
     Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = Spacing.xl, end = Spacing.sm),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = stringResource(R.string.models_remote_title),
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(vertical = Spacing.sm)
-            )
+        SheetHeaderRow(title = stringResource(R.string.models_remote_title)) {
             // 加载中不用 spinner 整个替换刷新钮（避免同一位置控件跳变）：
             // 刷新钮常驻、加载时禁用，忙碌指示器并列展示在左侧；
             // 20dp 占位常驻，避免忙碌指示器出现/消失时标题行高度跳变。
@@ -187,23 +157,12 @@ internal fun RemoteModelsSheetContent(
                 }
             }
         }
-        // 分组列表限高约七成窗口，与模型选择 sheet 一致。
-        val listMaxHeight = with(LocalDensity.current) {
-            (LocalWindowInfo.current.containerSize.height * 0.7f).toDp()
-        }
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = listMaxHeight),
-            contentPadding = PaddingValues(
-                start = Spacing.xl,
-                end = Spacing.xl,
-                bottom = Spacing.xl
-            ),
-            verticalArrangement = Arrangement.spacedBy(Spacing.md)
-        ) {
-            when {
-                remoteModels.isEmpty() && isLoading -> item(key = "loading") {
+        val stateKey: String?
+        val stateContent: (@Composable () -> Unit)?
+        when {
+            remoteModels.isEmpty() && isLoading -> {
+                stateKey = "loading"
+                stateContent = {
                     Text(
                         text = stringResource(R.string.models_remote_loading),
                         style = MaterialTheme.typography.bodyMedium,
@@ -211,46 +170,47 @@ internal fun RemoteModelsSheetContent(
                         modifier = Modifier.padding(vertical = Spacing.lg)
                     )
                 }
+            }
 
-                remoteModels.isEmpty() && errorMessage != null -> item(key = "error") {
+            remoteModels.isEmpty() && errorMessage != null -> {
+                stateKey = "error"
+                stateContent = {
                     RemoteCatalogErrorCard(
                         message = errorMessage,
                         onRetry = onRefresh
                     )
                 }
+            }
 
-                remoteModels.isEmpty() -> item(key = "empty") {
+            remoteModels.isEmpty() -> {
+                stateKey = "empty"
+                stateContent = {
                     ModelFamilyEmptyCard(
                         text = stringResource(R.string.models_remote_empty)
                     )
                 }
-
-                else -> items(
-                    items = groups,
-                    key = { group ->
-                        group.label ?: "__ungrouped__${group.items.firstOrNull()?.value?.name.orEmpty()}"
-                    }
-                ) { group ->
-                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                        if (group.label != null) {
-                            SectionHeader(text = group.label)
-                        }
-                        ModelFamilyCard {
-                            group.items.forEach { entry ->
-                                RemoteModelRow(
-                                    model = entry.value,
-                                    label = entry.label,
-                                    installed = entry.value.name in installedModelNames,
-                                    downloadState = downloads[entry.value.name],
-                                    onDownload = onDownload,
-                                    onDismissError = onDismissError,
-                                    onCancelDownload = onCancelDownload
-                                )
-                            }
-                        }
-                    }
-                }
             }
+
+            else -> {
+                stateKey = null
+                stateContent = null
+            }
+        }
+        ModelFamilyList(
+            groups = groups,
+            itemKey = { it.name },
+            stateKey = stateKey,
+            stateContent = stateContent
+        ) { entry ->
+            RemoteModelRow(
+                model = entry.value,
+                label = entry.label,
+                installed = entry.value.name in installedModelNames,
+                downloadState = downloads[entry.value.name],
+                onDownload = onDownload,
+                onDismissError = onDismissError,
+                onCancelDownload = onCancelDownload
+            )
         }
     }
 }

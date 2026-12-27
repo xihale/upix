@@ -41,15 +41,11 @@ import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.SheetValue
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -101,6 +97,7 @@ import androidx.compose.ui.unit.dp
 import io.upix.R
 import io.upix.data.repository.FolderInputInfo
 import io.upix.data.thumbnails.decodeQueueThumbnailWithLimit
+import io.upix.ui.components.UpixModalBottomSheet
 import io.upix.ui.theme.ExpandSizeSpec
 import io.upix.ui.theme.Spacing
 import io.upix.ui.theme.ValueMono
@@ -601,7 +598,6 @@ internal const val PREVIEW_TAG_HOLD_ORIGINAL = "preview_compare_hold_original"
 internal const val PREVIEW_TAG_VIEWPORT = "preview_compare_viewport"
 
 @Composable
-@OptIn(ExperimentalMaterial3Api::class)
 internal fun PreviewBottomSheet(
     sources: List<String>,
     initialIndex: Int = 0,
@@ -639,16 +635,7 @@ internal fun PreviewBottomSheet(
         mutableStateOf(false)
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberBottomSheetState(
-            initialValue = SheetValue.Hidden,
-            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
-        ),
-        shape = MaterialTheme.shapes.extraLarge,
-        containerColor = MaterialTheme.colorScheme.surface,
-        scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f)
-    ) {
+    UpixModalBottomSheet(onDismissRequest = onDismiss) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Box(modifier = Modifier.fillMaxWidth()) {
                 if (sources.size > 1) {
