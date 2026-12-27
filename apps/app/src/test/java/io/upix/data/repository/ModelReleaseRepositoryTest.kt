@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer
 import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
+import java.net.MalformedURLException
 import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -515,5 +516,165 @@ class ModelReleaseRepositoryTest {
         assertEquals(ModelSource.GITHUB, settings.loadModelSource())
         settings.saveModelSource(ModelSource.HF_MIRROR)
         assertEquals(ModelSource.HF_MIRROR, settings.loadModelSource())
+    }
+
+    // --- parseUrl & resolveRedirectUrl -------------------------------------
+
+    @Test
+    fun parseUrl_rejectsMalformedSyntaxAsMalformedURLException() {
+        for (invalid in listOf("https://example.com/bad path", "relative/path.zip", "://missing-scheme")) {
+            try {
+                parseUrl(invalid)
+                fail("expected MalformedURLException for $invalid")
+            } catch (expected: MalformedURLException) {
+                assertTrue("expected cause for $invalid", expected.cause != null)
+            }
+        }
+    }
+
+    @Test
+    fun resolveRedirectUrl_resolvesRelativeAndAbsoluteLocations() {
+        val base = parseUrl("https://example.com/releases/v1/manifest.json")
+        assertEquals(
+            "https://example.com/releases/v2/manifest.json",
+            resolveRedirectUrl(base, "../v2/manifest.json").toString()
+        )
+        assertEquals(
+            "https://example.com/latest/manifest.json",
+            resolveRedirectUrl(base, "/latest/manifest.json").toString()
+        )
+        assertEquals(
+            "https://cdn.example.org/models/manifest.json",
+            resolveRedirectUrl(base, "https://cdn.example.org/models/manifest.json").toString()
+        )
+    }
+
+    @Test
+    fun resolveRedirectUrl_rejectsMalformedLocationAsMalformedURLException() {
+        val base = parseUrl("https://example.com/releases/v1/manifest.json")
+        for (invalid in listOf("https://cdn.example.org/bad location", "http://[invalid")) {
+            try {
+                resolveRedirectUrl(base, invalid)
+                fail("expected MalformedURLException for $invalid")
+            } catch (expected: MalformedURLException) {
+                assertTrue("expected cause for $invalid", expected.cause != null)
+            }
+        }
+    }
+
+    @Test
+    fun fetchRemoteModels_followsRelativeAndAbsoluteRedirects() {
+        val manifestJson = """
+            {"version": 1, "models": [
+              {"name": "redir-x2", "scale": 2, "size_bytes": 10,
+               "sha256": "aa", "url": "https://example/redir.zip"}
+            ]}
+        """.trimIndent()
+        val manifestBytes = manifestJson.toByteArray()
+        val requestedPaths = mutableListOf<String>()
+        val targetServer = HttpServer.create(InetSocketAddress(0), 0)
+        targetServer.createContext("/") { exchange ->
+            requestedPaths += "target:${exchange.requestURI.path}"
+            if (exchange.requestURI.path == "/final/manifest.json") {
+                exchange.sendResponseHeaders(200, manifestBytes.size.toLong())
+                exchange.responseBody.use { it.write(manifestBytes) }
+            } else {
+                exchange.sendResponseHeaders(404, -1)
+                exchange.close()
+            }
+        }
+        targetServer.start()
+        val targetUrl = "http://127.0.0.1:${targetServer.address.port}/final/manifest.json"
+
+        val originServer = HttpServer.create(InetSocketAddress(0), 0)
+        originServer.createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            requestedPaths += "origin:$path"
+            when (path) {
+                "/origin/manifest.json" -> {
+                    exchange.responseHeaders.add("Location", "../hop/manifest.json")
+                    exchange.sendResponseHeaders(302, -1)
+                    exchange.close()
+                }
+                "/hop/manifest.json" -> {
+                    exchange.responseHeaders.add("Location", targetUrl)
+                    exchange.sendResponseHeaders(301, -1)
+                    exchange.close()
+                }
+                else -> {
+                    exchange.sendResponseHeaders(404, -1)
+                    exchange.close()
+                }
+            }
+        }
+        originServer.start()
+        val repo = ModelReleaseRepository(LogRepository()) {
+            "http://127.0.0.1:${originServer.address.port}/origin"
+        }
+
+        val result = try {
+            runBlocking { repo.fetchRemoteModels(ModelSource.HF_MIRROR) }
+        } finally {
+            originServer.stop(0)
+            targetServer.stop(0)
+        }
+
+        assertTrue("expected redirect fetch success, got: ${result.exceptionOrNull()}", result.isSuccess)
+        assertEquals(listOf("redir-x2"), result.getOrThrow().map { it.name })
+        assertEquals(
+            listOf("origin:/origin/manifest.json", "origin:/hop/manifest.json", "target:/final/manifest.json"),
+            requestedPaths
+        )
+    }
+
+    @Test
+    fun downloadModel_classifiesMalformedUrlAsNetworkError() {
+        val dir = File.createTempFile("models", "").let { it.delete(); it.apply { mkdirs() } }
+        val model = RemoteModel(
+            name = "bad-url",
+            scale = 2,
+            sizeBytes = 10L,
+            sha256 = "00",
+            url = "https://example.com/bad path/model.zip"
+        )
+
+        val result = runBlocking {
+            repository.downloadModel(model, dir, ModelSource.GITHUB) { _, _ -> }
+        }
+
+        assertTrue(result.isFailure)
+        val failure = result.exceptionOrNull() as ModelReleaseException
+        assertEquals(ModelReleaseFailureReason.NETWORK_ERROR, failure.reason)
+        assertTrue(failure.cause is MalformedURLException)
+    }
+
+    @Test
+    fun downloadModel_classifiesMalformedRedirectLocationAsNetworkError() {
+        val server = HttpServer.create(InetSocketAddress(0), 0)
+        server.createContext("/") { exchange ->
+            exchange.responseHeaders.add("Location", "https://cdn.example.org/bad location.zip")
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        server.start()
+        val dir = File.createTempFile("models", "").let { it.delete(); it.apply { mkdirs() } }
+        val model = RemoteModel(
+            name = "bad-redirect",
+            scale = 2,
+            sizeBytes = 10L,
+            sha256 = "00",
+            url = "http://127.0.0.1:${server.address.port}/model.zip"
+        )
+
+        val result = try {
+            runBlocking { repository.downloadModel(model, dir, ModelSource.HF_MIRROR) { _, _ -> } }
+        } finally {
+            server.stop(0)
+        }
+
+        assertTrue(result.isFailure)
+        val failure = result.exceptionOrNull() as ModelReleaseException
+        assertEquals(ModelReleaseFailureReason.NETWORK_ERROR, failure.reason)
+        assertTrue(failure.cause is MalformedURLException)
     }
 }
