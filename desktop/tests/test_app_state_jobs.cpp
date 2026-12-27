@@ -1056,7 +1056,7 @@ int main() {
         unsetEnvVar("UPIX_FAKE");
     }
 
-    // 15. Workflow presets & gui-prefs.json v2 (v1 migration, apply, dirty-state, CRUD, persistence, running lock)
+    // 16. Workflow presets & gui-prefs.json v2 (v1 migration, apply, dirty-state, CRUD, persistence, running lock)
     {
         setEnvVar("UPIX_FAKE", "1");
         const fs::path v1PrefsFile = tmpRoot / "v1_legacy_prefs.json";
@@ -1227,6 +1227,110 @@ int main() {
             const bool ttaBefore = reloaded.snapshot().tta_mode;
             reloaded.setTtaMode(!ttaBefore);
             CHECK(reloaded.snapshot().tta_mode == ttaBefore);
+        }
+    }
+
+    // 15. Model download progress deduplication, coalescing, mirror fallback reset, and completion guard
+    {
+        // 15a. Repeated 16 KiB chunks within the same percentage emit at most 101 posts
+        {
+            upix::gui::detail::DownloadProgressCoalescer coalescer;
+            constexpr std::uint64_t kTotal = 16ULL * 1024 * 1024; // 16 MiB (1024 chunks of 16 KiB)
+            constexpr std::uint64_t kChunk = 16ULL * 1024;
+            int posts = 0;
+            int lastObserved = -1;
+
+            // Unknown total size is ignored
+            CHECK(!coalescer.submit(kChunk, 0));
+            CHECK(!coalescer.posted.load(std::memory_order_acquire));
+
+            for (std::uint64_t done = 0; done <= kTotal; done += kChunk) {
+                if (coalescer.submit(done, kTotal)) {
+                    ++posts;
+                    const int pct = coalescer.consume();
+                    CHECK(pct != lastObserved);
+                    CHECK(pct >= 0 && pct <= 100);
+                    lastObserved = pct;
+                }
+            }
+            CHECK(posts == 101); // exact transitions 0..100
+            CHECK(lastObserved == 100);
+
+            // Clamping >100% (including near UINT64_MAX) deduplicates against 100%
+            CHECK(!coalescer.submit(kTotal + kChunk, kTotal));
+            CHECK(!coalescer.submit(std::numeric_limits<std::uint64_t>::max(), kTotal));
+        }
+
+        // 15b. Bursty percentage jumps before UI drain coalesce to a single queued post
+        {
+            upix::gui::detail::DownloadProgressCoalescer coalescer;
+            constexpr std::uint64_t kTotal = 1000;
+            CHECK(coalescer.submit(100, kTotal));  // 10% -> posts
+            CHECK(!coalescer.submit(105, kTotal)); // still 10% -> deduped
+            CHECK(!coalescer.submit(250, kTotal)); // 25% while posted -> coalesced
+            CHECK(!coalescer.submit(600, kTotal)); // 60% while posted -> coalesced
+            CHECK(coalescer.posted.load(std::memory_order_acquire));
+
+            // Single UI drain observes latest percentage (60%) and re-arms
+            CHECK(coalescer.consume() == 60);
+            CHECK(!coalescer.posted.load(std::memory_order_acquire));
+
+            // Same percentage after drain stays deduped; next change posts again
+            CHECK(!coalescer.submit(605, kTotal));
+            CHECK(coalescer.submit(750, kTotal));
+            CHECK(coalescer.consume() == 75);
+        }
+
+        // 15c. Mirror fallback resets from mid-transfer back to 0% emit an update
+        {
+            upix::gui::detail::DownloadProgressCoalescer coalescer;
+            constexpr std::uint64_t kTotal = 1000;
+            CHECK(coalescer.submit(420, kTotal));
+            CHECK(coalescer.consume() == 42);
+
+            // Fallback mirror restarts from 0 bytes
+            CHECK(coalescer.submit(0, kTotal));
+            CHECK(coalescer.consume() == 0);
+
+            // Fallback reset arriving while a closure is already queued updates latest_pct to 0
+            CHECK(coalescer.submit(300, kTotal));
+            CHECK(!coalescer.submit(0, kTotal));
+            CHECK(coalescer.consume() == 0);
+        }
+
+        // 15d. Completion, cancellation, and model-mismatch guards prevent stale progress overwrite
+        {
+            upix::gui::Snapshot snap;
+            snap.downloading = "BSRGAN-x4";
+            snap.download_pct = 0;
+
+            CHECK(upix::gui::detail::applyDownloadProgress(snap, "BSRGAN-x4", 45, false));
+            CHECK(snap.download_pct == 45);
+            CHECK(!snap.models_status.empty());
+
+            // Cancelled download ignores stale progress
+            const std::string activeStatus = snap.models_status;
+            CHECK(!upix::gui::detail::applyDownloadProgress(snap, "BSRGAN-x4", 55, true));
+            CHECK(snap.download_pct == 45);
+            CHECK(snap.models_status == activeStatus);
+
+            // Completed download (downloading cleared, download_pct = -1, status cleared)
+            snap.downloading.clear();
+            snap.download_pct = -1;
+            snap.models_status.clear();
+            CHECK(!upix::gui::detail::applyDownloadProgress(snap, "BSRGAN-x4", 99, false));
+            CHECK(snap.downloading.empty());
+            CHECK(snap.download_pct == -1);
+            CHECK(snap.models_status.empty());
+
+            // Different active download is not clobbered by stale progress from previous model
+            snap.downloading = "AnimeSharp-x4";
+            snap.download_pct = 12;
+            snap.models_status = "downloading AnimeSharp-x4 12%";
+            CHECK(!upix::gui::detail::applyDownloadProgress(snap, "BSRGAN-x4", 88, false));
+            CHECK(snap.downloading == "AnimeSharp-x4");
+            CHECK(snap.download_pct == 12);
+            CHECK(snap.models_status == "downloading AnimeSharp-x4 12%");
         }
     }
 

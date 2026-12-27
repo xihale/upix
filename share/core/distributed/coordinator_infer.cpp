@@ -17,6 +17,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <expected>
 
 namespace upix {
 
@@ -165,17 +166,11 @@ void Coordinator::engine_reaper_loop(std::stop_token st) {
 
 // Upscale a submitted image on the PC's own engine. image_data is raw u8 pixels.
 // Replaces the old multi-worker distribute_task — no tile dispatch, no workers.
-auto Coordinator::process_locally(const std::vector<uint8_t>& image_data,
-                                  int width, int height, int channels,
-                                  const std::string& model_name,
-                                  const ProcessingConfig& config,
-                                  const std::string& output_format,
-                                  int output_quality,
-                                  const EncoderOptions& encoder_opts,
-                                  std::function<void(float)> progress_sink,
-                                  const std::atomic<bool>* cancel_flag,
-                                  const ImageMetadata& metadata)
-    -> expected<std::vector<uint8_t>, CoordinatorError> {
+auto Coordinator::process_locally(
+    const std::vector<uint8_t>& image_data, int width, int height, int channels, const std::string& model_name,
+    const ProcessingConfig& config, const std::string& output_format, int output_quality,
+    const EncoderOptions& encoder_opts, std::function<void(float)> progress_sink, const std::atomic<bool>* cancel_flag,
+    const ImageMetadata& metadata) -> std::expected<std::vector<uint8_t>, CoordinatorError> {
 
     const auto canceled = [cancel_flag] {
         return cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed);

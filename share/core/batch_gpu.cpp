@@ -23,9 +23,39 @@
 #include "core/engine.hpp"
 #include "core/gpu_deep_idle.hpp"
 #include "core/gpu_retry.hpp"
+#include "utils/codec_threads.hpp"
 #include "utils/logger.hpp"
 
 namespace upix::detail {
+
+auto plan_gpu_pipeline_thread_budgets(unsigned int hw_threads,
+                                      size_t engine_workers) noexcept
+    -> GpuPipelineThreadBudgets {
+    GpuPipelineThreadBudgets plan;
+    if (hw_threads > 0) {
+        plan.save_workers = std::clamp(static_cast<size_t>(hw_threads / 8),
+                                       static_cast<size_t>(2), static_cast<size_t>(4));
+        plan.prepare_workers = std::clamp(static_cast<size_t>(hw_threads / 4),
+                                          static_cast<size_t>(2), static_cast<size_t>(6));
+    }
+
+    const size_t total_hw = static_cast<size_t>(hw_threads);
+    const size_t available =
+        total_hw > engine_workers ? (total_hw - engine_workers) : size_t{0};
+    const size_t total_workers = plan.prepare_workers + plan.save_workers;
+    const size_t prepare_share =
+        total_workers > 0 ? std::max(size_t{1}, available / total_workers) : size_t{1};
+    const size_t used_by_prepare = plan.prepare_workers * prepare_share;
+    const size_t remaining_for_save =
+        available > used_by_prepare ? (available - used_by_prepare) : size_t{0};
+    const size_t save_share = plan.save_workers > 0
+        ? std::max(size_t{1}, remaining_for_save / plan.save_workers)
+        : size_t{1};
+
+    plan.prepare_codec_threads = static_cast<int>(prepare_share);
+    plan.save_codec_threads = static_cast<int>(save_share);
+    return plan;
+}
 
 auto run_gpu_pipeline(
     BatchRunner& runner,
@@ -63,17 +93,14 @@ auto run_gpu_pipeline(
     // Pipelined stage structure: decode and encode run on their own thread
     // pools so they no longer stall an engine's GPU between images. Prepare
     // workers read+decode into the prepared queue, each engine thread only
-    // runs SR, and save workers encode+write.
-    size_t kSaveWorkers = 2;
-    if (unsigned int hw_threads = std::thread::hardware_concurrency(); hw_threads > 0) {
-        kSaveWorkers = std::clamp(static_cast<size_t>(hw_threads / 8),
-                                  static_cast<size_t>(2), static_cast<size_t>(4));
-    }
-    size_t kPrepareWorkers = 2;
-    if (unsigned int hw_threads = std::thread::hardware_concurrency(); hw_threads > 0) {
-        kPrepareWorkers = std::clamp(static_cast<size_t>(hw_threads / 4),
-                                     static_cast<size_t>(2), static_cast<size_t>(6));
-    }
+    // runs SR, and save workers encode+write. Partition host CPU threads
+    // across prepare and save workers (reserving headroom for GPU engine
+    // threads) so multi-threaded codecs (AVIF/WebP) do not oversubscribe.
+    const GpuPipelineThreadBudgets thread_budgets =
+        plan_gpu_pipeline_thread_budgets(std::thread::hardware_concurrency(),
+                                         engines.size());
+    const size_t kSaveWorkers = thread_budgets.save_workers;
+    const size_t kPrepareWorkers = thread_budgets.prepare_workers;
     const size_t prepared_queue_limit = std::max(static_cast<size_t>(4), kPrepareWorkers * 2);
     const size_t processed_queue_limit = std::max(static_cast<size_t>(2), kSaveWorkers * 2);
     // Byte caps on top of the count limits: a directory of huge
@@ -118,6 +145,8 @@ auto run_gpu_pipeline(
     prepare_threads.reserve(kPrepareWorkers);
     for (size_t i = 0; i < kPrepareWorkers; ++i) {
         prepare_threads.emplace_back([&]() {
+            const ScopedCodecThreadBudget codec_budget(
+                thread_budgets.prepare_codec_threads);
             while (true) {
                 if (runner.is_cancelled()) {
                     break;
@@ -243,6 +272,8 @@ auto run_gpu_pipeline(
     save_threads.reserve(kSaveWorkers);
     for (size_t i = 0; i < kSaveWorkers; ++i) {
         save_threads.emplace_back([&]() {
+            const ScopedCodecThreadBudget codec_budget(
+                thread_budgets.save_codec_threads);
             while (true) {
                 std::optional<ProcessedTask> processed;
                 {

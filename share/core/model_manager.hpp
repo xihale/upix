@@ -6,7 +6,7 @@
 #include <vector>
 #include <filesystem>
 #include <optional>
-#include "utils/expected.hpp"
+#include <expected>
 #include "utils/platform.hpp"
 
 namespace upix {
@@ -59,7 +59,7 @@ public:
     explicit ModelManager(const std::filesystem::path& models_dir);
 
     auto set_models_directory(const std::filesystem::path& dir) -> void;
-    auto scan_models() -> expected<std::vector<ModelInfo>, ModelManagerError>;
+    auto scan_models() -> std::expected<std::vector<ModelInfo>, ModelManagerError>;
 
     auto get_model(const std::string& name) const -> std::optional<ModelInfo>;
 
@@ -74,8 +74,7 @@ public:
     auto available_models() const -> const std::vector<ModelInfo>& { return models_; }
 
 private:
-    auto parse_param_file(const std::filesystem::path& path)
-        -> expected<ModelInfo, ModelManagerError>;
+    auto parse_param_file(const std::filesystem::path& path) -> std::expected<ModelInfo, ModelManagerError>;
 
     std::filesystem::path models_dir_;
     std::vector<ModelInfo> models_;

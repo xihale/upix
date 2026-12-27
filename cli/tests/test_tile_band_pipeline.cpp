@@ -32,6 +32,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <expected>
 
 using namespace upix;
 
@@ -54,18 +55,14 @@ public:
     StubEngine(int scale_factor, int model_input_channels)
         : scale_factor_(scale_factor), model_input_channels_(model_input_channels) {}
 
-    auto initialize(DeviceType /*preferred*/, int /*gpu_id*/ = -1) -> expected<void, EngineError> override {
+    auto initialize(DeviceType /*preferred*/, int /*gpu_id*/ = -1) -> std::expected<void, EngineError> override {
         return {};
     }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-    auto load_model(const std::string&, const std::string&)
-        -> expected<void, EngineError> override {
-        return {};
-    }
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
 
-    auto process(const float* input, float* output, int width, int height,
-                 int channels, const std::atomic<bool>& cancel_flag)
-        -> expected<void, EngineError> override {
+    auto process(const float* input, float* output, int width, int height, int channels,
+                 const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override {
         if (cancel_flag.load(std::memory_order_relaxed)) {
             return std::unexpected(EngineError{3, "Processing cancelled"});
         }
@@ -421,14 +418,12 @@ public:
     std::vector<GpuU8Attempt> gpu_u8_attempts;
     int successful_tiles = 0;
 
-    auto initialize(DeviceType, int = -1) -> expected<void, EngineError> override { return {}; }
+    auto initialize(DeviceType, int = -1) -> std::expected<void, EngineError> override { return {}; }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-    auto load_model(const std::string&, const std::string&)
-        -> expected<void, EngineError> override { return {}; }
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
 
-    auto process(const float* input, float* output, int width, int height,
-                 int channels, const std::atomic<bool>& cancel_flag)
-        -> expected<void, EngineError> override {
+    auto process(const float* input, float* output, int width, int height, int channels,
+                 const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override {
         if (cancel_flag.load(std::memory_order_relaxed)) {
             return std::unexpected(EngineError{3, "Processing cancelled"});
         }
@@ -442,11 +437,9 @@ public:
         return {};
     }
 
-    auto process_batch(const std::vector<const float*>& inputs,
-                       const std::vector<float*>& outputs,
-                       int width, int height, int channels,
-                       const std::atomic<bool>& cancel_flag)
-        -> expected<void, EngineError> override {
+    auto process_batch(const std::vector<const float*>& inputs, const std::vector<float*>& outputs, int width,
+                       int height, int channels,
+                       const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override {
         batch_calls.push_back(BatchCallRecord{inputs.size(), width, height});
         if (fail_with_stalled) {
             return std::unexpected(
@@ -478,8 +471,7 @@ public:
     bool supports_gpu_tile_pipeline_u8_queue() const override { return gpu_u8_tier; }
 
     auto process_tiles_gpu_u8_queue(const std::vector<GPUTileTaskU8>& tasks,
-                                    const std::atomic<bool>&)
-        -> expected<void, EngineError> override {
+                                    const std::atomic<bool>&) -> std::expected<void, EngineError> override {
         if (!tasks.empty()) {
             const auto& t = tasks.front();
             gpu_u8_attempts.push_back(
@@ -1143,13 +1135,13 @@ int main() {
         class PointerTrackingEngine final : public Engine {
         public:
             explicit PointerTrackingEngine(int scale) : scale_(scale) {}
-            auto initialize(DeviceType, int = -1) -> expected<void, EngineError> override { return {}; }
+            auto initialize(DeviceType, int = -1) -> std::expected<void, EngineError> override { return {}; }
             auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-            auto load_model(const std::string&, const std::string&)
-                -> expected<void, EngineError> override { return {}; }
-            auto process(const float* input, float* output, int width, int height,
-                         int channels, const std::atomic<bool>& cancel_flag)
-                -> expected<void, EngineError> override {
+            auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override {
+                return {};
+            }
+            auto process(const float* input, float* output, int width, int height, int channels,
+                         const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override {
                 if (cancel_flag.load(std::memory_order_relaxed)) {
                     return std::unexpected(EngineError{3, "Processing cancelled"});
                 }
@@ -1163,11 +1155,9 @@ int main() {
                 }
                 return {};
             }
-            auto process_batch(const std::vector<const float*>& inputs,
-                               const std::vector<float*>& outputs,
-                               int width, int height, int channels,
-                               const std::atomic<bool>& cancel_flag)
-                -> expected<void, EngineError> override {
+            auto process_batch(const std::vector<const float*>& inputs, const std::vector<float*>& outputs, int width,
+                               int height, int channels,
+                               const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override {
                 if (width > max_tile_dim || height > max_tile_dim) {
                     return std::unexpected(EngineError{
                         kErrOutOfMemory, "Vulkan output empty (out of GPU memory)", true, false});

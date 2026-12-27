@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <expected>
 
 #include "utils/crypto_sodium.hpp"
 
@@ -229,7 +230,7 @@ Java_io_upix_nativelib_NativeWorker_nativeUploadModelToPC(
         // Check sizes via the file system BEFORE reading: two near-limit files
         // would otherwise both be fully buffered in memory before the combined
         // cap below runs. Opening in ate mode seeks to the end without reading.
-        auto stat_file_size = [&](jstring path_jstr) -> upix::expected<uint64_t, std::string> {
+        auto stat_file_size = [&](jstring path_jstr) -> std::expected<uint64_t, std::string> {
             auto path = read_jstring(env, path_jstr);
             if (!path) {
                 return std::unexpected("Model upload: failed to read path string");
@@ -260,7 +261,7 @@ Java_io_upix_nativelib_NativeWorker_nativeUploadModelToPC(
             return JNI_FALSE;
         }
 
-        auto read_all = [&](jstring path_jstr) -> upix::expected<std::vector<uint8_t>, std::string> {
+        auto read_all = [&](jstring path_jstr) -> std::expected<std::vector<uint8_t>, std::string> {
             auto path = read_jstring(env, path_jstr);
             if (!path) {
                 return std::unexpected("Model upload: failed to read path string");
@@ -429,8 +430,8 @@ Java_io_upix_nativelib_NativeWorker_nativeDownloadModelFromPC(
             return JNI_FALSE;
         }
 
-        auto write_file = [&](jstring path_jstr, const uint8_t* data, uint64_t size)
-            -> upix::expected<void, std::string> {
+        auto write_file = [&](jstring path_jstr, const uint8_t* data,
+                              uint64_t size) -> std::expected<void, std::string> {
             auto path = read_jstring(env, path_jstr);
             if (!path) {
                 return std::unexpected("Model download: failed to read destination path");

@@ -15,6 +15,7 @@
 #include <string_view>
 #include <system_error>
 #include <vector>
+#include <expected>
 
 struct jpeg_compress_struct;
 
@@ -41,8 +42,7 @@ inline constexpr size_t kPngStreamingThresholdBytes = 128u << 20;
 
 auto normalize_image_format(std::string_view format) -> std::string;
 
-auto read_file(const std::filesystem::path& path)
-    -> expected<std::vector<uint8_t>, ImageError>;
+auto read_file(const std::filesystem::path& path) -> std::expected<std::vector<uint8_t>, ImageError>;
 
 // Unique same-directory staging path; the directory placement keeps the
 // publishing rename same-filesystem (atomic). PID + thread id keep two
@@ -52,8 +52,7 @@ auto staging_path_for(const std::filesystem::path& path)
     -> std::filesystem::path;
 
 auto publish_staged_file(const std::filesystem::path& tmp,
-                         const std::filesystem::path& path)
-    -> expected<void, ImageError>;
+                         const std::filesystem::path& path) -> std::expected<void, ImageError>;
 
 inline void record_first_error(bool& poisoned, ImageError& error,
                                int code, const std::string& message) {
@@ -96,33 +95,25 @@ inline auto validate_streaming_row_band(int y0, int rows, const void* data,
     return std::nullopt;
 }
 
-auto write_file(const std::filesystem::path& path, std::span<const uint8_t> data)
-    -> expected<void, ImageError>;
+auto write_file(const std::filesystem::path& path, std::span<const uint8_t> data) -> std::expected<void, ImageError>;
 
 auto png_libdeflate_level(int quality, const EncoderOptions& opts) -> int;
 
-auto save_png_to_memory(const Image& image, int quality, const std::string& xmp,
-                        const EncoderOptions& opts,
-                        const ImageMetadata& metadata = {})
-    -> expected<std::vector<uint8_t>, ImageError>;
+auto save_png_to_memory(const Image& image, int quality, const std::string& xmp, const EncoderOptions& opts,
+                        const ImageMetadata& metadata = {}) -> std::expected<std::vector<uint8_t>, ImageError>;
 
-auto save_png_streaming(const Image& image, const std::filesystem::path& path,
-                        int level, const std::string& xmp,
+auto save_png_streaming(const Image& image, const std::filesystem::path& path, int level, const std::string& xmp,
                         const ImageMetadata& metadata = {},
-                        const EncoderOptions& opts = {})
-    -> expected<void, ImageError>;
+                        const EncoderOptions& opts = {}) -> std::expected<void, ImageError>;
 
 // Multi-threaded striped streaming PNG writer shared by StreamingImageEncoder
 // and save_png_streaming: fixed-row-count stripes compressed in parallel with
 // SIMD AVG filtering + zlib raw DEFLATE (Z_SYNC_FLUSH) + libdeflate CRC32/Adler32.
 class StripedPngWriter {
 public:
-    static auto open(const std::filesystem::path& final_path,
-                     int width, int height, int channels,
-                     int level, const std::string& xmp,
-                     const ImageMetadata& metadata = {},
-                     int bit_depth = 8)
-        -> expected<std::unique_ptr<StripedPngWriter>, ImageError>;
+    static auto open(const std::filesystem::path& final_path, int width, int height, int channels, int level,
+                     const std::string& xmp, const ImageMetadata& metadata = {},
+                     int bit_depth = 8) -> std::expected<std::unique_ptr<StripedPngWriter>, ImageError>;
 
     ~StripedPngWriter();
 
@@ -131,7 +122,7 @@ public:
 
     void write_rows(int y0, int rows, const uint8_t* data) noexcept;
     void write_rows_u16(int y0, int rows, const uint16_t* data) noexcept;
-    auto finish() -> expected<void, ImageError>;
+    auto finish() -> std::expected<void, ImageError>;
 
 private:
     StripedPngWriter() = default;
@@ -139,8 +130,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-auto load_png(std::span<const uint8_t> buffer)
-    -> expected<Image, ImageError>;
+auto load_png(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError>;
 
 // Shared by save_jpeg_to_memory and StreamingImageEncoder: writes EXIF APP1,
 // XMP APP1, and chunked ICC_PROFILE APP2 markers right after jpeg_start_compress.
@@ -148,10 +138,8 @@ void write_jpeg_metadata_markers(jpeg_compress_struct* cinfo,
                                  const std::string& xmp,
                                  const ImageMetadata& metadata);
 
-auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp,
-                         const EncoderOptions& opts,
-                         const ImageMetadata& metadata = {})
-    -> expected<std::vector<uint8_t>, ImageError>;
+auto save_jpeg_to_memory(const Image& image, int quality, const std::string& xmp, const EncoderOptions& opts,
+                         const ImageMetadata& metadata = {}) -> std::expected<std::vector<uint8_t>, ImageError>;
 
 // Straight-alpha row compositing over an RGB matte color for JPEG export.
 inline void composite_rgba_to_rgb_row(const uint8_t* src, uint8_t* dst, int width,
@@ -200,36 +188,26 @@ inline void composite_ga_to_gray_row(const uint8_t* src, uint8_t* dst, int width
     }
 }
 
-auto load_jpeg(std::span<const uint8_t> buffer, int max_dim = 0)
-    -> expected<Image, ImageError>;
+auto load_jpeg(std::span<const uint8_t> buffer, int max_dim = 0) -> std::expected<Image, ImageError>;
 
-auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp,
-                         const EncoderOptions& opts,
-                         const ImageMetadata& metadata = {})
-    -> expected<std::vector<uint8_t>, ImageError>;
+auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp, const EncoderOptions& opts,
+                         const ImageMetadata& metadata = {}) -> std::expected<std::vector<uint8_t>, ImageError>;
 
-auto load_webp(std::span<const uint8_t> buffer)
-    -> expected<Image, ImageError>;
+auto load_webp(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError>;
 
-auto save_bmp_to_memory(const Image& image)
-    -> expected<std::vector<uint8_t>, ImageError>;
+auto save_bmp_to_memory(const Image& image) -> std::expected<std::vector<uint8_t>, ImageError>;
 
-auto load_bmp(std::span<const uint8_t> buffer)
-    -> expected<Image, ImageError>;
+auto load_bmp(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError>;
 
-auto save_tiff_to_memory(const Image& image, const std::string& xmp,
-                         const ImageMetadata& metadata = {},
-                         const EncoderOptions& opts = {})
-    -> expected<std::vector<uint8_t>, ImageError>;
+auto save_tiff_to_memory(const Image& image, const std::string& xmp, const ImageMetadata& metadata = {},
+                         const EncoderOptions& opts = {}) -> std::expected<std::vector<uint8_t>, ImageError>;
 
-auto load_tiff(std::span<const uint8_t> buffer)
-    -> expected<Image, ImageError>;
+auto load_tiff(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError>;
 
-auto save_gif_to_memory(const Image& image, const std::string& xmp = {})
-    -> expected<std::vector<uint8_t>, ImageError>;
+auto save_gif_to_memory(const Image& image,
+                        const std::string& xmp = {}) -> std::expected<std::vector<uint8_t>, ImageError>;
 
-auto load_gif(std::span<const uint8_t> buffer)
-    -> expected<Image, ImageError>;
+auto load_gif(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError>;
 
 // WebP metadata helpers shared with animated WebP decode/encode.
 auto extract_webp_metadata_chunks(std::span<const uint8_t> buffer) -> ImageMetadata;
@@ -239,10 +217,9 @@ auto webp_attach_metadata_to_anim(std::vector<uint8_t>& encoded,
 
 // Internal GIF animation factories (implemented in image_gif.cpp, dispatched by animated_image.cpp).
 auto probe_gif_animation(std::span<const uint8_t> data) -> AnimationInfo;
-auto open_gif_decoder(std::span<const uint8_t> data, uint64_t max_total_pixels)
-    -> expected<std::unique_ptr<AnimatedDecoder>, ImageError>;
-auto open_gif_encoder(int width, int height, int loop_count,
-                      const std::string& xmp, bool write_netscape_loop)
-    -> expected<std::unique_ptr<AnimatedEncoder>, ImageError>;
+auto open_gif_decoder(std::span<const uint8_t> data,
+                      uint64_t max_total_pixels) -> std::expected<std::unique_ptr<AnimatedDecoder>, ImageError>;
+auto open_gif_encoder(int width, int height, int loop_count, const std::string& xmp,
+                      bool write_netscape_loop) -> std::expected<std::unique_ptr<AnimatedEncoder>, ImageError>;
 
 } // namespace upix::detail

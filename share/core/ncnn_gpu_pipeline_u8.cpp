@@ -38,20 +38,15 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <expected>
 
 namespace upix {
 
-    auto NCNNEngineImpl::process_tiles_gpu_u8(
-        const uint8_t* input_data,
-        uint8_t* output_data,
-        int input_width,
-        int input_height,
-        int channels,
-        const std::vector<TileRegion>& regions,
-        const TileConfig& config,
-        std::function<void(const ProcessingProgress&)> progress_callback,
-        const std::atomic<bool>& cancel_flag
-    ) -> expected<void, EngineError> {
+auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* output_data, int input_width,
+                                          int input_height, int channels, const std::vector<TileRegion>& regions,
+                                          const TileConfig& config,
+                                          std::function<void(const ProcessingProgress&)> progress_callback,
+                                          const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> {
 #if NCNN_VULKAN
         if (!supports_gpu_tile_pipeline_u8()) {
             return std::unexpected(EngineError{201, "GPU u8 tile pipeline not available"});
@@ -173,7 +168,7 @@ namespace upix {
                                        ncnn::VkMat& in_gpu_chw,
                                        std::vector<ncnn::VkMat>& batch_keepalive,
                                        int transform_id = 0,
-                                       float weight_scale = 1.0f) -> expected<void, EngineError> {
+                                       float weight_scale = 1.0f) -> std::expected<void, EngineError> {
             auto extracted = detail::extract_tile_for_blend(
                 *net_, vkdev_, cmd, vk_ctx, net_io, in_gpu_chw, region, pad_info,
                 channels, out_width, out_height, config.overlap, scale_factor_,
@@ -393,7 +388,7 @@ namespace upix {
                 (void)submit_state.release();  // the detached thread's mutex/cv/deque/promise
             };
 
-            auto flush_slot = [&](size_t s) -> expected<void, EngineError> {
+            auto flush_slot = [&](size_t s) -> std::expected<void, EngineError> {
                 ChunkSlot& slot = slots[s];
                 if (!slot.pending) {
                     return {};
@@ -610,9 +605,8 @@ namespace upix {
             }
         } else {
             auto batch_res = detail::run_prefetched_tile_batches<uint8_t>(
-                input_data, input_width, input_height, channels, regions, config,
-                scale_factor_, model_prepadding_, cancel_flag,
-                [&](const detail::BatchWork<uint8_t>& current_batch) -> expected<void, EngineError> {
+                input_data, input_width, input_height, channels, regions, config, scale_factor_, model_prepadding_,
+                cancel_flag, [&](const detail::BatchWork<uint8_t>& current_batch) -> std::expected<void, EngineError> {
                     ncnn::VkCompute cmd(vkdev_);
                     std::vector<ncnn::VkMat> batch_keepalive;
                     batch_keepalive.reserve(current_batch.input_buffers.size() * 3);
@@ -723,6 +717,6 @@ namespace upix {
         (void)cancel_flag;
         return std::unexpected(EngineError{200, "Vulkan not available"});
 #endif
-    }
+}
 
 } // namespace upix

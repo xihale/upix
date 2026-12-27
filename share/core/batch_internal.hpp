@@ -268,6 +268,22 @@ struct GpuMultiWorkerTileConfig {
 // ceiling_mb.
 auto select_gpu_multi_worker_tile_size(const GpuMultiWorkerTileConfig& cfg) -> int;
 
+// Per-worker pool sizing and codec thread budgets for run_gpu_pipeline.
+struct GpuPipelineThreadBudgets {
+    size_t prepare_workers = 2;
+    size_t save_workers = 2;
+    int prepare_codec_threads = 1;
+    int save_codec_threads = 1;
+};
+
+// Pure deterministic sizing and CPU thread partitioning for run_gpu_pipeline:
+// reserves `engine_workers` threads of headroom for GPU engine threads and
+// divides the remaining host threads across prepare and save workers with a
+// floor of 1 thread per worker.
+auto plan_gpu_pipeline_thread_budgets(unsigned int hw_threads,
+                                      size_t engine_workers) noexcept
+    -> GpuPipelineThreadBudgets;
+
 // Unified prepare/SR/save bounded-queue pipeline used by both single-engine
 // (1 engine) and multi-engine (N engines) GPU batch execution. Returns the
 // number of tasks successfully saved. When `outcomes` is given it is resized

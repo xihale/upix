@@ -41,6 +41,7 @@
 #include <unistd.h>
 #endif
 #include <vector>
+#include <expected>
 using namespace upix;  // NOLINT
 
 namespace upix {
@@ -80,19 +81,14 @@ class FakePayloadTestEngine final : public Engine {
 public:
     explicit FakePayloadTestEngine(int delay_ms = 0) : delay_ms_(delay_ms) {}
 
-    auto initialize(DeviceType preferred, int = -1)
-        -> expected<void, EngineError> override {
+    auto initialize(DeviceType preferred, int = -1) -> std::expected<void, EngineError> override {
         device_ = preferred;
         return {};
     }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-    auto load_model(const std::string&, const std::string&)
-        -> expected<void, EngineError> override {
-        return {};
-    }
-    auto process(const float* input, float* output, int width, int height,
-                 int channels, const std::atomic<bool>&)
-        -> expected<void, EngineError> override {
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
+    auto process(const float* input, float* output, int width, int height, int channels,
+                 const std::atomic<bool>&) -> std::expected<void, EngineError> override {
         if (delay_ms_ > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
         }
@@ -1952,10 +1948,9 @@ int main() {
             fake_coord.set_models_directory(fake_models);
             fake_coord.set_trust_store_path(trust_path);
             fake_coord.set_engine_idle_timeout(std::chrono::seconds{0});
-            fake_coord.set_engine_factory(
-                []() -> expected<std::unique_ptr<Engine>, std::string> {
-                    return std::make_unique<FakePayloadTestEngine>(30);
-                });
+            fake_coord.set_engine_factory([]() -> std::expected<std::unique_ptr<Engine>, std::string> {
+                return std::make_unique<FakePayloadTestEngine>(30);
+            });
 
             // Direct process_locally move check: save_png_libdeflate reserves
             // compressed_size + meta_reserve (> size()), so a copy shrinks

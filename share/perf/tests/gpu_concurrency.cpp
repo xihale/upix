@@ -147,6 +147,9 @@ auto GpuConcurrencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
         return init.exit_code;
     }
     auto& engines = init.engines;
+    for (auto& engine : engines) {
+        engine->set_scale_factor(cfg.scale);
+    }
 
     // Meta event. Reuse engine 0 for device identity / memory info.
     Engine& e0 = *engines.front();

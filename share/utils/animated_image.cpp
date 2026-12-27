@@ -117,8 +117,8 @@ auto probe_webp_animation(std::span<const uint8_t> data) -> AnimationInfo {
 
 class WebPAnimatedDecoder final : public AnimatedDecoder {
 public:
-    static auto create(std::span<const uint8_t> data, uint64_t max_total_pixels)
-        -> expected<std::unique_ptr<AnimatedDecoder>, ImageError> {
+    static auto create(std::span<const uint8_t> data,
+                       uint64_t max_total_pixels) -> std::expected<std::unique_ptr<AnimatedDecoder>, ImageError> {
         WebPBitstreamFeatures features{};
         if (WebPGetFeatures(data.data(), data.size(), &features) != VP8_STATUS_OK ||
             features.width <= 0 || features.height <= 0) {
@@ -198,7 +198,7 @@ public:
         return dec_ != nullptr && WebPAnimDecoderHasMoreFrames(dec_) != 0;
     }
 
-    auto next_frame() -> expected<AnimationFrame, ImageError> override {
+    auto next_frame() -> std::expected<AnimationFrame, ImageError> override {
         if (!has_more_frames()) {
             return std::unexpected(ImageError{7, "No more WebP animation frames"});
         }
@@ -243,10 +243,9 @@ private:
 
 class WebPAnimatedEncoder final : public AnimatedEncoder {
 public:
-    static auto create(int width, int height, int loop_count, int quality,
-                       const std::string& xmp, const EncoderOptions& opts,
-                       const ImageMetadata& metadata)
-        -> expected<std::unique_ptr<AnimatedEncoder>, ImageError> {
+    static auto create(int width, int height, int loop_count, int quality, const std::string& xmp,
+                       const EncoderOptions& opts,
+                       const ImageMetadata& metadata) -> std::expected<std::unique_ptr<AnimatedEncoder>, ImageError> {
         if (width <= 0 || height <= 0 || width > 16383 || height > 16383) {
             return std::unexpected(ImageError{
                 18, "Animated WebP dimensions must be within 1..16383"});
@@ -289,8 +288,7 @@ public:
         }
     }
 
-    auto add_frame(const Image& frame, int delay_ms)
-        -> expected<void, ImageError> override {
+    auto add_frame(const Image& frame, int delay_ms) -> std::expected<void, ImageError> override {
         if (finished_ || enc_ == nullptr) {
             return std::unexpected(ImageError{19, "WebP animated encoder already finished"});
         }
@@ -333,7 +331,7 @@ public:
         return {};
     }
 
-    auto finish() -> expected<std::vector<uint8_t>, ImageError> override {
+    auto finish() -> std::expected<std::vector<uint8_t>, ImageError> override {
         if (finished_ || enc_ == nullptr) {
             return std::unexpected(ImageError{19, "WebP animated encoder already finished"});
         }
@@ -420,10 +418,8 @@ auto probe_animation(std::string_view format, std::span<const uint8_t> data)
     return {};
 }
 
-auto AnimatedDecoder::open(std::string_view format,
-                           std::span<const uint8_t> data,
-                           uint64_t max_total_pixels)
-    -> expected<std::unique_ptr<AnimatedDecoder>, ImageError> {
+auto AnimatedDecoder::open(std::string_view format, std::span<const uint8_t> data,
+                           uint64_t max_total_pixels) -> std::expected<std::unique_ptr<AnimatedDecoder>, ImageError> {
     const std::string fmt = detail::normalize_image_format(format);
     if (fmt == "gif" || (fmt.empty() && looks_like_gif(data))) {
         return detail::open_gif_decoder(data, max_total_pixels);
@@ -435,15 +431,9 @@ auto AnimatedDecoder::open(std::string_view format,
         8, "Unsupported animated image format: " + std::string(format)});
 }
 
-auto AnimatedEncoder::open(std::string_view format,
-                           int width,
-                           int height,
-                           int loop_count,
-                           int quality,
-                           const std::string& xmp,
-                           const EncoderOptions& opts,
-                           const ImageMetadata& metadata)
-    -> expected<std::unique_ptr<AnimatedEncoder>, ImageError> {
+auto AnimatedEncoder::open(std::string_view format, int width, int height, int loop_count, int quality,
+                           const std::string& xmp, const EncoderOptions& opts, const ImageMetadata& metadata)
+    -> std::expected<std::unique_ptr<AnimatedEncoder>, ImageError> {
     const std::string fmt = detail::normalize_image_format(format);
     if (fmt == "gif") {
         return detail::open_gif_encoder(width, height, loop_count, xmp,
@@ -457,10 +447,8 @@ auto AnimatedEncoder::open(std::string_view format,
         22, "Unsupported animated output format: " + std::string(format)});
 }
 
-auto load_animated_from_memory(std::string_view format,
-                               std::span<const uint8_t> data,
-                               uint64_t max_total_pixels)
-    -> expected<AnimatedImage, ImageError> {
+auto load_animated_from_memory(std::string_view format, std::span<const uint8_t> data,
+                               uint64_t max_total_pixels) -> std::expected<AnimatedImage, ImageError> {
     auto dec_res = AnimatedDecoder::open(format, data, max_total_pixels);
     if (!dec_res.has_value()) {
         return std::unexpected(dec_res.error());
@@ -485,13 +473,9 @@ auto load_animated_from_memory(std::string_view format,
     return anim;
 }
 
-auto save_animated_to_memory(const AnimatedImage& anim,
-                             std::string_view format,
-                             int quality,
-                             const std::string& xmp,
+auto save_animated_to_memory(const AnimatedImage& anim, std::string_view format, int quality, const std::string& xmp,
                              const EncoderOptions& opts,
-                             const ImageMetadata& metadata)
-    -> expected<std::vector<uint8_t>, ImageError> {
+                             const ImageMetadata& metadata) -> std::expected<std::vector<uint8_t>, ImageError> {
     if (anim.frames.empty()) {
         return std::unexpected(ImageError{18, "Cannot save empty animation"});
     }

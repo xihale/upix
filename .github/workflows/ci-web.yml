@@ -3,25 +3,11 @@ name: CI web
 # Staged Web & Zig WASM checks: fast runtime-isolated checks first, then full
 # WASM + Vite bundle verification.
 on:
-  pull_request:
-    paths:
-      - "web/**"
-      - "wasm/**"
-      - ".github/workflows/ci-web.yml"
-      - ".github/actions/setup-zig/**"
-  push:
-    branches:
-      - main
-    paths:
-      - "web/**"
-      - "wasm/**"
-      - ".github/workflows/ci-web.yml"
-      - ".github/actions/setup-zig/**"
   workflow_dispatch:
 
 concurrency:
   group: ci-web-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 permissions:
   contents: read

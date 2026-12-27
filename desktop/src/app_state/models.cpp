@@ -53,6 +53,13 @@ std::vector<ModelFamily> buildGroups(const std::vector<ModelItem>& list, bool re
     return out;
 }
 
+bool applyDownloadProgress(Snapshot& snap, const std::string& name, int pct, bool cancelled) {
+    if (cancelled || snap.downloading != name) return false;
+    snap.download_pct = std::clamp(pct, 0, 100);
+    snap.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadPctFmt, name, snap.download_pct);
+    return true;
+}
+
 } // namespace detail
 
 void AppState::rebuildModelGroups() {
@@ -269,15 +276,15 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
             });
             return;
         }
+        auto progressCoalescer = std::make_shared<detail::DownloadProgressCoalescer>();
         auto res = upix::download_model(*resolved, upix::default_models_dir(),
-            [this, name, cancelFlag](const upix::DownloadProgress& p) {
-                if (p.total <= 0) return;
+            [this, name, cancelFlag, progressCoalescer](const upix::DownloadProgress& p) {
                 if (cancelFlag->load(std::memory_order_acquire)) return;
-                int pct = static_cast<int>(p.downloaded * 100 / p.total);
-                post([this, name, pct, cancelFlag]() {
-                    if (cancelFlag->load(std::memory_order_acquire) || snap_.downloading != name) return;
-                    snap_.download_pct = pct;
-                    snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadPctFmt, name, pct);
+                if (!progressCoalescer->submit(p.downloaded, p.total)) return;
+                post([this, name, cancelFlag, progressCoalescer]() {
+                    const int pct = progressCoalescer->consume();
+                    detail::applyDownloadProgress(
+                        snap_, name, pct, cancelFlag->load(std::memory_order_acquire));
                 });
             },
             src, upix::UrlPolicy::HttpsOnly, isCancelled);

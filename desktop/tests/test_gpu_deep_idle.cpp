@@ -35,6 +35,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <expected>
 
 using namespace upix;
 namespace fs = std::filesystem;
@@ -240,17 +241,14 @@ void test_reaper_stop_wakeup_unit() {
 
 class FakeLifecycleEngine final : public Engine {
 public:
-    auto initialize(DeviceType preferred, int = -1) -> expected<void, EngineError> override {
+    auto initialize(DeviceType preferred, int = -1) -> std::expected<void, EngineError> override {
         device_ = preferred;
         return {};
     }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-    auto load_model(const std::string&, const std::string&)
-        -> expected<void, EngineError> override {
-        return {};
-    }
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
     auto process(const float*, float* output, int width, int height, int channels,
-                 const std::atomic<bool>&) -> expected<void, EngineError> override {
+                 const std::atomic<bool>&) -> std::expected<void, EngineError> override {
         const size_t n = static_cast<size_t>(width) * 2 * static_cast<size_t>(height) * 2 *
                          static_cast<size_t>(channels);
         std::fill_n(output, n, 0.5f);
@@ -382,10 +380,9 @@ void test_reaper_service_unit() {
         Coordinator coordinator;
         coordinator.set_models_directory(tmp_models);
         coordinator.set_engine_idle_timeout(std::chrono::seconds{1});
-        coordinator.set_engine_factory(
-            []() -> expected<std::unique_ptr<Engine>, std::string> {
-                return std::make_unique<FakeLifecycleEngine>();
-            });
+        coordinator.set_engine_factory([]() -> std::expected<std::unique_ptr<Engine>, std::string> {
+            return std::make_unique<FakeLifecycleEngine>();
+        });
 
         // Pick an ephemeral high port; retry a few ports if busy.
         bool started = false;

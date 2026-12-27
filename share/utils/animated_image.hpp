@@ -1,7 +1,7 @@
 #pragma once
 
 #include "utils/encoder_options.hpp"
-#include "utils/expected.hpp"
+#include <expected>
 #include "utils/image.hpp"
 
 #include <cstdint>
@@ -64,10 +64,8 @@ public:
     AnimatedDecoder& operator=(const AnimatedDecoder&) = delete;
 
     // `max_total_pixels == 0` uses max_animated_pixels_from_env().
-    static auto open(std::string_view format,
-                     std::span<const uint8_t> data,
-                     uint64_t max_total_pixels = 0)
-        -> expected<std::unique_ptr<AnimatedDecoder>, ImageError>;
+    static auto open(std::string_view format, std::span<const uint8_t> data,
+                     uint64_t max_total_pixels = 0) -> std::expected<std::unique_ptr<AnimatedDecoder>, ImageError>;
 
     virtual auto width() const -> int = 0;
     virtual auto height() const -> int = 0;
@@ -77,7 +75,7 @@ public:
     virtual auto metadata() const -> const ImageMetadata& = 0;
 
     virtual auto has_more_frames() const -> bool = 0;
-    virtual auto next_frame() -> expected<AnimationFrame, ImageError> = 0;
+    virtual auto next_frame() -> std::expected<AnimationFrame, ImageError> = 0;
 
 protected:
     AnimatedDecoder() = default;
@@ -93,20 +91,13 @@ public:
     AnimatedEncoder(const AnimatedEncoder&) = delete;
     AnimatedEncoder& operator=(const AnimatedEncoder&) = delete;
 
-    static auto open(std::string_view format,
-                     int width,
-                     int height,
-                     int loop_count,
-                     int quality = 90,
-                     const std::string& xmp = {},
-                     const EncoderOptions& opts = {},
-                     const ImageMetadata& metadata = {})
-        -> expected<std::unique_ptr<AnimatedEncoder>, ImageError>;
+    static auto open(std::string_view format, int width, int height, int loop_count, int quality = 90,
+                     const std::string& xmp = {}, const EncoderOptions& opts = {},
+                     const ImageMetadata& metadata = {}) -> std::expected<std::unique_ptr<AnimatedEncoder>, ImageError>;
 
-    virtual auto add_frame(const Image& frame, int delay_ms)
-        -> expected<void, ImageError> = 0;
+    virtual auto add_frame(const Image& frame, int delay_ms) -> std::expected<void, ImageError> = 0;
 
-    virtual auto finish() -> expected<std::vector<uint8_t>, ImageError> = 0;
+    virtual auto finish() -> std::expected<std::vector<uint8_t>, ImageError> = 0;
 
 protected:
     AnimatedEncoder() = default;
@@ -114,17 +105,11 @@ protected:
 
 // Convenience whole-sequence decode/encode helpers (built on AnimatedDecoder /
 // AnimatedEncoder).
-auto load_animated_from_memory(std::string_view format,
-                               std::span<const uint8_t> data,
-                               uint64_t max_total_pixels = 0)
-    -> expected<AnimatedImage, ImageError>;
+auto load_animated_from_memory(std::string_view format, std::span<const uint8_t> data,
+                               uint64_t max_total_pixels = 0) -> std::expected<AnimatedImage, ImageError>;
 
-auto save_animated_to_memory(const AnimatedImage& anim,
-                             std::string_view format,
-                             int quality = 90,
-                             const std::string& xmp = {},
-                             const EncoderOptions& opts = {},
-                             const ImageMetadata& metadata = {})
-    -> expected<std::vector<uint8_t>, ImageError>;
+auto save_animated_to_memory(const AnimatedImage& anim, std::string_view format, int quality = 90,
+                             const std::string& xmp = {}, const EncoderOptions& opts = {},
+                             const ImageMetadata& metadata = {}) -> std::expected<std::vector<uint8_t>, ImageError>;
 
 } // namespace upix

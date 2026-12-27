@@ -15,6 +15,7 @@
 #include <string>
 #include <deque>
 #include <vector>
+#include <expected>
 
 #define CHECK(expr)                                                                 \
     do {                                                                            \
@@ -44,19 +45,19 @@ public:
         if (destroyed_ != nullptr) *destroyed_ = 1;
     }
 
-    auto initialize(upix::DeviceType preferred, int = -1) -> upix::expected<void, upix::EngineError> override {
+    auto initialize(upix::DeviceType preferred, int = -1) -> std::expected<void, upix::EngineError> override {
         device_ = preferred;
         return {};
     }
     auto list_devices() -> std::vector<upix::DeviceCapability> override { return {}; }
-    auto load_model(const std::string& param_path, const std::string& bin_path)
-        -> upix::expected<void, upix::EngineError> override {
+    auto load_model(const std::string& param_path,
+                    const std::string& bin_path) -> std::expected<void, upix::EngineError> override {
         (void)param_path;
         (void)bin_path;
         return {};
     }
-    auto process(const float*, float*, int, int, int, const std::atomic<bool>&)
-        -> upix::expected<void, upix::EngineError> override {
+    auto process(const float*, float*, int, int, int,
+                 const std::atomic<bool>&) -> std::expected<void, upix::EngineError> override {
         return {};
     }
     auto benchmark(int) -> float override { return 1.0f; }
@@ -81,7 +82,7 @@ struct Harness {
 
     explicit Harness(std::chrono::seconds idle_timeout)
         : slot(
-              [this]() -> upix::expected<std::unique_ptr<upix::Engine>, std::string> {
+              [this]() -> std::expected<std::unique_ptr<upix::Engine>, std::string> {
                   ++create_calls;
                   if (fail_create) {
                       return std::unexpected("fake engine unavailable");

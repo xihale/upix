@@ -4,56 +4,6 @@ name: CI android-apk
 # Cross-compile android-arm64-v8a debug APK and inspect it in the same job to
 # avoid extra runner startup and artifact transfer overhead.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "share/**"
-      - "packages/**"
-      - "xmake/**"
-      - "xmake.lua"
-      - "tools/dump_spirv.cpp"
-      - "tools/xmake.lua"
-      - "apps/xmake.lua"
-      - "apps/app/src/main/cpp/**"
-      - "apps/app/src/main/java/**"
-      - "apps/app/src/main/res/**"
-      - "apps/app/src/main/AndroidManifest.xml"
-      - "apps/app/build.gradle.kts"
-      - "apps/app/proguard-rules.pro"
-      - "apps/gradle/**"
-      - "apps/settings.gradle.kts"
-      - "apps/gradle.properties"
-      - "apps/build.gradle.kts"
-      - ".github/actions/setup-xmake/**"
-      - ".github/actions/save-xmake-cache/**"
-      - ".github/actions/setup-android/**"
-      - ".github/actions/spirv-pack/**"
-      - ".github/workflows/ci-android-apk.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "share/**"
-      - "packages/**"
-      - "xmake/**"
-      - "xmake.lua"
-      - "tools/dump_spirv.cpp"
-      - "tools/xmake.lua"
-      - "apps/xmake.lua"
-      - "apps/app/src/main/cpp/**"
-      - "apps/app/src/main/java/**"
-      - "apps/app/src/main/res/**"
-      - "apps/app/src/main/AndroidManifest.xml"
-      - "apps/app/build.gradle.kts"
-      - "apps/app/proguard-rules.pro"
-      - "apps/gradle/**"
-      - "apps/settings.gradle.kts"
-      - "apps/gradle.properties"
-      - "apps/build.gradle.kts"
-      - ".github/actions/setup-xmake/**"
-      - ".github/actions/save-xmake-cache/**"
-      - ".github/actions/setup-android/**"
-      - ".github/actions/spirv-pack/**"
-      - ".github/workflows/ci-android-apk.yml"
   workflow_dispatch:
 
 concurrency:

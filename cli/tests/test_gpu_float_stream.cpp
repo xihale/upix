@@ -38,6 +38,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <expected>
 
 #if !defined(_WIN32)
 #include <sys/wait.h>
@@ -89,11 +90,11 @@ struct ScopedEnv {
 // Minimal mock Engine to verify the base class synchronous depth-1 defaults.
 class MockSyncEngine final : public Engine {
 public:
-    auto initialize(DeviceType, int) -> expected<void, EngineError> override { return {}; }
+    auto initialize(DeviceType, int) -> std::expected<void, EngineError> override { return {}; }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-    auto load_model(const std::string&, const std::string&) -> expected<void, EngineError> override { return {}; }
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
     auto process(const float* input, float* output, int width, int height, int channels,
-                 const std::atomic<bool>& cancel_flag) -> expected<void, EngineError> override {
+                 const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override {
         if (cancel_flag) {
             return std::unexpected(EngineError{3, "Processing cancelled"});
         }

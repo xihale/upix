@@ -7,8 +7,11 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.MalformedURLException
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.net.URI
+import java.net.URISyntaxException
 import java.net.URL
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -268,7 +271,7 @@ open class ModelReleaseRepository internal constructor(
             var downloaded = 0L
             var total = 0L
             try {
-                openUrl(URL(candidateUrl), source).use { response ->
+                openUrl(parseUrl(candidateUrl), source).use { response ->
                     if (response.status != HttpURLConnection.HTTP_OK) {
                         throw ModelReleaseException(
                             reason = ModelReleaseFailureReason.HTTP_STATUS,
@@ -513,7 +516,7 @@ open class ModelReleaseRepository internal constructor(
     }
 
     private fun httpGetText(url: String, source: ModelSource): String {
-        openUrl(URL(url), source).use { response ->
+        openUrl(parseUrl(url), source).use { response ->
             if (response.status != HttpURLConnection.HTTP_OK) {
                 throw ModelReleaseException(
                     reason = ModelReleaseFailureReason.HTTP_STATUS,
@@ -607,7 +610,7 @@ open class ModelReleaseRepository internal constructor(
                     val location = connection.getHeaderField("Location")
                         ?: throw IOException("redirect without Location ($status)")
                     connection.disconnect()
-                    return get(URL(url, location), redirectsLeft - 1)
+                    return get(resolveRedirectUrl(url, location), redirectsLeft - 1)
                 }
                 val contentLength = connection.contentLengthLong.takeIf { it > 0L } ?: 0L
                 val stream = if (status in 200..299) {
@@ -722,7 +725,7 @@ open class ModelReleaseRepository internal constructor(
                     val location = headers["location"]
                         ?: throw IOException("redirect without Location ($status)")
                     socket.close()
-                    return get(URL(url, location), redirectsLeft - 1)
+                    return get(resolveRedirectUrl(url, location), redirectsLeft - 1)
                 }
 
                 val body = if (headers["transfer-encoding"]?.equals("chunked", true) == true) {
@@ -889,6 +892,26 @@ internal fun readIsoLine(input: InputStream): String? {
         }
     }
 }
+
+/** Parse an absolute URL via [URI] so callers avoid deprecated [URL] constructors. */
+internal fun parseUrl(raw: String): URL =
+    try {
+        URI(raw).toURL()
+    } catch (e: URISyntaxException) {
+        throw MalformedURLException(e.message ?: "invalid URL: $raw").apply { initCause(e) }
+    } catch (e: IllegalArgumentException) {
+        throw MalformedURLException(e.message ?: "invalid URL: $raw").apply { initCause(e) }
+    }
+
+/** Resolve a redirect Location header against [base] via [URI], throwing [MalformedURLException] on failure. */
+internal fun resolveRedirectUrl(base: URL, location: String): URL =
+    try {
+        base.toURI().resolve(location).toURL()
+    } catch (e: URISyntaxException) {
+        throw MalformedURLException(e.message ?: "invalid redirect URL: $location").apply { initCause(e) }
+    } catch (e: IllegalArgumentException) {
+        throw MalformedURLException(e.message ?: "invalid redirect URL: $location").apply { initCause(e) }
+    }
 
 /** 解析 manifest.json 文本；版本不支持或字段缺失时抛 [ModelReleaseException]。 */
 internal fun parseManifest(body: String): List<RemoteModel> {

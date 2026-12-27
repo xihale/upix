@@ -594,6 +594,135 @@ class ProcessingViewModelTest {
     }
 
     @Test
+    fun cancelProcessingSignalsLocalSessionCancelsDecodeAheadPreservesCheckpointAndIgnoresStaleProgress() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://source/local-cancel-bridge"
+            val firstUri = "content://images/first.jpg"
+            val secondUri = "content://images/second.jpg"
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(source, listOf(firstUri, secondUri))
+            }
+            val checkpointStore = FakeCheckpointStore(null)
+            val cancelObservedLatch = java.util.concurrent.CountDownLatch(1)
+            val staleProgressSentLatch = java.util.concurrent.CountDownLatch(1)
+            val prefetchStartedLatch = java.util.concurrent.CountDownLatch(1)
+
+            val imageProcessingStore = FakeImageProcessingStore().apply {
+                onSessionCancel = { cancelObservedLatch.countDown() }
+                onPrefetch = {
+                    prefetchStartedLatch.countDown()
+                    cancelObservedLatch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                processBlocker = {
+                    // Wait until cancelProcessing() signals session.cancel().
+                    cancelObservedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                progressEventsByUri[firstUri] = listOf(
+                    Triple(0, 75, 14),
+                    Triple(1, 100, 0)
+                )
+                onAfterProgressEvent = { staleProgressSentLatch.countDown() }
+            }
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                checkpointRepository = checkpointStore,
+                nativeImageProcessingRepository = imageProcessingStore,
+                defaultDispatcher = Dispatchers.Default,
+                ioDispatcher = Dispatchers.IO
+            )
+
+            advanceUntilIdle()
+            viewModel.startProcessing(
+                imagePath = source,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            waitForTrue(pump = { advanceUntilIdle() }) { imageProcessingStore.processingEntered }
+            prefetchStartedLatch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+
+            viewModel.cancelProcessing()
+            assertTrue(
+                "cancelProcessing() must invoke ImageProcessingSession.cancel()",
+                cancelObservedLatch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            )
+            assertEquals(1, imageProcessingStore.cancelCalls.get())
+
+            // Wait for stale progress events emitted after CANCELED to be ignored,
+            // and for the run's finally block to close the session and clear processingJob.
+            staleProgressSentLatch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            waitForTrue(pump = { advanceUntilIdle() }) {
+                imageProcessingStore.closeCalls.get() == 1 && !viewModel.isProcessingJobActive()
+            }
+
+            val state = viewModel.uiState.value
+            val task = state.task
+            assertNotNull(task)
+            assertEquals(ProcessingStatus.CANCELED, task?.status)
+            assertFalse(state.isProcessing)
+            assertNull("Stale progress must not overwrite localPhase", task?.localPhase)
+            assertNull("Stale progress must not overwrite localItemProgress", task?.localItemProgress)
+            assertNull("Stale progress must not overwrite localItemEtaSeconds", task?.localItemEtaSeconds)
+            assertEquals("Stale progress must not overwrite progress", 0.0f, task?.progress ?: 0.0f, 0.0001f)
+
+            val savedCheckpoint = checkpointStore.loadCheckpoint()
+            assertNotNull("Checkpoint must be preserved after cancellation", savedCheckpoint)
+            assertEquals(2, savedCheckpoint?.pendingItems?.size)
+            assertEquals(1, imageProcessingStore.closeCalls.get())
+            assertFalse("New runs must be unblocked once canceled run finishes", viewModel.isProcessingJobActive())
+        }
+
+    @Test
+    fun cancelDuringLoadingModelCancelsAndClosesOpenedSessionWithoutStartingInference() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://source/cancel-during-loading"
+            val firstUri = "content://images/only.jpg"
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(source, listOf(firstUri))
+            }
+            val checkpointStore = FakeCheckpointStore(null)
+            val openEntered = java.util.concurrent.atomic.AtomicBoolean(false)
+            val releaseOpenLatch = java.util.concurrent.CountDownLatch(1)
+
+            val imageProcessingStore = FakeImageProcessingStore().apply {
+                onOpenSession = {
+                    openEntered.set(true)
+                    releaseOpenLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                checkpointRepository = checkpointStore,
+                nativeImageProcessingRepository = imageProcessingStore,
+                defaultDispatcher = Dispatchers.Default
+            )
+
+            advanceUntilIdle()
+            viewModel.startProcessing(
+                imagePath = source,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            waitForTrue(pump = { advanceUntilIdle() }) { openEntered.get() }
+
+            viewModel.cancelProcessing()
+            releaseOpenLatch.countDown()
+
+            waitForTrue(pump = { advanceUntilIdle() }) {
+                imageProcessingStore.closeCalls.get() == 1 && !viewModel.isProcessingJobActive()
+            }
+
+            assertEquals(1, imageProcessingStore.cancelCalls.get())
+            assertEquals(1, imageProcessingStore.closeCalls.get())
+            assertTrue("Inference must not start when canceled during LOADING_MODEL", imageProcessingStore.processedUris.isEmpty())
+            assertEquals(ProcessingStatus.CANCELED, viewModel.uiState.value.task?.status)
+            assertNotNull(checkpointStore.loadCheckpoint())
+        }
+
+    @Test
     fun failedOnlyQueueRetryUsesCheckpointFailedUrisOnly() = runTest(mainDispatcherRule.testDispatcher) {
         val source = "content://source/queue-failed-only"
         val failedUri = "content://images/failed.jpg"
@@ -1095,6 +1224,64 @@ class ProcessingViewModelTest {
             val queueItem = viewModel.uiState.value.queueItems.first { it.id == batchId }
             assertEquals(expectedOutputs, queueItem.outputUris)
             assertEquals(expectedOutputs, viewModel.outputUrisForQueuedBatch(batchId!!))
+
+            val persistedItem = queueStore.loadQueue().items.first { it.id == batchId }
+            assertEquals(expectedOutputs, persistedItem.outputUris)
+            assertEquals(expectedOutputs.first(), persistedItem.lastOutputUri)
+        }
+
+    @Test
+    fun multiImageBatchDefersQueuePersistenceUntilBatchEnd() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val itemCount = 25
+            val inputUris = (1..itemCount).map { index -> "content://images/img_$index.png" }
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register("content://folder/batch-25", inputUris)
+            }
+            val queueStore = FakeQueueStore()
+            val imageProcessingStore = FakeImageProcessingStore().apply {
+                inputUris.forEach { uri ->
+                    progressEventsByUri[uri] = listOf(
+                        Triple(1, 25, 3),
+                        Triple(1, 75, 1)
+                    )
+                }
+            }
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                queueRepository = queueStore,
+                nativeImageProcessingRepository = imageProcessingStore
+            )
+            advanceUntilIdle()
+
+            val batchId = viewModel.enqueueBatch(
+                imagePath = "content://folder/batch-25",
+                modelName = testModel().name,
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            assertNotNull(batchId)
+            advanceUntilIdle()
+
+            val persistCallsBeforeRun = queueStore.persistCallCount.get()
+            viewModel.startBatchQueue()
+            advanceUntilIdle()
+
+            val persistCallsDuringRun = queueStore.persistCallCount.get() - persistCallsBeforeRun
+            assertTrue(
+                "Expected O(1) persistQueue calls during a $itemCount-image batch run, got $persistCallsDuringRun",
+                persistCallsDuringRun <= 5
+            )
+
+            val expectedOutputs = (1..itemCount).map { index -> "content://outputs/img_$index.png" }
+            val outcome = viewModel.uiState.value.lastRunOutcome
+            assertNotNull(outcome)
+            assertEquals(ProcessingStatus.COMPLETED, outcome?.status)
+            assertEquals(itemCount, outcome?.completedItems)
+            assertEquals(expectedOutputs, outcome?.outputUris)
+
+            val queueItem = viewModel.uiState.value.queueItems.first { it.id == batchId }
+            assertEquals(expectedOutputs, queueItem.outputUris)
 
             val persistedItem = queueStore.loadQueue().items.first { it.id == batchId }
             assertEquals(expectedOutputs, persistedItem.outputUris)
@@ -1800,6 +1987,7 @@ class ProcessingViewModelTest {
         queueRepository: ProcessingQueueStore = FakeQueueStore(),
         nativeImageProcessingRepository: ImageProcessingStore = FakeImageProcessingStore(),
         foregroundCoordinator: ProcessingForegroundCoordinator? = null,
+        ioDispatcher: CoroutineDispatcher = mainDispatcherRule.testDispatcher,
         defaultDispatcher: CoroutineDispatcher = mainDispatcherRule.testDispatcher,
         stringProvider: StringProvider = StringProvider { _, _ -> "" }
     ): ProcessingViewModel = ProcessingViewModel(
@@ -1811,7 +1999,7 @@ class ProcessingViewModelTest {
         queueRepository = queueRepository,
         nativeImageProcessingRepository = nativeImageProcessingRepository,
         foregroundCoordinator = foregroundCoordinator,
-        ioDispatcher = mainDispatcherRule.testDispatcher,
+        ioDispatcher = ioDispatcher,
         defaultDispatcher = defaultDispatcher,
         stringProvider = stringProvider,
         // 默认不跳过：单测不携带真实标记字节，探测恒为 null。
@@ -2011,11 +2199,13 @@ class ProcessingViewModelTest {
         initialSnapshot: ProcessingQueueSnapshot = ProcessingQueueSnapshot()
     ) : ProcessingQueueStore {
         private val state = MutableStateFlow(initialSnapshot)
+        val persistCallCount = java.util.concurrent.atomic.AtomicInteger(0)
 
         override val queue: StateFlow<ProcessingQueueSnapshot>
             get() = state.asStateFlow()
 
         override suspend fun persistQueue(snapshot: ProcessingQueueSnapshot) {
+            persistCallCount.incrementAndGet()
             state.value = snapshot
         }
 
@@ -2034,8 +2224,12 @@ class ProcessingViewModelTest {
         // 取消测试用：处理阻塞在闩上制造可取消的“运行中”窗口。
         var processBlocker: (() -> Unit)? = null
         var onOpenSession: (() -> Unit)? = null
+        var onSessionCancel: (() -> Unit)? = null
+        var onPrefetch: ((ResolvedImageInput) -> Unit)? = null
         val progressEventsByUri = mutableMapOf<String, List<Triple<Int, Int, Int>>>()
         var onAfterProgressEvent: (() -> Unit)? = null
+        val cancelCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val closeCalls = java.util.concurrent.atomic.AtomicInteger(0)
 
         @Volatile
         var processingEntered = false
@@ -2104,7 +2298,17 @@ class ProcessingViewModelTest {
                     )
                 }
 
+                override fun prefetch(input: ResolvedImageInput) {
+                    onPrefetch?.invoke(input)
+                }
+
+                override fun cancel() {
+                    cancelCalls.incrementAndGet()
+                    onSessionCancel?.invoke()
+                }
+
                 override fun close() {
+                    closeCalls.incrementAndGet()
                 }
             }
         }

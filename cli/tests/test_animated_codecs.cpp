@@ -20,6 +20,7 @@
 #include <print>
 #include <string>
 #include <vector>
+#include <expected>
 
 using namespace upix;
 
@@ -39,18 +40,16 @@ class MockScaleEngine final : public Engine {
 public:
     explicit MockScaleEngine(int scale = 2) : scale_(scale) {}
 
-    auto initialize(DeviceType /*preferred*/, int /*gpu_id*/)
-        -> expected<void, EngineError> override {
+    auto initialize(DeviceType /*preferred*/, int /*gpu_id*/) -> std::expected<void, EngineError> override {
         return {};
     }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-    auto load_model(const std::string& /*param_path*/, const std::string& /*bin_path*/)
-        -> expected<void, EngineError> override {
+    auto load_model(const std::string& /*param_path*/,
+                    const std::string& /*bin_path*/) -> std::expected<void, EngineError> override {
         return {};
     }
-    auto process(const float* input, float* output, int width, int height,
-                 int channels, const std::atomic<bool>& /*cancel_flag*/)
-        -> expected<void, EngineError> override {
+    auto process(const float* input, float* output, int width, int height, int channels,
+                 const std::atomic<bool>& /*cancel_flag*/) -> std::expected<void, EngineError> override {
         const int out_w = width * scale_;
         const int out_h = height * scale_;
         for (int y = 0; y < out_h; ++y) {
@@ -71,10 +70,10 @@ public:
         }
         return {};
     }
-    auto process_u8(const uint8_t* input, uint8_t* output, int width, int height,
-                    int channels, const std::atomic<bool>& /*cancel_flag*/,
+    auto process_u8(const uint8_t* input, uint8_t* output, int width, int height, int channels,
+                    const std::atomic<bool>& /*cancel_flag*/,
                     std::function<void(const ProcessingProgress&)> /*progress_callback*/)
-        -> expected<void, EngineError> override {
+        -> std::expected<void, EngineError> override {
         const int out_w = width * scale_;
         const int out_h = height * scale_;
         for (int y = 0; y < out_h; ++y) {

@@ -12,7 +12,7 @@
 #include <cstdint>
 #include "core/tile_types.hpp"
 #include "core/gpu_deep_idle.hpp"
-#include "utils/expected.hpp"
+#include <expected>
 
 namespace upix {
 
@@ -109,22 +109,15 @@ public:
     virtual ~Engine() { note_engine_alive(-1); }
 
     virtual auto initialize(DeviceType preferred = DeviceType::GPU_VULKAN,
-                            int gpu_id = -1)
-        -> expected<void, EngineError> = 0;
+                            int gpu_id = -1) -> std::expected<void, EngineError> = 0;
 
     virtual auto list_devices() -> std::vector<DeviceCapability> = 0;
 
-    virtual auto load_model(const std::string& param_path, const std::string& bin_path)
-        -> expected<void, EngineError> = 0;
+    virtual auto load_model(const std::string& param_path,
+                            const std::string& bin_path) -> std::expected<void, EngineError> = 0;
 
-    virtual auto process(
-        const float* input,
-        float* output,
-        int width,
-        int height,
-        int channels,
-        const std::atomic<bool>& cancel_flag = {}
-    ) -> expected<void, EngineError> = 0;
+    virtual auto process(const float* input, float* output, int width, int height, int channels,
+                         const std::atomic<bool>& cancel_flag = {}) -> std::expected<void, EngineError> = 0;
 
     // Pipelined single-stream float submission interface.
     // Callers may keep up to float_stream_depth() tiles in flight at once,
@@ -135,14 +128,8 @@ public:
     // subclasses and test mocks remain compatible without overrides.
     virtual size_t float_stream_depth() const { return 1; }
 
-    virtual auto submit_float_async(
-        const float* input,
-        float* output,
-        int width,
-        int height,
-        int channels,
-        const std::atomic<bool>& cancel_flag = {}
-    ) -> expected<void, EngineError> {
+    virtual auto submit_float_async(const float* input, float* output, int width, int height, int channels,
+                                    const std::atomic<bool>& cancel_flag = {}) -> std::expected<void, EngineError> {
         if (sync_float_pending_) {
             return std::unexpected(EngineError{19, "Float stream queue full (await_next_float required)"});
         }
@@ -154,25 +141,20 @@ public:
         return {};
     }
 
-    virtual auto await_next_float() -> expected<void, EngineError> {
+    virtual auto await_next_float() -> std::expected<void, EngineError> {
         sync_float_pending_ = false;
         return {};
     }
 
-    virtual auto flush_float_stream() -> expected<void, EngineError> {
+    virtual auto flush_float_stream() -> std::expected<void, EngineError> {
         sync_float_pending_ = false;
         return {};
     }
 
-    virtual auto process_u8(
-        const uint8_t* input,
-        uint8_t* output,
-        int width,
-        int height,
-        int channels,
-        const std::atomic<bool>& cancel_flag = {},
-        std::function<void(const ProcessingProgress&)> progress_callback = {}
-    ) -> expected<void, EngineError> {
+    virtual auto process_u8(const uint8_t* input, uint8_t* output, int width, int height, int channels,
+                            const std::atomic<bool>& cancel_flag = {},
+                            std::function<void(const ProcessingProgress&)> progress_callback = {})
+        -> std::expected<void, EngineError> {
         (void)input;
         (void)output;
         (void)width;
@@ -198,14 +180,9 @@ public:
     // Process a batch of tiles. All tiles must have same width, height, channels.
     // inputs: vector of input data pointers (each tile: interleaved HWC float)
     // outputs: vector of output data pointers (each tile: interleaved HWC float, pre-allocated)
-    virtual auto process_batch(
-        const std::vector<const float*>& inputs,
-        const std::vector<float*>& outputs,
-        int width,
-        int height,
-        int channels,
-        const std::atomic<bool>& cancel_flag
-    ) -> expected<void, EngineError> {
+    virtual auto process_batch(const std::vector<const float*>& inputs, const std::vector<float*>& outputs, int width,
+                               int height, int channels,
+                               const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> {
         if (inputs.size() != outputs.size()) {
             return std::unexpected(EngineError{100, "Batch input/output size mismatch"});
         }
@@ -223,7 +200,7 @@ public:
             return process(inputs[0], outputs[0], width, height, channels, cancel_flag);
         }
 
-        std::vector<expected<void, EngineError>> results(inputs.size());
+        std::vector<std::expected<void, EngineError>> results(inputs.size());
         std::exception_ptr first_exc;
         std::mutex exc_mutex;
         {
@@ -330,17 +307,10 @@ public:
     virtual bool supports_gpu_tile_pipeline_u8_queue() const { return false; }
     virtual bool supports_gpu_tile_pipeline_tta() const { return false; }
 
-    virtual auto process_tiles_gpu(
-        const float* input_data,
-        float* output_data,
-        int input_width,
-        int input_height,
-        int channels,
-        const std::vector<TileRegion>& regions,
-        const TileConfig& config,
-        std::function<void(const ProcessingProgress&)> progress_callback,
-        const std::atomic<bool>& cancel_flag
-    ) -> expected<void, EngineError> {
+    virtual auto process_tiles_gpu(const float* input_data, float* output_data, int input_width, int input_height,
+                                   int channels, const std::vector<TileRegion>& regions, const TileConfig& config,
+                                   std::function<void(const ProcessingProgress&)> progress_callback,
+                                   const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> {
         (void)input_data;
         (void)output_data;
         (void)input_width;
@@ -356,17 +326,11 @@ public:
     // Legacy whole-image-u8 tile pipeline (fallback tier; see the tier note
     // above supports_gpu_tile_pipeline). Kept so devices without the queue
     // tier's shaders still have a GPU u8 path.
-    virtual auto process_tiles_gpu_u8(
-        const uint8_t* input_data,
-        uint8_t* output_data,
-        int input_width,
-        int input_height,
-        int channels,
-        const std::vector<TileRegion>& regions,
-        const TileConfig& config,
-        std::function<void(const ProcessingProgress&)> progress_callback,
-        const std::atomic<bool>& cancel_flag
-    ) -> expected<void, EngineError> {
+    virtual auto process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* output_data, int input_width,
+                                      int input_height, int channels, const std::vector<TileRegion>& regions,
+                                      const TileConfig& config,
+                                      std::function<void(const ProcessingProgress&)> progress_callback,
+                                      const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> {
         (void)input_data;
         (void)output_data;
         (void)input_width;
@@ -379,10 +343,8 @@ public:
         return std::unexpected(EngineError{201, "GPU u8 tile pipeline not supported"});
     }
 
-    virtual auto process_tiles_gpu_u8_queue(
-        const std::vector<GPUTileTaskU8>& tasks,
-        const std::atomic<bool>& cancel_flag
-    ) -> expected<void, EngineError> {
+    virtual auto process_tiles_gpu_u8_queue(const std::vector<GPUTileTaskU8>& tasks,
+                                            const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> {
         for (const auto& task : tasks) {
             if (task.regions == nullptr) {
                 return std::unexpected(EngineError{202, "GPU u8 queue task has null regions"});

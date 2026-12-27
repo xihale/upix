@@ -750,6 +750,200 @@ test('WebGpuBackend disposes cleanly and re-initializes without stale device.los
   );
 });
 
+test('WebGpuBackend builds shared WGSL headers for f32/f16 and dispatches all convolution kernels consistently', async () => {
+  const compiledShaders = [];
+  const writtenUniforms = [];
+  const createdPipelines = new Map();
+  const fakeDevice = {
+    features: new Set(['shader-f16']),
+    limits: { maxBufferSize: 64 * 1024 * 1024, maxStorageBufferBindingSize: 64 * 1024 * 1024 },
+    queue: {
+      writeBuffer(_buf, _offset, data) {
+        writtenUniforms.push(new Uint32Array(data.buffer, data.byteOffset, data.byteLength / 4).slice());
+      },
+    },
+    createBuffer(desc) {
+      return { size: desc.size, destroy() {} };
+    },
+    createBindGroupLayout(desc) {
+      return desc;
+    },
+    createPipelineLayout(desc) {
+      return desc;
+    },
+    createShaderModule({ code }) {
+      const idx = compiledShaders.length;
+      compiledShaders.push(code);
+      return { idx, code };
+    },
+    createComputePipeline({ compute }) {
+      const key = compute.module.idx;
+      const pipeline = { shaderIndex: key };
+      createdPipelines.set(key, pipeline);
+      return pipeline;
+    },
+    createBindGroup(desc) {
+      return desc;
+    },
+  };
+
+  await withPatchedGlobals(
+    {
+      GPUShaderStage: { COMPUTE: 4 },
+      GPUBufferUsage: { STORAGE: 1, COPY_DST: 2, COPY_SRC: 4, UNIFORM: 8, MAP_READ: 16 },
+    },
+    async () => {
+      const backend = new WebGpuBackend();
+      backend.device = fakeDevice;
+      backend.features = {
+        maxBufferSize: fakeDevice.limits.maxBufferSize,
+        maxStorageBufferBindingSize: fakeDevice.limits.maxStorageBufferBindingSize,
+        shaderF16: true,
+      };
+
+      const shaders1D = [
+        ['preprocess', 1],
+        ['postprocess', 1],
+        ['conv_depthwise', 3],
+        ['deconv_gather', 3],
+        ['unary_op', 2],
+        ['binary_op', 2],
+        ['interp', 1],
+        ['space_depth', 1],
+        ['sub_box', 1],
+        ['concat_elems', 1],
+        ['eltwise_pair', 2],
+        ['pad_2d', 1],
+      ];
+      for (const [key, numReads] of shaders1D) {
+        for (const useFp16 of [false, true]) {
+          const prevLen = compiledShaders.length;
+          backend.getPipeline(key, numReads, useFp16);
+          const code = compiledShaders[prevLen];
+          assert.match(code, useFp16 ? /^enable f16;\nalias Elem = f16;\n/ : /^alias Elem = f32;\n/);
+          assert.equal((code.match(/struct Params \{ u: array<u32, 16> \};/g) || []).length, 1, key);
+          assert.equal((code.match(/@group\(0\) @binding\(0\) var<uniform> params: Params;/g) || []).length, 1, key);
+          assert.ok(code.includes('@compute @workgroup_size(256)'), key);
+          assert.ok(code.includes('let idx = (wid.y * nwg.x + wid.x) * 256u + lid;'), key);
+        }
+      }
+
+      for (const [key, numReads] of [['pooling_global', 1], ['groupnorm', 3]]) {
+        const prevLen = compiledShaders.length;
+        backend.getPipeline(key, numReads, false);
+        const code = compiledShaders[prevLen];
+        assert.equal((code.match(/struct Params \{ u: array<u32, 16> \};/g) || []).length, 1, key);
+        assert.ok(code.includes('@compute @workgroup_size(256)'), key);
+        assert.ok(!code.includes('let idx = (wid.y * nwg.x + wid.x) * 256u + lid;'), key);
+      }
+
+      const convCases = [
+        {
+          name: 'conv_depthwise',
+          op: {
+            op: 'convolution', group: 8, num_input: 8, num_output: 8,
+            kernel_w: 3, kernel_h: 3, stride_w: 1, stride_h: 1, dilation_w: 1, dilation_h: 1,
+            pad_left: 1, pad_right: 1, pad_top: 1, pad_bottom: 1, pad_value: 0,
+            bias_term: 1, activation_type: 1,
+          },
+          expectedInG: 1,
+          expectedOutG: 8,
+          expectedFlags: 1 | (1 << 8),
+          expectedGrid: [Math.ceil((16 * 16 * 8) / 256), 1, 1],
+        },
+        {
+          name: 'conv_large_halo',
+          op: {
+            op: 'convolution', group: 1, num_input: 8, num_output: 8,
+            kernel_w: 7, kernel_h: 7, stride_w: 1, stride_h: 1, dilation_w: 1, dilation_h: 1,
+            pad_left: 3, pad_right: 3, pad_top: 3, pad_bottom: 3, pad_value: 0,
+            bias_term: 0, activation_type: 0,
+          },
+          expectedInG: 8,
+          expectedOutG: 8,
+          expectedFlags: Math.ceil(8 / 4) << 16,
+          expectedGrid: [1, Math.ceil(8 / 4), 1],
+        },
+        {
+          name: 'conv_small',
+          op: {
+            op: 'convolution', group: 1, num_input: 3, num_output: 12,
+            kernel_w: 3, kernel_h: 3, stride_w: 1, stride_h: 1, dilation_w: 1, dilation_h: 1,
+            pad_left: 1, pad_right: 1, pad_top: 1, pad_bottom: 1, pad_value: 0,
+            bias_term: 1, activation_type: 0,
+          },
+          expectedInG: 3,
+          expectedOutG: 12,
+          expectedFlags: 1 | (Math.ceil(12 / 16) << 16),
+          expectedGrid: [Math.ceil((16 * 16) / 16), Math.ceil(12 / 16), 1],
+        },
+        {
+          name: 'conv_1x1',
+          op: {
+            op: 'convolution', group: 1, num_input: 16, num_output: 64,
+            kernel_w: 1, kernel_h: 1, stride_w: 1, stride_h: 1, dilation_w: 1, dilation_h: 1,
+            pad_left: 0, pad_right: 0, pad_top: 0, pad_bottom: 0, pad_value: 0,
+            bias_term: 1, activation_type: 3,
+          },
+          expectedInG: 16,
+          expectedOutG: 64,
+          expectedFlags: 1 | (3 << 8) | (Math.ceil(64 / 64) << 16),
+          expectedGrid: [Math.ceil((16 * 16) / 64), Math.ceil(64 / 64), 1],
+        },
+        {
+          name: 'conv_tiled',
+          op: {
+            op: 'convolution', group: 1, num_input: 16, num_output: 64,
+            kernel_w: 3, kernel_h: 3, stride_w: 1, stride_h: 1, dilation_w: 1, dilation_h: 1,
+            pad_left: 1, pad_right: 1, pad_top: 1, pad_bottom: 1, pad_value: 0,
+            bias_term: 0, activation_type: 2,
+          },
+          expectedInG: 16,
+          expectedOutG: 64,
+          expectedFlags: (2 << 8) | (Math.ceil(64 / 64) << 16),
+          expectedGrid: [Math.ceil((16 * 16) / 64), Math.ceil(64 / 64), 1],
+        },
+      ];
+
+      for (const tc of convCases) {
+        const prevWrites = writtenUniforms.length;
+        const model = {
+          meta: {
+            scale_factor: 1,
+            prepadding: 0,
+            input_align: 1,
+            blob_count: 2,
+            blob_consumers: [1, 1],
+            input_blob: 0,
+            output_blob: 1,
+            layers: [{ op: tc.op, bottoms: [0], tops: [1] }],
+          },
+          layerWeights: new Map([[0, { weight: { size: 256 }, bias: { size: 256 } }]]),
+          useFp16: false,
+          planCache: new Map(),
+        };
+        const plan = backend.getOrCreateTilePlan(model, 16, 16, tc.op.num_input);
+        const steps = plan.chunks.flatMap((chunk) => chunk.segments.flatMap((seg) => (seg.type === 'compute_pass' ? seg.steps : [])));
+        const convDispatch = steps[1];
+        assert.deepEqual(convDispatch.workgroups, tc.expectedGrid, tc.name);
+
+        const staged = writtenUniforms[prevWrites];
+        const wordBase = convDispatch.dynamicOffset / 4;
+        const u = Array.from(staged.subarray(wordBase, wordBase + 16));
+        assert.equal(u[0], 16, tc.name);
+        assert.equal(u[1], 16, tc.name);
+        assert.equal(u[2], 16, tc.name);
+        assert.equal(u[3], 16, tc.name);
+        assert.equal(u[4], tc.expectedInG, tc.name);
+        assert.equal(u[5], tc.expectedOutG, tc.name);
+        assert.equal(u[6], tc.op.kernel_w, tc.name);
+        assert.equal(u[7], tc.op.kernel_h, tc.name);
+        assert.equal(u[13], tc.expectedFlags, tc.name);
+      }
+    },
+  );
+});
+
 test('WasmCpuBackend disposes and lazily re-initializes fallback session', async () => {
   let loadCount = 0;
   let disposeCount = 0;

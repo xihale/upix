@@ -4,7 +4,7 @@
 #include "core/engine.hpp"
 #include "core/tile_processor.hpp"
 #include "utils/animated_image.hpp"
-#include "utils/expected.hpp"
+#include <expected>
 #include "utils/image.hpp"
 
 #include <atomic>
@@ -45,18 +45,10 @@ struct AnimatedUpscaleError {
 // clear warning, upscales only the first frame, and returns it in
 // `static_first_frame` with `wrote_static_fallback = true`.
 auto upscale_animated_from_memory(
-    std::string_view input_format,
-    std::span<const uint8_t> raw_bytes,
-    std::string_view output_format,
-    std::string_view input_label,
-    Engine& engine,
-    const ProcessingConfig& config,
-    const TileConfig& tile_config,
-    int model_input_channels,
-    const std::string& sr_xmp,
-    std::function<void(const ProcessingProgress&)> progress_callback = {},
-    const std::atomic<bool>& cancel_flag = {},
-    uint64_t max_total_pixels = 0)
-    -> expected<AnimatedUpscaleResult, AnimatedUpscaleError>;
+    std::string_view input_format, std::span<const uint8_t> raw_bytes, std::string_view output_format,
+    std::string_view input_label, Engine& engine, const ProcessingConfig& config, const TileConfig& tile_config,
+    int model_input_channels, const std::string& sr_xmp,
+    std::function<void(const ProcessingProgress&)> progress_callback = {}, const std::atomic<bool>& cancel_flag = {},
+    uint64_t max_total_pixels = 0) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError>;
 
 } // namespace upix
