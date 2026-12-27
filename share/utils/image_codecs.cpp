@@ -1,4 +1,5 @@
 #include "image_internal.hpp"
+#include "codec_threads.hpp"
 #include "jpeg_internal.hpp"
 #include "exif.hpp"
 #include "logger.hpp"
@@ -2067,7 +2068,7 @@ auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp
     }
     cfg.quality = static_cast<float>(clamped_quality);
     cfg.lossless = opts.webp_lossless ? 1 : 0;
-    cfg.thread_level = 1;
+    cfg.thread_level = webp_decode_use_threads();
     if (opts.webp_method >= 0) {
         // Trade encode time for file size (libwebp default is 4).
         cfg.method = std::clamp(opts.webp_method, 0, 6);
@@ -2140,7 +2141,7 @@ auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
             return std::unexpected(ImageError{7, "WebP anim decoder init failed"});
         }
         dec_opts.color_mode = MODE_RGBA;
-        dec_opts.use_threads = 1;
+        dec_opts.use_threads = webp_decode_use_threads();
 
         const WebPData webp_data{buffer.data(), buffer.size()};
         WebPAnimDecoder* dec = WebPAnimDecoderNew(&webp_data, &dec_opts);
@@ -2204,7 +2205,7 @@ auto load_webp(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     if (!WebPInitDecoderConfig(&cfg)) {
         return std::unexpected(ImageError{7, "WebP decoder init failed"});
     }
-    cfg.options.use_threads = static_cast<int>(std::thread::hardware_concurrency());
+    cfg.options.use_threads = webp_decode_use_threads();
 
     Image img(width, height, channels);
     cfg.output.colorspace = channels == 4 ? MODE_RGBA : MODE_RGB;

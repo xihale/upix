@@ -1,4 +1,5 @@
 #include "image_avif.hpp"
+#include "codec_threads.hpp"
 #include "image_internal.hpp"
 #include "exif.hpp"
 #include "logger.hpp"
@@ -115,8 +116,7 @@ auto walk_boxes(std::span<const uint8_t> data, size_t begin, size_t end,
 
 // Thread count shared by the encoder (parallel tiles) and RGB conversions.
 auto codec_threads() -> int {
-    const unsigned hw = std::thread::hardware_concurrency();
-    return hw > 0 ? static_cast<int>(hw) : 4;
+    return effective_codec_threads();
 }
 
 // AVIF chroma subsampling from EncoderOptions, degrading anything outside
@@ -302,8 +302,7 @@ auto save(const Image& image, int quality, const std::string& xmp,
     encoder->speed = std::clamp(opts.avif_speed, 0, 10);
     // Without threads the encoder is single-threaded: a 4500² still takes ~13 s
     // where parallel tiles take ~2.4 s on the same machine.
-    encoder->maxThreads =
-        opts.avif_threads > 0 ? opts.avif_threads : codec_threads();
+    encoder->maxThreads = resolve_avif_encoder_threads(opts.avif_threads);
 
     avifRWData output = AVIF_DATA_EMPTY;
     const avifResult write_result = avifEncoderWrite(encoder, avif_image, &output);
@@ -849,8 +848,7 @@ auto save(const Image& image, int quality, const std::string& xmp,
     overlay->speed = std::clamp(opts.avif_speed, 0, 10);
     // Without threads the encoder is single-threaded: a 4500² still takes ~13 s
     // where `avifenc -j N` (parallel tiles) takes ~2.4 s on the same machine.
-    overlay->max_threads =
-        opts.avif_threads > 0 ? opts.avif_threads : codec_threads();
+    overlay->max_threads = resolve_avif_encoder_threads(opts.avif_threads);
 
     AvifRWData output{nullptr, 0};
     const avifResult write_result = api.encoder_write(encoder, avif_image, &output);
