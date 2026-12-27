@@ -56,6 +56,7 @@ public:
     auto process(const float* input_data, float* output_data,
                  int width, int height, int channels,
                  const std::atomic<bool>&) -> expected<void, EngineError> override {
+        seen_channels.insert(channels);
         const int out_w = width * scale_;
         const int out_h = height * scale_;
         for (int dy = 0; dy < out_h; ++dy) {
@@ -96,6 +97,8 @@ public:
     auto model_input_channels() const -> int override { return model_ch_; }
     auto get_recommended_tile_size() const -> int override { return 64; }
     auto get_memory_info() const -> std::pair<size_t, size_t> override { return {4096, 2048}; }
+
+    std::set<int> seen_channels;
 
 private:
     int model_ch_;
@@ -301,6 +304,41 @@ void test_u16_gradient_upscale_and_alpha_bypass() {
             distinct_alpha.insert(output.data16()[i * 4 + 3]);
         }
         CHECK(distinct_alpha.size() > 256);
+
+        // Two-pass 16-bit RGBA with 3-channel model: Pass 1 runs RGB-only (3 channels)
+        // and Pass 2 merges a single direct 1x -> S^2x float32 bicubic alpha pass.
+        Bilinear2xMockEngine engine_2pass(/*model_ch=*/3, /*scale=*/2);
+        Image output_4x;
+        auto res_4x = proc.process_image_u16_multipass(input, output_4x, engine_2pass, cfg, /*double_upscale=*/true);
+        CHECK(res_4x.has_value());
+        CHECK(output_4x.valid() && output_4x.bit_depth() == 16);
+        CHECK(output_4x.width() == 256 && output_4x.height() == 64 && output_4x.channels() == 4);
+        CHECK(engine_2pass.seen_channels.size() == 1 && engine_2pass.seen_channels.count(3) == 1);
+
+        std::vector<float> alpha_1x(64u * 16u);
+        constexpr float kInv65535 = 1.0f / 65535.0f;
+        for (size_t i = 0; i < alpha_1x.size(); ++i) {
+            alpha_1x[i] = static_cast<float>(input.data16()[i * 4 + 3]) * kInv65535;
+        }
+        std::vector<float> expected_alpha_4x(256u * 64u, 0.0f);
+        TileProcessor::bicubic_scale_f32(alpha_1x.data(), 64u, 16u, expected_alpha_4x.data(), 256u, 64u);
+
+        std::set<uint16_t> distinct_alpha_4x;
+        for (size_t i = 0; i < expected_alpha_4x.size(); ++i) {
+            const uint16_t expected_u16 = static_cast<uint16_t>(
+                std::lround(std::clamp(expected_alpha_4x[i], 0.0f, 1.0f) * 65535.0f));
+            CHECK(output_4x.data16()[i * 4 + 3] == expected_u16);
+            distinct_alpha_4x.insert(output_4x.data16()[i * 4 + 3]);
+        }
+        CHECK(distinct_alpha_4x.size() > 256);
+
+        // Two-pass 16-bit RGBA with 4-channel model keeps 4 channels on both passes.
+        Bilinear2xMockEngine engine_4ch(/*model_ch=*/4, /*scale=*/2);
+        Image output_4ch;
+        auto res_4ch = proc.process_image_u16_multipass(input, output_4ch, engine_4ch, cfg, /*double_upscale=*/true);
+        CHECK(res_4ch.has_value());
+        CHECK(output_4ch.valid() && output_4ch.width() == 256 && output_4ch.height() == 64 && output_4ch.channels() == 4);
+        CHECK(engine_4ch.seen_channels.size() == 1 && engine_4ch.seen_channels.count(4) == 1);
     }
 }
 
