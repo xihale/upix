@@ -22,6 +22,7 @@
 #include <stop_token>
 #include <thread>
 #include <type_traits>
+#include <utility>
 
 namespace upix {
 
@@ -1126,6 +1127,185 @@ inline auto bicubic_kernel(float t) -> float {
 // x * dst_pixel_stride]`, so a caller can write a plain plane (pitch = dst_w,
 // stride = 1) or one channel of an interleaved band (pitch = row bytes, stride
 // = channel count) without a staging copy.
+// Bounded persistent worker pool shared by BicubicRows<uint8_t> and
+// BicubicRows<float>. Keeps at most min(hardware_concurrency, 8) - 1 background
+// threads alive across all row bands so banded RGBA upscales avoid per-band OS
+// thread creation and join overhead. Concurrent or reentrant callers fall back
+// to inline execution on the calling thread without blocking or deadlocking.
+class BicubicWorkerPool {
+public:
+    static constexpr size_t kMaxThreads = 8;
+
+    BicubicWorkerPool() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned total = std::clamp(hw == 0 ? 1u : hw, 1u, static_cast<unsigned>(kMaxThreads));
+        num_threads_ = static_cast<size_t>(total);
+        workers_.reserve(num_threads_ - 1);
+        for (size_t i = 0; i + 1 < num_threads_; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~BicubicWorkerPool() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        start_cv_.notify_all();
+        workers_.clear();
+    }
+
+    BicubicWorkerPool(const BicubicWorkerPool&) = delete;
+    BicubicWorkerPool& operator=(const BicubicWorkerPool&) = delete;
+
+    auto num_threads() const noexcept -> size_t { return num_threads_; }
+
+    template <typename Fn>
+    void parallel_for(size_t count, Fn&& fn) {
+        if (count == 0) {
+            return;
+        }
+        if (num_threads_ <= 1 || count <= 1) {
+            for (size_t i = 0; i < count; ++i) {
+                fn(i);
+            }
+            return;
+        }
+
+        // Fall back to inline execution if another caller is already using the
+        // pool or if a reentrant/nested call happens on the same thread.
+        if (busy_.exchange(true, std::memory_order_acquire)) {
+            for (size_t i = 0; i < count; ++i) {
+                fn(i);
+            }
+            return;
+        }
+        struct BusyGuard {
+            std::atomic<bool>& flag;
+            ~BusyGuard() { flag.store(false, std::memory_order_release); }
+        } busy_guard{busy_};
+
+        const size_t active_threads = std::min(num_threads_, count);
+        const size_t active_workers = active_threads - 1;
+
+        auto invoke = [&fn](size_t idx) { fn(idx); };
+        auto trampoline = [](void* ctx, size_t idx) {
+            (*static_cast<decltype(invoke)*>(ctx))(idx);
+        };
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            task_fn_ = trampoline;
+            task_ctx_ = &invoke;
+            task_count_ = count;
+            next_index_.store(0, std::memory_order_relaxed);
+            active_workers_ = active_workers;
+            remaining_workers_.store(active_workers, std::memory_order_relaxed);
+            ++generation_;
+        }
+        start_cv_.notify_all();
+
+        std::exception_ptr caller_exception;
+        try {
+            for (;;) {
+                const size_t idx = next_index_.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= count) {
+                    break;
+                }
+                invoke(idx);
+            }
+        } catch (...) {
+            caller_exception = std::current_exception();
+        }
+
+        if (remaining_workers_.load(std::memory_order_acquire) != 0) {
+            std::unique_lock<std::mutex> lock(done_mutex_);
+            done_cv_.wait(lock, [this]() {
+                return remaining_workers_.load(std::memory_order_acquire) == 0;
+            });
+        }
+
+        std::exception_ptr worker_exception = std::exchange(worker_exception_, nullptr);
+        if (caller_exception) {
+            std::rethrow_exception(caller_exception);
+        }
+        if (worker_exception) {
+            std::rethrow_exception(worker_exception);
+        }
+    }
+
+private:
+    void worker_loop() noexcept {
+        uint64_t seen_gen = 0;
+        for (;;) {
+            void (*fn)(void*, size_t) = nullptr;
+            void* ctx = nullptr;
+            size_t count = 0;
+            bool participate = false;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                start_cv_.wait(lock, [this, seen_gen]() {
+                    return stop_ || generation_ != seen_gen;
+                });
+                if (stop_) {
+                    return;
+                }
+                seen_gen = generation_;
+                if (active_workers_ > 0) {
+                    --active_workers_;
+                    participate = true;
+                    fn = task_fn_;
+                    ctx = task_ctx_;
+                    count = task_count_;
+                }
+            }
+            if (!participate) {
+                continue;
+            }
+            try {
+                for (;;) {
+                    const size_t idx = next_index_.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= count) {
+                        break;
+                    }
+                    fn(ctx, idx);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(done_mutex_);
+                if (!worker_exception_) {
+                    worker_exception_ = std::current_exception();
+                }
+            }
+            if (remaining_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lock(done_mutex_);
+                done_cv_.notify_one();
+            }
+        }
+    }
+
+    size_t num_threads_ = 1;
+    std::vector<std::jthread> workers_;
+    std::atomic<bool> busy_{false};
+    std::mutex mutex_;
+    std::condition_variable start_cv_;
+    std::mutex done_mutex_;
+    std::condition_variable done_cv_;
+    bool stop_ = false;
+    uint64_t generation_ = 0;
+    size_t active_workers_ = 0;
+    void (*task_fn_)(void*, size_t) = nullptr;
+    void* task_ctx_ = nullptr;
+    size_t task_count_ = 0;
+    std::atomic<size_t> next_index_{0};
+    std::atomic<size_t> remaining_workers_{0};
+    std::exception_ptr worker_exception_;
+};
+
+auto bicubic_worker_pool() -> BicubicWorkerPool& {
+    static BicubicWorkerPool pool;
+    return pool;
+}
+
 template <typename Sample>
 class BicubicRows {
     static_assert(std::is_same_v<Sample, uint8_t> || std::is_same_v<Sample, float>,
@@ -1249,26 +1429,24 @@ public:
             }
         };
 
-        const size_t hw = std::thread::hardware_concurrency();
-        if (hw > 1 && static_cast<size_t>(rows) * dst_w_sz >= (256u * 1024u) && rows >= 16) {
-            const size_t threads = std::min({hw, size_t{8}, static_cast<size_t>(rows)});
-            const uint32_t rows_per_thread =
-                static_cast<uint32_t>((static_cast<size_t>(rows) + threads - 1) / threads);
-            std::vector<std::jthread> workers;
-            workers.reserve(threads - 1);
-            uint32_t y0 = 0;
-            for (size_t i = 0; i < threads && y0 < rows; ++i) {
-                const uint32_t count = std::min(rows_per_thread, rows - y0);
-                if (i + 1 < threads && y0 + count < rows) {
-                    workers.emplace_back([&, y0, count]() { process_rows(y0, count); });
-                } else {
+        if (static_cast<size_t>(rows) * dst_w_sz >= (256u * 1024u) && rows >= 16) {
+            auto& pool = bicubic_worker_pool();
+            const size_t threads = std::min(pool.num_threads(), static_cast<size_t>(rows));
+            if (threads > 1) {
+                const uint32_t rows_per_slice =
+                    static_cast<uint32_t>((static_cast<size_t>(rows) + threads - 1) / threads);
+                const size_t slices =
+                    (static_cast<size_t>(rows) + static_cast<size_t>(rows_per_slice) - 1) /
+                    static_cast<size_t>(rows_per_slice);
+                pool.parallel_for(slices, [&](size_t slice_idx) {
+                    const uint32_t y0 = static_cast<uint32_t>(slice_idx) * rows_per_slice;
+                    const uint32_t count = std::min(rows_per_slice, rows - y0);
                     process_rows(y0, count);
-                }
-                y0 += count;
+                });
+                return;
             }
-        } else {
-            process_rows(0, rows);
         }
+        process_rows(0, rows);
     }
 
 private:
@@ -1329,11 +1507,29 @@ auto TileProcessor::process_image(const float* input_data, float* output_data, i
                                   int channels, Engine& engine, const TileConfig& config,
                                   std::function<void(const ProcessingProgress&)> progress_callback,
                                   const std::atomic<bool>& cancel_flag) -> std::expected<void, TileProcessorError> {
+    return process_image_impl(
+        input_data, output_data, input_width, input_height, channels, channels,
+        engine, config, std::move(progress_callback), cancel_flag, nullptr);
+}
+
+auto TileProcessor::process_image_impl(
+    const float* input_data,
+    float* output_data,
+    int input_width,
+    int input_height,
+    int input_channels,
+    int output_channels,
+    Engine& engine,
+    const TileConfig& config,
+    std::function<void(const ProcessingProgress&)> progress_callback,
+    const std::atomic<bool>& cancel_flag,
+    const DirectAlphaSourceF32* direct_alpha
+) -> std::expected<void, TileProcessorError> {
 
     if (input_data == nullptr || output_data == nullptr) {
         return std::unexpected(TileProcessorError{3, "Null image buffer for processing"});
     }
-    if (input_width <= 0 || input_height <= 0 || channels <= 0) {
+    if (input_width <= 0 || input_height <= 0 || input_channels <= 0 || output_channels <= 0) {
         return std::unexpected(TileProcessorError{4, "Invalid image dimensions"});
     }
 
@@ -1351,9 +1547,20 @@ auto TileProcessor::process_image(const float* input_data, float* output_data, i
 
     auto regions = compute_tile_layout(input_width, input_height, pipeline_config);
 
+    // An RGBA image fed to an RGB model: the alpha channel is not part of the
+    // model's input, and the net never emits a 4th channel, so keeping it in
+    // the pipeline makes process()'s output-shape check reject every tile
+    // ("expected=WxHx4, actual=WxHx3"). Split it instead — the net sees RGB
+    // only (a quarter less input staging) and the output's 4th channel is
+    // filled from the host-side bicubic below, the same kernel
+    // process_image_u8's alpha bypass uses, so both entry points agree.
+    const bool alpha_split = (output_channels == 4 && engine.model_input_channels() == 3);
+    const int model_channels = alpha_split ? 3 : std::min(input_channels, output_channels);
+    const bool channel_mismatch = (input_channels != model_channels || output_channels != model_channels);
+
     if ((!pipeline_config.tta_mode || engine.supports_gpu_tile_pipeline_tta()) &&
         engine.supports_gpu_tile_pipeline() &&
-        !(channels == 4 && engine.model_input_channels() == 3)) {
+        !channel_mismatch) {
         if (engine.current_device() == DeviceType::GPU_VULKAN && pipeline_config.batch_size == 1) {
             // Keep the device fed when the caller left the default batch size.
             pipeline_config.batch_size = 2;
@@ -1368,7 +1575,7 @@ auto TileProcessor::process_image(const float* input_data, float* output_data, i
                 output_data,
                 input_width,
                 input_height,
-                channels,
+                model_channels,
                 regions,
                 pipeline_config,
                 progress_callback,
@@ -1391,39 +1598,36 @@ auto TileProcessor::process_image(const float* input_data, float* output_data, i
         }
     }
 
-    const int output_width = input_width * engine.get_scale_factor();
-    const int output_height = input_height * engine.get_scale_factor();
-
-    // An RGBA image fed to an RGB model: the alpha channel is not part of the
-    // model's input, and the net never emits a 4th channel, so keeping it in
-    // the pipeline makes process()'s output-shape check reject every tile
-    // ("expected=WxHx4, actual=WxHx3"). Split it instead — the net sees RGB
-    // only (a quarter less input staging) and the output's 4th channel is
-    // filled from the host-side bicubic below, the same kernel
-    // process_image_u8's alpha bypass uses, so both entry points agree.
-    const bool alpha_split = (channels == 4 && engine.model_input_channels() == 3);
-    const int model_channels = alpha_split ? 3 : channels;
+    const int scale_factor = engine.get_scale_factor();
+    const int output_width = input_width * scale_factor;
+    const int output_height = input_height * scale_factor;
 
     // Keep the alpha bypass in float32 [0.0f, 1.0f] so 16-bit RGBA inputs
-    // preserve smooth alpha gradients without 8-bit quantization.
-    std::vector<float> alpha_output;
-    if (alpha_split) {
-        alpha_output.resize(
-            static_cast<size_t>(output_width) * static_cast<size_t>(output_height));
-        const BicubicRows<float> alpha_scaler(
-            input_data,
-            static_cast<uint32_t>(input_width),
-            static_cast<uint32_t>(input_height),
-            static_cast<uint32_t>(output_width),
-            static_cast<uint32_t>(output_height),
-            /*src_stride=*/static_cast<uint32_t>(channels),
-            /*src_offset=*/3u);
-        alpha_scaler.scale_rows(
-            alpha_output.data(),
-            static_cast<size_t>(output_width),
-            /*dst_pixel_stride=*/1u,
-            /*dst_y0=*/0u,
-            static_cast<uint32_t>(output_height));
+    // preserve smooth alpha gradients without 8-bit quantization. Rows are
+    // produced directly per output band (avoiding a full-frame float alpha
+    // scratch buffer) and can read directly from the 1x source on Pass 2.
+    std::optional<BicubicRows<float>> alpha_scaler;
+    if (alpha_split && scale_factor > 0) {
+        if (direct_alpha != nullptr && direct_alpha->data != nullptr &&
+            direct_alpha->width > 0 && direct_alpha->height > 0) {
+            alpha_scaler.emplace(
+                direct_alpha->data,
+                static_cast<uint32_t>(direct_alpha->width),
+                static_cast<uint32_t>(direct_alpha->height),
+                static_cast<uint32_t>(output_width),
+                static_cast<uint32_t>(output_height),
+                direct_alpha->stride,
+                direct_alpha->offset);
+        } else {
+            alpha_scaler.emplace(
+                input_data,
+                static_cast<uint32_t>(input_width),
+                static_cast<uint32_t>(input_height),
+                static_cast<uint32_t>(output_width),
+                static_cast<uint32_t>(output_height),
+                /*src_stride=*/static_cast<uint32_t>(input_channels),
+                /*src_offset=*/3u);
+        }
         LOG_INFO("TileProcessor", "Alpha channel bypassed neural network (bicubic float32)");
     }
 
@@ -1433,7 +1637,7 @@ auto TileProcessor::process_image(const float* input_data, float* output_data, i
         *this, engine, regions, pipeline_config, input_width, input_height, model_channels,
         /*output_bytes_per_value=*/4, progress_callback, cancel_flag,
         [&](int image_width, int ch, const TileRegion& region, std::vector<float>& dst) {
-            extract_tile_into(input_data, image_width, channels, ch, region, dst);
+            extract_tile_into(input_data, image_width, input_channels, ch, region, dst);
         },
         [&](const float* band_output, const float* band_weight, int row0, int rows) {
             // Finalize one output row band: same per-pixel math as the old
@@ -1449,7 +1653,7 @@ auto TileProcessor::process_image(const float* input_data, float* output_data, i
                     const size_t src_base = (band_row + static_cast<size_t>(x)) *
                                             static_cast<size_t>(model_channels);
                     const size_t dst_base = (out_row + static_cast<size_t>(x)) *
-                                            static_cast<size_t>(channels);
+                                            static_cast<size_t>(output_channels);
                     for (int c = 0; c < model_channels; ++c) {
                         // Unweighted pixels (no tile contributed) stay 0, which
                         // is what the accumulator already held for them.
@@ -1459,11 +1663,15 @@ auto TileProcessor::process_image(const float* input_data, float* output_data, i
                 }
             }
 
-            if (alpha_split) {
-                size_t p = static_cast<size_t>(row0) * static_cast<size_t>(output_width);
-                for (int i = 0; i < rows * output_width; ++i, ++p) {
-                    output_data[p * static_cast<size_t>(channels) + 3] = alpha_output[p];
-                }
+            if (alpha_scaler.has_value()) {
+                alpha_scaler->scale_rows(
+                    output_data +
+                        static_cast<size_t>(row0) * band_width * static_cast<size_t>(output_channels) +
+                        static_cast<size_t>(output_channels - 1),
+                    band_width * static_cast<size_t>(output_channels),
+                    static_cast<size_t>(output_channels),
+                    static_cast<uint32_t>(row0),
+                    static_cast<uint32_t>(rows));
                 if (row0 + rows >= output_height) {
                     LOG_INFO("TileProcessor", "Merged bicubic float32 alpha into output");
                 }
@@ -1476,10 +1684,31 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
                                      std::function<void(const ProcessingProgress&)> progress_callback,
                                      const std::atomic<bool>& cancel_flag, bool enable_alpha_bicubic,
                                      RowBandSink row_band_sink) -> std::expected<void, TileProcessorError> {
+    return process_image_u8_impl(
+        input_data, output_data, input_width, input_height, channels, channels,
+        engine, config, std::move(progress_callback), cancel_flag,
+        enable_alpha_bicubic, std::move(row_band_sink), nullptr);
+}
+
+auto TileProcessor::process_image_u8_impl(
+    const uint8_t* input_data,
+    uint8_t* output_data,
+    int input_width,
+    int input_height,
+    int input_channels,
+    int output_channels,
+    Engine& engine,
+    const TileConfig& config,
+    std::function<void(const ProcessingProgress&)> progress_callback,
+    const std::atomic<bool>& cancel_flag,
+    bool enable_alpha_bicubic,
+    RowBandSink row_band_sink,
+    const DirectAlphaSourceU8* direct_alpha
+) -> std::expected<void, TileProcessorError> {
     if (input_data == nullptr || (output_data == nullptr && !row_band_sink)) {
         return std::unexpected(TileProcessorError{3, "Null image buffer for u8 processing"});
     }
-    if (input_width <= 0 || input_height <= 0 || channels <= 0) {
+    if (input_width <= 0 || input_height <= 0 || input_channels <= 0 || output_channels <= 0) {
         return std::unexpected(TileProcessorError{4, "Invalid image dimensions"});
     }
 
@@ -1529,9 +1758,20 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
     // channel band by band, in flush order.
     // `enable_alpha_bicubic=false` keeps alpha on the network input path, which
     // only a 4-channel model can consume.
-    const bool alpha_bicubic = channels == 4 && enable_alpha_bicubic &&
-                               engine.model_input_channels() == 3;
-    const int model_channels = alpha_bicubic ? 3 : channels;
+    //
+    // In two-pass RGBA mode with alpha bypass:
+    //   - Pass 1 runs with input_channels=4, output_channels=3 (strip_input_alpha=true,
+    //     merge_output_alpha=false), writing 3-channel RGB directly to mid_image.
+    //   - Pass 2 runs with input_channels=3, output_channels=4 and `direct_alpha`
+    //     pointing to the original 1x RGBA input (strip_input_alpha=false,
+    //     merge_output_alpha=true), reading mid_image directly with zero rgb_input copy
+    //     and scaling alpha once directly from 1x -> S^2x.
+    const bool merge_output_alpha =
+        (output_channels == 4) && enable_alpha_bicubic &&
+        (engine.model_input_channels() == 3);
+    const int model_channels =
+        merge_output_alpha ? 3 : std::min(input_channels, output_channels);
+    const bool strip_input_alpha = (input_channels == 4 && model_channels == 3);
 
     // Only the horizontal tap table is held here (4 floats + 4 indices per
     // output column, built once); the alpha rows are produced on demand from
@@ -1540,14 +1780,25 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
     // once above the GPU branch so both the GPU adapter and the host fallback
     // reuse it.
     std::optional<BicubicRows<uint8_t>> alpha_scaler;
-    if (alpha_bicubic && scale_factor > 0) {
-        alpha_scaler.emplace(input_data,
-                             static_cast<uint32_t>(input_width),
-                             static_cast<uint32_t>(input_height),
-                             static_cast<uint32_t>(output_width),
-                             static_cast<uint32_t>(output_height),
-                             static_cast<uint32_t>(channels),
-                             /*src_offset=*/3u);
+    if (merge_output_alpha && scale_factor > 0) {
+        if (direct_alpha != nullptr && direct_alpha->data != nullptr &&
+            direct_alpha->width > 0 && direct_alpha->height > 0) {
+            alpha_scaler.emplace(direct_alpha->data,
+                                 static_cast<uint32_t>(direct_alpha->width),
+                                 static_cast<uint32_t>(direct_alpha->height),
+                                 static_cast<uint32_t>(output_width),
+                                 static_cast<uint32_t>(output_height),
+                                 direct_alpha->stride,
+                                 direct_alpha->offset);
+        } else {
+            alpha_scaler.emplace(input_data,
+                                 static_cast<uint32_t>(input_width),
+                                 static_cast<uint32_t>(input_height),
+                                 static_cast<uint32_t>(output_width),
+                                 static_cast<uint32_t>(output_height),
+                                 static_cast<uint32_t>(input_channels),
+                                 /*src_offset=*/3u);
+        }
         LOG_INFO("TileProcessor", "Alpha channel bypassed neural network (bicubic)");
     }
 
@@ -1555,7 +1806,7 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
         (!pipeline_config.tta_mode || engine.supports_gpu_tile_pipeline_tta()) &&
         engine.supports_gpu_tile_pipeline_u8() &&
         (!row_band_sink || engine.supports_gpu_tile_pipeline_u8_queue()) &&
-        (!alpha_bicubic || (scale_factor > 0 && alpha_scaler.has_value()));
+        (!merge_output_alpha || (scale_factor > 0 && alpha_scaler.has_value()));
     if (can_run_gpu_u8) {
         if (engine.current_device() == DeviceType::GPU_VULKAN && pipeline_config.batch_size == 1) {
             pipeline_config.batch_size = 2;
@@ -1568,7 +1819,7 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
         std::vector<uint8_t> gpu_band_rgba_staging;
         bool gpu_input_ready = true;
         constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
-        if (alpha_bicubic) {
+        if (strip_input_alpha) {
             const size_t w_sz = static_cast<size_t>(input_width);
             const size_t h_sz = static_cast<size_t>(input_height);
             if (w_sz > kMaxSize / h_sz || (w_sz * h_sz) > kMaxSize / 3u) {
@@ -1618,15 +1869,15 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
             if (use_queue_tier) {
                 bool emitted_to_caller_sink = false;
                 GPUTileTaskU8 task;
-                task.input_data = alpha_bicubic ? rgb_input.data() : input_data;
-                task.output_data = alpha_bicubic ? nullptr : output_data;
+                task.input_data = strip_input_alpha ? rgb_input.data() : input_data;
+                task.output_data = merge_output_alpha ? nullptr : output_data;
                 task.input_width = input_width;
                 task.input_height = input_height;
                 task.channels = model_channels;
                 task.regions = &regions;
                 task.config = pipeline_config;
                 task.progress_callback = progress_callback;
-                if (alpha_bicubic) {
+                if (merge_output_alpha) {
                     task.row_band_sink = [&](int row0, int rows, const uint8_t* rgb_band) {
                         if (rows <= 0 || rgb_band == nullptr ||
                             row0 < 0 || row0 >= output_height) {
@@ -1733,7 +1984,7 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
                     break;
                 }
                 uint8_t* legacy_dst = output_data;
-                if (alpha_bicubic) {
+                if (merge_output_alpha) {
                     const size_t ow_sz = static_cast<size_t>(output_width);
                     const size_t oh_sz = static_cast<size_t>(output_height);
                     if (output_width <= 0 || output_height <= 0 ||
@@ -1755,7 +2006,7 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
                     legacy_dst = rgb_output.data();
                 }
                 auto result = engine.process_tiles_gpu_u8(
-                    alpha_bicubic ? rgb_input.data() : input_data,
+                    strip_input_alpha ? rgb_input.data() : input_data,
                     legacy_dst,
                     input_width,
                     input_height,
@@ -1766,7 +2017,7 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
                     cancel_flag
                 );
                 if (result.has_value()) {
-                    if (alpha_bicubic) {
+                    if (merge_output_alpha) {
                         const size_t ow_sz = static_cast<size_t>(output_width);
                         const size_t oh_sz = static_cast<size_t>(output_height);
                         const size_t out_pixels = ow_sz * oh_sz;
@@ -1808,7 +2059,7 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
 
     // Per-tile host path: extract from u8, convert to float per-tile, process, blend.
     // This avoids the full-image u8→float copy, saving O(W*H*C) float allocation.
-    // `scale_factor`, `output_width`, `output_height`, `alpha_bicubic`,
+    // `scale_factor`, `output_width`, `output_height`, `merge_output_alpha`,
     // `model_channels`, and `alpha_scaler` were computed above before the GPU
     // branch and are reused here.
 
@@ -1825,7 +2076,7 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
         [&](int image_width, int ch, const TileRegion& region, std::vector<float>& dst) {
             // Per-tile u8→float extraction (avoids full-image float copy);
             // drops the alpha channel when the net only wants RGB.
-            extract_tile_u8_into(input_data, image_width, channels, ch, region, dst);
+            extract_tile_u8_into(input_data, image_width, input_channels, ch, region, dst);
         },
         [&](const float* band_output, const float* band_weight, int row0, int rows) {
             // Normalize and convert one output row band to u8, back onto the
@@ -1839,7 +2090,7 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
             uint8_t* sink_staging = nullptr;
             if (row_band_sink) {
                 const size_t need = static_cast<size_t>(rows) * static_cast<size_t>(output_width) *
-                                    static_cast<size_t>(channels);
+                                    static_cast<size_t>(output_channels);
                 if (band_u8_staging.size() < need) {
                     band_u8_staging.resize(need);
                 }
@@ -1860,7 +2111,7 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
                     const size_t src_base =
                         (band_row + static_cast<size_t>(x)) * static_cast<size_t>(model_channels);
                     const size_t dst_base =
-                        (out_row + static_cast<size_t>(x)) * static_cast<size_t>(channels);
+                        (out_row + static_cast<size_t>(x)) * static_cast<size_t>(output_channels);
                     for (int c = 0; c < model_channels; ++c) {
                         const float v = std::clamp(
                             (band_output[src_base + static_cast<size_t>(c)] / w) * 255.0f,
@@ -1880,10 +2131,10 @@ auto TileProcessor::process_image_u8(const uint8_t* input_data, uint8_t* output_
             if (alpha_scaler.has_value()) {
                 alpha_scaler->scale_rows(
                     dst_base_ptr +
-                        dst_row0 * band_width * static_cast<size_t>(channels) +
-                        static_cast<size_t>(channels - 1),
-                    band_width * static_cast<size_t>(channels),
-                    static_cast<size_t>(channels),
+                        dst_row0 * band_width * static_cast<size_t>(output_channels) +
+                        static_cast<size_t>(output_channels - 1),
+                    band_width * static_cast<size_t>(output_channels),
+                    static_cast<size_t>(output_channels),
                     static_cast<uint32_t>(row0), static_cast<uint32_t>(rows));
                 if (row0 + rows >= output_height) {
                     LOG_INFO("TileProcessor", "Merged bicubic alpha into output");
@@ -1952,14 +2203,19 @@ auto TileProcessor::process_image_u8_multipass(const uint8_t* input_data, uint8_
                         final_w64, final_h64, kOutputDimMax)});
     }
 
-    const uint64_t bpp = static_cast<uint64_t>(channels);
-    const auto overflows_size = [bpp](int64_t w, int64_t h) -> bool {
+    const bool rgba_alpha_bypass =
+        (channels == 4) && enable_alpha_bicubic && (engine.model_input_channels() == 3);
+    const int mid_channels = rgba_alpha_bypass ? 3 : channels;
+
+    const auto overflows_size = [](int64_t w, int64_t h, int ch) -> bool {
         const uint64_t wu = static_cast<uint64_t>(w);
         const uint64_t hu = static_cast<uint64_t>(h);
+        const uint64_t bpp = static_cast<uint64_t>(ch);
         return hu > std::numeric_limits<size_t>::max() / bpp ||
                wu > std::numeric_limits<size_t>::max() / (hu * bpp);
     };
-    if (overflows_size(mid_w64, mid_h64) || overflows_size(final_w64, final_h64)) {
+    if (overflows_size(mid_w64, mid_h64, mid_channels) ||
+        overflows_size(final_w64, final_h64, channels)) {
         return std::unexpected(TileProcessorError{4, "Two-pass buffer size exceeds addressable memory"});
     }
 
@@ -1972,7 +2228,7 @@ auto TileProcessor::process_image_u8_multipass(const uint8_t* input_data, uint8_
 
     Image mid_image;
     try {
-        mid_image = Image(mid_w, mid_h, channels);
+        mid_image = Image(mid_w, mid_h, mid_channels);
     } catch (const std::bad_alloc&) {
         return std::unexpected(TileProcessorError{
             kErrOutOfMemory,
@@ -2010,10 +2266,10 @@ auto TileProcessor::process_image_u8_multipass(const uint8_t* input_data, uint8_
 
     LOG_INFO("TileProcessor", "Two-pass upscale: Pass 1 ({}x{} -> {}x{})",
              input_width, input_height, mid_w, mid_h);
-    auto pass1_res = process_image_u8(
-        input_data, mid_image.data(), input_width, input_height, channels,
+    auto pass1_res = process_image_u8_impl(
+        input_data, mid_image.data(), input_width, input_height, channels, mid_channels,
         engine, config, std::move(pass1_cb), cancel_flag,
-        enable_alpha_bicubic, RowBandSink{});
+        rgba_alpha_bypass ? false : enable_alpha_bicubic, RowBandSink{}, nullptr);
     if (!pass1_res.has_value()) {
         return pass1_res;
     }
@@ -2039,10 +2295,20 @@ auto TileProcessor::process_image_u8_multipass(const uint8_t* input_data, uint8_
 
     LOG_INFO("TileProcessor", "Two-pass upscale: Pass 2 ({}x{} -> {}x{})",
              mid_w, mid_h, static_cast<int>(final_w64), static_cast<int>(final_h64));
-    return process_image_u8(
-        mid_image.data(), output_data, mid_w, mid_h, channels,
+    DirectAlphaSourceU8 direct_alpha;
+    const DirectAlphaSourceU8* direct_alpha_ptr = nullptr;
+    if (rgba_alpha_bypass) {
+        direct_alpha.data = input_data;
+        direct_alpha.width = input_width;
+        direct_alpha.height = input_height;
+        direct_alpha.stride = 4u;
+        direct_alpha.offset = 3u;
+        direct_alpha_ptr = &direct_alpha;
+    }
+    return process_image_u8_impl(
+        mid_image.data(), output_data, mid_w, mid_h, mid_channels, channels,
         engine, config, std::move(pass2_cb), cancel_flag,
-        enable_alpha_bicubic, std::move(row_band_sink));
+        enable_alpha_bicubic, std::move(row_band_sink), direct_alpha_ptr);
 }
 
 auto TileProcessor::process_image_u16_multipass(
@@ -2081,15 +2347,47 @@ auto TileProcessor::process_image_u16_multipass(
         return std::unexpected(TileProcessorError{4, "Upscaled output dimensions out of range"});
     }
 
-    const size_t in_samples =
-        static_cast<size_t>(in_w) * static_cast<size_t>(in_h) * static_cast<size_t>(channels);
+    const bool rgba_alpha_bypass =
+        double_upscale && (channels == 4) && (engine.model_input_channels() == 3);
+    const int pass1_channels = rgba_alpha_bypass ? 3 : channels;
+
+    const size_t in_pixels = static_cast<size_t>(in_w) * static_cast<size_t>(in_h);
+    const size_t in_samples = in_pixels * static_cast<size_t>(pass1_channels);
     std::vector<float> in_f32;
+    std::vector<float> in_alpha_f32;
     try {
         in_f32.resize(in_samples);
+        if (rgba_alpha_bypass) {
+            in_alpha_f32.resize(in_pixels);
+        }
     } catch (const std::bad_alloc&) {
         return std::unexpected(TileProcessorError{kErrOutOfMemory, "Out of memory converting 16-bit input"});
     }
-    if (input.is_16bit()) {
+    if (rgba_alpha_bypass) {
+        if (input.is_16bit()) {
+            constexpr float kInv65535 = 1.0f / 65535.0f;
+            const uint16_t* src16 = input.data16();
+            for (size_t i = 0; i < in_pixels; ++i) {
+                const uint16_t* s = src16 + i * 4u;
+                float* d = in_f32.data() + i * 3u;
+                d[0] = static_cast<float>(s[0]) * kInv65535;
+                d[1] = static_cast<float>(s[1]) * kInv65535;
+                d[2] = static_cast<float>(s[2]) * kInv65535;
+                in_alpha_f32[i] = static_cast<float>(s[3]) * kInv65535;
+            }
+        } else {
+            constexpr float kInv255 = 1.0f / 255.0f;
+            const uint8_t* src8 = input.data();
+            for (size_t i = 0; i < in_pixels; ++i) {
+                const uint8_t* s = src8 + i * 4u;
+                float* d = in_f32.data() + i * 3u;
+                d[0] = static_cast<float>(s[0]) * kInv255;
+                d[1] = static_cast<float>(s[1]) * kInv255;
+                d[2] = static_cast<float>(s[2]) * kInv255;
+                in_alpha_f32[i] = static_cast<float>(s[3]) * kInv255;
+            }
+        }
+    } else if (input.is_16bit()) {
         constexpr float kInv65535 = 1.0f / 65535.0f;
         const uint16_t* src16 = input.data16();
         for (size_t i = 0; i < in_samples; ++i) {
@@ -2124,7 +2422,7 @@ auto TileProcessor::process_image_u16_multipass(
         const int mid_h = static_cast<int>(mid_h64);
         const size_t mid_samples =
             static_cast<size_t>(mid_w) * static_cast<size_t>(mid_h) *
-            static_cast<size_t>(channels);
+            static_cast<size_t>(pass1_channels);
         std::vector<float> mid_f32;
         try {
             mid_f32.resize(mid_samples);
@@ -2148,9 +2446,9 @@ auto TileProcessor::process_image_u16_multipass(
 
         LOG_INFO("TileProcessor", "Two-pass 16-bit upscale: Pass 1 ({}x{} -> {}x{})",
                  in_w, in_h, mid_w, mid_h);
-        auto res1 = process_image(
-            in_f32.data(), mid_f32.data(), in_w, in_h, channels,
-            engine, config, std::move(pass1_cb), cancel_flag);
+        auto res1 = process_image_impl(
+            in_f32.data(), mid_f32.data(), in_w, in_h, pass1_channels, pass1_channels,
+            engine, config, std::move(pass1_cb), cancel_flag, nullptr);
         if (!res1.has_value()) {
             return res1;
         }
@@ -2182,12 +2480,26 @@ auto TileProcessor::process_image_u16_multipass(
 
         LOG_INFO("TileProcessor", "Two-pass 16-bit upscale: Pass 2 ({}x{} -> {}x{})",
                  mid_w, mid_h, static_cast<int>(final_w64), static_cast<int>(final_h64));
-        auto res2 = process_image(
-            mid_f32.data(), final_f32.data(), mid_w, mid_h, channels,
-            engine, config, std::move(pass2_cb), cancel_flag);
+        DirectAlphaSourceF32 direct_alpha;
+        const DirectAlphaSourceF32* direct_alpha_ptr = nullptr;
+        if (rgba_alpha_bypass) {
+            direct_alpha.data = in_alpha_f32.data();
+            direct_alpha.width = in_w;
+            direct_alpha.height = in_h;
+            direct_alpha.stride = 1u;
+            direct_alpha.offset = 0u;
+            direct_alpha_ptr = &direct_alpha;
+        }
+        auto res2 = process_image_impl(
+            mid_f32.data(), final_f32.data(), mid_w, mid_h, pass1_channels, channels,
+            engine, config, std::move(pass2_cb), cancel_flag, direct_alpha_ptr);
         if (!res2.has_value()) {
             return res2;
         }
+        mid_f32.clear();
+        mid_f32.shrink_to_fit();
+        in_alpha_f32.clear();
+        in_alpha_f32.shrink_to_fit();
     }
 
     const int final_w = static_cast<int>(final_w64);

@@ -27,9 +27,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <print>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <expected>
@@ -1316,6 +1318,178 @@ int main() {
             CHECK(engine.unique_input_ptrs.size() < engine.tracked_tiles);
             CHECK(engine.unique_output_ptrs.size() < engine.tracked_tiles);
         }
+    }
+
+    // 19. Persistent bicubic worker pool reuse (u8 + f32) and concurrent caller safety.
+    {
+        // Dimensions large enough to cross the parallel threshold (>= 256 KiB and >= 16 rows).
+        constexpr uint32_t kSrcW = 512;
+        constexpr uint32_t kSrcH = 160;
+        constexpr uint32_t kDstW = 1024;
+        constexpr uint32_t kDstH = 320;
+        std::vector<uint8_t> src_u8(static_cast<size_t>(kSrcW) * kSrcH);
+        std::vector<float> src_f32(static_cast<size_t>(kSrcW) * kSrcH);
+        for (size_t i = 0; i < src_u8.size(); ++i) {
+            src_u8[i] = static_cast<uint8_t>((i * 31u + 17u) & 0xFFu);
+            src_f32[i] = static_cast<float>(src_u8[i]) / 255.0f;
+        }
+
+#ifdef __linux__
+        auto snapshot_tids = []() -> std::set<std::string> {
+            std::set<std::string> tids;
+            std::error_code ec;
+            for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+                tids.insert(entry.path().filename().string());
+            }
+            return tids;
+        };
+        const auto tids_before_warmup = snapshot_tids();
+#endif
+
+        // Warm up the persistent worker pool once.
+        std::vector<uint8_t> ref_u8(static_cast<size_t>(kDstW) * kDstH, 0);
+        TileProcessor::bicubic_scale_u8(src_u8.data(), kSrcW, kSrcH, ref_u8.data(), kDstW, kDstH);
+        std::vector<float> ref_f32(static_cast<size_t>(kDstW) * kDstH, 0.0f);
+        TileProcessor::bicubic_scale_f32(src_f32.data(), kSrcW, kSrcH, ref_f32.data(), kDstW, kDstH);
+
+#ifdef __linux__
+        const auto tids_after_warmup = snapshot_tids();
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t max_background_workers =
+            static_cast<size_t>(std::clamp(hw == 0 ? 1u : hw, 1u, 8u)) - 1u;
+        size_t new_workers = 0;
+        for (const auto& tid : tids_after_warmup) {
+            if (!tids_before_warmup.contains(tid)) {
+                ++new_workers;
+            }
+        }
+        CHECK(!tids_after_warmup.empty());
+        CHECK(new_workers <= max_background_workers);
+#endif
+
+        // Subsequent u8 and f32 calls must reuse the exact same worker threads
+        // and produce bit-identical output.
+        std::vector<uint8_t> run_u8(ref_u8.size(), 0);
+        std::vector<float> run_f32(ref_f32.size(), 0.0f);
+        for (int iter = 0; iter < 4; ++iter) {
+            TileProcessor::bicubic_scale_u8(src_u8.data(), kSrcW, kSrcH, run_u8.data(), kDstW, kDstH);
+            CHECK(run_u8 == ref_u8);
+            TileProcessor::bicubic_scale_f32(src_f32.data(), kSrcW, kSrcH, run_f32.data(), kDstW, kDstH);
+            CHECK(std::memcmp(run_f32.data(), ref_f32.data(), ref_f32.size() * sizeof(float)) == 0);
+#ifdef __linux__
+            CHECK(snapshot_tids() == tids_after_warmup);
+#endif
+        }
+
+        // Multi-band RGBA GPU queue upscale: each band is 1024x256 (>= 256 KiB, >= 16 rows)
+        // and invokes BicubicRows<uint8_t>::scale_rows per band with zero new OS threads.
+        class BandedBicubicGpuStub final : public Engine {
+        public:
+            auto initialize(DeviceType, int = -1) -> std::expected<void, EngineError> override { return {}; }
+            auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+            auto load_model(const std::string&, const std::string&)
+                -> std::expected<void, EngineError> override { return {}; }
+            auto process(const float*, float*, int, int, int, const std::atomic<bool>&)
+                -> std::expected<void, EngineError> override {
+                return std::unexpected(EngineError{1, "unexpected host fallback"});
+            }
+            auto benchmark(int) -> float override { return 1.0f; }
+            void unload_model() override {}
+            auto current_device() const -> DeviceType override { return DeviceType::GPU_VULKAN; }
+            bool is_initialized() const override { return true; }
+            std::string model_name() const override { return "banded-bicubic-stub"; }
+            int get_scale_factor() const override { return 2; }
+            int model_input_channels() const override { return 3; }
+            auto get_memory_info() const -> std::pair<size_t, size_t> override { return {0, 0}; }
+            bool supports_gpu_tile_pipeline_u8() const override { return true; }
+            bool supports_gpu_tile_pipeline_u8_queue() const override { return true; }
+
+            auto process_tiles_gpu_u8_queue(const std::vector<GPUTileTaskU8>& tasks,
+                                            const std::atomic<bool>&)
+                -> std::expected<void, EngineError> override {
+                CHECK(tasks.size() == 1);
+                const auto& task = tasks.front();
+                CHECK(task.row_band_sink);
+                const int out_w = task.input_width * 2;
+                const int out_h = task.input_height * 2;
+                const int band_rows = 256;
+                std::vector<uint8_t> rgb_band(
+                    static_cast<size_t>(band_rows) * static_cast<size_t>(out_w) * 3u, 42);
+                for (int y0 = 0; y0 < out_h; y0 += band_rows) {
+                    const int rows = std::min(band_rows, out_h - y0);
+                    task.row_band_sink(y0, rows, rgb_band.data());
+                    ++bands_emitted;
+                }
+                return {};
+            }
+
+            int bands_emitted = 0;
+        };
+
+        constexpr int kRgbaW = 512;
+        constexpr int kRgbaH = 256;
+        std::vector<uint8_t> rgba_in(static_cast<size_t>(kRgbaW) * kRgbaH * 4u, 0);
+        std::vector<uint8_t> rgba_alpha_1x(static_cast<size_t>(kRgbaW) * kRgbaH, 0);
+        for (size_t p = 0; p < rgba_alpha_1x.size(); ++p) {
+            const uint8_t a = static_cast<uint8_t>((p * 13u + 7u) & 0xFFu);
+            rgba_in[p * 4u + 0u] = 10;
+            rgba_in[p * 4u + 1u] = 20;
+            rgba_in[p * 4u + 2u] = 30;
+            rgba_in[p * 4u + 3u] = a;
+            rgba_alpha_1x[p] = a;
+        }
+        std::vector<uint8_t> rgba_out(static_cast<size_t>(kRgbaW * 2) * (kRgbaH * 2) * 4u, 0);
+        BandedBicubicGpuStub gpu_stub;
+        TileProcessor processor;
+        std::atomic<bool> cancel{false};
+        auto gpu_res = processor.process_image_u8(
+            rgba_in.data(), rgba_out.data(), kRgbaW, kRgbaH, 4, gpu_stub,
+            TileConfig{128, 0, 1}, {}, cancel, /*enable_alpha_bicubic=*/true);
+        CHECK(gpu_res.has_value());
+        CHECK(gpu_stub.bands_emitted == 2);
+#ifdef __linux__
+        CHECK(snapshot_tids() == tids_after_warmup);
+#endif
+
+        std::vector<uint8_t> expected_rgba_alpha(static_cast<size_t>(kRgbaW * 2) * (kRgbaH * 2), 0);
+        TileProcessor::bicubic_scale_u8(
+            rgba_alpha_1x.data(), static_cast<uint32_t>(kRgbaW), static_cast<uint32_t>(kRgbaH),
+            expected_rgba_alpha.data(), static_cast<uint32_t>(kRgbaW * 2), static_cast<uint32_t>(kRgbaH * 2));
+        for (size_t p = 0; p < expected_rgba_alpha.size(); ++p) {
+            CHECK(rgba_out[p * 4u + 3u] == expected_rgba_alpha[p]);
+        }
+
+        // Concurrent callers: multiple threads calling bicubic_scale_u8 and bicubic_scale_f32
+        // simultaneously must remain race-free and match the reference bit-for-bit.
+        std::atomic<bool> all_match{true};
+        std::vector<std::thread> callers;
+        callers.reserve(4);
+        for (int t = 0; t < 4; ++t) {
+            callers.emplace_back([&, t]() {
+                std::vector<uint8_t> local_u8(ref_u8.size(), 0);
+                std::vector<float> local_f32(ref_f32.size(), 0.0f);
+                for (int r = 0; r < 3; ++r) {
+                    if ((t + r) % 2 == 0) {
+                        TileProcessor::bicubic_scale_u8(
+                            src_u8.data(), kSrcW, kSrcH, local_u8.data(), kDstW, kDstH);
+                        if (local_u8 != ref_u8) {
+                            all_match.store(false, std::memory_order_relaxed);
+                        }
+                    } else {
+                        TileProcessor::bicubic_scale_f32(
+                            src_f32.data(), kSrcW, kSrcH, local_f32.data(), kDstW, kDstH);
+                        if (std::memcmp(local_f32.data(), ref_f32.data(),
+                                        ref_f32.size() * sizeof(float)) != 0) {
+                            all_match.store(false, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& th : callers) {
+            th.join();
+        }
+        CHECK(all_match.load());
     }
 
     std::println("test_tile_band_pipeline: all OK");

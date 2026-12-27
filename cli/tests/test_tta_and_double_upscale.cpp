@@ -382,6 +382,247 @@ void test_double_upscale_multipass() {
     CHECK(engine_cancel.process_calls.load() == 1);
 }
 
+class GpuMultipassStubEngine final : public Engine {
+public:
+    explicit GpuMultipassStubEngine(int scale_factor, int model_channels = 3)
+        : scale_factor_(scale_factor), model_channels_(model_channels) {}
+
+    auto initialize(DeviceType, int = -1) -> std::expected<void, EngineError> override { return {}; }
+    auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+    auto load_model(const std::string&, const std::string&)
+        -> std::expected<void, EngineError> override {
+        return {};
+    }
+    auto process(const float*, float*, int, int, int, const std::atomic<bool>&)
+        -> std::expected<void, EngineError> override {
+        return std::unexpected(EngineError{1, "unexpected host fallback in GpuMultipassStubEngine"});
+    }
+    auto benchmark(int) -> float override { return 1.0f; }
+    void unload_model() override {}
+    auto current_device() const -> DeviceType override { return DeviceType::GPU_VULKAN; }
+    bool is_initialized() const override { return true; }
+    std::string model_name() const override { return "gpu-multipass-stub"; }
+    int get_scale_factor() const override { return scale_factor_; }
+    int model_input_channels() const override { return model_channels_; }
+    auto get_memory_info() const -> std::pair<size_t, size_t> override { return {0, 0}; }
+
+    bool supports_gpu_tile_pipeline_u8() const override { return true; }
+    bool supports_gpu_tile_pipeline_u8_queue() const override { return true; }
+
+    struct CallRecord {
+        const uint8_t* input_ptr = nullptr;
+        uint8_t* output_ptr = nullptr;
+        int input_width = 0;
+        int input_height = 0;
+        int channels = 0;
+        bool had_sink = false;
+    };
+
+    auto process_tiles_gpu_u8_queue(const std::vector<GPUTileTaskU8>& tasks,
+                                    const std::atomic<bool>& cancel_flag)
+        -> std::expected<void, EngineError> override {
+        if (cancel_flag.load(std::memory_order_relaxed)) {
+            return std::unexpected(EngineError{3, "Processing cancelled"});
+        }
+        CHECK(tasks.size() == 1);
+        const auto& task = tasks.front();
+        calls.push_back(CallRecord{
+            task.input_data,
+            task.output_data,
+            task.input_width,
+            task.input_height,
+            task.channels,
+            static_cast<bool>(task.row_band_sink),
+        });
+
+        const int out_w = task.input_width * scale_factor_;
+        const int out_h = task.input_height * scale_factor_;
+        const int ch = task.channels;
+        auto fill_row = [&](uint8_t* dst_row, int oy) {
+            const int iy = oy / scale_factor_;
+            for (int ox = 0; ox < out_w; ++ox) {
+                const int ix = ox / scale_factor_;
+                const uint8_t* src_px =
+                    task.input_data +
+                    (static_cast<size_t>(iy) * static_cast<size_t>(task.input_width) +
+                     static_cast<size_t>(ix)) *
+                        static_cast<size_t>(ch);
+                uint8_t* dst_px = dst_row + static_cast<size_t>(ox) * static_cast<size_t>(ch);
+                for (int c = 0; c < ch; ++c) {
+                    dst_px[c] = static_cast<uint8_t>((src_px[c] + ox + oy + c * 7) & 0xFF);
+                }
+            }
+        };
+
+        if (task.row_band_sink) {
+            const int band0 = std::max(1, out_h / 2);
+            auto emit_band = [&](int y0, int rows) {
+                std::vector<uint8_t> band(
+                    static_cast<size_t>(rows) * static_cast<size_t>(out_w) * static_cast<size_t>(ch));
+                for (int y = 0; y < rows; ++y) {
+                    fill_row(band.data() + static_cast<size_t>(y) * static_cast<size_t>(out_w) *
+                                               static_cast<size_t>(ch),
+                             y0 + y);
+                }
+                task.row_band_sink(y0, rows, band.data());
+            };
+            emit_band(0, band0);
+            if (out_h > band0) {
+                emit_band(band0, out_h - band0);
+            }
+        } else {
+            CHECK(task.output_data != nullptr);
+            for (int oy = 0; oy < out_h; ++oy) {
+                fill_row(task.output_data + static_cast<size_t>(oy) * static_cast<size_t>(out_w) *
+                                                static_cast<size_t>(ch),
+                         oy);
+            }
+        }
+        return {};
+    }
+
+    std::vector<CallRecord> calls;
+
+private:
+    int scale_factor_ = 2;
+    int model_channels_ = 3;
+};
+
+void test_double_upscale_rgba_direct_alpha() {
+    constexpr int w = 10;
+    constexpr int h = 8;
+    constexpr int ch = 4;
+    constexpr int scale = 2;
+    constexpr int final_w = w * scale * scale;
+    constexpr int final_h = h * scale * scale;
+
+    std::vector<uint8_t> input(static_cast<size_t>(w) * h * ch);
+    std::vector<uint8_t> alpha_1x(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t p = static_cast<size_t>(y) * w + static_cast<size_t>(x);
+            input[p * 4u + 0u] = static_cast<uint8_t>((x * 23 + y * 11 + 5) & 0xFF);
+            input[p * 4u + 1u] = static_cast<uint8_t>((x * 13 + y * 31 + 19) & 0xFF);
+            input[p * 4u + 2u] = static_cast<uint8_t>((x * 7 + y * 41 + 97) & 0xFF);
+            const uint8_t a = static_cast<uint8_t>((x * 19 + y * 29 + 3) & 0xFF);
+            input[p * 4u + 3u] = a;
+            alpha_1x[p] = a;
+        }
+    }
+
+    // Reference direct 1x -> S^2x bicubic alpha.
+    std::vector<uint8_t> expected_alpha(static_cast<size_t>(final_w) * final_h, 0);
+    TileProcessor::bicubic_scale_u8(
+        alpha_1x.data(), static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+        expected_alpha.data(), static_cast<uint32_t>(final_w), static_cast<uint32_t>(final_h));
+
+    TileConfig cfg;
+    cfg.tile_size = 8;
+    cfg.overlap = 2;
+    cfg.batch_size = 1;
+    cfg.tta_mode = false;
+    TileProcessor processor;
+    std::atomic<bool> cancel{false};
+
+    // 1. Host-side two-pass RGBA with 3-channel model: streaming vs whole-frame
+    //    parity and exact direct 1x -> S^2x alpha.
+    {
+        AsymmetricStubEngine eng_full(scale, /*model_channels=*/3, false);
+        std::vector<uint8_t> out_full(static_cast<size_t>(final_w) * final_h * ch, 0);
+        auto res_full = processor.process_image_u8_multipass(
+            input.data(), out_full.data(), w, h, ch, eng_full, cfg,
+            /*double_upscale=*/true, {}, cancel, /*enable_alpha_bicubic=*/true);
+        CHECK(res_full.has_value());
+
+        AsymmetricStubEngine eng_stream(scale, /*model_channels=*/3, false);
+        std::vector<uint8_t> out_stream(out_full.size(), 0);
+        int rows_seen = 0;
+        RowBandSink sink = [&](int y0, int rows, const uint8_t* data) {
+            CHECK(y0 == rows_seen);
+            rows_seen += rows;
+            const size_t row_bytes = static_cast<size_t>(final_w) * ch;
+            std::memcpy(out_stream.data() + static_cast<size_t>(y0) * row_bytes,
+                        data, static_cast<size_t>(rows) * row_bytes);
+        };
+        auto res_stream = processor.process_image_u8_multipass(
+            input.data(), nullptr, w, h, ch, eng_stream, cfg,
+            /*double_upscale=*/true, {}, cancel, /*enable_alpha_bicubic=*/true, std::move(sink));
+        CHECK(res_stream.has_value());
+        CHECK(rows_seen == final_h);
+        CHECK(out_full == out_stream);
+
+        for (size_t p = 0; p < expected_alpha.size(); ++p) {
+            CHECK(out_full[p * 4u + 3u] == expected_alpha[p]);
+        }
+    }
+
+    // 2. GPU u8 queue tier: Pass 1 writes 3-channel mid_image directly (no alpha
+    //    sink), Pass 2 reads mid_image directly with zero rgb_input copy
+    //    (pass2.input_ptr == pass1.output_ptr), and merges direct 1x -> S^2x alpha.
+    {
+        GpuMultipassStubEngine gpu_full(scale, /*model_channels=*/3);
+        std::vector<uint8_t> out_full(static_cast<size_t>(final_w) * final_h * ch, 0);
+        auto res_full = processor.process_image_u8_multipass(
+            input.data(), out_full.data(), w, h, ch, gpu_full, cfg,
+            /*double_upscale=*/true, {}, cancel, /*enable_alpha_bicubic=*/true);
+        CHECK(res_full.has_value());
+        CHECK(gpu_full.calls.size() == 2);
+        CHECK(gpu_full.calls[0].channels == 3);
+        CHECK(gpu_full.calls[0].output_ptr != nullptr);
+        CHECK(!gpu_full.calls[0].had_sink);
+        CHECK(gpu_full.calls[1].channels == 3);
+        CHECK(gpu_full.calls[1].input_ptr == gpu_full.calls[0].output_ptr);
+        CHECK(gpu_full.calls[1].output_ptr == nullptr);
+        CHECK(gpu_full.calls[1].had_sink);
+
+        GpuMultipassStubEngine gpu_stream(scale, /*model_channels=*/3);
+        std::vector<uint8_t> out_stream(out_full.size(), 0);
+        int rows_seen = 0;
+        RowBandSink sink = [&](int y0, int rows, const uint8_t* data) {
+            CHECK(y0 == rows_seen);
+            rows_seen += rows;
+            const size_t row_bytes = static_cast<size_t>(final_w) * ch;
+            std::memcpy(out_stream.data() + static_cast<size_t>(y0) * row_bytes,
+                        data, static_cast<size_t>(rows) * row_bytes);
+        };
+        auto res_stream = processor.process_image_u8_multipass(
+            input.data(), nullptr, w, h, ch, gpu_stream, cfg,
+            /*double_upscale=*/true, {}, cancel, /*enable_alpha_bicubic=*/true, std::move(sink));
+        CHECK(res_stream.has_value());
+        CHECK(rows_seen == final_h);
+        CHECK(gpu_stream.calls.size() == 2);
+        CHECK(gpu_stream.calls[1].input_ptr == gpu_stream.calls[0].output_ptr);
+        CHECK(out_full == out_stream);
+
+        for (size_t p = 0; p < expected_alpha.size(); ++p) {
+            CHECK(out_full[p * 4u + 3u] == expected_alpha[p]);
+        }
+    }
+
+    // 3. 4-channel model and enable_alpha_bicubic == false keep 4 channels on both passes.
+    {
+        GpuMultipassStubEngine gpu_4ch(scale, /*model_channels=*/4);
+        std::vector<uint8_t> out_4ch(static_cast<size_t>(final_w) * final_h * ch, 0);
+        auto res_4ch = processor.process_image_u8_multipass(
+            input.data(), out_4ch.data(), w, h, ch, gpu_4ch, cfg,
+            /*double_upscale=*/true, {}, cancel, /*enable_alpha_bicubic=*/true);
+        CHECK(res_4ch.has_value());
+        CHECK(gpu_4ch.calls.size() == 2);
+        CHECK(gpu_4ch.calls[0].channels == 4);
+        CHECK(gpu_4ch.calls[1].channels == 4);
+
+        GpuMultipassStubEngine gpu_nobypass(scale, /*model_channels=*/3);
+        std::vector<uint8_t> out_nobypass(static_cast<size_t>(final_w) * final_h * ch, 0);
+        auto res_nobypass = processor.process_image_u8_multipass(
+            input.data(), out_nobypass.data(), w, h, ch, gpu_nobypass, cfg,
+            /*double_upscale=*/true, {}, cancel, /*enable_alpha_bicubic=*/false);
+        CHECK(res_nobypass.has_value());
+        CHECK(gpu_nobypass.calls.size() == 2);
+        CHECK(gpu_nobypass.calls[0].channels == 4);
+        CHECK(gpu_nobypass.calls[1].channels == 4);
+    }
+}
+
 class BatchTrackingStubEngine final : public Engine {
 public:
     explicit BatchTrackingStubEngine(int scale_factor, int model_channels = 3,
@@ -537,6 +778,7 @@ int main() {
     test_tta_rgba_streaming_and_cancel();
     test_tta_batching_and_oom_fallback();
     test_double_upscale_multipass();
+    test_double_upscale_rgba_direct_alpha();
     std::println("test_tta_and_double_upscale: PASS");
     return 0;
 }

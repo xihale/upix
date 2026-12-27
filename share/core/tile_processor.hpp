@@ -142,6 +142,51 @@ public:
     ) -> void;
 
 private:
+    struct DirectAlphaSourceU8 {
+        const uint8_t* data = nullptr;
+        int width = 0;
+        int height = 0;
+        uint32_t stride = 4;
+        uint32_t offset = 3;
+    };
+
+    struct DirectAlphaSourceF32 {
+        const float* data = nullptr;
+        int width = 0;
+        int height = 0;
+        uint32_t stride = 4;
+        uint32_t offset = 3;
+    };
+
+    auto process_image_impl(
+        const float* input_data,
+        float* output_data,
+        int input_width,
+        int input_height,
+        int input_channels,
+        int output_channels,
+        Engine& engine,
+        const TileConfig& config,
+        std::function<void(const ProcessingProgress&)> progress_callback,
+        const std::atomic<bool>& cancel_flag,
+        const DirectAlphaSourceF32* direct_alpha
+    ) -> std::expected<void, TileProcessorError>;
+
+    auto process_image_u8_impl(
+        const uint8_t* input_data,
+        uint8_t* output_data,
+        int input_width,
+        int input_height,
+        int input_channels,
+        int output_channels,
+        Engine& engine,
+        const TileConfig& config,
+        std::function<void(const ProcessingProgress&)> progress_callback,
+        const std::atomic<bool>& cancel_flag,
+        bool enable_alpha_bicubic,
+        RowBandSink row_band_sink,
+        const DirectAlphaSourceU8* direct_alpha
+    ) -> std::expected<void, TileProcessorError>;
 };
 
 } // namespace upix
