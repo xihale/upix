@@ -1,17 +1,16 @@
 // GpuReuseTest: A/B experiment — does reusing one ncnn::VkCompute across tiles
 // (via reset()) beat reconstructing one per tile?
 //
-// Mode A (baseline): the production path. Calls Engine::process(), which inside
-// constructs a fresh ncnn::VkCompute + fresh Extractor on every tile, then
-// submit_and_wait(). This is exactly what GpuConcurrencyTest measures.
+// Mode A (baseline): the production path. Calls Engine::process(), which
+// internally manages its own ncnn::VkCompute (reusing it across tiles in the
+// float stream path). This is what GpuConcurrencyTest measures.
 //
 // Mode B (reuse): a hand-written inference loop in the test that constructs ONE
 // VkCompute per worker thread and reuses it across tiles via cmd.reset(). The
 // Extractor is still recreated per tile (unavoidable — ncnn returns it by value
 // and it holds per-forward state). Blob/staging allocators are acquired once per
-// thread and reused. This isolates the VkCompute-construction cost from the
-// multi-engine overlap so we can see whether construction is actually the
-// bottleneck the 75% overlap efficiency number implies.
+// thread and reused. This compares the standalone cmd.reset() loop against
+// production Engine::process() under matching engine options.
 //
 // Correctness gate (run before any timing): runs Mode A and Mode B on the SAME
 // synthetic tile, compares the output buffers element-by-element. If they differ
@@ -47,6 +46,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -143,12 +143,31 @@ auto build_reuse_context(const TestConfig& cfg) -> std::unique_ptr<ReuseContext>
     auto& opt = ctx->net->opt;
     opt.use_vulkan_compute = true;
     spirv_pack::register_ncnn_lookup();
-    const auto profile = select_profile(gpu_feature_caps(ctx->vkdev->info), false);
+    static const bool force_fp16_arithmetic = []() {
+        const char* v = std::getenv("UPIX_GPU_ENABLE_FP16_ARITH");
+        return v != nullptr && std::string(v) == "1";
+    }();
+    static const bool disable_gpu_coopmat = []() {
+        const char* v = std::getenv("UPIX_GPU_DISABLE_COOPMAT");
+        return v != nullptr && std::string(v) == "1";
+    }();
+    const auto profile = select_profile(gpu_feature_caps(ctx->vkdev->info),
+                                        force_fp16_arithmetic, disable_gpu_coopmat);
     if (!profile) {
         LOG_ERROR("Perf", "gpu-reuse: GPU lacks frozen SPIR-V pack features");
         return nullptr;
     }
     apply_profile(opt, *profile);
+    const char* omp_bt_env = std::getenv("UPIX_OPENMP_BLOCKTIME");
+    opt.openmp_blocktime = 0;
+    if (omp_bt_env != nullptr) {
+        char* end = nullptr;
+        long val = std::strtol(omp_bt_env, &end, 10);
+        if (end != omp_bt_env && *end == '\0' && val >= 0) {
+            opt.openmp_blocktime = static_cast<int>(val);
+        }
+    }
+    opt.num_threads = 1;
 
     if (ctx->net->load_param(cfg.model_param.c_str()) != 0) {
         LOG_ERROR("Perf", "gpu-reuse: load_param failed");
@@ -489,6 +508,9 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
         return init.exit_code;
     }
     auto& engines = init.engines;
+    for (auto& engine : engines) {
+        engine->set_scale_factor(cfg.scale);
+    }
 
     // ---- Build N ReuseContexts for Mode B (own ncnn::Net per thread). ----
     std::vector<std::unique_ptr<ReuseContext>> contexts;
@@ -610,27 +632,30 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
         std::print("  >> correctness PASS — proceeding to timing. <<\n");
     }
 
-    // ================ WARMUP (both modes, brief) ================
+    // ================ WARMUP (both modes, honoring cfg.warmup_s) ================
     {
         auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
         std::atomic<bool> cancel{false};
-        for (int w = 0; w < 3; ++w) {
+        Timer warm_timer;
+        while (cfg.warmup_s > 0 && warm_timer.elapsed_seconds() < cfg.warmup_s) {
             auto res_a = engines[0]->process(tp.input.get(), tp.output.get(),
                                              cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
             if (!res_a) {
                 LOG_WARNING("Perf", "gpu-reuse warmup A failed: {}", res_a.error().message);
+                break;
             }
             int ret_b = reuse_forward(*contexts[0], tp.input.get(), tp.output.get(),
                                       cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
             if (ret_b != 0) {
                 LOG_WARNING("Perf", "gpu-reuse warmup B failed (ncnn err " +
                                     std::to_string(ret_b) + ")");
+                break;
             }
         }
     }
 
-    // ================ PHASE A: baseline (fresh VkCompute per tile) ================
-    std::print("\n── phase A: baseline (fresh VkCompute per tile) ──\n");
+    // ================ PHASE A: baseline (production Engine::process) ================
+    std::print("\n── phase A: baseline (production Engine::process) ──\n");
     PhaseSummary sa = run_phase(cfg, concurrency, rep, nvml, has_nvml,
         [&](std::stop_token stop, int idx, WorkerStats& st) {
             run_engine_worker(stop, *engines[static_cast<size_t>(idx)], cfg, wl, st,
@@ -643,6 +668,10 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
         std::print("  GPU util  : avg {:.1f}% | p50 {:.1f}% | peak {:.1f}%\n",
                    sa.gpu_util_avg, sa.gpu_util_p50, sa.gpu_util_peak);
     }
+
+    // Release Mode A engines before Mode B so their GPU resources/allocators do
+    // not remain resident alongside Mode B.
+    engines.clear();
 
     // ================ PHASE B: reuse (one VkCompute per thread, reset() between) ================
     std::print("\n── phase B: VkCompute reuse (cmd.reset() per tile) ──\n");
@@ -683,11 +712,11 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     }
 
     if (pct > 1.0) {
-        std::print("  >> reuse HELPED: {:.1f}% faster. VkCompute reconstruction was a real cost. <<\n", pct);
+        std::print("  >> reuse HELPED: {:.1f}% faster than production Engine::process(). <<\n", pct);
     } else if (pct < -1.0) {
-        std::print("  >> reuse HURT: {:.1f}% slower. reset() overhead exceeds reconstruction cost. <<\n", -pct);
+        std::print("  >> reuse HURT: {:.1f}% slower than production Engine::process(). <<\n", -pct);
     } else {
-        std::print("  >> reuse NEUTRAL: within ±1% of baseline. VkCompute construction is NOT the bottleneck. <<\n");
+        std::print("  >> reuse NEUTRAL: within ±1% of production Engine::process(). <<\n");
     }
 
     nvml.stop();

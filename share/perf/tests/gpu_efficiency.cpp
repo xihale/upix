@@ -35,9 +35,6 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
     PhaseResult r;
     std::vector<Sample>& samples = r.samples;
 
-    // Background sampler. Independent of timing so it never perturbs it.
-    NvmlSampler sampler(nvml, samples, cfg.sample_ms);
-
     Timer wall;
     TimerProbe tile_timer;
     tile_timer.start();
@@ -77,9 +74,9 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
             LOG_ERROR("Perf", "warmup flush failed: {}", fres.error().message);
         }
     } else {
+        auto warm_tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
         while (cfg.warmup_s > 0 && warm_timer.elapsed_seconds() < cfg.warmup_s) {
-            auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
-            auto res = engine.process(tp.input.get(), tp.output.get(),
+            auto res = engine.process(warm_tp.input.get(), warm_tp.output.get(),
                                       cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
             if (!res) {
                 LOG_ERROR("Perf", "warmup process failed: {}", res.error().message);
@@ -87,6 +84,9 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
             }
         }
     }
+
+    // Background sampler started after warmup so samples cover only timed iterations.
+    NvmlSampler sampler(nvml, samples, cfg.sample_ms);
 
     // Timed phase.
     Timer phase_timer;
