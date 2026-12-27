@@ -21,9 +21,19 @@ const UNIFORM_STRIDE = 256;
 const UNIFORM_SIZE = 64; // 16 x u32/f32
 const MAX_CACHED_PLANS = 4;
 
+const WGSL_PARAMS_HEADER = /* wgsl */ `struct Params { u: array<u32, 16> };
+@group(0) @binding(0) var<uniform> params: Params;`;
+
+const WGSL_COMPUTE_1D_ENTRY = /* wgsl */ `@compute @workgroup_size(256)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let idx = (wid.y * nwg.x + wid.x) * 256u + lid;`;
+
 const WGSL_WEIGHTED_BINDINGS = /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
+${WGSL_PARAMS_HEADER}
 @group(0) @binding(1) var<storage, read> inp: array<Elem>;
 @group(0) @binding(2) var<storage, read> weight: array<Elem>;
 @group(0) @binding(3) var<storage, read> bias: array<f32>;
@@ -180,18 +190,11 @@ const WGSL_TILED_GEMM_FMA_AND_STORE = /* wgsl */ `
 const SHADER_BODIES = {
   // u = [in_w, in_h, feed_w, feed_h, channels, prepad, total_elems, 0...]
   preprocess: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
+${WGSL_PARAMS_HEADER}
 @group(0) @binding(1) var<storage, read> src: array<f32>;
 @group(0) @binding(2) var<storage, read_write> dst: array<Elem>;
 
-@compute @workgroup_size(256)
-fn main(
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let idx = (wid.y * nwg.x + wid.x) * 256u + lid;
+${WGSL_COMPUTE_1D_ENTRY}
   let total = params.u[6];
   if (idx >= total) { return; }
 
@@ -216,18 +219,11 @@ fn main(
 
   // u = [src_w, src_h, out_w, out_h, channels, total_elems, 0...]
   postprocess: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
+${WGSL_PARAMS_HEADER}
 @group(0) @binding(1) var<storage, read> src: array<Elem>;
 @group(0) @binding(2) var<storage, read_write> dst: array<f32>;
 
-@compute @workgroup_size(256)
-fn main(
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let idx = (wid.y * nwg.x + wid.x) * 256u + lid;
+${WGSL_COMPUTE_1D_ENTRY}
   let total = params.u[5];
   if (idx >= total) { return; }
 
@@ -617,13 +613,7 @@ fn main(
 ${WGSL_WEIGHTED_BINDINGS}
 ${WGSL_ACTIVATION_FN}
 
-@compute @workgroup_size(256)
-fn main(
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let idx = (wid.y * nwg.x + wid.x) * 256u + lid;
+${WGSL_COMPUTE_1D_ENTRY}
   let out_w = params.u[2];
   let out_h = params.u[3];
   let channels = params.u[5];
@@ -685,13 +675,7 @@ fn main(
 ${WGSL_WEIGHTED_BINDINGS}
 ${WGSL_ACTIVATION_FN}
 
-@compute @workgroup_size(256)
-fn main(
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let idx = (wid.y * nwg.x + wid.x) * 256u + lid;
+${WGSL_COMPUTE_1D_ENTRY}
   let out_w = params.u[2];
   let out_h = params.u[3];
   let in_g = params.u[4];
@@ -841,8 +825,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // Global Pooling (1 workgroup of 256 threads per channel!)
   // u = [plane_size, channels, pooling_type]
   pooling_global: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
+${WGSL_PARAMS_HEADER}
 @group(0) @binding(1) var<storage, read> inp: array<Elem>;
 @group(0) @binding(2) var<storage, read_write> out: array<Elem>;
 
@@ -901,19 +884,12 @@ fn main(
   // Unary & PReLU:
   // u = [total, plane_size, mode (0=relu, 1=clip, 2=swish, 3=sigmoid, 4=prelu), num_slope, p0, p1]
   unary_op: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
+${WGSL_PARAMS_HEADER}
 @group(0) @binding(1) var<storage, read> inp: array<Elem>;
 @group(0) @binding(2) var<storage, read> slope_buf: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<Elem>;
 
-@compute @workgroup_size(256)
-fn main(
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let idx = (wid.y * nwg.x + wid.x) * 256u + lid;
+${WGSL_COMPUTE_1D_ENTRY}
   if (idx >= params.u[0]) { return; }
 
   let v = f32(inp[idx]);
@@ -941,8 +917,7 @@ fn main(
   // BinaryOp (supports scalar AND full 3D `[c, h, w]` broadcast)
   // u = [aw, ah, ac, bw, bh, bc, ow, oh, oc, op_type, with_scalar, bitcast(scalar), total]
   binary_op: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
+${WGSL_PARAMS_HEADER}
 @group(0) @binding(1) var<storage, read> a_buf: array<Elem>;
 @group(0) @binding(2) var<storage, read> b_buf: array<Elem>;
 @group(0) @binding(3) var<storage, read_write> out: array<Elem>;
@@ -963,13 +938,7 @@ fn eval_bin(op: u32, a: f32, b: f32) -> f32 {
   }
 }
 
-@compute @workgroup_size(256)
-fn main(
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let idx = (wid.y * nwg.x + wid.x) * 256u + lid;
+${WGSL_COMPUTE_1D_ENTRY}
   let total = params.u[12];
   if (idx >= total) { return; }
 
@@ -1011,8 +980,7 @@ fn main(
   // GroupNorm: 1 workgroup of 256 threads per group `g in 0..groups`!
   // u = [plane_size, ch_per_group, affine, bitcast(eps)]
   groupnorm: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
+${WGSL_PARAMS_HEADER}
 @group(0) @binding(1) var<storage, read> inp: array<Elem>;
 @group(0) @binding(2) var<storage, read> gamma: array<f32>;
 @group(0) @binding(3) var<storage, read> beta: array<f32>;
@@ -1093,8 +1061,7 @@ fn main(
   // Interp (nearest = 1, bilinear = 2, Keys A=-0.75 bicubic = 3)
   // u = [in_w, in_h, out_w, out_h, channels, resize_type, align_corner, total]
   interp: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
+${WGSL_PARAMS_HEADER}
 @group(0) @binding(1) var<storage, read> inp: array<Elem>;
 @group(0) @binding(2) var<storage, read_write> out: array<Elem>;
 
@@ -1120,13 +1087,7 @@ fn cubic_weights(fx_in: f32, dim: u32, idx_out: ptr<function, vec4<u32>>) -> vec
   return vec4<f32>(c0, c1, c2, c3);
 }
 
-@compute @workgroup_size(256)
-fn main(
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let idx = (wid.y * nwg.x + wid.x) * 256u + lid;
+${WGSL_COMPUTE_1D_ENTRY}
   let total = params.u[7];
   if (idx >= total) { return; }
 
@@ -1204,18 +1165,11 @@ fn main(
   // PixelShuffle & Reorg
   // u = [in_w, in_h, in_c, out_w, out_h, out_c, factor, mode, is_reorg, total]
   space_depth: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
+${WGSL_PARAMS_HEADER}
 @group(0) @binding(1) var<storage, read> inp: array<Elem>;
 @group(0) @binding(2) var<storage, read_write> out: array<Elem>;
 
-@compute @workgroup_size(256)
-fn main(
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let idx = (wid.y * nwg.x + wid.x) * 256u + lid;
+${WGSL_COMPUTE_1D_ENTRY}
   let total = params.u[9];
   if (idx >= total) { return; }
 
@@ -1258,18 +1212,11 @@ fn main(
   // Crop / Slice: copy sub-box `[cs..ce, hs..he, ws..we]` from `[in_c, in_h, in_w]`
   // u = [in_w, in_h, out_w, out_h, cs, hs, ws, total]
   sub_box: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
+${WGSL_PARAMS_HEADER}
 @group(0) @binding(1) var<storage, read> inp: array<Elem>;
 @group(0) @binding(2) var<storage, read_write> out: array<Elem>;
 
-@compute @workgroup_size(256)
-fn main(
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let idx = (wid.y * nwg.x + wid.x) * 256u + lid;
+${WGSL_COMPUTE_1D_ENTRY}
   if (idx >= params.u[7]) { return; }
 
   let in_w = params.u[0];
@@ -1293,18 +1240,11 @@ fn main(
   // Element-aligned channel concat fallback when `f16` byte offsets are not 4-byte aligned
   // u = [dst_elem_offset, total_elems]
   concat_elems: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
+${WGSL_PARAMS_HEADER}
 @group(0) @binding(1) var<storage, read> inp: array<Elem>;
 @group(0) @binding(2) var<storage, read_write> out: array<Elem>;
 
-@compute @workgroup_size(256)
-fn main(
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let idx = (wid.y * nwg.x + wid.x) * 256u + lid;
+${WGSL_COMPUTE_1D_ENTRY}
   if (idx >= params.u[1]) { return; }
   out[params.u[0] + idx] = inp[idx];
 }
@@ -1312,19 +1252,12 @@ fn main(
 
   // u = [total, op_type (0=prod, 1=sum, 2=max), bitcast<u32>(c0), bitcast<u32>(c1)]
   eltwise_pair: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
+${WGSL_PARAMS_HEADER}
 @group(0) @binding(1) var<storage, read> a: array<Elem>;
 @group(0) @binding(2) var<storage, read> b: array<Elem>;
 @group(0) @binding(3) var<storage, read_write> out: array<Elem>;
 
-@compute @workgroup_size(256)
-fn main(
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let idx = (wid.y * nwg.x + wid.x) * 256u + lid;
+${WGSL_COMPUTE_1D_ENTRY}
   if (idx >= params.u[0]) { return; }
 
   let op_type = params.u[1];
@@ -1346,8 +1279,7 @@ fn main(
 
   // u = [in_w, in_h, out_w, out_h, top, left, pad_type, bitcast<u32>(value), total]
   pad_2d: /* wgsl */ `
-struct Params { u: array<u32, 16> };
-@group(0) @binding(0) var<uniform> params: Params;
+${WGSL_PARAMS_HEADER}
 @group(0) @binding(1) var<storage, read> inp: array<Elem>;
 @group(0) @binding(2) var<storage, read_write> out: array<Elem>;
 
@@ -1362,13 +1294,7 @@ fn reflect_idx(v_in: i32, len: i32) -> u32 {
   return u32(v);
 }
 
-@compute @workgroup_size(256)
-fn main(
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let idx = (wid.y * nwg.x + wid.x) * 256u + lid;
+${WGSL_COMPUTE_1D_ENTRY}
   if (idx >= params.u[8]) { return; }
 
   let in_w = params.u[0];
@@ -1474,6 +1400,74 @@ function grid2dForCount(totalThreads, wgSize = 256) {
   const gx = 32768;
   const gy = Math.ceil(groups / gx);
   return [gx, gy, 1];
+}
+
+function buildConvDispatch(op, inp, cw, ch, pl, pr, pt, pb, actP0, actP1) {
+  const baseFlags = (op.bias_term ? 1 : 0) | ((op.activation_type & 0xff) << 8);
+  let kernel;
+  let inG;
+  let outG;
+  let flags = baseFlags;
+  let grid;
+
+  if (op.group === op.num_input && op.group === op.num_output) {
+    kernel = 'conv_depthwise';
+    inG = 1;
+    outG = op.num_output;
+    grid = grid2dForCount(cw * ch * op.num_output);
+  } else {
+    inG = op.num_input / op.group;
+    outG = op.num_output / op.group;
+    const outPlane = cw * ch;
+
+    // RealPLKSR-style partial large-kernel convs (13x13 / 17x17 dense, stride 1,
+    // dilation 1): the workgroup halo cache beats both `conv_small` (which would
+    // issue `in_g * maxk` uncached global reads per thread) and `conv_tiled`
+    // (whose 64-wide im2col tiles cannot stage the large halo).
+    const isLargeKernel = (
+      op.stride_w === 1 && op.stride_h === 1
+      && op.dilation_w === 1 && op.dilation_h === 1
+      && op.kernel_w >= 7 && op.kernel_w <= 19
+      && op.kernel_h >= 7 && op.kernel_h <= 19
+    );
+
+    let tileM;
+    let totalTiles;
+    if (isLargeKernel) {
+      kernel = 'conv_large_halo';
+      tileM = 4;
+      totalTiles = Math.ceil(cw / 16) * Math.ceil(ch / 16);
+    } else if (outG <= 16) {
+      kernel = 'conv_small';
+      tileM = 16;
+      totalTiles = Math.ceil(outPlane / 16);
+    } else {
+      const is1x1 = (
+        op.kernel_w === 1 && op.kernel_h === 1
+        && op.stride_w === 1 && op.stride_h === 1
+        && pl === 0 && pr === 0 && pt === 0 && pb === 0
+      );
+      kernel = is1x1 ? 'conv_1x1' : 'conv_tiled';
+      tileM = 64;
+      totalTiles = Math.ceil(outPlane / 64);
+    }
+
+    const mTiles = Math.ceil(outG / tileM);
+    const nWgX = Math.min(totalTiles, 4096);
+    const nChunks = Math.ceil(totalTiles / nWgX);
+    flags = baseFlags | (mTiles << 16);
+    grid = [nWgX, mTiles * nChunks, op.group];
+  }
+
+  const uniforms = [
+    inp.w, inp.h, cw, ch, inG, outG, op.kernel_w, op.kernel_h,
+    (op.stride_w & 0xffff) | (op.stride_h << 16),
+    (op.dilation_w & 0xffff) | (op.dilation_h << 16),
+    i32Bits(pl), i32Bits(pt), f32Bits(op.pad_value || 0),
+    flags, f32Bits(actP0), f32Bits(actP1),
+  ];
+
+  return { kernel, uniforms, grid };
 }
 
 /**
@@ -2016,102 +2010,14 @@ export class WebGpuBackend {
           const actP0 = op.activation_params?.[0] ?? (op.activation_type === 6 ? 1 / 6 : 0.1);
           const actP1 = op.activation_params?.[1] ?? (op.activation_type === 6 ? 0.5 : 1.0);
 
-          if (op.group === op.num_input && op.group === op.num_output) {
-            const total = cw * ch * op.num_output;
-            const flags = (op.bias_term ? 1 : 0) | ((op.activation_type & 0xff) << 8);
-            recordOp(
-              'conv_depthwise',
-              [inp.entry.buf, lw.weight, lw.bias],
-              outT.entry.buf,
-              [
-                inp.w, inp.h, cw, ch, 1, op.num_output, op.kernel_w, op.kernel_h,
-                (op.stride_w & 0xffff) | (op.stride_h << 16),
-                (op.dilation_w & 0xffff) | (op.dilation_h << 16),
-                i32Bits(pl), i32Bits(pt), f32Bits(op.pad_value || 0),
-                flags, f32Bits(actP0), f32Bits(actP1),
-              ],
-              grid2dForCount(total),
-            );
-          } else {
-            const inG = op.num_input / op.group;
-            const outG = op.num_output / op.group;
-            const outPlane = cw * ch;
-
-            // RealPLKSR-style partial large-kernel convs (13x13 / 17x17 dense, stride 1,
-            // dilation 1): the workgroup halo cache beats both `conv_small` (which would
-            // issue `in_g * maxk` uncached global reads per thread) and `conv_tiled`
-            // (whose 64-wide im2col tiles cannot stage the large halo).
-            const isLargeKernel = (
-              op.stride_w === 1 && op.stride_h === 1
-              && op.dilation_w === 1 && op.dilation_h === 1
-              && op.kernel_w >= 7 && op.kernel_w <= 19
-              && op.kernel_h >= 7 && op.kernel_h <= 19
-            );
-
-            if (isLargeKernel) {
-              const mTiles = Math.ceil(outG / 4);
-              const totalTiles = Math.ceil(cw / 16) * Math.ceil(ch / 16);
-              const nWgX = Math.min(totalTiles, 4096);
-              const nChunks = Math.ceil(totalTiles / nWgX);
-              const flags = (op.bias_term ? 1 : 0) | ((op.activation_type & 0xff) << 8) | (mTiles << 16);
-              recordOp(
-                'conv_large_halo',
-                [inp.entry.buf, lw.weight, lw.bias],
-                outT.entry.buf,
-                [
-                  inp.w, inp.h, cw, ch, inG, outG, op.kernel_w, op.kernel_h,
-                  (op.stride_w & 0xffff) | (op.stride_h << 16),
-                  (op.dilation_w & 0xffff) | (op.dilation_h << 16),
-                  i32Bits(pl), i32Bits(pt), f32Bits(op.pad_value || 0),
-                  flags, f32Bits(actP0), f32Bits(actP1),
-                ],
-                [nWgX, mTiles * nChunks, op.group],
-              );
-            } else if (outG <= 16) {
-              const mTiles = Math.ceil(outG / 16);
-              const nTilesTotal = Math.ceil(outPlane / 16);
-              const nWgX = Math.min(nTilesTotal, 4096);
-              const nChunks = Math.ceil(nTilesTotal / nWgX);
-              const flags = (op.bias_term ? 1 : 0) | ((op.activation_type & 0xff) << 8) | (mTiles << 16);
-              recordOp(
-                'conv_small',
-                [inp.entry.buf, lw.weight, lw.bias],
-                outT.entry.buf,
-                [
-                  inp.w, inp.h, cw, ch, inG, outG, op.kernel_w, op.kernel_h,
-                  (op.stride_w & 0xffff) | (op.stride_h << 16),
-                  (op.dilation_w & 0xffff) | (op.dilation_h << 16),
-                  i32Bits(pl), i32Bits(pt), f32Bits(op.pad_value || 0),
-                  flags, f32Bits(actP0), f32Bits(actP1),
-                ],
-                [nWgX, mTiles * nChunks, op.group],
-              );
-            } else {
-              const mTiles = Math.ceil(outG / 64);
-              const nTilesTotal = Math.ceil(outPlane / 64);
-              const nWgX = Math.min(nTilesTotal, 4096);
-              const nChunks = Math.ceil(nTilesTotal / nWgX);
-              const flags = (op.bias_term ? 1 : 0) | ((op.activation_type & 0xff) << 8) | (mTiles << 16);
-              const is1x1 = (
-                op.kernel_w === 1 && op.kernel_h === 1
-                && op.stride_w === 1 && op.stride_h === 1
-                && pl === 0 && pr === 0 && pt === 0 && pb === 0
-              );
-              recordOp(
-                is1x1 ? 'conv_1x1' : 'conv_tiled',
-                [inp.entry.buf, lw.weight, lw.bias],
-                outT.entry.buf,
-                [
-                  inp.w, inp.h, cw, ch, inG, outG, op.kernel_w, op.kernel_h,
-                  (op.stride_w & 0xffff) | (op.stride_h << 16),
-                  (op.dilation_w & 0xffff) | (op.dilation_h << 16),
-                  i32Bits(pl), i32Bits(pt), f32Bits(op.pad_value || 0),
-                  flags, f32Bits(actP0), f32Bits(actP1),
-                ],
-                [nWgX, mTiles * nChunks, op.group],
-              );
-            }
-          }
+          const conv = buildConvDispatch(op, inp, cw, ch, pl, pr, pt, pb, actP0, actP1);
+          recordOp(
+            conv.kernel,
+            [inp.entry.buf, lw.weight, lw.bias],
+            outT.entry.buf,
+            conv.uniforms,
+            conv.grid,
+          );
           blobs[top] = outT;
         } else if (op.op === 'deconvolution') {
           const inp = blobs[layer.bottoms[0]];
