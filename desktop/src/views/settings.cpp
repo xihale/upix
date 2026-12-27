@@ -429,11 +429,13 @@ void drawEngineSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const E
         app.setTileSize(kTileVals[tileIdx]);
     }
 
-    drawRowHover(dl, fx, s.tta.row, "row-tta", sc);
+    const bool ttaLocked = (snap.job.phase == upix::gui::JobPhase::Running ||
+                            snap.job.phase == upix::gui::JobPhase::Cancelling);
+    drawRowHover(dl, fx, s.tta.row, "row-tta", sc, !ttaLocked);
     drawTitleSub(dl, sansMed, subFont, fx, s.tta.text, tr(Key::SettingsTtaMode),
-                 tr(Key::SettingsTtaModeSub));
+                 tr(Key::SettingsTtaModeSub), !ttaLocked);
     bool ttaOn = snap.tta_mode;
-    if (ctl::toggleSwitch(dl, ImGui::GetID("sw-tta"), fx.p0(s.tta.control), ttaOn, true)) {
+    if (ctl::toggleSwitch(dl, ImGui::GetID("sw-tta"), fx.p0(s.tta.control), ttaOn, !ttaLocked)) {
         app.setTtaMode(ttaOn);
     }
     keepNavFocusInView(fx.rect(s.tta.control), sc);

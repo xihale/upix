@@ -159,7 +159,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const bool doneReady = isCompare;
     const bool trackParams = doneReady || hasRetryableFailures;
     const std::string curParamSig = std::format(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:.4f}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:.4f}|{}|{}|{}|{}|{}|{}",
         snap.model, snap.format, snap.quality, snap.jpeg_subsampling, snap.avif_subsampling,
         snap.avif_speed, snap.webp_lossless ? 1 : 0, snap.webp_method, snap.png_level,
         snap.tile_size, snap.gpu ? 1 : 0, snap.force ? 1 : 0,
@@ -167,6 +167,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         snap.output_size_mode, snap.output_scale,
         snap.output_width, snap.output_height,
         snap.double_upscale ? 1 : 0,
+        snap.tta_mode ? 1 : 0,
         snap.filename_template,
         static_cast<int>(snap.overwrite_policy));
     if (trackParams) {
@@ -390,11 +391,34 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
 
     const ImVec2 modNameSz = calcText(mediumFont, bodyFs, mod.displayShort);
 
-    static StaticTextCache hdr1Cache, hdr2Cache, qlCache, clCache, slCache;
+    static StaticTextCache hdr0Cache, hdr1Cache, hdr2Cache, qlCache, clCache, slCache;
     static StaticTextCache pngLblCache, webpLosslessCache, webpEffortCache;
-    static StaticTextCache sizeLblCache, wLblCache, hLblCache, lockLblCache, doubleLblCache;
+    static StaticTextCache sizeLblCache, wLblCache, hLblCache, lockLblCache, doubleLblCache, ttaLblCache;
     static StaticTextCache resetCache, skipTCache, ovTCache, bkTCache, outStaticCache;
     static StaticTextCache tmplLblCache, policyLblCache;
+    if (isRunning && state.presetSaveAsOpen) {
+        state.presetSaveAsOpen = false;
+        state.presetSaveAsError.clear();
+    }
+    const upix::gui::WorkflowPreset* activePreset = nullptr;
+    for (const auto& preset : snap.presets) {
+        if (!snap.active_preset_id.empty() && preset.id == snap.active_preset_id) {
+            activePreset = &preset;
+            break;
+        }
+    }
+    const bool presetHasActive = (activePreset != nullptr);
+    const bool presetIsCustom = presetHasActive && !activePreset->builtin;
+    const bool presetCanSave = !isRunning && presetIsCustom && snap.preset_modified;
+    const bool presetCanReset = !isRunning && presetHasActive && snap.preset_modified;
+    const bool presetCanDelete = !isRunning && presetIsCustom;
+    const char* presetModText = snap.preset_modified ? tr(Key::InspectorPresetModified) : nullptr;
+    const ImVec2 hdr0Sz = hdr0Cache.get(mediumFont, smallFs, tr(Key::InspectorSecPreset));
+    const float hdr0RightH = presetModText ? calcText(mediumFont, smallFs, presetModText).y : 0.0f;
+    const float hdr0H = std::max({smallFs, hdr0Sz.y, hdr0RightH});
+    const ImVec2 presetErrSz = !state.presetSaveAsError.empty()
+        ? calcText(sansFont, labelFs, state.presetSaveAsError.c_str())
+        : ImVec2{};
     const ImVec2 hdr1Sz = hdr1Cache.get(mediumFont, smallFs, tr(Key::InspectorSecModel));
     const ImVec2 hdr2Sz = hdr2Cache.get(mediumFont, smallFs, tr(Key::InspectorSecOutput));
     const float hdr1RightH = modHeadRight ? calcText(mediumFont, smallFs, modHeadRight).y : 0.0f;
@@ -407,6 +431,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const ImVec2 hLblSz = sizeModeCustom ? hLblCache.get(sansFont, smallFs, tr(Key::InspectorHeight)) : ImVec2{};
     const ImVec2 lockLblSz = sizeModeCustom ? lockLblCache.get(sansFont, smallFs, tr(Key::InspectorLockAspect)) : ImVec2{};
     const ImVec2 doubleLblSz = doubleLblCache.get(sansFont, smallFs, tr(Key::InspectorDoubleUpscale));
+    const ImVec2 ttaLblSz = ttaLblCache.get(sansFont, smallFs, tr(Key::SettingsTtaMode));
 
     const ImVec2 pngLblSz = fmtSpec.showPngLevel ? pngLblCache.get(sansFont, bodyFs, tr(Key::SettingsPngCompression)) : ImVec2{};
     const ImVec2 webpLosslessSz = fmtSpec.showWebpLossless ? webpLosslessCache.get(sansFont, bodyFs, tr(Key::SettingsWebpLossless)) : ImVec2{};
@@ -521,6 +546,42 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         .gap = dp(26.0f),
     });
 
+    // Section 0: 预设
+    auto sec0 = body.col({.gap = dp(10.0f)});
+    const flex::Slot presetHdrSlot = sec0.slot(flex::Auto(), flex::Fixed(hdr0H));
+    const flex::Slot presetSelSlot = sec0.slot(flex::Auto(), flex::Fixed(dp(36.0f)));
+    const float presetActH = dp(28.0f);
+    auto presetActRow = sec0.row({
+        .gap = dp(6.0f),
+        .align = flex::Align::Center,
+    });
+    const flex::Slot presetSaveSlot = presetActRow.slot(flex::Grow(1.0f), flex::Fixed(presetActH));
+    const flex::Slot presetSaveAsSlot = presetActRow.slot(flex::Grow(1.0f), flex::Fixed(presetActH));
+    const flex::Slot presetResetSlot = presetActRow.slot(flex::Grow(1.0f), flex::Fixed(presetActH));
+    const flex::Slot presetDelSlot = presetActRow.slot(flex::Fixed(presetActH), flex::Fixed(presetActH));
+
+    auto presetSaveAsCol = sec0.col({
+        .gap = dp(6.0f),
+        .visible = state.presetSaveAsOpen && !isRunning,
+    });
+    const flex::Slot presetNameInSlot = presetSaveAsCol.slot(flex::Auto(), flex::Fixed(dp(32.0f)));
+    auto presetSaveAsBtnRow = presetSaveAsCol.row({
+        .gap = dp(6.0f),
+        .align = flex::Align::Center,
+    });
+    const flex::Slot presetConfirmSaveSlot = presetSaveAsBtnRow.slot(flex::Grow(1.0f), flex::Fixed(presetActH));
+    const flex::Slot presetCancelSaveSlot = presetSaveAsBtnRow.slot(flex::Grow(1.0f), flex::Fixed(presetActH));
+    const flex::Slot presetSaveAsErrSlot = presetSaveAsCol.slot({
+        .width = flex::Auto(),
+        .height = flex::Fixed(std::max(labelFs, presetErrSz.y)),
+        .visible = !state.presetSaveAsError.empty(),
+    });
+    const flex::Slot presetRuleSlot = sec0.slot({
+        .width = flex::Auto(),
+        .height = flex::Fixed(hairlinePx()),
+        .margin = flex::Edges::only(0.0f, dp(4.0f), 0.0f, 0.0f),
+    });
+
     // Section 1: 模型
     auto sec1 = body.col({.gap = dp(12.0f)});
     const flex::Slot hdr1Slot = sec1.slot(flex::Auto(), flex::Fixed(hdr1H));
@@ -609,6 +670,13 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     });
     const flex::Slot doubleLblSlot = doubleRow.slot(flex::Grow(1.0f), flex::Fixed(doubleLblSz.y));
     const flex::Slot doubleSwSlot = doubleRow.slot(
+        flex::Fixed(dp(ctl::geom::TOGGLE_W)), flex::Fixed(dp(ctl::geom::TOGGLE_H)));
+    auto ttaRow = sizeGroup.row({
+        .gap = spSm,
+        .align = flex::Align::Center,
+    });
+    const flex::Slot ttaLblSlot = ttaRow.slot(flex::Grow(1.0f), flex::Fixed(ttaLblSz.y));
+    const flex::Slot ttaSwSlot = ttaRow.slot(
         flex::Fixed(dp(ctl::geom::TOGGLE_W)), flex::Fixed(dp(ctl::geom::TOGGLE_H)));
 
     auto pngRow = sec2.row({
@@ -740,6 +808,18 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     // Solve at scrolled origin (hits per-node measurement cache; snaps final coordinates directly).
     fx.solveWidth(ImVec2(scrollViewport.x, scrollViewport.y - snapPx(state.scroll)), scrollViewport.w, true);
 
+    const flex::Rect presetHdrR = fx.rect(presetHdrSlot);
+    const flex::Rect presetSelR = fx.rect(presetSelSlot);
+    const flex::Rect presetSaveR = fx.rect(presetSaveSlot);
+    const flex::Rect presetSaveAsR = fx.rect(presetSaveAsSlot);
+    const flex::Rect presetResetR = fx.rect(presetResetSlot);
+    const flex::Rect presetDelR = fx.rect(presetDelSlot);
+    const flex::Rect presetNameInR = fx.rect(presetNameInSlot);
+    const flex::Rect presetConfirmSaveR = fx.rect(presetConfirmSaveSlot);
+    const flex::Rect presetCancelSaveR = fx.rect(presetCancelSaveSlot);
+    const flex::Rect presetSaveAsErrR = fx.rect(presetSaveAsErrSlot);
+    const flex::Rect presetRuleR = fx.rect(presetRuleSlot);
+
     const flex::Rect hdr1R = fx.rect(hdr1Slot);
     const flex::Rect mpR = fx.rect(trigCol);
     const flex::Rect mpNameR = fx.rect(mpNameSlot);
@@ -766,6 +846,8 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Rect lockSwR = fx.rect(lockSwSlot);
     const flex::Rect doubleLblR = fx.rect(doubleLblSlot);
     const flex::Rect doubleSwR = fx.rect(doubleSwSlot);
+    const flex::Rect ttaLblR = fx.rect(ttaLblSlot);
+    const flex::Rect ttaSwR = fx.rect(ttaSwSlot);
     const flex::Rect pngLblR = fx.rect(pngLblSlot);
     const flex::Rect pngSelR = fx.rect(pngSelSlot);
     const flex::Rect webpLosslessLblR = fx.rect(webpLosslessLblSlot);
@@ -810,7 +892,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     dl->PushClipRect(scrollViewport.p0(), scrollViewport.p1(), true);
 
     auto ensureVisibleOnFocus = [&](const flex::Rect& r) {
-        if (ImGui::IsItemFocused() && maxInspScroll > 0.0f) {
+        if ((ImGui::IsItemActive() || (ImGui::IsItemFocused() && io.NavVisible)) && maxInspScroll > 0.0f) {
             if (r.y < scrollViewport.y) {
                 state.scrollTarget = std::max(0.0f, state.scrollTarget - (scrollViewport.y - r.y) - spMd);
             } else if (r.bottom() > scrollViewport.bottom()) {
@@ -820,6 +902,154 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     };
 
     const bool dark = (geist::mode() == geist::Mode::Dark);
+
+    // ── Section 0: 预设 ──
+    ctl::eyebrowHeader(dl, mediumFont, presetHdrR.p0(), presetHdrR.w, tr(Key::InspectorSecPreset),
+                       presetModText, t.mute, t.accent);
+    {
+        std::vector<std::string> presetLabelsStorage;
+        std::vector<const char*> presetLabels;
+        std::vector<std::string> presetIds;
+        const bool showNoneRow = !presetHasActive;
+        presetLabelsStorage.reserve(snap.presets.size() + (showNoneRow ? 1 : 0));
+        presetIds.reserve(snap.presets.size() + (showNoneRow ? 1 : 0));
+        if (showNoneRow) {
+            presetLabelsStorage.emplace_back(tr(Key::InspectorPresetNone));
+            presetIds.emplace_back();
+        }
+        int presetIdx = 0;
+        for (const auto& preset : snap.presets) {
+            if (preset.builtin) {
+                presetLabelsStorage.push_back(preset.name + " · " + tr(Key::InspectorPresetBuiltin));
+            } else {
+                presetLabelsStorage.push_back(preset.name);
+            }
+            presetIds.push_back(preset.id);
+            if (presetHasActive && preset.id == snap.active_preset_id) {
+                presetIdx = static_cast<int>(presetIds.size()) - 1;
+            }
+        }
+        presetLabels.reserve(presetLabelsStorage.size());
+        for (const auto& s : presetLabelsStorage) presetLabels.push_back(s.c_str());
+
+        if (!presetLabels.empty() &&
+            ctl::selectField(dl, ImGui::GetID("##preset_select"), presetSelR.p0(), presetSelR.size(),
+                             presetLabels.data(), static_cast<int>(presetLabels.size()), presetIdx,
+                             sansFont, !isRunning, smallFs)) {
+            const auto chosen = static_cast<size_t>(presetIdx);
+            if (chosen < presetIds.size() && !presetIds[chosen].empty()) {
+                app.applyPreset(presetIds[chosen]);
+                state.presetSaveAsOpen = false;
+                state.presetSaveAsError.clear();
+            }
+        }
+        ensureVisibleOnFocus(presetSelR);
+
+        if (ctl::secondaryButton(dl, ImGui::GetID("##preset_save"), tr(Key::InspectorPresetSave), sansFont,
+                                 presetSaveR.p0(), presetSaveR.p1(), nullptr, presetCanSave, false, labelFs)) {
+            app.saveActivePreset();
+        }
+        ensureVisibleOnFocus(presetSaveR);
+
+        if (ctl::secondaryButton(dl, ImGui::GetID("##preset_save_as"), tr(Key::InspectorPresetSaveAs), sansFont,
+                                 presetSaveAsR.p0(), presetSaveAsR.p1(), nullptr, !isRunning, false, labelFs)) {
+            state.presetSaveAsOpen = !state.presetSaveAsOpen;
+            state.presetSaveAsError.clear();
+            if (state.presetSaveAsOpen) {
+                state.presetNameBuf[0] = '\0';
+                state.presetSaveAsFocus = true;
+            }
+        }
+        ensureVisibleOnFocus(presetSaveAsR);
+
+        if (ctl::secondaryButton(dl, ImGui::GetID("##preset_reset"), tr(Key::CommonReset), sansFont,
+                                 presetResetR.p0(), presetResetR.p1(), nullptr, presetCanReset, false, labelFs)) {
+            app.resetActivePreset();
+        }
+        ensureVisibleOnFocus(presetResetR);
+
+        if (ctl::confirmButton(dl, ImGui::GetID("##preset_delete"), nullptr, tr(Key::CommonConfirmQ),
+                               sansFont, presetDelR.p0(), presetDelR.p1(), presetCanDelete,
+                               "trash", tr(Key::InspectorPresetDeleteTip), dp(14.0f))) {
+            if (activePreset && !activePreset->builtin) {
+                app.deletePreset(activePreset->id);
+            }
+        }
+        ensureVisibleOnFocus(presetDelR);
+
+        if (fx.isVisible(presetSaveAsCol.handle())) {
+            const ImVec2 inP0 = snapPt(presetNameInR.p0());
+            const ImVec2 inP1 = snapPt(presetNameInR.p1());
+            const float rInput = dp(geist::radius::MD);
+            const float padX = dp(10.0f);
+            const float textPx = snapFontPx(smallFs);
+            const float padY = std::max(0.0f, (inP1.y - inP0.y - textPx) * 0.5f);
+
+            dl->AddRectFilled(inP0, inP1, t.surface, rInput);
+            ImGui::SetCursorScreenPos(ImVec2(inP0.x + padX, inP0.y));
+            if (sansFont) ImGui::PushFont(sansFont, textPx);
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+            ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
+            ImGui::PushStyleColor(ImGuiCol_Text, t.ink);
+            ImGui::PushStyleColor(ImGuiCol_TextDisabled, t.faint);
+            ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, t.accentSoft);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, padY));
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+            ImGui::SetNextItemWidth(std::max(dp(24.0f), (inP1.x - inP0.x) - padX * 2.0f));
+            if (state.presetSaveAsFocus) {
+                ImGui::SetKeyboardFocusHere();
+                state.presetSaveAsFocus = false;
+            }
+            const bool gate = isRunning || ctl::menuLayerActive();
+            if (gate) ImGui::BeginDisabled();
+            const bool enterPressed = ImGui::InputTextWithHint(
+                "##preset_name_in", tr(Key::InspectorPresetNameHint),
+                state.presetNameBuf, sizeof(state.presetNameBuf),
+                ImGuiInputTextFlags_EnterReturnsTrue);
+            if (gate) ImGui::EndDisabled();
+            const bool focused = !gate && (ImGui::IsItemActive() || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible));
+            const bool hovered = !gate && (ImGui::IsItemHovered() || ctl::mouseIn(inP0, inP1));
+            ctl::hoverCursor(hovered, ctl::HitKind::text);
+            const float hovT = motion::hoverFactor(ImGui::GetID("##preset_name_hov"), hovered && !focused);
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor(5);
+            if (sansFont) ImGui::PopFont();
+            ensureVisibleOnFocus(presetNameInR);
+
+            if (focused) {
+                ctl::detail::inputFocusHalo(dl, inP0, inP1, rInput, true);
+            } else {
+                dl->AddRect(inP0, inP1, motion::mix(t.outlineInput, t.mute, hovT * 0.45f), rInput, 0, hairlinePx());
+            }
+
+            const bool saveClicked = ctl::secondaryButton(
+                dl, ImGui::GetID("##preset_save_as_confirm"), tr(Key::InspectorPresetSave), sansFont,
+                presetConfirmSaveR.p0(), presetConfirmSaveR.p1(), nullptr, !isRunning, false, labelFs);
+            const bool cancelClicked = ctl::secondaryButton(
+                dl, ImGui::GetID("##preset_save_as_cancel"), tr(Key::ModelsCancel), sansFont,
+                presetCancelSaveR.p0(), presetCancelSaveR.p1(), nullptr, !isRunning, false, labelFs);
+
+            if (enterPressed || saveClicked) {
+                std::string err;
+                if (app.savePresetAs(state.presetNameBuf, &err)) {
+                    state.presetSaveAsOpen = false;
+                    state.presetSaveAsError.clear();
+                    state.presetNameBuf[0] = '\0';
+                } else {
+                    state.presetSaveAsError = std::move(err);
+                }
+            } else if (cancelClicked || ctl::modalDismiss(ImGui::GetID("##preset_save_as_esc"), {.onEscape = true})) {
+                state.presetSaveAsOpen = false;
+                state.presetSaveAsError.clear();
+            }
+
+            if (fx.isVisible(presetSaveAsErrSlot)) {
+                drawTextFit(dl, sansFont, labelFs, presetSaveAsErrR, t.error,
+                            state.presetSaveAsError.c_str(), presetErrSz.x);
+            }
+        }
+    }
+    ctl::hairlineRule(dl, presetRuleR.x, presetRuleR.right(), presetRuleR.y, t.outline);
 
     // ── Section 1: 模型 ──
     ctl::eyebrowHeader(dl, mediumFont, hdr1R.p0(), hdr1R.w, tr(Key::InspectorSecModel), modHeadRight,
@@ -1001,6 +1231,15 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
             app.setDoubleUpscale(nextDouble);
         }
         ensureVisibleOnFocus(doubleSwR);
+    }
+    {
+        drawTextCenteredY(dl, sansFont, smallFs, ttaLblR.x, ttaLblR.y, ttaLblR.bottom(),
+                          t.body, tr(Key::SettingsTtaMode));
+        bool nextTta = snap.tta_mode;
+        if (ctl::toggleSwitch(dl, ImGui::GetID("##sw_tta_mode"), ttaSwR.p0(), nextTta, !isRunning)) {
+            app.setTtaMode(nextTta);
+        }
+        ensureVisibleOnFocus(ttaSwR);
     }
 
     if (fx.isVisible(pngRow.handle())) {
