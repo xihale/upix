@@ -11,6 +11,10 @@
 #include <gpu.h>
 #include <option.h>
 
+#if !defined(NCNN_PORTABLE_SUBGROUP_DEFINE) || !NCNN_PORTABLE_SUBGROUP_DEFINE
+#error "dump-spirv requires ncnn~glslang built with portable_subgroup_define=true"
+#endif
+
 #include <libdeflate.h>
 
 #include <cstdint>
