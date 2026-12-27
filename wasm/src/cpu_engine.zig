@@ -556,6 +556,89 @@ const Im2ColPackSpec = struct {
     pad_value: f32,
 };
 
+inline fn packIm2ColGeneralPanel(
+    comptime full_panel: bool,
+    dst_ptr: [*]f32,
+    spec: Im2ColPackSpec,
+    kc_len: usize,
+    oy0: usize,
+    ox0: usize,
+    ky0: usize,
+    kx0: usize,
+    src_ch0: [*]const f32,
+    lanes: usize,
+) [*]f32 {
+    const inp_w_i: isize = @intCast(spec.inp_w);
+    const inp_h_i: isize = @intCast(spec.inp_h);
+    const pl_i: isize = @intCast(spec.pl);
+    const pt_i: isize = @intCast(spec.pt);
+    const dil_w_i: isize = @intCast(spec.dilation_w);
+    const dil_h_i: isize = @intCast(spec.dilation_h);
+    const pad_val = spec.pad_value;
+    const active_lanes = if (full_panel) GEMM_NR else lanes;
+
+    var lane_oy_sh: [GEMM_NR]isize = undefined;
+    var lane_ox_sw: [GEMM_NR]isize = undefined;
+    var oy_l = oy0;
+    var ox_l = ox0;
+    for (0..active_lanes) |lane| {
+        lane_oy_sh[lane] = @as(isize, @intCast(oy_l * spec.stride_h)) - pt_i;
+        lane_ox_sw[lane] = @as(isize, @intCast(ox_l * spec.stride_w)) - pl_i;
+        ox_l += 1;
+        if (ox_l == spec.out_w) {
+            ox_l = 0;
+            oy_l += 1;
+        }
+    }
+
+    var dst = dst_ptr;
+    var ky = ky0;
+    var kx = kx0;
+    var src_ch = src_ch0;
+    var ky_dil: isize = @as(isize, @intCast(ky)) * dil_h_i;
+    var kx_dil: isize = @as(isize, @intCast(kx)) * dil_w_i;
+    for (0..kc_len) |_| {
+        if (full_panel) {
+            inline for (0..GEMM_NR) |lane| {
+                const sy = lane_oy_sh[lane] + ky_dil;
+                const sx = lane_ox_sw[lane] + kx_dil;
+                dst[lane] = if (sy >= 0 and sy < inp_h_i and sx >= 0 and sx < inp_w_i)
+                    src_ch[@as(usize, @intCast(sy)) * spec.inp_w + @as(usize, @intCast(sx))]
+                else
+                    pad_val;
+            }
+        } else {
+            for (0..lanes) |lane| {
+                const sy = lane_oy_sh[lane] + ky_dil;
+                const sx = lane_ox_sw[lane] + kx_dil;
+                dst[lane] = if (sy >= 0 and sy < inp_h_i and sx >= 0 and sx < inp_w_i)
+                    src_ch[@as(usize, @intCast(sy)) * spec.inp_w + @as(usize, @intCast(sx))]
+                else
+                    pad_val;
+            }
+            for (lanes..GEMM_NR) |lane| {
+                dst[lane] = 0.0;
+            }
+        }
+        dst += GEMM_NR;
+
+        kx += 1;
+        kx_dil += dil_w_i;
+        if (kx == spec.kernel_w) {
+            kx = 0;
+            kx_dil = 0;
+            ky += 1;
+            ky_dil += dil_h_i;
+            if (ky == spec.kernel_h) {
+                ky = 0;
+                ky_dil = 0;
+                src_ch += spec.in_plane;
+            }
+        }
+    }
+    return dst;
+}
+
 fn packIm2ColPanels(
     ws: *Workspace,
     spec: Im2ColPackSpec,
@@ -637,100 +720,25 @@ fn packIm2ColPanels(
                 }
             }
         } else {
-            var lane_oy_sh: [GEMM_NR]isize = undefined;
-            var lane_ox_sw: [GEMM_NR]isize = undefined;
-            var oy_l = oy0;
-            var ox_l = ox0;
-            for (0..GEMM_NR) |lane| {
-                lane_oy_sh[lane] = @as(isize, @intCast(oy_l * spec.stride_h)) - pt_i;
-                lane_ox_sw[lane] = @as(isize, @intCast(ox_l * spec.stride_w)) - pl_i;
-                ox_l += 1;
-                if (ox_l == spec.out_w) {
-                    ox_l = 0;
-                    oy_l += 1;
-                }
-            }
-
-            var ky_dil: isize = @as(isize, @intCast(ky)) * dil_h_i;
-            var kx_dil: isize = @as(isize, @intCast(kx)) * dil_w_i;
-            for (0..kc_len) |_| {
-                inline for (0..GEMM_NR) |lane| {
-                    const sy = lane_oy_sh[lane] + ky_dil;
-                    const sx = lane_ox_sw[lane] + kx_dil;
-                    dst_ptr[lane] = if (sy >= 0 and sy < inp_h_i and sx >= 0 and sx < inp_w_i)
-                        src_ch[@as(usize, @intCast(sy)) * spec.inp_w + @as(usize, @intCast(sx))]
-                    else
-                        pad_val;
-                }
-                dst_ptr += GEMM_NR;
-
-                kx += 1;
-                kx_dil += dil_w_i;
-                if (kx == spec.kernel_w) {
-                    kx = 0;
-                    kx_dil = 0;
-                    ky += 1;
-                    ky_dil += dil_h_i;
-                    if (ky == spec.kernel_h) {
-                        ky = 0;
-                        ky_dil = 0;
-                        src_ch += spec.in_plane;
-                    }
-                }
-            }
+            dst_ptr = packIm2ColGeneralPanel(true, dst_ptr, spec, kc_len, oy0, ox0, ky0, kx0, src_ch0, GEMM_NR);
         }
     }
 
     const rem = nc_len - full_panels * GEMM_NR;
     if (rem > 0) {
         const j0 = jc0 + full_panels * GEMM_NR;
-        var oy_l = j0 / spec.out_w;
-        var ox_l = j0 % spec.out_w;
-        var lane_oy_sh: [GEMM_NR]isize = undefined;
-        var lane_ox_sw: [GEMM_NR]isize = undefined;
-        for (0..rem) |lane| {
-            lane_oy_sh[lane] = @as(isize, @intCast(oy_l * spec.stride_h)) - pt_i;
-            lane_ox_sw[lane] = @as(isize, @intCast(ox_l * spec.stride_w)) - pl_i;
-            ox_l += 1;
-            if (ox_l == spec.out_w) {
-                ox_l = 0;
-                oy_l += 1;
-            }
-        }
-
-        var ky = ky0;
-        var kx = kx0;
-        var src_ch = src_ch0;
-        var ky_dil: isize = @as(isize, @intCast(ky)) * dil_h_i;
-        var kx_dil: isize = @as(isize, @intCast(kx)) * dil_w_i;
-        for (0..kc_len) |_| {
-            for (0..rem) |lane| {
-                const sy = lane_oy_sh[lane] + ky_dil;
-                const sx = lane_ox_sw[lane] + kx_dil;
-                dst_ptr[lane] = if (sy >= 0 and sy < inp_h_i and sx >= 0 and sx < inp_w_i)
-                    src_ch[@as(usize, @intCast(sy)) * spec.inp_w + @as(usize, @intCast(sx))]
-                else
-                    pad_val;
-            }
-            for (rem..GEMM_NR) |lane| {
-                dst_ptr[lane] = 0.0;
-            }
-            dst_ptr += GEMM_NR;
-
-            kx += 1;
-            kx_dil += dil_w_i;
-            if (kx == spec.kernel_w) {
-                kx = 0;
-                kx_dil = 0;
-                ky += 1;
-                ky_dil += dil_h_i;
-                if (ky == spec.kernel_h) {
-                    ky = 0;
-                    ky_dil = 0;
-                    src_ch += spec.in_plane;
-                }
-            }
-        }
+        dst_ptr = packIm2ColGeneralPanel(
+            false,
+            dst_ptr,
+            spec,
+            kc_len,
+            j0 / spec.out_w,
+            j0 % spec.out_w,
+            ky0,
+            kx0,
+            src_ch0,
+            rem,
+        );
     }
 
     return b_pack;
