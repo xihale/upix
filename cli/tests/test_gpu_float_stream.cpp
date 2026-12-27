@@ -421,18 +421,18 @@ void test_vulkan_float_stream(const char* self_exe) {
             const size_t out_elems = static_cast<size_t>(shape.w * scale) *
                                      static_cast<size_t>(shape.h * scale) *
                                      static_cast<size_t>(channels);
-            constexpr int kTiles = 4;
+            constexpr size_t kTiles = 4;
             std::vector<std::vector<float>> inputs;
             std::vector<std::vector<float>> refs(kTiles, std::vector<float>(out_elems, -1.0f));
             std::vector<std::vector<float>> streamed(kTiles, std::vector<float>(out_elems, -1.0f));
-            for (int t = 0; t < kTiles; ++t) {
-                inputs.push_back(make_tile_input(shape.w, shape.h, channels, t));
+            for (size_t t = 0; t < kTiles; ++t) {
+                inputs.push_back(make_tile_input(shape.w, shape.h, channels, static_cast<int>(t)));
                 CHECK(eng->process(inputs[t].data(), refs[t].data(), shape.w, shape.h, channels, cancel).has_value());
             }
 
             // Drive 2-deep FIFO pipeline manually.
             size_t inflight = 0;
-            for (int t = 0; t < kTiles; ++t) {
+            for (size_t t = 0; t < kTiles; ++t) {
                 if (inflight == eng->float_stream_depth()) {
                     CHECK(eng->await_next_float().has_value());
                     --inflight;
@@ -443,7 +443,7 @@ void test_vulkan_float_stream(const char* self_exe) {
             }
             CHECK(eng->flush_float_stream().has_value());
 
-            for (int t = 0; t < kTiles; ++t) {
+            for (size_t t = 0; t < kTiles; ++t) {
                 verify_close(streamed[t], refs[t], 1e-3f, shape.name);
             }
         }
@@ -457,21 +457,21 @@ void test_vulkan_float_stream(const char* self_exe) {
         const size_t out_elems = static_cast<size_t>(w * scale) * static_cast<size_t>(h * scale) * static_cast<size_t>(c);
         std::vector<std::vector<float>> inputs;
         std::vector<std::vector<float>> refs(4, std::vector<float>(out_elems, -1.0f));
-        for (int t = 0; t < 4; ++t) {
-            inputs.push_back(make_tile_input(w, h, c, t));
+        for (size_t t = 0; t < 4; ++t) {
+            inputs.push_back(make_tile_input(w, h, c, static_cast<int>(t)));
             CHECK(eng->process(inputs[t].data(), refs[t].data(), w, h, c, cancel).has_value());
         }
 
-        for (int batch_size : {1, 2, 3, 4}) {
+        for (size_t batch_size : {size_t{1}, size_t{2}, size_t{3}, size_t{4}}) {
             std::vector<const float*> in_ptrs;
-            std::vector<std::vector<float>> outs(static_cast<size_t>(batch_size), std::vector<float>(out_elems, -1.0f));
+            std::vector<std::vector<float>> outs(batch_size, std::vector<float>(out_elems, -1.0f));
             std::vector<float*> out_ptrs;
-            for (int t = 0; t < batch_size; ++t) {
+            for (size_t t = 0; t < batch_size; ++t) {
                 in_ptrs.push_back(inputs[t].data());
                 out_ptrs.push_back(outs[t].data());
             }
             CHECK(eng->process_batch(in_ptrs, out_ptrs, w, h, c, cancel).has_value());
-            for (int t = 0; t < batch_size; ++t) {
+            for (size_t t = 0; t < batch_size; ++t) {
                 verify_close(outs[t], refs[t], 1e-3f, "process_batch");
             }
         }
