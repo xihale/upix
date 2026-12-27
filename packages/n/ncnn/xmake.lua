@@ -294,7 +294,12 @@ int compile_spirv_module(const char* comp_string, const Option& opt, std::vector
         must_replace("src/gpu.cpp",
 [[    // fill device macros
     {]],
-[[#if NCNN_SKIP_DEVICE_DEFINES
+[[    if (opt.use_subgroup_ops)
+    {
+        custom_defines.append("NCNN_subgroup_ops", 1);
+    }
+
+#if NCNN_SKIP_DEVICE_DEFINES
 #if NCNN_PORTABLE_COOPMAT_DEFINE
     if (opt.use_cooperative_matrix)
     {

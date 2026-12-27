@@ -45,6 +45,72 @@ int skip(const char* reason) {
     return 0;
 }
 
+bool spirv_has_capability(std::span<const uint32_t> spv, uint32_t capability) {
+    // SPIR-V header is 5 words: magic, version, generator, bound, schema.
+    if (spv.size() < 5 || spv[0] != 0x07230203u) return false;
+    size_t i = 5;
+    while (i < spv.size()) {
+        const uint32_t word0 = spv[i];
+        const uint32_t word_count = word0 >> 16;
+        const uint32_t opcode = word0 & 0xFFFFu;
+        if (word_count == 0 || i + word_count > spv.size()) return false;
+        // OpCapability (opcode 17) takes 1 operand: Capability literal.
+        if (opcode == 17u && word_count >= 2u && spv[i + 1] == capability) {
+            return true;
+        }
+        i += word_count;
+    }
+    return false;
+}
+
+int verify_spirv_pack_variants() {
+    constexpr uint32_t kCapGroupNonUniform = 61u;
+    constexpr uint32_t kCapGroupNonUniformArithmetic = 63u;
+
+    ncnn::Option igpu;
+    igpu.use_vulkan_compute = true;
+    upix::apply_profile(igpu, upix::GpuPrecisionProfile::Integrated);
+
+    ncnn::Option dgpu;
+    dgpu.use_vulkan_compute = true;
+    upix::apply_profile(dgpu, upix::GpuPrecisionProfile::Discrete);
+
+    ncnn::Option dgpu_tc;
+    dgpu_tc.use_vulkan_compute = true;
+    upix::apply_profile(dgpu_tc, upix::GpuPrecisionProfile::DiscreteTensorCore);
+
+    const uint32_t key_igpu = upix::option_key(igpu);
+    const uint32_t key_dgpu = upix::option_key(dgpu);
+    const uint32_t key_tc = upix::option_key(dgpu_tc);
+    CHECK(key_tc != key_dgpu);
+    CHECK(key_tc != key_igpu);
+
+    for (auto shader : {upix::detail::CustomShader::GroupNorm,
+                        upix::detail::CustomShader::GroupNormPack4,
+                        upix::detail::CustomShader::GroupNormPack8}) {
+        const uint32_t id = static_cast<uint32_t>(shader);
+        auto spv_igpu = upix::spirv_pack::find(upix::spirv_pack::kKindCustom, id, key_igpu);
+        auto spv_dgpu = upix::spirv_pack::find(upix::spirv_pack::kKindCustom, id, key_dgpu);
+        auto spv_tc = upix::spirv_pack::find(upix::spirv_pack::kKindCustom, id, key_tc);
+
+        CHECK(!spv_igpu.empty());
+        CHECK(!spv_dgpu.empty());
+        CHECK(!spv_tc.empty());
+
+        // Non-subgroup profiles must remain free of subgroup capabilities.
+        CHECK(!spirv_has_capability(spv_igpu, kCapGroupNonUniform));
+        CHECK(!spirv_has_capability(spv_igpu, kCapGroupNonUniformArithmetic));
+        CHECK(!spirv_has_capability(spv_dgpu, kCapGroupNonUniform));
+        CHECK(!spirv_has_capability(spv_dgpu, kCapGroupNonUniformArithmetic));
+
+        // DiscreteTensorCore must use GL_KHR_shader_subgroup_arithmetic and differ from Discrete.
+        CHECK(spirv_has_capability(spv_tc, kCapGroupNonUniformArithmetic));
+        CHECK(spv_tc.size() != spv_dgpu.size() ||
+              !std::equal(spv_tc.begin(), spv_tc.end(), spv_dgpu.begin()));
+    }
+    return 0;
+}
+
 // Deterministic pseudo-random values in [-2.0, 2.0] with per-channel offsets so
 // mean and variance vary noticeably across groups and tiles.
 ncnn::Mat make_input_blob(int dims, int w, int h, int c, uint32_t seed) {
@@ -256,6 +322,7 @@ int run_parity_suite(ncnn::VulkanDevice* dev, const ncnn::Option& base_opt, cons
 
         const bool expect_pack8_pipe = ((tc.channels / tc.group) % 8 == 0);
         CHECK((layer.pipeline_pack8() != nullptr) == expect_pack8_pipe);
+        CHECK(layer.stats_ring_size() == upix::detail::GroupNormLayer::kStatsRingSize);
 
         ncnn::Mat cpu_blob = make_input_blob(tc.dims, tc.w, tc.h, tc.channels, tc.seed);
         ncnn::Mat gpu_in_host = cpu_blob.clone();
@@ -269,7 +336,14 @@ int run_parity_suite(ncnn::VulkanDevice* dev, const ncnn::Option& base_opt, cons
         ncnn::VkMat gpu_blob;
         CHECK(record_upload_packed(gpu_in_host, tc.target_pack, gpu_blob, cmd, upload_keep_alive));
         const uint64_t dispatches_before = cmd.pending_dispatch_total();
-        CHECK(layer.forward_inplace(gpu_blob, cmd, opt) == 0);
+        // For in-place paths (no unpack8to4 allocation), pass null workspace/blob
+        // allocators to prove forward_inplace performs zero per-call stats allocations.
+        ncnn::Option forward_opt = opt;
+        if (tc.target_pack == tc.expected_out_pack) {
+            forward_opt.workspace_vkallocator = nullptr;
+            forward_opt.blob_vkallocator = nullptr;
+        }
+        CHECK(layer.forward_inplace(gpu_blob, cmd, forward_opt) == 0);
         const uint64_t dispatches_added = cmd.pending_dispatch_total() - dispatches_before;
         CHECK(gpu_blob.elempack == tc.expected_out_pack);
         CHECK(dispatches_added > 0u);
@@ -298,17 +372,22 @@ int run_parity_suite(ncnn::VulkanDevice* dev, const ncnn::Option& base_opt, cons
         layer.destroy_pipeline(opt);
     }
 
-    // Multi-tile VkCompute command buffer: record 4 distinct tiles back-to-back
-    // into a single VkCompute submission and verify zero cross-tile stats aliasing.
+    // Multi-tile VkCompute command buffer: record 12 distinct tiles (> kStatsRingSize)
+    // back-to-back into a single VkCompute submission and verify zero cross-tile
+    // stats aliasing and safe ring wrap-around with zero per-call stats allocations.
     {
         upix::detail::GroupNormLayer layer;
         CHECK(setup_layer(layer, dev, opt, 4, 32, 1e-5f, 1, 9001u));
 
-        constexpr size_t kTiles = 4;
+        constexpr size_t kTiles = 12;
         std::vector<ncnn::Mat> cpu_refs(kTiles);
         std::vector<ncnn::Mat> upload_keep_alives(kTiles);
         std::vector<ncnn::VkMat> gpu_blobs(kTiles);
         std::vector<ncnn::Mat> packed_outs(kTiles);
+
+        ncnn::Option no_alloc_opt = opt;
+        no_alloc_opt.workspace_vkallocator = nullptr;
+        no_alloc_opt.blob_vkallocator = nullptr;
 
         ncnn::VkCompute cmd(dev);
         for (size_t t = 0; t < kTiles; ++t) {
@@ -326,7 +405,7 @@ int run_parity_suite(ncnn::VulkanDevice* dev, const ncnn::Option& base_opt, cons
             CHECK(layer.forward_inplace(cpu_refs[t], opt) == 0);
 
             CHECK(record_upload_packed(tile, 8, gpu_blobs[t], cmd, upload_keep_alives[t]));
-            CHECK(layer.forward_inplace(gpu_blobs[t], cmd, opt) == 0);
+            CHECK(layer.forward_inplace(gpu_blobs[t], cmd, no_alloc_opt) == 0);
             CHECK(gpu_blobs[t].elempack == 8);
             record_download_packed(gpu_blobs[t], packed_outs[t], cmd);
         }
@@ -356,6 +435,7 @@ int run_parity_suite(ncnn::VulkanDevice* dev, const ncnn::Option& base_opt, cons
         CHECK(l1.pipeline() != nullptr);
         CHECK(l1.pipeline_pack4() != nullptr);
         CHECK(l1.pipeline_pack8() != nullptr);
+        CHECK(l1.stats_ring_size() == upix::detail::GroupNormLayer::kStatsRingSize);
         CHECK(l1.pipeline() == l2.pipeline());
         CHECK(l1.pipeline_pack4() == l2.pipeline_pack4());
         CHECK(l1.pipeline_pack8() == l2.pipeline_pack8());
@@ -364,13 +444,16 @@ int run_parity_suite(ncnn::VulkanDevice* dev, const ncnn::Option& base_opt, cons
         CHECK(l1.pipeline() == nullptr);
         CHECK(l1.pipeline_pack4() == nullptr);
         CHECK(l1.pipeline_pack8() == nullptr);
+        CHECK(l1.stats_ring_size() == 0u);
         // l2 still holds its shared references
         CHECK(l2.pipeline() != nullptr);
+        CHECK(l2.stats_ring_size() == upix::detail::GroupNormLayer::kStatsRingSize);
 
         l2.destroy_pipeline(opt);
         CHECK(l2.pipeline() == nullptr);
         CHECK(l2.pipeline_pack4() == nullptr);
         CHECK(l2.pipeline_pack8() == nullptr);
+        CHECK(l2.stats_ring_size() == 0u);
     }
 
     blob_alloc.clear();
@@ -402,9 +485,24 @@ int main() {
     const auto caps = upix::gpu_feature_caps(dev->info);
     int profiles_run = 0;
 
-    // 1. Test both frozen production profiles (Integrated and Discrete) when supported.
-    for (auto prof : {upix::GpuPrecisionProfile::Integrated, upix::GpuPrecisionProfile::Discrete}) {
-        if (!upix::profile_supported(caps, prof)) continue;
+    // 0. Verify frozen SPIR-V pack contains distinct subgroup vs non-subgroup
+    //    GroupNorm variants with expected SPIR-V capabilities.
+    if (verify_spirv_pack_variants() != 0) {
+        ncnn::destroy_gpu_instance();
+        return 1;
+    }
+
+    // 1. Test frozen production profiles (Integrated, Discrete, and DiscreteTensorCore
+    //    when subgroup ops + fp16 are supported; GroupNorm does not use coopmat so
+    //    DiscreteTensorCore GroupNorm shaders can run on any subgroup-capable Vulkan device).
+    for (auto prof : {upix::GpuPrecisionProfile::Integrated, upix::GpuPrecisionProfile::Discrete,
+                      upix::GpuPrecisionProfile::DiscreteTensorCore}) {
+        const bool supported =
+            (prof == upix::GpuPrecisionProfile::DiscreteTensorCore)
+                ? (upix::profile_supported(caps, upix::GpuPrecisionProfile::Discrete) &&
+                   caps.subgroup_ops)
+                : upix::profile_supported(caps, prof);
+        if (!supported) continue;
         ncnn::Option opt;
         opt.use_vulkan_compute = true;
         upix::apply_profile(opt, prof);
