@@ -194,11 +194,48 @@ auto run_gpu_pipeline(
         Engine* engine_ptr = engines[eng_idx];
         engine_threads.emplace_back([&, engine_ptr, eng_idx]() {
             Engine& eng = *engine_ptr;
+            const bool can_coalesce_engine = eng.supports_gpu_tile_pipeline_u8_queue();
+            constexpr size_t kMaxCoalescedTasks = 16;
+            constexpr size_t kMaxCoalescedTiles = 16;
+
+            auto record_failure = [&](size_t task_index, InferenceFailure&& failure) {
+                if (outcomes != nullptr) {
+                    (*outcomes)[task_index] = failure.stalled
+                        ? GpuTaskStatus::FailedStalled
+                        : failure.retryable ? GpuTaskStatus::FailedRetryable
+                                            : GpuTaskStatus::FailedPermanent;
+                }
+                if (outcome_errors != nullptr) {
+                    (*outcome_errors)[task_index] = std::move(failure.message);
+                }
+                if (outcome_engine_indices != nullptr) {
+                    (*outcome_engine_indices)[task_index] = static_cast<int>(eng_idx);
+                }
+            };
+
+            auto push_processed = [&](ProcessedTask&& processed) -> bool {
+                const size_t task_bytes = processed.pixel_bytes;
+                std::unique_lock<std::mutex> lock(processed_mutex);
+                wait_cancelable(processed_cv, lock, [&]() {
+                    return processed_queue.size() < processed_queue_limit &&
+                           (processed_queue_bytes == 0 ||
+                            processed_queue_bytes + task_bytes <= kProcessedQueueByteCap);
+                });
+                if (runner.is_cancelled()) {
+                    return false;
+                }
+                processed_queue_bytes += task_bytes;
+                processed_queue.emplace_back(std::move(processed));
+                lock.unlock();
+                processed_cv.notify_one();
+                return true;
+            };
+
             while (true) {
                 if (runner.is_cancelled()) {
                     break;
                 }
-                std::optional<PreparedTask> prepared;
+                std::vector<PreparedTask> batch;
                 {
                     std::unique_lock<std::mutex> lock(prepared_mutex);
                     wait_cancelable(prepared_cv, lock, [&]() {
@@ -207,51 +244,80 @@ auto run_gpu_pipeline(
                     if ((prepared_queue.empty() && prepare_done) || runner.is_cancelled()) {
                         break;
                     }
-                    // Batch sizing + fill wait were tied to the (now-removed)
-                    // UPIX_GPU_SUBMIT_QUEUE* env vars. With submit_budget
-                    // pinned to 1 inside the engine, batching gains nothing —
-                    // take one prepared task at a time.
+                    // Pop the first ready task immediately (never add a fill wait
+                    // when only 1 item is available). When the engine supports
+                    // u8 queue multi-task scheduling and additional eligible small
+                    // 8-bit tasks are already queued, coalesce up to submit_budget,
+                    // tile, and VRAM preflight caps.
                     prepared_queue_bytes -= prepared_queue.front().pixel_bytes;
-                    prepared = std::move(prepared_queue.front());
+                    batch.emplace_back(std::move(prepared_queue.front()));
                     prepared_queue.pop_front();
+
+                    if (can_coalesce_engine &&
+                        !prepared_queue.empty() &&
+                        runner.can_coalesce_u8_queue_task(batch.front(), eng)) {
+                        const size_t budget_mb = eng.get_device_memory_budget_mb();
+                        const size_t vram_ceiling_bytes =
+                            budget_mb > 0
+                                ? (budget_mb * 1024ull * 1024ull * 7ull) / 10ull
+                                : size_t{0};
+                        auto [batch_tiles, batch_vram] =
+                            runner.estimate_u8_queue_task_tiles_and_vram(batch.front(), eng);
+
+                        while (!prepared_queue.empty() &&
+                               batch.size() < kMaxCoalescedTasks &&
+                               batch_tiles < kMaxCoalescedTiles) {
+                            const PreparedTask& next = prepared_queue.front();
+                            if (!runner.can_coalesce_u8_queue_task(next, eng)) {
+                                break;
+                            }
+                            const auto [next_tiles, next_vram] =
+                                runner.estimate_u8_queue_task_tiles_and_vram(next, eng);
+                            if (batch_tiles + next_tiles > kMaxCoalescedTiles) {
+                                break;
+                            }
+                            if (vram_ceiling_bytes > 0 &&
+                                batch_vram + next_vram > vram_ceiling_bytes) {
+                                break;
+                            }
+                            prepared_queue_bytes -= next.pixel_bytes;
+                            batch.emplace_back(std::move(prepared_queue.front()));
+                            prepared_queue.pop_front();
+                            batch_tiles += next_tiles;
+                            batch_vram += next_vram;
+                        }
+                    }
                 }
                 prepared_cv.notify_all();
 
-                const size_t task_index = prepared.value().task_index;
-                InferenceFailure failure;
-                auto processed = runner.infer_prepared_task(std::move(prepared.value()), eng,
-                                                            &failure);
-                if (!processed.has_value()) {
-                    if (outcomes != nullptr) {
-                        (*outcomes)[task_index] = failure.stalled
-                            ? GpuTaskStatus::FailedStalled
-                            : failure.retryable ? GpuTaskStatus::FailedRetryable
-                                                : GpuTaskStatus::FailedPermanent;
+                if (batch.size() == 1) {
+                    const size_t task_index = batch.front().task_index;
+                    InferenceFailure failure;
+                    auto processed = runner.infer_prepared_task(std::move(batch.front()), eng,
+                                                                &failure);
+                    if (!processed.has_value()) {
+                        record_failure(task_index, std::move(failure));
+                        continue;
                     }
-                    if (outcome_errors != nullptr) {
-                        (*outcome_errors)[task_index] = std::move(failure.message);
-                    }
-                    if (outcome_engine_indices != nullptr) {
-                        (*outcome_engine_indices)[task_index] = static_cast<int>(eng_idx);
-                    }
-                    continue;
-                }
-
-                const size_t task_bytes = processed.value().pixel_bytes;
-                {
-                    std::unique_lock<std::mutex> lock(processed_mutex);
-                    wait_cancelable(processed_cv, lock, [&]() {
-                        return processed_queue.size() < processed_queue_limit &&
-                               (processed_queue_bytes == 0 ||
-                                processed_queue_bytes + task_bytes <= kProcessedQueueByteCap);
-                    });
-                    if (runner.is_cancelled()) {
+                    if (!push_processed(std::move(processed.value()))) {
                         break;
                     }
-                    processed_queue_bytes += task_bytes;
-                    processed_queue.emplace_back(std::move(processed.value()));
-                    lock.unlock();
-                    processed_cv.notify_one();
+                } else {
+                    auto batch_results = runner.infer_prepared_batch(std::move(batch), eng);
+                    bool cancelled_push = false;
+                    for (auto& res : batch_results) {
+                        if (!res.processed.has_value()) {
+                            record_failure(res.task_index, std::move(res.failure));
+                            continue;
+                        }
+                        if (!push_processed(std::move(res.processed.value()))) {
+                            cancelled_push = true;
+                            break;
+                        }
+                    }
+                    if (cancelled_push) {
+                        break;
+                    }
                 }
             }
             if (active_engines.fetch_sub(1) == 1) {

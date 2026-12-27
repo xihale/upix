@@ -59,10 +59,12 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
             return std::unexpected(EngineError{203, "Output image too large for Vulkan tile pipeline"});
         }
 
-        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt};
-        ncnn::VkAllocator* blob_vkallocator = vk_ctx.blob;
-        ncnn::VkAllocator* staging_vkallocator = vk_ctx.staging;
-        ncnn::Option& opt = vk_ctx.opt;
+        const size_t in_total_full =
+            static_cast<size_t>(input_width) * static_cast<size_t>(input_height) *
+            static_cast<size_t>(channels);
+        if (in_total_full > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
+        }
 
         // Row-band merging (mirrors tile_processor.cpp's host pipeline): the
         // full-image float accumulator + weight map were the dominant VRAM
@@ -103,6 +105,24 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         const int band_acc_elems = max_band_rows * out_width * channels;
         const int band_weight_elems = max_band_rows * out_width;
 
+        const size_t staging_pass_bytes =
+            (in_total_full +
+             (full_image_accumulator ? out_total : static_cast<size_t>(band_acc_elems))) *
+            sizeof(float);
+        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt, staging_pass_bytes};
+        struct StagingErrorGuard {
+            detail::VkAllocGuard& guard;
+            bool committed = false;
+            ~StagingErrorGuard() {
+                if (!committed) {
+                    guard.force_clear_staging = true;
+                }
+            }
+        } staging_error_guard{vk_ctx.alloc_guard};
+        ncnn::VkAllocator* blob_vkallocator = vk_ctx.blob;
+        ncnn::VkAllocator* staging_vkallocator = vk_ctx.staging;
+        ncnn::Option& opt = vk_ctx.opt;
+
         // OOM preflight (band accumulator ring + weight maps, or the full-image
         // accumulator in the parity-pass branch + float input upload +
         // per-tile working set) — before any big allocation.
@@ -142,12 +162,6 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         // Tiles with grid coordinates of the same parity (gx % 2, gy % 2) have strictly non-overlapping
         // inner and output blending areas. All tiles within the same pass can be safely recorded and
         // executed in the SAME VkCompute command buffer without memory hazards.
-        const size_t in_total_full =
-            static_cast<size_t>(input_width) * static_cast<size_t>(input_height) *
-            static_cast<size_t>(channels);
-        if (in_total_full > static_cast<size_t>(std::numeric_limits<int>::max())) {
-            return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
-        }
         if (normalize_quantize_output_pipeline_ == nullptr) {
             return std::unexpected(EngineError{212, "Vulkan normalize+quantize pipeline not available"});
         }
@@ -534,6 +548,10 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
             }
         }
 
+        staging_error_guard.committed = true;
+        if (vk_ctx.alloc_guard.will_retain_staging()) {
+            staging_cache_dirty_ = true;
+        }
         return {};
 #else
         (void)input_data;

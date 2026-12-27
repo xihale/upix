@@ -100,6 +100,12 @@ struct InferenceFailure {
     std::string message;
 };
 
+struct BatchInferItemResult {
+    size_t task_index = 0;
+    std::optional<ProcessedTask> processed;
+    InferenceFailure failure;
+};
+
 struct BatchRunner {
     const ProcessingConfig& config;
     const BatchCallbacks& callbacks;
@@ -130,9 +136,19 @@ struct BatchRunner {
     auto prepare_task(const std::string& in_path,
                       const std::string& out_path) -> PrepareOutcome;
 
+    auto can_coalesce_u8_queue_task(const PreparedTask& prepared,
+                                    const Engine& eng) const -> bool;
+
+    auto estimate_u8_queue_task_tiles_and_vram(const PreparedTask& prepared,
+                                               const Engine& eng) const
+        -> std::pair<size_t, size_t>;
+
     auto infer_prepared_task(PreparedTask&& prepared, Engine& eng,
                              InferenceFailure* failure = nullptr) const
         -> std::optional<ProcessedTask>;
+
+    auto infer_prepared_batch(std::vector<PreparedTask>&& batch, Engine& eng) const
+        -> std::vector<BatchInferItemResult>;
 
     auto save_processed_task(ProcessedTask&& processed,
                              size_t resize_max_threads = 0) const -> bool;

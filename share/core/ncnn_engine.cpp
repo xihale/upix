@@ -2293,6 +2293,7 @@ auto NCNNEngineImpl::process_u8(
     void NCNNEngineImpl::unload_model() {
 #if NCNN_VULKAN
         teardown_float_stream_state();
+        teardown_u8_queue_runtime_state();
         release_pinned_float_allocators();
         cached_net_io_ = {};
         invalidate_heap_budget_cache();

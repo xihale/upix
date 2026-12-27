@@ -175,6 +175,8 @@ local HOST_TEST_SPECS = {
     test_ncnn_runtime_threading = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- GPU deep-idle forced teardown live-engine guard and process memory trim.
     test_gpu_force_release = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- U8 queue runtime pooling, staging retention, trailing band prefix slicing, and batch coalescing.
+    test_u8_queue_pool_coalesce = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
 }
 
 for _, name in ipairs(host_test_targets) do
