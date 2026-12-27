@@ -1010,8 +1010,9 @@ bool is_force_cpu_env() {
 namespace detail {
 
 int resolve_openmp_blocktime(bool is_android, int default_blocktime,
-                             const char* env_value_or_null) {
-    const int fallback = is_android ? 0 : default_blocktime;
+                             const char* env_value_or_null,
+                             bool is_gpu) {
+    const int fallback = (is_android || is_gpu) ? 0 : default_blocktime;
     if (const auto parsed = parse_non_negative_int(env_value_or_null)) {
         return *parsed;
     }
@@ -1158,10 +1159,15 @@ int resolve_cpu_num_threads(bool is_android, int inference_threads,
         constexpr bool kIsAndroid = false;
 #endif
         const ncnn::Option default_opt;
+        const char* openmp_blocktime_env = std::getenv("UPIX_OPENMP_BLOCKTIME");
         net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
-            kIsAndroid, default_opt.openmp_blocktime, std::getenv("UPIX_OPENMP_BLOCKTIME"));
+            kIsAndroid, default_opt.openmp_blocktime, openmp_blocktime_env,
+            /*is_gpu=*/false);
 
         auto configure_cpu_options = [&]() {
+            net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
+                kIsAndroid, default_opt.openmp_blocktime, openmp_blocktime_env,
+                /*is_gpu=*/false);
             const auto powersave = detail::resolve_cpu_powersave(
                 kIsAndroid, std::getenv("UPIX_CPU_POWERSAVE"));
             if (powersave.has_value()) {
@@ -1248,12 +1254,10 @@ int resolve_cpu_num_threads(bool is_android, int inference_threads,
                     fallback_cpu("GPU lacks frozen SPIR-V pack features");
                 } else {
                     apply_profile(net_->opt, *profile);
-                    unsigned int hw_threads = std::thread::hardware_concurrency();
-                    int tuned_threads = 2;
-                    if (hw_threads > 0) {
-                        tuned_threads = std::clamp(static_cast<int>(hw_threads / 4), 1, 4);
-                    }
-                    net_->opt.num_threads = tuned_threads;
+                    net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
+                        kIsAndroid, default_opt.openmp_blocktime, openmp_blocktime_env,
+                        /*is_gpu=*/true);
+                    net_->opt.num_threads = 1;
                     LOG_INFO(
                         "Engine",
                         "Vulkan precision profile={} key=0x{:x} fp16_packed={:d} "
