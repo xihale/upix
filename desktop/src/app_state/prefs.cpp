@@ -4,50 +4,60 @@
 #include "utils/yyjson_helpers.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 namespace upix::detail {
 
 template <>
-struct JsonMeta<upix::gui::detail::PrefsData> {
-    using P = upix::gui::detail::PrefsData;
+struct JsonMeta<upix::gui::WorkflowSettings> {
+    using W = upix::gui::WorkflowSettings;
     static constexpr std::tuple fields{
-        JsonField{"model", &P::model},
-        JsonField{"format", &P::format},
-        JsonField{"quality", &P::quality},
-        JsonField{"jpeg_subsampling", &P::jpeg_subsampling},
-        JsonField{"avif_subsampling", &P::avif_subsampling},
-        JsonField{"avif_speed", &P::avif_speed},
-        JsonField{"webp_lossless", &P::webp_lossless},
-        JsonField{"webp_method", &P::webp_method},
-        JsonField{"png_level", &P::png_level},
-        JsonField{"output_size_mode", &P::output_size_mode},
-        JsonField{"output_scale", &P::output_scale},
-        JsonField{"output_width", &P::output_width},
-        JsonField{"output_height", &P::output_height},
-        JsonField{"lock_aspect", &P::lock_aspect},
-        JsonField{"custom_out_dir", &P::custom_out_dir},
-        JsonField{"filename_template", &P::filename_template},
-        JsonField{"overwrite_policy", &P::overwrite_policy},
-        JsonField{"overwrite_original", &P::overwrite_original},
-        JsonField{"backup_original", &P::backup_original},
-        JsonField{"recursive", &P::recursive},
-        JsonField{"gpu", &P::gpu},
-        JsonField{"gpu_id", &P::gpu_id},
-        JsonField{"tile_size", &P::tile_size},
-        JsonField{"tta_mode", &P::tta_mode},
-        JsonField{"double_upscale", &P::double_upscale},
-        JsonField{"force", &P::force},
-        JsonField{"dark_mode", &P::dark_mode},
-        JsonField{"reduce_motion", &P::reduce_motion},
-        JsonField{"language", &P::language},
-        JsonField{"model_source", &P::model_source},
-        JsonField{"host_port", &P::host_port},
-        JsonField{"daemon_idle_secs", &P::daemon_idle_secs},
+        JsonField{"model", &W::model},
+        JsonField{"format", &W::format},
+        JsonField{"quality", &W::quality},
+        JsonField{"jpeg_subsampling", &W::jpeg_subsampling},
+        JsonField{"avif_subsampling", &W::avif_subsampling},
+        JsonField{"avif_speed", &W::avif_speed},
+        JsonField{"webp_lossless", &W::webp_lossless},
+        JsonField{"webp_method", &W::webp_method},
+        JsonField{"png_level", &W::png_level},
+        JsonField{"output_size_mode", &W::output_size_mode},
+        JsonField{"output_scale", &W::output_scale},
+        JsonField{"output_width", &W::output_width},
+        JsonField{"output_height", &W::output_height},
+        JsonField{"lock_aspect", &W::lock_aspect},
+        JsonField{"custom_out_dir", &W::custom_out_dir},
+        JsonField{"filename_template", &W::filename_template},
+        JsonField{"overwrite_policy", &W::overwrite_policy},
+        JsonField{"overwrite_original", &W::overwrite_original},
+        JsonField{"backup_original", &W::backup_original},
+        JsonField{"recursive", &W::recursive},
+        JsonField{"tta_mode", &W::tta_mode},
+        JsonField{"double_upscale", &W::double_upscale},
+        JsonField{"force", &W::force},
+    };
+};
+
+template <>
+struct JsonMeta<upix::gui::detail::MachinePrefs> {
+    using M = upix::gui::detail::MachinePrefs;
+    static constexpr std::tuple fields{
+        JsonField{"gpu", &M::gpu},
+        JsonField{"gpu_id", &M::gpu_id},
+        JsonField{"tile_size", &M::tile_size},
+        JsonField{"dark_mode", &M::dark_mode},
+        JsonField{"reduce_motion", &M::reduce_motion},
+        JsonField{"language", &M::language},
+        JsonField{"model_source", &M::model_source},
+        JsonField{"host_port", &M::host_port},
+        JsonField{"daemon_idle_secs", &M::daemon_idle_secs},
     };
 };
 
@@ -56,6 +66,270 @@ struct JsonMeta<upix::gui::detail::PrefsData> {
 namespace upix::gui {
 
 namespace fs = std::filesystem;
+
+namespace {
+
+constexpr std::string_view kBuiltinPrefix = "builtin:";
+constexpr std::size_t kMaxPresetNameBytes = 64;
+
+std::string trimWhitespace(std::string_view sv) {
+    std::size_t start = 0;
+    while (start < sv.size() && std::isspace(static_cast<unsigned char>(sv[start]))) ++start;
+    std::size_t end = sv.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(sv[end - 1]))) --end;
+    return std::string(sv.substr(start, end - start));
+}
+
+std::string asciiLower(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (char c : sv) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+bool isBuiltinPresetId(std::string_view id) {
+    return id.starts_with(kBuiltinPrefix);
+}
+
+bool hasPresetNameCollision(const std::vector<WorkflowPreset>& presets, std::string_view candidateName) {
+    const std::string needle = asciiLower(candidateName);
+    for (const auto& p : presets) {
+        if (asciiLower(p.name) == needle) return true;
+    }
+    return false;
+}
+
+bool hasPresetIdCollision(const std::vector<WorkflowPreset>& presets, std::string_view candidateId) {
+    for (const auto& p : presets) {
+        if (p.id == candidateId) return true;
+    }
+    return false;
+}
+
+std::string generateCustomPresetId(std::string_view name, const std::vector<WorkflowPreset>& existing) {
+    std::string slug;
+    slug.reserve(name.size());
+    bool lastDash = false;
+    for (char c : name) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (std::isalnum(uc)) {
+            slug.push_back(static_cast<char>(std::tolower(uc)));
+            lastDash = false;
+        } else if (!lastDash && !slug.empty()) {
+            slug.push_back('-');
+            lastDash = true;
+        }
+    }
+    while (!slug.empty() && slug.back() == '-') slug.pop_back();
+    if (slug.empty()) slug = "preset";
+
+    std::string base = "custom:" + slug;
+    if (!hasPresetIdCollision(existing, base)) return base;
+    for (int i = 2; i < 10000; ++i) {
+        std::string candidate = base + "-" + std::to_string(i);
+        if (!hasPresetIdCollision(existing, candidate)) return candidate;
+    }
+    return base + "-" + std::to_string(existing.size() + 1);
+}
+
+bool isJobBusy(const Snapshot& snap) {
+    return snap.job.phase == JobPhase::Running || snap.job.phase == JobPhase::Cancelling;
+}
+
+} // namespace
+
+bool WorkflowSettings::equals(const WorkflowSettings& other) const noexcept {
+    const std::string& lhsFmt = overwrite_original ? std::string{} : format;
+    const std::string& rhsFmt = other.overwrite_original ? std::string{} : other.format;
+    return model == other.model &&
+           lhsFmt == rhsFmt &&
+           quality == other.quality &&
+           jpeg_subsampling == other.jpeg_subsampling &&
+           avif_subsampling == other.avif_subsampling &&
+           avif_speed == other.avif_speed &&
+           webp_lossless == other.webp_lossless &&
+           webp_method == other.webp_method &&
+           png_level == other.png_level &&
+           output_size_mode == other.output_size_mode &&
+           std::abs(output_scale - other.output_scale) <= 1e-6 &&
+           output_width == other.output_width &&
+           output_height == other.output_height &&
+           lock_aspect == other.lock_aspect &&
+           custom_out_dir == other.custom_out_dir &&
+           filename_template == other.filename_template &&
+           overwrite_policy == other.overwrite_policy &&
+           overwrite_original == other.overwrite_original &&
+           backup_original == other.backup_original &&
+           recursive == other.recursive &&
+           tta_mode == other.tta_mode &&
+           double_upscale == other.double_upscale &&
+           force == other.force;
+}
+
+namespace detail {
+
+WorkflowSettings sanitizeWorkflowSettings(WorkflowSettings s) {
+    if (s.model.empty()) s.model = Snapshot::kDefaultModel;
+    s.format = s.overwrite_original ? std::string{} : s.format;
+    s.quality = std::clamp(s.quality, 1, 100);
+    s.jpeg_subsampling = (s.jpeg_subsampling == 444 || s.jpeg_subsampling == 422) ? s.jpeg_subsampling : 420;
+    s.avif_subsampling = (s.avif_subsampling == 444) ? 444 : 420;
+    s.avif_speed = std::clamp(s.avif_speed, 0, 10);
+    s.webp_method = std::clamp(s.webp_method, -1, 6);
+    s.png_level = std::clamp(s.png_level, -1, 9);
+    s.output_size_mode = (s.output_size_mode == "scale" || s.output_size_mode == "custom")
+        ? s.output_size_mode
+        : std::string("native");
+    s.output_scale = (s.output_scale > 0.0 && s.output_scale <= upix::kOutputScaleMax)
+        ? s.output_scale
+        : 2.0;
+    s.output_width = std::clamp(s.output_width, 0, upix::kOutputDimMax);
+    s.output_height = std::clamp(s.output_height, 0, upix::kOutputDimMax);
+    return s;
+}
+
+std::vector<WorkflowPreset> builtinWorkflowPresets() {
+    std::vector<WorkflowPreset> list;
+    list.reserve(3);
+
+    {
+        WorkflowSettings s;
+        s.model = "Real-ESRGANv3-anime-x2";
+        s.format = "webp";
+        s.quality = 90;
+        s.webp_lossless = false;
+        s.webp_method = 4;
+        s.output_size_mode = "native";
+        s.tta_mode = false;
+        s.double_upscale = false;
+        s.overwrite_policy = upix::OverwritePolicy::Overwrite;
+        s.recursive = false;
+        s.force = false;
+        list.push_back(WorkflowPreset{
+            .id = "builtin:anime-2x-webp",
+            .name = "Anime 2x WebP",
+            .builtin = true,
+            .settings = sanitizeWorkflowSettings(std::move(s)),
+        });
+    }
+    {
+        WorkflowSettings s;
+        s.model = "Real-ESRGANv3-general-x4";
+        s.format = "png";
+        s.quality = 95;
+        s.png_level = -1;
+        s.output_size_mode = "native";
+        s.tta_mode = true;
+        s.double_upscale = false;
+        s.overwrite_policy = upix::OverwritePolicy::Overwrite;
+        s.recursive = false;
+        s.force = false;
+        list.push_back(WorkflowPreset{
+            .id = "builtin:photo-4x-png",
+            .name = "Photo 4x PNG",
+            .builtin = true,
+            .settings = sanitizeWorkflowSettings(std::move(s)),
+        });
+    }
+    {
+        WorkflowSettings s;
+        s.model = "Real-ESRGANv3-anime-x2";
+        s.format = "jpg";
+        s.quality = 85;
+        s.jpeg_subsampling = 420;
+        s.output_size_mode = "native";
+        s.tta_mode = false;
+        s.double_upscale = false;
+        s.overwrite_policy = upix::OverwritePolicy::Skip;
+        s.recursive = true;
+        s.force = false;
+        list.push_back(WorkflowPreset{
+            .id = "builtin:fast-batch-jpg",
+            .name = "Fast Batch JPEG",
+            .builtin = true,
+            .settings = sanitizeWorkflowSettings(std::move(s)),
+        });
+    }
+
+    return list;
+}
+
+WorkflowSettings extractWorkflowSettings(const Snapshot& snap) {
+    WorkflowSettings s;
+    s.model = snap.model;
+    s.format = snap.overwrite_original ? std::string{} : snap.format;
+    s.quality = snap.quality;
+    s.jpeg_subsampling = snap.jpeg_subsampling;
+    s.avif_subsampling = snap.avif_subsampling;
+    s.avif_speed = snap.avif_speed;
+    s.webp_lossless = snap.webp_lossless;
+    s.webp_method = snap.webp_method;
+    s.png_level = snap.png_level;
+    s.output_size_mode = snap.output_size_mode;
+    s.output_scale = snap.output_scale;
+    s.output_width = snap.output_width;
+    s.output_height = snap.output_height;
+    s.lock_aspect = snap.lock_aspect;
+    s.custom_out_dir = snap.custom_out_dir;
+    s.filename_template = snap.filename_template;
+    s.overwrite_policy = snap.overwrite_policy;
+    s.overwrite_original = snap.overwrite_original;
+    s.backup_original = snap.backup_original;
+    s.recursive = snap.recursive;
+    s.tta_mode = snap.tta_mode;
+    s.double_upscale = snap.double_upscale;
+    s.force = snap.force;
+    return s;
+}
+
+void applyWorkflowSettingsToSnapshot(Snapshot& snap, const WorkflowSettings& raw) {
+    const WorkflowSettings s = sanitizeWorkflowSettings(raw);
+    const bool modelChanged = (snap.model != s.model);
+    snap.model = s.model;
+    snap.overwrite_original = s.overwrite_original;
+    snap.format = snap.overwrite_original ? std::string{} : s.format;
+    snap.quality = s.quality;
+    snap.jpeg_subsampling = s.jpeg_subsampling;
+    snap.avif_subsampling = s.avif_subsampling;
+    snap.avif_speed = s.avif_speed;
+    snap.webp_lossless = s.webp_lossless;
+    snap.webp_method = s.webp_method;
+    snap.png_level = s.png_level;
+    snap.output_size_mode = s.output_size_mode;
+    snap.output_scale = s.output_scale;
+    snap.output_width = s.output_width;
+    snap.output_height = s.output_height;
+    snap.lock_aspect = s.lock_aspect;
+    snap.custom_out_dir = s.custom_out_dir;
+    snap.filename_template = s.filename_template;
+    snap.overwrite_policy = s.overwrite_policy;
+    snap.backup_original = s.backup_original;
+    snap.recursive = s.recursive;
+    snap.tta_mode = s.tta_mode;
+    snap.double_upscale = s.double_upscale;
+    snap.force = s.force;
+
+    if (modelChanged && !snap.job.missing_model.empty()) {
+        snap.job.missing_model.clear();
+        if (snap.job.phase == JobPhase::Error) {
+            snap.job.phase = JobPhase::Idle;
+            snap.job.message.clear();
+            snap.job.diag_detail.clear();
+        }
+        for (auto& inp : snap.inputs) {
+            if (inp.status_kind == 3) {
+                inp.status_kind = 0;
+                inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
+                inp.error_message.clear();
+                inp.error_detail.clear();
+            }
+        }
+    }
+}
+
+} // namespace detail
 
 std::string defaultLogsDir() {
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
@@ -78,7 +352,27 @@ std::string AppState::resolvePrefsPath() const {
     return "gui-prefs.json";
 }
 
+void AppState::updatePresetDirtyLocked() {
+    if (snap_.active_preset_id.empty()) {
+        snap_.preset_modified = false;
+        return;
+    }
+    const auto it = std::find_if(
+        snap_.presets.begin(), snap_.presets.end(),
+        [&](const WorkflowPreset& p) { return p.id == snap_.active_preset_id; });
+    if (it == snap_.presets.end()) {
+        snap_.active_preset_id.clear();
+        snap_.preset_modified = false;
+        return;
+    }
+    snap_.preset_modified = !detail::extractWorkflowSettings(snap_).equals(it->settings);
+}
+
 void AppState::loadPrefs() {
+    snap_.presets = detail::builtinWorkflowPresets();
+    snap_.active_preset_id.clear();
+    snap_.preset_modified = false;
+
     const fs::path p = resolvePrefsPath();
     std::ifstream in(p, std::ios::binary);
     if (!in.is_open()) return;
@@ -93,7 +387,8 @@ void AppState::loadPrefs() {
     yyjson_val* root = yyjson_doc_get_root(doc.get());
 
     detail::PrefsData data;
-    upix::detail::read_json_object_lenient(root, data);
+    upix::detail::read_json_object_lenient(root, data.workflow);
+    upix::detail::read_json_object_lenient(root, data.machine);
 
     const bool hasJpegSub = (yyjson_obj_get(root, "jpeg_subsampling") != nullptr);
     const bool hasAvifSub = (yyjson_obj_get(root, "avif_subsampling") != nullptr);
@@ -102,89 +397,92 @@ void AppState::loadPrefs() {
         std::string ignoredErr;
         if (yyjson_obj_get(root, "chroma") != nullptr &&
             upix::detail::read_json_field(root, "chroma", legacyChroma, ignoredErr)) {
-            if (!hasJpegSub) data.jpeg_subsampling = legacyChroma;
-            if (!hasAvifSub) data.avif_subsampling = legacyChroma;
+            if (!hasJpegSub) data.workflow.jpeg_subsampling = legacyChroma;
+            if (!hasAvifSub) data.workflow.avif_subsampling = legacyChroma;
         }
     }
 
-    if (!data.model.empty()) snap_.model = data.model;
-    snap_.overwrite_original = data.overwrite_original;
-    snap_.format = snap_.overwrite_original ? std::string{} : data.format;
-    snap_.quality = std::clamp(data.quality, 1, 100);
-    snap_.jpeg_subsampling =
-        (data.jpeg_subsampling == 444 || data.jpeg_subsampling == 422) ? data.jpeg_subsampling : 420;
-    snap_.avif_subsampling = (data.avif_subsampling == 444) ? 444 : 420;
-    snap_.avif_speed = std::clamp(data.avif_speed, 0, 10);
-    snap_.webp_lossless = data.webp_lossless;
-    snap_.webp_method = std::clamp(data.webp_method, -1, 6);
-    snap_.png_level = std::clamp(data.png_level, -1, 9);
-    snap_.output_size_mode = (data.output_size_mode == "scale" || data.output_size_mode == "custom")
-        ? data.output_size_mode
-        : std::string("native");
-    snap_.output_scale = (data.output_scale > 0.0 && data.output_scale <= upix::kOutputScaleMax)
-        ? data.output_scale
-        : 2.0;
-    snap_.output_width = std::clamp(data.output_width, 0, upix::kOutputDimMax);
-    snap_.output_height = std::clamp(data.output_height, 0, upix::kOutputDimMax);
-    snap_.lock_aspect = data.lock_aspect;
-    snap_.custom_out_dir = data.custom_out_dir;
-    snap_.filename_template = data.filename_template;
-    snap_.overwrite_policy = data.overwrite_policy;
-    snap_.backup_original = data.backup_original;
-    snap_.recursive = data.recursive;
-    snap_.gpu = data.gpu;
-    snap_.gpu_id = (data.gpu_id >= -1) ? data.gpu_id : -1;
-    snap_.tile_size = data.tile_size;
-    snap_.tta_mode = data.tta_mode;
-    snap_.double_upscale = data.double_upscale;
-    snap_.force = data.force;
-    snap_.dark_mode = data.dark_mode;
-    snap_.reduce_motion = data.reduce_motion;
-    snap_.language = upix::i18n::lang_pref_id(upix::i18n::parse_lang_pref(data.language));
+    std::string ignoredErr;
+    upix::detail::read_json_field(root, "schema_version", data.schema_version, ignoredErr);
+    upix::detail::read_json_field(root, "active_preset_id", data.active_preset_id, ignoredErr);
+
+    if (yyjson_val* presetsArr = yyjson_obj_get(root, "presets"); presetsArr && yyjson_is_arr(presetsArr)) {
+        size_t idx = 0;
+        size_t max = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(presetsArr, idx, max, item) {
+            if (!yyjson_is_obj(item)) continue;
+            std::string rawId;
+            std::string rawName;
+            std::string fieldErr;
+            if (!upix::detail::read_json_field(item, "id", rawId, fieldErr)) continue;
+            if (!upix::detail::read_json_field(item, "name", rawName, fieldErr)) continue;
+
+            const std::string trimmedName = trimWhitespace(rawName);
+            const std::string trimmedId = trimWhitespace(rawId);
+            if (trimmedName.empty() || trimmedName.size() > kMaxPresetNameBytes) continue;
+            if (trimmedId.empty() || isBuiltinPresetId(trimmedId)) continue;
+            if (hasPresetIdCollision(snap_.presets, trimmedId)) continue;
+            if (hasPresetNameCollision(snap_.presets, trimmedName)) continue;
+
+            WorkflowSettings presetSettings;
+            if (yyjson_val* settingsObj = yyjson_obj_get(item, "settings");
+                settingsObj && yyjson_is_obj(settingsObj)) {
+                upix::detail::read_json_object_lenient(settingsObj, presetSettings);
+            } else {
+                upix::detail::read_json_object_lenient(item, presetSettings);
+            }
+            snap_.presets.push_back(WorkflowPreset{
+                .id = trimmedId,
+                .name = trimmedName,
+                .builtin = false,
+                .settings = detail::sanitizeWorkflowSettings(std::move(presetSettings)),
+            });
+        }
+    }
+
+    detail::applyWorkflowSettingsToSnapshot(snap_, data.workflow);
+
+    snap_.gpu = data.machine.gpu;
+    snap_.gpu_id = (data.machine.gpu_id >= -1) ? data.machine.gpu_id : -1;
+    snap_.tile_size = data.machine.tile_size;
+    snap_.dark_mode = data.machine.dark_mode;
+    snap_.reduce_motion = data.machine.reduce_motion;
+    snap_.language = upix::i18n::lang_pref_id(upix::i18n::parse_lang_pref(data.machine.language));
     upix::i18n::set_preference(snap_.language);
-    if (auto parsed = upix::parse_model_source(data.model_source)) {
+    if (auto parsed = upix::parse_model_source(data.machine.model_source)) {
         snap_.model_source = std::string(upix::model_source_id(*parsed));
     }
-    if (data.host_port > 0 && data.host_port <= 65535) {
-        snap_.host.port = data.host_port;
+    if (data.machine.host_port > 0 && data.machine.host_port <= 65535) {
+        snap_.host.port = data.machine.host_port;
     }
-    snap_.daemon.idle_secs = std::max(0, data.daemon_idle_secs);
+    snap_.daemon.idle_secs = std::max(0, data.machine.daemon_idle_secs);
+
+    if (!data.active_preset_id.empty() && hasPresetIdCollision(snap_.presets, data.active_preset_id)) {
+        snap_.active_preset_id = data.active_preset_id;
+    }
+    updatePresetDirtyLocked();
 }
 
 void AppState::scheduleSavePrefs() {
     auto data = std::make_unique<detail::PrefsData>();
-    data->model = snap_.model;
-    data->format = snap_.overwrite_original ? std::string{} : snap_.format;
-    data->quality = snap_.quality;
-    data->jpeg_subsampling = snap_.jpeg_subsampling;
-    data->avif_subsampling = snap_.avif_subsampling;
-    data->avif_speed = snap_.avif_speed;
-    data->webp_lossless = snap_.webp_lossless;
-    data->webp_method = snap_.webp_method;
-    data->png_level = snap_.png_level;
-    data->output_size_mode = snap_.output_size_mode;
-    data->output_scale = snap_.output_scale;
-    data->output_width = snap_.output_width;
-    data->output_height = snap_.output_height;
-    data->lock_aspect = snap_.lock_aspect;
-    data->custom_out_dir = snap_.custom_out_dir;
-    data->filename_template = snap_.filename_template;
-    data->overwrite_policy = snap_.overwrite_policy;
-    data->overwrite_original = snap_.overwrite_original;
-    data->backup_original = snap_.backup_original;
-    data->recursive = snap_.recursive;
-    data->gpu = snap_.gpu;
-    data->gpu_id = snap_.gpu_id;
-    data->tile_size = snap_.tile_size;
-    data->tta_mode = snap_.tta_mode;
-    data->double_upscale = snap_.double_upscale;
-    data->force = snap_.force;
-    data->dark_mode = snap_.dark_mode;
-    data->reduce_motion = snap_.reduce_motion;
-    data->language = snap_.language;
-    data->model_source = snap_.model_source;
-    data->host_port = snap_.host.port;
-    data->daemon_idle_secs = snap_.daemon.idle_secs;
+    data->schema_version = detail::PrefsData::kCurrentSchemaVersion;
+    data->active_preset_id = snap_.active_preset_id;
+    data->workflow = detail::extractWorkflowSettings(snap_);
+    data->machine.gpu = snap_.gpu;
+    data->machine.gpu_id = snap_.gpu_id;
+    data->machine.tile_size = snap_.tile_size;
+    data->machine.dark_mode = snap_.dark_mode;
+    data->machine.reduce_motion = snap_.reduce_motion;
+    data->machine.language = snap_.language;
+    data->machine.model_source = snap_.model_source;
+    data->machine.host_port = snap_.host.port;
+    data->machine.daemon_idle_secs = snap_.daemon.idle_secs;
+    for (const auto& preset : snap_.presets) {
+        if (!preset.builtin) {
+            data->custom_presets.push_back(preset);
+        }
+    }
     std::string path = resolvePrefsPath();
 
     {
@@ -206,7 +504,34 @@ void writePrefsToDisk(const PrefsData& data, const std::string& path) {
     if (!root) return;
     yyjson_mut_doc_set_root(doc.get(), root);
 
-    if (!upix::detail::write_json_object(doc.get(), root, data)) {
+    if (!upix::detail::write_json_field(doc.get(), root, "schema_version", data.schema_version)) {
+        return;
+    }
+    if (!upix::detail::write_json_field(doc.get(), root, "active_preset_id", data.active_preset_id)) {
+        return;
+    }
+
+    yyjson_mut_val* presetsArr = yyjson_mut_arr(doc.get());
+    if (!presetsArr) return;
+    for (const auto& preset : data.custom_presets) {
+        if (preset.builtin) continue;
+        yyjson_mut_val* entry = yyjson_mut_obj(doc.get());
+        if (!entry) return;
+        if (!upix::detail::write_json_field(doc.get(), entry, "id", preset.id) ||
+            !upix::detail::write_json_field(doc.get(), entry, "name", preset.name) ||
+            !upix::detail::write_json_field(doc.get(), entry, "settings", preset.settings)) {
+            return;
+        }
+        if (!yyjson_mut_arr_append(presetsArr, entry)) return;
+    }
+    if (!yyjson_mut_obj_add_val(doc.get(), root, "presets", presetsArr)) {
+        return;
+    }
+
+    if (!upix::detail::write_json_object(doc.get(), root, data.workflow)) {
+        return;
+    }
+    if (!upix::detail::write_json_object(doc.get(), root, data.machine)) {
         return;
     }
 
@@ -234,6 +559,106 @@ void writePrefsToDisk(const PrefsData& data, const std::string& path) {
 }
 
 } // namespace detail
+
+bool AppState::applyPreset(const std::string& presetId) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (isJobBusy(snap_)) return false;
+    const auto it = std::find_if(
+        snap_.presets.begin(), snap_.presets.end(),
+        [&](const WorkflowPreset& p) { return p.id == presetId; });
+    if (it == snap_.presets.end()) return false;
+
+    const WorkflowSettings target = it->settings;
+    detail::applyWorkflowSettingsToSnapshot(snap_, target);
+    snap_.active_preset_id = it->id;
+    snap_.preset_modified = false;
+    scheduleSavePrefs();
+    publishLocked();
+    return true;
+}
+
+bool AppState::saveActivePreset() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (isJobBusy(snap_)) return false;
+    if (snap_.active_preset_id.empty()) return false;
+    const auto it = std::find_if(
+        snap_.presets.begin(), snap_.presets.end(),
+        [&](const WorkflowPreset& p) { return p.id == snap_.active_preset_id; });
+    if (it == snap_.presets.end() || it->builtin) return false;
+
+    it->settings = detail::sanitizeWorkflowSettings(detail::extractWorkflowSettings(snap_));
+    snap_.preset_modified = false;
+    scheduleSavePrefs();
+    publishLocked();
+    return true;
+}
+
+bool AppState::savePresetAs(const std::string& rawName, std::string* errorOut) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (isJobBusy(snap_)) return false;
+    const std::string trimmed = trimWhitespace(rawName);
+    if (trimmed.empty()) {
+        if (errorOut) *errorOut = upix::i18n::tr(upix::i18n::Key::InspectorPresetErrEmpty);
+        return false;
+    }
+    if (trimmed.size() > kMaxPresetNameBytes) {
+        if (errorOut) *errorOut = upix::i18n::tr(upix::i18n::Key::InspectorPresetErrEmpty);
+        return false;
+    }
+    if (hasPresetNameCollision(snap_.presets, trimmed)) {
+        if (errorOut) *errorOut = upix::i18n::tr(upix::i18n::Key::InspectorPresetErrDuplicate);
+        return false;
+    }
+
+    const std::string id = generateCustomPresetId(trimmed, snap_.presets);
+    snap_.presets.push_back(WorkflowPreset{
+        .id = id,
+        .name = trimmed,
+        .builtin = false,
+        .settings = detail::sanitizeWorkflowSettings(detail::extractWorkflowSettings(snap_)),
+    });
+    snap_.active_preset_id = id;
+    snap_.preset_modified = false;
+    scheduleSavePrefs();
+    publishLocked();
+    return true;
+}
+
+bool AppState::resetActivePreset() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (isJobBusy(snap_)) return false;
+    if (snap_.active_preset_id.empty()) return false;
+    const auto it = std::find_if(
+        snap_.presets.begin(), snap_.presets.end(),
+        [&](const WorkflowPreset& p) { return p.id == snap_.active_preset_id; });
+    if (it == snap_.presets.end()) return false;
+
+    const WorkflowSettings target = it->settings;
+    detail::applyWorkflowSettingsToSnapshot(snap_, target);
+    snap_.preset_modified = false;
+    scheduleSavePrefs();
+    publishLocked();
+    return true;
+}
+
+bool AppState::deletePreset(const std::string& presetId) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (isJobBusy(snap_)) return false;
+    const auto it = std::find_if(
+        snap_.presets.begin(), snap_.presets.end(),
+        [&](const WorkflowPreset& p) { return p.id == presetId; });
+    if (it == snap_.presets.end() || it->builtin) return false;
+
+    const bool wasActive = (snap_.active_preset_id == it->id);
+    snap_.presets.erase(it);
+    if (wasActive) {
+        snap_.active_preset_id.clear();
+        snap_.preset_modified = false;
+    }
+    scheduleSavePrefs();
+    publishLocked();
+    return true;
+}
 
 void AppState::setModel(const std::string& m) {
     std::lock_guard<std::mutex> lk(mtx_);
@@ -385,6 +810,7 @@ void AppState::setGpuId(int id) {
 
 void AppState::setTtaMode(bool enabled) {
     std::lock_guard<std::mutex> lk(mtx_);
+    if (isJobBusy(snap_)) return;
     snap_.tta_mode = enabled;
     scheduleSavePrefs();
     publishLocked();

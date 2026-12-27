@@ -125,6 +125,41 @@ struct DaemonState {
     std::string label;
 };
 
+struct WorkflowSettings {
+    std::string model = "Real-ESRGANv3-anime-x2";
+    std::string format = "";
+    int quality = 90;
+    int jpeg_subsampling = 420;
+    int avif_subsampling = 420;
+    int avif_speed = 6;
+    bool webp_lossless = false;
+    int webp_method = -1;
+    int png_level = -1;
+    std::string output_size_mode = "native";
+    double output_scale = 2.0;
+    int output_width = 0;
+    int output_height = 0;
+    bool lock_aspect = true;
+    std::string custom_out_dir = "";
+    std::string filename_template = "";
+    upix::OverwritePolicy overwrite_policy = upix::OverwritePolicy::Overwrite;
+    bool overwrite_original = false;
+    bool backup_original = true;
+    bool recursive = false;
+    bool tta_mode = false;
+    bool double_upscale = false;
+    bool force = false;
+
+    bool equals(const WorkflowSettings& other) const noexcept;
+};
+
+struct WorkflowPreset {
+    std::string id;
+    std::string name;
+    bool builtin = false;
+    WorkflowSettings settings;
+};
+
 struct Snapshot {
     static constexpr const char* kDefaultModel = "Real-ESRGANv3-anime-x2";
 
@@ -161,6 +196,10 @@ struct Snapshot {
     bool dark_mode = true;
     bool reduce_motion = false;
     std::string language = "auto";    // "auto" | "zh-CN" | "en"
+
+    std::vector<WorkflowPreset> presets;
+    std::string active_preset_id;
+    bool preset_modified = false;
 
     std::string models_dir;
     std::string logs_dir;
@@ -260,6 +299,12 @@ public:
     void setReduceMotion(bool reduce);
     void setLanguage(const std::string& lang, bool persist = true);
 
+    bool applyPreset(const std::string& presetId);
+    bool saveActivePreset();
+    bool savePresetAs(const std::string& name, std::string* errorOut = nullptr);
+    bool resetActivePreset();
+    bool deletePreset(const std::string& presetId);
+
     void setModelSource(const std::string& src);
     void refreshModels();
     void importModels(const std::vector<std::string>& paths);
@@ -302,6 +347,7 @@ private:
     void startModelDownload(const std::string& name, std::optional<upix::RemoteModel> prefetched);
     void loadPrefs();
     void scheduleSavePrefs();
+    void updatePresetDirtyLocked();
     void assignNotice(std::string msg, NoticeSeverity severity);
     void publishLocked();
     void notifyWakeup();

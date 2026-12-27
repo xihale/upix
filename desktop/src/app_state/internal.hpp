@@ -39,33 +39,10 @@ inline constexpr std::size_t kMaxHostLogLines = 512;
 
 namespace detail {
 
-struct PrefsData {
-    std::string model = Snapshot::kDefaultModel;
-    std::string format = "";
-    int quality = 90;
-    int jpeg_subsampling = 420;
-    int avif_subsampling = 420;
-    int avif_speed = 6;
-    bool webp_lossless = false;
-    int webp_method = -1;
-    int png_level = -1;
-    std::string output_size_mode = "native";
-    double output_scale = 2.0;
-    int output_width = 0;
-    int output_height = 0;
-    bool lock_aspect = true;
-    std::string custom_out_dir = "";
-    std::string filename_template = "";
-    upix::OverwritePolicy overwrite_policy = upix::OverwritePolicy::Overwrite;
-    bool overwrite_original = false;
-    bool backup_original = true;
-    bool recursive = false;
+struct MachinePrefs {
     bool gpu = true;
     int gpu_id = -1;
     int tile_size = 0;
-    bool tta_mode = false;
-    bool double_upscale = false;
-    bool force = false;
     bool dark_mode = true;
     bool reduce_motion = false;
     std::string language = "auto";
@@ -73,6 +50,21 @@ struct PrefsData {
     int host_port = 9527;
     int daemon_idle_secs = 300;
 };
+
+struct PrefsData {
+    static constexpr int kCurrentSchemaVersion = 2;
+
+    int schema_version = kCurrentSchemaVersion;
+    std::string active_preset_id;
+    WorkflowSettings workflow;
+    MachinePrefs machine;
+    std::vector<WorkflowPreset> custom_presets;
+};
+
+std::vector<WorkflowPreset> builtinWorkflowPresets();
+WorkflowSettings sanitizeWorkflowSettings(WorkflowSettings s);
+WorkflowSettings extractWorkflowSettings(const Snapshot& snap);
+void applyWorkflowSettingsToSnapshot(Snapshot& snap, const WorkflowSettings& s);
 
 bool isSupportedImage(const std::filesystem::path& p);
 bool shouldSkipUpixDir(const std::filesystem::path& p);

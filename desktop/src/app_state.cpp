@@ -159,6 +159,7 @@ void AppState::notifyWakeup() {
 }
 
 void AppState::publishLocked() {
+    updatePresetDirtyLocked();
     std::size_t doneCnt = 0;
     std::size_t failedCnt = 0;
     bool hasBatch = false;
@@ -290,6 +291,8 @@ void AppState::applyFixture(const std::string& state) {
 #endif
     snap_.models_dir = "/home/xihale/.local/share/upix/models";
     snap_.logs_dir = "/home/xihale/.config/upix/logs";
+    snap_.presets = detail::builtinWorkflowPresets();
+    snap_.active_preset_id = "builtin:anime-2x-webp";
     snap_.model = "AnimeSharp-x4";
     snap_.installed = {
         {"Real-ESRGANv3-anime-x2", "anime-x2", 2, "1.8 MB", "动漫", false, false},

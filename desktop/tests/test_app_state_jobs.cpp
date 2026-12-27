@@ -1056,6 +1056,180 @@ int main() {
         unsetEnvVar("UPIX_FAKE");
     }
 
+    // 15. Workflow presets & gui-prefs.json v2 (v1 migration, apply, dirty-state, CRUD, persistence, running lock)
+    {
+        setEnvVar("UPIX_FAKE", "1");
+        const fs::path v1PrefsFile = tmpRoot / "v1_legacy_prefs.json";
+        writeDummyFile(
+            v1PrefsFile,
+            "{\n"
+            "  \"model\": \"AnimeSharp-x4\",\n"
+            "  \"format\": \"webp\",\n"
+            "  \"quality\": 82,\n"
+            "  \"filename_template\": \"{stem}_v1\",\n"
+            "  \"overwrite_policy\": \"rename\",\n"
+            "  \"recursive\": true,\n"
+            "  \"tta_mode\": true,\n"
+            "  \"double_upscale\": true,\n"
+            "  \"gpu\": false,\n"
+            "  \"gpu_id\": 2,\n"
+            "  \"tile_size\": 256,\n"
+            "  \"dark_mode\": false,\n"
+            "  \"reduce_motion\": true,\n"
+            "  \"language\": \"en\",\n"
+            "  \"model_source\": \"github\",\n"
+            "  \"host_port\": 9601,\n"
+            "  \"daemon_idle_secs\": 900\n"
+            "}\n");
+
+        std::string savedCustomId;
+        unsetEnvVar("UPIX_FAKE");
+
+        {
+            upix::gui::AppState app(v1PrefsFile.string());
+            auto s = app.snapshot();
+            CHECK(s.model == "AnimeSharp-x4");
+            CHECK(s.format == "webp");
+            CHECK(s.quality == 82);
+            CHECK(s.filename_template == "{stem}_v1");
+            CHECK(s.overwrite_policy == upix::OverwritePolicy::Rename);
+            CHECK(s.recursive);
+            CHECK(s.tta_mode);
+            CHECK(s.double_upscale);
+            CHECK(!s.gpu);
+            CHECK(s.gpu_id == 2);
+            CHECK(s.tile_size == 256);
+            CHECK(!s.dark_mode);
+            CHECK(s.reduce_motion);
+            CHECK(s.language == "en");
+            CHECK(s.model_source == "github");
+            CHECK(s.host.port == 9601);
+            CHECK(s.daemon.idle_secs == 900);
+            CHECK(s.presets.size() >= 3);
+            CHECK(s.active_preset_id.empty());
+            CHECK(!s.preset_modified);
+
+            // 15b. Apply built-in preset updates workflow fields atomically and preserves machine-local fields.
+            CHECK(app.applyPreset("builtin:photo-4x-png"));
+            s = app.snapshot();
+            CHECK(s.active_preset_id == "builtin:photo-4x-png");
+            CHECK(!s.preset_modified);
+            CHECK(s.model == "Real-ESRGANv3-general-x4");
+            CHECK(s.format == "png");
+            CHECK(s.tta_mode);
+            CHECK(!s.double_upscale);
+            CHECK(!s.recursive);
+            // Machine-local fields untouched
+            CHECK(!s.gpu);
+            CHECK(s.gpu_id == 2);
+            CHECK(s.tile_size == 256);
+            CHECK(!s.dark_mode);
+            CHECK(s.reduce_motion);
+            CHECK(s.language == "en");
+            CHECK(s.model_source == "github");
+            CHECK(s.host.port == 9601);
+            CHECK(s.daemon.idle_secs == 900);
+
+            // Editing machine-local fields must NOT mark preset as modified.
+            app.setTileSize(512);
+            app.setDarkMode(true);
+            CHECK(!app.snapshot().preset_modified);
+            app.setTileSize(256);
+            app.setDarkMode(false);
+
+            // 15c. Editing workflow fields marks active preset as modified without mutating saved preset; Reset reverts.
+            app.setQuality(77);
+            app.setFilenameTemplate("{stem}_custom");
+            app.setTtaMode(false);
+            s = app.snapshot();
+            CHECK(s.preset_modified);
+            CHECK(s.quality == 77);
+            CHECK(s.filename_template == "{stem}_custom");
+            CHECK(!s.tta_mode);
+            // Built-in preset cannot be overwritten or deleted
+            CHECK(!app.saveActivePreset());
+            CHECK(!app.deletePreset("builtin:photo-4x-png"));
+
+            CHECK(app.resetActivePreset());
+            s = app.snapshot();
+            CHECK(!s.preset_modified);
+            CHECK(s.quality == 95);
+            CHECK(s.filename_template.empty());
+            CHECK(s.tta_mode);
+
+            // 15d. Validation on savePresetAs (empty, whitespace, built-in collision, duplicate custom).
+            std::string err;
+            CHECK(!app.savePresetAs("", &err));
+            CHECK(!err.empty());
+            CHECK(!app.savePresetAs("   \t  ", &err));
+            CHECK(!app.savePresetAs("Photo 4x PNG", &err));
+            CHECK(!app.savePresetAs("photo 4x png", &err));
+
+            // Save a custom preset from tweaked settings.
+            app.setFormat("webp");
+            app.setQuality(88);
+            app.setFilenameTemplate("{stem}_{scale}");
+            app.setRecursive(true);
+            CHECK(app.snapshot().preset_modified);
+
+            CHECK(app.savePresetAs("  My Batch Profile  ", &err));
+            s = app.snapshot();
+            CHECK(!s.preset_modified);
+            CHECK(!s.active_preset_id.empty());
+            savedCustomId = s.active_preset_id;
+            CHECK(savedCustomId.rfind("custom:", 0) == 0);
+            CHECK(!app.savePresetAs("my batch profile", &err));
+
+            // Update custom preset via saveActivePreset.
+            app.setQuality(93);
+            CHECK(app.snapshot().preset_modified);
+            CHECK(app.saveActivePreset());
+            CHECK(!app.snapshot().preset_modified);
+        }
+
+        // 15e. Restart persistence: reload v2 gui-prefs.json and verify custom presets + active selection + schema_version.
+        {
+            std::ifstream rawIn(v1PrefsFile, std::ios::binary);
+            std::ostringstream rawSs;
+            rawSs << rawIn.rdbuf();
+            const std::string rawJson = rawSs.str();
+            CHECK(rawJson.find("\"schema_version\":2") != std::string::npos);
+            CHECK(rawJson.find("\"active_preset_id\"") != std::string::npos);
+            CHECK(rawJson.find("\"presets\"") != std::string::npos);
+            CHECK(rawJson.find("My Batch Profile") != std::string::npos);
+
+            upix::gui::AppState reloaded(v1PrefsFile.string());
+            auto s = reloaded.snapshot();
+            CHECK(s.active_preset_id == savedCustomId);
+            CHECK(!s.preset_modified);
+            CHECK(s.format == "webp");
+            CHECK(s.quality == 93);
+            CHECK(s.filename_template == "{stem}_{scale}");
+            CHECK(s.recursive);
+            CHECK(s.host.port == 9601);
+            CHECK(s.daemon.idle_secs == 900);
+
+            // Switch to another built-in preset, then delete custom preset.
+            CHECK(reloaded.applyPreset("builtin:fast-batch-jpg"));
+            CHECK(reloaded.snapshot().format == "jpg");
+            CHECK(reloaded.snapshot().overwrite_policy == upix::OverwritePolicy::Skip);
+            CHECK(reloaded.deletePreset(savedCustomId));
+            CHECK(!reloaded.deletePreset(savedCustomId));
+
+            // 15f. Running-job lock guards block preset switching, CRUD, and TTA toggle.
+            reloaded.applyFixture("running");
+            CHECK(reloaded.snapshot().job.phase == upix::gui::JobPhase::Running);
+            CHECK(!reloaded.applyPreset("builtin:anime-2x-webp"));
+            CHECK(!reloaded.saveActivePreset());
+            CHECK(!reloaded.savePresetAs("Blocked While Running"));
+            CHECK(!reloaded.resetActivePreset());
+            CHECK(!reloaded.deletePreset("builtin:anime-2x-webp"));
+            const bool ttaBefore = reloaded.snapshot().tta_mode;
+            reloaded.setTtaMode(!ttaBefore);
+            CHECK(reloaded.snapshot().tta_mode == ttaBefore);
+        }
+    }
+
     fs::remove_all(tmpRoot, ec);
     std::println("test_app_state_jobs: PASS");
     return 0;
