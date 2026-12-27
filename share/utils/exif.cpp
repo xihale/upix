@@ -1,9 +1,11 @@
 // EXIF orientation: JPEG APP1 parse + pixel bake-in. See exif.hpp.
 #include "exif.hpp"
 #include "image.hpp"
+#include "tiff_ifd.hpp"
 
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -14,63 +16,49 @@ auto be16(const uint8_t* p) -> uint16_t {
     return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
 }
 
-auto le16(const uint8_t* p) -> uint16_t {
-    return static_cast<uint16_t>((static_cast<uint16_t>(p[1]) << 8) | p[0]);
+struct OrientationEntry {
+    bool little_endian = false;
+    size_t value_offset = 0;
+    uint16_t value = 1;
+};
+
+// Locate the IFD0 Orientation tag (0x0112, SHORT, count >= 1) in a TIFF buffer
+// with strict full-table bounds validation.
+auto find_orientation_entry(std::span<const uint8_t> tiff) -> std::optional<OrientationEntry> {
+    const auto header = detail::parse_tiff_header(tiff);
+    if (!header.has_value()) {
+        return std::nullopt;
+    }
+    const auto ifd0 = detail::resolve_tiff_ifd0(tiff, *header, 65535u, /*require_full_table=*/true);
+    if (!ifd0.has_value()) {
+        return std::nullopt;
+    }
+    std::optional<OrientationEntry> found;
+    detail::for_each_tiff_ifd_entry(ifd0->entries, header->little_endian, [&](const detail::TiffIfdEntry& entry) {
+        if (entry.tag != 0x0112u || entry.type != 3u || entry.count < 1u) {
+            return true;
+        }
+        // count == 1: the value sits in the first two bytes of the value
+        // field (left-justified, endian-following).
+        const size_t value_offset = ifd0->table_offset + entry.value_offset;
+        found = OrientationEntry{
+            .little_endian = header->little_endian,
+            .value_offset = value_offset,
+            .value = detail::read_tiff_u16(tiff.data() + value_offset, header->little_endian),
+        };
+        return false;
+    });
+    return found;
 }
 
 // Orientation out of a TIFF header + IFD0, everything bounds-checked against
 // [tiff, tiff + tiff_len). Any malformation returns 1 (no-op semantics).
 auto orientation_from_tiff(const uint8_t* tiff, size_t tiff_len) -> int {
-    if (tiff_len < 8) {
+    const auto entry = find_orientation_entry(std::span<const uint8_t>{tiff, tiff_len});
+    if (!entry.has_value()) {
         return 1;
     }
-    bool little = false;
-    if (tiff[0] == 'I' && tiff[1] == 'I') {
-        little = true;
-    } else if (tiff[0] == 'M' && tiff[1] == 'M') {
-        little = false;
-    } else {
-        return 1;
-    }
-    const auto rd16 = [&](const uint8_t* p) {
-        return little ? le16(p) : be16(p);
-    };
-    const auto rd32 = [&](const uint8_t* p) -> uint32_t {
-        if (little) {
-            return static_cast<uint32_t>(p[0]) |
-                   (static_cast<uint32_t>(p[1]) << 8) |
-                   (static_cast<uint32_t>(p[2]) << 16) |
-                   (static_cast<uint32_t>(p[3]) << 24);
-        }
-        return (static_cast<uint32_t>(p[0]) << 24) |
-               (static_cast<uint32_t>(p[1]) << 16) |
-               (static_cast<uint32_t>(p[2]) << 8) |
-               static_cast<uint32_t>(p[3]);
-    };
-    if (rd16(tiff + 2) != 42) {
-        return 1;  // TIFF magic
-    }
-    const uint32_t ifd_off = rd32(tiff + 4);
-    if (static_cast<size_t>(ifd_off) + 2 > tiff_len) {
-        return 1;
-    }
-    const uint16_t entries = rd16(tiff + ifd_off);
-    // 12 bytes per entry, accumulated in size_t so a hostile entry count
-    // can neither overflow nor walk past the segment.
-    if (static_cast<size_t>(ifd_off) + 2 + 12ull * entries > tiff_len) {
-        return 1;
-    }
-    for (uint16_t i = 0; i < entries; ++i) {
-        const uint8_t* e = tiff + ifd_off + 2 + 12ull * i;
-        if (rd16(e) != 0x0112) continue;  // Orientation
-        if (rd16(e + 2) != 3) continue;   // type must be SHORT
-        if (rd32(e + 4) < 1) continue;    // count
-        // count == 1: the value sits in the first two bytes of the value
-        // field (left-justified, endian-following).
-        const uint16_t value = rd16(e + 8);
-        return value >= 1 && value <= 8 ? value : 1;
-    }
-    return 1;
+    return entry->value >= 1u && entry->value <= 8u ? static_cast<int>(entry->value) : 1;
 }
 
 // Mirror left-right (orientation 2), in place.
@@ -176,12 +164,7 @@ auto strip_exif_header(std::span<const uint8_t> raw) -> std::span<const uint8_t>
     if (raw.size() >= 6 && std::memcmp(raw.data(), "Exif\0\0", 6) == 0) {
         raw = raw.subspan(6);
     }
-    if (raw.size() < 8) {
-        return {};
-    }
-    const bool is_le = (raw[0] == 'I' && raw[1] == 'I' && le16(raw.data() + 2) == 42);
-    const bool is_be = (raw[0] == 'M' && raw[1] == 'M' && be16(raw.data() + 2) == 42);
-    if (!is_le && !is_be) {
+    if (!detail::parse_tiff_header(raw).has_value()) {
         return {};
     }
     return raw;
@@ -195,64 +178,12 @@ auto parse_tiff_exif_orientation(const uint8_t* tiff, size_t len) -> int {
 }
 
 auto normalize_exif_orientation(std::vector<uint8_t>& tiff) -> bool {
-    if (tiff.size() < 8) {
+    const auto entry = find_orientation_entry(tiff);
+    if (!entry.has_value() || entry->value == 1u) {
         return false;
     }
-    uint8_t* const base = tiff.data();
-    const size_t tiff_len = tiff.size();
-    bool little = false;
-    if (base[0] == 'I' && base[1] == 'I') {
-        little = true;
-    } else if (base[0] == 'M' && base[1] == 'M') {
-        little = false;
-    } else {
-        return false;
-    }
-    const auto rd16 = [&](const uint8_t* p) {
-        return little ? le16(p) : be16(p);
-    };
-    const auto rd32 = [&](const uint8_t* p) -> uint32_t {
-        if (little) {
-            return static_cast<uint32_t>(p[0]) |
-                   (static_cast<uint32_t>(p[1]) << 8) |
-                   (static_cast<uint32_t>(p[2]) << 16) |
-                   (static_cast<uint32_t>(p[3]) << 24);
-        }
-        return (static_cast<uint32_t>(p[0]) << 24) |
-               (static_cast<uint32_t>(p[1]) << 16) |
-               (static_cast<uint32_t>(p[2]) << 8) |
-               static_cast<uint32_t>(p[3]);
-    };
-    if (rd16(base + 2) != 42) {
-        return false;
-    }
-    const uint32_t ifd_off = rd32(base + 4);
-    if (static_cast<size_t>(ifd_off) + 2 > tiff_len) {
-        return false;
-    }
-    const uint16_t entries = rd16(base + ifd_off);
-    if (static_cast<size_t>(ifd_off) + 2 + 12ull * entries > tiff_len) {
-        return false;
-    }
-    for (uint16_t i = 0; i < entries; ++i) {
-        uint8_t* e = base + ifd_off + 2 + 12ull * i;
-        if (rd16(e) != 0x0112) continue;  // Orientation
-        if (rd16(e + 2) != 3) continue;   // SHORT
-        if (rd32(e + 4) < 1) continue;    // count
-        const uint16_t cur = rd16(e + 8);
-        if (cur == 1) {
-            return false;
-        }
-        if (little) {
-            e[8] = 0x01;
-            e[9] = 0x00;
-        } else {
-            e[8] = 0x00;
-            e[9] = 0x01;
-        }
-        return true;
-    }
-    return false;
+    detail::write_tiff_u16(tiff.data() + entry->value_offset, entry->little_endian, 1u);
+    return true;
 }
 
 auto parse_jpeg_exif_orientation(const uint8_t* data, size_t len) -> int {

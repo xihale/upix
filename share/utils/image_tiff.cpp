@@ -1,5 +1,6 @@
 #include "image_internal.hpp"
 #include "exif.hpp"
+#include "tiff_ifd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -269,24 +270,6 @@ constexpr std::array<uint16_t, 7> kExifAsciiTags = {
     TIFFTAG_COPYRIGHT,         // 0x8298
 };
 
-auto read_u16_end(const uint8_t* p, bool little) noexcept -> uint16_t {
-    return little
-               ? static_cast<uint16_t>(static_cast<unsigned>(p[0]) | (static_cast<unsigned>(p[1]) << 8))
-               : static_cast<uint16_t>((static_cast<unsigned>(p[0]) << 8) | static_cast<unsigned>(p[1]));
-}
-
-auto read_u32_end(const uint8_t* p, bool little) noexcept -> uint32_t {
-    return little
-               ? (static_cast<uint32_t>(p[0]) |
-                  (static_cast<uint32_t>(p[1]) << 8) |
-                  (static_cast<uint32_t>(p[2]) << 16) |
-                  (static_cast<uint32_t>(p[3]) << 24))
-               : ((static_cast<uint32_t>(p[0]) << 24) |
-                  (static_cast<uint32_t>(p[1]) << 16) |
-                  (static_cast<uint32_t>(p[2]) << 8) |
-                  static_cast<uint32_t>(p[3]));
-}
-
 // Build a minimal valid little-endian EXIF TIFF blob from IFD0 ASCII tags
 // present on a decoded TIFF file (plus normalized Orientation=1).
 auto extract_exif_blob_from_tiff(TIFF* tif) -> std::vector<uint8_t> {
@@ -392,50 +375,45 @@ auto extract_exif_blob_from_tiff(TIFF* tif) -> std::vector<uint8_t> {
 // onto the output TIFF handle.
 void apply_exif_blob_to_tiff(TIFF* tif, const std::vector<uint8_t>& raw_exif) {
     const auto tiff = exif::strip_exif_header(raw_exif);
-    if (tiff.size() < 8u || tiff.size() > kMaxExifBytes) {
+    if (tiff.empty() || tiff.size() > kMaxExifBytes) {
         return;
     }
-    const bool little = (tiff[0] == 'I' && tiff[1] == 'I');
-    const uint32_t ifd_off = read_u32_end(tiff.data() + 4, little);
-    if (ifd_off > tiff.size() || tiff.size() - ifd_off < 2u) {
+    const auto header = parse_tiff_header(tiff);
+    if (!header.has_value()) {
         return;
     }
-    const uint16_t count = read_u16_end(tiff.data() + ifd_off, little);
-    const size_t max_entries = std::min<size_t>(count, 512u);
-    size_t pos = static_cast<size_t>(ifd_off) + 2u;
+    const auto ifd0 = resolve_tiff_ifd0(tiff, *header, 512u);
+    if (!ifd0.has_value()) {
+        return;
+    }
 
-    for (size_t i = 0; i < max_entries; ++i, pos += 12u) {
-        if (pos > tiff.size() || tiff.size() - pos < 12u) {
-            break;
+    for_each_tiff_ifd_entry(ifd0->entries, header->little_endian, [&](const TiffIfdEntry& entry) {
+        if (entry.type != 2u || entry.count == 0u || entry.count > kMaxExifBytes) {
+            return true;
         }
-        const uint16_t tag = read_u16_end(tiff.data() + pos, little);
-        const uint16_t type = read_u16_end(tiff.data() + pos + 2, little);
-        const uint32_t num = read_u32_end(tiff.data() + pos + 4, little);
-        if (type != 2u || num == 0u || num > kMaxExifBytes) {
-            continue;
-        }
-        if (std::find(kExifAsciiTags.begin(), kExifAsciiTags.end(), tag) == kExifAsciiTags.end()) {
-            continue;
+        if (std::find(kExifAsciiTags.begin(), kExifAsciiTags.end(), entry.tag) == kExifAsciiTags.end()) {
+            return true;
         }
         const uint8_t* str_ptr = nullptr;
-        if (num <= 4u) {
-            str_ptr = tiff.data() + pos + 8u;
+        if (entry.count <= 4u) {
+            str_ptr = ifd0->entries.data() + entry.value_offset;
         } else {
-            const uint32_t val_off = read_u32_end(tiff.data() + pos + 8u, little);
-            if (val_off > tiff.size() || num > tiff.size() - val_off) {
-                continue;
+            const uint32_t val_off = read_tiff_u32(ifd0->entries.data() + entry.value_offset, header->little_endian);
+            if (val_off > tiff.size() || entry.count > tiff.size() - val_off) {
+                return true;
             }
             str_ptr = tiff.data() + val_off;
         }
         size_t str_len = 0;
-        while (str_len < num && str_ptr[str_len] != 0) {
+        while (str_len < entry.count && str_ptr[str_len] != 0) {
             ++str_len;
         }
         if (str_len > 0) {
             std::string val(reinterpret_cast<const char*>(str_ptr), str_len);
-            TIFFSetField(tif, tag, val.c_str());
+            TIFFSetField(tif, entry.tag, val.c_str());
         }
-    }
+        return true;
+    });
 }
 
 inline void unpremultiply_pixel(uint8_t* px, int color_channels, uint8_t alpha) noexcept {
