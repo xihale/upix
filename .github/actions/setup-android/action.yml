@@ -50,10 +50,14 @@ runs:
       run: |
         ndk="$(sed -n 's/^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
           apps/app/build.gradle.kts | head -n1)"
-        [[ -n "$ndk" ]] || { echo "ndkVersion not found in apps/app/build.gradle.kts" >&2; exit 1; }
-        echo "version=${ndk}" >> "$GITHUB_OUTPUT"
-        echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ndk}" >> "$GITHUB_ENV"
-        echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${ndk}" >> "$GITHUB_ENV"
+        [[ -n "${ndk}" ]] || { echo "ndkVersion not found in apps/app/build.gradle.kts" >&2; exit 1; }
+        [[ "${ndk}" =~ ^[0-9]+(\.[0-9]+){2,3}$ ]] || {
+          echo "invalid ndkVersion in apps/app/build.gradle.kts: '${ndk}' (expected numeric version like 29.0.14206865)" >&2
+          exit 1
+        }
+        printf 'version=%s\n' "${ndk}" >> "${GITHUB_OUTPUT}"
+        printf 'ANDROID_NDK_HOME=%s/ndk/%s\n' "${ANDROID_HOME}" "${ndk}" >> "${GITHUB_ENV}"
+        printf 'ANDROID_NDK_ROOT=%s/ndk/%s\n' "${ANDROID_HOME}" "${ndk}" >> "${GITHUB_ENV}"
 
     - name: Cache pinned NDK
       id: ndk-cache
@@ -66,8 +70,9 @@ runs:
     - name: Install pinned NDK
       if: inputs.install-ndk == 'true' && steps.ndk-cache.outputs.cache-hit != 'true'
       shell: bash
+      env:
+        NDK_VERSION: ${{ steps.ndk-ver.outputs.version }}
       run: |
-        ndk="${{ steps.ndk-ver.outputs.version }}"
-        if [[ ! -f "${ANDROID_HOME}/ndk/${ndk}/source.properties" ]]; then
-          sdkmanager --install "ndk;${ndk}"
+        if [[ ! -f "${ANDROID_HOME}/ndk/${NDK_VERSION}/source.properties" ]]; then
+          sdkmanager --install "ndk;${NDK_VERSION}"
         fi
