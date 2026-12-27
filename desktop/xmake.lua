@@ -141,7 +141,6 @@ target("upix")
         "src/app_state/models.cpp",
         "src/app_state/host.cpp",
         "src/i18n.cpp",
-        "src/qrcodegen.cpp",
         "src/views/shell.cpp",
         "src/views/workbench.cpp",
         "src/views/workbench/stage_overlays.cpp",
@@ -177,7 +176,7 @@ target("test_app_state_jobs")
     add_tests("default", {rundir = "$(projectdir)"})
     add_deps("upix-core")
     add_packages("ncnn~runtime", "libwebp", "libpng", "libjpeg", "libdeflate",
-                 "yyjson", "qr-code-generator-cpp", "libsodium", "libcurl", "libzip")
+                 "yyjson", "libsodium", "libcurl", "libzip")
     if has_config("avif-encoder") or has_config("avif-decoder") then
         add_packages("libavif")
     end
@@ -195,8 +194,7 @@ target("test_app_state_jobs")
               "src/app_state/jobs.cpp",
               "src/app_state/models.cpp",
               "src/app_state/host.cpp",
-              "src/i18n.cpp",
-              "src/qrcodegen.cpp")
+              "src/i18n.cpp")
     set_targetdir("$(projectdir)/desktop/build/tests")
 
 -- Headless Geist math, slider magnet, DPI snap & motion spring test

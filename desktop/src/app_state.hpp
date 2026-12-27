@@ -15,7 +15,6 @@
 #include "utils/encoder_options.hpp"
 #include "utils/image.hpp"
 #include "utils/local_socket.hpp"
-#include "qrcodegen.hpp"
 
 #include <atomic>
 #include <chrono>

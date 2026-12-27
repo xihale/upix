@@ -2,6 +2,8 @@
 #include "views/host/internal.hpp"
 #include "i18n.hpp"
 
+#include "qrcodegen.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
