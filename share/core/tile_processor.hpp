@@ -6,7 +6,7 @@
 #include <string>
 #include <cstdint>
 #include "core/tile_types.hpp"
-#include "utils/expected.hpp"
+#include <expected>
 
 namespace upix {
 
@@ -36,37 +36,22 @@ public:
     // takes 3 input channels (engine.model_input_channels() == 3) has its alpha
     // split off: the net sees RGB and the output's 4th channel is carried by
     // the same host-side bicubic the u8 path's alpha bypass uses.
-    auto process_image(
-        const float* input_data,
-        float* output_data,
-        int input_width,
-        int input_height,
-        int channels,
-        Engine& engine,
-        const TileConfig& config,
-        std::function<void(const ProcessingProgress&)> progress_callback = {},
-        const std::atomic<bool>& cancel_flag = {}
-    ) -> expected<void, TileProcessorError>;
+    auto process_image(const float* input_data, float* output_data, int input_width, int input_height, int channels,
+                       Engine& engine, const TileConfig& config,
+                       std::function<void(const ProcessingProgress&)> progress_callback = {},
+                       const std::atomic<bool>& cancel_flag = {}) -> std::expected<void, TileProcessorError>;
 
-    auto process_image_u8(
-        const uint8_t* input_data,
-        uint8_t* output_data,
-        int input_width,
-        int input_height,
-        int channels,
-        Engine& engine,
-        const TileConfig& config,
-        std::function<void(const ProcessingProgress&)> progress_callback = {},
-        const std::atomic<bool>& cancel_flag = {},
-        bool enable_alpha_bicubic = true,
-        // Optional streaming sink (RowBandSink in tile_types.hpp): when set,
-        // finalized output bands are handed to it in order and `output_data`
-        // may be null — no whole-frame buffer is written (or required). The
-        // banded GPU queue tier and the host banded path both honor it, and so
-        // does the alpha-bicubic bypass (its alpha rows are scaled per band,
-        // in flush order).
-        RowBandSink row_band_sink = {}
-    ) -> expected<void, TileProcessorError>;
+    auto process_image_u8(const uint8_t* input_data, uint8_t* output_data, int input_width, int input_height,
+                          int channels, Engine& engine, const TileConfig& config,
+                          std::function<void(const ProcessingProgress&)> progress_callback = {},
+                          const std::atomic<bool>& cancel_flag = {}, bool enable_alpha_bicubic = true,
+                          // Optional streaming sink (RowBandSink in tile_types.hpp): when set,
+                          // finalized output bands are handed to it in order and `output_data`
+                          // may be null — no whole-frame buffer is written (or required). The
+                          // banded GPU queue tier and the host banded path both honor it, and so
+                          // does the alpha-bicubic bypass (its alpha rows are scaled per band,
+                          // in flush order).
+                          RowBandSink row_band_sink = {}) -> std::expected<void, TileProcessorError>;
 
     // Single-pass or two-pass (Double-Upscale) u8 orchestration shared by CLI
     // and BatchRunner. When `double_upscale` is false, delegates directly to
@@ -74,33 +59,20 @@ public:
     // overflow bounds on both intermediate and final dimensions before Pass 1,
     // writes Pass 1 to an intermediate Image, checks `cancel_flag`, and feeds
     // that buffer into Pass 2 (honoring `row_band_sink` on Pass 2).
-    auto process_image_u8_multipass(
-        const uint8_t* input_data,
-        uint8_t* output_data,
-        int input_width,
-        int input_height,
-        int channels,
-        Engine& engine,
-        const TileConfig& config,
-        bool double_upscale,
-        std::function<void(const ProcessingProgress&)> progress_callback = {},
-        const std::atomic<bool>& cancel_flag = {},
-        bool enable_alpha_bicubic = true,
-        RowBandSink row_band_sink = {}
-    ) -> expected<void, TileProcessorError>;
+    auto process_image_u8_multipass(const uint8_t* input_data, uint8_t* output_data, int input_width, int input_height,
+                                    int channels, Engine& engine, const TileConfig& config, bool double_upscale,
+                                    std::function<void(const ProcessingProgress&)> progress_callback = {},
+                                    const std::atomic<bool>& cancel_flag = {}, bool enable_alpha_bicubic = true,
+                                    RowBandSink row_band_sink = {}) -> std::expected<void, TileProcessorError>;
 
     // Single-pass or two-pass (Double-Upscale) 16-bit orchestration using the
     // float32 inference pipeline. Accepts either 8-bit or 16-bit input Image
     // and writes quantized 16-bit samples into `output`.
-    auto process_image_u16_multipass(
-        const Image& input,
-        Image& output,
-        Engine& engine,
-        const TileConfig& config,
-        bool double_upscale,
-        std::function<void(const ProcessingProgress&)> progress_callback = {},
-        const std::atomic<bool>& cancel_flag = {}
-    ) -> expected<void, TileProcessorError>;
+    auto
+    process_image_u16_multipass(const Image& input, Image& output, Engine& engine, const TileConfig& config,
+                                bool double_upscale,
+                                std::function<void(const ProcessingProgress&)> progress_callback = {},
+                                const std::atomic<bool>& cancel_flag = {}) -> std::expected<void, TileProcessorError>;
 
     // Extract one tile as interleaved floats. `src_channels` is the source
     // pixel stride, `dst_channels` the tile stride; copying only the leading

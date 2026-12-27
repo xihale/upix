@@ -110,8 +110,7 @@ auto resolve_output_path(
     return resolved;
 }
 
-auto ProcessingConfig::load(const std::filesystem::path& path)
-    -> expected<ProcessingConfig, std::string> {
+auto ProcessingConfig::load(const std::filesystem::path& path) -> std::expected<ProcessingConfig, std::string> {
 
     std::ifstream file(path);
     if (!file.is_open()) {
@@ -297,7 +296,7 @@ auto ProcessingConfig::validate() const -> std::vector<std::string> {
     return errors;
 }
 
-auto parse_gpu_id_spec(std::string_view spec) -> expected<ParsedGpuSpec, std::string> {
+auto parse_gpu_id_spec(std::string_view spec) -> std::expected<ParsedGpuSpec, std::string> {
     auto trim = [](std::string_view sv) -> std::string_view {
         size_t start = 0;
         while (start < sv.size() && ascii_isspace(static_cast<unsigned char>(sv[start]))) {
@@ -399,9 +398,8 @@ auto parse_gpu_id_spec(std::string_view spec) -> expected<ParsedGpuSpec, std::st
     return out;
 }
 
-auto resolve_batch_gpu_targets(
-    const ProcessingConfig& config,
-    std::span<const DeviceCapability> devices) -> expected<std::vector<int>, std::string> {
+auto resolve_batch_gpu_targets(const ProcessingConfig& config, std::span<const DeviceCapability> devices)
+    -> std::expected<std::vector<int>, std::string> {
     std::vector<const DeviceCapability*> vulkan_gpus;
     for (const auto& d : devices) {
         if (d.type == DeviceType::GPU_VULKAN && d.device_index >= 0) {
@@ -461,12 +459,8 @@ auto resolve_batch_gpu_targets(
     return std::vector<int>{-1};
 }
 
-auto resolve_output_dimensions(
-    int input_width,
-    int input_height,
-    int native_scale,
-    const ProcessingConfig& config
-) -> expected<ResolvedOutputSize, std::string> {
+auto resolve_output_dimensions(int input_width, int input_height, int native_scale,
+                               const ProcessingConfig& config) -> std::expected<ResolvedOutputSize, std::string> {
     if (input_width <= 0 || input_height <= 0 || native_scale <= 0) {
         return std::unexpected("invalid input dimensions or model scale factor");
     }

@@ -35,6 +35,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <expected>
 
 namespace upix {
 
@@ -117,19 +118,11 @@ NetIoIndexes resolve_net_io_indexes(const ncnn::Net& net) {
     return io;
 }
 
-auto extract_and_unpack_tile(ncnn::Net& net,
-                             ncnn::VulkanDevice* vkdev,
-                             ncnn::VkCompute& cmd,
-                             ncnn::VkAllocator* blob_vkallocator,
-                             ncnn::VkAllocator* staging_vkallocator,
-                             const ncnn::Option& opt,
-                             const NetIoIndexes& io,
-                             const ncnn::VkMat& in_gpu_chw,
-                             int expected_w,
-                             int expected_h,
-                             int expected_c,
-                             const ExtractUnpackOptions& options)
-    -> expected<ncnn::VkMat, EngineError> {
+auto extract_and_unpack_tile(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,
+                             ncnn::VkAllocator* blob_vkallocator, ncnn::VkAllocator* staging_vkallocator,
+                             const ncnn::Option& opt, const NetIoIndexes& io, const ncnn::VkMat& in_gpu_chw,
+                             int expected_w, int expected_h, int expected_c,
+                             const ExtractUnpackOptions& options) -> std::expected<ncnn::VkMat, EngineError> {
     ncnn::Extractor ex = net.create_extractor();
     ex.set_light_mode(true);
     ex.set_blob_vkallocator(blob_vkallocator);
@@ -345,7 +338,8 @@ void record_blend_tile(ncnn::VkCompute& cmd,
 auto extract_tile_for_blend(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,
                             const VkPipelineContext& vk_ctx, const NetIoIndexes& io, const ncnn::VkMat& in_gpu_chw,
                             const TileRegion& region, const TilePadInfo& pad_info, int channels, int out_width,
-                            int out_height, int overlap, int scale_factor) -> expected<ExtractedTile, EngineError> {
+                            int out_height, int overlap,
+                            int scale_factor) -> std::expected<ExtractedTile, EngineError> {
     BlendTileParams blend_params = make_blend_tile_params(
         region, pad_info, channels, out_width, out_height, overlap, scale_factor);
     if (blend_params.tile_out_full_w <= 0 || blend_params.tile_out_full_h <= 0) {
@@ -359,7 +353,7 @@ auto extract_tile_for_blend(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkC
 
 auto allocate_tile_net_input(const TileRegion& region, int input_width, int input_height, int channels, int overlap,
                              int scale_factor, int model_prepadding, size_t in_elemsize,
-                             ncnn::VkAllocator* blob_vkallocator) -> expected<PreparedTile, EngineError> {
+                             ncnn::VkAllocator* blob_vkallocator) -> std::expected<PreparedTile, EngineError> {
     const TilePadInfo pad_info = compute_tile_pad(
         region, input_width, input_height, overlap, scale_factor, model_prepadding);
     if (static_cast<size_t>(pad_info.in_w) * static_cast<size_t>(pad_info.in_h) * static_cast<size_t>(channels) == 0) {
@@ -374,7 +368,7 @@ auto allocate_tile_net_input(const TileRegion& region, int input_width, int inpu
 auto prepare_gpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* crop_pipeline, const ncnn::VkMat& in_gpu_full,
                            const TileRegion& region, int input_width, int input_height, int channels, int overlap,
                            int scale_factor, int model_prepadding, size_t in_elemsize,
-                           ncnn::VkAllocator* blob_vkallocator) -> expected<PreparedTile, EngineError> {
+                           ncnn::VkAllocator* blob_vkallocator) -> std::expected<PreparedTile, EngineError> {
     auto prep = allocate_tile_net_input(region, input_width, input_height, channels, overlap, scale_factor,
                                         model_prepadding, in_elemsize, blob_vkallocator);
     if (!prep.has_value()) return std::unexpected(prep.error());
@@ -746,10 +740,9 @@ void abandon_stalled_float_stream(detail::FloatStreamState& stream,
 
 } // namespace
 
-auto NCNNEngineImpl::process_vulkan_with_gpu_layout(
-    const float* input, float* output, int width, int height,
-    int channels, const std::atomic<bool>& cancel_flag)
-    -> expected<void, EngineError> {
+auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* output, int width, int height,
+                                                    int channels, const std::atomic<bool>& cancel_flag)
+    -> std::expected<void, EngineError> {
     if (vkdev_ == nullptr || preproc_hwc_to_chw_ == nullptr || postproc_chw_to_hwc_ == nullptr) {
         return std::unexpected(EngineError{10, "Vulkan layout pipeline not initialized"});
     }
@@ -929,10 +922,8 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(
     return {};
 }
 
-auto NCNNEngineImpl::submit_float_async(
-    const float* input, float* output, int width, int height,
-    int channels, const std::atomic<bool>& cancel_flag)
-    -> expected<void, EngineError> {
+auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int width, int height, int channels,
+                                        const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> {
     if (!initialized_) {
         return std::unexpected(EngineError{1, "Engine not initialized"});
     }
@@ -1131,7 +1122,7 @@ auto NCNNEngineImpl::submit_float_async(
     return {};
 }
 
-auto NCNNEngineImpl::await_next_float() -> expected<void, EngineError> {
+auto NCNNEngineImpl::await_next_float() -> std::expected<void, EngineError> {
     if (current_device_ != DeviceType::GPU_VULKAN || vkdev_ == nullptr || !gpu_layout_pipeline_ready_) {
         return Engine::await_next_float();
     }
@@ -1198,7 +1189,7 @@ auto NCNNEngineImpl::await_next_float() -> expected<void, EngineError> {
     return {};
 }
 
-auto NCNNEngineImpl::flush_float_stream() -> expected<void, EngineError> {
+auto NCNNEngineImpl::flush_float_stream() -> std::expected<void, EngineError> {
     if (current_device_ != DeviceType::GPU_VULKAN || vkdev_ == nullptr || !gpu_layout_pipeline_ready_) {
         return Engine::flush_float_stream();
     }
@@ -1313,7 +1304,7 @@ auto WatchdogSubmitter::submit_async_fn(std::function<int()> fn) -> std::future<
     return future;
 }
 
-auto WatchdogSubmitter::wait_inflight(std::future<int>& future) -> expected<int, EngineError> {
+auto WatchdogSubmitter::wait_inflight(std::future<int>& future) -> std::expected<int, EngineError> {
     if (timeout_.count() <= 0) {
         return future.get();
     }
@@ -1345,7 +1336,7 @@ auto WatchdogSubmitter::wait_inflight(std::future<int>& future) -> expected<int,
     });
 }
 
-auto WatchdogSubmitter::submit(ncnn::VkCompute& cmd) -> expected<int, EngineError> {
+auto WatchdogSubmitter::submit(ncnn::VkCompute& cmd) -> std::expected<int, EngineError> {
     if (timeout_.count() <= 0 && !state_) {
         return cmd.submit_and_wait();
     }
@@ -1359,20 +1350,14 @@ size_t NCNNEngineImpl::float_stream_depth() const {
     return Engine::float_stream_depth();
 }
 
-auto NCNNEngineImpl::submit_float_async(
-    const float* input, float* output, int width, int height,
-    int channels, const std::atomic<bool>& cancel_flag)
-    -> expected<void, EngineError> {
+auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int width, int height, int channels,
+                                        const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> {
     return Engine::submit_float_async(input, output, width, height, channels, cancel_flag);
 }
 
-auto NCNNEngineImpl::await_next_float() -> expected<void, EngineError> {
-    return Engine::await_next_float();
-}
+auto NCNNEngineImpl::await_next_float() -> std::expected<void, EngineError> { return Engine::await_next_float(); }
 
-auto NCNNEngineImpl::flush_float_stream() -> expected<void, EngineError> {
-    return Engine::flush_float_stream();
-}
+auto NCNNEngineImpl::flush_float_stream() -> std::expected<void, EngineError> { return Engine::flush_float_stream(); }
 #endif // NCNN_VULKAN
 
 } // namespace upix

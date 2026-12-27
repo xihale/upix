@@ -150,7 +150,7 @@ auto sniff_dimensions(const uint8_t* data, size_t size) -> std::pair<uint32_t, u
 
 #if defined(UPIX_WITH_AVIF_DECODER)
 
-auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
+auto load(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError> {
     avifDecoder* decoder = avifDecoderCreate();
     avifImage* image = avifImageCreateEmpty();
     if (!decoder || !image) {
@@ -227,7 +227,7 @@ auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
 
 #else  // !UPIX_WITH_AVIF_DECODER
 
-auto load(std::span<const uint8_t>) -> expected<Image, ImageError> {
+auto load(std::span<const uint8_t>) -> std::expected<Image, ImageError> {
     return std::unexpected(
         ImageError{24, "AVIF decode not built in (rebuild with --avif-decoder=y)"});
 }
@@ -236,9 +236,8 @@ auto load(std::span<const uint8_t>) -> expected<Image, ImageError> {
 
 #if defined(UPIX_WITH_AVIF_ENCODER)
 
-auto save(const Image& image, int quality, const std::string& xmp,
-          const EncoderOptions& opts, const ImageMetadata& metadata)
-    -> expected<std::vector<uint8_t>, ImageError> {
+auto save(const Image& image, int quality, const std::string& xmp, const EncoderOptions& opts,
+          const ImageMetadata& metadata) -> std::expected<std::vector<uint8_t>, ImageError> {
     if (image.channels() != 3 && image.channels() != 4) {
         return std::unexpected(ImageError{18, "AVIF save requires 3 or 4 channels"});
     }
@@ -329,8 +328,7 @@ auto save(const Image& image, int quality, const std::string& xmp,
 #else  // !UPIX_WITH_AVIF_ENCODER
 
 auto save(const Image&, int, const std::string&, const EncoderOptions&,
-          const ImageMetadata&)
-    -> expected<std::vector<uint8_t>, ImageError> {
+          const ImageMetadata&) -> std::expected<std::vector<uint8_t>, ImageError> {
     return std::unexpected(
         ImageError{27, "AVIF encode not built in (rebuild with --avif-encoder=y)"});
 }
@@ -659,7 +657,8 @@ auto load_api() -> const AvifApi& {
 
 }  // namespace
 
-auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {    const AvifApi& api = load_api();
+auto load(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError> {
+    const AvifApi& api = load_api();
     if (!api.decode_ready()) {
         return std::unexpected(ImageError{24, missing_library_message()});
     }
@@ -774,9 +773,8 @@ auto load(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {    c
     return out;
 }
 
-auto save(const Image& image, int quality, const std::string& xmp,
-          const EncoderOptions& opts, const ImageMetadata& metadata)
-    -> expected<std::vector<uint8_t>, ImageError> {
+auto save(const Image& image, int quality, const std::string& xmp, const EncoderOptions& opts,
+          const ImageMetadata& metadata) -> std::expected<std::vector<uint8_t>, ImageError> {
     if (image.channels() != 3 && image.channels() != 4) {
         return std::unexpected(ImageError{18, "AVIF save requires 3 or 4 channels"});
     }

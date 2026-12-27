@@ -1,5 +1,6 @@
 #include "local_socket.hpp"
 #include "network.hpp"  // NetworkError
+#include <expected>
 
 #ifdef _WIN32
 
@@ -81,8 +82,7 @@ LocalSocket& LocalSocket::operator=(LocalSocket&& other) noexcept {
     return *this;
 }
 
-auto LocalSocket::connect(const std::string& path)
-    -> expected<void, NetworkError> {
+auto LocalSocket::connect(const std::string& path) -> std::expected<void, NetworkError> {
     close();
 
     if (path.empty()) {
@@ -247,8 +247,7 @@ LocalServer::~LocalServer() {
     stop();
 }
 
-auto LocalServer::listen(const std::string& path, int backlog)
-    -> expected<void, NetworkError> {
+auto LocalServer::listen(const std::string& path, int backlog) -> std::expected<void, NetworkError> {
     (void)backlog;
     stop();
 
@@ -290,8 +289,7 @@ auto LocalServer::listen(const std::string& path, int backlog)
     return {};
 }
 
-auto LocalServer::accept(int timeout_ms)
-    -> expected<std::unique_ptr<LocalSocket>, NetworkError> {
+auto LocalServer::accept(int timeout_ms) -> std::expected<std::unique_ptr<LocalSocket>, NetworkError> {
     if (server_handle_ < 0) {
         return std::unexpected(NetworkError{EBADF, "Server not listening"});
     }

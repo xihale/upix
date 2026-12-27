@@ -242,8 +242,7 @@ TCPSocket& TCPSocket::operator=(TCPSocket&& other) noexcept {
     return *this;
 }
 
-auto TCPSocket::connect(const std::string& host, uint16_t port)
-    -> expected<void, NetworkError> {
+auto TCPSocket::connect(const std::string& host, uint16_t port) -> std::expected<void, NetworkError> {
     close();
 #ifdef _WIN32
     ensure_winsock();
@@ -512,8 +511,7 @@ TCPServer::~TCPServer() {
     stop();
 }
 
-auto TCPServer::listen(uint16_t port, int backlog)
-    -> expected<void, NetworkError> {
+auto TCPServer::listen(uint16_t port, int backlog) -> std::expected<void, NetworkError> {
     stop();
 #ifdef _WIN32
     ensure_winsock();
@@ -599,8 +597,7 @@ auto TCPServer::listen(uint16_t port, int backlog)
     return {};
 }
 
-auto TCPServer::accept()
-    -> expected<std::unique_ptr<TCPSocket>, NetworkError> {
+auto TCPServer::accept() -> std::expected<std::unique_ptr<TCPSocket>, NetworkError> {
     // Held across wait+accept: a concurrent stop() from another thread must
     // not close the descriptor while it is in (or about to enter) a syscall —
     // the fd number could then be reused by an unrelated open() and accepted

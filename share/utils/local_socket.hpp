@@ -5,6 +5,7 @@
 #include <memory>
 #include <cstdint>
 #include <mutex>
+#include <expected>
 #include "stream_socket.hpp"  // StreamSocket + NetworkError (via network_error.hpp)
 
 namespace upix {
@@ -35,7 +36,7 @@ public:
     LocalSocket& operator=(LocalSocket&& other) noexcept;
 
     // Connect to a server listening at the given path/pipe name.
-    auto connect(const std::string& path) -> expected<void, NetworkError>;
+    auto connect(const std::string& path) -> std::expected<void, NetworkError>;
 
     // Bound blocking reads and writes, matching the TCP socket API.
     void set_timeout(int timeout_ms);
@@ -85,13 +86,12 @@ public:
     // chmod 0600 so only the owning user can connect. Windows fails with
     // EADDRINUSE when a live server already owns the pipe name
     // (FILE_FLAG_FIRST_PIPE_INSTANCE).
-    auto listen(const std::string& path, int backlog = 16)
-        -> expected<void, NetworkError>;
+    auto listen(const std::string& path, int backlog = 16) -> std::expected<void, NetworkError>;
 
     // Block until a client connects, wake() is called (returns ECANCELED), or
     // timeout_ms elapses (returns EAGAIN). A negative timeout_ms blocks
     // indefinitely with zero periodic wakeups.
-    auto accept(int timeout_ms = -1) -> expected<std::unique_ptr<LocalSocket>, NetworkError>;
+    auto accept(int timeout_ms = -1) -> std::expected<std::unique_ptr<LocalSocket>, NetworkError>;
 
     // Wake a thread blocked in accept(). Async-signal-safe on POSIX (writes
     // to a non-blocking self-pipe without taking a mutex).

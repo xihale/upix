@@ -24,6 +24,7 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include <expected>
 #if NCNN_VULKAN
 #include "vulkan_shaders.hpp"
 #include <gpu.h>
@@ -386,7 +387,7 @@ template <typename T, typename ProcessBatchFn>
 auto run_prefetched_tile_batches(const T* input_data, int input_width, int input_height, int channels,
                                  const std::vector<TileRegion>& regions, const TileConfig& config, int scale_factor,
                                  int model_prepadding, const std::atomic<bool>& cancel_flag,
-                                 ProcessBatchFn&& process_batch) -> expected<void, EngineError> {
+                                 ProcessBatchFn&& process_batch) -> std::expected<void, EngineError> {
     const size_t tiles_per_cmd = static_cast<size_t>(std::max(1, config.batch_size));
     auto build_batch = [&](size_t start_idx, BatchWork<T>&& storage) {
         return build_tile_batch(input_data, input_width, input_height, channels, regions, start_idx, tiles_per_cmd,
@@ -441,19 +442,11 @@ struct ExtractUnpackOptions {
     const std::atomic<bool>* cancel_flag = nullptr;
 };
 
-auto extract_and_unpack_tile(ncnn::Net& net,
-                             ncnn::VulkanDevice* vkdev,
-                             ncnn::VkCompute& cmd,
-                             ncnn::VkAllocator* blob_vkallocator,
-                             ncnn::VkAllocator* staging_vkallocator,
-                             const ncnn::Option& opt,
-                             const NetIoIndexes& io,
-                             const ncnn::VkMat& in_gpu_chw,
-                             int expected_w,
-                             int expected_h,
-                             int expected_c,
-                             const ExtractUnpackOptions& options = {})
-    -> expected<ncnn::VkMat, EngineError>;
+auto extract_and_unpack_tile(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,
+                             ncnn::VkAllocator* blob_vkallocator, ncnn::VkAllocator* staging_vkallocator,
+                             const ncnn::Option& opt, const NetIoIndexes& io, const ncnn::VkMat& in_gpu_chw,
+                             int expected_w, int expected_h, int expected_c,
+                             const ExtractUnpackOptions& options = {}) -> std::expected<ncnn::VkMat, EngineError>;
 
 void record_clear_acc_weight(ncnn::VkCompute& cmd,
                              const ncnn::Pipeline* clear_pipeline,
@@ -503,7 +496,7 @@ struct ExtractedTile {
 auto extract_tile_for_blend(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,
                             const VkPipelineContext& vk_ctx, const NetIoIndexes& io, const ncnn::VkMat& in_gpu_chw,
                             const TileRegion& region, const TilePadInfo& pad_info, int channels, int out_width,
-                            int out_height, int overlap, int scale_factor) -> expected<ExtractedTile, EngineError>;
+                            int out_height, int overlap, int scale_factor) -> std::expected<ExtractedTile, EngineError>;
 
 struct PreparedTile {
     TilePadInfo pad_info;
@@ -512,12 +505,12 @@ struct PreparedTile {
 
 auto allocate_tile_net_input(const TileRegion& region, int input_width, int input_height, int channels, int overlap,
                              int scale_factor, int model_prepadding, size_t in_elemsize,
-                             ncnn::VkAllocator* blob_vkallocator) -> expected<PreparedTile, EngineError>;
+                             ncnn::VkAllocator* blob_vkallocator) -> std::expected<PreparedTile, EngineError>;
 
 auto prepare_gpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* crop_pipeline, const ncnn::VkMat& in_gpu_full,
                            const TileRegion& region, int input_width, int input_height, int channels, int overlap,
                            int scale_factor, int model_prepadding, size_t in_elemsize,
-                           ncnn::VkAllocator* blob_vkallocator) -> expected<PreparedTile, EngineError>;
+                           ncnn::VkAllocator* blob_vkallocator) -> std::expected<PreparedTile, EngineError>;
 
 bool stage_raw_input(ncnn::VkCompute& cmd,
                      ncnn::VkAllocator* staging_vkallocator,
@@ -554,7 +547,7 @@ template <typename T>
 auto prepare_cpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* hwc_to_chw_pipeline, const T* tile_input_data,
                            const TileRegion& region, int input_width, int input_height, int channels, int overlap,
                            int scale_factor, int model_prepadding, size_t in_elemsize, VkPipelineContext& vk_ctx,
-                           std::vector<ncnn::VkMat>& batch_keepalive) -> expected<PreparedTile, EngineError> {
+                           std::vector<ncnn::VkMat>& batch_keepalive) -> std::expected<PreparedTile, EngineError> {
     auto prep = allocate_tile_net_input(region, input_width, input_height, channels, overlap, scale_factor,
                                         model_prepadding, in_elemsize, vk_ctx.blob);
     if (!prep.has_value()) return std::unexpected(prep.error());
@@ -642,10 +635,10 @@ public:
     WatchdogSubmitter(const WatchdogSubmitter&) = delete;
     WatchdogSubmitter& operator=(const WatchdogSubmitter&) = delete;
 
-    auto submit(ncnn::VkCompute& cmd) -> expected<int, EngineError>;
+    auto submit(ncnn::VkCompute& cmd) -> std::expected<int, EngineError>;
     auto submit_async(ncnn::VkCompute& cmd) -> std::future<int>;
     auto submit_async_fn(std::function<int()> fn) -> std::future<int>;
-    auto wait_inflight(std::future<int>& future) -> expected<int, EngineError>;
+    auto wait_inflight(std::future<int>& future) -> std::expected<int, EngineError>;
 
 private:
     void ensure_threads_started();

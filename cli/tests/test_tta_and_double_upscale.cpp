@@ -17,6 +17,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <expected>
 
 using namespace upix;
 
@@ -41,16 +42,12 @@ public:
           model_channels_(model_channels),
           advertise_gpu_u8_(advertise_gpu_u8) {}
 
-    auto initialize(DeviceType, int = -1) -> expected<void, EngineError> override { return {}; }
+    auto initialize(DeviceType, int = -1) -> std::expected<void, EngineError> override { return {}; }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-    auto load_model(const std::string&, const std::string&)
-        -> expected<void, EngineError> override {
-        return {};
-    }
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
 
-    auto process(const float* input, float* output, int width, int height,
-                 int channels, const std::atomic<bool>& cancel_flag)
-        -> expected<void, EngineError> override {
+    auto process(const float* input, float* output, int width, int height, int channels,
+                 const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override {
         if (cancel_flag.load(std::memory_order_relaxed)) {
             return std::unexpected(EngineError{3, "Processing cancelled"});
         }
@@ -87,27 +84,22 @@ public:
     bool supports_gpu_tile_pipeline_u8() const override { return advertise_gpu_u8_; }
     bool supports_gpu_tile_pipeline_u8_queue() const override { return advertise_gpu_u8_; }
 
-    auto process_tiles_gpu(const float*, float*, int, int, int,
-                           const std::vector<TileRegion>&, const TileConfig&,
+    auto process_tiles_gpu(const float*, float*, int, int, int, const std::vector<TileRegion>&, const TileConfig&,
                            std::function<void(const ProcessingProgress&)>,
-                           const std::atomic<bool>&)
-        -> expected<void, EngineError> override {
+                           const std::atomic<bool>&) -> std::expected<void, EngineError> override {
         gpu_fast_path_calls++;
         return std::unexpected(EngineError{1, "GPU fast path should be bypassed under TTA"});
     }
 
-    auto process_tiles_gpu_u8(const uint8_t*, uint8_t*, int, int, int,
-                              const std::vector<TileRegion>&, const TileConfig&,
-                              std::function<void(const ProcessingProgress&)>,
-                              const std::atomic<bool>&)
-        -> expected<void, EngineError> override {
+    auto process_tiles_gpu_u8(const uint8_t*, uint8_t*, int, int, int, const std::vector<TileRegion>&,
+                              const TileConfig&, std::function<void(const ProcessingProgress&)>,
+                              const std::atomic<bool>&) -> std::expected<void, EngineError> override {
         gpu_fast_path_calls++;
         return std::unexpected(EngineError{1, "GPU u8 fast path should be bypassed under TTA"});
     }
 
     auto process_tiles_gpu_u8_queue(const std::vector<GPUTileTaskU8>&,
-                                    const std::atomic<bool>&)
-        -> expected<void, EngineError> override {
+                                    const std::atomic<bool>&) -> std::expected<void, EngineError> override {
         gpu_fast_path_calls++;
         return std::unexpected(EngineError{1, "GPU u8 queue fast path should be bypassed under TTA"});
     }
@@ -397,25 +389,21 @@ public:
         : inner_(scale_factor, model_channels, /*advertise_gpu_u8=*/true),
           oom_above_batch_(oom_above_batch) {}
 
-    auto initialize(DeviceType d, int gpu = -1) -> expected<void, EngineError> override {
+    auto initialize(DeviceType d, int gpu = -1) -> std::expected<void, EngineError> override {
         return inner_.initialize(d, gpu);
     }
     auto list_devices() -> std::vector<DeviceCapability> override { return inner_.list_devices(); }
-    auto load_model(const std::string& p, const std::string& b)
-        -> expected<void, EngineError> override {
+    auto load_model(const std::string& p, const std::string& b) -> std::expected<void, EngineError> override {
         return inner_.load_model(p, b);
     }
-    auto process(const float* input, float* output, int width, int height,
-                 int channels, const std::atomic<bool>& cancel_flag)
-        -> expected<void, EngineError> override {
+    auto process(const float* input, float* output, int width, int height, int channels,
+                 const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override {
         return inner_.process(input, output, width, height, channels, cancel_flag);
     }
 
-    auto process_batch(const std::vector<const float*>& inputs,
-                       const std::vector<float*>& outputs,
-                       int width, int height, int channels,
-                       const std::atomic<bool>& cancel_flag)
-        -> expected<void, EngineError> override {
+    auto process_batch(const std::vector<const float*>& inputs, const std::vector<float*>& outputs, int width,
+                       int height, int channels,
+                       const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override {
         batch_sizes.push_back(inputs.size());
         if (oom_above_batch_ > 0 && inputs.size() > oom_above_batch_) {
             oom_injections++;

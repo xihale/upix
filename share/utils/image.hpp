@@ -8,7 +8,7 @@
 #include <optional>
 #include <span>
 #include <utility>
-#include "expected.hpp"
+#include <expected>
 #include "encoder_options.hpp"
 
 namespace upix {
@@ -76,23 +76,19 @@ public:
     ~Image() = default;
 
     // Load from file (PNG, JPEG, WebP; AVIF via system libavif if present)
-    static auto load(const std::filesystem::path& path)
-        -> expected<Image, ImageError>;
+    static auto load(const std::filesystem::path& path) -> std::expected<Image, ImageError>;
 
     // Raw encoded file bytes, no decode. For callers that sniff metadata
     // (sr_marker::probe) and decode later from the same buffer.
-    static auto load_raw(const std::filesystem::path& path)
-        -> expected<std::vector<uint8_t>, ImageError>;
+    static auto load_raw(const std::filesystem::path& path) -> std::expected<std::vector<uint8_t>, ImageError>;
 
     // Decode an in-memory encoded file (same formats as load()). The phone
     // path uses this to decode on the PC so the phone ships compressed bytes
     // instead of raw pixels.
     static auto load_from_memory(const std::string& format,
-                                 std::span<const uint8_t> data)
-        -> expected<Image, ImageError>;
+                                 std::span<const uint8_t> data) -> std::expected<Image, ImageError>;
     static auto load_from_memory(const std::string& format,
-                                 const std::vector<uint8_t>& data)
-        -> expected<Image, ImageError>;
+                                 const std::vector<uint8_t>& data) -> std::expected<Image, ImageError>;
 
     // Decode with the longest edge capped at `max_dim` (`<= 0` = no cap, i.e.
     // identical to load()/load_from_memory()). Never upscales: a source that
@@ -103,12 +99,9 @@ public:
     // other formats decode normally and are box-downsampled afterwards
     // (downscale_image). For thumbnail/preview paths this is the cheap entry
     // point; full-resolution processing keeps using load().
-    static auto load_scaled(const std::filesystem::path& path, int max_dim)
-        -> expected<Image, ImageError>;
-    static auto load_from_memory_scaled(const std::string& format,
-                                        const std::vector<uint8_t>& data,
-                                        int max_dim)
-        -> expected<Image, ImageError>;
+    static auto load_scaled(const std::filesystem::path& path, int max_dim) -> std::expected<Image, ImageError>;
+    static auto load_from_memory_scaled(const std::string& format, const std::vector<uint8_t>& data,
+                                        int max_dim) -> std::expected<Image, ImageError>;
 
     // Header-only dimension sniff from memory (PNG IHDR, WebP VP8/VP8L/VP8X,
     // JPEG SOF). Safe against hostile/truncated JPEG marker chains.
@@ -128,16 +121,13 @@ public:
     // `opts`: per-format advanced encoder knobs; default = historical behavior.
     // `metadata`: optional raw EXIF/ICC/PNG metadata pass-through; when empty,
     // falls back to this image's own `metadata()`.
-    auto save(const std::filesystem::path& path, int quality = 90,
-              const std::string& xmp = {}, const EncoderOptions& opts = {},
-              const ImageMetadata& metadata = {}) const
-        -> expected<void, ImageError>;
+    auto save(const std::filesystem::path& path, int quality = 90, const std::string& xmp = {},
+              const EncoderOptions& opts = {},
+              const ImageMetadata& metadata = {}) const -> std::expected<void, ImageError>;
 
-    auto save_to_memory(const std::string& format = "png", int quality = 90,
-                        const std::string& xmp = {},
+    auto save_to_memory(const std::string& format = "png", int quality = 90, const std::string& xmp = {},
                         const EncoderOptions& opts = {},
-                        const ImageMetadata& metadata = {}) const
-        -> expected<std::vector<uint8_t>, ImageError>;
+                        const ImageMetadata& metadata = {}) const -> std::expected<std::vector<uint8_t>, ImageError>;
 
     // Get pixel data (8-bit buffer when bit_depth() == 8; 16-bit buffer when bit_depth() == 16)
     uint8_t* data() { return data_.data(); }
@@ -220,16 +210,13 @@ auto parse_resize_filter(std::string_view name) -> ResizeFilter;
 // 4-channel images to prevent fringe halos along transparent edges.
 // `max_threads == 0` auto-selects up to min(hardware_concurrency, 8) workers
 // when the destination exceeds 256K pixels and 16 rows.
-auto resize_image(const Image& source, int dst_width, int dst_height,
-                  ResizeFilter filter = ResizeFilter::Lanczos3,
-                  size_t max_threads = 0)
-    -> expected<Image, ImageError>;
+auto resize_image(const Image& source, int dst_width, int dst_height, ResizeFilter filter = ResizeFilter::Lanczos3,
+                  size_t max_threads = 0) -> std::expected<Image, ImageError>;
 
 // Channel-planar conversion: gray(±alpha) ↔ RGB(±alpha), alpha composited
 // onto black only when actually dropping it. Returns nullopt for unsupported
 // channel counts (outside 1..4 on either side).
-auto convert_image_channels(const Image& source, int target_channels)
-    -> expected<Image, ImageError>;
+auto convert_image_channels(const Image& source, int target_channels) -> std::expected<Image, ImageError>;
 
 // Normalize model input channels in place, retaining RGBA for RGB models:
 // the tile processor sends RGB through inference and scales alpha separately.

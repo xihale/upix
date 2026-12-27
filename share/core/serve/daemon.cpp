@@ -34,6 +34,7 @@
 #include <thread>
 #include <tuple>
 #include <vector>
+#include <expected>
 
 #include "utils/sr_marker.hpp"
 
@@ -774,7 +775,7 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
                     static_cast<uint32_t>(prog.completed_tiles),
                     static_cast<uint32_t>(prog.total_tiles));
             };
-            expected<void, TileProcessorError> res;
+            std::expected<void, TileProcessorError> res;
             if (use_u16_pipeline) {
                 res = processor_->process_image_u16_multipass(
                     image, out_image, engine, tc, /*double_upscale=*/false,
@@ -819,7 +820,7 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
     (void)send_via(*sock, MessageType::MSG_SERVE_PROGRESS, &enc_msg, sizeof(enc_msg));
 
     // ── 4. Finalize / encode + write (outside engine_mutex_).
-    expected<void, ImageError> save_res;
+    std::expected<void, ImageError> save_res;
     if (stream_encoder) {
         save_res = stream_encoder->finish();
         stream_encoder.reset();

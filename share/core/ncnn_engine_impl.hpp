@@ -22,6 +22,7 @@
 #include <string>
 #include <list>
 #include <vector>
+#include <expected>
 
 // Forward declarations of ncnn types used by the class members / detail helpers.
 namespace ncnn {
@@ -217,25 +218,24 @@ public:
     NCNNEngineImpl();
     ~NCNNEngineImpl() override;
 
-    auto initialize(DeviceType preferred, int gpu_id = -1) -> expected<void, EngineError> override;
+    auto initialize(DeviceType preferred, int gpu_id = -1) -> std::expected<void, EngineError> override;
     auto list_devices() -> std::vector<DeviceCapability> override;
-    auto load_model(const std::string& param_path, const std::string& bin_path)
-        -> expected<void, EngineError> override;
+    auto load_model(const std::string& param_path,
+                    const std::string& bin_path) -> std::expected<void, EngineError> override;
     auto process(const float* input, float* output, int width, int height, int channels,
-                 const std::atomic<bool>& cancel_flag) -> expected<void, EngineError> override;
+                 const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override;
     size_t float_stream_depth() const override;
     auto submit_float_async(const float* input, float* output, int width, int height, int channels,
-                            const std::atomic<bool>& cancel_flag = {})
-        -> expected<void, EngineError> override;
-    auto await_next_float() -> expected<void, EngineError> override;
-    auto flush_float_stream() -> expected<void, EngineError> override;
+                            const std::atomic<bool>& cancel_flag = {}) -> std::expected<void, EngineError> override;
+    auto await_next_float() -> std::expected<void, EngineError> override;
+    auto flush_float_stream() -> std::expected<void, EngineError> override;
     auto process_u8(const uint8_t* input, uint8_t* output, int width, int height, int channels,
                     const std::atomic<bool>& cancel_flag = {},
                     std::function<void(const ProcessingProgress&)> progress_callback = {})
-        -> expected<void, EngineError> override;
-    auto process_batch(const std::vector<const float*>& inputs, const std::vector<float*>& outputs,
-                       int width, int height, int channels,
-                       const std::atomic<bool>& cancel_flag) -> expected<void, EngineError> override;
+        -> std::expected<void, EngineError> override;
+    auto process_batch(const std::vector<const float*>& inputs, const std::vector<float*>& outputs, int width,
+                       int height, int channels,
+                       const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override;
     auto benchmark(int test_tile_size) -> float override;
     void unload_model() override;
 
@@ -260,20 +260,15 @@ public:
     bool supports_gpu_tile_pipeline_u8_queue() const override;
 
     auto process_tiles_gpu_u8_queue(const std::vector<GPUTileTaskU8>& tasks,
-                                    const std::atomic<bool>& cancel_flag)
-        -> expected<void, EngineError> override;
-    auto process_tiles_gpu(const float* input_data, float* output_data, int input_width,
-                           int input_height, int channels, const std::vector<TileRegion>& regions,
-                           const TileConfig& config,
+                                    const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override;
+    auto process_tiles_gpu(const float* input_data, float* output_data, int input_width, int input_height, int channels,
+                           const std::vector<TileRegion>& regions, const TileConfig& config,
                            std::function<void(const ProcessingProgress&)> progress_callback,
-                           const std::atomic<bool>& cancel_flag)
-        -> expected<void, EngineError> override;
-    auto process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* output_data, int input_width,
-                              int input_height, int channels, const std::vector<TileRegion>& regions,
-                              const TileConfig& config,
+                           const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override;
+    auto process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* output_data, int input_width, int input_height,
+                              int channels, const std::vector<TileRegion>& regions, const TileConfig& config,
                               std::function<void(const ProcessingProgress&)> progress_callback,
-                              const std::atomic<bool>& cancel_flag)
-        -> expected<void, EngineError> override;
+                              const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override;
 
 private:
     auto format_vulkan_runtime_snapshot(std::string_view stage, int width = -1, int height = -1,
@@ -283,9 +278,9 @@ private:
     void kernel_selftest();
     bool init_gpu_crop_pipeline();
     bool init_gpu_tile_pipelines();
-    auto process_vulkan_with_gpu_layout(const float* input, float* output, int width, int height,
-        int channels, const std::atomic<bool>& cancel_flag) -> expected<void, EngineError>;
-    auto try_init_vulkan(int gpu_id) -> expected<void, EngineError>;
+    auto process_vulkan_with_gpu_layout(const float* input, float* output, int width, int height, int channels,
+                                        const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError>;
+    auto try_init_vulkan(int gpu_id) -> std::expected<void, EngineError>;
     void detect_model_info(const std::string& param_path);
 #if NCNN_VULKAN
     void invalidate_heap_budget_cache() const;

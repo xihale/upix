@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <expected>
 
 #include "core/config.hpp"
 #include "utils/crypto_sodium.hpp"
@@ -95,25 +96,12 @@ constexpr size_t MAX_SUBMIT_INPUT_BYTES =
 // version-fallback resend against an old PC that rejected a chunked submit).
 constexpr size_t SINGLE_FRAME_SUBMIT_BYTES = 4u * 1024u * 1024u;
 
-auto send_distributed_submit(
-    upix::TCPSocket& socket,
-    upix::EncryptedSession& session,
-    const std::string& model_name,
-    int tile_size,
-    int tile_overlap,
-    const std::string& input_format,
-    const uint8_t* input_data,
-    size_t input_len,
-    const std::string& output_format,
-    int output_quality,
-    const upix::EncoderOptions& encoder_opts,
-    double output_scale,
-    int output_width,
-    int output_height,
-    const std::string& resize_filter,
-    bool peer_supports_custom_sizing,
-    bool allow_chunked
-) -> upix::expected<void, std::string> {
+auto send_distributed_submit(upix::TCPSocket& socket, upix::EncryptedSession& session, const std::string& model_name,
+                             int tile_size, int tile_overlap, const std::string& input_format,
+                             const uint8_t* input_data, size_t input_len, const std::string& output_format,
+                             int output_quality, const upix::EncoderOptions& encoder_opts, double output_scale,
+                             int output_width, int output_height, const std::string& resize_filter,
+                             bool peer_supports_custom_sizing, bool allow_chunked) -> std::expected<void, std::string> {
     if (input_len == 0 || input_len > MAX_SUBMIT_INPUT_BYTES) {
         return std::unexpected("Distributed processing input size is invalid");
     }
@@ -203,10 +191,9 @@ auto send_distributed_submit(
 // ClientTaskResponse header, or an error string. Cancel-related failures
 // report "Distributed task canceled..." so the Kotlin layer can distinguish
 // them from both task errors and PC-gone.
-auto receive_distributed_result(
-    DistributedSession& session_state,
-    const std::function<void(uint32_t stage, uint32_t percent, uint32_t eta)>& progress_cb
-) -> upix::expected<std::vector<uint8_t>, std::string> {
+auto receive_distributed_result(DistributedSession& session_state,
+                                const std::function<void(uint32_t stage, uint32_t percent, uint32_t eta)>& progress_cb)
+    -> std::expected<std::vector<uint8_t>, std::string> {
     upix::TCPSocket& socket = session_state.socket;
     upix::EncryptedSession& session = *session_state.session;
 

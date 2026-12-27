@@ -32,6 +32,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <expected>
 
 using namespace upix;
 
@@ -74,12 +75,11 @@ public:
     bool fail_after_first_band = false;
     int host_process_calls = 0;
 
-    auto initialize(DeviceType, int = -1) -> expected<void, EngineError> override { return {}; }
+    auto initialize(DeviceType, int = -1) -> std::expected<void, EngineError> override { return {}; }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
-    auto load_model(const std::string&, const std::string&)
-        -> expected<void, EngineError> override { return {}; }
-    auto process(const float* in, float* out, int w, int h, int c, const std::atomic<bool>&)
-        -> expected<void, EngineError> override {
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
+    auto process(const float* in, float* out, int w, int h, int c,
+                 const std::atomic<bool>&) -> std::expected<void, EngineError> override {
         host_process_calls++;
         (void)in;
         if (out != nullptr) {
@@ -102,8 +102,7 @@ public:
     bool supports_gpu_tile_pipeline_u8_queue() const override { return queue_tier_; }
 
     auto process_tiles_gpu_u8_queue(const std::vector<GPUTileTaskU8>& tasks,
-                                    const std::atomic<bool>& cancel_flag)
-        -> expected<void, EngineError> override {
+                                    const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override {
         (void)cancel_flag;
         queue_calls++;
         queue_task_count = tasks.size();
@@ -191,12 +190,10 @@ public:
         return {};
     }
 
-    auto process_tiles_gpu_u8(const uint8_t* input, uint8_t* output, int width, int height,
-                              int channels, const std::vector<TileRegion>& regions,
-                              const TileConfig& config,
+    auto process_tiles_gpu_u8(const uint8_t* input, uint8_t* output, int width, int height, int channels,
+                              const std::vector<TileRegion>& regions, const TileConfig& config,
                               std::function<void(const ProcessingProgress&)>,
-                              const std::atomic<bool>& cancel_flag)
-        -> expected<void, EngineError> override {
+                              const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override {
         (void)cancel_flag;
         legacy_calls++;
         legacy_input_ptr = input;
@@ -302,8 +299,8 @@ struct Harness {
         output.assign(static_cast<size_t>(kWidth * 2) * (kHeight * 2) * kChannels, 0xEE);
     }
 
-    auto run(Engine& engine, int tile_size = 128, int overlap = 16, int batch_size = 1)
-        -> expected<void, TileProcessorError> {
+    auto run(Engine& engine, int tile_size = 128, int overlap = 16,
+             int batch_size = 1) -> std::expected<void, TileProcessorError> {
         TileProcessor processor;
         return processor.process_image_u8(input.data(), output.data(), kWidth, kHeight, kChannels,
                                           engine, TileConfig{tile_size, overlap, batch_size}, {},

@@ -35,13 +35,12 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <expected>
 
 namespace upix {
 
-    auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
-        const std::vector<GPUTileTaskU8>& tasks,
-        const std::atomic<bool>& cancel_flag
-    ) -> expected<void, EngineError> {
+auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
+    const std::vector<GPUTileTaskU8>& tasks, const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> {
 #if NCNN_VULKAN
         if (tasks.empty()) {
             return {};
@@ -353,8 +352,7 @@ namespace upix {
             ~PendingSlotsGuard() { (void)drain(); }
         } pending_slots_guard{drain_pending_slots};
 
-        auto publish_band_copies = [](std::vector<BandFlushCopy>& copies)
-            -> expected<void, EngineError> {
+        auto publish_band_copies = [](std::vector<BandFlushCopy>& copies) -> std::expected<void, EngineError> {
             for (const auto& copy : copies) {
                 if (copy.dst != nullptr) {
                     std::memcpy(copy.dst, copy.scratch.data, copy.bytes);
@@ -528,7 +526,7 @@ namespace upix {
 
         HostPublisher host_publisher(states, publish_band_copies);
 
-        auto fail_with_drain = [&](EngineError err) -> expected<void, EngineError> {
+        auto fail_with_drain = [&](EngineError err) -> std::expected<void, EngineError> {
             auto stall = drain_pending_slots();
             host_publisher.cancel_and_join();
             if (stall) {
@@ -616,12 +614,10 @@ namespace upix {
 
         const detail::NetIoIndexes net_io = detail::resolve_net_io_indexes(*net_);
 
-        auto record_tile_outputs = [&](ncnn::VkCompute& cmd,
-                                       QueueTaskState& state,
-                                       const TileRegion& region,
-                                       const detail::TilePadInfo& pad_info,
-                                       ncnn::VkMat& in_gpu_chw,
-                                       std::vector<ncnn::VkMat>& batch_output_keepalive) -> expected<void, EngineError> {
+        auto record_tile_outputs =
+            [&](ncnn::VkCompute& cmd, QueueTaskState& state, const TileRegion& region,
+                const detail::TilePadInfo& pad_info, ncnn::VkMat& in_gpu_chw,
+                std::vector<ncnn::VkMat>& batch_output_keepalive) -> std::expected<void, EngineError> {
             auto extracted = detail::extract_tile_for_blend(
                 *net_, vkdev_, cmd, vk_ctx, net_io, in_gpu_chw, region, pad_info,
                 state.task->channels, state.out_width, state.out_height,
@@ -664,13 +660,10 @@ namespace upix {
         std::vector<ncnn::VkMat> normalize_quantize_bindings(3);
         std::vector<ncnn::vk_constant_type> normalize_quantize_constants(2);
 
-        auto flush_queue_band = [&](ncnn::VkCompute& cmd,
-                                    QueueTaskState& state,
-                                    int b,
-                                    std::vector<BandFlushCopy>& copies,
-                                    int owner_chunk_slot,
+        auto flush_queue_band = [&](ncnn::VkCompute& cmd, QueueTaskState& state, int b,
+                                    std::vector<BandFlushCopy>& copies, int owner_chunk_slot,
                                     bool* depends_on_other_slot,
-                                    const char* mismatch_msg) -> expected<void, EngineError> {
+                                    const char* mismatch_msg) -> std::expected<void, EngineError> {
             QueueTaskState::BandSlot& slot =
                 state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
             if (slot.band != b) {
@@ -737,8 +730,7 @@ namespace upix {
             cs.last_tile_xy.assign(states.size(), {0u, 0u});
         }
 
-        auto acquire_slot_in_chw = [&](ChunkSlot& cs, int w, int h, int c)
-            -> expected<ncnn::VkMat, EngineError> {
+        auto acquire_slot_in_chw = [&](ChunkSlot& cs, int w, int h, int c) -> std::expected<ncnn::VkMat, EngineError> {
             for (size_t i = 0; i < cs.in_chw_pool.size(); ++i) {
                 ncnn::VkMat& cand = cs.in_chw_pool[i];
                 if (cand.w == w && cand.h == h && cand.c == c &&
@@ -759,7 +751,7 @@ namespace upix {
             return fresh;
         };
 
-        auto flush_chunk_slot = [&](size_t s) -> expected<void, EngineError> {
+        auto flush_chunk_slot = [&](size_t s) -> std::expected<void, EngineError> {
             ChunkSlot& cs = chunk_slots[s];
             if (!cs.pending) {
                 return {};
@@ -1106,6 +1098,6 @@ namespace upix {
         (void)cancel_flag;
         return std::unexpected(EngineError{200, "Vulkan not available"});
 #endif
-    }
+}
 
 } // namespace upix

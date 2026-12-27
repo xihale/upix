@@ -14,6 +14,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <expected>
 
 namespace upix {
 
@@ -439,8 +440,7 @@ auto Image::probe_dimensions(const std::filesystem::path& path,
     return std::nullopt;
 }
 
-auto convert_image_channels(const Image& source, int target_channels)
-    -> expected<Image, ImageError> {
+auto convert_image_channels(const Image& source, int target_channels) -> std::expected<Image, ImageError> {
     const int src_channels = source.channels();
     if (src_channels < 1 || src_channels > 4 || target_channels < 1 ||
         target_channels > 4) {

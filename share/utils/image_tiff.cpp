@@ -16,6 +16,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <expected>
 
 #ifdef UPIX_WITH_TIFF
 extern "C" {
@@ -27,14 +28,12 @@ namespace upix::detail {
 
 #ifndef UPIX_WITH_TIFF
 
-auto load_tiff(std::span<const uint8_t> /*buffer*/) -> expected<Image, ImageError> {
+auto load_tiff(std::span<const uint8_t> /*buffer*/) -> std::expected<Image, ImageError> {
     return std::unexpected(ImageError{8, "TIFF support is disabled in this build"});
 }
 
-auto save_tiff_to_memory(const Image& /*image*/, const std::string& /*xmp*/,
-                         const ImageMetadata& /*metadata*/,
-                         const EncoderOptions& /*opts*/)
-    -> expected<std::vector<uint8_t>, ImageError> {
+auto save_tiff_to_memory(const Image& /*image*/, const std::string& /*xmp*/, const ImageMetadata& /*metadata*/,
+                         const EncoderOptions& /*opts*/) -> std::expected<std::vector<uint8_t>, ImageError> {
     return std::unexpected(ImageError{22, "TIFF support is disabled in this build"});
 }
 
@@ -462,7 +461,7 @@ inline void unpremultiply_pixel_u16(uint16_t* px, int color_channels, uint16_t a
 
 }  // namespace
 
-auto load_tiff(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
+auto load_tiff(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError> {
     if (buffer.size() < 8u) {
         return std::unexpected(ImageError{10, "Truncated TIFF header"});
     }
@@ -679,10 +678,8 @@ auto load_tiff(std::span<const uint8_t> buffer) -> expected<Image, ImageError> {
     return img;
 }
 
-auto save_tiff_to_memory(const Image& image, const std::string& xmp,
-                         const ImageMetadata& metadata,
-                         const EncoderOptions& encoder_opts)
-    -> expected<std::vector<uint8_t>, ImageError> {
+auto save_tiff_to_memory(const Image& image, const std::string& xmp, const ImageMetadata& metadata,
+                         const EncoderOptions& encoder_opts) -> std::expected<std::vector<uint8_t>, ImageError> {
     if (!image.valid()) {
         return std::unexpected(ImageError{20, "Cannot save invalid image as TIFF"});
     }
