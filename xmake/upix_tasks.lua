@@ -257,6 +257,17 @@ function cli()
     run_xmake(cfgdir, {"build", "-P", os.projectdir(), "upix-cli"})
 end
 
+function perf()
+    local cfgdir = configure_host({
+        plat = option.get("plat"),
+        arch = option.get("arch"),
+        native_isa = option.get("native-isa"),
+        gui = option.get("gui"),
+        toolchain = option.get("toolchain"),
+    })
+    run_xmake(cfgdir, {"build", "-P", os.projectdir(), "upix-perf-tool"})
+end
+
 function spirv()
     local pack = path.join(os.projectdir(), "share", "core", "spirv_pack.bin")
     if os.isfile(pack) and not option.get("force") then
