@@ -54,9 +54,9 @@ concurrency:
   group: gpu-bench-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Least privilege: keep self-hosted runner read-only; only `comment-pr` needs write.
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   gpu-bench:
@@ -91,11 +91,39 @@ jobs:
           OUT_DIR: ${{ github.workspace }}/results
         run: bash tools/gpu_bench/run_suite.sh
 
+      - name: Upload bench report & raw samples
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4 (v4.6.2)
+        with:
+          name: gpu-bench-${{ github.run_id }}
+          path: results/
+          retention-days: 30
+
+  comment-pr:
+    name: Post PR Benchmark Comment
+    needs: gpu-bench
+    if: >
+      always() &&
+      !cancelled() &&
+      needs.gpu-bench.result != 'skipped' &&
+      needs.gpu-bench.result != 'cancelled' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Download bench report artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4 (v4.3.0)
+        continue-on-error: true
+        with:
+          name: gpu-bench-${{ github.run_id }}
+          path: results
+
       - name: Post or update sticky PR comment
-        if: >
-          always() &&
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -116,11 +144,3 @@ jobs:
               -F body=@results/summary.md >/dev/null
             echo "Created sticky PR comment on PR #${PR_NUMBER}"
           fi
-
-      - name: Upload bench report & raw samples
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4 (v4.6.2)
-        with:
-          name: gpu-bench-${{ github.run_id }}
-          path: results/
-          retention-days: 30
