@@ -51,12 +51,14 @@ public:
         int tile_size,
         int channels,
         int scale_factor,
-        const ModelConstraints& model
+        const ModelConstraints& model,
+        bool use_gpu_u8_fp16 = false
     ) const -> size_t;
 
 private:
     auto benchmark_tile_size(
         Engine& engine,
+        const ModelConstraints& model,
         int tile_size,
         int iterations = 10,
         int warmup = 2

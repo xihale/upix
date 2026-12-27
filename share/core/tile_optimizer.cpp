@@ -1,6 +1,7 @@
 #include "core/tile_optimizer.hpp"
 #include "core/config.hpp"
 #include "core/engine.hpp"
+#include "core/tile_processor.hpp"
 #include "utils/benchmark.hpp"
 #include "utils/logger.hpp"
 #include "utils/platform.hpp"
@@ -27,20 +28,27 @@ auto TileSizeOptimizer::calculate_tile_memory(
     int tile_size,
     int channels,
     int scale_factor,
-    const ModelConstraints& model
+    const ModelConstraints& model,
+    bool use_gpu_u8_fp16
 ) const -> size_t {
-    // 输入 tile 内存
-    size_t input_mem = static_cast<size_t>(tile_size) * static_cast<size_t>(tile_size) *
-                       static_cast<size_t>(channels) * sizeof(float);
+    const size_t in_elems = static_cast<size_t>(tile_size) * static_cast<size_t>(tile_size) *
+                            static_cast<size_t>(channels);
+    const size_t out_size = static_cast<size_t>(tile_size) * static_cast<size_t>(scale_factor);
+    const size_t out_elems = out_size * out_size * static_cast<size_t>(channels);
 
-    // 输出 tile 内存
-    int out_size = tile_size * scale_factor;
-    size_t output_mem = static_cast<size_t>(out_size) * static_cast<size_t>(out_size) *
-                        static_cast<size_t>(channels) * sizeof(float);
+    // GPU u8 queue pipeline stages input/output in u8 (1 B/elem) and runs
+    // intermediate activations in fp16 (2 B/elem); CPU and legacy float
+    // fallback use fp32 (4 B/elem) for both I/O and activations.
+    const size_t io_elem_bytes = use_gpu_u8_fp16 ? sizeof(uint8_t) : sizeof(float);
+    const size_t act_elem_bytes = use_gpu_u8_fp16 ? size_t{2} : sizeof(float);
+
+    const size_t input_mem = in_elems * io_elem_bytes;
+    const size_t output_mem = out_elems * io_elem_bytes;
 
     // 中间激活内存（模型相关）
-    size_t activation_mem = (input_mem + output_mem) *
-        static_cast<size_t>(model.memory_multiplier);
+    const double multiplier = std::max(0.0, static_cast<double>(model.memory_multiplier));
+    const size_t activation_mem = static_cast<size_t>(
+        static_cast<double>((in_elems + out_elems) * act_elem_bytes) * multiplier);
 
     // 返回 MB
     return (input_mem + output_mem + activation_mem + model.model_size_mb * 1024 * 1024)
@@ -49,6 +57,7 @@ auto TileSizeOptimizer::calculate_tile_memory(
 
 auto TileSizeOptimizer::benchmark_tile_size(
     Engine& engine,
+    const ModelConstraints& model,
     int tile_size,
     int iterations,
     int warmup
@@ -58,45 +67,121 @@ auto TileSizeOptimizer::benchmark_tile_size(
     result.tile_size = tile_size;
     result.success = false;
 
-    int scale = engine.get_scale_factor();
+    if (tile_size <= 0) {
+        return result;
+    }
+
+    const int scale = std::max(1, engine.get_scale_factor());
+    const bool use_gpu_u8_queue = engine.supports_gpu_tile_pipeline_u8_queue();
 
     try {
-        const auto tile_u = static_cast<size_t>(tile_size);
-        const auto scale_u = static_cast<size_t>(scale);
-        std::vector<float> input(tile_u * tile_u * 3, 0.5f);
-        std::vector<float> output(tile_u * tile_u * 3 * scale_u * scale_u);
-
         std::atomic<bool> cancel = false;
-
-        for (int i = 0; i < warmup; ++i) {
-            auto r = engine.process(input.data(), output.data(),
-                                    tile_size, tile_size, 3, cancel);
-            if (!r) {
-                LOG_WARNING("TileOptimizer",
-                            "Benchmark warmup failed for tile_size={}: {} (code={})",
-                            tile_size, r.error().message, r.error().code);
-                result.success = false;
-                return result;
-            }
-        }
-
         double total_ms = 0.0;
-        for (int i = 0; i < iterations; ++i) {
-            Timer timer;
-            auto r = engine.process(input.data(), output.data(),
-                                    tile_size, tile_size, 3, cancel);
-            if (!r) {
-                LOG_WARNING("TileOptimizer",
-                            "Benchmark failed for tile_size={}: {} (code={})",
-                            tile_size, r.error().message, r.error().code);
-                result.success = false;
+        size_t total_timed_tiles = 0;
+
+        if (use_gpu_u8_queue) {
+            constexpr int kBenchGridCols = 2;
+            constexpr int kBenchGridRows = 2;
+            const int bench_width = tile_size * kBenchGridCols;
+            const int bench_height = tile_size * kBenchGridRows;
+
+            TileConfig tile_cfg;
+            tile_cfg.tile_size = tile_size;
+            tile_cfg.overlap = 0;
+            tile_cfg.batch_size = 1;
+            tile_cfg.tta_mode = false;
+
+            TileProcessor tile_processor;
+            const std::vector<TileRegion> regions =
+                tile_processor.compute_tile_layout(bench_width, bench_height, tile_cfg);
+            const size_t chunk_tiles = regions.size();
+            if (chunk_tiles == 0) {
                 return result;
             }
-            total_ms += timer.elapsed_ms();
+
+            const size_t bench_w_u = static_cast<size_t>(bench_width);
+            const size_t bench_h_u = static_cast<size_t>(bench_height);
+            const size_t scale_u = static_cast<size_t>(scale);
+            std::vector<uint8_t> input_u8(bench_w_u * bench_h_u * 3, 128);
+            std::vector<uint8_t> output_u8(bench_w_u * scale_u * bench_h_u * scale_u * 3);
+
+            GPUTileTaskU8 task;
+            task.input_data = input_u8.data();
+            task.output_data = output_u8.data();
+            task.input_width = bench_width;
+            task.input_height = bench_height;
+            task.channels = 3;
+            task.regions = &regions;
+            task.config = tile_cfg;
+
+            const int chunk_tiles_i = static_cast<int>(chunk_tiles);
+            const int queue_warmup = warmup > 0
+                ? std::max(1, (warmup + chunk_tiles_i - 1) / chunk_tiles_i)
+                : 0;
+            const int queue_iters = iterations > 0
+                ? std::max(1, (iterations + chunk_tiles_i - 1) / chunk_tiles_i)
+                : 0;
+
+            for (int i = 0; i < queue_warmup; ++i) {
+                auto r = engine.process_tiles_gpu_u8_queue({task}, cancel);
+                if (!r) {
+                    LOG_WARNING("TileOptimizer",
+                                "GPU u8 queue benchmark warmup failed for tile_size={}: {} (code={})",
+                                tile_size, r.error().message, r.error().code);
+                    result.success = false;
+                    return result;
+                }
+            }
+
+            for (int i = 0; i < queue_iters; ++i) {
+                Timer timer;
+                auto r = engine.process_tiles_gpu_u8_queue({task}, cancel);
+                if (!r) {
+                    LOG_WARNING("TileOptimizer",
+                                "GPU u8 queue benchmark failed for tile_size={}: {} (code={})",
+                                tile_size, r.error().message, r.error().code);
+                    result.success = false;
+                    return result;
+                }
+                total_ms += timer.elapsed_ms();
+                total_timed_tiles += chunk_tiles;
+            }
+        } else {
+            const auto tile_u = static_cast<size_t>(tile_size);
+            const auto scale_u = static_cast<size_t>(scale);
+            std::vector<float> input(tile_u * tile_u * 3, 0.5f);
+            std::vector<float> output(tile_u * tile_u * 3 * scale_u * scale_u);
+
+            for (int i = 0; i < warmup; ++i) {
+                auto r = engine.process(input.data(), output.data(),
+                                        tile_size, tile_size, 3, cancel);
+                if (!r) {
+                    LOG_WARNING("TileOptimizer",
+                                "Benchmark warmup failed for tile_size={}: {} (code={})",
+                                tile_size, r.error().message, r.error().code);
+                    result.success = false;
+                    return result;
+                }
+            }
+
+            for (int i = 0; i < iterations; ++i) {
+                Timer timer;
+                auto r = engine.process(input.data(), output.data(),
+                                        tile_size, tile_size, 3, cancel);
+                if (!r) {
+                    LOG_WARNING("TileOptimizer",
+                                "Benchmark failed for tile_size={}: {} (code={})",
+                                tile_size, r.error().message, r.error().code);
+                    result.success = false;
+                    return result;
+                }
+                total_ms += timer.elapsed_ms();
+                ++total_timed_tiles;
+            }
         }
 
-        const double avg_time_ms = iterations > 0
-            ? total_ms / static_cast<double>(iterations)
+        const double avg_time_ms = total_timed_tiles > 0
+            ? total_ms / static_cast<double>(total_timed_tiles)
             : 0.0;
         if (!std::isfinite(avg_time_ms) || avg_time_ms <= 0.0) {
             LOG_WARNING("TileOptimizer",
@@ -118,10 +203,8 @@ auto TileSizeOptimizer::benchmark_tile_size(
         result.tiles_per_second = tps;
         result.success = true;
 
-        // 估算内存使用
-        ModelConstraints dummy_model;
-        dummy_model.memory_multiplier = 10.0f;
-        result.memory_usage_mb = calculate_tile_memory(tile_size, 3, scale, dummy_model);
+        // 估算内存使用（使用真实模型约束与实际管线缓冲精度）
+        result.memory_usage_mb = calculate_tile_memory(tile_size, 3, scale, model, use_gpu_u8_queue);
 
     } catch (const std::exception& e) {
         LOG_WARNING("TileOptimizer", "Benchmark failed for tile_size={}: {}",
@@ -179,7 +262,7 @@ namespace {
 // measurement polluted by load, or a machine that genuinely changed under the
 // same fingerprint, cannot persist forever.
 constexpr int64_t kProbeTtlSec = 14 * 24 * 3600;
-constexpr int kTileCacheVersion = 2;
+constexpr int kTileCacheVersion = 3;
 
 struct TileBenchKey {
     std::string hw;          // Engine::hardware_id(); empty = unknown device
@@ -500,10 +583,12 @@ auto TileSizeOptimizer::find_optimal_tile_size(
         auto& cache = tile_bench_cache();
         const int64_t now_sec = unix_now_sec();
 
-        const int scale = engine.get_scale_factor();
+        const int scale = std::max(1, engine.get_scale_factor());
+        const bool use_gpu_u8_queue = engine.supports_gpu_tile_pipeline_u8_queue();
+        TileProcessor tile_processor;
 
         for (int size : test_sizes) {
-            const size_t estimated_mem_mb = calculate_tile_memory(size, 3, scale, model);
+            const size_t estimated_mem_mb = calculate_tile_memory(size, 3, scale, model, use_gpu_u8_queue);
             if (memory_known && estimated_mem_mb > usable_memory_mb) {
                 LOG_WARNING("TileOptimizer",
                             "  Skipping tile_size={}: estimated memory {}MB exceeds usable {}MB",
@@ -525,7 +610,7 @@ auto TileSizeOptimizer::find_optimal_tile_size(
                 LOG_INFO("TileOptimizer", "Benchmarking tile_size={}{}", size,
                          revalidate ? " (cached timing stale, revalidating)" : "");
 
-                auto bench = benchmark_tile_size(engine, size);
+                auto bench = benchmark_tile_size(engine, model, size);
                 bench.measured_at_sec = now_sec;
 
                 if (!bench.success) {
@@ -575,17 +660,19 @@ auto TileSizeOptimizer::find_optimal_tile_size(
                 continue;
             }
 
-            // 计算该尺寸下的 tile 数量（考虑重叠）
-            int step = size - config.tile_overlap;
-            if (step <= 0) {
+            // 计算该尺寸下的 tile 数量（与 TileProcessor::compute_tile_layout 保持一致）
+            if (size <= config.tile_overlap) {
                 LOG_WARNING("TileOptimizer", "  Skipping tile_size={}: invalid step (tile_size <= overlap)",
                             size);
                 continue;
             }
 
-            int tiles_x = (image_width + step - 1) / step;
-            int tiles_y = (image_height + step - 1) / step;
-            int total_tiles = tiles_x * tiles_y;
+            TileConfig layout_cfg;
+            layout_cfg.tile_size = size;
+            layout_cfg.overlap = config.tile_overlap;
+            const auto regions = tile_processor.compute_tile_layout(
+                image_width, image_height, layout_cfg);
+            const size_t total_tiles = regions.size();
 
             // 估算总处理时间（秒）
             const float estimated_time_sec = bench.tiles_per_second > 0.0f
@@ -612,17 +699,20 @@ auto TileSizeOptimizer::find_optimal_tile_size(
         return fallback;
     }
 
-    // 找出最小估算时间
-    float min_time = std::numeric_limits<float>::max();
-    for (const auto& c : candidates) {
-        if (c.est_time < min_time) min_time = c.est_time;
-    }
-
-    // 容忍阈值：在最小时间的 +5% 范围内，选择最大的 tile size（以提高 GPU 利用率）
-    const float TOLERANCE = 1.05f;
+    // 找出最小估算时间及其对应的候选尺寸
+    float min_time = candidates[0].est_time;
     int best_tile = candidates[0].size;
     for (const auto& c : candidates) {
-        if (c.est_time <= min_time * TOLERANCE && c.size > best_tile) {
+        if (c.est_time < min_time) {
+            min_time = c.est_time;
+            best_tile = c.size;
+        }
+    }
+
+    // 容忍阈值：在最小时间的 +5% 范围内，选择最小的 tile size（降低显存占用与功耗）
+    const float TOLERANCE = 1.05f;
+    for (const auto& c : candidates) {
+        if (c.est_time <= min_time * TOLERANCE && c.size < best_tile) {
             best_tile = c.size;
         }
     }
