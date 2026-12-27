@@ -232,7 +232,30 @@ export function mountStage({ host, dropTarget, store, actions }) {
   let holdBtnActive = false;
   let lensPtr = null; // normalized { nx, ny } in viewport [0, 1]
   let lastPaneWidth = 0;
+  let viewportW = 0;
+  let viewportH = 0;
+  let capsuleH = 0;
+  let lastAppliedScale = NaN;
+  let lastAppliedMode = '';
+  let lastAppliedDpr = NaN;
+  let lastAppliedZoomed = null;
+  let lastSplitPct = -1;
+  let wasLensMode = false;
+  let wasSplitMode = false;
+  let inputRafId = 0;
+  let pendingDrag = null;
+  let pendingLensHover = null;
+  let pendingWheel = null;
+  const sizeCache = new WeakMap();
   const dpr = () => window.devicePixelRatio || 1;
+
+  function setBoxSize(el, w, h) {
+    const prev = sizeCache.get(el);
+    if (prev && prev[0] === w && prev[1] === h) return;
+    el.style.width = `${w}px`;
+    el.style.height = `${h}px`;
+    sizeCache.set(el, [w, h]);
+  }
 
   function activeItem() {
     const { queue, activeId } = store.get();
@@ -253,7 +276,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
   const isSideBySide = () => hasResult && !isBusy() && !isHoldingOriginal() && currentCompareMode() === 'side-by-side';
   const isLensMode = () => hasResult && !isBusy() && !isHoldingOriginal() && currentCompareMode() === 'lens';
   const isSplitMode = () => hasResult && !isBusy() && !isHoldingOriginal() && currentCompareMode() === 'split';
-  const paneWidth = () => (isSideBySide() ? viewport.clientWidth / 2 : viewport.clientWidth);
+  const paneWidth = () => (isSideBySide() ? viewportW / 2 : viewportW);
 
   function baseSize(item) {
     const r = item?.result;
@@ -263,11 +286,11 @@ export function mountStage({ host, dropTarget, store, actions }) {
     return null;
   }
 
-  const isZoomed = () => !!base && (base.w * scale > paneWidth() + 1 || base.h * scale > viewport.clientHeight + 1);
+  const isZoomed = () => !!base && (base.w * scale > paneWidth() + 1 || base.h * scale > viewportH + 1);
 
   function clampPan() {
     const vw = paneWidth();
-    const vh = viewport.clientHeight;
+    const vh = viewportH;
     const w = base.w * scale;
     const hh = base.h * scale;
     tx = w <= vw ? (vw - w) / 2 : clamp(tx, vw - w, 0);
@@ -276,10 +299,10 @@ export function mountStage({ host, dropTarget, store, actions }) {
 
   function updateLens() {
     const active = isLensMode() && !!base;
-    lensLoupe.hidden = !active;
+    if (lensLoupe.hidden !== !active) lensLoupe.hidden = !active;
     if (!active) return;
-    const vw = viewport.clientWidth;
-    const vh = viewport.clientHeight;
+    const vw = viewportW;
+    const vh = viewportH;
     if (!vw || !vh) return;
     const d = dpr();
     const imgX = Math.round(tx * d) / d;
@@ -288,7 +311,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
     const imgH = base.h * scale;
     const ptrX = lensPtr ? lensPtr.nx * vw : imgX + imgW / 2;
     const ptrY = lensPtr ? lensPtr.ny * vh : imgY + imgH / 2;
-    const capsuleReserve = zoomGroup.offsetHeight ? zoomGroup.offsetHeight + 20 : 54;
+    const capsuleReserve = capsuleH ? capsuleH + 20 : 54;
     const availH = Math.max(96, vh - capsuleReserve);
     const loupeW = Math.min(200, Math.max(120, vw - 24));
     const loupeH = Math.min(180, Math.max(104, availH - 16));
@@ -307,13 +330,12 @@ export function mountStage({ host, dropTarget, store, actions }) {
       mag: 2,
       pad: 8,
     });
-    lensLoupe.style.width = `${geom.width}px`;
-    lensLoupe.style.height = `${geom.height}px`;
+    setBoxSize(lensLoupe, geom.width, geom.height);
     lensLoupe.style.transform = `translate(${geom.left}px, ${geom.top}px)`;
+    const imgTransform = `translate(${geom.imgLeft}px, ${geom.imgTop}px)`;
     for (const img of [lensImgBefore, lensImgAfter]) {
-      img.style.width = `${geom.cropW}px`;
-      img.style.height = `${geom.cropH}px`;
-      img.style.transform = `translate(${geom.imgLeft}px, ${geom.imgTop}px)`;
+      setBoxSize(img, geom.cropW, geom.cropH);
+      img.style.transform = imgTransform;
     }
   }
 
@@ -322,26 +344,59 @@ export function mountStage({ host, dropTarget, store, actions }) {
     const d = dpr();
     const x = Math.round(tx * d) / d;
     const y = Math.round(ty * d) / d;
+    const transform = `translate(${x}px, ${y}px) scale(${scale})`;
     for (const c of [canvasBefore, canvasAfter]) {
-      c.style.width = `${base.w}px`;
-      c.style.height = `${base.h}px`;
-      c.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
+      setBoxSize(c, base.w, base.h);
+      c.style.transform = transform;
     }
-    const pct = scale * d * 100;
-    text(zoomReadout, formatPercent(pct, { maximumFractionDigits: pct >= 100 ? 0 : 1 }));
-    for (const b of zoomButtons) {
-      const z = b.dataset.zoom;
-      const on = z === 'fit' ? mode === 'fit' : mode === 'free' && Math.abs(scale * d - Number(z)) < 0.004;
-      b.setAttribute('aria-pressed', String(on));
+    if (scale !== lastAppliedScale || mode !== lastAppliedMode || d !== lastAppliedDpr) {
+      const pct = scale * d * 100;
+      text(zoomReadout, formatPercent(pct, { maximumFractionDigits: pct >= 100 ? 0 : 1 }));
+      for (const b of zoomButtons) {
+        const z = b.dataset.zoom;
+        const on = z === 'fit' ? mode === 'fit' : mode === 'free' && Math.abs(scale * d - Number(z)) < 0.004;
+        const val = String(on);
+        if (b.getAttribute('aria-pressed') !== val) b.setAttribute('aria-pressed', val);
+      }
+      lastAppliedScale = scale;
+      lastAppliedMode = mode;
+      lastAppliedDpr = d;
     }
-    viewport.dataset.zoomed = String(isZoomed());
+    const zoomed = isZoomed();
+    if (zoomed !== lastAppliedZoomed) {
+      viewport.dataset.zoomed = String(zoomed);
+      lastAppliedZoomed = zoomed;
+    }
     updateLens();
   }
 
+  function clearDrag() {
+    drag = null;
+    delete viewport.dataset.dragging;
+  }
+
+  function cancelRaf() {
+    if (inputRafId) {
+      cancelAnimationFrame(inputRafId);
+      inputRafId = 0;
+    }
+  }
+
+  function cancelPendingInput() {
+    cancelRaf();
+    pendingDrag = pendingLensHover = pendingWheel = null;
+  }
+
   function layout() {
+    viewportW = viewport.clientWidth;
+    viewportH = viewport.clientHeight;
+    capsuleH = zoomGroup.offsetHeight;
+    if (drag && (drag.kind === 'curtain' || drag.kind === 'lens')) {
+      drag.rect = viewport.getBoundingClientRect();
+    }
     if (!base) return;
     const vw = paneWidth();
-    const vh = viewport.clientHeight;
+    const vh = viewportH;
     if (!vw || !vh) return;
     if (mode === 'free' && lastPaneWidth > 0 && lastPaneWidth !== vw) {
       tx += (vw - lastPaneWidth) / 2;
@@ -360,6 +415,14 @@ export function mountStage({ host, dropTarget, store, actions }) {
     const cm = currentCompareMode();
     const holding = isHoldingOriginal();
     const showCompare = hasResult && !isBusy();
+    const nowLens = isLensMode();
+    const nowSplit = isSplitMode();
+    if ((wasLensMode && !nowLens) || (wasSplitMode && !nowSplit)) {
+      cancelPendingInput();
+      if ((drag?.kind === 'lens' && !nowLens) || (drag?.kind === 'curtain' && !nowSplit)) clearDrag();
+    }
+    wasLensMode = nowLens;
+    wasSplitMode = nowSplit;
     compareControls.hidden = !showCompare;
     viewport.dataset.compareMode = showCompare ? cm : 'split';
     viewport.dataset.holdOriginal = String(holding);
@@ -367,9 +430,9 @@ export function mountStage({ host, dropTarget, store, actions }) {
     for (const b of compareButtons) {
       b.setAttribute('aria-pressed', String(b.dataset.compareMode === cm));
     }
-    curtain.hidden = !isSplitMode();
+    curtain.hidden = !nowSplit;
     layerAfter.hidden = !hasResult || holding;
-    layerBefore.hidden = isLensMode();
+    layerBefore.hidden = nowLens;
     tagBefore.hidden = !hasResult;
     tagAfter.hidden = !hasResult || holding;
     layout();
@@ -377,7 +440,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
 
   function zoomFit() { mode = 'fit'; layout(); }
 
-  function zoomTo(target, cx = paneWidth() / 2, cy = viewport.clientHeight / 2) {
+  function zoomTo(target, cx = paneWidth() / 2, cy = viewportH / 2) {
     if (!base) return;
     const next = clamp(target, Math.min(fit, 1 / dpr()), 32);
     tx = cx - (cx - tx) * (next / scale);
@@ -398,21 +461,84 @@ export function mountStage({ host, dropTarget, store, actions }) {
   function setSplit(p) {
     split = clamp(p, 0, 1);
     viewport.style.setProperty('--split', String(split));
-    handle.setAttribute('aria-valuenow', String(Math.round(split * 100)));
-    updateSplitAria();
+    const pct = Math.round(split * 100);
+    if (pct !== lastSplitPct) {
+      lastSplitPct = pct;
+      handle.setAttribute('aria-valuenow', String(pct));
+      updateSplitAria();
+    }
   }
 
-  function setLensFromEvent(event) {
-    const rect = viewport.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
+  function updateLensPtr(clientX, clientY, rect) {
+    if (!rect || !rect.width || !rect.height) return false;
     lensPtr = {
-      nx: clamp((event.clientX - rect.left) / rect.width, 0, 1),
-      ny: clamp((event.clientY - rect.top) / rect.height, 0, 1),
+      nx: clamp((clientX - rect.left) / rect.width, 0, 1),
+      ny: clamp((clientY - rect.top) / rect.height, 0, 1),
     };
-    updateLens();
+    return true;
   }
 
-  new ResizeObserver(layout).observe(viewport);
+  function setLensFromCoords(clientX, clientY, rect) {
+    if (updateLensPtr(clientX, clientY, rect)) updateLens();
+  }
+
+  function applyDragMove(clientX, clientY) {
+    if (!drag || !base) return;
+    if (drag.kind === 'curtain') {
+      const { left, width } = drag.rect;
+      if (width > 0) setSplit((clientX - left) / width);
+    } else if (drag.kind === 'lens') {
+      setLensFromCoords(clientX, clientY, drag.rect);
+    } else {
+      tx = drag.tx + (clientX - drag.x);
+      ty = drag.ty + (clientY - drag.y);
+      mode = 'free';
+      clampPan();
+      apply();
+    }
+  }
+
+  function flushInputFrame() {
+    inputRafId = 0;
+    const wheel = pendingWheel;
+    const dragMove = pendingDrag;
+    const lensHover = pendingLensHover;
+    pendingWheel = null;
+    pendingDrag = null;
+    pendingLensHover = null;
+
+    if (!base) return;
+
+    const activeLensHover = !!lensHover && !drag && isLensMode();
+    const rect = (wheel || activeLensHover) ? viewport.getBoundingClientRect() : null;
+
+    if (activeLensHover && rect) {
+      updateLensPtr(lensHover.clientX, lensHover.clientY, rect);
+    }
+
+    let applied = false;
+    if (wheel && rect && rect.width && rect.height) {
+      let cx = wheel.clientX - rect.left;
+      if (isSideBySide() && cx >= rect.width / 2) cx -= rect.width / 2;
+      zoomTo(scale * Math.exp(wheel.expDelta), cx, wheel.clientY - rect.top);
+      applied = true;
+    }
+
+    if (dragMove && drag) {
+      applyDragMove(dragMove.clientX, dragMove.clientY);
+    } else if (activeLensHover && !applied && rect && rect.width && rect.height) {
+      updateLens();
+    }
+  }
+
+  function scheduleInputFrame() {
+    if (inputRafId) return;
+    inputRafId = requestAnimationFrame(flushInputFrame);
+  }
+
+  const resizeObserver = new ResizeObserver(layout);
+  resizeObserver.observe(viewport);
+  resizeObserver.observe(zoomGroup);
   imgBefore.addEventListener('load', () => { base = baseSize(activeItem()); layout(); });
 
   const endHoldBtn = () => {
@@ -434,20 +560,11 @@ export function mountStage({ host, dropTarget, store, actions }) {
 
   viewport.addEventListener('pointerdown', event => {
     if (!base || (event.pointerType === 'mouse' && event.button !== 0)) return;
-    if (isLensMode()) {
-      if (event.pointerType === 'touch' || !isZoomed()) {
-        drag = { kind: 'lens' };
-        viewport.setPointerCapture(event.pointerId);
-        viewport.dataset.dragging = 'lens';
-        setLensFromEvent(event);
-        event.preventDefault();
-        return;
-      }
-      drag = { kind: 'pan', x: event.clientX, y: event.clientY, tx, ty };
-    } else if (isSplitMode()) {
-      const onCurtain = !!event.target.closest('.curtain-hit, .curtain-handle');
-      if (onCurtain || !isZoomed()) drag = { kind: 'curtain' };
-      else drag = { kind: 'pan', x: event.clientX, y: event.clientY, tx, ty };
+    pendingDrag = pendingLensHover = null;
+    if (isLensMode() && (event.pointerType === 'touch' || !isZoomed())) {
+      drag = { kind: 'lens', rect: viewport.getBoundingClientRect() };
+    } else if (isSplitMode() && (event.target.closest('.curtain-hit, .curtain-handle') || !isZoomed())) {
+      drag = { kind: 'curtain', rect: viewport.getBoundingClientRect() };
     } else if (isZoomed()) {
       drag = { kind: 'pan', x: event.clientX, y: event.clientY, tx, ty };
     } else {
@@ -455,32 +572,34 @@ export function mountStage({ host, dropTarget, store, actions }) {
     }
     viewport.setPointerCapture(event.pointerId);
     viewport.dataset.dragging = drag.kind;
-    if (drag.kind === 'curtain') {
+    if (drag.kind === 'lens') {
+      setLensFromCoords(event.clientX, event.clientY, drag.rect);
+    } else if (drag.kind === 'curtain') {
       handle.focus({ preventScroll: true });
-      setSplit((event.clientX - viewport.getBoundingClientRect().left) / viewport.clientWidth);
+      if (drag.rect.width > 0) setSplit((event.clientX - drag.rect.left) / drag.rect.width);
     }
     event.preventDefault();
   });
   viewport.addEventListener('pointermove', event => {
     if (drag) {
-      if (drag.kind === 'curtain') {
-        setSplit((event.clientX - viewport.getBoundingClientRect().left) / viewport.clientWidth);
-      } else if (drag.kind === 'lens') {
-        setLensFromEvent(event);
-      } else {
-        tx = drag.tx + (event.clientX - drag.x);
-        ty = drag.ty + (event.clientY - drag.y);
-        mode = 'free';
-        clampPan();
-        apply();
-      }
+      pendingDrag = { clientX: event.clientX, clientY: event.clientY };
+      scheduleInputFrame();
       return;
     }
     if (isLensMode() && event.pointerType === 'mouse') {
-      setLensFromEvent(event);
+      pendingLensHover = { clientX: event.clientX, clientY: event.clientY };
+      scheduleInputFrame();
     }
   });
-  const endDrag = () => { drag = null; delete viewport.dataset.dragging; };
+  const endDrag = () => {
+    if (drag && pendingDrag) {
+      const { clientX, clientY } = pendingDrag;
+      pendingDrag = null;
+      applyDragMove(clientX, clientY);
+    }
+    clearDrag();
+    if (!pendingWheel && !pendingLensHover && !pendingDrag) cancelRaf();
+  };
   viewport.addEventListener('pointerup', endDrag);
   viewport.addEventListener('pointercancel', endDrag);
   viewport.addEventListener('lostpointercapture', endDrag);
@@ -488,11 +607,16 @@ export function mountStage({ host, dropTarget, store, actions }) {
   viewport.addEventListener('wheel', event => {
     if (!base) return;
     event.preventDefault();
-    const rect = viewport.getBoundingClientRect();
     const k = event.ctrlKey ? 0.012 : 0.0016;
-    let cx = event.clientX - rect.left;
-    if (isSideBySide() && cx >= rect.width / 2) cx -= rect.width / 2;
-    zoomTo(scale * Math.exp(-event.deltaY * k), cx, event.clientY - rect.top);
+    const expDelta = -event.deltaY * k;
+    if (pendingWheel) {
+      pendingWheel.expDelta += expDelta;
+      pendingWheel.clientX = event.clientX;
+      pendingWheel.clientY = event.clientY;
+    } else {
+      pendingWheel = { expDelta, clientX: event.clientX, clientY: event.clientY };
+    }
+    scheduleInputFrame();
   }, { passive: false });
 
   handle.addEventListener('keydown', event => {
@@ -602,13 +726,18 @@ export function mountStage({ host, dropTarget, store, actions }) {
     pixelBtn.setAttribute('aria-pressed', String(settings.pixelated));
     viewport.dataset.pixelated = String(settings.pixelated);
     if (!item) {
+      cancelPendingInput();
+      clearDrag();
       for (const { demo, btn } of demoCards) {
         btn.dataset.active = String(settings.modelName === demo.recommendedModel);
       }
       shown = { id: null, before: '', after: '' };
+      base = null;
       hasResult = false;
       holdKeyActive = false;
       holdBtnActive = false;
+      wasLensMode = false;
+      wasSplitMode = false;
       compareControls.hidden = true;
       lensLoupe.hidden = true;
       return;
@@ -619,12 +748,15 @@ export function mountStage({ host, dropTarget, store, actions }) {
     const sameItem = shown.id === item.id;
     const prevAfter = shown.after;
     if (shown.id !== item.id) {
+      cancelPendingInput();
+      clearDrag();
       mode = 'fit';
       setSplit(0.5);
       lensPtr = null;
       holdKeyActive = false;
       holdBtnActive = false;
     } else if (shown.after !== afterUrl) {
+      cancelPendingInput();
       mode = 'fit';
     }
     if (shown.before !== item.url) {
@@ -743,6 +875,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
     handle.setAttribute('aria-label', t('stage.curtainLabel'));
     handle.setAttribute('aria-description', t('stage.curtainDescription'));
     updateSplitAria();
+    lastAppliedScale = NaN;
     compareModeGroup.setAttribute('aria-label', t('stage.compareGroupLabel'));
     for (let i = 0; i < COMPARE_MODES.length; i++) {
       text(compareButtons[i], t(COMPARE_MODES[i].key));

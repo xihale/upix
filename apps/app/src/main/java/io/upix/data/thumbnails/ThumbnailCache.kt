@@ -12,11 +12,11 @@ internal object ThumbnailMemoryCache {
     // 缓存按字节计价（KB）：以堆上限 1/8 为预算，避免大图条目挤爆小图。
     private const val BYTES_PER_KB = 1024
     private val THUMBNAIL_CACHE_KB =
-        (Runtime.getRuntime().maxMemory() / 8 / BYTES_PER_KB).toInt()
+        (Runtime.getRuntime().maxMemory() / 8 / BYTES_PER_KB).toInt().coerceAtLeast(1)
     private const val SOURCE_CANDIDATE_CACHE_SIZE = 128
     private val thumbnailCache = object : LruCache<String, ImageBitmap>(THUMBNAIL_CACHE_KB) {
         override fun sizeOf(key: String, value: ImageBitmap): Int =
-            value.asAndroidBitmap().byteCount / BYTES_PER_KB
+            (value.asAndroidBitmap().byteCount / BYTES_PER_KB).coerceAtLeast(1)
     }
     private val sourceCandidateCache = LruCache<String, List<String>>(SOURCE_CANDIDATE_CACHE_SIZE)
 
@@ -53,6 +53,41 @@ internal object ThumbnailMemoryCache {
         }
         synchronized(this) {
             sourceCandidateCache.put(sourceKey, candidates)
+        }
+    }
+
+    fun thumbnailSizeKb(): Int = synchronized(this) {
+        thumbnailCache.size()
+    }
+
+    fun sourceCandidateSize(): Int = synchronized(this) {
+        sourceCandidateCache.size()
+    }
+
+    fun trimToSize(
+        maxThumbnailKb: Int,
+        maxSourceCandidates: Int = SOURCE_CANDIDATE_CACHE_SIZE
+    ) {
+        val targetThumbnailKb = maxThumbnailKb.coerceAtLeast(0)
+        val targetSourceCandidates = maxSourceCandidates.coerceAtLeast(0)
+        synchronized(this) {
+            if (targetThumbnailKb == 0) {
+                thumbnailCache.evictAll()
+            } else {
+                thumbnailCache.trimToSize(targetThumbnailKb)
+            }
+            if (targetSourceCandidates == 0) {
+                sourceCandidateCache.evictAll()
+            } else {
+                sourceCandidateCache.trimToSize(targetSourceCandidates)
+            }
+        }
+    }
+
+    fun evictAll() {
+        synchronized(this) {
+            thumbnailCache.evictAll()
+            sourceCandidateCache.evictAll()
         }
     }
 }

@@ -150,6 +150,9 @@ local HOST_TEST_SPECS = {
     -- on a real Vulkan device for non-prepadding models (skips loudly when
     -- GPU or model is absent).
     test_gpu_batch_parity = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- Async 2-deep Vulkan float stream: env budget caching, 2-worker watchdog
+    -- submitter, sync fallback, and Vulkan FIFO/batch/lifecycle/fault tests.
+    test_gpu_float_stream = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- Retry classification (pure): the transient/stall decision table + the
     -- UPIX_GPU_RETRY_MAX / UPIX_GPU_SUBMIT_WATCHDOG_SECS parsing. No GPU.
     test_gpu_retry_classifier = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
@@ -169,6 +172,8 @@ local HOST_TEST_SPECS = {
     test_gpu_groupnorm = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- ncnn OpenMP blocktime and Android CPU powersave / thread-sizing contract.
     test_ncnn_runtime_threading = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- GPU deep-idle forced teardown live-engine guard and process memory trim.
+    test_gpu_force_release = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
 }
 
 for _, name in ipairs(host_test_targets) do

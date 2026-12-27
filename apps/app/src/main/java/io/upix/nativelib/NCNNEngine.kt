@@ -1,5 +1,6 @@
 package io.upix.nativelib
 
+import androidx.annotation.VisibleForTesting
 import io.upix.data.repository.EncoderSettings
 
 object NCNNEngine {
@@ -228,7 +229,16 @@ object NCNNEngine {
     external fun nativeExtractMetadata(encodedImage: ByteArray): ByteArray?
 
     external fun nativeGetScaleFactor(enginePtr: Long): Int
+    external fun nativeGetCurrentDevice(enginePtr: Long): Int
+    external fun nativeGetHardwareId(enginePtr: Long): String?
     external fun nativeRelease(enginePtr: Long)
+
+    /**
+     * Force-releases ncnn's process-global Vulkan GPU stack when no native
+     * Engine instance is alive, then purges unused native heap pages.
+     * Safe to invoke off the main thread on Android memory-trim callbacks.
+     */
+    external fun nativeReleaseGpuMemory(): Boolean
 
     /**
      * Diagnostic: runs one whole-image inference and returns a per-blob
@@ -342,5 +352,26 @@ object PeerCapabilities {
         submitAhead = false
         deepPipeline = false
         customSizing = false
+    }
+}
+
+/**
+ * Tracks whether a local native engine has been initialized in the current
+ * process without touching [NCNNEngine] (which eagerly loads `libupix-native.so`
+ * in its class initializer). Memory-trim callbacks consult this flag so
+ * trimming before any local processing never loads the native library.
+ */
+object NativeEngineState {
+    @Volatile
+    var isLocalEngineInitialized: Boolean = false
+        private set
+
+    fun markLocalEngineInitialized() {
+        isLocalEngineInitialized = true
+    }
+
+    @VisibleForTesting
+    internal fun resetForTesting() {
+        isLocalEngineInitialized = false
     }
 }

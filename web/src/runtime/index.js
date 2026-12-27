@@ -319,7 +319,7 @@ class UpixRuntime {
     if (!this._cpuBackendPromise) {
       this._cpuBackendPromise = import('./backends/wasm-cpu.js')
         .then(({ WasmCpuBackend }) => {
-          this.cpuBackend = new WasmCpuBackend(this.wasm);
+          this.cpuBackend = new WasmCpuBackend(() => this.wasm);
           return this.cpuBackend;
         })
         .catch((err) => {
@@ -333,16 +333,32 @@ class UpixRuntime {
   async init() {
     if (this.wasm) return this;
     if (!this.initPromise) {
-      this.initPromise = (async () => {
-        this.wasm = await UpixWasmBridge.create(this.config.wasmUrl);
-        this.modelStore = new UpixModelStore(this.wasm);
-        this.encodeWorker = new EncodeWorkerManager(this.wasm);
-        this.cachedCapabilities = null;
+      const pending = (async () => {
+        const bridge = await UpixWasmBridge.create(this.config.wasmUrl);
+        if (this.initPromise !== pending) {
+          if (typeof bridge?.dispose === 'function') {
+            bridge.dispose();
+          }
+          return this;
+        }
+        this.wasm = bridge;
+        if (!this.modelStore) {
+          this.modelStore = new UpixModelStore(() => this.wasm);
+        }
+        if (!this.encodeWorker) {
+          this.encodeWorker = new EncodeWorkerManager(() => this.wasm);
+        }
+        if (this.cachedCapabilities && !this.cachedCapabilities.wasm?.available) {
+          this.cachedCapabilities = null;
+        }
         return this;
       })().catch((err) => {
-        this.initPromise = null;
+        if (this.initPromise === pending) {
+          this.initPromise = null;
+        }
         throw err;
       });
+      this.initPromise = pending;
     }
     return this.initPromise;
   }
@@ -432,32 +448,42 @@ class UpixRuntime {
   }
 
   async listModels(options = {}) {
-    await this.init();
-    return this.modelStore.listModels(options);
+    return this._runTracked(async () => {
+      await this.init();
+      return this.modelStore.listModels(options);
+    });
   }
 
   async downloadModel(name, options = {}) {
-    await this.init();
-    this.modelMetaCache.delete(name);
-    return this.modelStore.downloadModel(name, options);
+    return this._runTracked(async () => {
+      await this.init();
+      this.modelMetaCache.delete(name);
+      return this.modelStore.downloadModel(name, options);
+    });
   }
 
   async importModelFiles(fileListOrArray) {
-    await this.init();
-    this.modelMetaCache.clear();
-    return this.modelStore.importModelFiles(fileListOrArray);
+    return this._runTracked(async () => {
+      await this.init();
+      this.modelMetaCache.clear();
+      return this.modelStore.importModelFiles(fileListOrArray);
+    });
   }
 
   async deleteModel(name) {
-    await this.init();
-    this.modelMetaCache.delete(name);
-    return this.modelStore.deleteModel(name);
+    return this._runTracked(async () => {
+      await this.init();
+      this.modelMetaCache.delete(name);
+      return this.modelStore.deleteModel(name);
+    });
   }
 
   async clearModelCache() {
-    await this.init();
-    this.modelMetaCache.clear();
-    return this.modelStore.clearCache();
+    return this._runTracked(async () => {
+      await this.init();
+      this.modelMetaCache.clear();
+      return this.modelStore.clearCache();
+    });
   }
 
   async probeImage(fileOrBlob) {
@@ -472,18 +498,21 @@ class UpixRuntime {
       const { getSyntheticBenchmarkModel } = await import('./synth-model.js');
       return getSyntheticBenchmarkModel();
     }
-    try {
-      return await this.modelStore.getModelPayload(modelName);
-    } catch (err) {
-      const catalog = this.wasm.getCatalog();
-      const aliasMatch = catalog.find(
-        (c) => c.short_name === modelName || c.name.toLowerCase() === modelName.toLowerCase(),
-      );
-      if (aliasMatch && aliasMatch.name !== modelName) {
-        return this.modelStore.getModelPayload(aliasMatch.name);
+    return this._runTracked(async () => {
+      await this.init();
+      try {
+        return await this.modelStore.getModelPayload(modelName);
+      } catch (err) {
+        const catalog = this.wasm.getCatalog();
+        const aliasMatch = catalog.find(
+          (c) => c.short_name === modelName || c.name.toLowerCase() === modelName.toLowerCase(),
+        );
+        if (aliasMatch && aliasMatch.name !== modelName) {
+          return this.modelStore.getModelPayload(aliasMatch.name);
+        }
+        throw err;
       }
-      throw err;
-    }
+    });
   }
 
   async resolveBackend(requestedBackend = 'auto') {
@@ -1064,28 +1093,35 @@ class UpixRuntime {
     return createZipBlob(entries);
   }
 
-  releaseIdleResources() {
-    if (this._activeJobs > 0) return false;
+  _releaseResources() {
     this._clearIdleTimer();
     if (this.encodeWorker) this.encodeWorker.dispose();
     if (this.cpuBackend) this.cpuBackend.dispose();
     if (this.webgpuBackend) this.webgpuBackend.dispose();
     if (this.webnnBackend) this.webnnBackend.dispose();
+    if (this.modelStore && typeof this.modelStore.evictPayloadCache === 'function') {
+      this.modelStore.evictPayloadCache();
+    }
+    if (this.wasm) {
+      if (typeof this.wasm.dispose === 'function') {
+        this.wasm.dispose();
+      }
+      this.wasm = null;
+    }
+    this.initPromise = null;
     releaseSharedDecodeSurface();
     this._hasWarmResources = false;
     this._lastActivityAt = null;
+  }
+
+  releaseIdleResources() {
+    if (this._activeJobs > 0) return false;
+    this._releaseResources();
     return true;
   }
 
   dispose() {
-    this._clearIdleTimer();
-    if (this.encodeWorker) this.encodeWorker.dispose();
-    if (this.cpuBackend) this.cpuBackend.dispose();
-    if (this.webgpuBackend) this.webgpuBackend.dispose();
-    if (this.webnnBackend) this.webnnBackend.dispose();
-    releaseSharedDecodeSurface();
-    this._hasWarmResources = false;
-    this._lastActivityAt = null;
+    this._releaseResources();
   }
 }
 

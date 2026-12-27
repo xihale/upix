@@ -20,6 +20,7 @@
 
 #include "core/config.hpp"
 #include "core/engine.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "core/tile_processor.hpp"
 #include "utils/exif.hpp"
 #include "utils/image.hpp"
@@ -941,6 +942,50 @@ Java_io_upix_nativelib_NCNNEngine_nativeGetScaleFactor(
     }
 }
 
+JNIEXPORT jint JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeGetCurrentDevice(
+    JNIEnv* env,
+    jobject thiz,
+    jlong engine_ptr
+) {
+    (void)env;
+    (void)thiz;
+    try {
+        if (engine_ptr == 0) return 0;
+
+        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
+        return engine->current_device() == DeviceType::GPU_VULKAN ? 1 : 0;
+    } catch (const std::exception& exception) {
+        set_jni_last_error(std::format("nativeGetCurrentDevice failed: {}", exception.what()));
+        return 0;
+    } catch (...) {
+        set_jni_last_error("nativeGetCurrentDevice failed: unknown native error");
+        return 0;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeGetHardwareId(
+    JNIEnv* env,
+    jobject thiz,
+    jlong engine_ptr
+) {
+    (void)thiz;
+    try {
+        if (engine_ptr == 0) return env->NewStringUTF("");
+
+        auto* engine = reinterpret_cast<Engine*>(engine_ptr);
+        const std::string hw_id = engine->hardware_id();
+        return env->NewStringUTF(hw_id.c_str());
+    } catch (const std::exception& exception) {
+        set_jni_last_error(std::format("nativeGetHardwareId failed: {}", exception.what()));
+        return nullptr;
+    } catch (...) {
+        set_jni_last_error("nativeGetHardwareId failed: unknown native error");
+        return nullptr;
+    }
+}
+
 JNIEXPORT jstring JNICALL
 Java_io_upix_nativelib_NCNNEngine_nativeDebugBlobScan(
     JNIEnv* env,
@@ -1025,11 +1070,34 @@ Java_io_upix_nativelib_NCNNEngine_nativeRelease(
 
         auto* engine = reinterpret_cast<Engine*>(engine_ptr);
         delete engine;
+        trim_process_memory();
         LOGI("Engine released");
     } catch (const std::exception& exception) {
         set_jni_last_error(std::format("nativeRelease failed: {}", exception.what()));
     } catch (...) {
         set_jni_last_error("nativeRelease failed: unknown native error");
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_upix_nativelib_NCNNEngine_nativeReleaseGpuMemory(
+    JNIEnv* env,
+    jobject thiz
+) {
+    (void)env;
+    (void)thiz;
+    try {
+        const bool released = deep_idle_force_release_gpu();
+        trim_process_memory();
+        LOGI("nativeReleaseGpuMemory: released=%d, liveEngines=%d",
+             released ? 1 : 0, live_engine_count());
+        return released ? JNI_TRUE : JNI_FALSE;
+    } catch (const std::exception& exception) {
+        set_jni_last_error(std::format("nativeReleaseGpuMemory failed: {}", exception.what()));
+        return JNI_FALSE;
+    } catch (...) {
+        set_jni_last_error("nativeReleaseGpuMemory failed: unknown native error");
+        return JNI_FALSE;
     }
 }
 

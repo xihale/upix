@@ -11,7 +11,7 @@
 #include "core/ncnn_engine_impl.hpp"
 #include "utils/logger.hpp"
 
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) || defined(__ANDROID__)
 #include <malloc.h>
 #endif
 
@@ -211,6 +211,16 @@ bool deep_idle_force_release_gpu() {
 void trim_process_memory() {
 #if defined(__GLIBC__)
     malloc_trim(0);
+#elif defined(__ANDROID__)
+#if defined(M_PURGE_ALL)
+    if (mallopt(M_PURGE_ALL, 0) == 0) {
+#if defined(M_PURGE)
+        mallopt(M_PURGE, 0);
+#endif
+    }
+#elif defined(M_PURGE)
+    mallopt(M_PURGE, 0);
+#endif
 #endif
 }
 

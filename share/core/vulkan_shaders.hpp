@@ -39,6 +39,7 @@ void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator);
 // 32 MB covers typical tile passes while clearing oversized full-frame passes).
 size_t gpu_staging_retention_budget_from(const char* env_value_or_null);
 size_t gpu_staging_retention_budget_bytes();
+void reset_gpu_env_budget_caches();
 
 // RAII wrapper that returns blob/staging allocators to their device on scope
 // exit. Used by every Vulkan code path that acquires allocators for a tile pass.

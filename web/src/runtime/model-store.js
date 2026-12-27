@@ -143,7 +143,7 @@ function buildCandidateUrls(filename, mirrorPref) {
   if (/^https?:\/\//i.test(trimmed) && !/github\.com|hf-mirror\.com|huggingface\.co/i.test(trimmed)) {
     candidates.push(`${trimmed}/${filename}`);
   }
-  if (import.meta.env.DEV && !trimmed) {
+  if (import.meta.env?.DEV && !trimmed) {
     candidates.push(`/api/upix-models/${filename}`);
   }
   if (primaryId === 'hf-mirror') {
@@ -201,11 +201,27 @@ async function fetchStreamWithProgress(url, { signal, onProgress, expectedTotal 
 }
 
 export class UpixModelStore {
-  constructor(wasmBridge) {
-    this.wasm = wasmBridge;
+  constructor(wasmBridgeOrGetter) {
+    this._getWasm = typeof wasmBridgeOrGetter === 'function'
+      ? wasmBridgeOrGetter
+      : () => wasmBridgeOrGetter;
     this.dbPromise = null;
     this.localDevModels = null; // Map<name, { sizeBytes }> when Vite dev middleware is present
     this.payloadCache = new Map(); // LRU Map<name, { name, paramText, binBytes }> (max 1)
+  }
+
+  get wasm() {
+    return this._getWasm();
+  }
+
+  set wasm(wasmBridgeOrGetter) {
+    this._getWasm = typeof wasmBridgeOrGetter === 'function'
+      ? wasmBridgeOrGetter
+      : () => wasmBridgeOrGetter;
+  }
+
+  evictPayloadCache() {
+    this.payloadCache.clear();
   }
 
   rememberPayload(payload) {
@@ -228,7 +244,7 @@ export class UpixModelStore {
 
   async probeLocalDevModels() {
     if (this.localDevModels !== null) return this.localDevModels;
-    if (!import.meta.env.DEV) {
+    if (!import.meta.env?.DEV) {
       this.localDevModels = new Map();
       return this.localDevModels;
     }

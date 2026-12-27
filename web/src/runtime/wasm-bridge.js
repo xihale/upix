@@ -178,6 +178,25 @@ export class UpixWasmBridge {
     return new UpixWasmBridge(instance, mod);
   }
 
+  dispose() {
+    if (this.exports) {
+      if (this.inferInPtr && this.inferInCap > 0) {
+        this.free(this.inferInPtr, this.inferInCap);
+      }
+      if (this.inferOutPtr && this.inferOutCap > 0) {
+        this.free(this.inferOutPtr, this.inferOutCap);
+      }
+    }
+    this.inferInPtr = 0;
+    this.inferInCap = 0;
+    this.inferOutPtr = 0;
+    this.inferOutCap = 0;
+    this.instance = null;
+    this.module = null;
+    this.exports = null;
+    this.memory = null;
+  }
+
   u8() {
     return new Uint8Array(this.memory.buffer);
   }
@@ -219,7 +238,7 @@ export class UpixWasmBridge {
   }
 
   free(ptr, len) {
-    if (ptr && len > 0) {
+    if (ptr && len > 0 && this.exports) {
       this.exports.upix_dealloc(ptr >>> 0, len >>> 0);
     }
   }
@@ -327,13 +346,13 @@ export class UpixWasmBridge {
         return new Float32Array(this.memory.buffer, wPtr, wLen);
       },
       dispose: () => {
-        this.exports.upix_model_free(handle);
+        this.freeModel(handle);
       },
     };
   }
 
   freeModel(handle) {
-    if (handle) {
+    if (handle && this.exports) {
       this.exports.upix_model_free(handle >>> 0);
     }
   }

@@ -15,11 +15,23 @@ function toTransferableBuffer(pixelsU8) {
 }
 
 export class EncodeWorkerManager {
-  constructor(hostBridge) {
-    this.hostBridge = hostBridge;
+  constructor(hostBridgeOrGetter) {
+    this._getHostBridge = typeof hostBridgeOrGetter === 'function'
+      ? hostBridgeOrGetter
+      : () => hostBridgeOrGetter;
     this.slot = null;
     this.initPromise = null;
     this.workersSupported = typeof Worker !== 'undefined';
+  }
+
+  get hostBridge() {
+    return this._getHostBridge();
+  }
+
+  set hostBridge(hostBridgeOrGetter) {
+    this._getHostBridge = typeof hostBridgeOrGetter === 'function'
+      ? hostBridgeOrGetter
+      : () => hostBridgeOrGetter;
   }
 
   async ensureWorker() {

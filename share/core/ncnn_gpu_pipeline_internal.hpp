@@ -4,6 +4,7 @@
 // split GPU pipeline translation units (ncnn_gpu_pipeline*.cpp).
 
 #include "engine.hpp"
+#include "ncnn_engine_impl.hpp"
 #include "tile_types.hpp"
 #include <platform.h>
 #include <algorithm>
@@ -349,6 +350,20 @@ constexpr size_t max_tiles_per_submit_for_heap(size_t heap_budget_mb) noexcept {
     return (heap_budget_mb > 2000) ? 64u : 16u;
 }
 
+// Single-image u8 queue runs defer the prior-chunk fence wait until submission
+// and therefore only need the base 1x band ring (`band_geo.ring_slots`).
+// Multi-task runs retain up to 2x band slots (capped by `band_count`) so
+// independent chunks can overlap across both WatchdogSubmitter workers.
+constexpr size_t u8_queue_band_ring_slots(size_t task_count, size_t base_ring_slots,
+                                          int band_count) noexcept {
+    if (task_count <= 1) {
+        return base_ring_slots;
+    }
+    return std::max(base_ring_slots,
+                    std::min<size_t>(static_cast<size_t>(std::max(0, band_count)),
+                                     base_ring_slots * 2));
+}
+
 inline void report_tile_progress_step(const TileRegion& region, ProcessingProgress& progress,
                                       const std::function<void(const ProcessingProgress&)>& progress_callback) {
     progress.completed_tiles++;
@@ -415,11 +430,6 @@ struct VkPipelineContext {
     VkPipelineContext(const VkPipelineContext&) = delete;
     VkPipelineContext& operator=(const VkPipelineContext&) = delete;
     void disarm() { alloc_guard.dev = nullptr; }
-};
-
-struct NetIoIndexes {
-    int input_idx = -1;
-    int output_idx = -1;
 };
 
 NetIoIndexes resolve_net_io_indexes(const ncnn::Net& net);
@@ -631,18 +641,20 @@ inline ncnn::VkMat flat_1d_vkmat_prefix(const ncnn::VkMat& src, size_t elems) {
 class WatchdogSubmitter {
 public:
     explicit WatchdogSubmitter(size_t worker_count = 1);
+    WatchdogSubmitter(size_t worker_count, std::chrono::milliseconds timeout_override);
     ~WatchdogSubmitter();
     WatchdogSubmitter(const WatchdogSubmitter&) = delete;
     WatchdogSubmitter& operator=(const WatchdogSubmitter&) = delete;
 
     auto submit(ncnn::VkCompute& cmd) -> expected<int, EngineError>;
     auto submit_async(ncnn::VkCompute& cmd) -> std::future<int>;
+    auto submit_async_fn(std::function<int()> fn) -> std::future<int>;
     auto wait_inflight(std::future<int>& future) -> expected<int, EngineError>;
 
 private:
     void ensure_threads_started();
     struct State;
-    std::chrono::seconds timeout_;
+    std::chrono::milliseconds timeout_;
     size_t worker_count_;
     std::unique_ptr<State> state_;
 };

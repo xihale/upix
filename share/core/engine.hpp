@@ -126,6 +126,44 @@ public:
         const std::atomic<bool>& cancel_flag = {}
     ) -> expected<void, EngineError> = 0;
 
+    // Pipelined single-stream float submission interface.
+    // Callers may keep up to float_stream_depth() tiles in flight at once,
+    // provided each in-flight tile has distinct input and output buffers that
+    // remain valid until its corresponding await_next_float() returns.
+    // Completed outputs are always delivered in strict FIFO submission order.
+    // The base implementation is synchronous (depth 1) so existing Engine
+    // subclasses and test mocks remain compatible without overrides.
+    virtual size_t float_stream_depth() const { return 1; }
+
+    virtual auto submit_float_async(
+        const float* input,
+        float* output,
+        int width,
+        int height,
+        int channels,
+        const std::atomic<bool>& cancel_flag = {}
+    ) -> expected<void, EngineError> {
+        if (sync_float_pending_) {
+            return std::unexpected(EngineError{19, "Float stream queue full (await_next_float required)"});
+        }
+        auto result = process(input, output, width, height, channels, cancel_flag);
+        if (!result) {
+            return result;
+        }
+        sync_float_pending_ = true;
+        return {};
+    }
+
+    virtual auto await_next_float() -> expected<void, EngineError> {
+        sync_float_pending_ = false;
+        return {};
+    }
+
+    virtual auto flush_float_stream() -> expected<void, EngineError> {
+        sync_float_pending_ = false;
+        return {};
+    }
+
     virtual auto process_u8(
         const uint8_t* input,
         uint8_t* output,
@@ -373,6 +411,9 @@ public:
         }
         return {};
     }
+
+private:
+    bool sync_float_pending_ = false;
 };
 
 std::unique_ptr<Engine> create_ncnn_engine();
