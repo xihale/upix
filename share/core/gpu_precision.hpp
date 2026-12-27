@@ -10,13 +10,13 @@
 //   DiscreteTensorCore — capable PC dGPUs: Discrete + VK_KHR_cooperative_matrix
 //                        + subgroup ops (accelerates convolutions on Tensor Cores).
 //
-// use_shader_local_memory stays OFF in ALL profiles: ncnn's local-memory
-// winograd/deconvolution pack4 shaders fail to compile under the frozen dump
-// when combined with fp16 arithmetic (16 layer shaders), which leaves holes in
-// the pack and crashes the runtime with "binding_count not match". Without
-// local memory those convolutions select their gemm variants, which do
-// compile. fp16 arithmetic alone only drops convolution1d pack4 variants,
-// which no SR model uses.
+// use_shader_local_memory is ON for Discrete and DiscreteTensorCore profiles
+// (shared-memory tiling for winograd/gemm/deconvolution) and OFF on Integrated
+// (mobile/iGPU tile caches). The vendored ncnn overlay patches lfpvec4 under
+// fp16_storage + fp16_arithmetic (without fp16_uniform) to use portable uvec2
+// + packFloat2x16/unpackFloat2x16 instead of uint64_t + pack64, eliminating
+// local-memory pack4 compile holes under the frozen dump. fp16 arithmetic
+// alone only drops erf and celu, which no SR model uses.
 //
 // int8 storage stays on (u8 tile queue). Uniform-as-fp16/int8 stays off so a
 // missing VkFeature does not desync the pack key.
@@ -90,7 +90,7 @@ inline void apply_profile(ncnn::Option& opt, GpuPrecisionProfile profile) {
     opt.use_int8_storage = true;
     opt.use_int8_arithmetic = false;
     opt.use_int8_uniform = false;
-    opt.use_shader_local_memory = false;
+    opt.use_shader_local_memory = discrete;
     opt.use_cooperative_matrix = tensor_core;
     opt.use_subgroup_ops = tensor_core;
 }

@@ -1,4 +1,8 @@
 #include "core/gpu_precision.hpp"
+#include "core/spirv_pack.hpp"
+#if NCNN_VULKAN
+#include <layer_shader_type.h>
+#endif
 
 #include <cstdlib>
 #include <iostream>
@@ -19,11 +23,10 @@ int main() {
     ncnn::Option dgpu;
     upix::apply_profile(dgpu, GpuPrecisionProfile::Discrete);
     // Frozen-pack contract (gpu_precision.hpp): discrete adds fp16 arithmetic
-    // on top of packed+storage; uniform-as-fp16 and shader local memory stay
-    // OFF in ALL profiles (missing-VkFeature pack desync / shader compile
-    // holes in the frozen SPIR-V dump).
+    // and shader local memory on top of packed+storage; uniform-as-fp16 stays
+    // OFF in ALL profiles (missing-VkFeature pack desync).
     if (!dgpu.use_fp16_arithmetic || !dgpu.use_fp16_packed || !dgpu.use_fp16_storage ||
-        dgpu.use_fp16_uniform || dgpu.use_shader_local_memory ||
+        dgpu.use_fp16_uniform || !dgpu.use_shader_local_memory ||
         dgpu.use_cooperative_matrix || dgpu.use_subgroup_ops || !dgpu.use_int8_storage) {
         std::cerr << "discrete profile bits wrong\n";
         return 1;
@@ -32,7 +35,7 @@ int main() {
     ncnn::Option dgpu_tc;
     upix::apply_profile(dgpu_tc, GpuPrecisionProfile::DiscreteTensorCore);
     if (!dgpu_tc.use_fp16_arithmetic || !dgpu_tc.use_fp16_packed || !dgpu_tc.use_fp16_storage ||
-        dgpu_tc.use_fp16_uniform || dgpu_tc.use_shader_local_memory ||
+        dgpu_tc.use_fp16_uniform || !dgpu_tc.use_shader_local_memory ||
         !dgpu_tc.use_cooperative_matrix || !dgpu_tc.use_subgroup_ops ||
         !dgpu_tc.use_int8_storage) {
         std::cerr << "discrete_tensor_core profile bits wrong\n";
@@ -155,6 +158,67 @@ int main() {
         std::cerr << "missing storage/int8 should not pick a profile\n";
         return 1;
     }
+
+#if NCNN_VULKAN
+    // Dynamic shader registry count must exceed the legacy 240 hardcoded cap,
+    // and the embedded SPIR-V pack must contain shaders above index 239 plus
+    // all local-memory SR convolution/deconvolution shaders on discrete profiles.
+    const int shader_count = ncnn::get_layer_shader_registry_entry_count();
+    if (shader_count <= 240) {
+        std::cerr << "expected ncnn shader count > 240, got " << shader_count << "\n";
+        return 1;
+    }
+    if (!upix::spirv_pack::load_embedded()) {
+        std::cerr << "failed to load embedded SPIR-V pack\n";
+        return 1;
+    }
+    const uint32_t profile_keys[] = {
+        upix::option_key(igpu),
+        upix::option_key(dgpu),
+        upix::option_key(dgpu_tc),
+    };
+    const int high_index_shaders[] = {
+        ncnn::LayerShaderType::sdpa_cross,
+        ncnn::LayerShaderType::rotaryembed,
+        ncnn::LayerShaderType::convert_ycbcr,
+    };
+    for (uint32_t key : profile_keys) {
+        for (int idx : high_index_shaders) {
+            if (idx <= 239) {
+                std::cerr << "expected high-index shader > 239, got " << idx << "\n";
+                return 1;
+            }
+            if (upix::spirv_pack::find(upix::spirv_pack::kKindLayer,
+                                       static_cast<uint32_t>(idx), key)
+                    .empty()) {
+                std::cerr << "missing high-index shader " << idx << " for key=0x"
+                          << std::hex << key << std::dec << "\n";
+                return 1;
+            }
+        }
+    }
+    const int discrete_local_mem_shaders[] = {
+        ncnn::LayerShaderType::convolution_pack4_3x3s1d1_winograd_gemm,
+        ncnn::LayerShaderType::convolution_packed_1x1s1d1,
+        ncnn::LayerShaderType::convolution_packed_gemm,
+        ncnn::LayerShaderType::deconvolution_gemm_packed,
+    };
+    const uint32_t discrete_keys[] = {
+        upix::option_key(dgpu),
+        upix::option_key(dgpu_tc),
+    };
+    for (uint32_t key : discrete_keys) {
+        for (int idx : discrete_local_mem_shaders) {
+            if (upix::spirv_pack::find(upix::spirv_pack::kKindLayer,
+                                       static_cast<uint32_t>(idx), key)
+                    .empty()) {
+                std::cerr << "missing local-memory SR shader " << idx << " for key=0x"
+                          << std::hex << key << std::dec << "\n";
+                return 1;
+            }
+        }
+    }
+#endif
 
     std::cout << "ok integrated=0x" << std::hex << upix::option_key(igpu)
               << " discrete=0x" << upix::option_key(dgpu)

@@ -27,7 +27,6 @@ constexpr char kMagic[4] = {'C', 'S', 'p', 'v'};
 constexpr uint32_t kVersion = 1;
 constexpr uint32_t kKindLayer = 0;
 constexpr uint32_t kKindCustom = 1;
-constexpr int kMaxShaderIndex = 240;
 
 struct Entry {
     uint32_t kind;
@@ -98,6 +97,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const int shader_count = ncnn::get_layer_shader_registry_entry_count();
+    if (shader_count <= 0) {
+        std::fprintf(stderr, "invalid ncnn layer shader registry count: %d\n", shader_count);
+        ncnn::destroy_gpu_instance();
+        return 1;
+    }
+    std::fprintf(stderr, "ncnn layer shader count: %d\n", shader_count);
+
     std::vector<NamedOpt> opts;
     {
         ncnn::Option igpu;
@@ -109,6 +116,14 @@ int main(int argc, char** argv) {
         dgpu.use_vulkan_compute = true;
         upix::apply_profile(dgpu, upix::GpuPrecisionProfile::Discrete);
         opts.push_back({"discrete", dgpu});
+
+        // ncnn::Net::load_param() clears use_shader_local_memory when
+        // vkdev->info.type() != 0. Keep this key in the pack so non-discrete
+        // GPUs with force_fp16_arith=true (UPIX_FORCE_FP16_ARITH) still resolve
+        // without pack misses. Most shaders deduplicate against `discrete`.
+        ncnn::Option dgpu_no_lm = dgpu;
+        dgpu_no_lm.use_shader_local_memory = false;
+        opts.push_back({"discrete_no_local_mem", dgpu_no_lm});
 
         ncnn::Option dgpu_tc;
         dgpu_tc.use_vulkan_compute = true;
@@ -150,7 +165,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "profile %s key=0x%x\n", named.name, key);
 
         std::vector<int> holes;
-        for (int i = 0; i < kMaxShaderIndex; ++i) {
+        for (int i = 0; i < shader_count; ++i) {
             std::vector<uint32_t> spv;
             if (ncnn::compile_spirv_module(i, named.opt, spv) != 0 || spv.empty()) {
                 holes.push_back(i);
