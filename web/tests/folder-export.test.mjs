@@ -5,6 +5,7 @@ import {
   canSaveToFolder,
   createActions,
   resolveFolderFilename,
+  shouldShowFileConflicts,
 } from '../src/actions.js';
 import {
   appendFilenameSuffix,
@@ -106,50 +107,73 @@ function createMockIndexedDB(initialIds = []) {
   return { indexedDB, stored, deletedIds };
 }
 
-function createMockDirHandle(initialFiles = {}, { failOnWrite = null, failOnLookup = null } = {}) {
+function createMockDirHandle(
+  initialFiles = {},
+  { failOnWrite = null, failOnLookup = null, failOnDirLookup = null } = {},
+) {
   const files = new Map(Object.entries(initialFiles));
   const writeLog = [];
+  const dirLookupLog = [];
+  const dirHandles = new Map();
 
-  const dirHandle = {
-    async getFileHandle(name, opts = {}) {
-      if (failOnLookup) {
-        const err = failOnLookup(name, opts);
-        if (err) throw err;
-      }
-      if (!opts.create) {
-        if (!files.has(name)) {
-          throw new DOMException(`File not found: ${name}`, 'NotFoundError');
+  function makeHandle(prefix = '') {
+    if (dirHandles.has(prefix)) return dirHandles.get(prefix);
+    const fullPath = name => (prefix ? `${prefix}/${name}` : name);
+
+    const handle = {
+      async getDirectoryHandle(name, opts = {}) {
+        const path = fullPath(name);
+        dirLookupLog.push(path);
+        if (failOnDirLookup) {
+          const err = failOnDirLookup(path, opts);
+          if (err) throw err;
         }
-      }
-      return {
-        name,
-        async createWritable() {
-          let pending = null;
-          let aborted = false;
-          return {
-            async write(blob) {
-              if (failOnWrite) {
-                const err = failOnWrite(name, blob, writeLog.length);
-                if (err) throw err;
-              }
-              pending = blob;
-            },
-            async close() {
-              if (!aborted) {
-                files.set(name, pending);
-                writeLog.push(name);
-              }
-            },
-            async abort() {
-              aborted = true;
-            },
-          };
-        },
-      };
-    },
-  };
+        return makeHandle(path);
+      },
+      async getFileHandle(name, opts = {}) {
+        const path = fullPath(name);
+        if (failOnLookup) {
+          const err = failOnLookup(path, opts);
+          if (err) throw err;
+        }
+        if (!opts.create) {
+          if (!files.has(path)) {
+            throw new DOMException(`File not found: ${path}`, 'NotFoundError');
+          }
+        }
+        return {
+          name,
+          async createWritable() {
+            let pending = null;
+            let aborted = false;
+            return {
+              async write(blob) {
+                if (failOnWrite) {
+                  const err = failOnWrite(path, blob, writeLog.length);
+                  if (err) throw err;
+                }
+                pending = blob;
+              },
+              async close() {
+                if (!aborted) {
+                  files.set(path, pending);
+                  writeLog.push(path);
+                }
+              },
+              async abort() {
+                aborted = true;
+              },
+            };
+          },
+        };
+      },
+    };
+    dirHandles.set(prefix, handle);
+    return handle;
+  }
 
-  return { dirHandle, files, writeLog };
+  const dirHandle = makeHandle('');
+  return { dirHandle, files, writeLog, dirLookupLog };
 }
 
 async function flushMicrotasks() {
@@ -504,9 +528,230 @@ test('saveToFolder prevents duplicate concurrent exports', async () => {
   });
 });
 
+test('saveToFolder preserves nested subfolders, caches handles, and scopes conflicts per directory', async () => {
+  for (const policy of ['rename', 'overwrite', 'skip']) {
+    const toasts = [];
+    const { dirHandle, files, writeLog, dirLookupLog } = createMockDirHandle();
+    const { indexedDB } = createMockIndexedDB([1, 2, 3]);
+    const blobA = new Blob(['a'], { type: 'image/png' });
+    const blobB = new Blob(['b'], { type: 'image/png' });
+    const blobC = new Blob(['c'], { type: 'image/png' });
+
+    const store = createMockStore({
+      queue: [
+        { id: 1, name: 'photo.png', relativePath: '2025/a/photo.png', status: 'done', result: { blob: blobA, filename: 'photo_x2.png' } },
+        { id: 2, name: 'photo.png', relativePath: '2025/b/photo.png', status: 'done', result: { blob: blobB, filename: 'photo_x2.png' } },
+        { id: 3, name: 'banner.png', relativePath: '2025/a/banner.png', status: 'done', result: { blob: blobC, filename: 'banner_x2.png' } },
+      ],
+      models: [],
+      settings: { fileConflictPolicy: policy },
+      folderExport: null,
+    });
+
+    await withPatchedGlobals({
+      window: { showDirectoryPicker: async () => dirHandle },
+      indexedDB,
+    }, async () => {
+      const actions = createActions({
+        runtime: {},
+        store,
+        toast: (msg, kind) => toasts.push({ msg, kind }),
+      });
+      const ok = await actions.saveToFolder();
+      await flushMicrotasks();
+
+      assert.equal(ok, true, `policy=${policy}`);
+      assert.deepEqual(writeLog, [
+        '2025/a/photo_x2.png',
+        '2025/b/photo_x2.png',
+        '2025/a/banner_x2.png',
+      ]);
+      // Shared parent '2025' and repeated '2025/a' are looked up only once.
+      assert.deepEqual(dirLookupLog, ['2025', '2025/a', '2025/b']);
+      assert.equal(files.get('2025/a/photo_x2.png'), blobA);
+      assert.equal(files.get('2025/b/photo_x2.png'), blobB);
+      assert.equal(files.get('2025/a/banner_x2.png'), blobC);
+      assert.equal(toasts.length, 1);
+      assert.equal(toasts[0].kind, 'success');
+      assert.match(toasts[0].msg, /Saved 3 images across 2 folders/);
+    });
+  }
+});
+
+test('saveToFolder enforces rename, overwrite, and skip independently inside each subdirectory', async () => {
+  const existingA = new Blob(['existing-a'], { type: 'image/png' });
+  const existingB = new Blob(['existing-b'], { type: 'image/png' });
+  const newA1 = new Blob(['new-a1'], { type: 'image/png' });
+  const newA2 = new Blob(['new-a2'], { type: 'image/png' });
+  const newB = new Blob(['new-b'], { type: 'image/png' });
+
+  // rename: collision in a/ gets -2 while b/ writes cleanly with no cross-folder suffix
+  {
+    const toasts = [];
+    const { dirHandle, files } = createMockDirHandle({ 'a/photo_x2.png': existingA });
+    const { indexedDB } = createMockIndexedDB([1, 2, 3]);
+    const store = createMockStore({
+      queue: [
+        { id: 1, name: 'photo.png', relativePath: 'a/photo.png', status: 'done', result: { blob: newA1, filename: 'photo_x2.png' } },
+        { id: 2, name: 'photo.png', relativePath: 'a/photo.png', status: 'done', result: { blob: newA2, filename: 'photo_x2.png' } },
+        { id: 3, name: 'photo.png', relativePath: 'b/photo.png', status: 'done', result: { blob: newB, filename: 'photo_x2.png' } },
+      ],
+      models: [],
+      settings: { fileConflictPolicy: 'rename' },
+      folderExport: null,
+    });
+    await withPatchedGlobals({
+      window: { showDirectoryPicker: async () => dirHandle },
+      indexedDB,
+    }, async () => {
+      const actions = createActions({ runtime: {}, store, toast: (msg, kind) => toasts.push({ msg, kind }) });
+      assert.equal(await actions.saveToFolder(), true);
+      assert.equal(files.get('a/photo_x2.png'), existingA);
+      assert.equal(files.get('a/photo_x2-2.png'), newA1);
+      assert.equal(files.get('a/photo_x2-3.png'), newA2);
+      assert.equal(files.get('b/photo_x2.png'), newB);
+      assert.match(toasts[0].msg, /Saved 3 images across 2 folders, 2 renamed/);
+    });
+  }
+
+  // overwrite: replaces existing file in a/ without affecting b/
+  {
+    const toasts = [];
+    const { dirHandle, files } = createMockDirHandle({
+      'a/photo_x2.png': existingA,
+      'b/photo_x2.png': existingB,
+    });
+    const { indexedDB } = createMockIndexedDB([1]);
+    const store = createMockStore({
+      queue: [
+        { id: 1, name: 'photo.png', relativePath: 'a/photo.png', status: 'done', result: { blob: newA1, filename: 'photo_x2.png' } },
+      ],
+      models: [],
+      settings: { fileConflictPolicy: 'overwrite' },
+      folderExport: null,
+    });
+    await withPatchedGlobals({
+      window: { showDirectoryPicker: async () => dirHandle },
+      indexedDB,
+    }, async () => {
+      const actions = createActions({ runtime: {}, store, toast: (msg, kind) => toasts.push({ msg, kind }) });
+      assert.equal(await actions.saveToFolder(), true);
+      assert.equal(files.get('a/photo_x2.png'), newA1);
+      assert.equal(files.get('b/photo_x2.png'), existingB);
+    });
+  }
+
+  // skip: skips existing file in a/ while writing b/ and reports accurate counts
+  {
+    const toasts = [];
+    const { dirHandle, files } = createMockDirHandle({ 'a/photo_x2.png': existingA });
+    const { indexedDB } = createMockIndexedDB([1, 2]);
+    const store = createMockStore({
+      queue: [
+        { id: 1, name: 'photo.png', relativePath: 'a/photo.png', status: 'done', result: { blob: newA1, filename: 'photo_x2.png' } },
+        { id: 2, name: 'photo.png', relativePath: 'b/photo.png', status: 'done', result: { blob: newB, filename: 'photo_x2.png' } },
+      ],
+      models: [],
+      settings: { fileConflictPolicy: 'skip' },
+      folderExport: null,
+    });
+    await withPatchedGlobals({
+      window: { showDirectoryPicker: async () => dirHandle },
+      indexedDB,
+    }, async () => {
+      const actions = createActions({ runtime: {}, store, toast: (msg, kind) => toasts.push({ msg, kind }) });
+      assert.equal(await actions.saveToFolder(), true);
+      assert.equal(files.get('a/photo_x2.png'), existingA);
+      assert.equal(files.get('b/photo_x2.png'), newB);
+      assert.match(toasts[0].msg, /Saved 1 image, skipped 1 existing/);
+    });
+  }
+});
+
+test('saveToFolder sanitizes relativePath traversal and handles TypeMismatchError per item', async () => {
+  const toasts = [];
+  const { dirHandle, files } = createMockDirHandle({}, {
+    failOnDirLookup: (path) => (
+      path === 'blocked' ? new DOMException('File exists with same name as directory', 'TypeMismatchError') : null
+    ),
+  });
+  const { indexedDB, deletedIds } = createMockIndexedDB([1, 2]);
+  const blob1 = new Blob(['ok'], { type: 'image/png' });
+  const blob2 = new Blob(['blocked'], { type: 'image/png' });
+
+  const store = createMockStore({
+    queue: [
+      { id: 1, name: 'pic.png', relativePath: '../.././safe/../dir/pic.png', status: 'done', result: { blob: blob1, filename: 'pic_x2.png' } },
+      { id: 2, name: 'x.png', relativePath: 'blocked/x.png', status: 'done', result: { blob: blob2, filename: 'x_x2.png' } },
+    ],
+    models: [],
+    settings: { fileConflictPolicy: 'rename' },
+    folderExport: null,
+  });
+
+  await withPatchedGlobals({
+    window: { showDirectoryPicker: async () => dirHandle },
+    indexedDB,
+  }, async () => {
+    const actions = createActions({ runtime: {}, store, toast: (msg, kind) => toasts.push({ msg, kind }) });
+    const ok = await actions.saveToFolder();
+    await flushMicrotasks();
+
+    assert.equal(ok, false);
+    assert.equal(files.get('safe/dir/pic_x2.png'), blob1);
+    assert.deepEqual(deletedIds, [1]);
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].kind, 'warn');
+    assert.match(toasts[0].msg, /Saved 1 image, 1 failed/);
+  });
+});
+
+test('saveToFolder reports folder, renamed, and skipped counts in zh-CN locale', async () => {
+  setActiveLocale('zh-CN');
+  await loadLocale('zh-CN');
+  try {
+    const toasts = [];
+    const { dirHandle } = createMockDirHandle({ 'a/photo_x2.png': new Blob(['old']) });
+    const { indexedDB } = createMockIndexedDB([1, 2]);
+    const store = createMockStore({
+      queue: [
+        { id: 1, name: 'photo.png', relativePath: 'a/photo.png', status: 'done', result: { blob: new Blob(['1']), filename: 'photo_x2.png' } },
+        { id: 2, name: 'photo.png', relativePath: 'b/photo.png', status: 'done', result: { blob: new Blob(['2']), filename: 'photo_x2.png' } },
+      ],
+      models: [],
+      settings: { fileConflictPolicy: 'rename' },
+      folderExport: null,
+    });
+
+    await withPatchedGlobals({
+      window: { showDirectoryPicker: async () => dirHandle },
+      indexedDB,
+    }, async () => {
+      const actions = createActions({ runtime: {}, store, toast: (msg, kind) => toasts.push({ msg, kind }) });
+      assert.equal(await actions.saveToFolder(), true);
+      assert.equal(toasts.length, 1);
+      assert.equal(toasts[0].msg, '已保存 2 张图像到 2 个文件夹，重命名 1 个');
+    });
+  } finally {
+    setActiveLocale('en');
+    await loadLocale('en');
+  }
+});
+
+test('shouldShowFileConflicts gates visibility on folder export support and queue length', () => {
+  assert.equal(shouldShowFileConflicts({ canExportFolder: false, queueLength: 0, exportingFolder: false }), false);
+  assert.equal(shouldShowFileConflicts({ canExportFolder: false, queueLength: 4, exportingFolder: false }), false);
+  assert.equal(shouldShowFileConflicts({ canExportFolder: true, queueLength: 0, exportingFolder: false }), false);
+  assert.equal(shouldShowFileConflicts({ canExportFolder: true, queueLength: 1, exportingFolder: false }), false);
+  assert.equal(shouldShowFileConflicts({ canExportFolder: true, queueLength: 2, exportingFolder: false }), true);
+  assert.equal(shouldShowFileConflicts({ canExportFolder: false, queueLength: 1, exportingFolder: true }), true);
+});
+
 test('en and zh-CN locale tables include all folder export and file conflict keys', () => {
   const required = [
+    ['stage', 'formatsHint'],
     ['inspector', 'fileConflicts'],
+    ['inspector', 'fileConflictsHint'],
     ['inspector', 'conflictRename'],
     ['inspector', 'conflictOverwrite'],
     ['inspector', 'conflictSkip'],
@@ -515,6 +760,10 @@ test('en and zh-CN locale tables include all folder export and file conflict key
     ['inspector', 'saveToFolderTitle'],
     ['inspector', 'saveToFolderProgress'],
     ['actions', 'folderExportSaved'],
+    ['actions', 'folderExportSavedDetail'],
+    ['actions', 'folderExportFoldersPart'],
+    ['actions', 'folderExportRenamedPart'],
+    ['actions', 'folderExportSkippedPart'],
     ['actions', 'folderExportSavedSkipped'],
     ['actions', 'folderExportAllSkipped'],
     ['actions', 'folderExportPartial'],

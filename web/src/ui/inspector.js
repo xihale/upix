@@ -15,6 +15,7 @@ import { t } from '../i18n/index.js';
 import { DEFAULT_FILENAME_TEMPLATE, formatOutputFilename } from '../runtime/image-io.js';
 import {
   canCopyImageToClipboard, canSaveToFolder, findOutputSizingError, formatOutputSizingError,
+  shouldShowFileConflicts,
 } from '../actions.js';
 import {
   MAX_WEB_EDGE, RESIZE_ERROR_CODES, resolveOutputDimensions,
@@ -256,7 +257,7 @@ export function mountInspector({ host, store, actions }) {
     ],
     onChange: v => set({ fileConflictPolicy: v }),
   });
-  const conflictField = stackField(t('inspector.fileConflicts'), conflictSeg.el);
+  const conflictField = stackField(t('inspector.fileConflicts'), conflictSeg.el, t('inspector.fileConflictsHint'));
 
   // ── 3. Advanced (collapsed by default) ──────────────────────────────────
   const tileSelect = selectControl({
@@ -399,6 +400,7 @@ export function mountInspector({ host, store, actions }) {
     text(templateLabelEl, t('inspector.filenameTemplate'));
     templateInput.setAttribute('aria-label', t('inspector.filenameTemplate'));
     text(conflictField.querySelector('.field-label'), t('inspector.fileConflicts'));
+    text(conflictField.querySelector('.field-hint'), t('inspector.fileConflictsHint'));
     conflictSeg.setLabel(t('inspector.fileConflicts'));
     conflictSeg.setOptions([
       { value: 'rename', label: t('inspector.conflictRename') },
@@ -582,6 +584,11 @@ export function mountInspector({ host, store, actions }) {
     fp16.set(s.preferFp16);
     skipUpscaled.set(!s.force);
     conflictSeg.set(s.fileConflictPolicy);
+    conflictField.hidden = !shouldShowFileConflicts({
+      canExportFolder: canSaveToFolder(),
+      queueLength: s.queue.length,
+      exportingFolder: Boolean(s.folderExport?.active),
+    });
 
     const tmplVal = s.filenameTemplate ?? DEFAULT_FILENAME_TEMPLATE;
     if (document.activeElement !== templateInput && templateInput.value !== tmplVal) {

@@ -6,7 +6,7 @@ import {
   benchRows, errorMessage, getBackends, hasAnyBackend, isImageFile, isModelFile, stripExt,
 } from './ui/format.js';
 import {
-  buildZipEntryName, dedupeArchivePath, isIgnoredMetadataFile, sanitizeRelativePath,
+  buildZipEntryName, dedupeArchivePath, getRelativeDir, isIgnoredMetadataFile, sanitizeRelativePath,
 } from './ui/folder-import.js';
 import { getDemoSample, loadSampleFile } from './sample.js';
 import {
@@ -86,6 +86,10 @@ export function canSaveToFolder() {
     && typeof globalThis.window.showDirectoryPicker === 'function';
 }
 
+export function shouldShowFileConflicts({ canExportFolder, queueLength, exportingFolder }) {
+  return Boolean(exportingFolder || (canExportFolder && queueLength >= 2));
+}
+
 async function entryExistsInDir(dirHandle, filename) {
   try {
     await dirHandle.getFileHandle(filename, { create: false });
@@ -116,6 +120,27 @@ export async function resolveFolderFilename(dirHandle, rawFilename, policy = 're
   }
   reserved.add(candidate);
   return { action: 'write', filename: candidate };
+}
+
+async function resolveSubdirHandle(rootHandle, relDir, cache) {
+  if (!relDir) return rootHandle;
+  const cached = cache.get(relDir);
+  if (cached) return cached;
+
+  const segments = relDir.split('/');
+  let current = rootHandle;
+  let currentPath = '';
+  for (const segment of segments) {
+    if (!segment) continue;
+    currentPath = currentPath ? `${currentPath}/${segment}` : segment;
+    let nextHandle = cache.get(currentPath);
+    if (!nextHandle) {
+      nextHandle = await current.getDirectoryHandle(segment, { create: true });
+      cache.set(currentPath, nextHandle);
+    }
+    current = nextHandle;
+  }
+  return current;
 }
 
 async function blobToPng(blob) {
@@ -836,8 +861,11 @@ export function createActions({ runtime, store, toast }) {
     }
 
     const policy = get().settings?.fileConflictPolicy || 'rename';
-    const reserved = new Set();
+    const dirHandleCache = new Map([['', dirHandle]]);
+    const reservedByDir = new Map();
+    const touchedDirs = new Set();
     let written = 0;
+    let renamed = 0;
     let skipped = 0;
     let failed = 0;
     let firstError = '';
@@ -846,13 +874,21 @@ export function createActions({ runtime, store, toast }) {
       for (const [index, item] of done.entries()) {
         store.set({ folderExport: { active: true, current: index + 1, total: done.length } });
         const rawName = item.result.filename || `${stripExt(item.name)}-upix.png`;
+        const baseName = sanitizeFilename(rawName, 'image.png');
+        const relDir = getRelativeDir(item.relativePath);
         try {
-          const resolved = await resolveFolderFilename(dirHandle, rawName, policy, reserved);
+          const targetDirHandle = await resolveSubdirHandle(dirHandle, relDir, dirHandleCache);
+          let reserved = reservedByDir.get(relDir);
+          if (!reserved) {
+            reserved = new Set();
+            reservedByDir.set(relDir, reserved);
+          }
+          const resolved = await resolveFolderFilename(targetDirHandle, rawName, policy, reserved);
           if (resolved.action === 'skip') {
             skipped += 1;
             continue;
           }
-          const fileHandle = await dirHandle.getFileHandle(resolved.filename, { create: true });
+          const fileHandle = await targetDirHandle.getFileHandle(resolved.filename, { create: true });
           const writable = await fileHandle.createWritable();
           try {
             await writable.write(item.result.blob);
@@ -862,6 +898,10 @@ export function createActions({ runtime, store, toast }) {
             throw writeError;
           }
           written += 1;
+          touchedDirs.add(relDir);
+          if (policy === 'rename' && resolved.filename !== baseName) {
+            renamed += 1;
+          }
           forgetItems([item.id]);
         } catch (error) {
           failed += 1;
@@ -896,6 +936,19 @@ export function createActions({ runtime, store, toast }) {
     }
     if (skipped > 0 && written === 0) {
       toast(t('actions.folderExportAllSkipped', { skipped }), 'info');
+      return true;
+    }
+    const folderCount = touchedDirs.size;
+    if (folderCount > 1 || renamed > 0) {
+      const foldersPart = folderCount > 1 ? t('actions.folderExportFoldersPart', { folders: folderCount }) : '';
+      const renamedPart = renamed > 0 ? t('actions.folderExportRenamedPart', { renamed }) : '';
+      const skippedPart = skipped > 0 ? t('actions.folderExportSkippedPart', { skipped }) : '';
+      toast(t('actions.folderExportSavedDetail', {
+        written,
+        foldersPart,
+        renamedPart,
+        skippedPart,
+      }), 'success');
       return true;
     }
     if (skipped > 0) {
