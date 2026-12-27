@@ -142,6 +142,7 @@ NCNN_EXPORT int compile_spirv_module(int shader_type_index, const Option& opt, s
 NCNN_EXPORT int compile_spirv_module(const char* comp_string, const Option& opt, std::vector<uint32_t>& spirv);
 NCNN_EXPORT int compile_spirv_module(const char* comp_data, int comp_data_size, const Option& opt, std::vector<uint32_t>& spirv);
 NCNN_EXPORT int compile_spirv_module(int shader_type_index, const Option& opt, std::vector<uint32_t>& spirv);
+NCNN_EXPORT int get_layer_shader_registry_entry_count();
 NCNN_EXPORT void set_compile_spirv_module_lookup(
     int (*index_fn)(int shader_type_index, const Option& opt, std::vector<uint32_t>& spirv),
     int (*source_fn)(const char* comp_data, int comp_data_size, const Option& opt, std::vector<uint32_t>& spirv));]])
@@ -165,6 +166,11 @@ NCNN_EXPORT void set_compile_spirv_module_lookup(
         must_replace("src/gpu.cpp",
 [[static const int layer_shader_registry_entry_count = sizeof(layer_shader_registry) / sizeof(layer_shader_registry_entry);]],
 [[static const int layer_shader_registry_entry_count = sizeof(layer_shader_registry) / sizeof(layer_shader_registry_entry);
+
+int get_layer_shader_registry_entry_count()
+{
+    return layer_shader_registry_entry_count;
+}
 
 static int (*g_compile_spirv_index_lookup)(int, const Option&, std::vector<uint32_t>&) = 0;
 static int (*g_compile_spirv_source_lookup)(const char*, int, const Option&, std::vector<uint32_t>&) = 0;
@@ -239,6 +245,47 @@ int compile_spirv_module(const char* comp_string, const Option& opt, std::vector
     return -1;
 #else
     DefinitionCollector custom_defines;]])
+
+        -- Upstream uses uint64_t + pack64(halfBitsToUint16(...)) for lfpvec4
+        -- when fp16_storage + fp16_arithmetic are enabled without fp16_uniform,
+        -- which requires shaderInt64/shaderInt16 extensions and breaks frozen
+        -- SPIR-V compilation of local-memory pack4 shaders. Use portable uvec2
+        -- + packFloat2x16/unpackFloat2x16 instead (only requires
+        -- GL_EXT_shader_explicit_arithmetic_types_float16, already enabled
+        -- whenever opt.use_fp16_arithmetic is true).
+        must_replace("src/gpu.cpp",
+[[    else if (opt.use_fp16_storage && opt.use_fp16_arithmetic)
+    {
+        custom_defines.append("lfp", "float");
+        custom_defines.append("lfpvec4", "uint64_t");
+    }]],
+[[    else if (opt.use_fp16_storage && opt.use_fp16_arithmetic)
+    {
+        custom_defines.append("lfp", "float");
+        custom_defines.append("lfpvec4", "uvec2");
+    }]])
+
+        must_replace("src/gpu.cpp",
+[[    else if (opt.use_fp16_storage && opt.use_fp16_arithmetic)
+    {
+        custom_defines.append("buffer_sm1(buf,i)", "float(buf[i])");
+        custom_defines.append("buffer_sm4(buf,i)", "pack64(halfBitsToUint16(buf[i]))");
+
+        custom_defines.append("lfp2afp(v)", "float16_t(v)");
+        custom_defines.append("afp2lfp(v)", "float(v)");
+        custom_defines.append("lfp2afpvec4(v)", "uint16BitsToHalf(unpack16(v))");
+        custom_defines.append("afp2lfpvec4(v)", "pack64(halfBitsToUint16(v))");
+    }]],
+[[    else if (opt.use_fp16_storage && opt.use_fp16_arithmetic)
+    {
+        custom_defines.append("buffer_sm1(buf,i)", "float(buf[i])");
+        custom_defines.append("buffer_sm4(buf,i)", "uvec2(packFloat2x16(buf[i].rg),packFloat2x16(buf[i].ba))");
+
+        custom_defines.append("lfp2afp(v)", "float16_t(v)");
+        custom_defines.append("afp2lfp(v)", "float(v)");
+        custom_defines.append("lfp2afpvec4(v)", "f16vec4(unpackFloat2x16(v.x),unpackFloat2x16(v.y))");
+        custom_defines.append("afp2lfpvec4(v)", "uvec2(packFloat2x16(v.rg),packFloat2x16(v.ba))");
+    }]])
 
         must_replace("src/gpu.cpp",
 [[    // fill device macros
