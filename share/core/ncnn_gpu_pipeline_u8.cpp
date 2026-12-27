@@ -9,6 +9,7 @@
 #include "vulkan_shaders.hpp"
 #endif
 #include "tile_types.hpp"
+#include "tta.hpp"
 #include "utils/logger.hpp"
 #include <net.h>
 #if NCNN_VULKAN
@@ -144,6 +145,9 @@ namespace upix {
         }
 
         bool use_gpu_crop = gpu_crop_u8_pipeline_ready_;
+        if (config.tta_mode && !use_gpu_crop) {
+            return std::unexpected(EngineError{201, "GPU u8 TTA requires GPU crop pipeline"});
+        }
         ncnn::VkMat in_gpu_full;
         if (use_gpu_crop) {
             ncnn::VkCompute cmd(vkdev_);
@@ -167,10 +171,13 @@ namespace upix {
                                        const TileRegion& region,
                                        const detail::TilePadInfo& pad_info,
                                        ncnn::VkMat& in_gpu_chw,
-                                       std::vector<ncnn::VkMat>& batch_keepalive) -> expected<void, EngineError> {
+                                       std::vector<ncnn::VkMat>& batch_keepalive,
+                                       int transform_id = 0,
+                                       float weight_scale = 1.0f) -> expected<void, EngineError> {
             auto extracted = detail::extract_tile_for_blend(
                 *net_, vkdev_, cmd, vk_ctx, net_io, in_gpu_chw, region, pad_info,
-                channels, out_width, out_height, config.overlap, scale_factor_);
+                channels, out_width, out_height, config.overlap, scale_factor_,
+                transform_id, weight_scale);
             if (!extracted.has_value()) {
                 return std::unexpected(extracted.error());
             }
@@ -181,7 +188,6 @@ namespace upix {
             blend_params.clip_y1 = out_height;
             detail::record_blend_tile(cmd, blend_tile_pipeline_.get(), out_gpu,
                                       out_gpu_hwc, out_gpu_weight, blend_params);
-            batch_keepalive.emplace_back(in_gpu_chw);
             batch_keepalive.emplace_back(std::move(out_gpu));
 
             return {};
@@ -230,8 +236,11 @@ namespace upix {
             LOG_INFO("Engine", "Using GPU tile pipeline with 4-pass disjoint tile batching");
 
             const auto pass_indices = detail::partition_disjoint_tile_passes(regions, config);
-            const size_t max_tiles_per_submit = detail::max_tiles_per_submit_for_heap(
+            const size_t base_max_tiles = detail::max_tiles_per_submit_for_heap(
                 static_cast<size_t>(vkdev_->get_heap_budget()));
+            const size_t max_tiles_per_submit = config.tta_mode
+                ? std::max<size_t>(1, base_max_tiles / static_cast<size_t>(tta::kNumTransforms))
+                : base_max_tiles;
 
             // ---- Chunk submit/execute overlap --------------------------------
             // submit_and_wait() blocks the recording thread until the GPU has
@@ -491,23 +500,69 @@ namespace upix {
                     slot.chunk_begin = pass_cursor;
                     slot.chunk_end = chunk_end;
                     slot.keepalive.clear();
-                    slot.keepalive.reserve(chunk_size * 2);
+                    slot.keepalive.reserve(chunk_size * (config.tta_mode ? size_t{10} : size_t{2}));
 
                     for (size_t i = pass_cursor; i < chunk_end; ++i) {
                         size_t r_idx = p_indices[i];
                         const auto& region = regions[r_idx];
-                        auto prep = detail::prepare_gpu_crop_tile(
-                            cmd, preproc_hwc_crop_u8_to_chw_.get(), in_gpu_full, region,
-                            input_width, input_height, channels, config.overlap,
-                            scale_factor_, model_prepadding_, in_elemsize, blob_vkallocator);
-                        if (!prep.has_value()) {
-                            return std::unexpected(prep.error());
-                        }
-
-                        auto record_result = record_tile_outputs(
-                            cmd, region, prep->pad_info, prep->in_gpu_chw, slot.keepalive);
-                        if (!record_result.has_value()) {
-                            return std::unexpected(record_result.error());
+                        if (!config.tta_mode) {
+                            auto prep = detail::prepare_gpu_crop_tile(
+                                cmd, preproc_hwc_crop_u8_to_chw_.get(), in_gpu_full, region,
+                                input_width, input_height, channels, config.overlap,
+                                scale_factor_, model_prepadding_, in_elemsize, blob_vkallocator);
+                            if (!prep.has_value()) {
+                                return std::unexpected(prep.error());
+                            }
+                            auto record_result = record_tile_outputs(
+                                cmd, region, prep->pad_info, prep->in_gpu_chw, slot.keepalive);
+                            if (!record_result.has_value()) {
+                                return std::unexpected(record_result.error());
+                            }
+                            slot.keepalive.emplace_back(std::move(prep->in_gpu_chw));
+                        } else {
+                            const detail::TilePadInfo pad_info = detail::compute_tile_pad(
+                                region, input_width, input_height, config.overlap,
+                                scale_factor_, model_prepadding_);
+                            if (static_cast<size_t>(pad_info.in_w) * static_cast<size_t>(pad_info.in_h) *
+                                    static_cast<size_t>(channels) == 0) {
+                                return std::unexpected(EngineError{206, "Invalid tile dimensions"});
+                            }
+                            constexpr std::array<int, tta::kNumTransforms> kTtaOrder{
+                                0, 2, 4, 6, 1, 3, 5, 7};
+                            constexpr float kTtaWeightScale =
+                                1.0f / static_cast<float>(tta::kNumTransforms);
+                            const bool is_square = (pad_info.net_in_w == pad_info.net_in_h);
+                            ncnn::VkMat in_gpu_chw_even;
+                            ncnn::VkMat in_gpu_chw_odd;
+                            for (int t : kTtaOrder) {
+                                const bool use_odd = tta::swaps_dimensions(t) && !is_square;
+                                ncnn::VkMat& in_chw = use_odd ? in_gpu_chw_odd : in_gpu_chw_even;
+                                if (in_chw.empty()) {
+                                    const auto [net_w, net_h] =
+                                        tta::transformed_dims(t, pad_info.net_in_w, pad_info.net_in_h);
+                                    in_chw.create(net_w, net_h, channels, in_elemsize, 1, blob_vkallocator);
+                                    if (auto oom = detail::check_vkmat_allocated(in_chw, "tile net input")) {
+                                        return std::unexpected(*oom);
+                                    }
+                                }
+                                detail::record_crop_to_chw(
+                                    cmd, preproc_hwc_crop_u8_to_chw_.get(),
+                                    in_gpu_full, in_chw,
+                                    input_width, input_height, channels,
+                                    pad_info, model_prepadding_ > 0, t);
+                                auto record_result = record_tile_outputs(
+                                    cmd, region, pad_info, in_chw, slot.keepalive,
+                                    t, kTtaWeightScale);
+                                if (!record_result.has_value()) {
+                                    return std::unexpected(record_result.error());
+                                }
+                            }
+                            if (!in_gpu_chw_even.empty()) {
+                                slot.keepalive.emplace_back(std::move(in_gpu_chw_even));
+                            }
+                            if (!in_gpu_chw_odd.empty()) {
+                                slot.keepalive.emplace_back(std::move(in_gpu_chw_odd));
+                            }
                         }
                     }
 
