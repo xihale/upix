@@ -177,7 +177,8 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
         opt.staging_vkallocator = staging;
 
         auto run_roundtrip = [&](int W, int H) {
-            std::vector<float> src(static_cast<size_t>(W) * H * C);
+            std::vector<float> src(static_cast<size_t>(W) * static_cast<size_t>(H) *
+                                   static_cast<size_t>(C));
             for (size_t i = 0; i < src.size(); ++i) {
                 src[i] = static_cast<float>(i % 251) / 251.0f;
             }
