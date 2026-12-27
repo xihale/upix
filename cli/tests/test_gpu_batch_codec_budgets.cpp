@@ -65,14 +65,14 @@ class StubEngine final : public Engine {
 public:
     explicit StubEngine(int scale_factor = 2) : scale_factor_(scale_factor) {}
 
-    auto initialize(DeviceType, int = -1) -> expected<void, EngineError> override { return {}; }
+    auto initialize(DeviceType, int = -1) -> std::expected<void, EngineError> override { return {}; }
     auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
     auto load_model(const std::string&, const std::string&)
-        -> expected<void, EngineError> override { return {}; }
+        -> std::expected<void, EngineError> override { return {}; }
 
     auto process(const float* input, float* output, int width, int height,
                  int channels, const std::atomic<bool>&)
-        -> expected<void, EngineError> override {
+        -> std::expected<void, EngineError> override {
         const int out_w = width * scale_factor_;
         const int out_h = height * scale_factor_;
         for (int c = 0; c < channels; ++c) {
