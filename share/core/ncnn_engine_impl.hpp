@@ -41,10 +41,11 @@ namespace detail {
 // Resolve ncnn::Option::openmp_blocktime (ms).
 // UPIX_OPENMP_BLOCKTIME override (non-negative integer ms) wins on all
 // platforms; malformed or negative values fall back to the platform default:
-// 0 ms on Android (stop LLVM libomp post-barrier busy-spinning) and
-// default_blocktime (ncnn's default) on non-Android hosts.
+// 0 ms on Android or GPU engines (stop OpenMP post-barrier busy-spinning)
+// and default_blocktime (ncnn's default) on non-Android CPU hosts.
 int resolve_openmp_blocktime(bool is_android, int default_blocktime,
-                             const char* env_value_or_null);
+                             const char* env_value_or_null,
+                             bool is_gpu = false);
 
 // Resolve ncnn::set_cpu_powersave() mode (0 = all, 1 = little, 2 = big) for
 // CPU execution paths. UPIX_CPU_POWERSAVE override (0, 1, or 2) wins on all
