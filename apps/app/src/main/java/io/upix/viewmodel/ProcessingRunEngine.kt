@@ -379,6 +379,19 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
             val pendingCommits = mutableListOf<QueuedCommit>()
             val commitLimiter = Semaphore(1)
             val committedOutputs = LinkedHashSet<String>()
+            var lastCommittedOutputUri: String? = null
+            var lastCommittedInputUri: String? = null
+
+            fun flushQueueOutputUris() {
+                if (committedOutputs.isEmpty() && lastCommittedOutputUri.isNullOrBlank()) return
+                recordQueueOutputUri(
+                    queueItemId = queueItemId,
+                    outputUri = lastCommittedOutputUri,
+                    inputUri = lastCommittedInputUri,
+                    outputUris = if (committedOutputs.isNotEmpty()) committedOutputs.toList() else null,
+                    mergeOutputUris = true
+                )
+            }
 
             // Persists a checkpoint reflecting the run's current progress. The
             // run-invariant fields are captured here; the mutable progress
@@ -484,11 +497,8 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         overwriteOriginal = outputDirectory.overwriteOriginal,
                         backupOriginal = outputDirectory.backupOriginal
                     )
-                    recordQueueOutputUri(
-                        queueItemId = queueItemId,
-                        outputUri = destination,
-                        inputUri = pairedInput
-                    )
+                    lastCommittedOutputUri = destination
+                    lastCommittedInputUri = pairedInput
                 } else {
                     val errText = commitResult.exceptionOrNull()?.message
                         ?: stringProvider.getString(R.string.processing_error_save_output)
@@ -1082,6 +1092,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                 } else {
                     // 部分完成/存在待重试项退出前做一次全量快照，压缩 journal 并刷新
                     // checkpointRepository.checkpoint 供 CheckpointSection 展示。
+                    flushQueueOutputUris()
                     saveCheckpointSnapshot()
                     val hasFailedPending = failureDetailsByUri.isNotEmpty()
                     val terminalStatus = if (hasFailedPending) {
@@ -1120,6 +1131,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                 // The coroutine is already cancelled; wrap in NonCancellable so
                 // the final checkpoint still reaches disk before rethrowing.
                 withContext(NonCancellable) {
+                    flushQueueOutputUris()
                     try {
                         saveCheckpointSnapshot()
                     } catch (checkpointFailure: Exception) {
@@ -1135,6 +1147,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                 val errorMessage = throwable.message
                     ?: stringProvider.getString(R.string.processing_error_unknown_failure)
                 lastError = errorMessage
+                flushQueueOutputUris()
                 try {
                     saveCheckpointSnapshot()
                 } catch (checkpointFailure: Exception) {
@@ -1331,17 +1344,26 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
         queueItemId: String?,
         outputUri: String?,
         inputUri: String?,
-        outputUris: List<String>? = null
+        outputUris: List<String>? = null,
+        mergeOutputUris: Boolean = false
     ) {
         if (queueItemId.isNullOrBlank()) return
         viewModel.updateUiState { state ->
             state.copy(
                 queueItems = state.queueItems.map { queueItem ->
                     if (queueItem.id == queueItemId) {
-                        val updatedOutputs = outputUris ?: if (!outputUri.isNullOrBlank() && outputUri !in queueItem.outputUris) {
-                            queueItem.outputUris + outputUri
-                        } else {
-                            queueItem.outputUris
+                        val updatedOutputs = when {
+                            outputUris != null && mergeOutputUris -> {
+                                val merged = LinkedHashSet<String>(queueItem.outputUris.size + outputUris.size)
+                                merged.addAll(queueItem.outputUris)
+                                merged.addAll(outputUris)
+                                merged.toList()
+                            }
+                            outputUris != null -> outputUris
+                            !outputUri.isNullOrBlank() && outputUri !in queueItem.outputUris -> {
+                                queueItem.outputUris + outputUri
+                            }
+                            else -> queueItem.outputUris
                         }
                         queueItem.copy(
                             lastOutputUri = outputUri,

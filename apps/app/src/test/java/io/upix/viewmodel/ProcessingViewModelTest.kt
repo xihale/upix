@@ -1231,6 +1231,64 @@ class ProcessingViewModelTest {
         }
 
     @Test
+    fun multiImageBatchDefersQueuePersistenceUntilBatchEnd() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val itemCount = 25
+            val inputUris = (1..itemCount).map { index -> "content://images/img_$index.png" }
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register("content://folder/batch-25", inputUris)
+            }
+            val queueStore = FakeQueueStore()
+            val imageProcessingStore = FakeImageProcessingStore().apply {
+                inputUris.forEach { uri ->
+                    progressEventsByUri[uri] = listOf(
+                        Triple(1, 25, 3),
+                        Triple(1, 75, 1)
+                    )
+                }
+            }
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                queueRepository = queueStore,
+                nativeImageProcessingRepository = imageProcessingStore
+            )
+            advanceUntilIdle()
+
+            val batchId = viewModel.enqueueBatch(
+                imagePath = "content://folder/batch-25",
+                modelName = testModel().name,
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            assertNotNull(batchId)
+            advanceUntilIdle()
+
+            val persistCallsBeforeRun = queueStore.persistCallCount.get()
+            viewModel.startBatchQueue()
+            advanceUntilIdle()
+
+            val persistCallsDuringRun = queueStore.persistCallCount.get() - persistCallsBeforeRun
+            assertTrue(
+                "Expected O(1) persistQueue calls during a $itemCount-image batch run, got $persistCallsDuringRun",
+                persistCallsDuringRun <= 5
+            )
+
+            val expectedOutputs = (1..itemCount).map { index -> "content://outputs/img_$index.png" }
+            val outcome = viewModel.uiState.value.lastRunOutcome
+            assertNotNull(outcome)
+            assertEquals(ProcessingStatus.COMPLETED, outcome?.status)
+            assertEquals(itemCount, outcome?.completedItems)
+            assertEquals(expectedOutputs, outcome?.outputUris)
+
+            val queueItem = viewModel.uiState.value.queueItems.first { it.id == batchId }
+            assertEquals(expectedOutputs, queueItem.outputUris)
+
+            val persistedItem = queueStore.loadQueue().items.first { it.id == batchId }
+            assertEquals(expectedOutputs, persistedItem.outputUris)
+            assertEquals(expectedOutputs.first(), persistedItem.lastOutputUri)
+        }
+
+    @Test
     fun syncPendingQueueDefaultsUpdatesModelNameOnPendingOnlyAndRunsNewModel() =
         runTest(mainDispatcherRule.testDispatcher) {
             val modelA = testModel()
@@ -2141,11 +2199,13 @@ class ProcessingViewModelTest {
         initialSnapshot: ProcessingQueueSnapshot = ProcessingQueueSnapshot()
     ) : ProcessingQueueStore {
         private val state = MutableStateFlow(initialSnapshot)
+        val persistCallCount = java.util.concurrent.atomic.AtomicInteger(0)
 
         override val queue: StateFlow<ProcessingQueueSnapshot>
             get() = state.asStateFlow()
 
         override suspend fun persistQueue(snapshot: ProcessingQueueSnapshot) {
+            persistCallCount.incrementAndGet()
             state.value = snapshot
         }
 

@@ -170,6 +170,9 @@ class ProcessingViewModel(
                 .take(1)
                 .collectLatest {
                     uiState
+                        .distinctUntilChanged { old, new ->
+                            old.queueItems == new.queueItems && old.isQueueRunning == new.isQueueRunning
+                        }
                         .map { state -> state.toQueueSnapshot() }
                         .distinctUntilChanged()
                         .conflate()
