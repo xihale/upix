@@ -198,6 +198,13 @@ interface ImageProcessingSession : AutoCloseable {
      * 解码路径会兜底重试并把真实错误上报。每次调用覆盖上一个预取槽位。
      */
     fun prefetch(input: ResolvedImageInput) {}
+
+    /**
+     * Requests cancellation of any in-flight or upcoming work on this session.
+     * Must be thread-safe, non-blocking, and safe to call concurrently with [close].
+     * Defaults to a no-op so existing test doubles remain source-compatible.
+     */
+    fun cancel() {}
 }
 
 interface ImageProcessingStore {

@@ -18,6 +18,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlin.math.sqrt
+import kotlinx.coroutines.CancellationException
 
 data class NativeProcessResult(
     val outputFile: File,
@@ -52,6 +53,7 @@ internal interface NativeEngineBackend {
         ttaMode: Boolean = false,
         doubleUpscale: Boolean = false
     ): ByteArray?
+    fun cancelLocalTask(enginePtr: Long) {}
     fun release(enginePtr: Long)
 }
 
@@ -107,6 +109,8 @@ private object DefaultNativeEngineBackend : NativeEngineBackend {
         ttaMode = ttaMode,
         doubleUpscale = doubleUpscale
     )
+
+    override fun cancelLocalTask(enginePtr: Long) = NCNNEngine.nativeCancelLocalTask(enginePtr)
 
     override fun release(enginePtr: Long) = NCNNEngine.nativeRelease(enginePtr)
 }
@@ -734,6 +738,15 @@ class NativeImageProcessingRepository internal constructor(
         private val doubleUpscale: Boolean,
         private val onNativeGpuFailure: (() -> Unit)?
     ) : ImageProcessingSession {
+        // 保护 enginePtr 在 cancel() 与 close() 之间的生命周期竞争：
+        // cancel() 持锁期间执行非阻塞的 nativeCancelLocalTask；close() 仅在锁内
+        // 原子清零 enginePtr，再在锁外调用 nativeRelease，确保主线程 cancel()
+        // 永不阻塞于 nativeRelease，且永不解引用已释放的 native 句柄。
+        private val lifecycleLock = Any()
+
+        @Volatile
+        private var cancelRequested = false
+
         // depth-1 解码预取槽：处理第 N 张时后台解码第 N+1 张，推理期间
         // GPU/CPU 忙而解码线程空闲，重叠后每张图省一次解码墙钟。单槽即可
         // 覆盖批次顺序推进；最后一次写入者胜。锁保护跨线程读写。
@@ -741,8 +754,25 @@ class NativeImageProcessingRepository internal constructor(
         private var prefetchUriString: String? = null
         private var prefetchDecoded: DecodedRgbImage? = null
 
+        override fun cancel() {
+            cancelRequested = true
+            synchronized(lifecycleLock) {
+                val activePtr = enginePtr
+                if (activePtr != 0L) {
+                    runCatching {
+                        engineBackend.cancelLocalTask(activePtr)
+                    }.onFailure { throwable ->
+                        logRepository.warning(
+                            "NativeImageProcessingRepository",
+                            "Failed to cancel native local task: ${throwable.message}"
+                        )
+                    }
+                }
+            }
+        }
+
         override fun prefetch(input: ResolvedImageInput) {
-            if (enginePtr == 0L) {
+            if (cancelRequested || synchronized(lifecycleLock) { enginePtr == 0L }) {
                 return
             }
             val decoded = try {
@@ -753,6 +783,9 @@ class NativeImageProcessingRepository internal constructor(
                     "Prefetch decode failed for ${input.displayName}: ${throwable.message}"
                 )
                 null
+            }
+            if (cancelRequested) {
+                return
             }
             synchronized(prefetchLock) {
                 prefetchUriString = input.uri.toString()
@@ -782,7 +815,10 @@ class NativeImageProcessingRepository internal constructor(
             outputFile: File,
             onProgress: ((stage: Int, percent: Int, etaSeconds: Int) -> Unit)?
         ): Result<NativeProcessResult> = runCatching {
-            val activeEnginePtr = enginePtr
+            if (cancelRequested) {
+                throw CancellationException("Local processing canceled")
+            }
+            val activeEnginePtr = synchronized(lifecycleLock) { enginePtr }
             require(activeEnginePtr != 0L) { "Native session already closed" }
 
             val decoded = takePrefetched(input)
@@ -792,6 +828,9 @@ class NativeImageProcessingRepository internal constructor(
                         "decoded ${input.displayName} on the process path (no prefetch hit)"
                     )
                 })
+            if (cancelRequested) {
+                throw CancellationException("Local processing canceled")
+            }
             requireNotNull(decoded) {
                 "Failed to decode image input: ${input.displayName}"
             }
@@ -829,9 +868,15 @@ class NativeImageProcessingRepository internal constructor(
                     "quality=${settings.normalizedQuality}"
             )
 
+            if (cancelRequested) {
+                throw CancellationException("Local processing canceled")
+            }
+
             val progressListener = onProgress?.let { callback ->
                 NCNNEngine.LocalProgressListener { stage, percent, etaSeconds ->
-                    callback(stage, percent, etaSeconds)
+                    if (!cancelRequested) {
+                        callback(stage, percent, etaSeconds)
+                    }
                 }
             }
             val outputBytes = try {
@@ -854,28 +899,41 @@ class NativeImageProcessingRepository internal constructor(
                     doubleUpscale = doubleUpscale
                 )
             } catch (throwable: Throwable) {
+                if (cancelRequested) {
+                    throw CancellationException("Local processing canceled")
+                }
                 onNativeGpuFailure?.invoke()
                 throw throwable
             }
-            if (outputBytes == null) {
-                onNativeGpuFailure?.invoke()
+            if (cancelRequested) {
+                throw CancellationException("Local processing canceled")
             }
-            requireNotNull(outputBytes) {
+            if (outputBytes == null) {
                 val nativeError = runCatching { engineBackend.getLastError().orEmpty() }
                     .getOrDefault("")
                     .trim()
-                if (nativeError.isNotEmpty()) {
-                    "Native engine processing failed (${input.displayName}): $nativeError"
-                } else {
-                    "Native engine returned empty result: ${input.displayName}, " +
-                        "size=${decoded.width}x${decoded.height}, format=$outputFormat"
+                if (nativeError.equals("Local processing canceled", ignoreCase = true)) {
+                    throw CancellationException("Local processing canceled")
                 }
+                onNativeGpuFailure?.invoke()
+                throw IllegalArgumentException(
+                    if (nativeError.isNotEmpty()) {
+                        "Native engine processing failed (${input.displayName}): $nativeError"
+                    } else {
+                        "Native engine returned empty result: ${input.displayName}, " +
+                            "size=${decoded.width}x${decoded.height}, format=$outputFormat"
+                    }
+                )
             }
 
             logRepository.info(
                 "NativeImageProcessingRepository",
                 "Native processing completed: input=${input.displayName}, outputBytes=${outputBytes.size}"
             )
+
+            if (cancelRequested) {
+                throw CancellationException("Local processing canceled")
+            }
 
             val outputWidth = resolvedSize.width
             val outputHeight = resolvedSize.height
@@ -887,8 +945,15 @@ class NativeImageProcessingRepository internal constructor(
                     displayName = input.displayName
                 )
             } catch (throwable: Throwable) {
+                if (cancelRequested) {
+                    throw CancellationException("Local processing canceled")
+                }
                 onNativeGpuFailure?.invoke()
                 throw throwable
+            }
+
+            if (cancelRequested) {
+                throw CancellationException("Local processing canceled")
             }
 
             writeOutputBytes(
@@ -906,18 +971,22 @@ class NativeImageProcessingRepository internal constructor(
         }
 
         override fun close() {
-            if (enginePtr == 0L) {
+            val ptrToRelease = synchronized(lifecycleLock) {
+                val currentPtr = enginePtr
+                enginePtr = 0L
+                currentPtr
+            }
+            if (ptrToRelease == 0L) {
                 return
             }
             runCatching {
-                engineBackend.release(enginePtr)
+                engineBackend.release(ptrToRelease)
             }.onFailure { throwable ->
                 logRepository.warning(
                     "NativeImageProcessingRepository",
                     "Failed to release native engine: ${throwable.message}"
                 )
             }
-            enginePtr = 0L
         }
 
         private fun decodeInput(input: ResolvedImageInput): DecodedRgbImage? {
