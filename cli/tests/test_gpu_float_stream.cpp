@@ -266,19 +266,29 @@ struct SyntheticModelFiles {
     std::string param_path;
     std::string bin_path;
 
-    SyntheticModelFiles() {
+    explicit SyntheticModelFiles(bool with_border_crop = false) {
         const auto uniq = std::chrono::steady_clock::now().time_since_epoch().count();
-        dir = std::filesystem::temp_directory_path() / ("upix_test_float_stream_" + std::to_string(uniq));
+        const std::string tag = with_border_crop ? "prepad_" : "plain_";
+        dir = std::filesystem::temp_directory_path() / ("upix_test_float_stream_" + tag + std::to_string(uniq));
         std::filesystem::create_directories(dir);
         param_path = (dir / "interp2x.param").string();
         bin_path = (dir / "interp2x.bin").string();
 
         // Zero-weight 2x nearest-neighbor upscaler: valid for 1, 3, and 4 channels.
+        // With border crop, Crop(36, 36, -36, -36) triggers model_prepadding_ = 18.
         std::ofstream pf(param_path);
-        pf << "7767517\n"
-           << "2 2\n"
-           << "Input            data             0 1 data\n"
-           << "Interp           up               1 1 data output 0=1 1=2.0 2=2.0\n";
+        if (with_border_crop) {
+            pf << "7767517\n"
+               << "3 3\n"
+               << "Input            data             0 1 data\n"
+               << "Interp           up               1 1 data up 0=1 1=2.0 2=2.0\n"
+               << "Crop             crop             1 1 up output 0=36 1=36 2=0 3=-233 4=-233 5=-233 6=36 7=36 8=0\n";
+        } else {
+            pf << "7767517\n"
+               << "2 2\n"
+               << "Input            data             0 1 data\n"
+               << "Interp           up               1 1 data output 0=1 1=2.0 2=2.0\n";
+        }
         pf.close();
 
         std::ofstream bf(bin_path, std::ios::binary);
@@ -532,6 +542,77 @@ void test_vulkan_float_stream(const char* self_exe) {
         CHECK(eng->submit_float_async(in0.data(), out0.data(), w, h, c, cancel).has_value());
         CHECK(eng->submit_float_async(in1.data(), out1.data(), w, h, c, cancel).has_value());
         CHECK(eng->flush_float_stream().has_value());
+    }
+
+    // 5b. Prepadded model (model_prepadding_ = 18) GPU prepadding parity for
+    //     process_batch() and 2-deep submit_float_async() vs CPU reference.
+    {
+        SyntheticModelFiles prepad_model(/*with_border_crop=*/true);
+        eng->unload_model();
+        CHECK(eng->load_model(prepad_model.param_path, prepad_model.bin_path).has_value());
+        CHECK(eng->get_scale_factor() == 2);
+
+        std::unique_ptr<Engine> cpu_eng = std::make_unique<NCNNEngineImpl>();
+        CHECK(cpu_eng->initialize(DeviceType::CPU).has_value());
+        CHECK(cpu_eng->load_model(prepad_model.param_path, prepad_model.bin_path).has_value());
+
+        for (int channels : {1, 3, 4}) {
+            for (const Shape& shape : shapes) {
+                const size_t out_elems = static_cast<size_t>(shape.w * scale) *
+                                         static_cast<size_t>(shape.h * scale) *
+                                         static_cast<size_t>(channels);
+                constexpr size_t kBatch = 4;
+                std::vector<std::vector<float>> inputs;
+                std::vector<std::vector<float>> cpu_refs(kBatch, std::vector<float>(out_elems, -1.0f));
+                std::vector<std::vector<float>> gpu_single(kBatch, std::vector<float>(out_elems, -1.0f));
+                std::vector<std::vector<float>> gpu_batch(kBatch, std::vector<float>(out_elems, -1.0f));
+                std::vector<const float*> in_ptrs;
+                std::vector<float*> out_ptrs;
+                for (size_t t = 0; t < kBatch; ++t) {
+                    inputs.push_back(make_tile_input(shape.w, shape.h, channels, static_cast<int>(t)));
+                    CHECK(cpu_eng->process(inputs[t].data(), cpu_refs[t].data(),
+                                           shape.w, shape.h, channels, cancel).has_value());
+                    CHECK(eng->process(inputs[t].data(), gpu_single[t].data(),
+                                       shape.w, shape.h, channels, cancel).has_value());
+                    in_ptrs.push_back(inputs[t].data());
+                    out_ptrs.push_back(gpu_batch[t].data());
+                }
+                CHECK(eng->process_batch(in_ptrs, out_ptrs, shape.w, shape.h, channels, cancel).has_value());
+                for (size_t t = 0; t < kBatch; ++t) {
+                    verify_close(gpu_single[t], cpu_refs[t], 1e-3f, "prepad single vs cpu");
+                    verify_close(gpu_batch[t], cpu_refs[t], 1e-3f, "prepad batch vs cpu");
+                    verify_close(gpu_batch[t], gpu_single[t], 1e-3f, "prepad batch vs single");
+                }
+            }
+        }
+
+        // Verify UPIX_GPU_STAGING_BUDGET_MB=0 still completes cleanly on process_batch.
+        {
+            ScopedEnv save_staging("UPIX_GPU_STAGING_BUDGET_MB");
+            set_env_var("UPIX_GPU_STAGING_BUDGET_MB", "0");
+            detail::reset_gpu_env_budget_caches();
+
+            const int w = 32;
+            const int h = 32;
+            const int c = 3;
+            const size_t out_elems = static_cast<size_t>(w * scale) * static_cast<size_t>(h * scale) * static_cast<size_t>(c);
+            auto in0 = make_tile_input(w, h, c, 0);
+            auto in1 = make_tile_input(w, h, c, 1);
+            std::vector<float> ref0(out_elems, -1.0f);
+            std::vector<float> ref1(out_elems, -1.0f);
+            std::vector<float> out0(out_elems, -1.0f);
+            std::vector<float> out1(out_elems, -1.0f);
+            CHECK(cpu_eng->process(in0.data(), ref0.data(), w, h, c, cancel).has_value());
+            CHECK(cpu_eng->process(in1.data(), ref1.data(), w, h, c, cancel).has_value());
+            std::vector<const float*> in_ptrs = {in0.data(), in1.data()};
+            std::vector<float*> out_ptrs = {out0.data(), out1.data()};
+            CHECK(eng->process_batch(in_ptrs, out_ptrs, w, h, c, cancel).has_value());
+            verify_close(out0, ref0, 1e-3f, "prepad staging=0 tile0");
+            verify_close(out1, ref1, 1e-3f, "prepad staging=0 tile1");
+
+            set_env_var("UPIX_GPU_STAGING_BUDGET_MB", save_staging.had_old ? save_staging.old_val.c_str() : nullptr);
+            detail::reset_gpu_env_budget_caches();
+        }
     }
 
     eng->unload_model();
