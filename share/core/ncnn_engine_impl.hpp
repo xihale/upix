@@ -99,6 +99,11 @@ struct FloatStreamStateDeleter {
     void operator()(FloatStreamState* ptr) const noexcept;
 };
 
+struct U8QueueRuntimeState;
+struct U8QueueRuntimeStateDeleter {
+    void operator()(U8QueueRuntimeState* ptr) const noexcept;
+};
+
 // Insert [offset, offset + capacity) into a block's free-range list, coalescing
 // with adjacent left, right, or both ranges in upstream ncnn merge order.
 void coalesce_free_range(std::list<std::pair<size_t, size_t>>& ranges,
@@ -291,6 +296,7 @@ private:
     void quiescent_cleanup_pinned_float_allocators(bool force_clear_staging = false);
     void release_pinned_float_allocators();
     void teardown_float_stream_state();
+    void teardown_u8_queue_runtime_state();
 #endif
 
     std::unique_ptr<ncnn::Net> net_;
@@ -302,6 +308,7 @@ private:
     bool pinned_staging_needs_clear_ = false;
     detail::NetIoIndexes cached_net_io_{};
     std::unique_ptr<detail::FloatStreamState, detail::FloatStreamStateDeleter> float_stream_;
+    std::unique_ptr<detail::U8QueueRuntimeState, detail::U8QueueRuntimeStateDeleter> u8_queue_runtime_;
     std::unique_ptr<ncnn::Pipeline> preproc_hwc_to_chw_;
     std::unique_ptr<ncnn::Pipeline> preproc_hwc_u8_to_chw_;
     std::unique_ptr<ncnn::Pipeline> preproc_hwc_crop_to_chw_;

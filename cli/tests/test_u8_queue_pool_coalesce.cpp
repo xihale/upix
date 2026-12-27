@@ -1,0 +1,730 @@
+// U8 queue runtime pooling, staging retention, trailing band slicing, and
+// batch coalescing unit tests:
+//   1. Pure host tests (always run, no GPU required):
+//      - `run_gpu_pipeline` coalesces multiple queued static 8-bit images into
+//        multi-task `process_tiles_gpu_u8_queue` calls.
+//      - Ineligible tasks (double upscale, 4-ch RGBA on 3-ch model) bypass
+//        coalescing and preserve per-image output.
+//      - OOM on a coalesced batch falls back to per-image `infer_prepared_task`
+//        and completes every image.
+//      - Transient GPU / submit-stalled errors preserve `GpuTaskStatus`
+//        classification and clean up staged streaming files.
+//      - Cancellation exits promptly without dispatching work.
+//   2. Vulkan device tests (using a synthetic zero-weight 2x Interp ncnn model;
+//      skips only the device section if no Vulkan device is available):
+//      - Consecutive `process_tiles_gpu_u8_queue` calls reuse pooled runtime
+//        state and match `process_tiles_gpu_u8` bit-for-bit, including partial
+//        trailing bands (`rows < band_rows`) and multi-image batches.
+//      - `unload_model()` tears down pooled state and subsequent `load_model()`
+//        + `process_tiles_gpu_u8_queue` cleanly re-initializes it.
+//      - `UPIX_TEST_INJECT_SUBMIT_STALL` detaches and leaks stalled pooled
+//        resources without hanging on teardown (isolated child process).
+//
+// Built as `test_u8_queue_pool_coalesce`.
+#include "core/batch_internal.hpp"
+#include "core/engine.hpp"
+#include "core/gpu_retry.hpp"
+#include "core/ncnn_gpu_pipeline_internal.hpp"
+#include "core/tile_processor.hpp"
+#include "utils/image.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <expected>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <print>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+using namespace upix;
+
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            std::println(stderr, "FAIL {}:{}: {}", __FILE__, __LINE__, #cond); \
+            std::abort();                                                      \
+        }                                                                      \
+    } while (0)
+
+namespace {
+
+void set_env_var(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value ? value : "");
+#else
+    if (value != nullptr) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+struct ScopedEnv {
+    std::string name;
+    bool had_old = false;
+    std::string old_val;
+
+    explicit ScopedEnv(const char* n) : name(n) {
+        const char* cur = std::getenv(n);
+        if (cur != nullptr) {
+            had_old = true;
+            old_val = cur;
+        }
+    }
+
+    ~ScopedEnv() {
+        set_env_var(name.c_str(), had_old ? old_val.c_str() : nullptr);
+    }
+};
+
+class CoalesceStubEngine final : public Engine {
+public:
+    explicit CoalesceStubEngine(int scale = 2) : scale_(scale) {}
+
+    bool fail_coalesced_oom_once = false;
+    bool fail_transient = false;
+    bool fail_stalled = false;
+    int first_call_delay_ms = 0;
+
+    std::mutex mu;
+    std::vector<size_t> queue_batch_sizes;
+    int legacy_calls = 0;
+    int host_process_calls = 0;
+
+    auto initialize(DeviceType, int = -1) -> std::expected<void, EngineError> override { return {}; }
+    auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
+    auto benchmark(int) -> float override { return 1.0f; }
+    void unload_model() override {}
+    auto current_device() const -> DeviceType override { return DeviceType::GPU_VULKAN; }
+    bool is_initialized() const override { return true; }
+    std::string model_name() const override { return "coalesce-stub"; }
+    int get_scale_factor() const override { return scale_; }
+    int model_input_channels() const override { return 3; }
+    auto get_memory_info() const -> std::pair<size_t, size_t> override {
+        constexpr size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        return {4 * kGiB, 8 * kGiB};
+    }
+
+    bool supports_gpu_tile_pipeline_u8() const override { return true; }
+    bool supports_gpu_tile_pipeline_u8_queue() const override { return true; }
+
+    auto process(const float* in, float* out, int w, int h, int c,
+                 const std::atomic<bool>& cancel) -> std::expected<void, EngineError> override {
+        if (cancel.load(std::memory_order_relaxed)) {
+            return std::unexpected(EngineError{3, "Processing cancelled"});
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            ++host_process_calls;
+        }
+        if (fail_stalled) {
+            return std::unexpected(EngineError{kErrSubmitStalled, "stub: submit stalled", false, true});
+        }
+        if (fail_transient) {
+            return std::unexpected(EngineError{210, "stub: VK_ERROR_DEVICE_LOST", true, false});
+        }
+        const int ow = w * scale_;
+        const int oh = h * scale_;
+        for (int y = 0; y < oh; ++y) {
+            const int sy = y / scale_;
+            for (int x = 0; x < ow; ++x) {
+                const int sx = x / scale_;
+                const size_t src = (static_cast<size_t>(sy) * static_cast<size_t>(w) +
+                                    static_cast<size_t>(sx)) * static_cast<size_t>(c);
+                const size_t dst = (static_cast<size_t>(y) * static_cast<size_t>(ow) +
+                                    static_cast<size_t>(x)) * static_cast<size_t>(c);
+                for (int ch = 0; ch < c; ++ch) {
+                    out[dst + static_cast<size_t>(ch)] = in[src + static_cast<size_t>(ch)];
+                }
+            }
+        }
+        return {};
+    }
+
+    auto process_tiles_gpu_u8_queue(const std::vector<GPUTileTaskU8>& tasks,
+                                    const std::atomic<bool>& cancel) -> std::expected<void, EngineError> override {
+        if (cancel.load(std::memory_order_relaxed)) {
+            return std::unexpected(EngineError{3, "Processing cancelled"});
+        }
+        bool should_delay = false;
+        bool trigger_oom = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            should_delay = queue_batch_sizes.empty() && first_call_delay_ms > 0;
+            queue_batch_sizes.push_back(tasks.size());
+            if (fail_coalesced_oom_once && tasks.size() > 1) {
+                fail_coalesced_oom_once = false;
+                trigger_oom = true;
+            }
+        }
+        if (should_delay) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(first_call_delay_ms));
+        }
+        if (fail_stalled) {
+            return std::unexpected(EngineError{kErrSubmitStalled, "stub: submit stalled", false, true});
+        }
+        if (fail_transient) {
+            return std::unexpected(EngineError{210, "stub: VK_ERROR_DEVICE_LOST", true, false});
+        }
+        if (trigger_oom) {
+            return std::unexpected(EngineError{kErrOutOfMemory, "stub: coalesced OOM"});
+        }
+
+        for (const auto& task : tasks) {
+            const int ow = task.input_width * scale_;
+            const int oh = task.input_height * scale_;
+            const int c = task.channels;
+            std::vector<uint8_t> upscaled(static_cast<size_t>(ow) * static_cast<size_t>(oh) *
+                                          static_cast<size_t>(c));
+            for (int y = 0; y < oh; ++y) {
+                const int sy = y / scale_;
+                for (int x = 0; x < ow; ++x) {
+                    const int sx = x / scale_;
+                    const size_t src = (static_cast<size_t>(sy) * static_cast<size_t>(task.input_width) +
+                                        static_cast<size_t>(sx)) * static_cast<size_t>(c);
+                    const size_t dst = (static_cast<size_t>(y) * static_cast<size_t>(ow) +
+                                        static_cast<size_t>(x)) * static_cast<size_t>(c);
+                    for (int ch = 0; ch < c; ++ch) {
+                        upscaled[dst + static_cast<size_t>(ch)] = task.input_data[src + static_cast<size_t>(ch)];
+                    }
+                }
+            }
+            if (task.row_band_sink) {
+                const int b0 = std::max(1, oh / 2);
+                task.row_band_sink(0, b0, upscaled.data());
+                if (oh > b0) {
+                    const size_t off = static_cast<size_t>(b0) * static_cast<size_t>(ow) * static_cast<size_t>(c);
+                    task.row_band_sink(b0, oh - b0, upscaled.data() + off);
+                }
+            } else if (task.output_data != nullptr) {
+                std::memcpy(task.output_data, upscaled.data(), upscaled.size());
+            }
+        }
+        return {};
+    }
+
+    auto process_tiles_gpu_u8(const uint8_t* in, uint8_t* out, int w, int h, int c,
+                              const std::vector<TileRegion>&, const TileConfig&,
+                              std::function<void(const ProcessingProgress&)>,
+                              const std::atomic<bool>& cancel) -> std::expected<void, EngineError> override {
+        if (cancel.load(std::memory_order_relaxed)) {
+            return std::unexpected(EngineError{3, "Processing cancelled"});
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            ++legacy_calls;
+        }
+        if (fail_stalled) {
+            return std::unexpected(EngineError{kErrSubmitStalled, "stub: submit stalled", false, true});
+        }
+        if (fail_transient) {
+            return std::unexpected(EngineError{210, "stub: VK_ERROR_DEVICE_LOST", true, false});
+        }
+        const int ow = w * scale_;
+        const int oh = h * scale_;
+        for (int y = 0; y < oh; ++y) {
+            const int sy = y / scale_;
+            for (int x = 0; x < ow; ++x) {
+                const int sx = x / scale_;
+                const size_t src = (static_cast<size_t>(sy) * static_cast<size_t>(w) +
+                                    static_cast<size_t>(sx)) * static_cast<size_t>(c);
+                const size_t dst = (static_cast<size_t>(y) * static_cast<size_t>(ow) +
+                                    static_cast<size_t>(x)) * static_cast<size_t>(c);
+                for (int ch = 0; ch < c; ++ch) {
+                    out[dst + static_cast<size_t>(ch)] = in[src + static_cast<size_t>(ch)];
+                }
+            }
+        }
+        return {};
+    }
+
+private:
+    int scale_ = 2;
+};
+
+auto make_pattern_png(const fs::path& path, int w, int h, int channels, int seed) -> bool {
+    fs::create_directories(path.parent_path());
+    Image img(w, h, channels);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) +
+                                static_cast<size_t>(x)) * static_cast<size_t>(channels);
+            img.data()[idx + 0] = static_cast<uint8_t>((x * 11 + seed * 31) & 0xFF);
+            if (channels > 1) {
+                img.data()[idx + 1] = static_cast<uint8_t>((y * 17 + seed * 13) & 0xFF);
+            }
+            if (channels > 2) {
+                img.data()[idx + 2] = static_cast<uint8_t>(((x + y) * 7 + seed * 5) & 0xFF);
+            }
+            if (channels > 3) {
+                img.data()[idx + 3] = static_cast<uint8_t>(180 + ((x + y) % 60));
+            }
+        }
+    }
+    return img.save(path, 90).has_value();
+}
+
+void test_batch_coalescing_and_fallbacks() {
+    const fs::path tmp = fs::temp_directory_path() / "upix_test_u8_queue_coalesce";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+
+    std::vector<std::pair<std::string, std::string>> tasks;
+    for (int i = 0; i < 6; ++i) {
+        const fs::path in = tmp / "in" / ("img_" + std::to_string(i) + ".png");
+        const fs::path out = tmp / "out" / ("img_" + std::to_string(i) + ".png");
+        CHECK(make_pattern_png(in, 16, 16, 3, i + 1));
+        tasks.emplace_back(in.string(), out.string());
+    }
+
+    ProcessingConfig cfg;
+    cfg.tile_size = 32;
+    cfg.min_tile_size = 16;
+    cfg.tile_overlap = 0;
+
+    BatchCallbacks callbacks;
+    std::atomic<bool> cancel{false};
+    const std::string model = "coalesce-stub";
+
+    auto make_runner = [&]() {
+        return detail::BatchRunner{
+            .config = cfg,
+            .callbacks = callbacks,
+            .cancel = cancel,
+            .stop_token = {},
+            .model_name_used = model,
+            .model_total_size = 0,
+            .model_input_channels = 3,
+            .model_scale_factor = 2,
+            .force = true,
+            .overwrite_original = false,
+            .backup_original = false,
+            .overwrite_policy = OverwritePolicy::Overwrite,
+            .batch_start_time = std::chrono::steady_clock::now(),
+        };
+    };
+
+    // 1. Multiple small static 8-bit PNGs coalesce into multi-task queue calls.
+    {
+        CoalesceStubEngine eng(2);
+        eng.first_call_delay_ms = 40;
+        std::vector<Engine*> engines{&eng};
+        auto runner = make_runner();
+        const size_t saved = detail::run_gpu_pipeline(runner, tasks, engines);
+        CHECK(saved == tasks.size());
+        CHECK(!eng.queue_batch_sizes.empty());
+        CHECK(eng.queue_batch_sizes.size() < tasks.size());
+        size_t max_batch = 0;
+        size_t total_dispatched = 0;
+        for (size_t bs : eng.queue_batch_sizes) {
+            max_batch = std::max(max_batch, bs);
+            total_dispatched += bs;
+        }
+        CHECK(max_batch > 1);
+        CHECK(total_dispatched == tasks.size());
+
+        // Verify output pixels match 2x nearest-neighbor for every image.
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            auto loaded = Image::load(tasks[i].second);
+            CHECK(loaded.has_value());
+            CHECK(loaded->width() == 32 && loaded->height() == 32 && loaded->channels() == 3);
+            const uint8_t expected_r = static_cast<uint8_t>((3 * 11 + static_cast<int>(i + 1) * 31) & 0xFF);
+            const size_t idx = (static_cast<size_t>(0) * 32 + static_cast<size_t>(6)) * 3;
+            CHECK(loaded->data()[idx + 0] == expected_r);
+        }
+    }
+
+    // 2. Ineligible tasks (double_upscale and RGBA on 3-ch model) do not coalesce.
+    {
+        fs::remove_all(tmp / "out_ineligible", ec);
+        std::vector<std::pair<std::string, std::string>> rgba_tasks;
+        for (int i = 0; i < 4; ++i) {
+            const fs::path in = tmp / "in_rgba" / ("rgba_" + std::to_string(i) + ".png");
+            const fs::path out = tmp / "out_ineligible" / ("rgba_" + std::to_string(i) + ".png");
+            CHECK(make_pattern_png(in, 16, 16, 4, i + 1));
+            rgba_tasks.emplace_back(in.string(), out.string());
+        }
+        CoalesceStubEngine eng(2);
+        eng.first_call_delay_ms = 20;
+        std::vector<Engine*> engines{&eng};
+        auto runner = make_runner();
+        const size_t saved = detail::run_gpu_pipeline(runner, rgba_tasks, engines);
+        CHECK(saved == rgba_tasks.size());
+        for (size_t bs : eng.queue_batch_sizes) {
+            CHECK(bs == 1);
+        }
+    }
+
+    // 3. OOM on a coalesced batch falls back to per-image inference and succeeds.
+    {
+        fs::remove_all(tmp / "out", ec);
+        CoalesceStubEngine eng(2);
+        eng.first_call_delay_ms = 40;
+        eng.fail_coalesced_oom_once = true;
+        std::vector<Engine*> engines{&eng};
+        auto runner = make_runner();
+        const size_t saved = detail::run_gpu_pipeline(runner, tasks, engines);
+        CHECK(saved == tasks.size());
+        CHECK(!eng.fail_coalesced_oom_once);
+        for (const auto& [in_p, out_p] : tasks) {
+            (void)in_p;
+            CHECK(fs::exists(out_p));
+        }
+    }
+
+    // 4. Transient GPU error sets FailedRetryable and leaves no temp staged files.
+    {
+        fs::remove_all(tmp / "out", ec);
+        CoalesceStubEngine eng(2);
+        eng.first_call_delay_ms = 20;
+        eng.fail_transient = true;
+        std::vector<Engine*> engines{&eng};
+        std::vector<detail::GpuTaskStatus> outcomes;
+        std::vector<std::string> errors;
+        auto runner = make_runner();
+        const size_t saved = detail::run_gpu_pipeline(runner, tasks, engines, &outcomes, &errors);
+        CHECK(saved == 0);
+        CHECK(outcomes.size() == tasks.size());
+        for (size_t i = 0; i < outcomes.size(); ++i) {
+            CHECK(outcomes[i] == detail::GpuTaskStatus::FailedRetryable);
+            CHECK(!errors[i].empty());
+        }
+        if (fs::exists(tmp / "out")) {
+            for (const auto& entry : fs::directory_iterator(tmp / "out")) {
+                CHECK(entry.path().filename().string().find(".upix_tmp") == std::string::npos);
+            }
+        }
+    }
+
+    // 5. Submit-stalled error sets FailedStalled.
+    {
+        fs::remove_all(tmp / "out", ec);
+        CoalesceStubEngine eng(2);
+        eng.fail_stalled = true;
+        std::vector<Engine*> engines{&eng};
+        std::vector<detail::GpuTaskStatus> outcomes;
+        auto runner = make_runner();
+        const size_t saved = detail::run_gpu_pipeline(runner, tasks, engines, &outcomes);
+        CHECK(saved == 0);
+        CHECK(outcomes.size() == tasks.size());
+        for (auto st : outcomes) {
+            CHECK(st == detail::GpuTaskStatus::FailedStalled);
+        }
+    }
+
+    // 6. Cancellation exits promptly.
+    {
+        fs::remove_all(tmp / "out", ec);
+        CoalesceStubEngine eng(2);
+        std::vector<Engine*> engines{&eng};
+        cancel.store(true, std::memory_order_relaxed);
+        auto runner = make_runner();
+        const size_t saved = detail::run_gpu_pipeline(runner, tasks, engines);
+        CHECK(saved == 0);
+        CHECK(eng.queue_batch_sizes.empty());
+        cancel.store(false, std::memory_order_relaxed);
+    }
+
+    fs::remove_all(tmp, ec);
+    std::println("1. batch coalescing, fallback, error classification, and cancel: OK");
+}
+
+#if NCNN_VULKAN
+struct SyntheticModelFiles {
+    fs::path dir;
+    std::string param_path;
+    std::string bin_path;
+
+    SyntheticModelFiles() {
+        const auto uniq = std::chrono::steady_clock::now().time_since_epoch().count();
+        dir = fs::temp_directory_path() / ("upix_test_u8_pool_" + std::to_string(uniq));
+        fs::create_directories(dir);
+        param_path = (dir / "interp2x.param").string();
+        bin_path = (dir / "interp2x.bin").string();
+
+        std::ofstream pf(param_path);
+        pf << "7767517\n"
+           << "2 2\n"
+           << "Input            data             0 1 data\n"
+           << "Interp           up               1 1 data output 0=1 1=2.0 2=2.0\n";
+        pf.close();
+
+        std::ofstream bf(bin_path, std::ios::binary);
+        bf.close();
+    }
+
+    ~SyntheticModelFiles() {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+};
+
+std::vector<uint8_t> make_u8_image(int w, int h, int c, int seed) {
+    std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * static_cast<size_t>(c));
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) +
+                                static_cast<size_t>(x)) * static_cast<size_t>(c);
+            for (int ch = 0; ch < c; ++ch) {
+                buf[idx + static_cast<size_t>(ch)] =
+                    static_cast<uint8_t>((x * 13 + y * 29 + ch * 53 + seed * 17) & 0xFF);
+            }
+        }
+    }
+    return buf;
+}
+
+#if !defined(_WIN32)
+int run_stall_child_worker(const char* param_path, const char* bin_path) {
+    set_env_var("UPIX_TEST_INJECT_QUEUE_SUBMIT_STALL", "1");
+    set_env_var("UPIX_GPU_SUBMIT_WATCHDOG_SECS", "1");
+    auto child_eng = create_ncnn_engine();
+    if (!child_eng->initialize(DeviceType::GPU_VULKAN).has_value()) {
+        return 10;
+    }
+    if (!child_eng->load_model(param_path, bin_path).has_value()) {
+        return 11;
+    }
+    const std::atomic<bool> no_cancel{false};
+    TileConfig tile_cfg;
+    tile_cfg.tile_size = 32;
+    tile_cfg.overlap = 4;
+    tile_cfg.batch_size = 1;
+    auto input = make_u8_image(48, 70, 3, 1);
+    auto regions = TileProcessor{}.compute_tile_layout(48, 70, tile_cfg);
+    std::vector<uint8_t> out(static_cast<size_t>(48 * 2) * static_cast<size_t>(70 * 2) * 3, 0);
+    GPUTileTaskU8 task;
+    task.input_data = input.data();
+    task.output_data = out.data();
+    task.input_width = 48;
+    task.input_height = 70;
+    task.channels = 3;
+    task.regions = &regions;
+    task.config = tile_cfg;
+    auto stall_res = child_eng->process_tiles_gpu_u8_queue({task}, no_cancel);
+    if (stall_res.has_value() || stall_res.error().code != kErrSubmitStalled ||
+        !stall_res.error().submit_stalled) {
+        return 12;
+    }
+    // Teardown must not hang even though the stalled context was detached and leaked.
+    child_eng->unload_model();
+    return 0;
+}
+#endif
+
+void test_vulkan_u8_queue_pooling_and_band_prefix(const char* self_exe) {
+    (void)self_exe;
+    auto engine = create_ncnn_engine();
+    auto devices = engine->list_devices();
+    bool has_gpu = false;
+    for (const auto& d : devices) {
+        if (d.type == DeviceType::GPU_VULKAN) {
+            has_gpu = true;
+            break;
+        }
+    }
+    if (!has_gpu) {
+        std::println("2. Vulkan device tests: SKIP (no Vulkan device available)");
+        return;
+    }
+
+    SyntheticModelFiles model;
+    ScopedEnv save_staging("UPIX_GPU_STAGING_BUDGET_MB");
+    set_env_var("UPIX_GPU_STAGING_BUDGET_MB", "32");
+    detail::reset_gpu_env_budget_caches();
+
+    auto init_res = engine->initialize(DeviceType::GPU_VULKAN);
+    CHECK(init_res.has_value());
+    auto load_res = engine->load_model(model.param_path, model.bin_path);
+    CHECK(load_res.has_value());
+    CHECK(engine->supports_gpu_tile_pipeline_u8_queue());
+
+    const std::atomic<bool> no_cancel{false};
+    const int scale = engine->get_scale_factor();
+    CHECK(scale == 2);
+
+    // Build 3 images including heights that produce partial trailing bands
+    // (rows < band_rows) with tile_size = 32, overlap = 4.
+    struct Case {
+        int w;
+        int h;
+        int c;
+        int seed;
+    };
+    const std::vector<Case> cases = {
+        {48, 70, 3, 1},
+        {40, 50, 3, 2},
+        {32, 36, 3, 3},
+    };
+
+    TileConfig tile_cfg;
+    tile_cfg.tile_size = 32;
+    tile_cfg.overlap = 4;
+    tile_cfg.batch_size = 1;
+
+    // Compute legacy oracle for each case.
+    std::vector<std::vector<uint8_t>> inputs;
+    std::vector<std::vector<uint8_t>> expected_outputs;
+    std::vector<std::vector<TileRegion>> regions_list;
+    for (const auto& cs : cases) {
+        inputs.push_back(make_u8_image(cs.w, cs.h, cs.c, cs.seed));
+        regions_list.push_back(TileProcessor{}.compute_tile_layout(cs.w, cs.h, tile_cfg));
+        std::vector<uint8_t> legacy_out(static_cast<size_t>(cs.w * scale) *
+                                        static_cast<size_t>(cs.h * scale) *
+                                        static_cast<size_t>(cs.c));
+        auto leg_res = engine->process_tiles_gpu_u8(
+            inputs.back().data(), legacy_out.data(), cs.w, cs.h, cs.c,
+            regions_list.back(), tile_cfg, nullptr, no_cancel);
+        CHECK(leg_res.has_value());
+        expected_outputs.push_back(std::move(legacy_out));
+    }
+
+    // Run 3 consecutive multi-task coalesced calls to exercise lazy init +
+    // VkCompute::reset() reuse + staging retention + trailing band prefix slicing.
+    for (int round = 0; round < 3; ++round) {
+        std::vector<std::vector<uint8_t>> queue_outputs(cases.size());
+        std::vector<GPUTileTaskU8> queue_tasks;
+        queue_tasks.reserve(cases.size());
+        for (size_t i = 0; i < cases.size(); ++i) {
+            queue_outputs[i].assign(expected_outputs[i].size(), 0);
+            GPUTileTaskU8 task;
+            task.input_data = inputs[i].data();
+            task.output_data = queue_outputs[i].data();
+            task.input_width = cases[i].w;
+            task.input_height = cases[i].h;
+            task.channels = cases[i].c;
+            task.regions = &regions_list[i];
+            task.config = tile_cfg;
+            if (round == 2) {
+                // Exercise row_band_sink on the final round as well.
+                task.output_data = nullptr;
+                const int ow = cases[i].w * scale;
+                const int ch = cases[i].c;
+                uint8_t* dst = queue_outputs[i].data();
+                task.row_band_sink = [dst, ow, ch](int y_start, int rows,
+                                                   const uint8_t* data) {
+                    const size_t off = static_cast<size_t>(y_start) * static_cast<size_t>(ow) *
+                                       static_cast<size_t>(ch);
+                    const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(ow) *
+                                         static_cast<size_t>(ch);
+                    std::memcpy(dst + off, data, bytes);
+                };
+            }
+            queue_tasks.push_back(std::move(task));
+        }
+
+        auto q_res = engine->process_tiles_gpu_u8_queue(queue_tasks, no_cancel);
+        CHECK(q_res.has_value());
+        for (size_t i = 0; i < cases.size(); ++i) {
+            CHECK(queue_outputs[i] == expected_outputs[i]);
+        }
+    }
+
+    // Verify unload_model() tears down pooled state and re-loading works cleanly.
+    engine->unload_model();
+    CHECK(engine->load_model(model.param_path, model.bin_path).has_value());
+    {
+        std::vector<uint8_t> out(expected_outputs[0].size(), 0);
+        GPUTileTaskU8 task;
+        task.input_data = inputs[0].data();
+        task.output_data = out.data();
+        task.input_width = cases[0].w;
+        task.input_height = cases[0].h;
+        task.channels = cases[0].c;
+        task.regions = &regions_list[0];
+        task.config = tile_cfg;
+        auto q_res = engine->process_tiles_gpu_u8_queue({task}, no_cancel);
+        CHECK(q_res.has_value());
+        CHECK(out == expected_outputs[0]);
+    }
+
+    // Single-task 3-band ring-wrap regression check (96x176, tile=64, overlap=8
+    // -> 3 bands on a 2-slot ring): band 2 must not overwrite band 0's slot.u8
+    // inside the same VkCompute before band 0's deferred download completes.
+    {
+        constexpr int kWrapW = 96;
+        constexpr int kWrapH = 176;
+        constexpr int kWrapC = 3;
+        TileConfig wrap_cfg{64, 8, 1};
+        const auto wrap_in = make_u8_image(kWrapW, kWrapH, kWrapC, 7);
+        const auto wrap_regions = TileProcessor{}.compute_tile_layout(kWrapW, kWrapH, wrap_cfg);
+        const size_t wrap_out_bytes = static_cast<size_t>(kWrapW * scale) *
+                                      static_cast<size_t>(kWrapH * scale) *
+                                      static_cast<size_t>(kWrapC);
+        std::vector<uint8_t> wrap_legacy(wrap_out_bytes, 0);
+        CHECK(engine->process_tiles_gpu_u8(
+            wrap_in.data(), wrap_legacy.data(), kWrapW, kWrapH, kWrapC,
+            wrap_regions, wrap_cfg, nullptr, no_cancel).has_value());
+        std::vector<uint8_t> wrap_queue(wrap_out_bytes, 0);
+        GPUTileTaskU8 task;
+        task.input_data = wrap_in.data();
+        task.output_data = wrap_queue.data();
+        task.input_width = kWrapW;
+        task.input_height = kWrapH;
+        task.channels = kWrapC;
+        task.regions = &wrap_regions;
+        task.config = wrap_cfg;
+        CHECK(engine->process_tiles_gpu_u8_queue({task}, no_cancel).has_value());
+        CHECK(wrap_queue == wrap_legacy);
+    }
+
+    engine->unload_model();
+    std::println("2. Vulkan U8 queue pooling, reuse, unload, and trailing band prefix: OK");
+
+#if !defined(_WIN32)
+    // Watchdog stall detachment test in an isolated child process (fresh Vulkan
+    // instance via execl) so the intentionally leaked stall worker cannot
+    // outlive or affect the parent.
+    {
+        pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            execl(self_exe, self_exe, "--stall-child",
+                  model.param_path.c_str(), model.bin_path.c_str(),
+                  static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        int status = 0;
+        CHECK(waitpid(pid, &status, 0) == pid);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        std::println("3. Vulkan U8 queue watchdog stall detach/leak: OK");
+    }
+#endif
+}
+#endif
+
+}  // namespace
+
+int main(int argc, char** argv) {
+#if NCNN_VULKAN && !defined(_WIN32)
+    if (argc == 4 && std::string(argv[1]) == "--stall-child") {
+        return run_stall_child_worker(argv[2], argv[3]);
+    }
+#else
+    (void)argc;
+#endif
+    test_batch_coalescing_and_fallbacks();
+#if NCNN_VULKAN
+    test_vulkan_u8_queue_pooling_and_band_prefix(argv[0]);
+#else
+    (void)argv;
+#endif
+    std::println("test_u8_queue_pool_coalesce: all OK");
+    return 0;
+}

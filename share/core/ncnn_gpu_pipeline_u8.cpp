@@ -69,7 +69,24 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
             return std::unexpected(EngineError{203, "Output image too large for Vulkan tile pipeline"});
         }
 
-        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt};
+        const size_t in_total_full =
+            static_cast<size_t>(input_width) * static_cast<size_t>(input_height) *
+            static_cast<size_t>(channels);
+        if (in_total_full > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
+        }
+        const size_t staging_pass_bytes =
+            ((in_total_full + 3u) & ~size_t(3u)) + ((out_total + 3u) & ~size_t(3u));
+        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt, staging_pass_bytes};
+        struct StagingErrorGuard {
+            detail::VkAllocGuard& guard;
+            bool committed = false;
+            ~StagingErrorGuard() {
+                if (!committed) {
+                    guard.force_clear_staging = true;
+                }
+            }
+        } staging_error_guard{vk_ctx.alloc_guard};
         ncnn::VkAllocator* blob_vkallocator = vk_ctx.blob;
         ncnn::VkAllocator* staging_vkallocator = vk_ctx.staging;
         ncnn::Option& opt = vk_ctx.opt;
@@ -132,13 +149,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
         // Tiles with grid coordinates of the same parity (gx % 2, gy % 2) have strictly non-overlapping
         // inner and output blending areas. All tiles within the same pass can be safely recorded and
         // executed in the SAME VkCompute command buffer without memory hazards.
-        const size_t in_total_full =
-            static_cast<size_t>(input_width) * static_cast<size_t>(input_height) *
-            static_cast<size_t>(channels);
-        if (in_total_full > static_cast<size_t>(std::numeric_limits<int>::max())) {
-            return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
-        }
-
         bool use_gpu_crop = gpu_crop_u8_pipeline_ready_;
         if (config.tta_mode && !use_gpu_crop) {
             return std::unexpected(EngineError{201, "GPU u8 TTA requires GPU crop pipeline"});
@@ -704,6 +714,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
         }
         // ---- END TEMP ----
 
+        staging_error_guard.committed = true;
+        if (vk_ctx.alloc_guard.will_retain_staging()) {
+            staging_cache_dirty_ = true;
+        }
         return {};
 #else
         (void)input_data;

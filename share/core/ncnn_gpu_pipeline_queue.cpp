@@ -41,6 +41,251 @@
 
 namespace upix {
 
+#if NCNN_VULKAN
+namespace detail {
+
+// Bands flushed per chunk: scratch (owning the downloaded bytes) +
+// where they land. Whole-frame tasks memcpy into their output buffer;
+// streaming tasks hand the finalized band to their row-band sink.
+struct BandFlushCopy {
+    ncnn::Mat scratch;
+    uint8_t* dst = nullptr;                    // whole-frame path
+    const GPUTileTaskU8* sink_task = nullptr;  // streaming path
+    int sink_row0 = 0;
+    int sink_rows = 0;
+    size_t bytes = 0;
+};
+
+struct PublishJob {
+    std::vector<BandFlushCopy> band_flush_copies;
+    std::vector<int> submitted_tiles;
+    std::vector<std::pair<uint32_t, uint32_t>> last_tile_xy;
+};
+
+static auto publish_band_copies(std::vector<BandFlushCopy>& copies) -> std::expected<void, EngineError> {
+    for (const auto& copy : copies) {
+        if (copy.dst != nullptr) {
+            std::memcpy(copy.dst, copy.scratch.data, copy.bytes);
+        } else if (copy.sink_task != nullptr) {
+            try {
+                copy.sink_task->row_band_sink(
+                    copy.sink_row0, copy.sink_rows,
+                    static_cast<const uint8_t*>(copy.scratch.data));
+            } catch (const std::exception& e) {
+                return std::unexpected(EngineError{1,
+                    std::format("output sink failed: {}", e.what())});
+            } catch (...) {
+                return std::unexpected(EngineError{1,
+                    "output sink failed (unknown exception)"});
+            }
+        }
+    }
+    return {};
+}
+
+// Reusable ordered host publisher pooled per NCNNEngineImpl: offloads memcpy /
+// row_band_sink and progress_callback off the Vulkan recording thread while
+// preserving strict band order, synchronizing at the end of every queue call
+// without tearing down and respawning the worker thread between images.
+class PooledHostPublisher {
+public:
+    PooledHostPublisher() = default;
+    ~PooledHostPublisher() { shutdown(); }
+
+    PooledHostPublisher(const PooledHostPublisher&) = delete;
+    PooledHostPublisher& operator=(const PooledHostPublisher&) = delete;
+
+    void begin_call(std::function<void(const PublishJob&)> progress_fn) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        progress_fn_ = std::move(progress_fn);
+        call_cancelled_ = false;
+        error_.reset();
+        uncaught_exc_ = nullptr;
+        has_error_.store(false, std::memory_order_release);
+    }
+
+    void enqueue(PublishJob job) {
+        ensure_started();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            queue_.push_back(std::move(job));
+        }
+        cv_.notify_one();
+    }
+
+    auto check_error() -> std::optional<EngineError> {
+        if (!has_error_.load(std::memory_order_acquire)) {
+            return std::nullopt;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        return error_;
+    }
+
+    auto finish_call() -> std::optional<EngineError> {
+        std::optional<EngineError> err;
+        std::exception_ptr exc;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            done_cv_.wait(lock, [&] { return queue_.empty() && !worker_busy_; });
+            progress_fn_ = {};
+            err = std::move(error_);
+            error_.reset();
+            exc = uncaught_exc_;
+            uncaught_exc_ = nullptr;
+            has_error_.store(false, std::memory_order_release);
+        }
+        if (err.has_value()) {
+            return err;
+        }
+        if (exc) {
+            std::rethrow_exception(exc);
+        }
+        return std::nullopt;
+    }
+
+    void cancel_call() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        call_cancelled_ = true;
+        queue_.clear();
+        done_cv_.wait(lock, [&] { return queue_.empty() && !worker_busy_; });
+        progress_fn_ = {};
+        error_.reset();
+        uncaught_exc_ = nullptr;
+        has_error_.store(false, std::memory_order_release);
+    }
+
+    void detach_for_leak() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            call_cancelled_ = true;
+            shutdown_requested_ = true;
+            queue_.clear();
+            progress_fn_ = {};
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.detach();
+        }
+    }
+
+    void shutdown() {
+        if (worker_.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                call_cancelled_ = true;
+                shutdown_requested_ = true;
+                queue_.clear();
+            }
+            cv_.notify_all();
+            worker_.join();
+        }
+    }
+
+private:
+    void ensure_started() {
+        if (worker_.joinable()) {
+            return;
+        }
+        worker_ = std::jthread([this]() { run(); });
+    }
+
+    void run() {
+        while (true) {
+            PublishJob job;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [&] { return shutdown_requested_ || !queue_.empty(); });
+                if (shutdown_requested_) {
+                    queue_.clear();
+                    done_cv_.notify_all();
+                    return;
+                }
+                if (queue_.empty()) {
+                    continue;
+                }
+                job = std::move(queue_.front());
+                queue_.pop_front();
+                worker_busy_ = true;
+            }
+            if (!has_error_.load(std::memory_order_acquire)) {
+                bool cancelled = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    cancelled = call_cancelled_;
+                }
+                if (!cancelled) {
+                    if (!job.band_flush_copies.empty()) {
+                        if (auto published = publish_band_copies(job.band_flush_copies);
+                            !published.has_value()) {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            if (!error_.has_value()) {
+                                error_ = published.error();
+                            }
+                            has_error_.store(true, std::memory_order_release);
+                        }
+                    }
+                    if (!has_error_.load(std::memory_order_acquire)) {
+                        try {
+                            if (progress_fn_) {
+                                progress_fn_(job);
+                            }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            if (!uncaught_exc_) {
+                                uncaught_exc_ = std::current_exception();
+                            }
+                            has_error_.store(true, std::memory_order_release);
+                        }
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                worker_busy_ = false;
+                if (queue_.empty()) {
+                    done_cv_.notify_all();
+                }
+            }
+        }
+    }
+
+    std::function<void(const PublishJob&)> progress_fn_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::deque<PublishJob> queue_;
+    bool worker_busy_ = false;
+    bool call_cancelled_ = false;
+    bool shutdown_requested_ = false;
+    std::atomic<bool> has_error_{false};
+    std::optional<EngineError> error_;
+    std::exception_ptr uncaught_exc_;
+    std::jthread worker_;
+};
+
+struct U8QueueRuntimeState {
+    // Command buffers are declared BEFORE watchdog_submitter so
+    // ~WatchdogSubmitter() always joins its 2 worker threads before any
+    // VkCompute is destroyed.
+    std::unique_ptr<ncnn::VkCompute> init_cmd;
+    std::array<std::unique_ptr<ncnn::VkCompute>, 2> chunk_cmds;
+    WatchdogSubmitter watchdog_submitter;
+    PooledHostPublisher host_publisher;
+
+    U8QueueRuntimeState() : watchdog_submitter(2) {}
+};
+
+void U8QueueRuntimeStateDeleter::operator()(U8QueueRuntimeState* ptr) const noexcept {
+    delete ptr;
+}
+
+} // namespace detail
+
+void NCNNEngineImpl::teardown_u8_queue_runtime_state() {
+    u8_queue_runtime_.reset();
+}
+#endif
+
 auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
     const std::vector<GPUTileTaskU8>& tasks, const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> {
 #if NCNN_VULKAN
@@ -64,11 +309,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 "injected queue dispatch failure (test-only "
                 "UPIX_TEST_INJECT_SUBMIT_STALL)"});
         }
-
-        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt};
-        ncnn::VkAllocator* blob_vkallocator = vk_ctx.blob;
-        ncnn::VkAllocator* staging_vkallocator = vk_ctx.staging;
-        ncnn::Option& opt = vk_ctx.opt;
 
         struct QueueTaskState {
             const GPUTileTaskU8* task = nullptr;
@@ -201,6 +441,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         // OOM preflight: band accumulator ring + weight maps + u8 staging +
         // the u8 input upload + the per-tile working set, summed over tasks.
         // Nothing has been allocated yet — a refusal here is free.
+        size_t staging_pass_bytes = 0;
         for (size_t i = 0; i < tasks.size(); ++i) {
             const auto& task = tasks[i];
             auto& state = states[i];
@@ -208,18 +449,52 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             state.band_acc_elems = max_band_rows * state.out_width * task.channels;
             state.band_weight_elems = max_band_rows * state.out_width;
             state.band_u8_words = (state.band_acc_elems + 3) / 4;
+            const size_t in_total =
+                static_cast<size_t>(task.input_width) * static_cast<size_t>(task.input_height) *
+                static_cast<size_t>(task.channels);
+            staging_pass_bytes +=
+                ((in_total + 3u) & ~size_t(3u)) +
+                static_cast<size_t>(state.band_u8_words) * 4u;
             total_need_bytes +=
                 state.band_ring_slots *
                     (static_cast<size_t>(state.band_acc_elems) +
                      static_cast<size_t>(state.band_weight_elems) +
                      static_cast<size_t>(state.band_u8_words)) * 4 +
-                static_cast<size_t>(task.input_width) * static_cast<size_t>(task.input_height) *
-                    static_cast<size_t>(task.channels) +
+                in_total +
                 detail::tile_working_set_bytes(task.config, task.channels, model_prepadding_);
         }
         if (auto oom = detail::check_gpu_memory_budget(*this, total_need_bytes, "u8 queue pipeline")) {
             return std::unexpected(*oom);
         }
+
+        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt, staging_pass_bytes};
+        struct StagingErrorGuard {
+            detail::VkAllocGuard& guard;
+            std::unique_ptr<detail::U8QueueRuntimeState, detail::U8QueueRuntimeStateDeleter>& runtime;
+            bool committed = false;
+            ~StagingErrorGuard() {
+                if (!committed) {
+                    guard.force_clear_staging = true;
+                    // Discard any partially recorded / unsubmitted command buffers
+                    // on abnormal exit (PendingSlotsGuard has already drained all
+                    // in-flight submits or leaked the runtime on watchdog stall).
+                    if (runtime) {
+                        runtime->init_cmd.reset();
+                        runtime->chunk_cmds[0].reset();
+                        runtime->chunk_cmds[1].reset();
+                    }
+                }
+            }
+        } staging_error_guard{vk_ctx.alloc_guard, u8_queue_runtime_};
+        ncnn::VkAllocator* blob_vkallocator = vk_ctx.blob;
+        ncnn::VkAllocator* staging_vkallocator = vk_ctx.staging;
+        ncnn::Option& opt = vk_ctx.opt;
+
+        if (!u8_queue_runtime_) {
+            u8_queue_runtime_.reset(new detail::U8QueueRuntimeState());
+        }
+        detail::U8QueueRuntimeState* runtime = u8_queue_runtime_.get();
+
         for (auto& state : states) {
             state.band_slots.resize(state.band_ring_slots);
             for (auto& slot : state.band_slots) {
@@ -241,44 +516,59 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             }
         }
 
-        // Bands flushed per chunk: scratch (owning the downloaded bytes) +
-        // where they land. Whole-frame tasks memcpy into their output buffer;
-        // streaming tasks hand the finalized band to their row-band sink.
-        struct BandFlushCopy {
-            ncnn::Mat scratch;
-            uint8_t* dst = nullptr;                    // whole-frame path
-            const GPUTileTaskU8* sink_task = nullptr;  // streaming path
-            int sink_row0 = 0;
-            int sink_rows = 0;
-            size_t bytes = 0;
-        };
-
-        // Double-buffered chunk slots: declared BEFORE watchdog_submitter so
-        // ~WatchdogSubmitter() always joins its submit thread before any
-        // ChunkSlot's cmd or VkMats are destroyed on early return.
+        // Double-buffered per-call chunk slot state; command buffers,
+        // WatchdogSubmitter, and PooledHostPublisher live in u8_queue_runtime_.
         struct ChunkSlot {
-            std::unique_ptr<ncnn::VkCompute> cmd;
             std::vector<ncnn::VkMat> keepalive;
             std::vector<ncnn::VkMat> in_chw_pool;
             std::vector<ncnn::VkMat> in_chw_used;
-            std::vector<BandFlushCopy> band_flush_copies;
+            std::vector<detail::BandFlushCopy> band_flush_copies;
             std::vector<int> submitted_tiles;
             std::vector<std::pair<uint32_t, uint32_t>> last_tile_xy;
             bool all_tiles_scheduled = false;
             bool pending = false;
             std::future<int> pending_future;
         };
-        std::unique_ptr<ncnn::VkCompute> init_cmd;
         std::vector<ncnn::VkMat> u8_upload_staging;
         bool init_pending = false;
         std::future<int> init_future;
 
         ChunkSlot chunk_slots[2];
-        detail::WatchdogSubmitter watchdog_submitter(2);
+
+        runtime->host_publisher.begin_call([&states](const detail::PublishJob& job) {
+            const size_t n = std::min(states.size(), job.submitted_tiles.size());
+            for (size_t i = 0; i < n; ++i) {
+                const int completed = job.submitted_tiles[i];
+                if (completed <= 0) {
+                    continue;
+                }
+                auto& state = states[i];
+                state.progress.completed_tiles += completed;
+                if (state.progress.completed_tiles > state.progress.total_tiles) {
+                    state.progress.completed_tiles = state.progress.total_tiles;
+                }
+                state.progress.current_tile_x = job.last_tile_xy[i].first;
+                state.progress.current_tile_y = job.last_tile_xy[i].second;
+                if (state.task->progress_callback) {
+                    state.task->progress_callback(state.progress);
+                }
+            }
+        });
+
+        struct HostPublisherCallGuard {
+            detail::U8QueueRuntimeState*& runtime_ref;
+            bool finished = false;
+            ~HostPublisherCallGuard() {
+                if (!finished && runtime_ref != nullptr) {
+                    runtime_ref->host_publisher.cancel_call();
+                }
+            }
+        } host_publisher_guard{runtime};
 
         auto leak_queue_resources = [&](std::unique_ptr<ncnn::VkCompute> hung_cmd,
                                         std::vector<ncnn::VkMat> extra_mats) {
             struct StalledQueueContext {
+                std::unique_ptr<detail::U8QueueRuntimeState, detail::U8QueueRuntimeStateDeleter> runtime;
                 std::vector<std::unique_ptr<ncnn::VkCompute>> cmds;
                 std::vector<ncnn::VkMat> mats;
             };
@@ -288,18 +578,12 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             }
             leaked->mats = std::move(extra_mats);
             init_pending = false;
-            if (init_cmd) {
-                leaked->cmds.push_back(std::move(init_cmd));
-            }
             for (auto& m : u8_upload_staging) {
                 leaked->mats.push_back(std::move(m));
             }
             u8_upload_staging.clear();
             for (auto& cs : chunk_slots) {
                 cs.pending = false;
-                if (cs.cmd) {
-                    leaked->cmds.push_back(std::move(cs.cmd));
-                }
                 for (auto& m : cs.keepalive) leaked->mats.push_back(std::move(m));
                 for (auto& m : cs.in_chw_pool) leaked->mats.push_back(std::move(m));
                 for (auto& m : cs.in_chw_used) leaked->mats.push_back(std::move(m));
@@ -315,20 +599,36 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     leaked->mats.push_back(std::move(slot.u8));
                 }
             }
+            if (u8_queue_runtime_) {
+                // Drain/cancel any in-flight host publish job before stack-local
+                // states unwind, then detach and leak the entire pooled runtime
+                // (WatchdogSubmitter, PooledHostPublisher, init_cmd, chunk_cmds),
+                // leaving the engine slot empty.
+                u8_queue_runtime_->host_publisher.cancel_call();
+                u8_queue_runtime_->host_publisher.detach_for_leak();
+                leaked->runtime = std::move(u8_queue_runtime_);
+            }
+            runtime = nullptr;
+            host_publisher_guard.finished = true;
             vk_ctx.disarm();
         };
 
         size_t last_submitted_slot = 1;
         auto drain_pending_slots = [&]() -> std::optional<EngineError> {
+            if (runtime == nullptr) {
+                return std::nullopt;
+            }
             if (init_pending) {
-                auto wait_res = watchdog_submitter.wait_inflight(init_future);
+                auto wait_res = runtime->watchdog_submitter.wait_inflight(init_future);
                 if (!wait_res.has_value()) {
                     leak_queue_resources({}, {});
                     return wait_res.error();
                 }
                 init_pending = false;
-                init_cmd.reset();
                 u8_upload_staging.clear();
+                if (runtime->init_cmd && runtime->init_cmd->reset() != 0) {
+                    runtime->init_cmd.reset();
+                }
             }
             // Drain older submitted slot first so watchdog timeout applies per-slot.
             for (size_t offset = 1; offset <= 2; ++offset) {
@@ -336,7 +636,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 if (!slot.pending) {
                     continue;
                 }
-                auto wait_res = watchdog_submitter.wait_inflight(slot.pending_future);
+                auto wait_res = runtime->watchdog_submitter.wait_inflight(slot.pending_future);
                 if (!wait_res.has_value()) {
                     leak_queue_resources({}, {});
                     return wait_res.error();
@@ -346,191 +646,21 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             return std::nullopt;
         };
 
-        // Declared AFTER watchdog_submitter so any unwinding exit drains every
-        // pending ChunkSlot via bounded wait_inflight() (+ leak on timeout)
-        // before ~WatchdogSubmitter() runs jthread::join().
+        // Declared AFTER chunk_slots and host_publisher_guard so any unwinding
+        // exit drains every pending GPU submit via bounded wait_inflight()
+        // (+ leak on timeout) before host_publisher_guard cancels or any VkMat
+        // is destroyed.
         struct PendingSlotsGuard {
             decltype(drain_pending_slots)& drain;
             ~PendingSlotsGuard() { (void)drain(); }
         } pending_slots_guard{drain_pending_slots};
 
-        auto publish_band_copies = [](std::vector<BandFlushCopy>& copies) -> std::expected<void, EngineError> {
-            for (const auto& copy : copies) {
-                if (copy.dst != nullptr) {
-                    std::memcpy(copy.dst, copy.scratch.data, copy.bytes);
-                } else if (copy.sink_task != nullptr) {
-                    try {
-                        copy.sink_task->row_band_sink(
-                            copy.sink_row0, copy.sink_rows,
-                            static_cast<const uint8_t*>(copy.scratch.data));
-                    } catch (const std::exception& e) {
-                        return std::unexpected(EngineError{1,
-                            std::format("output sink failed: {}", e.what())});
-                    } catch (...) {
-                        return std::unexpected(EngineError{1,
-                            "output sink failed (unknown exception)"});
-                    }
-                }
-            }
-            return {};
-        };
-
-        struct PublishJob {
-            std::vector<BandFlushCopy> band_flush_copies;
-            std::vector<int> submitted_tiles;
-            std::vector<std::pair<uint32_t, uint32_t>> last_tile_xy;
-        };
-
-        // Single ordered host publisher: offloads memcpy / row_band_sink and
-        // progress_callback off the Vulkan recording thread while preserving
-        // strict band order and joining before process_tiles_gpu_u8_queue()
-        // returns (keeping emitted_to_caller_sink race-free).
-        class HostPublisher {
-        public:
-            HostPublisher(std::vector<QueueTaskState>& states_ref,
-                          decltype(publish_band_copies)& publish_fn)
-                : states_(states_ref), publish_fn_(publish_fn) {}
-
-            ~HostPublisher() { cancel_and_join(); }
-
-            HostPublisher(const HostPublisher&) = delete;
-            HostPublisher& operator=(const HostPublisher&) = delete;
-
-            void enqueue(PublishJob job) {
-                ensure_started();
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    queue_.push_back(std::move(job));
-                }
-                cv_.notify_one();
-            }
-
-            auto check_error() -> std::optional<EngineError> {
-                if (!has_error_.load(std::memory_order_acquire)) {
-                    return std::nullopt;
-                }
-                std::lock_guard<std::mutex> lock(mutex_);
-                return error_;
-            }
-
-            auto finish() -> std::optional<EngineError> {
-                if (worker_.joinable()) {
-                    {
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        finish_requested_ = true;
-                    }
-                    cv_.notify_all();
-                    worker_.join();
-                }
-                if (error_.has_value()) {
-                    return error_;
-                }
-                if (uncaught_exc_) {
-                    std::rethrow_exception(uncaught_exc_);
-                }
-                return std::nullopt;
-            }
-
-            void cancel_and_join() {
-                if (worker_.joinable()) {
-                    {
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        cancel_requested_ = true;
-                    }
-                    cv_.notify_all();
-                    worker_.join();
-                }
-            }
-
-        private:
-            void ensure_started() {
-                if (worker_.joinable()) {
-                    return;
-                }
-                worker_ = std::jthread([this]() { run(); });
-            }
-
-            void run() {
-                while (true) {
-                    PublishJob job;
-                    {
-                        std::unique_lock<std::mutex> lock(mutex_);
-                        cv_.wait(lock, [&] {
-                            return cancel_requested_ || !queue_.empty() || finish_requested_;
-                        });
-                        if (cancel_requested_) {
-                            queue_.clear();
-                            return;
-                        }
-                        if (queue_.empty()) {
-                            if (finish_requested_) {
-                                return;
-                            }
-                            continue;
-                        }
-                        job = std::move(queue_.front());
-                        queue_.pop_front();
-                    }
-                    if (has_error_.load(std::memory_order_acquire)) {
-                        continue;
-                    }
-                    if (!job.band_flush_copies.empty()) {
-                        if (auto published = publish_fn_(job.band_flush_copies);
-                            !published.has_value()) {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            if (!error_.has_value()) {
-                                error_ = published.error();
-                            }
-                            has_error_.store(true, std::memory_order_release);
-                            continue;
-                        }
-                    }
-                    try {
-                        const size_t n = std::min(states_.size(), job.submitted_tiles.size());
-                        for (size_t i = 0; i < n; ++i) {
-                            const int completed = job.submitted_tiles[i];
-                            if (completed <= 0) {
-                                continue;
-                            }
-                            auto& state = states_[i];
-                            state.progress.completed_tiles += completed;
-                            if (state.progress.completed_tiles > state.progress.total_tiles) {
-                                state.progress.completed_tiles = state.progress.total_tiles;
-                            }
-                            state.progress.current_tile_x = job.last_tile_xy[i].first;
-                            state.progress.current_tile_y = job.last_tile_xy[i].second;
-                            if (state.task->progress_callback) {
-                                state.task->progress_callback(state.progress);
-                            }
-                        }
-                    } catch (...) {
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        if (!uncaught_exc_) {
-                            uncaught_exc_ = std::current_exception();
-                        }
-                        has_error_.store(true, std::memory_order_release);
-                    }
-                }
-            }
-
-            std::vector<QueueTaskState>& states_;
-            decltype(publish_band_copies)& publish_fn_;
-            std::mutex mutex_;
-            std::condition_variable cv_;
-            std::deque<PublishJob> queue_;
-            bool finish_requested_ = false;
-            bool cancel_requested_ = false;
-            std::atomic<bool> has_error_{false};
-            std::optional<EngineError> error_;
-            std::exception_ptr uncaught_exc_;
-            std::jthread worker_;
-        };
-
-        HostPublisher host_publisher(states, publish_band_copies);
-
         auto fail_with_drain = [&](EngineError err) -> std::expected<void, EngineError> {
             auto stall = drain_pending_slots();
-            host_publisher.cancel_and_join();
+            if (runtime != nullptr) {
+                runtime->host_publisher.cancel_call();
+                host_publisher_guard.finished = true;
+            }
             if (stall) {
                 return std::unexpected(*stall);
             }
@@ -551,11 +681,14 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         // is awaited before Chunk 0 submits so in_gpu_full is ready before any
         // tile chunk executes.
         {
-            init_cmd = std::make_unique<ncnn::VkCompute>(vkdev_);
+            if (!runtime->init_cmd) {
+                runtime->init_cmd = std::make_unique<ncnn::VkCompute>(vkdev_);
+            }
+            ncnn::VkCompute& init_cmd = *runtime->init_cmd;
             for (auto& state : states) {
                 for (auto& slot : state.band_slots) {
                     detail::record_clear_acc_weight(
-                        *init_cmd, clear_output_pipeline_.get(),
+                        init_cmd, clear_output_pipeline_.get(),
                         slot.acc, state.band_acc_elems,
                         slot.weight, state.band_weight_elems);
                     slot.needs_clear = false;
@@ -569,14 +702,14 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 if (in_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
                     return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
                 }
-                if (!detail::stage_u8_input(*init_cmd, staging_vkallocator,
+                if (!detail::stage_u8_input(init_cmd, staging_vkallocator,
                                             state.task->input_data, in_total,
                                             opt, state.in_gpu_full, u8_upload_staging)) {
                     return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
                 }
             }
 
-            init_future = watchdog_submitter.submit_async(*init_cmd);
+            init_future = runtime->watchdog_submitter.submit_async(init_cmd);
             init_pending = true;
             if (cs_perf) {
                 perf_submits++;
@@ -680,7 +813,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         std::vector<ncnn::vk_constant_type> normalize_quantize_constants(2);
 
         auto flush_queue_band = [&](ncnn::VkCompute& cmd, QueueTaskState& state, int b,
-                                    std::vector<BandFlushCopy>& copies, int owner_chunk_slot,
+                                    std::vector<detail::BandFlushCopy>& copies, int owner_chunk_slot,
                                     bool* depends_on_other_slot,
                                     const char* mismatch_msg) -> std::expected<void, EngineError> {
             QueueTaskState::BandSlot& slot =
@@ -719,12 +852,19 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                                 normalize_quantize_constants,
                                 normalize_quantize_dispatcher);
 
-            ncnn::Mat band_scratch = detail::record_u8_download(cmd, slot.u8, opt);
+            const size_t band_bytes = static_cast<size_t>(rows) * static_cast<size_t>(state.out_width) *
+                                      static_cast<size_t>(state.task->channels);
+            const size_t active_u8_words = (band_bytes + 3u) / 4u;
+            const ncnn::VkMat download_src =
+                (active_u8_words < static_cast<size_t>(state.band_u8_words))
+                    ? detail::flat_1d_vkmat_prefix(slot.u8, active_u8_words)
+                    : slot.u8;
+            ncnn::Mat band_scratch = detail::record_u8_download(cmd, download_src, opt);
             if (band_scratch.data == nullptr) {
                 return std::unexpected(EngineError{kErrOutOfMemory,
                     "out of host memory for u8 download scratch"});
             }
-            BandFlushCopy copy;
+            detail::BandFlushCopy copy;
             copy.scratch = std::move(band_scratch);
             if (state.task->row_band_sink) {
                 copy.sink_task = state.task;
@@ -735,8 +875,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                            static_cast<size_t>(row0) * static_cast<size_t>(state.out_width) *
                                static_cast<size_t>(state.task->channels);
             }
-            copy.bytes = static_cast<size_t>(rows) * static_cast<size_t>(state.out_width) *
-                         static_cast<size_t>(state.task->channels);
+            copy.bytes = band_bytes;
             copies.push_back(std::move(copy));
             slot.band = -1;  // released: the ring may reuse it
             slot.needs_clear = true;
@@ -776,7 +915,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 return {};
             }
             auto perf_t_sub_start = std::chrono::steady_clock::now();
-            auto wait_res = watchdog_submitter.wait_inflight(cs.pending_future);
+            auto wait_res = runtime->watchdog_submitter.wait_inflight(cs.pending_future);
             if (cs_perf) {
                 perf_submit_ms += std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - perf_t_sub_start).count();
@@ -805,15 +944,15 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     std::format("Vulkan submit failed (error {})", submit_ret),
                     /*transient_gpu=*/true});
             }
-            if (auto pub_err = host_publisher.check_error()) {
+            if (auto pub_err = runtime->host_publisher.check_error()) {
                 return std::unexpected(*pub_err);
             }
-            PublishJob pub_job;
+            detail::PublishJob pub_job;
             pub_job.band_flush_copies = std::move(cs.band_flush_copies);
             cs.band_flush_copies.clear();
             pub_job.submitted_tiles = cs.submitted_tiles;
             pub_job.last_tile_xy = cs.last_tile_xy;
-            host_publisher.enqueue(std::move(pub_job));
+            runtime->host_publisher.enqueue(std::move(pub_job));
 
             // Fence signaled: return in_chw_used back to this slot's scratch pool
             // and release out_gpu keepalives before resetting the command buffer.
@@ -825,9 +964,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             }
             cs.in_chw_used.clear();
             cs.keepalive.clear();
-            if (cs.cmd) {
-                const int reset_ret = cs.cmd->reset();
+            if (runtime->chunk_cmds[s]) {
+                const int reset_ret = runtime->chunk_cmds[s]->reset();
                 if (reset_ret != 0) {
+                    runtime->chunk_cmds[s].reset();
                     return std::unexpected(EngineError{210,
                         std::format("Vulkan command buffer reset failed (error {})", reset_ret),
                         /*transient_gpu=*/true});
@@ -841,7 +981,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             if (cancel_flag) {
                 return fail_with_drain(EngineError{3, "Processing cancelled"});
             }
-            if (auto pub_err = host_publisher.check_error()) {
+            if (auto pub_err = runtime->host_publisher.check_error()) {
                 return fail_with_drain(*pub_err);
             }
 
@@ -852,10 +992,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             }
 
             ChunkSlot& cs = chunk_slots[slot_idx];
-            if (!cs.cmd) {
-                cs.cmd = std::make_unique<ncnn::VkCompute>(vkdev_);
+            if (!runtime->chunk_cmds[slot_idx]) {
+                runtime->chunk_cmds[slot_idx] = std::make_unique<ncnn::VkCompute>(vkdev_);
             }
-            ncnn::VkCompute& cmd = *cs.cmd;
+            ncnn::VkCompute& cmd = *runtime->chunk_cmds[slot_idx];
             cs.keepalive.clear();
             cs.in_chw_used.clear();
             cs.band_flush_copies.clear();
@@ -892,7 +1032,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     }
 
                     // Check logical ring-slot availability before touching the
-                    // command buffer so a chunk never overwrites an un-flushed band.
+                    // command buffer so a chunk never overwrites an un-flushed band
+                    // or a band slot whose u8 download is still deferred in this
+                    // same VkCompute command buffer (on mappable/ReBAR VRAM,
+                    // record_clone reads slot.u8 on CPU after submit_and_wait).
                     const int first_band =
                         band_geometry::first_band(region.y, scale_factor_, state.band_rows);
                     const int last_band = band_geometry::last_band(
@@ -901,7 +1044,8 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     for (int b = first_band; b <= last_band; ++b) {
                         const QueueTaskState::BandSlot& bslot =
                             state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
-                        if (bslot.band >= 0 && bslot.band != b) {
+                        if (bslot.band != b &&
+                            (bslot.band >= 0 || (bslot.inflight_slot_mask & slot_bit) != 0)) {
                             band_conflict = true;
                             break;
                         }
@@ -1053,19 +1197,20 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             // never read uninitialized input pixels.
             if (init_pending) {
                 auto perf_t_init_wait = std::chrono::steady_clock::now();
-                auto init_res = watchdog_submitter.wait_inflight(init_future);
+                auto init_res = runtime->watchdog_submitter.wait_inflight(init_future);
                 if (cs_perf) {
                     perf_submit_ms += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - perf_t_init_wait).count();
                 }
                 if (!init_res.has_value()) {
                     leak_queue_resources({}, {});
-                    host_publisher.cancel_and_join();
                     return std::unexpected(init_res.error());
                 }
                 init_pending = false;
-                init_cmd.reset();
                 u8_upload_staging.clear();
+                if (runtime->init_cmd && runtime->init_cmd->reset() != 0) {
+                    runtime->init_cmd.reset();
+                }
                 if (init_res.value() != 0) {
                     return fail_with_drain(EngineError{
                         206, std::format("Vulkan queue init failed (error {})", init_res.value()),
@@ -1082,7 +1227,21 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 }
             }
 
-            cs.pending_future = watchdog_submitter.submit_async(cmd);
+            // TEST-ONLY (UPIX_TEST_INJECT_QUEUE_SUBMIT_STALL=1, default off):
+            // simulate a hung GPU submit in the watchdog worker so tests can
+            // verify leak_queue_resources detaches pooled runtime state cleanly.
+            static const bool inject_queue_stall = []() {
+                const char* v = std::getenv("UPIX_TEST_INJECT_QUEUE_SUBMIT_STALL");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (inject_queue_stall) {
+                cs.pending_future = runtime->watchdog_submitter.submit_async_fn([]() -> int {
+                    std::this_thread::sleep_for(std::chrono::seconds(30));
+                    return 0;
+                });
+            } else {
+                cs.pending_future = runtime->watchdog_submitter.submit_async(cmd);
+            }
             cs.pending = true;
             last_submitted_slot = slot_idx;
             if (cs_perf) {
@@ -1106,13 +1265,16 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         if (!outputs_downloaded) {
             // Defensive: a normal run downloads every band in its
             // all_tiles_scheduled round; this covers whatever is left.
-            auto cmd = std::make_unique<ncnn::VkCompute>(vkdev_);
-            std::vector<BandFlushCopy> tail_copies;
+            if (!runtime->init_cmd) {
+                runtime->init_cmd = std::make_unique<ncnn::VkCompute>(vkdev_);
+            }
+            ncnn::VkCompute& tail_cmd = *runtime->init_cmd;
+            std::vector<detail::BandFlushCopy> tail_copies;
             for (auto& state : states) {
                 while (state.next_band_to_flush < state.band_count) {
                     const int b = state.next_band_to_flush++;
                     if (auto flushed = flush_queue_band(
-                            *cmd, state, b, tail_copies,
+                            tail_cmd, state, b, tail_copies,
                             /*owner_chunk_slot=*/-1,
                             /*depends_on_other_slot=*/nullptr,
                             "u8 queue band tail flush before its last region");
@@ -1122,11 +1284,13 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 }
             }
 
-            auto submit_res = watchdog_submitter.submit(*cmd);
+            auto submit_res = runtime->watchdog_submitter.submit(tail_cmd);
             if (!submit_res.has_value()) {
-                leak_queue_resources(std::move(cmd), {});
-                host_publisher.cancel_and_join();
+                leak_queue_resources({}, {});
                 return std::unexpected(submit_res.error());
+            }
+            if (runtime->init_cmd && runtime->init_cmd->reset() != 0) {
+                runtime->init_cmd.reset();
             }
             const int submit_ret = submit_res.value();
             if (submit_ret != 0) {
@@ -1134,14 +1298,21 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     "Vulkan queue normalize+quantize/download failed (error {})", submit_ret), /*transient_gpu=*/true});
             }
             if (!tail_copies.empty()) {
-                PublishJob tail_job;
+                detail::PublishJob tail_job;
                 tail_job.band_flush_copies = std::move(tail_copies);
-                host_publisher.enqueue(std::move(tail_job));
+                runtime->host_publisher.enqueue(std::move(tail_job));
             }
         }
 
-        if (auto pub_err = host_publisher.finish()) {
+        auto pub_err = runtime->host_publisher.finish_call();
+        host_publisher_guard.finished = true;
+        if (pub_err) {
             return std::unexpected(*pub_err);
+        }
+
+        staging_error_guard.committed = true;
+        if (vk_ctx.alloc_guard.will_retain_staging()) {
+            staging_cache_dirty_ = true;
         }
 
         // ---- TEMP PERF INSTRUMENTATION print ----
