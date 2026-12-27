@@ -583,6 +583,22 @@ int test_run_prefetched_tile_batches() {
     return 0;
 }
 
+int test_u8_queue_band_ring_slots() {
+    // Single-image u8 queue jobs use 1x base ring_slots regardless of band_count.
+    CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/1, /*base_ring_slots=*/3, /*band_count=*/10) == 3u);
+    CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/1, /*base_ring_slots=*/3, /*band_count=*/2) == 3u);
+    CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/1, /*base_ring_slots=*/2, /*band_count=*/0) == 2u);
+    CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/0, /*base_ring_slots=*/3, /*band_count=*/10) == 3u);
+
+    // Multi-task u8 queue jobs retain up to 2x base ring_slots, capped by band_count and floored at base_ring_slots.
+    CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/2, /*base_ring_slots=*/3, /*band_count=*/10) == 6u);
+    CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/4, /*base_ring_slots=*/3, /*band_count=*/5) == 5u);
+    CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/2, /*base_ring_slots=*/3, /*band_count=*/2) == 3u);
+    CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/2, /*base_ring_slots=*/3, /*band_count=*/-1) == 3u);
+
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -595,6 +611,7 @@ int main() {
     if (test_make_blend_tile_params() != 0) return 1;
     if (test_report_tile_progress() != 0) return 1;
     if (test_run_prefetched_tile_batches() != 0) return 1;
+    if (test_u8_queue_band_ring_slots() != 0) return 1;
     std::println("test_ncnn_pipeline_helpers: all OK");
     return 0;
 }

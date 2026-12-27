@@ -82,7 +82,7 @@ namespace upix {
             struct BandSlot {
                 int band = -1;
                 bool needs_clear = false;  // set after flush; cleared in the next claiming chunk
-                int inflight_chunk_slot = -1;  // chunk slot (0 or 1) with an unwaited submit touching this slot
+                uint8_t inflight_slot_mask = 0;  // 2-bit bitmask of chunk slots (bit 0 / bit 1) touching this slot
                 ncnn::VkMat acc;
                 ncnn::VkMat weight;
                 ncnn::VkMat u8;  // quantized words for the band
@@ -141,14 +141,12 @@ namespace upix {
             state.band_count = band_geo.band_count;
             state.band_last_region = band_geo.last_region;
             state.max_band_span = band_geo.max_band_span;
-            // Reserve extra ring slots for 2-deep chunk overlap so Chunk N+1
-            // can claim fresh band slots while Chunk N is still normalizing
-            // and downloading its flushed bands on the GPU. Accounted for in
-            // the OOM preflight below.
-            state.band_ring_slots = std::max(
-                band_geo.ring_slots,
-                std::min<size_t>(static_cast<size_t>(std::max(0, state.band_count)),
-                                 band_geo.ring_slots * 2));
+            // Single-image runs defer prior-chunk fence waits until right before
+            // submission, so 1x band_geo.ring_slots suffices; multi-task runs
+            // retain up to 2x slots so disjoint chunks can overlap on the GPU.
+            // Accounted for in the OOM preflight below.
+            state.band_ring_slots = detail::u8_queue_band_ring_slots(
+                tasks.size(), band_geo.ring_slots, state.band_count);
             state.next_band_to_flush = 0;
 
             state.progress.total_tiles = static_cast<int>(task.regions->size());
@@ -671,19 +669,20 @@ namespace upix {
                                     int b,
                                     std::vector<BandFlushCopy>& copies,
                                     int owner_chunk_slot,
+                                    bool* depends_on_other_slot,
                                     const char* mismatch_msg) -> expected<void, EngineError> {
             QueueTaskState::BandSlot& slot =
                 state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
             if (slot.band != b) {
                 return std::unexpected(EngineError{206, mismatch_msg});
             }
-            if (owner_chunk_slot >= 0 &&
-                slot.inflight_chunk_slot != -1 &&
-                slot.inflight_chunk_slot != owner_chunk_slot) {
-                return std::unexpected(EngineError{206, "u8 queue band flush conflicts with in-flight chunk"});
-            }
             if (owner_chunk_slot >= 0) {
-                slot.inflight_chunk_slot = owner_chunk_slot;
+                const uint8_t owner_bit = static_cast<uint8_t>(1u << owner_chunk_slot);
+                const uint8_t other_bit = static_cast<uint8_t>(1u << (owner_chunk_slot ^ 1));
+                if ((slot.inflight_slot_mask & other_bit) != 0 && depends_on_other_slot != nullptr) {
+                    *depends_on_other_slot = true;
+                }
+                slot.inflight_slot_mask |= owner_bit;
             }
             const int row0 = b * state.band_rows;
             const int rows = std::min(state.band_rows, state.out_height - row0);
@@ -776,12 +775,10 @@ namespace upix {
                 return std::unexpected(wait_res.error());
             }
             cs.pending = false;
-            const int completed_slot = static_cast<int>(s);
+            const uint8_t completed_bit = static_cast<uint8_t>(1u << s);
             for (auto& st : states) {
                 for (auto& bslot : st.band_slots) {
-                    if (bslot.inflight_chunk_slot == completed_slot) {
-                        bslot.inflight_chunk_slot = -1;
-                    }
+                    bslot.inflight_slot_mask &= static_cast<uint8_t>(~completed_bit);
                 }
             }
             const int submit_ret = wait_res.value();
@@ -855,150 +852,127 @@ namespace upix {
 
             auto perf_t_rec_start = std::chrono::steady_clock::now();
             size_t scheduled_tiles = 0;
+            bool depends_on_other_slot = false;
+            const size_t other_slot = slot_idx ^ 1;
+            const uint8_t slot_bit = static_cast<uint8_t>(1u << slot_idx);
+            const uint8_t other_bit = static_cast<uint8_t>(1u << other_slot);
 
-            for (int schedule_attempt = 0; schedule_attempt < 2; ++schedule_attempt) {
-                size_t idle_rounds = 0;
-                while (scheduled_tiles < submit_budget && idle_rounds < states.size()) {
-                    QueueTaskState& state = states[rr_cursor];
-                    const auto& regions = *state.task->regions;
-                    bool did_work = false;
-                    size_t local_budget = (states.size() == 1)
-                        ? submit_budget
-                        : static_cast<size_t>(std::max(1, state.task->config.batch_size));
-                    while (local_budget > 0 &&
-                           state.region_cursor < regions.size() &&
-                           scheduled_tiles < submit_budget) {
-                        const auto& region = regions[state.region_cursor];
-                        const auto& pad_info = task_pad_infos[state.task_index][state.region_cursor];
-                        const int tile_in_w = pad_info.in_w;
-                        const int tile_in_h = pad_info.in_h;
-                        const size_t tile_in_total =
-                            static_cast<size_t>(tile_in_w) * static_cast<size_t>(tile_in_h) *
-                            static_cast<size_t>(state.task->channels);
-                        if (tile_in_total == 0) {
-                            return fail_with_drain(EngineError{206, "Invalid tile dimensions"});
-                        }
-
-                        // Check band-slot availability and cross-chunk in-flight
-                        // ownership before touching the command buffer.
-                        const int first_band =
-                            band_geometry::first_band(region.y, scale_factor_, state.band_rows);
-                        const int last_band = band_geometry::last_band(
-                            region.y, region.height, scale_factor_, state.band_rows);
-                        bool band_conflict = false;
-                        bool inflight_conflict = false;
-                        for (int b = first_band; b <= last_band; ++b) {
-                            const QueueTaskState::BandSlot& bslot =
-                                state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
-                            if (bslot.band >= 0 && bslot.band != b) {
-                                band_conflict = true;
-                                break;
-                            }
-                            if (bslot.inflight_chunk_slot != -1 &&
-                                bslot.inflight_chunk_slot != static_cast<int>(slot_idx)) {
-                                inflight_conflict = true;
-                                break;
-                            }
-                        }
-                        if (band_conflict) {
-                            if (scheduled_tiles == 0) {
-                                return fail_with_drain(
-                                    EngineError{206, "u8 queue band slot reuse before flush"});
-                            }
-                            break;
-                        }
-                        if (inflight_conflict) {
-                            break;
-                        }
-
-                        // Claim bands and batch any pending recycle clears into this
-                        // chunk's command buffer before the tile executes/blends.
-                        for (int b = first_band; b <= last_band; ++b) {
-                            QueueTaskState::BandSlot& bslot =
-                                state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
-                            if (bslot.band != b) {
-                                if (bslot.needs_clear) {
-                                    detail::record_clear_acc_weight(
-                                        cmd, clear_output_pipeline_.get(),
-                                        bslot.acc, state.band_acc_elems,
-                                        bslot.weight, state.band_weight_elems);
-                                    bslot.needs_clear = false;
-                                }
-                                bslot.band = b;
-                            }
-                            bslot.inflight_chunk_slot = static_cast<int>(slot_idx);
-                        }
-
-                        auto in_chw_res = acquire_slot_in_chw(
-                            cs, pad_info.net_in_w, pad_info.net_in_h, state.task->channels);
-                        if (!in_chw_res.has_value()) {
-                            return fail_with_drain(in_chw_res.error());
-                        }
-                        ncnn::VkMat in_gpu_chw = std::move(in_chw_res.value());
-
-                        detail::record_crop_to_chw(
-                            cmd, preproc_hwc_crop_u8_to_chw_.get(),
-                            state.in_gpu_full, in_gpu_chw,
-                            state.task->input_width, state.task->input_height,
-                            state.task->channels, pad_info, model_prepadding_ > 0);
-
-                        auto record_result = record_tile_outputs(
-                            cmd, state, region, pad_info, in_gpu_chw, cs.keepalive);
-                        if (!record_result.has_value()) {
-                            return fail_with_drain(record_result.error());
-                        }
-                        cs.in_chw_used.emplace_back(std::move(in_gpu_chw));
-
-                        state.region_cursor++;
-                        cs.submitted_tiles[rr_cursor]++;
-                        cs.last_tile_xy[rr_cursor] = {region.x, region.y};
-                        scheduled_tiles++;
-                        local_budget--;
-                        did_work = true;
-
-                        // Flush bands that became final immediately so their ring
-                        // slots are released within this chunk without truncating
-                        // the chunk on band_conflict.
-                        while (state.next_band_to_flush < state.band_count &&
-                               band_geometry::is_final(state.band_last_region,
-                                                       state.next_band_to_flush,
-                                                       static_cast<int>(state.region_cursor) - 1)) {
-                            const int b = state.next_band_to_flush++;
-                            if (auto flushed = flush_queue_band(
-                                    cmd, state, b, cs.band_flush_copies,
-                                    static_cast<int>(slot_idx),
-                                    "u8 queue band flush before its last region");
-                                !flushed.has_value()) {
-                                return fail_with_drain(flushed.error());
-                            }
-                        }
+            size_t idle_rounds = 0;
+            while (scheduled_tiles < submit_budget && idle_rounds < states.size()) {
+                QueueTaskState& state = states[rr_cursor];
+                const auto& regions = *state.task->regions;
+                bool did_work = false;
+                size_t local_budget = (states.size() == 1)
+                    ? submit_budget
+                    : static_cast<size_t>(std::max(1, state.task->config.batch_size));
+                while (local_budget > 0 &&
+                       state.region_cursor < regions.size() &&
+                       scheduled_tiles < submit_budget) {
+                    const auto& region = regions[state.region_cursor];
+                    const auto& pad_info = task_pad_infos[state.task_index][state.region_cursor];
+                    const int tile_in_w = pad_info.in_w;
+                    const int tile_in_h = pad_info.in_h;
+                    const size_t tile_in_total =
+                        static_cast<size_t>(tile_in_w) * static_cast<size_t>(tile_in_h) *
+                        static_cast<size_t>(state.task->channels);
+                    if (tile_in_total == 0) {
+                        return fail_with_drain(EngineError{206, "Invalid tile dimensions"});
                     }
 
-                    rr_cursor = (rr_cursor + 1) % states.size();
-                    idle_rounds = did_work ? 0 : (idle_rounds + 1);
-                }
-
-                if (scheduled_tiles > 0) {
-                    break;
-                }
-                bool any_remaining = false;
-                for (const auto& state : states) {
-                    if (state.region_cursor < state.task->regions->size()) {
-                        any_remaining = true;
+                    // Check logical ring-slot availability before touching the
+                    // command buffer so a chunk never overwrites an un-flushed band.
+                    const int first_band =
+                        band_geometry::first_band(region.y, scale_factor_, state.band_rows);
+                    const int last_band = band_geometry::last_band(
+                        region.y, region.height, scale_factor_, state.band_rows);
+                    bool band_conflict = false;
+                    for (int b = first_band; b <= last_band; ++b) {
+                        const QueueTaskState::BandSlot& bslot =
+                            state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
+                        if (bslot.band >= 0 && bslot.band != b) {
+                            band_conflict = true;
+                            break;
+                        }
+                    }
+                    if (band_conflict) {
+                        if (scheduled_tiles == 0) {
+                            return fail_with_drain(
+                                EngineError{206, "u8 queue band slot reuse before flush"});
+                        }
                         break;
                     }
-                }
-                if (!any_remaining) {
-                    break;
-                }
-                const size_t other_slot = slot_idx ^ 1;
-                if (schedule_attempt == 0 && chunk_slots[other_slot].pending) {
-                    if (auto flushed = flush_chunk_slot(other_slot); !flushed.has_value()) {
-                        return fail_with_drain(flushed.error());
+
+                    // Claim bands and batch any pending recycle clears into this
+                    // chunk's command buffer before the tile executes/blends.
+                    // If the other chunk slot still owns a band slot, defer the
+                    // fence wait until right before GPU submission.
+                    for (int b = first_band; b <= last_band; ++b) {
+                        QueueTaskState::BandSlot& bslot =
+                            state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
+                        if ((bslot.inflight_slot_mask & other_bit) != 0) {
+                            depends_on_other_slot = true;
+                        }
+                        if (bslot.band != b) {
+                            if (bslot.needs_clear) {
+                                detail::record_clear_acc_weight(
+                                    cmd, clear_output_pipeline_.get(),
+                                    bslot.acc, state.band_acc_elems,
+                                    bslot.weight, state.band_weight_elems);
+                                bslot.needs_clear = false;
+                            }
+                            bslot.band = b;
+                        }
+                        bslot.inflight_slot_mask |= slot_bit;
                     }
-                    continue;
+
+                    auto in_chw_res = acquire_slot_in_chw(
+                        cs, pad_info.net_in_w, pad_info.net_in_h, state.task->channels);
+                    if (!in_chw_res.has_value()) {
+                        return fail_with_drain(in_chw_res.error());
+                    }
+                    ncnn::VkMat in_gpu_chw = std::move(in_chw_res.value());
+
+                    detail::record_crop_to_chw(
+                        cmd, preproc_hwc_crop_u8_to_chw_.get(),
+                        state.in_gpu_full, in_gpu_chw,
+                        state.task->input_width, state.task->input_height,
+                        state.task->channels, pad_info, model_prepadding_ > 0);
+
+                    auto record_result = record_tile_outputs(
+                        cmd, state, region, pad_info, in_gpu_chw, cs.keepalive);
+                    if (!record_result.has_value()) {
+                        return fail_with_drain(record_result.error());
+                    }
+                    cs.in_chw_used.emplace_back(std::move(in_gpu_chw));
+
+                    state.region_cursor++;
+                    cs.submitted_tiles[rr_cursor]++;
+                    cs.last_tile_xy[rr_cursor] = {region.x, region.y};
+                    scheduled_tiles++;
+                    local_budget--;
+                    did_work = true;
+
+                    // Flush bands that became final immediately so their ring
+                    // slots are released within this chunk without truncating
+                    // the chunk on band_conflict.
+                    while (state.next_band_to_flush < state.band_count &&
+                           band_geometry::is_final(state.band_last_region,
+                                                   state.next_band_to_flush,
+                                                   static_cast<int>(state.region_cursor) - 1)) {
+                        const int b = state.next_band_to_flush++;
+                        if (auto flushed = flush_queue_band(
+                                cmd, state, b, cs.band_flush_copies,
+                                static_cast<int>(slot_idx),
+                                &depends_on_other_slot,
+                                "u8 queue band flush before its last region");
+                            !flushed.has_value()) {
+                            return fail_with_drain(flushed.error());
+                        }
+                    }
                 }
-                break;
+
+                rr_cursor = (rr_cursor + 1) % states.size();
+                idle_rounds = did_work ? 0 : (idle_rounds + 1);
             }
 
             if (scheduled_tiles == 0) {
@@ -1042,6 +1016,15 @@ namespace upix {
                 }
             }
 
+            // Wait for the prior chunk's GPU fence only when this chunk touches
+            // a band slot still owned by `other_slot`, after CPU recording has
+            // already overlapped with `other_slot`'s GPU execution.
+            if (depends_on_other_slot && chunk_slots[other_slot].pending) {
+                if (auto flushed = flush_chunk_slot(other_slot); !flushed.has_value()) {
+                    return fail_with_drain(flushed.error());
+                }
+            }
+
             cs.pending_future = watchdog_submitter.submit_async(cmd);
             cs.pending = true;
             last_submitted_slot = slot_idx;
@@ -1074,6 +1057,7 @@ namespace upix {
                     if (auto flushed = flush_queue_band(
                             *cmd, state, b, tail_copies,
                             /*owner_chunk_slot=*/-1,
+                            /*depends_on_other_slot=*/nullptr,
                             "u8 queue band tail flush before its last region");
                         !flushed.has_value()) {
                         return fail_with_drain(flushed.error());
