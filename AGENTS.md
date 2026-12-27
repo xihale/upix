@@ -28,6 +28,7 @@ Before committing or opening a pull request, run the checks corresponding to eve
 | Subsystem | Paths | Required Local Commands |
 |---|---|---|
 | Native C++ (Core / CLI / Desktop) | `share/`, `cli/`, `desktop/`, `xmake.lua` | `xmake tests` (or `xmake tests -m debug`) |
+| Performance Probe Tool | `share/perf/`, `tools/upix_perf_main.cpp`, `tools/xmake.lua` | `xmake perf` |
 | Desktop UI Contracts | `desktop/` | `bash desktop/tests/lint_ui.sh` |
 | Android (JVM Unit Tests & Lint) | `apps/` | `cd apps && ./gradlew testDebugUnitTest -x xmakeNative --no-daemon`<br>`cd apps && ./gradlew :app:lintDebug -x xmakeNative --no-daemon` |
 | Android APK Build | `apps/`, `tools/dump_spirv.cpp`, `tools/xmake.lua` | `xmake spirv --force`<br>`cd apps && ./gradlew assembleDebug --no-daemon` |

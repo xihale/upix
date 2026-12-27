@@ -53,6 +53,15 @@ int main() {
     CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "-5") == 20);
     CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "bogus") == 20);
     CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "10ms") == 20);
+    // GPU engines default to 0 ms across all platforms (including non-Android)
+    // unless UPIX_OPENMP_BLOCKTIME explicitly overrides it.
+    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, nullptr, /*is_gpu=*/true) == 0);
+    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "", /*is_gpu=*/true) == 0);
+    CHECK(resolve_openmp_blocktime(/*is_android=*/true, 20, nullptr, /*is_gpu=*/true) == 0);
+    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "15", /*is_gpu=*/true) == 15);
+    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "0", /*is_gpu=*/true) == 0);
+    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "-1", /*is_gpu=*/true) == 0);
+    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "bogus", /*is_gpu=*/true) == 0);
 
     // ── 2. CPU powersave resolution ─────────────────────────────────────────
     // Android defaults to 2 (big cores); desktop leaves powersave unset.

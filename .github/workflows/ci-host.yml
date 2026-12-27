@@ -111,6 +111,8 @@ jobs:
         run: xmake gui --build -p linux --arch=x86_64 --cc=gcc-14 --cxx=g++-14
       - name: Build host tests
         run: xmake tests --build -p linux -a x86_64 --cc=gcc-14 --cxx=g++-14
+      - name: Build perf tool
+        run: xmake perf -p linux -a x86_64 --cc=gcc-14 --cxx=g++-14
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4 (v4.6.2)
         with:
           name: host-bins-linux-x86_64

@@ -1011,8 +1011,9 @@ bool is_force_cpu_env() {
 namespace detail {
 
 int resolve_openmp_blocktime(bool is_android, int default_blocktime,
-                             const char* env_value_or_null) {
-    const int fallback = is_android ? 0 : default_blocktime;
+                             const char* env_value_or_null,
+                             bool is_gpu) {
+    const int fallback = (is_android || is_gpu) ? 0 : default_blocktime;
     if (const auto parsed = parse_non_negative_int(env_value_or_null)) {
         return *parsed;
     }
@@ -1158,10 +1159,15 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
         constexpr bool kIsAndroid = false;
 #endif
         const ncnn::Option default_opt;
+        const char* openmp_blocktime_env = std::getenv("UPIX_OPENMP_BLOCKTIME");
         net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
-            kIsAndroid, default_opt.openmp_blocktime, std::getenv("UPIX_OPENMP_BLOCKTIME"));
+            kIsAndroid, default_opt.openmp_blocktime, openmp_blocktime_env,
+            /*is_gpu=*/false);
 
         auto configure_cpu_options = [&]() {
+            net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
+                kIsAndroid, default_opt.openmp_blocktime, openmp_blocktime_env,
+                /*is_gpu=*/false);
             const auto powersave = detail::resolve_cpu_powersave(
                 kIsAndroid, std::getenv("UPIX_CPU_POWERSAVE"));
             if (powersave.has_value()) {
@@ -1248,12 +1254,10 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
                     fallback_cpu("GPU lacks frozen SPIR-V pack features");
                 } else {
                     apply_profile(net_->opt, *profile);
-                    unsigned int hw_threads = std::thread::hardware_concurrency();
-                    int tuned_threads = 2;
-                    if (hw_threads > 0) {
-                        tuned_threads = std::clamp(static_cast<int>(hw_threads / 4), 1, 4);
-                    }
-                    net_->opt.num_threads = tuned_threads;
+                    net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
+                        kIsAndroid, default_opt.openmp_blocktime, openmp_blocktime_env,
+                        /*is_gpu=*/true);
+                    net_->opt.num_threads = 1;
                     LOG_INFO(
                         "Engine",
                         "Vulkan precision profile={} key=0x{:x} fp16_packed={:d} "
@@ -2250,6 +2254,19 @@ auto NCNNEngineImpl::process_u8(
         return supports_gpu_tile_pipeline_u8() &&
                gpu_crop_u8_pipeline_ready_ &&
                normalize_quantize_output_pipeline_ != nullptr;
+#else
+        return false;
+#endif
+    }
+
+    bool NCNNEngineImpl::supports_gpu_tile_pipeline_tta() const {
+#if NCNN_VULKAN
+        return (!model_has_border_crop_ || model_prepadding_ > 0) &&
+               current_device_ == DeviceType::GPU_VULKAN &&
+               vkdev_ != nullptr &&
+               gpu_tile_pipeline_ready_ &&
+               gpu_crop_pipeline_ready_ &&
+               (!gpu_layout_u8_pipeline_ready_ || gpu_crop_u8_pipeline_ready_);
 #else
         return false;
 #endif

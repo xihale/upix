@@ -96,12 +96,26 @@ EnginePool::EnginePool(size_t pool_size, const std::string& param_path, const st
             throw EngineError{2, std::format("Failed to load model in engine {}: {}", i, load_res.error().message)};
         }
 
+        const bool came_up_gpu = (engine->current_device() == DeviceType::GPU_VULKAN);
         engines_.push_back(std::move(engine));
         available_.push_back(engines_.back().get());
+
+        // Single-GPU workloads should not spawn duplicate ncnn::Net instances
+        // on the same Vulkan device: concurrent GPU work uses single-engine
+        // overlapped submission instead of competing GPU engines.
+        if (came_up_gpu) {
+            if (pool_size > 1) {
+                LOG_INFO("EnginePool",
+                         "Capping GPU EnginePool from {} requested engines to 1 engine to avoid duplicate ncnn::Net contention on one GPU",
+                         pool_size);
+            }
+            break;
+        }
     }
 
-    LOG_INFO("EnginePool", "Created pool with {} engines on {}",
-             pool_size, device_type == DeviceType::GPU_VULKAN ? "GPU" : "CPU");
+    LOG_INFO("EnginePool", "Created pool with {} engine(s) on {}",
+             engines_.size(),
+             (!engines_.empty() && engines_.front()->current_device() == DeviceType::GPU_VULKAN) ? "GPU" : "CPU");
 }
 
 EnginePool::~EnginePool() = default;
