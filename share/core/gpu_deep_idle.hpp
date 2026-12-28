@@ -61,9 +61,9 @@ GpuDeepIdlePolicy& gpu_deep_idle_policy();
 // counting it too only delays the release until the engine is gone).
 void note_engine_alive(int delta);
 
-// Internal hook for the GPU init path: records that the ncnn global instance
-// is present again (re-cleared by a successful deep release). Callers hold
-// g_vulkan_init_mutex.
+// Internal hook for the GPU init/probing path: records that the ncnn global
+// instance is present again (re-cleared by a successful deep release) and arms
+// the deep-idle policy clock. Callers hold g_vulkan_init_mutex.
 void note_gpu_stack_present();
 
 // Record GPU-stack activity (job/coordinator sites call this per tile or per

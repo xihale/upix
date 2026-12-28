@@ -1643,6 +1643,146 @@ int main() {
         }
     }
 
+    // 17. Deferred GPU probing: no startup probe, idempotent lazy load, CPU/fake guards, gpu_id validation
+    {
+        auto waitUntil = [](upix::gui::AppState& state, auto&& pred, int timeoutMs = 5000) {
+            const auto start = std::chrono::steady_clock::now();
+            while (true) {
+                state.pollEvents();
+                if (pred()) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                const auto elapsed =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+                        .count();
+                CHECK(elapsed < timeoutMs);
+            }
+        };
+
+        // 17a. CPU-only prefs: startup does not probe, ensureGpuDevicesLoaded() does not probe,
+        // diagnostics report notes CPU mode; switching to GPU triggers a single async probe
+        // and resets an out-of-range saved gpu_id to -1.
+        {
+            const fs::path cpuPrefs = tmpRoot / "lazy_gpu_cpu_prefs.json";
+            {
+                std::ofstream out(cpuPrefs, std::ios::binary | std::ios::trunc);
+                out << R"({"schema_version":2,"gpu":false,"gpu_id":5})";
+            }
+
+            upix::gui::AppState app(cpuPrefs.string());
+            std::atomic<int> probeCalls{0};
+            app.setGpuDeviceProberForTesting([&]() {
+                probeCalls.fetch_add(1, std::memory_order_acq_rel);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                std::vector<upix::DeviceCapability> devs;
+                upix::DeviceCapability cpu;
+                cpu.type = upix::DeviceType::CPU;
+                cpu.name = "CPU";
+                cpu.device_index = -1;
+                devs.push_back(cpu);
+
+                upix::DeviceCapability gpu0;
+                gpu0.type = upix::DeviceType::GPU_VULKAN;
+                gpu0.name = "Mock Vulkan GPU 0";
+                gpu0.device_index = 0;
+                gpu0.memory_mb = 8192;
+                devs.push_back(gpu0);
+                return devs;
+            });
+
+            app.pollEvents();
+            CHECK(!app.snapshot().gpu);
+            CHECK(app.snapshot().gpu_id == 5);
+            CHECK(app.snapshot().gpu_devices.empty());
+
+            // Calling ensureGpuDevicesLoaded() while gpu == false must not probe.
+            app.ensureGpuDevicesLoaded();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            app.pollEvents();
+            CHECK(probeCalls.load(std::memory_order_acquire) == 0);
+            CHECK(app.snapshot().gpu_devices.empty());
+            const std::string cpuReport = app.buildDiagnosticReport();
+            CHECK(cpuReport.find("Compute Device: CPU") != std::string::npos);
+
+            // Switching to GPU triggers the lazy probe; concurrent/repeated calls stay idempotent.
+            app.setGpu(true);
+            app.ensureGpuDevicesLoaded();
+            app.ensureGpuDevicesLoaded();
+            waitUntil(app, [&]() { return app.snapshot().gpu_devices.size() == 1; });
+
+            const auto snap = app.snapshot();
+            CHECK(probeCalls.load(std::memory_order_acquire) == 1);
+            CHECK(snap.gpu_devices.size() == 1);
+            CHECK(snap.gpu_devices[0].device_index == 0);
+            CHECK(snap.gpu_devices[0].name == "Mock Vulkan GPU 0");
+            // Out-of-range saved gpu_id (5) must be reset to -1.
+            CHECK(snap.gpu_id == -1);
+
+            const std::string gpuReport = app.buildDiagnosticReport();
+            CHECK(gpuReport.find("[0] Mock Vulkan GPU 0 (8192 MB)") != std::string::npos);
+
+            // Subsequent calls remain idempotent and do not re-probe.
+            app.ensureGpuDevicesLoaded();
+            app.setGpu(false);
+            app.setGpu(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            app.pollEvents();
+            CHECK(probeCalls.load(std::memory_order_acquire) == 1);
+        }
+
+        // 17b. Valid saved gpu_id is preserved when lazy probe runs directly via ensureGpuDevicesLoaded().
+        {
+            const fs::path gpuPrefs = tmpRoot / "lazy_gpu_valid_id_prefs.json";
+            {
+                std::ofstream out(gpuPrefs, std::ios::binary | std::ios::trunc);
+                out << R"({"schema_version":2,"gpu":true,"gpu_id":1})";
+            }
+
+            upix::gui::AppState app(gpuPrefs.string());
+            std::atomic<int> probeCalls{0};
+            app.setGpuDeviceProberForTesting([&]() {
+                probeCalls.fetch_add(1, std::memory_order_acq_rel);
+                upix::DeviceCapability gpu0;
+                gpu0.type = upix::DeviceType::GPU_VULKAN;
+                gpu0.name = "Mock iGPU";
+                gpu0.device_index = 0;
+                upix::DeviceCapability gpu1;
+                gpu1.type = upix::DeviceType::GPU_VULKAN;
+                gpu1.name = "Mock dGPU";
+                gpu1.device_index = 1;
+                return std::vector<upix::DeviceCapability>{gpu0, gpu1};
+            });
+
+            app.pollEvents();
+            CHECK(app.snapshot().gpu);
+            CHECK(app.snapshot().gpu_id == 1);
+            CHECK(app.snapshot().gpu_devices.empty());
+            CHECK(probeCalls.load(std::memory_order_acquire) == 0);
+
+            app.ensureGpuDevicesLoaded();
+            waitUntil(app, [&]() { return app.snapshot().gpu_devices.size() == 2; });
+            CHECK(probeCalls.load(std::memory_order_acquire) == 1);
+            CHECK(app.snapshot().gpu_id == 1);
+        }
+
+        // 17c. Fixture / UPIX_FAKE mode never invokes GPU probing.
+        {
+            const fs::path fakePrefs = tmpRoot / "lazy_gpu_fake_prefs.json";
+            upix::gui::AppState app(fakePrefs.string());
+            app.applyFixture("empty");
+            std::atomic<int> probeCalls{0};
+            app.setGpuDeviceProberForTesting([&]() {
+                probeCalls.fetch_add(1, std::memory_order_acq_rel);
+                return std::vector<upix::DeviceCapability>{};
+            });
+
+            app.ensureGpuDevicesLoaded();
+            app.setGpu(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            app.pollEvents();
+            CHECK(probeCalls.load(std::memory_order_acquire) == 0);
+        }
+    }
+
     fs::remove_all(tmpRoot, ec);
     std::println("test_app_state_jobs: PASS");
     return 0;
