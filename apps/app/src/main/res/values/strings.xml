@@ -281,6 +281,7 @@
     <string name="processing_local_phase_inference">Upscaling %1$d%%</string>
     <string name="processing_local_phase_inference_eta">Upscaling %1$d%% · ETA %2$ds</string>
     <string name="processing_local_phase_encoding">Encoding output…</string>
+    <string name="processing_local_phase_cooling_down">Cooling down…</string>
     <!-- Processing run messages (resolved by ProcessingRunPlanner / ProcessingRunEngine) -->
     <string name="processing_remote_fallback">PC processing failed; batch stopped (checkpoint saved)</string>
     <string name="processing_error_model_not_found">Model not found: %1$s</string>

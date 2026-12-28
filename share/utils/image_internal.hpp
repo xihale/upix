@@ -41,6 +41,12 @@ inline constexpr size_t kMaxDecodedImageBytes = 512u << 20; // 512 MiB
 // multi-second inference at these dimensions.
 inline constexpr size_t kPngStreamingThresholdBytes = 128u << 20;
 
+// In-memory PNG encodes at or above this raw byte size route through the
+// parallel StripedPngWriter (memory sink) instead of single-threaded
+// save_png_libdeflate, avoiding full-frame filtered + compressed allocations
+// while compressing stripes across PngWorkerPool.
+inline constexpr size_t kPngParallelMemoryThresholdBytes = 16u << 20;
+
 auto normalize_image_format(std::string_view format) -> std::string;
 
 auto read_file(const std::filesystem::path& path) -> std::expected<std::vector<uint8_t>, ImageError>;
@@ -115,6 +121,10 @@ public:
     static auto open(const std::filesystem::path& final_path, int width, int height, int channels, int level,
                      const std::string& xmp, const ImageMetadata& metadata = {},
                      int bit_depth = 8) -> std::expected<std::unique_ptr<StripedPngWriter>, ImageError>;
+
+    static auto open_memory(std::vector<uint8_t>& out, int width, int height, int channels, int level,
+                            const std::string& xmp, const ImageMetadata& metadata = {},
+                            int bit_depth = 8) -> std::expected<std::unique_ptr<StripedPngWriter>, ImageError>;
 
     ~StripedPngWriter();
 

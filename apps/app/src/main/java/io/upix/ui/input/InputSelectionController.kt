@@ -149,6 +149,11 @@ internal class InputSelectionController(
                 val corrupted = resolvedSources.filterTo(mutableSetOf()) { source ->
                     !isImageSourceDecodable(context = context, rawSource = source)
                 }
+                resolvedSources.forEach { source ->
+                    if (source !in corrupted) {
+                        processingViewModel.markInputSourceValidated(source)
+                    }
+                }
                 resolvedSources to corrupted
             }
 
@@ -221,6 +226,7 @@ internal class InputSelectionController(
             withContext(Dispatchers.IO) {
                 persistUriPermission(context = context, uri = uri, read = true, write = true)
             }
+            processingViewModel.invalidateInputSourceCache(inputSource)
             // 回到主线程（scope 是主线程域）更新选中状态并入队。
             mainViewModel.selectImage(inputSource)
             if (selectedModelName == null) {

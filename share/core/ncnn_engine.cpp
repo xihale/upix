@@ -208,6 +208,11 @@ void end_budgeted_blob_pass(ncnn::VkAllocator* allocator) {
 BudgetedVkBlobAllocator::~BudgetedVkBlobAllocator() {
     unregister_budgeted_blob_allocator(this);
     clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (ncnn::VkBufferMemory* ptr : buffer_header_pool_) {
+        delete ptr;
+    }
+    buffer_header_pool_.clear();
 }
 
 void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator) {
@@ -424,32 +429,49 @@ BudgetedVkBlobAllocator::BudgetedVkBlobAllocator(const ncnn::VulkanDevice* dev,
     block_size_ = ncnn::alignSize(kPreferredBlockSize, static_cast<int>(buffer_offset_alignment_));
 }
 
-void coalesce_free_range(std::list<std::pair<size_t, size_t>>& ranges,
-                         size_t offset,
-                         size_t capacity) {
-    // Merge with adjacent free ranges (upstream order: left, right, both).
-    auto it_merge_left = ranges.end();
-    auto it_merge_right = ranges.end();
-    for (auto it = ranges.begin(); it != ranges.end(); ++it) {
-        if (it->first + it->second == offset) {
-            it_merge_left = it;
-        } else if (offset + capacity == it->first) {
-            it_merge_right = it;
+namespace {
+
+size_t recompute_max_free_range(const std::vector<std::pair<size_t, size_t>>& ranges) {
+    size_t max_len = 0;
+    for (const auto& r : ranges) {
+        if (r.second > max_len) {
+            max_len = r.second;
         }
     }
-    if (it_merge_left != ranges.end() && it_merge_right != ranges.end()) {
-        it_merge_left->second = it_merge_right->first + it_merge_right->second - it_merge_left->first;
-        ranges.erase(it_merge_right);
-    } else if (it_merge_left != ranges.end()) {
-        it_merge_left->second = offset + capacity - it_merge_left->first;
-    } else if (it_merge_right != ranges.end()) {
-        it_merge_right->second = it_merge_right->first + it_merge_right->second - offset;
-        it_merge_right->first = offset;
-    } else if (offset == 0) {
-        ranges.push_front({offset, capacity});
-    } else {
-        ranges.push_back({offset, capacity});
+    return max_len;
+}
+
+} // namespace
+
+size_t coalesce_free_range(std::vector<std::pair<size_t, size_t>>& ranges, size_t offset, size_t capacity) {
+    if (capacity == 0) {
+        return 0;
     }
+    auto it = std::lower_bound(ranges.begin(), ranges.end(), offset,
+                               [](const std::pair<size_t, size_t>& r, size_t off) { return r.first < off; });
+
+    const bool merge_left = (it != ranges.begin()) && (std::prev(it)->first + std::prev(it)->second == offset);
+    const bool merge_right = (it != ranges.end()) && (offset + capacity == it->first);
+
+    if (merge_left && merge_right) {
+        auto prev = std::prev(it);
+        prev->second = it->first + it->second - prev->first;
+        const size_t merged = prev->second;
+        ranges.erase(it);
+        return merged;
+    }
+    if (merge_left) {
+        auto prev = std::prev(it);
+        prev->second += capacity;
+        return prev->second;
+    }
+    if (merge_right) {
+        it->first = offset;
+        it->second += capacity;
+        return it->second;
+    }
+    ranges.emplace(it, offset, capacity);
+    return capacity;
 }
 
 void BudgetedVkBlobAllocator::select_memory_type_index(uint32_t& memory_type_index,
@@ -486,35 +508,89 @@ void BudgetedVkBlobAllocator::select_memory_type_index(uint32_t& memory_type_ind
     coherent = vkdev->is_coherent(memory_type_index);
 }
 
-bool BudgetedVkBlobAllocator::evict_fully_free_buffer_block() {
-    for (auto it = buffer_blocks_.begin(); it != buffer_blocks_.end(); ++it) {
-        if (it->free_bytes != it->capacity) continue; // live buffers carved out
-        if (mappable) ncnn::vkUnmapMemory(vkdev->vkdevice(), it->header->memory);
-        ncnn::vkDestroyBuffer(vkdev->vkdevice(), it->header->buffer, 0);
-        ncnn::vkFreeMemory(vkdev->vkdevice(), it->header->memory, 0);
-        bound_bytes_.fetch_sub(it->capacity, std::memory_order_release);
-        if (registered_) {
-            g_total_budgeted_bound_bytes.fetch_sub(it->capacity, std::memory_order_acq_rel);
-        }
-        delete it->header;
-        buffer_blocks_.erase(it);
-        return true;
+ncnn::VkBufferMemory* BudgetedVkBlobAllocator::acquire_buffer_header() {
+    if (!buffer_header_pool_.empty()) {
+        ncnn::VkBufferMemory* ptr = buffer_header_pool_.back();
+        buffer_header_pool_.pop_back();
+        *ptr = ncnn::VkBufferMemory{};
+        return ptr;
     }
-    return false;
+    return new ncnn::VkBufferMemory;
+}
+
+void BudgetedVkBlobAllocator::release_buffer_header(ncnn::VkBufferMemory* ptr) {
+    if (buffer_header_pool_.size() < kMaxPooledBufferHeaders) {
+        buffer_header_pool_.push_back(ptr);
+    } else {
+        delete ptr;
+    }
+}
+
+bool BudgetedVkBlobAllocator::evict_fully_free_buffer_block() {
+    size_t victim_idx = buffer_blocks_.size();
+    uint64_t oldest_gen = std::numeric_limits<uint64_t>::max();
+    for (size_t i = 0; i < buffer_blocks_.size(); ++i) {
+        if (buffer_blocks_[i].free_bytes != buffer_blocks_[i].capacity) continue; // live buffers carved out
+        if (victim_idx == buffer_blocks_.size() || buffer_blocks_[i].last_used_generation < oldest_gen) {
+            oldest_gen = buffer_blocks_[i].last_used_generation;
+            victim_idx = i;
+        }
+    }
+    if (victim_idx == buffer_blocks_.size()) {
+        return false;
+    }
+
+    auto& victim = buffer_blocks_[victim_idx];
+    const VkBuffer victim_buffer = victim.header->buffer;
+    const size_t victim_capacity = victim.capacity;
+    if (mappable) ncnn::vkUnmapMemory(vkdev->vkdevice(), victim.header->memory);
+    ncnn::vkDestroyBuffer(vkdev->vkdevice(), victim.header->buffer, 0);
+    ncnn::vkFreeMemory(vkdev->vkdevice(), victim.header->memory, 0);
+    bound_bytes_.fetch_sub(victim_capacity, std::memory_order_release);
+    if (registered_) {
+        g_total_budgeted_bound_bytes.fetch_sub(victim_capacity, std::memory_order_acq_rel);
+    }
+    delete victim.header;
+    buffer_block_index_.erase(victim_buffer);
+    const size_t last_idx = buffer_blocks_.size() - 1;
+    if (victim_idx != last_idx) {
+        buffer_blocks_[victim_idx] = std::move(buffer_blocks_[last_idx]);
+        buffer_block_index_[buffer_blocks_[victim_idx].header->buffer] = victim_idx;
+    }
+    buffer_blocks_.pop_back();
+    return true;
 }
 
 bool BudgetedVkBlobAllocator::evict_fully_free_image_block() {
-    for (auto it = image_blocks_.begin(); it != image_blocks_.end(); ++it) {
-        if (it->free_bytes != it->capacity) continue;
-        ncnn::vkFreeMemory(vkdev->vkdevice(), it->memory, 0);
-        bound_image_bytes_.fetch_sub(it->capacity, std::memory_order_release);
-        if (registered_) {
-            g_total_budgeted_bound_bytes.fetch_sub(it->capacity, std::memory_order_acq_rel);
+    size_t victim_idx = image_blocks_.size();
+    uint64_t oldest_gen = std::numeric_limits<uint64_t>::max();
+    for (size_t i = 0; i < image_blocks_.size(); ++i) {
+        if (image_blocks_[i].free_bytes != image_blocks_[i].capacity) continue;
+        if (victim_idx == image_blocks_.size() || image_blocks_[i].last_used_generation < oldest_gen) {
+            oldest_gen = image_blocks_[i].last_used_generation;
+            victim_idx = i;
         }
-        image_blocks_.erase(it);
-        return true;
     }
-    return false;
+    if (victim_idx == image_blocks_.size()) {
+        return false;
+    }
+
+    auto& victim = image_blocks_[victim_idx];
+    const VkDeviceMemory victim_memory = victim.memory;
+    const size_t victim_capacity = victim.capacity;
+    ncnn::vkFreeMemory(vkdev->vkdevice(), victim.memory, 0);
+    bound_image_bytes_.fetch_sub(victim_capacity, std::memory_order_release);
+    if (registered_) {
+        g_total_budgeted_bound_bytes.fetch_sub(victim_capacity, std::memory_order_acq_rel);
+    }
+    image_block_index_.erase(victim_memory);
+    const size_t last_idx = image_blocks_.size() - 1;
+    if (victim_idx != last_idx) {
+        image_blocks_[victim_idx] = std::move(image_blocks_[last_idx]);
+        image_block_index_[image_blocks_[victim_idx].memory] = victim_idx;
+    }
+    image_blocks_.pop_back();
+    return true;
 }
 
 size_t BudgetedVkBlobAllocator::bound_bytes() const {
@@ -605,12 +681,14 @@ void BudgetedVkBlobAllocator::clear() {
         delete block.header;
     }
     buffer_blocks_.clear();
+    buffer_block_index_.clear();
     bound_bytes_.store(0, std::memory_order_release);
 
     for (auto& block : image_blocks_) {
         ncnn::vkFreeMemory(vkdev->vkdevice(), block.memory, 0);
     }
     image_blocks_.clear();
+    image_block_index_.clear();
     bound_image_bytes_.store(0, std::memory_order_release);
 
     if (registered_ && prev_total > 0) {
@@ -622,12 +700,13 @@ ncnn::VkBufferMemory* BudgetedVkBlobAllocator::fastMalloc(size_t size) {
     std::lock_guard<std::mutex> lock(mutex_);
     const size_t aligned_size = ncnn::alignSize(size, static_cast<int>(buffer_offset_alignment_));
 
-    // First fit in existing blocks' free ranges (ncnn VkBlobAllocator order).
+    // First fit in existing blocks' free ranges (skip undersized blocks in O(1)).
     for (auto& block : buffer_blocks_) {
+        if (block.max_free_range < aligned_size) continue;
         for (auto it = block.free_ranges.begin(); it != block.free_ranges.end(); ++it) {
             if (it->second < aligned_size) continue;
 
-            ncnn::VkBufferMemory* ptr = new ncnn::VkBufferMemory;
+            ncnn::VkBufferMemory* ptr = acquire_buffer_header();
             ptr->buffer = block.header->buffer;
             ptr->offset = it->first;
             ptr->memory = block.header->memory;
@@ -637,6 +716,7 @@ ncnn::VkBufferMemory* BudgetedVkBlobAllocator::fastMalloc(size_t size) {
             ptr->access_flags = 0;
             ptr->stage_flags = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
 
+            const size_t prev_range_size = it->second;
             if (it->second == aligned_size) {
                 block.free_ranges.erase(it);
             } else {
@@ -644,6 +724,10 @@ ncnn::VkBufferMemory* BudgetedVkBlobAllocator::fastMalloc(size_t size) {
                 it->second -= aligned_size;
             }
             block.free_bytes -= aligned_size;
+            if (prev_range_size == block.max_free_range) {
+                block.max_free_range = recompute_max_free_range(block.free_ranges);
+            }
+            block.last_used_generation = ++generation_;
             return ptr;
         }
     }
@@ -693,17 +777,21 @@ ncnn::VkBufferMemory* BudgetedVkBlobAllocator::fastMalloc(size_t size) {
     BufferBlock block;
     block.header = block_header;
     block.capacity = new_block_size;
+    block.last_used_generation = ++generation_;
     if (new_block_size > aligned_size) {
-        block.free_ranges.emplace_back(aligned_size, new_block_size - aligned_size);
-        block.free_bytes = new_block_size - aligned_size;
+        const size_t rem = new_block_size - aligned_size;
+        block.free_ranges.emplace_back(aligned_size, rem);
+        block.free_bytes = rem;
+        block.max_free_range = rem;
     }
-    buffer_blocks_.push_back(block);
+    buffer_block_index_[block_header->buffer] = buffer_blocks_.size();
+    buffer_blocks_.push_back(std::move(block));
     bound_bytes_.fetch_add(new_block_size, std::memory_order_release);
     if (registered_) {
         g_total_budgeted_bound_bytes.fetch_add(new_block_size, std::memory_order_acq_rel);
     }
 
-    ncnn::VkBufferMemory* ptr = new ncnn::VkBufferMemory;
+    ncnn::VkBufferMemory* ptr = acquire_buffer_header();
     ptr->buffer = block_header->buffer;
     ptr->offset = 0;
     ptr->memory = block_header->memory;
@@ -716,25 +804,23 @@ ncnn::VkBufferMemory* BudgetedVkBlobAllocator::fastMalloc(size_t size) {
 }
 
 void BudgetedVkBlobAllocator::fastFree(ncnn::VkBufferMemory* ptr) {
+    if (ptr == nullptr) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    size_t block_index = buffer_blocks_.size();
-    for (size_t i = 0; i < buffer_blocks_.size(); ++i) {
-        if (buffer_blocks_[i].header->buffer == ptr->buffer &&
-            buffer_blocks_[i].header->memory == ptr->memory) {
-            block_index = i;
-            break;
-        }
-    }
-    if (block_index == buffer_blocks_.size()) {
+    const auto idx_it = buffer_block_index_.find(ptr->buffer);
+    if (idx_it == buffer_block_index_.end() || buffer_blocks_[idx_it->second].header->memory != ptr->memory) {
         LOG_WARNING("Engine", "budgeted blob allocator: wild buffer free {}", static_cast<void*>(ptr));
         delete ptr;
         return;
     }
 
-    coalesce_free_range(buffer_blocks_[block_index].free_ranges, ptr->offset, ptr->capacity);
-    buffer_blocks_[block_index].free_bytes += ptr->capacity;
+    auto& block = buffer_blocks_[idx_it->second];
+    const size_t merged_size = coalesce_free_range(block.free_ranges, ptr->offset, ptr->capacity);
+    block.free_bytes += ptr->capacity;
+    if (merged_size > block.max_free_range) {
+        block.max_free_range = merged_size;
+    }
 
-    delete ptr;
+    release_buffer_header(ptr);
 }
 
 ncnn::VkImageMemory* BudgetedVkBlobAllocator::fastMalloc(int w, int h, int c, size_t elemsize,
@@ -795,6 +881,7 @@ ncnn::VkImageMemory* BudgetedVkBlobAllocator::fastMalloc(int w, int h, int c, si
 
     // Bind into spare space of existing image memory blocks.
     for (auto& block : image_blocks_) {
+        if (block.max_free_range < aligned_size) continue;
         for (auto it = block.free_ranges.begin(); it != block.free_ranges.end(); ++it) {
             const size_t bind_base_offset = it->first;
             const size_t bind_offset = ncnn::alignSize(bind_base_offset, static_cast<int>(alignment));
@@ -829,6 +916,10 @@ ncnn::VkImageMemory* BudgetedVkBlobAllocator::fastMalloc(int w, int h, int c, si
                 it->second -= bound_range;
             }
             block.free_bytes -= bound_range;
+            if (budget_size == block.max_free_range) {
+                block.max_free_range = recompute_max_free_range(block.free_ranges);
+            }
+            block.last_used_generation = ++generation_;
             return ptr;
         }
     }
@@ -860,11 +951,15 @@ ncnn::VkImageMemory* BudgetedVkBlobAllocator::fastMalloc(int w, int h, int c, si
     ImageBlock block;
     block.memory = ptr->memory;
     block.capacity = new_block_size;
+    block.last_used_generation = ++generation_;
     if (new_block_size > aligned_size) {
-        block.free_ranges.emplace_back(aligned_size, new_block_size - aligned_size);
-        block.free_bytes = new_block_size - aligned_size;
+        const size_t rem = new_block_size - aligned_size;
+        block.free_ranges.emplace_back(aligned_size, rem);
+        block.free_bytes = rem;
+        block.max_free_range = rem;
     }
-    image_blocks_.push_back(block);
+    image_block_index_[block.memory] = image_blocks_.size();
+    image_blocks_.push_back(std::move(block));
     bound_image_bytes_.fetch_add(new_block_size, std::memory_order_release);
     if (registered_) {
         g_total_budgeted_bound_bytes.fetch_add(new_block_size, std::memory_order_acq_rel);
@@ -874,15 +969,10 @@ ncnn::VkImageMemory* BudgetedVkBlobAllocator::fastMalloc(int w, int h, int c, si
 }
 
 void BudgetedVkBlobAllocator::fastFree(ncnn::VkImageMemory* ptr) {
+    if (ptr == nullptr) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    size_t block_index = image_blocks_.size();
-    for (size_t i = 0; i < image_blocks_.size(); ++i) {
-        if (image_blocks_[i].memory == ptr->memory) {
-            block_index = i;
-            break;
-        }
-    }
-    if (block_index == image_blocks_.size()) {
+    const auto idx_it = image_block_index_.find(ptr->memory);
+    if (idx_it == image_block_index_.end()) {
         LOG_WARNING("Engine", "budgeted blob allocator: wild image free {}", static_cast<void*>(ptr));
         if (!ptr->command_refcount) {
             ncnn::vkDestroyImageView(vkdev->vkdevice(), ptr->imageview, 0);
@@ -892,8 +982,12 @@ void BudgetedVkBlobAllocator::fastFree(ncnn::VkImageMemory* ptr) {
         return;
     }
 
-    coalesce_free_range(image_blocks_[block_index].free_ranges, ptr->bind_offset, ptr->bind_capacity);
-    image_blocks_[block_index].free_bytes += ptr->bind_capacity;
+    auto& block = image_blocks_[idx_it->second];
+    const size_t merged_size = coalesce_free_range(block.free_ranges, ptr->bind_offset, ptr->bind_capacity);
+    block.free_bytes += ptr->bind_capacity;
+    if (merged_size > block.max_free_range) {
+        block.max_free_range = merged_size;
+    }
 
     if (!ptr->command_refcount) {
         ncnn::vkDestroyImageView(vkdev->vkdevice(), ptr->imageview, 0);
@@ -1393,7 +1487,7 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
                 if (!profile) {
                     fallback_cpu("GPU lacks frozen SPIR-V pack features");
                 } else {
-                    apply_profile(net_->opt, *profile);
+                    apply_profile(net_->opt, *profile, caps.subgroup_ops, caps.discrete);
                     net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
                         kIsAndroid, default_opt.openmp_blocktime, openmp_blocktime_env,
                         /*is_gpu=*/true);
@@ -2396,12 +2490,9 @@ auto NCNNEngineImpl::process_u8(
 
     bool NCNNEngineImpl::supports_gpu_tile_pipeline_tta() const {
 #if NCNN_VULKAN
-        return (!model_has_border_crop_ || model_prepadding_ > 0) &&
-               current_device_ == DeviceType::GPU_VULKAN &&
-               vkdev_ != nullptr &&
-               gpu_tile_pipeline_ready_ &&
-               gpu_crop_pipeline_ready_ &&
-               (!gpu_layout_u8_pipeline_ready_ || gpu_crop_u8_pipeline_ready_);
+        return (!model_has_border_crop_ || model_prepadding_ > 0) && current_device_ == DeviceType::GPU_VULKAN &&
+               vkdev_ != nullptr && gpu_tile_pipeline_ready_ && accumulate_tta_tile_pipeline_ != nullptr &&
+               gpu_crop_pipeline_ready_ && (!gpu_layout_u8_pipeline_ready_ || gpu_crop_u8_pipeline_ready_);
 #else
         return false;
 #endif
@@ -2458,6 +2549,7 @@ auto NCNNEngineImpl::process_u8(
         gpu_layout_u8_pipeline_ready_ = false;
         clear_output_pipeline_.reset();
         blend_tile_pipeline_.reset();
+        accumulate_tta_tile_pipeline_.reset();
         normalize_output_pipeline_.reset();
         normalize_quantize_output_pipeline_.reset();
         gpu_crop_pipeline_ready_ = false;

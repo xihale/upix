@@ -67,44 +67,61 @@ int verify_spirv_pack_variants() {
     constexpr uint32_t kCapGroupNonUniform = 61u;
     constexpr uint32_t kCapGroupNonUniformArithmetic = 63u;
 
-    ncnn::Option igpu;
-    igpu.use_vulkan_compute = true;
-    upix::apply_profile(igpu, upix::GpuPrecisionProfile::Integrated);
+    auto make_key = [](upix::GpuPrecisionProfile profile, bool subgroup, bool local_mem) {
+        ncnn::Option opt;
+        opt.use_vulkan_compute = true;
+        upix::apply_profile(opt, profile, subgroup, local_mem);
+        return upix::option_key(opt);
+    };
 
-    ncnn::Option dgpu;
-    dgpu.use_vulkan_compute = true;
-    upix::apply_profile(dgpu, upix::GpuPrecisionProfile::Discrete);
+    const uint32_t key_igpu = make_key(upix::GpuPrecisionProfile::Integrated, false, false);
+    const uint32_t key_igpu_sg = make_key(upix::GpuPrecisionProfile::Integrated, true, false);
+    const uint32_t key_dgpu = make_key(upix::GpuPrecisionProfile::Discrete, false, true);
+    const uint32_t key_dgpu_sg = make_key(upix::GpuPrecisionProfile::Discrete, true, true);
+    const uint32_t key_dgpu_no_lm = make_key(upix::GpuPrecisionProfile::Discrete, false, false);
+    const uint32_t key_dgpu_no_lm_sg = make_key(upix::GpuPrecisionProfile::Discrete, true, false);
+    const uint32_t key_tc = make_key(upix::GpuPrecisionProfile::DiscreteTensorCore, true, true);
+    const uint32_t key_tc_no_lm = make_key(upix::GpuPrecisionProfile::DiscreteTensorCore, true, false);
 
-    ncnn::Option dgpu_tc;
-    dgpu_tc.use_vulkan_compute = true;
-    upix::apply_profile(dgpu_tc, upix::GpuPrecisionProfile::DiscreteTensorCore);
+    CHECK(key_igpu_sg != key_igpu);
+    CHECK(key_dgpu_sg != key_dgpu);
+    CHECK(key_dgpu_no_lm_sg != key_dgpu_no_lm);
+    CHECK(key_tc != key_dgpu_sg);
+    CHECK(key_tc_no_lm != key_tc);
 
-    const uint32_t key_igpu = upix::option_key(igpu);
-    const uint32_t key_dgpu = upix::option_key(dgpu);
-    const uint32_t key_tc = upix::option_key(dgpu_tc);
-    CHECK(key_tc != key_dgpu);
-    CHECK(key_tc != key_igpu);
+    const uint32_t subgroup_off_keys[] = {key_igpu, key_dgpu, key_dgpu_no_lm};
+    const uint32_t subgroup_on_keys[] = {key_igpu_sg, key_dgpu_sg, key_dgpu_no_lm_sg, key_tc, key_tc_no_lm};
 
     for (auto shader : {upix::detail::CustomShader::GroupNorm,
                         upix::detail::CustomShader::GroupNormPack4,
                         upix::detail::CustomShader::GroupNormPack8}) {
         const uint32_t id = static_cast<uint32_t>(shader);
+
+        for (uint32_t key : subgroup_off_keys) {
+            auto spv = upix::spirv_pack::find(upix::spirv_pack::kKindCustom, id, key);
+            CHECK(!spv.empty());
+            CHECK(!spirv_has_capability(spv, kCapGroupNonUniform));
+            CHECK(!spirv_has_capability(spv, kCapGroupNonUniformArithmetic));
+        }
+
+        for (uint32_t key : subgroup_on_keys) {
+            auto spv = upix::spirv_pack::find(upix::spirv_pack::kKindCustom, id, key);
+            CHECK(!spv.empty());
+            CHECK(spirv_has_capability(spv, kCapGroupNonUniformArithmetic));
+        }
+
+        // Subgroup-on variants must differ from their subgroup-off counterparts.
         auto spv_igpu = upix::spirv_pack::find(upix::spirv_pack::kKindCustom, id, key_igpu);
+        auto spv_igpu_sg = upix::spirv_pack::find(upix::spirv_pack::kKindCustom, id, key_igpu_sg);
+        CHECK(spv_igpu_sg.size() != spv_igpu.size() ||
+              !std::equal(spv_igpu_sg.begin(), spv_igpu_sg.end(), spv_igpu.begin()));
+
         auto spv_dgpu = upix::spirv_pack::find(upix::spirv_pack::kKindCustom, id, key_dgpu);
+        auto spv_dgpu_sg = upix::spirv_pack::find(upix::spirv_pack::kKindCustom, id, key_dgpu_sg);
+        CHECK(spv_dgpu_sg.size() != spv_dgpu.size() ||
+              !std::equal(spv_dgpu_sg.begin(), spv_dgpu_sg.end(), spv_dgpu.begin()));
+
         auto spv_tc = upix::spirv_pack::find(upix::spirv_pack::kKindCustom, id, key_tc);
-
-        CHECK(!spv_igpu.empty());
-        CHECK(!spv_dgpu.empty());
-        CHECK(!spv_tc.empty());
-
-        // Non-subgroup profiles must remain free of subgroup capabilities.
-        CHECK(!spirv_has_capability(spv_igpu, kCapGroupNonUniform));
-        CHECK(!spirv_has_capability(spv_igpu, kCapGroupNonUniformArithmetic));
-        CHECK(!spirv_has_capability(spv_dgpu, kCapGroupNonUniform));
-        CHECK(!spirv_has_capability(spv_dgpu, kCapGroupNonUniformArithmetic));
-
-        // DiscreteTensorCore must use GL_KHR_shader_subgroup_arithmetic and differ from Discrete.
-        CHECK(spirv_has_capability(spv_tc, kCapGroupNonUniformArithmetic));
         CHECK(spv_tc.size() != spv_dgpu.size() ||
               !std::equal(spv_tc.begin(), spv_tc.end(), spv_dgpu.begin()));
     }
@@ -492,22 +509,33 @@ int main() {
         return 1;
     }
 
-    // 1. Test frozen production profiles (Integrated, Discrete, and DiscreteTensorCore
-    //    when subgroup ops + fp16 are supported; GroupNorm does not use coopmat so
-    //    DiscreteTensorCore GroupNorm shaders can run on any subgroup-capable Vulkan device).
-    for (auto prof : {upix::GpuPrecisionProfile::Integrated, upix::GpuPrecisionProfile::Discrete,
-                      upix::GpuPrecisionProfile::DiscreteTensorCore}) {
-        const bool supported =
-            (prof == upix::GpuPrecisionProfile::DiscreteTensorCore)
-                ? (upix::profile_supported(caps, upix::GpuPrecisionProfile::Discrete) &&
-                   caps.subgroup_ops)
-                : upix::profile_supported(caps, prof);
+    // 1. Test frozen production profiles (Integrated and Discrete with both
+    //    subgroup-off and subgroup-on, plus DiscreteTensorCore when subgroup ops
+    //    + fp16 are supported; GroupNorm does not use coopmat so
+    //    DiscreteTensorCore GroupNorm shaders can run on any subgroup-capable
+    //    Vulkan device).
+    struct ProfileVariant {
+        upix::GpuPrecisionProfile profile;
+        bool use_subgroup_ops;
+        const char* label;
+    };
+    const ProfileVariant variants[] = {
+        {upix::GpuPrecisionProfile::Integrated, false, "integrated"},
+        {upix::GpuPrecisionProfile::Integrated, true, "integrated_subgroup"},
+        {upix::GpuPrecisionProfile::Discrete, false, "discrete"},
+        {upix::GpuPrecisionProfile::Discrete, true, "discrete_subgroup"},
+        {upix::GpuPrecisionProfile::DiscreteTensorCore, true, "discrete_tensor_core"},
+    };
+    for (const auto& v : variants) {
+        const bool supported = (v.profile == upix::GpuPrecisionProfile::DiscreteTensorCore)
+                                   ? upix::profile_supported(caps, upix::GpuPrecisionProfile::Discrete, true)
+                                   : upix::profile_supported(caps, v.profile, v.use_subgroup_ops);
         if (!supported) continue;
         ncnn::Option opt;
         opt.use_vulkan_compute = true;
-        upix::apply_profile(opt, prof);
+        upix::apply_profile(opt, v.profile, v.use_subgroup_ops, caps.discrete);
         // fp16 storage introduces ~1e-2 max error across normalized values.
-        if (run_parity_suite(dev, opt, upix::profile_name(prof), 2e-2f) != 0) {
+        if (run_parity_suite(dev, opt, v.label, 2e-2f) != 0) {
             ncnn::destroy_gpu_instance();
             return 1;
         }

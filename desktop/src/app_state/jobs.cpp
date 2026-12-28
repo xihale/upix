@@ -158,7 +158,9 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         const auto t0 = std::chrono::steady_clock::now();
         // Keep the deep-idle release away while this batch runs (engine
         // creation below re-arms the Vulkan stack too).
-        upix::note_gpu_activity();
+        if (runSnap.gpu) {
+            upix::note_gpu_activity();
+        }
 
         upix::BatchRequest req;
         req.models_dir = upix::default_models_dir();
@@ -340,8 +342,10 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         size_t lastActiveIdx = targetIndices.front();
         std::unordered_map<size_t, std::chrono::steady_clock::time_point> startByInput;
 
+        auto progCoalescer = std::make_shared<detail::JobProgressCoalescer>();
         upix::BatchCallbacks cb;
-        cb.on_current = [this, &cbMtx, &pathToInputIdx, &completedTasks, &lastActiveIdx, &startByInput](const std::string& file) {
+        cb.on_current = [this, &cbMtx, &pathToInputIdx, &completedTasks, &lastActiveIdx, &startByInput,
+                         progCoalescer](const std::string& file) {
             size_t idxCopy = 0;
             int curNum = 1;
             {
@@ -352,6 +356,7 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                 startByInput.try_emplace(idxCopy, std::chrono::steady_clock::now());
                 curNum = completedTasks + 1;
             }
+            progCoalescer->reset();
             post([this, file, curNum, idxCopy]() {
                 snap_.job.index = curNum;
                 snap_.job.current_file = fs::path(file).filename().string();
@@ -366,31 +371,23 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                 }
             });
         };
-        struct ProgressCoalescer {
-            std::atomic<bool> posted{false};
-            std::atomic<int> pct{0};
-            std::atomic<int> done{0};
-            std::atomic<int> tot{0};
-            std::atomic<int> eta{0};
-        };
-        auto progCoalescer = std::make_shared<ProgressCoalescer>();
-        cb.on_progress = [this, progCoalescer](const upix::ProcessingProgress& prog, int eta) {
+        cb.on_progress = [this, progCoalescer, useGpu = runSnap.gpu](const upix::ProcessingProgress& prog, int eta) {
             if (prog.total_tiles <= 0) return;
-            upix::note_gpu_activity();
-            const int pct = std::min(100, static_cast<int>(prog.completed_tiles * 100 / prog.total_tiles));
-            progCoalescer->pct.store(pct, std::memory_order_relaxed);
-            progCoalescer->done.store(static_cast<int>(prog.completed_tiles), std::memory_order_relaxed);
-            progCoalescer->tot.store(static_cast<int>(prog.total_tiles), std::memory_order_relaxed);
-            progCoalescer->eta.store(std::max(0, eta), std::memory_order_relaxed);
-            if (!progCoalescer->posted.exchange(true, std::memory_order_acq_rel)) {
-                post([this, progCoalescer]() {
-                    progCoalescer->posted.store(false, std::memory_order_release);
-                    snap_.job.percent = progCoalescer->pct.load(std::memory_order_relaxed);
-                    snap_.job.tiles_done = progCoalescer->done.load(std::memory_order_relaxed);
-                    snap_.job.tiles_total = progCoalescer->tot.load(std::memory_order_relaxed);
-                    snap_.job.eta_sec = progCoalescer->eta.load(std::memory_order_relaxed);
-                });
+            if (!progCoalescer->submit(static_cast<int>(prog.completed_tiles),
+                                       static_cast<int>(prog.total_tiles),
+                                       eta)) {
+                return;
             }
+            if (useGpu) {
+                upix::note_gpu_activity();
+            }
+            post([this, progCoalescer]() {
+                const auto values = progCoalescer->consume();
+                snap_.job.percent = values.percent;
+                snap_.job.tiles_done = values.tiles_done;
+                snap_.job.tiles_total = values.tiles_total;
+                snap_.job.eta_sec = values.eta_sec;
+            });
         };
         cb.on_saved = [this, &cbMtx, &completedTasks, &lastActiveIdx, &pathToInputIdx, &outPathToInputIdx,
                        &outStemToInputIdx, &startByInput,
@@ -525,7 +522,9 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         // Engines are stack-local to run_batch and die above; hand the heap
         // fragments back and re-arm the deep-idle clock from this job's end.
         upix::trim_process_memory();
-        upix::note_gpu_activity();
+        if (runSnap.gpu) {
+            upix::note_gpu_activity();
+        }
         if (job_cancel_.load(std::memory_order_acquire)) {
             post([this, targetIndices]() {
                 snap_.job.phase = JobPhase::Cancelled;

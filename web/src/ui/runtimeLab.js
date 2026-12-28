@@ -110,7 +110,7 @@ export function mountRuntimeLab({ root, store, actions }) {
 
   const pageTitle = h('h1', { id: 'lab-title' }, t('lab.title'));
   const recheckBtn = h('button', {
-    type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => actions.refreshCaps({ refresh: true, probeGpu: true }),
+    type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => actions.refreshCaps({ refresh: true, probeGpu: true, probeWebNn: true }),
   }, t('lab.recheck'));
 
   root.append(
@@ -260,6 +260,6 @@ export function mountRuntimeLab({ root, store, actions }) {
     }
     if (tab !== 'runtime' || deviceProbed) return;
     deviceProbed = true;
-    actions.refreshCaps({ refresh: true, probeGpu: true });
+    actions.refreshCaps({ refresh: true, probeGpu: true, probeWebNn: true });
   });
 }

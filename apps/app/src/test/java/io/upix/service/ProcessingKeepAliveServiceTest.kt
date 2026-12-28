@@ -807,6 +807,140 @@ class ProcessingKeepAliveServiceTest {
         assertEquals(100, encodingNotif.extras.getInt(Notification.EXTRA_PROGRESS))
     }
 
+    @Test
+    fun wakeLockUsesBoundedTimeoutAndRenewsOnActiveProgress() {
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "local-wl",
+                modelName = "realesrgan-x4plus",
+                completedItems = 0,
+                totalItems = 2,
+                currentItemName = "photo_1.jpg",
+                remoteMode = false,
+                localPhase = LocalItemPhase.INFERENCE,
+                localInferencePercent = 20,
+                overallProgressPercent = 10
+            )
+        )
+
+        val service = startService()
+        val wakeLock = ShadowPowerManager.getLatestWakeLock()
+        assertNotNull(wakeLock)
+        assertTrue(service.isWakeLockHeld)
+        val initialAcquires = service.wakeLockAcquireCount
+        assertEquals(1, initialAcquires)
+
+        // Advancing progress past the 1s renewal throttle renews the bounded wake lock.
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "local-wl",
+                modelName = "realesrgan-x4plus",
+                completedItems = 0,
+                totalItems = 2,
+                currentItemName = "photo_1.jpg",
+                remoteMode = false,
+                localPhase = LocalItemPhase.INFERENCE,
+                localInferencePercent = 60,
+                overallProgressPercent = 30
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(service.isWakeLockHeld)
+        assertEquals(initialAcquires + 1, service.wakeLockAcquireCount)
+
+        // Advancing to the next item immediately renews the bounded wake lock.
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "local-wl",
+                modelName = "realesrgan-x4plus",
+                completedItems = 1,
+                totalItems = 2,
+                currentItemName = "photo_2.jpg",
+                remoteMode = false,
+                localPhase = LocalItemPhase.PREPARING,
+                overallProgressPercent = 50
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(service.isWakeLockHeld)
+        assertEquals(initialAcquires + 2, service.wakeLockAcquireCount)
+
+        // Verify the wake lock has a bounded timeout (expires after WAKE_LOCK_TIMEOUT_MS if not renewed).
+        ShadowSystemClock.advanceBy(Duration.ofMillis(ProcessingKeepAliveService.WAKE_LOCK_TIMEOUT_MS + 1_000L))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(wakeLock!!.isHeld)
+        assertFalse(service.isWakeLockHeld)
+    }
+
+    @Test
+    fun coolingDownReleasesWakeLockShowsCoolingNotificationAndReacquiresOnResume() {
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "local-cool",
+                modelName = "realesrgan-x4plus",
+                completedItems = 1,
+                totalItems = 3,
+                currentItemName = "photo_1.jpg",
+                remoteMode = false,
+                localPhase = LocalItemPhase.INFERENCE,
+                localInferencePercent = 80,
+                overallProgressPercent = 60
+            )
+        )
+
+        val service = startService()
+        assertTrue(service.isWakeLockHeld)
+
+        // Enter COOLING_DOWN: release PARTIAL_WAKE_LOCK while keeping foreground notification updated.
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "local-cool",
+                modelName = "realesrgan-x4plus",
+                completedItems = 1,
+                totalItems = 3,
+                currentItemName = "photo_1.jpg",
+                remoteMode = false,
+                localPhase = LocalItemPhase.COOLING_DOWN,
+                overallProgressPercent = 33
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse(service.isWakeLockHeld)
+        val coolingNotif = latestProgressNotification()
+        assertNotNull(coolingNotif)
+        val coolingText = coolingNotif!!.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        val expectedCooling = RuntimeEnvironment.getApplication()
+            .getString(R.string.processing_local_phase_cooling_down)
+        assertTrue("Expected '$expectedCooling' in '$coolingText'", coolingText.contains(expectedCooling))
+
+        // Resume active processing: wake lock is re-acquired.
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "local-cool",
+                modelName = "realesrgan-x4plus",
+                completedItems = 1,
+                totalItems = 3,
+                currentItemName = "photo_2.jpg",
+                remoteMode = false,
+                localPhase = LocalItemPhase.PREPARING,
+                overallProgressPercent = 33
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(service.isWakeLockHeld)
+    }
+
     private fun latestProgressNotification(): Notification? {
         return Shadows.shadowOf(notificationManager())
             .getNotification(ProcessingKeepAliveService.NOTIFICATION_ID_PROGRESS)

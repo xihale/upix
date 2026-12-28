@@ -196,8 +196,9 @@ void AppState::hostStart() {
             w->coordinator.set_models_directory(upix::default_models_dir());
             w->coordinator.set_trust_store_path(upix::default_trust_path());
             w->coordinator.on_task_progress() = [w](float prog) {
-                w->task_pct.store(prog < 0 ? -1 : static_cast<int>(prog * 100), std::memory_order_release);
-                w->notify();
+                if (detail::updateHostTaskPercent(w->task_pct, prog)) {
+                    w->notify();
+                }
             };
             w->coordinator.on_pending_approval() = [w]() {
                 w->notify();

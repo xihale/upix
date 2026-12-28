@@ -289,6 +289,8 @@ public:
     void setTileSize(int ts);
     void setGpu(bool g);
     void setGpuId(int id);
+    void ensureGpuDevicesLoaded();
+    void setGpuDeviceProberForTesting(std::function<std::vector<upix::DeviceCapability>()> prober);
     void setTtaMode(bool enabled);
     void setDoubleUpscale(bool enabled);
     void setForce(bool f);
@@ -375,6 +377,9 @@ private:
     std::uint64_t next_input_id_ = 1;
     std::string prefs_path_;
     bool auto_dl_default_attempted_ = false;
+    bool fake_mode_ = false;
+    std::atomic<bool> gpu_devices_probe_started_{false};
+    std::function<std::vector<upix::DeviceCapability>()> gpu_device_prober_;
 
     std::mutex wakeup_mtx_;
     std::function<void()> wakeup_cb_;

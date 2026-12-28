@@ -376,7 +376,7 @@ auto Coordinator::prepare_task_input(const ClientTaskSubmit& task, const std::ve
     height_out = decoded->height();
     channels_out = decoded->channels();
     metadata_out = std::move(decoded->metadata());
-    pixels_out.assign(decoded->data(), decoded->data() + decoded->size());
+    pixels_out = decoded->take_u8_pixels();
     if (exif_orientation != 1 &&
         exif::apply_exif_orientation_u8(pixels_out, width_out, height_out,
                                         channels_out, exif_orientation)) {
@@ -1086,40 +1086,34 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
                          sizeof(response.error_message) - 1);
         }
 
-        // Response header + result data go in one encrypted (boxed) frame,
-        // matching the way the phone opens it (session.open verifies the MAC).
-        // Encoded results above MAX_NETWORK_PAYLOAD stream as MSG_CLIENT_DATA
-        // continuation frames instead; small results stay single-frame.
+        // Response header + up to CLIENT_DATA_CHUNK_BYTES of result data go in
+        // the leading encrypted MSG_CLIENT_RESPONSE frame, and any remaining
+        // bytes stream as 8 MiB MSG_CLIENT_DATA continuation frames. Bounding
+        // the leading frame to CLIENT_DATA_CHUNK_BYTES keeps both resp_payload
+        // and EncryptedSession::seal's wire buffer O(8 MiB) instead of ~100 MiB
+        // while remaining wire-compatible with clients that reassemble
+        // MSG_CLIENT_RESPONSE + MSG_CLIENT_DATA up to result_data_length.
         constexpr size_t CLIENT_CHUNK_BYTES = CLIENT_DATA_CHUNK_BYTES;
-        // A single RESPONSE frame is bounded by what the RECEIVER accepts on
-        // the wire: it rejects any frame whose header payload_length exceeds
-        // MAX_NETWORK_PAYLOAD, and sealing adds the nonce+MAC on top of the
-        // plaintext. Leave room for both that overhead and the response
-        // struct, or a result near the cap would be sent as a first frame the
-        // phone rejects — exactly the case this chunked path exists for.
-        // Everything past the leading slice streams as MSG_CLIENT_DATA.
         constexpr size_t kSealOverhead = 24 + 16;  // secretbox nonce + MAC
-        constexpr size_t kMaxSingleFramePlaintext =
-            MAX_NETWORK_PAYLOAD - sizeof(ClientTaskResponse) - kSealOverhead;
+        constexpr size_t kMaxLeadingResultBytes =
+            std::min<size_t>(CLIENT_CHUNK_BYTES, MAX_NETWORK_PAYLOAD - sizeof(ClientTaskResponse) - kSealOverhead);
         // A reference, not value_or(): the latter would copy the whole encoded
         // result (tens of MB) just so a temporary could be bound.
         const std::vector<uint8_t> no_result;
         const std::vector<uint8_t>& result_bytes =
             process_result.has_value() ? *process_result : no_result;
-        const size_t leading_bytes =
-            std::min<size_t>(result_bytes.size(), kMaxSingleFramePlaintext);
-        std::vector<uint8_t> resp_payload(sizeof(ClientTaskResponse) + leading_bytes);
-        std::memcpy(resp_payload.data(), &response, sizeof(response));
-        if (!result_bytes.empty()) {
-            std::memcpy(resp_payload.data() + sizeof(ClientTaskResponse),
-                        result_bytes.data(), leading_bytes);
-        }
+        const size_t leading_bytes = std::min<size_t>(result_bytes.size(), kMaxLeadingResultBytes);
         const auto t_send_start = std::chrono::steady_clock::now();
-        bool sent_ok = ordered_send(MessageType::MSG_CLIENT_RESPONSE,
-                                    resp_payload.data(), resp_payload.size());
-        for (size_t offset = resp_payload.size() - sizeof(ClientTaskResponse);
-             sent_ok && offset < result_bytes.size();
-             offset += CLIENT_CHUNK_BYTES) {
+        bool sent_ok = false;
+        {
+            std::vector<uint8_t> resp_payload(sizeof(ClientTaskResponse) + leading_bytes);
+            std::memcpy(resp_payload.data(), &response, sizeof(response));
+            if (leading_bytes > 0) {
+                std::memcpy(resp_payload.data() + sizeof(ClientTaskResponse), result_bytes.data(), leading_bytes);
+            }
+            sent_ok = ordered_send(MessageType::MSG_CLIENT_RESPONSE, resp_payload.data(), resp_payload.size());
+        }
+        for (size_t offset = leading_bytes; sent_ok && offset < result_bytes.size(); offset += CLIENT_CHUNK_BYTES) {
             const size_t n = std::min(CLIENT_CHUNK_BYTES, result_bytes.size() - offset);
             sent_ok = ordered_send(MessageType::MSG_CLIENT_DATA,
                                    result_bytes.data() + offset, n);

@@ -42,7 +42,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +54,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,6 +70,7 @@ import androidx.core.net.toUri
 import io.upix.R
 import io.upix.data.model.ConnectionState
 import io.upix.data.model.ModelInfo
+import io.upix.data.model.ProcessingTask
 import io.upix.data.model.RemoteEndpoint
 import io.upix.data.model.RemoteModel
 import io.upix.data.repository.OutputImageFormat
@@ -101,14 +106,32 @@ import io.upix.viewmodel.PairedPreviewUris
 import io.upix.viewmodel.ProcessingUiState
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal class HomeRecompositionCounters {
+    var homeScreen: Int = 0
+    var topAppBar: Int = 0
+    var imageStage: Int = 0
+    var stageProgressOverlay: Int = 0
+    var parameterCard: Int = 0
+    var bottomActionDock: Int = 0
+}
+
+internal val LocalHomeRecompositionCounters =
+    staticCompositionLocalOf<HomeRecompositionCounters?> { null }
+
+private val EmptyTaskFlow: StateFlow<ProcessingTask?> = MutableStateFlow(null)
+private val EmptyModelsUiStateFlow: StateFlow<ModelsUiState> = MutableStateFlow(ModelsUiState())
 
 /**
  * Home「聚焦工作台」：图片舞台是唯一视觉焦点，UI 退后。
  * 顶部标识条 → 图片舞台 → 平铺参数区 → 断点续传通知条 → 底部悬浮 Dock。
  */
 /** Home 的全部事件回调。收拢成数据类，避免 30+ 个逐参数透传。 */
+@Immutable
 data class HomeCallbacks(
     val onClearRemoteFallbackMessage: () -> Unit,
     val onSelectModel: (ModelInfo) -> Unit,
@@ -157,7 +180,8 @@ data class HomeCallbacks(
     val onSelectResizeFilter: (OutputResizeFilter) -> Unit = {},
     val onSelectModelSource: (io.upix.data.repository.ModelSource) -> Unit = {},
     val onToggleTtaMode: (Boolean) -> Unit = {},
-    val onToggleDoubleUpscale: (Boolean) -> Unit = {}
+    val onToggleDoubleUpscale: (Boolean) -> Unit = {},
+    val onRefreshRemoteModelsIfEmpty: () -> Unit = {}
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -168,10 +192,15 @@ fun HomeScreen(
     connectionState: ConnectionState,
     connectedEndpoint: RemoteEndpoint?,
     remoteFallbackMessage: String?,
-    remoteUiState: ModelsUiState,
     hasBackupAvailable: Boolean = false,
-    callbacks: HomeCallbacks
+    countFolderImages: (suspend (String, Boolean) -> Int?)? = null,
+    callbacks: HomeCallbacks,
+    taskFlow: StateFlow<ProcessingTask?> = EmptyTaskFlow,
+    remoteUiStateFlow: StateFlow<ModelsUiState> = EmptyModelsUiStateFlow
 ) {
+    LocalHomeRecompositionCounters.current?.let { counters ->
+        SideEffect { counters.homeScreen++ }
+    }
     // 解构回原名，函数体保持不变；顺序必须与 HomeCallbacks 属性声明一致。
     val (
         onClearRemoteFallbackMessage,
@@ -221,7 +250,8 @@ fun HomeScreen(
         onSelectResizeFilter,
         onSelectModelSource,
         onToggleTtaMode,
-        onToggleDoubleUpscale
+        onToggleDoubleUpscale,
+        onRefreshRemoteModelsIfEmpty
     ) = callbacks
     val selectModelLabel = stringResource(R.string.home_model_select)
     val snackbarConnectedMessage = stringResource(R.string.home_snackbar_connected)
@@ -269,8 +299,8 @@ fun HomeScreen(
 
     // 仅在用户主动打开远程目录且列表为空时拉取，启动主页时不主动联网。
     LaunchedEffect(showRemoteModelsSheet) {
-        if (showRemoteModelsSheet && remoteUiState.remoteModels.isEmpty()) {
-            onRefreshRemoteModels()
+        if (showRemoteModelsSheet) {
+            onRefreshRemoteModelsIfEmpty()
         }
     }
     val context = LocalContext.current
@@ -357,6 +387,9 @@ fun HomeScreen(
 
     Scaffold(
         topBar = {
+            LocalHomeRecompositionCounters.current?.let { counters ->
+                SideEffect { counters.topAppBar++ }
+            }
             UpixTopAppBar(
                 title = stringResource(R.string.app_name),
                 scrollBehavior = scrollBehavior,
@@ -396,6 +429,8 @@ fun HomeScreen(
                 selectedInputs = selectedInputs,
                 corruptedSources = corruptedSources,
                 isProcessing = isProcessing,
+                processNestedFolders = state.processNestedFolders,
+                countFolderImages = countFolderImages,
                 onAddImage = onSelectImages,
                 onAddFolder = onSelectImageFolder,
                 onClearInput = onClearInputSources,
@@ -408,7 +443,7 @@ fun HomeScreen(
                 overlay = {
                     StageProcessingOverlay(
                         visible = isProcessing,
-                        task = processingUiState.task,
+                        taskFlow = taskFlow,
                         onCancel = onCancelProcessing
                     )
                 }
@@ -598,9 +633,7 @@ fun HomeScreen(
 
     if (showModelSheet) {
         // 仅在远程列表为空时自动拉取一次；已有列表时不主动联网，靠手动刷新。
-        if (remoteUiState.remoteModels.isEmpty()) {
-            LaunchedEffect(Unit) { onRefreshRemoteModels() }
-        }
+        LaunchedEffect(Unit) { onRefreshRemoteModelsIfEmpty() }
         // 大屏取舍：官方暂无 SideSheet 组件，medium+ 上 ModalBottomSheet
         // 自动限宽居中展示（不拉伸全宽），作为侧栏方案的过渡实现。
         ModelPickerSheet(
@@ -687,6 +720,7 @@ fun HomeScreen(
         ) {
             QueueBottomSheetContent(
                 processingUiState = processingUiState,
+                taskFlow = taskFlow,
                 onStartBatchQueue = onStartBatchQueue,
                 onPauseBatchQueue = onPauseBatchQueue,
                 onCancelProcessing = onCancelProcessing,
@@ -727,6 +761,8 @@ fun HomeScreen(
             initialIndex = previewInitialIndex,
             compareBeforeSources = previewCompareBeforeSources,
             corruptedSources = corruptedSources,
+            processNestedFolders = state.processNestedFolders,
+            countFolderImages = countFolderImages,
             onShare = onShareImageSource,
             onDismiss = {
                 previewSources = emptyList()
@@ -740,12 +776,9 @@ fun HomeScreen(
         val installedModelNames = remember(state.models) {
             state.models.mapTo(HashSet(state.models.size)) { it.name }
         }
-        RemoteModelsSheet(
-            remoteModels = remoteUiState.remoteModels,
+        HomeRemoteModelsSheet(
+            remoteUiStateFlow = remoteUiStateFlow,
             installedModelNames = installedModelNames,
-            downloads = remoteUiState.downloads,
-            isLoading = remoteUiState.isLoadingRemote,
-            errorMessage = remoteUiState.remoteError,
             onRefresh = onRefreshRemoteModels,
             onDownload = onDownloadRemoteModel,
             onDismiss = {
@@ -756,7 +789,6 @@ fun HomeScreen(
                     showModelSheet = true
                 }
             },
-            selectedSource = remoteUiState.selectedSource,
             onSelectSource = onSelectModelSource,
             onDismissError = onDismissDownloadError,
             onCancelDownload = onCancelDownload
@@ -788,18 +820,54 @@ private val BottomDockClearance = DockCtaHeight + Spacing.lg + Spacing.xxl
 /** Snackbar 在 Dock 之上再留 [Spacing.md] 间隙。 */
 private val SnackbarAboveDockPadding = DockCtaHeight + Spacing.lg + Spacing.md
 
-/** 舞台处理 scrim/覆盖层：出现/消失做 fade。只接收 task，避免整包 UI state 参与 overlay 重组。 */
+/**
+ * 远程模型下载 sheet 的独立收集作用域：仅在 sheet 可见时收集 [remoteUiStateFlow]，
+ * 后台 10 Hz 下载进度不再失效 HomeScreen。
+ */
+@Composable
+private fun HomeRemoteModelsSheet(
+    remoteUiStateFlow: StateFlow<ModelsUiState>,
+    installedModelNames: Set<String>,
+    onRefresh: () -> Unit,
+    onDownload: (RemoteModel) -> Unit,
+    onDismiss: () -> Unit,
+    onSelectSource: (io.upix.data.repository.ModelSource) -> Unit,
+    onDismissError: (String) -> Unit,
+    onCancelDownload: (String) -> Unit
+) {
+    val remoteUiState by remoteUiStateFlow.collectAsStateWithLifecycle()
+    RemoteModelsSheet(
+        remoteModels = remoteUiState.remoteModels,
+        installedModelNames = installedModelNames,
+        downloads = remoteUiState.downloads,
+        isLoading = remoteUiState.isLoadingRemote,
+        errorMessage = remoteUiState.remoteError,
+        onRefresh = onRefresh,
+        onDownload = onDownload,
+        onDismiss = onDismiss,
+        selectedSource = remoteUiState.selectedSource,
+        onSelectSource = onSelectSource,
+        onDismissError = onDismissError,
+        onCancelDownload = onCancelDownload
+    )
+}
+
+/** 舞台处理 scrim/覆盖层：出现/消失做 fade。仅在可见内容作用域收集 taskFlow，避免整包 UI state 或 ImageStage 重组。 */
 @Composable
 private fun BoxScope.StageProcessingOverlay(
     visible: Boolean,
-    task: io.upix.data.model.ProcessingTask?,
+    taskFlow: StateFlow<ProcessingTask?>,
     onCancel: () -> Unit
 ) {
-    androidx.compose.animation.AnimatedVisibility(
+    AnimatedVisibility(
         visible = visible,
         enter = fadeIn(EnterMotionSpec),
         exit = fadeOut(EnterMotionSpec)
     ) {
+        val task by taskFlow.collectAsStateWithLifecycle()
+        LocalHomeRecompositionCounters.current?.let { counters ->
+            SideEffect { counters.stageProgressOverlay++ }
+        }
         StageProgressOverlay(
             task = task,
             onCancel = onCancel

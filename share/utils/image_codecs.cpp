@@ -931,9 +931,90 @@ private:
     std::vector<WorkerEntry> workers_; // Declared last: stopped & joined first.
 };
 
-auto write_png_chunk_to_file(std::FILE* f, const char type[4],
-                             const uint8_t* p1, size_t n1,
-                             const uint8_t* p2, size_t n2) noexcept -> bool {
+class PngOutputSink {
+public:
+    virtual ~PngOutputSink() = default;
+    virtual auto write_bytes(const uint8_t* data, size_t size) noexcept -> bool = 0;
+    virtual auto finish() noexcept -> bool { return true; }
+    virtual void close() noexcept {}
+    virtual void discard() noexcept {}
+    virtual auto publish() -> std::expected<void, ImageError> { return {}; }
+    virtual auto write_error_code() const noexcept -> int = 0;
+    virtual auto write_error_message() const -> std::string = 0;
+};
+
+class FilePngSink final : public PngOutputSink {
+public:
+    static auto
+    open(const std::filesystem::path& final_path) -> std::expected<std::unique_ptr<PngOutputSink>, ImageError> {
+        auto sink = std::make_unique<FilePngSink>();
+        sink->final_path_ = final_path;
+        sink->tmp_path_ = staging_path_for(final_path);
+        sink->file_ = std::fopen(sink->tmp_path_.string().c_str(), "wb");
+        if (sink->file_ == nullptr) {
+            return std::unexpected(ImageError{3, "Cannot open file for writing: " + sink->tmp_path_.string()});
+        }
+        std::setvbuf(sink->file_, nullptr, _IOFBF, 256 * 1024);
+        return sink;
+    }
+
+    ~FilePngSink() override { close(); }
+
+    auto write_bytes(const uint8_t* data, size_t size) noexcept -> bool override {
+        return size == 0 || std::fwrite(data, 1, size, file_) == size;
+    }
+
+    auto finish() noexcept -> bool override { return detail::close_file_checked(file_); }
+
+    void close() noexcept override {
+        if (file_ != nullptr) {
+            std::fclose(file_);
+            file_ = nullptr;
+        }
+    }
+
+    void discard() noexcept override { detail::discard_staged_file(tmp_path_); }
+
+    auto publish() -> std::expected<void, ImageError> override { return publish_staged_file(tmp_path_, final_path_); }
+
+    auto write_error_code() const noexcept -> int override { return 4; }
+
+    auto write_error_message() const -> std::string override { return "Failed to write file: " + final_path_.string(); }
+
+private:
+    std::filesystem::path final_path_;
+    std::filesystem::path tmp_path_;
+    std::FILE* file_ = nullptr;
+};
+
+class MemoryPngSink final : public PngOutputSink {
+public:
+    explicit MemoryPngSink(std::vector<uint8_t>& out) : out_(&out) { out_->clear(); }
+
+    auto write_bytes(const uint8_t* data, size_t size) noexcept -> bool override {
+        if (size == 0) {
+            return true;
+        }
+        try {
+            out_->insert(out_->end(), data, data + size);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void discard() noexcept override { out_->clear(); }
+
+    auto write_error_code() const noexcept -> int override { return 5; }
+
+    auto write_error_message() const -> std::string override { return "Out of memory writing PNG buffer"; }
+
+private:
+    std::vector<uint8_t>* out_ = nullptr;
+};
+
+auto write_png_chunk_to_sink(PngOutputSink& sink, const char type[4], const uint8_t* p1, size_t n1, const uint8_t* p2,
+                             size_t n2) noexcept -> bool {
     const size_t total = n1 + n2;
     const uint32_t len32 = static_cast<uint32_t>(total);
     uint8_t hdr[8] = {
@@ -946,18 +1027,18 @@ auto write_png_chunk_to_file(std::FILE* f, const char type[4],
         static_cast<uint8_t>(type[2]),
         static_cast<uint8_t>(type[3])
     };
-    if (std::fwrite(hdr, 1, 8, f) != 8) {
+    if (!sink.write_bytes(hdr, 8)) {
         return false;
     }
     uint32_t crc = libdeflate_crc32(0, type, 4);
     if (n1 > 0) {
-        if (std::fwrite(p1, 1, n1, f) != n1) {
+        if (!sink.write_bytes(p1, n1)) {
             return false;
         }
         crc = libdeflate_crc32(crc, p1, n1);
     }
     if (n2 > 0) {
-        if (std::fwrite(p2, 1, n2, f) != n2) {
+        if (!sink.write_bytes(p2, n2)) {
             return false;
         }
         crc = libdeflate_crc32(crc, p2, n2);
@@ -968,7 +1049,20 @@ auto write_png_chunk_to_file(std::FILE* f, const char type[4],
         static_cast<uint8_t>(crc >> 8),
         static_cast<uint8_t>(crc)
     };
-    return std::fwrite(crc_be, 1, 4, f) == 4;
+    return sink.write_bytes(crc_be, 4);
+}
+
+auto validate_striped_png_params(int width, int height, int channels, int bit_depth) -> std::optional<ImageError> {
+    if (width <= 0 || height <= 0) {
+        return ImageError{3, "Invalid PNG dimensions"};
+    }
+    if (channels < 1 || channels > 4) {
+        return ImageError{3, "Unsupported channel count for PNG: " + std::to_string(channels)};
+    }
+    if (bit_depth != 8 && bit_depth != 16) {
+        return ImageError{3, "Unsupported bit depth for PNG: " + std::to_string(bit_depth)};
+    }
+    return std::nullopt;
 }
 
 // Hand-rolled PNG writer for 8-bit or 16-bit, 1-4 channels, non-interlaced.
@@ -1172,8 +1266,7 @@ struct StripedPngWriter::Impl {
         std::vector<uint8_t> comp;
     };
 
-    std::filesystem::path final_path;
-    std::filesystem::path tmp_path;
+    std::unique_ptr<PngOutputSink> sink;
     int width = 0;
     int height = 0;
     int channels = 0;
@@ -1182,8 +1275,6 @@ struct StripedPngWriter::Impl {
     int level = 1;
     size_t stride = 0;
     int stripe_rows = 16;
-
-    std::FILE* file = nullptr;
 
     // Producer-only stripe accumulator.
     std::vector<uint8_t> accum_raw;
@@ -1219,19 +1310,80 @@ struct StripedPngWriter::Impl {
         record_first_error(poisoned, error, code, msg);
     }
 
-    void close_file() noexcept {
-        if (file != nullptr) {
-            std::fclose(file);
-            file = nullptr;
+    auto init_and_start(std::unique_ptr<PngOutputSink> out_sink, int w, int h, int ch, int lv, const std::string& xmp,
+                        const ImageMetadata& metadata, int depth) -> std::expected<void, ImageError> {
+        sink = std::move(out_sink);
+        width = w;
+        height = h;
+        channels = ch;
+        bit_depth = depth;
+        bpp = channels * (bit_depth / 8);
+        level = lv < 1 ? 1 : std::clamp(lv, 1, 9);
+        stride = static_cast<size_t>(width) * static_cast<size_t>(bpp);
+        stripe_rows = std::clamp(static_cast<int>((1024u * 1024u) / (stride + 1u)), 16, 256);
+
+        static constexpr uint8_t signature[8] = {137, 'P', 'N', 'G', 13, 10, 26, 10};
+        bool header_ok = sink->write_bytes(signature, 8);
+        if (header_ok) {
+            std::array<uint8_t, 13> ihdr{};
+            put_be_u32(ihdr, 0, static_cast<uint32_t>(width));
+            put_be_u32(ihdr, 4, static_cast<uint32_t>(height));
+            ihdr[8] = static_cast<uint8_t>(bit_depth);
+            ihdr[9] = kPngColorTypeByChannels[channels];
+            ihdr[10] = 0;
+            ihdr[11] = 0;
+            ihdr[12] = 0;
+            header_ok = write_png_chunk_to_sink(*sink, "IHDR", ihdr.data(), ihdr.size(), nullptr, 0);
         }
-    }
+        if (header_ok && !metadata.icc.empty()) {
+            const auto iccp = build_png_iccp_payload(metadata.icc);
+            if (!iccp.empty()) {
+                header_ok = write_png_chunk_to_sink(*sink, "iCCP", iccp.data(), iccp.size(), nullptr, 0);
+            }
+        }
+        if (header_ok && metadata.png_phys.has_value()) {
+            const auto phys = build_png_phys_payload(*metadata.png_phys);
+            header_ok = write_png_chunk_to_sink(*sink, "pHYs", phys.data(), phys.size(), nullptr, 0);
+        }
+        if (header_ok && !metadata.exif.empty()) {
+            const auto tiff = exif::strip_exif_header(metadata.exif);
+            if (!tiff.empty()) {
+                header_ok = write_png_chunk_to_sink(*sink, "eXIf", tiff.data(), tiff.size(), nullptr, 0);
+            }
+        }
+        if (header_ok && !xmp.empty()) {
+            const auto itxt = build_png_xmp_itxt(xmp);
+            header_ok = write_png_chunk_to_sink(*sink, "iTXt", itxt.data(), itxt.size(), nullptr, 0);
+        }
+        if (header_ok) {
+            for (const auto& tc : metadata.png_text_chunks) {
+                if (!is_allowed_png_text_type(tc.type)) {
+                    continue;
+                }
+                if (std::memcmp(tc.type.data(), "iTXt", 4) == 0 && contains_upix_sr_marker(tc.data)) {
+                    continue;
+                }
+                if (!write_png_chunk_to_sink(*sink, tc.type.data(), tc.data.data(), tc.data.size(), nullptr, 0)) {
+                    header_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!header_ok) {
+            const ImageError err{sink->write_error_code(), sink->write_error_message()};
+            sink->close();
+            sink->discard();
+            return std::unexpected(err);
+        }
 
-    bool close_file_checked() noexcept {
-        return detail::close_file_checked(file);
-    }
-
-    void discard_staged_file() noexcept {
-        detail::discard_staged_file(tmp_path);
+        try {
+            writer_thread = std::jthread([this] { writer_loop(); });
+        } catch (const std::exception& e) {
+            sink->close();
+            sink->discard();
+            return std::unexpected(ImageError{5, std::string("Failed to start PNG writer thread: ") + e.what()});
+        }
+        return {};
     }
 
     static void stripe_worker_fn(void* raw_ctx, ZlibSlot& zslot) noexcept {
@@ -1381,8 +1533,8 @@ struct StripedPngWriter::Impl {
                 p1 = zlib_hdr;
                 n1 = 2;
             }
-            const bool ok = write_png_chunk_to_file(
-                file, "IDAT", p1, n1, slot_data.comp.data(), slot_data.comp.size());
+            const bool ok =
+                write_png_chunk_to_sink(*sink, "IDAT", p1, n1, slot_data.comp.data(), slot_data.comp.size());
             if (ok) {
                 total_adler = static_cast<uint32_t>(adler32_combine(
                     total_adler, slot_data.adler, static_cast<z_off_t>(slot_data.filtered_len)));
@@ -1396,7 +1548,7 @@ struct StripedPngWriter::Impl {
                 ++next_write_id;
                 --in_flight;
                 if (!ok) {
-                    fail_locked(4, "Failed to write file: " + final_path.string());
+                    fail_locked(sink->write_error_code(), sink->write_error_message());
                 }
                 cv_space.notify_all();
             }
@@ -1419,15 +1571,15 @@ struct StripedPngWriter::Impl {
                 static_cast<uint8_t>(total_adler >> 8),
                 static_cast<uint8_t>(total_adler)
             };
-            ok = write_png_chunk_to_file(file, "IDAT", trailer, sizeof(trailer), nullptr, 0) &&
-                 write_png_chunk_to_file(file, "IEND", nullptr, 0, nullptr, 0);
-            if (!close_file_checked()) {
+            ok = write_png_chunk_to_sink(*sink, "IDAT", trailer, sizeof(trailer), nullptr, 0) &&
+                 write_png_chunk_to_sink(*sink, "IEND", nullptr, 0, nullptr, 0);
+            if (!sink->finish()) {
                 ok = false;
             }
         }
         if (!ok) {
             std::lock_guard<std::mutex> lk(mtx);
-            fail_locked(4, "Failed to write file: " + final_path.string());
+            fail_locked(sink->write_error_code(), sink->write_error_message());
             cv_space.notify_all();
         }
     }
@@ -1495,108 +1647,36 @@ struct StripedPngWriter::Impl {
 auto StripedPngWriter::open(const std::filesystem::path& final_path, int width, int height, int channels, int level,
                             const std::string& xmp, const ImageMetadata& metadata,
                             int bit_depth) -> std::expected<std::unique_ptr<StripedPngWriter>, ImageError> {
-    if (width <= 0 || height <= 0) {
-        return std::unexpected(ImageError{3, "Invalid PNG dimensions"});
+    if (auto err = validate_striped_png_params(width, height, channels, bit_depth)) {
+        return std::unexpected(*err);
     }
-    if (channels < 1 || channels > 4) {
-        return std::unexpected(ImageError{3, "Unsupported channel count for PNG: " +
-                                          std::to_string(channels)});
+    auto sink = FilePngSink::open(final_path);
+    if (!sink.has_value()) {
+        return std::unexpected(sink.error());
     }
-    if (bit_depth != 8 && bit_depth != 16) {
-        return std::unexpected(ImageError{3, "Unsupported bit depth for PNG: " +
-                                          std::to_string(bit_depth)});
-    }
-
     std::unique_ptr<StripedPngWriter> writer(new StripedPngWriter());
     writer->impl_ = std::make_unique<Impl>();
-    Impl& impl = *writer->impl_;
-    impl.final_path = final_path;
-    impl.tmp_path = staging_path_for(final_path);
-    impl.width = width;
-    impl.height = height;
-    impl.channels = channels;
-    impl.bit_depth = bit_depth;
-    impl.bpp = channels * (bit_depth / 8);
-    impl.level = level < 1 ? 1 : std::clamp(level, 1, 9);
-    impl.stride = static_cast<size_t>(width) * static_cast<size_t>(impl.bpp);
-    impl.stripe_rows = std::clamp(
-        static_cast<int>((1024u * 1024u) / (impl.stride + 1u)), 16, 256);
+    if (auto init =
+            writer->impl_->init_and_start(std::move(*sink), width, height, channels, level, xmp, metadata, bit_depth);
+        !init.has_value()) {
+        return std::unexpected(init.error());
+    }
+    return writer;
+}
 
-    impl.file = std::fopen(impl.tmp_path.string().c_str(), "wb");
-    if (impl.file == nullptr) {
-        return std::unexpected(ImageError{3, "Cannot open file for writing: " +
-                                          impl.tmp_path.string()});
+auto StripedPngWriter::open_memory(std::vector<uint8_t>& out, int width, int height, int channels, int level,
+                                   const std::string& xmp, const ImageMetadata& metadata,
+                                   int bit_depth) -> std::expected<std::unique_ptr<StripedPngWriter>, ImageError> {
+    if (auto err = validate_striped_png_params(width, height, channels, bit_depth)) {
+        return std::unexpected(*err);
     }
-    std::setvbuf(impl.file, nullptr, _IOFBF, 256 * 1024);
-
-    static constexpr uint8_t signature[8] = {137, 'P', 'N', 'G', 13, 10, 26, 10};
-    bool header_ok = std::fwrite(signature, 1, 8, impl.file) == 8;
-    if (header_ok) {
-        std::array<uint8_t, 13> ihdr{};
-        put_be_u32(ihdr, 0, static_cast<uint32_t>(width));
-        put_be_u32(ihdr, 4, static_cast<uint32_t>(height));
-        ihdr[8] = static_cast<uint8_t>(bit_depth);
-        ihdr[9] = kPngColorTypeByChannels[channels];
-        ihdr[10] = 0;
-        ihdr[11] = 0;
-        ihdr[12] = 0;
-        header_ok = write_png_chunk_to_file(
-            impl.file, "IHDR", ihdr.data(), ihdr.size(), nullptr, 0);
-    }
-    if (header_ok && !metadata.icc.empty()) {
-        const auto iccp = build_png_iccp_payload(metadata.icc);
-        if (!iccp.empty()) {
-            header_ok = write_png_chunk_to_file(
-                impl.file, "iCCP", iccp.data(), iccp.size(), nullptr, 0);
-        }
-    }
-    if (header_ok && metadata.png_phys.has_value()) {
-        const auto phys = build_png_phys_payload(*metadata.png_phys);
-        header_ok = write_png_chunk_to_file(
-            impl.file, "pHYs", phys.data(), phys.size(), nullptr, 0);
-    }
-    if (header_ok && !metadata.exif.empty()) {
-        const auto tiff = exif::strip_exif_header(metadata.exif);
-        if (!tiff.empty()) {
-            header_ok = write_png_chunk_to_file(
-                impl.file, "eXIf", tiff.data(), tiff.size(), nullptr, 0);
-        }
-    }
-    if (header_ok && !xmp.empty()) {
-        const auto itxt = build_png_xmp_itxt(xmp);
-        header_ok = write_png_chunk_to_file(
-            impl.file, "iTXt", itxt.data(), itxt.size(), nullptr, 0);
-    }
-    if (header_ok) {
-        for (const auto& tc : metadata.png_text_chunks) {
-            if (!is_allowed_png_text_type(tc.type)) {
-                continue;
-            }
-            if (std::memcmp(tc.type.data(), "iTXt", 4) == 0 &&
-                contains_upix_sr_marker(tc.data)) {
-                continue;
-            }
-            if (!write_png_chunk_to_file(
-                    impl.file, tc.type.data(), tc.data.data(), tc.data.size(),
-                    nullptr, 0)) {
-                header_ok = false;
-                break;
-            }
-        }
-    }
-    if (!header_ok) {
-        impl.close_file();
-        impl.discard_staged_file();
-        return std::unexpected(ImageError{4, "Failed to write file: " + final_path.string()});
-    }
-
-    try {
-        impl.writer_thread = std::jthread([&impl] { impl.writer_loop(); });
-    } catch (const std::exception& e) {
-        impl.close_file();
-        impl.discard_staged_file();
-        return std::unexpected(ImageError{5, std::string("Failed to start PNG writer thread: ") +
-                                          e.what()});
+    auto sink = std::make_unique<MemoryPngSink>(out);
+    std::unique_ptr<StripedPngWriter> writer(new StripedPngWriter());
+    writer->impl_ = std::make_unique<Impl>();
+    if (auto init =
+            writer->impl_->init_and_start(std::move(sink), width, height, channels, level, xmp, metadata, bit_depth);
+        !init.has_value()) {
+        return std::unexpected(init.error());
     }
     return writer;
 }
@@ -1620,9 +1700,11 @@ StripedPngWriter::~StripedPngWriter() {
     if (impl_->writer_thread.joinable()) {
         impl_->writer_thread.join();
     }
-    impl_->close_file();
-    if (!impl_->published) {
-        impl_->discard_staged_file();
+    if (impl_->sink) {
+        impl_->sink->close();
+        if (!impl_->published) {
+            impl_->sink->discard();
+        }
     }
 }
 
@@ -1695,26 +1777,74 @@ auto StripedPngWriter::finish() -> std::expected<void, ImageError> {
     if (impl.writer_thread.joinable()) {
         impl.writer_thread.join();
     }
-    impl.close_file();
+    impl.sink->close();
     if (impl.poisoned) {
-        impl.discard_staged_file();
+        impl.sink->discard();
         return std::unexpected(impl.error);
     }
     if (impl.next_y != impl.height) {
-        impl.discard_staged_file();
+        impl.sink->discard();
         return std::unexpected(ImageError{3,
             "streaming encoder feed incomplete: covered " +
             std::to_string(impl.next_y) + " of " + std::to_string(impl.height) + " rows"});
     }
 
-    auto published = publish_staged_file(impl.tmp_path, impl.final_path);
+    auto published = impl.sink->publish();
     if (!published.has_value()) {
-        impl.discard_staged_file();
+        impl.sink->discard();
         return std::unexpected(published.error());
     }
     impl.published = true;
     return {};
 }
+
+namespace {
+
+void feed_image_to_striped_png_writer(const Image& image, StripedPngWriter& writer, int target_bit_depth) {
+    const size_t row_samples =
+        static_cast<size_t>(image.width()) * static_cast<size_t>(image.channels());
+    const size_t stride = row_samples * static_cast<size_t>(target_bit_depth / 8);
+    const int band_rows = std::clamp(
+        static_cast<int>((1024u * 1024u) / (stride + 1u)), 16, 256);
+
+    if (target_bit_depth == 16) {
+        if (image.is_16bit()) {
+            for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
+                const int rows = std::min(band_rows, image.height() - y0);
+                writer.write_rows_u16(y0, rows, image.data16() + static_cast<size_t>(y0) * row_samples);
+            }
+        } else {
+            std::vector<uint16_t> band_u16(static_cast<size_t>(band_rows) * row_samples);
+            for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
+                const int rows = std::min(band_rows, image.height() - y0);
+                const size_t count = static_cast<size_t>(rows) * row_samples;
+                const uint8_t* src = image.data() + static_cast<size_t>(y0) * row_samples;
+                for (size_t i = 0; i < count; ++i) {
+                    band_u16[i] = Image::upconvert_u8_to_u16(src[i]);
+                }
+                writer.write_rows_u16(y0, rows, band_u16.data());
+            }
+        }
+    } else if (!image.is_16bit()) {
+        for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
+            const int rows = std::min(band_rows, image.height() - y0);
+            writer.write_rows(y0, rows, image.data() + static_cast<size_t>(y0) * row_samples);
+        }
+    } else {
+        std::vector<uint8_t> band_u8(static_cast<size_t>(band_rows) * row_samples);
+        for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
+            const int rows = std::min(band_rows, image.height() - y0);
+            const size_t count = static_cast<size_t>(rows) * row_samples;
+            const uint16_t* src = image.data16() + static_cast<size_t>(y0) * row_samples;
+            for (size_t i = 0; i < count; ++i) {
+                band_u8[i] = Image::downconvert_u16_to_u8(src[i]);
+            }
+            writer.write_rows(y0, rows, band_u8.data());
+        }
+    }
+}
+
+} // namespace
 
 auto png_libdeflate_level(int quality, const EncoderOptions& opts) -> int {
     const int zlib_level = png_zlib_level(quality, opts);
@@ -1723,15 +1853,27 @@ auto png_libdeflate_level(int quality, const EncoderOptions& opts) -> int {
 
 auto save_png_to_memory(const Image& image, int quality, const std::string& xmp, const EncoderOptions& opts,
                         const ImageMetadata& metadata) -> std::expected<std::vector<uint8_t>, ImageError> {
-    // libdeflate-backed writer for 8-bit and 16-bit 1-4 channel images
-    // (2.6x faster than libpng+zlib, ~8% smaller files). Failures are
-    // compressor-alloc/zero-size-compress cases (OOM-class); return the
-    // error instead of falling back.
     const int target_bit_depth = resolve_output_bit_depth(image.bit_depth(), opts.bit_depth, "png");
+    const int level = png_libdeflate_level(quality, opts);
+    const size_t target_raw_bytes = image.sample_count() * (target_bit_depth == 16 ? 2u : 1u);
+    if (image.valid() && target_raw_bytes >= kPngParallelMemoryThresholdBytes) {
+        std::vector<uint8_t> encoded;
+        auto writer = StripedPngWriter::open_memory(encoded, image.width(), image.height(), image.channels(), level,
+                                                    xmp, metadata, target_bit_depth);
+        if (!writer.has_value()) {
+            return std::unexpected(writer.error());
+        }
+        feed_image_to_striped_png_writer(image, **writer, target_bit_depth);
+        if (auto fin = (*writer)->finish(); !fin.has_value()) {
+            return std::unexpected(fin.error());
+        }
+        return encoded;
+    }
+
+    // Small-image fast path: single-threaded libdeflate avoids worker pool +
+    // writer thread coordination overhead when raw bytes are below threshold.
     std::vector<uint8_t> encoded;
-    if (!save_png_libdeflate(
-            image, encoded, png_libdeflate_level(quality, opts),
-            target_bit_depth, xmp, metadata)) {
+    if (!save_png_libdeflate(image, encoded, level, target_bit_depth, xmp, metadata)) {
         return std::unexpected(ImageError{20, "PNG encode failed (libdeflate)"});
     }
     return encoded;
@@ -1744,55 +1886,12 @@ auto save_png_to_memory(const Image& image, int quality, const std::string& xmp,
 auto save_png_streaming(const Image& image, const std::filesystem::path& path, int level, const std::string& xmp,
                         const ImageMetadata& metadata, const EncoderOptions& opts) -> std::expected<void, ImageError> {
     const int target_bit_depth = resolve_output_bit_depth(image.bit_depth(), opts.bit_depth, "png");
-    auto writer = StripedPngWriter::open(
-        path, image.width(), image.height(), image.channels(), level, xmp, metadata,
-        target_bit_depth);
+    auto writer = StripedPngWriter::open(path, image.width(), image.height(), image.channels(), level, xmp, metadata,
+                                         target_bit_depth);
     if (!writer.has_value()) {
         return std::unexpected(writer.error());
     }
-    const size_t row_samples =
-        static_cast<size_t>(image.width()) * static_cast<size_t>(image.channels());
-    const size_t stride = row_samples * static_cast<size_t>(target_bit_depth / 8);
-    const int band_rows = std::clamp(
-        static_cast<int>((1024u * 1024u) / (stride + 1u)), 16, 256);
-
-    if (target_bit_depth == 16) {
-        if (image.is_16bit()) {
-            for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
-                const int rows = std::min(band_rows, image.height() - y0);
-                (*writer)->write_rows_u16(
-                    y0, rows, image.data16() + static_cast<size_t>(y0) * row_samples);
-            }
-        } else {
-            std::vector<uint16_t> band_u16(static_cast<size_t>(band_rows) * row_samples);
-            for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
-                const int rows = std::min(band_rows, image.height() - y0);
-                const size_t count = static_cast<size_t>(rows) * row_samples;
-                const uint8_t* src = image.data() + static_cast<size_t>(y0) * row_samples;
-                for (size_t i = 0; i < count; ++i) {
-                    band_u16[i] = Image::upconvert_u8_to_u16(src[i]);
-                }
-                (*writer)->write_rows_u16(y0, rows, band_u16.data());
-            }
-        }
-    } else if (!image.is_16bit()) {
-        for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
-            const int rows = std::min(band_rows, image.height() - y0);
-            (*writer)->write_rows(
-                y0, rows, image.data() + static_cast<size_t>(y0) * row_samples);
-        }
-    } else {
-        std::vector<uint8_t> band_u8(static_cast<size_t>(band_rows) * row_samples);
-        for (int y0 = 0; y0 < image.height(); y0 += band_rows) {
-            const int rows = std::min(band_rows, image.height() - y0);
-            const size_t count = static_cast<size_t>(rows) * row_samples;
-            const uint16_t* src = image.data16() + static_cast<size_t>(y0) * row_samples;
-            for (size_t i = 0; i < count; ++i) {
-                band_u8[i] = Image::downconvert_u16_to_u8(src[i]);
-            }
-            (*writer)->write_rows(y0, rows, band_u8.data());
-        }
-    }
+    feed_image_to_striped_png_writer(image, **writer, target_bit_depth);
     return (*writer)->finish();
 }
 

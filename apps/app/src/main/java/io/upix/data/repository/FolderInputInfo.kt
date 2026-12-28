@@ -21,59 +21,24 @@ object FolderInputInfo {
     }
 
     /**
-     * 统计文件夹内（含子目录，与默认 processNestedFolders=true 一致）可处理的
-     * 图片数。非文件夹源、无权限或枚举失败返回 null，UI 回退为不带计数的
-     * 「文件夹」文案。
+     * 统计文件夹内可处理的图片数，复用 [InputSourceRepository] 的共享 SAF 树枚举路径。
+     * 非文件夹源、无权限或枚举失败返回 null，UI 回退为不带计数的「文件夹」文案。
      */
-    suspend fun countImages(context: Context, source: String): Int? {
+    suspend fun countImages(
+        context: Context,
+        source: String,
+        nested: Boolean = true,
+        inputSourceResolver: InputSourceResolver? = null
+    ): Int? {
         if (!isFolderSource(source)) {
             return null
         }
         return withContext(Dispatchers.IO) {
-            val treeUri = source.trim().toUri()
-            val rootDocumentId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }
-                .getOrNull() ?: return@withContext null
-            val pendingDocumentIds = ArrayDeque<String>().apply { add(rootDocumentId) }
-            val projection = arrayOf(
-                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_MIME_TYPE,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME
+            val resolver = inputSourceResolver ?: InputSourceRepository(
+                context = context.applicationContext,
+                logRepository = LogRepository()
             )
-            var count = 0
-            while (pendingDocumentIds.isNotEmpty()) {
-                val documentId = pendingDocumentIds.removeFirst()
-                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId)
-                try {
-                    context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                        val idIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                        val mimeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                        val nameIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                        while (cursor.moveToNext()) {
-                            val childId = if (idIndex >= 0) cursor.getString(idIndex) else null
-                            val mimeType = if (mimeIndex >= 0) cursor.getString(mimeIndex) else null
-                            if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
-                                if (!childId.isNullOrBlank()) {
-                                    pendingDocumentIds.addLast(childId)
-                                }
-                                continue
-                            }
-                            val displayName = if (nameIndex >= 0) {
-                                cursor.getString(nameIndex)
-                            } else {
-                                null
-                            } ?: childId?.substringAfterLast(':') ?: continue
-                            if (isImageMimeOrName(mimeType = mimeType, name = displayName)) {
-                                count += 1
-                            }
-                        }
-                    } ?: return@withContext null
-                } catch (_: SecurityException) {
-                    return@withContext null
-                } catch (_: IllegalArgumentException) {
-                    return@withContext null
-                }
-            }
-            count
+            resolver.countFolderImages(source = source, nested = nested)
         }
     }
 }

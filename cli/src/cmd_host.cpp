@@ -244,9 +244,9 @@ int cmd_host(const args::Host& a) {
         // 服务待批准的配对请求(仅首次连接的手机;已信任的自动通过)。
         // 阻塞等待直至有新配对请求、协调器停止或收到 SIGINT/SIGTERM 信号。
         // --auto-approve 跳过 stdin [y/n] 提示,直接批准 — 供自动化测试/CI。
-        // 否则分片读 stdin(见 read_line_interruptible):Ctrl+C/SIGTERM 能在
-        // 一个 tick 内结束等待。--json 下 GUI 消费 pairing 事件,并向 stdin
-        // 写入同一条 "y\n"/"n\n" wire。
+        // 否则通过 read_line_interruptible 阻塞复用 stdin 与 stop_token:
+        // Ctrl+C/SIGTERM 会直接唤醒并结束等待。--json 下 GUI 消费 pairing 事件,
+        // 并向 stdin 写入同一条 "y\n"/"n\n" wire。
         auto req = coordinator->wait_pending_approval(signal_bridge.stop_token());
         if (!req) {
             break;
@@ -261,10 +261,11 @@ int cmd_host(const args::Host& a) {
         // The prompt must stay interruptible: std::signal() arms its handler
         // with SA_RESTART, so a blocked std::getline() is restarted instead
         // of returning — Ctrl+C at the prompt looked like a hang until the
-        // user pressed Enter. read_line_interruptible() polls in 200 ms ticks
-        // and re-checks g_running / the coordinator's state, so a signal
-        // denies the pending request and lets the loop exit. The --json wire
-        // (GUI writes "y\n"/"n\n") and the y/n semantics are unchanged.
+        // user pressed Enter. read_line_interruptible() multiplexes stdin with
+        // signal_bridge.stop_token() (zero-polling wait) and checks g_running /
+        // the coordinator's state, so a signal immediately denies the pending
+        // request and lets the loop exit. The --json wire (GUI writes
+        // "y\n"/"n\n") and the y/n semantics are unchanged.
         const auto still_waiting = [&] {
             return g_running.load() && coordinator->is_running();
         };
@@ -277,7 +278,7 @@ int cmd_host(const args::Host& a) {
                      req->device_name, req->fingerprint);
         } else if (machine) {
             std::string line;
-            if (read_line_interruptible(line, still_waiting)) {
+            if (read_line_interruptible(line, still_waiting, signal_bridge.stop_token())) {
                 approved = is_yes(line);
             }
             // stdin EOF(例如后台运行)或停机 — 默认拒绝,避免无限等待。
@@ -290,7 +291,7 @@ int cmd_host(const args::Host& a) {
                        req->device_name, req->fingerprint);
             std::fflush(stdout);
             std::string line;
-            if (read_line_interruptible(line, still_waiting)) {
+            if (read_line_interruptible(line, still_waiting, signal_bridge.stop_token())) {
                 approved = is_yes(line);
             } else {
                 // stdin EOF(例如后台运行)或收到停机信号 — 默认拒绝。

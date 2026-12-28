@@ -90,6 +90,7 @@ void note_gpu_stack_present() {
         std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
         g_stack_present = true;
         g_stack_torn_down = false;
+        gpu_deep_idle_policy().note_used(std::chrono::steady_clock::now());
     }
     g_deep_idle_cv.notify_all();
 }
