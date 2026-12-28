@@ -135,6 +135,8 @@ internal fun ImageStage(
     selectedInputs: List<String>,
     corruptedSources: Set<String>,
     isProcessing: Boolean,
+    processNestedFolders: Boolean = true,
+    countFolderImages: (suspend (String, Boolean) -> Int?)? = null,
     onAddImage: () -> Unit,
     onAddFolder: () -> Unit,
     onClearInput: () -> Unit,
@@ -163,7 +165,9 @@ internal fun ImageStage(
                     )
                 } else {
                     SelectedStage(
-                        selectedInputs = selectedInputs
+                        selectedInputs = selectedInputs,
+                        processNestedFolders = processNestedFolders,
+                        countFolderImages = countFolderImages
                     )
                 }
                 overlay?.invoke(this)
@@ -320,7 +324,9 @@ private fun EmptyStage(
 
 @Composable
 private fun SelectedStage(
-    selectedInputs: List<String>
+    selectedInputs: List<String>,
+    processNestedFolders: Boolean = true,
+    countFolderImages: (suspend (String, Boolean) -> Int?)? = null
 ) {
     val context = LocalContext.current
     val firstSource = selectedInputs.firstOrNull()
@@ -370,6 +376,8 @@ private fun SelectedStage(
         if (firstSource?.let(FolderInputInfo::isFolderSource) == true) {
             FolderCountBadge(
                 source = firstSource,
+                processNestedFolders = processNestedFolders,
+                countFolderImages = countFolderImages,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(Spacing.md)
@@ -380,10 +388,24 @@ private fun SelectedStage(
 
 /** 文件夹图片计数（异步枚举，不阻塞封面解码）；null = 还没解析出或枚举失败。 */
 @Composable
-private fun produceFolderImageCount(source: String): State<Int?> {
+private fun produceFolderImageCount(
+    source: String,
+    nested: Boolean = true,
+    countFolderImages: (suspend (String, Boolean) -> Int?)? = null
+): State<Int?> {
     val context = LocalContext.current
-    return produceState<Int?>(initialValue = null, source) {
-        value = runCatching { FolderInputInfo.countImages(context, source) }.getOrNull()
+    return produceState<Int?>(initialValue = null, source, nested, countFolderImages) {
+        if (!FolderInputInfo.isFolderSource(source)) {
+            value = null
+            return@produceState
+        }
+        value = runCatching {
+            if (countFolderImages != null) {
+                countFolderImages(source, nested)
+            } else {
+                FolderInputInfo.countImages(context = context, source = source, nested = nested)
+            }
+        }.getOrNull()
     }
 }
 
@@ -395,9 +417,15 @@ private fun produceFolderImageCount(source: String): State<Int?> {
 @Composable
 private fun FolderCountBadge(
     source: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    processNestedFolders: Boolean = true,
+    countFolderImages: (suspend (String, Boolean) -> Int?)? = null
 ) {
-    val folderCount by produceFolderImageCount(source)
+    val folderCount by produceFolderImageCount(
+        source = source,
+        nested = processNestedFolders,
+        countFolderImages = countFolderImages
+    )
     Surface(
         modifier = modifier,
         shape = MaterialTheme.shapes.small,
@@ -613,6 +641,8 @@ internal fun PreviewBottomSheet(
     initialIndex: Int = 0,
     compareBeforeSources: Map<String, String> = emptyMap(),
     corruptedSources: Set<String> = emptySet(),
+    processNestedFolders: Boolean = true,
+    countFolderImages: (suspend (String, Boolean) -> Int?)? = null,
     onShare: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
@@ -706,6 +736,8 @@ internal fun PreviewBottomSheet(
                 source = currentSource,
                 dimensions = decodedDimensions[currentSource],
                 isFolderSource = FolderInputInfo.isFolderSource(currentSource),
+                processNestedFolders = processNestedFolders,
+                countFolderImages = countFolderImages,
                 isCorrupted = currentIsCorrupted,
                 isCompareMode = isCurrentPageCompareMode,
                 isHoldingOriginal = isHoldingOriginal,
@@ -724,6 +756,8 @@ internal fun PreviewSheetContent(
     beforeBitmap: ImageBitmap?,
     settled: Boolean,
     isCorrupted: Boolean,
+    processNestedFolders: Boolean = true,
+    countFolderImages: (suspend (String, Boolean) -> Int?)? = null,
     onShare: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
@@ -746,6 +780,8 @@ internal fun PreviewSheetContent(
             source = source,
             dimensions = afterBitmap?.let { IntSize(it.width, it.height) },
             isFolderSource = isFolderSource,
+            processNestedFolders = processNestedFolders,
+            countFolderImages = countFolderImages,
             isCorrupted = isCorrupted,
             isCompareMode = isCompareMode,
             isHoldingOriginal = isHoldingOriginal,
@@ -1209,6 +1245,8 @@ private fun PreviewSheetFooter(
     source: String,
     dimensions: IntSize?,
     isFolderSource: Boolean,
+    processNestedFolders: Boolean = true,
+    countFolderImages: (suspend (String, Boolean) -> Int?)? = null,
     isCorrupted: Boolean,
     isCompareMode: Boolean,
     isHoldingOriginal: Boolean,
@@ -1231,7 +1269,11 @@ private fun PreviewSheetFooter(
         Column(modifier = Modifier.weight(1f)) {
             // 文件夹源：信息栏明示「文件夹 · N 张图片」（封面图只是首图），
             // 不再展示首图文件名与尺寸造成「只选了一张」的误读。
-            val folderCount by produceFolderImageCount(source)
+            val folderCount by produceFolderImageCount(
+                source = source,
+                nested = processNestedFolders,
+                countFolderImages = countFolderImages
+            )
             val infoText = if (isFolderSource) {
                 folderCount?.let { count ->
                     pluralStringResource(R.plurals.hero_folder_badge_count, count, count)

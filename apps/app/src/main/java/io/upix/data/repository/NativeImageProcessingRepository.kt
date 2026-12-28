@@ -994,6 +994,8 @@ class NativeImageProcessingRepository internal constructor(
                 resolver = context.contentResolver,
                 uri = input.uri,
                 displayName = input.displayName,
+                mimeType = input.mimeType,
+                sizeBytes = input.sizeBytes,
                 context = context
             ) { message ->
                 logRepository.error("NativeImageProcessingRepository", message)

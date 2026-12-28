@@ -320,6 +320,7 @@ fun UpixNavigation(
                     connectedEndpoint = connectedEndpoint,
                     remoteFallbackMessage = remoteFallbackMessage,
                     hasBackupAvailable = hasBackupAvailable,
+                    countFolderImages = processingViewModel::countFolderImages,
                     callbacks = homeCallbacks,
                     taskFlow = processingViewModel.taskFlow,
                     remoteUiStateFlow = modelsViewModel.uiState

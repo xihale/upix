@@ -193,6 +193,7 @@ fun HomeScreen(
     connectedEndpoint: RemoteEndpoint?,
     remoteFallbackMessage: String?,
     hasBackupAvailable: Boolean = false,
+    countFolderImages: (suspend (String, Boolean) -> Int?)? = null,
     callbacks: HomeCallbacks,
     taskFlow: StateFlow<ProcessingTask?> = EmptyTaskFlow,
     remoteUiStateFlow: StateFlow<ModelsUiState> = EmptyModelsUiStateFlow
@@ -428,6 +429,8 @@ fun HomeScreen(
                 selectedInputs = selectedInputs,
                 corruptedSources = corruptedSources,
                 isProcessing = isProcessing,
+                processNestedFolders = state.processNestedFolders,
+                countFolderImages = countFolderImages,
                 onAddImage = onSelectImages,
                 onAddFolder = onSelectImageFolder,
                 onClearInput = onClearInputSources,
@@ -758,6 +761,8 @@ fun HomeScreen(
             initialIndex = previewInitialIndex,
             compareBeforeSources = previewCompareBeforeSources,
             corruptedSources = corruptedSources,
+            processNestedFolders = state.processNestedFolders,
+            countFolderImages = countFolderImages,
             onShare = onShareImageSource,
             onDismiss = {
                 previewSources = emptyList()

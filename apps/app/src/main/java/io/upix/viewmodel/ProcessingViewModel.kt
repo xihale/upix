@@ -568,6 +568,18 @@ class ProcessingViewModel(
         }
     }
 
+    suspend fun countFolderImages(source: String, nested: Boolean): Int? = withContext(ioDispatcher) {
+        inputSourceRepository.countFolderImages(source = source, nested = nested)
+    }
+
+    fun invalidateInputSourceCache(source: String? = null) {
+        inputSourceRepository.invalidateEnumerationCache(source)
+    }
+
+    fun markInputSourceValidated(source: String) {
+        inputSourceRepository.markSourceValidated(source)
+    }
+
     suspend fun hasBackupFor(imagePath: String, nested: Boolean): Boolean = withContext(ioDispatcher) {
         batchOutputRepository.beginDirectoryIndexScope().use {
             inputSourceRepository.enumerateImageInputs(source = imagePath, nested = nested)
@@ -756,7 +768,8 @@ class ProcessingViewModel(
                         probeSrMarker(
                             resolver = container.appContext.contentResolver,
                             uri = input.uri,
-                            displayName = input.displayName
+                            displayName = input.displayName,
+                            sizeBytes = input.sizeBytes
                         ) { message ->
                             container.logRepository.warning("ProcessingViewModel", message)
                         }

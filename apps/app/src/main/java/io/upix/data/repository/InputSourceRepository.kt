@@ -8,17 +8,53 @@ import android.provider.OpenableColumns
 import java.io.File
 import java.util.LinkedHashMap
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.core.net.toUri
 
 data class ResolvedImageInput(
     val uri: Uri,
-    val displayName: String
+    val displayName: String,
+    val mimeType: String? = null,
+    val sizeBytes: Long? = null
 )
 
-class InputSourceRepository(
+class InputSourceRepository internal constructor(
     private val context: Context,
-    private val logRepository: LogRepository
+    private val logRepository: LogRepository,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val maxCachedTrees: Int = DEFAULT_MAX_CACHED_TREES,
+    private val cacheTtlMs: Long = DEFAULT_CACHE_TTL_MS,
+    private val maxValidatedSources: Int = DEFAULT_MAX_VALIDATED_SOURCES
 ) : InputSourceResolver {
+    constructor(
+        context: Context,
+        logRepository: LogRepository
+    ) : this(
+        context = context,
+        logRepository = logRepository,
+        clockMs = { System.nanoTime() / 1_000_000L },
+        maxCachedTrees = DEFAULT_MAX_CACHED_TREES,
+        cacheTtlMs = DEFAULT_CACHE_TTL_MS,
+        maxValidatedSources = DEFAULT_MAX_VALIDATED_SOURCES
+    )
+
+    private val treeEnumerationCache = SafTreeEnumerationCache(
+        clockMs = clockMs,
+        maxCachedTrees = maxCachedTrees.coerceAtLeast(1),
+        cacheTtlMs = cacheTtlMs
+    )
+
+    private val validatedSourcesLock = Any()
+    private val validatedSources = object : LinkedHashMap<String, Boolean>(
+        maxValidatedSources.coerceAtLeast(1) + 1,
+        0.75f,
+        true
+    ) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
+            return size > maxValidatedSources.coerceAtLeast(1)
+        }
+    }
+
     override fun resolveImageInputs(
         source: String,
         nested: Boolean
@@ -41,6 +77,87 @@ class InputSourceRepository(
             validateDecodable = false,
             visitedSources = mutableSetOf()
         )
+    }
+
+    override fun countFolderImages(
+        source: String,
+        nested: Boolean
+    ): Int? {
+        if (!FolderInputInfo.isFolderSource(source)) {
+            return null
+        }
+        val treeUri = runCatching { source.trim().toUri() }.getOrNull() ?: return null
+        return enumerateTreeImagesOrNull(treeUri = treeUri, nested = nested)?.size
+    }
+
+    override fun beginEnumerationCacheScope(): AutoCloseable {
+        return treeEnumerationCache.beginScope()
+    }
+
+    override fun invalidateEnumerationCache(source: String?) {
+        if (source == null) {
+            treeEnumerationCache.invalidateAll()
+        } else {
+            val normalized = normalizeSourceKey(source)
+            if (normalized.isNotBlank()) {
+                treeEnumerationCache.invalidateSource(normalized)
+            }
+        }
+    }
+
+    override fun markSourceValidated(source: String) {
+        val normalized = normalizeSourceKey(source)
+        if (normalized.isBlank()) {
+            return
+        }
+        synchronized(validatedSourcesLock) {
+            validatedSources[normalized] = true
+            if (normalized.startsWith("/")) {
+                validatedSources[Uri.fromFile(File(normalized)).toString()] = true
+            } else {
+                val parsed = runCatching { normalized.toUri() }.getOrNull()
+                if (parsed != null && parsed.scheme.equals("file", ignoreCase = true)) {
+                    parsed.path?.takeIf { it.isNotBlank() }?.let { path ->
+                        validatedSources[path] = true
+                    }
+                }
+            }
+        }
+    }
+
+    override fun peekCachedEnumeration(
+        source: String,
+        nested: Boolean
+    ): List<ResolvedImageInput>? {
+        val normalized = normalizeSourceKey(source)
+        if (normalized.isBlank()) {
+            return null
+        }
+        return treeEnumerationCache.peek(TreeCacheKey(source = normalized, nested = nested))
+    }
+
+    private fun isSourceValidated(source: String, uri: Uri): Boolean {
+        val normalizedSource = normalizeSourceKey(source)
+        val uriKey = uri.toString()
+        val filePath = if (uri.scheme.equals("file", ignoreCase = true)) uri.path else null
+        synchronized(validatedSourcesLock) {
+            return validatedSources.containsKey(normalizedSource) ||
+                validatedSources.containsKey(uriKey) ||
+                (filePath != null && validatedSources.containsKey(filePath))
+        }
+    }
+
+    private fun normalizeSourceKey(source: String): String {
+        val trimmed = source.trim()
+        if (trimmed.isBlank()) {
+            return ""
+        }
+        val parsed = runCatching { trimmed.toUri() }.getOrNull()
+        return if (parsed != null && !parsed.scheme.isNullOrBlank()) {
+            parsed.toString()
+        } else {
+            trimmed
+        }
     }
 
     private fun resolveImageInputsInternal(
@@ -75,6 +192,7 @@ class InputSourceRepository(
         val parsedUri = runCatching { source.toUri() }.getOrNull()
         if (parsedUri != null && !parsedUri.scheme.isNullOrBlank()) {
             return resolveUriSource(
+                rawSource = source,
                 uri = parsedUri,
                 nested = nested,
                 validateDecodable = validateDecodable
@@ -91,14 +209,18 @@ class InputSourceRepository(
                 return emptyList()
             }
             val fileUri = Uri.fromFile(file)
-            if (validateDecodable && !isDecodableImage(uri = fileUri, displayName = file.name)) {
+            if (validateDecodable &&
+                !isSourceValidated(source, fileUri) &&
+                !isDecodableImage(uri = fileUri, displayName = file.name)
+            ) {
                 logRepository.warning("InputSourceRepository", "Corrupted image skipped: ${file.absolutePath}")
                 return emptyList()
             }
             return listOf(
                 ResolvedImageInput(
                     uri = fileUri,
-                    displayName = file.name
+                    displayName = file.name,
+                    sizeBytes = runCatching { file.length() }.getOrNull()?.takeIf { it >= 0L }
                 )
             )
         }
@@ -113,70 +235,86 @@ class InputSourceRepository(
             file.listFiles()?.asSequence() ?: emptySequence()
         }
 
+        // Folder items skip upfront BitmapFactory bounds decoding during planning;
+        // corrupted files fail cleanly during ImageRgb.decodeRgb.
         return fileSequence
             .filter { it.isFile }
             .filter { isImageMimeOrName(mimeType = null, name = it.name) }
             .map { path ->
-                val fileUri = Uri.fromFile(path)
-                if (validateDecodable && !isDecodableImage(uri = fileUri, displayName = path.name)) {
-                    logRepository.warning("InputSourceRepository", "Corrupted image skipped: ${path.absolutePath}")
-                    null
-                } else {
-                    ResolvedImageInput(
-                        uri = fileUri,
-                        displayName = path.name
-                    )
-                }
+                ResolvedImageInput(
+                    uri = Uri.fromFile(path),
+                    displayName = path.name,
+                    sizeBytes = runCatching { path.length() }.getOrNull()?.takeIf { it >= 0L }
+                )
             }
-            .filterNotNull()
             .sortedWith(resolvedImageComparator())
             .toList()
     }
 
     private fun resolveUriSource(
+        rawSource: String,
         uri: Uri,
         nested: Boolean,
         validateDecodable: Boolean
     ): List<ResolvedImageInput> {
         if (DocumentsContract.isTreeUri(uri)) {
-            return resolveTreeImages(
+            return enumerateTreeImagesOrNull(
                 treeUri = uri,
-                nested = nested,
-                validateDecodable = validateDecodable
-            )
+                nested = nested
+            ).orEmpty()
         }
-        return resolveSingleUriImage(uri = uri, validateDecodable = validateDecodable)
+        return resolveSingleUriImage(
+            rawSource = rawSource,
+            uri = uri,
+            validateDecodable = validateDecodable
+        )
     }
 
     private fun resolveSingleUriImage(
+        rawSource: String,
         uri: Uri,
         validateDecodable: Boolean
     ): List<ResolvedImageInput> {
         val contentResolver = context.contentResolver
-        val mimeType = contentResolver.getType(uri)
-        val displayName = queryDisplayName(uri) ?: uri.lastPathSegment ?: uri.toString()
+        val mimeType = runCatching { contentResolver.getType(uri) }.getOrNull()?.takeIf { it.isNotBlank() }
+        val metadata = queryOpenableMetadata(uri)
+        val displayName = metadata.displayName ?: uri.lastPathSegment ?: uri.toString()
         if (!isImageMimeOrName(mimeType = mimeType, name = displayName)) {
             return emptyList()
         }
-        if (validateDecodable && !isDecodableImage(uri = uri, displayName = displayName)) {
+        if (validateDecodable &&
+            !isSourceValidated(rawSource, uri) &&
+            !isDecodableImage(uri = uri, displayName = displayName)
+        ) {
             logRepository.warning("InputSourceRepository", "Corrupted image skipped: $displayName")
             return emptyList()
         }
         return listOf(
             ResolvedImageInput(
                 uri = uri,
-                displayName = displayName
+                displayName = displayName,
+                mimeType = mimeType,
+                sizeBytes = metadata.sizeBytes
             )
         )
     }
 
-    private fun resolveTreeImages(
+    private fun enumerateTreeImagesOrNull(
         treeUri: Uri,
-        nested: Boolean,
-        validateDecodable: Boolean
-    ): List<ResolvedImageInput> {
+        nested: Boolean
+    ): List<ResolvedImageInput>? {
+        val key = TreeCacheKey(source = treeUri.toString(), nested = nested)
+        return treeEnumerationCache.getOrLoad(key) {
+            walkTreeImagesOrNull(treeUri = treeUri, nested = nested)
+        }
+    }
+
+    private fun walkTreeImagesOrNull(
+        treeUri: Uri,
+        nested: Boolean
+    ): List<ResolvedImageInput>? {
         val documentId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
-            ?: return emptyList()
+            ?: return null
         val pendingDocumentIds = ArrayDeque<String>()
         pendingDocumentIds.add(documentId)
         val images = mutableListOf<ResolvedImageInput>()
@@ -188,22 +326,26 @@ class InputSourceRepository(
             val projection = arrayOf(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_MIME_TYPE,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_SIZE
             )
 
             try {
-                contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                    val documentIdIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                    val mimeTypeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                    val displayNameIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                    while (cursor.moveToNext()) {
+                val cursor = contentResolver.query(childrenUri, projection, null, null, null)
+                    ?: return null
+                cursor.use {
+                    val documentIdIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val mimeTypeIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val displayNameIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val sizeIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    while (it.moveToNext()) {
                         if (documentIdIndex == -1 || mimeTypeIndex == -1) {
                             continue
                         }
-                        val childDocumentId = cursor.getString(documentIdIndex) ?: continue
-                        val mimeType = cursor.getString(mimeTypeIndex)
+                        val childDocumentId = it.getString(documentIdIndex) ?: continue
+                        val mimeType = it.getString(mimeTypeIndex)
                         val displayName = if (displayNameIndex >= 0) {
-                            cursor.getString(displayNameIndex)
+                            it.getString(displayNameIndex)
                         } else {
                             null
                         } ?: childDocumentId.substringAfterLast(':', childDocumentId)
@@ -217,12 +359,20 @@ class InputSourceRepository(
                         if (!isImageMimeOrName(mimeType = mimeType, name = displayName)) {
                             continue
                         }
-                        val imageUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocumentId)
-                        if (validateDecodable && !isDecodableImage(uri = imageUri, displayName = displayName)) {
-                            logRepository.warning("InputSourceRepository", "Corrupted image skipped: $displayName")
-                            continue
+                        val sizeBytes = if (sizeIndex >= 0 && !it.isNull(sizeIndex)) {
+                            it.getLong(sizeIndex).takeIf { size -> size >= 0L }
+                        } else {
+                            null
                         }
-                        images.add(ResolvedImageInput(uri = imageUri, displayName = displayName))
+                        val imageUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocumentId)
+                        images.add(
+                            ResolvedImageInput(
+                                uri = imageUri,
+                                displayName = displayName,
+                                mimeType = mimeType?.takeIf { type -> type.isNotBlank() },
+                                sizeBytes = sizeBytes
+                            )
+                        )
                     }
                 }
             } catch (securityException: SecurityException) {
@@ -230,37 +380,52 @@ class InputSourceRepository(
                     "InputSourceRepository",
                     "Failed to read folder URI due to missing permission: ${securityException.message}"
                 )
-                return emptyList()
+                return null
             } catch (illegalArgumentException: IllegalArgumentException) {
                 logRepository.error(
                     "InputSourceRepository",
                     "Failed to parse folder URI: ${illegalArgumentException.message}"
                 )
-                return emptyList()
+                return null
             }
         }
 
         return images.sortedWith(resolvedImageComparator())
     }
 
-    private fun queryDisplayName(uri: Uri): String? {
+    private data class OpenableMetadata(
+        val displayName: String? = null,
+        val sizeBytes: Long? = null
+    )
+
+    private fun queryOpenableMetadata(uri: Uri): OpenableMetadata {
         return try {
             context.contentResolver.query(
                 uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME),
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
                 null,
                 null,
                 null
             )?.use { cursor ->
-                val displayNameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (displayNameColumn == -1 || !cursor.moveToFirst()) {
-                    null
-                } else {
-                    cursor.getString(displayNameColumn)
+                if (!cursor.moveToFirst()) {
+                    return@use OpenableMetadata()
                 }
-            }
+                val displayNameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
+                val displayName = if (displayNameColumn >= 0 && !cursor.isNull(displayNameColumn)) {
+                    cursor.getString(displayNameColumn)
+                } else {
+                    null
+                }
+                val sizeBytes = if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) {
+                    cursor.getLong(sizeColumn).takeIf { it >= 0L }
+                } else {
+                    null
+                }
+                OpenableMetadata(displayName = displayName, sizeBytes = sizeBytes)
+            } ?: OpenableMetadata()
         } catch (_: SecurityException) {
-            null
+            OpenableMetadata()
         }
     }
 
@@ -294,6 +459,137 @@ class InputSourceRepository(
             { input -> input.displayName.lowercase(Locale.US) },
             { input -> input.uri.toString() }
         )
+    }
+
+    private data class TreeCacheKey(
+        val source: String,
+        val nested: Boolean
+    )
+
+    private data class TreeCacheEntry(
+        val inputs: List<ResolvedImageInput>,
+        val loadedAtMs: Long
+    )
+
+    private class SafTreeEnumerationCache(
+        private val clockMs: () -> Long,
+        private val maxCachedTrees: Int,
+        private val cacheTtlMs: Long
+    ) {
+        private val cacheLock = Any()
+        private val loadLockStripes = Array(LOAD_LOCK_STRIPE_COUNT) { Any() }
+        private val entries = object : LinkedHashMap<TreeCacheKey, TreeCacheEntry>(
+            maxCachedTrees + 1,
+            0.75f,
+            true
+        ) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TreeCacheKey, TreeCacheEntry>?): Boolean {
+                return size > maxCachedTrees
+            }
+        }
+        private var activeScopeCount: Int = 0
+        private var clearGeneration: Long = 0L
+
+        fun beginScope(): AutoCloseable {
+            synchronized(cacheLock) {
+                activeScopeCount++
+            }
+            val closed = AtomicBoolean(false)
+            return AutoCloseable {
+                if (closed.compareAndSet(false, true)) {
+                    synchronized(cacheLock) {
+                        if (activeScopeCount > 0) {
+                            activeScopeCount--
+                        }
+                        if (activeScopeCount == 0) {
+                            entries.clear()
+                            clearGeneration++
+                        }
+                    }
+                }
+            }
+        }
+
+        fun invalidateAll() {
+            synchronized(cacheLock) {
+                entries.clear()
+                clearGeneration++
+            }
+        }
+
+        fun invalidateSource(source: String) {
+            synchronized(cacheLock) {
+                entries.remove(TreeCacheKey(source = source, nested = true))
+                entries.remove(TreeCacheKey(source = source, nested = false))
+                clearGeneration++
+            }
+        }
+
+        fun peek(key: TreeCacheKey): List<ResolvedImageInput>? {
+            val now = clockMs()
+            synchronized(cacheLock) {
+                val existing = entries[key] ?: return null
+                if (!isExpired(existing, now)) {
+                    return existing.inputs
+                }
+                entries.remove(key)
+                return null
+            }
+        }
+
+        fun getOrLoad(
+            key: TreeCacheKey,
+            loader: () -> List<ResolvedImageInput>?
+        ): List<ResolvedImageInput>? {
+            val now = clockMs()
+            synchronized(cacheLock) {
+                val existing = entries[key]
+                if (existing != null) {
+                    if (!isExpired(existing, now)) {
+                        return existing.inputs
+                    }
+                    entries.remove(key)
+                }
+            }
+
+            val stripeLock = loadLockStripes[(key.hashCode() and 0x7fffffff) % loadLockStripes.size]
+            synchronized(stripeLock) {
+                val nowAfterLock = clockMs()
+                val genBeforeLoad: Long
+                synchronized(cacheLock) {
+                    val existing = entries[key]
+                    if (existing != null) {
+                        if (!isExpired(existing, nowAfterLock)) {
+                            return existing.inputs
+                        }
+                        entries.remove(key)
+                    }
+                    genBeforeLoad = clearGeneration
+                }
+                val loaded = loader() ?: return null
+                val loadedAt = clockMs()
+                synchronized(cacheLock) {
+                    if (clearGeneration == genBeforeLoad) {
+                        entries[key] = TreeCacheEntry(inputs = loaded, loadedAtMs = loadedAt)
+                    }
+                }
+                return loaded
+            }
+        }
+
+        private fun isExpired(entry: TreeCacheEntry, nowMs: Long): Boolean {
+            return cacheTtlMs > 0L && (nowMs - entry.loadedAtMs) > cacheTtlMs
+        }
+
+        companion object {
+            private const val LOAD_LOCK_STRIPE_COUNT = 16
+        }
+    }
+
+    companion object {
+        private const val DEFAULT_MAX_CACHED_TREES = 8
+        private const val DEFAULT_CACHE_TTL_MS = 30_000L
+        private const val DEFAULT_MAX_VALIDATED_SOURCES = 512
     }
 }
 
