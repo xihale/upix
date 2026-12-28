@@ -56,6 +56,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,6 +67,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.upix.R
+import io.upix.data.model.ProcessingTask
 import io.upix.data.repository.InputSourceSpec
 import io.upix.data.repository.PersistedQueueItemStatus
 import io.upix.ui.components.runningPhaseLabel
@@ -79,6 +81,7 @@ import io.upix.ui.theme.valueStyleFor
 import io.upix.viewmodel.ProcessingQueueItemSummary
 import io.upix.viewmodel.ProcessingUiState
 import androidx.core.net.toUri
+import kotlinx.coroutines.flow.StateFlow
 
 internal fun countPendingQueueItems(queueItems: List<ProcessingQueueItemSummary>): Int {
     return queueItems.count { item -> item.status == PersistedQueueItemStatus.PENDING }
@@ -97,6 +100,7 @@ internal fun countFailedQueueItems(queueItems: List<ProcessingQueueItemSummary>)
 @Composable
 internal fun QueueBottomSheetContent(
     processingUiState: ProcessingUiState,
+    taskFlow: StateFlow<ProcessingTask?>? = null,
     onStartBatchQueue: () -> Unit,
     onPauseBatchQueue: () -> Unit,
     onCancelProcessing: () -> Unit,
@@ -110,6 +114,11 @@ internal fun QueueBottomSheetContent(
     onDismiss: () -> Unit
 ) {
     val queueItems = processingUiState.queueItems
+    val liveTask = if (taskFlow != null) {
+        taskFlow.collectAsStateWithLifecycle().value
+    } else {
+        processingUiState.task
+    }
     val pendingQueueCount = remember(queueItems) { countPendingQueueItems(queueItems) }
     val failedQueueCount = remember(queueItems) { countFailedQueueItems(queueItems) }
     // 清空为批量破坏性操作：先弹确认框再执行。
@@ -217,7 +226,7 @@ internal fun QueueBottomSheetContent(
                 itemsIndexed(items = queueItems, key = { _, item -> item.id }) { index, queueItem ->
                     // 运行中条目接上当前任务的实时进度（本地分块/远程 PC 百分比透传）；
                     // 非运行/无进度（如准备/加载模型阶段）回退不确定样式。
-                    val runningTask = processingUiState.task
+                    val runningTask = liveTask
                         ?.takeIf {
                             processingUiState.isProcessing &&
                                 queueItem.status == PersistedQueueItemStatus.RUNNING
