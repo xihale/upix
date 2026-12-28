@@ -295,36 +295,8 @@ class CoordinatorClient internal constructor(
             .toList()
     }
 
-    /** 上传本地模型到 PC 模型库。未连接返回失败。 */
-    fun uploadModelToPC(model: io.upix.data.model.ModelInfo): kotlin.Result<Unit> = withEndpoint(
-        onMissing = {
-            kotlin.Result.failure(
-                IllegalStateException(localizedGetString(R.string.remote_error_not_connected))
-            )
-        }
-    ) { host, port, pubkey ->
-        ensureIdentityReady()
-        if (NativeWorker.nativeUploadModelToPC(
-                host = host,
-                port = port,
-                peerPubKeyB64 = pubkey,
-                modelName = model.name,
-                scaleFactor = model.scaleFactor,
-                paramPath = model.paramPath,
-                binPath = model.binPath
-            )
-        ) {
-            Result.success(Unit)
-        } else {
-            Result.failure(IllegalStateException(lastNativeError()))
-        }
-    }
-
-    /** 从 PC 模型库下载模型到 destParam/destBin 路径。未连接返回失败。 */
-    fun downloadModelFromPC(
-        name: String,
-        destParamPath: String,
-        destBinPath: String
+    private inline fun withConnectedModelTransfer(
+        transfer: (host: String, port: Int, pubkey: String) -> Boolean
     ): kotlin.Result<Unit> = withEndpoint(
         onMissing = {
             kotlin.Result.failure(
@@ -333,7 +305,35 @@ class CoordinatorClient internal constructor(
         }
     ) { host, port, pubkey ->
         ensureIdentityReady()
-        if (NativeWorker.nativeDownloadModelFromPC(
+        if (transfer(host, port, pubkey)) {
+            Result.success(Unit)
+        } else {
+            Result.failure(IllegalStateException(lastNativeError()))
+        }
+    }
+
+    /** 上传本地模型到 PC 模型库。未连接返回失败。 */
+    fun uploadModelToPC(model: io.upix.data.model.ModelInfo): kotlin.Result<Unit> =
+        withConnectedModelTransfer { host, port, pubkey ->
+            NativeWorker.nativeUploadModelToPC(
+                host = host,
+                port = port,
+                peerPubKeyB64 = pubkey,
+                modelName = model.name,
+                scaleFactor = model.scaleFactor,
+                paramPath = model.paramPath,
+                binPath = model.binPath
+            )
+        }
+
+    /** 从 PC 模型库下载模型到 destParam/destBin 路径。未连接返回失败。 */
+    fun downloadModelFromPC(
+        name: String,
+        destParamPath: String,
+        destBinPath: String
+    ): kotlin.Result<Unit> =
+        withConnectedModelTransfer { host, port, pubkey ->
+            NativeWorker.nativeDownloadModelFromPC(
                 host = host,
                 port = port,
                 peerPubKeyB64 = pubkey,
@@ -341,12 +341,7 @@ class CoordinatorClient internal constructor(
                 destParamPath = destParamPath,
                 destBinPath = destBinPath
             )
-        ) {
-            Result.success(Unit)
-        } else {
-            Result.failure(IllegalStateException(lastNativeError()))
         }
-    }
 
     private fun lastNativeError(): String =
         runCatching { sessionBridge.getLastError() }.getOrNull()?.trim().orEmpty()
@@ -426,42 +421,34 @@ class CoordinatorClient internal constructor(
         /** 本次上传是否走了分块格式（>4MB）。决定 awaitResult 的降级策略。 */
         internal var sentChunked = false
 
+        /** 在已获取的发送租约句柄上发起分布式任务上传。 */
+        internal fun sendOnHandle(handle: Long, allowChunked: Boolean): Boolean = try {
+            sessionBridge.sendDistributedTask(
+                handle = handle,
+                modelName = modelName,
+                tileSize = tileSize,
+                tileOverlap = tileOverlap,
+                inputFormat = inputFormat,
+                inputImage = inputBytes,
+                outputFormat = outputFormat,
+                outputQuality = settings.normalizedQuality,
+                encoderSettings = settings,
+                outputScale = sizingSettings.effectiveOutputScale,
+                outputWidth = sizingSettings.effectiveOutputWidth,
+                outputHeight = sizingSettings.effectiveOutputHeight,
+                resizeFilter = sizingSettings.resizeFilter.wireValue,
+                allowChunked = allowChunked
+            )
+        } catch (e: UnsatisfiedLinkError) {
+            logRepository.error("CoordinatorClient", "Native bridge unavailable: ${e.message}")
+            false
+        }
+
         /** 分块提交被拒后的单帧重发（旧 PC 降级路径）。 */
-        private fun resendSingleFrame(): Boolean {
-            return try {
-                // 仅在 sessionSendLock 内串行化上传，句柄租约通过 beginSend/endSend
-                // 在 sessionOpGate 内快速登记，阻塞式 native 发送不持 sessionOpGate。
-                synchronized(sessionSendLock) {
-                    val handle = beginSend()
-                    if (handle == 0L) {
-                        false
-                    } else {
-                        try {
-                            sessionBridge.sendDistributedTask(
-                                handle = handle,
-                                modelName = modelName,
-                                tileSize = tileSize,
-                                tileOverlap = tileOverlap,
-                                inputFormat = inputFormat,
-                                inputImage = inputBytes,
-                                outputFormat = outputFormat,
-                                outputQuality = settings.normalizedQuality,
-                                encoderSettings = settings,
-                                outputScale = sizingSettings.effectiveOutputScale,
-                                outputWidth = sizingSettings.effectiveOutputWidth,
-                                outputHeight = sizingSettings.effectiveOutputHeight,
-                                resizeFilter = sizingSettings.resizeFilter.wireValue,
-                                allowChunked = false
-                            )
-                        } finally {
-                            endSend(handle)
-                        }
-                    }
-                }
-            } catch (e: UnsatisfiedLinkError) {
-                logRepository.error("CoordinatorClient", "Native bridge unavailable: ${e.message}")
-                false
-            }
+        private fun resendSingleFrame(): Boolean = synchronized(sessionSendLock) {
+            // 仅在 sessionSendLock 内串行化上传，句柄租约通过 beginSend/endSend
+            // 在 sessionOpGate 内快速登记，阻塞式 native 发送不持 sessionOpGate。
+            withSendLease { handle -> sendOnHandle(handle, allowChunked = false) }
         }
 
         /**
@@ -730,64 +717,34 @@ class CoordinatorClient internal constructor(
         )
         task.sentChunked = useChunked
 
-        val send: (Long, Boolean) -> Boolean = { handle, allowChunked ->
-            try {
-                sessionBridge.sendDistributedTask(
-                    handle = handle,
-                    modelName = modelName,
-                    tileSize = normalizedTileSize,
-                    tileOverlap = normalizedOverlap,
-                    inputFormat = inputFormat,
-                    inputImage = inputBytes,
-                    outputFormat = outputFormat,
-                    outputQuality = settings.normalizedQuality,
-                    encoderSettings = settings,
-                    outputScale = sizing.effectiveOutputScale,
-                    outputWidth = sizing.effectiveOutputWidth,
-                    outputHeight = sizing.effectiveOutputHeight,
-                    resizeFilter = sizing.resizeFilter.wireValue,
-                    allowChunked = allowChunked
-                )
-            } catch (e: UnsatisfiedLinkError) {
-                logRepository.error("CoordinatorClient", "Native bridge unavailable: ${e.message}")
-                false
-            }
-        }
-
         // 用 sessionSendLock 串行化后台建连与上传帧，不持 sessionOpGate 执行任何
         // 阻塞式 native I/O，避免主线程 cancelRemoteTask/disconnect 被网络阻塞卡死。
         // 句柄寿命安全由 beginSend/endSend 租约与 closeSession 的延后释放共同保证。
         val sent = synchronized(sessionSendLock) {
-            var handle = beginSend()
-            if (handle == 0L) {
-                if (!recoverOnFailure) {
-                    // 发前路径禁止在这里开新会话（与 awaitResult 抢句柄）。
-                    return Result.failure(
-                        IllegalStateException(
-                            localizedGetString(R.string.remote_error_session_closed)
-                        )
-                    )
-                }
-                if (!openSession(endpoint)) {
-                    return Result.failure(
-                        IllegalStateException(
-                            localizedGetString(
-                                R.string.remote_error_pc_unreachable_reason,
-                                lastNativeError()
+            withSendLease(
+                onMissingHandle = {
+                    if (!recoverOnFailure) {
+                        // 发前路径禁止在这里开新会话（与 awaitResult 抢句柄）。
+                        return Result.failure(
+                            IllegalStateException(
+                                localizedGetString(R.string.remote_error_session_closed)
                             )
                         )
-                    )
+                    }
+                    if (!openSession(endpoint)) {
+                        return Result.failure(
+                            IllegalStateException(
+                                localizedGetString(
+                                    R.string.remote_error_pc_unreachable_reason,
+                                    lastNativeError()
+                                )
+                            )
+                        )
+                    }
+                    beginSend()
                 }
-                handle = beginSend()
-            }
-            if (handle == 0L) {
-                false
-            } else {
-                try {
-                    send(handle, useChunked)
-                } finally {
-                    endSend(handle)
-                }
+            ) { handle ->
+                task.sendOnHandle(handle, allowChunked = useChunked)
             }
         }
         if (sent) {
@@ -810,19 +767,8 @@ class CoordinatorClient internal constructor(
         }
         val resent = synchronized(sessionSendLock) {
             closeSession()
-            if (!openSession(endpoint)) {
-                false
-            } else {
-                val handle = beginSend()
-                if (handle == 0L) {
-                    false
-                } else {
-                    try {
-                        send(handle, false)
-                    } finally {
-                        endSend(handle)
-                    }
-                }
+            openSession(endpoint) && withSendLease { handle ->
+                task.sendOnHandle(handle, allowChunked = false)
             }
         }
         if (!resent) {
@@ -922,71 +868,34 @@ class CoordinatorClient internal constructor(
         (receiveInFlight[handle] ?: 0) > 0 || (sendInFlight[handle] ?: 0) > 0
 
     /**
-     * 门闩内取当前句柄并登记「发送在途」：返回后不持锁，阻塞上传不阻塞
+     * 门闩内取当前句柄并登记在途租约：返回后不持锁，阻塞式 native I/O 不阻塞
      * 取消/掉线。登记与取句柄同处一个临界区，并发的 [closeSession] 只能看到
-     * 未登记（当场释放）或已登记（转交收尾释放）两种一致状态之一。
+     * 未登记（当场释放）或已登记（转交最后一个退出方收尾释放）两种一致状态之一。
      */
-    private fun beginSend(): Long = synchronized(sessionOpGate) {
+    private fun beginLease(inFlight: MutableMap<Long, Int>): Long = synchronized(sessionOpGate) {
         val handle = nativeSessionHandle
         if (handle != 0L) {
-            sendInFlight[handle] = (sendInFlight[handle] ?: 0) + 1
+            inFlight[handle] = (inFlight[handle] ?: 0) + 1
         }
         handle
     }
 
     /**
-     * 门闩内注销本次发送，并在该句柄的发送与接收全部归零时释放延后关闭。
+     * 门闩内注销本次租约，并在该句柄的发送与接收全部归零时释放延后关闭。只动
+     * [handle] 自己的条目：旧会话的收尾绝不会释放（或注销）新会话的句柄。
      */
-    private fun endSend(handle: Long) {
+    private fun endLease(handle: Long, inFlight: MutableMap<Long, Int>) {
         if (handle == 0L) {
             return
         }
         var shouldClose = false
         synchronized(sessionOpGate) {
-            val remaining = (sendInFlight[handle] ?: 1) - 1
+            val remaining = (inFlight[handle] ?: 1) - 1
             if (remaining > 0) {
-                sendInFlight[handle] = remaining
+                inFlight[handle] = remaining
                 return
             }
-            sendInFlight.remove(handle)
-            if (!hasActiveLeaseLocked(handle) && deferredClose.remove(handle)) {
-                shouldClose = true
-            }
-        }
-        if (shouldClose) {
-            closeNativeSession(handle)
-        }
-    }
-
-    /**
-     * 门闩内取当前句柄并登记「接收在途」：返回后不持锁，阻塞接收不阻塞
-     * 取消/掉线。登记与取句柄同处一个临界区，并发的 [closeSession] 只能看到
-     * 两种一致状态之一——未登记（当场释放）或已登记（转交本次接收收尾释放）。
-     */
-    private fun beginReceive(): Long = synchronized(sessionOpGate) {
-        val handle = nativeSessionHandle
-        if (handle != 0L) {
-            receiveInFlight[handle] = (receiveInFlight[handle] ?: 0) + 1
-        }
-        handle
-    }
-
-    /**
-     * 门闩内注销本次接收并释放撞上它的那次延后关闭。只动 [handle] 自己的
-     * 条目：旧会话的接收收尾绝不会释放（或注销）新会话的句柄。
-     */
-    private fun endReceive(handle: Long) {
-        if (handle == 0L) {
-            return
-        }
-        var shouldClose = false
-        synchronized(sessionOpGate) {
-            val remaining = (receiveInFlight[handle] ?: 1) - 1
-            if (remaining > 0) {
-                receiveInFlight[handle] = remaining
-                return
-            }
-            receiveInFlight.remove(handle)
+            inFlight.remove(handle)
             if (!hasActiveLeaseLocked(handle) && deferredClose.remove(handle)) {
                 // 该句柄的 native 发送与接收均已退出；关闭方在门闩内已先摘掉
                 // nativeSessionHandle，路径再也拿不到它，此刻释放安全。
@@ -997,6 +906,29 @@ class CoordinatorClient internal constructor(
             closeNativeSession(handle)
         }
     }
+
+    private fun beginSend(): Long = beginLease(sendInFlight)
+
+    private fun endSend(handle: Long) = endLease(handle, sendInFlight)
+
+    private inline fun withSendLease(
+        onMissingHandle: () -> Long = { 0L },
+        block: (Long) -> Boolean
+    ): Boolean {
+        val handle = beginSend().let { if (it != 0L) it else onMissingHandle() }
+        if (handle == 0L) {
+            return false
+        }
+        return try {
+            block(handle)
+        } finally {
+            endSend(handle)
+        }
+    }
+
+    private fun beginReceive(): Long = beginLease(receiveInFlight)
+
+    private fun endReceive(handle: Long) = endLease(handle, receiveInFlight)
 
     private fun closeNativeSession(handle: Long) {
         try {
