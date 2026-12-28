@@ -16,6 +16,7 @@
 #include "core/distributed/protocol.hpp"
 #include "core/distributed/crypto_session.hpp"
 #include "core/distributed/identity.hpp"
+#include "utils/animated_image.hpp"
 #include "utils/crypto_sodium.hpp"
 #include "utils/image.hpp"
 #include "utils/network.hpp"
@@ -2044,6 +2045,43 @@ int main() {
                 CHECK(decoded->width() == 32 && decoded->height() == 24);
                 std::println("OK process_locally moved encoded buffer (size={} capacity={})",
                              res->size(), res->capacity());
+            }
+
+            // Animated GIF local processing: animated output preserved for gif/webp,
+            // flattened to static first frame for png.
+            {
+                AnimatedImage anim;
+                anim.width = 12;
+                anim.height = 10;
+                anim.loop_count = 0;
+                Image f1(12, 10, 3);
+                std::fill(f1.data(), f1.data() + 12 * 10 * 3, static_cast<uint8_t>(0x30));
+                Image f2(12, 10, 3);
+                std::fill(f2.data(), f2.data() + 12 * 10 * 3, static_cast<uint8_t>(0xC0));
+                anim.frames.push_back(AnimationFrame{std::move(f1), 80});
+                anim.frames.push_back(AnimationFrame{std::move(f2), 120});
+                auto gif_bytes = save_animated_to_memory(anim, "gif", 90);
+                CHECK(gif_bytes.has_value());
+
+                ProcessingConfig cfg;
+                cfg.tile_size = 64;
+                cfg.tile_overlap = 4;
+
+                auto anim_gif_out =
+                    fake_coord.process_locally_animated("gif", *gif_bytes, "fake-payload-x1", cfg, "gif", 90);
+                CHECK(anim_gif_out.has_value());
+                auto decoded_gif = load_animated_from_memory("gif", *anim_gif_out);
+                CHECK(decoded_gif.has_value());
+                CHECK(decoded_gif->frames.size() == 2);
+                CHECK(decoded_gif->width == 12 && decoded_gif->height == 10);
+
+                auto anim_png_out =
+                    fake_coord.process_locally_animated("gif", *gif_bytes, "fake-payload-x1", cfg, "png", 90);
+                CHECK(anim_png_out.has_value());
+                auto decoded_png = Image::load_from_memory("png", *anim_png_out);
+                CHECK(decoded_png.has_value());
+                CHECK(decoded_png->width() == 12 && decoded_png->height() == 10);
+                std::println("OK process_locally_animated preserved 2-frame GIF and flattened PNG fallback");
             }
 
             // End-to-end pipelined chunked batch: 5 multi-chunk submits back-

@@ -1,5 +1,6 @@
 #include "coordinator.hpp"
 #include "coordinator_internal.hpp"
+#include "core/animated_upscale.hpp"
 #include "core/tile_types.hpp"
 #include "core/engine_setup.hpp"
 #include "core/gpu_deep_idle.hpp"
@@ -379,6 +380,152 @@ auto Coordinator::process_locally(
              output_format, detail::format_bytes(encoded->size()));
 
     return std::move(*encoded);
+}
+
+auto Coordinator::process_locally_animated(
+    std::string_view input_format, const std::vector<uint8_t>& compressed_input, const std::string& model_name,
+    const ProcessingConfig& config, const std::string& output_format, int output_quality,
+    const EncoderOptions& encoder_opts, std::function<void(float)> progress_sink,
+    const std::atomic<bool>* cancel_flag) -> std::expected<std::vector<uint8_t>, CoordinatorError> {
+
+    const auto canceled = [cancel_flag] {
+        return cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed);
+    };
+    if (canceled()) {
+        return std::unexpected(CoordinatorError{7, "canceled"});
+    }
+
+    const AnimationInfo anim_info = probe_animation(input_format, compressed_input);
+    if (!anim_info.is_animated) {
+        return std::unexpected(CoordinatorError{3, "Animated input probe failed"});
+    }
+
+    LocalTaskHandler override_handler;
+    {
+        std::lock_guard<std::mutex> lk(engine_mutex_);
+        override_handler = local_task_handler_;
+    }
+    if (override_handler) {
+        return override_handler(model_name, anim_info.width, anim_info.height, anim_info.has_alpha ? 4 : 3,
+                                std::move(progress_sink), cancel_flag);
+    }
+
+    int expected_channels = 0;
+    {
+        std::lock_guard<std::mutex> lk(models_mutex_);
+        if (auto task_model = model_manager_.get_model(model_name)) {
+            expected_channels = task_model->input_channels;
+        }
+    }
+
+    ProcessingConfig anim_config = config;
+    anim_config.output_quality = output_quality;
+    anim_config.encoder = encoder_opts;
+
+    std::expected<AnimatedUpscaleResult, AnimatedUpscaleError> anim_res =
+        std::unexpected(AnimatedUpscaleError{1, "not started"});
+    std::string effective_model;
+    double inf_s = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(engine_mutex_);
+        if (canceled()) {
+            return std::unexpected(CoordinatorError{7, "canceled"});
+        }
+        if (!ensure_engine_ready_locked(model_name)) {
+            return std::unexpected(CoordinatorError{2, "Engine/model not ready: " + model_name});
+        }
+        Engine& engine = *engine_slot_.engine();
+        effective_model = model_name.empty() ? loaded_model_name_ : model_name;
+        const int scale = std::max(1, engine.get_scale_factor());
+        auto resolved = resolve_output_dimensions(anim_info.width, anim_info.height, scale, anim_config);
+        if (!resolved.has_value()) {
+            return std::unexpected(CoordinatorError{3, resolved.error()});
+        }
+
+        int tile_size = anim_config.tile_size;
+        if (tile_size == 0) {
+            TileSizeOptimizer optimizer;
+            ModelConstraints mc;
+            mc.model_name = effective_model;
+            mc.min_tile_size = anim_config.min_tile_size;
+            mc.max_tile_size = anim_config.max_tile_size;
+            tile_size = optimizer.find_optimal_tile_size(engine, mc, anim_config, anim_info.width, anim_info.height);
+            if (tile_size <= 0) {
+                tile_size = engine.get_recommended_tile_size();
+            }
+        }
+
+        TileConfig tc;
+        tc.tile_size = tile_size;
+        tc.overlap = anim_config.tile_overlap;
+        tc.batch_size = 1;
+
+        const int effective_marker_scale = std::max(1, static_cast<int>(std::lround(resolved->effective_scale)));
+        const auto sr_xmp =
+            sr_marker::build_xmp(effective_model, effective_marker_scale, static_cast<int64_t>(std::time(nullptr)));
+
+        std::atomic<bool> local_cancel{false};
+        const std::atomic<bool>& cancel = cancel_flag != nullptr ? *cancel_flag : local_cancel;
+        const auto t_inf_start = std::chrono::steady_clock::now();
+        anim_res = upscale_animated_from_memory(
+            input_format, compressed_input, output_format, "remote animated task", engine, anim_config, tc,
+            expected_channels, sr_xmp,
+            [this, &progress_sink](const ProcessingProgress& p) {
+                const float frac = p.percentage() / 100.0f;
+                if (on_task_progress_) {
+                    on_task_progress_(frac);
+                }
+                if (progress_sink) {
+                    progress_sink(frac);
+                }
+            },
+            cancel);
+        inf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_inf_start).count();
+        engine_slot_.touch(std::chrono::steady_clock::now());
+        note_gpu_activity();
+    }
+
+    if (!anim_res.has_value()) {
+        if (canceled()) {
+            return std::unexpected(CoordinatorError{7, "canceled"});
+        }
+        return std::unexpected(CoordinatorError{4, anim_res.error().message});
+    }
+    if (canceled()) {
+        return std::unexpected(CoordinatorError{7, "canceled"});
+    }
+
+    std::vector<uint8_t> encoded_out;
+    if (anim_res->wrote_static_fallback) {
+        int transport_quality = output_quality;
+        EncoderOptions transport_opts = encoder_opts;
+        if (output_format == "png") {
+            transport_quality = 61;
+            transport_opts.png_level = -1;
+        }
+        const auto sr_xmp = sr_marker::build_xmp(effective_model, anim_res->effective_marker_scale,
+                                                 static_cast<int64_t>(std::time(nullptr)));
+        auto encoded = anim_res->static_first_frame.save_to_memory(output_format, transport_quality, sr_xmp,
+                                                                   transport_opts, anim_res->metadata);
+        if (!encoded) {
+            return std::unexpected(
+                CoordinatorError{5, std::format("output encode failed: {}", encoded.error().message)});
+        }
+        encoded_out = std::move(*encoded);
+    } else {
+        encoded_out = std::move(anim_res->encoded_bytes);
+    }
+
+    if (encoded_out.size() > 0xFFFFFFFFull) {
+        return std::unexpected(CoordinatorError{
+            6, std::format("Encoded output too large for transport ({})", detail::format_bytes(encoded_out.size()))});
+    }
+
+    LOG_INFO("Coordinator", "Local animated upscale done: {} ({}x{}, {} frames, {} -> {})",
+             detail::format_seconds(inf_s), anim_res->out_width, anim_res->out_height, anim_res->frame_count,
+             output_format, detail::format_bytes(encoded_out.size()));
+
+    return encoded_out;
 }
 
 } // namespace upix

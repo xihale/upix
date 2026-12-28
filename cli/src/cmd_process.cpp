@@ -535,7 +535,7 @@ int cmd_process(const args::Process& a) {
                  anim_info.width, anim_info.height, anim_info.frame_count, anim_info.loop_count);
 
         auto engine_state_opt =
-            setup_single_image_engine(a, effective, force_cpu, config.gpu_id, /*log_model_ready=*/false);
+            setup_single_image_engine(a, effective, force_cpu, selected_single_gpu_id, /*log_model_ready=*/false);
         if (!engine_state_opt.has_value()) {
             return 1;
         }
@@ -600,9 +600,9 @@ int cmd_process(const args::Process& a) {
         }
 
         if (machine_output_enabled()) {
-            emit_json_line(std::format(
-                R"({{"t":"saved","path":"{}"}})",
-                json_escape(final_output_path.string())));
+            emit_json_line(std::format(R"({{"t":"saved","path":"{}","wrote_static_fallback":{},"frame_count":{}}})",
+                                       json_escape(final_output_path.string()),
+                                       anim_res->wrote_static_fallback ? "true" : "false", anim_res->frame_count));
             emit_json_line(std::format(
                 R"({{"t":"note","message":"{}x{}"}})",
                 anim_res->out_width, anim_res->out_height));

@@ -115,6 +115,26 @@ inline void drawIcon(ImDrawList* dl, const char* kind, ImVec2 center, float size
     } else if (std::strcmp(kind, "play-outline") == 0) {
         ImVec2 p[3] = {pt(6.5f, 4.8f), pt(19.0f, 12.0f), pt(6.5f, 19.2f)};
         dl->AddPolyline(p, 3, col, ImDrawFlags_Closed, stroke);
+    } else if (std::strcmp(kind, "anim-play") == 0) {
+        dl->AddTriangleFilled(pt(7.5f, 5.2f), pt(18.5f, 12.0f), pt(7.5f, 18.8f), col);
+    } else if (std::strcmp(kind, "anim-pause") == 0) {
+        dl->AddRectFilled(pt(6.5f, 5.2f), pt(10.2f, 18.8f), col, 1.0f * unit);
+        dl->AddRectFilled(pt(13.8f, 5.2f), pt(17.5f, 18.8f), col, 1.0f * unit);
+    } else if (std::strcmp(kind, "anim-prev") == 0) {
+        dl->AddRectFilled(pt(5.5f, 5.8f), pt(7.6f, 18.2f), col, 0.8f * unit);
+        dl->AddTriangleFilled(pt(17.8f, 5.8f), pt(9.0f, 12.0f), pt(17.8f, 18.2f), col);
+    } else if (std::strcmp(kind, "anim-next") == 0) {
+        dl->AddTriangleFilled(pt(6.2f, 5.8f), pt(15.0f, 12.0f), pt(6.2f, 18.2f), col);
+        dl->AddRectFilled(pt(16.4f, 5.8f), pt(18.5f, 18.2f), col, 0.8f * unit);
+    } else if (std::strcmp(kind, "anim-repeat") == 0) {
+        ImVec2 top[4] = {pt(4.5f, 11.0f), pt(4.5f, 7.5f), pt(18.5f, 7.5f), pt(16.0f, 5.0f)};
+        dl->AddPolyline(top, 3, col, 0, stroke);
+        dl->AddLine(pt(18.5f, 7.5f), pt(15.8f, 4.8f), col, stroke);
+        dl->AddLine(pt(18.5f, 7.5f), pt(15.8f, 10.2f), col, stroke);
+        ImVec2 bot[3] = {pt(19.5f, 13.0f), pt(19.5f, 16.5f), pt(5.5f, 16.5f)};
+        dl->AddPolyline(bot, 3, col, 0, stroke);
+        dl->AddLine(pt(5.5f, 16.5f), pt(8.2f, 13.8f), col, stroke);
+        dl->AddLine(pt(5.5f, 16.5f), pt(8.2f, 19.2f), col, stroke);
     } else if (std::strcmp(kind, "win-minimize") == 0) {
         dl->AddLine(pt(6, 12), pt(18, 12), col, stroke);
     } else if (std::strcmp(kind, "win-maximize") == 0) {

@@ -171,7 +171,7 @@ struct Events {
     std::vector<std::string> errors;
     BatchCallbacks callbacks() {
         BatchCallbacks cb;
-        cb.on_saved = [this](const std::string& p) { saved.push_back(p); };
+        cb.on_saved = [this](const std::string& p, const SavedTaskInfo&) { saved.push_back(p); };
         cb.on_error = [this](const std::string& p, const std::string& r) {
             (void)p;
             errors.push_back(r);

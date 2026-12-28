@@ -121,7 +121,7 @@ struct Harness {
         cfg.batch_size = 1;
         cfg.output_format = "png";
         cfg.output_quality = 90;
-        cb.on_saved = [this](const std::string& p) {
+        cb.on_saved = [this](const std::string& p, const upix::SavedTaskInfo&) {
             std::lock_guard<std::mutex> lock(mu);
             saved.push_back(p);
         };

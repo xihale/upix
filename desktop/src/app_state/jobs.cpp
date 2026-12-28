@@ -392,7 +392,9 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                 });
             }
         };
-        cb.on_saved = [this, &cbMtx, &completedTasks, &lastActiveIdx, &pathToInputIdx, &outPathToInputIdx, &outStemToInputIdx, &startByInput, &runSnap](const std::string& finalOut) {
+        cb.on_saved = [this, &cbMtx, &completedTasks, &lastActiveIdx, &pathToInputIdx, &outPathToInputIdx,
+                       &outStemToInputIdx, &startByInput,
+                       &runSnap](const std::string& finalOut, const upix::SavedTaskInfo& savedInfo) {
             size_t idxCopy = 0;
             double itemSec = 0.0;
             {
@@ -424,7 +426,7 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
             if (idxCopy < runSnap.inputs.size() && !runSnap.inputs[idxCopy].is_dir) {
                 inDims = upix::Image::probe_dimensions(runSnap.inputs[idxCopy].path);
             }
-            post([this, finalOut, szStr, idxCopy, itemSec, outDims, inDims]() {
+            post([this, finalOut, szStr, idxCopy, itemSec, outDims, inDims, savedInfo]() {
                 if (std::find(snap_.job.outputs.begin(), snap_.job.outputs.end(), finalOut) == snap_.job.outputs.end()) {
                     snap_.job.outputs.push_back(finalOut);
                 }
@@ -441,6 +443,8 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                     snap_.inputs[idxCopy].output_path = finalOut;
                     snap_.inputs[idxCopy].skipped = false;
                     snap_.inputs[idxCopy].skip_reason = upix::SkipReason::AlreadySuperResolved;
+                    snap_.inputs[idxCopy].wrote_static_fallback = savedInfo.wrote_static_fallback;
+                    snap_.inputs[idxCopy].output_frame_count = savedInfo.frame_count;
                     snap_.inputs[idxCopy].error_message.clear();
                     snap_.inputs[idxCopy].error_detail.clear();
                     if (inDims) {
@@ -449,11 +453,16 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                     }
                     if (!snap_.inputs[idxCopy].is_dir) {
                         snap_.inputs[idxCopy].status_kind = 2;
-                        snap_.inputs[idxCopy].status_text = upix::i18n::fmt(upix::i18n::Key::StatusDoneFmt, itemSec);
+                        snap_.inputs[idxCopy].status_text =
+                            savedInfo.wrote_static_fallback ? upix::i18n::tr(upix::i18n::Key::StatusStaticFallback)
+                                                            : upix::i18n::fmt(upix::i18n::Key::StatusDoneFmt, itemSec);
                     } else if (snap_.inputs[idxCopy].status_kind != 3) {
                         snap_.inputs[idxCopy].status_kind = 2;
                         snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusBatchDone);
                     }
+                }
+                if (savedInfo.wrote_static_fallback) {
+                    assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeStaticFallback), NoticeSeverity::Warning);
                 }
             });
         };

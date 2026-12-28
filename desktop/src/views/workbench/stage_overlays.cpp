@@ -133,6 +133,7 @@ const char* inferInputFormatLabel(const upix::gui::InputItem* active) {
         if (eqi(ext, "png")) return "PNG";
         if (eqi(ext, "jpg") || eqi(ext, "jpeg")) return "JPEG";
         if (eqi(ext, "webp")) return "WebP";
+        if (eqi(ext, "gif")) return "GIF";
         if (eqi(ext, "avif")) return "AVIF";
         if (eqi(ext, "tif") || eqi(ext, "tiff")) return "TIFF";
         if (eqi(ext, "bmp")) return "BMP";
@@ -727,6 +728,194 @@ void renderRunningTelemetryPill(ImDrawList* dl, const upix::ui::flex::Rect& view
     const float frac = std::clamp(static_cast<float>(snap.job.percent) / 100.0f, 0.0f, 1.0f);
     ctl::progressBar(dl, ImGui::GetID("##tele_progress"), progR.p0(), progR.w, frac, progH);
     drawTextFit(dl, monoFont, monoFs, statsR, withAlpha(t.mute, enterT), statsBuf, statsSz.x);
+}
+
+void renderAnimatedMetadataPill(ImDrawList* dl, const upix::ui::flex::Rect& viewRect, const UiViewState& ui,
+                                const upix::gui::Snapshot& snap, const upix::gui::InputItem* activeItem) {
+    if (!activeItem || !activeItem->is_animated) return;
+    using namespace upix::ui;
+    const auto& t = geist::tokens();
+    ImFont* sansFont = ui.fontSans ? ui.fontSans : ImGui::GetFont();
+    ImFont* monoFont = ui.fontMono ? ui.fontMono : sansFont;
+    const float monoFs = dp(geist::type::MONO);
+    const float rSm = dp(geist::radius::SM);
+
+    const char* fmtLbl = inferInputFormatLabel(activeItem);
+    if (!fmtLbl || fmtLbl[0] == '\0') fmtLbl = "GIF";
+    const int frames = activeItem->frame_count > 1 ? activeItem->frame_count : std::max(1, ui.animTotalFrames);
+
+    int inW = activeItem->width > 0 ? activeItem->width : snap.job.in_w;
+    int inH = activeItem->height > 0 ? activeItem->height : snap.job.in_h;
+    const VulkanTexture& before = ui.activeBeforeTex();
+    if ((inW <= 0 || inH <= 0) && before.valid()) {
+        inW = before.width;
+        inH = before.height;
+    }
+
+    int outW = snap.job.out_w;
+    int outH = snap.job.out_h;
+    if ((outW <= 0 || outH <= 0) && inW > 0 && inH > 0) {
+        upix::ProcessingConfig previewCfg;
+        previewCfg.double_upscale = snap.double_upscale;
+        if (snap.output_size_mode == "scale" && snap.output_scale > 0.0) {
+            previewCfg.output_scale = snap.output_scale;
+        } else if (snap.output_size_mode == "custom") {
+            previewCfg.output_width = snap.output_width;
+            previewCfg.output_height = snap.output_height;
+        }
+        if (auto resolved = upix::resolve_output_dimensions(inW, inH, modelScaleFor(snap), previewCfg)) {
+            outW = resolved->width;
+            outH = resolved->height;
+        }
+    }
+
+    char labelBuf[160] = {};
+    const char* label =
+        (inW > 0 && inH > 0 && outW > 0 && outH > 0)
+            ? formatKeyInto(labelBuf, upix::i18n::Key::AnimPillDimsFmt, fmtLbl, frames, inW, inH, outW, outH)
+            : formatKeyInto(labelBuf, upix::i18n::Key::AnimPillFmt, fmtLbl, frames);
+
+    const ImVec2 txtSz = calcText(monoFont, monoFs, label);
+    const float padX = dp(10.0f);
+    const float padY = dp(4.0f);
+    const float dotR = dp(3.0f);
+    const float dotGap = dp(7.0f);
+    const float maxW = std::max(dp(120.0f), viewRect.w - dp(24.0f));
+    const float pillW = std::min(maxW, padX * 2.0f + dotR * 2.0f + dotGap + std::ceil(txtSz.x));
+    const float pillH = std::ceil(txtSz.y) + padY * 2.0f;
+
+    const ImVec2 p0 = snapPt(viewRect.x + dp(12.0f), viewRect.y + dp(12.0f));
+    const ImVec2 p1 = snapPt(p0.x + pillW, p0.y + pillH);
+    ctl::finish(dl, p0, p1, ctl::Finish::Whisper, rSm);
+    dl->AddRect(p0, p1, t.outline, rSm, 0, hairlinePx());
+    const ImVec2 dotC = snapPt(p0.x + padX + dotR, (p0.y + p1.y) * 0.5f);
+    dl->AddCircleFilled(dotC, dotR, t.accent, 12);
+    const float textX = p0.x + padX + dotR * 2.0f + dotGap;
+    const float textW = std::max(1.0f, p1.x - padX - textX);
+    drawTextFit(dl, monoFont, monoFs, flex::Rect{textX, p0.y, textW, pillH}, t.ink, label, txtSz.x);
+}
+
+void renderStaticFallbackBanner(ImDrawList* dl, const upix::ui::flex::Rect& viewRect, const UiViewState& ui,
+                                const upix::gui::InputItem* activeItem) {
+    if (!activeItem || !activeItem->wrote_static_fallback) return;
+    using namespace upix::ui;
+    const auto& t = geist::tokens();
+    ImFont* sansFont = ui.fontSans ? ui.fontSans : ImGui::GetFont();
+    const float smallFs = dp(geist::type::BODY_SMALL);
+    const float rMd = dp(geist::radius::MD);
+
+    const char* msg = upix::i18n::tr(upix::i18n::Key::AnimFallbackBanner);
+    const ImVec2 msgSz = calcText(sansFont, smallFs, msg);
+    const float padX = dp(12.0f);
+    const float padY = dp(6.0f);
+    const float dotR = dp(3.5f);
+    const float gap = dp(8.0f);
+    const float maxW = std::max(dp(180.0f), viewRect.w - dp(32.0f));
+    const float pillW = std::min(maxW, padX * 2.0f + dotR * 2.0f + gap + std::ceil(msgSz.x));
+    const float pillH = std::ceil(msgSz.y) + padY * 2.0f;
+
+    const float x0 = snapPx(viewRect.x + (viewRect.w - pillW) * 0.5f);
+    const float y0 = snapPx(viewRect.y + dp(44.0f));
+    const ImVec2 p0(x0, y0);
+    const ImVec2 p1(snapPx(x0 + pillW), snapPx(y0 + pillH));
+
+    ctl::finish(dl, p0, p1, ctl::Finish::Whisper, rMd);
+    dl->AddRect(p0, p1, t.warning, rMd, 0, hairlinePx());
+    dl->AddCircleFilled(snapPt(p0.x + padX + dotR, (p0.y + p1.y) * 0.5f), dotR, t.warning, 12);
+    const float textX = p0.x + padX + dotR * 2.0f + gap;
+    const float textW = std::max(1.0f, p1.x - padX - textX);
+    drawTextFit(dl, sansFont, smallFs, flex::Rect{textX, p0.y, textW, pillH}, t.ink, msg, msgSz.x);
+}
+
+void renderAnimPlaybackBar(ImDrawList* dl, const upix::ui::flex::Rect& viewRect, const upix::ui::flex::Rect& zoomCapR,
+                           UiViewState& ui, bool modal) {
+    if (ui.animTotalFrames <= 1) return;
+    using namespace upix::ui;
+    const auto& t = geist::tokens();
+    ImFont* sansFont = ui.fontSans ? ui.fontSans : ImGui::GetFont();
+    ImFont* monoFont = ui.fontMono ? ui.fontMono : sansFont;
+    const float monoFs = dp(geist::type::MONO);
+    const float barH = dp(34.0f);
+    const float btnSz = dp(26.0f);
+    const float padX = dp(8.0f);
+    const float gap = dp(6.0f);
+    const float barR = barH * 0.5f;
+
+    const int total = std::max(1, ui.animTotalFrames);
+    const int cur1 = std::clamp(ui.animFrameIdx, 0, total - 1) + 1;
+    char readoutBuf[48] = {};
+    const char* readout = formatKeyInto(readoutBuf, upix::i18n::Key::AnimFrameReadoutFmt, cur1, total);
+    char maxReadoutBuf[48] = {};
+    const char* maxReadout = formatKeyInto(maxReadoutBuf, upix::i18n::Key::AnimFrameReadoutFmt, total, total);
+    const float readoutW = std::max(dp(72.0f), std::ceil(calcText(monoFont, monoFs, maxReadout).x) + dp(4.0f));
+
+    const float fixedW = padX * 2.0f + btnSz * 4.0f + readoutW + gap * 5.0f;
+    const float maxBarW = std::max(dp(240.0f), viewRect.w - dp(24.0f));
+    const float sliderW = std::clamp(dp(180.0f), dp(64.0f), std::max(dp(64.0f), maxBarW - fixedW));
+    const float barW = std::min(maxBarW, fixedW + sliderW);
+
+    const float bx0 = snapPx(viewRect.x + (viewRect.w - barW) * 0.5f);
+    const float by1 = snapPx(zoomCapR.y - dp(8.0f));
+    const float by0 = snapPx(by1 - barH);
+    const ImVec2 p0(bx0, by0);
+    const ImVec2 p1(snapPx(bx0 + barW), by1);
+
+    ctl::finish(dl, p0, p1, ctl::Finish::Capsule, barR);
+    dl->AddRect(p0, p1, t.outline, barR, 0, hairlinePx());
+
+    const float btnY = snapPx(by0 + (barH - btnSz) * 0.5f);
+    float x = snapPx(bx0 + padX);
+
+    using upix::i18n::Key;
+    using upix::i18n::tr;
+    if (ctl::iconAction(dl, ImGui::GetID("##anim_play_pause"), ImVec2(x, btnY), btnSz,
+                        ui.animPlaying ? "anim-pause" : "anim-play",
+                        tr(ui.animPlaying ? Key::AnimPauseTip : Key::AnimPlayTip), sansFont, dp(13.0f), btnSz * 0.5f,
+                        !modal, false)) {
+        ui.animPlaying = !ui.animPlaying;
+        ui.animLastTick = std::chrono::steady_clock::now();
+        ui.animAccumMs = 0.0;
+        if (ui.animPlaying && !ui.animLoop && ui.animFrameIdx >= total - 1) {
+            ui.animFrameIdx = 0;
+        }
+    }
+    x = snapPx(x + btnSz + gap);
+
+    if (ctl::iconAction(dl, ImGui::GetID("##anim_prev"), ImVec2(x, btnY), btnSz, "anim-prev", tr(Key::AnimPrevFrameTip),
+                        sansFont, dp(13.0f), btnSz * 0.5f, !modal, false)) {
+        ui.animPlaying = false;
+        ui.animAccumMs = 0.0;
+        ui.animFrameIdx = (ui.animFrameIdx - 1 + total) % total;
+    }
+    x = snapPx(x + btnSz + gap);
+
+    if (ctl::iconAction(dl, ImGui::GetID("##anim_next"), ImVec2(x, btnY), btnSz, "anim-next", tr(Key::AnimNextFrameTip),
+                        sansFont, dp(13.0f), btnSz * 0.5f, !modal, false)) {
+        ui.animPlaying = false;
+        ui.animAccumMs = 0.0;
+        ui.animFrameIdx = (ui.animFrameIdx + 1) % total;
+    }
+    x = snapPx(x + btnSz + gap);
+
+    const float availSliderW = std::max(dp(40.0f), (p1.x - padX - btnSz - gap - readoutW - gap) - x);
+    const float sliderY = snapPx(by0 + (barH - dp(ctl::geom::SLIDER_H)) * 0.5f);
+    int frameVal = std::clamp(ui.animFrameIdx, 0, total - 1);
+    if (ctl::slider(dl, ImGui::GetID("##anim_scrubber"), ImVec2(x, sliderY), availSliderW, frameVal, 0, total - 1,
+                    !modal)) {
+        ui.animPlaying = false;
+        ui.animAccumMs = 0.0;
+        ui.animFrameIdx = std::clamp(frameVal, 0, total - 1);
+    }
+    x = snapPx(x + availSliderW + gap);
+
+    drawTextFitCentered(dl, monoFont, monoFs, flex::Rect{x, by0, readoutW, barH}, t.body, readout,
+                        calcText(monoFont, monoFs, readout).x);
+    x = snapPx(x + readoutW + gap);
+
+    if (ctl::iconAction(dl, ImGui::GetID("##anim_loop"), ImVec2(x, btnY), btnSz, "anim-repeat", tr(Key::AnimLoopTip),
+                        sansFont, dp(13.0f), btnSz * 0.5f, !modal, ui.animLoop)) {
+        ui.animLoop = !ui.animLoop;
+    }
 }
 
 void renderSkippedNoticePill(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,

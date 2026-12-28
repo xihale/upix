@@ -249,6 +249,9 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
         } else if (item.skipped) {
             dotCol = t.warning;
             stStr = tr(Key::StatusSkipped);
+        } else if (item.status_kind == 2 && item.wrote_static_fallback) {
+            dotCol = t.warning;
+            stStr = tr(Key::StatusStaticFallback);
         } else if (item.status_kind == 2) {
             dotCol = t.accent;
             stStr = tr(Key::DockDone);
@@ -310,6 +313,29 @@ void renderFilmstripDock(ImDrawList* dl, const upix::ui::flex::Rect& dockRect, U
         dl->AddRectFilled(dc0, dc1, motion::mix(cardRestBg, cardHovBg, cardHovT), rMd);
 
         drawMiniThumb(dl, snapPt(thumbR.p0()), snapPt(thumbR.p1()), ui, rSm, i, item.path);
+        if (item.is_animated) {
+            const char* fmtLbl = inferInputFormatLabel(&item);
+            if (!fmtLbl || fmtLbl[0] == '\0') fmtLbl = "GIF";
+            const float bFs = dp(9.0f);
+            const float bPadX = dp(3.0f);
+            const float maxBadgeW = thumbR.w - dp(4.0f);
+            char badgeBuf[24] = {};
+            const char* badgeTxt =
+                item.frame_count > 1 ? formatInto(badgeBuf, "{} · {}f", fmtLbl, item.frame_count) : fmtLbl;
+            ImVec2 bSz = calcText(monoFont, bFs, badgeTxt);
+            if (item.frame_count > 1 && std::ceil(bSz.x) + bPadX * 2.0f > maxBadgeW) {
+                badgeTxt = formatInto(badgeBuf, "{}f", item.frame_count);
+                bSz = calcText(monoFont, bFs, badgeTxt);
+            }
+            const float bH = std::ceil(bSz.y) + dp(2.0f);
+            const float bW = std::min(maxBadgeW, std::ceil(bSz.x) + bPadX * 2.0f);
+            const ImVec2 bp0 = snapPt(thumbR.x + dp(2.0f), thumbR.bottom() - bH - dp(2.0f));
+            const ImVec2 bp1 = snapPt(bp0.x + bW, bp0.y + bH);
+            dl->AddRectFilled(bp0, bp1, withAlpha(hex(0x09090B), 0.82f), dp(2.5f));
+            drawTextFitCentered(dl, monoFont, bFs,
+                                flex::Rect{bp0.x + dp(1.0f), bp0.y, std::max(1.0f, bW - dp(2.0f)), bH}, hex(0xF4F4F5),
+                                badgeTxt, bSz.x);
+        }
 
         const ImVec2 dotC = snapPt(dotR.center());
         if (item.status_kind == 1) {

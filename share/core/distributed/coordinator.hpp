@@ -117,6 +117,12 @@ public:
                          const std::atomic<bool>* cancel_flag = nullptr,
                          const ImageMetadata& metadata = {}) -> std::expected<std::vector<uint8_t>, CoordinatorError>;
 
+    auto process_locally_animated(
+        std::string_view input_format, const std::vector<uint8_t>& compressed_input, const std::string& model_name,
+        const ProcessingConfig& config, const std::string& output_format, int output_quality,
+        const EncoderOptions& encoder_opts = {}, std::function<void(float)> progress_sink = nullptr,
+        const std::atomic<bool>* cancel_flag = nullptr) -> std::expected<std::vector<uint8_t>, CoordinatorError>;
+
     auto& on_task_progress() { return on_task_progress_; }
     auto& on_pending_approval() { return on_pending_approval_; }
 
@@ -237,11 +243,15 @@ private:
         bool ready = false;
         bool ok = false;
         std::string error;                 // reply_error text on !ok
-        std::vector<uint8_t> pixels;       // normalized u8 image on ok
+        std::vector<uint8_t> pixels;       // normalized u8 image on ok (static inputs)
         ImageMetadata metadata;
         int width = 0;
         int height = 0;
         int channels = 0;
+        bool is_animated = false;
+        int frame_count = 0;
+        std::string animated_input_format;
+        std::vector<uint8_t> animated_raw_bytes;
         std::unique_ptr<std::jthread> worker;  // joins on destruction
     };
 
@@ -270,14 +280,10 @@ private:
     // the worker's inline path and the submit-ahead prefetch thread so both
     // produce byte-identical inputs. Returns nullopt on success; on failure
     // returns the reply_error text (identical wording to the inline path).
-    auto prepare_task_input(
-        const ClientTaskSubmit& task,
-        const std::vector<uint8_t>& compressed,
-        std::vector<uint8_t>& pixels_out,
-        int& width_out,
-        int& height_out,
-        int& channels_out,
-        ImageMetadata& metadata_out) -> std::optional<std::string>;
+    auto prepare_task_input(const ClientTaskSubmit& task, const std::vector<uint8_t>& compressed,
+                            std::vector<uint8_t>& pixels_out, int& width_out, int& height_out, int& channels_out,
+                            ImageMetadata& metadata_out, bool& is_animated_out, int& frame_count_out,
+                            std::string& animated_input_format_out) -> std::optional<std::string>;
 
     // Spawn the prefetch decoder for a fully-available head entry (its
     // AheadDecode must already be assigned). The jthread is owned by the

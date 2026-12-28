@@ -159,10 +159,52 @@ struct UiViewState {
     std::string beforeTexPath;
     std::string beforePendingPath;
     uint64_t beforeDecodeGen = 0;
+    std::vector<VulkanTexture> beforeAnimFrames;
+    std::vector<int> beforeAnimDelaysMs;
     VulkanTexture afterTex;
     std::string afterTexPath;
     std::string afterPendingPath;
     uint64_t afterDecodeGen = 0;
+    std::vector<VulkanTexture> afterAnimFrames;
+    std::vector<int> afterAnimDelaysMs;
+
+    // Synchronized multi-frame animation playback state for the compare stage.
+    bool animPlaying = false;
+    bool animLoop = true;
+    int animFrameIdx = 0;
+    int animTotalFrames = 0;
+    double animAccumMs = 0.0;
+    std::chrono::steady_clock::time_point animLastTick{};
+    std::string animSourcePath;
+
+    const VulkanTexture& activeBeforeTex() const noexcept {
+        if (!beforeAnimFrames.empty()) {
+            const size_t idx =
+                static_cast<size_t>(std::clamp(animFrameIdx, 0, static_cast<int>(beforeAnimFrames.size()) - 1));
+            if (beforeAnimFrames[idx].valid()) return beforeAnimFrames[idx];
+        }
+        return beforeTex;
+    }
+
+    const VulkanTexture& activeAfterTex() const noexcept {
+        if (!afterAnimFrames.empty()) {
+            const size_t idx =
+                static_cast<size_t>(std::clamp(animFrameIdx, 0, static_cast<int>(afterAnimFrames.size()) - 1));
+            if (afterAnimFrames[idx].valid()) return afterAnimFrames[idx];
+        }
+        return afterTex;
+    }
+
+    int activeAnimFrameCount() const noexcept {
+        return std::max(static_cast<int>(beforeAnimFrames.size()), static_cast<int>(afterAnimFrames.size()));
+    }
+
+    int currentAnimDelayMs() const noexcept {
+        const auto& delays = !beforeAnimDelaysMs.empty() ? beforeAnimDelaysMs : afterAnimDelaysMs;
+        if (delays.empty()) return 100;
+        const size_t idx = static_cast<size_t>(std::clamp(animFrameIdx, 0, static_cast<int>(delays.size()) - 1));
+        return std::clamp(delays[idx], 20, 10000);
+    }
 
     VulkanTexture checkerTex;
     ImU32 checkerTexA = 0;
@@ -242,10 +284,12 @@ inline void drawCheckerboard(ImDrawList* dl, ImVec2 p0, ImVec2 p1,
 
 inline void drawStageArtwork(ImDrawList* dl, ImVec2 p0, ImVec2 p1, bool highRes, const UiViewState& ui, bool nearest = false) {
     using namespace upix::ui;
-    const VulkanTexture& tex = (highRes && ui.afterTex.valid()) ? ui.afterTex : ui.beforeTex;
+    const VulkanTexture& after = ui.activeAfterTex();
+    const VulkanTexture& before = ui.activeBeforeTex();
+    const VulkanTexture& tex = (highRes && after.valid()) ? after : before;
     if (tex.valid()) {
         const ImU32 beforeTint = IM_COL32_WHITE;
-        const ImU32 tint = (highRes || !ui.afterTex.valid()) ? IM_COL32_WHITE : beforeTint;
+        const ImU32 tint = (highRes || !after.valid()) ? IM_COL32_WHITE : beforeTint;
         dl->AddImage((ImTextureID)(intptr_t)tex.descriptor(nearest), p0, p1, ImVec2(0, 0), ImVec2(1, 1), tint);
         return;
     }
@@ -265,7 +309,8 @@ inline void drawMiniThumb(ImDrawList* dl, ImVec2 p0, ImVec2 p1, const UiViewStat
             return;
         }
     }
-    const VulkanTexture& fallback = ui.beforeTex.valid() ? ui.beforeTex : ui.afterTex;
+    const VulkanTexture& before = ui.activeBeforeTex();
+    const VulkanTexture& fallback = before.valid() ? before : ui.activeAfterTex();
     if (fallback.valid()) {
         float ox = static_cast<float>(cropIdx % 3) * 0.08f;
         float oy = static_cast<float>((cropIdx / 2) % 2) * 0.08f;

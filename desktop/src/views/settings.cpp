@@ -261,9 +261,8 @@ void keepNavFocusInView(const upix::ui::flex::Rect& r, const ScrollCtx& sc) {
 
 bool isLosslessOnlyFormat(const upix::gui::Snapshot& snap) {
     return !snap.overwrite_original &&
-           (snap.format == "png" || snap.format == "tiff" ||
-            snap.format == "tif" || snap.format == "bmp" ||
-            (snap.format == "webp" && snap.webp_lossless));
+           (snap.format == "png" || snap.format == "gif" || snap.format == "tiff" || snap.format == "tif" ||
+            snap.format == "bmp" || (snap.format == "webp" && snap.webp_lossless));
 }
 
 const char* gpuDeviceSubtitle(const upix::gui::Snapshot& snap) {
@@ -545,21 +544,20 @@ void drawEncodingSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const
     drawSectionCard(dl, s.sec);
     drawSectionTitle(dl, sansMed, fx, s.sec.header, tr(Key::SettingsSecEncoding));
 
-    const char* kFmtLabels[7] = {tr(Key::CommonFollow), "PNG", "JPEG", "WebP", "AVIF", "TIFF", "BMP"};
-    static constexpr const char* kFmtVals[7] = {"", "png", "jpg", "webp", "avif", "tiff", "bmp"};
+    const char* kFmtLabels[8] = {tr(Key::CommonFollow), "PNG", "JPEG", "WebP", "GIF", "AVIF", "TIFF", "BMP"};
+    static constexpr const char* kFmtVals[8] = {"", "png", "jpg", "webp", "gif", "avif", "tiff", "bmp"};
     drawRowHover(dl, fx, s.fmt.row, "row-fmt", sc, s.fmt.enabled);
     drawTitleSub(dl, sansMed, subFont, fx, s.fmt.text, tr(Key::SettingsDefaultFmt),
                  defaultFmtSubtitle(snap), s.fmt.enabled);
     int fmtIdx = 0;
     if (!snap.overwrite_original) {
         const std::string_view curFmt = (snap.format == "tif") ? std::string_view("tiff") : std::string_view(snap.format);
-        for (int i = 0; i < 7; ++i) {
+        for (int i = 0; i < 8; ++i) {
             if (curFmt == kFmtVals[i]) fmtIdx = i;
         }
     }
-    const bool fmtChanged = ctl::selectField(dl, ImGui::GetID("sel-fmt"), fx.p0(s.fmt.control),
-                                             fx.size(s.fmt.control), kFmtLabels, 7, fmtIdx, ctlFont,
-                                             s.fmt.enabled);
+    const bool fmtChanged = ctl::selectField(dl, ImGui::GetID("sel-fmt"), fx.p0(s.fmt.control), fx.size(s.fmt.control),
+                                             kFmtLabels, 8, fmtIdx, ctlFont, s.fmt.enabled);
     if (snap.overwrite_original) {
         const flex::Rect fr = fx.rect(s.fmt.control);
         ctl::tooltip(dl, ImGui::GetID("settings_fmt_locked_tip"), fr.p0(), fr.p1(),

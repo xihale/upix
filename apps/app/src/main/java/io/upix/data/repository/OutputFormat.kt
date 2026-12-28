@@ -49,3 +49,17 @@ internal fun resolveOutputExtension(
     }
     return extension
 }
+
+/**
+ * Returns true when an animated GIF/WebP input will be flattened to a static
+ * single-frame output under the current local/remote execution settings.
+ */
+internal fun willFlattenAnimation(
+    isAnimated: Boolean,
+    useRemotePc: Boolean,
+    requested: OutputImageFormat
+): Boolean {
+    if (!isAnimated) return false
+    if (!useRemotePc) return true
+    return requested != OutputImageFormat.FOLLOW && requested != OutputImageFormat.WEBP
+}

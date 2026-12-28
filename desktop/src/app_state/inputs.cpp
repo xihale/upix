@@ -1,5 +1,7 @@
 #include "app_state/internal.hpp"
 #include "i18n.hpp"
+#include "utils/animated_image.hpp"
+#include "utils/image.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -19,8 +21,8 @@ namespace detail {
 bool isSupportedImage(const fs::path& p) {
     std::string ext = p.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" ||
-           ext == ".avif" || ext == ".tif" || ext == ".tiff" || ext == ".bmp";
+    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" || ext == ".avif" ||
+           ext == ".tif" || ext == ".tiff" || ext == ".bmp";
 }
 
 bool shouldSkipUpixDir(const fs::path& p) {
@@ -94,6 +96,21 @@ PathScanResult scanPathsForInputs(const std::vector<std::string>& paths, bool re
             item.status_text = upix::i18n::fmt(upix::i18n::Key::StatusImageCountFmt, cnt);
         } else {
             item.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
+            std::string ext = p.extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+            if (ext == ".gif" || ext == ".webp") {
+                if (auto rawBytes = upix::Image::load_raw(clean)) {
+                    const upix::AnimationInfo anim = upix::probe_animation(ext, *rawBytes);
+                    if (anim.width > 0 && anim.height > 0) {
+                        item.width = anim.width;
+                        item.height = anim.height;
+                    }
+                    if (anim.is_animated) {
+                        item.is_animated = true;
+                        item.frame_count = anim.frame_count;
+                    }
+                }
+            }
         }
         res.items.push_back(std::move(item));
     }

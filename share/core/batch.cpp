@@ -449,6 +449,8 @@ auto BatchRunner::infer_prepared_task(
         processed.out_height = anim_res->out_height;
         processed.channels = anim_res->channels;
         processed.scale = anim_res->effective_marker_scale;
+        processed.wrote_static_fallback = anim_res->wrote_static_fallback;
+        processed.frame_count = anim_res->frame_count;
         if (anim_res->wrote_static_fallback) {
             processed.pixel_bytes = anim_res->static_first_frame.size();
             processed.output_image = std::move(anim_res->static_first_frame);
@@ -1017,7 +1019,10 @@ auto BatchRunner::save_processed_task(ProcessedTask&& processed,
                                                        finish_res.error().message);
             return false;
         }
-        if (callbacks.on_saved) callbacks.on_saved(final_out_path.string());
+        if (callbacks.on_saved) {
+            callbacks.on_saved(final_out_path.string(),
+                               SavedTaskInfo{processed.wrote_static_fallback, processed.frame_count});
+        }
         return true;
     }
 
@@ -1070,7 +1075,10 @@ auto BatchRunner::save_processed_task(ProcessedTask&& processed,
             if (callbacks.on_error) callbacks.on_error(processed.in_path, write_res.error().message);
             return false;
         }
-        if (callbacks.on_saved) callbacks.on_saved(final_out_path.string());
+        if (callbacks.on_saved) {
+            callbacks.on_saved(final_out_path.string(),
+                               SavedTaskInfo{processed.wrote_static_fallback, processed.frame_count});
+        }
         return true;
     }
 
@@ -1087,7 +1095,10 @@ auto BatchRunner::save_processed_task(ProcessedTask&& processed,
         return false;
     }
 
-    if (callbacks.on_saved) callbacks.on_saved(final_out_path.string());
+    if (callbacks.on_saved) {
+        callbacks.on_saved(final_out_path.string(),
+                           SavedTaskInfo{processed.wrote_static_fallback, processed.frame_count});
+    }
     return true;
 }
 

@@ -28,15 +28,17 @@ void renderStageCanvas(ImDrawList* dl, const upix::ui::flex::Rect& stageWellR,
 
     float refW = viewW;
     float refH = viewH;
+    const VulkanTexture& activeBefore = ui.activeBeforeTex();
+    const VulkanTexture& activeAfter = ui.activeAfterTex();
     if (isCompare && snap.job.out_w > 0 && snap.job.out_h > 0) {
         refW = static_cast<float>(snap.job.out_w);
         refH = static_cast<float>(snap.job.out_h);
-    } else if (isCompare && ui.afterTex.valid() && ui.afterTex.width > 0 && ui.afterTex.height > 0) {
-        refW = static_cast<float>(ui.afterTex.width);
-        refH = static_cast<float>(ui.afterTex.height);
-    } else if (ui.beforeTex.valid() && ui.beforeTex.width > 0 && ui.beforeTex.height > 0) {
-        refW = static_cast<float>(ui.beforeTex.width);
-        refH = static_cast<float>(ui.beforeTex.height);
+    } else if (isCompare && activeAfter.valid() && activeAfter.width > 0 && activeAfter.height > 0) {
+        refW = static_cast<float>(activeAfter.width);
+        refH = static_cast<float>(activeAfter.height);
+    } else if (activeBefore.valid() && activeBefore.width > 0 && activeBefore.height > 0) {
+        refW = static_cast<float>(activeBefore.width);
+        refH = static_cast<float>(activeBefore.height);
     } else if (activeItem && activeItem->width > 0 && activeItem->height > 0) {
         refW = static_cast<float>(activeItem->width);
         refH = static_cast<float>(activeItem->height);
@@ -137,7 +139,9 @@ void renderStageCanvas(ImDrawList* dl, const upix::ui::flex::Rect& stageWellR,
         ui.zoom = nextZoom;
     }
 
-    const float zoomCapTopY = snapPx(stageWellR.bottom() - dp(detail::kZoomCapsuleMargin) - dp(detail::kZoomCapsuleH));
+    const float animBarReserve = (ui.animTotalFrames > 1 && !isRunning && !isError) ? dp(42.0f) : 0.0f;
+    const float zoomCapTopY =
+        snapPx(stageWellR.bottom() - dp(detail::kZoomCapsuleMargin) - dp(detail::kZoomCapsuleH) - animBarReserve);
     const bool aboveCapsule = io.MousePos.y < (zoomCapTopY - dp(4.0f));
     const bool spacePan = ImGui::IsKeyDown(ImGuiKey_Space) && ImGui::IsMouseDragging(ImGuiMouseButton_Left);
     const bool midPan = ImGui::IsMouseDragging(ImGuiMouseButton_Middle);
@@ -352,7 +356,9 @@ void renderStageCanvas(ImDrawList* dl, const upix::ui::flex::Rect& stageWellR,
         auto drawLoupeHalf = [&](ImVec2 h0, ImVec2 h1, bool highRes) {
             dl->PushClipRect(h0, h1, true);
             drawCheckerboard(dl, h0, h1, checkerCell * 0.75f, &ui);
-            const VulkanTexture& tex = (highRes && ui.afterTex.valid()) ? ui.afterTex : ui.beforeTex;
+            const VulkanTexture& afterTexRef = ui.activeAfterTex();
+            const VulkanTexture& beforeTexRef = ui.activeBeforeTex();
+            const VulkanTexture& tex = (highRes && afterTexRef.valid()) ? afterTexRef : beforeTexRef;
             if (tex.valid()) {
                 const float cU0 = std::clamp(uvX0, 0.0f, 1.0f);
                 const float cU1 = std::clamp(uvX1, 0.0f, 1.0f);
@@ -420,9 +426,9 @@ void renderStageCanvas(ImDrawList* dl, const upix::ui::flex::Rect& stageWellR,
         if (isCompare) {
             int inW = (activeItem && activeItem->width > 0) ? activeItem->width : snap.job.in_w;
             int inH = (activeItem && activeItem->height > 0) ? activeItem->height : snap.job.in_h;
-            if ((inW <= 0 || inH <= 0) && ui.beforeTex.valid()) {
-                inW = ui.beforeTex.width;
-                inH = ui.beforeTex.height;
+            if ((inW <= 0 || inH <= 0) && activeBefore.valid()) {
+                inW = activeBefore.width;
+                inH = activeBefore.height;
             }
             char beforeTag[48] = {};
             if (inW > 0 && inH > 0) {
@@ -433,9 +439,9 @@ void renderStageCanvas(ImDrawList* dl, const upix::ui::flex::Rect& stageWellR,
 
             int outW = snap.job.out_w;
             int outH = snap.job.out_h;
-            if ((outW <= 0 || outH <= 0) && ui.afterTex.valid()) {
-                outW = ui.afterTex.width;
-                outH = ui.afterTex.height;
+            if ((outW <= 0 || outH <= 0) && activeAfter.valid()) {
+                outW = activeAfter.width;
+                outH = activeAfter.height;
             }
             char afterTag[48] = {};
             const int scale = detail::modelScaleFor(snap);
@@ -470,20 +476,36 @@ void renderStageCanvas(ImDrawList* dl, const upix::ui::flex::Rect& stageWellR,
             const flex::Rect bTagR = tagFx.rect(bSlot);
             const flex::Rect aTagR = tagFx.rect(aSlot);
 
-            ctl::finish(dl, bTagR.p0(), bTagR.p1(), ctl::Finish::Whisper, rSm);
-            drawTextCentered(dl, monoFont, monoFs, bTagR.p0(), bTagR.p1(), t.body, beforeTag);
+            if (activeItem && activeItem->is_animated) {
+                detail::renderAnimatedMetadataPill(dl, stageWellR, ui, snap, activeItem);
+            } else {
+                ctl::finish(dl, bTagR.p0(), bTagR.p1(), ctl::Finish::Whisper, rSm);
+                drawTextCentered(dl, monoFont, monoFs, bTagR.p0(), bTagR.p1(), t.body, beforeTag);
+            }
 
             if (!ui.holdCompareActive) {
                 ctl::finish(dl, aTagR.p0(), aTagR.p1(), ctl::Finish::Whisper, rSm);
                 drawTextCentered(dl, monoFont, monoFs, aTagR.p0(), aTagR.p1(), t.body, afterTag);
             }
-        } else if (activeSkipped) {
-            detail::renderSkippedNoticePill(dl, stageWellR, ui, app, snap, activeItem, modal);
+        } else {
+            if (activeItem && activeItem->is_animated) {
+                detail::renderAnimatedMetadataPill(dl, stageWellR, ui, snap, activeItem);
+            }
+            if (activeSkipped) {
+                detail::renderSkippedNoticePill(dl, stageWellR, ui, app, snap, activeItem, modal);
+            }
+        }
+
+        if (activeItem && activeItem->wrote_static_fallback) {
+            detail::renderStaticFallbackBanner(dl, stageWellR, ui, activeItem);
         }
 
         flex::Rect zoomCapR;
         detail::renderFloatingZoomCapsule(dl, stageWellR, ui, fitScale, effScale,
                                           isCompare, modal, stagePixelated, zoomCapR);
+        if (ui.animTotalFrames > 1) {
+            detail::renderAnimPlaybackBar(dl, stageWellR, zoomCapR, ui, modal);
+        }
     }
 
     dl->PopClipRect();

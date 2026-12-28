@@ -573,8 +573,29 @@ int main(int argc, char** argv) {
                                             upix::app::hasOversizedStagingBuffers() && ctx.pendingUploads.empty(),
                                             ctx.lastStagingUploadAt, std::chrono::steady_clock::now())
                                       : std::nullopt;
+            const bool animActive =
+                !nonVisibleBeforeWait && ui.activeTab == 0 && ui.animPlaying && ui.animTotalFrames > 1;
+            Sint32 animWaitMs = -1;
+            if (animActive) {
+                const double sinceAnimMs =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ui.animLastTick)
+                        .count();
+                const double remainingMs =
+                    static_cast<double>(ui.currentAnimDelayMs()) - (ui.animAccumMs + std::max(0.0, sinceAnimMs));
+                animWaitMs = remainingMs <= 1.0 ? 0 : static_cast<Sint32>(std::ceil(remainingMs));
+            }
             if (waitDecision.mode == upix::app::EventWaitMode::Poll) {
                 gotEvent = SDL_PollEvent(&event);
+            } else if (animWaitMs >= 0) {
+                Sint32 waitMs = animWaitMs;
+                if (!nonVisibleBeforeWait && ui.noticeToastTimerActive) {
+                    waitMs = std::min(waitMs, upix::app::computeNoticeToastWaitMs(ui.noticeToastElapsedSec,
+                                                                                  sinceLastTick, ui.noticeToastFading));
+                }
+                if (stagingTrimWaitMs.has_value()) {
+                    waitMs = std::min(waitMs, static_cast<Sint32>(*stagingTrimWaitMs));
+                }
+                gotEvent = (waitMs > 0) ? SDL_WaitEventTimeout(&event, waitMs) : SDL_PollEvent(&event);
             } else if (!nonVisibleBeforeWait && ui.noticeToastTimerActive) {
                 Sint32 waitMs =
                     upix::app::computeNoticeToastWaitMs(ui.noticeToastElapsedSec, sinceLastTick, ui.noticeToastFading);
@@ -764,6 +785,34 @@ int main(int argc, char** argv) {
                 const double elapsed = ui.noticeToastElapsedSec +
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ui.noticeToastLastTick).count();
                 if (ui.noticeToastFading || elapsed >= kNoticeAutoDismissSec) {
+                    redrawFrames = std::max(redrawFrames, 2);
+                }
+            }
+
+            if (ui.activeTab == 0 && ui.animPlaying && ui.animTotalFrames > 1) {
+                const auto nowAnim = std::chrono::steady_clock::now();
+                const double dtMs = std::clamp(
+                    std::chrono::duration<double, std::milli>(nowAnim - ui.animLastTick).count(), 0.0, 250.0);
+                ui.animLastTick = nowAnim;
+                ui.animAccumMs += dtMs;
+                int guard = 0;
+                bool frameChanged = false;
+                while (ui.animAccumMs >= static_cast<double>(ui.currentAnimDelayMs()) && guard++ < 8) {
+                    ui.animAccumMs -= static_cast<double>(ui.currentAnimDelayMs());
+                    if (ui.animFrameIdx + 1 < ui.animTotalFrames) {
+                        ++ui.animFrameIdx;
+                        frameChanged = true;
+                    } else if (ui.animLoop) {
+                        ui.animFrameIdx = 0;
+                        frameChanged = true;
+                    } else {
+                        ui.animPlaying = false;
+                        ui.animAccumMs = 0.0;
+                        frameChanged = true;
+                        break;
+                    }
+                }
+                if (frameChanged) {
                     redrawFrames = std::max(redrawFrames, 2);
                 }
             }
@@ -1071,7 +1120,15 @@ int main(int argc, char** argv) {
     gpuDeepIdleReaper.reset();
     vkDeviceWaitIdle(ctx.device);
     upix::app::destroyVulkanTextureImmediate(ui.beforeTex);
+    for (auto& ft : ui.beforeAnimFrames) {
+        upix::app::destroyVulkanTextureImmediate(ft);
+    }
+    ui.beforeAnimFrames.clear();
     upix::app::destroyVulkanTextureImmediate(ui.afterTex);
+    for (auto& ft : ui.afterAnimFrames) {
+        upix::app::destroyVulkanTextureImmediate(ft);
+    }
+    ui.afterAnimFrames.clear();
     upix::app::destroyVulkanTextureImmediate(ui.checkerTex);
     upix::app::destroyVulkanTextureImmediate(ui.themeRevealTex);
     for (auto& [_, t] : ui.thumbCache) {

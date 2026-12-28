@@ -20,6 +20,12 @@ function detectImageFormat(bytes, fallbackMime = '', fileName = '') {
       return 'webp';
     }
     if (
+      bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38
+      && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61
+    ) {
+      return 'gif';
+    }
+    if (
       bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70
     ) {
       const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
@@ -32,12 +38,92 @@ function detectImageFormat(bytes, fallbackMime = '', fileName = '') {
   if (lowerMime.includes('png')) return 'png';
   if (lowerMime.includes('jpeg') || lowerMime.includes('jpg')) return 'jpeg';
   if (lowerMime.includes('webp')) return 'webp';
+  if (lowerMime.includes('gif')) return 'gif';
   if (lowerMime.includes('avif')) return 'avif';
 
   const ext = (fileName.split('.').pop() || '').toLowerCase();
   if (ext === 'jpg') return 'jpeg';
-  if (['png', 'jpeg', 'webp', 'avif'].includes(ext)) return ext;
+  if (['png', 'jpeg', 'webp', 'gif', 'avif'].includes(ext)) return ext;
   return 'png';
+}
+
+export function probeAnimationInfo(bytes, rawFormat) {
+  if (!bytes || bytes.byteLength < 13) return { isAnimated: false, frameCount: 1 };
+  const len = bytes.byteLength;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+
+  if (rawFormat === 'webp') {
+    if (
+      len < 30
+      || bytes[0] !== 0x52 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x46
+      || bytes[8] !== 0x57 || bytes[9] !== 0x45 || bytes[10] !== 0x42 || bytes[11] !== 0x50
+    ) {
+      return { isAnimated: false, frameCount: 1 };
+    }
+    const fourcc = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (fourcc !== 'VP8X' || (bytes[20] & 0x02) === 0) {
+      return { isAnimated: false, frameCount: 1 };
+    }
+    let anmfCount = 0;
+    let off = 12;
+    while (off + 8 <= len) {
+      const tag = String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+      const chunkSize = view.getUint32(off + 4, true);
+      if (tag === 'ANMF') anmfCount += 1;
+      const step = 8 + chunkSize + (chunkSize & 1);
+      if (step <= 8 || off + step > len) break;
+      off += step;
+    }
+    return { isAnimated: true, frameCount: Math.max(2, anmfCount) };
+  }
+
+  if (rawFormat === 'gif') {
+    if (
+      bytes[0] !== 0x47 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x38
+      || (bytes[4] !== 0x37 && bytes[4] !== 0x39) || bytes[5] !== 0x61
+    ) {
+      return { isAnimated: false, frameCount: 1 };
+    }
+    let pos = 13;
+    if ((bytes[10] & 0x80) !== 0) {
+      pos += 3 * (1 << ((bytes[10] & 0x07) + 1));
+    }
+    let frames = 0;
+    const skipSubBlocks = () => {
+      while (pos < len) {
+        const sz = bytes[pos];
+        pos += 1;
+        if (sz === 0) break;
+        pos += sz;
+      }
+    };
+    while (pos < len) {
+      const b = bytes[pos];
+      pos += 1;
+      if (b === 0x3b) break;
+      if (b === 0x21) {
+        if (pos >= len) break;
+        pos += 1; // extension label
+        skipSubBlocks();
+      } else if (b === 0x2c) {
+        frames += 1;
+        if (pos + 9 > len) break;
+        const packed = bytes[pos + 8];
+        pos += 9;
+        if ((packed & 0x80) !== 0) {
+          pos += 3 * (1 << ((packed & 0x07) + 1));
+        }
+        if (pos >= len) break;
+        pos += 1; // LZW minimum code size
+        skipSubBlocks();
+      } else {
+        break;
+      }
+    }
+    return { isAnimated: frames > 1, frameCount: Math.max(1, frames) };
+  }
+
+  return { isAnimated: false, frameCount: 1 };
 }
 
 const LITTLE_ENDIAN = (() => {
@@ -217,6 +303,19 @@ function probeBinaryHeader(bytes, rawFormat, { partial = false } = {}) {
     return null;
   }
 
+  if (rawFormat === 'gif') {
+    if (
+      len >= 13
+      && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38
+      && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61
+    ) {
+      const width = view.getUint16(6, true);
+      const height = view.getUint16(8, true);
+      if (width > 0 && height > 0) return { width, height, channels: 4 };
+    }
+    return null;
+  }
+
   return null;
 }
 
@@ -310,6 +409,10 @@ async function probeMetadataFromSlices(fileOrBlob, wasmBridge) {
   if (!fastMeta) {
     return isPartial ? null : { rawBytes: headBytes, rawFormat, format };
   }
+  const animInfo = probeAnimationInfo(headBytes, rawFormat);
+  if (rawFormat === 'gif' && isPartial && !animInfo.isAnimated) {
+    return null;
+  }
 
   let srMarker = null;
   if (hasUpixSrNamespace(headBytes)) {
@@ -331,6 +434,8 @@ async function probeMetadataFromSlices(fileOrBlob, wasmBridge) {
       channels: fastMeta.channels,
       format,
       srMarker,
+      isAnimated: animInfo.isAnimated,
+      frameCount: animInfo.frameCount,
     },
   };
 }
@@ -361,6 +466,7 @@ export async function decodeInputImage(fileOrBlob, wasmBridge, { metadataOnly = 
   }
 
   const srMarker = hasUpixSrNamespace(rawBytes) ? wasmBridge.probeSrMarker(rawBytes) : null;
+  const animInfo = probeAnimationInfo(rawBytes, rawFormat);
 
   if (metadataOnly) {
     const fastMeta = probeBinaryHeader(rawBytes, rawFormat);
@@ -371,6 +477,8 @@ export async function decodeInputImage(fileOrBlob, wasmBridge, { metadataOnly = 
         channels: fastMeta.channels,
         format,
         srMarker,
+        isAnimated: animInfo.isAnimated,
+        frameCount: animInfo.frameCount,
       };
     }
   }
@@ -424,6 +532,8 @@ export async function decodeInputImage(fileOrBlob, wasmBridge, { metadataOnly = 
       channels: hasTransparency ? 4 : 3,
       format,
       srMarker,
+      isAnimated: animInfo.isAnimated,
+      frameCount: animInfo.frameCount,
     };
   }
 
