@@ -213,6 +213,29 @@ void renderStageCanvas(ImDrawList* dl, const upix::ui::flex::Rect& stageWellR,
     const float checkerCell = dp(10.0f);
     const float rMd = dp(geist::radius::MD);
     const float rSm = dp(geist::radius::SM);
+
+    int cmpInW = 0;
+    int cmpInH = 0;
+    int cmpOutW = 0;
+    int cmpOutH = 0;
+    char cmpScaleLbl[24] = {};
+    if (isCompare) {
+        cmpInW = (activeItem && activeItem->width > 0) ? activeItem->width : snap.job.in_w;
+        cmpInH = (activeItem && activeItem->height > 0) ? activeItem->height : snap.job.in_h;
+        if ((cmpInW <= 0 || cmpInH <= 0) && ui.beforeTex.valid()) {
+            cmpInW = ui.beforeTex.width;
+            cmpInH = ui.beforeTex.height;
+        }
+        cmpOutW = snap.job.out_w;
+        cmpOutH = snap.job.out_h;
+        if ((cmpOutW <= 0 || cmpOutH <= 0) && ui.afterTex.valid()) {
+            cmpOutW = ui.afterTex.width;
+            cmpOutH = ui.afterTex.height;
+        }
+        const double effScaleBadge = detail::effectiveScaleFor(snap, cmpInW, cmpInH, cmpOutW, cmpOutH);
+        detail::formatScaleBadge(cmpScaleLbl, effScaleBadge);
+    }
+
     if (isCompare && ui.holdCompareActive) {
         drawCheckerboard(dl, img0, img1, checkerCell, &ui);
         drawStageArtwork(dl, img0, img1, false, ui, stagePixelated);
@@ -383,11 +406,10 @@ void renderStageCanvas(ImDrawList* dl, const upix::ui::flex::Rect& stageWellR,
                     ImVec2(l1.x + hairlinePx(), l1.y + hairlinePx()),
                     withAlpha(t.ink, 0.65f), loupeR + hairlinePx(), 0, hairlinePx());
 
-        // Bottom corner badges inside loupe ("Original" / "4×")
+        // Bottom corner badges inside loupe ("Original" / effective scale)
         const float monoFs = dp(geist::type::MONO);
         const char* origLbl = upix::i18n::tr(upix::i18n::Key::WbCompareOrig);
-        char scaleLbl[16] = {};
-        detail::formatInto(scaleLbl, "{}×", detail::modelScaleFor(snap));
+        const char* scaleLbl = cmpScaleLbl;
         const ImVec2 origSz = calcText(monoFont, monoFs, origLbl);
         const ImVec2 scaleSz = calcText(monoFont, monoFs, scaleLbl);
         const float bPadX = dp(5.0f);
@@ -418,31 +440,18 @@ void renderStageCanvas(ImDrawList* dl, const upix::ui::flex::Rect& stageWellR,
         detail::renderErrorVeilCard(dl, stageWellR, ui, app, snap, activeItem);
     } else {
         if (isCompare) {
-            int inW = (activeItem && activeItem->width > 0) ? activeItem->width : snap.job.in_w;
-            int inH = (activeItem && activeItem->height > 0) ? activeItem->height : snap.job.in_h;
-            if ((inW <= 0 || inH <= 0) && ui.beforeTex.valid()) {
-                inW = ui.beforeTex.width;
-                inH = ui.beforeTex.height;
-            }
             char beforeTag[48] = {};
-            if (inW > 0 && inH > 0) {
-                detail::formatKeyInto(beforeTag, upix::i18n::Key::WbCompareOrigDims, inW, inH);
+            if (cmpInW > 0 && cmpInH > 0) {
+                detail::formatKeyInto(beforeTag, upix::i18n::Key::WbCompareOrigDims, cmpInW, cmpInH);
             } else {
                 detail::formatInto(beforeTag, "{}", upix::i18n::tr(upix::i18n::Key::WbCompareOrig));
             }
 
-            int outW = snap.job.out_w;
-            int outH = snap.job.out_h;
-            if ((outW <= 0 || outH <= 0) && ui.afterTex.valid()) {
-                outW = ui.afterTex.width;
-                outH = ui.afterTex.height;
-            }
             char afterTag[48] = {};
-            const int scale = detail::modelScaleFor(snap);
-            if (outW > 0 && outH > 0) {
-                detail::formatInto(afterTag, "{}× {}×{}", scale, outW, outH);
+            if (cmpOutW > 0 && cmpOutH > 0) {
+                detail::formatInto(afterTag, "{} {}×{}", cmpScaleLbl, cmpOutW, cmpOutH);
             } else {
-                detail::formatInto(afterTag, "{}×", scale);
+                detail::formatInto(afterTag, "{}", cmpScaleLbl);
             }
 
             const float monoFs = dp(geist::type::MONO);
