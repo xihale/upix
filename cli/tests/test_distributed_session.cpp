@@ -77,8 +77,11 @@ struct CoordinatorTestAccess {
                                    const std::vector<uint8_t>& compressed, std::vector<uint8_t>& pixels_out,
                                    int& width_out, int& height_out, int& channels_out,
                                    ImageMetadata& metadata_out) -> std::optional<std::string> {
-        return coord.prepare_task_input(task, compressed, pixels_out, width_out, height_out, channels_out,
-                                        metadata_out);
+        bool is_animated_out = false;
+        int frame_count_out = 1;
+        std::string animated_input_format_out;
+        return coord.prepare_task_input(task, compressed, pixels_out, width_out, height_out, channels_out, metadata_out,
+                                        is_animated_out, frame_count_out, animated_input_format_out);
     }
 };
 
@@ -2090,6 +2093,7 @@ int main() {
                 CHECK(decoded_png.has_value());
                 CHECK(decoded_png->width() == 12 && decoded_png->height() == 10);
                 std::println("OK process_locally_animated preserved 2-frame GIF and flattened PNG fallback");
+            }
 
             // Direct prepare_task_input regression test: 16-bit PNG & TIFF (1..4ch)
             // must normalize to 8-bit without null-pointer dereference.
