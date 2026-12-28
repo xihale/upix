@@ -355,6 +355,7 @@ auto Coordinator::prepare_task_input(const ClientTaskSubmit& task, const std::ve
     if (!decoded) {
         return "input decode failed: " + decoded.error().message;
     }
+    decoded->ensure_8bit();
     // Normalize gray and other model inputs before inference. RGBA stays
     // intact for RGB models: TileProcessor splits off alpha and merges it
     // after inference instead of compositing it away here.

@@ -303,8 +303,10 @@ public:
     void setLanguage(const std::string& lang, bool persist = true);
 
     bool applyPreset(const std::string& presetId);
+    bool detachPreset();
     bool saveActivePreset();
     bool savePresetAs(const std::string& name, std::string* errorOut = nullptr);
+    bool renamePreset(const std::string& presetId, const std::string& name, std::string* errorOut = nullptr);
     bool resetActivePreset();
     bool deletePreset(const std::string& presetId);
 
@@ -351,6 +353,11 @@ private:
     void loadPrefs();
     void scheduleSavePrefs();
     void updatePresetDirtyLocked();
+    bool isJobBusy() const;
+    std::optional<bool> beginPathAdd();
+    bool prepareFolderAdd(bool recursive);
+    void assignScanNotice(int skipped, bool emptyDir);
+    void mergeScannedItems(std::vector<InputItem>& items, int skipped, bool emptyDir);
     void assignNotice(std::string msg, NoticeSeverity severity);
     void publishLocked();
     void notifyWakeup();

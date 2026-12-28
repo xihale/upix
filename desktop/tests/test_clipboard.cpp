@@ -116,6 +116,70 @@ int main() {
     // Missing file returns nullopt
     CHECK(!upix::app::encodeFileAsPngBytes(tmpDir / "does-not-exist.png").has_value());
 
+    // 3. 16-bit images: imageToRgba (1..4 channels) + 16-bit PNG passthrough / BMP fallback & paste
+    {
+        for (int ch : {1, 2, 3, 4}) {
+            upix::Image img16(2, 1, ch, 16);
+            const uint16_t p0[4] = {0x0000u, 0x8000u, 0xFFFFu, 0x4000u};
+            const uint16_t p1[4] = {0xC000u, 0x2000u, 0x1000u, 0xE000u};
+            for (int c = 0; c < ch; ++c) {
+                img16.data16()[static_cast<size_t>(c)] = p0[c];
+                img16.data16()[static_cast<size_t>(ch + c)] = p1[c];
+            }
+            CHECK(img16.is_16bit() && img16.data() == nullptr);
+            auto rgba = upix::app::imageToRgba(img16);
+            CHECK(rgba.size() == 8);
+
+            const auto checkPx = [&](size_t idx, const uint16_t p[4]) {
+                const uint8_t r = upix::Image::downconvert_u16_to_u8(p[0]);
+                const uint8_t g = upix::Image::downconvert_u16_to_u8(ch >= 3 ? p[1] : p[0]);
+                const uint8_t b = upix::Image::downconvert_u16_to_u8(ch >= 3 ? p[2] : p[0]);
+                const uint8_t a = (ch == 4) ? upix::Image::downconvert_u16_to_u8(p[3])
+                                            : (ch == 2 ? upix::Image::downconvert_u16_to_u8(p[1]) : 255);
+                CHECK(rgba[idx * 4 + 0] == r);
+                CHECK(rgba[idx * 4 + 1] == g);
+                CHECK(rgba[idx * 4 + 2] == b);
+                CHECK(rgba[idx * 4 + 3] == a);
+            };
+            checkPx(0, p0);
+            checkPx(1, p1);
+        }
+
+        // 16-bit PNG file: encodeFileAsPngBytes preserves raw 16-bit PNG bytes verbatim,
+        // and decoding + imageToRgba (ensureBmpFallback / pasteImageFromClipboard) succeeds.
+        upix::Image png16(4, 3, 4, 16);
+        for (size_t i = 0; i < png16.sample_count(); ++i) {
+            png16.data16()[i] = static_cast<uint16_t>((i * 1361u + 257u) & 0xFFFFu);
+        }
+        const fs::path png16Path = tmpDir / "sample16.png";
+        const fs::path tiff16Path = tmpDir / "sample16.tiff";
+        CHECK(png16.save(png16Path).has_value());
+        CHECK(png16.save(tiff16Path).has_value());
+
+        auto rawPng16 = upix::Image::load_raw(png16Path);
+        CHECK(rawPng16.has_value());
+        auto clipPng16 = upix::app::encodeFileAsPngBytes(png16Path);
+        CHECK(clipPng16.has_value());
+        CHECK(*clipPng16 == *rawPng16);
+        CHECK((*clipPng16)[24] == 16); // IHDR bit depth preserved
+
+        auto decPng16 = upix::Image::load_from_memory("png", *clipPng16);
+        CHECK(decPng16.has_value() && decPng16->valid() && decPng16->is_16bit());
+        auto rgbaFromPng16 = upix::app::imageToRgba(*decPng16);
+        CHECK(rgbaFromPng16.size() == 4u * 3u * 4u);
+        for (size_t i = 0; i < png16.sample_count(); ++i) {
+            CHECK(rgbaFromPng16[i] == upix::Image::downconvert_u16_to_u8(png16.data16()[i]));
+        }
+
+        // 16-bit TIFF file: encodeFileAsPngBytes produces valid PNG bytes, and imageToRgba succeeds.
+        auto clipFromTiff16 = upix::app::encodeFileAsPngBytes(tiff16Path);
+        CHECK(clipFromTiff16.has_value() && upix::app::hasPngSignature(*clipFromTiff16));
+        auto decTiff16 = upix::Image::load_from_memory("png", *clipFromTiff16);
+        CHECK(decTiff16.has_value() && decTiff16->valid());
+        auto rgbaFromTiff16 = upix::app::imageToRgba(*decTiff16);
+        CHECK(rgbaFromTiff16.size() == 4u * 3u * 4u);
+    }
+
     fs::remove_all(tmpDir, ec);
     std::println("test_clipboard: PASS");
     return 0;

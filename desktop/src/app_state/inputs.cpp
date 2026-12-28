@@ -27,7 +27,7 @@ bool isSupportedImage(const fs::path& p) {
 
 bool shouldSkipUpixDir(const fs::path& p) {
     std::string name = p.filename().string();
-    return name.rfind("upix_", 0) == 0;
+    return name.starts_with("upix_");
 }
 
 std::vector<std::string> gatherSupportedImagesInDir(const fs::path& root, bool recursive) {
@@ -119,33 +119,48 @@ PathScanResult scanPathsForInputs(const std::vector<std::string>& paths, bool re
 
 } // namespace detail
 
-void AppState::addPaths(const std::vector<std::string>& paths) {
-    bool rec = false;
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) {
-            assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeJobRunning), NoticeSeverity::Warning);
-            publishLocked();
-            return;
-        }
-        rec = snap_.recursive;
-    }
+bool AppState::isJobBusy() const {
+    return snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling;
+}
 
-    detail::PathScanResult scanned = detail::scanPathsForInputs(paths, rec);
-
+std::optional<bool> AppState::beginPathAdd() {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) {
+    if (isJobBusy()) {
         assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeJobRunning), NoticeSeverity::Warning);
         publishLocked();
+        return std::nullopt;
+    }
+    return snap_.recursive;
+}
+
+bool AppState::prepareFolderAdd(bool recursive) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (isJobBusy()) return false;
+    snap_.recursive = recursive;
+    publishLocked();
+    return true;
+}
+
+void AppState::assignScanNotice(int skipped, bool emptyDir) {
+    if (skipped > 0) {
+        assignNotice(upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, skipped), NoticeSeverity::Warning);
+    } else if (emptyDir) {
+        assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir), NoticeSeverity::Warning);
+    }
+}
+
+void AppState::mergeScannedItems(std::vector<InputItem>& items, int skipped, bool emptyDir) {
+    if (isJobBusy()) {
+        assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeJobRunning), NoticeSeverity::Warning);
         return;
     }
-    input_paths_.reserve(input_paths_.size() + scanned.items.size());
-    const std::size_t needed = snap_.inputs.size() + scanned.items.size();
+    input_paths_.reserve(input_paths_.size() + items.size());
+    const std::size_t needed = snap_.inputs.size() + items.size();
     if (needed > snap_.inputs.capacity()) {
         snap_.inputs.reserve(std::max(snap_.inputs.capacity() * 2, needed));
     }
 
-    for (auto& item : scanned.items) {
+    for (auto& item : items) {
         if (!input_paths_.insert(item.path).second) continue;
         item.id = next_input_id_++;
         snap_.inputs.push_back(std::move(item));
@@ -156,28 +171,25 @@ void AppState::addPaths(const std::vector<std::string>& paths) {
     } else {
         snap_.active_input = 0;
     }
-    if (scanned.skipped > 0) {
-        assignNotice(upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, scanned.skipped),
-                     NoticeSeverity::Warning);
-    } else if (scanned.emptyDir) {
-        assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir), NoticeSeverity::Warning);
-    }
+    assignScanNotice(skipped, emptyDir);
+}
+
+void AppState::addPaths(const std::vector<std::string>& paths) {
+    const auto rec = beginPathAdd();
+    if (!rec) return;
+
+    detail::PathScanResult scanned = detail::scanPathsForInputs(paths, *rec);
+
+    std::lock_guard<std::mutex> lk(mtx_);
+    mergeScannedItems(scanned.items, scanned.skipped, scanned.emptyDir);
     publishLocked();
 }
 
 void AppState::addPathsAsync(const std::vector<std::string>& paths) {
     if (paths.empty()) return;
-    bool rec = false;
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) {
-            assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeJobRunning), NoticeSeverity::Warning);
-            publishLocked();
-            return;
-        }
-        rec = snap_.recursive;
-    }
-    spawnWorker([this, paths, rec](std::shared_ptr<std::atomic<bool>> alive) {
+    const auto rec = beginPathAdd();
+    if (!rec) return;
+    spawnWorker([this, paths, rec = *rec](std::shared_ptr<std::atomic<bool>> alive) {
         detail::PathScanResult scanned = detail::scanPathsForInputs(paths, rec);
         if (!alive->load(std::memory_order_acquire)) return;
 
@@ -186,14 +198,8 @@ void AppState::addPathsAsync(const std::vector<std::string>& paths) {
         if (total == 0) {
             if (scanned.skipped > 0 || scanned.emptyDir) {
                 post([this, skipped = scanned.skipped, emptyDir = scanned.emptyDir]() {
-                    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
-                    if (skipped > 0) {
-                        assignNotice(upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, skipped),
-                                     NoticeSeverity::Warning);
-                    } else if (emptyDir) {
-                        assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir),
-                                     NoticeSeverity::Warning);
-                    }
+                    if (isJobBusy()) return;
+                    assignScanNotice(skipped, emptyDir);
                 });
             }
             return;
@@ -211,55 +217,19 @@ void AppState::addPathsAsync(const std::vector<std::string>& paths) {
             const int skipped = isLast ? scanned.skipped : 0;
             const bool emptyDir = isLast ? scanned.emptyDir : false;
             post([this, chunk = std::move(chunk), skipped, emptyDir]() mutable {
-                if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) {
-                    assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeJobRunning), NoticeSeverity::Warning);
-                    return;
-                }
-                input_paths_.reserve(input_paths_.size() + chunk.size());
-                const std::size_t needed = snap_.inputs.size() + chunk.size();
-                if (needed > snap_.inputs.capacity()) {
-                    snap_.inputs.reserve(std::max(snap_.inputs.capacity() * 2, needed));
-                }
-                for (auto& item : chunk) {
-                    if (!input_paths_.insert(item.path).second) continue;
-                    item.id = next_input_id_++;
-                    snap_.inputs.push_back(std::move(item));
-                }
-                snap_.job = JobState{};
-                if (!snap_.inputs.empty()) {
-                    snap_.active_input = std::clamp(snap_.active_input, 0, static_cast<int>(snap_.inputs.size()) - 1);
-                } else {
-                    snap_.active_input = 0;
-                }
-                if (skipped > 0) {
-                    assignNotice(upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, skipped),
-                                 NoticeSeverity::Warning);
-                } else if (emptyDir) {
-                    assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir),
-                                 NoticeSeverity::Warning);
-                }
+                mergeScannedItems(chunk, skipped, emptyDir);
             });
         }
     });
 }
 
 void AppState::addFolder(const std::string& path, bool recursive) {
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
-        snap_.recursive = recursive;
-        publishLocked();
-    }
+    if (!prepareFolderAdd(recursive)) return;
     addPaths({path});
 }
 
 void AppState::addFolderAsync(const std::string& path, bool recursive) {
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
-        snap_.recursive = recursive;
-        publishLocked();
-    }
+    if (!prepareFolderAdd(recursive)) return;
     addPathsAsync({path});
 }
 
@@ -279,7 +249,7 @@ bool AppState::addFromClipboardText(const std::string& text) {
                                   (line.front() == '\'' && line.back() == '\''))) {
             line = line.substr(1, line.size() - 2);
         }
-        if (line.rfind("file://", 0) == 0) {
+        if (line.starts_with("file://")) {
             line = line.substr(7);
 #ifdef _WIN32
             // Strip leading slash from file:///C:/... URIs on Windows.

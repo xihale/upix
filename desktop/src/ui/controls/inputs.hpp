@@ -766,6 +766,161 @@ inline bool qualityInput(ImDrawList* dl, ImGuiID id, ImVec2 pos, int& value, int
     return qualityField(dl, id, pos, value, minVal, maxVal, font, enabled);
 }
 
+// Flex-width numeric input for custom pixel dimensions (e.g. up to 16384 px).
+// Displays localized `Auto` (Key::CommonAuto) in muted text when `value == 0`
+// and the field is not focused. Live-clamps into [minVal, maxVal] on commit
+// (deactivate); in-range edits write through immediately. Returns true when
+// `value` changes.
+inline bool dimensionInput(ImDrawList* dl, ImGuiID id, ImVec2 pos, float width,
+                           int& value, int minVal, int maxVal, ImFont* font,
+                           bool enabled = true) {
+    pos = snapPt(pos);
+    const float kBoxW = std::max(dp(56.0f), snapPx(width));
+    const float kBoxH = dp(26.0f);
+    const float monoFs = dp(geist::type::MONO);
+    const float fieldR = dp(5.0f);
+    const char* autoLabel = upix::i18n::tr(upix::i18n::Key::CommonAuto);
+
+    static flex::Context ctx;
+    flex::Layout fx(ctx);
+    auto row = fx.row({
+        .padding = flex::Edges::xy(dp(8.0f), 0.0f),
+        .align = flex::Align::Center,
+    });
+    const flex::Slot inSlot = row.slot(flex::Grow(1.0f), flex::Fraction(1.0f));
+    const flex::Rect box = fx.solve(flex::Rect{pos.x, pos.y, kBoxW, kBoxH});
+    const flex::Rect inR = fx.rect(inSlot);
+
+    const auto& t = geist::tokens();
+    if (dl) {
+        dl->AddRectFilled(box.p0(), box.p1(), enabled ? t.recessed : t.container, fieldR);
+    }
+
+    struct Buf {
+        char text[16] = {};
+        int synced = 0x7fffffff;
+        bool init = false;
+        bool wasActive = false;
+    };
+    static std::unordered_map<ImGuiID, Buf> bufs;
+    Buf& b = bufs[id];
+
+    auto syncBuf = [](Buf& dst, int v) {
+        if (v == 0) {
+            dst.text[0] = '\0';
+        } else {
+            std::snprintf(dst.text, sizeof(dst.text), "%d", v);
+        }
+        dst.synced = v;
+    };
+
+    if (!b.init || (b.synced != value && !ImGui::IsAnyItemActive())) {
+        syncBuf(b, value);
+        b.init = true;
+    }
+
+    if (!enabled) {
+        b.wasActive = false;
+        if (dl) {
+            const char* label = (value == 0) ? autoLabel : b.text;
+            drawTextCentered(dl, font, monoFs, box.p0(), box.p1(), t.faint, label);
+        }
+        return false;
+    }
+
+    const bool drewNative = b.wasActive;
+    const float snappedMonoFs = snapFontPx(monoFs);
+    const ImVec2 cursorPos = snapPt(inR.p0());
+    const char* measureText = (b.text[0] != '\0') ? b.text : autoLabel;
+    const float padY = std::max(0.0f, drawTextPosYCentered(font, snappedMonoFs,
+                                                           inR.y, inR.bottom(), measureText) - cursorPos.y);
+    ImGui::SetCursorScreenPos(cursorPos);
+    ImGui::PushID(static_cast<int>(id & 0x7fffffff));
+    if (font) ImGui::PushFont(font, snappedMonoFs);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Text, drewNative ? t.ink : IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, padY));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::SetNextItemWidth(std::max(dp(12.0f), inR.w));
+    char item[24];
+    std::snprintf(item, sizeof(item), "##di%08x", static_cast<unsigned>(id));
+    const bool menuGate = menuLayerActive();
+    if (menuGate) ImGui::BeginDisabled();
+    const bool edited = ImGui::InputText(item, b.text, sizeof(b.text), ImGuiInputTextFlags_CharsDecimal);
+    if (menuGate) ImGui::EndDisabled();
+    const bool hovered = ImGui::IsItemHovered();
+    hoverCursor(hovered, HitKind::text);
+    bool changed = false;
+    auto parseInRange = [&](long& n) -> bool {
+        char* end = nullptr;
+        n = std::strtol(b.text, &end, 10);
+        return end != b.text;
+    };
+    if (edited) {
+        if (b.text[0] == '\0') {
+            if (minVal <= 0 && 0 <= maxVal) {
+                if (value != 0) {
+                    value = 0;
+                    changed = true;
+                }
+                b.synced = value;
+            }
+        } else {
+            long n = 0;
+            if (parseInRange(n) && n >= minVal && n <= maxVal) {
+                const int next = static_cast<int>(n);
+                if (next != value) {
+                    value = next;
+                    changed = true;
+                }
+                b.synced = value;
+            }
+        }
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        int next = value;
+        if (b.text[0] == '\0' && minVal <= 0 && 0 <= maxVal) {
+            next = 0;
+        } else {
+            long n = 0;
+            if (parseInRange(n)) {
+                if (n < minVal) n = minVal;
+                if (n > maxVal) n = maxVal;
+                next = static_cast<int>(n);
+            }
+            next = std::clamp(next, minVal, maxVal);
+        }
+        if (next != value) {
+            value = next;
+            changed = true;
+        }
+        syncBuf(b, value);
+    } else if (!ImGui::IsItemActive() && b.synced != value) {
+        syncBuf(b, value);
+    }
+    const bool active = ImGui::IsItemActive();
+    b.wasActive = active;
+    const bool focused = active || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible);
+    const float hovT = motion::hoverFactor(detail::salt(id, 5), hovered && !focused);
+    if (!drewNative && dl) {
+        const bool showAuto = (value == 0 && !focused);
+        const char* displayText = showAuto ? autoLabel : b.text;
+        const ImU32 displayCol = showAuto ? t.faint : t.ink;
+        drawTextCentered(dl, font, monoFs, box.p0(), box.p1(), displayCol, displayText);
+    }
+    if (focused) {
+        detail::inputFocusHalo(dl, box.p0(), box.p1(), fieldR, true);
+    } else if (dl) {
+        dl->AddRect(box.p0(), box.p1(), motion::mix(t.outlineInput, t.mute, hovT * 0.45f), fieldR, 0, hairlinePx());
+    }
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(3);
+    if (font) ImGui::PopFont();
+    ImGui::PopID();
+    return changed;
+}
+
 inline bool toggleSwitch(ImDrawList* dl, ImGuiID id, ImVec2 pos, bool& checked, bool enabled = true) {
     return toggle(dl, id, pos, checked, enabled);
 }

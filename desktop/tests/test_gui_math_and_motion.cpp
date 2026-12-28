@@ -494,6 +494,7 @@ int main() {
         int selCurrent = 0;
         int sliderValue = 0;
         int fieldValue = 50;
+        int dimValue = 0;
         bool toggleChecked = false;
         char searchBuf[32] = {};
         const char* const segLabels[] = {"Day", "Week", "Month"};
@@ -625,6 +626,19 @@ int main() {
                      p.target = ImVec2(58.0f, 43.0f);
                      p.fired |= ctl::qualityField(nullptr, 20012, ImVec2(30.0f, 30.0f), fieldValue, 0, 100,
                                                   nullptr, en);
+                     const bool fresh = en && !menu; // disabled & menu-gated paths submit no item
+                     p.hovered = fresh && ImGui::IsItemHovered();
+                     p.engaged = fresh && ImGui::IsItemActive();
+                     p.hoverValid = true;
+                 }},
+            {.name = "dimensionInput", .kind = ctl::HitKind::text, .enableable = true, .lockable = false,
+             .clickEngages = true,
+             .resetState = [&] { dimValue = 0; },
+             .draw =
+                 [&](MatrixProbe& p, bool en, bool, bool menu) {
+                     p.target = ImVec2(90.0f, 43.0f);
+                     p.fired |= ctl::dimensionInput(nullptr, 20014, ImVec2(30.0f, 30.0f), 120.0f,
+                                                    dimValue, 0, 16384, nullptr, en);
                      const bool fresh = en && !menu; // disabled & menu-gated paths submit no item
                      p.hovered = fresh && ImGui::IsItemHovered();
                      p.engaged = fresh && ImGui::IsItemActive();
@@ -1407,6 +1421,111 @@ int main() {
         ImGui::End();
         ImGui::EndFrame();
         ImGui::DestroyContext(svgCtx);
+    }
+
+    // 15. ctl::dimensionInput: flex-width hit region (>56dp), Auto placeholder on 0,
+    //     five-digit entry up to 16384, commit clamping, and clear-to-zero.
+    {
+        ImGuiContext* dimCtx = ImGui::CreateContext();
+        ImGuiIO& dimIo = ImGui::GetIO();
+        dimIo.DisplaySize = ImVec2(320.0f, 160.0f);
+        dimIo.DeltaTime = 1.0f / 60.0f;
+        dimIo.Fonts->AddFontDefault();
+        dimIo.Fonts->Build();
+        currentDpiScale() = 1.0f;
+
+        int dimVal = 0;
+        int qVal = 90;
+        bool dimHovered = false;
+        bool dimActive = false;
+        bool qHovered = false;
+        int autoVtxDelta = 0;
+
+        auto stepDimFrame = [&](ImVec2 mousePos, bool clickDown, const char* chars = nullptr,
+                                bool backspaceAll = false, bool pressEnter = false) -> bool {
+            dimIo.MousePos = mousePos;
+            dimIo.MouseDown[0] = clickDown;
+            if (chars) {
+                for (const char* p = chars; *p != '\0'; ++p) {
+                    dimIo.AddInputCharacter(static_cast<unsigned int>(static_cast<unsigned char>(*p)));
+                }
+            }
+            if (backspaceAll) {
+                dimIo.AddKeyEvent(ImGuiKey_LeftCtrl, true);
+                dimIo.AddKeyEvent(ImGuiKey_A, true);
+                dimIo.AddKeyEvent(ImGuiKey_A, false);
+                dimIo.AddKeyEvent(ImGuiKey_LeftCtrl, false);
+                dimIo.AddKeyEvent(ImGuiKey_Backspace, true);
+                dimIo.AddKeyEvent(ImGuiKey_Backspace, false);
+            }
+            if (pressEnter) {
+                dimIo.AddKeyEvent(ImGuiKey_Enter, true);
+                dimIo.AddKeyEvent(ImGuiKey_Enter, false);
+            }
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+            ImGui::SetNextWindowSize(ImVec2(320.0f, 160.0f));
+            ImGui::Begin("##dim_input_probe", nullptr,
+                         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const int vtxBefore = dl->VtxBuffer.Size;
+            const bool changed = ctl::dimensionInput(dl, 31001, ImVec2(20.0f, 20.0f), 128.0f,
+                                                     dimVal, 0, 16384, ImGui::GetFont(), true);
+            autoVtxDelta = dl->VtxBuffer.Size - vtxBefore;
+            dimHovered = ImGui::IsItemHovered();
+            dimActive = ImGui::IsItemActive();
+
+            ctl::qualityInput(dl, 31002, ImVec2(20.0f, 60.0f), qVal, 1, 100, ImGui::GetFont(), true);
+            qHovered = ImGui::IsItemHovered();
+            ImGui::End();
+            ImGui::EndFrame();
+            return changed;
+        };
+
+        // Warm up the newly created ImGui window so hover rects are active.
+        stepDimFrame(ImVec2(0.0f, 0.0f), false);
+
+        // 15a. Unfocused value=0 renders Auto text and expands hit box past 56dp (x=120 inside [20, 148]).
+        stepDimFrame(ImVec2(120.0f, 33.0f), false);
+        CHECK(autoVtxDelta > 0);
+        CHECK(dimHovered);
+        CHECK(!qHovered);
+        CHECK(ImGui::GetMouseCursor() == ImGuiMouseCursor_TextInput);
+
+        // qualityInput stays 56dp wide ([20, 76]), so x=120 on its row is NOT hovered.
+        stepDimFrame(ImVec2(120.0f, 73.0f), false);
+        CHECK(!qHovered);
+
+        // 15b. Click to focus, type "16384" -> updates immediately to 16384.
+        stepDimFrame(ImVec2(90.0f, 33.0f), true);
+        stepDimFrame(ImVec2(90.0f, 33.0f), false);
+        CHECK(dimActive);
+        CHECK(stepDimFrame(ImVec2(90.0f, 33.0f), false, "16384"));
+        CHECK(dimVal == 16384);
+        stepDimFrame(ImVec2(90.0f, 33.0f), false, nullptr, false, true);
+        stepDimFrame(ImVec2(0.0f, 0.0f), false);
+        CHECK(dimVal == 16384);
+
+        // 15c. Re-focus, clear to empty, commit -> returns to 0 (Auto).
+        stepDimFrame(ImVec2(90.0f, 33.0f), true);
+        stepDimFrame(ImVec2(90.0f, 33.0f), false);
+        CHECK(dimActive);
+        stepDimFrame(ImVec2(90.0f, 33.0f), false, nullptr, true, false);
+        stepDimFrame(ImVec2(90.0f, 33.0f), false, nullptr, false, true);
+        stepDimFrame(ImVec2(0.0f, 0.0f), false);
+        CHECK(dimVal == 0);
+
+        // 15d. Re-focus, type "20000" (exceeds max 16384), commit -> clamps to 16384.
+        stepDimFrame(ImVec2(90.0f, 33.0f), true);
+        stepDimFrame(ImVec2(90.0f, 33.0f), false);
+        CHECK(dimActive);
+        stepDimFrame(ImVec2(90.0f, 33.0f), false, "20000");
+        stepDimFrame(ImVec2(90.0f, 33.0f), false, nullptr, false, true);
+        stepDimFrame(ImVec2(0.0f, 0.0f), false);
+        CHECK(dimVal == 16384);
+
+        ImGui::DestroyContext(dimCtx);
     }
 
     std::println("test_gui_math_and_motion: PASS");

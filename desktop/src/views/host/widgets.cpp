@@ -53,9 +53,9 @@ std::string dottedFp(const std::string& fp) {
 }
 
 const char* ipKind(const std::string& ip) {
-    if (ip.rfind("100.", 0) == 0) return "TS";
-    if (ip.rfind("10.", 0) == 0 || ip.rfind("172.", 0) == 0) return "VPN";
-    if (ip.rfind("127.", 0) == 0) return "LO";
+    if (ip.starts_with("100.")) return "TS";
+    if (ip.starts_with("10.") || ip.starts_with("172.")) return "VPN";
+    if (ip.starts_with("127.")) return "LO";
     if (ip.empty()) return "";
     return "LAN";
 }

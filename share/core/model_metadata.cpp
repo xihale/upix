@@ -65,9 +65,7 @@ constexpr std::array kSceneRules{
     SceneRule{"bsrgan",              "photo", false},
 };
 
-auto contains(std::string_view haystack, std::string_view needle) -> bool {
-    return haystack.find(needle) != std::string_view::npos;
-}
+auto contains(std::string_view haystack, std::string_view needle) -> bool { return haystack.contains(needle); }
 
 }  // namespace
 
