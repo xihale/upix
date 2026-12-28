@@ -238,6 +238,63 @@ void test_watchdog_submitter_two_deep() {
     }
 }
 
+void test_slot_submitter_two_deep() {
+    // 1. Verify two dedicated per-slot submitters overlap concurrently at a 2-party barrier.
+    {
+        detail::SlotSubmitter slot0(std::chrono::milliseconds(500));
+        detail::SlotSubmitter slot1(std::chrono::milliseconds(500));
+        std::mutex m;
+        std::condition_variable cv;
+        int arrived = 0;
+
+        auto barrier_job = [&]() -> int {
+            std::unique_lock<std::mutex> lk(m);
+            ++arrived;
+            cv.notify_all();
+            if (!cv.wait_for(lk, std::chrono::milliseconds(400), [&] { return arrived >= 2; })) {
+                return -99;
+            }
+            return 0;
+        };
+
+        slot0.submit_async_fn(barrier_job);
+        slot1.submit_async_fn(barrier_job);
+        auto r0 = slot0.wait_inflight();
+        auto r1 = slot1.wait_inflight();
+        CHECK(r0.has_value() && *r0 == 0);
+        CHECK(r1.has_value() && *r1 == 0);
+
+        // Verify repeated submissions reuse the persistent worker cleanly.
+        for (int iter = 0; iter < 16; ++iter) {
+            slot0.submit_async_fn([iter]() -> int { return iter; });
+            auto ri = slot0.wait_inflight();
+            CHECK(ri.has_value() && *ri == iter);
+        }
+    }
+
+    // 2. Verify non-zero return propagation.
+    {
+        detail::SlotSubmitter slot(std::chrono::milliseconds(500));
+        slot.submit_async_fn([]() -> int { return -4; });
+        auto r = slot.wait_inflight();
+        CHECK(r.has_value() && *r == -4);
+    }
+
+    // 3. Verify watchdog stall timeout returns kErrSubmitStalled without hanging.
+    {
+        detail::SlotSubmitter slot(std::chrono::milliseconds(80));
+        slot.submit_async_fn([]() -> int {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            return 0;
+        });
+        auto r = slot.wait_inflight();
+        CHECK(!r.has_value());
+        CHECK(r.error().code == kErrSubmitStalled);
+        CHECK(r.error().submit_stalled);
+        CHECK(!r.error().transient_gpu);
+    }
+}
+
 std::vector<float> make_tile_input(int width, int height, int channels, int variant) {
     std::vector<float> buf(static_cast<size_t>(width) * static_cast<size_t>(height) *
                            static_cast<size_t>(channels));
@@ -261,28 +318,48 @@ std::vector<float> make_tile_input(int width, int height, int channels, int vari
     return buf;
 }
 
+enum class SyntheticModelKind {
+    Plain,
+    Prepad,
+    MultiLayer,
+};
+
 struct SyntheticModelFiles {
     std::filesystem::path dir;
     std::string param_path;
     std::string bin_path;
 
-    explicit SyntheticModelFiles(bool with_border_crop = false) {
+    explicit SyntheticModelFiles(SyntheticModelKind kind = SyntheticModelKind::Plain) {
         const auto uniq = std::chrono::steady_clock::now().time_since_epoch().count();
-        const std::string tag = with_border_crop ? "prepad_" : "plain_";
+        const std::string tag = (kind == SyntheticModelKind::Prepad)
+                                    ? "prepad_"
+                                    : (kind == SyntheticModelKind::MultiLayer ? "multilayer_" : "plain_");
         dir = std::filesystem::temp_directory_path() / ("upix_test_float_stream_" + tag + std::to_string(uniq));
         std::filesystem::create_directories(dir);
         param_path = (dir / "interp2x.param").string();
         bin_path = (dir / "interp2x.bin").string();
 
-        // Zero-weight 2x nearest-neighbor upscaler: valid for 1, 3, and 4 channels.
-        // With border crop, Crop(36, 36, -36, -36) triggers model_prepadding_ = 18.
+        // Zero-weight 2x upscalers: valid for 1, 3, and 4 channels.
+        // - Prepad: Crop(36, 36, -36, -36) triggers model_prepadding_ = 18.
+        // - MultiLayer: 6 chained compute layers allocating multiple intermediate
+        //   feature maps (up1, p1, u1, m1) to catch cross-slot VRAM aliasing.
         std::ofstream pf(param_path);
-        if (with_border_crop) {
+        if (kind == SyntheticModelKind::Prepad) {
             pf << "7767517\n"
                << "3 3\n"
                << "Input            data             0 1 data\n"
                << "Interp           up               1 1 data up 0=1 1=2.0 2=2.0\n"
                << "Crop             crop             1 1 up output 0=36 1=36 2=0 3=-233 4=-233 5=-233 6=36 7=36 8=0\n";
+        } else if (kind == SyntheticModelKind::MultiLayer) {
+            pf << "7767517\n"
+               << "7 8\n"
+               << "Input            data             0 1 data\n"
+               << "Interp           up1              1 1 data up1 0=2 1=2.0 2=2.0\n"
+               << "Split            split1           1 2 up1 s0 s1\n"
+               << "Pooling          pool1            1 1 s0 p1 0=1 1=3 2=1 3=1\n"
+               << "UnaryOp          sq1              1 1 s1 u1 0=4\n"
+               << "Eltwise          mix1             2 1 p1 u1 m1 0=1 1=2,0.5,0.5\n"
+               << "Clip             clip1            1 1 m1 output 0=0.0 1=1.0\n";
         } else {
             pf << "7767517\n"
                << "2 2\n"
@@ -547,7 +624,7 @@ void test_vulkan_float_stream(const char* self_exe) {
     // 5b. Prepadded model (model_prepadding_ = 18) GPU prepadding parity for
     //     process_batch() and 2-deep submit_float_async() vs CPU reference.
     {
-        SyntheticModelFiles prepad_model(/*with_border_crop=*/true);
+        SyntheticModelFiles prepad_model(SyntheticModelKind::Prepad);
         eng->unload_model();
         CHECK(eng->load_model(prepad_model.param_path, prepad_model.bin_path).has_value());
         CHECK(eng->get_scale_factor() == 2);
@@ -615,6 +692,63 @@ void test_vulkan_float_stream(const char* self_exe) {
         }
     }
 
+    // 5c. Multi-layer synthetic Vulkan model (>=3 chained layers with intermediate
+    //     feature maps) across overlapping 2-deep slots vs synchronous reference.
+    {
+        SyntheticModelFiles multi_model(SyntheticModelKind::MultiLayer);
+        eng->unload_model();
+        CHECK(eng->load_model(multi_model.param_path, multi_model.bin_path).has_value());
+        CHECK(eng->float_stream_depth() == 2);
+        CHECK(eng->get_scale_factor() == 2);
+
+        for (int channels : {1, 3, 4}) {
+            for (const Shape& shape : shapes) {
+                const size_t out_elems = static_cast<size_t>(shape.w * scale) * static_cast<size_t>(shape.h * scale) *
+                                         static_cast<size_t>(channels);
+                constexpr size_t kTiles = 8;
+                std::vector<std::vector<float>> inputs;
+                std::vector<std::vector<float>> refs(kTiles, std::vector<float>(out_elems, -1.0f));
+                std::vector<std::vector<float>> streamed(kTiles, std::vector<float>(out_elems, -1.0f));
+                for (size_t t = 0; t < kTiles; ++t) {
+                    inputs.push_back(make_tile_input(shape.w, shape.h, channels, static_cast<int>(t)));
+                    CHECK(
+                        eng->process(inputs[t].data(), refs[t].data(), shape.w, shape.h, channels, cancel).has_value());
+                }
+
+                // Drive 2-deep overlapping async stream across 8 distinct tiles.
+                size_t inflight = 0;
+                for (size_t t = 0; t < kTiles; ++t) {
+                    if (inflight == eng->float_stream_depth()) {
+                        CHECK(eng->await_next_float().has_value());
+                        --inflight;
+                    }
+                    CHECK(eng->submit_float_async(inputs[t].data(), streamed[t].data(), shape.w, shape.h, channels,
+                                                  cancel)
+                              .has_value());
+                    ++inflight;
+                }
+                CHECK(eng->flush_float_stream().has_value());
+
+                for (size_t t = 0; t < kTiles; ++t) {
+                    verify_close(streamed[t], refs[t], 1e-4f, "multilayer 2-deep stream");
+                }
+
+                // Also verify process_batch() with 4 tiles.
+                std::vector<const float*> in_ptrs;
+                std::vector<std::vector<float>> batched(4, std::vector<float>(out_elems, -1.0f));
+                std::vector<float*> out_ptrs;
+                for (size_t t = 0; t < 4; ++t) {
+                    in_ptrs.push_back(inputs[t].data());
+                    out_ptrs.push_back(batched[t].data());
+                }
+                CHECK(eng->process_batch(in_ptrs, out_ptrs, shape.w, shape.h, channels, cancel).has_value());
+                for (size_t t = 0; t < 4; ++t) {
+                    verify_close(batched[t], refs[t], 1e-4f, "multilayer process_batch");
+                }
+            }
+        }
+    }
+
     eng->unload_model();
     eng.reset();
 
@@ -646,6 +780,7 @@ int main(int argc, char** argv) {
 #if NCNN_VULKAN
     test_env_budget_caching();
     test_watchdog_submitter_two_deep();
+    test_slot_submitter_two_deep();
     test_vulkan_float_stream(argv[0]);
 #else
     (void)argv;
