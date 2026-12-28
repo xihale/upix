@@ -252,9 +252,16 @@ void record_crop_to_chw(ncnn::VkCompute& cmd,
     pre_constants[8].i = border_replicate ? 1 : 0;
     pre_constants[9].i = t;
 
+    const bool use_tiled_transpose = ((t & 1) != 0) && ((dst_w & 1) == 0) && (channels <= 4);
     ncnn::VkMat pre_dispatcher;
-    pre_dispatcher.w = (dst_w + 1) / 2;
-    pre_dispatcher.h = dst_h;
+    if (use_tiled_transpose) {
+        // 32x32 shared-memory tiled transpose with local_size = (32, 8, 1).
+        pre_dispatcher.w = dst_w;
+        pre_dispatcher.h = ((dst_h + 31) / 32) * 8;
+    } else {
+        pre_dispatcher.w = (dst_w + 1) / 2;
+        pre_dispatcher.h = dst_h;
+    }
     pre_dispatcher.c = 1;
     cmd.record_pipeline(crop_pipeline, pre_bindings, pre_constants, pre_dispatcher);
 }
@@ -350,6 +357,76 @@ void record_blend_tile(ncnn::VkCompute& cmd,
     blend_dispatcher.h = clipped_h;
     blend_dispatcher.c = 1;
     cmd.record_pipeline(blend_pipeline, blend_bindings, blend_constants, blend_dispatcher);
+}
+
+auto allocate_tta_tile_acc(int tile_out_inner_w, int tile_out_inner_h, int channels,
+                           ncnn::VkAllocator* blob_vkallocator) -> std::expected<ncnn::VkMat, EngineError> {
+    if (tile_out_inner_w <= 0 || tile_out_inner_h <= 0 || channels <= 0) {
+        return std::unexpected(EngineError{206, "Invalid TTA tile accumulator dimensions"});
+    }
+    // Round width up to even so every row starts on a whole uint32 word
+    // boundary in CHW fp16-as-u32-words layout, avoiding cross-row word
+    // splitting in both kAccumulateTtaTileComp and kBlendTileComp.
+    const int acc_w = (tile_out_inner_w + 1) & ~1;
+    ncnn::VkMat acc;
+    acc.create(acc_w, tile_out_inner_h, channels, 2u, 1, blob_vkallocator);
+    if (auto oom = check_vkmat_allocated(acc, "TTA tile scratch accumulator")) {
+        return std::unexpected(*oom);
+    }
+    return acc;
+}
+
+void record_accumulate_tta_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* accumulate_pipeline,
+                                const ncnn::VkMat& out_gpu, const ncnn::VkMat& tta_tile_acc,
+                                const BlendTileParams& params, int transform_id, bool accumulate, float scale) {
+    const int t = transform_id & 7;
+    std::vector<ncnn::VkMat> acc_bindings(2);
+    acc_bindings[0] = out_gpu;
+    acc_bindings[1] = tta_tile_acc;
+
+    std::vector<ncnn::vk_constant_type> acc_constants(13);
+    acc_constants[0].i = params.tile_out_inner_w;
+    acc_constants[1].i = params.tile_out_inner_h;
+    acc_constants[2].i = tta_tile_acc.w;
+    acc_constants[3].i = params.channels;
+    acc_constants[4].i = params.tile_out_full_w;
+    acc_constants[5].i = params.tile_out_full_h;
+    acc_constants[6].i = params.src_offset_x;
+    acc_constants[7].i = params.src_offset_y;
+    acc_constants[8].i = static_cast<int>(out_gpu.cstep);
+    acc_constants[9].i = static_cast<int>(tta_tile_acc.cstep);
+    acc_constants[10].i = t;
+    acc_constants[11].i = accumulate ? 1 : 0;
+    acc_constants[12].f = scale;
+
+    ncnn::VkMat acc_dispatcher;
+    if ((t & 1) != 0) {
+        // 32x32 shared-memory tiled transpose with local_size = (32, 8, 1).
+        acc_dispatcher.w = params.tile_out_inner_w;
+        acc_dispatcher.h = ((params.tile_out_inner_h + 31) / 32) * 8;
+    } else {
+        acc_dispatcher.w = (params.tile_out_inner_w + 1) / 2;
+        acc_dispatcher.h = params.tile_out_inner_h;
+    }
+    acc_dispatcher.c = 1;
+    cmd.record_pipeline(accumulate_pipeline, acc_bindings, acc_constants, acc_dispatcher);
+
+    // ncnn does not reference-track VkBufferMemory: emit an explicit compute
+    // barrier on out_gpu's sub-range before the caller releases it back to the
+    // blob allocator so a subsequent TTA pass reusing that range within this
+    // VkCompute cannot overwrite it before kAccumulateTtaTileComp finishes.
+    if (out_gpu.data != nullptr) {
+        struct VkComputeBarrierHelper : ncnn::VkCompute {
+            static void emit_readwrite_barrier(ncnn::VkCompute& c, const ncnn::VkMat& mat) {
+                using Fn = void (ncnn::VkCompute::*)(const ncnn::VkMat&);
+                const Fn fn = &VkComputeBarrierHelper::barrier_readwrite;
+                (c.*fn)(mat);
+            }
+        };
+        out_gpu.data->access_flags = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        out_gpu.data->stage_flags = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        VkComputeBarrierHelper::emit_readwrite_barrier(cmd, out_gpu);
+    }
 }
 
 auto extract_tile_for_blend(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,

@@ -78,7 +78,7 @@ struct CoordinatorTestAccess {
                                    int& width_out, int& height_out, int& channels_out,
                                    ImageMetadata& metadata_out) -> std::optional<std::string> {
         bool is_animated = false;
-        int frame_count = 0;
+        int frame_count = 1;
         std::string animated_input_format;
         return coord.prepare_task_input(task, compressed, pixels_out, width_out, height_out, channels_out, metadata_out,
                                         is_animated, frame_count, animated_input_format);
