@@ -67,15 +67,15 @@ int test_pipeline_cache(ncnn::VulkanDevice* vkdev) {
     upix::apply_profile(opt_tc, GpuPrecisionProfile::DiscreteTensorCore, true, true);
 
     auto p1 = acquire_custom_pipeline(vkdev, opt_igpu, CustomShader::ChwToHwc,
-                                      upix::detail::kChwToHwcComp, 32, 8, 1);
+                                      upix::detail::kChwToHwcComp, 256, 1, 1);
     auto p2 = acquire_custom_pipeline(vkdev, opt_igpu, CustomShader::ChwToHwc,
-                                      upix::detail::kChwToHwcComp, 32, 8, 1);
+                                      upix::detail::kChwToHwcComp, 256, 1, 1);
     auto p3 = acquire_custom_pipeline(vkdev, opt_dgpu, CustomShader::ChwToHwc,
-                                      upix::detail::kChwToHwcComp, 32, 8, 1);
+                                      upix::detail::kChwToHwcComp, 256, 1, 1);
     auto p4 = acquire_custom_pipeline(vkdev, opt_igpu, CustomShader::HwcToChw,
                                       upix::detail::kHwcToChwComp, 256, 1, 1);
     auto p5 =
-        acquire_custom_pipeline(vkdev, opt_igpu_sg, CustomShader::ChwToHwc, upix::detail::kChwToHwcComp, 32, 8, 1);
+        acquire_custom_pipeline(vkdev, opt_igpu_sg, CustomShader::ChwToHwc, upix::detail::kChwToHwcComp, 256, 1, 1);
 
     if (!p1 || !p2 || !p3 || !p4 || !p5) {
         std::cerr << "acquire_custom_pipeline returned null\n";
@@ -122,8 +122,13 @@ int test_chw_to_hwc_roundtrip(ncnn::VulkanDevice* vkdev, const ncnn::Option& bas
     using upix::detail::CustomShader;
     auto hwc_to_chw = upix::detail::acquire_custom_pipeline(
         vkdev, base_opt, CustomShader::HwcToChw, upix::detail::kHwcToChwComp, 256, 1, 1);
+    // kChwToHwcComp declares local_size (256, 1, 1) and its dispatch math
+    // (record_chw_to_hwc + the RGB shared-memory slotting) assumes exactly
+    // that shape; any other local size corrupts the roundtrip (observed as
+    // got=0 from pixel 10 on in the 5x3x3 case). Production acquires this
+    // shader with (256, 1, 1) — see ncnn_gpu_pipeline_init.cpp.
     auto chw_to_hwc = upix::detail::acquire_custom_pipeline(
-        vkdev, base_opt, CustomShader::ChwToHwc, upix::detail::kChwToHwcComp, 32, 8, 1);
+        vkdev, base_opt, CustomShader::ChwToHwc, upix::detail::kChwToHwcComp, 256, 1, 1);
     if (!hwc_to_chw || !chw_to_hwc) {
         std::cerr << "failed to acquire layout pipelines\n";
         return 1;
