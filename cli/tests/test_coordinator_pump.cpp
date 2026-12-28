@@ -387,11 +387,9 @@ int main(int argc, char** argv) {
                      "total_handoff={:.2f}ms median_handoff={:.2f}ms max_handoff={:.2f}ms",
                      total_batch_ms, total_handoff_ms, med_handoff_ms, max_handoff_ms);
 
-#ifndef _WIN32
         if (!benchmark_only) {
             CHECK(med_handoff_ms < 20.0);
         }
-#endif
         sock.close();
         env.coordinator.stop();
     }
@@ -467,13 +465,11 @@ int main(int argc, char** argv) {
             const double med_prog_ms = median_ms(progress_latencies_ms);
             const double max_prog_ms = *std::max_element(
                 progress_latencies_ms.begin(), progress_latencies_ms.end());
-            std::println("BENCH progress_delivery: received={}/3 median={:.2f}ms max={:.2f}ms",
-                         received.size(), med_prog_ms, max_prog_ms);
-#ifndef _WIN32
+            std::println("BENCH progress_delivery: received={}/3 median={:.2f}ms max={:.2f}ms", received.size(),
+                         med_prog_ms, max_prog_ms);
             if (!benchmark_only) {
                 CHECK(med_prog_ms < 20.0);
             }
-#endif
         } else {
             std::println("BENCH progress_delivery: received=0/3");
         }
@@ -574,6 +570,76 @@ int main(int argc, char** argv) {
         CHECK(stop_ms < 2000.0);
         std::println("OK stop_during_active_work: {:.2f}ms", stop_ms);
         sock.close();
+    }
+
+    // ── 5. MSG_TASK_CANCEL while a second pipelined worker is parked in ordered_send
+    {
+        TestCoordinatorEnv env(400);
+        std::atomic<bool> first_started{false};
+        std::atomic<bool> second_finished_work{false};
+
+        env.coordinator.set_local_task_handler(
+            [&](const std::string& model_name, int, int, int, std::function<void(float)>,
+                const std::atomic<bool>* cancel_flag) -> std::expected<std::vector<uint8_t>, CoordinatorError> {
+                if (model_name == "slow_first") {
+                    first_started.store(true, std::memory_order_release);
+                    for (int i = 0; i < 400; ++i) {
+                        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                            return std::unexpected(CoordinatorError{7, "canceled"});
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                    return std::vector<uint8_t>{'1'};
+                }
+                if (model_name == "fast_second") {
+                    second_finished_work.store(true, std::memory_order_release);
+                    return std::vector<uint8_t>{'2'};
+                }
+                return std::vector<uint8_t>{'o', 'k'};
+            });
+        env.start(400);
+
+        auto [sock, session] = env.connect_authenticated();
+        CHECK(send_submit(sock, session, png_bytes, "slow_first"));
+        CHECK(send_submit(sock, session, png_bytes, "fast_second"));
+        while (!first_started.load(std::memory_order_acquire) ||
+               !second_finished_work.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        // Give fast_second time to park unconditionally on send_order_cv.wait().
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+
+        const auto cancel_t0 = std::chrono::steady_clock::now();
+        CHECK(send_sealed(sock, session, MessageType::MSG_TASK_CANCEL, nullptr, 0));
+
+        // Both tasks must emit terminal responses without hanging on send_order_cv.
+        int responses_seen = 0;
+        while (responses_seen < 2) {
+            auto frame = recv_sealed(sock, session);
+            CHECK(frame.has_value());
+            if (frame->first.type == MessageType::MSG_TASK_PROGRESS) continue;
+            CHECK(frame->first.type == MessageType::MSG_CLIENT_RESPONSE);
+            ++responses_seen;
+        }
+        const double cancel_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cancel_t0).count();
+        CHECK(cancel_ms < 1000.0);
+        std::println("OK pipelined_ordered_send_cancel: {:.2f}ms", cancel_ms);
+
+        // Session remains usable after canceling a pipelined batch.
+        CHECK(send_submit(sock, session, png_bytes, "after_pipelined_cancel"));
+        for (;;) {
+            auto next = recv_sealed(sock, session);
+            CHECK(next.has_value());
+            if (next->first.type == MessageType::MSG_TASK_PROGRESS) continue;
+            CHECK(next->first.type == MessageType::MSG_CLIENT_RESPONSE);
+            ClientTaskResponse r2{};
+            std::memcpy(&r2, next->second.data(), sizeof(r2));
+            CHECK(r2.success == 1);
+            break;
+        }
+        sock.close();
+        env.coordinator.stop();
     }
 
     std::println("ALL COORDINATOR PUMP TESTS PASSED");

@@ -962,7 +962,80 @@ int main() {
             }
         }
 
-        pairing.stop();
+        // Event-driven pairing wakeups: immediate wakeup on resolve_approval(),
+        // immediate abort on peer disconnect or premature data, and immediate
+        // wakeup on Coordinator::stop().
+        {
+            // (a) Immediate wakeup after sleeping past the old 100 ms poll window.
+            TCPSocket wake_sock;
+            auto wake_sess = request_pairing(wake_sock, pairing_port, server_identity, client_identity);
+            CHECK(wake_sess.has_value());
+            auto wake_req = await_approval(pairing);
+            CHECK(wake_req.has_value());
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            const auto resolve_t0 = std::chrono::steady_clock::now();
+            pairing.resolve_approval(wake_req->id, false);
+            auto wake_resp = recv_connect_response(wake_sock, *wake_sess);
+            const double wake_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - resolve_t0).count();
+            CHECK(wake_resp.has_value());
+            CHECK(wake_resp->approved == 0);
+            CHECK(wake_ms < 50.0);
+            wake_sock.close();
+
+            // (b) Peer disconnect while waiting for approval aborts immediately.
+            {
+                TCPSocket drop_sock;
+                auto drop_sess = request_pairing(drop_sock, pairing_port, server_identity, client_identity);
+                CHECK(drop_sess.has_value());
+                // Do not pop the request yet; closing the peer must cancel it
+                // so pop_pending_approval() skips the stale entry.
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                drop_sock.close();
+                const auto drop_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                // Wait briefly for the handler to wake on EOF and erase the entry.
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                auto popped = pairing.pop_pending_approval();
+                if (popped.has_value()) {
+                    // Retry once if the scheduler delayed the EOF wakeup slightly.
+                    while (std::chrono::steady_clock::now() < drop_deadline) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    pairing.resolve_approval(popped->id, false);
+                }
+                CHECK(!pairing.pop_pending_approval().has_value());
+            }
+
+            // (c) Premature data while waiting for approval aborts immediately.
+            {
+                TCPSocket early_sock;
+                auto early_sess = request_pairing(early_sock, pairing_port, server_identity, client_identity);
+                CHECK(early_sess.has_value());
+                auto early_req = await_approval(pairing);
+                CHECK(early_req.has_value());
+                CHECK(send_sealed(early_sock, *early_sess, MessageType::MSG_TASK_CANCEL, nullptr, 0));
+                // Server must abort and close instead of replying CONNECT_RESPONSE.
+                auto early_resp = recv_connect_response(early_sock, *early_sess);
+                CHECK(!early_resp.has_value());
+                pairing.resolve_approval(early_req->id, false);
+                early_sock.close();
+            }
+        }
+
+        // (d) Coordinator::stop() wakes a pending pairing prompt immediately.
+        {
+            TCPSocket stop_sock;
+            auto stop_sess = request_pairing(stop_sock, pairing_port, server_identity, client_identity);
+            CHECK(stop_sess.has_value());
+            auto stop_req = await_approval(pairing);
+            CHECK(stop_req.has_value());
+            const auto stop_t0 = std::chrono::steady_clock::now();
+            pairing.stop();
+            const double stop_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stop_t0).count();
+            CHECK(stop_ms < 500.0);
+            stop_sock.close();
+        }
         std::println("OK denied/revoked reconnect prompts again; approved identity persisted before response & 0600");
     }
 

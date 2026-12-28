@@ -1,40 +1,53 @@
-// POSIX TCPSocket::wait_readable tests: blocking until data arrives, immediate
-// wakeup via eventfd (Linux) / pipe (other POSIX), finite timeout expiration,
-// peer disconnect handling, and concurrent full-duplex sends.
+// Cross-platform TCPSocket::wait_readable tests: blocking until data arrives,
+// immediate wakeup via WakeSignal (eventfd on Linux, pipe on macOS/BSD,
+// manual-reset WSAEVENT on Windows), finite timeout expiration, peer
+// disconnect handling, concurrent full-duplex sends (including large buffers
+// that fill the kernel send buffer), and POSIX raw wake_fd compatibility.
 #include "utils/network.hpp"
-
-#include <cstdio>
+#include "utils/wake_signal.hpp"
 
 #ifdef _WIN32
-
-int main() {
-    std::printf("SKIP test_tcp_socket_wait (POSIX only)\n");
-    return 0;
-}
-
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <process.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #else
-
-#include "utils/wake_signal.hpp"
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 using namespace upix;
 
 namespace {
 
 int g_failures = 0;
+
+auto current_pid() -> uint32_t {
+#ifdef _WIN32
+    return static_cast<uint32_t>(::_getpid());
+#else
+    return static_cast<uint32_t>(::getpid());
+#endif
+}
 
 void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "PASS" : "FAIL", what);
@@ -50,8 +63,7 @@ struct LoopbackPair {
 auto make_loopback_pair(uint16_t seed_offset) -> LoopbackPair {
     LoopbackPair pair;
     TCPServer server;
-    const uint16_t base = static_cast<uint16_t>(
-        35000 + ((static_cast<uint32_t>(::getpid()) * 37u + seed_offset) % 20000u));
+    const uint16_t base = static_cast<uint16_t>(35000 + ((current_pid() * 37u + seed_offset) % 20000u));
     uint16_t bound_port = 0;
     for (uint16_t i = 0; i < 64; ++i) {
         const uint16_t candidate = static_cast<uint16_t>(base + i);
@@ -90,10 +102,19 @@ auto make_loopback_pair(uint16_t seed_offset) -> LoopbackPair {
     return pair;
 }
 
-void check_keepalive_options(int fd, const char* label) {
-    check(fd >= 0, (std::string(label) + ": valid socket fd").c_str());
-    if (fd < 0) return;
+void check_keepalive_options(intptr_t handle, const char* label) {
+    check(handle >= 0, (std::string(label) + ": valid socket handle").c_str());
+    if (handle < 0) return;
 
+#ifdef _WIN32
+    const SOCKET fd = static_cast<SOCKET>(handle);
+    BOOL keepalive = FALSE;
+    int len = sizeof(keepalive);
+    check(::getsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<char*>(&keepalive), &len) == 0 &&
+              keepalive != FALSE,
+          (std::string(label) + ": SO_KEEPALIVE enabled").c_str());
+#else
+    const int fd = static_cast<int>(handle);
     int keepalive = 0;
     socklen_t len = sizeof(keepalive);
     check(::getsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, &len) == 0 && keepalive != 0,
@@ -124,6 +145,7 @@ void check_keepalive_options(int fd, const char* label) {
     check(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, &len) == 0 && count == 5,
           (std::string(label) + ": TCP_KEEPCNT == 5").c_str());
 #endif
+#endif
 }
 
 }  // namespace
@@ -142,7 +164,7 @@ int main() {
             });
 
             const auto start = std::chrono::steady_clock::now();
-            const auto wr = pair.client.wait_readable(wake.fd(), -1);
+            const auto wr = pair.client.wait_readable(wake, -1);
             const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - start).count();
 
@@ -173,21 +195,19 @@ int main() {
                 wake.signal();
             });
 
-            const auto wr = pair.client.wait_readable(wake.fd(), -1);
+            const auto wr = pair.client.wait_readable(wake, -1);
             const auto wake_done = std::chrono::steady_clock::now();
             waker.join();
 
             const auto wakeup_latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 wake_done - signal_time).count();
-            check(wr == TCPSocket::WaitResult::Wakeup,
-                  "wait_readable returns Wakeup on eventfd signal");
+            check(wr == TCPSocket::WaitResult::Wakeup, "wait_readable returns Wakeup on WakeSignal");
             check(signaled.load(std::memory_order_acquire) && wakeup_latency_ms < 200,
-                  "eventfd wakeup is immediate");
+                  "WakeSignal wakeup is immediate");
 
             wake.drain();
-            const auto after_drain = pair.client.wait_readable(wake.fd(), 30);
-            check(after_drain == TCPSocket::WaitResult::Timeout,
-                  "drained wake fd does not spin wait_readable");
+            const auto after_drain = pair.client.wait_readable(wake, 30);
+            check(after_drain == TCPSocket::WaitResult::Timeout, "drained WakeSignal does not spin wait_readable");
         }
     }
 
@@ -198,22 +218,27 @@ int main() {
         check(pair.ok && wake.valid(), "setup loopback pair and wake fd (timeout test)");
         if (pair.ok && wake.valid()) {
             const auto start1 = std::chrono::steady_clock::now();
-            const auto wr1 = pair.client.wait_readable(wake.fd(), 80);
+            const auto wr1 = pair.client.wait_readable(wake, 80);
             const auto elapsed1 = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - start1).count();
             check(wr1 == TCPSocket::WaitResult::Timeout,
-                  "wait_readable returns Timeout when finite timeout expires (with wake_fd)");
+                  "wait_readable returns Timeout when finite timeout expires (with wake)");
             check(elapsed1 >= 60 && elapsed1 < 1000,
                   "wait_readable elapsed time matches finite timeout");
 
             const auto start2 = std::chrono::steady_clock::now();
-            const auto wr2 = pair.client.wait_readable(-1, 60);
+            const auto wr2 = pair.client.wait_readable(60);
             const auto elapsed2 = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - start2).count();
             check(wr2 == TCPSocket::WaitResult::Timeout,
-                  "wait_readable returns Timeout when finite timeout expires (wake_fd = -1)");
-            check(elapsed2 >= 40 && elapsed2 < 1000,
-                  "wait_readable elapsed time matches finite timeout without wake_fd");
+                  "wait_readable returns Timeout when finite timeout expires (without wake)");
+            check(elapsed2 >= 40 && elapsed2 < 1000, "wait_readable elapsed time matches finite timeout without wake");
+#ifndef _WIN32
+            check(pair.client.wait_readable(wake.fd(), 20) == TCPSocket::WaitResult::Timeout,
+                  "POSIX wait_readable(wake.fd(), timeout) returns Timeout");
+            check(pair.client.wait_readable(-1, 20) == TCPSocket::WaitResult::Timeout,
+                  "POSIX wait_readable(-1, timeout) returns Timeout");
+#endif
         }
     }
 
@@ -228,7 +253,7 @@ int main() {
                 pair.peer->close();
             });
 
-            const auto wr = pair.client.wait_readable(wake.fd(), 2000);
+            const auto wr = pair.client.wait_readable(wake, 2000);
             closer.join();
             check(wr == TCPSocket::WaitResult::Readable,
                   "wait_readable returns Readable on peer disconnect");
@@ -263,7 +288,7 @@ int main() {
                 send_ok.store(pair.client.send_all(req, sizeof(req)).has_value());
             });
 
-            const auto wr = pair.client.wait_readable(wake.fd(), 2000);
+            const auto wr = pair.client.wait_readable(wake, 2000);
             concurrent_sender.join();
             echo_peer.join();
 
@@ -281,7 +306,7 @@ int main() {
     // 6. Closed / unconnected socket returns Error immediately.
     {
         TCPSocket closed;
-        check(closed.wait_readable(-1, 100) == TCPSocket::WaitResult::Error,
+        check(closed.wait_readable(100) == TCPSocket::WaitResult::Error,
               "wait_readable returns Error on closed socket");
     }
 
@@ -290,16 +315,15 @@ int main() {
         auto pair = make_loopback_pair(500);
         check(pair.ok, "setup loopback pair (keepalive test)");
         if (pair.ok) {
-            check_keepalive_options(static_cast<int>(pair.client.handle()), "TCPSocket::connect");
-            check_keepalive_options(static_cast<int>(pair.peer->handle()), "TCPServer::accept");
+            check_keepalive_options(pair.client.handle(), "TCPSocket::connect");
+            check_keepalive_options(pair.peer->handle(), "TCPServer::accept");
         }
     }
 
     // 8. Relaxed TCP keepalive options on connect_with_timeout sockets.
     {
         TCPServer server;
-        const uint16_t base =
-            static_cast<uint16_t>(35000 + ((static_cast<uint32_t>(::getpid()) * 37u + 600u) % 20000u));
+        const uint16_t base = static_cast<uint16_t>(35000 + ((current_pid() * 37u + 600u) % 20000u));
         uint16_t bound_port = 0;
         for (uint16_t i = 0; i < 64; ++i) {
             const uint16_t candidate = static_cast<uint16_t>(base + i);
@@ -332,13 +356,60 @@ int main() {
             server.stop();
             check(connected && peer != nullptr, "connect_with_timeout establishes loopback pair");
             if (connected) {
-                check_keepalive_options(static_cast<int>(client.handle()), "TCPSocket::connect_with_timeout");
+                check_keepalive_options(client.handle(), "TCPSocket::connect_with_timeout");
             }
+        }
+    }
+
+    // 9. Large concurrent send_all while wait_readable is parked (exercises
+    //    WSAEWOULDBLOCK + WSAPoll send recovery on Windows non-blocking sockets).
+    {
+        auto pair = make_loopback_pair(700);
+        WakeSignal wake;
+        check(pair.ok && wake.valid(), "setup loopback pair and wake (large concurrent send)");
+        if (pair.ok && wake.valid()) {
+            pair.client.set_timeout(5000);
+            pair.peer->set_timeout(5000);
+            constexpr size_t kPayloadBytes = 4 * 1024 * 1024;
+            std::vector<uint8_t> payload(kPayloadBytes);
+            for (size_t i = 0; i < kPayloadBytes; ++i) {
+                payload[i] = static_cast<uint8_t>(i & 0xFF);
+            }
+            const uint8_t ack[4] = {'D', 'O', 'N', 'E'};
+
+            std::atomic<bool> recv_ok{false};
+            std::jthread receiver([&] {
+                // Delay briefly so sender fills the send buffer first.
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                std::vector<uint8_t> got(kPayloadBytes);
+                if (pair.peer->receive_all(got.data(), got.size()).has_value() && got == payload) {
+                    recv_ok.store(true, std::memory_order_release);
+                    (void)pair.peer->send_all(ack, sizeof(ack));
+                }
+            });
+
+            std::atomic<bool> send_ok{false};
+            std::jthread sender([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                send_ok.store(pair.client.send_all(payload.data(), payload.size()).has_value(),
+                              std::memory_order_release);
+            });
+
+            const auto wr = pair.client.wait_readable(wake, 5000);
+            sender.join();
+            receiver.join();
+
+            check(send_ok.load(std::memory_order_acquire),
+                  "large concurrent send_all succeeds while wait_readable is active");
+            check(recv_ok.load(std::memory_order_acquire), "peer received exact large payload");
+            check(wr == TCPSocket::WaitResult::Readable, "wait_readable woke on peer ack after large concurrent send");
+            uint8_t got_ack[4]{};
+            const auto ack_res = pair.client.receive_all(got_ack, sizeof(got_ack));
+            check(ack_res.has_value() && std::memcmp(got_ack, ack, sizeof(ack)) == 0,
+                  "receive_all reads ack after large concurrent send");
         }
     }
 
     std::printf("RESULT: %s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
 }
-
-#endif

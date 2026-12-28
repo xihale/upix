@@ -5,9 +5,7 @@
 #include "utils/exif.hpp"
 #include "utils/logger.hpp"
 #include "utils/network.hpp"
-#ifndef _WIN32
 #include "utils/wake_signal.hpp"
-#endif
 #include "utils/crypto.hpp"
 #include "utils/crypto_sodium.hpp"
 #include <algorithm>
@@ -537,7 +535,6 @@ bool Coordinator::pump_session_submits(
     CapturedSubmit&& first) {
     std::deque<CapturedSubmit> captures;
     captures.push_back(std::move(first));
-#ifndef _WIN32
     // Declared BEFORE inflight so every worker jthread joins before wake is
     // destroyed, even on early return or exception unwind.
     WakeSignal wake;
@@ -545,17 +542,17 @@ bool Coordinator::pump_session_submits(
     if (use_event_wait) {
         conn.socket->set_recv_timeout(detail::SESSION_FRAME_TIMEOUT_MS);
     }
-#endif
     std::vector<std::unique_ptr<LiveTask>> inflight;
 
     // Every exit path joins workers BEFORE returning — they reference conn.
-    // After flipping cancel, every gate-parked worker must be notified, or a
-    // run waiting for its send turn would hang forever on join (its predicate
-    // changed while it was parked — the classic lost wakeup).
+    // Store cancel while holding send_order_m before notifying so a worker
+    // evaluating ordered_send's predicate can never miss the update.
     const auto cancel_all_and_join = [&] {
         for (auto& t : inflight) {
-            t->run->cancel.store(true);
-            std::lock_guard<std::mutex> lk(t->run->send_order_m);
+            {
+                std::lock_guard<std::mutex> lk(t->run->send_order_m);
+                t->run->cancel.store(true, std::memory_order_release);
+            }
             t->run->send_order_cv.notify_all();
         }
         inflight.clear();
@@ -591,14 +588,12 @@ bool Coordinator::pump_session_submits(
     };
 
     for (;;) {
-#ifndef _WIN32
         // Drain BEFORE inspecting st.stop_requested(), run.done, and
-        // run.progress_pct: any worker signal arriving after this drain makes
-        // wake.fd() readable again so wait_readable() cannot lose a wakeup.
+        // run.progress_pct: any worker signal arriving after this drain re-arms
+        // wake so wait_readable() cannot lose a wakeup.
         if (use_event_wait) {
             wake.drain();
         }
-#endif
         // Shutdown must not orphan workers spinning on a dead socket: flip
         // cancel every iteration and bail out immediately on stop().
         if (st.stop_requested()) {
@@ -655,9 +650,7 @@ bool Coordinator::pump_session_submits(
                          ? "chunked" : "inline");
 
             auto live = std::make_unique<LiveTask>();
-#ifndef _WIN32
             live->run->wake_signal = use_event_wait ? &wake : nullptr;
-#endif
             auto predecoded = std::move(cap.ahead);
             auto* run_ptr = live->run.get();
             live->thread = std::jthread(
@@ -710,9 +703,8 @@ bool Coordinator::pump_session_submits(
         }
 
         std::optional<std::pair<MessageHeader, std::vector<uint8_t>>> frame;
-#ifndef _WIN32
         if (use_event_wait) {
-            const auto wr = conn.socket->wait_readable(wake.fd(), -1);
+            const auto wr = conn.socket->wait_readable(wake, -1);
             if (wr == TCPSocket::WaitResult::Wakeup ||
                 wr == TCPSocket::WaitResult::Timeout) {
                 continue;
@@ -734,9 +726,7 @@ bool Coordinator::pump_session_submits(
                 cancel_all_and_join();
                 return false;
             }
-        } else
-#endif
-        {
+        } else {
             const auto pf_t0 = std::chrono::steady_clock::now();
             const auto poll = recv_encrypted_poll(conn, detail::TASK_FRAME_POLL_MS, frame);
             if (std::getenv("UPIX_PIPELINE_TIMER") != nullptr &&
@@ -798,8 +788,10 @@ bool Coordinator::pump_session_submits(
             LOG_INFO("Coordinator", "Task cancel requested by peer " +
                      conn.device_id + " (canceling all in-flight tasks)");
             for (auto& t : inflight) {
-                t->run->cancel.store(true);
-                std::lock_guard<std::mutex> lk(t->run->send_order_m);
+                {
+                    std::lock_guard<std::mutex> lk(t->run->send_order_m);
+                    t->run->cancel.store(true, std::memory_order_release);
+                }
                 t->run->send_order_cv.notify_all();
             }
             continue;
@@ -861,22 +853,18 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
                                   std::vector<uint8_t> compressed_input,
                                   ClientTaskRun& run,
                                   std::shared_ptr<AheadDecode> predecoded) {
-    const auto canceled = [&run] {
-        return run.cancel.load(std::memory_order_relaxed);
-    };
+    const auto canceled = [&run] { return run.cancel.load(std::memory_order_acquire); };
     // Serialize this run's socket writes behind any still-unfinished earlier
     // task of the same session: the phone reads terminal responses FIFO in
     // submit order, so a task that finishes early must not transmit ahead of
-    // its turn (see ClientTaskRun::send_ready). The gate always opens once
-    // cancel lands — by then the peer is going away either way. Polling
-    // fallback so a missed wakeup can never park a worker forever.
+    // its turn (see ClientTaskRun::send_ready). All writers of send_ready and
+    // cancel mutate under send_order_m and notify send_order_cv, so the wait
+    // is unconditional with zero periodic wakeups.
     const auto ordered_send = [&](MessageType type, const void* payload,
                                   size_t len) {
         {
             std::unique_lock<std::mutex> lk(run.send_order_m);
-            while (!run.send_ready && !canceled()) {
-                run.send_order_cv.wait_for(lk, std::chrono::milliseconds(250));
-            }
+            run.send_order_cv.wait(lk, [&] { return run.send_ready || canceled(); });
         }
         return send_encrypted(conn, type, payload, len);
     };
@@ -895,11 +883,9 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
         ClientTaskRun& run;
         ~DoneGuard() {
             run.done.store(true, std::memory_order_release);
-#ifndef _WIN32
             if (run.wake_signal != nullptr) {
                 run.wake_signal->signal();
             }
-#endif
         }
     } done_guard{run};
 
@@ -996,11 +982,9 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
                     std::memory_order_relaxed);
             }
             run.progress_pct.store(pct, std::memory_order_release);
-#ifndef _WIN32
             if (run.wake_signal != nullptr) {
                 run.wake_signal->signal();
             }
-#endif
         };
 
         auto process_result = process_locally(
@@ -1201,6 +1185,7 @@ void Coordinator::handle_client(std::stop_token st,
                     pa.identity_pub = conn.peer_id_pub;
                     pa.verdict = std::make_shared<std::promise<uint8_t>>();
                     auto verdict = pa.verdict->get_future();
+                    auto approval_wake = std::make_shared<WakeSignal>();
                     std::function<void()> approval_cb;
                     {
                         std::lock_guard<std::mutex> lock(approval_mtx_);
@@ -1208,7 +1193,7 @@ void Coordinator::handle_client(std::stop_token st,
                             return;
                         }
                         pa.id = next_approval_id_++;
-                        approval_futures_[pa.id] = pa.verdict;
+                        approval_futures_[pa.id] = PendingApprovalWaiter{pa.verdict, approval_wake};
                         pending_approvals_.push(pa);
                         approval_cb = on_pending_approval_;
                     }
@@ -1219,26 +1204,49 @@ void Coordinator::handle_client(std::stop_token st,
                     LOG_INFO("Coordinator", "Pairing request queued from " +
                              req_device_name + " (" + req_fingerprint +
                              ") — waiting for PC approval");
-                    // While the UI decides, detect EOF or premature business
-                    // traffic without consuming a partial frame or blocking stop().
-                    conn.socket->set_recv_timeout(100);
-                    while (verdict.wait_for(std::chrono::milliseconds(0)) !=
-                           std::future_status::ready) {
-                        if (st.stop_requested() || !running_) {
+                    // While the UI decides, block in wait_readable() with zero
+                    // periodic polling: resolve_approval() / stop() signal
+                    // approval_wake, while peer disconnect or premature traffic
+                    // wakes the socket immediately.
+                    if (approval_wake->valid()) {
+                        for (;;) {
+                            // Drain BEFORE checking verdict and stop state so
+                            // no wakeup can be lost between check and wait.
+                            approval_wake->drain();
+                            if (verdict.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+                                break;
+                            }
+                            if (st.stop_requested() || !running_) {
+                                resolve_approval(pa.id, false);
+                                return;
+                            }
+                            const auto wr = conn.socket->wait_readable(*approval_wake, -1);
+                            if (wr == TCPSocket::WaitResult::Wakeup || wr == TCPSocket::WaitResult::Timeout) {
+                                continue;
+                            }
+                            // Readable (peer disconnected or sent premature
+                            // traffic) or Error: abort pairing immediately.
                             resolve_approval(pa.id, false);
                             return;
                         }
-                        uint8_t byte = 0;
-                        auto received = conn.socket->receive(&byte, 1);
-                        if (received || (received.error().code != EAGAIN &&
-                                         received.error().code != EWOULDBLOCK &&
-                                         received.error().code != ETIMEDOUT)) {
-                            resolve_approval(pa.id, false);
-                            return;
+                    } else {
+                        conn.socket->set_recv_timeout(100);
+                        while (verdict.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+                            if (st.stop_requested() || !running_) {
+                                resolve_approval(pa.id, false);
+                                return;
+                            }
+                            uint8_t byte = 0;
+                            auto received = conn.socket->receive(&byte, 1);
+                            if (received || (received.error().code != EAGAIN && received.error().code != EWOULDBLOCK &&
+                                             received.error().code != ETIMEDOUT)) {
+                                resolve_approval(pa.id, false);
+                                return;
+                            }
                         }
+                        conn.socket->set_recv_timeout(5000);
                     }
                     approved = verdict.get() != 0;
-                    conn.socket->set_recv_timeout(5000);
                 }
                 if (st.stop_requested() || !running_) {
                     return;

@@ -34,9 +34,7 @@ namespace upix {
 
 class TCPServer;
 class TCPSocket;
-#ifndef _WIN32
 class WakeSignal;
-#endif
 
 struct CoordinatorError {
     int code;
@@ -215,11 +213,9 @@ private:
         std::mutex send_order_m;
         std::condition_variable send_order_cv;
         bool send_ready = false;
-#ifndef _WIN32
         // Non-owning wake signal owned by pump_session_submits; every worker
         // thread joins before the signal is destroyed.
         const WakeSignal* wake_signal = nullptr;
-#endif
     };
 
     // A CLIENT_SUBMIT captured off the session stream while a task was still
@@ -507,10 +503,15 @@ private:
     // ── Phone pairing approval state ────────────────────────────────────────
     std::mutex approval_mtx_;
     std::condition_variable_any approval_cv_;
+    struct PendingApprovalWaiter {
+        std::shared_ptr<std::promise<uint8_t>> verdict;
+        std::shared_ptr<WakeSignal> wake;
+    };
     // Guards registration, resolution, and shutdown; the registry owns every
-    // unresolved promise, whether queued or already popped by the UI.
+    // unresolved promise and its wake signal, whether queued or already popped
+    // by the UI.
     std::queue<PendingApproval> pending_approvals_;
-    std::unordered_map<uint64_t, std::shared_ptr<std::promise<uint8_t>>> approval_futures_;
+    std::unordered_map<uint64_t, PendingApprovalWaiter> approval_futures_;
     uint64_t next_approval_id_ = 1;
 
     friend struct CoordinatorTestAccess;

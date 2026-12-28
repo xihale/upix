@@ -1,5 +1,6 @@
 #include "network.hpp"
 #include "logger.hpp"
+#include "wake_signal.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -60,8 +61,7 @@ auto sock_close(sock_t s) { ::closesocket(s); }
 
 // Map a WSA error to the errno-flavored code NetworkError carries (callers
 // branch on EAGAIN / ECONNRESET / EADDRINUSE / ECONNREFUSED / ETIMEDOUT).
-auto sock_err() -> int {
-    const int w = ::WSAGetLastError();
+auto map_wsa_err(int w) -> int {
     switch (w) {
         case WSAEWOULDBLOCK: return EAGAIN;
         case WSAEINPROGRESS: return EINPROGRESS;
@@ -79,6 +79,8 @@ auto sock_err() -> int {
         default: return EIO;
     }
 }
+
+auto sock_err() -> int { return map_wsa_err(::WSAGetLastError()); }
 
 // poll() parity (Vista+). WSAPOLLFD mirrors pollfd closely enough for the
 // accept loops and the connect deadline.
@@ -159,34 +161,123 @@ void tune_connected_sock(sock_t s) {
 
 auto TCPSocket::raw_send_some(const uint8_t* data, size_t size, size_t& sent)
     -> std::optional<NetworkError> {
-    const int n = ::send(static_cast<SOCKET>(sock_),
-                         reinterpret_cast<const char*>(data),
-                         static_cast<int>(size), 0);
-    if (n == SOCKET_ERROR) {
-        return NetworkError{sock_err(), "Send failed"};
+    const SOCKET s = static_cast<SOCKET>(sock_);
+    const int chunk = static_cast<int>(std::min<size_t>(size, static_cast<size_t>(std::numeric_limits<int>::max())));
+    const int timeout_ms = send_timeout_ms_.load(std::memory_order_relaxed);
+    const bool has_deadline = timeout_ms > 0;
+    const auto deadline = has_deadline ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+                                       : std::chrono::steady_clock::time_point{};
+
+    for (;;) {
+        const int n = ::send(s, reinterpret_cast<const char*>(data), chunk, 0);
+        if (n != SOCKET_ERROR) {
+            sent = static_cast<size_t>(n);
+            return std::nullopt;
+        }
+        const int wsa_err = ::WSAGetLastError();
+        if (wsa_err == WSAEINTR) {
+            continue;
+        }
+        if (wsa_err != WSAEWOULDBLOCK) {
+            return NetworkError{map_wsa_err(wsa_err), "Send failed"};
+        }
+        int poll_ms = -1;
+        if (has_deadline) {
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now())
+                    .count();
+            if (remaining <= 0) {
+                return NetworkError{ETIMEDOUT, "Send timed out"};
+            }
+            poll_ms = static_cast<int>(std::min<int64_t>(remaining, std::numeric_limits<int>::max()));
+        }
+        pollfd pfd{};
+        pfd.fd = s;
+        pfd.events = POLLOUT;
+        const int pr = ::WSAPoll(&pfd, 1, poll_ms);
+        if (pr == 0) {
+            return NetworkError{ETIMEDOUT, "Send timed out"};
+        }
+        if (pr < 0) {
+            const int pe = ::WSAGetLastError();
+            if (pe == WSAEINTR) continue;
+            return NetworkError{map_wsa_err(pe), "Send poll failed"};
+        }
+        if ((pfd.revents & POLLNVAL) != 0) {
+            return NetworkError{EBADF, "Send socket closed"};
+        }
     }
-    sent = static_cast<size_t>(n);
-    return std::nullopt;
 }
 
 auto TCPSocket::raw_receive_some(uint8_t* buffer, size_t max_size,
                                  size_t& received)
     -> std::optional<NetworkError> {
-    const int n = ::recv(static_cast<SOCKET>(sock_),
-                         reinterpret_cast<char*>(buffer),
-                         static_cast<int>(max_size), 0);
-    if (n == SOCKET_ERROR) {
-        return NetworkError{sock_err(), "Receive failed"};
+    const SOCKET s = static_cast<SOCKET>(sock_);
+    const int chunk =
+        static_cast<int>(std::min<size_t>(max_size, static_cast<size_t>(std::numeric_limits<int>::max())));
+    const int timeout_ms = recv_timeout_ms_.load(std::memory_order_relaxed);
+    const bool has_deadline = timeout_ms > 0;
+    const auto deadline = has_deadline ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+                                       : std::chrono::steady_clock::time_point{};
+
+    for (;;) {
+        const int n = ::recv(s, reinterpret_cast<char*>(buffer), chunk, 0);
+        if (n != SOCKET_ERROR) {
+            received = static_cast<size_t>(n);
+            return std::nullopt;
+        }
+        const int wsa_err = ::WSAGetLastError();
+        if (wsa_err == WSAEINTR) {
+            continue;
+        }
+        if (wsa_err != WSAEWOULDBLOCK) {
+            return NetworkError{map_wsa_err(wsa_err), "Receive failed"};
+        }
+        int poll_ms = -1;
+        if (has_deadline) {
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now())
+                    .count();
+            if (remaining <= 0) {
+                return NetworkError{ETIMEDOUT, "Receive timed out"};
+            }
+            poll_ms = static_cast<int>(std::min<int64_t>(remaining, std::numeric_limits<int>::max()));
+        }
+        pollfd pfd{};
+        pfd.fd = s;
+        pfd.events = POLLIN;
+        const int pr = ::WSAPoll(&pfd, 1, poll_ms);
+        if (pr == 0) {
+            return NetworkError{ETIMEDOUT, "Receive timed out"};
+        }
+        if (pr < 0) {
+            const int pe = ::WSAGetLastError();
+            if (pe == WSAEINTR) continue;
+            return NetworkError{map_wsa_err(pe), "Receive poll failed"};
+        }
+        if ((pfd.revents & POLLNVAL) != 0) {
+            return NetworkError{EBADF, "Receive socket closed"};
+        }
     }
-    received = static_cast<size_t>(n);
-    return std::nullopt;
 }
 
 void TCPSocket::raw_wake() {
+    shutdown_requested_.store(true, std::memory_order_release);
     (void)::shutdown(static_cast<SOCKET>(sock_), SD_BOTH);
+    if (read_event_ != nullptr) {
+        (void)::WSASetEvent(reinterpret_cast<WSAEVENT>(read_event_));
+    }
 }
 
 void TCPSocket::raw_close() {
+    if (read_event_ != nullptr) {
+        (void)::WSAEventSelect(static_cast<SOCKET>(sock_), nullptr, 0);
+        ::WSACloseEvent(reinterpret_cast<WSAEVENT>(read_event_));
+        read_event_ = nullptr;
+    }
+    shutdown_requested_.store(false, std::memory_order_release);
+    recv_timeout_ms_.store(-1, std::memory_order_relaxed);
+    send_timeout_ms_.store(-1, std::memory_order_relaxed);
     sock_close(static_cast<SOCKET>(sock_));
 }
 
@@ -220,12 +311,23 @@ TCPSocket::~TCPSocket() {
 }
 
 TCPSocket::TCPSocket(TCPSocket&& other) noexcept
-    : StreamSocket(std::move(other))
-    , peer_address_(std::move(other.peer_address_))
-    , peer_port_(other.peer_port_) {
+    : StreamSocket(std::move(other)), peer_address_(std::move(other.peer_address_)), peer_port_(other.peer_port_)
+#ifdef _WIN32
+      ,
+      read_event_(other.read_event_), shutdown_requested_(other.shutdown_requested_.load(std::memory_order_relaxed)),
+      recv_timeout_ms_(other.recv_timeout_ms_.load(std::memory_order_relaxed)),
+      send_timeout_ms_(other.send_timeout_ms_.load(std::memory_order_relaxed))
+#endif
+{
     // Note: tx_mutex_/rx_mutex_ are default-constructed (mutexes are non-movable).
     // The moved-from socket is left in a closed state.
     other.peer_port_ = 0;
+#ifdef _WIN32
+    other.read_event_ = nullptr;
+    other.shutdown_requested_.store(false, std::memory_order_relaxed);
+    other.recv_timeout_ms_.store(-1, std::memory_order_relaxed);
+    other.send_timeout_ms_.store(-1, std::memory_order_relaxed);
+#endif
 }
 
 TCPSocket& TCPSocket::operator=(TCPSocket&& other) noexcept {
@@ -238,6 +340,16 @@ TCPSocket& TCPSocket::operator=(TCPSocket&& other) noexcept {
         peer_address_ = std::move(other.peer_address_);
         peer_port_ = other.peer_port_;
         other.peer_port_ = 0;
+#ifdef _WIN32
+        read_event_ = other.read_event_;
+        other.read_event_ = nullptr;
+        shutdown_requested_.store(other.shutdown_requested_.exchange(false, std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+        recv_timeout_ms_.store(other.recv_timeout_ms_.exchange(-1, std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+        send_timeout_ms_.store(other.send_timeout_ms_.exchange(-1, std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+#endif
     }
     return *this;
 }
@@ -399,7 +511,10 @@ bool TCPSocket::connect_with_timeout(const std::string& host, uint16_t port, int
 void TCPSocket::set_timeout(int timeout_ms) {
     if (sock_ < 0) return;
 #ifdef _WIN32
-    const DWORD ms = static_cast<DWORD>(timeout_ms);
+    const int normalized = timeout_ms <= 0 ? -1 : timeout_ms;
+    recv_timeout_ms_.store(normalized, std::memory_order_relaxed);
+    send_timeout_ms_.store(normalized, std::memory_order_relaxed);
+    const DWORD ms = timeout_ms <= 0 ? 0 : static_cast<DWORD>(timeout_ms);
     setsockopt(static_cast<SOCKET>(sock_), SOL_SOCKET, SO_RCVTIMEO,
                reinterpret_cast<const char*>(&ms), sizeof(ms));
     setsockopt(static_cast<SOCKET>(sock_), SOL_SOCKET, SO_SNDTIMEO,
@@ -417,7 +532,9 @@ void TCPSocket::set_timeout(int timeout_ms) {
 void TCPSocket::set_recv_timeout(int timeout_ms) {
     if (sock_ < 0) return;
 #ifdef _WIN32
-    const DWORD ms = static_cast<DWORD>(timeout_ms);
+    const int normalized = timeout_ms <= 0 ? -1 : timeout_ms;
+    recv_timeout_ms_.store(normalized, std::memory_order_relaxed);
+    const DWORD ms = timeout_ms <= 0 ? 0 : static_cast<DWORD>(timeout_ms);
     setsockopt(static_cast<SOCKET>(sock_), SOL_SOCKET, SO_RCVTIMEO,
                reinterpret_cast<const char*>(&ms), sizeof(ms));
 #else
@@ -429,7 +546,134 @@ void TCPSocket::set_recv_timeout(int timeout_ms) {
 #endif
 }
 
-#ifndef _WIN32
+auto TCPSocket::wait_readable(const WakeSignal& wake, int timeout_ms) -> WaitResult {
+#ifdef _WIN32
+    return wait_readable(wake.valid() ? wake.handle() : nullptr, timeout_ms);
+#else
+    return wait_readable(wake.valid() ? wake.fd() : -1, timeout_ms);
+#endif
+}
+
+auto TCPSocket::wait_readable(int timeout_ms) -> WaitResult {
+#ifdef _WIN32
+    return wait_readable(static_cast<void*>(nullptr), timeout_ms);
+#else
+    return wait_readable(-1, timeout_ms);
+#endif
+}
+
+#ifdef _WIN32
+auto TCPSocket::wait_readable(void* wake_event, int timeout_ms) -> WaitResult {
+    std::lock_guard<std::recursive_mutex> lock(rx_mutex_);
+    if (sock_ < 0) {
+        return WaitResult::Error;
+    }
+    const SOCKET s = static_cast<SOCKET>(sock_);
+
+    if (read_event_ == nullptr) {
+        WSAEVENT ev = ::WSACreateEvent();
+        if (ev == WSA_INVALID_EVENT) {
+            return WaitResult::Error;
+        }
+        if (::WSAEventSelect(s, ev, FD_READ | FD_CLOSE) == SOCKET_ERROR) {
+            ::WSACloseEvent(ev);
+            return WaitResult::Error;
+        }
+        std::lock_guard<std::mutex> wake_lk(wake_mutex_);
+        read_event_ = ev;
+    }
+
+    WSAEVENT events[2]{};
+    DWORD count = 0;
+    if (wake_event != nullptr) {
+        events[count++] = reinterpret_cast<WSAEVENT>(wake_event);
+    }
+    const DWORD read_idx = count;
+    events[count++] = reinterpret_cast<WSAEVENT>(read_event_);
+
+    const bool has_deadline = timeout_ms > 0;
+    const auto deadline = has_deadline ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+                                       : std::chrono::steady_clock::time_point{};
+
+    for (;;) {
+        // Check wake handle first (matches POSIX priority over socket events).
+        if (wake_event != nullptr) {
+            const DWORD wr = ::WSAWaitForMultipleEvents(1, &events[0], FALSE, 0, FALSE);
+            if (wr == WSA_WAIT_EVENT_0) {
+                return WaitResult::Wakeup;
+            }
+            if (wr == WSA_WAIT_FAILED) {
+                return WaitResult::Error;
+            }
+        }
+        if (shutdown_requested_.load(std::memory_order_acquire)) {
+            return WaitResult::Readable;
+        }
+
+        // Non-blocking readability probe catches data/EOF already sitting in
+        // the kernel buffer and filters stale FD_READ notifications.
+        pollfd pfd{};
+        pfd.fd = s;
+        pfd.events = POLLIN;
+        const int pr = ::WSAPoll(&pfd, 1, 0);
+        if (pr < 0) {
+            return WaitResult::Error;
+        }
+        if (pr > 0) {
+            if ((pfd.revents & POLLNVAL) != 0) {
+                return WaitResult::Error;
+            }
+            if ((pfd.revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
+                return WaitResult::Readable;
+            }
+        }
+
+        DWORD wait_ms = WSA_INFINITE;
+        if (timeout_ms == 0) {
+            return WaitResult::Timeout;
+        }
+        if (has_deadline) {
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now())
+                    .count();
+            if (remaining <= 0) {
+                return WaitResult::Timeout;
+            }
+            wait_ms = static_cast<DWORD>(std::min<int64_t>(remaining, static_cast<int64_t>(WSA_INFINITE - 1)));
+        }
+
+        const DWORD w = ::WSAWaitForMultipleEvents(count, events, FALSE, wait_ms, FALSE);
+        if (w == WSA_WAIT_TIMEOUT) {
+            return WaitResult::Timeout;
+        }
+        if (w == WSA_WAIT_FAILED) {
+            return WaitResult::Error;
+        }
+        if (wake_event != nullptr && w == WSA_WAIT_EVENT_0) {
+            return WaitResult::Wakeup;
+        }
+        if (w != WSA_WAIT_EVENT_0 + read_idx) {
+            return WaitResult::Error;
+        }
+
+        WSANETWORKEVENTS ne{};
+        if (::WSAEnumNetworkEvents(s, reinterpret_cast<WSAEVENT>(read_event_), &ne) == SOCKET_ERROR) {
+            return WaitResult::Error;
+        }
+        if (shutdown_requested_.load(std::memory_order_acquire)) {
+            return WaitResult::Readable;
+        }
+        if ((ne.lNetworkEvents & FD_CLOSE) != 0) {
+            return WaitResult::Readable;
+        }
+        if ((ne.lNetworkEvents & FD_READ) != 0 && ne.iErrorCode[FD_READ_BIT] != 0) {
+            return WaitResult::Readable;
+        }
+        // Loop back to verify readability with WSAPoll(0) (ignores stale
+        // FD_READ edges whose bytes were already drained by recv()).
+    }
+}
+#else
 auto TCPSocket::wait_readable(int wake_fd, int timeout_ms) -> WaitResult {
     std::lock_guard<std::recursive_mutex> lock(rx_mutex_);
     if (sock_ < 0) {
@@ -498,11 +742,10 @@ void TCPSocket::close() {
 void TCPSocket::shutdown() {
     // SHUT_RDWR parity, never close(): the handle stays owned by this object
     // (a recycled number must never be reachable through a live TCPSocket),
-    // while every blocking recv/send on it returns immediately. Deliberately
-    // lock-free w.r.t. tx_mutex_/rx_mutex_ — see the header contract.
-    if (sock_ >= 0) {
-        raw_wake();
-    }
+    // while every blocking recv/send/wait_readable on it returns immediately.
+    // Deliberately lock-free w.r.t. tx_mutex_/rx_mutex_ — shutdown_wake()
+    // serializes only on wake_mutex_ (which never spans blocking I/O).
+    shutdown_wake();
 }
 
 TCPServer::TCPServer() = default;
