@@ -27,6 +27,7 @@
 #include <expected>
 
 #include "utils/animated_image.hpp"
+#include "utils/codec_threads.hpp"
 #include "utils/exif.hpp"
 #include "utils/image.hpp"
 #include "utils/image_internal.hpp"
@@ -1111,6 +1112,67 @@ auto BatchRunner::process_one(const std::string& in_path,
                : TaskResult::Failure;
 }
 
+auto plan_cpu_batch_thread_budgets(unsigned int hw_threads, size_t worker_count) noexcept -> CpuBatchThreadBudgets {
+    const size_t workers = std::max(size_t{1}, worker_count);
+    const size_t per_worker = std::max(size_t{1}, static_cast<size_t>(hw_threads) / workers);
+    CpuBatchThreadBudgets plan;
+    plan.resize_threads_per_worker = per_worker;
+    plan.codec_threads_per_worker = static_cast<int>(per_worker);
+    return plan;
+}
+
+auto run_cpu_batch_workers(BatchRunner& runner, std::span<const std::pair<std::string, std::string>> tasks,
+                           size_t worker_count, const std::function<Engine*()>& acquire_engine,
+                           const std::function<void(Engine*)>& release_engine, unsigned int hw_threads) -> size_t {
+    if (tasks.empty() || worker_count == 0) {
+        return 0;
+    }
+
+    const CpuBatchThreadBudgets cpu_budgets = plan_cpu_batch_thread_budgets(hw_threads, worker_count);
+    std::atomic<size_t> success_count{0};
+    std::atomic<size_t> next_task{0};
+    {
+        std::vector<std::jthread> workers;
+        workers.reserve(worker_count);
+
+        for (size_t i = 0; i < worker_count; ++i) {
+            workers.emplace_back([&]() {
+                const ScopedCodecThreadBudget codec_budget(cpu_budgets.codec_threads_per_worker);
+                while (!runner.is_cancelled()) {
+                    size_t idx = next_task.fetch_add(1);
+                    if (idx >= tasks.size()) {
+                        break;
+                    }
+                    upix::Engine* eng = acquire_engine();
+                    bool ok = false;
+                    try {
+                        ok = runner.process_one(tasks[idx].first, tasks[idx].second, *eng,
+                                                cpu_budgets.resize_threads_per_worker) == detail::TaskResult::Success;
+                    } catch (const std::exception& e) {
+                        LOG_ERROR("Engine", "Task processing exception: {}", e.what());
+                        if (runner.callbacks.on_error) {
+                            runner.callbacks.on_error(tasks[idx].first, e.what());
+                        }
+                        ok = false;
+                    } catch (...) {
+                        LOG_ERROR("Engine", "Task processing unknown exception");
+                        if (runner.callbacks.on_error) {
+                            runner.callbacks.on_error(tasks[idx].first, "unknown processing exception");
+                        }
+                        ok = false;
+                    }
+                    release_engine(eng);
+                    if (ok) {
+                        success_count.fetch_add(1);
+                    }
+                }
+            });
+        }
+    }
+
+    return success_count.load();
+}
+
 }  // namespace detail
 
 auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
@@ -1346,8 +1408,8 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
     // gigabytes of RAM for no gain. Clamp to the machine's
     // parallelism (and the task count) and say when it was reduced.
     const size_t requested_workers = static_cast<size_t>(std::max(1, jobs));
-    const size_t hw_threads =
-        static_cast<size_t>(std::max(1u, std::thread::hardware_concurrency()));
+    const unsigned int detected_hw = std::thread::hardware_concurrency();
+    const size_t hw_threads = static_cast<size_t>(std::max(1u, detected_hw));
     const size_t worker_count =
         std::min({requested_workers, tasks.size(), hw_threads});
     if (worker_count < requested_workers) {
@@ -1372,46 +1434,11 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         LOG_INFO("Engine", "Auto-selected tile size: {}", config.tile_size);
     }
 
-    const size_t resize_threads_per_worker =
-        std::max(size_t{1}, hw_threads / worker_count);
-    std::atomic<size_t> success_count{0};
-    std::atomic<size_t> next_task{0};
-    {
-        std::vector<std::jthread> workers;
-        workers.reserve(worker_count);
+    const size_t succeeded = detail::run_cpu_batch_workers(
+        runner, tasks, worker_count, [&]() { return pool.acquire(); }, [&](upix::Engine* eng) { pool.release(eng); },
+        detected_hw);
 
-        for (size_t i = 0; i < worker_count; ++i) {
-            workers.emplace_back([&]() {
-                while (!runner.is_cancelled()) {
-                    size_t idx = next_task.fetch_add(1);
-                    if (idx >= tasks.size()) {
-                        break;
-                    }
-                    upix::Engine* eng = pool.acquire();
-                    bool ok = false;
-                    try {
-                        ok = runner.process_one(tasks[idx].first, tasks[idx].second, *eng,
-                                                resize_threads_per_worker) ==
-                             detail::TaskResult::Success;
-                    } catch (const std::exception& e) {
-                        LOG_ERROR("Engine", "Task processing exception: {}", e.what());
-                        if (callbacks.on_error) callbacks.on_error(tasks[idx].first, e.what());
-                        ok = false;
-                    } catch (...) {
-                        LOG_ERROR("Engine", "Task processing unknown exception");
-                        if (callbacks.on_error) callbacks.on_error(tasks[idx].first, "unknown processing exception");
-                        ok = false;
-                    }
-                    pool.release(eng);
-                    if (ok) {
-                        success_count.fetch_add(1);
-                    }
-                }
-            });
-        }
-    }
-
-    return finalize_stats(success_count.load());
+    return finalize_stats(succeeded);
 }
 
 }  // namespace upix

@@ -12,6 +12,7 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -299,6 +300,25 @@ struct GpuPipelineThreadBudgets {
 auto plan_gpu_pipeline_thread_budgets(unsigned int hw_threads,
                                       size_t engine_workers) noexcept
     -> GpuPipelineThreadBudgets;
+
+// Per-worker resize and codec thread budgets for multi-worker CPU batch runs.
+struct CpuBatchThreadBudgets {
+    size_t resize_threads_per_worker = 1;
+    int codec_threads_per_worker = 1;
+};
+
+// Pure deterministic CPU thread partitioning for multi-worker run_batch():
+// divides `hw_threads` across `worker_count` with a floor of 1 thread per
+// worker so resize and AVIF/WebP codec stages do not oversubscribe the host.
+auto plan_cpu_batch_thread_budgets(unsigned int hw_threads, size_t worker_count) noexcept -> CpuBatchThreadBudgets;
+
+// Multi-worker CPU batch loop: spawns `worker_count` jthreads, binds
+// ScopedCodecThreadBudget on each worker thread, and processes `tasks` via
+// `runner.process_one()` using engines supplied by acquire/release callbacks.
+auto run_cpu_batch_workers(BatchRunner& runner, std::span<const std::pair<std::string, std::string>> tasks,
+                           size_t worker_count, const std::function<Engine*()>& acquire_engine,
+                           const std::function<void(Engine*)>& release_engine,
+                           unsigned int hw_threads = std::thread::hardware_concurrency()) -> size_t;
 
 // Unified prepare/SR/save bounded-queue pipeline used by both single-engine
 // (1 engine) and multi-engine (N engines) GPU batch execution. Returns the

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -84,6 +85,37 @@ inline bool write_file(const std::filesystem::path& path, const uint8_t* data,
               static_cast<std::streamsize>(size));
     out.close();
     return static_cast<bool>(out);
+}
+
+// Must stay in sync with Coordinator::kMaxInflightTasks (checked via
+// static_assert in coordinator_session.cpp).
+inline constexpr size_t kCoordinatorMaxInflightTasks = 3;
+inline constexpr size_t kCoordinatorInferenceHeadroom = 1;
+
+// Per-worker codec thread budget for Coordinator session workers
+// (kMaxInflightTasks inflight task workers + 1 ahead-decode prefetch worker).
+struct CoordinatorCodecThreadBudgets {
+    size_t worker_slots = kCoordinatorMaxInflightTasks + 1;
+    size_t inference_headroom = kCoordinatorInferenceHeadroom;
+    int worker_codec_threads = 1;
+};
+
+// Pure deterministic CPU thread partitioning for Coordinator worker threads:
+// reserves `inference_headroom` threads for active inference under
+// engine_mutex_ and divides remaining host threads across
+// `max_inflight_tasks + 1` worker slots with a floor of 1 thread per worker.
+inline auto plan_coordinator_codec_thread_budgets(
+    unsigned int hw_threads, size_t max_inflight_tasks = kCoordinatorMaxInflightTasks,
+    size_t inference_headroom = kCoordinatorInferenceHeadroom) noexcept -> CoordinatorCodecThreadBudgets {
+    CoordinatorCodecThreadBudgets plan;
+    plan.worker_slots = std::max(size_t{1}, max_inflight_tasks + size_t{1});
+    plan.inference_headroom = inference_headroom;
+
+    const size_t total_hw = static_cast<size_t>(hw_threads);
+    const size_t available = total_hw > inference_headroom ? (total_hw - inference_headroom) : size_t{0};
+    const size_t per_worker = std::max(size_t{1}, available / plan.worker_slots);
+    plan.worker_codec_threads = static_cast<int>(per_worker);
+    return plan;
 }
 
 } // namespace upix::detail

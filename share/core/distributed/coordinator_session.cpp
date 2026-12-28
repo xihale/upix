@@ -1,5 +1,6 @@
 #include "coordinator.hpp"
 #include "coordinator_internal.hpp"
+#include "utils/codec_threads.hpp"
 #include "utils/image.hpp"
 #include "utils/image_avif.hpp"
 #include "utils/exif.hpp"
@@ -397,8 +398,13 @@ void Coordinator::start_ahead_decode(CapturedSubmit& cap) {
         source = std::move(cap.staged_data);
         cap.staged_data.clear();
     }
+    static_assert(kMaxInflightTasks == detail::kCoordinatorMaxInflightTasks);
+    const int codec_threads =
+        detail::plan_coordinator_codec_thread_budgets(std::thread::hardware_concurrency(), kMaxInflightTasks)
+            .worker_codec_threads;
     state->worker = std::make_unique<std::jthread>(
-        [this, state, task, bytes = std::move(source)](std::stop_token) mutable {
+        [this, state, task, codec_threads, bytes = std::move(source)](std::stop_token) mutable {
+            const ScopedCodecThreadBudget codec_budget(codec_threads);
             std::vector<uint8_t> pixels;
             ImageMetadata metadata;
             int w = 0, h = 0, c = 0;
@@ -660,12 +666,14 @@ bool Coordinator::pump_session_submits(
 #endif
             auto predecoded = std::move(cap.ahead);
             auto* run_ptr = live->run.get();
-            live->thread = std::jthread(
-                [this, &conn, task = std::move(task), input = std::move(input),
-                 run_ptr, p = std::move(predecoded)](std::stop_token) mutable {
-                    run_client_task(conn, task, std::move(input), *run_ptr,
-                                    std::move(p));
-                });
+            const int codec_threads =
+                detail::plan_coordinator_codec_thread_budgets(std::thread::hardware_concurrency(), kMaxInflightTasks)
+                    .worker_codec_threads;
+            live->thread = std::jthread([this, &conn, task = std::move(task), input = std::move(input), run_ptr,
+                                         codec_threads, p = std::move(predecoded)](std::stop_token) mutable {
+                const ScopedCodecThreadBudget codec_budget(codec_threads);
+                run_client_task(conn, task, std::move(input), *run_ptr, std::move(p));
+            });
             inflight.push_back(std::move(live));
         }
 
