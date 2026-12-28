@@ -335,6 +335,94 @@ int main() {
         CHECK(redrawFrames == 5);
     }
 
+    // 10. Deferred Vulkan destroy-queue flush runs only before blocking idle/non-visible
+    //     waits when pending destructions exist, never on active polling frames.
+    {
+        const auto visibleIdle = decideEventWait({
+            .redrawFrames = 0,
+            .hasShotPath = false,
+            .minimized = false,
+            .occluded = false,
+            .hidden = false,
+            .noticeToastTimerActive = false,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(shouldFlushDestroyQueueOnIdle(visibleIdle, true));
+        CHECK(!shouldFlushDestroyQueueOnIdle(visibleIdle, false));
+
+        const auto visibleToastIdle = decideEventWait({
+            .redrawFrames = 0,
+            .hasShotPath = false,
+            .minimized = false,
+            .occluded = false,
+            .hidden = false,
+            .noticeToastTimerActive = true,
+            .noticeToastRemainingSec = 0.5,
+        });
+        CHECK(shouldFlushDestroyQueueOnIdle(visibleToastIdle, true));
+        CHECK(!shouldFlushDestroyQueueOnIdle(visibleToastIdle, false));
+
+        const auto minimizedWait = decideEventWait({
+            .redrawFrames = 2,
+            .hasShotPath = false,
+            .minimized = true,
+            .occluded = false,
+            .hidden = false,
+            .noticeToastTimerActive = false,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(shouldFlushDestroyQueueOnIdle(minimizedWait, true));
+        CHECK(!shouldFlushDestroyQueueOnIdle(minimizedWait, false));
+
+        const auto occludedWait = decideEventWait({
+            .redrawFrames = 2,
+            .hasShotPath = false,
+            .minimized = false,
+            .occluded = true,
+            .hidden = false,
+            .noticeToastTimerActive = false,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(shouldFlushDestroyQueueOnIdle(occludedWait, true));
+        CHECK(!shouldFlushDestroyQueueOnIdle(occludedWait, false));
+
+        const auto hiddenWait = decideEventWait({
+            .redrawFrames = 2,
+            .hasShotPath = false,
+            .minimized = false,
+            .occluded = false,
+            .hidden = true,
+            .noticeToastTimerActive = false,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(shouldFlushDestroyQueueOnIdle(hiddenWait, true));
+        CHECK(!shouldFlushDestroyQueueOnIdle(hiddenWait, false));
+
+        const auto activePoll = decideEventWait({
+            .redrawFrames = 2,
+            .hasShotPath = false,
+            .minimized = false,
+            .occluded = false,
+            .hidden = false,
+            .noticeToastTimerActive = false,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(!shouldFlushDestroyQueueOnIdle(activePoll, true));
+        CHECK(!shouldFlushDestroyQueueOnIdle(activePoll, false));
+
+        const auto shotPoll = decideEventWait({
+            .redrawFrames = 0,
+            .hasShotPath = true,
+            .minimized = true,
+            .occluded = false,
+            .hidden = false,
+            .noticeToastTimerActive = false,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(!shouldFlushDestroyQueueOnIdle(shotPoll, true));
+        CHECK(!shouldFlushDestroyQueueOnIdle(shotPoll, false));
+    }
+
     std::printf("test_event_wait_policy: PASS\n");
     return 0;
 }

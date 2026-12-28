@@ -651,6 +651,8 @@ void shutdownAsyncTextureWorker() {
     decodeManager().shutdown();
 }
 
+bool hasPendingDestroyQueue() { return !g_DestroyQueue.empty() || !g_BufferDestroyQueue.empty(); }
+
 void flushDestroyQueue(bool forceAll) {
     auto& ctx = vk();
     const uint64_t frame = ctx.frameCounter;
@@ -672,6 +674,15 @@ void flushDestroyQueue(bool forceAll) {
         } else {
             ++bit;
         }
+    }
+}
+
+void flushDestroyQueueOnIdle() {
+    if (!hasPendingDestroyQueue()) return;
+    auto& ctx = vk();
+    if (ctx.device == VK_NULL_HANDLE || ctx.queue == VK_NULL_HANDLE || !ctx.pendingUploads.empty()) return;
+    if (vkQueueWaitIdle(ctx.queue) == VK_SUCCESS) {
+        flushDestroyQueue(true);
     }
 }
 

@@ -567,6 +567,9 @@ int main(int argc, char** argv) {
                 .noticeToastTimerActive = ui.noticeToastTimerActive,
                 .noticeToastRemainingSec = toastRemainingSec,
             });
+            if (upix::app::shouldFlushDestroyQueueOnIdle(waitDecision, upix::app::hasPendingDestroyQueue())) {
+                upix::app::flushDestroyQueueOnIdle();
+            }
             if (waitDecision.mode == upix::app::EventWaitMode::Poll) {
                 gotEvent = SDL_PollEvent(&event);
             } else if (!nonVisibleBeforeWait && ui.noticeToastTimerActive) {
@@ -873,7 +876,7 @@ int main(int argc, char** argv) {
                 winSize.x <= 1.0f || winSize.y <= 1.0f || progress >= 1.0) {
                 ui.themeRevealActive = false;
                 upix::app::queueDestroyVulkanTexture(ui.themeRevealTex);
-                redrawFrames = std::max(redrawFrames, 4);
+                redrawFrames = std::max(redrawFrames, 2);
             } else {
                 const float inv = 1.0f - static_cast<float>(progress);
                 const float eased = 1.0f - inv * inv * inv;

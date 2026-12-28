@@ -88,4 +88,8 @@ inline bool updateMinimizedState(bool isMinimized, bool& wasMinimized, int& redr
     return updateWindowVisibilityState(isMinimized, wasMinimized, redrawFrames);
 }
 
+inline constexpr bool shouldFlushDestroyQueueOnIdle(EventWaitDecision decision, bool hasPendingDestroy) {
+    return decision.mode == EventWaitMode::WaitTimeout && hasPendingDestroy;
+}
+
 } // namespace upix::app

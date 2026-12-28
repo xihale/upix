@@ -107,7 +107,9 @@ bool captureDrawDataToTexture(ImDrawData* drawData, uint32_t w, uint32_t h, VkFo
 // vk_texture.cpp
 void destroyVulkanTextureImmediate(upix::views::VulkanTexture& tex);
 void destroyStagingBuffersImmediate();
+bool hasPendingDestroyQueue();
 void flushDestroyQueue(bool forceAll = false);
+void flushDestroyQueueOnIdle();
 void queueDestroyVulkanTexture(upix::views::VulkanTexture& tex);
 void recordPendingTextureUploads(VkCommandBuffer cmd);
 void setTextureWakeupCallback(std::function<void()> cb);
