@@ -1393,7 +1393,7 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
                 if (!profile) {
                     fallback_cpu("GPU lacks frozen SPIR-V pack features");
                 } else {
-                    apply_profile(net_->opt, *profile);
+                    apply_profile(net_->opt, *profile, caps.subgroup_ops, caps.discrete);
                     net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
                         kIsAndroid, default_opt.openmp_blocktime, openmp_blocktime_env,
                         /*is_gpu=*/true);
