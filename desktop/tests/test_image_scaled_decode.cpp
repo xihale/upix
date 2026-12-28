@@ -10,12 +10,14 @@
 // primary color) and sample the quadrant centers, so JPEG chroma subsampling
 // blur at the quadrant borders never affects the expectation. Tolerance is
 // stated per check.
+#include "app/texture_decode.hpp"
 #include "utils/image.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <print>
 #include <string>
 #include <vector>
@@ -272,6 +274,59 @@ int main() {
         const std::vector<uint8_t> garbage{'n', 'o', 't', 'a', 'n', 'i', 'm', 'g'};
         auto bad = upix::Image::load_from_memory_scaled("jpg", garbage, 128);
         CHECK(!bad.has_value());
+    }
+
+    // ---- 7. Desktop decodeCappedRgba on 16-bit PNG and TIFF (1..4 channels)
+    //         at both thumbnail (128) and stage (2048) caps.
+    {
+        namespace fs = std::filesystem;
+        const fs::path tmpDir = fs::temp_directory_path() / "upix-test-decode-capped-16bit";
+        std::error_code ec;
+        fs::create_directories(tmpDir, ec);
+
+        for (const char* ext : {"png", "tiff"}) {
+            for (int ch : {1, 2, 3, 4}) {
+                // Solid-color 16-bit image so downscaling preserves exact values.
+                upix::Image img16(200, 100, ch, 16);
+                const uint16_t vals[4] = {0x8000u, 0x4000u, 0xC000u, 0x2000u};
+                for (int y = 0; y < img16.height(); ++y) {
+                    for (int x = 0; x < img16.width(); ++x) {
+                        uint16_t* px = img16.data16() + (static_cast<size_t>(y) * static_cast<size_t>(img16.width()) +
+                                                         static_cast<size_t>(x)) *
+                                                            static_cast<size_t>(ch);
+                        for (int c = 0; c < ch; ++c) {
+                            px[c] = vals[c];
+                        }
+                    }
+                }
+                const fs::path filePath = tmpDir / (std::string("sample16_ch") + std::to_string(ch) + "." + ext);
+                CHECK(img16.save(filePath).has_value());
+
+                const uint8_t expR = upix::Image::downconvert_u16_to_u8(vals[0]);
+                const uint8_t expG = upix::Image::downconvert_u16_to_u8(ch >= 3 ? vals[1] : vals[0]);
+                const uint8_t expB = upix::Image::downconvert_u16_to_u8(ch >= 3 ? vals[2] : vals[0]);
+                const uint8_t expA = (ch == 4) ? upix::Image::downconvert_u16_to_u8(vals[3])
+                                               : (ch == 2 ? upix::Image::downconvert_u16_to_u8(vals[1]) : 255);
+
+                // Thumbnail cap (128)
+                auto thumb = upix::app::decodeCappedRgba(filePath.string(), upix::app::kThumbTextureMaxDim);
+                CHECK(thumb.valid());
+                CHECK(thumb.width == 128 && thumb.height == 64);
+                CHECK(thumb.pixels.size() == 128u * 64u * 4u);
+                CHECK(thumb.pixels[0] == expR && thumb.pixels[1] == expG && thumb.pixels[2] == expB &&
+                      thumb.pixels[3] == expA);
+
+                // Stage cap (2048) — smaller than cap, stays 200x100
+                auto stage = upix::app::decodeCappedRgba(filePath.string(), upix::app::kStageTextureMaxDim);
+                CHECK(stage.valid());
+                CHECK(stage.width == 200 && stage.height == 100);
+                CHECK(stage.pixels.size() == 200u * 100u * 4u);
+                CHECK(stage.pixels[0] == expR && stage.pixels[1] == expG && stage.pixels[2] == expB &&
+                      stage.pixels[3] == expA);
+            }
+        }
+
+        fs::remove_all(tmpDir, ec);
     }
 
     std::println("test_image_scaled_decode: all checks passed");

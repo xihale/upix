@@ -1,5 +1,6 @@
 #include "app/image_scale.hpp"
 #include "app/internal.hpp"
+#include "app/texture_decode.hpp"
 #include "app/texture_upload_helpers.hpp"
 #include "utils/image.hpp"
 
@@ -244,15 +245,6 @@ bool UploadVulkanTextureFromRgba(std::vector<uint8_t> rgba, int w, int h,
     });
     outTex = tex;
     return true;
-}
-
-RgbaImage decodeCappedRgba(const std::string& path, int maxDim) {
-    auto loaded = maxDim > 0 ? upix::Image::load_scaled(path, maxDim)
-                             : upix::Image::load(path);
-    if (!loaded || !loaded->valid()) return {};
-    const upix::Image& srcImg = *loaded;
-    return toRgbaCapped(srcImg.data(), srcImg.width(), srcImg.height(),
-                        srcImg.channels(), maxDim);
 }
 
 bool LoadVulkanTextureFromFile(const std::string& path, VulkanTexture& outTex,

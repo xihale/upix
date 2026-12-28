@@ -260,7 +260,7 @@ target("test_image_scaled_decode")
         add_frameworks("CoreFoundation")
     end
     add_includedirs("src", "$(projectdir)/share")
-    add_files("tests/test_image_scaled_decode.cpp")
+    add_files("tests/test_image_scaled_decode.cpp", "src/app/image_scale.cpp")
     set_targetdir("$(projectdir)/desktop/build/tests")
 
 -- Headless clipboard codec test (PNG passthrough, JPEG/WebP -> PNG re-encode, RGBA conversion)
