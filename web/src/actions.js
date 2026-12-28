@@ -10,7 +10,8 @@ import {
 } from './ui/folder-import.js';
 import { getDemoSample, loadSampleFile } from './sample.js';
 import {
-  clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems, putWorkspaceItem, putWorkspaceItems,
+  clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems,
+  putWorkspaceItems, putWorkspaceMeta, putWorkspaceMetas, putWorkspaceOutput,
 } from './runtime/workspace-store.js';
 import { WasmBootError } from './runtime/wasm-bridge.js';
 import {
@@ -240,41 +241,53 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
   let wsChain = Promise.resolve();
   const wsEnqueue = (op) => { wsChain = wsChain.then(op).catch(() => { /* storage blocked */ }); };
 
-  // Strips objectURL/bytes duplicates; keeps the Blob + result metadata.
-  function snapshotResult(result) {
+  // Strips objectURL/bytes/blob duplicates; keeps result metadata only.
+  function snapshotResultMeta(result) {
     const rest = { ...result };
     delete rest.url;
     delete rest.bytes;
+    delete rest.blob;
     return rest;
   }
 
-  function snapshotItem(item) {
+  function snapshotItemMeta(item) {
     return {
       id: item.id,
       name: item.name,
       relativePath: item.relativePath || '',
-      file: item.file,
       probe: item.probe ?? null,
       marker: item.marker ?? null,
       force: !!item.force,
       // An interrupted run or probe restores as queued.
       status: (item.status === 'processing' || item.status === 'probing') ? 'queued' : item.status,
       error: item.error ?? '',
-      result: item.result ? snapshotResult(item.result) : null,
+      result: item.result ? snapshotResultMeta(item.result) : null,
     };
   }
 
-  const persistItem = (id) => {
-    const item = findItem(id);
-    if (item) wsEnqueue(() => putWorkspaceItem(snapshotItem(item)));
-  };
-  const persistItems = (ids) => {
-    const snapshots = [];
+  const persistNewItems = (ids) => {
+    const records = [];
     for (const id of ids) {
       const item = findItem(id);
-      if (item) snapshots.push(snapshotItem(item));
+      if (item) records.push({ ...snapshotItemMeta(item), file: item.file });
     }
-    if (snapshots.length) wsEnqueue(() => putWorkspaceItems(snapshots));
+    if (records.length) wsEnqueue(() => putWorkspaceItems(records));
+  };
+  const persistItemMeta = (id) => {
+    const item = findItem(id);
+    if (item) wsEnqueue(() => putWorkspaceMeta(snapshotItemMeta(item)));
+  };
+  const persistItemsMeta = (ids) => {
+    const metas = [];
+    for (const id of ids) {
+      const item = findItem(id);
+      if (item) metas.push(snapshotItemMeta(item));
+    }
+    if (metas.length) wsEnqueue(() => putWorkspaceMetas(metas));
+  };
+  const persistItemOutput = (id, outputBlob) => {
+    const item = findItem(id);
+    if (item) wsEnqueue(() => putWorkspaceOutput(snapshotItemMeta(item), outputBlob));
   };
   const forgetItems = ids => wsEnqueue(() => deleteWorkspaceItems(ids));
 
@@ -321,7 +334,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
       }
       if (patches.size) patchItems(patches);
     }
-    if (persistIds.length) persistItems(persistIds);
+    if (persistIds.length) persistItemsMeta(persistIds);
   }
 
   function enqueueProbePatch(id, patch, { persist = true } = {}) {
@@ -554,7 +567,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
       result: null,
     }));
     store.set(s => ({ queue: [...s.queue, ...items], activeId: items[0].id }));
-    persistItems(items.map(item => item.id));
+    persistNewItems(items.map(item => item.id));
     void generateThumbnails(items);
 
     try {
@@ -606,7 +619,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     const item = findItem(id);
     if (!item) return;
     patchItem(id, { force, ...(force && item.status === 'skipped' ? { status: 'queued', result: null } : {}) });
-    persistItem(id);
+    persistItemMeta(id);
   }
 
   // ── processing ───────────────────────────────────────────────────────────
@@ -670,9 +683,12 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
         if (controller.signal.aborted) break;
         const live = findItem(item.id);
         if (!live) continue;
+        const alreadyPersistedQueued = live.status === 'queued' && !live.error && !live.result;
         if (live.result?.url) URL.revokeObjectURL(live.result.url);
         patchItem(item.id, { status: 'processing', error: '', result: null });
-        persistItem(item.id);
+        if (!alreadyPersistedQueued) {
+          persistItemOutput(item.id, null);
+        }
         store.set({ activeId: item.id, progress: {
           itemId: item.id, phase: 'decode', completedTiles: 0, totalTiles: 0, percentage: 0,
           queueIndex: index, queueTotal: items.length,
@@ -694,22 +710,22 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
           if (res.skipped) {
             skipped++;
             patchItem(item.id, { status: 'skipped', result: { ...res }, marker: res.existingMarker ?? live.marker });
-            persistItem(item.id);
+            persistItemMeta(item.id);
           } else {
             done++;
             const blob = res.blob ?? new Blob([res.bytes], { type: res.mimeType });
             patchItem(item.id, { status: 'done', result: { ...res, blob, url: URL.createObjectURL(blob) } });
-            persistItem(item.id);
+            persistItemOutput(item.id, blob);
           }
         } catch (error) {
           if (isAbort(error) || controller.signal.aborted) {
             patchItem(item.id, { status: 'queued', error: '' });
-            persistItem(item.id);
+            persistItemMeta(item.id);
             break;
           }
           failed++;
           patchItem(item.id, { status: 'failed', error: formatOutputSizingError(error) });
-          persistItem(item.id);
+          persistItemMeta(item.id);
         }
       }
     } finally {
