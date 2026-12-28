@@ -328,12 +328,17 @@ function withSharedDecodeLock(fn) {
   return run;
 }
 
-export function releaseSharedDecodeSurface() {
+function resetSharedDecodeSurface() {
   if (!sharedDecodeSurface) return;
   try {
     sharedDecodeSurface.canvas.width = 0;
     sharedDecodeSurface.canvas.height = 0;
   } catch { /* ignore */ }
+}
+
+export function releaseSharedDecodeSurface() {
+  if (!sharedDecodeSurface) return;
+  resetSharedDecodeSurface();
   sharedDecodeSurface = null;
 }
 
@@ -362,6 +367,52 @@ function makeCanvas2d(width, height) {
     if (ctx) return { canvas, ctx, isOffscreen: false };
   }
   throw new Error(t('runtime.canvas2dUnsupported'));
+}
+
+export const THUMBNAIL_MAX_EDGE = 96;
+
+/**
+ * Generate a downscaled thumbnail Blob (max edge 96px by default) using
+ * `createImageBitmap` and a temporary 2D canvas that is reset to 0x0 immediately.
+ */
+export async function createThumbnailBlob(fileOrBlob, { maxEdge = THUMBNAIL_MAX_EDGE } = {}) {
+  if (typeof createImageBitmap !== 'function') {
+    throw new Error(t('runtime.createImageBitmapUnsupported'));
+  }
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(fileOrBlob, { imageOrientation: 'from-image' });
+  } catch {
+    bitmap = await createImageBitmap(fileOrBlob);
+  }
+  try {
+    const srcW = bitmap.width || 0;
+    const srcH = bitmap.height || 0;
+    if (srcW <= 0 || srcH <= 0) {
+      throw new Error(t('runtime.invalidImageDims'));
+    }
+    const limit = Math.max(1, Math.floor(Number(maxEdge) || THUMBNAIL_MAX_EDGE));
+    const scale = Math.min(1, limit / Math.max(srcW, srcH));
+    const dstW = Math.max(1, Math.round(srcW * scale));
+    const dstH = Math.max(1, Math.round(srcH * scale));
+
+    const { canvas, ctx, isOffscreen } = makeCanvas2d(dstW, dstH);
+    try {
+      ctx.imageSmoothingEnabled = true;
+      if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'medium';
+      ctx.drawImage(bitmap, 0, 0, dstW, dstH);
+      try {
+        return await canvasEncodeBlob(canvas, isOffscreen, 'image/webp', 0.82);
+      } catch {
+        return await canvasEncodeBlob(canvas, isOffscreen, 'image/png', 1);
+      }
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } finally {
+    if (typeof bitmap.close === 'function') bitmap.close();
+  }
 }
 
 async function decodeBitmap(blob) {
@@ -499,9 +550,13 @@ export async function decodeInputImage(fileOrBlob, wasmBridge, { metadataOnly = 
       }
 
       const ctx = getSharedDecodeCtx(width, height);
-      ctx.drawImage(bitmap, 0, 0);
-      const rgba = ctx.getImageData(0, 0, width, height).data;
-      return { width, height, jpegOnly: false, rgba };
+      try {
+        ctx.drawImage(bitmap, 0, 0);
+        const rgba = ctx.getImageData(0, 0, width, height).data;
+        return { width, height, jpegOnly: false, rgba };
+      } finally {
+        resetSharedDecodeSurface();
+      }
     } finally {
       if (typeof bitmap.close === 'function') bitmap.close();
     }
@@ -704,21 +759,27 @@ export async function encodeOutputImage(
     }
 
     const { canvas, ctx, isOffscreen } = makeCanvas2d(width, height);
-    const px = width * height;
-    const rgba = new Uint8ClampedArray(px * 4);
-    if (channels === 4) {
-      rgba.set(pixelsU8.subarray(0, px * 4));
-    } else {
-      for (let i = 0; i < px; i += 1) {
-        rgba[i * 4] = pixelsU8[i * 3];
-        rgba[i * 4 + 1] = pixelsU8[i * 3 + 1];
-        rgba[i * 4 + 2] = pixelsU8[i * 3 + 2];
-        rgba[i * 4 + 3] = 255;
+    let rawBlob;
+    try {
+      const px = width * height;
+      const rgba = new Uint8ClampedArray(px * 4);
+      if (channels === 4) {
+        rgba.set(pixelsU8.subarray(0, px * 4));
+      } else {
+        for (let i = 0; i < px; i += 1) {
+          rgba[i * 4] = pixelsU8[i * 3];
+          rgba[i * 4 + 1] = pixelsU8[i * 3 + 1];
+          rgba[i * 4 + 2] = pixelsU8[i * 3 + 2];
+          rgba[i * 4 + 3] = 255;
+        }
       }
+      ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
+      const q = Math.max(0.01, Math.min(1.0, quality / 100));
+      rawBlob = await canvasEncodeBlob(canvas, isOffscreen, 'image/webp', q);
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
     }
-    ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
-    const q = Math.max(0.01, Math.min(1.0, quality / 100));
-    const rawBlob = await canvasEncodeBlob(canvas, isOffscreen, 'image/webp', q);
 
     // Some browsers silently fall back to `image/png` if WebP encoding is absent.
     if (rawBlob.type === 'image/webp') {
