@@ -80,6 +80,32 @@ auto build_encoder_options(
 // or GetStringUTFChars fails.
 auto read_jstring(JNIEnv* env, jstring value) -> std::expected<std::string, std::string>;
 
+/// RAII pin guard for JNI jbyteArray read-only access (always releases with JNI_ABORT).
+class ScopedByteArrayElements {
+public:
+    ScopedByteArrayElements(JNIEnv* env, jbyteArray array) noexcept
+        : env_(env), array_(array), ptr_(env && array ? env->GetByteArrayElements(array, nullptr) : nullptr) {}
+
+    ~ScopedByteArrayElements() { release(); }
+
+    ScopedByteArrayElements(const ScopedByteArrayElements&) = delete;
+    ScopedByteArrayElements& operator=(const ScopedByteArrayElements&) = delete;
+
+    const uint8_t* data() const noexcept { return reinterpret_cast<const uint8_t*>(ptr_); }
+
+    void release() noexcept {
+        if (ptr_ != nullptr) {
+            env_->ReleaseByteArrayElements(array_, ptr_, JNI_ABORT);
+            ptr_ = nullptr;
+        }
+    }
+
+private:
+    JNIEnv* env_;
+    jbyteArray array_;
+    jbyte* ptr_;
+};
+
 using DecryptedFrame = std::pair<upix::MessageHeader, std::vector<uint8_t>>;
 
 // Client side of the 3-message ECDH+signature handshake. Mirrors
