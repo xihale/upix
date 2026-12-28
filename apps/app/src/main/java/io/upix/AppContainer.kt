@@ -17,6 +17,7 @@ import io.upix.data.repository.ProcessingQueueRepository
 import io.upix.nativelib.NCNNEngine
 import io.upix.nativelib.NativeWorker
 import io.upix.network.CoordinatorClient
+import io.upix.service.DevicePowerMonitor
 import io.upix.service.ProcessingForegroundCoordinator
 import io.upix.util.StringProvider
 import java.io.File
@@ -65,6 +66,9 @@ class AppContainer(context: Context) {
     // 批处理前台保活协调器：ProcessingViewModel 推进度进来，
     // ProcessingKeepAliveService 收集同一 StateFlow 渲染通知（见 service/ 包）。
     val processingForegroundCoordinator by lazy { ProcessingForegroundCoordinator(appContext) }
+
+    // 设备电源与热状态监视器：本地批处理期间监测省电模式与温控等级，驱动批间降速与冷却暂停。
+    val devicePowerMonitor by lazy { DevicePowerMonitor(appContext) }
 
     @Volatile
     private var customMemoryTrimCoordinator: AppMemoryTrimCoordinator? = null

@@ -24,6 +24,7 @@ import io.upix.data.repository.SrMarkerInfo
 import io.upix.data.repository.canRetryFailedOnly
 import io.upix.data.repository.probeSrMarker
 import io.upix.network.CoordinatorClient
+import io.upix.service.DevicePowerSource
 import io.upix.service.ForegroundCompletionSnapshot
 import io.upix.service.ForegroundProgressSnapshot
 import io.upix.service.ProcessingForegroundCoordinator
@@ -70,7 +71,10 @@ class ProcessingViewModel(
     private val stringProvider: StringProvider,
     private val probeSrMarker: (ResolvedImageInput) -> SrMarkerInfo?,
     // 前台保活协调器（AppContainer 单例）：null = 不驱动前台服务（单测注入 null）。
-    private val foregroundCoordinator: ProcessingForegroundCoordinator? = null
+    private val foregroundCoordinator: ProcessingForegroundCoordinator? = null,
+    // 设备电源/温控监视器（AppContainer 单例）：null = 不做热/省电节流（单测按需注入）。
+    private val devicePowerMonitor: DevicePowerSource? = null,
+    private val localBatchPacingPolicy: LocalBatchPacingPolicy = LocalBatchPacingPolicy()
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(ProcessingUiState())
     val uiState: StateFlow<ProcessingUiState> = _uiState.asStateFlow()
@@ -117,7 +121,9 @@ class ProcessingViewModel(
         logRepository = logRepository,
         ioDispatcher = ioDispatcher,
         defaultDispatcher = defaultDispatcher,
-        stringProvider = stringProvider
+        stringProvider = stringProvider,
+        devicePowerMonitor = devicePowerMonitor,
+        localBatchPacingPolicy = localBatchPacingPolicy
     )
 
     private val queueController = ProcessingQueueController(
@@ -774,7 +780,8 @@ class ProcessingViewModel(
                             container.logRepository.warning("ProcessingViewModel", message)
                         }
                     },
-                    foregroundCoordinator = container.processingForegroundCoordinator
+                    foregroundCoordinator = container.processingForegroundCoordinator,
+                    devicePowerMonitor = container.devicePowerMonitor
                 )
             }
         }
