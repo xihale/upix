@@ -24,6 +24,7 @@
 #include "core/distributed/crypto_session.hpp"
 #include "core/distributed/identity.hpp"
 #include "core/distributed/protocol.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "utils/codec_threads.hpp"
 #include "utils/crypto_sodium.hpp"
 #include "utils/image.hpp"
@@ -507,6 +508,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
 
+        const uint64_t trim_before_cancel = trim_process_memory_count();
         const auto cancel_t0 = std::chrono::steady_clock::now();
         CHECK(send_sealed(sock, session, MessageType::MSG_TASK_CANCEL, nullptr, 0));
 
@@ -519,6 +521,10 @@ int main(int argc, char** argv) {
         std::memcpy(&resp, frame->second.data(), sizeof(resp));
         CHECK(resp.success == 0);
         CHECK(std::string_view(resp.error_message).find("canceled") != std::string_view::npos);
+        for (int i = 0; i < 100 && trim_process_memory_count() <= trim_before_cancel; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(trim_process_memory_count() > trim_before_cancel);
         std::println("OK cancel_during_active_work: {:.2f}ms", cancel_ms);
 
         // Session must remain usable after cancel.

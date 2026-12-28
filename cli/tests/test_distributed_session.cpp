@@ -16,6 +16,7 @@
 #include "core/distributed/protocol.hpp"
 #include "core/distributed/crypto_session.hpp"
 #include "core/distributed/identity.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "utils/animated_image.hpp"
 #include "utils/crypto_sodium.hpp"
 #include "utils/image.hpp"
@@ -77,9 +78,14 @@ struct CoordinatorTestAccess {
                                    const std::vector<uint8_t>& compressed, std::vector<uint8_t>& pixels_out,
                                    int& width_out, int& height_out, int& channels_out,
                                    ImageMetadata& metadata_out) -> std::optional<std::string> {
-        return coord.prepare_task_input(task, compressed, pixels_out, width_out, height_out, channels_out,
-                                        metadata_out);
+        bool is_animated = false;
+        int frame_count = 1;
+        std::string animated_input_format;
+        return coord.prepare_task_input(task, compressed, pixels_out, width_out, height_out, channels_out, metadata_out,
+                                        is_animated, frame_count, animated_input_format);
     }
+
+    static bool release_engine_if_idle(Coordinator& coord) { return coord.release_engine_if_idle(); }
 };
 
 }  // namespace upix
@@ -2090,6 +2096,7 @@ int main() {
                 CHECK(decoded_png.has_value());
                 CHECK(decoded_png->width() == 12 && decoded_png->height() == 10);
                 std::println("OK process_locally_animated preserved 2-frame GIF and flattened PNG fallback");
+            }
 
             // Direct prepare_task_input regression test: 16-bit PNG & TIFF (1..4ch)
             // must normalize to 8-bit without null-pointer dereference.
@@ -2178,6 +2185,7 @@ int main() {
 
             // End-to-end 16-bit PNG and TIFF remote offload through FakePayloadTestEngine.
             for (const char* fmt : {"png", "tiff"}) {
+                const uint64_t trims_before_task = trim_process_memory_count();
                 Image img16(24, 16, 3, 16);
                 for (size_t i = 0; i < img16.sample_count(); ++i) {
                     img16.data16()[i] = static_cast<uint16_t>((i * 2029u + 511u) & 0xFFFFu);
@@ -2193,10 +2201,65 @@ int main() {
                 auto dec = Image::load_from_memory("jpg", resp->second);
                 CHECK(dec.has_value());
                 CHECK(dec->width() == 24 && dec->height() == 16);
+                // Coordinator::run_client_task() must call trim_process_memory() after task completion.
+                const auto trim_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+                while (trim_process_memory_count() == trims_before_task &&
+                       std::chrono::steady_clock::now() < trim_deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                }
+                CHECK(trim_process_memory_count() > trims_before_task);
+            }
+
+            // Error path in run_client_task() (missing model) must also trim process memory.
+            {
+                const uint64_t trims_before_err = trim_process_memory_count();
+                ClientTaskSubmit t = make_task(png_bytes, "nonexistent-model-for-trim-test", "png", 64);
+                CHECK(send_sealed(fsock, *fsession, MessageType::MSG_CLIENT_SUBMIT, &t, sizeof(t)));
+                CHECK(send_sealed(fsock, *fsession, MessageType::MSG_CLIENT_DATA, png_bytes.data(), png_bytes.size()));
+                auto resp = drain_until_response(fsock, *fsession, nullptr);
+                CHECK(resp.has_value());
+                CHECK(resp->first.success == 0);
+                const auto trim_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+                while (trim_process_memory_count() == trims_before_err &&
+                       std::chrono::steady_clock::now() < trim_deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                }
+                CHECK(trim_process_memory_count() > trims_before_err);
+            }
+
+            // Coordinator::release_engine_if_idle() must call trim_process_memory() when releasing.
+            {
+                fake_coord.set_engine_idle_timeout(std::chrono::seconds{1});
+                // Submit one task after changing the policy so engine_slot_ arms last_used_.
+                ClientTaskSubmit t = make_task(png_bytes, "fake-payload-x1", "png", 64);
+                CHECK(send_sealed(fsock, *fsession, MessageType::MSG_CLIENT_SUBMIT, &t, sizeof(t)));
+                CHECK(send_sealed(fsock, *fsession, MessageType::MSG_CLIENT_DATA, png_bytes.data(), png_bytes.size()));
+                auto resp = drain_until_response(fsock, *fsession, nullptr);
+                CHECK(resp.has_value());
+                CHECK(resp->first.success == 1);
+                CHECK(fake_coord.has_engine());
+
+                // Wait until the task thread finishes its own run_client_task trim,
+                // then wait for the 1s idle window to expire and release the engine.
+                std::this_thread::sleep_for(std::chrono::milliseconds{100});
+                const uint64_t trims_before_idle = trim_process_memory_count();
+                const auto idle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{4};
+                while (fake_coord.has_engine() && std::chrono::steady_clock::now() < idle_deadline) {
+                    if (CoordinatorTestAccess::release_engine_if_idle(fake_coord)) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+                }
+                CHECK(!fake_coord.has_engine());
+                CHECK(trim_process_memory_count() >= trims_before_idle + 1);
+                // Calling again with no engine loaded is a no-op and must not trim.
+                const uint64_t trims_after_idle = trim_process_memory_count();
+                CHECK(!CoordinatorTestAccess::release_engine_if_idle(fake_coord));
+                CHECK(trim_process_memory_count() == trims_after_idle);
             }
             fsock.close();
             fake_coord.stop();
-            std::println("OK pipelined 5x multi-chunk batch + 16-bit PNG/TIFF offload passed");
+            std::println("OK pipelined 5x multi-chunk batch + 16-bit PNG/TIFF offload + memory trims passed");
         }
     }
 

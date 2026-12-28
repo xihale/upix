@@ -599,6 +599,13 @@ std::vector<uint8_t> build_expected_u8(const std::vector<uint8_t>& input, const 
 } // namespace
 
 int main() {
+    // 0. BicubicWorkerPool must start with 0 background threads before first use.
+    {
+        const auto st = detail::bicubic_worker_pool_stats();
+        CHECK(st.live_workers == 0);
+        CHECK(st.running_threads == 0);
+    }
+
     // 1. Single tile: image fits in one tile, no neighbors, plain identity-ish
     //    blending with a single weight of 1.
     {
@@ -1490,6 +1497,29 @@ int main() {
             th.join();
         }
         CHECK(all_match.load());
+
+        // Idle eviction & clean respawn across repeated idle/wake cycles.
+        const auto saved_timeout = detail::bicubic_worker_pool_idle_timeout();
+        detail::set_bicubic_worker_pool_idle_timeout(std::chrono::milliseconds{25});
+        auto wait_for_bicubic_idle = []() -> bool {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+            while (std::chrono::steady_clock::now() < deadline) {
+                const auto st = detail::bicubic_worker_pool_stats();
+                if (st.live_workers == 0 && st.running_threads == 0) {
+                    return true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+            }
+            return false;
+        };
+        CHECK(wait_for_bicubic_idle());
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            std::vector<uint8_t> cycle_u8(ref_u8.size(), 0);
+            TileProcessor::bicubic_scale_u8(src_u8.data(), kSrcW, kSrcH, cycle_u8.data(), kDstW, kDstH);
+            CHECK(cycle_u8 == ref_u8);
+            CHECK(wait_for_bicubic_idle());
+        }
+        detail::set_bicubic_worker_pool_idle_timeout(saved_timeout);
     }
 
     std::println("test_tile_band_pipeline: all OK");

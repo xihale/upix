@@ -9,6 +9,7 @@
 
 #include "core/distributed/engine_lifecycle.hpp"
 #include "core/ncnn_engine_impl.hpp"
+#include "utils/image_internal.hpp"
 #include "utils/logger.hpp"
 
 #if defined(__GLIBC__) || defined(__ANDROID__)
@@ -35,6 +36,7 @@ bool g_stack_torn_down = false;
 bool g_warm_coordinator_disable_logged = false;
 uint64_t g_policy_generation = 0;
 std::atomic<int> g_engines_alive{0};
+std::atomic<uint64_t> g_trim_count{0};
 } // namespace
 
 void note_engine_alive(int delta) {
@@ -209,6 +211,7 @@ bool deep_idle_force_release_gpu() {
 }
 
 void trim_process_memory() {
+    detail::release_png_worker_pool_idle_resources();
 #if defined(__GLIBC__)
     malloc_trim(0);
 #elif defined(__ANDROID__)
@@ -222,7 +225,10 @@ void trim_process_memory() {
     mallopt(M_PURGE, 0);
 #endif
 #endif
+    g_trim_count.fetch_add(1, std::memory_order_acq_rel);
 }
+
+uint64_t trim_process_memory_count() { return g_trim_count.load(std::memory_order_acquire); }
 
 int live_engine_count() {
     return g_engines_alive.load(std::memory_order_acquire);

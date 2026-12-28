@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <exception>
 #include <format>
 #include <functional>
@@ -20,6 +21,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <stop_token>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -1127,38 +1129,70 @@ inline auto bicubic_kernel(float t) -> float {
 // x * dst_pixel_stride]`, so a caller can write a plain plane (pitch = dst_w,
 // stride = 1) or one channel of an interleaved band (pitch = row bytes, stride
 // = channel count) without a staging copy.
-// Bounded persistent worker pool shared by BicubicRows<uint8_t> and
-// BicubicRows<float>. Keeps at most min(hardware_concurrency, 8) - 1 background
-// threads alive across all row bands so banded RGBA upscales avoid per-band OS
-// thread creation and join overhead. Concurrent or reentrant callers fall back
-// to inline execution on the calling thread without blocking or deadlocking.
+// Bounded worker pool shared by BicubicRows<uint8_t> and BicubicRows<float>.
+// Spawns at most min(hardware_concurrency, 8) - 1 background threads lazily on
+// demand and retires idle workers after `idle_timeout_` of inactivity so
+// long-lived processes hold 0 idle OS threads between jobs. Concurrent or
+// reentrant callers fall back to inline execution on the calling thread without
+// blocking or deadlocking.
 class BicubicWorkerPool {
 public:
     static constexpr size_t kMaxThreads = 8;
+    static constexpr std::chrono::milliseconds kDefaultIdleTimeout{30000};
 
-    BicubicWorkerPool() {
+    explicit BicubicWorkerPool(std::chrono::milliseconds idle_timeout = kDefaultIdleTimeout)
+        : idle_timeout_(std::max(idle_timeout, std::chrono::milliseconds{1})) {
         const unsigned hw = std::thread::hardware_concurrency();
         const unsigned total = std::clamp(hw == 0 ? 1u : hw, 1u, static_cast<unsigned>(kMaxThreads));
         num_threads_ = static_cast<size_t>(total);
         workers_.reserve(num_threads_ - 1);
-        for (size_t i = 0; i + 1 < num_threads_; ++i) {
-            workers_.emplace_back([this]() { worker_loop(); });
-        }
     }
 
     ~BicubicWorkerPool() {
+        std::vector<WorkerEntry> to_join;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stop_ = true;
+            for (auto& w : workers_) {
+                w.thread.request_stop();
+            }
+            to_join = std::move(workers_);
+            workers_.clear();
         }
         start_cv_.notify_all();
-        workers_.clear();
+        to_join.clear();
+        std::unique_lock<std::mutex> lock(mutex_);
+        exit_cv_.wait(lock, [this]() { return running_threads_ == 0; });
     }
 
     BicubicWorkerPool(const BicubicWorkerPool&) = delete;
     BicubicWorkerPool& operator=(const BicubicWorkerPool&) = delete;
 
     auto num_threads() const noexcept -> size_t { return num_threads_; }
+
+    void set_idle_timeout(std::chrono::milliseconds timeout) noexcept {
+        const auto clamped = std::max(timeout, std::chrono::milliseconds{1});
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            idle_timeout_ = clamped;
+            ++timeout_generation_;
+        }
+        start_cv_.notify_all();
+    }
+
+    auto idle_timeout() const noexcept -> std::chrono::milliseconds {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return idle_timeout_;
+    }
+
+    auto stats() const noexcept -> detail::BicubicWorkerPoolStats {
+        detail::BicubicWorkerPoolStats out{};
+        out.max_workers = num_threads_ > 1 ? num_threads_ - 1 : 0;
+        std::lock_guard<std::mutex> lock(mutex_);
+        out.live_workers = workers_.size();
+        out.running_threads = running_threads_;
+        return out;
+    }
 
     template <typename Fn>
     void parallel_for(size_t count, Fn&& fn) {
@@ -1186,22 +1220,35 @@ public:
         } busy_guard{busy_};
 
         const size_t active_threads = std::min(num_threads_, count);
-        const size_t active_workers = active_threads - 1;
+        const size_t desired_workers = active_threads - 1;
 
         auto invoke = [&fn](size_t idx) { fn(idx); };
         auto trampoline = [](void* ctx, size_t idx) {
             (*static_cast<decltype(invoke)*>(ctx))(idx);
         };
 
+        size_t actual_workers = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            task_fn_ = trampoline;
-            task_ctx_ = &invoke;
-            task_count_ = count;
-            next_index_.store(0, std::memory_order_relaxed);
-            active_workers_ = active_workers;
-            remaining_workers_.store(active_workers, std::memory_order_relaxed);
-            ++generation_;
+            if (!stop_) {
+                ensure_workers_locked(desired_workers);
+                actual_workers = std::min(desired_workers, workers_.size());
+                if (actual_workers > 0) {
+                    task_fn_ = trampoline;
+                    task_ctx_ = &invoke;
+                    task_count_ = count;
+                    next_index_.store(0, std::memory_order_relaxed);
+                    active_workers_ = actual_workers;
+                    remaining_workers_.store(actual_workers, std::memory_order_relaxed);
+                    ++generation_;
+                }
+            }
+        }
+        if (actual_workers == 0) {
+            for (size_t i = 0; i < count; ++i) {
+                invoke(i);
+            }
+            return;
         }
         start_cv_.notify_all();
 
@@ -1235,8 +1282,46 @@ public:
     }
 
 private:
-    void worker_loop() noexcept {
-        uint64_t seen_gen = 0;
+    struct WorkerEntry {
+        uint64_t id = 0;
+        std::jthread thread;
+    };
+
+    void ensure_workers_locked(size_t target) noexcept {
+        while (workers_.size() < target) {
+            const uint64_t worker_id = ++next_worker_id_;
+            const uint64_t start_gen = generation_;
+            ++running_threads_;
+            try {
+                workers_.push_back(WorkerEntry{
+                    worker_id,
+                    std::jthread(
+                        [this, worker_id, start_gen](std::stop_token st) { worker_loop(st, worker_id, start_gen); }),
+                });
+            } catch (const std::system_error&) {
+                --running_threads_;
+                break;
+            }
+        }
+    }
+
+    auto detach_worker_locked(uint64_t worker_id) noexcept -> std::jthread {
+        for (size_t i = 0; i < workers_.size(); ++i) {
+            if (workers_[i].id == worker_id) {
+                std::jthread self = std::move(workers_[i].thread);
+                if (i + 1 < workers_.size()) {
+                    workers_[i] = std::move(workers_.back());
+                }
+                workers_.pop_back();
+                return self;
+            }
+        }
+        return {};
+    }
+
+    void worker_loop(std::stop_token st, uint64_t worker_id, uint64_t seen_gen) noexcept {
+        bool detached_on_idle = false;
+        std::jthread self_thread;
         for (;;) {
             void (*fn)(void*, size_t) = nullptr;
             void* ctx = nullptr;
@@ -1244,19 +1329,29 @@ private:
             bool participate = false;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                start_cv_.wait(lock, [this, seen_gen]() {
-                    return stop_ || generation_ != seen_gen;
+                const uint64_t timeout_gen = timeout_generation_;
+                const auto timeout = idle_timeout_;
+                const bool woke = start_cv_.wait_for(lock, st, timeout, [this, seen_gen, timeout_gen]() {
+                    return stop_ || generation_ != seen_gen || timeout_generation_ != timeout_gen;
                 });
-                if (stop_) {
-                    return;
+                if (stop_ || st.stop_requested()) {
+                    break;
                 }
-                seen_gen = generation_;
-                if (active_workers_ > 0) {
-                    --active_workers_;
-                    participate = true;
-                    fn = task_fn_;
-                    ctx = task_ctx_;
-                    count = task_count_;
+                if (generation_ != seen_gen) {
+                    seen_gen = generation_;
+                    if (active_workers_ > 0) {
+                        --active_workers_;
+                        participate = true;
+                        fn = task_fn_;
+                        ctx = task_ctx_;
+                        count = task_count_;
+                    }
+                } else if (timeout_generation_ != timeout_gen) {
+                    continue;
+                } else if (!woke) {
+                    self_thread = detach_worker_locked(worker_id);
+                    detached_on_idle = true;
+                    break;
                 }
             }
             if (!participate) {
@@ -1281,15 +1376,26 @@ private:
                 done_cv_.notify_one();
             }
         }
+        if (detached_on_idle && self_thread.joinable()) {
+            self_thread.detach();
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (--running_threads_ == 0) {
+            exit_cv_.notify_all();
+        }
     }
 
     size_t num_threads_ = 1;
-    std::vector<std::jthread> workers_;
     std::atomic<bool> busy_{false};
-    std::mutex mutex_;
-    std::condition_variable start_cv_;
+    mutable std::mutex mutex_;
+    std::condition_variable_any start_cv_;
+    std::condition_variable exit_cv_;
     std::mutex done_mutex_;
     std::condition_variable done_cv_;
+    std::chrono::milliseconds idle_timeout_ = kDefaultIdleTimeout;
+    uint64_t timeout_generation_ = 0;
+    uint64_t next_worker_id_ = 0;
+    size_t running_threads_ = 0;
     bool stop_ = false;
     uint64_t generation_ = 0;
     size_t active_workers_ = 0;
@@ -1299,6 +1405,7 @@ private:
     std::atomic<size_t> next_index_{0};
     std::atomic<size_t> remaining_workers_{0};
     std::exception_ptr worker_exception_;
+    std::vector<WorkerEntry> workers_;
 };
 
 auto bicubic_worker_pool() -> BicubicWorkerPool& {
@@ -1502,6 +1609,20 @@ auto step_gpu_oom_ladder(
 }
 
 } // namespace
+
+namespace detail {
+
+void set_bicubic_worker_pool_idle_timeout(std::chrono::milliseconds timeout) noexcept {
+    bicubic_worker_pool().set_idle_timeout(timeout);
+}
+
+auto bicubic_worker_pool_idle_timeout() noexcept -> std::chrono::milliseconds {
+    return bicubic_worker_pool().idle_timeout();
+}
+
+auto bicubic_worker_pool_stats() noexcept -> BicubicWorkerPoolStats { return bicubic_worker_pool().stats(); }
+
+} // namespace detail
 
 auto TileProcessor::process_image(const float* input_data, float* output_data, int input_width, int input_height,
                                   int channels, Engine& engine, const TileConfig& config,

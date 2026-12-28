@@ -3,6 +3,7 @@
 #include <vector>
 #include <functional>
 #include <atomic>
+#include <chrono>
 #include <string>
 #include <cstdint>
 #include "core/tile_types.hpp"
@@ -188,5 +189,19 @@ private:
         const DirectAlphaSourceU8* direct_alpha
     ) -> std::expected<void, TileProcessorError>;
 };
+
+namespace detail {
+
+struct BicubicWorkerPoolStats {
+    size_t max_workers = 0;
+    size_t live_workers = 0;
+    size_t running_threads = 0;
+};
+
+void set_bicubic_worker_pool_idle_timeout(std::chrono::milliseconds timeout) noexcept;
+auto bicubic_worker_pool_idle_timeout() noexcept -> std::chrono::milliseconds;
+auto bicubic_worker_pool_stats() noexcept -> BicubicWorkerPoolStats;
+
+} // namespace detail
 
 } // namespace upix

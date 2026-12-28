@@ -9,12 +9,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <print>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <expected>
@@ -770,9 +772,69 @@ void test_tta_batching_and_oom_fallback() {
     }
 }
 
+void test_tta_worker_pool_lazy_spawn_and_idle_eviction() {
+    // Global singleton must start with 0 background threads before first use.
+    CHECK(tta::detail::worker_pool().live_worker_count() == 0);
+    CHECK(tta::detail::worker_pool().running_thread_count() == 0);
+
+    tta::detail::WorkerPool pool(std::chrono::milliseconds{25});
+    CHECK(pool.live_worker_count() == 0);
+    CHECK(pool.running_thread_count() == 0);
+
+    auto wait_for_idle_exit = [&pool]() -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (pool.live_worker_count() == 0 && pool.running_thread_count() == 0) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
+        return false;
+    };
+
+    constexpr size_t kTasks = 64;
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        std::vector<std::atomic<int>> hits(kTasks);
+        for (auto& h : hits) {
+            h.store(0, std::memory_order_relaxed);
+        }
+        pool.parallel_for(kTasks, [&](size_t idx) noexcept { hits[idx].fetch_add(1, std::memory_order_relaxed); });
+        for (size_t i = 0; i < kTasks; ++i) {
+            CHECK(hits[i].load(std::memory_order_relaxed) == 1);
+        }
+        CHECK(wait_for_idle_exit());
+    }
+
+    // Concurrent caller inline fallback: while one caller holds run_mutex_,
+    // a second caller completes inline without blocking or deadlocking.
+    std::atomic<bool> in_first{false};
+    std::atomic<bool> release_first{false};
+    std::thread holder([&]() {
+        pool.parallel_for(8, [&](size_t idx) noexcept {
+            if (idx == 0) {
+                in_first.store(true, std::memory_order_release);
+                while (!release_first.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                }
+            }
+        });
+    });
+    while (!in_first.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    std::atomic<int> inline_sum{0};
+    pool.parallel_for(
+        16, [&](size_t idx) noexcept { inline_sum.fetch_add(static_cast<int>(idx), std::memory_order_relaxed); });
+    CHECK(inline_sum.load() == 16 * 15 / 2);
+    release_first.store(true, std::memory_order_release);
+    holder.join();
+    CHECK(wait_for_idle_exit());
+}
+
 } // namespace
 
 int main() {
+    test_tta_worker_pool_lazy_spawn_and_idle_eviction();
     test_dihedral_invertibility();
     test_tta_averaging_and_gpu_bypass();
     test_tta_rgba_streaming_and_cancel();

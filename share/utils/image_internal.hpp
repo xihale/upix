@@ -4,6 +4,7 @@
 #include "animated_image.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -129,6 +130,23 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Diagnostics & idle-eviction controls for PngWorkerPool (defined in
+// image_codecs.cpp). release_png_worker_pool_idle_resources() is invoked by
+// trim_process_memory() right before allocator trimming.
+struct PngWorkerPoolStats {
+    size_t max_workers = 0;
+    size_t live_workers = 0;
+    size_t running_threads = 0;
+    bool inline_slot_initialized = false;
+    size_t inline_slot_scratch_capacity = 0;
+};
+
+void release_png_worker_pool_idle_resources() noexcept;
+void set_png_worker_pool_idle_timeout(std::chrono::milliseconds timeout) noexcept;
+auto png_worker_pool_idle_timeout() noexcept -> std::chrono::milliseconds;
+auto png_worker_pool_stats() noexcept -> PngWorkerPoolStats;
+void png_worker_pool_touch_inline_slot_for_test(size_t scratch_bytes) noexcept;
 
 auto load_png(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError>;
 

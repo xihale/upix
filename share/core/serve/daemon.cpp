@@ -22,9 +22,6 @@
 #include <filesystem>
 #include <limits>
 #include <optional>
-#ifdef __linux__
-#include <malloc.h>
-#endif
 #ifndef _WIN32
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -974,11 +971,9 @@ auto ServeDaemon::run() -> void {
             e->thread = std::jthread(
                 [this, e, c = std::move(sock)]() mutable {
                     handle_client(std::move(c), e->cancel);
-                    // glibc keeps freed heap for reuse; hand it back so RSS
+                    // Return idle PNG scratch and freed heap arenas so RSS
                     // tracks live allocations, not the largest request served.
-#ifdef __linux__
-                    malloc_trim(0);
-#endif
+                    trim_process_memory();
                     e->done.store(true);  // reaper may now join us
                 });
         } catch (const std::system_error& ex) {

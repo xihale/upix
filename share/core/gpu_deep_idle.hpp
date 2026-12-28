@@ -94,10 +94,14 @@ bool deep_idle_release_gpu_if_expired();
 bool deep_idle_force_release_gpu();
 
 // Return free heap to the OS where the allocator supports it (glibc
-// malloc_trim, Android Bionic mallopt(M_PURGE_ALL/M_PURGE); no-op elsewhere).
+// malloc_trim, Android Bionic mallopt(M_PURGE_ALL/M_PURGE); no-op elsewhere),
+// after releasing idle PNG worker inline scratch buffers.
 // Call after a job's big transient buffers die and after a deep release, so
 // post-job RSS settles at the true floor.
 void trim_process_memory();
+
+// Diagnostic / unit-test counter incremented on every trim_process_memory() call.
+uint64_t trim_process_memory_count();
 
 // Current live Engine count (maintained by Engine base ctor/dtor).
 int live_engine_count();

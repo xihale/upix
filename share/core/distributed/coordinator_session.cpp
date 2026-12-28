@@ -1,5 +1,6 @@
 #include "coordinator.hpp"
 #include "coordinator_internal.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "utils/animated_image.hpp"
 #include "utils/codec_threads.hpp"
 #include "utils/image.hpp"
@@ -922,6 +923,20 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
             }
         }
     } done_guard{run};
+
+    // Declared after done_guard so it runs after try-scoped buffers
+    // (image_data, process_result, resp_payload) are destroyed on success,
+    // cancel, error, and exception paths, and before done_guard signals done.
+    struct TrimGuard {
+        std::vector<uint8_t>& compressed_input;
+        std::shared_ptr<AheadDecode>& predecoded;
+        ~TrimGuard() {
+            compressed_input.clear();
+            compressed_input.shrink_to_fit();
+            predecoded.reset();
+            trim_process_memory();
+        }
+    } trim_guard{compressed_input, predecoded};
 
     try {
         // Wire char[] fields are not guaranteed NUL-terminated; see

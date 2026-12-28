@@ -103,6 +103,7 @@ bool Coordinator::release_engine_if_idle() {
     const std::string previous_model = loaded_model_name_;
     loaded_model_name_.clear();
     tile_processor_.reset();
+    trim_process_memory();
     LOG_INFO("Coordinator",
              "Released idle local engine: model '{}' unloaded after {}s without a "
              "submission ({} instantiation(s) so far); the next submission "

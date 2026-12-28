@@ -558,6 +558,7 @@ int main(int argc, char* argv[]) {
 
         // Next request with empty model_name transparently recreates the engine,
         // reloads the cached model, and completes normally.
+        const uint64_t trims_before_req = trim_process_memory_count();
         ServeRequestArgs args;
         args.input_path = in_png.string();
         args.output_path = out_png.string();
@@ -574,6 +575,7 @@ int main(int argc, char* argv[]) {
         CHECK(daemon.has_engine());
         CHECK(create_count.load() == 2);
         CHECK(live_engine_count() == 1);
+        CHECK(wait_until([&] { return trim_process_memory_count() > trims_before_req; }, std::chrono::seconds{2}));
 
         daemon.stop();
         run_thread.join();
