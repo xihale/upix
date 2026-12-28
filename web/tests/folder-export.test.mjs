@@ -79,17 +79,23 @@ function createMockIndexedDB(initialIds = []) {
           objectStoreNames: { contains: () => true },
           transaction() {
             const tx = {
-              objectStore() {
+              objectStore(storeName) {
                 return {
                   delete(id) {
-                    stored.delete(id);
-                    deletedIds.push(id);
+                    if (storeName === 'items_meta') {
+                      stored.delete(id);
+                      deletedIds.push(id);
+                    }
                   },
                   put(record) {
-                    stored.add(record.id);
+                    if (storeName === 'items_meta') {
+                      stored.add(record.id);
+                    }
                   },
                   clear() {
-                    stored.clear();
+                    if (storeName === 'items_meta') {
+                      stored.clear();
+                    }
                   },
                 };
               },

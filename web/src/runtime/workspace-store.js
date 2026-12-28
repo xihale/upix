@@ -6,8 +6,12 @@
 import { t } from '../i18n/index.js';
 
 const DB_NAME = 'upix-workspace-v1';
-const DB_VERSION = 1;
-const STORE_ITEMS = 'items';
+const DB_VERSION = 2;
+const LEGACY_STORE_ITEMS = 'items';
+const STORE_META = 'items_meta';
+const STORE_INPUTS = 'items_inputs';
+const STORE_OUTPUTS = 'items_outputs';
+const ALL_STORES = [STORE_META, STORE_INPUTS, STORE_OUTPUTS];
 
 let cachedIndexedDb = null;
 let dbPromise = null;
@@ -18,6 +22,23 @@ function invalidateDbCache(expectedPromise = null, expectedDb = null) {
   if (expectedDb && cachedDb !== expectedDb) return;
   dbPromise = null;
   cachedDb = null;
+}
+
+function splitRecord(record) {
+  const { file, result, ...rest } = record;
+  let resultMeta = result;
+  let outputBlob = null;
+  if (result && typeof result === 'object') {
+    const { blob, ...resultRest } = result;
+    resultMeta = resultRest;
+    if (blob != null) outputBlob = blob;
+  }
+  const meta = result !== undefined ? { ...rest, result: resultMeta } : { ...rest };
+  return {
+    meta,
+    input: file != null ? { id: record.id, file } : null,
+    output: outputBlob != null ? { id: record.id, blob: outputBlob } : null,
+  };
 }
 
 function openDb() {
@@ -35,8 +56,34 @@ function openDb() {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_ITEMS)) {
-        db.createObjectStore(STORE_ITEMS, { keyPath: 'id' });
+      const tx = req.transaction;
+      const metaStore = db.objectStoreNames.contains(STORE_META)
+        ? tx.objectStore(STORE_META)
+        : db.createObjectStore(STORE_META, { keyPath: 'id' });
+      const inputStore = db.objectStoreNames.contains(STORE_INPUTS)
+        ? tx.objectStore(STORE_INPUTS)
+        : db.createObjectStore(STORE_INPUTS, { keyPath: 'id' });
+      const outputStore = db.objectStoreNames.contains(STORE_OUTPUTS)
+        ? tx.objectStore(STORE_OUTPUTS)
+        : db.createObjectStore(STORE_OUTPUTS, { keyPath: 'id' });
+
+      if (db.objectStoreNames.contains(LEGACY_STORE_ITEMS)) {
+        const cursorReq = tx.objectStore(LEGACY_STORE_ITEMS).openCursor();
+        cursorReq.onsuccess = (event) => {
+          const cursor = event?.target?.result ?? cursorReq.result;
+          if (!cursor) {
+            db.deleteObjectStore(LEGACY_STORE_ITEMS);
+            return;
+          }
+          const rec = cursor.value;
+          if (rec && rec.id != null) {
+            const { meta, input, output } = splitRecord(rec);
+            metaStore.put(meta);
+            if (input) inputStore.put(input);
+            if (output) outputStore.put(output);
+          }
+          cursor.continue();
+        };
       }
     };
     req.onsuccess = () => {
@@ -62,65 +109,171 @@ function openDb() {
   return promise;
 }
 
-function runTransaction(db, mode, fn) {
+function runTransaction(db, storeNames, mode, fn) {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_ITEMS, mode);
-    const result = fn(tx.objectStore(STORE_ITEMS));
-    tx.oncomplete = () => resolve(result);
-    tx.onabort = () => reject(tx.error || new Error(t('runtime.wsAborted')));
-    tx.onerror = () => reject(tx.error || new Error(t('runtime.wsFailed')));
+    const tx = db.transaction(storeNames, mode);
+    let settled = false;
+    const finish = (cb, value) => {
+      if (settled) return;
+      settled = true;
+      cb(value);
+    };
+    let result;
+    tx.oncomplete = () => finish(resolve, result);
+    tx.onabort = () => finish(reject, tx.error || new Error(t('runtime.wsAborted')));
+    tx.onerror = () => finish(reject, tx.error || new Error(t('runtime.wsFailed')));
+    try {
+      result = fn(tx);
+    } catch (err) {
+      try {
+        tx.abort?.();
+      } catch { /* ignore */ }
+      finish(reject, err);
+    }
   });
 }
 
-async function withStore(mode, fn) {
+async function withStores(storeNames, mode, fn) {
   let db = await openDb();
   try {
-    return await runTransaction(db, mode, fn);
+    return await runTransaction(db, storeNames, mode, fn);
   } catch (err) {
     if (cachedDb === db) {
       invalidateDbCache(null, db);
       db = await openDb();
-      return runTransaction(db, mode, fn);
+      return runTransaction(db, storeNames, mode, fn);
     }
     throw err;
   }
 }
 
-/** All persisted queue records, oldest first. */
-export async function loadWorkspaceItems() {
-  const records = await withStore('readonly', (store) => {
-    const all = [];
-    store.openCursor().onsuccess = (event) => {
-      const cursor = event.target.result;
-      if (cursor) {
-        all.push(cursor.value);
-        cursor.continue();
-      }
-    };
-    return all;
-  });
-  return records.sort((a, b) => a.id - b.id);
+function readAllFromStore(store, onValue) {
+  const cursorReq = store.openCursor();
+  cursorReq.onsuccess = (event) => {
+    const cursor = event?.target?.result ?? cursorReq.result;
+    if (cursor) {
+      onValue(cursor.value);
+      cursor.continue();
+    }
+  };
 }
 
-export function putWorkspaceItem(record) {
-  return withStore('readwrite', (store) => store.put(record));
+/** All persisted queue records, oldest first. */
+export async function loadWorkspaceItems() {
+  const { metas, inputsById, outputsById } = await withStores(ALL_STORES, 'readonly', (tx) => {
+    const state = {
+      metas: [],
+      inputsById: new Map(),
+      outputsById: new Map(),
+    };
+    readAllFromStore(tx.objectStore(STORE_META), (rec) => {
+      if (rec && rec.id != null) state.metas.push(rec);
+    });
+    readAllFromStore(tx.objectStore(STORE_INPUTS), (rec) => {
+      if (rec && rec.id != null && rec.file != null) state.inputsById.set(rec.id, rec.file);
+    });
+    readAllFromStore(tx.objectStore(STORE_OUTPUTS), (rec) => {
+      if (rec && rec.id != null && rec.blob != null) state.outputsById.set(rec.id, rec.blob);
+    });
+    return state;
+  });
+
+  const records = [];
+  for (const meta of metas) {
+    const file = inputsById.get(meta.id);
+    if (file == null) continue;
+    const outputBlob = outputsById.get(meta.id);
+    const item = { ...meta, file };
+    if (meta.result) {
+      item.result = outputBlob !== undefined ? { ...meta.result, blob: outputBlob } : { ...meta.result };
+    }
+    records.push(item);
+  }
+  return records.sort((a, b) => a.id - b.id);
 }
 
 export function putWorkspaceItems(records) {
   const list = [...(records ?? [])];
   if (!list.length) return Promise.resolve();
-  return withStore('readwrite', (store) => {
-    for (const record of list) store.put(record);
+  const split = list.map(splitRecord);
+  const hasOutputs = split.some(entry => entry.output !== null);
+  const stores = hasOutputs ? ALL_STORES : [STORE_META, STORE_INPUTS];
+  return withStores(stores, 'readwrite', (tx) => {
+    const metaStore = tx.objectStore(STORE_META);
+    const inputStore = tx.objectStore(STORE_INPUTS);
+    const outputStore = hasOutputs ? tx.objectStore(STORE_OUTPUTS) : null;
+    for (const { meta, input, output } of split) {
+      metaStore.put(meta);
+      if (input) inputStore.put(input);
+      if (output && outputStore) outputStore.put(output);
+    }
+  });
+}
+
+export function putWorkspaceItem(record) {
+  return putWorkspaceItems([record]);
+}
+
+export function putWorkspaceMeta(metaRecord) {
+  const { meta } = splitRecord(metaRecord);
+  return withStores(STORE_META, 'readwrite', (tx) => {
+    tx.objectStore(STORE_META).put(meta);
+  });
+}
+
+export function putWorkspaceMetas(metaRecords) {
+  const list = [...(metaRecords ?? [])];
+  if (!list.length) return Promise.resolve();
+  return withStores(STORE_META, 'readwrite', (tx) => {
+    const metaStore = tx.objectStore(STORE_META);
+    for (const record of list) {
+      const { meta } = splitRecord(record);
+      metaStore.put(meta);
+    }
+  });
+}
+
+export function putWorkspaceOutput(metaRecord, outputBlob) {
+  const { meta } = splitRecord(metaRecord);
+  return withStores([STORE_META, STORE_OUTPUTS], 'readwrite', (tx) => {
+    tx.objectStore(STORE_META).put(meta);
+    const outputStore = tx.objectStore(STORE_OUTPUTS);
+    if (outputBlob != null) {
+      outputStore.put({ id: meta.id, blob: outputBlob });
+    } else {
+      outputStore.delete(meta.id);
+    }
+  });
+}
+
+export function deleteWorkspaceOutputs(ids) {
+  const list = [...(ids ?? [])];
+  if (!list.length) return Promise.resolve();
+  return withStores(STORE_OUTPUTS, 'readwrite', (tx) => {
+    const outputStore = tx.objectStore(STORE_OUTPUTS);
+    for (const id of list) outputStore.delete(id);
   });
 }
 
 export function deleteWorkspaceItems(ids) {
-  if (!ids.length) return Promise.resolve();
-  return withStore('readwrite', (store) => {
-    for (const id of ids) store.delete(id);
+  const list = [...(ids ?? [])];
+  if (!list.length) return Promise.resolve();
+  return withStores(ALL_STORES, 'readwrite', (tx) => {
+    const metaStore = tx.objectStore(STORE_META);
+    const inputStore = tx.objectStore(STORE_INPUTS);
+    const outputStore = tx.objectStore(STORE_OUTPUTS);
+    for (const id of list) {
+      metaStore.delete(id);
+      inputStore.delete(id);
+      outputStore.delete(id);
+    }
   });
 }
 
 export function clearWorkspaceItems() {
-  return withStore('readwrite', (store) => store.clear());
+  return withStores(ALL_STORES, 'readwrite', (tx) => {
+    tx.objectStore(STORE_META).clear();
+    tx.objectStore(STORE_INPUTS).clear();
+    tx.objectStore(STORE_OUTPUTS).clear();
+  });
 }

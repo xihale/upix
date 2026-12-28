@@ -5,6 +5,7 @@
 #include "core/distributed/crypto_session.hpp"
 #include "core/distributed/identity.hpp"
 #include "core/distributed/protocol.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "i18n.hpp"
 #include "utils/crypto_sodium.hpp"
 #include "utils/network.hpp"
@@ -1643,7 +1644,255 @@ int main() {
         }
     }
 
-    // 17. Deferred GPU probing: no startup probe, idempotent lazy load, CPU/fake guards, gpu_id validation
+    // 17. JobProgressCoalescer throttling, deduplication, boundary bypass, and reset
+    {
+        using Clock = upix::gui::detail::JobProgressCoalescer::Clock;
+        const auto t0 = Clock::now();
+
+        // 17a. Burst of 1,000 tile callbacks produces bounded posts and always delivers final 100%
+        {
+            upix::gui::detail::JobProgressCoalescer coalescer(std::chrono::milliseconds(100));
+            CHECK(!coalescer.submit(1, 0, 5, t0));
+            CHECK(!coalescer.submit(1, -4, 5, t0));
+
+            int posts = 0;
+            upix::gui::detail::JobProgressValues lastObserved{};
+            // 1,000 tiles at 1 ms per tile (~1 s total): first tile + ~10 interval ticks + final tile
+            for (int tile = 1; tile <= 1000; ++tile) {
+                const auto now = t0 + std::chrono::milliseconds(tile - 1);
+                const int eta = (1000 - tile) / 100;
+                if (coalescer.submit(tile, 1000, eta, now)) {
+                    ++posts;
+                    lastObserved = coalescer.consume();
+                }
+            }
+            CHECK(posts >= 10 && posts <= 12);
+            CHECK(lastObserved.percent == 100);
+            CHECK(lastObserved.tiles_done == 1000);
+            CHECK(lastObserved.tiles_total == 1000);
+            CHECK(lastObserved.eta_sec == 0);
+        }
+
+        // 17b. Identical progress values trigger zero wakeups even past the minimum interval
+        {
+            upix::gui::detail::JobProgressCoalescer coalescer(std::chrono::milliseconds(100));
+            CHECK(coalescer.submit(2, 10, 8, t0));
+            const auto first = coalescer.consume();
+            CHECK(first == (upix::gui::detail::JobProgressValues{20, 2, 10, 8}));
+
+            CHECK(!coalescer.submit(2, 10, 8, t0 + std::chrono::milliseconds(10)));
+            CHECK(!coalescer.submit(2, 10, 8, t0 + std::chrono::milliseconds(250)));
+            CHECK(!coalescer.submit(2, 10, 8, t0 + std::chrono::seconds(5)));
+
+            // Changing any visible field after the interval posts once
+            CHECK(coalescer.submit(2, 10, 7, t0 + std::chrono::seconds(5)));
+            CHECK(coalescer.consume() == (upix::gui::detail::JobProgressValues{20, 2, 10, 7}));
+        }
+
+        // 17c. Boundary transitions (total_tiles change, completion) and reset() bypass min_interval
+        {
+            upix::gui::detail::JobProgressCoalescer coalescer(std::chrono::milliseconds(100));
+            CHECK(coalescer.submit(1, 20, 10, t0));
+            CHECK(coalescer.consume() == (upix::gui::detail::JobProgressValues{5, 1, 20, 10}));
+
+            // Non-boundary inside interval is throttled
+            CHECK(!coalescer.submit(2, 20, 9, t0 + std::chrono::milliseconds(10)));
+
+            // total_tiles change bypasses interval
+            CHECK(coalescer.submit(2, 40, 15, t0 + std::chrono::milliseconds(20)));
+            CHECK(coalescer.consume() == (upix::gui::detail::JobProgressValues{5, 2, 40, 15}));
+
+            // Completion bypasses interval immediately
+            CHECK(coalescer.submit(40, 40, 0, t0 + std::chrono::milliseconds(25)));
+            CHECK(coalescer.consume() == (upix::gui::detail::JobProgressValues{100, 40, 40, 0}));
+
+            // Duplicate 100% is still suppressed
+            CHECK(!coalescer.submit(40, 40, 0, t0 + std::chrono::milliseconds(30)));
+
+            // reset() on next file allows immediate post even with identical values and 0 ms elapsed
+            coalescer.reset();
+            CHECK(coalescer.submit(40, 40, 0, t0 + std::chrono::milliseconds(30)));
+            CHECK(coalescer.consume() == (upix::gui::detail::JobProgressValues{100, 40, 40, 0}));
+        }
+
+        // 17d. Terminal update while a closure is already queued is still delivered on consume()
+        {
+            upix::gui::detail::JobProgressCoalescer coalescer(std::chrono::milliseconds(100));
+            CHECK(coalescer.submit(1, 10, 9, t0));
+            // UI has not consumed yet; intermediate and terminal callbacks arrive
+            CHECK(!coalescer.submit(5, 10, 4, t0 + std::chrono::milliseconds(20)));
+            CHECK(!coalescer.submit(10, 10, 0, t0 + std::chrono::milliseconds(30)));
+            const auto drained = coalescer.consume();
+            CHECK(drained == (upix::gui::detail::JobProgressValues{100, 10, 10, 0}));
+        }
+    }
+
+    // 18. Host task progress clamping and wakeup suppression for unchanged integer percentages
+    {
+        CHECK(upix::gui::detail::clampHostTaskPercent(-1.0f) == -1);
+        CHECK(upix::gui::detail::clampHostTaskPercent(-0.001f) == -1);
+        CHECK(upix::gui::detail::clampHostTaskPercent(std::numeric_limits<float>::quiet_NaN()) == -1);
+        CHECK(upix::gui::detail::clampHostTaskPercent(0.0f) == 0);
+        CHECK(upix::gui::detail::clampHostTaskPercent(0.421f) == 42);
+        CHECK(upix::gui::detail::clampHostTaskPercent(0.429f) == 42);
+        CHECK(upix::gui::detail::clampHostTaskPercent(1.0f) == 100);
+        CHECK(upix::gui::detail::clampHostTaskPercent(1.75f) == 100);
+        CHECK(upix::gui::detail::clampHostTaskPercent(std::numeric_limits<float>::infinity()) == 100);
+
+        std::mutex pollMtx;
+        std::condition_variable_any pollCv;
+        bool pollDirty = false;
+        std::atomic<int> taskPct{-1};
+        std::atomic<int> notifyCalls{0};
+        std::atomic<int> consumerWakes{0};
+        std::atomic<int> observedPct{-1};
+
+        auto notify = [&]() {
+            notifyCalls.fetch_add(1, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(pollMtx);
+                pollDirty = true;
+            }
+            pollCv.notify_all();
+        };
+
+        auto onTaskProgress = [&](float prog) {
+            if (upix::gui::detail::updateHostTaskPercent(taskPct, prog)) {
+                notify();
+            }
+        };
+
+        std::jthread consumer([&](std::stop_token st) {
+            while (!st.stop_requested()) {
+                {
+                    std::unique_lock<std::mutex> lk(pollMtx);
+                    pollCv.wait(lk, st, [&] { return pollDirty; });
+                    if (st.stop_requested()) break;
+                    pollDirty = false;
+                }
+                observedPct.store(taskPct.load(std::memory_order_acquire), std::memory_order_release);
+                consumerWakes.fetch_add(1, std::memory_order_release);
+            }
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        // Repeated negative values while already -1 trigger zero wakeups
+        onTaskProgress(-1.0f);
+        onTaskProgress(-0.5f);
+        CHECK(notifyCalls.load(std::memory_order_acquire) == 0);
+
+        // First transition to 42% triggers exactly one wakeup
+        onTaskProgress(0.421f);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (observedPct.load(std::memory_order_acquire) != 42) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK(std::chrono::steady_clock::now() < deadline);
+        }
+        CHECK(notifyCalls.load(std::memory_order_acquire) == 1);
+        CHECK(consumerWakes.load(std::memory_order_acquire) == 1);
+
+        // Repeated floats mapping to 42% trigger zero additional wakeups
+        onTaskProgress(0.422f);
+        onTaskProgress(0.425f);
+        onTaskProgress(0.429f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        CHECK(notifyCalls.load(std::memory_order_acquire) == 1);
+        CHECK(consumerWakes.load(std::memory_order_acquire) == 1);
+
+        // Out-of-range >1.0 clamps to 100 and deduplicates
+        onTaskProgress(1.0f);
+        while (observedPct.load(std::memory_order_acquire) != 100) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK(std::chrono::steady_clock::now() < deadline);
+        }
+        onTaskProgress(1.5f);
+        CHECK(notifyCalls.load(std::memory_order_acquire) == 2);
+
+        consumer.request_stop();
+        pollCv.notify_all();
+        consumer.join();
+    }
+
+    // 19. Local batch GPU activity gating: CPU-only runs do not reset gpu_deep_idle_policy(); GPU runs do
+    {
+        setEnvVar("UPIX_FAKE", "1");
+        setEnvVar("UPIX_GPU_DEEP_IDLE_SECS", "10");
+        upix::reload_gpu_deep_idle_policy_from_env();
+
+        const fs::path gateModelsDir = tmpRoot / "gpu_gate_models";
+        writeDummyFile(gateModelsDir / "GateModel-x2.param",
+                       "7767517\n"
+                       "2 2\n"
+                       "Input            data             0 1 data\n"
+                       "Interp           up               1 1 data output 0=2 1=2.0 2=2.0\n");
+        writeDummyFile(gateModelsDir / "GateModel-x2.bin", "");
+        setEnvVar("UPIX_MODELS_DIR", gateModelsDir.string().c_str());
+
+        const fs::path gateInputDir = tmpRoot / "gpu_gate_inputs";
+        const fs::path gateOutDir = tmpRoot / "gpu_gate_outputs";
+        fs::create_directories(gateInputDir, ec);
+        fs::create_directories(gateOutDir, ec);
+        const fs::path gatePng = gateInputDir / "sample.png";
+        {
+            upix::Image img(16, 16, 3, 8);
+            std::fill_n(img.data(), img.size(), static_cast<uint8_t>(128));
+            CHECK(img.save(gatePng.string(), 90).has_value());
+        }
+
+        const fs::path gatePrefs = tmpRoot / "gpu_gate_prefs.json";
+        upix::gui::AppState gateApp(gatePrefs.string());
+        gateApp.setModel("GateModel-x2");
+        gateApp.setCustomOutDir(gateOutDir.string());
+        gateApp.setForce(true);
+        gateApp.addPaths({gatePng.string()});
+
+        auto waitJobFinished = [&](upix::gui::AppState& app) {
+            const auto start = std::chrono::steady_clock::now();
+            while (true) {
+                app.pollEvents();
+                const auto phase = app.snapshot().job.phase;
+                if (phase != upix::gui::JobPhase::Running && phase != upix::gui::JobPhase::Cancelling) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(15));
+            }
+        };
+
+        // 19a. CPU-only batch (gpu == false) completes tiles without arming gpu_deep_idle_policy()
+        CHECK(!upix::gpu_deep_idle_policy().remaining(std::chrono::steady_clock::now()).has_value());
+        gateApp.setGpu(false);
+        gateApp.startJob();
+        waitJobFinished(gateApp);
+        CHECK(gateApp.snapshot().job.phase == upix::gui::JobPhase::Done);
+        CHECK(gateApp.snapshot().job.percent == 100);
+        CHECK(!upix::gpu_deep_idle_policy().remaining(std::chrono::steady_clock::now()).has_value());
+
+        // 19b. CPU-only batch does not reset an already-expired deep-idle deadline
+        const auto expiredAt = std::chrono::steady_clock::now() - std::chrono::seconds(30);
+        upix::gpu_deep_idle_policy().note_used(expiredAt);
+        CHECK(upix::gpu_deep_idle_policy().expired(std::chrono::steady_clock::now()));
+        gateApp.startJob();
+        waitJobFinished(gateApp);
+        CHECK(gateApp.snapshot().job.phase == upix::gui::JobPhase::Done);
+        CHECK(upix::gpu_deep_idle_policy().expired(std::chrono::steady_clock::now()));
+
+        // 19c. GPU batch (gpu == true) arms gpu_deep_idle_policy() from start through completion
+        upix::reload_gpu_deep_idle_policy_from_env();
+        CHECK(!upix::gpu_deep_idle_policy().remaining(std::chrono::steady_clock::now()).has_value());
+        gateApp.setGpu(true);
+        gateApp.startJob();
+        waitJobFinished(gateApp);
+        const auto nowAfterGpu = std::chrono::steady_clock::now();
+        CHECK(upix::gpu_deep_idle_policy().remaining(nowAfterGpu).has_value());
+        CHECK(!upix::gpu_deep_idle_policy().expired(nowAfterGpu));
+
+        unsetEnvVar("UPIX_GPU_DEEP_IDLE_SECS");
+        upix::reload_gpu_deep_idle_policy_from_env();
+        unsetEnvVar("UPIX_FAKE");
+    }
+
+    // 20. Deferred GPU probing: no startup probe, idempotent lazy load, CPU/fake guards, gpu_id validation
     {
         auto waitUntil = [](upix::gui::AppState& state, auto&& pred, int timeoutMs = 5000) {
             const auto start = std::chrono::steady_clock::now();
@@ -1658,7 +1907,7 @@ int main() {
             }
         };
 
-        // 17a. CPU-only prefs: startup does not probe, ensureGpuDevicesLoaded() does not probe,
+        // 20a. CPU-only prefs: startup does not probe, ensureGpuDevicesLoaded() does not probe,
         // diagnostics report notes CPU mode; switching to GPU triggers a single async probe
         // and resets an out-of-range saved gpu_id to -1.
         {
@@ -1729,7 +1978,7 @@ int main() {
             CHECK(probeCalls.load(std::memory_order_acquire) == 1);
         }
 
-        // 17b. Valid saved gpu_id is preserved when lazy probe runs directly via ensureGpuDevicesLoaded().
+        // 20b. Valid saved gpu_id is preserved when lazy probe runs directly via ensureGpuDevicesLoaded().
         {
             const fs::path gpuPrefs = tmpRoot / "lazy_gpu_valid_id_prefs.json";
             {
@@ -1764,7 +2013,7 @@ int main() {
             CHECK(app.snapshot().gpu_id == 1);
         }
 
-        // 17c. Fixture / UPIX_FAKE mode never invokes GPU probing.
+        // 20c. Fixture / UPIX_FAKE mode never invokes GPU probing.
         {
             const fs::path fakePrefs = tmpRoot / "lazy_gpu_fake_prefs.json";
             upix::gui::AppState app(fakePrefs.string());

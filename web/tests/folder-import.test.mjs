@@ -379,24 +379,39 @@ test('createZipBlob directly sanitizes unsafe paths and deduplicates colliding p
 });
 
 test('workspace persistence round-trips relativePath through IndexedDB', async () => {
-  const dbRecords = new Map();
+  const stores = new Map([
+    ['items_meta', new Map()],
+    ['items_inputs', new Map()],
+    ['items_outputs', new Map()],
+  ]);
+  const dbRecords = stores.get('items_meta');
   const mockIndexedDb = {
     open() {
       const req = {};
       queueMicrotask(() => {
         const db = {
-          objectStoreNames: { contains: () => true },
+          objectStoreNames: { contains: name => stores.has(name) },
           transaction() {
+            let pendingCursors = 0;
+            let bodyDone = false;
+            let completed = false;
+            const maybeComplete = () => {
+              if (completed || !bodyDone || pendingCursors > 0) return;
+              completed = true;
+              queueMicrotask(() => tx.oncomplete?.());
+            };
             const tx = {
-              objectStore() {
+              objectStore(storeName) {
+                const storeMap = stores.get(storeName) ?? new Map();
                 return {
-                  put(rec) { dbRecords.set(rec.id, rec); },
-                  delete(id) { dbRecords.delete(id); },
-                  clear() { dbRecords.clear(); },
+                  put(rec) { storeMap.set(rec.id, rec); },
+                  delete(id) { storeMap.delete(id); },
+                  clear() { storeMap.clear(); },
                   openCursor() {
                     const cursorReq = {};
-                    const values = [...dbRecords.values()];
+                    const values = [...storeMap.values()];
                     let idx = 0;
+                    pendingCursors += 1;
                     const emit = () => {
                       if (idx < values.length) {
                         cursorReq.onsuccess?.({
@@ -412,7 +427,8 @@ test('workspace persistence round-trips relativePath through IndexedDB', async (
                         });
                       } else {
                         cursorReq.onsuccess?.({ target: { result: null } });
-                        queueMicrotask(() => tx.oncomplete?.());
+                        pendingCursors -= 1;
+                        maybeComplete();
                       }
                     };
                     queueMicrotask(emit);
@@ -422,8 +438,8 @@ test('workspace persistence round-trips relativePath through IndexedDB', async (
               },
             };
             queueMicrotask(() => {
-              // Complete write transactions automatically.
-              if (tx.oncomplete) tx.oncomplete();
+              bodyDone = true;
+              maybeComplete();
             });
             return tx;
           },

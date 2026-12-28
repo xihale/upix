@@ -201,6 +201,38 @@ auto Image::as_8bit(Image& scratch) const -> const Image& {
     return *this;
 }
 
+auto Image::take_u8_pixels() -> std::vector<uint8_t> {
+    if (!valid()) {
+        data_.clear();
+        data16_.clear();
+        width_ = 0;
+        height_ = 0;
+        bit_depth_ = 8;
+        return {};
+    }
+    std::vector<uint8_t> out;
+    if (bit_depth_ == 16) {
+        const size_t n = sample_count();
+        out.resize(n);
+        const uint16_t* src = data16_.data();
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = downconvert_u16_to_u8(src[i]);
+        }
+        data16_.clear();
+    } else {
+        // Trim off the +16 Vulkan upload slack in place (shrinking never
+        // reallocates) and transfer ownership out without copying.
+        data_.resize(size());
+        out = std::move(data_);
+    }
+    data_.clear();
+    data16_.clear();
+    width_ = 0;
+    height_ = 0;
+    bit_depth_ = 8;
+    return out;
+}
+
 auto Image::load(const std::filesystem::path& path) -> std::expected<Image, ImageError> {
     auto file_data = load_raw(path);
     if (!file_data.has_value()) {

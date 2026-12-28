@@ -1,3 +1,4 @@
+#include "app/event_wait_policy.hpp"
 #include "ui/controls.hpp"
 #include "ui/flex.hpp"
 #include "ui/geist.hpp"
@@ -1526,6 +1527,75 @@ int main() {
         CHECK(dimVal == 16384);
 
         ImGui::DestroyContext(dimCtx);
+    }
+
+    // 16. Download progress bar settles motion so the event loop can sleep:
+    //     after a download_pct step, ctl::progressBar animates briefly and then
+    //     clears motion::hasActiveMotion(), letting redrawFrames drain to 0 and
+    //     decideEventWait() return EventWaitMode::WaitTimeout.
+    {
+        ImGuiContext* dlCtx = ImGui::CreateContext();
+        ImGuiIO& dlIo = ImGui::GetIO();
+        dlIo.DisplaySize = ImVec2(320.0f, 160.0f);
+        dlIo.DeltaTime = 1.0f / 60.0f;
+        dlIo.Fonts->AddFontDefault();
+        dlIo.Fonts->Build();
+
+        motion::reduceMotion() = false;
+        motion::beginHeadlessMotion(1);
+
+        const auto& t = geist::tokens();
+        int redrawFrames = 0;
+
+        auto renderDownloadRow = [&](int downloadPct) {
+            ImGui::NewFrame();
+            ImGui::Begin("##dl_settle_probe");
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            motion::beginMotionFrame();
+            dl->AddCircleFilled(snapPt(ImVec2(16.0f, 16.0f)), dp(3.0f), t.accent);
+            const float frac = std::clamp(static_cast<float>(downloadPct) / 100.0f, 0.0f, 1.0f);
+            ctl::progressBar(dl, ImGui::GetID("##pk_dl_bar"), ImVec2(24.0f, 24.0f), 160.0f, frac, dp(2.0f));
+            ImGui::End();
+            ImGui::EndFrame();
+
+            if (motion::hasActiveMotion()) {
+                redrawFrames = std::max(redrawFrames, 2);
+            } else if (redrawFrames > 0) {
+                --redrawFrames;
+            }
+        };
+
+        // Initial mount at 0% seeds at target with no active motion.
+        renderDownloadRow(0);
+        CHECK(!motion::hasActiveMotion());
+        CHECK(upix::app::decideEventWait({.redrawFrames = redrawFrames}).mode == upix::app::EventWaitMode::WaitTimeout);
+
+        // Stepping download_pct triggers a spring transition and Poll mode.
+        motion::stepMotionFrame(1.0f / 60.0f);
+        renderDownloadRow(40);
+        CHECK(motion::hasActiveMotion());
+        CHECK(upix::app::decideEventWait({.redrawFrames = redrawFrames}).mode == upix::app::EventWaitMode::Poll);
+
+        // Without further updates, the progress spring settles and redrawFrames drains to WaitTimeout.
+        bool settled = false;
+        for (int frame = 0; frame < 180; ++frame) {
+            motion::stepMotionFrame(1.0f / 60.0f);
+            renderDownloadRow(40);
+            if (!motion::hasActiveMotion() && upix::app::decideEventWait({.redrawFrames = redrawFrames}).mode ==
+                                                  upix::app::EventWaitMode::WaitTimeout) {
+                settled = true;
+                break;
+            }
+        }
+        CHECK(settled);
+        CHECK(!motion::hasActiveMotion());
+        CHECK(redrawFrames == 0);
+        const auto waitDecision = upix::app::decideEventWait({.redrawFrames = redrawFrames});
+        CHECK(waitDecision.mode == upix::app::EventWaitMode::WaitTimeout);
+        CHECK(waitDecision.timeoutMs == upix::app::kIdleWaitTimeoutMs);
+
+        motion::endHeadlessMotion();
+        ImGui::DestroyContext(dlCtx);
     }
 
     std::println("test_gui_math_and_motion: PASS");
