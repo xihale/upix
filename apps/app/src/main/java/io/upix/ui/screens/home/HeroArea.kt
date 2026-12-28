@@ -55,7 +55,9 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -70,12 +72,14 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -106,6 +110,7 @@ import io.upix.ui.theme.valueStyleFor
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import androidx.core.net.toUri
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 // 320dp 舞台 / 全屏预览 sheet 的解码目标：默认 192px 缩略图在放大 3-5 倍后
 // 明显发糊；按展示区域给更高的解码尺寸（缓存 key 已含尺寸，互不污染）。
@@ -747,7 +752,7 @@ internal fun PreviewSheetContent(
 }
 
 @Composable
-private fun PreviewImageViewport(
+internal fun PreviewImageViewport(
     source: String,
     afterBitmap: ImageBitmap?,
     beforeBitmap: ImageBitmap?,
@@ -765,10 +770,14 @@ private fun PreviewImageViewport(
     var contentSize by remember(source, isCompareMode) { mutableStateOf(IntSize.Zero) }
     var splitFraction by remember(source, isCompareMode) { mutableFloatStateOf(0.5f) }
     val density = LocalDensity.current
+    val resources = LocalResources.current
     val splitHandleHitSlopPx = with(density) { SPLIT_DIVIDER_HIT_SLOP.toPx() }
+    val currentOnZoomedChanged by rememberUpdatedState(onZoomedChanged)
 
-    LaunchedEffect(source, scale > 1f) {
-        onZoomedChanged(scale > 1f)
+    LaunchedEffect(source, isCompareMode) {
+        snapshotFlow { scale > 1f }
+            .distinctUntilChanged()
+            .collect { zoomed -> currentOnZoomedChanged(zoomed) }
     }
 
     // 平移夹取：内容缩放尺寸超出视口的范围内才允许偏移。
@@ -784,14 +793,9 @@ private fun PreviewImageViewport(
         )
     }
 
-    val effectiveSplitFraction = if (isHoldingOriginal) 1f else splitFraction
     val originalLabel = stringResource(R.string.preview_compare_original)
     val upscaledLabel = stringResource(R.string.preview_compare_upscaled)
     val dividerCd = stringResource(R.string.preview_compare_divider_cd)
-    val dividerStateText = stringResource(
-        R.string.preview_compare_divider_state,
-        (effectiveSplitFraction * 100f).roundToInt()
-    )
     val moveLeftLabel = stringResource(R.string.preview_compare_move_left)
     val moveRightLabel = stringResource(R.string.preview_compare_move_right)
     val resetSplitLabel = stringResource(R.string.preview_compare_reset_split)
@@ -830,34 +834,52 @@ private fun PreviewImageViewport(
                     var pastTouchSlop = false
                     while (true) {
                         val event = awaitPointerEvent()
-                        if (event.changes.any { change -> change.isConsumed }) {
+                        val changes = event.changes
+                        var anyConsumed = false
+                        var pressedCount = 0
+                        var sumDeltaX = 0f
+                        var sumDeltaY = 0f
+                        var firstPressed: PointerInputChange? = null
+                        var secondPressed: PointerInputChange? = null
+                        for (i in changes.indices) {
+                            val change = changes[i]
+                            if (change.isConsumed) {
+                                anyConsumed = true
+                                break
+                            }
+                            if (change.pressed) {
+                                if (pressedCount == 0) {
+                                    firstPressed = change
+                                } else if (pressedCount == 1) {
+                                    secondPressed = change
+                                }
+                                pressedCount++
+                                sumDeltaX += change.position.x - change.previousPosition.x
+                                sumDeltaY += change.position.y - change.previousPosition.y
+                            }
+                        }
+                        if (anyConsumed || pressedCount == 0) {
                             break
                         }
-                        val pressed = event.changes.filter { change -> change.pressed }
-                        if (pressed.isEmpty()) {
-                            break
-                        }
-                        val multiTouch = pressed.size >= 2
+                        val primaryPressed = firstPressed ?: break
+                        val secondaryPressed = secondPressed
+                        val multiTouch = pressedCount >= 2 && secondaryPressed != null
                         if (multiTouch) {
                             gestureMode = PreviewGestureMode.TRANSFORM
                         }
                         val panChange = Offset(
-                            x = pressed.map { change ->
-                                change.position.x - change.previousPosition.x
-                            }.average().toFloat(),
-                            y = pressed.map { change ->
-                                change.position.y - change.previousPosition.y
-                            }.average().toFloat()
+                            x = sumDeltaX / pressedCount,
+                            y = sumDeltaY / pressedCount
                         )
                         val spread = if (multiTouch) {
-                            (pressed[0].position - pressed[1].position).getDistance()
+                            (primaryPressed.position - secondaryPressed.position).getDistance()
                         } else {
                             0f
                         }
                         val zoomChange = if (multiTouch) {
                             val previousSpread = (
-                                pressed[0].previousPosition -
-                                    pressed[1].previousPosition
+                                primaryPressed.previousPosition -
+                                    secondaryPressed.previousPosition
                                 ).getDistance()
                             if (previousSpread > 0f) spread / previousSpread else 1f
                         } else {
@@ -884,10 +906,11 @@ private fun PreviewImageViewport(
                         when (gestureMode) {
                             PreviewGestureMode.SPLIT_DRAG -> {
                                 if (viewportWidth > 0f) {
-                                    splitFraction = (pressed[0].position.x / viewportWidth)
+                                    splitFraction = (primaryPressed.position.x / viewportWidth)
                                         .coerceIn(0f, 1f)
                                 }
-                                event.changes.forEach { change ->
+                                for (i in changes.indices) {
+                                    val change = changes[i]
                                     if (change.position != change.previousPosition) {
                                         change.consume()
                                     }
@@ -902,7 +925,8 @@ private fun PreviewImageViewport(
                                         offset = clampOffset(offset + panChange)
                                     }
                                 }
-                                event.changes.forEach { change ->
+                                for (i in changes.indices) {
+                                    val change = changes[i]
                                     if (change.position != change.previousPosition) {
                                         change.consume()
                                     }
@@ -912,7 +936,8 @@ private fun PreviewImageViewport(
                                 // 触达阈值前对多指/已放大保持消费：否则 sheet 的拖拽可能在
                                 // 捏合或放大平移越过阈值之前先抢占指针。
                                 if (multiTouch || scale > 1f) {
-                                    event.changes.forEach { change ->
+                                    for (i in changes.indices) {
+                                        val change = changes[i]
                                         if (change.position != change.previousPosition) {
                                             change.consume()
                                         }
@@ -964,20 +989,51 @@ private fun PreviewImageViewport(
                         )
                     }
                 }
-                // Base layer: Upscaled (or single-image preview)
-                Image(
-                    bitmap = afterBitmap,
-                    contentDescription = null,
-                    modifier = infiniteHeightLayoutModifier
-                        .onSizeChanged { contentSize = it }
-                        .graphicsLayer {
-                            scaleX = scale
-                            scaleY = scale
-                            translationX = offset.x
-                            translationY = offset.y
+                // Base layer: Upscaled (or single-image preview).
+                // Keep in the composition tree so onSizeChanged continues sizing compareBeforeBitmap,
+                // while clipping/skipping occluded pixels in viewport coordinates.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 240.dp)
+                        .drawWithContent {
+                            if (!isCompareMode) {
+                                drawContent()
+                            } else {
+                                val fraction = if (isHoldingOriginal) 1f else splitFraction
+                                when {
+                                    fraction >= 1f -> Unit
+                                    fraction <= 0f -> drawContent()
+                                    else -> {
+                                        val verticalPad = viewport.height.toFloat()
+                                        clipRect(
+                                            left = size.width * fraction,
+                                            top = -verticalPad,
+                                            right = size.width,
+                                            bottom = size.height + verticalPad
+                                        ) {
+                                            this@drawWithContent.drawContent()
+                                        }
+                                    }
+                                }
+                            }
                         },
-                    contentScale = ContentScale.FillWidth
-                )
+                    contentAlignment = Alignment.Center
+                ) {
+                    Image(
+                        bitmap = afterBitmap,
+                        contentDescription = null,
+                        modifier = infiniteHeightLayoutModifier
+                            .onSizeChanged { contentSize = it }
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                                translationX = offset.x
+                                translationY = offset.y
+                            },
+                        contentScale = ContentScale.FillWidth
+                    )
+                }
                 if (isCompareMode) {
                     val compareBeforeBitmap = checkNotNull(beforeBitmap)
                     // Overlay layer: Original scaled to match the upscaled aspect box,
@@ -986,8 +1042,13 @@ private fun PreviewImageViewport(
                         modifier = Modifier
                             .matchParentSize()
                             .drawWithContent {
-                                clipRect(right = size.width * effectiveSplitFraction) {
-                                    this@drawWithContent.drawContent()
+                                val fraction = if (isHoldingOriginal) 1f else splitFraction
+                                when {
+                                    fraction <= 0f -> Unit
+                                    fraction >= 1f -> drawContent()
+                                    else -> clipRect(right = size.width * fraction) {
+                                        this@drawWithContent.drawContent()
+                                    }
                                 }
                             },
                         contentAlignment = Alignment.Center
@@ -1052,26 +1113,34 @@ private fun PreviewImageViewport(
 
                     // Vertical split divider & centered teal drag handle
                     if (!isHoldingOriginal && viewport.width > 0) {
-                        val dividerX = (viewport.width * splitFraction).roundToInt()
                         val handleHalfPx = with(density) { (SPLIT_HANDLE_SIZE / 2).roundToPx() }
                         val lineHalfPx = with(density) { 1.dp.roundToPx() }
                         Box(
                             modifier = Modifier
                                 .align(Alignment.CenterStart)
                                 .fillMaxHeight()
-                                .offset { IntOffset(x = dividerX - lineHalfPx, y = 0) }
+                                .offset {
+                                    val dividerX = (viewport.width * splitFraction).roundToInt()
+                                    IntOffset(x = dividerX - lineHalfPx, y = 0)
+                                }
                                 .width(2.dp)
                                 .background(MaterialTheme.colorScheme.primary)
                         )
                         Surface(
                             modifier = Modifier
                                 .align(Alignment.CenterStart)
-                                .offset { IntOffset(x = dividerX - handleHalfPx, y = 0) }
+                                .offset {
+                                    val dividerX = (viewport.width * splitFraction).roundToInt()
+                                    IntOffset(x = dividerX - handleHalfPx, y = 0)
+                                }
                                 .size(SPLIT_HANDLE_SIZE)
                                 .testTag(PREVIEW_TAG_SPLIT_HANDLE)
                                 .semantics {
                                     contentDescription = dividerCd
-                                    stateDescription = dividerStateText
+                                    stateDescription = resources.getString(
+                                        R.string.preview_compare_divider_state,
+                                        (splitFraction * 100f).roundToInt()
+                                    )
                                     customActions = listOf(
                                         CustomAccessibilityAction(moveLeftLabel) {
                                             splitFraction = (splitFraction - SPLIT_A11Y_STEP)
