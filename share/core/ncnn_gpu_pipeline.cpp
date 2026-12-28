@@ -197,20 +197,28 @@ void record_clear_acc_weight(ncnn::VkCompute& cmd,
                              int acc_elems,
                              const ncnn::VkMat& weight,
                              int weight_elems) {
-    std::vector<ncnn::VkMat> bindings(1);
-    std::vector<ncnn::vk_constant_type> constants(1);
+    // ncnn::VkCompute uses an opaque deferred recorder without a raw
+    // vkCmdFillBuffer API; use the fused kClearComp fallback to zero both
+    // acc and weight in a single 4-wide compute dispatch.
+    const int acc_groups = (acc_elems > 0) ? (acc_elems + 3) / 4 : 0;
+    const int weight_groups = (weight_elems > 0) ? (weight_elems + 3) / 4 : 0;
+    const int dispatch_w = std::max(acc_groups, weight_groups);
+    if (dispatch_w <= 0) {
+        return;
+    }
+
+    std::vector<ncnn::VkMat> bindings(2);
+    bindings[0] = acc;
+    bindings[1] = weight;
+
+    std::vector<ncnn::vk_constant_type> constants(2);
+    constants[0].i = acc_elems;
+    constants[1].i = weight_elems;
+
     ncnn::VkMat dispatcher{};
+    dispatcher.w = dispatch_w;
     dispatcher.h = 1;
     dispatcher.c = 1;
-
-    bindings[0] = acc;
-    constants[0].i = acc_elems;
-    dispatcher.w = acc_elems;
-    cmd.record_pipeline(clear_pipeline, bindings, constants, dispatcher);
-
-    bindings[0] = weight;
-    constants[0].i = weight_elems;
-    dispatcher.w = weight_elems;
     cmd.record_pipeline(clear_pipeline, bindings, constants, dispatcher);
 }
 
@@ -292,7 +300,7 @@ void record_chw_to_hwc(ncnn::VkCompute& cmd,
     post_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
 
     ncnn::VkMat post_dispatcher;
-    post_dispatcher.w = width;
+    post_dispatcher.w = (width + 1) / 2;
     post_dispatcher.h = height;
     post_dispatcher.c = 1;
     cmd.record_pipeline(chw_to_hwc_pipeline, post_bindings, post_constants, post_dispatcher);

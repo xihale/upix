@@ -1,11 +1,452 @@
 #include "core/gpu_precision.hpp"
 #include "core/spirv_pack.hpp"
 #if NCNN_VULKAN
+#include "core/ncnn_gpu_pipeline_internal.hpp"
+#include "core/tta.hpp"
+#include "core/vulkan_shaders.hpp"
+#include <command.h>
+#include <gpu.h>
 #include <layer_shader_type.h>
+#include <pipeline.h>
 #endif
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <vector>
+
+#if NCNN_VULKAN
+namespace {
+
+float fp16_bits_to_float(uint16_t bits) {
+    const uint32_t sgn = (static_cast<uint32_t>(bits) >> 15) & 1u;
+    const uint32_t exp = (static_cast<uint32_t>(bits) >> 10) & 0x1Fu;
+    const uint32_t man = static_cast<uint32_t>(bits) & 0x3FFu;
+    float v = 0.0f;
+    if (exp == 0) {
+        v = std::ldexp(static_cast<float>(man), -24);
+    } else {
+        v = std::ldexp(1.0f + static_cast<float>(man) / 1024.0f, static_cast<int>(exp) - 15);
+    }
+    return sgn ? -v : v;
+}
+
+uint16_t float_to_fp16_trunc(float v) {
+    uint32_t fb = 0;
+    std::memcpy(&fb, &v, sizeof(fb));
+    const uint32_t sgn = (fb >> 16) & 0x8000u;
+    const int32_t ex = static_cast<int32_t>((fb >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t ma = (fb >> 13) & 0x3FFu;
+    if (ex <= 0) return 0u;
+    if (ex >= 31) return static_cast<uint16_t>(sgn | 0x7C00u);
+    return static_cast<uint16_t>(sgn | (static_cast<uint32_t>(ex) << 10) | ma);
+}
+
+int test_pipeline_cache(ncnn::VulkanDevice* vkdev) {
+    using upix::GpuPrecisionProfile;
+    using upix::detail::CustomShader;
+    using upix::detail::acquire_custom_pipeline;
+
+    ncnn::Option opt_igpu;
+    opt_igpu.use_vulkan_compute = true;
+    upix::apply_profile(opt_igpu, GpuPrecisionProfile::Integrated);
+
+    ncnn::Option opt_dgpu;
+    opt_dgpu.use_vulkan_compute = true;
+    upix::apply_profile(opt_dgpu, GpuPrecisionProfile::Discrete);
+
+    ncnn::Option opt_tc;
+    opt_tc.use_vulkan_compute = true;
+    upix::apply_profile(opt_tc, GpuPrecisionProfile::DiscreteTensorCore);
+
+    auto p1 = acquire_custom_pipeline(vkdev, opt_igpu, CustomShader::ChwToHwc,
+                                      upix::detail::kChwToHwcComp, 32, 8, 1);
+    auto p2 = acquire_custom_pipeline(vkdev, opt_igpu, CustomShader::ChwToHwc,
+                                      upix::detail::kChwToHwcComp, 32, 8, 1);
+    auto p3 = acquire_custom_pipeline(vkdev, opt_dgpu, CustomShader::ChwToHwc,
+                                      upix::detail::kChwToHwcComp, 32, 8, 1);
+    auto p4 = acquire_custom_pipeline(vkdev, opt_igpu, CustomShader::HwcToChw,
+                                      upix::detail::kHwcToChwComp, 256, 1, 1);
+
+    if (!p1 || !p2 || !p3 || !p4) {
+        std::cerr << "acquire_custom_pipeline returned null\n";
+        return 1;
+    }
+    if (p1.get() != p2.get()) {
+        std::cerr << "expected pipeline cache hit for identical (vkdev, option_key, shader)\n";
+        return 1;
+    }
+    if (p1.get() == p3.get()) {
+        std::cerr << "expected distinct pipeline cache entries for different option_key\n";
+        return 1;
+    }
+    if (p1.get() == p4.get()) {
+        std::cerr << "expected distinct pipeline cache entries for different CustomShader\n";
+        return 1;
+    }
+
+    // Verify weak_ptr expiry and re-creation after releasing all holders.
+    std::weak_ptr<ncnn::Pipeline> weak_clear;
+    {
+        auto pc = acquire_custom_pipeline(vkdev, opt_tc, CustomShader::Clear,
+                                          upix::detail::kClearComp, 256, 1, 1);
+        if (!pc) {
+            std::cerr << "acquire_custom_pipeline(Clear, tc) failed\n";
+            return 1;
+        }
+        weak_clear = pc;
+    }
+    if (!weak_clear.expired()) {
+        std::cerr << "expected weak_ptr cache entry to expire once holders drop\n";
+        return 1;
+    }
+    auto pc2 = acquire_custom_pipeline(vkdev, opt_tc, CustomShader::Clear,
+                                       upix::detail::kClearComp, 256, 1, 1);
+    if (!pc2) {
+        std::cerr << "re-acquiring expired pipeline failed\n";
+        return 1;
+    }
+    return 0;
+}
+
+int test_chw_to_hwc_roundtrip(ncnn::VulkanDevice* vkdev, const ncnn::Option& base_opt) {
+    using upix::detail::CustomShader;
+    auto hwc_to_chw = upix::detail::acquire_custom_pipeline(
+        vkdev, base_opt, CustomShader::HwcToChw, upix::detail::kHwcToChwComp, 256, 1, 1);
+    auto chw_to_hwc = upix::detail::acquire_custom_pipeline(
+        vkdev, base_opt, CustomShader::ChwToHwc, upix::detail::kChwToHwcComp, 32, 8, 1);
+    if (!hwc_to_chw || !chw_to_hwc) {
+        std::cerr << "failed to acquire layout pipelines\n";
+        return 1;
+    }
+
+    ncnn::VkAllocator* blob = vkdev->acquire_blob_allocator();
+    ncnn::VkAllocator* staging = vkdev->acquire_staging_allocator();
+    upix::detail::VkAllocGuard guard{vkdev, blob, staging};
+    ncnn::Option opt = base_opt;
+    opt.blob_vkallocator = blob;
+    opt.workspace_vkallocator = blob;
+    opt.staging_vkallocator = staging;
+
+    struct Case { int w; int h; int c; };
+    const Case cases[] = {
+        {1, 1, 3},
+        {5, 3, 3},
+        {8, 4, 3},
+        {7, 5, 3},
+        {6, 2, 3},
+        {9, 2, 4},
+    };
+
+    for (const auto& tc : cases) {
+        std::vector<float> src(static_cast<size_t>(tc.w) * static_cast<size_t>(tc.h) *
+                               static_cast<size_t>(tc.c));
+        for (size_t i = 0; i < src.size(); ++i) {
+            src[i] = static_cast<float>((i * 19 + 7) % 251) / 251.0f;
+        }
+
+        ncnn::VkCompute cmd(vkdev);
+        std::vector<ncnn::VkMat> keep;
+        ncnn::VkMat in_hwc;
+        if (!upix::detail::stage_raw_input(cmd, staging, src.data(), src.size() * sizeof(float),
+                                           4u, opt, in_hwc, keep)) {
+            std::cerr << "stage_raw_input failed\n";
+            return 1;
+        }
+        ncnn::VkMat chw;
+        chw.create(tc.w, tc.h, tc.c, 2u, 1, blob);
+        ncnn::VkMat out_hwc;
+        out_hwc.create(tc.w, tc.h, tc.c, 4u, 1, blob);
+        upix::detail::record_hwc_to_chw(cmd, hwc_to_chw.get(), in_hwc, chw, tc.w, tc.h, tc.c);
+        upix::detail::record_chw_to_hwc(cmd, chw_to_hwc.get(), chw, out_hwc, tc.w, tc.h, tc.c);
+        ncnn::Mat dl;
+        cmd.record_clone(out_hwc, dl, opt);
+        if (cmd.submit_and_wait() != 0 || dl.data == nullptr) {
+            std::cerr << "roundtrip submit failed for " << tc.w << "x" << tc.h << "\n";
+            return 1;
+        }
+
+        const auto* got = static_cast<const float*>(dl.data);
+        for (size_t i = 0; i < src.size(); ++i) {
+            if (std::fabs(got[i] - src[i]) > 1.0f / 512.0f) {
+                std::cerr << "roundtrip mismatch (" << tc.w << "x" << tc.h << "x" << tc.c
+                          << ") idx=" << i << " got=" << got[i] << " want=" << src[i] << "\n";
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int test_crop_kernels(ncnn::VulkanDevice* vkdev, const ncnn::Option& base_opt) {
+    using upix::detail::CustomShader;
+    auto crop_f32 = upix::detail::acquire_custom_pipeline(
+        vkdev, base_opt, CustomShader::HwcCropToChw, upix::detail::kHwcCropToChwComp, 32, 8, 1);
+    auto crop_u8 = upix::detail::acquire_custom_pipeline(
+        vkdev, base_opt, CustomShader::HwcCropU8ToChw, upix::detail::kHwcCropU8ToChwComp, 32, 8, 1);
+    if (!crop_f32 || !crop_u8) {
+        std::cerr << "failed to acquire crop pipelines\n";
+        return 1;
+    }
+
+    ncnn::VkAllocator* blob = vkdev->acquire_blob_allocator();
+    ncnn::VkAllocator* staging = vkdev->acquire_staging_allocator();
+    upix::detail::VkAllocGuard guard{vkdev, blob, staging};
+    ncnn::Option opt = base_opt;
+    opt.blob_vkallocator = blob;
+    opt.workspace_vkallocator = blob;
+    opt.staging_vkallocator = staging;
+
+    struct Case {
+        int src_w;
+        int src_h;
+        int c;
+        int tile_x;
+        int tile_y;
+        int tile_w;
+        int tile_h;
+        bool replicate;
+        int transform_id;
+    };
+    const Case cases[] = {
+        {8, 4, 3, 0, 0, 8, 4, false, 0},
+        {8, 4, 3, -2, -1, 10, 6, true, 0},
+        {8, 4, 3, -2, -1, 10, 6, false, 0},
+        {5, 3, 3, -1, -1, 7, 5, true, 0},
+        {5, 3, 3, -1, -1, 7, 5, false, 0},
+        {7, 5, 3, 1, 1, 5, 3, true, 0},
+        {7, 5, 3, 0, 0, 7, 5, false, 1},
+        {7, 5, 3, -1, 0, 6, 4, true, 4},
+        {5, 3, 4, -1, -1, 7, 5, true, 0},
+    };
+
+    for (const auto& tc : cases) {
+        const size_t n = static_cast<size_t>(tc.src_w) * static_cast<size_t>(tc.src_h) *
+                         static_cast<size_t>(tc.c);
+        std::vector<uint8_t> src8(n);
+        std::vector<float> srcf(n);
+        for (size_t i = 0; i < n; ++i) {
+            src8[i] = static_cast<uint8_t>((i * 43 + 11) % 256);
+            srcf[i] = static_cast<float>(src8[i]) / 255.0f;
+        }
+
+        upix::detail::TilePadInfo pad{};
+        pad.net_tile_x = tc.tile_x;
+        pad.net_tile_y = tc.tile_y;
+        pad.net_in_w = tc.tile_w;
+        pad.net_in_h = tc.tile_h;
+
+        const auto [dst_w, dst_h] = upix::tta::transformed_dims(tc.transform_id, tc.tile_w, tc.tile_h);
+
+        // Build CPU oracle (crop + inverse dihedral mapping matching the shader).
+        const std::vector<uint8_t> cropped = upix::detail::extract_tile_hwc(
+            src8.data(), tc.src_w, tc.src_h, tc.c, pad, tc.replicate);
+        auto inv_dihedral = [](int dx, int dy, int w, int h, int t) -> std::pair<int, int> {
+            switch (t & 7) {
+                case 0: return {dx, dy};
+                case 1: return {dy, h - 1 - dx};
+                case 2: return {w - 1 - dx, h - 1 - dy};
+                case 3: return {w - 1 - dy, dx};
+                case 4: return {w - 1 - dx, dy};
+                case 5: return {w - 1 - dy, h - 1 - dx};
+                case 6: return {dx, h - 1 - dy};
+                default: return {dy, dx};
+            }
+        };
+
+        ncnn::VkCompute cmd(vkdev);
+        std::vector<ncnn::VkMat> keep;
+        ncnn::VkMat in_f32;
+        ncnn::VkMat in_u8;
+        if (!upix::detail::stage_raw_input(cmd, staging, srcf.data(), srcf.size() * sizeof(float),
+                                           4u, opt, in_f32, keep) ||
+            !upix::detail::stage_u8_input(cmd, staging, src8.data(), src8.size(), opt, in_u8, keep)) {
+            std::cerr << "crop input staging failed\n";
+            return 1;
+        }
+
+        ncnn::VkMat out_f32;
+        out_f32.create(dst_w, dst_h, tc.c, 2u, 1, blob);
+        ncnn::VkMat out_u8;
+        out_u8.create(dst_w, dst_h, tc.c, 2u, 1, blob);
+
+        upix::detail::record_crop_to_chw(cmd, crop_f32.get(), in_f32, out_f32, tc.src_w, tc.src_h,
+                                         tc.c, pad, tc.replicate, tc.transform_id);
+        upix::detail::record_crop_to_chw(cmd, crop_u8.get(), in_u8, out_u8, tc.src_w, tc.src_h,
+                                         tc.c, pad, tc.replicate, tc.transform_id);
+
+        ncnn::Mat dl_f32;
+        ncnn::Mat dl_u8;
+        cmd.record_clone(out_f32, dl_f32, opt);
+        cmd.record_clone(out_u8, dl_u8, opt);
+        if (cmd.submit_and_wait() != 0 || dl_f32.data == nullptr || dl_u8.data == nullptr) {
+            std::cerr << "crop submit failed\n";
+            return 1;
+        }
+
+        const auto* h_f32 = static_cast<const uint16_t*>(dl_f32.data);
+        const auto* h_u8 = static_cast<const uint16_t*>(dl_u8.data);
+        for (int c = 0; c < tc.c; ++c) {
+            for (int y = 0; y < dst_h; ++y) {
+                for (int x = 0; x < dst_w; ++x) {
+                    const auto [tx, ty] = inv_dihedral(x, y, tc.tile_w, tc.tile_h, tc.transform_id);
+                    const size_t src_idx =
+                        (static_cast<size_t>(ty) * static_cast<size_t>(tc.tile_w) + static_cast<size_t>(tx)) *
+                            static_cast<size_t>(tc.c) +
+                        static_cast<size_t>(c);
+                    const float want = static_cast<float>(cropped[src_idx]) / 255.0f;
+                    const size_t off = static_cast<size_t>(c) * out_f32.cstep +
+                                       static_cast<size_t>(y) * static_cast<size_t>(dst_w) +
+                                       static_cast<size_t>(x);
+                    const float got_f32 = fp16_bits_to_float(h_f32[off]);
+                    const float got_u8 = fp16_bits_to_float(h_u8[off]);
+                    if (std::fabs(got_f32 - want) > 1.0f / 512.0f ||
+                        std::fabs(got_u8 - want) > 1.0f / 512.0f) {
+                        std::cerr << "crop mismatch rep=" << tc.replicate << " t=" << tc.transform_id
+                                  << " (" << x << "," << y << "," << c << ") f32=" << got_f32
+                                  << " u8=" << got_u8 << " want=" << want << "\n";
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int test_clear_and_quantize(ncnn::VulkanDevice* vkdev, const ncnn::Option& base_opt) {
+    using upix::detail::CustomShader;
+    auto clear_pipe = upix::detail::acquire_custom_pipeline(
+        vkdev, base_opt, CustomShader::Clear, upix::detail::kClearComp, 256, 1, 1);
+    auto blend_pipe = upix::detail::acquire_custom_pipeline(
+        vkdev, base_opt, CustomShader::BlendTile, upix::detail::kBlendTileComp, 32, 8, 1);
+    auto quant_pipe = upix::detail::acquire_custom_pipeline(
+        vkdev, base_opt, CustomShader::NormalizeQuantizeByWeight,
+        upix::detail::kNormalizeQuantizeByWeightComp, 256, 1, 1);
+    if (!clear_pipe || !blend_pipe || !quant_pipe) {
+        std::cerr << "failed to acquire clear/blend/quant pipelines\n";
+        return 1;
+    }
+
+    ncnn::VkAllocator* blob = vkdev->acquire_blob_allocator();
+    ncnn::VkAllocator* staging = vkdev->acquire_staging_allocator();
+    upix::detail::VkAllocGuard guard{vkdev, blob, staging};
+    ncnn::Option opt = base_opt;
+    opt.blob_vkallocator = blob;
+    opt.workspace_vkallocator = blob;
+    opt.staging_vkallocator = staging;
+
+    struct Case { int w; int h; };
+    const Case cases[] = {{5, 3}, {8, 4}, {7, 5}};
+    constexpr int C = 3;
+
+    for (const auto& tc : cases) {
+        const int pixels = tc.w * tc.h;
+        const int acc_elems = pixels * C;
+
+        // Pre-fill acc and weight with non-zero sentinels to verify clear_acc_weight zeroes them.
+        std::vector<float> dirty_acc(static_cast<size_t>(acc_elems), 42.0f);
+        std::vector<float> dirty_wgt(static_cast<size_t>(pixels), 7.0f);
+
+        ncnn::VkMat tile_shape;
+        tile_shape.create(tc.w, tc.h, C, 2u, 1, blob);
+        const int cs = static_cast<int>(tile_shape.cstep);
+        std::vector<float> tile_vals(static_cast<size_t>(C) * static_cast<size_t>(cs), 0.0f);
+        std::vector<uint8_t> f16bytes(tile_vals.size() * 2, 0u);
+        for (int c = 0; c < C; ++c) {
+            for (int off = 0; off < pixels; ++off) {
+                const size_t idx = static_cast<size_t>(c) * static_cast<size_t>(cs) + static_cast<size_t>(off);
+                const float raw = static_cast<float>((c * 53 + off * 13 + 3) % 241) / 241.0f;
+                const uint16_t h = float_to_fp16_trunc(raw);
+                f16bytes[idx * 2] = static_cast<uint8_t>(h & 0xFFu);
+                f16bytes[idx * 2 + 1] = static_cast<uint8_t>(h >> 8);
+                tile_vals[idx] = fp16_bits_to_float(h);
+            }
+        }
+
+        ncnn::VkCompute cmd(vkdev);
+        std::vector<ncnn::VkMat> keep;
+        ncnn::VkMat acc;
+        ncnn::VkMat wgt;
+        ncnn::VkMat tile_f16;
+        if (!upix::detail::stage_raw_input(cmd, staging, dirty_acc.data(), dirty_acc.size() * sizeof(float),
+                                           4u, opt, acc, keep) ||
+            !upix::detail::stage_raw_input(cmd, staging, dirty_wgt.data(), dirty_wgt.size() * sizeof(float),
+                                           4u, opt, wgt, keep) ||
+            !upix::detail::stage_raw_input(cmd, staging, f16bytes.data(), f16bytes.size(),
+                                           2u, opt, tile_f16, keep)) {
+            std::cerr << "clear/quant staging failed\n";
+            return 1;
+        }
+
+        upix::detail::record_clear_acc_weight(cmd, clear_pipe.get(), acc, acc_elems, wgt, pixels);
+
+        // Blend twice with non-unit weight scales so weight = 1.25 (exercises scale = 255.0 / w).
+        upix::detail::BlendTileParams bp{};
+        bp.tile_out_inner_w = tc.w;
+        bp.tile_out_inner_h = tc.h;
+        bp.channels = C;
+        bp.out_width = tc.w;
+        bp.out_height = tc.h;
+        bp.tile_out_full_w = tc.w;
+        bp.tile_out_full_h = tc.h;
+        bp.clip_y0 = 0;
+        bp.clip_y1 = tc.h;
+        bp.weight_scale = 0.75f;
+        // Match tile_shape's 3D geometry so total() == C * cstep covers all channels.
+        tile_f16.dims = 3;
+        tile_f16.w = tc.w;
+        tile_f16.h = tc.h;
+        tile_f16.c = C;
+        tile_f16.cstep = tile_shape.cstep;
+        upix::detail::record_blend_tile(cmd, blend_pipe.get(), tile_f16, acc, wgt, bp);
+        bp.weight_scale = 0.50f;
+        upix::detail::record_blend_tile(cmd, blend_pipe.get(), tile_f16, acc, wgt, bp);
+
+        ncnn::VkMat u8out;
+        const int out_words = (acc_elems + 3) / 4;
+        u8out.create(out_words, 4u, 1, blob);
+        std::vector<ncnn::VkMat> nb = {acc, wgt, u8out};
+        std::vector<ncnn::vk_constant_type> nc(2);
+        nc[0].i = pixels;
+        nc[1].i = C;
+        ncnn::VkMat nd{};
+        nd.w = (pixels + 3) / 4;
+        nd.h = 1;
+        nd.c = 1;
+        cmd.record_pipeline(quant_pipe.get(), nb, nc, nd);
+
+        ncnn::Mat u8_dl;
+        u8_dl.create(out_words, static_cast<size_t>(4), 1);
+        cmd.record_clone(u8out, u8_dl, opt);
+        if (cmd.submit_and_wait() != 0 || u8_dl.data == nullptr) {
+            std::cerr << "clear+quant submit failed\n";
+            return 1;
+        }
+
+        const auto* got8 = static_cast<const uint8_t*>(u8_dl.data);
+        for (int off = 0; off < pixels; ++off) {
+            for (int c = 0; c < C; ++c) {
+                const float v = tile_vals[static_cast<size_t>(c) * static_cast<size_t>(cs) +
+                                          static_cast<size_t>(off)];
+                const int want = static_cast<int>(std::lround(std::clamp(v * 255.0f, 0.0f, 255.0f)));
+                const int got = static_cast<int>(got8[off * C + c]);
+                if (std::abs(got - want) > 1) {
+                    std::cerr << "quant mismatch (" << tc.w << "x" << tc.h << ") px=" << off
+                              << " c=" << c << " got=" << got << " want=" << want << "\n";
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+} // namespace
+#endif
 
 int main() {
     using upix::GpuPrecisionProfile;
@@ -222,6 +663,36 @@ int main() {
 
     std::cout << "ok integrated=0x" << std::hex << upix::option_key(igpu)
               << " discrete=0x" << upix::option_key(dgpu)
-              << " discrete_tensor_core=0x" << upix::option_key(dgpu_tc) << "\n";
+              << " discrete_tensor_core=0x" << upix::option_key(dgpu_tc) << std::dec << "\n";
+
+#if NCNN_VULKAN
+    upix::spirv_pack::register_ncnn_lookup();
+    if (ncnn::create_gpu_instance() == 0 && ncnn::get_gpu_count() > 0) {
+        int rc = 0;
+        {
+            ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(ncnn::get_default_gpu_index());
+            if (vkdev == nullptr) {
+                std::cerr << "get_gpu_device returned null\n";
+                rc = 1;
+            } else {
+                ncnn::Option opt;
+                opt.use_vulkan_compute = true;
+                upix::apply_profile(opt, GpuPrecisionProfile::Integrated);
+                if (rc == 0) rc = test_pipeline_cache(vkdev);
+                if (rc == 0) rc = test_chw_to_hwc_roundtrip(vkdev, opt);
+                if (rc == 0) rc = test_crop_kernels(vkdev, opt);
+                if (rc == 0) rc = test_clear_and_quantize(vkdev, opt);
+            }
+        }
+        ncnn::destroy_gpu_instance();
+        if (rc != 0) {
+            return rc;
+        }
+        std::cout << "ok vulkan custom pipeline cache and kernel tests\n";
+    } else {
+        std::cout << "SKIP: no Vulkan device available for custom kernel tests\n";
+    }
+#endif
+
     return 0;
 }

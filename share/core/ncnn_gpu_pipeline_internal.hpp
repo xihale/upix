@@ -450,6 +450,15 @@ auto extract_and_unpack_tile(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::Vk
                              int expected_w, int expected_h, int expected_c,
                              const ExtractUnpackOptions& options = {}) -> std::expected<ncnn::VkMat, EngineError>;
 
+std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
+    const ncnn::VulkanDevice* vkdev,
+    const ncnn::Option& opt,
+    CustomShader shader,
+    const char* src,
+    int local_size_x,
+    int local_size_y = 1,
+    int local_size_z = 1);
+
 void record_clear_acc_weight(ncnn::VkCompute& cmd,
                              const ncnn::Pipeline* clear_pipeline,
                              const ncnn::VkMat& acc,
