@@ -221,6 +221,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
 
   // ── view state (zoom / pan / curtain / compare mode / lens) ──────────────
   let shown = { id: null, before: '', after: '' };
+  let lensShown = { before: '', after: '' };
   let base = null;
   let mode = 'fit';
   let scale = 1;
@@ -413,6 +414,28 @@ export function mountStage({ host, dropTarget, store, actions }) {
     apply();
   }
 
+  function syncLensSources() {
+    if (isLensMode() && shown.before && shown.after) {
+      if (lensShown.before !== shown.before) {
+        lensImgBefore.src = shown.before;
+        lensShown.before = shown.before;
+      }
+      if (lensShown.after !== shown.after) {
+        lensImgAfter.src = shown.after;
+        lensShown.after = shown.after;
+      }
+      return;
+    }
+    if (lensShown.before) {
+      lensImgBefore.removeAttribute('src');
+      lensShown.before = '';
+    }
+    if (lensShown.after) {
+      lensImgAfter.removeAttribute('src');
+      lensShown.after = '';
+    }
+  }
+
   function syncCompareVisuals() {
     const cm = currentCompareMode();
     const holding = isHoldingOriginal();
@@ -437,6 +460,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
     layerBefore.hidden = nowLens;
     tagBefore.hidden = !hasResult;
     tagAfter.hidden = !hasResult || holding;
+    syncLensSources();
     layout();
   }
 
@@ -734,6 +758,11 @@ export function mountStage({ host, dropTarget, store, actions }) {
         btn.dataset.active = String(settings.modelName === demo.recommendedModel);
       }
       shown = { id: null, before: '', after: '' };
+      lensShown = { before: '', after: '' };
+      imgBefore.removeAttribute('src');
+      imgAfter.removeAttribute('src');
+      lensImgBefore.removeAttribute('src');
+      lensImgAfter.removeAttribute('src');
       base = null;
       hasResult = false;
       holdKeyActive = false;
@@ -763,15 +792,12 @@ export function mountStage({ host, dropTarget, store, actions }) {
     }
     if (shown.before !== item.url) {
       imgBefore.src = item.url;
-      lensImgBefore.src = item.url;
     }
     if (shown.after !== afterUrl) {
       if (afterUrl) {
         imgAfter.src = afterUrl;
-        lensImgAfter.src = afterUrl;
       } else {
         imgAfter.removeAttribute('src');
-        lensImgAfter.removeAttribute('src');
       }
     }
     shown = { id: item.id, before: item.url, after: afterUrl };

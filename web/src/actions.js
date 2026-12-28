@@ -14,7 +14,9 @@ import {
   putWorkspaceItems, putWorkspaceMeta, putWorkspaceMetas, putWorkspaceOutput,
 } from './runtime/workspace-store.js';
 import { WasmBootError } from './runtime/wasm-bridge.js';
-import { appendFilenameSuffix, formatBatchZipFilename, sanitizeFilename } from './runtime/image-io.js';
+import {
+  appendFilenameSuffix, createThumbnailBlob, formatBatchZipFilename, sanitizeFilename,
+} from './runtime/image-io.js';
 import {
   MAX_OUTPUT_SCALE, MAX_WEB_EDGE, MAX_WEB_PIXELS, RESIZE_ERROR_CODES, resolveOutputDimensions,
 } from './runtime/resize.js';
@@ -203,6 +205,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
   const downloadAborts = new Map();
   const downloadProgress = new Map();
   let runAbort = null;
+  let disposed = false;
   let folderExportActive = false;
   let nextId = 1;
   let progressFrame = 0;
@@ -299,6 +302,21 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     probeFlushUsesRaf = false;
   }
 
+  function discardPendingPatch(id) {
+    const pending = pendingProbePatches.get(id);
+    if (pending?.thumbUrl) URL.revokeObjectURL(pending.thumbUrl);
+    pendingProbePatches.delete(id);
+    pendingProbePersistIds.delete(id);
+  }
+
+  function discardAllPendingPatches() {
+    for (const pending of pendingProbePatches.values()) {
+      if (pending?.thumbUrl) URL.revokeObjectURL(pending.thumbUrl);
+    }
+    pendingProbePatches.clear();
+    pendingProbePersistIds.clear();
+  }
+
   function flushProbeBatch() {
     cancelProbeFlush();
     if (!pendingProbePatches.size && !pendingProbePersistIds.size) return;
@@ -306,12 +324,25 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     const persistIds = [...pendingProbePersistIds];
     pendingProbePatches.clear();
     pendingProbePersistIds.clear();
-    if (patches.size) patchItems(patches);
+    if (patches.size) {
+      const liveIds = new Set(get().queue.map(item => item.id));
+      for (const [id, patch] of patches.entries()) {
+        if (!liveIds.has(id)) {
+          if (patch?.thumbUrl) URL.revokeObjectURL(patch.thumbUrl);
+          patches.delete(id);
+        }
+      }
+      if (patches.size) patchItems(patches);
+    }
     if (persistIds.length) persistItemsMeta(persistIds);
   }
 
   function enqueueProbePatch(id, patch, { persist = true } = {}) {
-    pendingProbePatches.set(id, patch);
+    const prev = pendingProbePatches.get(id);
+    if (prev?.thumbUrl && patch?.thumbUrl && prev.thumbUrl !== patch.thumbUrl) {
+      URL.revokeObjectURL(prev.thumbUrl);
+    }
+    pendingProbePatches.set(id, prev ? { ...prev, ...patch } : patch);
     if (persist) pendingProbePersistIds.add(id);
     if (probeFlushHandle) return;
     if (typeof globalThis.requestAnimationFrame === 'function') {
@@ -321,6 +352,29 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
       probeFlushUsesRaf = false;
       probeFlushHandle = setTimeout(flushProbeBatch, 0);
     }
+  }
+
+  function generateThumbnails(items) {
+    return runWithConcurrency(items, probeConcurrency, async (item) => {
+      if (disposed || !findItem(item.id)) return;
+      try {
+        const blob = await createThumbnailBlob(item.file);
+        const thumbUrl = URL.createObjectURL(blob);
+        const live = findItem(item.id);
+        if (disposed || !live) {
+          URL.revokeObjectURL(thumbUrl);
+          return;
+        }
+        if (live.thumbUrl && live.thumbUrl !== thumbUrl) {
+          URL.revokeObjectURL(live.thumbUrl);
+        }
+        enqueueProbePatch(item.id, { thumbUrl, thumbFailed: false }, { persist: false });
+      } catch {
+        if (!disposed && findItem(item.id)) {
+          enqueueProbePatch(item.id, { thumbFailed: true }, { persist: false });
+        }
+      }
+    }).catch(() => { /* non-blocking thumbnail generation */ });
   }
 
   async function restoreWorkspace() {
@@ -336,6 +390,8 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
       relativePath: sanitizeRelativePath(rec.relativePath || rec.file?.webkitRelativePath || ''),
       status: (rec.status === 'processing' || rec.status === 'probing') ? 'queued' : rec.status,
       url: URL.createObjectURL(rec.file),
+      thumbUrl: null,
+      thumbFailed: false,
       result: rec.result
         ? { ...rec.result, url: rec.result.blob ? URL.createObjectURL(rec.result.blob) : undefined }
         : null,
@@ -345,6 +401,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
       queue: [...items, ...s.queue],
       activeId: s.activeId ?? items[0]?.id ?? null,
     }));
+    void generateThumbnails(items);
     // Records persisted before their probe finished: re-probe now.
     const unprobed = items.filter(i => !i.probe && i.status === 'queued');
     try {
@@ -393,7 +450,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     bootRetrying: false,
   });
 
-  async function refreshCaps({ silent = false, refresh = false, probeGpu = false, probeWebNn = probeGpu } = {}) {
+  async function refreshCaps({ silent = false, refresh = false, probeGpu = false, probeWebNn = false } = {}) {
     if (!silent) store.set({ capsLoading: true });
     try {
       const caps = await runtime.getCapabilities({ refresh, probeGpu, probeWebNn });
@@ -500,6 +557,8 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
       name: file.name,
       relativePath,
       url: URL.createObjectURL(file),
+      thumbUrl: null,
+      thumbFailed: false,
       probe: null,
       marker: null,
       force: false,
@@ -509,6 +568,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     }));
     store.set(s => ({ queue: [...s.queue, ...items], activeId: items[0].id }));
     persistNewItems(items.map(item => item.id));
+    void generateThumbnails(items);
 
     try {
       await runWithConcurrency(items, probeConcurrency, async (item) => {
@@ -526,6 +586,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
 
   function revoke(item) {
     URL.revokeObjectURL(item.url);
+    if (item.thumbUrl) URL.revokeObjectURL(item.thumbUrl);
     if (item.result?.url) URL.revokeObjectURL(item.result.url);
   }
 
@@ -533,8 +594,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     const item = findItem(id);
     if (!item) return;
     if (item.status === 'processing') cancelRun();
-    pendingProbePatches.delete(id);
-    pendingProbePersistIds.delete(id);
+    discardPendingPatch(id);
     revoke(item);
     forgetItems([id]);
     store.set(s => {
@@ -547,8 +607,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
   function clearQueue() {
     if (get().running) cancelRun();
     cancelProbeFlush();
-    pendingProbePatches.clear();
-    pendingProbePersistIds.clear();
+    discardAllPendingPatches();
     get().queue.forEach(revoke);
     wsEnqueue(() => clearWorkspaceItems());
     store.set({ queue: [], activeId: null, progress: null });
@@ -1121,10 +1180,10 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
   }
 
   function dispose() {
+    disposed = true;
     runAbort?.abort();
     cancelProbeFlush();
-    pendingProbePatches.clear();
-    pendingProbePersistIds.clear();
+    discardAllPendingPatches();
     if (progressFrame && typeof globalThis.cancelAnimationFrame === 'function') {
       globalThis.cancelAnimationFrame(progressFrame);
     }
