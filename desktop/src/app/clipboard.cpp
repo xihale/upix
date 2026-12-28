@@ -123,7 +123,7 @@ bool decodeBmpToQueue(const void* raw, size_t sz, upix::gui::AppState& app) {
 } // namespace
 
 bool copyImageFileToClipboard(const std::string& path, upix::gui::AppState& app) {
-    if (path.empty() || path.rfind("__fixture", 0) == 0) {
+    if (path.empty() || path.starts_with("__fixture")) {
         app.setNotice(upix::i18n::tr(upix::i18n::Key::NoticeCopyImageFailed),
                       upix::gui::NoticeSeverity::Warning);
         return false;

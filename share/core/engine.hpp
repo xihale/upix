@@ -61,7 +61,7 @@ inline constexpr int kErrOutOfMemory = 230;
 inline constexpr int kErrSubmitStalled = 215;
 
 inline bool is_oom_error(const EngineError& e) {
-    return e.code == kErrOutOfMemory || e.message.find("out of memory") != std::string::npos;
+    return e.code == kErrOutOfMemory || e.message.contains("out of memory");
 }
 
 // ncnn propagates mid-run Vulkan allocation failure as an empty (0x0x0) output

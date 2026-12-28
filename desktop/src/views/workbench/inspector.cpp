@@ -117,14 +117,14 @@ enum class CtaMode {
 } // namespace
 
 void openFileInSystem(const std::string& path) {
-    if (path.empty() || path.rfind("__fixture", 0) == 0) return;
+    if (path.empty() || path.starts_with("__fixture")) return;
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) return;
     openLocalPathInSystem(path);
 }
 
 void revealFileParentInSystem(const std::string& path) {
-    if (path.empty() || path.rfind("__fixture", 0) == 0) return;
+    if (path.empty() || path.starts_with("__fixture")) return;
     std::error_code ec;
     const std::filesystem::path p(path);
     const std::filesystem::path dir = std::filesystem::is_directory(p, ec) ? p : p.parent_path();

@@ -519,7 +519,7 @@ auto is_china_locale() -> bool {
         TIME_ZONE_INFORMATION tzi{};
         if (GetTimeZoneInformation(&tzi) != TIME_ZONE_ID_INVALID) {
             std::wstring_view std_name(tzi.StandardName);
-            if (std_name.find(L"China Standard Time") != std::wstring_view::npos) return true;
+            if (std_name.contains(L"China Standard Time")) return true;
         }
 #else
         std::error_code ec;

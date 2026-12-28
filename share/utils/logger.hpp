@@ -219,10 +219,8 @@ public:
                            message) << std::flush;
 
         // Plain SGR-free line for the in-memory ring buffer and rotating file sink.
-        const std::string clean_tag =
-            (tag.find('\033') == std::string_view::npos) ? std::string(tag) : strip_sgr(tag);
-        const std::string clean_msg =
-            (message.find('\033') == std::string_view::npos) ? std::string(message) : strip_sgr(message);
+        const std::string clean_tag = (!tag.contains('\033')) ? std::string(tag) : strip_sgr(tag);
+        const std::string clean_msg = (!message.contains('\033')) ? std::string(message) : strip_sgr(message);
         const std::string plain_line = std::format(
             "[{}] [{}] [{}] {}", timestamp, clean_tag, level_to_string(level), clean_msg);
 

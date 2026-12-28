@@ -65,8 +65,10 @@ inline const char* modelHint(std::string_view name) {
     if (starts("real-esrgan-x4plus-anime")) return zh ? "动漫/插画 4× 参考画质，保留复杂纹理与渐变" : "Reference 4x anime quality for dense artwork";
     if (name == "Real-ESRGAN-x4plus") return zh ? "照片 4× 重建旗舰（31 MB，建议 GPU）" : "Heavyweight 4x photo reference (31 MB, GPU recommended)";
     if (name == "Real-ESRGAN-x2plus") return zh ? "照片 2× 参考画质（31 MB，建议 GPU）" : "Heavyweight 2x photo reference (31 MB, GPU recommended)";
-    if (name.find("no-denoise") != std::string_view::npos) return zh ? "动漫无降噪：保留原始颗粒，适合干净片源" : "Anime zero smoothing: preserves grain on clean sources";
-    if (name.find("conservative") != std::string_view::npos) return zh ? "动漫温和修复：尽量少改动原图结构" : "Conservative anime restoration";
+    if (name.contains("no-denoise"))
+        return zh ? "动漫无降噪：保留原始颗粒，适合干净片源" : "Anime zero smoothing: preserves grain on clean sources";
+    if (name.contains("conservative"))
+        return zh ? "动漫温和修复：尽量少改动原图结构" : "Conservative anime restoration";
     if (starts("real-cugan")) return zh ? "动漫强力去噪：适合重压缩番剧与低码率截图" : "Strong anime denoising for compressed captures";
     if (starts("animesharp")) return zh ? "动漫 4× 线条锐化经典（CC-BY-NC-SA）" : "Classic 4x anime line sharpener (CC-BY-NC-SA)";
     if (starts("animejanai")) return zh ? "源自 mpv 实时播放生态的 2× 轻量动漫网" : "Fast 2x compact anime model from mpv";
@@ -99,32 +101,29 @@ inline bool filterMatches(const std::string& filter, const upix::gui::ModelItem&
     if (filter == "rec") return isCuratedPick(m.name);
     const std::string scene = toLowerAscii(m.scene);
     if (filter == "anime" || filter == "动漫") {
-        return scene.find("anime") != std::string::npos || scene.find("动漫") != std::string::npos;
+        return scene.contains("anime") || scene.contains("动漫");
     }
     if (filter == "photo" || filter == "照片") {
-        return scene.find("photo") != std::string::npos || scene.find("照片") != std::string::npos;
+        return scene.contains("photo") || scene.contains("照片");
     }
     if (filter == "general" || filter == "综合") {
-        return scene.find("general") != std::string::npos ||
-               scene.find("综合") != std::string::npos ||
-               scene.find("通用") != std::string::npos ||
-               scene.empty();
+        return scene.contains("general") || scene.contains("综合") || scene.contains("通用") || scene.empty();
     }
     if (filter == "restore" || filter == "修复") {
-        return scene.find("restore") != std::string::npos || scene.find("修复") != std::string::npos;
+        return scene.contains("restore") || scene.contains("修复");
     }
-    return scene.find(toLowerAscii(filter)) != std::string::npos;
+    return scene.contains(toLowerAscii(filter));
 }
 
 inline bool queryMatches(const std::string& qLower, const upix::gui::ModelItem& m, const std::string& family) {
     if (qLower.empty()) return true;
     char scBuf[32] = {};
     const char* scLbl = upix::ui::ctl::sceneLabel(m.scene.c_str(), scBuf, sizeof(scBuf));
-    if (toLowerAscii(m.name).find(qLower) != std::string::npos) return true;
-    if (!m.short_name.empty() && toLowerAscii(m.short_name).find(qLower) != std::string::npos) return true;
-    if (!family.empty() && toLowerAscii(family).find(qLower) != std::string::npos) return true;
-    if (!m.scene.empty() && toLowerAscii(m.scene).find(qLower) != std::string::npos) return true;
-    if (scLbl && scLbl[0] && toLowerAscii(scLbl).find(qLower) != std::string::npos) return true;
+    if (toLowerAscii(m.name).contains(qLower)) return true;
+    if (!m.short_name.empty() && toLowerAscii(m.short_name).contains(qLower)) return true;
+    if (!family.empty() && toLowerAscii(family).contains(qLower)) return true;
+    if (!m.scene.empty() && toLowerAscii(m.scene).contains(qLower)) return true;
+    if (scLbl && scLbl[0] && toLowerAscii(scLbl).contains(qLower)) return true;
     return false;
 }
 

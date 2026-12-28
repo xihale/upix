@@ -219,8 +219,7 @@ public:
                 const size_t take = std::min<size_t>(
                     nread, kMaxStartupPipeBytes - buf.size());
                 buf.append(tmp, take);
-                if (buf.find('\n') != std::string::npos ||
-                    buf.size() >= kMaxStartupPipeBytes) {
+                if (buf.contains('\n') || buf.size() >= kMaxStartupPipeBytes) {
                     break;
                 }
                 continue;
@@ -274,8 +273,7 @@ public:
                         const size_t take = std::min<size_t>(
                             static_cast<size_t>(n), kMaxStartupPipeBytes - buf.size());
                         buf.append(tmp, take);
-                        if (buf.find('\n') != std::string::npos ||
-                            buf.size() >= kMaxStartupPipeBytes) {
+                        if (buf.contains('\n') || buf.size() >= kMaxStartupPipeBytes) {
                             done = true;
                             break;
                         }
@@ -354,7 +352,7 @@ auto pid_is_upix_daemon(pid_t pid) -> bool {
     const auto slash = full.find_last_of(L"\\/");
     const std::wstring_view base = slash == std::wstring_view::npos
                                        ? full : full.substr(slash + 1);
-    return base.size() >= 4 && base.compare(0, 4, L"upix") == 0;
+    return base.starts_with(L"upix");
 }
 #else
 auto pid_is_upix_daemon(pid_t pid) -> bool {
@@ -367,7 +365,7 @@ auto pid_is_upix_daemon(pid_t pid) -> bool {
     // zombies and names the real binary otherwise.
     std::error_code ec;
     const auto exe = fs::read_symlink(std::format("/proc/{}/exe", pid), ec);
-    if (ec || exe.string().find("upix") == std::string::npos) {
+    if (ec || !exe.string().contains("upix")) {
         return false;
     }
     // And it must be a daemon ("daemon" subcommand or the desktop's
@@ -375,13 +373,13 @@ auto pid_is_upix_daemon(pid_t pid) -> bool {
     std::ifstream cmd(std::format("/proc/{}/cmdline", pid), std::ios::binary);
     const std::string argv((std::istreambuf_iterator<char>(cmd)),
                            std::istreambuf_iterator<char>());
-    return argv.find("daemon") != std::string::npos;
+    return argv.contains("daemon");
 #elif defined(__APPLE__)
     char path[PROC_PIDPATHINFO_MAXSIZE];
     if (::proc_pidpath(pid, path, sizeof(path)) <= 0) {
         return false;  // zombies fail here too
     }
-    return std::string_view(path).find("upix") != std::string_view::npos;
+    return std::string_view(path).contains("upix");
 #else
     return true;  // no executable probe on this platform: keep kill(0) semantics
 #endif

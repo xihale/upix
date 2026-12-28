@@ -1047,7 +1047,7 @@ std::vector<std::string> get_local_addresses() {
                      &reinterpret_cast<sockaddr_in*>(p->ifa_addr)->sin_addr,
                      buf, sizeof(buf));
             std::string name = p->ifa_name ? p->ifa_name : "";
-            if (name.find("docker") == std::string::npos) {
+            if (!name.contains("docker")) {
                 addresses.push_back(buf);
             }
         }
