@@ -1,6 +1,58 @@
 #pragma once
 
-#ifndef _WIN32
+#ifdef _WIN32
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+
+namespace upix {
+
+// Cross-platform wakeup handle for TCPSocket::wait_readable(): uses a
+// manual-reset WSAEVENT on Windows, eventfd on Linux, and a non-blocking pipe
+// on macOS/BSD. Non-blocking so worker/UI threads can signal a parked wait
+// without blocking or losing wakes.
+class WakeSignal {
+public:
+    WakeSignal() : event_(::WSACreateEvent()) {}
+
+    ~WakeSignal() {
+        if (event_ != WSA_INVALID_EVENT) {
+            ::WSACloseEvent(event_);
+        }
+    }
+
+    WakeSignal(const WakeSignal&) = delete;
+    WakeSignal& operator=(const WakeSignal&) = delete;
+    WakeSignal(WakeSignal&&) = delete;
+    WakeSignal& operator=(WakeSignal&&) = delete;
+
+    auto handle() const -> void* { return event_; }
+    auto valid() const -> bool { return event_ != WSA_INVALID_EVENT; }
+
+    void signal() const {
+        if (event_ != WSA_INVALID_EVENT) {
+            (void)::WSASetEvent(event_);
+        }
+    }
+
+    void drain() const {
+        if (event_ != WSA_INVALID_EVENT) {
+            (void)::WSAResetEvent(event_);
+        }
+    }
+
+private:
+    WSAEVENT event_ = WSA_INVALID_EVENT;
+};
+
+} // namespace upix
+
+#else // !_WIN32
 
 #include <cerrno>
 #include <cstdint>
@@ -12,9 +64,10 @@
 
 namespace upix {
 
-// Cross-POSIX wakeup handle for TCPSocket::wait_readable(): uses eventfd on
-// Linux and a non-blocking pipe on macOS/BSD. Non-blocking and EINTR-safe so
-// worker threads can signal the session pump without blocking or losing wakes.
+// Cross-platform wakeup handle for TCPSocket::wait_readable(): uses a
+// manual-reset WSAEVENT on Windows, eventfd on Linux, and a non-blocking pipe
+// on macOS/BSD. Non-blocking and EINTR-safe so worker/UI threads can signal a
+// parked wait without blocking or losing wakes.
 class WakeSignal {
 public:
     WakeSignal() {
@@ -98,4 +151,4 @@ private:
 
 } // namespace upix
 
-#endif // !_WIN32
+#endif // _WIN32

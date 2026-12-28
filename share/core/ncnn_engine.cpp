@@ -18,6 +18,7 @@
 #include "spirv_pack.hpp"
 #endif
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -957,6 +958,29 @@ void seed_budgeted_blob_allocator(const ncnn::VulkanDevice* dev) {
              has_valid_env_override ? "UPIX_GPU_BLOB_BUDGET_MB override" : "VRAM-scaled default");
 }
 
+ncnn::VkAllocator* acquire_budgeted_blob_allocator(ncnn::VulkanDevice* dev) {
+    if (dev == nullptr) return nullptr;
+    ncnn::VkAllocator* alloc = dev->acquire_blob_allocator();
+    if (alloc == nullptr || is_budgeted_blob_allocator(alloc)) {
+        return alloc;
+    }
+
+    const char* env = std::getenv("UPIX_GPU_BLOB_BUDGET_MB");
+    const size_t budget_bytes = gpu_blob_budget_from(dev->get_heap_budget(), env);
+    if (budget_bytes == 0) {
+        return alloc;
+    }
+
+    // Pool was exhausted (e.g., single-compute-queue GPU with multi-slot
+    // pipelines) and ncnn allocated a fresh plain VkBlobAllocator with nothing
+    // bound. Replace it with a registered BudgetedVkBlobAllocator so total
+    // bound VRAM stays under the configured global cap.
+    delete alloc;
+    auto* budgeted = new BudgetedVkBlobAllocator(dev, budget_bytes, /*device_seeded=*/false);
+    register_budgeted_blob_allocator(budgeted);
+    return budgeted;
+}
+
 } // namespace detail
 #endif // NCNN_VULKAN
 
@@ -1010,14 +1034,125 @@ bool is_force_cpu_env() {
 
 namespace detail {
 
-int resolve_openmp_blocktime(bool is_android, int default_blocktime,
-                             const char* env_value_or_null,
-                             bool is_gpu) {
-    const int fallback = (is_android || is_gpu) ? 0 : default_blocktime;
+struct CpuTileScratchState {
+    // Declared before Mat members so pooled buffers return to pool_allocator
+    // before pool_allocator is destroyed.
+    ncnn::UnlockedPoolAllocator pool_allocator;
+    ncnn::Mat input_scratch;
+    ncnn::Mat padded_scratch;
+};
+
+void CpuTileScratchStateDeleter::operator()(CpuTileScratchState* ptr) const noexcept { delete ptr; }
+
+int resolve_openmp_blocktime(bool /*is_android*/, int /*default_blocktime*/, const char* env_value_or_null,
+                             bool /*is_gpu*/) {
     if (const auto parsed = parse_non_negative_int(env_value_or_null)) {
         return *parsed;
     }
-    return fallback;
+    return 0;
+}
+
+void pack_hwc_to_planar(const float* input, ncnn::Mat& dst, int width, int height, int channels) {
+    const auto width_u = static_cast<size_t>(width);
+    const auto channels_u = static_cast<size_t>(channels);
+    if (channels == 3) {
+        float* r_plane = dst.channel(0);
+        float* g_plane = dst.channel(1);
+        float* b_plane = dst.channel(2);
+        for (int h = 0; h < height; ++h) {
+            const size_t row_off = static_cast<size_t>(h) * width_u;
+            const float* src_row = input + row_off * 3;
+            float* r_row = r_plane + row_off;
+            float* g_row = g_plane + row_off;
+            float* b_row = b_plane + row_off;
+            for (int w = 0; w < width; ++w) {
+                const size_t src_px = static_cast<size_t>(w) * 3;
+                r_row[w] = src_row[src_px];
+                g_row[w] = src_row[src_px + 1];
+                b_row[w] = src_row[src_px + 2];
+            }
+        }
+        return;
+    }
+
+    std::array<float*, 8> stack_planes{};
+    std::vector<float*> heap_planes;
+    float** planes = stack_planes.data();
+    if (channels > static_cast<int>(stack_planes.size())) {
+        heap_planes.resize(channels_u);
+        planes = heap_planes.data();
+    }
+    for (int c = 0; c < channels; ++c) {
+        planes[c] = dst.channel(c);
+    }
+    for (int h = 0; h < height; ++h) {
+        const size_t row_off = static_cast<size_t>(h) * width_u;
+        const float* src_row = input + row_off * channels_u;
+        for (int w = 0; w < width; ++w) {
+            const size_t dst_idx = row_off + static_cast<size_t>(w);
+            const float* src_px = src_row + static_cast<size_t>(w) * channels_u;
+            for (int c = 0; c < channels; ++c) {
+                planes[c][dst_idx] = src_px[c];
+            }
+        }
+    }
+}
+
+void unpack_planar_to_hwc(const ncnn::Mat& src, float* output, int out_width, int out_height, int channels) {
+    const auto out_w_u = static_cast<size_t>(out_width);
+    const auto src_w_u = static_cast<size_t>(src.w);
+    const auto channels_u = static_cast<size_t>(channels);
+    if (channels == 3) {
+        const float* r_plane = src.channel(0);
+        const float* g_plane = src.channel(1);
+        const float* b_plane = src.channel(2);
+        for (int h = 0; h < out_height; ++h) {
+            const size_t src_row_off = static_cast<size_t>(h) * src_w_u;
+            const float* r_row = r_plane + src_row_off;
+            const float* g_row = g_plane + src_row_off;
+            const float* b_row = b_plane + src_row_off;
+            float* dst_row = output + static_cast<size_t>(h) * out_w_u * 3;
+            for (int w = 0; w < out_width; ++w) {
+                const size_t dst_px = static_cast<size_t>(w) * 3;
+                dst_row[dst_px] = r_row[w];
+                dst_row[dst_px + 1] = g_row[w];
+                dst_row[dst_px + 2] = b_row[w];
+            }
+        }
+        return;
+    }
+
+    std::array<const float*, 8> stack_planes{};
+    std::vector<const float*> heap_planes;
+    const float** planes = stack_planes.data();
+    if (channels > static_cast<int>(stack_planes.size())) {
+        heap_planes.resize(channels_u);
+        planes = heap_planes.data();
+    }
+    for (int c = 0; c < channels; ++c) {
+        planes[c] = src.channel(c);
+    }
+    for (int h = 0; h < out_height; ++h) {
+        const size_t src_row_off = static_cast<size_t>(h) * src_w_u;
+        float* dst_row = output + static_cast<size_t>(h) * out_w_u * channels_u;
+        for (int w = 0; w < out_width; ++w) {
+            const size_t src_idx = src_row_off + static_cast<size_t>(w);
+            float* dst_px = dst_row + static_cast<size_t>(w) * channels_u;
+            for (int c = 0; c < channels; ++c) {
+                dst_px[c] = planes[c][src_idx];
+            }
+        }
+    }
+}
+
+bool acquire_reusable_cpu_mat(ncnn::Mat& scratch, int width, int height, int channels, ncnn::Allocator* allocator) {
+    const bool can_reuse = !scratch.empty() && scratch.dims == 3 && scratch.w == width && scratch.h == height &&
+                           scratch.c == channels && scratch.elemsize == sizeof(float) && scratch.elempack == 1 &&
+                           scratch.allocator == allocator && scratch.refcount != nullptr && *scratch.refcount == 1;
+    if (!can_reuse) {
+        scratch = ncnn::Mat(width, height, channels, sizeof(float), allocator);
+    }
+    return !scratch.empty();
 }
 
 std::optional<int> resolve_cpu_powersave(bool is_android,
@@ -1168,6 +1303,11 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
             net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
                 kIsAndroid, default_opt.openmp_blocktime, openmp_blocktime_env,
                 /*is_gpu=*/false);
+            if (!cpu_tile_scratch_) {
+                cpu_tile_scratch_.reset(new detail::CpuTileScratchState());
+            }
+            net_->opt.blob_allocator = &cpu_tile_scratch_->pool_allocator;
+            net_->opt.workspace_allocator = &cpu_tile_scratch_->pool_allocator;
             const auto powersave = detail::resolve_cpu_powersave(
                 kIsAndroid, std::getenv("UPIX_CPU_POWERSAVE"));
             if (powersave.has_value()) {
@@ -1479,28 +1619,20 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
         const int expected_out_width = width * scale_factor_;
         const int expected_out_height = height * scale_factor_;
 
-        // Create input Mat from float array (interleaved RGB -> planar)
+        // Create or reuse per-engine input Mat (interleaved RGB -> planar).
         // ncnn expects planar format: RRR...GGG...BBB...
-        ncnn::Mat in(width, height, channels);
-        if (in.empty()) {
+        if (!cpu_tile_scratch_) {
+            cpu_tile_scratch_.reset(new detail::CpuTileScratchState());
+        }
+        ncnn::Allocator* scratch_allocator =
+            (current_device_ == DeviceType::CPU) ? &cpu_tile_scratch_->pool_allocator : nullptr;
+        ncnn::Mat& in = cpu_tile_scratch_->input_scratch;
+        if (!detail::acquire_reusable_cpu_mat(in, width, height, channels, scratch_allocator)) {
             return std::unexpected(EngineError{5, "Failed to create input Mat"});
         }
 
-        // Convert interleaved float RGB to planar format
-        const auto width_u = static_cast<size_t>(width);
-        const auto channels_u = static_cast<size_t>(channels);
-        for (int c = 0; c < channels; ++c) {
-            float* in_channel = in.channel(c);
-            for (int h = 0; h < height; ++h) {
-                for (int w = 0; w < width; ++w) {
-                    size_t src_idx =
-                        (static_cast<size_t>(h) * width_u + static_cast<size_t>(w)) * channels_u +
-                        static_cast<size_t>(c);
-                    size_t dst_idx = static_cast<size_t>(h) * width_u + static_cast<size_t>(w);
-                    in_channel[dst_idx] = input[src_idx];
-                }
-            }
-        }
+        // Convert interleaved float RGB to planar format using pixel-outer loops.
+        detail::pack_hwc_to_planar(input, in, width, height, channels);
 
         // Pre-padding models (Real-CUGAN "se"): feed a replicate-border padded
         // frame so the model's internal crops cancel out and output stays
@@ -1510,9 +1642,12 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
         // by tile-probe sweeps: x2 needs an even net width, x3 needs
         // net % 4 == 0. Extend the replicate pad on the right into the
         // verified-safe class and crop the extra columns off below.
-        ncnn::Mat in_feed;
+        ncnn::Mat& in_feed = cpu_tile_scratch_->padded_scratch;
         int pad_right = model_prepadding_;
         if (model_prepadding_ > 0) {
+            if (!in_feed.empty() && (in_feed.refcount == nullptr || *in_feed.refcount != 1)) {
+                in_feed.release();
+            }
             const int net_w = width + 2 * model_prepadding_;
             int extra = 0;
             if (scale_factor_ == 3) {
@@ -1521,9 +1656,8 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
                 extra = net_w % 2;
             }
             pad_right += extra;
-            ncnn::copy_make_border(in, in_feed,
-                model_prepadding_, model_prepadding_, model_prepadding_, pad_right,
-                ncnn::BORDER_REPLICATE, 0.f);
+            ncnn::copy_make_border(in, in_feed, model_prepadding_, model_prepadding_, model_prepadding_, pad_right,
+                                   ncnn::BORDER_REPLICATE, 0.f, net_->opt);
         }
 
         // Create extractor
@@ -1590,20 +1724,7 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
         const int out_width = expected_out_width;
         const int out_height = expected_out_height;
 
-        const auto out_w_u = static_cast<size_t>(out_width);
-        const auto ncnn_out_w_u = static_cast<size_t>(out.w);
-        for (int c = 0; c < channels; ++c) {
-            const float* out_channel = out.channel(c);
-            for (int h = 0; h < out_height; ++h) {
-                for (int w = 0; w < out_width; ++w) {
-                    size_t dst_idx =
-                        (static_cast<size_t>(h) * out_w_u + static_cast<size_t>(w)) * channels_u +
-                        static_cast<size_t>(c);
-                    size_t src_idx = static_cast<size_t>(h) * ncnn_out_w_u + static_cast<size_t>(w);
-                    output[dst_idx] = out_channel[src_idx];
-                }
-            }
-        }
+        detail::unpack_planar_to_hwc(out, output, out_width, out_height, channels);
 
         return {};
     }
@@ -2217,7 +2338,21 @@ auto NCNNEngineImpl::process_u8(
         }
 #endif
 
-        return Engine::process_batch(inputs, outputs, width, height, channels, cancel_flag);
+        // Serialize CPU batch execution per engine instance so per-engine
+        // UnlockedPoolAllocator and scratch Mats are never raced across threads
+        // (OpenMP inside each process() call already parallelizes across cores,
+        // and EnginePool runs distinct NCNNEngineImpl instances concurrently).
+        if (inputs.size() != outputs.size()) {
+            return std::unexpected(EngineError{100, "Batch input/output size mismatch"});
+        }
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            if (cancel_flag) {
+                return std::unexpected(EngineError{3, "Processing cancelled"});
+            }
+            auto result = process(inputs[i], outputs[i], width, height, channels, cancel_flag);
+            if (!result) return result;
+        }
+        return {};
     }
 
     bool NCNNEngineImpl::supports_gpu_tile_pipeline() const {
@@ -2294,12 +2429,20 @@ auto NCNNEngineImpl::process_u8(
 #if NCNN_VULKAN
         teardown_float_stream_state();
         teardown_u8_queue_runtime_state();
-        release_pinned_float_allocators();
         cached_net_io_ = {};
         invalidate_heap_budget_cache();
 #endif
+        if (cpu_tile_scratch_) {
+            cpu_tile_scratch_->input_scratch.release();
+            cpu_tile_scratch_->padded_scratch.release();
+        }
         if (net_) {
             net_->clear();
+            net_->opt.blob_allocator = nullptr;
+            net_->opt.workspace_allocator = nullptr;
+        }
+        if (cpu_tile_scratch_) {
+            cpu_tile_scratch_->pool_allocator.clear();
         }
 #if NCNN_VULKAN
         clear_retained_staging_allocators();
@@ -2325,6 +2468,15 @@ auto NCNNEngineImpl::process_u8(
     }
 
     DeviceType NCNNEngineImpl::current_device() const { return current_device_; }
+    const void* NCNNEngineImpl::cpu_input_scratch_data() const noexcept {
+        return (cpu_tile_scratch_ && !cpu_tile_scratch_->input_scratch.empty()) ? cpu_tile_scratch_->input_scratch.data
+                                                                                : nullptr;
+    }
+    const void* NCNNEngineImpl::cpu_padded_scratch_data() const noexcept {
+        return (cpu_tile_scratch_ && !cpu_tile_scratch_->padded_scratch.empty())
+                   ? cpu_tile_scratch_->padded_scratch.data
+                   : nullptr;
+    }
     bool NCNNEngineImpl::is_initialized() const { return initialized_; }
     std::string NCNNEngineImpl::model_name() const { return model_name_; }
     int NCNNEngineImpl::get_scale_factor() const { return scale_factor_; }
@@ -2489,10 +2641,12 @@ auto NCNNEngineImpl::process_u8(
             return;
         }
         staging_cache_dirty_ = false;
-        const uint32_t queue_count = std::max(1u, vkdev_->info.compute_queue_count());
+        const size_t queue_count = std::max<size_t>(1u, vkdev_->info.compute_queue_count());
+        const size_t drain_count = std::max(queue_count, retained_staging_high_water_);
+        retained_staging_high_water_ = 0;
         std::vector<ncnn::VkAllocator*> drained;
-        drained.reserve(queue_count);
-        for (uint32_t i = 0; i < queue_count; ++i) {
+        drained.reserve(drain_count);
+        for (size_t i = 0; i < drain_count; ++i) {
             if (auto* s = vkdev_->acquire_staging_allocator()) {
                 drained.push_back(s);
             }

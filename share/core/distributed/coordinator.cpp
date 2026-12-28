@@ -2,6 +2,7 @@
 #include "core/engine_setup.hpp"
 #include "utils/logger.hpp"
 #include "utils/network.hpp"
+#include "utils/wake_signal.hpp"
 #include "utils/crypto_sodium.hpp"
 #include <cerrno>
 #include <exception>
@@ -59,14 +60,21 @@ auto Coordinator::wait_pending_approval(std::stop_token st)
 }
 
 void Coordinator::resolve_approval(uint64_t id, bool approved) {
-    std::lock_guard<std::mutex> lock(approval_mtx_);
-    auto it = approval_futures_.find(id);
-    if (it == approval_futures_.end()) {
-        return;  // stale, disconnected, or canceled by stop()
+    std::shared_ptr<WakeSignal> wake;
+    {
+        std::lock_guard<std::mutex> lock(approval_mtx_);
+        auto it = approval_futures_.find(id);
+        if (it == approval_futures_.end()) {
+            return; // stale, disconnected, or canceled by stop()
+        }
+        // Fulfill and erase under the same lock as shutdown and registration.
+        it->second.verdict->set_value(approved && running_ ? 1 : 0);
+        wake = std::move(it->second.wake);
+        approval_futures_.erase(it);
     }
-    // Fulfill and erase under the same lock as shutdown and registration.
-    it->second->set_value(approved && running_ ? 1 : 0);
-    approval_futures_.erase(it);
+    if (wake) {
+        wake->signal();
+    }
 }
 
 auto Coordinator::start(uint16_t port, IdentityKey& identity) -> std::expected<void, CoordinatorError> {
@@ -178,16 +186,24 @@ void Coordinator::stop() {
     }
 
     LOG_INFO("Coordinator", "Stopping coordinator...");
+    std::vector<std::shared_ptr<WakeSignal>> approval_wakes;
     {
         std::lock_guard<std::mutex> lock(approval_mtx_);
         running_ = false;
         // The registry includes requests still queued and those held by the UI.
         // Closing registration before waking waiters prevents orphan promises.
-        for (auto& [id, verdict] : approval_futures_) {
-            verdict->set_value(0);
+        approval_wakes.reserve(approval_futures_.size());
+        for (auto& [id, waiter] : approval_futures_) {
+            waiter.verdict->set_value(0);
+            if (waiter.wake) {
+                approval_wakes.push_back(std::move(waiter.wake));
+            }
         }
         approval_futures_.clear();
         pending_approvals_ = {};
+    }
+    for (const auto& wake : approval_wakes) {
+        wake->signal();
     }
     approval_cv_.notify_all();
 

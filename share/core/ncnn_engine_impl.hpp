@@ -26,6 +26,8 @@
 
 // Forward declarations of ncnn types used by the class members / detail helpers.
 namespace ncnn {
+class Allocator;
+class Mat;
 class Net;
 class VulkanDevice;
 class VkCompute;
@@ -41,12 +43,34 @@ namespace detail {
 
 // Resolve ncnn::Option::openmp_blocktime (ms).
 // UPIX_OPENMP_BLOCKTIME override (non-negative integer ms) wins on all
-// platforms; malformed or negative values fall back to the platform default:
-// 0 ms on Android or GPU engines (stop OpenMP post-barrier busy-spinning)
-// and default_blocktime (ncnn's default) on non-Android CPU hosts.
+// platforms; malformed or negative values fall back to 0 ms on all platforms
+// and devices (Android, desktop CPU, and GPU) to stop OpenMP post-barrier
+// busy-spinning.
 int resolve_openmp_blocktime(bool is_android, int default_blocktime,
                              const char* env_value_or_null,
                              bool is_gpu = false);
+
+// Convert interleaved HWC float buffer to planar CHW ncnn::Mat using
+// pixel-outer (for h, then for w) loops: 3-channel RGB specialized with a
+// generic pixel-outer fallback for other channel counts.
+void pack_hwc_to_planar(const float* input, ncnn::Mat& dst, int width, int height, int channels);
+
+// Convert planar CHW ncnn::Mat to interleaved HWC float buffer using
+// pixel-outer (for h, then for w) loops: 3-channel RGB specialized with a
+// generic pixel-outer fallback for other channel counts. Supports cropped
+// outputs where src.w > out_width or src.h > out_height.
+void unpack_planar_to_hwc(const ncnn::Mat& src, float* output, int out_width, int out_height, int channels);
+
+// Reuse `scratch` in place when its 3D float32 shape and allocator match and
+// its reference count is 1; otherwise allocate a fresh ncnn::Mat. Returns true
+// if the resulting Mat is non-empty.
+bool acquire_reusable_cpu_mat(ncnn::Mat& scratch, int width, int height, int channels,
+                              ncnn::Allocator* allocator = nullptr);
+
+struct CpuTileScratchState;
+struct CpuTileScratchStateDeleter {
+    void operator()(CpuTileScratchState* ptr) const noexcept;
+};
 
 // Resolve ncnn::set_cpu_powersave() mode (0 = all, 1 = little, 2 = big) for
 // CPU execution paths. UPIX_CPU_POWERSAVE override (0, 1, or 2) wins on all
@@ -119,6 +143,12 @@ void coalesce_free_range(std::list<std::pair<size_t, size_t>>& ranges,
 // automatically re-seeded. UPIX_GPU_BLOB_BUDGET_MB=0 leaves the pool untouched
 // (stock ncnn behavior).
 void seed_budgeted_blob_allocator(const ncnn::VulkanDevice* dev);
+
+// Acquire a blob allocator from `dev`, ensuring that when the blob budget is
+// enabled (UPIX_GPU_BLOB_BUDGET_MB != 0), extra allocators beyond
+// `dev->info.compute_queue_count()` are also registered BudgetedVkBlobAllocator
+// instances rather than unbudgeted plain VkBlobAllocators.
+ncnn::VkAllocator* acquire_budgeted_blob_allocator(ncnn::VulkanDevice* dev);
 
 // Called by VkAllocGuard's constructor/destructor to track active GPU passes
 // per seeded allocator and, at the proven-quiescent point of a pipeline pass
@@ -241,6 +271,10 @@ public:
     auto benchmark(int test_tile_size) -> float override;
     void unload_model() override;
 
+    // Diagnostic/test accessors for per-engine CPU scratch buffers.
+    const void* cpu_input_scratch_data() const noexcept;
+    const void* cpu_padded_scratch_data() const noexcept;
+
     DeviceType current_device() const override;
     bool is_initialized() const override;
     std::string model_name() const override;
@@ -288,20 +322,16 @@ private:
 #if NCNN_VULKAN
     void invalidate_heap_budget_cache() const;
     void clear_retained_staging_allocators();
-    bool ensure_pinned_float_allocators();
-    void quiescent_cleanup_pinned_float_allocators(bool force_clear_staging = false);
-    void release_pinned_float_allocators();
     void teardown_float_stream_state();
     void teardown_u8_queue_runtime_state();
 #endif
 
+    // Declared before net_ so the per-engine CPU pool allocator outlives net_
+    // during destruction even if unload_model() is skipped.
+    std::unique_ptr<detail::CpuTileScratchState, detail::CpuTileScratchStateDeleter> cpu_tile_scratch_;
     std::unique_ptr<ncnn::Net> net_;
 #if NCNN_VULKAN
     ncnn::VulkanDevice* vkdev_ = nullptr;
-    ncnn::VkAllocator* pinned_blob_allocator_ = nullptr;
-    ncnn::VkAllocator* pinned_staging_allocator_ = nullptr;
-    bool pinned_blob_pass_active_ = false;
-    bool pinned_staging_needs_clear_ = false;
     detail::NetIoIndexes cached_net_io_{};
     std::unique_ptr<detail::FloatStreamState, detail::FloatStreamStateDeleter> float_stream_;
     std::unique_ptr<detail::U8QueueRuntimeState, detail::U8QueueRuntimeStateDeleter> u8_queue_runtime_;
@@ -323,6 +353,7 @@ private:
     bool gpu_tile_pipeline_ready_ = false;
     bool is_mobile_gpu_ = false;
     bool staging_cache_dirty_ = false;
+    size_t retained_staging_high_water_ = 0;
     mutable std::atomic<size_t> cached_heap_budget_mb_{0};
     mutable std::atomic<int64_t> cached_heap_budget_ts_ns_{0};
 #endif
