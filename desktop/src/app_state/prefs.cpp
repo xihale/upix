@@ -134,10 +134,6 @@ std::string generateCustomPresetId(std::string_view name, const std::vector<Work
     return base + "-" + std::to_string(existing.size() + 1);
 }
 
-bool isJobBusy(const Snapshot& snap) {
-    return snap.job.phase == JobPhase::Running || snap.job.phase == JobPhase::Cancelling;
-}
-
 std::string_view normalizeFormatForCompare(std::string_view fmt) noexcept {
     if (fmt == "jpeg") return "jpg";
     if (fmt == "tif") return "tiff";
@@ -644,7 +640,7 @@ bool AppState::applyPreset(const std::string& presetId) {
 
 bool AppState::detachPreset() {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (isJobBusy(snap_)) return false;
+    if (isJobBusy()) return false;
     if (snap_.active_preset_id.empty()) return false;
 
     snap_.active_preset_id.clear();
@@ -703,7 +699,7 @@ bool AppState::savePresetAs(const std::string& rawName, std::string* errorOut) {
 
 bool AppState::renamePreset(const std::string& presetId, const std::string& rawName, std::string* errorOut) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (isJobBusy(snap_)) return false;
+    if (isJobBusy()) return false;
     const auto it = std::find_if(
         snap_.presets.begin(), snap_.presets.end(),
         [&](const WorkflowPreset& p) { return p.id == presetId; });
