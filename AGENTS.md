@@ -39,12 +39,25 @@ Before committing or opening a pull request, run the checks corresponding to eve
 
 > **Web & WASM CI parity**: `.github/workflows/ci-web.yml` and `.github/workflows/release-web.yml` run `zig fmt --check .` (in `wasm/`) and `zig build test` alongside the Web lint, unit test, build, and bundle-budget checks with Node.js 22+ (`npm ci` in `web/`) and Zig `0.17.0`.
 
-### Optional E2E & Oracle Suites (Requires Downloaded Test Models)
+### Optional E2E, Oracle & Model-Backed GPU Suites (Requires Downloaded Test Models)
 
 ```bash
 python3 tests/serve/run.py
 python3 tests/serve_stress/run.py --quick
 python3 tests/model_oracle/run.py
+```
+
+To run the model-backed GPU integration tests locally (`test_gpu_band_pipeline`, `test_gpu_batch_parity`, `test_gpu_retry_recovery`, `test_gpu_deep_idle`), build `upix-cli` alongside the test targets and point `UPIX_TEST_MODELS_DIR` at your downloaded models directory (or run `tools/gpu_bench/run_suite.sh`, which builds `upix-cli`, exports `UPIX_TEST_MODELS_DIR`/`UPIX_TEST_CLI_BIN`, and fails on any `^SKIP:` output unless `ALLOW_GPU_TEST_SKIPS=true` is set):
+
+```bash
+xmake tests --build -p linux -a x86_64 && xmake build upix-cli
+UPIX_TEST_MODELS_DIR="${UPIX_MODELS_DIR:-$HOME/.local/share/upix/models}" \
+  UPIX_TEST_CLI_BIN="$PWD/build/linux/x86_64/release/upix-cli" \
+  cli/build/test_gpu_retry_recovery
+
+# Full GPU verification & benchmark suite (set ALLOW_GPU_TEST_SKIPS=true if running without models)
+UPIX_MODELS_DIR="${UPIX_MODELS_DIR:-$HOME/.local/share/upix/models}" \
+  bash tools/gpu_bench/run_suite.sh
 ```
 
 ## 3. Formatting & Style Conventions

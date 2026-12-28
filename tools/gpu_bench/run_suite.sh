@@ -32,6 +32,7 @@ HEAVY_MODEL="${HEAVY_MODEL:-AnimeSharp-x4}"
 SPAN_MODEL="${SPAN_MODEL:-HFA2k-LUDVAE-SPAN-x2}"
 PLKSR_MODEL="${PLKSR_MODEL:-DeNoise-RealPLKSR-x1}"
 RUN_TESTS="${RUN_TESTS:-true}"
+ALLOW_GPU_TEST_SKIPS="${ALLOW_GPU_TEST_SKIPS:-false}"
 RUN_HEAVY="${RUN_HEAVY:-true}"
 RUN_CONCURRENCY="${RUN_CONCURRENCY:-true}"
 RUN_REUSE="${RUN_REUSE:-true}"
@@ -72,6 +73,7 @@ if ! (
   xmake f -p linux -a x86_64 -m release -y &&
   xmake build dump-spirv &&
   { [ "$RUN_TESTS" != "true" ] || xmake tests --build -p linux -a x86_64; } &&
+  { [ "$RUN_TESTS" != "true" ] || xmake build upix-cli; } &&
   xmake build upix-perf-tool
 ) >> "$BUILD_LOG" 2>&1; then
   STATUS="failed"
@@ -89,6 +91,8 @@ if [ "$STATUS" = "ok" ] && [ "$RUN_TESTS" = "true" ]; then
   : > "$TEST_LOG"
   if ! (
     cd "$UPIX_DIR" || exit 1
+    export UPIX_TEST_MODELS_DIR="${UPIX_TEST_MODELS_DIR:-$MODELS_DIR}"
+    export UPIX_TEST_CLI_BIN="${UPIX_TEST_CLI_BIN:-$UPIX_DIR/build/linux/x86_64/release/upix-cli}"
     shopt -s nullglob
     count=0
     for dir in cli/build desktop/build/tests build/linux/x86_64/release; do
@@ -111,6 +115,12 @@ if [ "$STATUS" = "ok" ] && [ "$RUN_TESTS" = "true" ]; then
     FAILED_STEP="gpu-tests"
     echo "[suite] GPU TESTS FAILED — last 80 lines of results/tests.log:"
     tail -n 80 "$TEST_LOG" || true
+  elif [ "$ALLOW_GPU_TEST_SKIPS" != "true" ] && grep -q '^SKIP:' "$TEST_LOG"; then
+    STATUS="failed"
+    CORRECTNESS_PASSED="false"
+    FAILED_STEP="gpu-tests"
+    echo "[suite] GPU TESTS FAILED — unexpected SKIP lines in results/tests.log (set ALLOW_GPU_TEST_SKIPS=true to allow skips):"
+    grep '^SKIP:' "$TEST_LOG" || true
   else
     TEST_COUNT="$(grep -c '^\[suite\] test: ' "$TEST_LOG" || true)"
     echo "[suite] GPU unit tests passed (${TEST_COUNT} executed)"

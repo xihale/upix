@@ -71,6 +71,7 @@ jobs:
     env:
       CUDA_VISIBLE_DEVICES: "0"
       UPIX_MODELS_DIR: /home/xihale/.local/share/upix/models
+      UPIX_TEST_MODELS_DIR: /home/xihale/.local/share/upix/models
       BENCH_PROFILE: ${{ inputs.profile || 'fast' }}
       DURATION: ${{ inputs.duration || (inputs.profile == 'full' && '10s' || '5s') }}
       WARMUP: ${{ inputs.profile == 'full' && '2s' || '1s' }}
