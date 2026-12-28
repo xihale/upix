@@ -541,6 +541,12 @@ auto prepare_gpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* crop_pipe
                            int scale_factor, int model_prepadding, size_t in_elemsize,
                            ncnn::VkAllocator* blob_vkallocator) -> std::expected<PreparedTile, EngineError>;
 
+bool stage_raw_input_direct(ncnn::VkAllocator* staging_vkallocator, const void* bytes, size_t total_bytes,
+                            size_t elemsize, ncnn::VkMat& dst);
+
+bool stage_u8_input_direct(ncnn::VkAllocator* staging_vkallocator, const uint8_t* bytes, size_t total,
+                           ncnn::VkMat& dst);
+
 bool stage_raw_input(ncnn::VkCompute& cmd,
                      ncnn::VkAllocator* staging_vkallocator,
                      const void* bytes,
@@ -557,9 +563,6 @@ bool stage_u8_input(ncnn::VkCompute& cmd,
                     ncnn::Option& opt,
                     ncnn::VkMat& dst,
                     std::vector<ncnn::VkMat>& keepalive);
-
-ncnn::Mat record_u8_download(ncnn::VkCompute& cmd, const ncnn::VkMat& gpu_u8,
-                             ncnn::Option& opt);
 
 size_t full_output_gpu_bytes(size_t out_width, size_t out_height, int channels,
                              bool with_u8_staging);
@@ -582,21 +585,20 @@ auto prepare_cpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* hwc_to_ch
     if (!prep.has_value()) return std::unexpected(prep.error());
     const size_t net_in_total = static_cast<size_t>(prep->pad_info.net_in_w) *
                                 static_cast<size_t>(prep->pad_info.net_in_h) * static_cast<size_t>(channels);
-    ncnn::VkMat in_gpu_hwc;
+    ncnn::VkMat in_staging_hwc;
     if constexpr (std::is_same_v<T, float>) {
-        if (!stage_raw_input(cmd, vk_ctx.staging, tile_input_data, net_in_total * sizeof(float), 4u, vk_ctx.opt,
-                             in_gpu_hwc, batch_keepalive)) {
+        if (!stage_raw_input_direct(vk_ctx.staging, tile_input_data, net_in_total * sizeof(float), 4u,
+                                    in_staging_hwc)) {
             return std::unexpected(EngineError{210, "Vulkan input upload failed (staging)"});
         }
     } else {
-        if (!stage_u8_input(cmd, vk_ctx.staging, tile_input_data, net_in_total, vk_ctx.opt, in_gpu_hwc,
-                            batch_keepalive)) {
+        if (!stage_u8_input_direct(vk_ctx.staging, tile_input_data, net_in_total, in_staging_hwc)) {
             return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
         }
     }
-    record_hwc_to_chw(cmd, hwc_to_chw_pipeline, in_gpu_hwc, prep->in_gpu_chw,
-                      prep->pad_info.net_in_w, prep->pad_info.net_in_h, channels);
-    batch_keepalive.emplace_back(std::move(in_gpu_hwc));
+    record_hwc_to_chw(cmd, hwc_to_chw_pipeline, in_staging_hwc, prep->in_gpu_chw, prep->pad_info.net_in_w,
+                      prep->pad_info.net_in_h, channels);
+    batch_keepalive.emplace_back(std::move(in_staging_hwc));
     return prep;
 }
 

@@ -408,15 +408,11 @@ auto prepare_gpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* crop_pipe
 // the same HOST_WRITE bookkeeping record_upload uses, then record_clone()
 // to device memory (a plain vkCmdCopyBuffer with proper barriers) makes the
 // bound buffer's contents exactly what we memcpy'd, on every device.
-bool stage_raw_input(ncnn::VkCompute& cmd,
-                     ncnn::VkAllocator* staging_vkallocator,
-                     const void* bytes,
-                     size_t total_bytes,
-                     size_t elemsize,
-                     ncnn::Option& opt,
-                     ncnn::VkMat& dst,
-                     std::vector<ncnn::VkMat>& keepalive)
-{
+bool stage_raw_input_direct(ncnn::VkAllocator* staging_vkallocator, const void* bytes, size_t total_bytes,
+                            size_t elemsize, ncnn::VkMat& dst) {
+    if (staging_vkallocator == nullptr || bytes == nullptr || total_bytes == 0 || elemsize == 0) {
+        return false;
+    }
     // Round the staged payload up to a whole number of uint32 words: the
     // word-addressed custom shaders read src_data[e >> 1] / [e >> 2], and a
     // trailing partial word must stay inside both the allocation and the
@@ -424,13 +420,32 @@ bool stage_raw_input(ncnn::VkCompute& cmd,
     const size_t padded_bytes = (total_bytes + 3u) & ~size_t(3u);
     ncnn::VkMat staged;
     staged.create(static_cast<int>(padded_bytes / elemsize), elemsize, 1, staging_vkallocator);
-    if (staged.empty()) {
+    if (staged.empty() || staged.data == nullptr || staged.mapped_ptr() == nullptr) {
         return false;
     }
     std::memcpy(staged.mapped_ptr(), bytes, total_bytes);
+    if (padded_bytes > total_bytes) {
+        std::memset(static_cast<uint8_t*>(staged.mapped_ptr()) + total_bytes, 0, padded_bytes - total_bytes);
+    }
     staged.allocator->flush(staged.data);
     staged.data->access_flags = VK_ACCESS_HOST_WRITE_BIT;
     staged.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+    dst = std::move(staged);
+    return true;
+}
+
+bool stage_u8_input_direct(ncnn::VkAllocator* staging_vkallocator, const uint8_t* bytes, size_t total,
+                           ncnn::VkMat& dst) {
+    return stage_raw_input_direct(staging_vkallocator, bytes, total, 1u, dst);
+}
+
+bool stage_raw_input(ncnn::VkCompute& cmd, ncnn::VkAllocator* staging_vkallocator, const void* bytes,
+                     size_t total_bytes, size_t elemsize, ncnn::Option& opt, ncnn::VkMat& dst,
+                     std::vector<ncnn::VkMat>& keepalive) {
+    ncnn::VkMat staged;
+    if (!stage_raw_input_direct(staging_vkallocator, bytes, total_bytes, elemsize, staged)) {
+        return false;
+    }
     cmd.record_clone(staged, dst, opt);
     keepalive.push_back(std::move(staged));
     return !dst.empty();
@@ -445,25 +460,6 @@ bool stage_u8_input(ncnn::VkCompute& cmd,
                     std::vector<ncnn::VkMat>& keepalive)
 {
     return stage_raw_input(cmd, staging_vkallocator, bytes, total, 1u, opt, dst, keepalive);
-}
-
-// Download plumbing for word-backed u8 outputs. record_clone only reuses a
-// wrapped CPU Mat when dims match bit-exactly, so stage through a scratch and
-// copy the logical bytes out — the copy MUST happen only after
-// submit_and_wait (downloads execute inside the submit).
-ncnn::Mat record_u8_download(ncnn::VkCompute& cmd, const ncnn::VkMat& gpu_u8,
-                             ncnn::Option& opt) {
-    const int words = static_cast<int>(gpu_u8.total());
-    ncnn::Mat tmp;
-    tmp.create(words, static_cast<size_t>(4), 1);
-    if (tmp.empty() || tmp.data == nullptr) {
-        // Host allocation refused: recording the clone against an empty
-        // destination would be a null dereference inside ncnn, and the callers
-        // memcpy out of this scratch. They check for an empty return.
-        return tmp;
-    }
-    cmd.record_clone(gpu_u8, tmp, opt);
-    return tmp;
 }
 
 // Full-output GPU buffers shared by all tile pipelines: a float HWC
@@ -548,6 +544,9 @@ struct FloatStreamSlot {
     bool staging_needs_clear = false;
     std::vector<ncnn::VkMat> staging_keepalive;
     std::vector<ncnn::VkMat> device_keepalive;
+    ncnn::VkMat pending_out_staging;
+    float* pending_output = nullptr;
+    size_t pending_out_bytes = 0;
     std::vector<float> prepad_scratch;
     // Declared AFTER cmd and keepalives so ~SlotSubmitter() always joins its
     // worker thread before any VkCompute or VkMat in this slot is destroyed.
@@ -628,6 +627,9 @@ void quiescent_cleanup_slot_allocators(detail::FloatStreamSlot& slot, bool force
 }
 
 void release_slot_allocators(ncnn::VulkanDevice* vkdev, detail::FloatStreamSlot& slot) {
+    slot.pending_out_staging = ncnn::VkMat();
+    slot.pending_output = nullptr;
+    slot.pending_out_bytes = 0;
     slot.staging_keepalive.clear();
     slot.device_keepalive.clear();
     slot.cmd.reset();
@@ -730,6 +732,12 @@ void abandon_stalled_float_stream(ncnn::VulkanDevice* vkdev, detail::FloatStream
             if (s.cmd) {
                 leaked->cmds.push_back(std::move(s.cmd));
             }
+            if (!s.pending_out_staging.empty()) {
+                leaked->mats.push_back(std::move(s.pending_out_staging));
+            }
+            s.pending_out_staging = ncnn::VkMat();
+            s.pending_output = nullptr;
+            s.pending_out_bytes = 0;
             for (auto& m : s.staging_keepalive) {
                 leaked->mats.push_back(std::move(m));
             }
@@ -861,9 +869,9 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
     } pass_cleanup{this, &slot};
 
     ncnn::VkCompute& cmd = *slot.cmd;
-    ncnn::VkMat in_gpu_hwc;
-    if (!detail::stage_raw_input(cmd, slot.staging_allocator, stage_input, stage_total * sizeof(float), 4u, opt,
-                                 in_gpu_hwc, slot.staging_keepalive)) {
+    ncnn::VkMat in_staging_hwc;
+    if (!detail::stage_raw_input_direct(slot.staging_allocator, stage_input, stage_total * sizeof(float), 4u,
+                                        in_staging_hwc)) {
         return std::unexpected(EngineError{14, "Vulkan input upload failed (staging)"});
     }
 
@@ -880,13 +888,13 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
         pad_info.net_tile_y = -pad;
         pad_info.net_in_w = net_in_w;
         pad_info.net_in_h = net_in_h;
-        detail::record_crop_to_chw(cmd, preproc_hwc_crop_to_chw_.get(),
-                                   in_gpu_hwc, in_gpu_chw, width, height, channels,
-                                   pad_info, /*border_replicate=*/true);
+        detail::record_crop_to_chw(cmd, preproc_hwc_crop_to_chw_.get(), in_staging_hwc, in_gpu_chw, width, height,
+                                   channels, pad_info, /*border_replicate=*/true);
     } else {
-        detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(),
-                                  in_gpu_hwc, in_gpu_chw, net_in_w, net_in_h, channels);
+        detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(), in_staging_hwc, in_gpu_chw, net_in_w, net_in_h,
+                                  channels);
     }
+    slot.staging_keepalive.push_back(std::move(in_staging_hwc));
 
     if (cancel_flag) {
         return std::unexpected(EngineError{3, "Processing cancelled"});
@@ -906,24 +914,21 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
     }
     ncnn::VkMat out_gpu = std::move(out_res.value());
 
-    ncnn::VkMat out_gpu_hwc;
-    out_gpu_hwc.create(static_cast<int>(out_total), 4u, slot.blob_allocator);
-    if (auto oom = detail::check_vkmat_allocated(out_gpu_hwc, "whole-image output staging")) {
+    ncnn::VkMat out_staging_hwc;
+    out_staging_hwc.create(static_cast<int>(out_total), 4u, 1, slot.staging_allocator);
+    if (auto oom = detail::check_vkmat_allocated(out_staging_hwc, "whole-image output staging")) {
         return std::unexpected(*oom);
     }
+    if (out_staging_hwc.mapped_ptr() == nullptr) {
+        return std::unexpected(EngineError{kErrOutOfMemory, "out of GPU memory mapping whole-image output staging"});
+    }
 
-    detail::record_chw_to_hwc(cmd, postproc_chw_to_hwc_.get(),
-                              out_gpu, out_gpu_hwc, out_width, out_height, channels);
+    detail::record_chw_to_hwc(cmd, postproc_chw_to_hwc_.get(), out_gpu, out_staging_hwc, out_width, out_height,
+                              channels);
+    slot.staging_keepalive.push_back(std::move(out_staging_hwc));
 
     if (cancel_flag) {
         return std::unexpected(EngineError{3, "Processing cancelled"});
-    }
-
-    ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, output);
-    cmd.record_clone(out_gpu_hwc, out_cpu, opt);
-    if (out_cpu.data != static_cast<void*>(output)) {
-        return std::unexpected(EngineError{215,
-            "Vulkan output staging replaced the caller's buffer"});
     }
 
     const int ret = cmd.submit_and_wait();
@@ -931,6 +936,12 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
         return std::unexpected(EngineError{17, std::format("Vulkan submit failed (error {})", ret),
                                            /*transient_gpu=*/true});
     }
+
+    ncnn::VkMat& completed_out_staging = slot.staging_keepalive.back();
+    completed_out_staging.allocator->invalidate(completed_out_staging.data);
+    std::memcpy(output, completed_out_staging.mapped_ptr(), out_total * sizeof(float));
+    completed_out_staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
+    completed_out_staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
 
     slot.staging_keepalive.clear();
     slot.device_keepalive.clear();
@@ -1040,6 +1051,9 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
     if (!slot.cmd) {
         slot.cmd = std::make_unique<ncnn::VkCompute>(vkdev_);
     }
+    slot.pending_out_staging = ncnn::VkMat();
+    slot.pending_output = nullptr;
+    slot.pending_out_bytes = 0;
     slot.staging_keepalive.clear();
     slot.device_keepalive.clear();
     slot.staging_pass_bytes = (stage_total + out_total) * sizeof(float);
@@ -1051,6 +1065,9 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
         ~RecordCleanupGuard() {
             if (!committed) {
                 slot_ptr->cmd.reset();
+                slot_ptr->pending_out_staging = ncnn::VkMat();
+                slot_ptr->pending_output = nullptr;
+                slot_ptr->pending_out_bytes = 0;
                 slot_ptr->staging_keepalive.clear();
                 slot_ptr->device_keepalive.clear();
                 self->invalidate_heap_budget_cache();
@@ -1060,9 +1077,9 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
     } record_cleanup{this, &slot};
 
     ncnn::VkCompute& cmd = *slot.cmd;
-    ncnn::VkMat in_gpu_hwc;
-    if (!detail::stage_raw_input(cmd, slot.staging_allocator, stage_input, stage_total * sizeof(float), 4u, opt,
-                                 in_gpu_hwc, slot.staging_keepalive)) {
+    ncnn::VkMat in_staging_hwc;
+    if (!detail::stage_raw_input_direct(slot.staging_allocator, stage_input, stage_total * sizeof(float), 4u,
+                                        in_staging_hwc)) {
         return std::unexpected(EngineError{kErrOutOfMemory, "out of GPU memory staging Vulkan float input"});
     }
 
@@ -1079,13 +1096,13 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
         pad_info.net_tile_y = -pad;
         pad_info.net_in_w = net_in_w;
         pad_info.net_in_h = net_in_h;
-        detail::record_crop_to_chw(cmd, preproc_hwc_crop_to_chw_.get(),
-                                   in_gpu_hwc, in_gpu_chw, width, height, channels,
-                                   pad_info, /*border_replicate=*/true);
+        detail::record_crop_to_chw(cmd, preproc_hwc_crop_to_chw_.get(), in_staging_hwc, in_gpu_chw, width, height,
+                                   channels, pad_info, /*border_replicate=*/true);
     } else {
-        detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(),
-                                  in_gpu_hwc, in_gpu_chw, net_in_w, net_in_h, channels);
+        detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(), in_staging_hwc, in_gpu_chw, net_in_w, net_in_h,
+                                  channels);
     }
+    slot.staging_keepalive.push_back(std::move(in_staging_hwc));
 
     if (cancel_flag) {
         return std::unexpected(EngineError{3, "Processing cancelled"});
@@ -1107,31 +1124,29 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
     }
     ncnn::VkMat out_gpu = std::move(out_res.value());
 
-    ncnn::VkMat out_gpu_hwc;
-    out_gpu_hwc.create(static_cast<int>(out_total), 4u, slot.blob_allocator);
-    if (auto oom = detail::check_vkmat_allocated(out_gpu_hwc, "float stream output staging")) {
+    ncnn::VkMat out_staging_hwc;
+    out_staging_hwc.create(static_cast<int>(out_total), 4u, 1, slot.staging_allocator);
+    if (auto oom = detail::check_vkmat_allocated(out_staging_hwc, "float stream output staging")) {
         return std::unexpected(*oom);
     }
+    if (out_staging_hwc.mapped_ptr() == nullptr) {
+        return std::unexpected(EngineError{kErrOutOfMemory, "out of GPU memory mapping float stream output staging"});
+    }
 
-    detail::record_chw_to_hwc(cmd, postproc_chw_to_hwc_.get(),
-                              out_gpu, out_gpu_hwc, out_width, out_height, channels);
+    detail::record_chw_to_hwc(cmd, postproc_chw_to_hwc_.get(), out_gpu, out_staging_hwc, out_width, out_height,
+                              channels);
 
     if (cancel_flag) {
         return std::unexpected(EngineError{3, "Processing cancelled"});
     }
 
-    ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, output);
-    cmd.record_clone(out_gpu_hwc, out_cpu, opt);
-    if (out_cpu.data != static_cast<void*>(output)) {
-        return std::unexpected(EngineError{215,
-            "Vulkan output staging replaced the caller's buffer"});
-    }
+    slot.pending_out_staging = std::move(out_staging_hwc);
+    slot.pending_output = output;
+    slot.pending_out_bytes = out_total * sizeof(float);
 
-    slot.device_keepalive.reserve(4);
-    slot.device_keepalive.push_back(std::move(in_gpu_hwc));
+    slot.device_keepalive.reserve(2);
     slot.device_keepalive.push_back(std::move(in_gpu_chw));
     slot.device_keepalive.push_back(std::move(out_gpu));
-    slot.device_keepalive.push_back(std::move(out_gpu_hwc));
 
     // TEST-ONLY fault injection hooks (default -1 = disabled).
     if (test_inject_float_stream_stall_slot() == static_cast<int>(slot_idx)) {
@@ -1188,10 +1203,19 @@ auto NCNNEngineImpl::await_next_float() -> std::expected<void, EngineError> {
     }
 
     slot.pending = false;
+    const int submit_ret = wait_res.value();
+    if (submit_ret == 0 && slot.pending_output != nullptr && slot.pending_out_bytes > 0) {
+        slot.pending_out_staging.allocator->invalidate(slot.pending_out_staging.data);
+        std::memcpy(slot.pending_output, slot.pending_out_staging.mapped_ptr(), slot.pending_out_bytes);
+        slot.pending_out_staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
+        slot.pending_out_staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+    }
+    slot.pending_out_staging = ncnn::VkMat();
+    slot.pending_output = nullptr;
+    slot.pending_out_bytes = 0;
     slot.staging_keepalive.clear();
     slot.device_keepalive.clear();
 
-    const int submit_ret = wait_res.value();
     const size_t staging_cap = detail::gpu_staging_retention_budget_bytes();
     const bool retain_staging = (submit_ret == 0) && staging_cap > 0 && slot.staging_pass_bytes <= staging_cap;
 

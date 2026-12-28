@@ -198,15 +198,14 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
             return {};
         };
 
-        // Records quantize + download into a caller-held scratch; the host
-        // copy happens after the caller's submit_and_wait.
-        auto record_normalize_quantize_download = [&](ncnn::VkCompute& cmd,
-                                                      ncnn::VkMat& out_gpu_u8,
-                                                      ncnn::Mat& scratch) {
+        // Records normalize+quantize directly into a caller-held mapped
+        // staging buffer; the host invalidate + copy happens after the
+        // caller's submit_and_wait.
+        auto record_normalize_quantize = [&](ncnn::VkCompute& cmd, ncnn::VkMat& out_u8_staging) {
             std::vector<ncnn::VkMat> normalize_quantize_bindings(3);
             normalize_quantize_bindings[0] = out_gpu_hwc;
             normalize_quantize_bindings[1] = out_gpu_weight;
-            normalize_quantize_bindings[2] = out_gpu_u8;
+            normalize_quantize_bindings[2] = out_u8_staging;
 
             std::vector<ncnn::vk_constant_type> normalize_quantize_constants(2);
             normalize_quantize_constants[0].i = static_cast<int>(out_total_pixels);
@@ -220,8 +219,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
             normalize_quantize_dispatcher.c = 1;
             cmd.record_pipeline(normalize_quantize_output_pipeline_.get(), normalize_quantize_bindings,
                                 normalize_quantize_constants, normalize_quantize_dispatcher);
-
-            scratch = detail::record_u8_download(cmd, out_gpu_u8, opt);
         };
 
         bool output_downloaded = false;
@@ -287,7 +284,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
                 size_t chunk_end = 0;
                 bool pending = false;
                 bool pending_is_last = false;
-                ncnn::Mat pending_scratch;
+                ncnn::VkMat pending_out_u8_staging;
                 std::future<int> pending_future;
             };
             ChunkSlot slots[2];
@@ -388,6 +385,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
                         leaked->mats.push_back(std::move(m));
                     }
                     s.keepalive.clear();
+                    if (!s.pending_out_u8_staging.empty()) {
+                        leaked->mats.push_back(std::move(s.pending_out_u8_staging));
+                    }
+                    s.pending_out_u8_staging = ncnn::VkMat();
                 }
                 leaked->mats.push_back(std::move(out_gpu_hwc));
                 leaked->mats.push_back(std::move(out_gpu_weight));
@@ -447,13 +448,16 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
                                                        /*transient_gpu=*/true});
                 }
                 if (slot.pending_is_last) {
-                    if (slot.pending_scratch.data == nullptr) {
-                        return std::unexpected(EngineError{kErrOutOfMemory,
-                            "out of host memory for u8 download scratch"});
+                    if (slot.pending_out_u8_staging.data == nullptr ||
+                        slot.pending_out_u8_staging.mapped_ptr() == nullptr) {
+                        return std::unexpected(
+                            EngineError{kErrOutOfMemory, "out of GPU memory mapping u8 download staging"});
                     }
+                    slot.pending_out_u8_staging.allocator->invalidate(slot.pending_out_u8_staging.data);
+                    std::memcpy(output_data, slot.pending_out_u8_staging.mapped_ptr(), out_total);
+                    slot.pending_out_u8_staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
+                    slot.pending_out_u8_staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
                     output_downloaded = true;
-                    std::memcpy(output_data, static_cast<const uint8_t*>(slot.pending_scratch.data),
-                                out_total);
                 }
 
                 detail::report_tile_progress_indexed(
@@ -463,7 +467,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
 
                 // Fence signalled — the chunk's buffers may be recycled now.
                 slot.keepalive.clear();
-                slot.pending_scratch = ncnn::Mat();
+                slot.pending_out_u8_staging = ncnn::VkMat();
                 if (slot.cmd) {
                     int reset_ret = slot.cmd->reset();
                     if (reset_ret != 0) {
@@ -573,16 +577,19 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
 
                     const bool is_last_batch = (tiles_recorded + chunk_size == regions.size());
                     if (is_last_batch) {
-                        ncnn::VkMat out_gpu_u8;
-                        out_gpu_u8.create((static_cast<int>(out_total) + 3) / 4, 4u, blob_vkallocator);
-                        if (auto oom = detail::check_vkmat_allocated(out_gpu_u8, "u8 tile download staging")) {
+                        ncnn::VkMat out_u8_staging;
+                        out_u8_staging.create((static_cast<int>(out_total) + 3) / 4, 4u, 1, staging_vkallocator);
+                        if (auto oom = detail::check_vkmat_allocated(out_u8_staging, "u8 tile download staging")) {
                             return std::unexpected(*oom);
                         }
-                        record_normalize_quantize_download(cmd, out_gpu_u8, slot.pending_scratch);
-                        // The download staging buffer is referenced by the
-                        // in-flight command buffer — keep it alive with the
-                        // rest of the chunk's mats until the fence signals.
-                        slot.keepalive.emplace_back(std::move(out_gpu_u8));
+                        if (out_u8_staging.mapped_ptr() == nullptr) {
+                            return std::unexpected(
+                                EngineError{kErrOutOfMemory, "out of GPU memory mapping u8 tile download staging"});
+                        }
+                        record_normalize_quantize(cmd, out_u8_staging);
+                        // Keep the direct-staging output buffer alive until the
+                        // fence signals and flush_slot completes the host copy.
+                        slot.pending_out_u8_staging = std::move(out_u8_staging);
                     }
                     tiles_recorded += chunk_size;
 
@@ -637,15 +644,18 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
                         }
                     }
 
-                    ncnn::VkMat out_gpu_u8;
-                    ncnn::Mat u8_scratch;
+                    ncnn::VkMat out_u8_staging;
                     const bool is_last_batch = (current_batch.end == regions.size());
                     if (is_last_batch) {
-                        out_gpu_u8.create((static_cast<int>(out_total) + 3) / 4, 4u, blob_vkallocator);
-                        if (auto oom = detail::check_vkmat_allocated(out_gpu_u8, "u8 tile download staging")) {
+                        out_u8_staging.create((static_cast<int>(out_total) + 3) / 4, 4u, 1, staging_vkallocator);
+                        if (auto oom = detail::check_vkmat_allocated(out_u8_staging, "u8 tile download staging")) {
                             return std::unexpected(*oom);
                         }
-                        record_normalize_quantize_download(cmd, out_gpu_u8, u8_scratch);
+                        if (out_u8_staging.mapped_ptr() == nullptr) {
+                            return std::unexpected(
+                                EngineError{kErrOutOfMemory, "out of GPU memory mapping u8 tile download staging"});
+                        }
+                        record_normalize_quantize(cmd, out_u8_staging);
                     }
 
                     int submit_ret = cmd.submit_and_wait();
@@ -660,13 +670,11 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
                                                            /*transient_gpu=*/true});
                     }
                     if (is_last_batch) {
-                        if (u8_scratch.data == nullptr) {
-                            return std::unexpected(EngineError{kErrOutOfMemory,
-                                "out of host memory for u8 download scratch"});
-                        }
+                        out_u8_staging.allocator->invalidate(out_u8_staging.data);
+                        std::memcpy(output_data, out_u8_staging.mapped_ptr(), out_total);
+                        out_u8_staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
+                        out_u8_staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
                         output_downloaded = true;
-                        std::memcpy(output_data, static_cast<const uint8_t*>(u8_scratch.data),
-                                    out_total);
                     }
 
                     detail::report_tile_progress_range(
@@ -680,24 +688,25 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
 
         if (!output_downloaded) {
             ncnn::VkCompute cmd(vkdev_);
-            ncnn::VkMat out_gpu_u8;
-            out_gpu_u8.create((static_cast<int>(out_total) + 3) / 4, 4u, blob_vkallocator);
-            if (auto oom = detail::check_vkmat_allocated(out_gpu_u8, "u8 tile download staging")) {
+            ncnn::VkMat out_u8_staging;
+            out_u8_staging.create((static_cast<int>(out_total) + 3) / 4, 4u, 1, staging_vkallocator);
+            if (auto oom = detail::check_vkmat_allocated(out_u8_staging, "u8 tile download staging")) {
                 return std::unexpected(*oom);
             }
-            ncnn::Mat u8_scratch;
-            record_normalize_quantize_download(cmd, out_gpu_u8, u8_scratch);
+            if (out_u8_staging.mapped_ptr() == nullptr) {
+                return std::unexpected(
+                    EngineError{kErrOutOfMemory, "out of GPU memory mapping u8 tile download staging"});
+            }
+            record_normalize_quantize(cmd, out_u8_staging);
             int submit_ret = cmd.submit_and_wait();
             if (submit_ret != 0) {
                 return std::unexpected(EngineError{214, std::format("Vulkan normalize+quantize/download failed (error {})", submit_ret),
                                                    /*transient_gpu=*/true});
             }
-            if (u8_scratch.data == nullptr) {
-                return std::unexpected(EngineError{kErrOutOfMemory,
-                    "out of host memory for u8 download scratch"});
-            }
-            std::memcpy(output_data, static_cast<const uint8_t*>(u8_scratch.data),
-                        out_total);
+            out_u8_staging.allocator->invalidate(out_u8_staging.data);
+            std::memcpy(output_data, out_u8_staging.mapped_ptr(), out_total);
+            out_u8_staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
+            out_u8_staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
         }
 
         // ---- TEMP PERF INSTRUMENTATION print (crop-u8 hot path) ----
