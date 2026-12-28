@@ -32,38 +32,6 @@ using namespace upix::jni;
 
 namespace {
 
-/// RAII pin guard for JNI jbyteArray read-only access (always releases with JNI_ABORT).
-class ScopedByteArrayElements {
-public:
-    ScopedByteArrayElements(JNIEnv* env, jbyteArray array) noexcept
-        : env_(env),
-          array_(array),
-          ptr_(env && array ? env->GetByteArrayElements(array, nullptr) : nullptr) {}
-
-    ~ScopedByteArrayElements() {
-        release();
-    }
-
-    ScopedByteArrayElements(const ScopedByteArrayElements&) = delete;
-    ScopedByteArrayElements& operator=(const ScopedByteArrayElements&) = delete;
-
-    const uint8_t* data() const noexcept {
-        return reinterpret_cast<const uint8_t*>(ptr_);
-    }
-
-    void release() noexcept {
-        if (ptr_ != nullptr) {
-            env_->ReleaseByteArrayElements(array_, ptr_, JNI_ABORT);
-            ptr_ = nullptr;
-        }
-    }
-
-private:
-    JNIEnv* env_;
-    jbyteArray array_;
-    jbyte* ptr_;
-};
-
 /// Per-session wrapper for local on-device inference, matching DistributedSession
 /// in jni_remote_session.cpp. Owns the native Engine and a sticky lock-free
 /// cancel flag polled by TileProcessor and LocalProgressBridge.

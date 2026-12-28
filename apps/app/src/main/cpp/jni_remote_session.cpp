@@ -181,19 +181,28 @@ auto send_distributed_submit(upix::TCPSocket& socket, upix::EncryptedSession& se
     return {};
 }
 
+struct DistributedResultBuffer {
+    std::vector<uint8_t> buffer;
+    size_t payload_offset = 0;
+    size_t payload_size = 0;
+
+    const uint8_t* payload_data() const noexcept { return buffer.data() + payload_offset; }
+};
+
 // Drain MSG_TASK_PROGRESS frames (each forwarded to progress_cb) until the
 // terminal MSG_CLIENT_RESPONSE (+ MSG_CLIENT_DATA continuations) assembles
 // the full encoded result. Blocks in TCPSocket::wait_readable() on the socket
 // and cancel_wake_fd (eventfd) with zero periodic wakeups: a cross-thread
 // nativeCancelDistributedTask wakes poll() immediately so this thread sends
-// MSG_TASK_CANCEL itself and keeps draining until the PC's "canceled" response
-// or CANCEL_DRAIN_TIMEOUT_MS. Returns the result bytes without the
-// ClientTaskResponse header, or an error string. Cancel-related failures
-// report "Distributed task canceled..." so the Kotlin layer can distinguish
-// them from both task errors and PC-gone.
+// MSG_TASK_CANCEL itself and keeps draining until the PC's terminal "canceled"
+// response or CANCEL_DRAIN_TIMEOUT_MS. Returns the assembled response buffer
+// with the payload offset/size past ClientTaskResponse (avoiding an in-place
+// memmove), or an error string. Cancel-related failures report
+// "Distributed task canceled..." so the Kotlin layer can distinguish them
+// from both task errors and PC-gone.
 auto receive_distributed_result(DistributedSession& session_state,
                                 const std::function<void(uint32_t stage, uint32_t percent, uint32_t eta)>& progress_cb)
-    -> std::expected<std::vector<uint8_t>, std::string> {
+    -> std::expected<DistributedResultBuffer, std::string> {
     upix::TCPSocket& socket = session_state.socket;
     upix::EncryptedSession& session = *session_state.session;
 
@@ -334,15 +343,18 @@ auto receive_distributed_result(DistributedSession& session_state,
     // truncation check validates it against bytes actually received, so no
     // allocation ever happens from a claimed length.
     const size_t resp_hdr_size = sizeof(upix::ClientTaskResponse);
-    if (resp_hdr_size + task_response->result_data_length > result_payload.size()) {
+    const size_t payload_size = task_response->result_data_length;
+    if (payload_size > result_payload.size() - resp_hdr_size) {
         return std::unexpected("Distributed result payload truncated");
     }
-    if (task_response->result_data_length > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
+    if (payload_size > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
         return std::unexpected("Distributed result is too large for a Java byte array");
     }
-    result_payload.erase(result_payload.begin(),
-                         result_payload.begin() + static_cast<long>(resp_hdr_size));
-    return result_payload;
+    return DistributedResultBuffer{
+        .buffer = std::move(result_payload),
+        .payload_offset = resp_hdr_size,
+        .payload_size = payload_size,
+    };
 }
 
 }  // namespace
@@ -504,10 +516,6 @@ Java_io_upix_nativelib_NCNNEngine_nativeSendDistributedTask(
             set_jni_last_error("Distributed task input size is invalid");
             return JNI_FALSE;
         }
-        std::vector<uint8_t> input_bytes(static_cast<size_t>(input_size));
-        env->GetByteArrayRegion(
-            input_image, 0, input_size,
-            reinterpret_cast<jbyte*>(input_bytes.data()));
 
         // NOTE: the per-task cancel flags are deliberately NOT cleared here.
         // With submit-ahead (pipeline_depth >= 1) this send can run
@@ -534,24 +542,17 @@ Java_io_upix_nativelib_NCNNEngine_nativeSendDistributedTask(
             }
         }
 
+        ScopedByteArrayElements input_bytes(env, input_image);
+        if (!input_bytes.data()) {
+            set_jni_last_error("Failed to access distributed task input array");
+            return JNI_FALSE;
+        }
+
         auto sent = send_distributed_submit(
-            session_state->socket,
-            *session_state->session,
-            *model_str,
-            tile_size,
-            tile_overlap,
-            *input_format_str,
-            input_bytes.data(),
-            input_bytes.size(),
-            output_format_str,
-            static_cast<int>(output_quality),
-            encoder_opts,
-            static_cast<double>(output_scale),
-            static_cast<int>(output_width),
-            static_cast<int>(output_height),
-            resize_filter_str,
-            g_peer_custom_sizing.load(),
-            allow_chunked == JNI_TRUE);
+            session_state->socket, *session_state->session, *model_str, tile_size, tile_overlap, *input_format_str,
+            input_bytes.data(), static_cast<size_t>(input_size), output_format_str, static_cast<int>(output_quality),
+            encoder_opts, static_cast<double>(output_scale), static_cast<int>(output_width),
+            static_cast<int>(output_height), resize_filter_str, g_peer_custom_sizing.load(), allow_chunked == JNI_TRUE);
         if (!sent) {
             set_jni_last_error(sent.error());
             return JNI_FALSE;
@@ -614,15 +615,15 @@ Java_io_upix_nativelib_NCNNEngine_nativeReceiveDistributedResult(
             set_jni_last_error(result.error());
             return nullptr;
         }
-        jbyteArray encoded_array =
-            env->NewByteArray(static_cast<jsize>(result->size()));
+        jbyteArray encoded_array = env->NewByteArray(static_cast<jsize>(result->payload_size));
         if (encoded_array == nullptr) {
             set_jni_last_error("Distributed output allocation failed");
             return nullptr;
         }
-        env->SetByteArrayRegion(
-            encoded_array, 0, static_cast<jsize>(result->size()),
-            reinterpret_cast<const jbyte*>(result->data()));
+        if (result->payload_size > 0) {
+            env->SetByteArrayRegion(encoded_array, 0, static_cast<jsize>(result->payload_size),
+                                    reinterpret_cast<const jbyte*>(result->payload_data()));
+        }
         set_jni_last_error("");
         return encoded_array;
     } catch (const std::exception& exception) {
