@@ -4,8 +4,10 @@
 import { t } from '../i18n/index.js';
 
 const DB_NAME = 'upix-models-v1';
-const DB_VERSION = 1;
-const STORE_MODELS = 'models';
+const DB_VERSION = 2;
+const LEGACY_STORE_MODELS = 'models';
+const STORE_MODELS_META = 'models_meta';
+const STORE_MODELS_BLOBS = 'models_blobs';
 const STORE_META = 'meta';
 
 const HF_MIRROR_BASE = 'https://hf-mirror.com/xihale/upix-models/resolve/main';
@@ -51,11 +53,49 @@ function openDb() {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_MODELS)) {
-        db.createObjectStore(STORE_MODELS, { keyPath: 'name' });
-      }
+      const tx = req.transaction;
       if (!db.objectStoreNames.contains(STORE_META)) {
         db.createObjectStore(STORE_META, { keyPath: 'key' });
+      }
+      const metaStore = db.objectStoreNames.contains(STORE_MODELS_META)
+        ? tx.objectStore(STORE_MODELS_META)
+        : db.createObjectStore(STORE_MODELS_META, { keyPath: 'name' });
+      const blobStore = db.objectStoreNames.contains(STORE_MODELS_BLOBS)
+        ? tx.objectStore(STORE_MODELS_BLOBS)
+        : db.createObjectStore(STORE_MODELS_BLOBS, { keyPath: 'name' });
+
+      if (db.objectStoreNames.contains(LEGACY_STORE_MODELS)) {
+        const cursorReq = tx.objectStore(LEGACY_STORE_MODELS).openCursor();
+        cursorReq.onsuccess = () => {
+          const cursor = cursorReq.result;
+          if (!cursor) {
+            db.deleteObjectStore(LEGACY_STORE_MODELS);
+            return;
+          }
+          const rec = cursor.value;
+          if (rec && rec.name) {
+            const sizeBytes = rec.sizeBytes
+              ?? (rec.binBytes ? rec.binBytes.byteLength : 0) + (rec.paramText ? rec.paramText.length : 0);
+            metaStore.put({
+              name: rec.name,
+              shortName: rec.shortName,
+              family: rec.family,
+              scale: rec.scale,
+              scene: rec.scene,
+              recommended: Boolean(rec.recommended),
+              sizeBytes,
+              sha256: rec.sha256 || '',
+              source: rec.source,
+              installedAt: rec.installedAt,
+            });
+            blobStore.put({
+              name: rec.name,
+              paramText: rec.paramText,
+              binBytes: rec.binBytes,
+            });
+          }
+          cursor.continue();
+        };
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -72,10 +112,7 @@ function idbGet(db, storeName, key) {
   });
 }
 
-// Visit each stored record exactly once via a cursor. Unlike `getAll`, this
-// never materializes more than one record's `binBytes` (model weights) at a
-// time, so listing N installed models peaks at ~1x the largest model instead
-// of N x model-size.
+// Visit each stored record once via a cursor.
 function idbVisitAll(db, storeName, visit) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readonly');
@@ -101,21 +138,30 @@ function idbPut(db, storeName, value) {
   });
 }
 
-function idbDelete(db, storeName, key) {
+function idbRunReadWrite(db, storeNames, fn) {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).delete(key);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-function idbClear(db, storeName) {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).clear();
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    const tx = db.transaction(storeNames, 'readwrite');
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err || new Error('IndexedDB transaction failed'));
+    };
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    tx.onerror = () => fail(tx.error);
+    tx.onabort = () => fail(tx.error || new Error('IndexedDB transaction aborted'));
+    try {
+      fn(tx);
+    } catch (err) {
+      try {
+        tx.abort();
+      } catch { /* ignore */ }
+      fail(err);
+    }
   });
 }
 
@@ -330,11 +376,9 @@ export class UpixModelStore {
     const installedByName = new Map();
     let storageUsedBytes = 0;
     if (db) {
-      // Metadata-only, one record at a time: keeps every model's `binBytes`
-      // (weights) out of the JS heap while building the list.
-      await idbVisitAll(db, STORE_MODELS, (rec) => {
-        const byteSize = rec.sizeBytes
-          ?? (rec.binBytes ? rec.binBytes.byteLength : 0) + (rec.paramText ? rec.paramText.length : 0);
+      // Metadata-only scan: never opens `models_blobs` or deserializes weights.
+      await idbVisitAll(db, STORE_MODELS_META, (rec) => {
+        const byteSize = rec.sizeBytes || 0;
         storageUsedBytes += byteSize;
         installedByName.set(rec.name, {
           name: rec.name,
@@ -419,7 +463,7 @@ export class UpixModelStore {
 
     const db = await this.db();
     if (db) {
-      const rec = await idbGet(db, STORE_MODELS, name);
+      const rec = await idbGet(db, STORE_MODELS_BLOBS, name);
       if (rec && rec.paramText && rec.binBytes) {
         return this.rememberPayload({
           name: rec.name,
@@ -459,46 +503,52 @@ export class UpixModelStore {
       ? binBytes.buffer
       : binBytes.slice().buffer;
 
-    this.rememberPayload({
-      name,
-      paramText,
-      binBytes: new Uint8Array(binBuffer),
-    });
-
-    const record = {
+    const metaRecord = {
       name,
       shortName: classified.short_name || name,
       family: source === 'imported' && !classified.scene ? 'imported' : (classified.family || ''),
       scale,
       scene: classified.scene || (source === 'imported' ? 'custom' : ''),
       recommended: Boolean(classified.recommended),
-      paramText,
-      binBytes: binBuffer,
       sizeBytes: binBuffer.byteLength + paramText.length,
       sha256,
       source,
       installedAt: Date.now(),
+    };
+    const blobRecord = {
+      name,
+      paramText,
+      binBytes: binBuffer,
     };
 
     const db = await this.db();
     if (!db) {
       throw new Error(t('runtime.idbSaveUnavailable'));
     }
-    await idbPut(db, STORE_MODELS, record);
+    await idbRunReadWrite(db, [STORE_MODELS_META, STORE_MODELS_BLOBS], (tx) => {
+      tx.objectStore(STORE_MODELS_META).put(metaRecord);
+      tx.objectStore(STORE_MODELS_BLOBS).put(blobRecord);
+    });
+
+    this.rememberPayload({
+      name,
+      paramText,
+      binBytes: new Uint8Array(binBuffer),
+    });
 
     return {
-      name: record.name,
-      shortName: record.shortName,
-      family: record.family,
-      scale: record.scale,
-      scene: record.scene,
-      recommended: record.recommended,
-      sizeBytes: record.sizeBytes,
-      sha256: record.sha256,
+      name: metaRecord.name,
+      shortName: metaRecord.shortName,
+      family: metaRecord.family,
+      scale: metaRecord.scale,
+      scene: metaRecord.scene,
+      recommended: metaRecord.recommended,
+      sizeBytes: metaRecord.sizeBytes,
+      sha256: metaRecord.sha256,
       url: `${HF_RELEASE_BASE}/${name}.zip`,
       installed: true,
       cachedInIdb: true,
-      source: record.source,
+      source: metaRecord.source,
     };
   }
 
@@ -659,7 +709,10 @@ export class UpixModelStore {
     this.payloadCache.delete(name);
     const db = await this.db();
     if (db) {
-      await idbDelete(db, STORE_MODELS, name);
+      await idbRunReadWrite(db, [STORE_MODELS_META, STORE_MODELS_BLOBS], (tx) => {
+        tx.objectStore(STORE_MODELS_META).delete(name);
+        tx.objectStore(STORE_MODELS_BLOBS).delete(name);
+      });
     }
   }
 
@@ -667,7 +720,10 @@ export class UpixModelStore {
     this.payloadCache.clear();
     const db = await this.db();
     if (db) {
-      await idbClear(db, STORE_MODELS);
+      await idbRunReadWrite(db, [STORE_MODELS_META, STORE_MODELS_BLOBS], (tx) => {
+        tx.objectStore(STORE_MODELS_META).clear();
+        tx.objectStore(STORE_MODELS_BLOBS).clear();
+      });
     }
   }
 }
