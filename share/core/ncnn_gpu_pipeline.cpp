@@ -278,9 +278,33 @@ void record_hwc_to_chw(ncnn::VkCompute& cmd,
 
     ncnn::VkMat pre_dispatcher;
     pre_dispatcher.w = (width * height + 1) / 2;
-    pre_dispatcher.h = channels;
+    pre_dispatcher.h = 1;
     pre_dispatcher.c = 1;
     cmd.record_pipeline(hwc_to_chw_pipeline, pre_bindings, pre_constants, pre_dispatcher);
+}
+
+void record_hwc_u8_to_chw(ncnn::VkCompute& cmd,
+                          const ncnn::Pipeline* hwc_u8_to_chw_pipeline,
+                          const ncnn::VkMat& in_gpu_hwc_u8,
+                          const ncnn::VkMat& in_gpu_chw,
+                          int width,
+                          int height,
+                          int channels) {
+    std::vector<ncnn::VkMat> pre_bindings(2);
+    pre_bindings[0] = in_gpu_hwc_u8;
+    pre_bindings[1] = in_gpu_chw;
+
+    std::vector<ncnn::vk_constant_type> pre_constants(4);
+    pre_constants[0].i = width;
+    pre_constants[1].i = height;
+    pre_constants[2].i = channels;
+    pre_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
+
+    ncnn::VkMat pre_dispatcher;
+    pre_dispatcher.w = (channels == 3) ? (width * height + 3) / 4 : (width * height + 1) / 2;
+    pre_dispatcher.h = 1;
+    pre_dispatcher.c = 1;
+    cmd.record_pipeline(hwc_u8_to_chw_pipeline, pre_bindings, pre_constants, pre_dispatcher);
 }
 
 void record_chw_to_hwc(ncnn::VkCompute& cmd,
@@ -301,10 +325,35 @@ void record_chw_to_hwc(ncnn::VkCompute& cmd,
     post_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
 
     ncnn::VkMat post_dispatcher;
-    post_dispatcher.w = (width + 1) / 2;
-    post_dispatcher.h = height;
+    post_dispatcher.w = (width * height + 1) / 2;
+    post_dispatcher.h = 1;
     post_dispatcher.c = 1;
     cmd.record_pipeline(chw_to_hwc_pipeline, post_bindings, post_constants, post_dispatcher);
+}
+
+void record_chw_to_hwc_u8(ncnn::VkCompute& cmd,
+                          const ncnn::Pipeline* chw_to_hwc_u8_pipeline,
+                          const ncnn::VkMat& in_gpu_chw,
+                          const ncnn::VkMat& out_gpu_hwc_u8,
+                          int width,
+                          int height,
+                          int channels) {
+    std::vector<ncnn::VkMat> post_bindings(2);
+    post_bindings[0] = in_gpu_chw;
+    post_bindings[1] = out_gpu_hwc_u8;
+
+    std::vector<ncnn::vk_constant_type> post_constants(4);
+    post_constants[0].i = width;
+    post_constants[1].i = height;
+    post_constants[2].i = channels;
+    post_constants[3].i = static_cast<int>(in_gpu_chw.cstep);
+
+    ncnn::VkMat post_dispatcher;
+    post_dispatcher.w =
+        (channels == 3) ? (width * height + 3) / 4 : (width * height * channels + 3) / 4;
+    post_dispatcher.h = 1;
+    post_dispatcher.c = 1;
+    cmd.record_pipeline(chw_to_hwc_u8_pipeline, post_bindings, post_constants, post_dispatcher);
 }
 
 void record_blend_tile(ncnn::VkCompute& cmd,
