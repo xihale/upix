@@ -177,6 +177,11 @@ public:
     // Materializes the rounded 8-bit image into `scratch` when is_16bit().
     auto as_8bit(Image& scratch) const -> const Image&;
 
+    // Move out the underlying 8-bit pixel buffer trimmed to `size()` (dropping
+    // the +16 Vulkan upload slack) and reset this Image to empty. Converts
+    // 16-bit images to 8-bit before returning.
+    auto take_u8_pixels() -> std::vector<uint8_t>;
+
     // Extracted or attached raw container metadata (EXIF, ICC, PNG pHYs/text).
     const ImageMetadata& metadata() const noexcept { return metadata_; }
     ImageMetadata& metadata() noexcept { return metadata_; }
