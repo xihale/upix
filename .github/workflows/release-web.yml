@@ -120,7 +120,6 @@ jobs:
           cp -a web/dist/. "$STAGE_DIR/"
           cp LICENSE "$STAGE_DIR/LICENSE"
           tar -C /tmp -czf "dist-release/${PKG_NAME}.tar.gz" "${PKG_NAME}"
-          (cd dist-release && sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
           rm -rf "$STAGE_DIR"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4 (v4.6.2)
