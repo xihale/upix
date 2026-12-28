@@ -149,6 +149,7 @@ fun UpixNavigation(
                     remoteFallbackMessage = remoteFallbackMessage,
                     remoteUiState = modelsUiState,
                     hasBackupAvailable = hasBackupAvailable,
+                    countFolderImages = processingViewModel::countFolderImages,
                     callbacks = HomeCallbacks(
                         onClearRemoteFallbackMessage = processingViewModel::clearRemoteFallbackMessage,
                         onSelectModel = mainViewModel::selectModel,

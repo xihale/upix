@@ -392,12 +392,16 @@ class CoordinatorClient internal constructor(
         }
         val target = input.uri
         val displayName = input.displayName
+        val mimeType = input.mimeType
+        val sizeBytes = input.sizeBytes
         prefetchJob?.cancel()
         prefetchJob = prefetchScope.launch {
             val read = readEncodedBytes(
                 resolver = appContext.contentResolver,
                 uri = target,
-                displayName = displayName
+                displayName = displayName,
+                mimeType = mimeType,
+                sizeBytes = sizeBytes
             ) { message ->
                 logRepository.error("CoordinatorClient", message)
             } ?: return@launch
@@ -667,7 +671,9 @@ class CoordinatorClient internal constructor(
             readEncodedBytes(
                 resolver = appContext.contentResolver,
                 uri = input.uri,
-                displayName = input.displayName
+                displayName = input.displayName,
+                mimeType = input.mimeType,
+                sizeBytes = input.sizeBytes
             ) { message ->
                 logRepository.error("CoordinatorClient", message)
             } ?: return Result.failure(

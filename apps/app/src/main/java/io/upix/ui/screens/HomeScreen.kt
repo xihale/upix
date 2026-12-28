@@ -170,6 +170,7 @@ fun HomeScreen(
     remoteFallbackMessage: String?,
     remoteUiState: ModelsUiState,
     hasBackupAvailable: Boolean = false,
+    countFolderImages: (suspend (String, Boolean) -> Int?)? = null,
     callbacks: HomeCallbacks
 ) {
     // 解构回原名，函数体保持不变；顺序必须与 HomeCallbacks 属性声明一致。
@@ -396,6 +397,8 @@ fun HomeScreen(
                 selectedInputs = selectedInputs,
                 corruptedSources = corruptedSources,
                 isProcessing = isProcessing,
+                processNestedFolders = state.processNestedFolders,
+                countFolderImages = countFolderImages,
                 onAddImage = onSelectImages,
                 onAddFolder = onSelectImageFolder,
                 onClearInput = onClearInputSources,
@@ -727,6 +730,8 @@ fun HomeScreen(
             initialIndex = previewInitialIndex,
             compareBeforeSources = previewCompareBeforeSources,
             corruptedSources = corruptedSources,
+            processNestedFolders = state.processNestedFolders,
+            countFolderImages = countFolderImages,
             onShare = onShareImageSource,
             onDismiss = {
                 previewSources = emptyList()

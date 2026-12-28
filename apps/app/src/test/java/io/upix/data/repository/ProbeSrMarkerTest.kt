@@ -273,6 +273,133 @@ class ProbeSrMarkerTest {
         }
     }
 
+    @Test
+    fun probeSrMarkerSkipsSizeQueryWhenSizeBytesIsAlreadyProvided() {
+        val context = RuntimeEnvironment.getApplication()
+        val authority = "io.upix.test.probe.presized"
+        val uri = Uri.parse("content://$authority/sample.png")
+        val queryCalls = AtomicInteger(0)
+        val openCalls = AtomicInteger(0)
+        val file = tempFolder.newFile("presized_sample.png").apply {
+            writeBytes(buildSyntheticImage(1024))
+        }
+
+        val provider = object : android.content.ContentProvider() {
+            override fun onCreate(): Boolean = true
+            override fun query(
+                uri: Uri,
+                projection: Array<out String>?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+                sortOrder: String?
+            ): Cursor {
+                queryCalls.incrementAndGet()
+                return MatrixCursor(arrayOf(OpenableColumns.SIZE)).apply {
+                    addRow(arrayOf(1024L))
+                }
+            }
+
+            override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+                openCalls.incrementAndGet()
+                return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+
+            override fun getType(uri: Uri): String = "image/png"
+            override fun insert(uri: Uri, values: android.content.ContentValues?): Uri? = null
+            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+            override fun update(
+                uri: Uri,
+                values: android.content.ContentValues?,
+                selection: String?,
+                selectionArgs: Array<out String>?
+            ): Int = 0
+        }
+        provider.attachInfo(
+            context,
+            android.content.pm.ProviderInfo().apply { this.authority = authority }
+        )
+        ShadowContentResolver.registerProviderInternal(authority, provider)
+
+        val errors = mutableListOf<String>()
+        val result = probeSrMarker(
+            resolver = context.contentResolver,
+            uri = uri,
+            displayName = "sample.png",
+            sizeBytes = 1024L,
+            probeBytes = ::jvmProbeSrMarker,
+            onError = { errors.add(it) }
+        )
+        assertNull(result)
+        assertTrue("Unexpected errors: $errors", errors.isEmpty())
+        assertEquals("Should skip OpenableColumns.SIZE query when sizeBytes is present", 0, queryCalls.get())
+        assertEquals("Should open FD at most once", 1, openCalls.get())
+
+        // Still rejects oversized inputs via provided sizeBytes without querying or opening
+        val oversizedErrors = mutableListOf<String>()
+        val oversizedResult = probeSrMarker(
+            resolver = context.contentResolver,
+            uri = uri,
+            displayName = "sample.png",
+            sizeBytes = MAX_ENCODED_INPUT_BYTES + 1L,
+            probeBytes = ::jvmProbeSrMarker,
+            onError = { oversizedErrors.add(it) }
+        )
+        assertNull(oversizedResult)
+        assertEquals(1, oversizedErrors.size)
+        assertEquals(0, queryCalls.get())
+        assertEquals(1, openCalls.get())
+    }
+
+    @Test
+    fun decodeRgbSkipsContentResolverGetTypeWhenMimeTypeIsSupplied() {
+        val context = RuntimeEnvironment.getApplication()
+        val authority = "io.upix.test.decode.premime"
+        val uri = Uri.parse("content://$authority/photo")
+        val getTypeCalls = AtomicInteger(0)
+
+        val provider = object : android.content.ContentProvider() {
+            override fun onCreate(): Boolean = true
+            override fun query(
+                uri: Uri,
+                projection: Array<out String>?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+                sortOrder: String?
+            ): Cursor? = null
+
+            override fun getType(uri: Uri): String {
+                getTypeCalls.incrementAndGet()
+                return "image/png"
+            }
+
+            override fun insert(uri: Uri, values: android.content.ContentValues?): Uri? = null
+            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+            override fun update(
+                uri: Uri,
+                values: android.content.ContentValues?,
+                selection: String?,
+                selectionArgs: Array<out String>?
+            ): Int = 0
+        }
+        provider.attachInfo(context, null)
+        ShadowContentResolver.registerProviderInternal(authority, provider)
+
+        decodeRgb(
+            resolver = context.contentResolver,
+            uri = uri,
+            displayName = "photo",
+            mimeType = "image/png",
+            sizeBytes = 64L,
+            context = context
+        ) { _ -> }
+
+        assertEquals(
+            "decodeRgb must skip ContentResolver.getType when mimeType is already supplied",
+            0,
+            getTypeCalls.get()
+        )
+    }
+
     private class CountingInputStream(private val delegate: InputStream) : InputStream() {
         private val count = AtomicLong(0L)
         val bytesRead: Long get() = count.get()
