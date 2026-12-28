@@ -219,6 +219,64 @@ export class UpixWasmBridge {
     return ptr;
   }
 
+  createScratchBuffer(onAllocFailed) {
+    let ptr = 0;
+    let cap = 0;
+    return {
+      get ptr() {
+        return ptr;
+      },
+      get cap() {
+        return cap;
+      },
+      ensure: (byteLen) => {
+        if (cap >= byteLen && ptr) {
+          return ptr;
+        }
+        if (ptr && cap > 0) {
+          this.free(ptr, cap);
+          ptr = 0;
+          cap = 0;
+        }
+        const nextPtr = this.exports.upix_alloc(byteLen) >>> 0;
+        if (!nextPtr) {
+          ptr = 0;
+          cap = 0;
+          throw onAllocFailed(byteLen);
+        }
+        ptr = nextPtr;
+        cap = byteLen;
+        return ptr;
+      },
+      dispose: () => {
+        if (ptr && cap > 0) {
+          this.free(ptr, cap);
+        }
+        ptr = 0;
+        cap = 0;
+      },
+    };
+  }
+
+  withPayloadAndMetadata(payloadBytes, xmp, metadata, fn) {
+    let payload = { ptr: 0, len: 0 };
+    let xmpBuf = { ptr: 0, len: 0 };
+    let exif = { ptr: 0, len: 0 };
+    let icc = { ptr: 0, len: 0 };
+    try {
+      payload = this.allocBytes(payloadBytes);
+      xmpBuf = this.allocString(xmp);
+      exif = this.allocBytes(metadata?.exif);
+      icc = this.allocBytes(metadata?.icc);
+      return fn(payload, xmpBuf, exif, icc);
+    } finally {
+      this.free(payload.ptr, payload.len);
+      this.free(xmpBuf.ptr, xmpBuf.len);
+      this.free(exif.ptr, exif.len);
+      this.free(icc.ptr, icc.len);
+    }
+  }
+
   allocBytes(bytes) {
     if (!bytes || bytes.byteLength === 0) {
       return { ptr: 0, len: 0 };
@@ -394,24 +452,13 @@ export class UpixWasmBridge {
    */
   pinImageU8(pixelsU8, width, height, srcChannels) {
     const alloc = this.allocBytes(pixelsU8);
-    let tilePtr = 0;
-    let tileCap = 0;
+    const tileScratch = this.createScratchBuffer(() => new Error(t('runtime.wasmTileAllocFailed')));
     let disposed = false;
     return {
       extractTile: (region, dstChannels) => {
         const outLen = region.width * region.height * dstChannels;
         const outBytes = outLen * 4;
-        if (tileCap < outBytes || !tilePtr) {
-          if (tilePtr && tileCap > 0) {
-            this.free(tilePtr, tileCap);
-          }
-          tilePtr = this.exports.upix_alloc(outBytes) >>> 0;
-          if (!tilePtr) {
-            tileCap = 0;
-            throw new Error(t('runtime.wasmTileAllocFailed'));
-          }
-          tileCap = outBytes;
-        }
+        const tilePtr = tileScratch.ensure(outBytes);
         const rc = this.exports.upix_extract_tile_u8(
           alloc.ptr,
           width,
@@ -430,11 +477,7 @@ export class UpixWasmBridge {
       dispose: () => {
         if (!disposed) {
           disposed = true;
-          if (tilePtr && tileCap > 0) {
-            this.free(tilePtr, tileCap);
-            tilePtr = 0;
-            tileCap = 0;
-          }
+          tileScratch.dispose();
           this.free(alloc.ptr, alloc.len);
         }
       },
@@ -459,23 +502,11 @@ export class UpixWasmBridge {
     this.u8().fill(0, accumPtr, accumPtr + accumBytes);
     this.u8().fill(0, weightPtr, weightPtr + weightBytes);
 
-    let tilePtr = 0;
-    let tileCap = 0;
+    const tileScratch = this.createScratchBuffer(() => new Error(t('runtime.wasmBlendTileAllocFailed')));
     let disposed = false;
     return {
       blendTile: (tileF32, region, scale, overlap) => {
-        const tileBytes = tileF32.byteLength;
-        if (tileCap < tileBytes || !tilePtr) {
-          if (tilePtr && tileCap > 0) {
-            this.free(tilePtr, tileCap);
-          }
-          tilePtr = this.exports.upix_alloc(tileBytes) >>> 0;
-          if (!tilePtr) {
-            tileCap = 0;
-            throw new Error(t('runtime.wasmBlendTileAllocFailed'));
-          }
-          tileCap = tileBytes;
-        }
+        const tilePtr = tileScratch.ensure(tileF32.byteLength);
         new Float32Array(this.memory.buffer, tilePtr, tileF32.length).set(tileF32);
         this.exports.upix_blend_tile(
           tilePtr,
@@ -520,11 +551,7 @@ export class UpixWasmBridge {
       dispose: () => {
         if (!disposed) {
           disposed = true;
-          if (tilePtr && tileCap > 0) {
-            this.free(tilePtr, tileCap);
-            tilePtr = 0;
-            tileCap = 0;
-          }
+          tileScratch.dispose();
           this.free(accumPtr, accumBytes);
           this.free(weightPtr, weightBytes);
         }
@@ -607,11 +634,7 @@ export class UpixWasmBridge {
   }
 
   encodePng(pixelsU8, width, height, channels, quality = 90, pngLevel = -1, xmp = '', metadata = null) {
-    const px = this.allocBytes(pixelsU8);
-    const x = this.allocString(xmp);
-    const exif = this.allocBytes(metadata?.exif);
-    const icc = this.allocBytes(metadata?.icc);
-    try {
+    return this.withPayloadAndMetadata(pixelsU8, xmp, metadata, (px, x, exif, icc) => {
       const rc = this.exports.upix_encode_png(
         px.ptr,
         px.len,
@@ -629,20 +652,11 @@ export class UpixWasmBridge {
       );
       if (rc !== 0) throw new Error(this.readLastError());
       return this.readResultBytesView();
-    } finally {
-      this.free(px.ptr, px.len);
-      this.free(x.ptr, x.len);
-      this.free(exif.ptr, exif.len);
-      this.free(icc.ptr, icc.len);
-    }
+    });
   }
 
   encodeJpeg(pixelsU8, width, height, channels, quality = 92, subsampling = 420, xmp = '', metadata = null) {
-    const px = this.allocBytes(pixelsU8);
-    const x = this.allocString(xmp);
-    const exif = this.allocBytes(metadata?.exif);
-    const icc = this.allocBytes(metadata?.icc);
-    try {
+    return this.withPayloadAndMetadata(pixelsU8, xmp, metadata, (px, x, exif, icc) => {
       const rc = this.exports.upix_encode_jpeg(
         px.ptr,
         px.len,
@@ -660,12 +674,7 @@ export class UpixWasmBridge {
       );
       if (rc !== 0) throw new Error(this.readLastError());
       return this.readResultBytesView();
-    } finally {
-      this.free(px.ptr, px.len);
-      this.free(x.ptr, x.len);
-      this.free(exif.ptr, exif.len);
-      this.free(icc.ptr, icc.len);
-    }
+    });
   }
 
   encodeWebpLossless(pixelsU8, width, height, channels, xmp = '') {
@@ -695,11 +704,7 @@ export class UpixWasmBridge {
     if (!xmp && !hasExif && !hasIcc) {
       return webpBytes instanceof Uint8Array ? webpBytes : new Uint8Array(webpBytes);
     }
-    const w = this.allocBytes(webpBytes);
-    const x = this.allocString(xmp);
-    const exif = this.allocBytes(metadata?.exif);
-    const icc = this.allocBytes(metadata?.icc);
-    try {
+    return this.withPayloadAndMetadata(webpBytes, xmp, metadata, (w, x, exif, icc) => {
       const fn = this.exports.upix_webp_attach_metadata;
       const rc = typeof fn === 'function'
         ? fn(w.ptr, w.len, x.ptr, x.len, exif.ptr, exif.len, icc.ptr, icc.len)
@@ -709,12 +714,7 @@ export class UpixWasmBridge {
         return webpBytes instanceof Uint8Array ? webpBytes : new Uint8Array(webpBytes);
       }
       return this.readResultBytesView();
-    } finally {
-      this.free(w.ptr, w.len);
-      this.free(x.ptr, x.len);
-      this.free(exif.ptr, exif.len);
-      this.free(icc.ptr, icc.len);
-    }
+    });
   }
 
   webpAttachXmp(webpBytes, xmp) {
