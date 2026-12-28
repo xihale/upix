@@ -140,6 +140,76 @@ int main() {
         CHECK(!cache.exists(tmpPath.string(), t0 + 700ms, 500ms));
     }
 
+    // ---- 7. shouldReleaseStagingSlot: small retained, oversized aged, pending uploads, and force-release.
+    {
+        static_assert(kStagingSlotRetainCapBytes == 1024ull * 1024ull);
+        static_assert(kStagingIdleTrimDelay == 5000ms);
+
+        // Zero-capacity slot never releases, even when forced.
+        CHECK(!shouldReleaseStagingSlot(0, 0, 100, 4, false, false));
+        CHECK(!shouldReleaseStagingSlot(0, 0, 100, 4, false, true));
+
+        // Small retained slots (<= 1 MiB) stay warm unless forceRelease is true.
+        CHECK(!shouldReleaseStagingSlot(256u * 1024u, 10, 100, 4, false, false));
+        CHECK(!shouldReleaseStagingSlot(kStagingSlotRetainCapBytes, 10, 100, 4, false, false));
+        CHECK(shouldReleaseStagingSlot(kStagingSlotRetainCapBytes, 10, 10, 4, false, true));
+
+        // Oversized slots (> 1 MiB) wait until currentFrame >= lastUsedFrame + retireLagFrames.
+        const uint64_t oversized = kStagingSlotRetainCapBytes + 1u;
+        CHECK(!shouldReleaseStagingSlot(oversized, 10, 10, 4, false, false));
+        CHECK(!shouldReleaseStagingSlot(oversized, 10, 13, 4, false, false));
+        CHECK(shouldReleaseStagingSlot(oversized, 10, 14, 4, false, false));
+        CHECK(shouldReleaseStagingSlot(oversized, 10, 50, 4, false, false));
+        // Zero retire lag (after vkDeviceWaitIdle) releases oversized slots immediately.
+        CHECK(shouldReleaseStagingSlot(oversized, 10, 10, 0, false, false));
+        // Sentinel UINT64_MAX (never stamped) releases oversized slot safely without overflow.
+        CHECK(shouldReleaseStagingSlot(oversized, UINT64_MAX, 5, 4, false, false));
+        // Near-UINT64_MAX lastUsedFrame must not wrap around.
+        CHECK(!shouldReleaseStagingSlot(oversized, UINT64_MAX - 1, UINT64_MAX, 4, false, false));
+        // Out-of-order currentFrame < lastUsedFrame must not underflow.
+        CHECK(!shouldReleaseStagingSlot(oversized, 20, 10, 4, false, false));
+
+        // Pending uploads always block release, even when oversized, aged, or forced.
+        CHECK(!shouldReleaseStagingSlot(oversized, 10, 100, 4, true, false));
+        CHECK(!shouldReleaseStagingSlot(oversized, 10, 100, 0, true, true));
+        CHECK(!shouldReleaseStagingSlot(256u * 1024u, 10, 100, 0, true, true));
+    }
+
+    // ---- 8. computeStagingTrimWaitMs: inactive, active, and elapsed states.
+    {
+        const auto t0 = std::chrono::steady_clock::time_point{10000ms};
+
+        // Inactive when no oversized buffers or no upload timestamp recorded.
+        CHECK(!computeStagingTrimWaitMs(false, t0, t0 + 1000ms).has_value());
+        CHECK(!computeStagingTrimWaitMs(true, std::chrono::steady_clock::time_point{}, t0).has_value());
+
+        // Active before delay elapses: returns remaining ms (rounded up to at least 1 ms).
+        const auto fullWait = computeStagingTrimWaitMs(true, t0, t0);
+        CHECK(fullWait.has_value() && *fullWait == 5000);
+
+        const auto midWait = computeStagingTrimWaitMs(true, t0, t0 + 1500ms);
+        CHECK(midWait.has_value() && *midWait == 3500);
+
+        // Sub-millisecond remainder rounds up to 1 ms so the one-shot wait doesn't wake early.
+        const auto subMsWait = computeStagingTrimWaitMs(true, t0, t0 + 4999ms + 500us);
+        CHECK(subMsWait.has_value() && *subMsWait == 1);
+
+        // Clock behind lastUploadAt clamps elapsed to 0 and waits full delay.
+        const auto behindWait = computeStagingTrimWaitMs(true, t0, t0 - 250ms);
+        CHECK(behindWait.has_value() && *behindWait == 5000);
+
+        // Elapsed at or past delay returns 0.
+        const auto exactWait = computeStagingTrimWaitMs(true, t0, t0 + 5000ms);
+        CHECK(exactWait.has_value() && *exactWait == 0);
+
+        const auto pastWait = computeStagingTrimWaitMs(true, t0, t0 + 9000ms);
+        CHECK(pastWait.has_value() && *pastWait == 0);
+
+        // Non-positive delay is immediately elapsed.
+        const auto zeroDelay = computeStagingTrimWaitMs(true, t0, t0, 0ms);
+        CHECK(zeroDelay.has_value() && *zeroDelay == 0);
+    }
+
     std::println("test_texture_upload_helpers: PASS");
     return 0;
 }

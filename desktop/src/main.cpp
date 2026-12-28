@@ -2,6 +2,7 @@
 #include "app/event_wait_policy.hpp"
 #include "app/idle_wait.hpp"
 #include "app/internal.hpp"
+#include "app/texture_upload_helpers.hpp"
 #include "app_state.hpp"
 #include "core/gpu_deep_idle.hpp"
 #include "core/serve/daemon_control.hpp"
@@ -567,12 +568,26 @@ int main(int argc, char** argv) {
                 .noticeToastTimerActive = ui.noticeToastTimerActive,
                 .noticeToastRemainingSec = toastRemainingSec,
             });
+            const auto stagingTrimWaitMs =
+                !nonVisibleBeforeWait ? upix::app::computeStagingTrimWaitMs(
+                                            upix::app::hasOversizedStagingBuffers() && ctx.pendingUploads.empty(),
+                                            ctx.lastStagingUploadAt, std::chrono::steady_clock::now())
+                                      : std::nullopt;
             if (waitDecision.mode == upix::app::EventWaitMode::Poll) {
                 gotEvent = SDL_PollEvent(&event);
             } else if (!nonVisibleBeforeWait && ui.noticeToastTimerActive) {
-                const Sint32 waitMs = upix::app::computeNoticeToastWaitMs(
-                    ui.noticeToastElapsedSec, sinceLastTick, ui.noticeToastFading);
-                gotEvent = SDL_WaitEventTimeout(&event, waitMs);
+                Sint32 waitMs =
+                    upix::app::computeNoticeToastWaitMs(ui.noticeToastElapsedSec, sinceLastTick, ui.noticeToastFading);
+                if (stagingTrimWaitMs.has_value()) {
+                    waitMs = std::min(waitMs, static_cast<Sint32>(*stagingTrimWaitMs));
+                }
+                gotEvent = (waitMs > 0) ? SDL_WaitEventTimeout(&event, waitMs) : SDL_PollEvent(&event);
+            } else if (stagingTrimWaitMs.has_value()) {
+                Sint32 waitMs = static_cast<Sint32>(*stagingTrimWaitMs);
+                if (wakeupEventType == 0u) {
+                    waitMs = std::min(waitMs, static_cast<Sint32>(waitDecision.timeoutMs));
+                }
+                gotEvent = (waitMs > 0) ? SDL_WaitEventTimeout(&event, waitMs) : SDL_PollEvent(&event);
             } else if (wakeupEventType != 0u) {
                 gotEvent = SDL_WaitEvent(&event);
             } else {
@@ -728,9 +743,21 @@ int main(int argc, char** argv) {
 
             if (done) break;
 
+            const bool wasNonVisibleBefore = wasNonVisible;
             const bool isNonVisible = queryWindowVisibility(window).isNonVisible();
             if (upix::app::updateWindowVisibilityState(isNonVisible, wasNonVisible, redrawFrames)) {
+                if (!wasNonVisibleBefore) {
+                    upix::app::reclaimStagingBuffersOnNonVisible();
+                }
                 continue;
+            }
+
+            if (upix::app::hasOversizedStagingBuffers() && ctx.pendingUploads.empty()) {
+                const auto trimWait = upix::app::computeStagingTrimWaitMs(true, ctx.lastStagingUploadAt,
+                                                                          std::chrono::steady_clock::now());
+                if (trimWait.has_value() && *trimWait == 0) {
+                    upix::app::reclaimStagingBuffersForIdle();
+                }
             }
 
             if (ui.noticeToastTimerActive) {
