@@ -1334,6 +1334,178 @@ int main() {
         }
     }
 
+    // 16. Shared input merge & notice helpers: sync/async paths, folders, recursive updates, and busy guards
+    {
+        const fs::path helperDir = tmpRoot / "input_helpers";
+        const fs::path emptyDir = tmpRoot / "input_helpers_empty";
+        const fs::path onlyTxtDir = tmpRoot / "input_helpers_only_txt";
+        fs::create_directories(emptyDir, ec);
+        writeDummyFile(helperDir / "img1.png");
+        writeDummyFile(helperDir / "img2.jpg");
+        writeDummyFile(helperDir / "ignore.txt");
+        writeDummyFile(helperDir / "nested" / "img3.webp");
+        writeDummyFile(onlyTxtDir / "readme.txt");
+
+        const fs::path helperPrefs = tmpRoot / "input_helpers_prefs.json";
+        upix::gui::AppState app(helperPrefs.string());
+
+        auto waitUntil = [&](auto&& pred) {
+            const auto start = std::chrono::steady_clock::now();
+            while (!pred()) {
+                app.pollEvents();
+                if (pred()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(15));
+            }
+        };
+
+        // 16a. addPaths: deduplication, skipped-file warning, empty-directory warning
+        {
+            app.clearNotice();
+            app.addPaths({(helperDir / "img1.png").string(), (helperDir / "img1.png").string(),
+                          (helperDir / "ignore.txt").string(), (helperDir / "missing.png").string()});
+            auto s = app.snapshot();
+            CHECK(s.inputs.size() == 1);
+            CHECK(s.notice == upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, 2));
+            CHECK(s.notice_severity == upix::gui::NoticeSeverity::Warning);
+
+            const int seqBeforeDedup = s.notice_seq;
+            const std::uint64_t firstId = s.inputs[0].id;
+            app.addPaths({(helperDir / "img1.png").string(), (helperDir / "img2.jpg").string()});
+            s = app.snapshot();
+            CHECK(s.inputs.size() == 2);
+            CHECK(s.inputs[1].id > firstId);
+            CHECK(s.notice_seq == seqBeforeDedup);
+
+            app.addPaths({emptyDir.string()});
+            s = app.snapshot();
+            CHECK(s.inputs.size() == 2);
+            CHECK(s.notice == upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir));
+            CHECK(s.notice_severity == upix::gui::NoticeSeverity::Warning);
+        }
+
+        // 16b. addPathsAsync: deduplication, skipped-file warning, zero-item notices
+        {
+            app.clearInputs();
+            app.clearNotice();
+            const int seq0 = app.snapshot().notice_seq;
+            app.addPathsAsync({(helperDir / "img1.png").string(), (helperDir / "img1.png").string(),
+                               (helperDir / "ignore.txt").string(), (helperDir / "missing.png").string()});
+            waitUntil([&]() {
+                auto s = app.snapshot();
+                return s.inputs.size() == 1 && s.notice_seq > seq0;
+            });
+            auto s = app.snapshot();
+            CHECK(s.inputs.size() == 1);
+            CHECK(s.notice == upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, 2));
+            CHECK(s.notice_severity == upix::gui::NoticeSeverity::Warning);
+
+            const std::uint64_t firstId = s.inputs[0].id;
+            app.addPathsAsync({(helperDir / "img1.png").string(), (helperDir / "img2.jpg").string()});
+            waitUntil([&]() { return app.snapshot().inputs.size() == 2; });
+            s = app.snapshot();
+            CHECK(s.inputs.size() == 2);
+            CHECK(s.inputs[1].id > firstId);
+
+            // Zero-item skipped-file notice
+            const int seqBeforeSkipped = s.notice_seq;
+            app.addPathsAsync({(helperDir / "ignore.txt").string()});
+            waitUntil([&]() { return app.snapshot().notice_seq > seqBeforeSkipped; });
+            s = app.snapshot();
+            CHECK(s.inputs.size() == 2);
+            CHECK(s.notice == upix::i18n::fmt(upix::i18n::Key::NoticeIgnoredFilesFmt, 1));
+            CHECK(s.notice_severity == upix::gui::NoticeSeverity::Warning);
+
+            // Zero-item empty-directory notice
+            const int seqBeforeEmpty = s.notice_seq;
+            app.addPathsAsync({onlyTxtDir.string()});
+            waitUntil([&]() { return app.snapshot().notice_seq > seqBeforeEmpty; });
+            s = app.snapshot();
+            CHECK(s.inputs.size() == 2);
+            CHECK(s.notice == upix::i18n::tr(upix::i18n::Key::NoticeNoImagesInDir));
+            CHECK(s.notice_severity == upix::gui::NoticeSeverity::Warning);
+        }
+
+        // 16c. addFolder and addFolderAsync: recursive flag updates and image counts
+        {
+            app.clearInputs();
+            app.addFolder(helperDir.string(), false);
+            auto s = app.snapshot();
+            CHECK(!s.recursive);
+            CHECK(s.inputs.size() == 1);
+            CHECK(s.inputs[0].is_dir);
+            CHECK(s.inputs[0].count == 2);
+
+            app.clearInputs();
+            app.addFolder(helperDir.string(), true);
+            s = app.snapshot();
+            CHECK(s.recursive);
+            CHECK(s.inputs.size() == 1);
+            CHECK(s.inputs[0].is_dir);
+            CHECK(s.inputs[0].count == 3);
+
+            app.clearInputs();
+            app.addFolderAsync(helperDir.string(), false);
+            waitUntil([&]() { return app.snapshot().inputs.size() == 1; });
+            s = app.snapshot();
+            CHECK(!s.recursive);
+            CHECK(s.inputs[0].is_dir);
+            CHECK(s.inputs[0].count == 2);
+
+            app.clearInputs();
+            app.addFolderAsync(helperDir.string(), true);
+            waitUntil([&]() { return app.snapshot().inputs.size() == 1; });
+            s = app.snapshot();
+            CHECK(s.recursive);
+            CHECK(s.inputs[0].is_dir);
+            CHECK(s.inputs[0].count == 3);
+        }
+
+        // 16d. Busy-job guards (Running and Cancelling)
+        {
+            auto verifyBusyGuards = [&](upix::gui::JobPhase expectedPhase) {
+                auto before = app.snapshot();
+                CHECK(before.job.phase == expectedPhase);
+                const std::size_t countBefore = before.inputs.size();
+                const bool recBefore = before.recursive;
+                const int seqBefore = before.notice_seq;
+
+                app.addPaths({(helperDir / "img1.png").string()});
+                auto afterSync = app.snapshot();
+                CHECK(afterSync.inputs.size() == countBefore);
+                CHECK(afterSync.notice == upix::i18n::tr(upix::i18n::Key::NoticeJobRunning));
+                CHECK(afterSync.notice_severity == upix::gui::NoticeSeverity::Warning);
+                CHECK(afterSync.notice_seq == seqBefore + 1);
+
+                app.addPathsAsync({(helperDir / "img2.jpg").string()});
+                auto afterAsync = app.snapshot();
+                CHECK(afterAsync.inputs.size() == countBefore);
+                CHECK(afterAsync.notice == upix::i18n::tr(upix::i18n::Key::NoticeJobRunning));
+                CHECK(afterAsync.notice_severity == upix::gui::NoticeSeverity::Warning);
+                CHECK(afterAsync.notice_seq == seqBefore + 2);
+
+                // addFolder and addFolderAsync return silently when busy
+                app.addFolder(helperDir.string(), !recBefore);
+                auto afterFolder = app.snapshot();
+                CHECK(afterFolder.recursive == recBefore);
+                CHECK(afterFolder.inputs.size() == countBefore);
+                CHECK(afterFolder.notice_seq == seqBefore + 2);
+
+                app.addFolderAsync(helperDir.string(), !recBefore);
+                auto afterFolderAsync = app.snapshot();
+                CHECK(afterFolderAsync.recursive == recBefore);
+                CHECK(afterFolderAsync.inputs.size() == countBefore);
+                CHECK(afterFolderAsync.notice_seq == seqBefore + 2);
+            };
+
+            app.applyFixture("running");
+            verifyBusyGuards(upix::gui::JobPhase::Running);
+
+            app.cancelJob();
+            verifyBusyGuards(upix::gui::JobPhase::Cancelling);
+        }
+    }
+
     fs::remove_all(tmpRoot, ec);
     std::println("test_app_state_jobs: PASS");
     return 0;
