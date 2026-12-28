@@ -458,6 +458,7 @@ struct ExtractUnpackOptions {
     int unpack_error_code = 211;
     const char* unpack_error_message = "Vulkan output unpacking failed";
     const std::atomic<bool>* cancel_flag = nullptr;
+    std::vector<ncnn::VkMat>* unpack_keepalive = nullptr;
 };
 
 auto extract_and_unpack_tile(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,
@@ -524,8 +525,9 @@ struct ExtractedTile {
 auto extract_tile_for_blend(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,
                             const VkPipelineContext& vk_ctx, const NetIoIndexes& io, const ncnn::VkMat& in_gpu_chw,
                             const TileRegion& region, const TilePadInfo& pad_info, int channels, int out_width,
-                            int out_height, int overlap, int scale_factor,
-                            int transform_id = 0, float weight_scale = 1.0f) -> std::expected<ExtractedTile, EngineError>;
+                            int out_height, int overlap, int scale_factor, int transform_id = 0,
+                            float weight_scale = 1.0f, std::vector<ncnn::VkMat>* unpack_keepalive = nullptr)
+    -> std::expected<ExtractedTile, EngineError>;
 
 struct PreparedTile {
     TilePadInfo pad_info;
@@ -683,8 +685,8 @@ private:
 // preserving the bounded watchdog timeout and abandon-and-leak stall policy.
 class SlotSubmitter {
 public:
-    SlotSubmitter();
-    explicit SlotSubmitter(std::chrono::milliseconds timeout_override);
+    explicit SlotSubmitter(std::shared_ptr<std::mutex> submit_mutex = {});
+    explicit SlotSubmitter(std::chrono::milliseconds timeout_override, std::shared_ptr<std::mutex> submit_mutex = {});
     ~SlotSubmitter();
     SlotSubmitter(const SlotSubmitter&) = delete;
     SlotSubmitter& operator=(const SlotSubmitter&) = delete;
@@ -698,6 +700,7 @@ private:
     void ensure_thread_started();
     struct State;
     std::chrono::milliseconds timeout_;
+    std::shared_ptr<std::mutex> submit_mutex_;
     std::unique_ptr<State> state_;
 };
 
