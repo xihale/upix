@@ -627,7 +627,7 @@ void writePrefsToDisk(const PrefsData& data, const std::string& path) {
 
 bool AppState::applyPreset(const std::string& presetId) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (isJobBusy(snap_)) return false;
+    if (isJobBusy()) return false;
     const auto it = std::find_if(
         snap_.presets.begin(), snap_.presets.end(),
         [&](const WorkflowPreset& p) { return p.id == presetId; });
@@ -656,7 +656,7 @@ bool AppState::detachPreset() {
 
 bool AppState::saveActivePreset() {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (isJobBusy(snap_)) return false;
+    if (isJobBusy()) return false;
     if (snap_.active_preset_id.empty()) return false;
     const auto it = std::find_if(
         snap_.presets.begin(), snap_.presets.end(),
@@ -672,7 +672,7 @@ bool AppState::saveActivePreset() {
 
 bool AppState::savePresetAs(const std::string& rawName, std::string* errorOut) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (isJobBusy(snap_)) return false;
+    if (isJobBusy()) return false;
     const std::string trimmed = trimWhitespace(rawName);
     if (trimmed.empty()) {
         if (errorOut) *errorOut = upix::i18n::tr(upix::i18n::Key::InspectorPresetErrEmpty);
@@ -732,7 +732,7 @@ bool AppState::renamePreset(const std::string& presetId, const std::string& rawN
 
 bool AppState::resetActivePreset() {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (isJobBusy(snap_)) return false;
+    if (isJobBusy()) return false;
     if (snap_.active_preset_id.empty()) return false;
     const auto it = std::find_if(
         snap_.presets.begin(), snap_.presets.end(),
@@ -749,7 +749,7 @@ bool AppState::resetActivePreset() {
 
 bool AppState::deletePreset(const std::string& presetId) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (isJobBusy(snap_)) return false;
+    if (isJobBusy()) return false;
     const auto it = std::find_if(
         snap_.presets.begin(), snap_.presets.end(),
         [&](const WorkflowPreset& p) { return p.id == presetId; });
@@ -916,7 +916,7 @@ void AppState::setGpuId(int id) {
 
 void AppState::setTtaMode(bool enabled) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (isJobBusy(snap_)) return;
+    if (isJobBusy()) return;
     snap_.tta_mode = enabled;
     scheduleSavePrefs();
     publishLocked();

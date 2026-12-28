@@ -349,6 +349,11 @@ private:
     void loadPrefs();
     void scheduleSavePrefs();
     void updatePresetDirtyLocked();
+    bool isJobBusy() const;
+    std::optional<bool> beginPathAdd();
+    bool prepareFolderAdd(bool recursive);
+    void assignScanNotice(int skipped, bool emptyDir);
+    void mergeScannedItems(std::vector<InputItem>& items, int skipped, bool emptyDir);
     void assignNotice(std::string msg, NoticeSeverity severity);
     void publishLocked();
     void notifyWakeup();
