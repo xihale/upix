@@ -20,9 +20,11 @@
 // Pass --benchmark to print detailed latency numbers without enforcing the
 // POSIX latency threshold (useful for capturing before/after baselines).
 #include "core/distributed/coordinator.hpp"
+#include "core/distributed/coordinator_internal.hpp"
 #include "core/distributed/crypto_session.hpp"
 #include "core/distributed/identity.hpp"
 #include "core/distributed/protocol.hpp"
+#include "utils/codec_threads.hpp"
 #include "utils/crypto_sodium.hpp"
 #include "utils/image.hpp"
 #include "utils/network.hpp"
@@ -187,20 +189,20 @@ auto make_tiny_png() -> std::vector<uint8_t> {
     return std::move(*saved);
 }
 
-auto send_submit(TCPSocket& sock, EncryptedSession& session,
-                 const std::vector<uint8_t>& png_bytes, const std::string& tag) -> bool {
+auto send_submit(TCPSocket& sock, EncryptedSession& session, const std::vector<uint8_t>& input_bytes,
+                 const std::string& tag, const char* input_format = "png") -> bool {
     ClientTaskSubmit task{};
     std::strncpy(task.model_name, tag.c_str(), sizeof(task.model_name) - 1);
-    std::strncpy(task.input_format, "png", sizeof(task.input_format) - 1);
+    std::strncpy(task.input_format, input_format, sizeof(task.input_format) - 1);
     std::strncpy(task.output_format, "jpg", sizeof(task.output_format) - 1);
     task.tile_size = 64;
     task.tile_overlap = 8;
     task.output_quality = 90;
-    task.input_data_length = static_cast<uint32_t>(png_bytes.size());
+    task.input_data_length = static_cast<uint32_t>(input_bytes.size());
 
-    std::vector<uint8_t> payload(sizeof(task) + png_bytes.size());
+    std::vector<uint8_t> payload(sizeof(task) + input_bytes.size());
     std::memcpy(payload.data(), &task, sizeof(task));
-    std::memcpy(payload.data() + sizeof(task), png_bytes.data(), png_bytes.size());
+    std::memcpy(payload.data() + sizeof(task), input_bytes.data(), input_bytes.size());
     return send_sealed(sock, session, MessageType::MSG_CLIENT_SUBMIT,
                        payload.data(), payload.size());
 }
@@ -572,7 +574,99 @@ int main(int argc, char** argv) {
         sock.close();
     }
 
-    // ── 5. MSG_TASK_CANCEL while a second pipelined worker is parked in ordered_send
+    // ── 5. ScopedCodecThreadBudget propagation on worker & prefetch threads ──
+    {
+        TestCoordinatorEnv env(400);
+        const int expected_budget =
+            detail::plan_coordinator_codec_thread_budgets(std::thread::hardware_concurrency()).worker_codec_threads;
+        CHECK(expected_budget >= 1);
+        CHECK(current_codec_thread_budget() == 0);
+
+        // Encode a tiny WebP payload so both inline decode and ahead-decode
+        // exercise WebP decoding under the active worker budget.
+        Image tiny_img(16, 16, 3);
+        std::fill(tiny_img.data(), tiny_img.data() + tiny_img.size(), uint8_t{120});
+        auto webp_res = tiny_img.save_to_memory("webp", 85);
+        CHECK(webp_res.has_value());
+        const auto& webp_bytes = *webp_res;
+
+        constexpr int kNumSubmits = 5;
+        std::mutex obs_mtx;
+        std::vector<int> observed_budgets;
+        std::atomic<int> inflight_count{0};
+        std::atomic<bool> release_gate{false};
+
+        env.coordinator.set_local_task_handler(
+            [&](const std::string& model_name, int w, int h, int c, std::function<void(float)>,
+                const std::atomic<bool>*) -> std::expected<std::vector<uint8_t>, CoordinatorError> {
+                CHECK(w == 16 && h == 16 && c == 3);
+                const int active_budget = current_codec_thread_budget();
+                {
+                    std::lock_guard<std::mutex> lk(obs_mtx);
+                    observed_budgets.push_back(active_budget);
+                }
+                const int idx = std::stoi(model_name);
+                if (idx < static_cast<int>(detail::kCoordinatorMaxInflightTasks)) {
+                    inflight_count.fetch_add(1, std::memory_order_release);
+                    while (!release_gate.load(std::memory_order_acquire)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
+                }
+                std::vector<uint8_t> out(model_name.begin(), model_name.end());
+                return out;
+            });
+        env.start(400);
+
+        auto [sock, session] = env.connect_authenticated();
+
+        // Submit 5 tasks back-to-back: tasks 0..2 fill kMaxInflightTasks (3)
+        // while held at the gate, so task 3 triggers start_ahead_decode() on
+        // the queued head entry before slots open up.
+        for (int i = 0; i < kNumSubmits; ++i) {
+            CHECK(send_submit(sock, session, webp_bytes, std::to_string(i), "webp"));
+        }
+        for (int wait_i = 0; wait_i < 200; ++wait_i) {
+            if (inflight_count.load(std::memory_order_acquire) >=
+                static_cast<int>(detail::kCoordinatorMaxInflightTasks)) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        // Brief pause so pump_session_submits stages task 3 and launches ahead-decode.
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        release_gate.store(true, std::memory_order_release);
+
+        for (int i = 0; i < kNumSubmits; ++i) {
+            for (;;) {
+                auto frame = recv_sealed(sock, session);
+                CHECK(frame.has_value());
+                if (frame->first.type == MessageType::MSG_TASK_PROGRESS) continue;
+                CHECK(frame->first.type == MessageType::MSG_CLIENT_RESPONSE);
+                CHECK(frame->second.size() >= sizeof(ClientTaskResponse));
+                ClientTaskResponse resp{};
+                std::memcpy(&resp, frame->second.data(), sizeof(resp));
+                CHECK(resp.success == 1);
+                std::string payload(reinterpret_cast<const char*>(frame->second.data() + sizeof(ClientTaskResponse)),
+                                    resp.result_data_length);
+                CHECK(payload == std::to_string(i));
+                break;
+            }
+        }
+
+        sock.close();
+        env.coordinator.stop();
+
+        CHECK(current_codec_thread_budget() == 0);
+        CHECK(observed_budgets.size() == static_cast<size_t>(kNumSubmits));
+        for (int budget : observed_budgets) {
+            CHECK(budget == expected_budget);
+            CHECK(budget >= 1);
+        }
+        std::println("OK coordinator_codec_thread_budgets: {} workers observed budget={}", observed_budgets.size(),
+                     expected_budget);
+    }
+
+    // ── 6. MSG_TASK_CANCEL while a second pipelined worker is parked in ordered_send
     {
         TestCoordinatorEnv env(400);
         std::atomic<bool> first_started{false};
