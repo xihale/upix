@@ -51,7 +51,11 @@ import io.upix.viewmodel.DeviceViewModel
 import io.upix.viewmodel.MainUiState
 import io.upix.viewmodel.MainViewModel
 import io.upix.viewmodel.ModelsViewModel
+import io.upix.viewmodel.ProcessingUiState
 import io.upix.viewmodel.ProcessingViewModel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 /**
  * 导航图自行解析三个 ViewModel（与 UpixApp 同一 Activity 级
@@ -112,9 +116,18 @@ fun UpixNavigation(
         popExitTransition = { NavPopExitTransition }
     ) {
         composable(AppScreen.Home.route) {
-            // 高频流在目的地内收集：处理进度/下载进度/连接状态只失效本目的地。
-            val processingUiState by processingViewModel.uiState.collectAsStateWithLifecycle()
-            val modelsUiState by modelsViewModel.uiState.collectAsStateWithLifecycle()
+            // 仅收集低频处理摘要与连接状态；高频任务进度（4 Hz）和远程模型下载进度
+            // （10 Hz）下沉到 StageProcessingOverlay / QueueBottomSheetContent /
+            // RemoteModelsSheet 叶子作用域收集，避免 HomeScreen 及其静态子组件重组。
+            val initialProcessingSummary = remember(processingViewModel) {
+                processingViewModel.uiState.value.withoutTaskForHomeSummary()
+            }
+            val processingSummaryFlow = remember(processingViewModel) {
+                processingViewModel.uiState.toHomeLowFrequencySummary()
+            }
+            val processingUiState by processingSummaryFlow.collectAsStateWithLifecycle(
+                initialValue = initialProcessingSummary
+            )
             val connectionState by deviceViewModel.connectionState.collectAsStateWithLifecycle()
             val connectedEndpoint by deviceViewModel.connectedEndpoint.collectAsStateWithLifecycle()
             val remoteFallbackMessage by processingViewModel.remoteFallbackMessage.collectAsStateWithLifecycle()
@@ -130,14 +143,173 @@ fun UpixNavigation(
             }
 
             // 处理完成后清空主页 hero（已选图片）：按 taskId 消费一次，
-            // 旋转/返回重放不再清掉用户新选的图。
+            // 旋转/返回重放不再清掉用户新选的图；在 LaunchedEffect 内直接收集，
+            // 不在组合阶段读取 task 字段。
             var lastClearedTaskId by rememberSaveable { mutableStateOf<String?>(null) }
-            LaunchedEffect(processingUiState.task?.id, processingUiState.task?.status) {
-                val task = processingUiState.task
-                if (task?.status == ProcessingStatus.COMPLETED && lastClearedTaskId != task.id) {
-                    lastClearedTaskId = task.id
-                    mainViewModel.clearSelectedImage()
-                }
+            LaunchedEffect(processingViewModel, mainViewModel) {
+                processingViewModel.uiState
+                    .map { state -> state.task?.let { task -> task.id to task.status } }
+                    .distinctUntilChanged()
+                    .collect { taskSnapshot ->
+                        if (taskSnapshot != null &&
+                            taskSnapshot.second == ProcessingStatus.COMPLETED &&
+                            lastClearedTaskId != taskSnapshot.first
+                        ) {
+                            lastClearedTaskId = taskSnapshot.first
+                            mainViewModel.clearSelectedImage()
+                        }
+                    }
+            }
+
+            val homeCallbacks = remember(
+                context,
+                mainViewModel,
+                processingViewModel,
+                modelsViewModel,
+                inputSelection,
+                logRepository,
+                scope,
+                navController
+            ) {
+                HomeCallbacks(
+                    onClearRemoteFallbackMessage = processingViewModel::clearRemoteFallbackMessage,
+                    onSelectModel = mainViewModel::selectModel,
+                    onSelectScale = mainViewModel::selectModelByScale,
+                    onSelectImages = inputSelection::pickImages,
+                    onSelectImageFolder = inputSelection::pickImageFolder,
+                    onClearInputSources = {
+                        mainViewModel.clearSelectedImage()
+                        processingViewModel.clearBatchQueue()
+                    },
+                    onRemoveInputSource = { source ->
+                        mainViewModel.removeInputSource(source)
+                        processingViewModel.removeQueuedBatchesBySource(source)
+                    },
+                    onSelectOutputFolder = inputSelection::pickOutputFolder,
+                    onToggleOverwriteOriginal = mainViewModel::setOverwriteOriginalImage,
+                    onToggleBackupOriginal = mainViewModel::setBackupOriginalImage,
+                    onToggleProcessNestedFolders = mainViewModel::setProcessNestedFolders,
+                    onToggleSkipSrMarkedInputs = mainViewModel::setSkipSrMarkedInputs,
+                    onSelectOutputFormat = mainViewModel::setOutputImageFormat,
+                    onRefreshRemoteModels = modelsViewModel::refreshRemoteModels,
+                    onDownloadRemoteModel = modelsViewModel::downloadRemoteModel,
+                    onDismissDownloadError = modelsViewModel::dismissDownloadError,
+                    onStartProcessing = { onOpenModelDownload ->
+                        startProcessing(
+                            context = context,
+                            mainUiState = mainViewModel.uiState.value,
+                            processingUiState = processingViewModel.uiState.value,
+                            processingViewModel = processingViewModel,
+                            logRepository = logRepository,
+                            startQueueWithWritePermissionCheck = inputSelection::startQueueWithWritePermissionCheck,
+                            onOpenModelDownload = onOpenModelDownload
+                        )
+                    },
+                    onStartBatchQueue = {
+                        val currentMainState = mainViewModel.uiState.value
+                        processingViewModel.syncPendingQueueDefaults(
+                            distributedMode = currentMainState.useRemote,
+                            outputDirectoryUri = currentMainState.selectedOutputDirectoryUri,
+                            overwriteOriginal = currentMainState.overwriteOriginalImage,
+                            backupOriginal = currentMainState.backupOriginalImage,
+                            processNestedFolders = currentMainState.processNestedFolders,
+                            skipSrMarkedInputs = currentMainState.skipSrMarkedInputs,
+                            modelName = currentMainState.selectedModel?.name
+                        )
+                        inputSelection.startQueueWithWritePermissionCheck(null)
+                    },
+                    onPauseBatchQueue = processingViewModel::pauseBatchQueue,
+                    onRetryQueuedBatch = { batchId ->
+                        processingViewModel.retryQueuedBatch(batchId, autoStart = true)
+                    },
+                    onRetryQueuedBatchFailedOnly = { batchId ->
+                        processingViewModel.retryQueuedBatchFailedOnly(batchId, autoStart = true)
+                    },
+                    onOpenQueuedBatchOutput = { batchId ->
+                        openQueuedBatchOutput(
+                            context = context,
+                            batchId = batchId,
+                            processingViewModel = processingViewModel,
+                            logRepository = logRepository,
+                            scope = scope
+                        )
+                    },
+                    onShareQueuedBatchOutput = { batchId ->
+                        shareQueuedBatchOutput(
+                            context = context,
+                            batchId = batchId,
+                            processingViewModel = processingViewModel,
+                            logRepository = logRepository,
+                            scope = scope
+                        )
+                    },
+                    onShareImageSource = { source ->
+                        shareImageSource(
+                            context = context,
+                            rawSource = source,
+                            logRepository = logRepository,
+                            scope = scope
+                        )
+                    },
+                    onShareImageSources = { sources ->
+                        shareImageSources(
+                            context = context,
+                            rawSources = sources,
+                            logRepository = logRepository,
+                            scope = scope
+                        )
+                    },
+                    onRemoveQueuedBatch = { batchId ->
+                        removeQueuedBatch(
+                            batchId = batchId,
+                            mainViewModel = mainViewModel,
+                            processingViewModel = processingViewModel
+                        )
+                    },
+                    onClearBatchQueue = {
+                        clearBatchQueue(
+                            mainUiState = mainViewModel.uiState.value,
+                            mainViewModel = mainViewModel,
+                            processingViewModel = processingViewModel
+                        )
+                    },
+                    onCancelProcessing = processingViewModel::cancelProcessing,
+                    onResumeProcessing = processingViewModel::resumeLastProcessing,
+                    onRetryFailedItems = processingViewModel::retryFailedItems,
+                    onResumePendingItem = processingViewModel::resumePendingItem,
+                    onRetryFailedItem = processingViewModel::retryFailedItem,
+                    onDiscardCheckpoint = processingViewModel::discardCheckpoint,
+                    onRestoreBackup = {
+                        restoreBackup(
+                            context = context,
+                            mainUiState = mainViewModel.uiState.value,
+                            processingViewModel = processingViewModel,
+                            scope = scope,
+                            onBackupAvailabilityChanged = { hasBackupAvailable = it }
+                        )
+                    },
+                    onCancelDownload = modelsViewModel::cancelDownload,
+                    onResolveQueuedBatchOutputUri = processingViewModel::outputUriForQueuedBatch,
+                    onResolveQueuedBatchOutputUris = processingViewModel::outputUrisForQueuedBatch,
+                    onResolveQueuedBatchPreviewPair = processingViewModel::previewPairForQueuedBatch,
+                    onOpenHelp = {
+                        navController.navigate(AppScreen.Help.route)
+                    },
+                    onDismissLastRunOutcome = processingViewModel::dismissLastRunOutcome,
+                    onClearAutoUploadError = mainViewModel::clearAutoUploadError,
+                    onSelectOutputSizeMode = mainViewModel::setOutputSizeMode,
+                    onSelectOutputScale = mainViewModel::setOutputScale,
+                    onChangeOutputDimensions = mainViewModel::setOutputDimensions,
+                    onSelectResizeFilter = mainViewModel::setResizeFilter,
+                    onSelectModelSource = modelsViewModel::selectModelSource,
+                    onToggleTtaMode = mainViewModel::setTtaMode,
+                    onToggleDoubleUpscale = mainViewModel::setDoubleUpscale,
+                    onRefreshRemoteModelsIfEmpty = {
+                        if (modelsViewModel.uiState.value.remoteModels.isEmpty()) {
+                            modelsViewModel.refreshRemoteModels()
+                        }
+                    }
+                )
             }
 
             DestinationContainer {
@@ -147,142 +319,11 @@ fun UpixNavigation(
                     connectionState = connectionState,
                     connectedEndpoint = connectedEndpoint,
                     remoteFallbackMessage = remoteFallbackMessage,
-                    remoteUiState = modelsUiState,
                     hasBackupAvailable = hasBackupAvailable,
                     countFolderImages = processingViewModel::countFolderImages,
-                    callbacks = HomeCallbacks(
-                        onClearRemoteFallbackMessage = processingViewModel::clearRemoteFallbackMessage,
-                        onSelectModel = mainViewModel::selectModel,
-                        onSelectScale = mainViewModel::selectModelByScale,
-                        onSelectImages = inputSelection::pickImages,
-                        onSelectImageFolder = inputSelection::pickImageFolder,
-                        onClearInputSources = {
-                            mainViewModel.clearSelectedImage()
-                            processingViewModel.clearBatchQueue()
-                        },
-                        onRemoveInputSource = { source ->
-                            mainViewModel.removeInputSource(source)
-                            processingViewModel.removeQueuedBatchesBySource(source)
-                        },
-                        onSelectOutputFolder = inputSelection::pickOutputFolder,
-                        onToggleOverwriteOriginal = mainViewModel::setOverwriteOriginalImage,
-                        onToggleBackupOriginal = mainViewModel::setBackupOriginalImage,
-                        onToggleProcessNestedFolders = mainViewModel::setProcessNestedFolders,
-                        onToggleSkipSrMarkedInputs = mainViewModel::setSkipSrMarkedInputs,
-                        onSelectOutputFormat = mainViewModel::setOutputImageFormat,
-                        onRefreshRemoteModels = modelsViewModel::refreshRemoteModels,
-                        onDownloadRemoteModel = modelsViewModel::downloadRemoteModel,
-                        onDismissDownloadError = modelsViewModel::dismissDownloadError,
-                        onStartProcessing = { onOpenModelDownload ->
-                            startProcessing(
-                                context = context,
-                                mainUiState = mainUiState,
-                                processingUiState = processingUiState,
-                                processingViewModel = processingViewModel,
-                                logRepository = logRepository,
-                                startQueueWithWritePermissionCheck = inputSelection::startQueueWithWritePermissionCheck,
-                                onOpenModelDownload = onOpenModelDownload
-                            )
-                        },
-                        onStartBatchQueue = {
-                            processingViewModel.syncPendingQueueDefaults(
-                                distributedMode = mainUiState.useRemote,
-                                outputDirectoryUri = mainUiState.selectedOutputDirectoryUri,
-                                overwriteOriginal = mainUiState.overwriteOriginalImage,
-                                backupOriginal = mainUiState.backupOriginalImage,
-                                processNestedFolders = mainUiState.processNestedFolders,
-                                skipSrMarkedInputs = mainUiState.skipSrMarkedInputs,
-                                modelName = mainUiState.selectedModel?.name
-                            )
-                            inputSelection.startQueueWithWritePermissionCheck(null)
-                        },
-                        onPauseBatchQueue = processingViewModel::pauseBatchQueue,
-                        onRetryQueuedBatch = { batchId ->
-                            processingViewModel.retryQueuedBatch(batchId, autoStart = true)
-                        },
-                        onRetryQueuedBatchFailedOnly = { batchId ->
-                            processingViewModel.retryQueuedBatchFailedOnly(batchId, autoStart = true)
-                        },
-                        onOpenQueuedBatchOutput = { batchId ->
-                            openQueuedBatchOutput(
-                                context = context,
-                                batchId = batchId,
-                                processingViewModel = processingViewModel,
-                                logRepository = logRepository,
-                                scope = scope
-                            )
-                        },
-                        onShareQueuedBatchOutput = { batchId ->
-                            shareQueuedBatchOutput(
-                                context = context,
-                                batchId = batchId,
-                                processingViewModel = processingViewModel,
-                                logRepository = logRepository,
-                                scope = scope
-                            )
-                        },
-                        onShareImageSource = { source ->
-                            shareImageSource(
-                                context = context,
-                                rawSource = source,
-                                logRepository = logRepository,
-                                scope = scope
-                            )
-                        },
-                        onShareImageSources = { sources ->
-                            shareImageSources(
-                                context = context,
-                                rawSources = sources,
-                                logRepository = logRepository,
-                                scope = scope
-                            )
-                        },
-                        onRemoveQueuedBatch = { batchId ->
-                            removeQueuedBatch(
-                                batchId = batchId,
-                                mainViewModel = mainViewModel,
-                                processingViewModel = processingViewModel
-                            )
-                        },
-                        onClearBatchQueue = {
-                            clearBatchQueue(
-                                mainUiState = mainUiState,
-                                mainViewModel = mainViewModel,
-                                processingViewModel = processingViewModel
-                            )
-                        },
-                        onCancelProcessing = processingViewModel::cancelProcessing,
-                        onResumeProcessing = processingViewModel::resumeLastProcessing,
-                        onRetryFailedItems = processingViewModel::retryFailedItems,
-                        onResumePendingItem = processingViewModel::resumePendingItem,
-                        onRetryFailedItem = processingViewModel::retryFailedItem,
-                        onDiscardCheckpoint = processingViewModel::discardCheckpoint,
-                        onRestoreBackup = {
-                            restoreBackup(
-                                context = context,
-                                mainUiState = mainUiState,
-                                processingViewModel = processingViewModel,
-                                scope = scope,
-                                onBackupAvailabilityChanged = { hasBackupAvailable = it }
-                            )
-                        },
-                        onCancelDownload = modelsViewModel::cancelDownload,
-                        onResolveQueuedBatchOutputUri = processingViewModel::outputUriForQueuedBatch,
-                        onResolveQueuedBatchOutputUris = processingViewModel::outputUrisForQueuedBatch,
-                        onResolveQueuedBatchPreviewPair = processingViewModel::previewPairForQueuedBatch,
-                        onOpenHelp = {
-                            navController.navigate(AppScreen.Help.route)
-                        },
-                        onDismissLastRunOutcome = processingViewModel::dismissLastRunOutcome,
-                        onClearAutoUploadError = mainViewModel::clearAutoUploadError,
-                        onSelectOutputSizeMode = mainViewModel::setOutputSizeMode,
-                        onSelectOutputScale = mainViewModel::setOutputScale,
-                        onChangeOutputDimensions = mainViewModel::setOutputDimensions,
-                        onSelectResizeFilter = mainViewModel::setResizeFilter,
-                        onSelectModelSource = modelsViewModel::selectModelSource,
-                        onToggleTtaMode = mainViewModel::setTtaMode,
-                        onToggleDoubleUpscale = mainViewModel::setDoubleUpscale
-                    )
+                    callbacks = homeCallbacks,
+                    taskFlow = processingViewModel.taskFlow,
+                    remoteUiStateFlow = modelsViewModel.uiState
                 )
             }
         }
@@ -505,3 +546,9 @@ private fun DestinationContainer(content: @Composable () -> Unit) {
         content()
     }
 }
+
+internal fun ProcessingUiState.withoutTaskForHomeSummary(): ProcessingUiState =
+    if (task == null) this else copy(task = null)
+
+internal fun Flow<ProcessingUiState>.toHomeLowFrequencySummary(): Flow<ProcessingUiState> =
+    map { state -> state.withoutTaskForHomeSummary() }.distinctUntilChanged()

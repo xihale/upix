@@ -265,14 +265,14 @@ private:
 
 struct U8QueueRuntimeState {
     // Command buffers are declared BEFORE watchdog_submitter so
-    // ~WatchdogSubmitter() always joins its 2 worker threads before any
+    // ~WatchdogSubmitter() always joins its FIFO worker thread before any
     // VkCompute is destroyed.
     std::unique_ptr<ncnn::VkCompute> init_cmd;
     std::array<std::unique_ptr<ncnn::VkCompute>, 2> chunk_cmds;
     WatchdogSubmitter watchdog_submitter;
     PooledHostPublisher host_publisher;
 
-    U8QueueRuntimeState() : watchdog_submitter(2) {}
+    U8QueueRuntimeState() : watchdog_submitter(1) {}
 };
 
 void U8QueueRuntimeStateDeleter::operator()(U8QueueRuntimeState* ptr) const noexcept {
@@ -381,10 +381,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             state.band_count = band_geo.band_count;
             state.band_last_region = band_geo.last_region;
             state.max_band_span = band_geo.max_band_span;
-            // Single-image runs defer prior-chunk fence waits until right before
-            // submission, so 1x band_geo.ring_slots suffices; multi-task runs
-            // retain up to 2x slots so disjoint chunks can overlap on the GPU.
-            // Accounted for in the OOM preflight below.
+            // Chunks submit through a single FIFO WatchdogSubmitter worker, so
+            // cross-chunk band-slot overlap cannot occur and 1x band_geo.ring_slots
+            // suffices for both single-task and multi-task runs. Accounted for in
+            // the OOM preflight below.
             state.band_ring_slots = detail::u8_queue_band_ring_slots(
                 tasks.size(), band_geo.ring_slots, state.band_count);
             state.next_band_to_flush = 0;
@@ -825,7 +825,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
 
         auto flush_queue_band = [&](ncnn::VkCompute& cmd, ncnn::Option& dl_opt, QueueTaskState& state, int b,
                                     std::vector<detail::BandFlushCopy>& copies, int owner_chunk_slot,
-                                    bool* depends_on_other_slot,
                                     const char* mismatch_msg) -> std::expected<void, EngineError> {
             QueueTaskState::BandSlot& slot =
                 state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
@@ -834,10 +833,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             }
             if (owner_chunk_slot >= 0) {
                 const uint8_t owner_bit = static_cast<uint8_t>(1u << owner_chunk_slot);
-                const uint8_t other_bit = static_cast<uint8_t>(1u << (owner_chunk_slot ^ 1));
-                if ((slot.inflight_slot_mask & other_bit) != 0 && depends_on_other_slot != nullptr) {
-                    *depends_on_other_slot = true;
-                }
                 slot.inflight_slot_mask |= owner_bit;
             }
             const int row0 = b * state.band_rows;
@@ -1016,10 +1011,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
 
             auto perf_t_rec_start = std::chrono::steady_clock::now();
             size_t scheduled_tiles = 0;
-            bool depends_on_other_slot = false;
-            const size_t other_slot = slot_idx ^ 1;
             const uint8_t slot_bit = static_cast<uint8_t>(1u << slot_idx);
-            const uint8_t other_bit = static_cast<uint8_t>(1u << other_slot);
 
             size_t idle_rounds = 0;
             while (scheduled_tiles < submit_budget && idle_rounds < states.size()) {
@@ -1072,14 +1064,11 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
 
                     // Claim bands and batch any pending recycle clears into this
                     // chunk's command buffer before the tile executes/blends.
-                    // If the other chunk slot still owns a band slot, defer the
-                    // fence wait until right before GPU submission.
+                    // Cross-chunk ordering on shared band slots is guaranteed by
+                    // the single FIFO WatchdogSubmitter worker.
                     for (int b = first_band; b <= last_band; ++b) {
                         QueueTaskState::BandSlot& bslot =
                             state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
-                        if ((bslot.inflight_slot_mask & other_bit) != 0) {
-                            depends_on_other_slot = true;
-                        }
                         if (bslot.band != b) {
                             if (bslot.needs_clear) {
                                 detail::record_clear_acc_weight(
@@ -1172,10 +1161,9 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                                                    state.next_band_to_flush,
                                                    static_cast<int>(state.region_cursor) - 1)) {
                         const int b = state.next_band_to_flush++;
-                        if (auto flushed =
-                                flush_queue_band(cmd, slot_vk_ctx[slot_idx].opt, state, b, cs.band_flush_copies,
-                                                 static_cast<int>(slot_idx), &depends_on_other_slot,
-                                                 "u8 queue band flush before its last region");
+                        if (auto flushed = flush_queue_band(cmd, slot_vk_ctx[slot_idx].opt, state, b,
+                                                            cs.band_flush_copies, static_cast<int>(slot_idx),
+                                                            "u8 queue band flush before its last region");
                             !flushed.has_value()) {
                             return fail_with_drain(flushed.error());
                         }
@@ -1202,9 +1190,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             auto perf_t_rec_end = std::chrono::steady_clock::now();
             if (cs_perf) perf_record_ms += std::chrono::duration<double, std::milli>(perf_t_rec_end - perf_t_rec_start).count();
 
-            // Ensure initial band clears and in_gpu_full upload have completed
-            // before submitting Chunk 0 so concurrent Chunk 0 / Chunk 1 queues
-            // never read uninitialized input pixels.
+            // FIFO submission ensures init_cmd always finishes before Chunk 0
+            // runs on the GPU; await init_future here so init_cmd has completed
+            // and succeeded before clearing u8_upload_staging and resetting
+            // init_cmd.
             if (init_pending) {
                 auto perf_t_init_wait = std::chrono::steady_clock::now();
                 auto init_res = runtime->watchdog_submitter.wait_inflight(init_future);
@@ -1225,15 +1214,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     return fail_with_drain(EngineError{
                         206, std::format("Vulkan queue init failed (error {})", init_res.value()),
                         /*transient_gpu=*/true});
-                }
-            }
-
-            // Wait for the prior chunk's GPU fence only when this chunk touches
-            // a band slot still owned by `other_slot`, after CPU recording has
-            // already overlapped with `other_slot`'s GPU execution.
-            if (depends_on_other_slot && chunk_slots[other_slot].pending) {
-                if (auto flushed = flush_chunk_slot(other_slot); !flushed.has_value()) {
-                    return fail_with_drain(flushed.error());
                 }
             }
 
@@ -1285,7 +1265,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     const int b = state.next_band_to_flush++;
                     if (auto flushed = flush_queue_band(tail_cmd, opt, state, b, tail_copies,
                                                         /*owner_chunk_slot=*/-1,
-                                                        /*depends_on_other_slot=*/nullptr,
                                                         "u8 queue band tail flush before its last region");
                         !flushed.has_value()) {
                         return fail_with_drain(flushed.error());
