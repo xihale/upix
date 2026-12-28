@@ -51,6 +51,8 @@
     <string name="home_start_upscaling">Start</string>
     <string name="home_stop_processing">Stop</string>
     <string name="home_open_queue_cd">Open queue</string>
+    <string name="home_animated_flatten_warning">Animated image detected: on-device Android processing upscales and saves the first frame only. Connect to Upix PC or use Desktop/CLI for full multi-frame animation.</string>
+    <string name="home_animated_remote_flatten_warning">Animated image detected: selected output format only supports static images and will save the first frame only. Choose Match input or WebP to preserve animation on PC.</string>
 
     <!-- Home hero area -->
     <string name="hero_thumbnail_corrupted">Corrupted</string>

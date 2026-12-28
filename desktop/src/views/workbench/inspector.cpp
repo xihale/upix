@@ -80,6 +80,8 @@ OutputFormatSpec resolveOutputFormat(const upix::gui::Snapshot& snap,
             spec.effectiveFmt = "jpg";
         } else if (std::string_view(inferredFmt) == "WebP") {
             spec.effectiveFmt = "webp";
+        } else if (std::string_view(inferredFmt) == "GIF") {
+            spec.effectiveFmt = "gif";
         } else if (std::string_view(inferredFmt) == "AVIF") {
             spec.effectiveFmt = "avif";
         } else if (std::string_view(inferredFmt) == "TIFF") {
@@ -687,6 +689,57 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Slot hdr2Slot = sec2.slot(flex::Auto(), flex::Fixed(hdr2H));
     const flex::Slot fmtSegSlot = sec2.slot(flex::Auto(), flex::Fixed(dp(34.0f)));
 
+    const bool activeIsAnimated = activeItem && activeItem->is_animated;
+    const bool effIsAnimatedFmt = (fmtSpec.effectiveFmt == "gif" || fmtSpec.effectiveFmt == "webp");
+    const bool showAnimHint = activeIsAnimated && effIsAnimatedFmt;
+    const bool showAnimFlattenWarn = activeIsAnimated && !effIsAnimatedFmt && !fmtSpec.effectiveFmt.empty();
+    const char* srcFmtLbl = activeIsAnimated ? inferInputFormatLabel(activeItem) : "";
+    const char* switchTargetFmt = (std::string_view(srcFmtLbl) == "WebP") ? "webp" : "gif";
+    const char* switchTargetLbl = (std::string_view(srcFmtLbl) == "WebP") ? "WebP" : "GIF";
+    const char* effFmtUpper = (fmtSpec.effectiveFmt == "gif")                                     ? "GIF"
+                              : (fmtSpec.effectiveFmt == "webp")                                  ? "WebP"
+                              : (fmtSpec.effectiveFmt == "png")                                   ? "PNG"
+                              : (fmtSpec.effectiveFmt == "jpg" || fmtSpec.effectiveFmt == "jpeg") ? "JPEG"
+                              : (fmtSpec.effectiveFmt == "avif")                                  ? "AVIF"
+                              : (fmtSpec.effectiveFmt == "tiff" || fmtSpec.effectiveFmt == "tif") ? "TIFF"
+                              : (fmtSpec.effectiveFmt == "bmp")                                   ? "BMP"
+                                                                                                  : "PNG";
+    const int animFramesDisplay = (activeItem && activeItem->frame_count > 1) ? activeItem->frame_count : 2;
+    char animHintBuf[160] = {};
+    char animWarnBuf[224] = {};
+    char animSwitchBtnBuf[64] = {};
+    if (showAnimHint) {
+        formatKeyInto(animHintBuf, Key::AnimAllFramesHintFmt, animFramesDisplay, effFmtUpper);
+    } else if (showAnimFlattenWarn) {
+        formatKeyInto(animWarnBuf, Key::AnimFlattenWarnFmt, effFmtUpper);
+        formatKeyInto(animSwitchBtnBuf, Key::AnimSwitchFormatBtnFmt, switchTargetLbl);
+    }
+    const float animInnerW = std::max(dp(120.0f), scrollViewport.w - dp(40.0f));
+    const ImVec2 animHintSz =
+        showAnimHint ? sansFont->CalcTextSizeA(snapFontPx(labelFs), FLT_MAX, animInnerW, animHintBuf) : ImVec2{};
+    const ImVec2 animWarnSz = showAnimFlattenWarn
+                                  ? sansFont->CalcTextSizeA(snapFontPx(labelFs), FLT_MAX,
+                                                            std::max(dp(80.0f), animInnerW - dp(20.0f)), animWarnBuf)
+                                  : ImVec2{};
+    const float animSwitchBtnH = dp(26.0f);
+    const flex::Slot animHintSlot = sec2.slot({
+        .width = flex::Auto(),
+        .height = flex::Fixed(std::max(labelFs, std::ceil(animHintSz.y) + dp(2.0f))),
+        .visible = showAnimHint,
+    });
+    auto animWarnCard = sec2.col({
+        .padding = flex::Edges::xy(dp(10.0f), dp(8.0f)),
+        .gap = dp(8.0f),
+        .visible = showAnimFlattenWarn,
+    });
+    const flex::Slot animWarnTxtSlot =
+        animWarnCard.slot(flex::Auto(), flex::Fixed(std::max(labelFs, std::ceil(animWarnSz.y) + dp(2.0f))));
+    const flex::Slot animWarnBtnSlot = animWarnCard.slot({
+        .width = flex::Auto(),
+        .height = flex::Fixed(animSwitchBtnH),
+        .visible = showAnimFlattenWarn && !snap.overwrite_original,
+    });
+
     // Output sizing group: Native / Scale / Custom + live target resolution readout.
     auto sizeGroup = sec2.col({.gap = dp(8.0f)});
     auto sizeHeadRow = sizeGroup.row({
@@ -899,6 +952,10 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
 
     const flex::Rect hdr2R = fx.rect(hdr2Slot);
     const flex::Rect fmtSegR = fx.rect(fmtSegSlot);
+    const flex::Rect animHintR = fx.rect(animHintSlot);
+    const flex::Rect animWarnCardR = fx.rect(animWarnCard);
+    const flex::Rect animWarnTxtR = fx.rect(animWarnTxtSlot);
+    const flex::Rect animWarnBtnR = fx.rect(animWarnBtnSlot);
     const flex::Rect sizeLblR = fx.rect(sizeLblSlot);
     const flex::Rect sizeResR = fx.rect(sizeResSlot);
     const flex::Rect sizeModeSegR = fx.rect(sizeModeSegSlot);
@@ -1267,27 +1324,45 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     // ── Section 2: 输出 ──
     ctl::eyebrowHeader(dl, mediumFont, hdr2R.p0(), tr(Key::InspectorSecOutput));
 
-    const char* fmtLabels[7] = {tr(Key::CommonFollow), "PNG", "JPEG", "WebP", "AVIF", "TIFF", "BMP"};
-    static constexpr const char* fmtVals[7] = {"", "png", "jpg", "webp", "avif", "tiff", "bmp"};
+    const char* fmtLabels[8] = {tr(Key::CommonFollow), "PNG", "JPEG", "WebP", "GIF", "AVIF", "TIFF", "BMP"};
+    static constexpr const char* fmtVals[8] = {"", "png", "jpg", "webp", "gif", "avif", "tiff", "bmp"};
     int fmtIdx = 0;
     if (!snap.overwrite_original) {
         const std::string_view curFmt = (snap.format == "tif") ? std::string_view("tiff") : std::string_view(snap.format);
-        for (int i = 0; i < 7; ++i) {
+        for (int i = 0; i < 8; ++i) {
             if (curFmt == fmtVals[i]) {
                 fmtIdx = i;
                 break;
             }
         }
     }
-    const bool fmtChanged = ctl::selectField(
-        dl, ImGui::GetID("##fmt"), fmtSegR.p0(), fmtSegR.size(),
-        fmtLabels, 7, fmtIdx, sansFont, !snap.overwrite_original, labelFs);
+    const bool fmtChanged = ctl::selectField(dl, ImGui::GetID("##fmt"), fmtSegR.p0(), fmtSegR.size(), fmtLabels, 8,
+                                             fmtIdx, sansFont, !snap.overwrite_original, labelFs);
     if (snap.overwrite_original) {
         ctl::tooltip(dl, ImGui::GetID("fmt_locked_tip"), fmtSegR.p0(), fmtSegR.p1(),
                      tr(Key::InspectorFmtLockedTip), sansFont, ctl::mouseIn(fmtSegR.p0(), fmtSegR.p1()), false);
     }
     if (fmtChanged && !snap.overwrite_original) {
         app.setFormat(fmtVals[fmtIdx]);
+    }
+
+    if (fx.isVisible(animHintSlot)) {
+        dl->AddText(sansFont, snapFontPx(labelFs), snapPt(animHintR.p0()), t.mute, animHintBuf, nullptr, animHintR.w);
+    }
+    if (fx.isVisible(animWarnCard.handle())) {
+        const ImVec2 w0 = snapPt(animWarnCardR.p0());
+        const ImVec2 w1 = snapPt(animWarnCardR.p1());
+        dl->AddRectFilled(w0, w1, withAlpha(t.warning, dark ? 0.12f : 0.09f), rMd);
+        dl->AddRect(w0, w1, withAlpha(t.warning, 0.55f), rMd, 0, hairlinePx());
+        dl->AddText(sansFont, snapFontPx(labelFs), snapPt(animWarnTxtR.p0()), t.ink, animWarnBuf, nullptr,
+                    animWarnTxtR.w);
+        if (fx.isVisible(animWarnBtnSlot)) {
+            if (ctl::secondaryButton(dl, ImGui::GetID("##anim_switch_fmt"), animSwitchBtnBuf, mediumFont,
+                                     animWarnBtnR.p0(), animWarnBtnR.p1(), nullptr, !isRunning, false, labelFs)) {
+                app.setFormat(switchTargetFmt);
+            }
+            ensureVisibleOnFocus(animWarnBtnR);
+        }
     }
 
     // Output sizing controls (Native / Scale / Custom + live target dimensions).

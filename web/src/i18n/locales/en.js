@@ -145,6 +145,7 @@ export default {
     tagAfter: '{scale}× {dims}',
     tagAfterWithSize: '{scale}× {dims} · {size}',
     srNotice: 'Already upscaled · {model} · {status}',
+    animatedFlattenWarn: 'Animated {format} detected — Web mode upscales and saves the first frame only. Use Upix Desktop or CLI for full multi-frame animation.',
     srWillReupscale: 'Will re-upscale',
     srSkipped: 'Skipped',
     srDefaultSkip: 'Skipped by default',

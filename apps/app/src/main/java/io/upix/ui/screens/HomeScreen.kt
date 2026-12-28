@@ -38,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -71,6 +72,8 @@ import io.upix.data.repository.OutputImageFormat
 import io.upix.data.repository.OutputResizeFilter
 import io.upix.data.repository.OutputSizeMode
 import io.upix.data.repository.PersistedQueueItemStatus
+import io.upix.data.repository.probeAnimationStream
+import io.upix.data.repository.willFlattenAnimation
 import io.upix.ui.components.UpixModalBottomSheet
 import io.upix.ui.components.UpixTopAppBar
 import io.upix.ui.components.RemoteModelsSheet
@@ -281,6 +284,21 @@ fun HomeScreen(
             }
         }
     }
+    val hasAnimatedInput by produceState(initialValue = false, key1 = selectedInputs) {
+        value = if (selectedInputs.isEmpty()) {
+            false
+        } else {
+            withContext(Dispatchers.IO) {
+                hasAnyAnimatedInput(context, selectedInputs)
+            }
+        }
+    }
+    val effectiveRemotePc = state.useRemote && connectionState == ConnectionState.CONNECTED
+    val showAnimatedFlattenWarning = willFlattenAnimation(
+        isAnimated = hasAnimatedInput,
+        useRemotePc = effectiveRemotePc,
+        requested = state.outputImageFormat
+    )
     val openOutputFailedMessage = stringResource(R.string.queue_open_output_failed)
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -395,6 +413,33 @@ fun HomeScreen(
                     )
                 }
             )
+
+            AnimatedVisibility(
+                visible = showAnimatedFlattenWarning,
+                enter = fadeIn(EnterMotionSpec) + expandVertically(EnterSizeSpec),
+                exit = shrinkVertically(EnterSizeSpec) + fadeOut(EnterMotionSpec)
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("home_animated_flatten_warning"),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (effectiveRemotePc) {
+                                R.string.home_animated_remote_flatten_warning
+                            } else {
+                                R.string.home_animated_flatten_warning
+                            }
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.sm)
+                    )
+                }
+            }
 
             // 最近一次前台运行的完成/失败摘要卡：位于图片舞台与参数卡之间，
             // 处理中自动隐藏，结束后持久展示直至忽略或启动新任务。
@@ -903,4 +948,37 @@ private fun readPreviewImageDimensions(context: Context, rawSource: String): Pai
 
         if (swapsAxes) rawH to rawW else rawW to rawH
     }.getOrNull()
+}
+
+private fun hasAnyAnimatedInput(context: Context, rawSources: List<String>): Boolean {
+    for (rawSource in rawSources) {
+        val source = rawSource.trim()
+        if (source.isEmpty() || source.contains("/tree/")) continue
+        val isAnimated = runCatching {
+            val stream = when {
+                source.startsWith("/") -> {
+                    val file = File(source)
+                    if (file.isFile) file.inputStream() else null
+                }
+                else -> {
+                    val uri = source.toUri()
+                    when (uri.scheme?.lowercase()) {
+                        null -> {
+                            val file = File(source)
+                            if (file.isFile) file.inputStream() else null
+                        }
+                        "file" -> {
+                            val path = uri.path ?: return@runCatching false
+                            val file = File(path)
+                            if (file.isFile) file.inputStream() else null
+                        }
+                        else -> context.contentResolver.openInputStream(uri)
+                    }
+                }
+            } ?: return@runCatching false
+            stream.use { probeAnimationStream(it).isAnimated }
+        }.getOrDefault(false)
+        if (isAnimated) return true
+    }
+    return false
 }

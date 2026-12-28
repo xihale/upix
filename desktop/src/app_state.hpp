@@ -47,6 +47,10 @@ struct InputItem {
     int count = 1;
     int width = 0;
     int height = 0;
+    bool is_animated = false;
+    int frame_count = 0;
+    bool wrote_static_fallback = false;
+    int output_frame_count = 0;
     std::string status_text;
     int status_kind = 0; // 0=pending, 1=running, 2=done, 3=error
     bool skipped = false;
@@ -166,7 +170,7 @@ struct Snapshot {
     std::vector<InputItem> inputs;
     int active_input = 0;
     std::string model = kDefaultModel;
-    std::string format = "";          // "" (跟随), "png", "jpg", "webp", "avif", "tiff", "bmp"
+    std::string format = ""; // "" (跟随), "png", "jpg", "webp", "gif", "avif", "tiff", "bmp"
     int quality = 90;
     int jpeg_subsampling = 420;       // 420 / 422 / 444
     int avif_subsampling = 420;       // 420 / 444

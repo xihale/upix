@@ -321,6 +321,22 @@ enum class Key {
     FixtureHostLogTaskSummary,
     FixtureHostLogTaskDetail,
 
+    // Animated GIF / WebP parity
+    AnimPillFmt,
+    AnimPillDimsFmt,
+    AnimFrameReadoutFmt,
+    AnimPlayTip,
+    AnimPauseTip,
+    AnimPrevFrameTip,
+    AnimNextFrameTip,
+    AnimLoopTip,
+    AnimAllFramesHintFmt,
+    AnimFlattenWarnFmt,
+    AnimSwitchFormatBtnFmt,
+    AnimFallbackBanner,
+    StatusStaticFallback,
+    NoticeStaticFallback,
+
     KEY_COUNT
 };
 

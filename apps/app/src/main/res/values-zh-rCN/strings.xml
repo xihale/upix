@@ -50,6 +50,8 @@
     <string name="home_start_upscaling">开始超分</string>
     <string name="home_stop_processing">停止</string>
     <string name="home_open_queue_cd">打开队列</string>
+    <string name="home_animated_flatten_warning">检测到动图：Android 本地处理仅超分并导出首帧静态图。连接 Upix PC 端或使用桌面端 / CLI 可保留完整多帧动图。</string>
+    <string name="home_animated_remote_flatten_warning">检测到动图：当前输出格式仅支持静态图，将仅导出首帧。选择「跟随原图」或 WebP 可由 PC 端保留多帧动图。</string>
 
     <!-- Home hero area -->
     <string name="hero_thumbnail_corrupted">已损坏</string>

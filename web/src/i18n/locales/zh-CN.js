@@ -145,6 +145,7 @@ export default {
     tagAfter: '{scale}× {dims}',
     tagAfterWithSize: '{scale}× {dims} · {size}',
     srNotice: '已超分 · {model} · {status}',
+    animatedFlattenWarn: '检测到动图 {format} — Web 端仅超分并导出首帧静态图；如需保留完整多帧动图，请使用 Upix 桌面端或 CLI。',
     srWillReupscale: '将重新超分',
     srSkipped: '已跳过',
     srDefaultSkip: '默认跳过',

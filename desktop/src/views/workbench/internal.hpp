@@ -161,6 +161,15 @@ void renderSkippedNoticePill(ImDrawList* dl, const upix::ui::flex::Rect& viewRec
                              const upix::gui::Snapshot& snap, const upix::gui::InputItem* activeItem,
                              bool modal);
 
+void renderAnimatedMetadataPill(ImDrawList* dl, const upix::ui::flex::Rect& viewRect, const UiViewState& ui,
+                                const upix::gui::Snapshot& snap, const upix::gui::InputItem* activeItem);
+
+void renderStaticFallbackBanner(ImDrawList* dl, const upix::ui::flex::Rect& viewRect, const UiViewState& ui,
+                                const upix::gui::InputItem* activeItem);
+
+void renderAnimPlaybackBar(ImDrawList* dl, const upix::ui::flex::Rect& viewRect, const upix::ui::flex::Rect& zoomCapR,
+                           UiViewState& ui, bool modal);
+
 void renderErrorVeilCard(ImDrawList* dl, const upix::ui::flex::Rect& viewRect,
                          UiViewState& ui, upix::gui::AppState& app,
                          const upix::gui::Snapshot& snap, const upix::gui::InputItem* activeItem);

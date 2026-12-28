@@ -81,6 +81,8 @@ struct ProcessedTask {
     // so save_processed_task only needs to atomically publish the bytes).
     bool has_pre_encoded = false;
     std::vector<uint8_t> pre_encoded_bytes{};
+    bool wrote_static_fallback = false;
+    int frame_count = 1;
 };
 
 enum class TaskResult { Success, Failure, Skipped };

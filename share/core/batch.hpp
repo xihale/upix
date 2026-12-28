@@ -95,11 +95,16 @@ enum class SkipReason {
     OutputExists,
 };
 
+struct SavedTaskInfo {
+    bool wrote_static_fallback = false;
+    int frame_count = 1;
+};
+
 struct BatchCallbacks {
     // A file entered the engine ("t":"current" for machine consumers).
     std::function<void(const std::string& file)> on_current;
     // An output was written ("t":"saved").
-    std::function<void(const std::string& path)> on_saved;
+    std::function<void(const std::string& path, const SavedTaskInfo& info)> on_saved;
     // Tile progress for the current image. `eta_sec` is the per-image ETA
     // estimated from the current image's start timestamp and tile throughput.
     std::function<void(const ProcessingProgress& prog, int eta_sec)> on_progress;

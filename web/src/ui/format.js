@@ -264,15 +264,16 @@ export function inferInputFormat(item) {
   const type = (item?.file?.type || '').toLowerCase();
   if (type.includes('jpeg') || type.includes('jpg')) return 'jpeg';
   if (type.includes('webp')) return 'webp';
+  if (type.includes('gif')) return 'gif';
   if (type.includes('avif')) return 'avif';
   if (type.includes('png')) return 'png';
   const ext = (item?.name?.split('.').pop() || '').toLowerCase();
   if (ext === 'jpg' || ext === 'jpeg') return 'jpeg';
-  if (ext === 'png' || ext === 'webp' || ext === 'avif') return ext;
+  if (ext === 'png' || ext === 'webp' || ext === 'gif' || ext === 'avif') return ext;
   return '';
 }
 
-const IMAGE_EXT = /\.(png|jpe?g|webp|avif)$/i;
+const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif)$/i;
 const MODEL_EXT = /\.(param|bin|zip)$/i;
 
 export function isImageFile(file) {

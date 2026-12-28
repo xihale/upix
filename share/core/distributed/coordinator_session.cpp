@@ -1,5 +1,6 @@
 #include "coordinator.hpp"
 #include "coordinator_internal.hpp"
+#include "utils/animated_image.hpp"
 #include "utils/codec_threads.hpp"
 #include "utils/image.hpp"
 #include "utils/image_avif.hpp"
@@ -323,21 +324,34 @@ void Coordinator::stage_chunk_data(CapturedSubmit& cap,
 // to what run_client_task has always built inline; factored out so the
 // submit-ahead prefetch thread can produce the same input state while the
 // GPU is still busy with the previous task.
-auto Coordinator::prepare_task_input(
-    const ClientTaskSubmit& task,
-    const std::vector<uint8_t>& compressed,
-    std::vector<uint8_t>& pixels_out,
-    int& width_out,
-    int& height_out,
-    int& channels_out,
-    ImageMetadata& metadata_out) -> std::optional<std::string> {
+auto Coordinator::prepare_task_input(const ClientTaskSubmit& task, const std::vector<uint8_t>& compressed,
+                                     std::vector<uint8_t>& pixels_out, int& width_out, int& height_out,
+                                     int& channels_out, ImageMetadata& metadata_out, bool& is_animated_out,
+                                     int& frame_count_out,
+                                     std::string& animated_input_format_out) -> std::optional<std::string> {
+    is_animated_out = false;
+    frame_count_out = 1;
+    animated_input_format_out.clear();
+
+    const std::string input_fmt = detail::bounded_string(task.input_format, sizeof(task.input_format));
+    const AnimationInfo anim_info = probe_animation(input_fmt, compressed);
+    if (anim_info.is_animated) {
+        is_animated_out = true;
+        width_out = anim_info.width;
+        height_out = anim_info.height;
+        channels_out = anim_info.has_alpha ? 4 : 3;
+        frame_count_out = anim_info.frame_count;
+        animated_input_format_out = input_fmt;
+        return std::nullopt;
+    }
+
     // Sniff EXIF orientation from the encoded bytes before they are freed:
     // portrait JPEGs (orientation 5-8) decode unrotated, and the bake-in
     // below keeps the remote path upright like the phone's local path.
     const int exif_orientation =
         exif::parse_jpeg_exif_orientation(compressed.data(),
                                           compressed.size());
-    auto decoded = Image::load_from_memory(task.input_format, compressed);
+    auto decoded = Image::load_from_memory(input_fmt, compressed);
     if (!decoded) {
         return "input decode failed: " + decoded.error().message;
     }
@@ -407,10 +421,15 @@ void Coordinator::start_ahead_decode(CapturedSubmit& cap) {
             std::vector<uint8_t> pixels;
             ImageMetadata metadata;
             int w = 0, h = 0, c = 0;
-            const auto err = prepare_task_input(
-                task, bytes, pixels, w, h, c, metadata);
-            bytes.clear();
-            bytes.shrink_to_fit();
+            bool is_animated = false;
+            int frame_count = 1;
+            std::string anim_fmt;
+            const auto err =
+                prepare_task_input(task, bytes, pixels, w, h, c, metadata, is_animated, frame_count, anim_fmt);
+            if (!is_animated) {
+                bytes.clear();
+                bytes.shrink_to_fit();
+            }
             {
                 std::lock_guard<std::mutex> lk(state->mtx);
                 if (err) {
@@ -423,6 +442,12 @@ void Coordinator::start_ahead_decode(CapturedSubmit& cap) {
                     state->width = w;
                     state->height = h;
                     state->channels = c;
+                    state->is_animated = is_animated;
+                    state->frame_count = frame_count;
+                    state->animated_input_format = std::move(anim_fmt);
+                    if (is_animated) {
+                        state->animated_raw_bytes = std::move(bytes);
+                    }
                 }
                 state->ready = true;
             }
@@ -905,6 +930,7 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
             detail::bounded_string(task.model_name, sizeof(task.model_name));
         std::string output_format =
             detail::bounded_string(task.output_format, sizeof(task.output_format));
+        const bool output_format_was_empty = output_format.empty();
         if (output_format.empty()) output_format = "jpg";
         const int output_quality = task.output_quality == 0 ? 90
             : static_cast<int>(task.output_quality);
@@ -924,6 +950,10 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
         int channels = 0;
         std::vector<uint8_t> image_data;
         ImageMetadata input_metadata;
+        bool is_animated = false;
+        int frame_count = 1;
+        std::string animated_input_format;
+        std::vector<uint8_t> animated_raw_bytes;
         if (predecoded) {
             if (!compressed_input.empty()) {
                 compressed_input.clear();
@@ -940,20 +970,31 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
             img_width = predecoded->width;
             img_height = predecoded->height;
             channels = predecoded->channels;
+            is_animated = predecoded->is_animated;
+            frame_count = predecoded->frame_count;
+            animated_input_format = std::move(predecoded->animated_input_format);
+            animated_raw_bytes = std::move(predecoded->animated_raw_bytes);
         } else {
-            const auto prep_error = prepare_task_input(
-                task, compressed_input, image_data,
-                img_width, img_height, channels, input_metadata);
-            compressed_input.clear();
-            compressed_input.shrink_to_fit();
+            const auto prep_error =
+                prepare_task_input(task, compressed_input, image_data, img_width, img_height, channels, input_metadata,
+                                   is_animated, frame_count, animated_input_format);
+            if (is_animated) {
+                animated_raw_bytes = std::move(compressed_input);
+            } else {
+                compressed_input.clear();
+                compressed_input.shrink_to_fit();
+            }
             if (prep_error) {
                 reply_error(*prep_error);
                 return;
             }
         }
+        if (is_animated && output_format_was_empty) {
+            output_format = is_animated_output_format(animated_input_format) ? animated_input_format : "webp";
+        }
 
-        LOG_INFO("Coordinator", "Received authenticated client task: {}x{} model={}",
-                 img_width, img_height, model_name);
+        LOG_INFO("Coordinator", "Received authenticated client task: {}x{} model={}{}", img_width, img_height,
+                 model_name, is_animated ? std::format(" (animated {} frames)", frame_count) : "");
 
         ProcessingConfig config;
         config.tile_size = static_cast<int>(task.tile_size);
@@ -996,20 +1037,13 @@ void Coordinator::run_client_task(WorkerConnection& conn, ClientTaskSubmit task,
             }
         };
 
-        auto process_result = process_locally(
-            image_data,
-            static_cast<int>(img_width),
-            static_cast<int>(img_height),
-            static_cast<int>(channels),
-            model_name,
-            config,
-            output_format,
-            output_quality,
-            encoder_opts,
-            progress_sink,
-            &run.cancel,
-            input_metadata
-        );
+        auto process_result =
+            is_animated
+                ? process_locally_animated(animated_input_format, animated_raw_bytes, model_name, config, output_format,
+                                           output_quality, encoder_opts, progress_sink, &run.cancel)
+                : process_locally(image_data, static_cast<int>(img_width), static_cast<int>(img_height),
+                                  static_cast<int>(channels), model_name, config, output_format, output_quality,
+                                  encoder_opts, progress_sink, &run.cancel, input_metadata);
         // Whatever the engine reported, a cancel-flagged task answers
         // "canceled" — that is the string the phone keys its cancel path on.
         if (!process_result.has_value() && canceled()) {

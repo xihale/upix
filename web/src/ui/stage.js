@@ -14,7 +14,7 @@ import { DEMO_SAMPLES } from '../sample.js';
 export function pickImages(actions) {
   const input = h('input', {
     type: 'file', multiple: true,
-    accept: 'image/png,image/jpeg,image/webp,image/avif,.png,.jpg,.jpeg,.webp,.avif',
+    accept: 'image/png,image/jpeg,image/webp,image/gif,image/avif,.png,.jpg,.jpeg,.webp,.gif,.avif',
     onchange: () => { if (input.files?.length) actions.addFiles(input.files); },
   });
   input.click();
@@ -177,10 +177,12 @@ export function mountStage({ host, dropTarget, store, actions }) {
   const zoomGroup = h('div', { class: 'zoom-group zoom-capsule', role: 'group', 'aria-label': t('stage.zoomGroupLabel') },
     compareControls, ...zoomButtons, pixelBtn, zoomReadout);
 
-  // Flush SR marker strip (never obscures image)
+  // Flush SR marker strip & animated flattening warning strip (never obscures image)
   const noticeText = h('span', { class: 'notice-text' });
   const noticeBtn = h('button', { type: 'button', class: 'link-btn' });
   const notice = h('div', { class: 'notice-strip', role: 'status', hidden: true }, noticeText, noticeBtn);
+  const animNoticeText = h('span', { class: 'notice-text' });
+  const animNotice = h('div', { class: 'notice-strip notice-strip-warn', role: 'alert', hidden: true }, animNoticeText);
 
   // Telemetry docked cleanly at bottom of well
   const teleBar = progressBar(t('common.processingProgress'));
@@ -212,7 +214,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
     h('div', { class: 'fail-actions' }, retryWasmBtn, retryBtn, removeBtn));
 
   const well = h('div', { class: 'well' }, viewport, zoomGroup, telemetry, failure);
-  const view = h('div', { class: 'stage-view' }, notice, well);
+  const view = h('div', { class: 'stage-view' }, animNotice, notice, well);
   const veilLabel = h('span', {}, t('stage.dropToAdd'));
   const veil = h('div', { class: 'drop-veil', 'aria-hidden': 'true' }, veilLabel);
   host.append(empty, view, veil);
@@ -803,6 +805,14 @@ export function mountStage({ host, dropTarget, store, actions }) {
     // to 1:1 so the improvement is actually visible.
     if (hasResult && sameItem && prevAfter !== afterUrl && afterUrl && matchMedia('(max-width: 860px)').matches) {
       zoomTo(1 / dpr());
+    }
+
+    // Animated input flattening warning (Web encodes static first frame only)
+    const isAnimatedInput = Boolean(item.probe?.isAnimated);
+    animNotice.hidden = !isAnimatedInput;
+    if (isAnimatedInput) {
+      const fmt = String(item.probe?.format || 'GIF').toUpperCase();
+      text(animNoticeText, t('stage.animatedFlattenWarn', { format: fmt }));
     }
 
     // SR marker notice

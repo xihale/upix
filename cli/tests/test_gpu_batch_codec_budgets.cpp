@@ -381,7 +381,7 @@ void test_gpu_pipeline_propagates_worker_budgets(const fs::path& tmp) {
     std::vector<std::pair<std::string, std::string>> errors;
 
     BatchCallbacks cb;
-    cb.on_saved = [&](const std::string&) {
+    cb.on_saved = [&](const std::string&, const SavedTaskInfo&) {
         const int active = current_codec_thread_budget();
         std::lock_guard<std::mutex> lock(mu);
         observed_save_budgets.push_back(active);
@@ -457,7 +457,7 @@ void test_cpu_batch_propagates_worker_budgets(const fs::path& tmp) {
     std::vector<std::pair<std::string, std::string>> errors;
 
     BatchCallbacks cb;
-    cb.on_saved = [&](const std::string&) {
+    cb.on_saved = [&](const std::string&, const SavedTaskInfo&) {
         const int active = current_codec_thread_budget();
         std::lock_guard<std::mutex> lock(mu);
         observed_budgets.push_back(active);

@@ -2,14 +2,17 @@
 #include "app/internal.hpp"
 #include "app/texture_decode.hpp"
 #include "app/texture_upload_helpers.hpp"
+#include "utils/animated_image.hpp"
 #include "utils/image.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <thread>
 #include <unordered_set>
@@ -247,6 +250,108 @@ bool UploadVulkanTextureFromRgba(std::vector<uint8_t> rgba, int w, int h,
     return true;
 }
 
+<<<<<<< HEAD
+constexpr int kMaxAnimPreviewFrames = 64;
+constexpr uint64_t kMaxAnimPreviewBytes = 64ull * 1024ull * 1024ull; // 64 MiB VRAM cap per stage slot
+constexpr uint64_t kMaxAnimPreviewFileBytes = 128ull * 1024ull * 1024ull;
+
+struct DecodedAnimPreview {
+    std::vector<RgbaImage> frames;
+    std::vector<int> delaysMs;
+    bool valid() const noexcept { return frames.size() > 1; }
+};
+
+std::string animatedFormatForPath(const std::string& path) {
+    const size_t dot = path.rfind('.');
+    if (dot == std::string::npos || dot + 1 >= path.size()) return {};
+    std::string ext = path.substr(dot + 1);
+    for (char& c : ext)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (ext == "gif" || ext == "webp") return ext;
+    return {};
+}
+
+DecodedAnimPreview decodeAnimatedPreview(const std::string& path, int maxDim) {
+    const std::string fmt = animatedFormatForPath(path);
+    if (fmt.empty()) return {};
+
+    std::error_code ec;
+    const auto fsize = fs::file_size(path, ec);
+    if (ec || fsize == 0 || fsize > kMaxAnimPreviewFileBytes) return {};
+
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return {};
+    std::vector<uint8_t> bytes(static_cast<size_t>(fsize));
+    if (!ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+        return {};
+    }
+
+    const upix::AnimationInfo info = upix::probe_animation(fmt, bytes);
+    if (!info.is_animated || info.frame_count <= 1 || info.width <= 0 || info.height <= 0) {
+        return {};
+    }
+
+    const int targetFrames = std::min(info.frame_count, kMaxAnimPreviewFrames);
+    const uint64_t perFrameBytes = kMaxAnimPreviewBytes / static_cast<uint64_t>(std::max(1, targetFrames));
+    const double srcPixels = static_cast<double>(info.width) * static_cast<double>(info.height);
+    const double maxPixels = static_cast<double>(perFrameBytes) / 4.0;
+    int effectiveMaxDim = maxDim > 0 ? maxDim : kStageTextureMaxDim;
+    if (srcPixels > maxPixels && srcPixels > 0.0) {
+        const double scale = std::sqrt(maxPixels / srcPixels);
+        const int longest = std::max(info.width, info.height);
+        effectiveMaxDim = std::min(effectiveMaxDim, std::max(64, static_cast<int>(std::floor(longest * scale))));
+    }
+
+    auto dec = upix::AnimatedDecoder::open(fmt, bytes);
+    if (!dec) return {};
+
+    DecodedAnimPreview out;
+    out.frames.reserve(static_cast<size_t>(targetFrames));
+    out.delaysMs.reserve(static_cast<size_t>(targetFrames));
+    while ((*dec)->has_more_frames() && static_cast<int>(out.frames.size()) < targetFrames) {
+        auto frameRes = (*dec)->next_frame();
+        if (!frameRes || !frameRes->image.valid()) break;
+        RgbaImage rgba = toRgbaCapped(frameRes->image.data(), frameRes->image.width(), frameRes->image.height(),
+                                      frameRes->image.channels(), effectiveMaxDim);
+        if (!rgba.valid()) break;
+        out.frames.push_back(std::move(rgba));
+        out.delaysMs.push_back(std::clamp(frameRes->delay_ms, 20, 10000));
+    }
+    if (out.frames.size() <= 1) {
+        out.frames.clear();
+        out.delaysMs.clear();
+    }
+    return out;
+}
+
+void clearSlotAnimFrames(std::vector<VulkanTexture>& frames, std::vector<int>& delays) {
+    for (auto& tex : frames) {
+        if (tex.valid() || tex.image != VK_NULL_HANDLE) {
+            queueDestroyVulkanTexture(tex);
+        }
+    }
+    frames.clear();
+    delays.clear();
+}
+
+bool uploadAnimatedFrames(DecodedAnimPreview& anim, std::vector<VulkanTexture>& outFrames, std::vector<int>& outDelays,
+                          bool withNearest) {
+    clearSlotAnimFrames(outFrames, outDelays);
+    outFrames.reserve(anim.frames.size());
+    outDelays.reserve(anim.delaysMs.size());
+    for (size_t i = 0; i < anim.frames.size(); ++i) {
+        VulkanTexture tex;
+        if (!UploadVulkanTextureFromRgba(std::move(anim.frames[i].pixels), anim.frames[i].width, anim.frames[i].height,
+                                         tex, withNearest)) {
+            clearSlotAnimFrames(outFrames, outDelays);
+            return false;
+        }
+        outFrames.push_back(tex);
+        outDelays.push_back(i < anim.delaysMs.size() ? anim.delaysMs[i] : 100);
+    }
+    return outFrames.size() > 1;
+}
+
 bool LoadVulkanTextureFromFile(const std::string& path, VulkanTexture& outTex,
                                int maxDim = kStageTextureMaxDim, bool withNearest = false) {
     RgbaImage rgba = decodeCappedRgba(path, maxDim);
@@ -291,6 +396,7 @@ struct DecodeResult {
     uint64_t generation = 0;
     bool ok = false;
     RgbaImage rgba;
+    DecodedAnimPreview anim;
 };
 
 class AsyncDecodeManager {
@@ -395,8 +501,15 @@ private:
                 }
             }
 
-            RgbaImage img = decodeCappedRgba(req.path, req.maxDim);
-            const bool ok = img.valid();
+            RgbaImage img;
+            DecodedAnimPreview anim;
+            if (req.kind != DecodeRequest::Kind::Thumb) {
+                anim = decodeAnimatedPreview(req.path, req.maxDim);
+            }
+            if (!anim.valid()) {
+                img = decodeCappedRgba(req.path, req.maxDim);
+            }
+            const bool ok = anim.valid() || img.valid();
 
             std::function<void()> cb;
             {
@@ -406,7 +519,8 @@ private:
                     (req.kind == DecodeRequest::Kind::StageAfter && req.generation != afterGen_)) {
                     continue;
                 }
-                readyQueue_.push_back(DecodeResult{req.kind, std::move(req.path), req.generation, ok, std::move(img)});
+                readyQueue_.push_back(
+                    DecodeResult{req.kind, std::move(req.path), req.generation, ok, std::move(img), std::move(anim)});
                 cb = wakeup_;
             }
             if (cb) cb();
@@ -521,17 +635,29 @@ struct StageSlot {
     std::string& texPath;
     std::string& pendingPath;
     uint64_t& decodeGen;
+    std::vector<VulkanTexture>& animFrames;
+    std::vector<int>& animDelaysMs;
 };
 
 void applyStageDecodeResult(UiViewState& ui, StageSlot& slot, DecodeResult& res) {
     if (res.generation != slot.decodeGen || res.path != slot.pendingPath) {
         return;
     }
-    if (res.ok && UploadVulkanTextureFromRgba(std::move(res.rgba.pixels), res.rgba.width,
-                                              res.rgba.height, slot.tex, true)) {
+    if (res.ok && res.anim.valid()) {
+        if (slot.tex.valid()) queueDestroyVulkanTexture(slot.tex);
+        if (uploadAnimatedFrames(res.anim, slot.animFrames, slot.animDelaysMs, true)) {
+            slot.texPath = res.path;
+        } else {
+            slot.texPath.clear();
+            noteTextureFailure(ui.failedTexPaths, res.path);
+        }
+    } else if (res.ok && UploadVulkanTextureFromRgba(std::move(res.rgba.pixels), res.rgba.width, res.rgba.height,
+                                                     slot.tex, true)) {
+        clearSlotAnimFrames(slot.animFrames, slot.animDelaysMs);
         slot.texPath = res.path;
     } else {
         if (slot.tex.valid()) queueDestroyVulkanTexture(slot.tex);
+        clearSlotAnimFrames(slot.animFrames, slot.animDelaysMs);
         slot.texPath.clear();
         noteTextureFailure(ui.failedTexPaths, res.path);
     }
@@ -543,19 +669,32 @@ void syncStageSlot(UiViewState& ui, StageSlot& slot, const std::string& targetPa
         return;
     }
     if (targetPath == slot.fixturePath) {
+        clearSlotAnimFrames(slot.animFrames, slot.animDelaysMs);
         UploadSyntheticStageTexture(slot.highResFixture, slot.tex);
         slot.texPath = targetPath;
         slot.pendingPath.clear();
     } else if (syncUpload) {
-        if (LoadVulkanTextureFromFile(targetPath, slot.tex, kStageTextureMaxDim, true)) {
+        DecodedAnimPreview anim = decodeAnimatedPreview(targetPath, kStageTextureMaxDim);
+        if (anim.valid()) {
+            if (slot.tex.valid()) queueDestroyVulkanTexture(slot.tex);
+            if (uploadAnimatedFrames(anim, slot.animFrames, slot.animDelaysMs, true)) {
+                slot.texPath = targetPath;
+            } else {
+                slot.texPath.clear();
+                noteTextureFailure(ui.failedTexPaths, targetPath);
+            }
+        } else if (LoadVulkanTextureFromFile(targetPath, slot.tex, kStageTextureMaxDim, true)) {
+            clearSlotAnimFrames(slot.animFrames, slot.animDelaysMs);
             slot.texPath = targetPath;
         } else {
             if (slot.tex.valid()) queueDestroyVulkanTexture(slot.tex);
+            clearSlotAnimFrames(slot.animFrames, slot.animDelaysMs);
             slot.texPath.clear();
             noteTextureFailure(ui.failedTexPaths, targetPath);
         }
     } else if (targetPath != slot.pendingPath) {
         if (slot.tex.valid()) queueDestroyVulkanTexture(slot.tex);
+        clearSlotAnimFrames(slot.animFrames, slot.animDelaysMs);
         slot.texPath.clear();
         slot.pendingPath = targetPath;
         slot.decodeGen = decodeManager().enqueueStage(slot.kind, targetPath, kStageTextureMaxDim);
@@ -773,10 +912,19 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
             queueDestroyVulkanTexture(ui.beforeTex);
             ui.beforeTexPath.clear();
         }
+        clearSlotAnimFrames(ui.beforeAnimFrames, ui.beforeAnimDelaysMs);
         if (ui.afterTex.valid()) {
             queueDestroyVulkanTexture(ui.afterTex);
             ui.afterTexPath.clear();
         }
+        clearSlotAnimFrames(ui.afterAnimFrames, ui.afterAnimDelaysMs);
+        ui.beforeTexPath.clear();
+        ui.afterTexPath.clear();
+        ui.animPlaying = false;
+        ui.animFrameIdx = 0;
+        ui.animTotalFrames = 0;
+        ui.animAccumMs = 0.0;
+        ui.animSourcePath.clear();
         ui.beforePendingPath.clear();
         ui.afterPendingPath.clear();
         decodeManager().cancelStage(DecodeRequest::Kind::StageBefore);
@@ -832,10 +980,24 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
         }
     }
 
-    StageSlot beforeSlot{DecodeRequest::Kind::StageBefore, "__fixture_before__", false,
-                         ui.beforeTex, ui.beforeTexPath, ui.beforePendingPath, ui.beforeDecodeGen};
-    StageSlot afterSlot{DecodeRequest::Kind::StageAfter, "__fixture_after__", true,
-                        ui.afterTex, ui.afterTexPath, ui.afterPendingPath, ui.afterDecodeGen};
+    StageSlot beforeSlot{DecodeRequest::Kind::StageBefore,
+                         "__fixture_before__",
+                         false,
+                         ui.beforeTex,
+                         ui.beforeTexPath,
+                         ui.beforePendingPath,
+                         ui.beforeDecodeGen,
+                         ui.beforeAnimFrames,
+                         ui.beforeAnimDelaysMs};
+    StageSlot afterSlot{DecodeRequest::Kind::StageAfter,
+                        "__fixture_after__",
+                        true,
+                        ui.afterTex,
+                        ui.afterTexPath,
+                        ui.afterPendingPath,
+                        ui.afterDecodeGen,
+                        ui.afterAnimFrames,
+                        ui.afterAnimDelaysMs};
 
     bool moreReady = false;
     if (!syncUpload) {
@@ -904,12 +1066,40 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
             queueDestroyVulkanTexture(ui.afterTex);
             ui.afterTexPath.clear();
         }
+        if (!ui.afterAnimFrames.empty()) {
+            clearSlotAnimFrames(ui.afterAnimFrames, ui.afterAnimDelaysMs);
+            ui.afterTexPath.clear();
+        }
         if (!ui.afterPendingPath.empty()) {
             ui.afterPendingPath.clear();
             decodeManager().cancelStage(DecodeRequest::Kind::StageAfter);
         }
     } else {
         syncStageSlot(ui, afterSlot, targetAfter, syncUpload);
+    }
+
+    const int animCount = ui.activeAnimFrameCount();
+    if (ui.beforeTexPath != ui.animSourcePath) {
+        ui.animSourcePath = ui.beforeTexPath;
+        ui.animFrameIdx = 0;
+        ui.animAccumMs = 0.0;
+        ui.animLastTick = std::chrono::steady_clock::now();
+        ui.animTotalFrames = animCount;
+        ui.animPlaying = (animCount > 1) && !snap.reduce_motion;
+    } else if (animCount != ui.animTotalFrames) {
+        const bool wasStatic = (ui.animTotalFrames <= 1);
+        ui.animTotalFrames = animCount;
+        if (animCount <= 1) {
+            ui.animPlaying = false;
+            ui.animFrameIdx = 0;
+            ui.animAccumMs = 0.0;
+        } else {
+            ui.animFrameIdx = std::clamp(ui.animFrameIdx, 0, animCount - 1);
+            if (wasStatic) {
+                ui.animPlaying = !snap.reduce_motion;
+                ui.animLastTick = std::chrono::steady_clock::now();
+            }
+        }
     }
 
     // Populate bounded LRU filmstrip cache only for the visible window + prefetch margin

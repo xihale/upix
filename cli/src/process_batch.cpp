@@ -23,7 +23,11 @@ auto current_event(const std::string& file) -> std::string {
     return std::format(R"({{"t":"current","file":"{}}}")",
                        json_escape(fs::path(file).filename().string()));
 }
-auto saved_event(const std::string& path) -> std::string {
+auto saved_event(const std::string& path, const upix::SavedTaskInfo& info) -> std::string {
+    if (info.wrote_static_fallback || info.frame_count > 1) {
+        return std::format(R"({{"t":"saved","path":"{}","wrote_static_fallback":{},"frame_count":{}}})",
+                           json_escape(path), info.wrote_static_fallback ? "true" : "false", info.frame_count);
+    }
     return std::format(R"({{"t":"saved","path":"{}"}})", json_escape(path));
 }
 auto skipped_event(const std::string& path, upix::SkipReason reason) -> std::string {
@@ -90,9 +94,11 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
             LOG_INFO("Engine", "[{}/{}] {}", n, total_count, name.empty() ? file : name);
         }
     };
-    callbacks.on_saved = [machine](const std::string& path) {
+    callbacks.on_saved = [machine](const std::string& path, const upix::SavedTaskInfo& info) {
         if (machine) {
-            emit_json_line(saved_event(path));
+            emit_json_line(saved_event(path, info));
+        } else if (info.wrote_static_fallback) {
+            LOG_WARNING("Engine", "Saved (static fallback, Frame 1 only): {}", path);
         } else {
             LOG_INFO("Engine", "Saved: {}", path);
         }
