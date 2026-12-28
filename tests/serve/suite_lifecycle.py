@@ -146,9 +146,17 @@ def run(binary, corpus, work_dir, checks: Checks, models_dir, model,
     r = subprocess.run([binary, inp, os.path.join(out, "l7.png"), "--model",
                         model], env=d.env(), capture_output=True, timeout=120)
     dt = time.time() - t0
+    # The 30s-penalty mode treats the zombie as a live daemon, skips the
+    # spawn, and burns kStartupTimeoutMs probing a socket that never appears.
+    # The fast path spawns a fresh daemon that rewrites the pidfile before
+    # READY (see daemon_control.cpp), so observe that structure directly: a
+    # wall-clock bound here is a machine-speed proxy and flakes on slow CI
+    # hosts (rc=0 11.5s on the runner vs 2.7s green vs 0.4s locally).
+    fresh_pid = d.pid()
     checks.check("L7 zombie pidfile → no 30s penalty",
-                 r.returncode == 0 and dt < 10,
-                 f"rc={r.returncode} {dt:.1f}s")
+                 r.returncode == 0 and fresh_pid != zombie.pid and d.alive(),
+                 f"rc={r.returncode} pidfile={fresh_pid} zombie={zombie.pid} "
+                 f"{dt:.1f}s")
     checks.check("L7 inline fallback produced output",
                  os.path.exists(os.path.join(out, "l7.png")))
     zombie.wait()

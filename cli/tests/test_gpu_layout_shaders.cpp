@@ -180,7 +180,8 @@ void test_odd_cstep_fallbacks(ncnn::VulkanDevice* vkdev,
     std::vector<uint16_t> chw_packed(static_cast<size_t>(odd_cstep) * static_cast<size_t>(ch));
     for (int c = 0; c < ch; ++c) {
         for (int px = 0; px < plane; ++px) {
-            const uint8_t val = static_cast<uint8_t>(((px * ch + c) * 29 + 5) & 0xFF);
+            const uint8_t val = static_cast<uint8_t>(
+                (static_cast<uint32_t>(px * ch + c) * 29u + 5u) & 0xFFu);
             want_u8[static_cast<size_t>(px * ch + c)] = val;
             chw_packed[static_cast<size_t>(c * odd_cstep + px)] =
                 ncnn::float32_to_float16(static_cast<float>(val) / 255.0f);
