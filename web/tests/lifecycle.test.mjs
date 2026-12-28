@@ -1445,70 +1445,218 @@ const MINIMAL_WASM_BYTES = new Uint8Array([
   0x07, 0x0a, 0x01, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
 ]);
 
-function createFakeIdb() {
-  const stores = {
-    models: new Map(),
-    meta: new Map(),
+function createFakeIdb({ initialStores = null, initialVersion = 2, failOn = null } = {}) {
+  const stores = initialStores
+    ? Object.fromEntries(Object.entries(initialStores).map(([k, v]) => [k, new Map(v)]))
+    : {
+      models_meta: new Map(),
+      models_blobs: new Map(),
+      meta: new Map(),
+    };
+  const keyPaths = {
+    models: 'name',
+    models_meta: 'name',
+    models_blobs: 'name',
+    meta: 'key',
   };
-  const db = {
-    transaction(storeName) {
-      const map = stores[storeName];
-      const tx = {
-        oncomplete: null,
-        onerror: null,
-        error: null,
-        objectStore() {
-          return {
-            get(key) {
-              const req = { result: null, onsuccess: null, onerror: null };
+  const txLog = [];
+  const openCalls = [];
+  const getAllCalls = [];
+  let currentVersion = initialVersion;
+
+  const createTx = (storeNames, mode = 'readonly', { allowDynamic = false } = {}) => {
+    const snapshots = mode === 'readwrite' || mode === 'versionchange'
+      ? new Map(storeNames.filter((n) => stores[n]).map((n) => [n, new Map(stores[n])]))
+      : null;
+    let pendingOps = 0;
+    let aborted = false;
+    let completed = false;
+    let checkScheduled = false;
+
+    const tx = {
+      mode,
+      oncomplete: null,
+      onerror: null,
+      onabort: null,
+      error: null,
+      abort() {
+        if (aborted || completed) return;
+        aborted = true;
+        if (snapshots) {
+          for (const [name, snap] of snapshots.entries()) {
+            stores[name] = new Map(snap);
+          }
+        }
+        tx.onabort?.();
+      },
+      objectStore(name) {
+        if (!allowDynamic && !storeNames.includes(name)) {
+          throw new Error(`Store "${name}" not in transaction scope [${storeNames.join(', ')}]`);
+        }
+        if (!stores[name]) {
+          throw new Error(`Store "${name}" does not exist`);
+        }
+        const map = stores[name];
+        const keyPath = keyPaths[name] || 'name';
+        return {
+          get(key) {
+            pendingOps += 1;
+            const req = { result: null, onsuccess: null, onerror: null };
+            globalThis.queueMicrotask(() => {
+              if (aborted) return;
+              req.result = map.has(key) ? map.get(key) : undefined;
+              req.onsuccess?.();
+              pendingOps -= 1;
+              finishIfIdle();
+            });
+            return req;
+          },
+          getAll() {
+            getAllCalls.push(name);
+            pendingOps += 1;
+            const req = { result: null, onsuccess: null, onerror: null };
+            globalThis.queueMicrotask(() => {
+              if (aborted) return;
+              req.result = [...map.values()];
+              req.onsuccess?.();
+              pendingOps -= 1;
+              finishIfIdle();
+            });
+            return req;
+          },
+          put(value) {
+            if (aborted) return;
+            const err = failOn?.('put', name, value);
+            if (err) {
+              tx.error = err;
+              aborted = true;
+              if (snapshots) {
+                for (const [sName, snap] of snapshots.entries()) {
+                  stores[sName] = new Map(snap);
+                }
+              }
               globalThis.queueMicrotask(() => {
-                req.result = map.has(key) ? map.get(key) : undefined;
-                req.onsuccess?.();
-                tx.oncomplete?.();
+                tx.onerror?.();
+                tx.onabort?.();
               });
-              return req;
-            },
-            put(value) {
-              const key = storeName === 'models' ? value.name : value.key;
-              map.set(key, value);
-              globalThis.queueMicrotask(() => tx.oncomplete?.());
-            },
-            delete(key) {
-              map.delete(key);
-              globalThis.queueMicrotask(() => tx.oncomplete?.());
-            },
-            clear() {
-              map.clear();
-              globalThis.queueMicrotask(() => tx.oncomplete?.());
-            },
-            openCursor() {
-              const entries = [...map.values()];
-              let idx = 0;
-              const req = { result: null, onsuccess: null, onerror: null };
-              const step = () => {
-                globalThis.queueMicrotask(() => {
-                  if (idx < entries.length) {
-                    const value = entries[idx];
-                    idx += 1;
-                    req.result = { value, continue: step };
-                    req.onsuccess?.();
-                  } else {
-                    req.result = null;
-                    req.onsuccess?.();
-                    tx.oncomplete?.();
-                  }
-                });
-              };
-              step();
-              return req;
-            },
-          };
-        },
-      };
+              return;
+            }
+            const key = value[keyPath];
+            map.set(key, value);
+            scheduleCheck();
+          },
+          delete(key) {
+            if (aborted) return;
+            map.delete(key);
+            scheduleCheck();
+          },
+          clear() {
+            if (aborted) return;
+            map.clear();
+            scheduleCheck();
+          },
+          openCursor() {
+            const entries = [...map.values()];
+            let idx = 0;
+            pendingOps += 1;
+            const req = { result: null, onsuccess: null, onerror: null };
+            const step = () => {
+              globalThis.queueMicrotask(() => {
+                if (aborted) return;
+                if (idx < entries.length) {
+                  const value = entries[idx];
+                  idx += 1;
+                  req.result = { value, continue: step };
+                  req.onsuccess?.();
+                } else {
+                  req.result = null;
+                  req.onsuccess?.();
+                  pendingOps -= 1;
+                  finishIfIdle();
+                }
+              });
+            };
+            step();
+            return req;
+          },
+        };
+      },
+    };
+
+    const finishIfIdle = () => {
+      if (aborted || completed || pendingOps > 0) return;
+      completed = true;
+      tx.oncomplete?.();
+    };
+
+    const scheduleCheck = () => {
+      if (checkScheduled) return;
+      checkScheduled = true;
+      globalThis.queueMicrotask(() => {
+        checkScheduled = false;
+        finishIfIdle();
+      });
+    };
+
+    return { tx, scheduleCheck };
+  };
+
+  let activeUpgradeTx = null;
+  const db = {
+    objectStoreNames: {
+      contains(name) {
+        return Object.prototype.hasOwnProperty.call(stores, name);
+      },
+    },
+    createObjectStore(name, opts = {}) {
+      stores[name] = new Map();
+      keyPaths[name] = opts.keyPath || 'name';
+      return activeUpgradeTx ? activeUpgradeTx.objectStore(name) : null;
+    },
+    deleteObjectStore(name) {
+      delete stores[name];
+    },
+    transaction(storeNamesArg, mode = 'readonly') {
+      const storeNames = Array.isArray(storeNamesArg) ? [...storeNamesArg] : [storeNamesArg];
+      txLog.push({ storeNames, mode });
+      const { tx } = createTx(storeNames, mode);
       return tx;
     },
   };
-  return { db, stores };
+
+  const indexedDB = {
+    open(name, version) {
+      openCalls.push({ name, version });
+      const req = { result: null, transaction: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+      globalThis.queueMicrotask(() => {
+        req.result = db;
+        if (version > currentVersion) {
+          const { tx: upgradeTx, scheduleCheck } = createTx(Object.keys(stores), 'versionchange', { allowDynamic: true });
+          activeUpgradeTx = upgradeTx;
+          req.transaction = upgradeTx;
+          upgradeTx.oncomplete = () => {
+            currentVersion = version;
+            activeUpgradeTx = null;
+            req.transaction = null;
+            req.onsuccess?.();
+          };
+          upgradeTx.onerror = () => {
+            activeUpgradeTx = null;
+            req.transaction = null;
+            req.error = upgradeTx.error;
+            req.onerror?.();
+          };
+          req.onupgradeneeded?.({ oldVersion: currentVersion, newVersion: version });
+          scheduleCheck();
+        } else {
+          req.onsuccess?.();
+        }
+      });
+      return req;
+    },
+  };
+
+  return { db, stores, txLog, openCalls, getAllCalls, indexedDB };
 }
 
 test('UpixWasmBridge.dispose frees scratch buffers, clears references, is idempotent, and preserves compiled module cache', async () => {
@@ -1592,14 +1740,16 @@ test('UpixModelStore.evictPayloadCache clears in-memory weights while preserving
   const weights = new Uint8Array([10, 20, 30, 40]);
   await store.saveVerifiedPair('demo-model', '7767517\n1 1\n', weights, { source: 'imported', sha256: 'abc' });
   assert.equal(store.payloadCache.size, 1);
-  assert.equal(stores.models.has('demo-model'), true);
+  assert.equal(stores.models_meta.has('demo-model'), true);
+  assert.equal(stores.models_blobs.has('demo-model'), true);
 
-  // Evict memory cache only: IndexedDB retains the record.
+  // Evict memory cache only: IndexedDB retains the metadata and blob records.
   store.evictPayloadCache();
   assert.equal(store.payloadCache.size, 0);
-  assert.equal(stores.models.has('demo-model'), true);
+  assert.equal(stores.models_meta.has('demo-model'), true);
+  assert.equal(stores.models_blobs.has('demo-model'), true);
 
-  // Subsequent getModelPayload reloads cleanly from IndexedDB.
+  // Subsequent getModelPayload reloads cleanly from IndexedDB models_blobs.
   const reloaded = await store.getModelPayload('demo-model');
   assert.equal(reloaded.name, 'demo-model');
   assert.deepEqual(reloaded.binBytes, weights);
@@ -1609,6 +1759,186 @@ test('UpixModelStore.evictPayloadCache clears in-memory weights while preserving
   const nextWasm = { tag: 'fresh' };
   currentWasm = nextWasm;
   assert.equal(store.wasm, nextWasm);
+});
+
+test('UpixModelStore migrates v1 models store to split models_meta and models_blobs via cursor', async () => {
+  const binA = new Uint8Array([1, 2, 3, 4, 5, 6]).buffer;
+  const paramA = '7767517\n1 1\n';
+  const binB = new Uint8Array([9, 8, 7, 6]).buffer;
+  const paramB = '7767517\n2 2\n';
+
+  const fake = createFakeIdb({
+    initialVersion: 1,
+    initialStores: {
+      meta: [
+        ['remote_manifest', {
+          key: 'remote_manifest',
+          models: [{ name: 'model-a', scale: 2, size_bytes: 18, sha256: 'sha-a' }],
+          fetchedAt: Date.now(),
+        }],
+      ],
+      models: [
+        ['model-a', {
+          name: 'model-a',
+          shortName: 'Model A',
+          family: 'compact',
+          scale: 2,
+          scene: 'anime',
+          recommended: true,
+          paramText: paramA,
+          binBytes: binA,
+          sizeBytes: binA.byteLength + paramA.length,
+          sha256: 'sha-a',
+          source: 'remote',
+          installedAt: 1000,
+        }],
+        ['custom-b', {
+          name: 'custom-b',
+          shortName: 'Custom B',
+          family: 'imported',
+          scale: 4,
+          scene: 'custom',
+          recommended: false,
+          paramText: paramB,
+          binBytes: binB,
+          sha256: 'sha-b',
+          source: 'imported',
+          installedAt: 2000,
+        }],
+      ],
+    },
+  });
+
+  const mockWasm = {
+    getCatalog() {
+      return [{ name: 'model-a', short_name: 'Model A', family: 'compact', scale: 2, scene: 'anime', recommended: true }];
+    },
+    classifyModel(name) {
+      return { short_name: name, family: 'imported', scale: 4, scene: 'custom', recommended: false };
+    },
+  };
+
+  await withPatchedGlobals({ indexedDB: fake.indexedDB }, async () => {
+    const store = new UpixModelStore(() => mockWasm);
+    store.localDevModels = new Map();
+
+    const listed = await store.listModels();
+
+    // Opened upix-models-v1 at version 2 and migrated using cursor (never getAll).
+    assert.deepEqual(fake.openCalls, [{ name: 'upix-models-v1', version: 2 }]);
+    assert.deepEqual(fake.getAllCalls, []);
+
+    // Legacy `models` store removed; `meta` preserved; split stores populated.
+    assert.equal(fake.db.objectStoreNames.contains('models'), false);
+    assert.equal(fake.db.objectStoreNames.contains('meta'), true);
+    assert.equal(fake.stores.meta.has('remote_manifest'), true);
+    assert.equal(fake.stores.models_meta.size, 2);
+    assert.equal(fake.stores.models_blobs.size, 2);
+
+    // Metadata records preserve sizeBytes/sha256/source and contain no payload fields.
+    const metaA = fake.stores.models_meta.get('model-a');
+    assert.equal(metaA.sizeBytes, binA.byteLength + paramA.length);
+    assert.equal(metaA.sha256, 'sha-a');
+    assert.equal(metaA.source, 'remote');
+    assert.equal('binBytes' in metaA, false);
+    assert.equal('paramText' in metaA, false);
+
+    const metaB = fake.stores.models_meta.get('custom-b');
+    assert.equal(metaB.sizeBytes, binB.byteLength + paramB.length);
+    assert.equal(metaB.sha256, 'sha-b');
+    assert.equal(metaB.source, 'imported');
+    assert.equal('binBytes' in metaB, false);
+    assert.equal('paramText' in metaB, false);
+
+    // listModels reports accurate storageUsedBytes and cachedInIdb without touching models_blobs.
+    const expectedTotal = (binA.byteLength + paramA.length) + (binB.byteLength + paramB.length);
+    assert.equal(listed.storageUsedBytes, expectedTotal);
+    assert.equal(listed.models.length, 2);
+    assert.equal(listed.models.every((m) => m.installed && m.cachedInIdb), true);
+    assert.equal(fake.txLog.some((entry) => entry.storeNames.includes('models_blobs')), false);
+
+    // Payloads load on demand from models_blobs.
+    const payloadB = await store.getModelPayload('custom-b');
+    assert.equal(payloadB.name, 'custom-b');
+    assert.equal(payloadB.paramText, paramB);
+    assert.deepEqual(payloadB.binBytes, new Uint8Array(binB));
+  });
+});
+
+test('UpixModelStore.listModels scans only models_meta and mutations update both stores atomically', async () => {
+  let failBlobPut = false;
+  const fake = createFakeIdb({
+    failOn(op, storeName) {
+      if (failBlobPut && op === 'put' && storeName === 'models_blobs') {
+        return new Error('QuotaExceededError');
+      }
+      return null;
+    },
+  });
+  fake.stores.meta.set('remote_manifest', {
+    key: 'remote_manifest',
+    models: [],
+    fetchedAt: Date.now(),
+  });
+
+  const mockWasm = {
+    getCatalog() {
+      return [];
+    },
+    loadModel() {
+      return { meta: { scale_factor: 2 }, dispose() {} };
+    },
+    classifyModel(name) {
+      return { short_name: name, family: 'imported', scale: 2, scene: 'custom', recommended: false };
+    },
+  };
+
+  const store = new UpixModelStore(() => mockWasm);
+  store.dbPromise = Promise.resolve(fake.db);
+  store.localDevModels = new Map();
+
+  // 1. saveVerifiedPair writes both stores in a single readwrite transaction.
+  const savedA = await store.saveVerifiedPair('m-a', '7767517\n1 1\n', new Uint8Array([1, 2, 3, 4]), { source: 'imported', sha256: 'aaa' });
+  assert.equal(savedA.cachedInIdb, true);
+  assert.deepEqual(fake.txLog.at(-1), { storeNames: ['models_meta', 'models_blobs'], mode: 'readwrite' });
+
+  await store.saveVerifiedPair('m-b', '7767517\n2 2\n', new Uint8Array([5, 6, 7, 8, 9, 10]), { source: 'imported', sha256: 'bbb' });
+
+  // 2. listModels only opens models_meta (and meta) and never opens models_blobs.
+  fake.txLog.length = 0;
+  const listed = await store.listModels();
+  assert.equal(listed.models.length, 2);
+  assert.equal(listed.storageUsedBytes, (4 + '7767517\n1 1\n'.length) + (6 + '7767517\n2 2\n'.length));
+  assert.equal(fake.txLog.some((entry) => entry.storeNames.includes('models_blobs')), false);
+  assert.equal(fake.txLog.some((entry) => entry.storeNames.includes('models_meta')), true);
+
+  // 3. Quota/I/O error aborts transaction atomically without leaving orphaned metadata.
+  failBlobPut = true;
+  await assert.rejects(
+    store.saveVerifiedPair('m-fail', '7767517\n3 3\n', new Uint8Array([1, 1]), { source: 'imported', sha256: 'fff' }),
+    { message: 'QuotaExceededError' },
+  );
+  failBlobPut = false;
+  assert.equal(fake.stores.models_meta.has('m-fail'), false);
+  assert.equal(fake.stores.models_blobs.has('m-fail'), false);
+  assert.equal(store.payloadCache.has('m-fail'), false);
+
+  // 4. deleteModel removes from both stores in one readwrite transaction.
+  fake.txLog.length = 0;
+  await store.deleteModel('m-a');
+  assert.deepEqual(fake.txLog, [{ storeNames: ['models_meta', 'models_blobs'], mode: 'readwrite' }]);
+  assert.equal(fake.stores.models_meta.has('m-a'), false);
+  assert.equal(fake.stores.models_blobs.has('m-a'), false);
+  assert.equal(fake.stores.models_meta.has('m-b'), true);
+  assert.equal(fake.stores.models_blobs.has('m-b'), true);
+
+  // 5. clearCache clears both stores in one readwrite transaction while keeping meta intact.
+  fake.txLog.length = 0;
+  await store.clearCache();
+  assert.deepEqual(fake.txLog, [{ storeNames: ['models_meta', 'models_blobs'], mode: 'readwrite' }]);
+  assert.equal(fake.stores.models_meta.size, 0);
+  assert.equal(fake.stores.models_blobs.size, 0);
+  assert.equal(fake.stores.meta.has('remote_manifest'), true);
 });
 
 test('UpixRuntime recycles WASM and payloadCache on releaseIdleResources and dispose, and lazily resumes all entry points', async () => {
@@ -1706,7 +2036,8 @@ test('UpixRuntime recycles WASM and payloadCache on releaseIdleResources and dis
         // Seed a model in IndexedDB + payloadCache.
         await rt.modelStore.saveVerifiedPair('test-model', '7767517\n1 1\n', new Uint8Array([1, 2, 3, 4]), { source: 'imported' });
         assert.equal(rt.modelStore.payloadCache.size, 1);
-        assert.equal(stores.models.has('test-model'), true);
+        assert.equal(stores.models_meta.has('test-model'), true);
+        assert.equal(stores.models_blobs.has('test-model'), true);
 
         // Idle teardown disposes WASM, clears initPromise, evicts payloadCache, keeps IDB intact.
         assert.equal(rt.releaseIdleResources(), true);
@@ -1717,7 +2048,8 @@ test('UpixRuntime recycles WASM and payloadCache on releaseIdleResources and dis
         assert.equal(rt.encodeWorker.hostBridge, null);
         assert.equal(cpuBackend.hostBridge, null);
         assert.deepEqual(disposedBridges, [1]);
-        assert.equal(stores.models.has('test-model'), true);
+        assert.equal(stores.models_meta.has('test-model'), true);
+        assert.equal(stores.models_blobs.has('test-model'), true);
 
         // 1. probeImage lazily re-instantiates WASM.
         const probed = await rt.probeImage(fakeBlob);
@@ -1776,7 +2108,8 @@ test('UpixRuntime recycles WASM and payloadCache on releaseIdleResources and dis
         assert.equal(rt.initPromise, null);
         assert.equal(rt.modelStore.payloadCache.size, 0);
         assert.equal(createdBridges[6].disposed, true);
-        assert.equal(stores.models.has('test-model'), true);
+        assert.equal(stores.models_meta.has('test-model'), true);
+        assert.equal(stores.models_blobs.has('test-model'), true);
       },
     );
   } finally {
