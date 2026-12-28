@@ -151,13 +151,13 @@ auto build_reuse_context(const TestConfig& cfg) -> std::unique_ptr<ReuseContext>
         const char* v = std::getenv("UPIX_GPU_DISABLE_COOPMAT");
         return v != nullptr && std::string(v) == "1";
     }();
-    const auto profile = select_profile(gpu_feature_caps(ctx->vkdev->info),
-                                        force_fp16_arithmetic, disable_gpu_coopmat);
+    const auto caps = gpu_feature_caps(ctx->vkdev->info);
+    const auto profile = select_profile(caps, force_fp16_arithmetic, disable_gpu_coopmat);
     if (!profile) {
         LOG_ERROR("Perf", "gpu-reuse: GPU lacks frozen SPIR-V pack features");
         return nullptr;
     }
-    apply_profile(opt, *profile);
+    apply_profile(opt, *profile, caps.subgroup_ops, caps.discrete);
     const char* omp_bt_env = std::getenv("UPIX_OPENMP_BLOCKTIME");
     opt.openmp_blocktime = 0;
     if (omp_bt_env != nullptr) {
