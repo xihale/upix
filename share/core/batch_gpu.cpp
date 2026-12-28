@@ -261,8 +261,10 @@ auto run_gpu_pipeline(
                             budget_mb > 0
                                 ? (budget_mb * 1024ull * 1024ull * 7ull) / 10ull
                                 : size_t{0};
-                        auto [batch_tiles, batch_vram] =
-                            runner.estimate_u8_queue_task_tiles_and_vram(batch.front(), eng);
+                        const auto first_est = runner.estimate_u8_queue_task_tiles_and_vram(batch.front(), eng);
+                        size_t batch_tiles = first_est.tiles;
+                        size_t batch_resident_bytes = first_est.resident_bytes;
+                        size_t batch_working_set_bytes = first_est.working_set_bytes;
 
                         while (!prepared_queue.empty() &&
                                batch.size() < kMaxCoalescedTasks &&
@@ -271,20 +273,23 @@ auto run_gpu_pipeline(
                             if (!runner.can_coalesce_u8_queue_task(next, eng)) {
                                 break;
                             }
-                            const auto [next_tiles, next_vram] =
-                                runner.estimate_u8_queue_task_tiles_and_vram(next, eng);
-                            if (batch_tiles + next_tiles > kMaxCoalescedTiles) {
+                            const auto next_est = runner.estimate_u8_queue_task_tiles_and_vram(next, eng);
+                            if (batch_tiles + next_est.tiles > kMaxCoalescedTiles) {
                                 break;
                             }
+                            const size_t candidate_resident_bytes = batch_resident_bytes + next_est.resident_bytes;
+                            const size_t candidate_working_set_bytes =
+                                std::max(batch_working_set_bytes, next_est.working_set_bytes);
                             if (vram_ceiling_bytes > 0 &&
-                                batch_vram + next_vram > vram_ceiling_bytes) {
+                                candidate_resident_bytes + candidate_working_set_bytes > vram_ceiling_bytes) {
                                 break;
                             }
                             prepared_queue_bytes -= next.pixel_bytes;
                             batch.emplace_back(std::move(prepared_queue.front()));
                             prepared_queue.pop_front();
-                            batch_tiles += next_tiles;
-                            batch_vram += next_vram;
+                            batch_tiles += next_est.tiles;
+                            batch_resident_bytes = candidate_resident_bytes;
+                            batch_working_set_bytes = candidate_working_set_bytes;
                         }
                     }
                 }

@@ -348,7 +348,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         std::vector<std::vector<detail::TilePadInfo>> task_pad_infos;
         task_pad_infos.reserve(tasks.size());
         size_t total_tiles = 0;
-        size_t total_need_bytes = 0;
         for (const auto& task : tasks) {
             if (task.input_data == nullptr ||
                 (task.output_data == nullptr && !task.row_band_sink) ||
@@ -439,9 +438,11 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         }
 
         // OOM preflight: band accumulator ring + weight maps + u8 staging +
-        // the u8 input upload + the per-tile working set, summed over tasks.
+        // the u8 input upload summed over tasks, plus the shared per-tile
+        // working set counted once (max across tasks).
         // Nothing has been allocated yet — a refusal here is free.
         size_t staging_pass_bytes = 0;
+        detail::U8QueueVramBudget preflight_vram;
         for (size_t i = 0; i < tasks.size(); ++i) {
             const auto& task = tasks[i];
             auto& state = states[i];
@@ -455,14 +456,16 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             staging_pass_bytes +=
                 ((in_total + 3u) & ~size_t(3u)) +
                 static_cast<size_t>(state.band_u8_words) * 4u;
-            total_need_bytes +=
+            const size_t task_resident_bytes =
                 state.band_ring_slots *
-                    (static_cast<size_t>(state.band_acc_elems) +
-                     static_cast<size_t>(state.band_weight_elems) +
-                     static_cast<size_t>(state.band_u8_words)) * 4 +
-                in_total +
-                detail::tile_working_set_bytes(task.config, task.channels, model_prepadding_);
+                    (static_cast<size_t>(state.band_acc_elems) + static_cast<size_t>(state.band_weight_elems) +
+                     static_cast<size_t>(state.band_u8_words)) *
+                    4 +
+                in_total;
+            preflight_vram.add_task(task_resident_bytes,
+                                    detail::tile_working_set_bytes(task.config, task.channels, model_prepadding_));
         }
+        const size_t total_need_bytes = preflight_vram.total_bytes();
         if (auto oom = detail::check_gpu_memory_budget(*this, total_need_bytes, "u8 queue pipeline")) {
             return std::unexpected(*oom);
         }

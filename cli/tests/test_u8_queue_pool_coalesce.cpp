@@ -100,6 +100,7 @@ public:
     bool fail_transient = false;
     bool fail_stalled = false;
     int first_call_delay_ms = 0;
+    size_t device_memory_budget_mb = 0;
 
     std::mutex mu;
     std::vector<size_t> queue_batch_sizes;
@@ -120,6 +121,7 @@ public:
         constexpr size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
         return {4 * kGiB, 8 * kGiB};
     }
+    size_t get_device_memory_budget_mb() const override { return device_memory_budget_mb; }
 
     bool supports_gpu_tile_pipeline_u8() const override { return true; }
     bool supports_gpu_tile_pipeline_u8_queue() const override { return true; }
@@ -443,6 +445,133 @@ void test_batch_coalescing_and_fallbacks() {
 
     fs::remove_all(tmp, ec);
     std::println("1. batch coalescing, fallback, error classification, and cancel: OK");
+}
+
+auto make_solid_png(const fs::path& path, int w, int h, int channels, uint8_t value) -> bool {
+    fs::create_directories(path.parent_path());
+    Image img(w, h, channels);
+    std::memset(img.data(), value, static_cast<size_t>(w) * static_cast<size_t>(h) * static_cast<size_t>(channels));
+    return img.save(path, 90).has_value();
+}
+
+void test_coalesce_vram_budget_shared_working_set() {
+    const fs::path tmp = fs::temp_directory_path() / "upix_test_u8_queue_vram_budget";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+
+    const auto thread_budgets = detail::plan_gpu_pipeline_thread_budgets(std::thread::hardware_concurrency(), 1);
+    const size_t prepared_queue_limit = std::max(static_cast<size_t>(4), thread_budgets.prepare_workers * 2);
+    const size_t max_queued_coalesce = std::min<size_t>(16, prepared_queue_limit);
+
+    BatchCallbacks callbacks;
+    std::atomic<bool> cancel{false};
+    const std::string model = "coalesce-stub-4x";
+
+    auto run_budget_case = [&](int dim, int scale, size_t budget_mb, size_t expected_vram_cap) {
+        const std::string tag =
+            std::to_string(dim) + "px_x" + std::to_string(scale) + "_" + std::to_string(budget_mb) + "mb";
+        const fs::path in_dir = tmp / ("in_" + std::to_string(dim));
+        const fs::path out_dir = tmp / ("out_" + tag);
+        fs::remove_all(out_dir, ec);
+
+        const size_t expected_max_batch = std::min(expected_vram_cap, max_queued_coalesce);
+        // Submit at least 2 * expected_max_batch tasks (minimum 4) so even if the
+        // first pop coalesces >1 task, enough tasks remain to fill prepared_queue
+        // to expected_max_batch during first_call_delay_ms.
+        const size_t task_count = std::max<size_t>(4, expected_max_batch * 2);
+        std::vector<std::pair<std::string, std::string>> tasks;
+        tasks.reserve(task_count);
+        for (size_t i = 0; i < task_count; ++i) {
+            const fs::path in = in_dir / ("img_" + std::to_string(i) + ".png");
+            if (!fs::exists(in)) {
+                CHECK(make_solid_png(in, dim, dim, 3, static_cast<uint8_t>((i * 19 + 7) & 0xFF)));
+            }
+            const fs::path out = out_dir / ("img_" + std::to_string(i) + ".png");
+            tasks.emplace_back(in.string(), out.string());
+        }
+
+        ProcessingConfig cfg;
+        cfg.tile_size = dim;
+        cfg.min_tile_size = 64;
+        cfg.tile_overlap = 16;
+        cfg.batch_size = 1; // GPU_VULKAN promotes batch_size=1 to 2
+
+        CoalesceStubEngine eng(scale);
+        eng.device_memory_budget_mb = budget_mb;
+        eng.first_call_delay_ms = 120;
+        std::vector<Engine*> engines{&eng};
+
+        detail::BatchRunner runner{
+            .config = cfg,
+            .callbacks = callbacks,
+            .cancel = cancel,
+            .stop_token = {},
+            .model_name_used = model,
+            .model_total_size = 0,
+            .model_input_channels = 3,
+            .model_scale_factor = scale,
+            .force = true,
+            .overwrite_original = false,
+            .backup_original = false,
+            .overwrite_policy = OverwritePolicy::Overwrite,
+            .batch_start_time = std::chrono::steady_clock::now(),
+        };
+
+        // Direct estimate check: resident_bytes and working_set_bytes are separated.
+        detail::PreparedTask probe_task;
+        probe_task.width = dim;
+        probe_task.height = dim;
+        probe_task.channels = 3;
+        const auto est = runner.estimate_u8_queue_task_tiles_and_vram(probe_task, eng);
+        CHECK(est.tiles == 1u);
+        if (dim == 256 && scale == 4) {
+            // band_rows = 4*(256-16) = 960 -> 2 bands -> 2 ring slots + 256*256*3 input
+            CHECK(est.resident_bytes == 37'552'128u);
+            CHECK(est.working_set_bytes == 340'733'952u);
+        } else if (dim == 512 && scale == 4) {
+            // band_rows = 4*(512-16) = 1984 -> 2 bands -> 2 ring slots + 512*512*3 input
+            CHECK(est.resident_bytes == 155'189'248u);
+            CHECK(est.working_set_bytes == 1'215'705'088u);
+        } else if (dim == 512 && scale == 2) {
+            // band_rows = 2*(512-16) = 992 -> 2 bands -> 2 ring slots + 512*512*3 input
+            CHECK(est.resident_bytes == 39'387'136u);
+            CHECK(est.working_set_bytes == 1'215'705'088u);
+        }
+
+        const size_t saved = detail::run_gpu_pipeline(runner, tasks, engines);
+        CHECK(saved == task_count);
+
+        size_t max_batch = 0;
+        size_t total_dispatched = 0;
+        for (size_t bs : eng.queue_batch_sizes) {
+            max_batch = std::max(max_batch, bs);
+            total_dispatched += bs;
+        }
+        CHECK(total_dispatched == task_count);
+        CHECK(max_batch == expected_max_batch);
+
+        // Clean up large 4x output files immediately to keep temp disk usage tiny.
+        fs::remove_all(out_dir, ec);
+    };
+
+    // 256px @ 4x (35.81 MiB resident + 324.95 MiB shared working set):
+    // 2 GB, 4 GB, and 8 GB budgets all fit up to kMaxCoalescedTasks (16).
+    run_budget_case(256, 4, 2048, 16);
+    run_budget_case(256, 4, 4096, 16);
+    run_budget_case(256, 4, 8192, 16);
+
+    // 512px @ 4x (148.00 MiB resident + 1159.39 MiB shared working set):
+    // 2 GB (70% ceiling = 1433.6 MiB) fits 1 task; 4 GB fits 11; 8 GB fits 16.
+    run_budget_case(512, 4, 2048, 1);
+    run_budget_case(512, 4, 4096, 11);
+    run_budget_case(512, 4, 8192, 16);
+
+    // 512px @ 2x (37.56 MiB resident + 1159.39 MiB shared working set):
+    // 2 GB fits 7 tasks (previously capped at 1 when working set was multiplied).
+    run_budget_case(512, 2, 2048, 7);
+
+    fs::remove_all(tmp, ec);
+    std::println("1b. VRAM budget coalescing with shared working set (256px/512px, 2/4/8 GB): OK");
 }
 
 #if NCNN_VULKAN
@@ -791,6 +920,7 @@ int main(int argc, char** argv) {
     (void)argc;
 #endif
     test_batch_coalescing_and_fallbacks();
+    test_coalesce_vram_budget_shared_working_set();
 #if NCNN_VULKAN
     test_vulkan_u8_queue_pooling_and_band_prefix(argv[0]);
 #else
