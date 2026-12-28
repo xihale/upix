@@ -138,34 +138,98 @@ bool isJobBusy(const Snapshot& snap) {
     return snap.job.phase == JobPhase::Running || snap.job.phase == JobPhase::Cancelling;
 }
 
+std::string_view normalizeFormatForCompare(std::string_view fmt) noexcept {
+    if (fmt == "jpeg") return "jpg";
+    if (fmt == "tif") return "tiff";
+    return fmt;
+}
+
+std::optional<upix::i18n::Key> builtinPresetNameKey(std::string_view id) noexcept {
+    if (id == "builtin:anime-2x-webp") return upix::i18n::Key::InspectorPresetBuiltinAnime2xWebp;
+    if (id == "builtin:photo-4x-png") return upix::i18n::Key::InspectorPresetBuiltinPhoto4xPng;
+    if (id == "builtin:fast-batch-jpg") return upix::i18n::Key::InspectorPresetBuiltinFastBatchJpg;
+    return std::nullopt;
+}
+
+void refreshBuiltinPresetNames(std::vector<WorkflowPreset>& presets) {
+    for (auto& preset : presets) {
+        if (!preset.builtin) continue;
+        if (const auto key = builtinPresetNameKey(preset.id)) {
+            preset.name = upix::i18n::tr(*key);
+        }
+    }
+}
+
+bool hasPresetNameCollisionExcluding(const std::vector<WorkflowPreset>& presets,
+                                     std::string_view candidateName,
+                                     std::string_view excludeId) {
+    const std::string needle = asciiLower(candidateName);
+    for (const auto& p : presets) {
+        if (p.id == excludeId) continue;
+        if (asciiLower(p.name) == needle) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 bool WorkflowSettings::equals(const WorkflowSettings& other) const noexcept {
-    const std::string& lhsFmt = overwrite_original ? std::string{} : format;
-    const std::string& rhsFmt = other.overwrite_original ? std::string{} : other.format;
-    return model == other.model &&
-           lhsFmt == rhsFmt &&
-           quality == other.quality &&
-           jpeg_subsampling == other.jpeg_subsampling &&
-           avif_subsampling == other.avif_subsampling &&
-           avif_speed == other.avif_speed &&
-           webp_lossless == other.webp_lossless &&
-           webp_method == other.webp_method &&
-           png_level == other.png_level &&
-           output_size_mode == other.output_size_mode &&
-           std::abs(output_scale - other.output_scale) <= 1e-6 &&
-           output_width == other.output_width &&
-           output_height == other.output_height &&
-           lock_aspect == other.lock_aspect &&
-           custom_out_dir == other.custom_out_dir &&
-           filename_template == other.filename_template &&
-           overwrite_policy == other.overwrite_policy &&
-           overwrite_original == other.overwrite_original &&
-           backup_original == other.backup_original &&
-           recursive == other.recursive &&
-           tta_mode == other.tta_mode &&
-           double_upscale == other.double_upscale &&
-           force == other.force;
+    const std::string_view lhsFmt = overwrite_original ? std::string_view{} : normalizeFormatForCompare(format);
+    const std::string_view rhsFmt = other.overwrite_original ? std::string_view{} : normalizeFormatForCompare(other.format);
+    if (model != other.model ||
+        overwrite_original != other.overwrite_original ||
+        lhsFmt != rhsFmt ||
+        output_size_mode != other.output_size_mode ||
+        custom_out_dir != other.custom_out_dir ||
+        filename_template != other.filename_template ||
+        overwrite_policy != other.overwrite_policy ||
+        tta_mode != other.tta_mode ||
+        double_upscale != other.double_upscale ||
+        force != other.force) {
+        return false;
+    }
+    if (overwrite_original && backup_original != other.backup_original) {
+        return false;
+    }
+    if (output_size_mode == "scale" && std::abs(output_scale - other.output_scale) > 1e-6) {
+        return false;
+    }
+    if (output_size_mode == "custom" &&
+        (output_width != other.output_width ||
+         output_height != other.output_height ||
+         lock_aspect != other.lock_aspect)) {
+        return false;
+    }
+
+    if (lhsFmt == "png") {
+        if (png_level != other.png_level) return false;
+    } else if (lhsFmt == "jpg") {
+        if (quality != other.quality || jpeg_subsampling != other.jpeg_subsampling) return false;
+    } else if (lhsFmt == "webp") {
+        if (webp_lossless != other.webp_lossless || webp_method != other.webp_method) return false;
+        if (!webp_lossless && quality != other.quality) return false;
+    } else if (lhsFmt == "avif") {
+        if (quality != other.quality ||
+            avif_subsampling != other.avif_subsampling ||
+            avif_speed != other.avif_speed) {
+            return false;
+        }
+    } else if (lhsFmt == "tiff" || lhsFmt == "bmp") {
+        // Lossless / uncompressed formats expose no codec parameters in the Inspector.
+    } else if (!overwrite_original) {
+        // Auto/Follow format (lhsFmt.empty()): compare codec parameters since effective format depends on input.
+        if (quality != other.quality ||
+            jpeg_subsampling != other.jpeg_subsampling ||
+            avif_subsampling != other.avif_subsampling ||
+            avif_speed != other.avif_speed ||
+            webp_lossless != other.webp_lossless ||
+            webp_method != other.webp_method ||
+            png_level != other.png_level) {
+            return false;
+        }
+    }
+    // `recursive` is intentionally ignored because the Workbench Inspector does not expose it.
+    return true;
 }
 
 namespace detail {
@@ -209,7 +273,7 @@ std::vector<WorkflowPreset> builtinWorkflowPresets() {
         s.force = false;
         list.push_back(WorkflowPreset{
             .id = "builtin:anime-2x-webp",
-            .name = "Anime 2x WebP",
+            .name = upix::i18n::tr(upix::i18n::Key::InspectorPresetBuiltinAnime2xWebp),
             .builtin = true,
             .settings = sanitizeWorkflowSettings(std::move(s)),
         });
@@ -228,7 +292,7 @@ std::vector<WorkflowPreset> builtinWorkflowPresets() {
         s.force = false;
         list.push_back(WorkflowPreset{
             .id = "builtin:photo-4x-png",
-            .name = "Photo 4x PNG",
+            .name = upix::i18n::tr(upix::i18n::Key::InspectorPresetBuiltinPhoto4xPng),
             .builtin = true,
             .settings = sanitizeWorkflowSettings(std::move(s)),
         });
@@ -247,7 +311,7 @@ std::vector<WorkflowPreset> builtinWorkflowPresets() {
         s.force = false;
         list.push_back(WorkflowPreset{
             .id = "builtin:fast-batch-jpg",
-            .name = "Fast Batch JPEG",
+            .name = upix::i18n::tr(upix::i18n::Key::InspectorPresetBuiltinFastBatchJpg),
             .builtin = true,
             .settings = sanitizeWorkflowSettings(std::move(s)),
         });
@@ -450,6 +514,7 @@ void AppState::loadPrefs() {
     snap_.reduce_motion = data.machine.reduce_motion;
     snap_.language = upix::i18n::lang_pref_id(upix::i18n::parse_lang_pref(data.machine.language));
     upix::i18n::set_preference(snap_.language);
+    refreshBuiltinPresetNames(snap_.presets);
     if (auto parsed = upix::parse_model_source(data.machine.model_source)) {
         snap_.model_source = std::string(upix::model_source_id(*parsed));
     }
@@ -577,6 +642,18 @@ bool AppState::applyPreset(const std::string& presetId) {
     return true;
 }
 
+bool AppState::detachPreset() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (isJobBusy(snap_)) return false;
+    if (snap_.active_preset_id.empty()) return false;
+
+    snap_.active_preset_id.clear();
+    snap_.preset_modified = false;
+    scheduleSavePrefs();
+    publishLocked();
+    return true;
+}
+
 bool AppState::saveActivePreset() {
     std::lock_guard<std::mutex> lk(mtx_);
     if (isJobBusy(snap_)) return false;
@@ -602,7 +679,7 @@ bool AppState::savePresetAs(const std::string& rawName, std::string* errorOut) {
         return false;
     }
     if (trimmed.size() > kMaxPresetNameBytes) {
-        if (errorOut) *errorOut = upix::i18n::tr(upix::i18n::Key::InspectorPresetErrEmpty);
+        if (errorOut) *errorOut = upix::i18n::tr(upix::i18n::Key::InspectorPresetErrTooLong);
         return false;
     }
     if (hasPresetNameCollision(snap_.presets, trimmed)) {
@@ -619,6 +696,35 @@ bool AppState::savePresetAs(const std::string& rawName, std::string* errorOut) {
     });
     snap_.active_preset_id = id;
     snap_.preset_modified = false;
+    scheduleSavePrefs();
+    publishLocked();
+    return true;
+}
+
+bool AppState::renamePreset(const std::string& presetId, const std::string& rawName, std::string* errorOut) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (isJobBusy(snap_)) return false;
+    const auto it = std::find_if(
+        snap_.presets.begin(), snap_.presets.end(),
+        [&](const WorkflowPreset& p) { return p.id == presetId; });
+    if (it == snap_.presets.end() || it->builtin) return false;
+
+    const std::string trimmed = trimWhitespace(rawName);
+    if (trimmed.empty()) {
+        if (errorOut) *errorOut = upix::i18n::tr(upix::i18n::Key::InspectorPresetErrEmpty);
+        return false;
+    }
+    if (trimmed.size() > kMaxPresetNameBytes) {
+        if (errorOut) *errorOut = upix::i18n::tr(upix::i18n::Key::InspectorPresetErrTooLong);
+        return false;
+    }
+    if (hasPresetNameCollisionExcluding(snap_.presets, trimmed, it->id)) {
+        if (errorOut) *errorOut = upix::i18n::tr(upix::i18n::Key::InspectorPresetErrDuplicate);
+        return false;
+    }
+    if (it->name == trimmed) return true;
+
+    it->name = trimmed;
     scheduleSavePrefs();
     publishLocked();
     return true;
@@ -898,6 +1004,7 @@ void AppState::setLanguage(const std::string& lang, bool persist) {
     const auto prevLoc = upix::i18n::current_locale();
     snap_.language = upix::i18n::lang_pref_id(upix::i18n::parse_lang_pref(lang));
     upix::i18n::set_preference(snap_.language);
+    refreshBuiltinPresetNames(snap_.presets);
     const auto newLoc = upix::i18n::current_locale();
     if (!snap_.daemon.loading) {
         snap_.daemon.label = upix::i18n::tr(

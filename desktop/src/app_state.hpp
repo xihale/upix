@@ -299,8 +299,10 @@ public:
     void setLanguage(const std::string& lang, bool persist = true);
 
     bool applyPreset(const std::string& presetId);
+    bool detachPreset();
     bool saveActivePreset();
     bool savePresetAs(const std::string& name, std::string* errorOut = nullptr);
+    bool renamePreset(const std::string& presetId, const std::string& name, std::string* errorOut = nullptr);
     bool resetActivePreset();
     bool deletePreset(const std::string& presetId);
 

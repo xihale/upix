@@ -110,9 +110,13 @@ struct InspectorState {
     std::string curCtaLabel;
     double ctaSwapStartSec = -1.0;
     bool presetSaveAsOpen = false;
+    bool presetRenameOpen = false;
     bool presetSaveAsFocus = false;
     char presetNameBuf[96] = {};
     std::string presetSaveAsError;
+    std::string presetRenameTargetId;
+    bool presetDeleteConfirmOpen = false;
+    std::string presetDeleteTargetId;
 };
 
 void drawDashedRoundedRect(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius,
