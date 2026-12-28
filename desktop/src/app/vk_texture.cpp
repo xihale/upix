@@ -832,9 +832,9 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
     protectedThumbs.reserve(winCount);
     for (int i = winFirst; i <= winLast; ++i) {
         const auto& inp = snap.inputs[static_cast<size_t>(i)];
-        if (!inp.is_dir && !inp.path.empty() && inp.path.rfind("__", 0) != 0) {
+        if (!inp.is_dir && !inp.path.empty() && !inp.path.starts_with("__")) {
             protectedThumbs.insert(inp.path);
-            if (ui.thumbCache.find(inp.path) != ui.thumbCache.end()) {
+            if (ui.thumbCache.contains(inp.path)) {
                 touchThumbLru(ui, inp.path);
             }
         }
@@ -858,7 +858,7 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
             }
         }
         for (auto& res : thumbReady) {
-            if (ui.thumbCache.find(res.path) != ui.thumbCache.end()) continue;
+            if (ui.thumbCache.contains(res.path)) continue;
             if (res.ok) {
                 VulkanTexture thumb;
                 if (UploadVulkanTextureFromRgba(std::move(res.rgba.pixels), res.rgba.width, res.rgba.height, thumb)) {
@@ -923,8 +923,8 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
     // Populate bounded LRU filmstrip cache only for the visible window + prefetch margin
     for (int i = winFirst; i <= winLast; ++i) {
         const auto& inp = snap.inputs[static_cast<size_t>(i)];
-        if (inp.is_dir || inp.path.empty() || inp.path.rfind("__", 0) == 0) continue;
-        if (ui.thumbCache.find(inp.path) != ui.thumbCache.end()) continue;
+        if (inp.is_dir || inp.path.empty() || inp.path.starts_with("__")) continue;
+        if (ui.thumbCache.contains(inp.path)) continue;
         if (!texturePathPending(ui.failedTexPaths, inp.path)) continue;
         if (!fileExistsCached(ui, inp.path)) continue;
         if (syncUpload) {

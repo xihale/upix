@@ -25,7 +25,7 @@ bool isSupportedImage(const fs::path& p) {
 
 bool shouldSkipUpixDir(const fs::path& p) {
     std::string name = p.filename().string();
-    return name.rfind("upix_", 0) == 0;
+    return name.starts_with("upix_");
 }
 
 std::vector<std::string> gatherSupportedImagesInDir(const fs::path& root, bool recursive) {
@@ -262,7 +262,7 @@ bool AppState::addFromClipboardText(const std::string& text) {
                                   (line.front() == '\'' && line.back() == '\''))) {
             line = line.substr(1, line.size() - 2);
         }
-        if (line.rfind("file://", 0) == 0) {
+        if (line.starts_with("file://")) {
             line = line.substr(7);
 #ifdef _WIN32
             // Strip leading slash from file:///C:/... URIs on Windows.

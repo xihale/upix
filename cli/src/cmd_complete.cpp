@@ -90,7 +90,7 @@ void complete_output_formats() {
 void complete_files(const std::string& typed_prefix, const std::set<std::string>* exts,
                     bool dirs_only = false) {
     std::string real = typed_prefix;
-    bool tilde = real.rfind('~', 0) == 0;
+    bool tilde = real.starts_with('~');
     if (tilde) {
         const char* home = std::getenv("HOME");
         if (home == nullptr || *home == '\0') return;
@@ -111,7 +111,7 @@ void complete_files(const std::string& typed_prefix, const std::set<std::string>
     std::string shown_dir = dir_real;
     if (tilde && !shown_dir.empty()) {
         const std::string home = std::getenv("HOME");
-        if (shown_dir.rfind(home, 0) == 0) shown_dir = "~" + shown_dir.substr(home.size());
+        if (shown_dir.starts_with(home)) shown_dir = "~" + shown_dir.substr(home.size());
     }
 
     const fs::path dir = dir_real.empty() ? fs::path(".") : fs::path(dir_real);
@@ -125,7 +125,7 @@ void complete_files(const std::string& typed_prefix, const std::set<std::string>
         const fs::path p = it->path();
         const std::string name = p.filename().string();
         ec.clear();
-        if (name.rfind(stem, 0) != 0) continue;
+        if (!name.starts_with(stem)) continue;
         if (stem.empty() && !name.empty() && name[0] == '.') continue;  // hide dotfiles
         const bool is_dir = it->is_directory(ec);
         ec.clear();
@@ -178,7 +178,7 @@ bool takes_value(const CLI::Option* o) { return o->get_expected_max() >= 1; }
 const CLI::Option* find_option(const CLI::App* node, const std::string& tok) {
     const auto eq = tok.find('=');
     const std::string t = tok.substr(0, eq);
-    if (t.rfind("--", 0) == 0 && t.size() > 2) {
+    if (t.starts_with("--") && t.size() > 2) {
         const std::string lname = t.substr(2);
         for (const CLI::Option* o : node->get_options())
             if (o->check_lname(lname)) return o;

@@ -115,7 +115,7 @@ const char* inferInputFormatLabel(const upix::gui::InputItem* active) {
         return "";
     }
     auto extractExtLabel = [](const std::string& src) -> const char* {
-        if (src.empty() || src.rfind("__fixture", 0) == 0) return "";
+        if (src.empty() || src.starts_with("__fixture")) return "";
         const size_t slash = src.find_last_of("/\\");
         const std::string_view base = (slash == std::string::npos)
             ? std::string_view(src)
