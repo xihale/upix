@@ -197,19 +197,46 @@ struct WorkerStats {
     bool failed = false;
 };
 
+// Shared fail-fast signal between worker threads and the parent harness.
+// Any failing worker calls signal_failure(), which wakes wait_for() immediately
+// and lets sibling workers observe has_failed() without waiting for the full
+// timed duration.
+struct WorkerAbortState {
+    std::atomic<bool> failed{false};
+    std::mutex mutex;
+    std::condition_variable cv;
+
+    void signal_failure() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            failed.store(true, std::memory_order_release);
+        }
+        cv.notify_all();
+    }
+
+    auto has_failed() const -> bool { return failed.load(std::memory_order_acquire); }
+
+    // Waits up to `duration` for a worker failure. Returns true if aborted early.
+    auto wait_for(std::chrono::duration<double> duration) -> bool {
+        std::unique_lock<std::mutex> lock(mutex);
+        return cv.wait_for(lock, duration, [this] { return failed.load(std::memory_order_acquire); });
+    }
+};
+
 // Loops Engine::process() on a thread-owned synthetic tile until stop is
-// requested, recording per-tile latency into `stats`.
-inline auto run_engine_worker(std::stop_token stop, Engine& engine, const TestConfig& cfg,
-                              Workload& wl, WorkerStats& stats,
-                              std::string_view error_prefix = "engine process failed") -> void {
+// requested or a sibling fails, recording per-tile latency into `stats`.
+inline auto run_engine_worker(std::stop_token stop, Engine& engine, const TestConfig& cfg, Workload& wl,
+                              WorkerStats& stats, std::string_view error_prefix = "engine process failed",
+                              WorkerAbortState* abort = nullptr) -> void {
     // Each thread owns its own tile buffers (process reads/writes them).
     auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
-    std::atomic<bool> cancel{false};
+    std::atomic<bool> local_cancel{false};
+    const std::atomic<bool>& cancel = abort ? abort->failed : local_cancel;
 
     TimerProbe tile_timer;
     tile_timer.start();
 
-    while (!stop.stop_requested()) {
+    while (!stop.stop_requested() && !(abort && abort->has_failed())) {
         tile_timer.tic();
         auto res = engine.process(tp.input.get(), tp.output.get(),
                                   cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
@@ -217,6 +244,9 @@ inline auto run_engine_worker(std::stop_token stop, Engine& engine, const TestCo
         if (!res) {
             LOG_ERROR("Perf", "{}: {}", error_prefix, res.error().message);
             stats.failed = true;
+            if (abort) {
+                abort->signal_failure();
+            }
             return;
         }
         stats.tile_ms.push_back(ms);

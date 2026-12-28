@@ -22,8 +22,8 @@ public:
     auto open() -> bool;
 
     void emit_meta(std::string_view json);          // raw JSON object body (no braces needed)
-    void emit_sample(const struct Sample& s, std::string_view device);
-    void emit_tile(int index, double elapsed_ms);
+    void emit_sample(const struct Sample& s, std::string_view device, std::string_view phase = {});
+    void emit_tile(int index, double elapsed_ms, std::string_view phase = {});
     void emit_summary(std::string_view json);
     void emit_comparison(double gpu_tps, double cpu_tps);
 

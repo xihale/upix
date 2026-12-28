@@ -336,20 +336,22 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
 // Mode B worker: reuses one VkCompute (ctx->cmd) across all tiles, calling
 // cmd.reset() between iterations. Everything else (Net, pipelines, allocators)
 // is also per-thread and reused.
-auto mode_b_worker(std::stop_token stop, ReuseContext& ctx, const TestConfig& cfg,
-                   Workload& wl, WorkerStats& stats) -> void {
+auto mode_b_worker(std::stop_token stop, ReuseContext& ctx, const TestConfig& cfg, Workload& wl, WorkerStats& stats,
+                   WorkerAbortState* abort = nullptr) -> void {
     auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
     TimerProbe tile_timer;
     tile_timer.start();
-    while (!stop.stop_requested()) {
+    while (!stop.stop_requested() && !(abort && abort->has_failed())) {
         tile_timer.tic();
         int ret = reuse_forward(ctx, tp.input.get(), tp.output.get(),
                                 cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
         double ms = tile_timer.toc();
         if (ret != 0) {
-            LOG_ERROR("Perf", "gpu-reuse mode B forward failed (ncnn err " +
-                               std::to_string(ret) + ")");
+            LOG_ERROR("Perf", "gpu-reuse mode B forward failed (ncnn err {})", ret);
             stats.failed = true;
+            if (abort) {
+                abort->signal_failure();
+            }
             return;
         }
         stats.tile_ms.push_back(ms);
@@ -367,17 +369,23 @@ struct PhaseSummary {
     double gpu_util_avg = 0.0;
     double gpu_util_p50 = 0.0;
     double gpu_util_peak = 0.0;
+    double power_avg_w = 0.0;
+    double power_peak_w = 0.0;
     int total_iterations = 0;
     double wall_ms = 0.0;
+    bool failed = false;
 };
 
-auto summarize_phase(const std::vector<WorkerStats>& workers,
-                     const std::vector<Sample>& samples,
-                     double wall_ms, int concurrency, Reporter& rep,
-                     std::string_view mode_tag) -> PhaseSummary {
+auto summarize_phase(const std::vector<WorkerStats>& workers, const std::vector<Sample>& samples, double wall_ms,
+                     int concurrency, Reporter& rep, std::string_view mode_tag, bool aborted = false) -> PhaseSummary {
     PhaseSummary s;
     s.wall_ms = wall_ms;
-    for (const auto& w : workers) s.total_iterations += w.iterations;
+    bool any_failed = aborted;
+    for (const auto& w : workers) {
+        s.total_iterations += w.iterations;
+        if (w.failed) any_failed = true;
+    }
+    s.failed = any_failed || s.total_iterations == 0;
     if (wall_ms > 0.0) s.tiles_per_s = s.total_iterations / (wall_ms / 1000.0);
 
     std::vector<double> all_ms;
@@ -397,6 +405,8 @@ auto summarize_phase(const std::vector<WorkerStats>& workers,
     s.gpu_util_avg = nvml_stats.gpu_util_avg;
     s.gpu_util_p50 = nvml_stats.gpu_util_p50;
     s.gpu_util_peak = nvml_stats.gpu_util_peak;
+    s.power_avg_w = nvml_stats.power_avg_w;
+    s.power_peak_w = nvml_stats.power_peak_w;
 
     std::string per_thread;
     for (size_t i = 0; i < workers.size(); ++i) {
@@ -416,16 +426,16 @@ auto summarize_phase(const std::vector<WorkerStats>& workers,
         }
     }
 
-    char buf[640];
+    char buf[1024];
     int n = std::snprintf(buf, sizeof(buf),
-        "\"device\":\"gpu\",\"mode\":\"%s\",\"concurrency\":%d,\"iterations\":%d,"
-        "\"tiles_per_s\":%.4f,\"ms_avg\":%.3f,\"ms_p50\":%.3f,\"ms_p99\":%.3f,"
-        "\"gpu_util_avg\":%.2f,\"gpu_util_p50\":%.2f,\"gpu_util_peak\":%.2f,"
-        "\"wall_ms\":%.1f,\"per_thread\":[%s]",
-        mode_tag.data(), concurrency, s.total_iterations, s.tiles_per_s,
-        s.ms_avg, s.ms_p50, s.ms_p99,
-        s.gpu_util_avg, s.gpu_util_p50, s.gpu_util_peak,
-        wall_ms, per_thread.c_str());
+                          "\"device\":\"gpu\",\"mode\":\"%.*s\",\"concurrency\":%d,\"iterations\":%d,"
+                          "\"tiles_per_s\":%.4f,\"ms_avg\":%.3f,\"ms_p50\":%.3f,\"ms_p99\":%.3f,"
+                          "\"gpu_util_avg\":%.2f,\"gpu_util_p50\":%.2f,\"gpu_util_peak\":%.2f,"
+                          "\"power_avg_w\":%.2f,\"power_peak_w\":%.2f,\"failed\":%s,"
+                          "\"wall_ms\":%.1f,\"per_thread\":[%s]",
+                          static_cast<int>(mode_tag.size()), mode_tag.data(), concurrency, s.total_iterations,
+                          s.tiles_per_s, s.ms_avg, s.ms_p50, s.ms_p99, s.gpu_util_avg, s.gpu_util_p50, s.gpu_util_peak,
+                          s.power_avg_w, s.power_peak_w, s.failed ? "true" : "false", wall_ms, per_thread.c_str());
     if (n > 0) {
         rep.emit_summary(std::string_view(buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1)));
     }
@@ -441,17 +451,18 @@ auto run_phase(const TestConfig& cfg, int concurrency, Reporter& rep,
                std::string_view mode_tag) -> PhaseSummary {
     std::vector<WorkerStats> workers(static_cast<size_t>(concurrency));
     std::vector<Sample> samples;
+    WorkerAbortState abort;
 
     NvmlSampler sampler(nvml, samples, cfg.sample_ms, has_nvml);
 
     std::vector<std::jthread> threads;
     threads.reserve(static_cast<size_t>(concurrency));
     for (int i = 0; i < concurrency; ++i) {
-        threads.emplace_back(worker_fn, i, std::ref(workers[static_cast<size_t>(i)]));
+        threads.emplace_back(worker_fn, i, std::ref(workers[static_cast<size_t>(i)]), &abort);
     }
 
     Timer phase_timer;
-    std::this_thread::sleep_for(std::chrono::duration<double>(cfg.duration_s));
+    (void)abort.wait_for(std::chrono::duration<double>(cfg.duration_s));
     for (auto& t : threads) t.request_stop();
     for (auto& t : threads) t.join();
     double wall_ms = phase_timer.elapsed_ms();
@@ -460,12 +471,14 @@ auto run_phase(const TestConfig& cfg, int concurrency, Reporter& rep,
 
     int global_i = 0;
     for (const auto& w : workers) {
-        for (double ms : w.tile_ms) rep.emit_tile(global_i++, ms);
+        for (double ms : w.tile_ms)
+            rep.emit_tile(global_i++, ms, mode_tag);
     }
     (void)global_i;
-    for (const auto& sm : samples) rep.emit_sample(sm, "gpu");
+    for (const auto& sm : samples)
+        rep.emit_sample(sm, "gpu", mode_tag);
 
-    return summarize_phase(workers, samples, wall_ms, concurrency, rep, mode_tag);
+    return summarize_phase(workers, samples, wall_ms, concurrency, rep, mode_tag, abort.has_failed());
 }
 
 // Compare two output buffers element-by-element. Returns max abs diff and mean
@@ -633,6 +646,7 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     }
 
     // ================ WARMUP (both modes, honoring cfg.warmup_s) ================
+    bool warmup_failed = false;
     {
         auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
         std::atomic<bool> cancel{false};
@@ -641,26 +655,34 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
             auto res_a = engines[0]->process(tp.input.get(), tp.output.get(),
                                              cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
             if (!res_a) {
-                LOG_WARNING("Perf", "gpu-reuse warmup A failed: {}", res_a.error().message);
+                LOG_ERROR("Perf", "gpu-reuse warmup A failed: {}", res_a.error().message);
+                warmup_failed = true;
                 break;
             }
             int ret_b = reuse_forward(*contexts[0], tp.input.get(), tp.output.get(),
                                       cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
             if (ret_b != 0) {
-                LOG_WARNING("Perf", "gpu-reuse warmup B failed (ncnn err " +
-                                    std::to_string(ret_b) + ")");
+                LOG_ERROR("Perf", "gpu-reuse warmup B failed (ncnn err {})", ret_b);
+                warmup_failed = true;
                 break;
             }
         }
     }
+    if (warmup_failed) {
+        rep.emit_summary("\"event\":\"warmup\",\"failed\":true");
+        nvml.stop();
+        return 1;
+    }
 
     // ================ PHASE A: baseline (production Engine::process) ================
     std::print("\n── phase A: baseline (production Engine::process) ──\n");
-    PhaseSummary sa = run_phase(cfg, concurrency, rep, nvml, has_nvml,
-        [&](std::stop_token stop, int idx, WorkerStats& st) {
-            run_engine_worker(stop, *engines[static_cast<size_t>(idx)], cfg, wl, st,
-                              "gpu-reuse mode A process failed");
-        }, "A_baseline");
+    PhaseSummary sa = run_phase(
+        cfg, concurrency, rep, nvml, has_nvml,
+        [&](std::stop_token stop, int idx, WorkerStats& st, WorkerAbortState* abort) {
+            run_engine_worker(stop, *engines[static_cast<size_t>(idx)], cfg, wl, st, "gpu-reuse mode A process failed",
+                              abort);
+        },
+        "A_baseline");
     std::print("  tiles/sec : {:.2f}\n", sa.tiles_per_s);
     std::print("  latency   : avg {:.3f} ms | p50 {:.3f} ms | p99 {:.3f} ms\n",
                sa.ms_avg, sa.ms_p50, sa.ms_p99);
@@ -673,18 +695,32 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     // not remain resident alongside Mode B.
     engines.clear();
 
+    if (sa.failed || sa.total_iterations == 0) {
+        LOG_ERROR("Perf", "gpu-reuse phase A (A_baseline) failed (iterations={})", sa.total_iterations);
+        nvml.stop();
+        return 1;
+    }
+
     // ================ PHASE B: reuse (one VkCompute per thread, reset() between) ================
     std::print("\n── phase B: VkCompute reuse (cmd.reset() per tile) ──\n");
-    PhaseSummary sb = run_phase(cfg, concurrency, rep, nvml, has_nvml,
-        [&](std::stop_token stop, int idx, WorkerStats& st) {
-            mode_b_worker(stop, *contexts[static_cast<size_t>(idx)], cfg, wl, st);
-        }, "B_reuse");
+    PhaseSummary sb = run_phase(
+        cfg, concurrency, rep, nvml, has_nvml,
+        [&](std::stop_token stop, int idx, WorkerStats& st, WorkerAbortState* abort) {
+            mode_b_worker(stop, *contexts[static_cast<size_t>(idx)], cfg, wl, st, abort);
+        },
+        "B_reuse");
     std::print("  tiles/sec : {:.2f}\n", sb.tiles_per_s);
     std::print("  latency   : avg {:.3f} ms | p50 {:.3f} ms | p99 {:.3f} ms\n",
                sb.ms_avg, sb.ms_p50, sb.ms_p99);
     if (has_nvml) {
         std::print("  GPU util  : avg {:.1f}% | p50 {:.1f}% | peak {:.1f}%\n",
                    sb.gpu_util_avg, sb.gpu_util_p50, sb.gpu_util_peak);
+    }
+
+    if (sb.failed || sb.total_iterations == 0) {
+        LOG_ERROR("Perf", "gpu-reuse phase B (B_reuse) failed (iterations={})", sb.total_iterations);
+        nvml.stop();
+        return 1;
     }
 
     // ================ VERDICT ================

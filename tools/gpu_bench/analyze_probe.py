@@ -60,64 +60,13 @@ def parse_perf_stat(path: Path) -> dict[str, Any]:
     return metrics
 
 
-def analyze_jsonl(jsonl_path: Path, perf_stat_path: Path | None = None) -> dict[str, Any]:
-    samples_gpu: list[dict[str, Any]] = []
-    samples_cpu: list[dict[str, Any]] = []
-    tile_ms: list[float] = []
-    meta: list[dict[str, Any]] = []
-    summaries: list[dict[str, Any]] = []
-    correctness_events: list[dict[str, Any]] = []
-
-    if jsonl_path.exists():
-        for raw in jsonl_path.read_text(errors="replace").splitlines():
-            raw = raw.strip()
-            if not raw or not raw.startswith("{"):
-                continue
-            try:
-                rec = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            rtype = rec.get("type")
-            if rtype == "meta":
-                meta.append(rec)
-            elif rtype == "sample":
-                if rec.get("device") == "gpu":
-                    samples_gpu.append(rec)
-                else:
-                    samples_cpu.append(rec)
-            elif rtype == "tile" and isinstance(rec.get("elapsed_ms"), (int, float)):
-                tile_ms.append(float(rec["elapsed_ms"]))
-            elif rtype == "summary":
-                if rec.get("event") == "correctness":
-                    correctness_events.append(rec)
-                else:
-                    summaries.append(rec)
-
-    summary = summaries[-1] if summaries else {}
-    meta0 = meta[0] if meta else {}
-    concurrency = int(summary.get("concurrency") or meta0.get("concurrency") or 1)
-
-    out: dict[str, Any] = {
-        "status": "ok",
-        "concurrency": concurrency,
-        "records": {
-            "gpu_samples": len(samples_gpu),
-            "cpu_samples": len(samples_cpu),
-            "tiles": len(tile_ms),
-        },
-        "bottleneck_hints": [],
-    }
-
-    if correctness_events:
-        ce = correctness_events[-1]
-        out["correctness_gate"] = ce
-        ab = ce.get("mode_a_vs_b_max_abs")
-        bb = ce.get("mode_b_b_max_abs")
-        if isinstance(ab, (int, float)) and ab > 1e-3 and not summaries:
-            out["status"] = "gate_failed"
-            out["bottleneck_hints"].append(
-                f"reuse_correctness_failed: mode_a_vs_b_max_abs={ab:.3e}, mode_b_b_max_abs={bb:.3e}"
-            )
+def _compute_metrics(
+    tile_ms: list[float],
+    samples_gpu: list[dict[str, Any]],
+    summary: dict[str, Any],
+    concurrency: int,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
 
     # Tile latency distribution (from individual tile events)
     if tile_ms:
@@ -134,7 +83,10 @@ def analyze_jsonl(jsonl_path: Path, perf_stat_path: Path | None = None) -> dict[
             "stddev": round(stdev, 4),
             "cv_pct": round((stdev / mean * 100.0) if mean > 0 else 0.0, 2),
         }
-        out["tiles_completed"] = int(summary.get("iterations") or len(s))
+        if isinstance(summary.get("iterations"), (int, float)):
+            out["tiles_completed"] = int(summary["iterations"])
+        else:
+            out["tiles_completed"] = len(s)
         # Prefer upix-perf's wall-clock throughput so multi-engine concurrency is accurate.
         if isinstance(summary.get("tiles_per_s"), (int, float)):
             out["tiles_per_sec"] = round(float(summary["tiles_per_s"]), 3)
@@ -216,10 +168,150 @@ def analyze_jsonl(jsonl_path: Path, perf_stat_path: Path | None = None) -> dict[
     if eff:
         out["efficiency"] = eff
 
+    return out
+
+
+def analyze_jsonl(
+    jsonl_path: Path,
+    perf_stat_path: Path | None = None,
+    exit_code: int | None = None,
+) -> dict[str, Any]:
+    samples_gpu: list[dict[str, Any]] = []
+    samples_cpu: list[dict[str, Any]] = []
+    tile_ms: list[float] = []
+    meta: list[dict[str, Any]] = []
+    summaries: list[dict[str, Any]] = []
+    correctness_events: list[dict[str, Any]] = []
+    phase_tiles: dict[str, list[float]] = {}
+    phase_samples_gpu: dict[str, list[dict[str, Any]]] = {}
+    phase_summaries: dict[str, dict[str, Any]] = {}
+    phase_order: list[str] = []
+
+    def note_phase(name: str) -> None:
+        if name not in phase_order:
+            phase_order.append(name)
+
+    if jsonl_path.exists():
+        for raw in jsonl_path.read_text(errors="replace").splitlines():
+            raw = raw.strip()
+            if not raw or not raw.startswith("{"):
+                continue
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            rtype = rec.get("type")
+            phase = rec.get("phase") if isinstance(rec.get("phase"), str) and rec.get("phase") else None
+            if rtype == "meta":
+                meta.append(rec)
+            elif rtype == "sample":
+                if rec.get("device") == "gpu":
+                    samples_gpu.append(rec)
+                    if phase is not None:
+                        note_phase(phase)
+                        phase_samples_gpu.setdefault(phase, []).append(rec)
+                else:
+                    samples_cpu.append(rec)
+            elif rtype == "tile" and isinstance(rec.get("elapsed_ms"), (int, float)):
+                val = float(rec["elapsed_ms"])
+                tile_ms.append(val)
+                if phase is not None:
+                    note_phase(phase)
+                    phase_tiles.setdefault(phase, []).append(val)
+            elif rtype == "summary":
+                if rec.get("event") == "correctness":
+                    correctness_events.append(rec)
+                else:
+                    summaries.append(rec)
+                    mode = rec.get("mode")
+                    if isinstance(mode, str) and mode:
+                        phase_summaries[mode] = rec
+
+    summary = summaries[-1] if summaries else {}
+    meta0 = meta[0] if meta else {}
+    concurrency = int(summary.get("concurrency") or meta0.get("concurrency") or 1)
+
+    out: dict[str, Any] = {
+        "status": "ok",
+        "concurrency": concurrency,
+        "records": {
+            "gpu_samples": len(samples_gpu),
+            "cpu_samples": len(samples_cpu),
+            "tiles": len(tile_ms),
+        },
+        "bottleneck_hints": [],
+    }
+    if exit_code is not None:
+        out["exit_code"] = exit_code
+
+    if correctness_events:
+        ce = correctness_events[-1]
+        out["correctness_gate"] = ce
+        ab = ce.get("mode_a_vs_b_max_abs")
+        bb = ce.get("mode_b_b_max_abs")
+        if isinstance(ab, (int, float)) and ab > 1e-3 and not summaries:
+            out["status"] = "gate_failed"
+            out["bottleneck_hints"].append(
+                f"reuse_correctness_failed: mode_a_vs_b_max_abs={ab:.3e}, mode_b_b_max_abs={bb:.3e}"
+            )
+
+    has_phase_events = bool(phase_tiles or phase_samples_gpu)
+    if has_phase_events:
+        for mode_name in phase_summaries:
+            note_phase(mode_name)
+        phases: dict[str, dict[str, Any]] = {}
+        for pname in phase_order:
+            p_tiles = phase_tiles.get(pname, [])
+            p_samples = phase_samples_gpu.get(pname, [])
+            p_summary = phase_summaries.get(pname, {})
+            p_metrics = _compute_metrics(p_tiles, p_samples, p_summary, concurrency)
+            p_metrics["records"] = {
+                "gpu_samples": len(p_samples),
+                "tiles": len(p_tiles),
+            }
+            phases[pname] = p_metrics
+        out["phases"] = phases
+
+        anchor_phase = "B_reuse" if "B_reuse" in phases else phase_order[0]
+        out["primary_phase"] = anchor_phase
+        for key, value in phases[anchor_phase].items():
+            if key != "records":
+                out[key] = value
+    else:
+        out.update(_compute_metrics(tile_ms, samples_gpu, summary, concurrency))
+
     if perf_stat_path is not None:
         ps_metrics = parse_perf_stat(perf_stat_path)
         if ps_metrics:
             out["perf_stat"] = ps_metrics
+
+    # Strict failure status checks (preserve gate_failed for correctness gate aborts).
+    if out["status"] != "gate_failed":
+        failure_reasons: list[str] = []
+        if exit_code is not None and exit_code != 0:
+            failure_reasons.append(f"exit_code={exit_code}")
+        if any(rec.get("failed") is True or rec.get("status") == "failed" for rec in summaries):
+            failure_reasons.append("summary_failed")
+        tiles_completed = out.get("tiles_completed", 0)
+        tiles_per_sec = out.get("tiles_per_sec", 0.0)
+        if not isinstance(tiles_completed, (int, float)) or tiles_completed <= 0:
+            failure_reasons.append("zero_tiles_completed")
+        if not isinstance(tiles_per_sec, (int, float)) or tiles_per_sec <= 0.0:
+            failure_reasons.append("zero_throughput")
+        if has_phase_events:
+            for pname, pdata in out["phases"].items():
+                p_tiles_completed = pdata.get("tiles_completed", 0)
+                p_tps = pdata.get("tiles_per_sec", 0.0)
+                if (
+                    not isinstance(p_tiles_completed, (int, float))
+                    or p_tiles_completed <= 0
+                    or not isinstance(p_tps, (int, float))
+                    or p_tps <= 0.0
+                ):
+                    failure_reasons.append(f"phase_{pname}_failed")
+        if failure_reasons:
+            out["status"] = "failed"
+            out["bottleneck_hints"].append(f"benchmark_failed: {', '.join(failure_reasons)}")
 
     # Automated bottleneck hints for the optimization Loop
     hints: list[str] = list(out["bottleneck_hints"])
@@ -271,9 +363,10 @@ def main() -> int:
     ap.add_argument("--perf-stat", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--baseline", type=Path, default=None)
+    ap.add_argument("--exit-code", type=int, default=None)
     args = ap.parse_args()
 
-    res = analyze_jsonl(args.jsonl, args.perf_stat)
+    res = analyze_jsonl(args.jsonl, args.perf_stat, exit_code=args.exit_code)
     if args.baseline and args.baseline.exists():
         try:
             base = json.loads(args.baseline.read_text())

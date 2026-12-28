@@ -38,14 +38,19 @@ void Reporter::emit_meta(std::string_view json) {
     write(line);
 }
 
-void Reporter::emit_sample(const Sample& s, std::string_view device) {
+void Reporter::emit_sample(const Sample& s, std::string_view device, std::string_view phase) {
     std::string line;
-    line.reserve(160);
+    line.reserve(192);
     line += "{\"type\":\"sample\",\"t_ms\":";
     line += std::to_string(s.t_ms);
     line += ",\"device\":\"";
     line.append(device.data(), device.size());
     line += "\"";
+    if (!phase.empty()) {
+        line += ",\"phase\":\"";
+        line.append(phase.data(), phase.size());
+        line += "\"";
+    }
     if (s.gpu_util_pct) { line += ",\"gpu_util\":"; line += std::to_string(*s.gpu_util_pct); }
     if (s.mem_used_mb) { line += ",\"mem_used_mb\":"; line += std::to_string(*s.mem_used_mb); }
     if (s.mem_total_mb) { line += ",\"mem_total_mb\":"; line += std::to_string(*s.mem_total_mb); }
@@ -57,10 +62,15 @@ void Reporter::emit_sample(const Sample& s, std::string_view device) {
     write(line);
 }
 
-void Reporter::emit_tile(int index, double elapsed_ms) {
-    char buf[96];
-    int n = std::snprintf(buf, sizeof(buf),
-                          "{\"type\":\"tile\",\"i\":%d,\"elapsed_ms\":%.4f}", index, elapsed_ms);
+void Reporter::emit_tile(int index, double elapsed_ms, std::string_view phase) {
+    char buf[160];
+    int n = 0;
+    if (phase.empty()) {
+        n = std::snprintf(buf, sizeof(buf), "{\"type\":\"tile\",\"i\":%d,\"elapsed_ms\":%.4f}", index, elapsed_ms);
+    } else {
+        n = std::snprintf(buf, sizeof(buf), "{\"type\":\"tile\",\"i\":%d,\"elapsed_ms\":%.4f,\"phase\":\"%.*s\"}",
+                          index, elapsed_ms, static_cast<int>(phase.size()), phase.data());
+    }
     if (n > 0) {
         const size_t len = std::min(static_cast<size_t>(n), sizeof(buf) - 1);
         write(std::string_view(buf, len));

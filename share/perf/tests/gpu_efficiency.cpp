@@ -27,6 +27,7 @@ struct PhaseResult {
     std::vector<Sample> samples;          // probe samples over the run
     double wall_ms = 0.0;
     int iterations = 0;
+    bool failed = false;
 };
 
 auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
@@ -51,12 +52,14 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
         }
         size_t warm_in_flight = 0;
         size_t warm_tail = 0;
+        bool warmup_failed = false;
         while (cfg.warmup_s > 0 && warm_timer.elapsed_seconds() < cfg.warmup_s) {
             if (warm_in_flight == stream_depth) {
                 auto ares = engine.await_next_float();
                 --warm_in_flight;
                 if (!ares) {
                     LOG_ERROR("Perf", "warmup await failed: {}", ares.error().message);
+                    warmup_failed = true;
                     break;
                 }
             }
@@ -65,6 +68,7 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
                                                   cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
             if (!sres) {
                 LOG_ERROR("Perf", "warmup submit failed: {}", sres.error().message);
+                warmup_failed = true;
                 break;
             }
             warm_tail = (warm_tail + 1) % stream_depth;
@@ -72,6 +76,11 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
         }
         if (auto fres = engine.flush_float_stream(); !fres) {
             LOG_ERROR("Perf", "warmup flush failed: {}", fres.error().message);
+            warmup_failed = true;
+        }
+        if (warmup_failed) {
+            r.failed = true;
+            return r;
         }
     } else {
         auto warm_tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
@@ -80,7 +89,8 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
                                       cfg.tile_width, cfg.tile_height, cfg.channels, cancel);
             if (!res) {
                 LOG_ERROR("Perf", "warmup process failed: {}", res.error().message);
-                break;
+                r.failed = true;
+                return r;
             }
         }
     }
@@ -154,6 +164,7 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
         }
         if (failed) {
             (void)engine.flush_float_stream();
+            r.failed = true;
         }
     } else {
         auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
@@ -164,6 +175,7 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
             double ms = tile_timer.toc();
             if (!res) {
                 LOG_ERROR("Perf", "process failed: {}", res.error().message);
+                r.failed = true;
                 break;
             }
             r.tile_ms.push_back(ms);
@@ -178,6 +190,9 @@ auto run_phase(Engine& engine, const TestConfig& cfg, DeviceType dev,
     }
     r.wall_ms = phase_timer.elapsed_ms();
     r.iterations = i;
+    if (r.iterations == 0) {
+        r.failed = true;
+    }
 
     sampler.stop();
 
@@ -208,18 +223,17 @@ auto summarize(const PhaseResult& r, std::string_view device_label, Reporter& re
     const NvmlSummary nvml_stats = summarize_nvml(r.samples);
 
     // Summary JSONL.
-    char buf[512];
+    char buf[640];
     int n = std::snprintf(buf, sizeof(buf),
-        "\"device\":\"%.*s\",\"iterations\":%d,\"tiles_per_s\":%.4f,"
-        "\"ms_avg\":%.3f,\"ms_p50\":%.3f,\"ms_p99\":%.3f,"
-        "\"gpu_util_avg\":%.2f,\"gpu_util_p50\":%.2f,\"gpu_util_p99\":%.2f,\"gpu_util_peak\":%.2f,"
-        "\"active_ratio\":%.2f,\"mem_avg_mb\":%.2f,\"power_avg_w\":%.2f,\"power_peak_w\":%.2f",
-        static_cast<int>(device_label.size()), device_label.data(),
-        r.iterations, tiles_per_s, ms_avg, ms_p50, ms_p99,
-        nvml_stats.gpu_util_avg, nvml_stats.gpu_util_p50,
-        nvml_stats.gpu_util_p99, nvml_stats.gpu_util_peak,
-        nvml_stats.active_ratio, nvml_stats.mem_avg_mb,
-        nvml_stats.power_avg_w, nvml_stats.power_peak_w);
+                          "\"device\":\"%.*s\",\"iterations\":%d,\"tiles_per_s\":%.4f,"
+                          "\"ms_avg\":%.3f,\"ms_p50\":%.3f,\"ms_p99\":%.3f,"
+                          "\"gpu_util_avg\":%.2f,\"gpu_util_p50\":%.2f,\"gpu_util_p99\":%.2f,\"gpu_util_peak\":%.2f,"
+                          "\"active_ratio\":%.2f,\"mem_avg_mb\":%.2f,\"power_avg_w\":%.2f,\"power_peak_w\":%.2f,"
+                          "\"failed\":%s",
+                          static_cast<int>(device_label.size()), device_label.data(), r.iterations, tiles_per_s, ms_avg,
+                          ms_p50, ms_p99, nvml_stats.gpu_util_avg, nvml_stats.gpu_util_p50, nvml_stats.gpu_util_p99,
+                          nvml_stats.gpu_util_peak, nvml_stats.active_ratio, nvml_stats.mem_avg_mb,
+                          nvml_stats.power_avg_w, nvml_stats.power_peak_w, r.failed ? "true" : "false");
     if (n > 0) {
         rep.emit_summary(std::string_view(buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1)));
     }
@@ -294,14 +308,18 @@ auto GpuEfficiencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
 
     // ---- GPU phase ----
     double gpu_tps = 0.0;
+    bool test_failed = false;
     {
         auto r = run_phase(*engine, cfg, DeviceType::GPU_VULKAN, nvml, wl, rep, "gpu");
         gpu_tps = summarize(r, "gpu", rep);
+        if (r.failed || r.iterations == 0) {
+            test_failed = true;
+        }
     }
 
     // ---- CPU phase (optional baseline) ----
     double cpu_tps = 0.0;
-    if (cfg.cpu_baseline) {
+    if (!test_failed && cfg.cpu_baseline) {
         auto cpu_engine = create_ncnn_engine();
         auto ci = cpu_engine->initialize(DeviceType::CPU);
         if (!ci) {
@@ -314,12 +332,15 @@ auto GpuEfficiencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
                 cpu_engine->set_scale_factor(cfg.scale);
                 auto r = run_phase(*cpu_engine, cfg, DeviceType::CPU, nvml, wl, rep, "cpu");
                 cpu_tps = summarize(r, "cpu", rep);
+                if (r.failed || r.iterations == 0) {
+                    test_failed = true;
+                }
             }
         }
     }
 
     // ---- Comparison ----
-    if (cfg.cpu_baseline && gpu_tps > 0.0) {
+    if (!test_failed && cfg.cpu_baseline && gpu_tps > 0.0) {
         rep.emit_comparison(gpu_tps, cpu_tps);
         double speedup = cpu_tps > 0.0 ? gpu_tps / cpu_tps : 0.0;
         std::print("\n── Comparison ──\n");
@@ -333,7 +354,7 @@ auto GpuEfficiencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     }
 
     nvml.stop();
-    return 0;
+    return test_failed ? 1 : 0;
 }
 
 } // namespace upix::perf

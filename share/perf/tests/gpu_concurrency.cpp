@@ -34,8 +34,8 @@ struct ConcurrencyResult {
     int total_iterations = 0;
 };
 
-auto summarize_concurrent(const ConcurrencyResult& r, const std::vector<WorkerStats>& workers,
-                          int concurrency, Reporter& rep) -> double {
+auto summarize_concurrent(const ConcurrencyResult& r, const std::vector<WorkerStats>& workers, int concurrency,
+                          Reporter& rep, bool failed) -> double {
     // Aggregate tiles/sec = total tiles / wall time.
     double tiles_per_s = 0.0;
     if (r.wall_ms > 0.0) tiles_per_s = r.total_iterations / (r.wall_ms / 1000.0);
@@ -76,18 +76,17 @@ auto summarize_concurrent(const ConcurrencyResult& r, const std::vector<WorkerSt
         }
     }
 
-    char buf[768];
+    char buf[1024];
     int n = std::snprintf(buf, sizeof(buf),
-        "\"device\":\"gpu\",\"concurrency\":%d,\"iterations\":%d,\"tiles_per_s\":%.4f,"
-        "\"ms_avg\":%.3f,\"ms_p50\":%.3f,\"ms_p99\":%.3f,"
-        "\"gpu_util_avg\":%.2f,\"gpu_util_p50\":%.2f,\"gpu_util_p99\":%.2f,\"gpu_util_peak\":%.2f,"
-        "\"active_ratio\":%.2f,\"mem_avg_mb\":%.2f,\"power_avg_w\":%.2f,\"power_peak_w\":%.2f,"
-        "\"per_thread\":[%s]",
-        concurrency, r.total_iterations, tiles_per_s, ms_avg, ms_p50, ms_p99,
-        nvml_stats.gpu_util_avg, nvml_stats.gpu_util_p50,
-        nvml_stats.gpu_util_p99, nvml_stats.gpu_util_peak,
-        nvml_stats.active_ratio, nvml_stats.mem_avg_mb,
-        nvml_stats.power_avg_w, nvml_stats.power_peak_w, per_thread.c_str());
+                          "\"device\":\"gpu\",\"concurrency\":%d,\"iterations\":%d,\"tiles_per_s\":%.4f,"
+                          "\"ms_avg\":%.3f,\"ms_p50\":%.3f,\"ms_p99\":%.3f,"
+                          "\"gpu_util_avg\":%.2f,\"gpu_util_p50\":%.2f,\"gpu_util_p99\":%.2f,\"gpu_util_peak\":%.2f,"
+                          "\"active_ratio\":%.2f,\"mem_avg_mb\":%.2f,\"power_avg_w\":%.2f,\"power_peak_w\":%.2f,"
+                          "\"failed\":%s,\"per_thread\":[%s]",
+                          concurrency, r.total_iterations, tiles_per_s, ms_avg, ms_p50, ms_p99, nvml_stats.gpu_util_avg,
+                          nvml_stats.gpu_util_p50, nvml_stats.gpu_util_p99, nvml_stats.gpu_util_peak,
+                          nvml_stats.active_ratio, nvml_stats.mem_avg_mb, nvml_stats.power_avg_w,
+                          nvml_stats.power_peak_w, failed ? "true" : "false", per_thread.c_str());
     if (n > 0) {
         rep.emit_summary(std::string_view(buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1)));
     }
@@ -179,11 +178,12 @@ auto GpuConcurrencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
 
     // ---- Warmup: each engine warms up sequentially (still under the model-load
     // mutex domain; cheap, and avoids any first-submit ordering surprises). ----
+    bool warmup_failed = false;
     {
         auto tp = wl.make_tile(cfg.tile_width, cfg.tile_height, cfg.channels, cfg.scale);
         std::atomic<bool> cancel{false};
         Timer warm_timer;
-        for (int i = 0; i < concurrency; ++i) {
+        for (int i = 0; i < concurrency && !warmup_failed; ++i) {
             if (cfg.warmup_s <= 0) break;
             // Give each engine a few warm iterations so its first timed submit
             // isn't a cold path. Use a fixed small count per engine rather than
@@ -194,19 +194,27 @@ auto GpuConcurrencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
                     cfg.tile_width, cfg.tile_height,
                     cfg.channels, cancel);
                 if (!res) {
-                    LOG_ERROR("Perf", "warmup process failed (engine " +
-                                       std::to_string(i) + "): " + res.error().message);
+                    LOG_ERROR("Perf", "warmup process failed (engine {}): {}", i, res.error().message);
+                    warmup_failed = true;
                     break;
                 }
             }
         }
         (void)warm_timer;
     }
+    if (warmup_failed) {
+        ConcurrencyResult empty_res;
+        std::vector<WorkerStats> empty_workers(static_cast<size_t>(concurrency));
+        (void)summarize_concurrent(empty_res, empty_workers, concurrency, rep, /*failed=*/true);
+        nvml.stop();
+        return 1;
+    }
 
     // ---- Timed concurrent phase ----
     ConcurrencyResult r;
     r.per_thread_tile_ms.resize(static_cast<size_t>(concurrency));
     std::vector<WorkerStats> workers(static_cast<size_t>(concurrency));
+    WorkerAbortState abort;
 
     NvmlSampler sampler(nvml, r.samples, cfg.sample_ms);
 
@@ -214,20 +222,25 @@ auto GpuConcurrencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     std::vector<std::jthread> threads;
     threads.reserve(static_cast<size_t>(concurrency));
     for (size_t i = 0; i < static_cast<size_t>(concurrency); ++i) {
-        threads.emplace_back(run_engine_worker, std::ref(*engines[i]), std::ref(cfg),
-                             std::ref(wl), std::ref(workers[i]),
-                             std::string_view("concurrent process failed"));
+        threads.emplace_back(run_engine_worker, std::ref(*engines[i]), std::ref(cfg), std::ref(wl),
+                             std::ref(workers[i]), std::string_view("concurrent process failed"), &abort);
     }
 
-    // Let them run for the configured duration, then signal stop.
+    // Wait for the configured duration, or abort immediately if any worker fails.
     Timer phase_timer;
-    std::this_thread::sleep_for(std::chrono::duration<double>(cfg.duration_s));
+    (void)abort.wait_for(std::chrono::duration<double>(cfg.duration_s));
     for (auto& t : threads) t.request_stop();
     for (auto& t : threads) t.join();
 
     r.wall_ms = phase_timer.elapsed_ms();
+    bool any_failed = abort.has_failed();
     for (const auto& w : workers) {
         r.total_iterations += w.iterations;
+        if (w.failed) any_failed = true;
+    }
+    const bool phase_failed = any_failed || r.total_iterations == 0;
+    if (r.total_iterations == 0 && !any_failed) {
+        LOG_ERROR("Perf", "gpu-concurrency completed 0 tiles");
     }
 
     sampler.stop();
@@ -243,12 +256,12 @@ auto GpuConcurrencyTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     }
     for (const auto& s : r.samples) rep.emit_sample(s, "gpu");
 
-    double tps = summarize_concurrent(r, workers, concurrency, rep);
+    double tps = summarize_concurrent(r, workers, concurrency, rep, phase_failed);
     (void)tps;
 
     // Engines released when the vector goes out of scope.
     nvml.stop();
-    return 0;
+    return phase_failed ? 1 : 0;
 }
 
 } // namespace upix::perf

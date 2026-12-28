@@ -168,8 +168,9 @@ run_case() {
   fi
   set -e
 
+  local case_status="ok"
   if [ -f "$jsonl" ]; then
-    local -a analyze_args=("$SCRIPT_DIR/analyze_probe.py" "$jsonl" --out "$case_json")
+    local -a analyze_args=("$SCRIPT_DIR/analyze_probe.py" "$jsonl" --out "$case_json" --exit-code "$rc")
     if [ -s "$stat_csv" ]; then
       analyze_args+=(--perf-stat "$stat_csv")
     fi
@@ -177,28 +178,57 @@ run_case() {
       analyze_args+=(--baseline "$BASELINE_DIR/${case_id}.json")
     fi
     python3 "${analyze_args[@]}"
+    case_status="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("status", "failed"))' "$case_json" 2>/dev/null || echo failed)"
   fi
-  return "$rc"
+  if [ "$rc" -ne 0 ]; then
+    echo "[suite] error: $case_id exited with code $rc (status=$case_status)"
+    return "$rc"
+  fi
+  if [ "$case_status" != "ok" ]; then
+    echo "[suite] error: $case_id reported status=$case_status"
+    return 1
+  fi
+  return 0
+}
+
+record_case_failure() {
+  local case_id="$1"
+  STATUS="failed"
+  FAILED_STEP="${FAILED_STEP:+${FAILED_STEP},}${case_id}"
 }
 
 # 3. Benchmark matrix
 if [ "$STATUS" = "ok" ] && [ -x "$PERF_BIN" ]; then
+  PRIMARY_OK="true"
   if ! run_case "eff-light" "gpu-efficiency" "$LIGHT_MODEL" "$TILE_SIZE"; then
-    STATUS="failed"; FAILED_STEP="eff-light"
+    record_case_failure "eff-light"
+    PRIMARY_OK="false"
   fi
-  if [ "$RUN_HEAVY" = "true" ] && [ "$STATUS" = "ok" ]; then
-    run_case "eff-heavy" "gpu-efficiency" "$HEAVY_MODEL" "$TILE_SIZE" || echo "[suite] warn: eff-heavy exited non-zero"
+  if [ "$RUN_HEAVY" = "true" ] && [ "$PRIMARY_OK" = "true" ]; then
+    if ! run_case "eff-heavy" "gpu-efficiency" "$HEAVY_MODEL" "$TILE_SIZE"; then
+      record_case_failure "eff-heavy"
+    fi
   fi
-  if [ "$BENCH_PROFILE" = "full" ] && [ "$STATUS" = "ok" ]; then
-    run_case "eff-span-x2" "gpu-efficiency" "$SPAN_MODEL" "$TILE_SIZE" || echo "[suite] warn: eff-span-x2 exited non-zero"
-    run_case "eff-plksr-x1" "gpu-efficiency" "$PLKSR_MODEL" "$TILE_SIZE" || echo "[suite] warn: eff-plksr-x1 exited non-zero"
-    run_case "eff-light-t512" "gpu-efficiency" "$LIGHT_MODEL" "512" || echo "[suite] warn: eff-light-t512 exited non-zero"
+  if [ "$BENCH_PROFILE" = "full" ] && [ "$PRIMARY_OK" = "true" ]; then
+    if ! run_case "eff-span-x2" "gpu-efficiency" "$SPAN_MODEL" "$TILE_SIZE"; then
+      record_case_failure "eff-span-x2"
+    fi
+    if ! run_case "eff-plksr-x1" "gpu-efficiency" "$PLKSR_MODEL" "$TILE_SIZE"; then
+      record_case_failure "eff-plksr-x1"
+    fi
+    if ! run_case "eff-light-t512" "gpu-efficiency" "$LIGHT_MODEL" "512"; then
+      record_case_failure "eff-light-t512"
+    fi
   fi
-  if [ "$RUN_CONCURRENCY" = "true" ] && [ "$STATUS" = "ok" ]; then
-    run_case "concurrency-2" "gpu-concurrency" "$LIGHT_MODEL" "$TILE_SIZE" || echo "[suite] warn: concurrency-2 exited non-zero"
+  if [ "$RUN_CONCURRENCY" = "true" ] && [ "$PRIMARY_OK" = "true" ]; then
+    if ! run_case "concurrency-2" "gpu-concurrency" "$LIGHT_MODEL" "$TILE_SIZE"; then
+      record_case_failure "concurrency-2"
+    fi
   fi
-  if [ "$RUN_REUSE" = "true" ] && [ "$STATUS" = "ok" ]; then
-    run_case "reuse-1" "gpu-reuse" "$LIGHT_MODEL" "$TILE_SIZE" || echo "[suite] info: reuse-1 exited non-zero (see reuse-1.json)"
+  if [ "$RUN_REUSE" = "true" ] && [ "$PRIMARY_OK" = "true" ]; then
+    if ! run_case "reuse-1" "gpu-reuse" "$LIGHT_MODEL" "$TILE_SIZE"; then
+      record_case_failure "reuse-1"
+    fi
   fi
 fi
 
@@ -232,12 +262,13 @@ temp_delta = round(post_t - pre_t, 2) if isinstance(pre_t, (int, float)) and isi
 insights = {}
 el = cases.get("eff-light", {})
 c2 = cases.get("concurrency-2", {})
-if el.get("tiles_per_sec") and c2.get("tiles_per_sec"):
-    insights["concurrency_2_vs_1_speedup"] = round(c2["tiles_per_sec"] / el["tiles_per_sec"], 3)
-el_tpj = el.get("efficiency", {}).get("tiles_per_joule")
-c2_tpj = c2.get("efficiency", {}).get("tiles_per_joule")
-if el_tpj and c2_tpj:
-    insights["concurrency_2_vs_1_efficiency_gain_pct"] = round((c2_tpj - el_tpj) / el_tpj * 100.0, 2)
+if el.get("status", "ok") == "ok" and c2.get("status", "ok") == "ok":
+    if el.get("tiles_per_sec") and c2.get("tiles_per_sec"):
+        insights["concurrency_2_vs_1_speedup"] = round(c2["tiles_per_sec"] / el["tiles_per_sec"], 3)
+    el_tpj = el.get("efficiency", {}).get("tiles_per_joule")
+    c2_tpj = c2.get("efficiency", {}).get("tiles_per_joule")
+    if el_tpj and c2_tpj:
+        insights["concurrency_2_vs_1_efficiency_gain_pct"] = round((c2_tpj - el_tpj) / el_tpj * 100.0, 2)
 
 baseline_sha = None
 if baseline_dir and (baseline_dir / "bench-report.json").exists():
@@ -370,6 +401,8 @@ if [ "$UPDATE_BASELINE" = "true" ] && [ "$STATUS" = "ok" ] && [ -n "$BASELINE_DI
     fi
   done
   echo "[suite] updated main baseline cache at $BASELINE_DIR"
+elif [ "$UPDATE_BASELINE" = "true" ] && [ "$STATUS" != "ok" ]; then
+  echo "[suite] skipping baseline cache update because STATUS=$STATUS"
 fi
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$OUT_DIR/summary.md" ]; then
