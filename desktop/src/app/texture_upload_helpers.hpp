@@ -6,7 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <unordered_map>
@@ -21,6 +23,56 @@ inline constexpr uint64_t alignStagingOffset(uint64_t offset, uint64_t optimalBu
     const uint64_t align = std::lcm<uint64_t>(4u, limitAlign);
     const uint64_t rem = offset % align;
     return rem == 0u ? offset : (offset + (align - rem));
+}
+
+// Staging ring slots at or below this size stay warm for small uploads; slots
+// above this cap are reclaimed once aged out or after one idle timeout.
+inline constexpr uint64_t kStagingSlotRetainCapBytes = 1024ull * 1024ull;
+inline constexpr std::chrono::milliseconds kStagingIdleTrimDelay{5000};
+
+// Decides whether a staging ring slot is eligible for release. Slots with
+// pending uploads or zero capacity are never released.
+inline constexpr bool shouldReleaseStagingSlot(uint64_t capacityBytes, uint64_t lastUsedFrame, uint64_t currentFrame,
+                                               uint64_t retireLagFrames, bool hasPendingUploads,
+                                               bool forceRelease = false,
+                                               uint64_t retainCapBytes = kStagingSlotRetainCapBytes) noexcept {
+    if (capacityBytes == 0 || hasPendingUploads) {
+        return false;
+    }
+    if (forceRelease) {
+        return true;
+    }
+    if (capacityBytes <= retainCapBytes) {
+        return false;
+    }
+    if (lastUsedFrame == UINT64_MAX) {
+        return true;
+    }
+    return currentFrame >= lastUsedFrame && (currentFrame - lastUsedFrame) >= retireLagFrames;
+}
+
+// Computes the single one-shot SDL_WaitEventTimeout deadline (in ms) before
+// reclaiming oversized staging buffers on idle. Returns std::nullopt when no
+// trim timer is needed, 0 when the delay has already elapsed, or a positive
+// millisecond count clamped to [1, INT32_MAX].
+inline std::optional<int32_t>
+computeStagingTrimWaitMs(bool hasOversizedBuffers, std::chrono::steady_clock::time_point lastUploadAt,
+                         std::chrono::steady_clock::time_point now,
+                         std::chrono::milliseconds delay = kStagingIdleTrimDelay) noexcept {
+    if (!hasOversizedBuffers || lastUploadAt == std::chrono::steady_clock::time_point{}) {
+        return std::nullopt;
+    }
+    if (delay.count() <= 0) {
+        return int32_t{0};
+    }
+    const auto elapsed = (now > lastUploadAt) ? (now - lastUploadAt) : std::chrono::steady_clock::duration::zero();
+    if (elapsed >= delay) {
+        return int32_t{0};
+    }
+    const auto remaining = delay - elapsed;
+    const auto remMs = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+    const auto clamped = std::clamp<int64_t>(remMs, 1, std::numeric_limits<int32_t>::max());
+    return static_cast<int32_t>(clamped);
 }
 
 struct OutputPathCacheEntry {

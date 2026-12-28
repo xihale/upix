@@ -43,6 +43,24 @@ uint64_t retireLagFrames(const VkContext& ctx) {
         : static_cast<uint64_t>(std::max<uint32_t>(2u, ctx.mainWindowData.ImageCount)) + 1ULL;
 }
 
+void destroyStagingSlotImmediate(VkContext& ctx, StagingSlot& slot) {
+    if (slot.mapped && slot.memory) {
+        vkUnmapMemory(ctx.device, slot.memory);
+        slot.mapped = nullptr;
+    }
+    if (slot.buffer) {
+        vkDestroyBuffer(ctx.device, slot.buffer, ctx.allocator);
+        slot.buffer = VK_NULL_HANDLE;
+    }
+    if (slot.memory) {
+        vkFreeMemory(ctx.device, slot.memory, ctx.allocator);
+        slot.memory = VK_NULL_HANDLE;
+    }
+    slot.capacity = 0;
+    slot.used = 0;
+    slot.lastUsedFrame = UINT64_MAX;
+}
+
 void queueDestroyStagingBuffer(VkContext& ctx, StagingSlot& slot) {
     if (slot.mapped && slot.memory) {
         vkUnmapMemory(ctx.device, slot.memory);
@@ -59,6 +77,7 @@ void queueDestroyStagingBuffer(VkContext& ctx, StagingSlot& slot) {
     }
     slot.capacity = 0;
     slot.used = 0;
+    slot.lastUsedFrame = UINT64_MAX;
 }
 
 bool createStagingBuffer(VkContext& ctx, VkDeviceSize capacity,
@@ -162,6 +181,7 @@ bool allocateStagingSlice(VkContext& ctx, VkDeviceSize uploadSize,
     outMapped = static_cast<uint8_t*>(slot.mapped) + alignedOffset;
     slot.used = alignedOffset + uploadSize;
     slot.lastUsedFrame = ctx.frameCounter;
+    ctx.lastStagingUploadAt = std::chrono::steady_clock::now();
     return true;
 }
 
@@ -569,20 +589,7 @@ void destroyVulkanTextureImmediate(VulkanTexture& tex) {
 void destroyStagingBuffersImmediate() {
     auto& ctx = vk();
     for (auto& slot : ctx.stagingRing) {
-        if (slot.mapped && slot.memory) {
-            vkUnmapMemory(ctx.device, slot.memory);
-            slot.mapped = nullptr;
-        }
-        if (slot.buffer) {
-            vkDestroyBuffer(ctx.device, slot.buffer, ctx.allocator);
-            slot.buffer = VK_NULL_HANDLE;
-        }
-        if (slot.memory) {
-            vkFreeMemory(ctx.device, slot.memory, ctx.allocator);
-            slot.memory = VK_NULL_HANDLE;
-        }
-        slot.capacity = 0;
-        slot.used = 0;
+        destroyStagingSlotImmediate(ctx, slot);
     }
     ctx.stagingRing.clear();
     for (auto& pending : g_BufferDestroyQueue) {
@@ -590,6 +597,80 @@ void destroyStagingBuffersImmediate() {
         if (pending.memory) vkFreeMemory(ctx.device, pending.memory, ctx.allocator);
     }
     g_BufferDestroyQueue.clear();
+    ctx.lastStagingUploadAt = {};
+}
+
+bool hasOversizedStagingBuffers() {
+    const auto& ctx = vk();
+    if (!g_BufferDestroyQueue.empty()) {
+        return true;
+    }
+    for (const auto& slot : ctx.stagingRing) {
+        if ((slot.buffer != VK_NULL_HANDLE || slot.memory != VK_NULL_HANDLE) &&
+            slot.capacity > kStagingSlotRetainCapBytes) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void reclaimStagingBuffersForIdle() {
+    auto& ctx = vk();
+    if (ctx.device == VK_NULL_HANDLE || !ctx.pendingUploads.empty()) {
+        return;
+    }
+    bool hasEligible = !g_BufferDestroyQueue.empty();
+    if (!hasEligible) {
+        for (const auto& slot : ctx.stagingRing) {
+            const bool pending = stagingBufferHasPendingUploads(ctx, slot.buffer);
+            if (shouldReleaseStagingSlot(slot.capacity, slot.lastUsedFrame, ctx.frameCounter,
+                                         /*retireLagFrames=*/0, pending, /*forceRelease=*/false)) {
+                hasEligible = true;
+                break;
+            }
+        }
+    }
+    if (!hasEligible) {
+        return;
+    }
+    vkDeviceWaitIdle(ctx.device);
+    for (auto& slot : ctx.stagingRing) {
+        const bool pending = stagingBufferHasPendingUploads(ctx, slot.buffer);
+        if (shouldReleaseStagingSlot(slot.capacity, slot.lastUsedFrame, ctx.frameCounter,
+                                     /*retireLagFrames=*/0, pending, /*forceRelease=*/false)) {
+            destroyStagingSlotImmediate(ctx, slot);
+        }
+    }
+    for (auto& pending : g_BufferDestroyQueue) {
+        if (pending.buffer) vkDestroyBuffer(ctx.device, pending.buffer, ctx.allocator);
+        if (pending.memory) vkFreeMemory(ctx.device, pending.memory, ctx.allocator);
+    }
+    g_BufferDestroyQueue.clear();
+    if (!hasOversizedStagingBuffers()) {
+        ctx.lastStagingUploadAt = {};
+    }
+}
+
+void reclaimStagingBuffersOnNonVisible() {
+    auto& ctx = vk();
+    if (ctx.device == VK_NULL_HANDLE || !ctx.pendingUploads.empty()) {
+        return;
+    }
+    bool hasResident = !g_BufferDestroyQueue.empty();
+    if (!hasResident) {
+        for (const auto& slot : ctx.stagingRing) {
+            if (slot.buffer != VK_NULL_HANDLE || slot.memory != VK_NULL_HANDLE) {
+                hasResident = true;
+                break;
+            }
+        }
+    }
+    if (!hasResident) {
+        return;
+    }
+    vkDeviceWaitIdle(ctx.device);
+    destroyStagingBuffersImmediate();
+    flushDestroyQueue(true);
 }
 
 void recordPendingTextureUploads(VkCommandBuffer cmd) {
@@ -673,6 +754,16 @@ void flushDestroyQueue(bool forceAll) {
             ++bit;
         }
     }
+    const uint64_t lag = forceAll ? 0ULL : retireLagFrames(ctx);
+    for (auto& slot : ctx.stagingRing) {
+        const bool pending = stagingBufferHasPendingUploads(ctx, slot.buffer);
+        if (shouldReleaseStagingSlot(slot.capacity, slot.lastUsedFrame, frame, lag, pending, forceAll)) {
+            destroyStagingSlotImmediate(ctx, slot);
+        }
+    }
+    if (!hasOversizedStagingBuffers()) {
+        ctx.lastStagingUploadAt = {};
+    }
 }
 
 void queueDestroyVulkanTexture(VulkanTexture& tex) {
@@ -706,6 +797,19 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
         ui.failedTexPaths.clear();
         ui.fileExistsCache.clear();
         ui.outputExistsCache.clear();
+        auto& ctx = vk();
+        bool queuedAnyStaging = false;
+        for (auto& slot : ctx.stagingRing) {
+            const bool pending = stagingBufferHasPendingUploads(ctx, slot.buffer);
+            if (shouldReleaseStagingSlot(slot.capacity, slot.lastUsedFrame, ctx.frameCounter,
+                                         /*retireLagFrames=*/0, pending, /*forceRelease=*/true)) {
+                queueDestroyStagingBuffer(ctx, slot);
+                queuedAnyStaging = true;
+            }
+        }
+        if (queuedAnyStaging && ctx.lastStagingUploadAt == std::chrono::steady_clock::time_point{}) {
+            ctx.lastStagingUploadAt = std::chrono::steady_clock::now();
+        }
         return false;
     }
 

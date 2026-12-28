@@ -10,6 +10,7 @@
 #include <SDL3/SDL.h>
 #include <vulkan/vulkan.h>
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -77,6 +78,7 @@ struct VkContext {
     VkDeviceSize optimalBufferCopyOffsetAlignment = 4;
     std::vector<StagingSlot> stagingRing;
     std::vector<PendingTextureUpload> pendingUploads;
+    std::chrono::steady_clock::time_point lastStagingUploadAt{};
 
     uint64_t frameCounter = 0;
 };
@@ -107,6 +109,9 @@ bool captureDrawDataToTexture(ImDrawData* drawData, uint32_t w, uint32_t h, VkFo
 // vk_texture.cpp
 void destroyVulkanTextureImmediate(upix::views::VulkanTexture& tex);
 void destroyStagingBuffersImmediate();
+bool hasOversizedStagingBuffers();
+void reclaimStagingBuffersForIdle();
+void reclaimStagingBuffersOnNonVisible();
 void flushDestroyQueue(bool forceAll = false);
 void queueDestroyVulkanTexture(upix::views::VulkanTexture& tex);
 void recordPendingTextureUploads(VkCommandBuffer cmd);
