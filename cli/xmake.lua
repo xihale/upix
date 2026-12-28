@@ -179,6 +179,8 @@ local HOST_TEST_SPECS = {
     test_gpu_force_release = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     -- U8 queue runtime pooling, staging retention, trailing band prefix slicing, and batch coalescing.
     test_u8_queue_pool_coalesce = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, avif = true, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
+    -- Float GPU tile pipeline: band-ring parity, partial trailing bands, pool reuse, unload, and stall detach.
+    test_gpu_float_tile_pipeline = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
 }
 
 for _, name in ipairs(host_test_targets) do

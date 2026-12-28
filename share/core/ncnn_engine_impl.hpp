@@ -123,6 +123,11 @@ struct FloatStreamStateDeleter {
     void operator()(FloatStreamState* ptr) const noexcept;
 };
 
+struct FloatTileRuntimeState;
+struct FloatTileRuntimeStateDeleter {
+    void operator()(FloatTileRuntimeState* ptr) const noexcept;
+};
+
 struct U8QueueRuntimeState;
 struct U8QueueRuntimeStateDeleter {
     void operator()(U8QueueRuntimeState* ptr) const noexcept;
@@ -323,6 +328,7 @@ private:
     void invalidate_heap_budget_cache() const;
     void clear_retained_staging_allocators();
     void teardown_float_stream_state();
+    void teardown_float_tile_runtime_state();
     void teardown_u8_queue_runtime_state();
 #endif
 
@@ -334,6 +340,7 @@ private:
     ncnn::VulkanDevice* vkdev_ = nullptr;
     detail::NetIoIndexes cached_net_io_{};
     std::unique_ptr<detail::FloatStreamState, detail::FloatStreamStateDeleter> float_stream_;
+    std::unique_ptr<detail::FloatTileRuntimeState, detail::FloatTileRuntimeStateDeleter> float_tile_runtime_;
     std::unique_ptr<detail::U8QueueRuntimeState, detail::U8QueueRuntimeStateDeleter> u8_queue_runtime_;
     std::shared_ptr<ncnn::Pipeline> preproc_hwc_to_chw_;
     std::shared_ptr<ncnn::Pipeline> preproc_hwc_u8_to_chw_;
