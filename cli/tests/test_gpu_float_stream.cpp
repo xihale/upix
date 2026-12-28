@@ -272,6 +272,39 @@ void test_slot_submitter_two_deep() {
         }
     }
 
+    // 1b. Verify two SlotSubmitter instances sharing a submit mutex never overlap execution.
+    {
+        auto shared_mutex = std::make_shared<std::mutex>();
+        detail::SlotSubmitter slot0(std::chrono::milliseconds(2000), shared_mutex);
+        detail::SlotSubmitter slot1(std::chrono::milliseconds(2000), shared_mutex);
+        std::atomic<int> active{0};
+        std::atomic<int> max_active{0};
+        std::atomic<int> completed{0};
+
+        auto serialized_job = [&]() -> int {
+            const int cur = active.fetch_add(1, std::memory_order_acq_rel) + 1;
+            int prev_max = max_active.load(std::memory_order_relaxed);
+            while (cur > prev_max && !max_active.compare_exchange_weak(prev_max, cur, std::memory_order_relaxed)) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            active.fetch_sub(1, std::memory_order_acq_rel);
+            completed.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        };
+
+        constexpr int kRounds = 12;
+        for (int round = 0; round < kRounds; ++round) {
+            slot0.submit_async_fn(serialized_job);
+            slot1.submit_async_fn(serialized_job);
+            auto r0 = slot0.wait_inflight();
+            auto r1 = slot1.wait_inflight();
+            CHECK(r0.has_value() && *r0 == 0);
+            CHECK(r1.has_value() && *r1 == 0);
+        }
+        CHECK(max_active.load(std::memory_order_relaxed) == 1);
+        CHECK(completed.load(std::memory_order_relaxed) == kRounds * 2);
+    }
+
     // 2. Verify non-zero return propagation.
     {
         detail::SlotSubmitter slot(std::chrono::milliseconds(500));
@@ -534,6 +567,40 @@ void test_vulkan_float_stream(const char* self_exe) {
             for (size_t t = 0; t < kTiles; ++t) {
                 verify_close(streamed[t], refs[t], 1e-3f, shape.name);
             }
+        }
+    }
+
+    // 1b. Repeated 2-deep 32x32 stress iterations across 1, 3, and 4 channels
+    //     to exercise elempack != 1 unpacking keepalive and repeated slot handoffs.
+    for (int channels : {1, 3, 4}) {
+        constexpr int kStressW = 32;
+        constexpr int kStressH = 32;
+        constexpr size_t kStressTiles = 24;
+        const size_t out_elems = static_cast<size_t>(kStressW * scale) * static_cast<size_t>(kStressH * scale) *
+                                 static_cast<size_t>(channels);
+        std::vector<std::vector<float>> ref_inputs(2);
+        std::vector<std::vector<float>> refs(2, std::vector<float>(out_elems, -1.0f));
+        for (size_t v = 0; v < 2; ++v) {
+            ref_inputs[v] = make_tile_input(kStressW, kStressH, channels, static_cast<int>(v));
+            CHECK(eng->process(ref_inputs[v].data(), refs[v].data(), kStressW, kStressH, channels, cancel).has_value());
+        }
+
+        std::vector<std::vector<float>> streamed(kStressTiles, std::vector<float>(out_elems, -1.0f));
+        size_t inflight = 0;
+        for (size_t t = 0; t < kStressTiles; ++t) {
+            if (inflight == eng->float_stream_depth()) {
+                CHECK(eng->await_next_float().has_value());
+                --inflight;
+            }
+            CHECK(eng->submit_float_async(ref_inputs[t & 1].data(), streamed[t].data(), kStressW, kStressH, channels,
+                                          cancel)
+                      .has_value());
+            ++inflight;
+        }
+        CHECK(eng->flush_float_stream().has_value());
+
+        for (size_t t = 0; t < kStressTiles; ++t) {
+            verify_close(streamed[t], refs[t & 1], 1e-3f, "stress-32x32");
         }
     }
 

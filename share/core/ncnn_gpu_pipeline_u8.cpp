@@ -172,17 +172,13 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
         const detail::NetIoIndexes net_io = detail::resolve_net_io_indexes(*net_);
 
         const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
-        auto record_tile_outputs = [&](ncnn::VkCompute& cmd,
-                                       const TileRegion& region,
-                                       const detail::TilePadInfo& pad_info,
-                                       ncnn::VkMat& in_gpu_chw,
-                                       std::vector<ncnn::VkMat>& batch_keepalive,
-                                       int transform_id = 0,
+        auto record_tile_outputs = [&](ncnn::VkCompute& cmd, const TileRegion& region,
+                                       const detail::TilePadInfo& pad_info, ncnn::VkMat& in_gpu_chw,
+                                       std::vector<ncnn::VkMat>& batch_keepalive, int transform_id = 0,
                                        float weight_scale = 1.0f) -> std::expected<void, EngineError> {
             auto extracted = detail::extract_tile_for_blend(
-                *net_, vkdev_, cmd, vk_ctx, net_io, in_gpu_chw, region, pad_info,
-                channels, out_width, out_height, config.overlap, scale_factor_,
-                transform_id, weight_scale);
+                *net_, vkdev_, cmd, vk_ctx, net_io, in_gpu_chw, region, pad_info, channels, out_width, out_height,
+                config.overlap, scale_factor_, transform_id, weight_scale, &batch_keepalive);
             if (!extracted.has_value()) {
                 return std::unexpected(extracted.error());
             }

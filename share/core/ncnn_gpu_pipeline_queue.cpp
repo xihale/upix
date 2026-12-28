@@ -800,10 +800,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                                        const detail::TilePadInfo& pad_info, ncnn::VkMat& in_gpu_chw,
                                        std::vector<ncnn::VkMat>& batch_output_keepalive, int transform_id = 0,
                                        float weight_scale = 1.0f) -> std::expected<void, EngineError> {
-            auto extracted =
-                detail::extract_tile_for_blend(*net_, vkdev_, cmd, slot_ctx, net_io, in_gpu_chw, region, pad_info,
-                                               state.task->channels, state.out_width, state.out_height,
-                                               state.task->config.overlap, scale_factor_, transform_id, weight_scale);
+            auto extracted = detail::extract_tile_for_blend(*net_, vkdev_, cmd, slot_ctx, net_io, in_gpu_chw, region,
+                                                            pad_info, state.task->channels, state.out_width,
+                                                            state.out_height, state.task->config.overlap, scale_factor_,
+                                                            transform_id, weight_scale, &batch_output_keepalive);
             if (!extracted.has_value()) {
                 return std::unexpected(extracted.error());
             }

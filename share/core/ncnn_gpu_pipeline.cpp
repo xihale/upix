@@ -177,7 +177,10 @@ auto extract_and_unpack_tile(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::Vk
             return std::unexpected(EngineError{
                 options.unpack_error_code, options.unpack_error_message});
         }
-        out_gpu = out_unpacked;
+        if (options.unpack_keepalive != nullptr) {
+            options.unpack_keepalive->push_back(std::move(out_gpu));
+        }
+        out_gpu = std::move(out_unpacked);
     }
 
     if (out_gpu.w != expected_w || out_gpu.h != expected_h || out_gpu.c != expected_c) {
@@ -432,8 +435,8 @@ void record_accumulate_tta_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* accu
 auto extract_tile_for_blend(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,
                             const VkPipelineContext& vk_ctx, const NetIoIndexes& io, const ncnn::VkMat& in_gpu_chw,
                             const TileRegion& region, const TilePadInfo& pad_info, int channels, int out_width,
-                            int out_height, int overlap, int scale_factor,
-                            int transform_id, float weight_scale) -> std::expected<ExtractedTile, EngineError> {
+                            int out_height, int overlap, int scale_factor, int transform_id, float weight_scale,
+                            std::vector<ncnn::VkMat>* unpack_keepalive) -> std::expected<ExtractedTile, EngineError> {
     BlendTileParams blend_params = make_blend_tile_params(
         region, pad_info, channels, out_width, out_height, overlap, scale_factor);
     if (blend_params.tile_out_full_w <= 0 || blend_params.tile_out_full_h <= 0) {
@@ -443,8 +446,10 @@ auto extract_tile_for_blend(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkC
     blend_params.weight_scale = weight_scale;
     const auto [expected_out_w, expected_out_h] =
         tta::transformed_dims(transform_id, blend_params.tile_out_full_w, blend_params.tile_out_full_h);
+    ExtractUnpackOptions unpack_opt{};
+    unpack_opt.unpack_keepalive = unpack_keepalive;
     auto out_res = extract_and_unpack_tile(net, vkdev, cmd, vk_ctx.blob, vk_ctx.staging, vk_ctx.opt, io, in_gpu_chw,
-                                           expected_out_w, expected_out_h, channels);
+                                           expected_out_w, expected_out_h, channels, unpack_opt);
     if (!out_res.has_value()) return std::unexpected(out_res.error());
     return ExtractedTile{std::move(out_res.value()), blend_params};
 }
@@ -618,6 +623,8 @@ void replicate_pad_hwc(const float* src, int w, int h, int c, int pad,
 namespace detail {
 
 struct FloatStreamSlot {
+    explicit FloatStreamSlot(std::shared_ptr<std::mutex> submit_mutex = {}) : submitter(std::move(submit_mutex)) {}
+
     std::unique_ptr<ncnn::VkCompute> cmd;
     ncnn::VkAllocator* blob_allocator = nullptr;
     ncnn::VkAllocator* staging_allocator = nullptr;
@@ -634,11 +641,16 @@ struct FloatStreamSlot {
 };
 
 struct FloatStreamState {
+    std::shared_ptr<std::mutex> submit_mutex;
     FloatStreamSlot slots[2];
     size_t head = 0;
     size_t tail = 0;
     size_t inflight = 0;
     bool stalled = false;
+
+    FloatStreamState()
+        : submit_mutex(std::make_shared<std::mutex>()),
+          slots{FloatStreamSlot(submit_mutex), FloatStreamSlot(submit_mutex)} {}
 };
 
 void FloatStreamStateDeleter::operator()(FloatStreamState* ptr) const noexcept {
@@ -977,6 +989,7 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
                                                        .shape_error_code = 16,
                                                        .unpack_error_code = 211,
                                                        .cancel_flag = &cancel_flag,
+                                                       .unpack_keepalive = &slot.device_keepalive,
                                                    });
     if (!out_res.has_value()) {
         return std::unexpected(out_res.error());
@@ -1178,6 +1191,7 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
                                             .unpack_error_code = kErrOutOfMemory,
                                             .unpack_error_message = "out of GPU memory unpacking Vulkan output",
                                             .cancel_flag = &cancel_flag,
+                                            .unpack_keepalive = &slot.device_keepalive,
                                         });
     if (!out_res.has_value()) {
         return std::unexpected(out_res.error());
@@ -1204,7 +1218,7 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
             "Vulkan output staging replaced the caller's buffer"});
     }
 
-    slot.device_keepalive.reserve(4);
+    slot.device_keepalive.reserve(slot.device_keepalive.size() + 4);
     slot.device_keepalive.push_back(std::move(in_gpu_hwc));
     slot.device_keepalive.push_back(std::move(in_gpu_chw));
     slot.device_keepalive.push_back(std::move(out_gpu));
@@ -1457,16 +1471,19 @@ struct SlotSubmitter::State {
     std::atomic<uint32_t> phase{kIdle};
     std::binary_semaphore work_sem{0};
     std::binary_semaphore done_sem{0};
+    std::shared_ptr<std::mutex> submit_mutex;
     ncnn::VkCompute* cmd = nullptr;
     std::function<int()> fn;
     int result = 0;
     std::thread worker;
 };
 
-SlotSubmitter::SlotSubmitter()
-    : timeout_(std::chrono::duration_cast<std::chrono::milliseconds>(gpu_submit_watchdog_from_env())) {}
+SlotSubmitter::SlotSubmitter(std::shared_ptr<std::mutex> submit_mutex)
+    : timeout_(std::chrono::duration_cast<std::chrono::milliseconds>(gpu_submit_watchdog_from_env())),
+      submit_mutex_(std::move(submit_mutex)) {}
 
-SlotSubmitter::SlotSubmitter(std::chrono::milliseconds timeout_override) : timeout_(timeout_override) {}
+SlotSubmitter::SlotSubmitter(std::chrono::milliseconds timeout_override, std::shared_ptr<std::mutex> submit_mutex)
+    : timeout_(timeout_override), submit_mutex_(std::move(submit_mutex)) {}
 
 SlotSubmitter::~SlotSubmitter() {
     if (state_) {
@@ -1483,6 +1500,7 @@ void SlotSubmitter::ensure_thread_started() {
         return;
     }
     state_ = std::make_unique<State>();
+    state_->submit_mutex = submit_mutex_;
     State* st = state_.get();
     st->worker = std::thread([st]() {
         while (true) {
@@ -1490,7 +1508,13 @@ void SlotSubmitter::ensure_thread_started() {
             if (st->phase.load(std::memory_order_acquire) == State::kStop) {
                 return;
             }
-            const int rc = st->fn ? st->fn() : st->cmd->submit_and_wait();
+            int rc = 0;
+            if (st->submit_mutex) {
+                std::lock_guard<std::mutex> submit_lock(*st->submit_mutex);
+                rc = st->fn ? st->fn() : st->cmd->submit_and_wait();
+            } else {
+                rc = st->fn ? st->fn() : st->cmd->submit_and_wait();
+            }
             st->result = rc;
             st->cmd = nullptr;
             if (st->fn) {

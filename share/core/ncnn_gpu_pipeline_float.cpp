@@ -369,7 +369,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                                    float weight_scale = 1.0f) -> std::expected<void, EngineError> {
         auto extracted = detail::extract_tile_for_blend(*net_, vkdev_, cmd, tile_ctx, net_io, in_gpu_chw, region,
                                                         pad_info, channels, out_width, out_height, config.overlap,
-                                                        scale_factor_, transform_id, weight_scale);
+                                                        scale_factor_, transform_id, weight_scale, &batch_keepalive);
         if (!extracted.has_value()) {
             return std::unexpected(extracted.error());
         }
