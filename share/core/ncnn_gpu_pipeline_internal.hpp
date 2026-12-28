@@ -351,18 +351,11 @@ constexpr size_t max_tiles_per_submit_for_heap(size_t heap_budget_mb) noexcept {
     return (heap_budget_mb > 2000) ? 64u : 16u;
 }
 
-// Single-image u8 queue runs defer the prior-chunk fence wait until submission
-// and therefore only need the base 1x band ring (`band_geo.ring_slots`).
-// Multi-task runs retain up to 2x band slots (capped by `band_count`) so
-// independent chunks can overlap across both WatchdogSubmitter workers.
-constexpr size_t u8_queue_band_ring_slots(size_t task_count, size_t base_ring_slots,
-                                          int band_count) noexcept {
-    if (task_count <= 1) {
-        return base_ring_slots;
-    }
-    return std::max(base_ring_slots,
-                    std::min<size_t>(static_cast<size_t>(std::max(0, band_count)),
-                                     base_ring_slots * 2));
+// Single-image and multi-task u8 queue runs submit chunks through a single
+// FIFO WatchdogSubmitter worker, so cross-chunk band-slot overlap cannot occur
+// and 1x `base_ring_slots` suffices for all task counts.
+constexpr size_t u8_queue_band_ring_slots(size_t /*task_count*/, size_t base_ring_slots, int /*band_count*/) noexcept {
+    return base_ring_slots;
 }
 
 // Coalesced u8 queue tasks allocate per-task resident buffers (input + band
