@@ -487,6 +487,66 @@ void test_reaper_service_unit() {
     reload_gpu_deep_idle_policy_from_env();
 }
 
+// ── Part A3: note_gpu_stack_present() arms deep-idle policy without activity ─
+void test_stack_present_arms_policy_unit() {
+    using namespace std::chrono;
+
+    // 1. Fresh policy starts unarmed; note_gpu_stack_present() arms it without
+    //    requiring a separate note_gpu_activity() call.
+    set_env("UPIX_GPU_DEEP_IDLE_SECS", "1");
+    set_env("UPIX_COORDINATOR_ENGINE_IDLE_SECS", "120");
+    reload_gpu_deep_idle_policy_from_env();
+    EXPECT(!gpu_deep_idle_policy().remaining(steady_clock::now()).has_value());
+
+    note_gpu_stack_present();
+    EXPECT(gpu_deep_idle_policy().remaining(steady_clock::now()).has_value());
+
+    // 2. When Vulkan probing is permitted, GpuDeepIdleReaper wakes and sweeps
+    //    after UPIX_GPU_DEEP_IDLE_SECS once live engines drop to zero — even
+    //    though only note_gpu_stack_present() (as in list_devices()) was called.
+    const char* force_cpu = std::getenv("UPIX_FORCE_CPU");
+    const bool skip_vulkan_probe = force_cpu != nullptr && std::string(force_cpu) == "1";
+    if (!skip_vulkan_probe) {
+        reload_gpu_deep_idle_policy_from_env();
+        EXPECT(!gpu_deep_idle_policy().remaining(steady_clock::now()).has_value());
+
+        const uint64_t sweeps_before = GpuDeepIdleReaper::sweep_count();
+        auto reaper = GpuDeepIdleReaper::acquire();
+        EXPECT(GpuDeepIdleReaper::is_running());
+
+        auto probe_engine = std::make_unique<FakeLifecycleEngine>();
+        EXPECT(live_engine_count() == 1);
+        note_gpu_stack_present();
+        EXPECT(gpu_deep_idle_policy().remaining(steady_clock::now()).has_value());
+
+        // Still held while the probing engine is alive.
+        std::this_thread::sleep_for(milliseconds{1200});
+        EXPECT(GpuDeepIdleReaper::sweep_count() == sweeps_before);
+
+        // Once the probing engine exits, the already-expired window triggers a sweep.
+        probe_engine.reset();
+        EXPECT(live_engine_count() == 0);
+        EXPECT(wait_until([&] { return GpuDeepIdleReaper::sweep_count() == sweeps_before + 1; }, milliseconds{2500}));
+
+        // After sweeping, the reaper parks again with zero further wakeups.
+        const uint64_t sweeps_after = GpuDeepIdleReaper::sweep_count();
+        std::this_thread::sleep_for(milliseconds{1200});
+        EXPECT(GpuDeepIdleReaper::sweep_count() == sweeps_after);
+    }
+
+    // 3. UPIX_GPU_DEEP_IDLE_SECS=0 disable semantics stay intact even after
+    //    note_gpu_stack_present().
+    set_env("UPIX_GPU_DEEP_IDLE_SECS", "0");
+    reload_gpu_deep_idle_policy_from_env();
+    note_gpu_stack_present();
+    EXPECT(!gpu_deep_idle_policy().remaining(steady_clock::now()).has_value());
+    EXPECT(!deep_idle_release_gpu_if_expired());
+
+    unset_env("UPIX_GPU_DEEP_IDLE_SECS");
+    unset_env("UPIX_COORDINATOR_ENGINE_IDLE_SECS");
+    reload_gpu_deep_idle_policy_from_env();
+}
+
 // ── Part B: process-global lifecycle (real GPU + models) ────────────────────
 int test_gpu_lifecycle() {
     const std::string models_dir = env_or("UPIX_TEST_MODELS_DIR", "./models");
@@ -676,6 +736,7 @@ int main() {
     test_policy_unit();
     test_reaper_stop_wakeup_unit();
     test_reaper_service_unit();
+    test_stack_present_arms_policy_unit();
 
     if (failures > 0) {
         std::println(stderr, "FAIL: {} assertion(s) failed (policy/reaper unit part)", failures);

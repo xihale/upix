@@ -5,6 +5,8 @@ import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ModelImportResult
 import io.upix.data.model.ModelInfo
 import io.upix.data.model.ProcessingStatus
+import io.upix.service.DevicePowerSource
+import io.upix.service.DevicePowerTier
 import io.upix.service.ForegroundProgressSnapshot
 import io.upix.service.ProcessingForegroundCoordinator
 import io.upix.data.repository.BatchOutputDirectory
@@ -37,7 +39,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1979,6 +1984,248 @@ class ProcessingViewModelTest {
             assertEquals(100, coordinator.state.value.overallProgressPercent)
         }
 
+    @Test
+    fun localBatchSkipsPrefetchUnderConserveAndAppliesShortDelay() = runTest(mainDispatcherRule.testDispatcher) {
+        val inputResolver = FakeInputSourceResolver().apply {
+            register("content://source/conserve", listOf("content://images/a.jpg", "content://images/b.jpg"))
+        }
+        val prefetchedUris = mutableListOf<String>()
+        val imageStore = FakeImageProcessingStore().apply {
+            onPrefetch = { prefetchedUris += it.uri.toString() }
+        }
+        val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.CONSERVE)
+        val policy = LocalBatchPacingPolicy(conserveDelayMs = 1_500L, coolingMaxWaitMs = 10_000L)
+
+        val viewModel = makeViewModel(
+            inputSourceRepository = inputResolver,
+            nativeImageProcessingRepository = imageStore,
+            devicePowerMonitor = powerSource,
+            localBatchPacingPolicy = policy
+        )
+
+        viewModel.startProcessing(
+            imagePath = "content://source/conserve",
+            modelName = testModel().name,
+            distributedMode = false
+        )
+        runCurrent()
+
+        // First item completed, now pacing in CONSERVE delay before second item.
+        assertEquals(listOf("content://images/a.jpg"), imageStore.processedUris)
+        assertTrue("Prefetch must be skipped in CONSERVE tier", prefetchedUris.isEmpty())
+        assertEquals(1, powerSource.startCount)
+        assertEquals(0, powerSource.closeCount)
+
+        advanceTimeBy(1_500L)
+        advanceUntilIdle()
+
+        assertEquals(listOf("content://images/a.jpg", "content://images/b.jpg"), imageStore.processedUris)
+        assertTrue(prefetchedUris.isEmpty())
+        assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+        assertEquals(1, powerSource.closeCount)
+    }
+
+    @Test
+    fun localBatchEnablesPrefetchInNormalTier() = runTest(mainDispatcherRule.testDispatcher) {
+        val inputResolver = FakeInputSourceResolver().apply {
+            register("content://source/normal", listOf("content://images/n1.jpg", "content://images/n2.jpg"))
+        }
+        val prefetchedUris = mutableListOf<String>()
+        val imageStore = FakeImageProcessingStore().apply {
+            onPrefetch = { prefetchedUris += it.uri.toString() }
+        }
+        val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.NORMAL)
+
+        val viewModel = makeViewModel(
+            inputSourceRepository = inputResolver,
+            nativeImageProcessingRepository = imageStore,
+            devicePowerMonitor = powerSource
+        )
+
+        viewModel.startProcessing(
+            imagePath = "content://source/normal",
+            modelName = testModel().name,
+            distributedMode = false
+        )
+        advanceUntilIdle()
+
+        assertEquals(listOf("content://images/n2.jpg"), prefetchedUris)
+        assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+        assertEquals(1, powerSource.startCount)
+        assertEquals(1, powerSource.closeCount)
+    }
+
+    @Test
+    fun localBatchCoolingWaitsEmitsCoolingDownAndResumesWhenTemperatureDrops() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputResolver = FakeInputSourceResolver().apply {
+                register("content://source/cooling", listOf("content://images/c1.jpg", "content://images/c2.jpg"))
+            }
+            val prefetchedUris = mutableListOf<String>()
+            val imageStore = FakeImageProcessingStore().apply {
+                onPrefetch = { prefetchedUris += it.uri.toString() }
+            }
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.COOLING)
+            val policy = LocalBatchPacingPolicy(conserveDelayMs = 1_500L, coolingMaxWaitMs = 15_000L)
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource,
+                localBatchPacingPolicy = policy
+            )
+
+            viewModel.startProcessing(
+                imagePath = "content://source/cooling",
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            runCurrent()
+
+            assertEquals(listOf("content://images/c1.jpg"), imageStore.processedUris)
+            assertTrue(prefetchedUris.isEmpty())
+            assertEquals(LocalItemPhase.COOLING_DOWN, viewModel.uiState.value.task?.localPhase)
+            assertTrue(viewModel.uiState.value.isProcessing)
+
+            // Cooling down before the 15s timeout immediately resumes the next item.
+            advanceTimeBy(2_000L)
+            powerSource.setTier(DevicePowerTier.NORMAL)
+            advanceUntilIdle()
+
+            assertEquals(listOf("content://images/c1.jpg", "content://images/c2.jpg"), imageStore.processedUris)
+            assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+            assertTrue(currentTime < 15_000L)
+            assertEquals(1, powerSource.closeCount)
+        }
+
+    @Test
+    fun localBatchCoolingResumesAfterBoundedTimeoutWhenStillCooling() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputResolver = FakeInputSourceResolver().apply {
+                register("content://source/cooling-timeout", listOf("content://images/w1.jpg", "content://images/w2.jpg"))
+            }
+            val imageStore = FakeImageProcessingStore()
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.COOLING)
+            val policy = LocalBatchPacingPolicy(conserveDelayMs = 1_500L, coolingMaxWaitMs = 15_000L)
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource,
+                localBatchPacingPolicy = policy
+            )
+
+            viewModel.startProcessing(
+                imagePath = "content://source/cooling-timeout",
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            runCurrent()
+
+            assertEquals(LocalItemPhase.COOLING_DOWN, viewModel.uiState.value.task?.localPhase)
+            assertEquals(listOf("content://images/w1.jpg"), imageStore.processedUris)
+
+            // Bounded cooldown window ends: batch resumes automatically.
+            advanceTimeBy(15_000L)
+            advanceUntilIdle()
+
+            assertEquals(listOf("content://images/w1.jpg", "content://images/w2.jpg"), imageStore.processedUris)
+            assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+            assertEquals(1, powerSource.closeCount)
+        }
+
+    @Test
+    fun localBatchCoolingIsCancellableAndPreservesCheckpoint() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputResolver = FakeInputSourceResolver().apply {
+                register("content://source/cooling-cancel", listOf("content://images/t1.jpg", "content://images/t2.jpg"))
+            }
+            val checkpointStore = FakeCheckpointStore(null)
+            val imageStore = FakeImageProcessingStore()
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.COOLING)
+            val policy = LocalBatchPacingPolicy(conserveDelayMs = 1_500L, coolingMaxWaitMs = 15_000L)
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                checkpointRepository = checkpointStore,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource,
+                localBatchPacingPolicy = policy
+            )
+
+            viewModel.startProcessing(
+                imagePath = "content://source/cooling-cancel",
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            runCurrent()
+
+            assertEquals(LocalItemPhase.COOLING_DOWN, viewModel.uiState.value.task?.localPhase)
+            assertEquals(listOf("content://images/t1.jpg"), imageStore.processedUris)
+
+            // User cancels while cooling: halts immediately, closes monitor, preserves checkpoint.
+            viewModel.cancelProcessing()
+            advanceUntilIdle()
+
+            assertEquals(ProcessingStatus.CANCELED, viewModel.uiState.value.task?.status)
+            assertFalse(viewModel.uiState.value.isProcessing)
+            assertEquals(listOf("content://images/t1.jpg"), imageStore.processedUris)
+            assertEquals(1, powerSource.closeCount)
+            val savedCheckpoint = checkpointStore.loadCheckpoint()
+            assertNotNull(savedCheckpoint)
+            assertEquals(1, savedCheckpoint?.completedItems)
+            assertEquals(listOf("content://images/t2.jpg"), savedCheckpoint?.pendingItems?.map { it.uri })
+        }
+
+    @Test
+    fun localBatchCriticalThermalSavesCheckpointAndStopsCleanlyForResume() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputResolver = FakeInputSourceResolver().apply {
+                register(
+                    "content://source/critical",
+                    listOf("content://images/k1.jpg", "content://images/k2.jpg", "content://images/k3.jpg")
+                )
+            }
+            val checkpointStore = FakeCheckpointStore(null)
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.NORMAL)
+            val imageStore = FakeImageProcessingStore().apply {
+                // Escalate to CRITICAL after the first image finishes.
+                onPrefetch = {
+                    powerSource.setTier(DevicePowerTier.CRITICAL)
+                }
+            }
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                checkpointRepository = checkpointStore,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource
+            )
+
+            viewModel.startProcessing(
+                imagePath = "content://source/critical",
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            advanceUntilIdle()
+
+            // Only first image processed; batch stopped cleanly with checkpoint preserved.
+            assertEquals(listOf("content://images/k1.jpg"), imageStore.processedUris)
+            assertEquals(ProcessingStatus.IDLE, viewModel.uiState.value.task?.status)
+            assertFalse(viewModel.uiState.value.isProcessing)
+            assertEquals(1, viewModel.uiState.value.task?.completedItems)
+            assertEquals(2, viewModel.uiState.value.task?.pendingItems)
+            assertEquals(1, powerSource.closeCount)
+
+            val savedCheckpoint = checkpointStore.loadCheckpoint()
+            assertNotNull(savedCheckpoint)
+            assertEquals(1, savedCheckpoint?.completedItems)
+            assertEquals(
+                listOf("content://images/k2.jpg", "content://images/k3.jpg"),
+                savedCheckpoint?.pendingItems?.map { it.uri }
+            )
+        }
+
     private fun makeViewModel(
         modelRepository: ModelProvider = FakeModelProvider(testModel()),
         inputSourceRepository: InputSourceResolver = FakeInputSourceResolver(),
@@ -1987,6 +2234,8 @@ class ProcessingViewModelTest {
         queueRepository: ProcessingQueueStore = FakeQueueStore(),
         nativeImageProcessingRepository: ImageProcessingStore = FakeImageProcessingStore(),
         foregroundCoordinator: ProcessingForegroundCoordinator? = null,
+        devicePowerMonitor: DevicePowerSource? = null,
+        localBatchPacingPolicy: LocalBatchPacingPolicy = LocalBatchPacingPolicy(),
         ioDispatcher: CoroutineDispatcher = mainDispatcherRule.testDispatcher,
         defaultDispatcher: CoroutineDispatcher = mainDispatcherRule.testDispatcher,
         stringProvider: StringProvider = StringProvider { _, _ -> "" }
@@ -1999,12 +2248,38 @@ class ProcessingViewModelTest {
         queueRepository = queueRepository,
         nativeImageProcessingRepository = nativeImageProcessingRepository,
         foregroundCoordinator = foregroundCoordinator,
+        devicePowerMonitor = devicePowerMonitor,
+        localBatchPacingPolicy = localBatchPacingPolicy,
         ioDispatcher = ioDispatcher,
         defaultDispatcher = defaultDispatcher,
         stringProvider = stringProvider,
         // 默认不跳过：单测不携带真实标记字节，探测恒为 null。
         probeSrMarker = { null }
     )
+
+    private class FakeDevicePowerSource(
+        initialTier: DevicePowerTier = DevicePowerTier.NORMAL
+    ) : DevicePowerSource {
+        private val _powerTier = MutableStateFlow(initialTier)
+        override val powerTier: StateFlow<DevicePowerTier> = _powerTier.asStateFlow()
+        var startCount: Int = 0
+            private set
+        var closeCount: Int = 0
+            private set
+
+        fun setTier(tier: DevicePowerTier) {
+            _powerTier.value = tier
+        }
+
+        override fun startMonitoring(): AutoCloseable {
+            startCount += 1
+            return AutoCloseable {
+                closeCount += 1
+            }
+        }
+
+        override fun sampleBetweenItems(): DevicePowerTier = _powerTier.value
+    }
 
     private class FakeModelProvider(
         private vararg val modelInfos: ModelInfo

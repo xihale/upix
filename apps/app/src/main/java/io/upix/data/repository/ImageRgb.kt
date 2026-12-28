@@ -60,13 +60,17 @@ internal fun decodeRgb(
     resolver: ContentResolver,
     uri: Uri,
     displayName: String? = null,
+    mimeType: String? = null,
+    sizeBytes: Long? = null,
     context: Context? = null,
     onError: (message: String) -> Unit
 ): DecodedRgbImage? {
     val label = displayName ?: uri.toString()
+    val resolvedMimeType = mimeType?.trim()?.takeIf { it.isNotEmpty() }
+        ?: runCatching { resolver.getType(uri) }.getOrNull()
     val format = encodedFormatFor(
         displayName = displayName,
-        mimeType = runCatching { resolver.getType(uri) }.getOrNull()
+        mimeType = resolvedMimeType
     )
 
     var preExtractedMetadata: ByteArray? = null
@@ -75,7 +79,13 @@ internal fun decodeRgb(
         decodeRouteFor(format, NativeCapabilities.nativeDecode) == DecodeRoute.NATIVE_FIRST
     ) {
         // 编码字节读取沿用远程上传路径的双重大小防护（声明值 + 实际值）。
-        val encoded = readEncodedBytes(resolver, uri, label) { message -> onError(message) }
+        val encoded = readEncodedBytes(
+            resolver = resolver,
+            uri = uri,
+            displayName = label,
+            mimeType = resolvedMimeType,
+            sizeBytes = sizeBytes
+        ) { message -> onError(message) }
             ?: return null
         val nativeDecoded = decodeNativeRgb(
             encodedBytes = encoded.first,
@@ -105,7 +115,7 @@ internal fun decodeRgb(
         onError("Unable to read input URI $uri: ${throwable.message}")
     }.getOrNull()
     if (bitmap == null) {
-        if (isAvifName(displayName) || isAvifUri(resolver, uri)) {
+        if (isAvifName(displayName) || resolvedMimeType?.equals("image/avif", ignoreCase = true) == true) {
             // 平台解码器不认（API 26-30 或 OEM 差异）：带 native dav1d 的构建
             // 走 native 解码回退，精简构建维持错误提示。
             return decodeAvifNative(resolver, uri, label, context, onError)
@@ -210,7 +220,13 @@ internal fun decodeRgb(
     val metadataBytes = if (triedNativeFirst) {
         preExtractedMetadata
     } else {
-        extractFallbackMetadata(resolver, uri, label)
+        extractFallbackMetadata(
+            resolver = resolver,
+            uri = uri,
+            label = label,
+            mimeType = resolvedMimeType,
+            sizeBytes = sizeBytes
+        )
     }
 
     return DecodedRgbImage(
@@ -238,9 +254,17 @@ internal fun extractMetadataFromEncodedBytes(
 private fun extractFallbackMetadata(
     resolver: ContentResolver,
     uri: Uri,
-    label: String
+    label: String,
+    mimeType: String? = null,
+    sizeBytes: Long? = null
 ): ByteArray? {
-    val encoded = readEncodedBytes(resolver, uri, label) { _ -> } ?: return null
+    val encoded = readEncodedBytes(
+        resolver = resolver,
+        uri = uri,
+        displayName = label,
+        mimeType = mimeType,
+        sizeBytes = sizeBytes
+    ) { _ -> } ?: return null
     return extractMetadataFromEncodedBytes(encoded.first)
 }
 
@@ -420,10 +444,6 @@ internal fun isAvifName(name: String?): Boolean {
     return name?.substringAfterLast('.', "")?.equals("avif", ignoreCase = true) == true
 }
 
-private fun isAvifUri(resolver: ContentResolver, uri: Uri): Boolean {
-    return resolver.getType(uri)?.equals("image/avif", ignoreCase = true) == true
-}
-
 internal fun avifDecodeErrorMessage(label: String, context: Context? = null): String {
     val localizedCtx = context?.let(AppLocale::localizedContext)
     return if (android.os.Build.VERSION.SDK_INT < ANDROID_AVIF_DECODE_SDK) {
@@ -482,11 +502,13 @@ internal fun probeSrMarker(
     resolver: ContentResolver,
     uri: Uri,
     displayName: String,
+    sizeBytes: Long? = null,
     onError: (String) -> Unit
 ): SrMarkerInfo? = probeSrMarker(
     resolver = resolver,
     uri = uri,
     displayName = displayName,
+    sizeBytes = sizeBytes,
     probeBytes = { bytes -> runCatching { NCNNEngine.nativeProbeSrMarker(bytes) }.getOrNull() },
     onError = onError
 )
@@ -495,11 +517,12 @@ internal fun probeSrMarker(
     resolver: ContentResolver,
     uri: Uri,
     displayName: String,
+    sizeBytes: Long? = null,
     maxBytes: Long = MAX_ENCODED_INPUT_BYTES,
     probeBytes: (ByteArray) -> String?,
     onError: (String) -> Unit
 ): SrMarkerInfo? {
-    val declaredSize = queryInputSizeBytes(resolver, uri)
+    val declaredSize = sizeBytes?.takeIf { it >= 0L } ?: queryInputSizeBytes(resolver, uri)
     if (declaredSize != null && declaredSize > maxBytes) {
         onError(
             "Input exceeds ${maxBytes / (1024L * 1024)} MB limit " +
@@ -797,22 +820,28 @@ internal fun readEncodedBytes(
     resolver: ContentResolver,
     uri: Uri,
     displayName: String,
+    mimeType: String? = null,
+    sizeBytes: Long? = null,
     onError: (String) -> Unit
 ): Pair<ByteArray, String>? {
     val ext = displayName.substringAfterLast('.', "").lowercase()
     val format = when (ext) {
         "png", "jpg", "jpeg", "webp", "avif" -> if (ext == "jpeg") "jpg" else ext
-        else -> when (resolver.getType(uri)) {
-            "image/png" -> "png"
-            "image/jpeg" -> "jpg"
-            "image/webp" -> "webp"
-            "image/avif" -> "avif"
-            else -> "jpg"
+        else -> {
+            val resolvedMime = mimeType?.trim()?.takeIf { it.isNotEmpty() }
+                ?: runCatching { resolver.getType(uri) }.getOrNull()
+            when (resolvedMime?.lowercase()) {
+                "image/png" -> "png"
+                "image/jpeg" -> "jpg"
+                "image/webp" -> "webp"
+                "image/avif" -> "avif"
+                else -> "jpg"
+            }
         }
     }
     // 先查大小（SAF 用 OpenableColumns.SIZE，file:// 用 length()），
     // 声明超限就不开流。声明可能缺失或不准，读完后再兜底校验一次。
-    val declaredSize = queryInputSizeBytes(resolver, uri)
+    val declaredSize = sizeBytes?.takeIf { it >= 0L } ?: queryInputSizeBytes(resolver, uri)
     if (declaredSize != null && declaredSize > MAX_ENCODED_INPUT_BYTES) {
         onError(
             "Input exceeds ${MAX_ENCODED_INPUT_BYTES / (1024L * 1024)} MB limit " +

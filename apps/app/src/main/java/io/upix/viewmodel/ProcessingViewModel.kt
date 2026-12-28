@@ -9,6 +9,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import io.upix.AppContainer
 import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ProcessingStatus
+import io.upix.data.model.ProcessingTask
 import io.upix.data.model.RemoteItemPhase
 import io.upix.data.repository.BatchOutputStore
 import io.upix.data.repository.ImageProcessingStore
@@ -23,6 +24,7 @@ import io.upix.data.repository.SrMarkerInfo
 import io.upix.data.repository.canRetryFailedOnly
 import io.upix.data.repository.probeSrMarker
 import io.upix.network.CoordinatorClient
+import io.upix.service.DevicePowerSource
 import io.upix.service.ForegroundCompletionSnapshot
 import io.upix.service.ForegroundProgressSnapshot
 import io.upix.service.ProcessingForegroundCoordinator
@@ -43,6 +45,7 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import kotlinx.coroutines.withContext
@@ -68,10 +71,20 @@ class ProcessingViewModel(
     private val stringProvider: StringProvider,
     private val probeSrMarker: (ResolvedImageInput) -> SrMarkerInfo?,
     // 前台保活协调器（AppContainer 单例）：null = 不驱动前台服务（单测注入 null）。
-    private val foregroundCoordinator: ProcessingForegroundCoordinator? = null
+    private val foregroundCoordinator: ProcessingForegroundCoordinator? = null,
+    // 设备电源/温控监视器（AppContainer 单例）：null = 不做热/省电节流（单测按需注入）。
+    private val devicePowerMonitor: DevicePowerSource? = null,
+    private val localBatchPacingPolicy: LocalBatchPacingPolicy = LocalBatchPacingPolicy()
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(ProcessingUiState())
     val uiState: StateFlow<ProcessingUiState> = _uiState.asStateFlow()
+
+    /**
+     * Read-only projection of high-frequency [ProcessingUiState.task] updates for
+     * leaf progress composables so parent routes can skip 4 Hz progress ticks.
+     */
+    private val _taskFlow = MutableStateFlow<ProcessingTask?>(null)
+    val taskFlow: StateFlow<ProcessingTask?> = _taskFlow.asStateFlow()
 
     // One-shot signal emitted when the PC becomes unreachable mid-run and
     // processing fell back to on-device for the current (and remaining) images.
@@ -108,7 +121,9 @@ class ProcessingViewModel(
         logRepository = logRepository,
         ioDispatcher = ioDispatcher,
         defaultDispatcher = defaultDispatcher,
-        stringProvider = stringProvider
+        stringProvider = stringProvider,
+        devicePowerMonitor = devicePowerMonitor,
+        localBatchPacingPolicy = localBatchPacingPolicy
     )
 
     private val queueController = ProcessingQueueController(
@@ -559,6 +574,18 @@ class ProcessingViewModel(
         }
     }
 
+    suspend fun countFolderImages(source: String, nested: Boolean): Int? = withContext(ioDispatcher) {
+        inputSourceRepository.countFolderImages(source = source, nested = nested)
+    }
+
+    fun invalidateInputSourceCache(source: String? = null) {
+        inputSourceRepository.invalidateEnumerationCache(source)
+    }
+
+    fun markInputSourceValidated(source: String) {
+        inputSourceRepository.markSourceValidated(source)
+    }
+
     suspend fun hasBackupFor(imagePath: String, nested: Boolean): Boolean = withContext(ioDispatcher) {
         batchOutputRepository.beginDirectoryIndexScope().use {
             inputSourceRepository.enumerateImageInputs(source = imagePath, nested = nested)
@@ -631,7 +658,8 @@ class ProcessingViewModel(
     // through these hooks.
 
     internal fun updateUiState(transform: (ProcessingUiState) -> ProcessingUiState) {
-        _uiState.update(transform)
+        val updated = _uiState.updateAndGet(transform)
+        _taskFlow.value = updated.task
     }
 
     internal fun currentUiState(): ProcessingUiState = _uiState.value
@@ -685,8 +713,8 @@ class ProcessingViewModel(
     }
 
     fun cancelProcessing() {
-        _uiState.update { state ->
-            val currentTask = state.task ?: return@update state.copy(isProcessing = false)
+        updateUiState { state ->
+            val currentTask = state.task ?: return@updateUiState state.copy(isProcessing = false)
             state.copy(
                 task = currentTask.copy(
                     status = ProcessingStatus.CANCELED,
@@ -746,12 +774,14 @@ class ProcessingViewModel(
                         probeSrMarker(
                             resolver = container.appContext.contentResolver,
                             uri = input.uri,
-                            displayName = input.displayName
+                            displayName = input.displayName,
+                            sizeBytes = input.sizeBytes
                         ) { message ->
                             container.logRepository.warning("ProcessingViewModel", message)
                         }
                     },
-                    foregroundCoordinator = container.processingForegroundCoordinator
+                    foregroundCoordinator = container.processingForegroundCoordinator,
+                    devicePowerMonitor = container.devicePowerMonitor
                 )
             }
         }

@@ -585,15 +585,15 @@ int test_run_prefetched_tile_batches() {
 }
 
 int test_u8_queue_band_ring_slots() {
-    // Single-image u8 queue jobs use 1x base ring_slots regardless of band_count.
+    // Single-image and multi-task u8 queue jobs both use 1x base ring_slots
+    // because chunks submit through a single FIFO WatchdogSubmitter worker.
     CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/1, /*base_ring_slots=*/3, /*band_count=*/10) == 3u);
     CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/1, /*base_ring_slots=*/3, /*band_count=*/2) == 3u);
     CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/1, /*base_ring_slots=*/2, /*band_count=*/0) == 2u);
     CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/0, /*base_ring_slots=*/3, /*band_count=*/10) == 3u);
 
-    // Multi-task u8 queue jobs retain up to 2x base ring_slots, capped by band_count and floored at base_ring_slots.
-    CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/2, /*base_ring_slots=*/3, /*band_count=*/10) == 6u);
-    CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/4, /*base_ring_slots=*/3, /*band_count=*/5) == 5u);
+    CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/2, /*base_ring_slots=*/3, /*band_count=*/10) == 3u);
+    CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/4, /*base_ring_slots=*/3, /*band_count=*/5) == 3u);
     CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/2, /*base_ring_slots=*/3, /*band_count=*/2) == 3u);
     CHECK(upix::detail::u8_queue_band_ring_slots(/*task_count=*/2, /*base_ring_slots=*/3, /*band_count=*/-1) == 3u);
 

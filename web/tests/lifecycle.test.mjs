@@ -284,7 +284,7 @@ test('UpixRuntime defers GPU adapter probe on startup and falls back to wasm whe
   });
 });
 
-test('probeWebNn defers context creation when eager is false and probes devices when eager is true', async () => {
+test('probeWebNn defers context creation when eager is false and supports targeted, sequential, and incremental probes', async () => {
   const createCalls = [];
   const destroyed = [];
   class MockMLGraphBuilder {}
@@ -320,21 +320,52 @@ test('probeWebNn defers context creation when eager is false and probes devices 
     assert.equal(deferred.deviceName, 'WebNN');
     assert.deepEqual(deferred.features.webnnDevices, { gpu: null, npu: null, cpu: null });
 
-    const eager = await probeWebNn({ eager: true });
-    assert.equal(createCalls.length, 3);
-    assert.deepEqual(
-      createCalls.map((c) => c.deviceType),
-      ['gpu', 'npu', 'cpu'],
-    );
-    assert.equal(eager.available, true);
-    assert.equal(eager.probed, true);
-    assert.equal(eager.deviceName, 'WebNN (GPU / CPU)');
-    assert.deepEqual(eager.features.webnnDevices, { gpu: true, npu: false, cpu: true });
+    // Single-device probe only wakes the requested device and keeps others null.
+    const gpuOnly = await probeWebNn({ eager: true, devices: ['gpu'], existing: deferred });
+    assert.deepEqual(createCalls.map((c) => c.deviceType), ['gpu']);
+    assert.equal(gpuOnly.available, true);
+    assert.equal(gpuOnly.probed, false);
+    assert.equal(gpuOnly.deviceName, 'WebNN (GPU)');
+    assert.deepEqual(gpuOnly.features.webnnDevices, { gpu: true, npu: null, cpu: null });
+
+    // Upgrading an existing partial result only probes unprobed devices.
+    const upgraded = await probeWebNn({ eager: true, existing: gpuOnly });
+    assert.deepEqual(createCalls.map((c) => c.deviceType), ['gpu', 'npu', 'cpu']);
+    assert.equal(upgraded.available, true);
+    assert.equal(upgraded.probed, true);
+    assert.equal(upgraded.deviceName, 'WebNN (GPU / CPU)');
+    assert.deepEqual(upgraded.features.webnnDevices, { gpu: true, npu: false, cpu: true });
     assert.deepEqual(destroyed.sort(), ['cpu', 'gpu']);
+  });
+
+  // Sequential first-match probe stops after the first available device in gpu -> npu -> cpu order.
+  const seqCalls = [];
+  const npuOnlyNavigator = {
+    ml: {
+      async createContext(opts) {
+        seqCalls.push(opts.deviceType);
+        if (opts.deviceType !== 'npu') {
+          throw new Error(`${opts.deviceType} unavailable`);
+        }
+        return { destroy() {} };
+      },
+    },
+  };
+  await withPatchedGlobals({ navigator: npuOnlyNavigator, MLGraphBuilder: MockMLGraphBuilder }, async () => {
+    const firstMatch = await probeWebNn({
+      eager: true,
+      devices: ['gpu', 'npu', 'cpu'],
+      stopOnFirstAvailable: true,
+    });
+    assert.deepEqual(seqCalls, ['gpu', 'npu']);
+    assert.equal(firstMatch.available, true);
+    assert.equal(firstMatch.probed, false);
+    assert.equal(firstMatch.deviceName, 'WebNN (NPU)');
+    assert.deepEqual(firstMatch.features.webnnDevices, { gpu: false, npu: true, cpu: null });
   });
 });
 
-test('UpixRuntime.getCapabilities defers WebGPU and WebNN on startup and upgrades on demand', async () => {
+test('UpixRuntime.getCapabilities decouples probeWebNn from probeGpu and upgrades unprobed devices incrementally', async () => {
   const gpuRequests = [];
   const mlRequests = [];
   class MockMLGraphBuilder {}
@@ -363,7 +394,7 @@ test('UpixRuntime.getCapabilities defers WebGPU and WebNN on startup and upgrade
   };
 
   await withPatchedGlobals({ navigator: fakeNavigator, MLGraphBuilder: MockMLGraphBuilder }, async () => {
-    // 1. Default startup defers both WebGPU and WebNN; probeGpu: true upgrades both.
+    // 1. Default startup defers both; probeGpu: true probes WebGPU only and leaves WebNN unprobed.
     const rt = createUpixRuntime();
     rt.wasm = {};
     rt.init = async () => rt;
@@ -377,42 +408,60 @@ test('UpixRuntime.getCapabilities defers WebGPU and WebNN on startup and upgrade
     assert.equal(lazyCaps.webnn.probed, false);
     assert.deepEqual(lazyCaps.webnn.features.webnnDevices, { gpu: null, npu: null, cpu: null });
 
-    const upgradedCaps = await rt.getCapabilities({ probeGpu: true });
+    const gpuOnlyCaps = await rt.getCapabilities({ probeGpu: true });
     assert.equal(gpuRequests.length, 1);
-    assert.equal(mlRequests.length, 3);
-    assert.equal(upgradedCaps.webgpu.probed, true);
-    assert.equal(upgradedCaps.webnn.probed, true);
-    assert.deepEqual(upgradedCaps.webnn.features.webnnDevices, { gpu: true, npu: false, cpu: true });
+    assert.equal(mlRequests.length, 0);
+    assert.equal(gpuOnlyCaps.webgpu.probed, true);
+    assert.equal(gpuOnlyCaps.webnn.probed, false);
+    assert.deepEqual(gpuOnlyCaps.webnn.features.webnnDevices, { gpu: null, npu: null, cpu: null });
+
+    // resolveBackend('auto') never wakes WebNN.
+    const resolved = await rt.resolveBackend('auto');
+    assert.equal(resolved, 'webgpu');
+    assert.equal(gpuRequests.length, 1);
+    assert.equal(mlRequests.length, 0);
+
+    // Partial WebNN upgrade probes only GPU and preserves null for NPU/CPU.
+    const gpuNnCaps = await rt.getCapabilities({ probeWebNn: { devices: ['gpu'] } });
+    assert.equal(gpuRequests.length, 1);
+    assert.deepEqual(mlRequests.map((c) => c.deviceType), ['gpu']);
+    assert.equal(gpuNnCaps.webnn.probed, false);
+    assert.deepEqual(gpuNnCaps.webnn.features.webnnDevices, { gpu: true, npu: null, cpu: null });
+
+    // Re-requesting the already-probed GPU device uses the cache.
+    await rt.getCapabilities({ probeWebNn: { devices: ['gpu'] } });
+    assert.equal(mlRequests.length, 1);
+
+    // Full diagnostic upgrade only probes remaining unprobed devices (NPU and CPU).
+    const fullCaps = await rt.getCapabilities({ probeWebNn: true });
+    assert.equal(gpuRequests.length, 1);
+    assert.deepEqual(mlRequests.map((c) => c.deviceType), ['gpu', 'npu', 'cpu']);
+    assert.equal(fullCaps.webnn.probed, true);
+    assert.deepEqual(fullCaps.webnn.features.webnnDevices, { gpu: true, npu: false, cpu: true });
 
     // Cached probed entries are reused without re-probing.
-    await rt.getCapabilities({ probeGpu: true });
+    await rt.getCapabilities({ probeGpu: true, probeWebNn: true });
     assert.equal(gpuRequests.length, 1);
     assert.equal(mlRequests.length, 3);
     rt.dispose();
 
-    // 2. Selective upgrade: probeGpu without probeWebNn leaves WebNN deferred until requested.
-    const rtSelective = createUpixRuntime();
-    rtSelective.wasm = {};
-    rtSelective.init = async () => rtSelective;
-
-    await rtSelective.getCapabilities();
-    const gpuOnly = await rtSelective.getCapabilities({ probeGpu: true, probeWebNn: false });
-    assert.equal(gpuRequests.length, 2);
-    assert.equal(mlRequests.length, 3);
-    assert.equal(gpuOnly.webgpu.probed, true);
-    assert.equal(gpuOnly.webnn.probed, false);
-
-    const nnUpgraded = await rtSelective.getCapabilities({ probeGpu: false, probeWebNn: true });
-    assert.equal(gpuRequests.length, 2);
-    assert.equal(mlRequests.length, 6);
-    assert.equal(nnUpgraded.webnn.probed, true);
-    rtSelective.dispose();
+    // 2. Fresh runtime resolveBackend('auto') makes zero navigator.ml.createContext calls.
+    const rtResolve = createUpixRuntime();
+    rtResolve.wasm = {};
+    rtResolve.init = async () => rtResolve;
+    const mlBeforeResolve = mlRequests.length;
+    assert.equal(await rtResolve.resolveBackend('auto'), 'webgpu');
+    assert.equal(mlRequests.length, mlBeforeResolve);
+    assert.equal(rtResolve.cachedCapabilities.webnn.probed, false);
+    rtResolve.dispose();
   });
 });
 
-test('UpixRuntime.processImage only probes WebNN for webnn and auto backends', async () => {
+test('UpixRuntime.processImage stages WebGPU probing and targets only needed WebNN devices', async () => {
   const gpuRequests = [];
   const mlRequests = [];
+  let webgpuAvailable = true;
+  let availableWebNnDevices = new Set(['gpu', 'npu', 'cpu']);
   class MockMLGraphBuilder {}
   class FakeOffscreenCanvas {
     constructor(w, h) {
@@ -434,6 +483,7 @@ test('UpixRuntime.processImage only probes WebNN for webnn and auto backends', a
     gpu: {
       async requestAdapter(opts) {
         gpuRequests.push(opts);
+        if (!webgpuAvailable) return null;
         return {
           info: { vendor: 'nvidia', description: 'Mock GPU' },
           features: new Set(),
@@ -444,17 +494,24 @@ test('UpixRuntime.processImage only probes WebNN for webnn and auto backends', a
     ml: {
       async createContext(opts) {
         mlRequests.push(opts);
+        if (!availableWebNnDevices.has(opts.deviceType)) {
+          throw new Error(`${opts.deviceType} unavailable`);
+        }
         return { destroy() {} };
       },
     },
   };
 
   const fakeBlob = new globalThis.Blob(['urn:upix:sr:1'], { type: 'image/png' });
-  const makeRuntime = () => {
+  const makeRuntime = (model = 'test-model') => {
     const rt = createUpixRuntime();
-    rt.wasm = { probeSrMarker: () => ({ model: 'test-model', scale: 2 }) };
+    rt.wasm = { probeSrMarker: () => ({ model, scale: 2 }) };
     rt.init = async () => rt;
     return rt;
+  };
+  const resetCounters = () => {
+    gpuRequests.length = 0;
+    mlRequests.length = 0;
   };
 
   await withPatchedGlobals(
@@ -465,7 +522,8 @@ test('UpixRuntime.processImage only probes WebNN for webnn and auto backends', a
       createImageBitmap: async () => ({ width: 8, height: 8, close() {} }),
     },
     async () => {
-      // backend: 'wasm' probes neither WebGPU nor WebNN.
+      // 1. backend: 'wasm' probes neither WebGPU nor WebNN.
+      resetCounters();
       const rtWasm = makeRuntime();
       const wasmRes = await rtWasm.processImage(fakeBlob, { backend: 'wasm', modelName: 'test-model' });
       assert.equal(wasmRes.skipped, true);
@@ -474,7 +532,8 @@ test('UpixRuntime.processImage only probes WebNN for webnn and auto backends', a
       assert.equal(mlRequests.length, 0);
       rtWasm.dispose();
 
-      // backend: 'webgpu' probes WebGPU only, never WebNN.
+      // 2. backend: 'webgpu' probes WebGPU only, never WebNN.
+      resetCounters();
       const rtGpu = makeRuntime();
       const gpuRes = await rtGpu.processImage(fakeBlob, { backend: 'webgpu', modelName: 'test-model' });
       assert.equal(gpuRes.skipped, true);
@@ -483,24 +542,336 @@ test('UpixRuntime.processImage only probes WebNN for webnn and auto backends', a
       assert.equal(mlRequests.length, 0);
       rtGpu.dispose();
 
-      // backend: 'webnn' probes WebNN only, never WebGPU.
-      const rtNn = makeRuntime();
-      const nnRes = await rtNn.processImage(fakeBlob, { backend: 'webnn', modelName: 'test-model' });
-      assert.equal(nnRes.skipped, true);
-      assert.equal(nnRes.backendUsed, 'webnn');
-      assert.equal(gpuRequests.length, 1);
-      assert.equal(mlRequests.length, 3);
-      rtNn.dispose();
+      // 3. Explicit backend: 'webnn' probes only the requested webnnDevice.
+      resetCounters();
+      const rtNnDefault = makeRuntime();
+      const nnDefaultRes = await rtNnDefault.processImage(fakeBlob, { backend: 'webnn', modelName: 'test-model' });
+      assert.equal(nnDefaultRes.skipped, true);
+      assert.equal(nnDefaultRes.backendUsed, 'webnn');
+      assert.equal(gpuRequests.length, 0);
+      assert.deepEqual(mlRequests.map((c) => c.deviceType), ['gpu']);
+      rtNnDefault.dispose();
 
-      // backend: 'auto' probes both WebGPU and WebNN.
-      const rtAuto = makeRuntime();
-      const autoRes = await rtAuto.processImage(fakeBlob, { backend: 'auto', modelName: 'test-model' });
-      assert.equal(autoRes.skipped, true);
-      assert.equal(gpuRequests.length, 2);
-      assert.equal(mlRequests.length, 6);
-      rtAuto.dispose();
+      resetCounters();
+      const rtNnNpu = makeRuntime();
+      const nnNpuRes = await rtNnNpu.processImage(fakeBlob, {
+        backend: 'webnn',
+        webnnDevice: 'npu',
+        modelName: 'test-model',
+      });
+      assert.equal(nnNpuRes.skipped, true);
+      assert.equal(nnNpuRes.backendUsed, 'webnn');
+      assert.equal(gpuRequests.length, 0);
+      assert.deepEqual(mlRequests.map((c) => c.deviceType), ['npu']);
+      rtNnNpu.dispose();
+
+      // 4. auto with WebGPU available and batchSizeHint: 1 makes zero WebNN calls.
+      resetCounters();
+      const rtAutoSingle = makeRuntime('Real-CUGAN-no-denoise-x2');
+      const autoSingleRes = await rtAutoSingle.processImage(fakeBlob, {
+        backend: 'auto',
+        modelName: 'Real-CUGAN-no-denoise-x2',
+        batchSizeHint: 1,
+      });
+      assert.equal(autoSingleRes.skipped, true);
+      assert.equal(autoSingleRes.backendUsed, 'webgpu');
+      assert.equal(gpuRequests.length, 1);
+      assert.equal(mlRequests.length, 0);
+      rtAutoSingle.dispose();
+
+      // 5. auto with WebGPU available and batchSizeHint: 2 on non-WebNN-favored model makes zero WebNN calls.
+      resetCounters();
+      const rtAutoBatchOther = makeRuntime('Real-ESRGANv3-anime-x2');
+      const autoBatchOtherRes = await rtAutoBatchOther.processImage(fakeBlob, {
+        backend: 'auto',
+        modelName: 'Real-ESRGANv3-anime-x2',
+        batchSizeHint: 2,
+      });
+      assert.equal(autoBatchOtherRes.skipped, true);
+      assert.equal(autoBatchOtherRes.backendUsed, 'webgpu');
+      assert.equal(gpuRequests.length, 1);
+      assert.equal(mlRequests.length, 0);
+      rtAutoBatchOther.dispose();
+
+      // 6. auto with WebGPU available, batchSizeHint: 2, and cugan/plksr probes only WebNN gpu.
+      for (const favoredModel of ['Real-CUGAN-no-denoise-x2', 'NomosWebPhoto-RealPLKSR-x4']) {
+        resetCounters();
+        const rtFavored = makeRuntime(favoredModel);
+        const favoredRes = await rtFavored.processImage(fakeBlob, {
+          backend: 'auto',
+          modelName: favoredModel,
+          batchSizeHint: 2,
+        });
+        assert.equal(favoredRes.skipped, true);
+        assert.equal(favoredRes.backendUsed, 'webnn');
+        assert.equal(gpuRequests.length, 1);
+        assert.deepEqual(mlRequests.map((c) => c.deviceType), ['gpu']);
+        assert.deepEqual(rtFavored.cachedCapabilities.webnn.features.webnnDevices, {
+          gpu: true,
+          npu: null,
+          cpu: null,
+        });
+        rtFavored.dispose();
+      }
+
+      // 6b. auto with WebGPU available, batchSizeHint: 2, cugan model, and WebNN gpu failing probes only gpu and routes to webgpu.
+      resetCounters();
+      availableWebNnDevices = new Set(['npu', 'cpu']);
+      const rtFavoredGpuFail = makeRuntime('Real-CUGAN-no-denoise-x2');
+      const favoredGpuFailRes = await rtFavoredGpuFail.processImage(fakeBlob, {
+        backend: 'auto',
+        modelName: 'Real-CUGAN-no-denoise-x2',
+        batchSizeHint: 2,
+      });
+      assert.equal(favoredGpuFailRes.skipped, true);
+      assert.equal(favoredGpuFailRes.backendUsed, 'webgpu');
+      assert.equal(gpuRequests.length, 1);
+      assert.deepEqual(mlRequests.map((c) => c.deviceType), ['gpu']);
+      assert.deepEqual(rtFavoredGpuFail.cachedCapabilities.webnn.features.webnnDevices, {
+        gpu: false,
+        npu: null,
+        cpu: null,
+      });
+      rtFavoredGpuFail.dispose();
+      availableWebNnDevices = new Set(['gpu', 'npu', 'cpu']);
+
+      // 7. auto with WebGPU available and warm WebNN GPU graph probes only WebNN gpu even for batchSizeHint: 1.
+      resetCounters();
+      const rtWarm = makeRuntime('test-model');
+      rtWarm.webnnBackend = {
+        graphCache: new Map([['test-model:gpu:high-performance:64x64x3', {}]]),
+        dispose() {},
+      };
+      const warmRes = await rtWarm.processImage(fakeBlob, {
+        backend: 'auto',
+        modelName: 'test-model',
+        batchSizeHint: 1,
+      });
+      assert.equal(warmRes.skipped, true);
+      assert.equal(warmRes.backendUsed, 'webnn');
+      assert.equal(gpuRequests.length, 1);
+      assert.deepEqual(mlRequests.map((c) => c.deviceType), ['gpu']);
+      rtWarm.dispose();
+
+      // 8. auto with WebGPU available and webnnAutoDisabled skips WebNN probing completely.
+      resetCounters();
+      const rtDisabled = makeRuntime('Real-CUGAN-no-denoise-x2');
+      rtDisabled.webnnAutoDisabled = true;
+      const disabledRes = await rtDisabled.processImage(fakeBlob, {
+        backend: 'auto',
+        modelName: 'Real-CUGAN-no-denoise-x2',
+        batchSizeHint: 2,
+      });
+      assert.equal(disabledRes.skipped, true);
+      assert.equal(disabledRes.backendUsed, 'webgpu');
+      assert.equal(gpuRequests.length, 1);
+      assert.equal(mlRequests.length, 0);
+      rtDisabled.dispose();
+
+      // 9. auto without WebGPU probes gpu -> npu -> cpu sequentially and stops at the first available device.
+      webgpuAvailable = false;
+
+      resetCounters();
+      availableWebNnDevices = new Set(['gpu', 'npu', 'cpu']);
+      const rtNoGpuHitGpu = makeRuntime();
+      const noGpuHitGpuRes = await rtNoGpuHitGpu.processImage(fakeBlob, { backend: 'auto', modelName: 'test-model' });
+      assert.equal(noGpuHitGpuRes.backendUsed, 'webnn');
+      assert.equal(gpuRequests.length, 1);
+      assert.deepEqual(mlRequests.map((c) => c.deviceType), ['gpu']);
+      assert.deepEqual(rtNoGpuHitGpu.cachedCapabilities.webnn.features.webnnDevices, {
+        gpu: true,
+        npu: null,
+        cpu: null,
+      });
+      rtNoGpuHitGpu.dispose();
+
+      resetCounters();
+      availableWebNnDevices = new Set(['npu', 'cpu']);
+      const rtNoGpuHitNpu = makeRuntime();
+      const noGpuHitNpuRes = await rtNoGpuHitNpu.processImage(fakeBlob, { backend: 'auto', modelName: 'test-model' });
+      assert.equal(noGpuHitNpuRes.backendUsed, 'webnn');
+      assert.deepEqual(mlRequests.map((c) => c.deviceType), ['gpu', 'npu']);
+      assert.deepEqual(rtNoGpuHitNpu.cachedCapabilities.webnn.features.webnnDevices, {
+        gpu: false,
+        npu: true,
+        cpu: null,
+      });
+      rtNoGpuHitNpu.dispose();
+
+      resetCounters();
+      availableWebNnDevices = new Set(['cpu']);
+      const rtNoGpuHitCpu = makeRuntime();
+      const noGpuHitCpuRes = await rtNoGpuHitCpu.processImage(fakeBlob, { backend: 'auto', modelName: 'test-model' });
+      assert.equal(noGpuHitCpuRes.backendUsed, 'webnn');
+      assert.deepEqual(mlRequests.map((c) => c.deviceType), ['gpu', 'npu', 'cpu']);
+      assert.deepEqual(rtNoGpuHitCpu.cachedCapabilities.webnn.features.webnnDevices, {
+        gpu: false,
+        npu: false,
+        cpu: true,
+      });
+      rtNoGpuHitCpu.dispose();
+
+      resetCounters();
+      availableWebNnDevices = new Set();
+      const rtNoGpuAllFail = makeRuntime();
+      const noGpuAllFailRes = await rtNoGpuAllFail.processImage(fakeBlob, { backend: 'auto', modelName: 'test-model' });
+      assert.equal(noGpuAllFailRes.backendUsed, 'wasm');
+      assert.deepEqual(mlRequests.map((c) => c.deviceType), ['gpu', 'npu', 'cpu']);
+      assert.equal(rtNoGpuAllFail.cachedCapabilities.webnn.available, false);
+      assert.equal(rtNoGpuAllFail.cachedCapabilities.webnn.probed, true);
+      rtNoGpuAllFail.dispose();
+
+      resetCounters();
+      availableWebNnDevices = new Set(['gpu', 'npu', 'cpu']);
+      const rtNoGpuDisabled = makeRuntime();
+      rtNoGpuDisabled.webnnAutoDisabled = true;
+      const noGpuDisabledRes = await rtNoGpuDisabled.processImage(fakeBlob, { backend: 'auto', modelName: 'test-model' });
+      assert.equal(noGpuDisabledRes.backendUsed, 'wasm');
+      assert.equal(mlRequests.length, 0);
+      rtNoGpuDisabled.dispose();
 
       releaseSharedDecodeSurface();
+    },
+  );
+});
+
+test('actions.refreshCaps decouples probeWebNn and Engine Lab first-visit/Recheck request full WebNN probe', async () => {
+  const { createActions } = await import('../src/actions.js');
+  const { createStore } = await import('../src/store.js');
+
+  const capCalls = [];
+  const runtime = {
+    getCapabilities: async (opts) => {
+      capCalls.push(opts);
+      return {
+        webgpu: { available: true, probed: Boolean(opts?.probeGpu) },
+        wasm: { available: true },
+        webnn: {
+          available: true,
+          probed: Boolean(opts?.probeWebNn),
+          features: {
+            webnnDevices: opts?.probeWebNn
+              ? { gpu: true, npu: false, cpu: true }
+              : { gpu: null, npu: null, cpu: null },
+          },
+        },
+      };
+    },
+  };
+
+  class FakeNode {
+    constructor(tag = '') {
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.attrs = {};
+      this.listeners = new Map();
+      this.dataset = {};
+      this.style = { setProperty() {} };
+      this.className = '';
+      this.textContent = '';
+      this.hidden = false;
+      this.disabled = false;
+      if (this.tagName === 'TEMPLATE') {
+        this.content = { firstChild: new FakeNode('svg') };
+      }
+      this.classList = {
+        _set: new Set(),
+        add: (...cls) => cls.forEach((c) => this.classList._set.add(c)),
+        toggle: (c, force) => {
+          if (force) this.classList._set.add(c);
+          else this.classList._set.delete(c);
+        },
+      };
+    }
+    cloneNode() { return new FakeNode(this.tagName); }
+    get firstElementChild() { return this.children[0] ?? null; }
+    get nextElementSibling() { return null; }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = [...nodes]; }
+    insertBefore(node) { this.children.push(node); }
+    remove() {}
+    setAttribute(k, v) { this.attrs[k] = v; }
+    removeAttribute(k) { delete this.attrs[k]; }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    click() {
+      for (const fn of this.listeners.get('click') ?? []) {
+        fn({ currentTarget: this, target: this, preventDefault() {} });
+      }
+    }
+  }
+
+  const fakeDocument = {
+    createElement: (tag) => new FakeNode(tag),
+    createElementNS: (_ns, tag) => new FakeNode(tag),
+    createTextNode: (str) => {
+      const n = new FakeNode('#text');
+      n.textContent = str;
+      return n;
+    },
+  };
+
+  await withPatchedGlobals(
+    {
+      Node: FakeNode,
+      document: fakeDocument,
+      navigator: { hardwareConcurrency: 4, ml: {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      requestAnimationFrame: () => 0,
+    },
+    async () => {
+      const store = createStore({
+        tab: 'workbench',
+        caps: null,
+        capsLoading: false,
+        lab: { webnn: {}, bench: null },
+        settings: { backend: 'auto', modelName: '' },
+        locale: 'en',
+      });
+      const actions = createActions({ runtime, store, toast: () => {} });
+
+      // actions.refreshCaps({ probeGpu: true }) defaults probeWebNn to false.
+      await actions.refreshCaps({ probeGpu: true });
+      assert.deepEqual(capCalls, [{ refresh: false, probeGpu: true, probeWebNn: false }]);
+
+      const { mountRuntimeLab } = await import('../src/ui/runtimeLab.js');
+      const refreshCalls = [];
+      const labActions = {
+        refreshCaps: (opts) => {
+          refreshCalls.push(opts);
+          return actions.refreshCaps(opts);
+        },
+        runBenchmark: () => {},
+      };
+
+      const root = new FakeNode('div');
+      mountRuntimeLab({ root, store, actions: labActions });
+
+      // First visit to Engine Lab triggers full hardware probe with probeWebNn: true.
+      store.set({ tab: 'runtime' });
+      assert.deepEqual(refreshCalls, [{ refresh: true, probeGpu: true, probeWebNn: true }]);
+      await Promise.resolve();
+      assert.deepEqual(store.get().caps.webnn.features.webnnDevices, { gpu: true, npu: false, cpu: true });
+
+      // Find Recheck button and click it: also passes probeWebNn: true.
+      const findButtons = (node, out = []) => {
+        if (node instanceof FakeNode) {
+          if (node.tagName === 'BUTTON') out.push(node);
+          for (const child of node.children) findButtons(child, out);
+        }
+        return out;
+      };
+      const buttons = findButtons(root);
+      const recheckBtn = buttons.find((b) => b.className.includes('btn-secondary'));
+      assert.ok(recheckBtn, 'expected Recheck button in Engine Lab');
+      recheckBtn.click();
+      assert.deepEqual(refreshCalls, [
+        { refresh: true, probeGpu: true, probeWebNn: true },
+        { refresh: true, probeGpu: true, probeWebNn: true },
+      ]);
     },
   );
 });

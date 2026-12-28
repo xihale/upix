@@ -328,6 +328,152 @@ void test_png_band_parity(const std::filesystem::path& dir) {
                           static_cast<size_t>(img.channels)) == 0);
 }
 
+ImageMetadata make_rich_png_metadata() {
+    ImageMetadata meta;
+    meta.icc = {0x00, 0x00, 0x00, 0x20, 't', 'e', 's', 't', 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    meta.png_phys = PngPhys{2835u, 2835u, 1u};
+    // Minimal valid little-endian TIFF header (II, 42, IFD0 offset 8, 0 entries, next IFD 0).
+    meta.exif = {'I', 'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    PngTextChunk text_chunk;
+    text_chunk.type = {'t', 'E', 'X', 't'};
+    const std::string text_payload = std::string("Comment") + '\0' + "striped-memory-test";
+    text_chunk.data.assign(text_payload.begin(), text_payload.end());
+    meta.png_text_chunks.push_back(std::move(text_chunk));
+    return meta;
+}
+
+void test_striped_png_memory_sink_parity(const std::filesystem::path& dir) {
+    const ImageMetadata meta = make_rich_png_metadata();
+    const int quality = 61; // PNG zlib level 4 (matches remote Coordinator path)
+    const int level = detail::png_libdeflate_level(quality, EncoderOptions{});
+
+    // 8-bit RGB + RGBA parity against FilePngSink and save_png_libdeflate.
+    for (int ch : {3, 4}) {
+        const SyntheticImage syn = SyntheticImage::make(73, 51, ch);
+        const Image img = syn.to_image();
+
+        const auto file_path = dir / ("mem_sink_u8_c" + std::to_string(ch) + ".png");
+        auto file_res = detail::save_png_streaming(img, file_path, level, kXmp, meta);
+        CHECK(file_res.has_value());
+        const auto file_bytes = read_file_bytes(file_path);
+
+        std::vector<uint8_t> mem_bytes;
+        auto writer = detail::StripedPngWriter::open_memory(mem_bytes, img.width(), img.height(), img.channels(), level,
+                                                            kXmp, meta, 8);
+        CHECK(writer.has_value());
+        const size_t stride = static_cast<size_t>(img.width()) * static_cast<size_t>(ch);
+        for (int y0 = 0; y0 < img.height(); y0 += 11) {
+            const int rows = std::min(11, img.height() - y0);
+            (*writer)->write_rows(y0, rows, img.data() + static_cast<size_t>(y0) * stride);
+        }
+        auto fin = (*writer)->finish();
+        CHECK(fin.has_value());
+        CHECK(mem_bytes == file_bytes);
+
+        auto ref_libdeflate = detail::save_png_to_memory(img, quality, kXmp, {}, meta);
+        CHECK(ref_libdeflate.has_value());
+
+        auto dec_mem = Image::load_from_memory("png", mem_bytes);
+        auto dec_ref = Image::load_from_memory("png", *ref_libdeflate);
+        CHECK(dec_mem.has_value() && dec_ref.has_value());
+        CHECK(dec_mem->width() == img.width() && dec_mem->height() == img.height() && dec_mem->channels() == ch &&
+              dec_mem->bit_depth() == 8);
+        CHECK(std::memcmp(dec_mem->data(), dec_ref->data(), img.size()) == 0);
+
+        const auto extracted = extract_image_metadata(mem_bytes, false);
+        CHECK(extracted.icc == meta.icc);
+        CHECK(extracted.png_phys.has_value());
+        CHECK(extracted.png_phys->pixels_per_unit_x == 2835u && extracted.png_phys->pixels_per_unit_y == 2835u &&
+              extracted.png_phys->unit_specifier == 1u);
+        CHECK(extracted.exif == meta.exif);
+        CHECK(!extracted.png_text_chunks.empty());
+    }
+
+    // 16-bit RGB parity through StripedPngWriter::open_memory.
+    {
+        Image img16(53, 41, 3, 16);
+        for (size_t i = 0; i < img16.sample_count(); ++i) {
+            img16.data16()[i] = static_cast<uint16_t>((i * 1031u + 17u) & 0xFFFFu);
+        }
+        EncoderOptions opts16;
+        opts16.bit_depth = BitDepth::Bit16;
+        const auto file_path = dir / "mem_sink_u16.png";
+        auto file_res = detail::save_png_streaming(img16, file_path, level, kXmp, meta, opts16);
+        CHECK(file_res.has_value());
+        const auto file_bytes = read_file_bytes(file_path);
+
+        std::vector<uint8_t> mem_bytes;
+        auto writer = detail::StripedPngWriter::open_memory(mem_bytes, img16.width(), img16.height(), img16.channels(),
+                                                            level, kXmp, meta, 16);
+        CHECK(writer.has_value());
+        const size_t row_samples = static_cast<size_t>(img16.width()) * 3u;
+        for (int y0 = 0; y0 < img16.height(); y0 += 9) {
+            const int rows = std::min(9, img16.height() - y0);
+            (*writer)->write_rows_u16(y0, rows, img16.data16() + static_cast<size_t>(y0) * row_samples);
+        }
+        auto fin = (*writer)->finish();
+        CHECK(fin.has_value());
+        CHECK(mem_bytes == file_bytes);
+
+        auto dec16 = Image::load_from_memory("png", mem_bytes);
+        CHECK(dec16.has_value());
+        CHECK(dec16->is_16bit() && dec16->width() == 53 && dec16->height() == 41 && dec16->channels() == 3);
+        CHECK(std::memcmp(dec16->data16(), img16.data16(), img16.size()) == 0);
+    }
+
+    // Incomplete feed to memory sink must fail and clear output buffer.
+    {
+        std::vector<uint8_t> mem_bytes{0xAA, 0xBB};
+        auto writer = detail::StripedPngWriter::open_memory(mem_bytes, 16, 16, 3, level, "", {});
+        CHECK(writer.has_value());
+        std::vector<uint8_t> partial(static_cast<size_t>(16) * 4u * 3u, 42);
+        (*writer)->write_rows(0, 4, partial.data());
+        auto fin = (*writer)->finish();
+        CHECK(!fin.has_value());
+        CHECK(mem_bytes.empty());
+    }
+}
+
+void test_save_png_to_memory_parallel_threshold(const std::filesystem::path& dir) {
+    const ImageMetadata meta = make_rich_png_metadata();
+    const int quality = 61;
+    const int level = detail::png_libdeflate_level(quality, EncoderOptions{});
+
+    // 2400x2400 RGB = 17,280,000 raw bytes (>= kPngParallelMemoryThresholdBytes = 16 MiB).
+    Image big(2400, 2400, 3, 8);
+    CHECK(big.size() >= detail::kPngParallelMemoryThresholdBytes);
+    for (int y = 0; y < big.height(); ++y) {
+        uint8_t* row = big.data() + static_cast<size_t>(y) * static_cast<size_t>(big.width()) * 3u;
+        for (int x = 0; x < big.width(); ++x) {
+            row[x * 3 + 0] = static_cast<uint8_t>((x + y) & 0xFF);
+            row[x * 3 + 1] = static_cast<uint8_t>((x * 3 + y) & 0xFF);
+            row[x * 3 + 2] = static_cast<uint8_t>((y * 5) & 0xFF);
+        }
+    }
+
+    auto mem_png = big.save_to_memory("png", quality, kXmp, {}, meta);
+    CHECK(mem_png.has_value());
+
+    // Must match save_png_streaming bit-for-bit, confirming parallel StripedPngWriter path.
+    const auto stream_path = dir / "big_parallel_ref.png";
+    auto stream_res = detail::save_png_streaming(big, stream_path, level, kXmp, meta);
+    CHECK(stream_res.has_value());
+    const auto stream_bytes = read_file_bytes(stream_path);
+    CHECK(*mem_png == stream_bytes);
+
+    auto decoded = Image::load_from_memory("png", *mem_png);
+    CHECK(decoded.has_value());
+    CHECK(decoded->width() == big.width() && decoded->height() == big.height() && decoded->channels() == 3 &&
+          decoded->bit_depth() == 8);
+    CHECK(std::memcmp(decoded->data(), big.data(), big.size()) == 0);
+
+    const auto extracted = extract_image_metadata(*mem_png, false);
+    CHECK(extracted.icc == meta.icc);
+    CHECK(extracted.png_phys.has_value() && extracted.png_phys->pixels_per_unit_x == 2835u);
+    CHECK(extracted.exif == meta.exif);
+    CHECK(!extracted.png_text_chunks.empty());
+}
+
 void test_jpeg_band_parity(const std::filesystem::path& dir) {
     const SyntheticImage img = SyntheticImage::make(61, 37, 3);
     const int quality = 90;
@@ -595,6 +741,8 @@ int main() {
     // ── 3. Encoder parity (PNG bit-identical, JPEG >= 40 dB) ───────────────
     const auto dir = test_dir();
     test_png_band_parity(dir);
+    test_striped_png_memory_sink_parity(dir);
+    test_save_png_to_memory_parallel_threshold(dir);
     test_jpeg_band_parity(dir);
     test_jpeg_rgba_band_parity(dir);
     test_encoder_rejects_bad_feeds(dir);

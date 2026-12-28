@@ -29,6 +29,10 @@ class ProcessingRunPlanner(
     // planner stays testable without a ContentResolver.
     private val probeSrMarker: (ResolvedImageInput) -> SrMarkerInfo?
 ) {
+    internal fun beginEnumerationCacheScope(): AutoCloseable {
+        return inputSourceRepository.beginEnumerationCacheScope()
+    }
+
     internal suspend fun buildRunSetup(
         imagePath: String,
         modelName: String,
@@ -120,6 +124,9 @@ class ProcessingRunPlanner(
         }
 
         if (resumeCheckpoint != null && resumeCheckpoint.pendingItems.isNotEmpty()) {
+            val cachedMetadataByUri = inputSourceRepository
+                .peekCachedEnumeration(source = imagePath, nested = scanNestedFolders)
+                ?.associateBy { it.uri.toString() }
             val pendingImagesFromCheckpoint = resumeCheckpoint.pendingItems.mapNotNull { pendingItem ->
                 val parsedUri = runCatching { pendingItem.uri.toUri() }.getOrNull()
                 if (parsedUri == null || parsedUri.toString().isBlank()) {
@@ -129,11 +136,14 @@ class ProcessingRunPlanner(
                     )
                     null
                 } else {
+                    val cached = cachedMetadataByUri?.get(parsedUri.toString())
                     ResolvedImageInput(
                         uri = parsedUri,
                         displayName = pendingItem.displayName.ifBlank {
                             parsedUri.lastPathSegment ?: parsedUri.toString()
-                        }
+                        },
+                        mimeType = cached?.mimeType,
+                        sizeBytes = cached?.sizeBytes
                     )
                 }
             }

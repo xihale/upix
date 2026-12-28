@@ -30,7 +30,9 @@ enum class LocalItemPhase {
     /** 本地分块推理中（[ProcessingTask.localItemProgress] / localItemEtaSeconds 有效）。 */
     INFERENCE,
     /** 推理完成，正在编码输出文件。 */
-    ENCODING
+    ENCODING,
+    /** 设备温度过高，批间冷却等待中。 */
+    COOLING_DOWN
 }
 
 // List fields would otherwise be inferred unstable by the Compose compiler;

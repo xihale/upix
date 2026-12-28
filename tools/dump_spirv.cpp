@@ -113,26 +113,48 @@ int main(int argc, char** argv) {
     {
         ncnn::Option igpu;
         igpu.use_vulkan_compute = true;
-        upix::apply_profile(igpu, upix::GpuPrecisionProfile::Integrated);
+        upix::apply_profile(igpu, upix::GpuPrecisionProfile::Integrated, false, false);
         opts.push_back({"integrated", igpu});
+
+        ncnn::Option igpu_sg;
+        igpu_sg.use_vulkan_compute = true;
+        upix::apply_profile(igpu_sg, upix::GpuPrecisionProfile::Integrated, true, false);
+        opts.push_back({"integrated_subgroup", igpu_sg});
 
         ncnn::Option dgpu;
         dgpu.use_vulkan_compute = true;
-        upix::apply_profile(dgpu, upix::GpuPrecisionProfile::Discrete);
+        upix::apply_profile(dgpu, upix::GpuPrecisionProfile::Discrete, false, true);
         opts.push_back({"discrete", dgpu});
 
+        ncnn::Option dgpu_sg;
+        dgpu_sg.use_vulkan_compute = true;
+        upix::apply_profile(dgpu_sg, upix::GpuPrecisionProfile::Discrete, true, true);
+        opts.push_back({"discrete_subgroup", dgpu_sg});
+
         // ncnn::Net::load_param() clears use_shader_local_memory when
-        // vkdev->info.type() != 0. Keep this key in the pack so non-discrete
-        // GPUs with force_fp16_arith=true (UPIX_FORCE_FP16_ARITH) still resolve
-        // without pack misses. Most shaders deduplicate against `discrete`.
-        ncnn::Option dgpu_no_lm = dgpu;
-        dgpu_no_lm.use_shader_local_memory = false;
+        // vkdev->info.type() != 0. Keep these keys in the pack so non-discrete
+        // GPUs with force_fp16_arith=true (UPIX_GPU_ENABLE_FP16_ARITH) and
+        // cooperative-matrix-capable APUs still resolve without pack misses.
+        // Most shaders deduplicate against the local-memory variants.
+        ncnn::Option dgpu_no_lm;
+        dgpu_no_lm.use_vulkan_compute = true;
+        upix::apply_profile(dgpu_no_lm, upix::GpuPrecisionProfile::Discrete, false, false);
         opts.push_back({"discrete_no_local_mem", dgpu_no_lm});
+
+        ncnn::Option dgpu_no_lm_sg;
+        dgpu_no_lm_sg.use_vulkan_compute = true;
+        upix::apply_profile(dgpu_no_lm_sg, upix::GpuPrecisionProfile::Discrete, true, false);
+        opts.push_back({"discrete_no_local_mem_subgroup", dgpu_no_lm_sg});
 
         ncnn::Option dgpu_tc;
         dgpu_tc.use_vulkan_compute = true;
-        upix::apply_profile(dgpu_tc, upix::GpuPrecisionProfile::DiscreteTensorCore);
+        upix::apply_profile(dgpu_tc, upix::GpuPrecisionProfile::DiscreteTensorCore, true, true);
         opts.push_back({"discrete_tensor_core", dgpu_tc});
+
+        ncnn::Option dgpu_tc_no_lm;
+        dgpu_tc_no_lm.use_vulkan_compute = true;
+        upix::apply_profile(dgpu_tc_no_lm, upix::GpuPrecisionProfile::DiscreteTensorCore, true, false);
+        opts.push_back({"discrete_tensor_core_no_local_mem", dgpu_tc_no_lm});
 
         opts.push_back({"pack_fp32", upix::packing_option(false, false)});
         opts.push_back({"pack_fp16", upix::packing_option(true, false)});

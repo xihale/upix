@@ -151,13 +151,13 @@ auto build_reuse_context(const TestConfig& cfg) -> std::unique_ptr<ReuseContext>
         const char* v = std::getenv("UPIX_GPU_DISABLE_COOPMAT");
         return v != nullptr && std::string(v) == "1";
     }();
-    const auto profile = select_profile(gpu_feature_caps(ctx->vkdev->info),
-                                        force_fp16_arithmetic, disable_gpu_coopmat);
+    const auto caps = gpu_feature_caps(ctx->vkdev->info);
+    const auto profile = select_profile(caps, force_fp16_arithmetic, disable_gpu_coopmat);
     if (!profile) {
         LOG_ERROR("Perf", "gpu-reuse: GPU lacks frozen SPIR-V pack features");
         return nullptr;
     }
-    apply_profile(opt, *profile);
+    apply_profile(opt, *profile, caps.subgroup_ops, caps.discrete);
     const char* omp_bt_env = std::getenv("UPIX_OPENMP_BLOCKTIME");
     opt.openmp_blocktime = 0;
     if (omp_bt_env != nullptr) {
@@ -198,7 +198,7 @@ auto build_reuse_context(const TestConfig& cfg) -> std::unique_ptr<ReuseContext>
         return nullptr;
     }
     ctx->postproc = std::make_unique<ncnn::Pipeline>(ctx->vkdev);
-    ctx->postproc->set_optimal_local_size_xyz(32, 8, 1);
+    ctx->postproc->set_optimal_local_size_xyz(256, 1, 1);
     if (ctx->postproc->create(spirv_chw_to_hwc.data(), spirv_chw_to_hwc.size() * 4, {}) != 0) {
         LOG_ERROR("Perf", "gpu-reuse: postproc pipeline create failed");
         return nullptr;
@@ -303,21 +303,8 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
         return -1;
     }
 
-    std::vector<ncnn::VkMat> post_bindings(2);
-    post_bindings[0] = out_gpu;
-    post_bindings[1] = out_gpu_hwc;
-
-    std::vector<ncnn::vk_constant_type> post_constants(4);
-    post_constants[0].i = out_width;
-    post_constants[1].i = out_height;
-    post_constants[2].i = channels;
-    post_constants[3].i = static_cast<int>(out_gpu.cstep);
-
-    ncnn::VkMat post_dispatcher;
-    post_dispatcher.w = out_width;
-    post_dispatcher.h = out_height;
-    post_dispatcher.c = 1;
-    cmd.record_pipeline(ctx.postproc.get(), post_bindings, post_constants, post_dispatcher);
+    detail::record_chw_to_hwc(cmd, ctx.postproc.get(),
+                              out_gpu, out_gpu_hwc, out_width, out_height, channels);
 
     ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, output);
     cmd.record_clone(out_gpu_hwc, out_cpu, opt);

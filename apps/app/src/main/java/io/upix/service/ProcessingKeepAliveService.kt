@@ -76,6 +76,17 @@ class ProcessingKeepAliveService : Service() {
     private var lastProgressNotifyKey: String? = null
     private var lastSeenCompletionId = 0L
 
+    // WakeLock 续期节流：使用有界超时（10 分钟），仅在任务活跃且进度推进时续期，
+    // 热冷却暂停（COOLING_DOWN）或 active=false 时释放。
+    private var lastWakeLockRenewAtMs = 0L
+    private var lastWakeLockPhaseKey: String? = null
+    private var lastWakeLockProgressKey: String? = null
+    private var _wakeLockAcquireCount = 0
+
+    @VisibleForTesting
+    internal val wakeLockAcquireCount: Int
+        get() = _wakeLockAcquireCount
+
     override fun onCreate() {
         super.onCreate()
         coordinator = (application as UpixApplication).container.processingForegroundCoordinator
@@ -86,7 +97,7 @@ class ProcessingKeepAliveService : Service() {
         serviceScope.launch {
             coordinator.state.collect { snapshot ->
                 if (snapshot.active) {
-                    acquireWakeLock()
+                    syncWakeLock(snapshot)
                     syncWifiLock(snapshot.remoteMode)
                     notifyProgress(snapshot)
                 } else {
@@ -126,7 +137,7 @@ class ProcessingKeepAliveService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         )
         if (snapshot.active) {
-            acquireWakeLock()
+            syncWakeLock(snapshot)
             syncWifiLock(snapshot.remoteMode)
         } else {
             stopKeepAlive()
@@ -167,28 +178,54 @@ class ProcessingKeepAliveService : Service() {
 
     // ---- WakeLock ----
 
-    @android.annotation.SuppressLint("WakelockTimeout")
-    private fun acquireWakeLock() {
-        val existing = wakeLock
-        if (existing?.isHeld == true) {
-            return
+    private fun syncWakeLock(snapshot: ForegroundProgressSnapshot) {
+        val isCoolingDown = !snapshot.remoteMode && snapshot.localPhase == LocalItemPhase.COOLING_DOWN
+        if (isCoolingDown) {
+            releasePartialWakeLock()
+        } else {
+            acquireOrRenewWakeLock(snapshot)
         }
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val lock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
-        lock.setReferenceCounted(false)
-        // 无超时持有：生命周期由 active=false / onDestroy 显式释放，
-        // 与批处理时长对齐（不受 lint 建议的 10 分钟上限约束）。
-        lock.acquire()
-        wakeLock = lock
     }
 
-    private fun releaseWakeLock() {
+    private fun acquireOrRenewWakeLock(snapshot: ForegroundProgressSnapshot) {
+        val now = SystemClock.elapsedRealtime()
+        val phaseKey =
+            "${snapshot.runningTaskId}|${snapshot.completedItems}|${snapshot.currentItemName}|${snapshot.localPhase}"
+        val progressKey = "$phaseKey|${snapshot.localInferencePercent}|${snapshot.remoteInferencePercent}"
+
+        val lock = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
+            .apply { setReferenceCounted(false) }
+            .also { wakeLock = it }
+
+        val needsInitialAcquire = !lock.isHeld
+        val phaseChanged = phaseKey != lastWakeLockPhaseKey
+        val progressChanged = progressKey != lastWakeLockProgressKey
+        val throttleElapsed = now - lastWakeLockRenewAtMs >= WAKE_LOCK_RENEW_MIN_INTERVAL_MS
+
+        if (needsInitialAcquire || phaseChanged || (progressChanged && throttleElapsed)) {
+            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+            lastWakeLockRenewAtMs = now
+            lastWakeLockPhaseKey = phaseKey
+            lastWakeLockProgressKey = progressKey
+            _wakeLockAcquireCount += 1
+        }
+    }
+
+    private fun releasePartialWakeLock() {
         wakeLock?.let { lock ->
             if (lock.isHeld) {
                 lock.release()
             }
         }
         wakeLock = null
+        lastWakeLockRenewAtMs = 0L
+        lastWakeLockPhaseKey = null
+        lastWakeLockProgressKey = null
+    }
+
+    private fun releaseWakeLock() {
+        releasePartialWakeLock()
         releaseWifiLock()
     }
 
@@ -322,6 +359,8 @@ class ProcessingKeepAliveService : Service() {
                     }
                     LocalItemPhase.ENCODING ->
                         localizedGetString(R.string.processing_local_phase_encoding)
+                    LocalItemPhase.COOLING_DOWN ->
+                        localizedGetString(R.string.processing_local_phase_cooling_down)
                     null -> null
                 }
                 localPhaseText?.let { phaseText ->
@@ -529,6 +568,8 @@ class ProcessingKeepAliveService : Service() {
         private const val REQUEST_CODE_SHARE = 4
         private const val WAKE_LOCK_TAG = "upix:processing-keepalive"
         private const val WIFI_LOCK_TAG = "upix:processing-wifilock"
+        internal const val WAKE_LOCK_TIMEOUT_MS = 10L * 60L * 1_000L
+        private const val WAKE_LOCK_RENEW_MIN_INTERVAL_MS = 1_000L
         private const val PROGRESS_NOTIFY_MIN_INTERVAL_MS = 1_000L
         private const val SEPARATOR = " · "
     }
