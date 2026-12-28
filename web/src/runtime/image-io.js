@@ -48,6 +48,7 @@ const RGBA_ALPHA_MASK = LITTLE_ENDIAN ? 0xff000000 : 0x000000ff;
 
 // ASCII bytes for `urn:upix:sr:1`
 const UPIX_NS_BYTES = [117, 114, 110, 58, 117, 112, 105, 120, 58, 115, 114, 58, 49];
+const METADATA_SLICE_BYTES = 64 * 1024;
 
 function hasUpixSrNamespace(bytes) {
   const nLen = UPIX_NS_BYTES.length;
@@ -92,7 +93,7 @@ function parseExifOrientation(bytes, view, tiffStart, maxEnd) {
   return 1;
 }
 
-function probeBinaryHeader(bytes, rawFormat) {
+function probeBinaryHeader(bytes, rawFormat, { partial = false } = {}) {
   const len = bytes.byteLength;
   if (len < 16) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, len);
@@ -111,6 +112,7 @@ function probeBinaryHeader(bytes, rawFormat) {
         return { width, height, channels: 4 };
       }
       let hasTrns = false;
+      let sawTerminator = false;
       let off = 8;
       while (off + 8 <= len) {
         const chunkLen = view.getUint32(off, false);
@@ -120,18 +122,21 @@ function probeBinaryHeader(bytes, rawFormat) {
         const c3 = bytes[off + 7];
         if (c0 === 0x74 && c1 === 0x52 && c2 === 0x4e && c3 === 0x53) { // tRNS
           hasTrns = true;
+          sawTerminator = true;
           break;
         }
         if (
           (c0 === 0x49 && c1 === 0x44 && c2 === 0x41 && c3 === 0x54) // IDAT
           || (c0 === 0x49 && c1 === 0x45 && c2 === 0x4e && c3 === 0x44) // IEND
         ) {
+          sawTerminator = true;
           break;
         }
         const next = off + 12 + chunkLen;
         if (next <= off) break;
         off = next;
       }
+      if (partial && !sawTerminator) return null;
       return { width, height, channels: hasTrns ? 4 : 3 };
     }
     return null;
@@ -216,6 +221,13 @@ function probeBinaryHeader(bytes, rawFormat) {
 }
 
 let sharedDecodeSurface = null;
+let sharedDecodeLock = Promise.resolve();
+
+function withSharedDecodeLock(fn) {
+  const run = sharedDecodeLock.then(fn, fn);
+  sharedDecodeLock = run.then(() => {}, () => {});
+  return run;
+}
 
 export function releaseSharedDecodeSurface() {
   if (!sharedDecodeSurface) return;
@@ -284,15 +296,71 @@ async function decodeBitmap(blob) {
   throw new Error(t('runtime.createImageBitmapUnsupported'));
 }
 
+async function probeMetadataFromSlices(fileOrBlob, wasmBridge) {
+  if (typeof fileOrBlob?.slice !== 'function' || typeof fileOrBlob?.size !== 'number') {
+    return null;
+  }
+  const totalSize = fileOrBlob.size;
+  const headEnd = Math.min(totalSize, METADATA_SLICE_BYTES);
+  const headBytes = new Uint8Array(await fileOrBlob.slice(0, headEnd).arrayBuffer());
+  const isPartial = headEnd < totalSize;
+  const rawFormat = detectImageFormat(headBytes, fileOrBlob.type, fileOrBlob.name || '');
+  const format = rawFormat.toUpperCase();
+  const fastMeta = probeBinaryHeader(headBytes, rawFormat, { partial: isPartial });
+  if (!fastMeta) {
+    return isPartial ? null : { rawBytes: headBytes, rawFormat, format };
+  }
+
+  let srMarker = null;
+  if (hasUpixSrNamespace(headBytes)) {
+    srMarker = wasmBridge.probeSrMarker(headBytes);
+    if (!srMarker && isPartial) return null;
+  } else if (isPartial) {
+    const tailStart = Math.max(0, totalSize - METADATA_SLICE_BYTES);
+    const tailBytes = new Uint8Array(await fileOrBlob.slice(tailStart, totalSize).arrayBuffer());
+    if (hasUpixSrNamespace(tailBytes)) {
+      srMarker = wasmBridge.probeSrMarker(tailBytes);
+      if (!srMarker) return null;
+    }
+  }
+
+  return {
+    result: {
+      width: fastMeta.width,
+      height: fastMeta.height,
+      channels: fastMeta.channels,
+      format,
+      srMarker,
+    },
+  };
+}
+
 /**
  * Read raw bytes, probe dimensions & channels, and detect `urn:upix:sr:1` XMP marker.
  */
 export async function decodeInputImage(fileOrBlob, wasmBridge, { metadataOnly = false } = {}) {
-  const ab = await fileOrBlob.arrayBuffer();
-  const rawBytes = new Uint8Array(ab);
+  let rawBytes = null;
+  let rawFormat = null;
+  let format = null;
+
+  if (metadataOnly) {
+    const sliced = await probeMetadataFromSlices(fileOrBlob, wasmBridge);
+    if (sliced?.result) return sliced.result;
+    if (sliced?.rawBytes) {
+      rawBytes = sliced.rawBytes;
+      rawFormat = sliced.rawFormat;
+      format = sliced.format;
+    }
+  }
+
+  if (!rawBytes) {
+    const ab = await fileOrBlob.arrayBuffer();
+    rawBytes = new Uint8Array(ab);
+    rawFormat = detectImageFormat(rawBytes, fileOrBlob.type, fileOrBlob.name || '');
+    format = rawFormat.toUpperCase();
+  }
+
   const srMarker = hasUpixSrNamespace(rawBytes) ? wasmBridge.probeSrMarker(rawBytes) : null;
-  const rawFormat = detectImageFormat(rawBytes, fileOrBlob.type, fileOrBlob.name || '');
-  const format = rawFormat.toUpperCase();
 
   if (metadataOnly) {
     const fastMeta = probeBinaryHeader(rawBytes, rawFormat);
@@ -307,27 +375,35 @@ export async function decodeInputImage(fileOrBlob, wasmBridge, { metadataOnly = 
     }
   }
 
-  const bitmap = await decodeBitmap(
-    fileOrBlob instanceof Blob ? fileOrBlob : new Blob([rawBytes]),
-  );
-  const width = bitmap.width || bitmap.naturalWidth || 0;
-  const height = bitmap.height || bitmap.naturalHeight || 0;
+  const blobForDecode = fileOrBlob instanceof Blob ? fileOrBlob : new Blob([rawBytes]);
+  const decodedSurface = await withSharedDecodeLock(async () => {
+    const bitmap = await decodeBitmap(blobForDecode);
+    try {
+      const width = bitmap.width || bitmap.naturalWidth || 0;
+      const height = bitmap.height || bitmap.naturalHeight || 0;
 
-  if (width <= 0 || height <= 0) {
-    if (typeof bitmap.close === 'function') bitmap.close();
-    throw new Error(t('runtime.invalidImageDims'));
-  }
+      if (width <= 0 || height <= 0) {
+        throw new Error(t('runtime.invalidImageDims'));
+      }
 
-  if (metadataOnly && rawFormat === 'jpeg') {
-    if (typeof bitmap.close === 'function') bitmap.close();
+      if (metadataOnly && rawFormat === 'jpeg') {
+        return { width, height, jpegOnly: true, rgba: null };
+      }
+
+      const ctx = getSharedDecodeCtx(width, height);
+      ctx.drawImage(bitmap, 0, 0);
+      const rgba = ctx.getImageData(0, 0, width, height).data;
+      return { width, height, jpegOnly: false, rgba };
+    } finally {
+      if (typeof bitmap.close === 'function') bitmap.close();
+    }
+  });
+
+  const { width, height, jpegOnly, rgba } = decodedSurface;
+  if (jpegOnly) {
     return { width, height, channels: 3, format, srMarker };
   }
 
-  const ctx = getSharedDecodeCtx(width, height);
-  ctx.drawImage(bitmap, 0, 0);
-  if (typeof bitmap.close === 'function') bitmap.close();
-
-  const rgba = ctx.getImageData(0, 0, width, height).data;
   const pxCount = width * height;
 
   let hasTransparency = false;

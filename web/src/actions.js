@@ -10,7 +10,7 @@ import {
 } from './ui/folder-import.js';
 import { getDemoSample, loadSampleFile } from './sample.js';
 import {
-  clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems, putWorkspaceItem,
+  clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems, putWorkspaceItem, putWorkspaceItems,
 } from './runtime/workspace-store.js';
 import { WasmBootError } from './runtime/wasm-bridge.js';
 import { appendFilenameSuffix, formatBatchZipFilename, sanitizeFilename } from './runtime/image-io.js';
@@ -181,7 +181,24 @@ async function blobToPng(blob) {
   }
 }
 
-export function createActions({ runtime, store, toast }) {
+export const DEFAULT_PROBE_CONCURRENCY = 4;
+
+export async function runWithConcurrency(items, limit, worker) {
+  const list = [...(items ?? [])];
+  if (!list.length) return;
+  const cap = Math.max(1, Math.min(list.length, Math.floor(Number(limit) || DEFAULT_PROBE_CONCURRENCY)));
+  let nextIndex = 0;
+  const workers = Array.from({ length: cap }, async () => {
+    while (nextIndex < list.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      await worker(list[current], current);
+    }
+  });
+  await Promise.all(workers);
+}
+
+export function createActions({ runtime, store, toast, probeConcurrency = DEFAULT_PROBE_CONCURRENCY }) {
   const downloadAborts = new Map();
   const downloadProgress = new Map();
   let runAbort = null;
@@ -189,12 +206,27 @@ export function createActions({ runtime, store, toast }) {
   let nextId = 1;
   let progressFrame = 0;
   let pendingProgress = null;
+  const pendingProbePatches = new Map();
+  const pendingProbePersistIds = new Set();
+  let probeFlushHandle = 0;
+  let probeFlushUsesRaf = false;
 
   const get = () => store.get();
   const setSettings = patch => store.set(s => ({ settings: { ...s.settings, ...patch } }));
   const patchItem = (id, patch) => store.set(s => ({
     queue: s.queue.map(item => (item.id === id ? { ...item, ...patch } : item)),
   }));
+  const patchItems = (patchesById) => {
+    const entries = patchesById instanceof Map ? patchesById : new Map(patchesById);
+    if (!entries.size) return;
+    if (!get().queue.some(item => entries.has(item.id))) return;
+    store.set(s => ({
+      queue: s.queue.map(item => {
+        const patch = entries.get(item.id);
+        return patch ? { ...item, ...patch } : item;
+      }),
+    }));
+  };
   const findItem = id => get().queue.find(item => item.id === id);
   const findModel = name => get().models.find(m => m.name === name);
 
@@ -222,8 +254,8 @@ export function createActions({ runtime, store, toast }) {
       probe: item.probe ?? null,
       marker: item.marker ?? null,
       force: !!item.force,
-      // An interrupted run restores as queued.
-      status: item.status === 'processing' ? 'queued' : item.status,
+      // An interrupted run or probe restores as queued.
+      status: (item.status === 'processing' || item.status === 'probing') ? 'queued' : item.status,
       error: item.error ?? '',
       result: item.result ? snapshotResult(item.result) : null,
     };
@@ -233,7 +265,50 @@ export function createActions({ runtime, store, toast }) {
     const item = findItem(id);
     if (item) wsEnqueue(() => putWorkspaceItem(snapshotItem(item)));
   };
+  const persistItems = (ids) => {
+    const snapshots = [];
+    for (const id of ids) {
+      const item = findItem(id);
+      if (item) snapshots.push(snapshotItem(item));
+    }
+    if (snapshots.length) wsEnqueue(() => putWorkspaceItems(snapshots));
+  };
   const forgetItems = ids => wsEnqueue(() => deleteWorkspaceItems(ids));
+
+  function cancelProbeFlush() {
+    if (!probeFlushHandle) return;
+    if (probeFlushUsesRaf && typeof globalThis.cancelAnimationFrame === 'function') {
+      globalThis.cancelAnimationFrame(probeFlushHandle);
+    } else {
+      clearTimeout(probeFlushHandle);
+    }
+    probeFlushHandle = 0;
+    probeFlushUsesRaf = false;
+  }
+
+  function flushProbeBatch() {
+    cancelProbeFlush();
+    if (!pendingProbePatches.size && !pendingProbePersistIds.size) return;
+    const patches = new Map(pendingProbePatches);
+    const persistIds = [...pendingProbePersistIds];
+    pendingProbePatches.clear();
+    pendingProbePersistIds.clear();
+    if (patches.size) patchItems(patches);
+    if (persistIds.length) persistItems(persistIds);
+  }
+
+  function enqueueProbePatch(id, patch, { persist = true } = {}) {
+    pendingProbePatches.set(id, patch);
+    if (persist) pendingProbePersistIds.add(id);
+    if (probeFlushHandle) return;
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+      probeFlushUsesRaf = true;
+      probeFlushHandle = globalThis.requestAnimationFrame(flushProbeBatch);
+    } else {
+      probeFlushUsesRaf = false;
+      probeFlushHandle = setTimeout(flushProbeBatch, 0);
+    }
+  }
 
   async function restoreWorkspace() {
     let records;
@@ -246,7 +321,7 @@ export function createActions({ runtime, store, toast }) {
     const items = records.map(rec => ({
       ...rec,
       relativePath: sanitizeRelativePath(rec.relativePath || rec.file?.webkitRelativePath || ''),
-      status: rec.status === 'processing' ? 'queued' : rec.status,
+      status: (rec.status === 'processing' || rec.status === 'probing') ? 'queued' : rec.status,
       url: URL.createObjectURL(rec.file),
       result: rec.result
         ? { ...rec.result, url: rec.result.blob ? URL.createObjectURL(rec.result.blob) : undefined }
@@ -258,17 +333,20 @@ export function createActions({ runtime, store, toast }) {
       activeId: s.activeId ?? items[0]?.id ?? null,
     }));
     // Records persisted before their probe finished: re-probe now.
-    await Promise.all(items.filter(i => !i.probe && i.status === 'queued').map(async (item) => {
-      try {
-        const probe = await runtime.probeImage(item.file);
-        patchItem(item.id, { probe, marker: probe.srMarker ?? null, status: 'queued' });
-      } catch (error) {
-        // Transient boot failure: patch the UI but keep the record queued on disk.
-        patchItem(item.id, { status: 'failed', error: errorMessage(error) });
-        return;
-      }
-      persistItem(item.id);
-    }));
+    const unprobed = items.filter(i => !i.probe && i.status === 'queued');
+    try {
+      await runWithConcurrency(unprobed, probeConcurrency, async (item) => {
+        try {
+          const probe = await runtime.probeImage(item.file);
+          enqueueProbePatch(item.id, { probe, marker: probe.srMarker ?? null, status: 'queued' }, { persist: true });
+        } catch (error) {
+          // Transient boot failure: patch the UI but keep the record queued on disk.
+          enqueueProbePatch(item.id, { status: 'failed', error: errorMessage(error) }, { persist: false });
+        }
+      });
+    } finally {
+      flushProbeBatch();
+    }
   }
 
   function reconcileBackend() {
@@ -417,18 +495,20 @@ export function createActions({ runtime, store, toast }) {
       result: null,
     }));
     store.set(s => ({ queue: [...s.queue, ...items], activeId: items[0].id }));
-    items.forEach(persistItem);
+    persistItems(items.map(item => item.id));
 
-    await Promise.all(items.map(async item => {
-      try {
-        const probe = await runtime.probeImage(item.file);
-        patchItem(item.id, { probe, marker: probe.srMarker ?? null, status: 'queued' });
-        persistItem(item.id);
-      } catch (error) {
-        patchItem(item.id, { status: 'failed', error: errorMessage(error) });
-        persistItem(item.id);
-      }
-    }));
+    try {
+      await runWithConcurrency(items, probeConcurrency, async (item) => {
+        try {
+          const probe = await runtime.probeImage(item.file);
+          enqueueProbePatch(item.id, { probe, marker: probe.srMarker ?? null, status: 'queued' }, { persist: true });
+        } catch (error) {
+          enqueueProbePatch(item.id, { status: 'failed', error: errorMessage(error) }, { persist: true });
+        }
+      });
+    } finally {
+      flushProbeBatch();
+    }
   }
 
   function revoke(item) {
@@ -440,6 +520,8 @@ export function createActions({ runtime, store, toast }) {
     const item = findItem(id);
     if (!item) return;
     if (item.status === 'processing') cancelRun();
+    pendingProbePatches.delete(id);
+    pendingProbePersistIds.delete(id);
     revoke(item);
     forgetItems([id]);
     store.set(s => {
@@ -451,6 +533,9 @@ export function createActions({ runtime, store, toast }) {
 
   function clearQueue() {
     if (get().running) cancelRun();
+    cancelProbeFlush();
+    pendingProbePatches.clear();
+    pendingProbePersistIds.clear();
     get().queue.forEach(revoke);
     wsEnqueue(() => clearWorkspaceItems());
     store.set({ queue: [], activeId: null, progress: null });
@@ -1021,6 +1106,9 @@ export function createActions({ runtime, store, toast }) {
 
   function dispose() {
     runAbort?.abort();
+    cancelProbeFlush();
+    pendingProbePatches.clear();
+    pendingProbePersistIds.clear();
     if (progressFrame && typeof globalThis.cancelAnimationFrame === 'function') {
       globalThis.cancelAnimationFrame(progressFrame);
     }
