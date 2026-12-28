@@ -67,15 +67,15 @@ int test_pipeline_cache(ncnn::VulkanDevice* vkdev) {
     upix::apply_profile(opt_tc, GpuPrecisionProfile::DiscreteTensorCore, true, true);
 
     auto p1 = acquire_custom_pipeline(vkdev, opt_igpu, CustomShader::ChwToHwc,
-                                      upix::detail::kChwToHwcComp, 32, 8, 1);
+                                      upix::detail::kChwToHwcComp, 256, 1, 1);
     auto p2 = acquire_custom_pipeline(vkdev, opt_igpu, CustomShader::ChwToHwc,
-                                      upix::detail::kChwToHwcComp, 32, 8, 1);
+                                      upix::detail::kChwToHwcComp, 256, 1, 1);
     auto p3 = acquire_custom_pipeline(vkdev, opt_dgpu, CustomShader::ChwToHwc,
-                                      upix::detail::kChwToHwcComp, 32, 8, 1);
+                                      upix::detail::kChwToHwcComp, 256, 1, 1);
     auto p4 = acquire_custom_pipeline(vkdev, opt_igpu, CustomShader::HwcToChw,
                                       upix::detail::kHwcToChwComp, 256, 1, 1);
     auto p5 =
-        acquire_custom_pipeline(vkdev, opt_igpu_sg, CustomShader::ChwToHwc, upix::detail::kChwToHwcComp, 32, 8, 1);
+        acquire_custom_pipeline(vkdev, opt_igpu_sg, CustomShader::ChwToHwc, upix::detail::kChwToHwcComp, 256, 1, 1);
 
     if (!p1 || !p2 || !p3 || !p4 || !p5) {
         std::cerr << "acquire_custom_pipeline returned null\n";
@@ -123,7 +123,7 @@ int test_chw_to_hwc_roundtrip(ncnn::VulkanDevice* vkdev, const ncnn::Option& bas
     auto hwc_to_chw = upix::detail::acquire_custom_pipeline(
         vkdev, base_opt, CustomShader::HwcToChw, upix::detail::kHwcToChwComp, 256, 1, 1);
     auto chw_to_hwc = upix::detail::acquire_custom_pipeline(
-        vkdev, base_opt, CustomShader::ChwToHwc, upix::detail::kChwToHwcComp, 32, 8, 1);
+        vkdev, base_opt, CustomShader::ChwToHwc, upix::detail::kChwToHwcComp, 256, 1, 1);
     if (!hwc_to_chw || !chw_to_hwc) {
         std::cerr << "failed to acquire layout pipelines\n";
         return 1;
