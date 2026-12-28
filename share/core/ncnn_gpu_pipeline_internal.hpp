@@ -342,6 +342,43 @@ inline BlendTileParams make_blend_tile_params(const TileRegion& region, const Ti
     return p;
 }
 
+// Convert a tile's BlendTileParams into the post-TTA-accumulation blend params
+// that read directly from the even-width per-tile scratch accumulator
+// `tta_tile_acc` with identity orientation and unit weight scale.
+inline BlendTileParams make_tta_blend_params(const BlendTileParams& base, int acc_w, int acc_h) {
+    BlendTileParams p = base;
+    p.tile_out_full_w = acc_w;
+    p.tile_out_full_h = acc_h;
+    p.src_offset_x = 0;
+    p.src_offset_y = 0;
+    p.transform_id = 0;
+    p.weight_scale = 1.0f;
+    return p;
+}
+
+// Compute adaptive per-submit tile chunk budget for the banded GPU pipelines
+// (u8 queue and float). Under TTA, each tile retains only one per-tile scratch
+// accumulator (instead of 8 out_gpu outputs) while still executing 8 inference
+// passes, so VRAM and pixel caps restore multi-tile chunking on >=256px tiles
+// while keeping per-chunk dispatch counts and VRAM bounds safe.
+constexpr size_t compute_gpu_chunk_submit_budget(size_t max_keepalive_per_tile, size_t max_tile_in_pixels,
+                                                 size_t avail_mb, size_t layer_count, bool any_tta,
+                                                 size_t tta_num_transforms = 8) noexcept {
+    const size_t safe_keepalive = std::max<size_t>(1, max_keepalive_per_tile);
+    const size_t safe_pixels = std::max<size_t>(1, max_tile_in_pixels);
+    const size_t safe_layers = std::max<size_t>(1, layer_count);
+    const size_t avail_bytes = (avail_mb > 0 ? avail_mb : size_t{1024}) * 1024ull * 1024ull;
+    const size_t chunk_vram_cap = std::min<size_t>(256ull * 1024ull * 1024ull, avail_bytes / 4);
+    const size_t tta_scale = any_tta ? std::max<size_t>(1, tta_num_transforms) : size_t{1};
+    const size_t min_cap = any_tta ? size_t{1} : size_t{2};
+    const size_t max_cap = any_tta ? size_t{4} : size_t{16};
+    const size_t vram_tiles_cap = std::clamp<size_t>(chunk_vram_cap / safe_keepalive, min_cap, max_cap);
+    const size_t dispatch_cap =
+        std::clamp<size_t>(8000 / (safe_layers * tta_scale), any_tta ? size_t{1} : size_t{4}, max_cap);
+    const size_t pixel_cap = std::clamp<size_t>((size_t{512} * 1024) / safe_pixels, min_cap, max_cap);
+    return std::min({vram_tiles_cap, dispatch_cap, pixel_cap});
+}
+
 // Partition tile indices into 4 disjoint parity passes (gx % 2, gy % 2) when
 // overlap > 0, or place all indices in pass 0 when overlap <= 0.
 std::array<std::vector<size_t>, 4> partition_disjoint_tile_passes(
@@ -451,6 +488,7 @@ struct ExtractUnpackOptions {
     int unpack_error_code = 211;
     const char* unpack_error_message = "Vulkan output unpacking failed";
     const std::atomic<bool>* cancel_flag = nullptr;
+    std::vector<ncnn::VkMat>* unpack_keepalive = nullptr;
 };
 
 auto extract_and_unpack_tile(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,
@@ -509,6 +547,13 @@ void record_blend_tile(ncnn::VkCompute& cmd,
                        const ncnn::VkMat& weight,
                        const BlendTileParams& params);
 
+auto allocate_tta_tile_acc(int tile_out_inner_w, int tile_out_inner_h, int channels,
+                           ncnn::VkAllocator* blob_vkallocator) -> std::expected<ncnn::VkMat, EngineError>;
+
+void record_accumulate_tta_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* accumulate_pipeline,
+                                const ncnn::VkMat& out_gpu, const ncnn::VkMat& tta_tile_acc,
+                                const BlendTileParams& params, int transform_id, bool accumulate, float scale);
+
 struct ExtractedTile {
     ncnn::VkMat out_gpu;
     BlendTileParams blend_params;
@@ -517,8 +562,9 @@ struct ExtractedTile {
 auto extract_tile_for_blend(ncnn::Net& net, ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd,
                             const VkPipelineContext& vk_ctx, const NetIoIndexes& io, const ncnn::VkMat& in_gpu_chw,
                             const TileRegion& region, const TilePadInfo& pad_info, int channels, int out_width,
-                            int out_height, int overlap, int scale_factor,
-                            int transform_id = 0, float weight_scale = 1.0f) -> std::expected<ExtractedTile, EngineError>;
+                            int out_height, int overlap, int scale_factor, int transform_id = 0,
+                            float weight_scale = 1.0f, std::vector<ncnn::VkMat>* unpack_keepalive = nullptr)
+    -> std::expected<ExtractedTile, EngineError>;
 
 struct PreparedTile {
     TilePadInfo pad_info;
@@ -676,8 +722,8 @@ private:
 // preserving the bounded watchdog timeout and abandon-and-leak stall policy.
 class SlotSubmitter {
 public:
-    SlotSubmitter();
-    explicit SlotSubmitter(std::chrono::milliseconds timeout_override);
+    explicit SlotSubmitter(std::shared_ptr<std::mutex> submit_mutex = {});
+    explicit SlotSubmitter(std::chrono::milliseconds timeout_override, std::shared_ptr<std::mutex> submit_mutex = {});
     ~SlotSubmitter();
     SlotSubmitter(const SlotSubmitter&) = delete;
     SlotSubmitter& operator=(const SlotSubmitter&) = delete;
@@ -691,6 +737,7 @@ private:
     void ensure_thread_started();
     struct State;
     std::chrono::milliseconds timeout_;
+    std::shared_ptr<std::mutex> submit_mutex_;
     std::unique_ptr<State> state_;
 };
 
