@@ -23,14 +23,36 @@ inline bool hasPngSignature(std::span<const uint8_t> bytes) noexcept {
     return true;
 }
 
-// Convert a decoded upix::Image (1, 2, 3, or 4 channels) to tightly packed RGBA32.
+// Convert a decoded upix::Image (1, 2, 3, or 4 channels; 8-bit or 16-bit) to tightly packed RGBA32.
 inline std::vector<uint8_t> imageToRgba(const upix::Image& img) {
     if (!img.valid()) return {};
     const int w = img.width();
     const int h = img.height();
     const int ch = img.channels();
+    if (ch < 1 || ch > 4) return {};
     const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
     std::vector<uint8_t> rgba(pixelCount * 4, 255);
+    if (img.is_16bit()) {
+        const uint16_t* src = img.data16();
+        for (size_t i = 0; i < pixelCount; ++i) {
+            const size_t dstIdx = i * 4;
+            if (ch >= 3) {
+                const size_t srcIdx = i * static_cast<size_t>(ch);
+                rgba[dstIdx + 0] = upix::Image::downconvert_u16_to_u8(src[srcIdx + 0]);
+                rgba[dstIdx + 1] = upix::Image::downconvert_u16_to_u8(src[srcIdx + 1]);
+                rgba[dstIdx + 2] = upix::Image::downconvert_u16_to_u8(src[srcIdx + 2]);
+                rgba[dstIdx + 3] = (ch == 4) ? upix::Image::downconvert_u16_to_u8(src[srcIdx + 3]) : 255;
+            } else if (ch == 2) {
+                const size_t srcIdx = i * 2;
+                rgba[dstIdx + 0] = rgba[dstIdx + 1] = rgba[dstIdx + 2] =
+                    upix::Image::downconvert_u16_to_u8(src[srcIdx + 0]);
+                rgba[dstIdx + 3] = upix::Image::downconvert_u16_to_u8(src[srcIdx + 1]);
+            } else {
+                rgba[dstIdx + 0] = rgba[dstIdx + 1] = rgba[dstIdx + 2] = upix::Image::downconvert_u16_to_u8(src[i]);
+            }
+        }
+        return rgba;
+    }
     const uint8_t* src = img.data();
     for (size_t i = 0; i < pixelCount; ++i) {
         const size_t dstIdx = i * 4;
