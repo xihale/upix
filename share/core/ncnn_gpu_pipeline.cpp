@@ -31,6 +31,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -541,25 +542,26 @@ namespace detail {
 
 struct FloatStreamSlot {
     std::unique_ptr<ncnn::VkCompute> cmd;
+    ncnn::VkAllocator* blob_allocator = nullptr;
+    ncnn::VkAllocator* staging_allocator = nullptr;
+    bool blob_pass_active = false;
+    bool staging_needs_clear = false;
     std::vector<ncnn::VkMat> staging_keepalive;
     std::vector<ncnn::VkMat> device_keepalive;
     std::vector<float> prepad_scratch;
-    std::future<int> pending_future;
+    // Declared AFTER cmd and keepalives so ~SlotSubmitter() always joins its
+    // worker thread before any VkCompute or VkMat in this slot is destroyed.
+    SlotSubmitter submitter;
     bool pending = false;
     size_t staging_pass_bytes = 0;
 };
 
 struct FloatStreamState {
-    // Slots are declared BEFORE submitter so ~WatchdogSubmitter() always joins
-    // its worker threads before any slot's VkCompute or VkMats are destroyed.
     FloatStreamSlot slots[2];
-    WatchdogSubmitter submitter;
     size_t head = 0;
     size_t tail = 0;
     size_t inflight = 0;
     bool stalled = false;
-
-    FloatStreamState() : submitter(2) {}
 };
 
 void FloatStreamStateDeleter::operator()(FloatStreamState* ptr) const noexcept {
@@ -597,57 +599,60 @@ int test_inject_float_stream_stall_slot() {
     return slot;
 }
 
-} // namespace
-
-bool NCNNEngineImpl::ensure_pinned_float_allocators() {
-    if (vkdev_ == nullptr) {
+bool ensure_slot_allocators(ncnn::VulkanDevice* vkdev, detail::FloatStreamSlot& slot) {
+    if (vkdev == nullptr) {
         return false;
     }
-    if (pinned_blob_allocator_ == nullptr) {
-        pinned_blob_allocator_ = vkdev_->acquire_blob_allocator();
+    if (slot.blob_allocator == nullptr) {
+        slot.blob_allocator = detail::acquire_budgeted_blob_allocator(vkdev);
     }
-    if (pinned_staging_allocator_ == nullptr) {
-        pinned_staging_allocator_ = vkdev_->acquire_staging_allocator();
+    if (slot.staging_allocator == nullptr) {
+        slot.staging_allocator = vkdev->acquire_staging_allocator();
     }
-    return pinned_blob_allocator_ != nullptr && pinned_staging_allocator_ != nullptr;
+    return slot.blob_allocator != nullptr && slot.staging_allocator != nullptr;
 }
 
-void NCNNEngineImpl::quiescent_cleanup_pinned_float_allocators(bool force_clear_staging) {
+void quiescent_cleanup_slot_allocators(detail::FloatStreamSlot& slot, bool force_clear_staging = false) {
     if (force_clear_staging) {
-        pinned_staging_needs_clear_ = true;
+        slot.staging_needs_clear = true;
     }
-    if (pinned_staging_needs_clear_ && pinned_staging_allocator_ != nullptr) {
-        pinned_staging_allocator_->clear();
-        pinned_staging_needs_clear_ = false;
+    if (slot.staging_needs_clear && slot.staging_allocator != nullptr) {
+        slot.staging_allocator->clear();
+        slot.staging_needs_clear = false;
     }
-    if (pinned_blob_pass_active_ && pinned_blob_allocator_ != nullptr) {
-        detail::end_budgeted_blob_pass(pinned_blob_allocator_);
-        detail::trim_budgeted_blob_allocator(pinned_blob_allocator_);
-        pinned_blob_pass_active_ = false;
+    if (slot.blob_pass_active && slot.blob_allocator != nullptr) {
+        detail::end_budgeted_blob_pass(slot.blob_allocator);
+        detail::trim_budgeted_blob_allocator(slot.blob_allocator);
+        slot.blob_pass_active = false;
     }
 }
 
-void NCNNEngineImpl::release_pinned_float_allocators() {
-    if (pinned_staging_allocator_ != nullptr) {
-        pinned_staging_allocator_->clear();
-        if (vkdev_ != nullptr) {
-            vkdev_->reclaim_staging_allocator(pinned_staging_allocator_);
+void release_slot_allocators(ncnn::VulkanDevice* vkdev, detail::FloatStreamSlot& slot) {
+    slot.staging_keepalive.clear();
+    slot.device_keepalive.clear();
+    slot.cmd.reset();
+    if (slot.staging_allocator != nullptr) {
+        slot.staging_allocator->clear();
+        if (vkdev != nullptr) {
+            vkdev->reclaim_staging_allocator(slot.staging_allocator);
         }
-        pinned_staging_allocator_ = nullptr;
+        slot.staging_allocator = nullptr;
     }
-    if (pinned_blob_allocator_ != nullptr) {
-        if (pinned_blob_pass_active_) {
-            detail::end_budgeted_blob_pass(pinned_blob_allocator_);
-            pinned_blob_pass_active_ = false;
+    if (slot.blob_allocator != nullptr) {
+        if (slot.blob_pass_active) {
+            detail::end_budgeted_blob_pass(slot.blob_allocator);
+            slot.blob_pass_active = false;
         }
-        detail::trim_budgeted_blob_allocator(pinned_blob_allocator_);
-        if (vkdev_ != nullptr) {
-            vkdev_->reclaim_blob_allocator(pinned_blob_allocator_);
+        detail::trim_budgeted_blob_allocator(slot.blob_allocator);
+        if (vkdev != nullptr) {
+            vkdev->reclaim_blob_allocator(slot.blob_allocator);
         }
-        pinned_blob_allocator_ = nullptr;
+        slot.blob_allocator = nullptr;
     }
-    pinned_staging_needs_clear_ = false;
+    slot.staging_needs_clear = false;
 }
+
+} // namespace
 
 void NCNNEngineImpl::teardown_float_stream_state() {
     if (!float_stream_) {
@@ -656,10 +661,15 @@ void NCNNEngineImpl::teardown_float_stream_state() {
     if (!float_stream_->stalled && float_stream_->inflight > 0) {
         (void)flush_float_stream();
     }
-    // If a watchdog stall occurred, abandon_float_stream_on_stall already
-    // moved all live VkCompute / VkMat objects to a leaked heap context,
-    // detached the submitter threads, and disarmed pinned allocators, so
-    // resetting float_stream_ here is safe.
+    // If a watchdog stall occurred, abandon_stalled_float_stream already moved
+    // all pending slots' VkCompute / VkMat objects to a leaked heap context,
+    // detached their submitter threads, and disarmed their allocators, so
+    // releasing only non-pending slots and resetting float_stream_ is safe.
+    for (auto& slot : float_stream_->slots) {
+        if (!slot.pending) {
+            release_slot_allocators(vkdev_, slot);
+        }
+    }
     float_stream_.reset();
 }
 
@@ -707,40 +717,41 @@ auto check_whole_image_device_preflight(const NCNNEngineImpl& engine,
     return std::nullopt;
 }
 
-void abandon_stalled_float_stream(detail::FloatStreamState& stream,
-                                  ncnn::VkAllocator*& pinned_blob,
-                                  ncnn::VkAllocator*& pinned_staging,
-                                  bool& pinned_blob_pass_active,
-                                  bool& pinned_staging_needs_clear) {
+void abandon_stalled_float_stream(ncnn::VulkanDevice* vkdev, detail::FloatStreamState& stream) {
     struct StalledFloatStreamContext {
         std::vector<std::unique_ptr<ncnn::VkCompute>> cmds;
         std::vector<ncnn::VkMat> mats;
     };
     auto* leaked = new StalledFloatStreamContext();
     for (auto& s : stream.slots) {
-        s.pending = false;
-        if (s.cmd) {
-            leaked->cmds.push_back(std::move(s.cmd));
+        if (s.pending) {
+            s.pending = false;
+            s.submitter.abandon_and_leak();
+            if (s.cmd) {
+                leaked->cmds.push_back(std::move(s.cmd));
+            }
+            for (auto& m : s.staging_keepalive) {
+                leaked->mats.push_back(std::move(m));
+            }
+            for (auto& m : s.device_keepalive) {
+                leaked->mats.push_back(std::move(m));
+            }
+            s.staging_keepalive.clear();
+            s.device_keepalive.clear();
+            // Abandon-and-leak policy: detached submit thread may still
+            // reference buffers carved from this slot's allocators, so disarm
+            // without clearing, trimming, or reclaiming them.
+            s.blob_allocator = nullptr;
+            s.staging_allocator = nullptr;
+            s.blob_pass_active = false;
+            s.staging_needs_clear = false;
+        } else {
+            release_slot_allocators(vkdev, s);
         }
-        for (auto& m : s.staging_keepalive) {
-            leaked->mats.push_back(std::move(m));
-        }
-        for (auto& m : s.device_keepalive) {
-            leaked->mats.push_back(std::move(m));
-        }
-        s.staging_keepalive.clear();
-        s.device_keepalive.clear();
     }
     (void)leaked;
     stream.inflight = 0;
     stream.stalled = true;
-    // Abandon-and-leak policy: detached submit threads may still reference
-    // buffers carved from the pinned allocators, so disarm without clearing,
-    // trimming, or reclaiming them.
-    pinned_blob = nullptr;
-    pinned_staging = nullptr;
-    pinned_blob_pass_active = false;
-    pinned_staging_needs_clear = false;
 }
 
 } // namespace
@@ -815,18 +826,18 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
         stage_input = slot.prepad_scratch.data();
     }
 
-    if (!ensure_pinned_float_allocators()) {
+    if (!ensure_slot_allocators(vkdev_, slot)) {
         return std::unexpected(EngineError{kErrOutOfMemory, "Failed to acquire Vulkan allocators"});
     }
-    if (!pinned_blob_pass_active_) {
-        detail::begin_budgeted_blob_pass(pinned_blob_allocator_);
-        pinned_blob_pass_active_ = true;
+    if (!slot.blob_pass_active) {
+        detail::begin_budgeted_blob_pass(slot.blob_allocator);
+        slot.blob_pass_active = true;
     }
 
     ncnn::Option opt = net_->opt;
-    opt.blob_vkallocator = pinned_blob_allocator_;
-    opt.workspace_vkallocator = pinned_blob_allocator_;
-    opt.staging_vkallocator = pinned_staging_allocator_;
+    opt.blob_vkallocator = slot.blob_allocator;
+    opt.workspace_vkallocator = slot.blob_allocator;
+    opt.staging_vkallocator = slot.staging_allocator;
 
     if (!slot.cmd) {
         slot.cmd = std::make_unique<ncnn::VkCompute>(vkdev_);
@@ -844,22 +855,21 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
                 slot_ptr->staging_keepalive.clear();
                 slot_ptr->device_keepalive.clear();
                 self->invalidate_heap_budget_cache();
-                self->quiescent_cleanup_pinned_float_allocators(/*force_clear_staging=*/true);
+                quiescent_cleanup_slot_allocators(*slot_ptr, /*force_clear_staging=*/true);
             }
         }
     } pass_cleanup{this, &slot};
 
     ncnn::VkCompute& cmd = *slot.cmd;
     ncnn::VkMat in_gpu_hwc;
-    if (!detail::stage_raw_input(cmd, pinned_staging_allocator_,
-                                 stage_input, stage_total * sizeof(float), 4u,
-                                 opt, in_gpu_hwc, slot.staging_keepalive)) {
+    if (!detail::stage_raw_input(cmd, slot.staging_allocator, stage_input, stage_total * sizeof(float), 4u, opt,
+                                 in_gpu_hwc, slot.staging_keepalive)) {
         return std::unexpected(EngineError{14, "Vulkan input upload failed (staging)"});
     }
 
     const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
     ncnn::VkMat in_gpu_chw;
-    in_gpu_chw.create(net_in_w, net_in_h, channels, in_elemsize, 1, pinned_blob_allocator_);
+    in_gpu_chw.create(net_in_w, net_in_h, channels, in_elemsize, 1, slot.blob_allocator);
     if (auto oom = detail::check_vkmat_allocated(in_gpu_chw, "whole-image net input")) {
         return std::unexpected(*oom);
     }
@@ -882,23 +892,22 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
         return std::unexpected(EngineError{3, "Processing cancelled"});
     }
 
-    auto out_res = detail::extract_and_unpack_tile(
-        *net_, vkdev_, cmd, pinned_blob_allocator_, pinned_staging_allocator_,
-        opt, cached_net_io_, in_gpu_chw, out_width, out_height, channels,
-        detail::ExtractUnpackOptions{
-            .input_error_code = 14,
-            .extract_error_code = 15,
-            .shape_error_code = 16,
-            .unpack_error_code = 211,
-            .cancel_flag = &cancel_flag,
-        });
+    auto out_res = detail::extract_and_unpack_tile(*net_, vkdev_, cmd, slot.blob_allocator, slot.staging_allocator, opt,
+                                                   cached_net_io_, in_gpu_chw, out_width, out_height, channels,
+                                                   detail::ExtractUnpackOptions{
+                                                       .input_error_code = 14,
+                                                       .extract_error_code = 15,
+                                                       .shape_error_code = 16,
+                                                       .unpack_error_code = 211,
+                                                       .cancel_flag = &cancel_flag,
+                                                   });
     if (!out_res.has_value()) {
         return std::unexpected(out_res.error());
     }
     ncnn::VkMat out_gpu = std::move(out_res.value());
 
     ncnn::VkMat out_gpu_hwc;
-    out_gpu_hwc.create(static_cast<int>(out_total), 4u, pinned_blob_allocator_);
+    out_gpu_hwc.create(static_cast<int>(out_total), 4u, slot.blob_allocator);
     if (auto oom = detail::check_vkmat_allocated(out_gpu_hwc, "whole-image output staging")) {
         return std::unexpected(*oom);
     }
@@ -932,10 +941,7 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
     const size_t pass_staging_bytes = (stage_total + out_total) * sizeof(float);
     const size_t staging_cap = detail::gpu_staging_retention_budget_bytes();
     const bool retain_staging = staging_cap > 0 && pass_staging_bytes <= staging_cap;
-    if (retain_staging) {
-        staging_cache_dirty_ = true;
-    }
-    quiescent_cleanup_pinned_float_allocators(/*force_clear_staging=*/!retain_staging);
+    quiescent_cleanup_slot_allocators(slot, /*force_clear_staging=*/!retain_staging);
     pass_cleanup.committed = true;
 
     return {};
@@ -1018,18 +1024,18 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
         stage_input = slot.prepad_scratch.data();
     }
 
-    if (!ensure_pinned_float_allocators()) {
+    if (!ensure_slot_allocators(vkdev_, slot)) {
         return std::unexpected(EngineError{kErrOutOfMemory, "Failed to acquire Vulkan allocators"});
     }
-    if (!pinned_blob_pass_active_) {
-        detail::begin_budgeted_blob_pass(pinned_blob_allocator_);
-        pinned_blob_pass_active_ = true;
+    if (!slot.blob_pass_active) {
+        detail::begin_budgeted_blob_pass(slot.blob_allocator);
+        slot.blob_pass_active = true;
     }
 
     ncnn::Option opt = net_->opt;
-    opt.blob_vkallocator = pinned_blob_allocator_;
-    opt.workspace_vkallocator = pinned_blob_allocator_;
-    opt.staging_vkallocator = pinned_staging_allocator_;
+    opt.blob_vkallocator = slot.blob_allocator;
+    opt.workspace_vkallocator = slot.blob_allocator;
+    opt.staging_vkallocator = slot.staging_allocator;
 
     if (!slot.cmd) {
         slot.cmd = std::make_unique<ncnn::VkCompute>(vkdev_);
@@ -1040,7 +1046,6 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
 
     struct RecordCleanupGuard {
         NCNNEngineImpl* self;
-        detail::FloatStreamState* stream_ptr;
         detail::FloatStreamSlot* slot_ptr;
         bool committed = false;
         ~RecordCleanupGuard() {
@@ -1049,25 +1054,21 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
                 slot_ptr->staging_keepalive.clear();
                 slot_ptr->device_keepalive.clear();
                 self->invalidate_heap_budget_cache();
-                self->pinned_staging_needs_clear_ = true;
-                if (stream_ptr->inflight == 0) {
-                    self->quiescent_cleanup_pinned_float_allocators(/*force_clear_staging=*/true);
-                }
+                quiescent_cleanup_slot_allocators(*slot_ptr, /*force_clear_staging=*/true);
             }
         }
-    } record_cleanup{this, &stream, &slot};
+    } record_cleanup{this, &slot};
 
     ncnn::VkCompute& cmd = *slot.cmd;
     ncnn::VkMat in_gpu_hwc;
-    if (!detail::stage_raw_input(cmd, pinned_staging_allocator_,
-                                 stage_input, stage_total * sizeof(float), 4u,
-                                 opt, in_gpu_hwc, slot.staging_keepalive)) {
+    if (!detail::stage_raw_input(cmd, slot.staging_allocator, stage_input, stage_total * sizeof(float), 4u, opt,
+                                 in_gpu_hwc, slot.staging_keepalive)) {
         return std::unexpected(EngineError{kErrOutOfMemory, "out of GPU memory staging Vulkan float input"});
     }
 
     const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
     ncnn::VkMat in_gpu_chw;
-    in_gpu_chw.create(net_in_w, net_in_h, channels, in_elemsize, 1, pinned_blob_allocator_);
+    in_gpu_chw.create(net_in_w, net_in_h, channels, in_elemsize, 1, slot.blob_allocator);
     if (auto oom = detail::check_vkmat_allocated(in_gpu_chw, "float stream net input")) {
         return std::unexpected(*oom);
     }
@@ -1090,24 +1091,24 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
         return std::unexpected(EngineError{3, "Processing cancelled"});
     }
 
-    auto out_res = detail::extract_and_unpack_tile(
-        *net_, vkdev_, cmd, pinned_blob_allocator_, pinned_staging_allocator_,
-        opt, cached_net_io_, in_gpu_chw, out_width, out_height, channels,
-        detail::ExtractUnpackOptions{
-            .input_error_code = 14,
-            .extract_error_code = 15,
-            .shape_error_code = 16,
-            .unpack_error_code = kErrOutOfMemory,
-            .unpack_error_message = "out of GPU memory unpacking Vulkan output",
-            .cancel_flag = &cancel_flag,
-        });
+    auto out_res =
+        detail::extract_and_unpack_tile(*net_, vkdev_, cmd, slot.blob_allocator, slot.staging_allocator, opt,
+                                        cached_net_io_, in_gpu_chw, out_width, out_height, channels,
+                                        detail::ExtractUnpackOptions{
+                                            .input_error_code = 14,
+                                            .extract_error_code = 15,
+                                            .shape_error_code = 16,
+                                            .unpack_error_code = kErrOutOfMemory,
+                                            .unpack_error_message = "out of GPU memory unpacking Vulkan output",
+                                            .cancel_flag = &cancel_flag,
+                                        });
     if (!out_res.has_value()) {
         return std::unexpected(out_res.error());
     }
     ncnn::VkMat out_gpu = std::move(out_res.value());
 
     ncnn::VkMat out_gpu_hwc;
-    out_gpu_hwc.create(static_cast<int>(out_total), 4u, pinned_blob_allocator_);
+    out_gpu_hwc.create(static_cast<int>(out_total), 4u, slot.blob_allocator);
     if (auto oom = detail::check_vkmat_allocated(out_gpu_hwc, "float stream output staging")) {
         return std::unexpected(*oom);
     }
@@ -1134,18 +1135,18 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
 
     // TEST-ONLY fault injection hooks (default -1 = disabled).
     if (test_inject_float_stream_stall_slot() == static_cast<int>(slot_idx)) {
-        slot.pending_future = stream.submitter.submit_async_fn([]() -> int {
+        slot.submitter.submit_async_fn([]() -> int {
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::seconds(1));
             }
             return -1;
         });
     } else if (test_inject_float_stream_fail_slot() == static_cast<int>(slot_idx)) {
-        slot.pending_future = stream.submitter.submit_async_fn([]() -> int {
+        slot.submitter.submit_async_fn([]() -> int {
             return -4; // VK_ERROR_DEVICE_LOST
         });
     } else {
-        slot.pending_future = stream.submitter.submit_async(cmd);
+        slot.submitter.submit_async(cmd);
     }
 
     slot.pending = true;
@@ -1180,10 +1181,9 @@ auto NCNNEngineImpl::await_next_float() -> std::expected<void, EngineError> {
     stream.head = (stream.head + 1) & 1;
     --stream.inflight;
 
-    auto wait_res = stream.submitter.wait_inflight(slot.pending_future);
+    auto wait_res = slot.submitter.wait_inflight();
     if (!wait_res.has_value()) {
-        abandon_stalled_float_stream(stream, pinned_blob_allocator_, pinned_staging_allocator_,
-                                     pinned_blob_pass_active_, pinned_staging_needs_clear_);
+        abandon_stalled_float_stream(vkdev_, stream);
         return std::unexpected(wait_res.error());
     }
 
@@ -1194,18 +1194,11 @@ auto NCNNEngineImpl::await_next_float() -> std::expected<void, EngineError> {
     const int submit_ret = wait_res.value();
     const size_t staging_cap = detail::gpu_staging_retention_budget_bytes();
     const bool retain_staging = (submit_ret == 0) && staging_cap > 0 && slot.staging_pass_bytes <= staging_cap;
-    if (!retain_staging) {
-        pinned_staging_needs_clear_ = true;
-    } else {
-        staging_cache_dirty_ = true;
-    }
 
     if (submit_ret != 0) {
         slot.cmd.reset();
         invalidate_heap_budget_cache();
-        if (stream.inflight == 0) {
-            quiescent_cleanup_pinned_float_allocators(/*force_clear_staging=*/true);
-        }
+        quiescent_cleanup_slot_allocators(slot, /*force_clear_staging=*/true);
         return std::unexpected(EngineError{
             17,
             std::format("Vulkan submit failed (error {})", submit_ret),
@@ -1216,9 +1209,10 @@ auto NCNNEngineImpl::await_next_float() -> std::expected<void, EngineError> {
     if (slot.cmd && slot.cmd->reset() != 0) {
         slot.cmd.reset();
     }
-    if (stream.inflight == 0) {
-        quiescent_cleanup_pinned_float_allocators(/*force_clear_staging=*/false);
-    }
+    // This slot is now quiescent (submission completed, keepalives released,
+    // command buffer reset); trim its blob allocator and clear or retain its
+    // staging allocator without touching the other slot.
+    quiescent_cleanup_slot_allocators(slot, /*force_clear_staging=*/!retain_staging);
     return {};
 }
 
@@ -1375,6 +1369,121 @@ auto WatchdogSubmitter::submit(ncnn::VkCompute& cmd) -> std::expected<int, Engin
     }
     std::future<int> future = submit_async(cmd);
     return wait_inflight(future);
+}
+
+struct SlotSubmitter::State {
+    static constexpr uint32_t kIdle = 0;
+    static constexpr uint32_t kSubmitted = 1;
+    static constexpr uint32_t kDone = 2;
+    static constexpr uint32_t kStop = 3;
+
+    std::atomic<uint32_t> phase{kIdle};
+    std::binary_semaphore work_sem{0};
+    std::binary_semaphore done_sem{0};
+    ncnn::VkCompute* cmd = nullptr;
+    std::function<int()> fn;
+    int result = 0;
+    std::thread worker;
+};
+
+SlotSubmitter::SlotSubmitter()
+    : timeout_(std::chrono::duration_cast<std::chrono::milliseconds>(gpu_submit_watchdog_from_env())) {}
+
+SlotSubmitter::SlotSubmitter(std::chrono::milliseconds timeout_override) : timeout_(timeout_override) {}
+
+SlotSubmitter::~SlotSubmitter() {
+    if (state_) {
+        state_->phase.store(State::kStop, std::memory_order_release);
+        state_->work_sem.release();
+        if (state_->worker.joinable()) {
+            state_->worker.join();
+        }
+    }
+}
+
+void SlotSubmitter::ensure_thread_started() {
+    if (state_) {
+        return;
+    }
+    state_ = std::make_unique<State>();
+    State* st = state_.get();
+    st->worker = std::thread([st]() {
+        while (true) {
+            st->work_sem.acquire();
+            if (st->phase.load(std::memory_order_acquire) == State::kStop) {
+                return;
+            }
+            const int rc = st->fn ? st->fn() : st->cmd->submit_and_wait();
+            st->result = rc;
+            st->cmd = nullptr;
+            if (st->fn) {
+                st->fn = {};
+            }
+            st->phase.store(State::kDone, std::memory_order_release);
+            st->done_sem.release();
+        }
+    });
+}
+
+void SlotSubmitter::submit_async(ncnn::VkCompute& cmd) {
+    ensure_thread_started();
+    state_->cmd = &cmd;
+    if (state_->fn) {
+        state_->fn = {};
+    }
+    state_->phase.store(State::kSubmitted, std::memory_order_release);
+    state_->work_sem.release();
+}
+
+void SlotSubmitter::submit_async_fn(std::function<int()> fn) {
+    ensure_thread_started();
+    state_->cmd = nullptr;
+    state_->fn = std::move(fn);
+    state_->phase.store(State::kSubmitted, std::memory_order_release);
+    state_->work_sem.release();
+}
+
+void SlotSubmitter::abandon_and_leak() noexcept {
+    if (state_) {
+        if (state_->worker.joinable()) {
+            state_->worker.detach();
+        }
+        (void)state_.release();
+    }
+}
+
+auto SlotSubmitter::wait_inflight() -> std::expected<int, EngineError> {
+    if (!state_) {
+        return std::unexpected(EngineError{
+            kErrSubmitStalled,
+            "Vulkan submit stalled (watchdog) — GPU restart required",
+            /*transient_gpu=*/false,
+            /*submit_stalled=*/true,
+        });
+    }
+    if (timeout_.count() <= 0) {
+        state_->done_sem.acquire();
+        const int rc = state_->result;
+        state_->phase.store(State::kIdle, std::memory_order_release);
+        return rc;
+    }
+    if (state_->done_sem.try_acquire_for(timeout_)) {
+        const int rc = state_->result;
+        state_->phase.store(State::kIdle, std::memory_order_release);
+        return rc;
+    }
+
+    LOG_ERROR("Engine",
+              "Vulkan submit stalled for {}ms (watchdog) — the submit thread is "
+              "abandoned and the GPU stack must be rebuilt by restarting the process",
+              timeout_.count());
+    abandon_and_leak();
+    return std::unexpected(EngineError{
+        kErrSubmitStalled,
+        "Vulkan submit stalled (watchdog) — GPU restart required",
+        /*transient_gpu=*/false,
+        /*submit_stalled=*/true,
+    });
 }
 
 } // namespace detail

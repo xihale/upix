@@ -144,6 +144,12 @@ void coalesce_free_range(std::list<std::pair<size_t, size_t>>& ranges,
 // (stock ncnn behavior).
 void seed_budgeted_blob_allocator(const ncnn::VulkanDevice* dev);
 
+// Acquire a blob allocator from `dev`, ensuring that when the blob budget is
+// enabled (UPIX_GPU_BLOB_BUDGET_MB != 0), extra allocators beyond
+// `dev->info.compute_queue_count()` are also registered BudgetedVkBlobAllocator
+// instances rather than unbudgeted plain VkBlobAllocators.
+ncnn::VkAllocator* acquire_budgeted_blob_allocator(ncnn::VulkanDevice* dev);
+
 // Called by VkAllocGuard's constructor/destructor to track active GPU passes
 // per seeded allocator and, at the proven-quiescent point of a pipeline pass
 // (all submits waited), enforce the shared global cap across all seeded
@@ -316,9 +322,6 @@ private:
 #if NCNN_VULKAN
     void invalidate_heap_budget_cache() const;
     void clear_retained_staging_allocators();
-    bool ensure_pinned_float_allocators();
-    void quiescent_cleanup_pinned_float_allocators(bool force_clear_staging = false);
-    void release_pinned_float_allocators();
     void teardown_float_stream_state();
     void teardown_u8_queue_runtime_state();
 #endif
@@ -329,10 +332,6 @@ private:
     std::unique_ptr<ncnn::Net> net_;
 #if NCNN_VULKAN
     ncnn::VulkanDevice* vkdev_ = nullptr;
-    ncnn::VkAllocator* pinned_blob_allocator_ = nullptr;
-    ncnn::VkAllocator* pinned_staging_allocator_ = nullptr;
-    bool pinned_blob_pass_active_ = false;
-    bool pinned_staging_needs_clear_ = false;
     detail::NetIoIndexes cached_net_io_{};
     std::unique_ptr<detail::FloatStreamState, detail::FloatStreamStateDeleter> float_stream_;
     std::unique_ptr<detail::U8QueueRuntimeState, detail::U8QueueRuntimeStateDeleter> u8_queue_runtime_;
@@ -354,6 +353,7 @@ private:
     bool gpu_tile_pipeline_ready_ = false;
     bool is_mobile_gpu_ = false;
     bool staging_cache_dirty_ = false;
+    size_t retained_staging_high_water_ = 0;
     mutable std::atomic<size_t> cached_heap_budget_mb_{0};
     mutable std::atomic<int64_t> cached_heap_budget_ts_ns_{0};
 #endif

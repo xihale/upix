@@ -510,6 +510,24 @@ int main() {
                 CHECK(!guard.will_retain_staging());
             }
         }
+
+        // 4c. acquire_budgeted_blob_allocator() must return distinct registered
+        // BudgetedVkBlobAllocator instances even when acquiring more slots than
+        // dev->info.compute_queue_count() (e.g., 2-slot float stream or 3-context
+        // u8 queue on a 1-compute-queue GPU).
+        {
+            ncnn::VkAllocator* slot_b0 = upix::detail::acquire_budgeted_blob_allocator(dev);
+            ncnn::VkAllocator* slot_b1 = upix::detail::acquire_budgeted_blob_allocator(dev);
+            ncnn::VkAllocator* slot_b2 = upix::detail::acquire_budgeted_blob_allocator(dev);
+            CHECK(slot_b0 != nullptr && slot_b1 != nullptr && slot_b2 != nullptr);
+            CHECK(slot_b0 != slot_b1 && slot_b1 != slot_b2 && slot_b0 != slot_b2);
+            CHECK(is_budgeted_blob_allocator(slot_b0));
+            CHECK(is_budgeted_blob_allocator(slot_b1));
+            CHECK(is_budgeted_blob_allocator(slot_b2));
+            dev->reclaim_blob_allocator(slot_b2);
+            dev->reclaim_blob_allocator(slot_b1);
+            dev->reclaim_blob_allocator(slot_b0);
+        }
     }
 
     // ── 5. Re-seeding after Vulkan teardown + rebuild (deep-idle/recovery) ───

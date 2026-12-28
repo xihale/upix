@@ -468,13 +468,21 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         }
 
         detail::VkPipelineContext vk_ctx{vkdev_, net_->opt, staging_pass_bytes};
+        detail::VkPipelineContext slot_vk_ctx[2]{
+            {vkdev_, net_->opt, staging_pass_bytes},
+            {vkdev_, net_->opt, staging_pass_bytes},
+        };
         struct StagingErrorGuard {
             detail::VkAllocGuard& guard;
+            detail::VkAllocGuard& slot0_guard;
+            detail::VkAllocGuard& slot1_guard;
             std::unique_ptr<detail::U8QueueRuntimeState, detail::U8QueueRuntimeStateDeleter>& runtime;
             bool committed = false;
             ~StagingErrorGuard() {
                 if (!committed) {
                     guard.force_clear_staging = true;
+                    slot0_guard.force_clear_staging = true;
+                    slot1_guard.force_clear_staging = true;
                     // Discard any partially recorded / unsubmitted command buffers
                     // on abnormal exit (PendingSlotsGuard has already drained all
                     // in-flight submits or leaked the runtime on watchdog stall).
@@ -485,7 +493,8 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     }
                 }
             }
-        } staging_error_guard{vk_ctx.alloc_guard, u8_queue_runtime_};
+        } staging_error_guard{vk_ctx.alloc_guard, slot_vk_ctx[0].alloc_guard, slot_vk_ctx[1].alloc_guard,
+                              u8_queue_runtime_};
         ncnn::VkAllocator* blob_vkallocator = vk_ctx.blob;
         ncnn::VkAllocator* staging_vkallocator = vk_ctx.staging;
         ncnn::Option& opt = vk_ctx.opt;
@@ -611,6 +620,8 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             runtime = nullptr;
             host_publisher_guard.finished = true;
             vk_ctx.disarm();
+            slot_vk_ctx[0].disarm();
+            slot_vk_ctx[1].disarm();
         };
 
         size_t last_submitted_slot = 1;
@@ -762,18 +773,15 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
 
         const detail::NetIoIndexes net_io = detail::resolve_net_io_indexes(*net_);
 
-        auto record_tile_outputs = [&](ncnn::VkCompute& cmd,
-                                       QueueTaskState& state,
-                                       const TileRegion& region,
-                                       const detail::TilePadInfo& pad_info,
-                                       ncnn::VkMat& in_gpu_chw,
-                                       std::vector<ncnn::VkMat>& batch_output_keepalive,
-                                       int transform_id = 0,
+        auto record_tile_outputs = [&](ncnn::VkCompute& cmd, const detail::VkPipelineContext& slot_ctx,
+                                       QueueTaskState& state, const TileRegion& region,
+                                       const detail::TilePadInfo& pad_info, ncnn::VkMat& in_gpu_chw,
+                                       std::vector<ncnn::VkMat>& batch_output_keepalive, int transform_id = 0,
                                        float weight_scale = 1.0f) -> std::expected<void, EngineError> {
-            auto extracted = detail::extract_tile_for_blend(
-                *net_, vkdev_, cmd, vk_ctx, net_io, in_gpu_chw, region, pad_info,
-                state.task->channels, state.out_width, state.out_height,
-                state.task->config.overlap, scale_factor_, transform_id, weight_scale);
+            auto extracted =
+                detail::extract_tile_for_blend(*net_, vkdev_, cmd, slot_ctx, net_io, in_gpu_chw, region, pad_info,
+                                               state.task->channels, state.out_width, state.out_height,
+                                               state.task->config.overlap, scale_factor_, transform_id, weight_scale);
             if (!extracted.has_value()) {
                 return std::unexpected(extracted.error());
             }
@@ -812,7 +820,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         std::vector<ncnn::VkMat> normalize_quantize_bindings(3);
         std::vector<ncnn::vk_constant_type> normalize_quantize_constants(2);
 
-        auto flush_queue_band = [&](ncnn::VkCompute& cmd, QueueTaskState& state, int b,
+        auto flush_queue_band = [&](ncnn::VkCompute& cmd, ncnn::Option& dl_opt, QueueTaskState& state, int b,
                                     std::vector<detail::BandFlushCopy>& copies, int owner_chunk_slot,
                                     bool* depends_on_other_slot,
                                     const char* mismatch_msg) -> std::expected<void, EngineError> {
@@ -859,7 +867,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 (active_u8_words < static_cast<size_t>(state.band_u8_words))
                     ? detail::flat_1d_vkmat_prefix(slot.u8, active_u8_words)
                     : slot.u8;
-            ncnn::Mat band_scratch = detail::record_u8_download(cmd, download_src, opt);
+            ncnn::Mat band_scratch = detail::record_u8_download(cmd, download_src, dl_opt);
             if (band_scratch.data == nullptr) {
                 return std::unexpected(EngineError{kErrOutOfMemory,
                     "out of host memory for u8 download scratch"});
@@ -888,7 +896,8 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             cs.last_tile_xy.assign(states.size(), {0u, 0u});
         }
 
-        auto acquire_slot_in_chw = [&](ChunkSlot& cs, int w, int h, int c) -> std::expected<ncnn::VkMat, EngineError> {
+        auto acquire_slot_in_chw = [&](ChunkSlot& cs, ncnn::VkAllocator* slot_blob, int w, int h,
+                                       int c) -> std::expected<ncnn::VkMat, EngineError> {
             for (size_t i = 0; i < cs.in_chw_pool.size(); ++i) {
                 ncnn::VkMat& cand = cs.in_chw_pool[i];
                 if (cand.w == w && cand.h == h && cand.c == c &&
@@ -902,7 +911,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 }
             }
             ncnn::VkMat fresh;
-            fresh.create(w, h, c, in_elemsize, 1, blob_vkallocator);
+            fresh.create(w, h, c, in_elemsize, 1, slot_blob);
             if (auto oom = detail::check_vkmat_allocated(fresh, "tile net input")) {
                 return std::unexpected(*oom);
             }
@@ -1082,8 +1091,8 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     }
 
                     if (!state.task->config.tta_mode) {
-                        auto in_chw_res = acquire_slot_in_chw(
-                            cs, pad_info.net_in_w, pad_info.net_in_h, state.task->channels);
+                        auto in_chw_res = acquire_slot_in_chw(cs, slot_vk_ctx[slot_idx].blob, pad_info.net_in_w,
+                                                              pad_info.net_in_h, state.task->channels);
                         if (!in_chw_res.has_value()) {
                             return fail_with_drain(in_chw_res.error());
                         }
@@ -1095,9 +1104,8 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                             state.task->input_width, state.task->input_height,
                             state.task->channels, pad_info, model_prepadding_ > 0, 0);
 
-                        auto record_result = record_tile_outputs(
-                            cmd, state, region, pad_info, in_gpu_chw,
-                            cs.keepalive, 0, 1.0f);
+                        auto record_result = record_tile_outputs(cmd, slot_vk_ctx[slot_idx], state, region, pad_info,
+                                                                 in_gpu_chw, cs.keepalive, 0, 1.0f);
                         if (!record_result.has_value()) {
                             return fail_with_drain(record_result.error());
                         }
@@ -1119,8 +1127,8 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                             if (in_chw.empty()) {
                                 const auto [net_w, net_h] =
                                     tta::transformed_dims(t, pad_info.net_in_w, pad_info.net_in_h);
-                                auto in_chw_res = acquire_slot_in_chw(
-                                    cs, net_w, net_h, state.task->channels);
+                                auto in_chw_res = acquire_slot_in_chw(cs, slot_vk_ctx[slot_idx].blob, net_w, net_h,
+                                                                      state.task->channels);
                                 if (!in_chw_res.has_value()) {
                                     return fail_with_drain(in_chw_res.error());
                                 }
@@ -1131,9 +1139,9 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                                 state.in_gpu_full, in_chw,
                                 state.task->input_width, state.task->input_height,
                                 state.task->channels, pad_info, model_prepadding_ > 0, t);
-                            auto record_result = record_tile_outputs(
-                                cmd, state, region, pad_info, in_chw,
-                                cs.keepalive, t, kTtaWeightScale);
+                            auto record_result =
+                                record_tile_outputs(cmd, slot_vk_ctx[slot_idx], state, region, pad_info, in_chw,
+                                                    cs.keepalive, t, kTtaWeightScale);
                             if (!record_result.has_value()) {
                                 return fail_with_drain(record_result.error());
                             }
@@ -1161,11 +1169,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                                                    state.next_band_to_flush,
                                                    static_cast<int>(state.region_cursor) - 1)) {
                         const int b = state.next_band_to_flush++;
-                        if (auto flushed = flush_queue_band(
-                                cmd, state, b, cs.band_flush_copies,
-                                static_cast<int>(slot_idx),
-                                &depends_on_other_slot,
-                                "u8 queue band flush before its last region");
+                        if (auto flushed =
+                                flush_queue_band(cmd, slot_vk_ctx[slot_idx].opt, state, b, cs.band_flush_copies,
+                                                 static_cast<int>(slot_idx), &depends_on_other_slot,
+                                                 "u8 queue band flush before its last region");
                             !flushed.has_value()) {
                             return fail_with_drain(flushed.error());
                         }
@@ -1273,11 +1280,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             for (auto& state : states) {
                 while (state.next_band_to_flush < state.band_count) {
                     const int b = state.next_band_to_flush++;
-                    if (auto flushed = flush_queue_band(
-                            tail_cmd, state, b, tail_copies,
-                            /*owner_chunk_slot=*/-1,
-                            /*depends_on_other_slot=*/nullptr,
-                            "u8 queue band tail flush before its last region");
+                    if (auto flushed = flush_queue_band(tail_cmd, opt, state, b, tail_copies,
+                                                        /*owner_chunk_slot=*/-1,
+                                                        /*depends_on_other_slot=*/nullptr,
+                                                        "u8 queue band tail flush before its last region");
                         !flushed.has_value()) {
                         return fail_with_drain(flushed.error());
                     }
@@ -1311,8 +1317,13 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         }
 
         staging_error_guard.committed = true;
-        if (vk_ctx.alloc_guard.will_retain_staging()) {
+        size_t retained_count = 0;
+        if (vk_ctx.alloc_guard.will_retain_staging()) ++retained_count;
+        if (slot_vk_ctx[0].alloc_guard.will_retain_staging()) ++retained_count;
+        if (slot_vk_ctx[1].alloc_guard.will_retain_staging()) ++retained_count;
+        if (retained_count > 0) {
             staging_cache_dirty_ = true;
+            retained_staging_high_water_ = std::max(retained_staging_high_water_, retained_count);
         }
 
         // ---- TEMP PERF INSTRUMENTATION print ----

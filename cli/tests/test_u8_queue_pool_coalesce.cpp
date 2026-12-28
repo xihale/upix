@@ -451,18 +451,31 @@ struct SyntheticModelFiles {
     std::string param_path;
     std::string bin_path;
 
-    SyntheticModelFiles() {
+    explicit SyntheticModelFiles(bool multi_layer = false) {
         const auto uniq = std::chrono::steady_clock::now().time_since_epoch().count();
-        dir = fs::temp_directory_path() / ("upix_test_u8_pool_" + std::to_string(uniq));
+        const std::string tag = multi_layer ? "multilayer_" : "plain_";
+        dir = fs::temp_directory_path() / ("upix_test_u8_pool_" + tag + std::to_string(uniq));
         fs::create_directories(dir);
         param_path = (dir / "interp2x.param").string();
         bin_path = (dir / "interp2x.bin").string();
 
         std::ofstream pf(param_path);
-        pf << "7767517\n"
-           << "2 2\n"
-           << "Input            data             0 1 data\n"
-           << "Interp           up               1 1 data output 0=1 1=2.0 2=2.0\n";
+        if (multi_layer) {
+            pf << "7767517\n"
+               << "7 8\n"
+               << "Input            data             0 1 data\n"
+               << "Interp           up1              1 1 data up1 0=2 1=2.0 2=2.0\n"
+               << "Split            split1           1 2 up1 s0 s1\n"
+               << "Pooling          pool1            1 1 s0 p1 0=1 1=3 2=1 3=1\n"
+               << "UnaryOp          sq1              1 1 s1 u1 0=4\n"
+               << "Eltwise          mix1             2 1 p1 u1 m1 0=1 1=2,0.5,0.5\n"
+               << "Clip             clip1            1 1 m1 output 0=0.0 1=1.0\n";
+        } else {
+            pf << "7767517\n"
+               << "2 2\n"
+               << "Input            data             0 1 data\n"
+               << "Interp           up               1 1 data output 0=1 1=2.0 2=2.0\n";
+        }
         pf.close();
 
         std::ofstream bf(bin_path, std::ios::binary);
@@ -682,6 +695,64 @@ void test_vulkan_u8_queue_pooling_and_band_prefix(const char* self_exe) {
         task.config = wrap_cfg;
         CHECK(engine->process_tiles_gpu_u8_queue({task}, no_cancel).has_value());
         CHECK(wrap_queue == wrap_legacy);
+    }
+
+    // Overlapping-chunk multi-layer model test: verifies chunk_cmds[0] and
+    // chunk_cmds[1] do not alias intermediate feature maps across concurrent
+    // multi-task chunks while sharing read-only input and ring-managed bands.
+    {
+        SyntheticModelFiles multi_model(/*multi_layer=*/true);
+        engine->unload_model();
+        CHECK(engine->load_model(multi_model.param_path, multi_model.bin_path).has_value());
+        CHECK(engine->supports_gpu_tile_pipeline_u8_queue());
+        CHECK(engine->get_scale_factor() == 2);
+
+        const std::vector<Case> multi_cases = {
+            {96, 112, 3, 11},
+            {80, 96, 3, 23},
+            {64, 80, 3, 37},
+        };
+        TileConfig multi_cfg;
+        multi_cfg.tile_size = 32;
+        multi_cfg.overlap = 4;
+        multi_cfg.batch_size = 1;
+
+        std::vector<std::vector<uint8_t>> multi_inputs;
+        std::vector<std::vector<uint8_t>> multi_expected;
+        std::vector<std::vector<TileRegion>> multi_regions;
+        for (const auto& cs : multi_cases) {
+            multi_inputs.push_back(make_u8_image(cs.w, cs.h, cs.c, cs.seed));
+            multi_regions.push_back(TileProcessor{}.compute_tile_layout(cs.w, cs.h, multi_cfg));
+            std::vector<uint8_t> legacy_out(static_cast<size_t>(cs.w * scale) * static_cast<size_t>(cs.h * scale) *
+                                            static_cast<size_t>(cs.c));
+            CHECK(engine
+                      ->process_tiles_gpu_u8(multi_inputs.back().data(), legacy_out.data(), cs.w, cs.h, cs.c,
+                                             multi_regions.back(), multi_cfg, nullptr, no_cancel)
+                      .has_value());
+            multi_expected.push_back(std::move(legacy_out));
+        }
+
+        for (int round = 0; round < 2; ++round) {
+            std::vector<std::vector<uint8_t>> queue_outputs(multi_cases.size());
+            std::vector<GPUTileTaskU8> queue_tasks;
+            queue_tasks.reserve(multi_cases.size());
+            for (size_t i = 0; i < multi_cases.size(); ++i) {
+                queue_outputs[i].assign(multi_expected[i].size(), 0);
+                GPUTileTaskU8 task;
+                task.input_data = multi_inputs[i].data();
+                task.output_data = queue_outputs[i].data();
+                task.input_width = multi_cases[i].w;
+                task.input_height = multi_cases[i].h;
+                task.channels = multi_cases[i].c;
+                task.regions = &multi_regions[i];
+                task.config = multi_cfg;
+                queue_tasks.push_back(std::move(task));
+            }
+            CHECK(engine->process_tiles_gpu_u8_queue(queue_tasks, no_cancel).has_value());
+            for (size_t i = 0; i < multi_cases.size(); ++i) {
+                CHECK(queue_outputs[i] == multi_expected[i]);
+            }
+        }
     }
 
     engine->unload_model();

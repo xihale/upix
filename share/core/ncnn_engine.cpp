@@ -958,6 +958,29 @@ void seed_budgeted_blob_allocator(const ncnn::VulkanDevice* dev) {
              has_valid_env_override ? "UPIX_GPU_BLOB_BUDGET_MB override" : "VRAM-scaled default");
 }
 
+ncnn::VkAllocator* acquire_budgeted_blob_allocator(ncnn::VulkanDevice* dev) {
+    if (dev == nullptr) return nullptr;
+    ncnn::VkAllocator* alloc = dev->acquire_blob_allocator();
+    if (alloc == nullptr || is_budgeted_blob_allocator(alloc)) {
+        return alloc;
+    }
+
+    const char* env = std::getenv("UPIX_GPU_BLOB_BUDGET_MB");
+    const size_t budget_bytes = gpu_blob_budget_from(dev->get_heap_budget(), env);
+    if (budget_bytes == 0) {
+        return alloc;
+    }
+
+    // Pool was exhausted (e.g., single-compute-queue GPU with multi-slot
+    // pipelines) and ncnn allocated a fresh plain VkBlobAllocator with nothing
+    // bound. Replace it with a registered BudgetedVkBlobAllocator so total
+    // bound VRAM stays under the configured global cap.
+    delete alloc;
+    auto* budgeted = new BudgetedVkBlobAllocator(dev, budget_bytes, /*device_seeded=*/false);
+    register_budgeted_blob_allocator(budgeted);
+    return budgeted;
+}
+
 } // namespace detail
 #endif // NCNN_VULKAN
 
@@ -2406,7 +2429,6 @@ auto NCNNEngineImpl::process_u8(
 #if NCNN_VULKAN
         teardown_float_stream_state();
         teardown_u8_queue_runtime_state();
-        release_pinned_float_allocators();
         cached_net_io_ = {};
         invalidate_heap_budget_cache();
 #endif
@@ -2619,10 +2641,12 @@ auto NCNNEngineImpl::process_u8(
             return;
         }
         staging_cache_dirty_ = false;
-        const uint32_t queue_count = std::max(1u, vkdev_->info.compute_queue_count());
+        const size_t queue_count = std::max<size_t>(1u, vkdev_->info.compute_queue_count());
+        const size_t drain_count = std::max(queue_count, retained_staging_high_water_);
+        retained_staging_high_water_ = 0;
         std::vector<ncnn::VkAllocator*> drained;
-        drained.reserve(queue_count);
-        for (uint32_t i = 0; i < queue_count; ++i) {
+        drained.reserve(drain_count);
+        for (size_t i = 0; i < drain_count; ++i) {
             if (auto* s = vkdev_->acquire_staging_allocator()) {
                 drained.push_back(s);
             }

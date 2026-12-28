@@ -422,7 +422,7 @@ struct VkPipelineContext {
 
     VkPipelineContext(ncnn::VulkanDevice* vkdev, const ncnn::Option& base_opt,
                       size_t staging_pass_bytes = std::numeric_limits<size_t>::max())
-        : blob(vkdev->acquire_blob_allocator()), staging(vkdev->acquire_staging_allocator()),
+        : blob(acquire_budgeted_blob_allocator(vkdev)), staging(vkdev->acquire_staging_allocator()),
           alloc_guard(vkdev, blob, staging, staging_pass_bytes), opt(base_opt) {
         opt.blob_vkallocator = blob;
         opt.workspace_vkallocator = blob;
@@ -658,6 +658,30 @@ private:
     struct State;
     std::chrono::milliseconds timeout_;
     size_t worker_count_;
+    std::unique_ptr<State> state_;
+};
+
+// Dedicated per-slot persistent submitter with fixed atomic handoff state.
+// Eliminates per-tile std::promise/std::future heap allocations and shared
+// submission-queue mutex contention on hot-path double-buffered streams while
+// preserving the bounded watchdog timeout and abandon-and-leak stall policy.
+class SlotSubmitter {
+public:
+    SlotSubmitter();
+    explicit SlotSubmitter(std::chrono::milliseconds timeout_override);
+    ~SlotSubmitter();
+    SlotSubmitter(const SlotSubmitter&) = delete;
+    SlotSubmitter& operator=(const SlotSubmitter&) = delete;
+
+    void submit_async(ncnn::VkCompute& cmd);
+    void submit_async_fn(std::function<int()> fn);
+    auto wait_inflight() -> std::expected<int, EngineError>;
+    void abandon_and_leak() noexcept;
+
+private:
+    void ensure_thread_started();
+    struct State;
+    std::chrono::milliseconds timeout_;
     std::unique_ptr<State> state_;
 };
 
