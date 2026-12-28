@@ -90,6 +90,7 @@ target("upix-core")
                 path.join(os.projectdir(), "share", "core", "gpu_precision.hpp"),
                 path.join(os.projectdir(), "share", "core", "vulkan_shaders.hpp"),
                 path.join(os.projectdir(), "tools", "dump_spirv.cpp"),
+                path.join(os.projectdir(), "packages", "n", "ncnn", "xmake.lua"),
             }
             for _, src in ipairs(inputs) do
                 if os.isfile(src) and os.mtime(src) > pack_mtime then

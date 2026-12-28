@@ -13,15 +13,18 @@
 // mean/variance per group) so CPU output stays identical to the builtin.
 //
 // Concurrency: one ncnn::Net is driven by one worker at a time, and multiple
-// tiles may be recorded into a single VkCompute command buffer. The stats
-// workspace is therefore allocated per forward_inplace() call from
-// opt.blob_vkallocator rather than cached as a mutable layer member, keeping
-// back-to-back tiles free of cross-tile buffer aliasing or resize hazards.
+// tiles may be recorded into a single VkCompute command buffer. A fixed-capacity
+// ring of stats workspaces (each sized for 2 * group_ * kMaxBlocksPerGroup
+// floats) is pre-allocated in create_pipeline() from a shared per-device
+// VkBlobAllocator and released in destroy_pipeline(). Each forward_inplace()
+// call advances the ring slot atomically with zero per-call allocations,
+// preventing cross-tile aliasing and mid-command-buffer resize/free hazards.
 
 #include "core/spirv_pack.hpp"
 #include "core/vulkan_shaders.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -125,6 +128,7 @@ public:
 
 #if NCNN_VULKAN
     static constexpr uint32_t kMaxBlocksPerGroup = 32u;
+    static constexpr size_t kStatsRingSize = 8u;
 
     int create_pipeline(const ncnn::Option& opt) override {
         if (!opt.use_vulkan_compute) return 0;
@@ -157,10 +161,33 @@ public:
                 return -1;
             }
         }
+
+        stats_ring_.clear();
+        stats_slot_.store(0u, std::memory_order_relaxed);
+        if (group_ > 0) {
+            stats_allocator_ = acquire_stats_allocator(vkdev);
+            if (!stats_allocator_) {
+                destroy_pipeline(opt);
+                return -100;
+            }
+            const int max_stats_elems =
+                static_cast<int>(2u * static_cast<size_t>(group_) * kMaxBlocksPerGroup);
+            stats_ring_.resize(kStatsRingSize);
+            for (auto& slot : stats_ring_) {
+                slot.create(max_stats_elems, 4u, 1, stats_allocator_.get());
+                if (slot.data == nullptr) {
+                    destroy_pipeline(opt);
+                    return -100;
+                }
+            }
+        }
         return 0;
     }
 
     int destroy_pipeline(const ncnn::Option& /*opt*/) override {
+        stats_ring_.clear();
+        stats_allocator_.reset();
+        stats_slot_.store(0u, std::memory_order_relaxed);
         pipeline_.reset();
         pipeline_pack4_.reset();
         pipeline_pack8_.reset();
@@ -171,6 +198,7 @@ public:
     const ncnn::Pipeline* pipeline() const { return pipeline_.get(); }
     const ncnn::Pipeline* pipeline_pack4() const { return pipeline_pack4_.get(); }
     const ncnn::Pipeline* pipeline_pack8() const { return pipeline_pack8_.get(); }
+    size_t stats_ring_size() const { return stats_ring_.size(); }
 
     int upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt) override {
         // The pipeline layout always binds weights; affine=0 binds a
@@ -290,17 +318,16 @@ public:
         const uint32_t channels_g_packed = packed_channels / static_cast<uint32_t>(group_);
         const uint32_t channels_g_scalar = channels_g_packed * static_cast<uint32_t>(elempack);
 
-        // Per-call stats workspace from opt.workspace_vkallocator (fallback blob_vkallocator):
+        // Reuse a pre-allocated fixed-capacity stats workspace slot from the ring:
         //   [0 .. 2*group_*n_blocks - 1] = per-(group,block) [sum, sqsum] partials.
-        // Allocated per call rather than cached on the layer to avoid cross-tile aliasing
-        // inside multi-tile VkCompute command buffers.
+        // Zero per-call allocator churn and no cross-tile aliasing inside
+        // multi-tile VkCompute command buffers.
         const uint32_t n_blocks = std::min(h, kMaxBlocksPerGroup);
-        const size_t stats_elems =
-            2u * static_cast<size_t>(group_) * static_cast<size_t>(n_blocks);
-        ncnn::VkAllocator* stats_alloc =
-            opt.workspace_vkallocator ? opt.workspace_vkallocator : opt.blob_vkallocator;
-        ncnn::VkMat stats;
-        stats.create(static_cast<int>(stats_elems), 4u, 1, stats_alloc);
+        if (stats_ring_.empty()) return -100;
+        const uint32_t slot =
+            stats_slot_.fetch_add(1u, std::memory_order_relaxed) %
+            static_cast<uint32_t>(stats_ring_.size());
+        const ncnn::VkMat& stats = stats_ring_[slot];
         if (stats.data == nullptr) return -100;
 
         std::vector<ncnn::vk_constant_type> constants(10);
@@ -434,11 +461,36 @@ private:
         return pipe;
     }
 
+    static std::shared_ptr<ncnn::VkBlobAllocator> acquire_stats_allocator(
+        const ncnn::VulkanDevice* vkdev) {
+        if (vkdev == nullptr) return nullptr;
+        static std::mutex alloc_mutex;
+        static std::unordered_map<const ncnn::VulkanDevice*, std::weak_ptr<ncnn::VkBlobAllocator>>
+            alloc_cache;
+
+        std::lock_guard<std::mutex> lock(alloc_mutex);
+        if (auto it = alloc_cache.find(vkdev); it != alloc_cache.end()) {
+            if (auto existing = it->second.lock()) {
+                return existing;
+            }
+            alloc_cache.erase(it);
+        }
+
+        constexpr size_t kStatsAllocatorBlockSize = 256u * 1024u;
+        auto alloc = std::make_shared<ncnn::VkBlobAllocator>(vkdev, kStatsAllocatorBlockSize);
+        alloc_cache.emplace(vkdev, alloc);
+        return alloc;
+    }
+
     bool support_pack8_ = false;
     std::shared_ptr<ncnn::Pipeline> pipeline_;
     std::shared_ptr<ncnn::Pipeline> pipeline_pack4_;
     std::shared_ptr<ncnn::Pipeline> pipeline_pack8_;
     std::shared_ptr<ncnn::Pipeline> pipeline_unpack8to4_;
+    // Declaration order matters: stats_ring_ must be destroyed before stats_allocator_.
+    std::shared_ptr<ncnn::VkBlobAllocator> stats_allocator_;
+    std::vector<ncnn::VkMat> stats_ring_;
+    mutable std::atomic<uint32_t> stats_slot_{0};
     ncnn::VkMat weights_gpu_;
 #endif
 

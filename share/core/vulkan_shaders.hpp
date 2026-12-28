@@ -857,6 +857,11 @@ void main()
 inline constexpr const char* kGroupNormComp = R"(
 #version 450
 
+#if NCNN_subgroup_ops
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
+
 layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer bottom_blob { uint bottom_data[]; };
@@ -878,8 +883,13 @@ layout (push_constant) uniform parameter
     uint n_blocks;
 } p;
 
+#if NCNN_subgroup_ops
+shared float s_sum[64];
+shared float s_sq[64];
+#else
 shared float s_sum[256];
 shared float s_sq[256];
+#endif
 
 float load_elem(uint e)
 {
@@ -906,6 +916,33 @@ float load_weight(uint idx)
 
 void reduceShared(float s, float sq)
 {
+#if NCNN_subgroup_ops
+    s = subgroupAdd(s);
+    sq = subgroupAdd(sq);
+    if (subgroupElect())
+    {
+        s_sum[gl_SubgroupID] = s;
+        s_sq[gl_SubgroupID] = sq;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u)
+    {
+        float sum_s = 0.0;
+        float sum_sq = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize)
+        {
+            sum_s += s_sum[i];
+            sum_sq += s_sq[i];
+        }
+        sum_s = subgroupAdd(sum_s);
+        sum_sq = subgroupAdd(sum_sq);
+        if (subgroupElect())
+        {
+            s_sum[0] = sum_s;
+            s_sq[0] = sum_sq;
+        }
+    }
+#else
     const uint tid = gl_LocalInvocationID.x;
     s_sum[tid] = s;
     s_sq[tid] = sq;
@@ -925,6 +962,7 @@ void reduceShared(float s, float sq)
     if (tid < 2u)   { s_sum[tid] += s_sum[tid + 2u];   s_sq[tid] += s_sq[tid + 2u]; }
     barrier();
     if (tid == 0u)  { s_sum[0]   += s_sum[1];          s_sq[0]   += s_sq[1]; }
+#endif
 }
 
 void main()
@@ -957,7 +995,11 @@ void main()
             }
         }
         reduceShared(s, sq);
+#if NCNN_subgroup_ops
+        if (gl_SubgroupID == 0u && subgroupElect())
+#else
         if (tid == 0u)
+#endif
         {
             const uint off = (g * p.n_blocks + block_id) * 2u;
             stats_data[off + 0u] = s_sum[0];
@@ -966,6 +1008,29 @@ void main()
         return;
     }
 
+#if NCNN_subgroup_ops
+    if (gl_SubgroupID == 0u)
+    {
+        float ps = 0.0;
+        float psq = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < p.n_blocks; i += gl_SubgroupSize)
+        {
+            const uint off = (g * p.n_blocks + i) * 2u;
+            ps  += stats_data[off + 0u];
+            psq += stats_data[off + 1u];
+        }
+        const float total_s  = subgroupAdd(ps);
+        const float total_sq = subgroupAdd(psq);
+        if (subgroupElect())
+        {
+            const float m = total_s * p.inv_count;
+            const float v = max(total_sq * p.inv_count - m * m, 0.0);
+            s_sum[0] = m;
+            s_sq[0]  = inversesqrt(v + p.eps);
+        }
+    }
+    barrier();
+#else
     if (p.n_blocks == 1u)
     {
         if (tid == 0u)
@@ -1014,6 +1079,7 @@ void main()
         }
         barrier();
     }
+#endif
 
     const float mean = s_sum[0];
     const float rstd = s_sq[0];
@@ -1024,6 +1090,7 @@ void main()
         const float gamma_c = p.affine != 0u ? load_weight(c) : 1.0;
         const float beta_c = p.affine != 0u ? load_weight(p.channels + c) : 0.0;
         const float scale_c = gamma_c * rstd;
+        const float bias_c = fma(-mean, scale_c, beta_c);
 
         const uint seg_begin = c * p.cstep + row_start * p.w;
         const uint seg_end   = c * p.cstep + row_stop * p.w;
@@ -1032,13 +1099,13 @@ void main()
         const uint e_first = seg_begin + (seg_begin & 1u);
         for (uint e0 = e_first + 2u * tid; e0 < seg_end; e0 += 512u)
         {
-            const float n0 = (load_elem(e0) - mean) * scale_c + beta_c;
+            const float n0 = fma(load_elem(e0), scale_c, bias_c);
             uint word = packHalf2x16(vec2(n0, 0.0));
             const uint e1 = e0 + 1u;
             const uint off1 = e1 - c * p.cstep;
             if (e1 < chan_end && off1 < plane)
             {
-                const float n1 = (load_elem(e1) - mean) * scale_c + beta_c;
+                const float n1 = fma(load_elem(e1), scale_c, bias_c);
                 word |= packHalf2x16(vec2(n1, 0.0)) << 16;
             }
             else if (e1 == chan_end && p.n_blocks == 1u && (c + 1u) < p.channels)
@@ -1057,7 +1124,9 @@ void main()
                 }
                 const float gamma1 = p.affine != 0u ? load_weight(c1) : 1.0;
                 const float beta1  = p.affine != 0u ? load_weight(p.channels + c1) : 0.0;
-                const float n1 = (load_elem(e1) - m1) * (gamma1 * r1) + beta1;
+                const float scale1 = gamma1 * r1;
+                const float bias1  = fma(-m1, scale1, beta1);
+                const float n1 = fma(load_elem(e1), scale1, bias1);
                 word |= packHalf2x16(vec2(n1, 0.0)) << 16;
             }
             top_data[e0 >> 1] = word;
@@ -1065,7 +1134,7 @@ void main()
 #else
         for (uint e = seg_begin + tid; e < seg_end; e += 256u)
         {
-            top_data[e] = floatBitsToUint((load_elem(e) - mean) * scale_c + beta_c);
+            top_data[e] = floatBitsToUint(fma(load_elem(e), scale_c, bias_c));
         }
 #endif
     }
@@ -1078,6 +1147,11 @@ void main()
 // (gamma[4*p.channels] ++ beta[4*p.channels]).
 inline constexpr const char* kGroupNormPack4Comp = R"(
 #version 450
+
+#if NCNN_subgroup_ops
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
 
 layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -1105,8 +1179,13 @@ layout (push_constant) uniform parameter
     uint n_blocks;
 } p;
 
+#if NCNN_subgroup_ops
+shared float s_sum[64];
+shared float s_sq[64];
+#else
 shared float s_sum[256];
 shared float s_sq[256];
+#endif
 
 vec4 load_elem4(uint e)
 {
@@ -1143,6 +1222,33 @@ vec4 load_weight4(uint c4)
 
 void reduceShared(float s, float sq)
 {
+#if NCNN_subgroup_ops
+    s = subgroupAdd(s);
+    sq = subgroupAdd(sq);
+    if (subgroupElect())
+    {
+        s_sum[gl_SubgroupID] = s;
+        s_sq[gl_SubgroupID] = sq;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u)
+    {
+        float sum_s = 0.0;
+        float sum_sq = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize)
+        {
+            sum_s += s_sum[i];
+            sum_sq += s_sq[i];
+        }
+        sum_s = subgroupAdd(sum_s);
+        sum_sq = subgroupAdd(sum_sq);
+        if (subgroupElect())
+        {
+            s_sum[0] = sum_s;
+            s_sq[0] = sum_sq;
+        }
+    }
+#else
     const uint tid = gl_LocalInvocationID.x;
     s_sum[tid] = s;
     s_sq[tid] = sq;
@@ -1162,6 +1268,7 @@ void reduceShared(float s, float sq)
     if (tid < 2u)   { s_sum[tid] += s_sum[tid + 2u];   s_sq[tid] += s_sq[tid + 2u]; }
     barrier();
     if (tid == 0u)  { s_sum[0]   += s_sum[1];          s_sq[0]   += s_sq[1]; }
+#endif
 }
 
 void main()
@@ -1191,7 +1298,11 @@ void main()
             }
         }
         reduceShared(s, sq);
+#if NCNN_subgroup_ops
+        if (gl_SubgroupID == 0u && subgroupElect())
+#else
         if (tid == 0u)
+#endif
         {
             const uint off = (g * p.n_blocks + block_id) * 2u;
             stats_data[off + 0u] = s_sum[0];
@@ -1200,6 +1311,29 @@ void main()
         return;
     }
 
+#if NCNN_subgroup_ops
+    if (gl_SubgroupID == 0u)
+    {
+        float ps = 0.0;
+        float psq = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < p.n_blocks; i += gl_SubgroupSize)
+        {
+            const uint off = (g * p.n_blocks + i) * 2u;
+            ps  += stats_data[off + 0u];
+            psq += stats_data[off + 1u];
+        }
+        const float total_s  = subgroupAdd(ps);
+        const float total_sq = subgroupAdd(psq);
+        if (subgroupElect())
+        {
+            const float m = total_s * p.inv_count;
+            const float v = max(total_sq * p.inv_count - m * m, 0.0);
+            s_sum[0] = m;
+            s_sq[0]  = inversesqrt(v + p.eps);
+        }
+    }
+    barrier();
+#else
     if (p.n_blocks == 1u)
     {
         if (tid == 0u)
@@ -1248,6 +1382,7 @@ void main()
         }
         barrier();
     }
+#endif
 
     const float mean = s_sum[0];
     const float rstd = s_sq[0];
@@ -1258,11 +1393,12 @@ void main()
         const vec4 gamma4 = p.affine != 0u ? load_weight4(c4) : vec4(1.0);
         const vec4 beta4  = p.affine != 0u ? load_weight4(p.channels + c4) : vec4(0.0);
         const vec4 scale4 = gamma4 * rstd;
+        const vec4 bias4  = fma(vec4(-mean), scale4, beta4);
         const uint seg_begin = c4 * p.cstep + row_start * p.w;
         const uint seg_end   = c4 * p.cstep + row_stop * p.w;
         for (uint e = seg_begin + tid; e < seg_end; e += 256u)
         {
-            store_elem4(e, (load_elem4(e) - mean) * scale4 + beta4);
+            store_elem4(e, fma(load_elem4(e), scale4, bias4));
         }
     }
 }
@@ -1274,6 +1410,11 @@ void main()
 // (gamma[8*p.channels] ++ beta[8*p.channels]).
 inline constexpr const char* kGroupNormPack8Comp = R"(
 #version 450
+
+#if NCNN_subgroup_ops
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
 
 layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -1301,8 +1442,13 @@ layout (push_constant) uniform parameter
     uint n_blocks;
 } p;
 
+#if NCNN_subgroup_ops
+shared float s_sum[64];
+shared float s_sq[64];
+#else
 shared float s_sum[256];
 shared float s_sq[256];
+#endif
 
 void load_elem8(uint e, out vec4 lo, out vec4 hi)
 {
@@ -1343,6 +1489,33 @@ vec4 load_weight4(uint c4)
 
 void reduceShared(float s, float sq)
 {
+#if NCNN_subgroup_ops
+    s = subgroupAdd(s);
+    sq = subgroupAdd(sq);
+    if (subgroupElect())
+    {
+        s_sum[gl_SubgroupID] = s;
+        s_sq[gl_SubgroupID] = sq;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u)
+    {
+        float sum_s = 0.0;
+        float sum_sq = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize)
+        {
+            sum_s += s_sum[i];
+            sum_sq += s_sq[i];
+        }
+        sum_s = subgroupAdd(sum_s);
+        sum_sq = subgroupAdd(sum_sq);
+        if (subgroupElect())
+        {
+            s_sum[0] = sum_s;
+            s_sq[0] = sum_sq;
+        }
+    }
+#else
     const uint tid = gl_LocalInvocationID.x;
     s_sum[tid] = s;
     s_sq[tid] = sq;
@@ -1362,6 +1535,7 @@ void reduceShared(float s, float sq)
     if (tid < 2u)   { s_sum[tid] += s_sum[tid + 2u];   s_sq[tid] += s_sq[tid + 2u]; }
     barrier();
     if (tid == 0u)  { s_sum[0]   += s_sum[1];          s_sq[0]   += s_sq[1]; }
+#endif
 }
 
 void main()
@@ -1393,7 +1567,11 @@ void main()
             }
         }
         reduceShared(s, sq);
+#if NCNN_subgroup_ops
+        if (gl_SubgroupID == 0u && subgroupElect())
+#else
         if (tid == 0u)
+#endif
         {
             const uint off = (g * p.n_blocks + block_id) * 2u;
             stats_data[off + 0u] = s_sum[0];
@@ -1402,6 +1580,29 @@ void main()
         return;
     }
 
+#if NCNN_subgroup_ops
+    if (gl_SubgroupID == 0u)
+    {
+        float ps = 0.0;
+        float psq = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < p.n_blocks; i += gl_SubgroupSize)
+        {
+            const uint off = (g * p.n_blocks + i) * 2u;
+            ps  += stats_data[off + 0u];
+            psq += stats_data[off + 1u];
+        }
+        const float total_s  = subgroupAdd(ps);
+        const float total_sq = subgroupAdd(psq);
+        if (subgroupElect())
+        {
+            const float m = total_s * p.inv_count;
+            const float v = max(total_sq * p.inv_count - m * m, 0.0);
+            s_sum[0] = m;
+            s_sq[0]  = inversesqrt(v + p.eps);
+        }
+    }
+    barrier();
+#else
     if (p.n_blocks == 1u)
     {
         if (tid == 0u)
@@ -1450,6 +1651,7 @@ void main()
         }
         barrier();
     }
+#endif
 
     const float mean = s_sum[0];
     const float rstd = s_sq[0];
@@ -1463,14 +1665,16 @@ void main()
         const vec4 beta_hi  = p.affine != 0u ? load_weight4(2u * (p.channels + c8) + 1u) : vec4(0.0);
         const vec4 scale_lo = gamma_lo * rstd;
         const vec4 scale_hi = gamma_hi * rstd;
+        const vec4 bias_lo  = fma(vec4(-mean), scale_lo, beta_lo);
+        const vec4 bias_hi  = fma(vec4(-mean), scale_hi, beta_hi);
         const uint seg_begin = c8 * p.cstep + row_start * p.w;
         const uint seg_end   = c8 * p.cstep + row_stop * p.w;
         for (uint e = seg_begin + tid; e < seg_end; e += 256u)
         {
             vec4 lo, hi;
             load_elem8(e, lo, hi);
-            store_elem8(e, (lo - mean) * scale_lo + beta_lo,
-                           (hi - mean) * scale_hi + beta_hi);
+            store_elem8(e, fma(lo, scale_lo, bias_lo),
+                           fma(hi, scale_hi, bias_hi));
         }
     }
 }

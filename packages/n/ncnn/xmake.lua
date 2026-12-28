@@ -22,6 +22,7 @@ package("ncnn")
     -- package buildhash invalidates stale cached installs on CI (restore-keys)
     -- and persistent self-hosted runners (xmake hashes configs, not on_install).
     add_configs("overlay_rev",   {description = "Local ncnn overlay patch revision", default = "2", type = "string"})
+    add_configs("portable_subgroup_define", {description = "Define portable NCNN_subgroup_ops macro from opt.use_subgroup_ops", default = false, type = "boolean"})
     -- x86 kernel dispatch variants: "auto" probes the build host's CPU and
     -- skips compiling variants it could never dispatch to (they are
     -- runtime-dispatched, so this is dead weight). Falls back to upstream
@@ -118,13 +119,13 @@ package("ncnn")
 
         must_replace("CMakeLists.txt",
             'option(NCNN_VULKAN "vulkan compute support" OFF)',
-            'option(NCNN_VULKAN "vulkan compute support" OFF)\noption(NCNN_ONLINE_SPIRV "compile spirv online via glslang" ON)\noption(NCNN_SKIP_DEVICE_DEFINES "omit live GpuInfo macros from spirv compile" OFF)\noption(NCNN_PORTABLE_COOPMAT_DEFINE "define portable VK_KHR_cooperative_matrix macro under skip_device_defines" OFF)')
+            'option(NCNN_VULKAN "vulkan compute support" OFF)\noption(NCNN_ONLINE_SPIRV "compile spirv online via glslang" ON)\noption(NCNN_SKIP_DEVICE_DEFINES "omit live GpuInfo macros from spirv compile" OFF)\noption(NCNN_PORTABLE_COOPMAT_DEFINE "define portable VK_KHR_cooperative_matrix macro under skip_device_defines" OFF)\noption(NCNN_PORTABLE_SUBGROUP_DEFINE "define portable NCNN_subgroup_ops macro from opt.use_subgroup_ops" OFF)')
         must_replace("CMakeLists.txt",
             "if(NCNN_VULKAN)\n    if(NCNN_SYSTEM_GLSLANG)",
             "if(NCNN_VULKAN AND NCNN_ONLINE_SPIRV)\n    if(NCNN_SYSTEM_GLSLANG)")
         must_replace("src/platform.h.in",
             "#cmakedefine01 NCNN_VULKAN",
-            "#cmakedefine01 NCNN_VULKAN\n#cmakedefine01 NCNN_ONLINE_SPIRV\n#cmakedefine01 NCNN_SKIP_DEVICE_DEFINES\n#cmakedefine01 NCNN_PORTABLE_COOPMAT_DEFINE")
+            "#cmakedefine01 NCNN_VULKAN\n#cmakedefine01 NCNN_ONLINE_SPIRV\n#cmakedefine01 NCNN_SKIP_DEVICE_DEFINES\n#cmakedefine01 NCNN_PORTABLE_COOPMAT_DEFINE\n#cmakedefine01 NCNN_PORTABLE_SUBGROUP_DEFINE")
         must_replace("src/CMakeLists.txt",
 [[    # link in-house glslang
     target_include_directories(ncnn PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../>)
@@ -294,7 +295,14 @@ int compile_spirv_module(const char* comp_string, const Option& opt, std::vector
         must_replace("src/gpu.cpp",
 [[    // fill device macros
     {]],
-[[#if NCNN_SKIP_DEVICE_DEFINES
+[[#if NCNN_PORTABLE_SUBGROUP_DEFINE
+    if (opt.use_subgroup_ops)
+    {
+        custom_defines.append("NCNN_subgroup_ops", 1);
+    }
+#endif
+
+#if NCNN_SKIP_DEVICE_DEFINES
 #if NCNN_PORTABLE_COOPMAT_DEFINE
     if (opt.use_cooperative_matrix)
     {
@@ -506,6 +514,7 @@ pthread_once_t ncnn::KMPGlobal::is_initialized = PTHREAD_ONCE_INIT;
         table.insert(configs, "-DNCNN_ONLINE_SPIRV=" .. ((package:config("vulkan") and package:config("online_spirv")) and "ON" or "OFF"))
         table.insert(configs, "-DNCNN_SKIP_DEVICE_DEFINES=" .. (package:config("skip_device_defines") and "ON" or "OFF"))
         table.insert(configs, "-DNCNN_PORTABLE_COOPMAT_DEFINE=" .. (package:config("portable_coopmat_define") and "ON" or "OFF"))
+        table.insert(configs, "-DNCNN_PORTABLE_SUBGROUP_DEFINE=" .. (package:config("portable_subgroup_define") and "ON" or "OFF"))
         if package:config("x86_isa") == "auto" and os.host() == "linux"
                 and package:is_plat("linux") and package:is_arch("x86_64", "x64") and not package:is_cross() then
             -- try's return protocol differs between scopes; assign via closure.
