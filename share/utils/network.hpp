@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <expected>
@@ -12,6 +13,8 @@
 #include "stream_socket.hpp"
 
 namespace upix {
+
+class WakeSignal;
 
 // Maximum payload size for network messages (100 MB).
 inline constexpr uint32_t MAX_NETWORK_PAYLOAD = 100 * 1024 * 1024;
@@ -56,19 +59,27 @@ public:
     // merely stalled for a moment).
     void set_recv_timeout(int timeout_ms);
 
-#ifndef _WIN32
     enum class WaitResult {
-        Readable,  // Socket has data, EOF, or an error condition
-        Wakeup,    // wake_fd became readable (e.g. eventfd cancellation signal)
-        Timeout,   // timeout_ms elapsed with no event
-        Error,     // Socket is closed or poll() failed
+        Readable, // Socket has data, EOF, or an error condition
+        Wakeup,   // Wake handle became signaled (eventfd/pipe/WSAEVENT)
+        Timeout,  // timeout_ms elapsed with no event
+        Error,    // Socket is closed or wait failed
     };
 
-    // Block in poll() until this socket is readable (data, EOF, or error),
-    // `wake_fd` becomes readable (if >= 0), or `timeout_ms` expires (< 0 waits
-    // indefinitely, 0 polls without blocking). Retries EINTR while adjusting
-    // the remaining timeout. Acquires rx_mutex_ only, leaving tx_mutex_ free
-    // for concurrent sends.
+    // Block until this socket is readable (data, EOF, or error), the wake
+    // signal fires, or `timeout_ms` expires (< 0 waits indefinitely, 0 polls
+    // without blocking). Acquires rx_mutex_ only, leaving tx_mutex_ free for
+    // concurrent sends.
+    auto wait_readable(const WakeSignal& wake, int timeout_ms) -> WaitResult;
+    auto wait_readable(int timeout_ms) -> WaitResult;
+
+#ifdef _WIN32
+    // Windows low-level wait_readable using WSAEventSelect + WSAWaitForMultipleEvents.
+    // `wake_event` is an optional manual-reset WSAEVENT (nullptr = socket only).
+    auto wait_readable(void* wake_event, int timeout_ms) -> WaitResult;
+#else
+    // POSIX low-level wait_readable using poll() (kept for Android JNI callers
+    // passing a raw eventfd). Retries EINTR while adjusting remaining timeout.
     auto wait_readable(int wake_fd, int timeout_ms) -> WaitResult;
 #endif
 
@@ -104,6 +115,18 @@ private:
 
     std::string peer_address_;
     uint16_t peer_port_ = 0;
+#ifdef _WIN32
+    // Lazily bound via WSAEventSelect(FD_READ | FD_CLOSE) on first
+    // wait_readable(); owned by this socket and closed in raw_close().
+    // Written under wake_mutex_ so shutdown()/raw_wake() can safely signal it.
+    void* read_event_ = nullptr;
+    std::atomic<bool> shutdown_requested_{false};
+    // Mirror of SO_RCVTIMEO / SO_SNDTIMEO (-1 = infinite) so raw_send_some /
+    // raw_receive_some can honor timeouts via WSAPoll once WSAEventSelect puts
+    // the socket into non-blocking mode.
+    std::atomic<int> recv_timeout_ms_{-1};
+    std::atomic<int> send_timeout_ms_{-1};
+#endif
 };
 
 // TCP Server
