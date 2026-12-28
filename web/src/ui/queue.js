@@ -49,7 +49,7 @@ export function mountQueue({ host, store, actions }) {
   const cache = new Map();
 
   function createRow(item) {
-    const thumb = h('img', { class: 'q-thumb', alt: '', draggable: false, loading: 'lazy' });
+    const thumb = h('img', { class: 'q-thumb', alt: '', draggable: false, loading: 'lazy', decoding: 'async' });
     const dot = h('i', { class: 'status-dot' });
     const bar = progressBar(t('common.processingProgress'));
     const retry = h('button', {
@@ -73,8 +73,13 @@ export function mountQueue({ host, store, actions }) {
         const { activeId, running } = store.get();
         const st = STATUS[next.status] ?? STATUS.queued;
         const stLabel = t(st.key);
-        const thumbSrc = next.result?.url ?? next.url;
-        if (thumb.dataset.src !== thumbSrc) { thumb.dataset.src = thumbSrc; thumb.src = thumbSrc; }
+        const thumbSrc = next.thumbUrl || (next.thumbFailed || next.thumbUrl === undefined ? next.url : '');
+        if (thumbSrc) {
+          if (thumb.dataset.src !== thumbSrc) { thumb.dataset.src = thumbSrc; thumb.src = thumbSrc; }
+        } else if (thumb.dataset.src) {
+          delete thumb.dataset.src;
+          thumb.removeAttribute('src');
+        }
         dot.className = `status-dot is-${st.kind}`;
         el.dataset.status = next.status;
         select.setAttribute('aria-selected', String(next.id === activeId));

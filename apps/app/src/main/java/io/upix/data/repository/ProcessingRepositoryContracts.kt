@@ -35,6 +35,47 @@ interface InputSourceResolver {
         source: String,
         nested: Boolean
     ): List<ResolvedImageInput>
+
+    /**
+     * Counts processable images in a SAF folder tree using the shared enumeration path.
+     * Returns null when [source] is not a SAF folder source or enumeration fails.
+     */
+    fun countFolderImages(
+        source: String,
+        nested: Boolean
+    ): Int? = if (FolderInputInfo.isFolderSource(source)) {
+        enumerateImageInputs(source = source, nested = nested).size
+    } else {
+        null
+    }
+
+    /**
+     * Begins a scoped SAF tree enumeration cache session (e.g. a batch run).
+     * Closing the returned handle releases the scope and clears cached entries
+     * once no active scopes remain.
+     */
+    fun beginEnumerationCacheScope(): AutoCloseable = AutoCloseable {}
+
+    /**
+     * Invalidates cached SAF tree enumerations for [source] (both nested=true and nested=false),
+     * or all cached entries when [source] is null.
+     */
+    fun invalidateEnumerationCache(source: String? = null) {}
+
+    /**
+     * Records a single-image source URI or file path already validated on pick so
+     * run planning can skip redundant BitmapFactory bounds decoding.
+     */
+    fun markSourceValidated(source: String) {}
+
+    /**
+     * Returns cached enumeration results for ([source], [nested]) if present and unexpired,
+     * without triggering any I/O.
+     */
+    fun peekCachedEnumeration(
+        source: String,
+        nested: Boolean
+    ): List<ResolvedImageInput>? = null
 }
 
 /**

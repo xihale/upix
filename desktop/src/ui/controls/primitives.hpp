@@ -518,6 +518,9 @@ inline float progressSpring(ImGuiID id, float fraction01, float width) {
 }
 
 // Continuous "working" arc — not an entrance. `turnsPerSec` ~ 0.8.
+// Note: calls motion::markMotionActive() on every rendered frame when
+// !motion::reduceMotion(), which keeps the event loop polling continuously
+// instead of sleeping. Avoid using alongside long-running progress bars.
 inline void busyArc(ImDrawList* dl, ImVec2 center, float radius, ImU32 col, float stroke = dp(1.8f)) {
     if (!dl) return;
     const bool animating = ImGui::GetCurrentContext() && !motion::reduceMotion();

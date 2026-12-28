@@ -52,15 +52,19 @@ int test_pipeline_cache(ncnn::VulkanDevice* vkdev) {
 
     ncnn::Option opt_igpu;
     opt_igpu.use_vulkan_compute = true;
-    upix::apply_profile(opt_igpu, GpuPrecisionProfile::Integrated);
+    upix::apply_profile(opt_igpu, GpuPrecisionProfile::Integrated, false, false);
+
+    ncnn::Option opt_igpu_sg;
+    opt_igpu_sg.use_vulkan_compute = true;
+    upix::apply_profile(opt_igpu_sg, GpuPrecisionProfile::Integrated, true, false);
 
     ncnn::Option opt_dgpu;
     opt_dgpu.use_vulkan_compute = true;
-    upix::apply_profile(opt_dgpu, GpuPrecisionProfile::Discrete);
+    upix::apply_profile(opt_dgpu, GpuPrecisionProfile::Discrete, false, true);
 
     ncnn::Option opt_tc;
     opt_tc.use_vulkan_compute = true;
-    upix::apply_profile(opt_tc, GpuPrecisionProfile::DiscreteTensorCore);
+    upix::apply_profile(opt_tc, GpuPrecisionProfile::DiscreteTensorCore, true, true);
 
     auto p1 = acquire_custom_pipeline(vkdev, opt_igpu, CustomShader::ChwToHwc,
                                       upix::detail::kChwToHwcComp, 32, 8, 1);
@@ -70,8 +74,10 @@ int test_pipeline_cache(ncnn::VulkanDevice* vkdev) {
                                       upix::detail::kChwToHwcComp, 32, 8, 1);
     auto p4 = acquire_custom_pipeline(vkdev, opt_igpu, CustomShader::HwcToChw,
                                       upix::detail::kHwcToChwComp, 256, 1, 1);
+    auto p5 =
+        acquire_custom_pipeline(vkdev, opt_igpu_sg, CustomShader::ChwToHwc, upix::detail::kChwToHwcComp, 32, 8, 1);
 
-    if (!p1 || !p2 || !p3 || !p4) {
+    if (!p1 || !p2 || !p3 || !p4 || !p5) {
         std::cerr << "acquire_custom_pipeline returned null\n";
         return 1;
     }
@@ -79,7 +85,7 @@ int test_pipeline_cache(ncnn::VulkanDevice* vkdev) {
         std::cerr << "expected pipeline cache hit for identical (vkdev, option_key, shader)\n";
         return 1;
     }
-    if (p1.get() == p3.get()) {
+    if (p1.get() == p3.get() || p1.get() == p5.get()) {
         std::cerr << "expected distinct pipeline cache entries for different option_key\n";
         return 1;
     }
@@ -461,6 +467,15 @@ int main() {
         return 1;
     }
 
+    ncnn::Option igpu_sg;
+    upix::apply_profile(igpu_sg, GpuPrecisionProfile::Integrated, true, false);
+    if (!igpu_sg.use_fp16_packed || !igpu_sg.use_fp16_storage || igpu_sg.use_fp16_arithmetic ||
+        igpu_sg.use_fp16_uniform || igpu_sg.use_int8_uniform || igpu_sg.use_shader_local_memory ||
+        igpu_sg.use_cooperative_matrix || !igpu_sg.use_subgroup_ops || !igpu_sg.use_int8_storage) {
+        std::cerr << "integrated_subgroup profile bits wrong\n";
+        return 1;
+    }
+
     ncnn::Option dgpu;
     upix::apply_profile(dgpu, GpuPrecisionProfile::Discrete);
     // Frozen-pack contract (gpu_precision.hpp): discrete adds fp16 arithmetic
@@ -470,6 +485,31 @@ int main() {
         dgpu.use_fp16_uniform || !dgpu.use_shader_local_memory ||
         dgpu.use_cooperative_matrix || dgpu.use_subgroup_ops || !dgpu.use_int8_storage) {
         std::cerr << "discrete profile bits wrong\n";
+        return 1;
+    }
+
+    ncnn::Option dgpu_sg;
+    upix::apply_profile(dgpu_sg, GpuPrecisionProfile::Discrete, true, true);
+    if (!dgpu_sg.use_fp16_arithmetic || !dgpu_sg.use_fp16_packed || !dgpu_sg.use_fp16_storage ||
+        dgpu_sg.use_fp16_uniform || dgpu_sg.use_int8_uniform || !dgpu_sg.use_shader_local_memory ||
+        dgpu_sg.use_cooperative_matrix || !dgpu_sg.use_subgroup_ops || !dgpu_sg.use_int8_storage) {
+        std::cerr << "discrete_subgroup profile bits wrong\n";
+        return 1;
+    }
+
+    ncnn::Option dgpu_no_lm;
+    upix::apply_profile(dgpu_no_lm, GpuPrecisionProfile::Discrete, false, false);
+    if (!dgpu_no_lm.use_fp16_arithmetic || dgpu_no_lm.use_shader_local_memory || dgpu_no_lm.use_cooperative_matrix ||
+        dgpu_no_lm.use_subgroup_ops) {
+        std::cerr << "discrete_no_local_mem profile bits wrong\n";
+        return 1;
+    }
+
+    ncnn::Option dgpu_no_lm_sg;
+    upix::apply_profile(dgpu_no_lm_sg, GpuPrecisionProfile::Discrete, true, false);
+    if (!dgpu_no_lm_sg.use_fp16_arithmetic || dgpu_no_lm_sg.use_shader_local_memory ||
+        dgpu_no_lm_sg.use_cooperative_matrix || !dgpu_no_lm_sg.use_subgroup_ops) {
+        std::cerr << "discrete_no_local_mem_subgroup profile bits wrong\n";
         return 1;
     }
 
@@ -483,11 +523,27 @@ int main() {
         return 1;
     }
 
-    if (upix::option_key(igpu) == upix::option_key(dgpu) ||
-        upix::option_key(igpu) == upix::option_key(dgpu_tc) ||
-        upix::option_key(dgpu) == upix::option_key(dgpu_tc)) {
-        std::cerr << "profile keys collided\n";
+    ncnn::Option dgpu_tc_no_lm;
+    upix::apply_profile(dgpu_tc_no_lm, GpuPrecisionProfile::DiscreteTensorCore, true, false);
+    if (!dgpu_tc_no_lm.use_fp16_arithmetic || !dgpu_tc_no_lm.use_fp16_packed || !dgpu_tc_no_lm.use_fp16_storage ||
+        dgpu_tc_no_lm.use_fp16_uniform || dgpu_tc_no_lm.use_shader_local_memory ||
+        !dgpu_tc_no_lm.use_cooperative_matrix || !dgpu_tc_no_lm.use_subgroup_ops || !dgpu_tc_no_lm.use_int8_storage) {
+        std::cerr << "discrete_tensor_core_no_local_mem profile bits wrong\n";
         return 1;
+    }
+
+    const uint32_t all_profile_keys[] = {
+        upix::option_key(igpu),    upix::option_key(igpu_sg),       upix::option_key(dgpu),
+        upix::option_key(dgpu_sg), upix::option_key(dgpu_no_lm),    upix::option_key(dgpu_no_lm_sg),
+        upix::option_key(dgpu_tc), upix::option_key(dgpu_tc_no_lm),
+    };
+    for (size_t i = 0; i < std::size(all_profile_keys); ++i) {
+        for (size_t j = i + 1; j < std::size(all_profile_keys); ++j) {
+            if (all_profile_keys[i] == all_profile_keys[j]) {
+                std::cerr << "profile keys collided: idx " << i << " and " << j << "\n";
+                return 1;
+            }
+        }
     }
 
     GpuFeatureCaps phone;
@@ -505,6 +561,15 @@ int main() {
         std::cerr << "phone should pick integrated even with arith/coopmat support\n";
         return 1;
     }
+    {
+        ncnn::Option phone_opt;
+        upix::apply_profile(phone_opt, *p, phone.subgroup_ops, phone.discrete);
+        if (!phone_opt.use_subgroup_ops || phone_opt.use_fp16_arithmetic || phone_opt.use_cooperative_matrix ||
+            phone_opt.use_shader_local_memory) {
+            std::cerr << "mobile GPU with subgroup_ops should run Integrated + subgroup_ops=true\n";
+            return 1;
+        }
+    }
 
     // Mobile vendor reporting discrete=true must still be excluded from
     // DiscreteTensorCore and Discrete unless force_fp16_arith is set.
@@ -516,24 +581,54 @@ int main() {
         return 1;
     }
 
-    // Non-discrete GPU with force_fp16_arith and coopmat should pick Discrete,
-    // not DiscreteTensorCore.
-    GpuFeatureCaps igpu_caps;
-    igpu_caps.discrete = false;
-    igpu_caps.fp16_packed = true;
-    igpu_caps.fp16_storage = true;
-    igpu_caps.fp16_arithmetic = true;
-    igpu_caps.int8_packed = true;
-    igpu_caps.int8_storage = true;
-    igpu_caps.cooperative_matrix = true;
-    igpu_caps.subgroup_ops = true;
-    p = upix::select_profile(igpu_caps, true);
+    // Capable non-mobile APU selects DiscreteTensorCore with local_memory=false
+    // so ncnn::Net::load_param() does not sanitize the frozen option_key.
+    GpuFeatureCaps apu_caps;
+    apu_caps.discrete = false;
+    apu_caps.fp16_packed = true;
+    apu_caps.fp16_storage = true;
+    apu_caps.fp16_arithmetic = true;
+    apu_caps.int8_packed = true;
+    apu_caps.int8_storage = true;
+    apu_caps.cooperative_matrix = true;
+    apu_caps.subgroup_ops = true;
+    p = upix::select_profile(apu_caps, false);
+    if (!p || *p != GpuPrecisionProfile::DiscreteTensorCore) {
+        std::cerr << "capable non-mobile APU should pick discrete_tensor_core\n";
+        return 1;
+    }
+    {
+        ncnn::Option apu_opt;
+        upix::apply_profile(apu_opt, *p, apu_caps.subgroup_ops, apu_caps.discrete);
+        if (upix::option_key(apu_opt) != upix::option_key(dgpu_tc_no_lm)) {
+            std::cerr << "capable APU option_key should match discrete_tensor_core_no_local_mem\n";
+            return 1;
+        }
+    }
+
+    // Capable non-mobile APU with disable_coopmat=true falls back to Integrated
+    // (or Discrete when force_fp16_arith=true), preserving subgroup_ops=true.
+    p = upix::select_profile(apu_caps, false, true);
+    if (!p || *p != GpuPrecisionProfile::Integrated) {
+        std::cerr << "capable APU with disable_coopmat=true should fall back to integrated\n";
+        return 1;
+    }
+    p = upix::select_profile(apu_caps, true, true);
     if (!p || *p != GpuPrecisionProfile::Discrete) {
-        std::cerr << "iGPU with force_fp16_arith should pick discrete, not tensor core\n";
+        std::cerr << "capable APU with force_fp16_arith + disable_coopmat should pick discrete\n";
         return 1;
     }
 
-    // Discrete GPU without cooperative matrix / subgroup falls back to Discrete.
+    // Non-mobile iGPU without coopmat stays on Integrated by default (with subgroup_ops=true).
+    GpuFeatureCaps igpu_no_cm = apu_caps;
+    igpu_no_cm.cooperative_matrix = false;
+    p = upix::select_profile(igpu_no_cm, false);
+    if (!p || *p != GpuPrecisionProfile::Integrated) {
+        std::cerr << "iGPU without coopmat should pick integrated\n";
+        return 1;
+    }
+
+    // Discrete GPU without cooperative matrix / subgroup falls back to Discrete (subgroup_ops=false).
     GpuFeatureCaps nvidia;
     nvidia.discrete = true;
     nvidia.fp16_packed = true;
@@ -544,6 +639,11 @@ int main() {
     p = upix::select_profile(nvidia, false);
     if (!p || *p != GpuPrecisionProfile::Discrete) {
         std::cerr << "dGPU without coopmat should pick discrete\n";
+        return 1;
+    }
+    if (upix::profile_supported(nvidia, GpuPrecisionProfile::Discrete, true) ||
+        upix::profile_supported(nvidia, GpuPrecisionProfile::Integrated, true)) {
+        std::cerr << "profile_supported should reject use_subgroup_ops when caps.subgroup_ops=false\n";
         return 1;
     }
 
@@ -557,7 +657,7 @@ int main() {
         return 1;
     }
 
-    // Subgroup ops without cooperative matrix must fall back to Discrete.
+    // Subgroup ops without cooperative matrix picks Discrete with subgroup_ops=true.
     GpuFeatureCaps nvidia_no_cm = nvidia;
     nvidia_no_cm.cooperative_matrix = false;
     nvidia_no_cm.subgroup_ops = true;
@@ -565,6 +665,14 @@ int main() {
     if (!p || *p != GpuPrecisionProfile::Discrete) {
         std::cerr << "dGPU without cooperative_matrix should fall back to discrete\n";
         return 1;
+    }
+    {
+        ncnn::Option opt;
+        upix::apply_profile(opt, *p, nvidia_no_cm.subgroup_ops, nvidia_no_cm.discrete);
+        if (upix::option_key(opt) != upix::option_key(dgpu_sg)) {
+            std::cerr << "non-TensorCore dGPU with subgroup_ops should match discrete_subgroup\n";
+            return 1;
+        }
     }
 
     // Capable discrete GPU selects DiscreteTensorCore.
@@ -577,11 +685,19 @@ int main() {
         return 1;
     }
 
-    // Opt-out disable_coopmat forces fallback to Discrete.
+    // Opt-out disable_coopmat forces fallback to Discrete while preserving subgroup_ops=true.
     p = upix::select_profile(rtx4060, false, true);
     if (!p || *p != GpuPrecisionProfile::Discrete) {
         std::cerr << "disable_coopmat=true should fall back to discrete\n";
         return 1;
+    }
+    {
+        ncnn::Option opt;
+        upix::apply_profile(opt, *p, rtx4060.subgroup_ops, rtx4060.discrete);
+        if (!opt.use_subgroup_ops || opt.use_cooperative_matrix || upix::option_key(opt) != upix::option_key(dgpu_sg)) {
+            std::cerr << "disable_coopmat=true on RTX should retain subgroup_ops=true\n";
+            return 1;
+        }
     }
 
     // Missing fp16_arithmetic disqualifies both Discrete and DiscreteTensorCore.
@@ -613,17 +729,12 @@ int main() {
         std::cerr << "failed to load embedded SPIR-V pack\n";
         return 1;
     }
-    const uint32_t profile_keys[] = {
-        upix::option_key(igpu),
-        upix::option_key(dgpu),
-        upix::option_key(dgpu_tc),
-    };
     const int high_index_shaders[] = {
         ncnn::LayerShaderType::sdpa_cross,
         ncnn::LayerShaderType::rotaryembed,
         ncnn::LayerShaderType::convert_ycbcr,
     };
-    for (uint32_t key : profile_keys) {
+    for (uint32_t key : all_profile_keys) {
         for (int idx : high_index_shaders) {
             if (idx <= 239) {
                 std::cerr << "expected high-index shader > 239, got " << idx << "\n";
@@ -645,8 +756,8 @@ int main() {
         ncnn::LayerShaderType::deconvolution_gemm_packed,
     };
     const uint32_t discrete_keys[] = {
-        upix::option_key(dgpu),
-        upix::option_key(dgpu_tc),
+        upix::option_key(dgpu),          upix::option_key(dgpu_sg), upix::option_key(dgpu_no_lm),
+        upix::option_key(dgpu_no_lm_sg), upix::option_key(dgpu_tc), upix::option_key(dgpu_tc_no_lm),
     };
     for (uint32_t key : discrete_keys) {
         for (int idx : discrete_local_mem_shaders) {
@@ -661,9 +772,10 @@ int main() {
     }
 #endif
 
-    std::cout << "ok integrated=0x" << std::hex << upix::option_key(igpu)
-              << " discrete=0x" << upix::option_key(dgpu)
-              << " discrete_tensor_core=0x" << upix::option_key(dgpu_tc) << std::dec << "\n";
+    std::cout << "ok integrated=0x" << std::hex << upix::option_key(igpu) << " integrated_sg=0x"
+              << upix::option_key(igpu_sg) << " discrete=0x" << upix::option_key(dgpu) << " discrete_sg=0x"
+              << upix::option_key(dgpu_sg) << " discrete_tc=0x" << upix::option_key(dgpu_tc) << " discrete_tc_no_lm=0x"
+              << upix::option_key(dgpu_tc_no_lm) << std::dec << "\n";
 
 #if NCNN_VULKAN
     upix::spirv_pack::register_ncnn_lookup();

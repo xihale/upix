@@ -1393,7 +1393,7 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
                 if (!profile) {
                     fallback_cpu("GPU lacks frozen SPIR-V pack features");
                 } else {
-                    apply_profile(net_->opt, *profile);
+                    apply_profile(net_->opt, *profile, caps.subgroup_ops, caps.discrete);
                     net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
                         kIsAndroid, default_opt.openmp_blocktime, openmp_blocktime_env,
                         /*is_gpu=*/true);
@@ -2396,12 +2396,9 @@ auto NCNNEngineImpl::process_u8(
 
     bool NCNNEngineImpl::supports_gpu_tile_pipeline_tta() const {
 #if NCNN_VULKAN
-        return (!model_has_border_crop_ || model_prepadding_ > 0) &&
-               current_device_ == DeviceType::GPU_VULKAN &&
-               vkdev_ != nullptr &&
-               gpu_tile_pipeline_ready_ &&
-               gpu_crop_pipeline_ready_ &&
-               (!gpu_layout_u8_pipeline_ready_ || gpu_crop_u8_pipeline_ready_);
+        return (!model_has_border_crop_ || model_prepadding_ > 0) && current_device_ == DeviceType::GPU_VULKAN &&
+               vkdev_ != nullptr && gpu_tile_pipeline_ready_ && accumulate_tta_tile_pipeline_ != nullptr &&
+               gpu_crop_pipeline_ready_ && (!gpu_layout_u8_pipeline_ready_ || gpu_crop_u8_pipeline_ready_);
 #else
         return false;
 #endif
@@ -2458,6 +2455,7 @@ auto NCNNEngineImpl::process_u8(
         gpu_layout_u8_pipeline_ready_ = false;
         clear_output_pipeline_.reset();
         blend_tile_pipeline_.reset();
+        accumulate_tta_tile_pipeline_.reset();
         normalize_output_pipeline_.reset();
         normalize_quantize_output_pipeline_.reset();
         gpu_crop_pipeline_ready_ = false;

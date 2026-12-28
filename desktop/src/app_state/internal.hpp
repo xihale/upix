@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -113,6 +114,104 @@ struct DownloadProgressCoalescer {
 // Applies a coalesced download percentage to `snap` only if the download is
 // still active for `name` and has not been cancelled. Returns true if applied.
 bool applyDownloadProgress(Snapshot& snap, const std::string& name, int pct, bool cancelled);
+
+struct JobProgressValues {
+    int percent = 0;
+    int tiles_done = 0;
+    int tiles_total = 0;
+    int eta_sec = 0;
+
+    bool operator==(const JobProgressValues&) const noexcept = default;
+};
+
+// Deduplicates and rate-limits local job tile progress callbacks so unchanged
+// visible values trigger zero AppState::post() wakeups and intermediate updates
+// respect a minimum emit interval, while boundary transitions (first progress,
+// completion, or total_tiles changes) bypass the interval immediately.
+struct JobProgressCoalescer {
+    using Clock = std::chrono::steady_clock;
+    static constexpr Clock::duration kDefaultMinInterval = std::chrono::milliseconds(100);
+
+    explicit JobProgressCoalescer(Clock::duration interval = kDefaultMinInterval) noexcept
+        : min_interval(interval) {}
+
+    Clock::duration min_interval = kDefaultMinInterval;
+    mutable std::mutex mtx;
+    bool posted = false;
+    bool has_emitted = false;
+    JobProgressValues last_emitted{};
+    JobProgressValues latest{};
+    Clock::time_point last_emit_time{};
+
+    // Called on the batch worker thread. Returns true when the caller should
+    // enqueue a UI update closure via AppState::post().
+    bool submit(int completed_tiles, int total_tiles, int eta_sec,
+                Clock::time_point now = Clock::now()) {
+        if (total_tiles <= 0) return false;
+        const int clamped_done = std::clamp(completed_tiles, 0, total_tiles);
+        const int pct = std::clamp(
+            static_cast<int>((static_cast<std::int64_t>(clamped_done) * 100) / total_tiles),
+            0, 100);
+        const JobProgressValues next{pct, clamped_done, total_tiles, std::max(0, eta_sec)};
+
+        std::lock_guard<std::mutex> lk(mtx);
+        if (has_emitted && next == last_emitted) {
+            return false;
+        }
+        const bool is_boundary =
+            !has_emitted ||
+            clamped_done == total_tiles ||
+            pct == 100 ||
+            total_tiles != last_emitted.tiles_total;
+        latest = next;
+        if (!is_boundary && (now - last_emit_time) < min_interval) {
+            return false;
+        }
+        has_emitted = true;
+        last_emitted = next;
+        last_emit_time = now;
+        if (posted) {
+            return false;
+        }
+        posted = true;
+        return true;
+    }
+
+    // Called on the UI thread inside the posted closure. Clears `posted` and
+    // returns the latest progress values atomically with respect to submit().
+    JobProgressValues consume() {
+        std::lock_guard<std::mutex> lk(mtx);
+        posted = false;
+        if (has_emitted) {
+            last_emitted = latest;
+        }
+        return latest;
+    }
+
+    // Resets deduplication and throttling state when a batch advances to the
+    // next file so initial progress for the new file posts promptly.
+    void reset() {
+        std::lock_guard<std::mutex> lk(mtx);
+        posted = false;
+        has_emitted = false;
+        last_emitted = JobProgressValues{};
+        last_emit_time = Clock::time_point{};
+    }
+};
+
+// Clamps a host task progress float to -1 (when negative or NaN) or 0..100.
+inline int clampHostTaskPercent(float prog) noexcept {
+    if (!(prog >= 0.0f)) return -1;
+    if (prog >= 1.0f) return 100;
+    return std::clamp(static_cast<int>(prog * 100.0f), 0, 100);
+}
+
+// Updates `task_pct` atomically and returns true only when the clamped integer
+// percentage changed, suppressing redundant HostWorker::notify() wakeups.
+inline bool updateHostTaskPercent(std::atomic<int>& task_pct, float prog) noexcept {
+    const int pct = clampHostTaskPercent(prog);
+    return task_pct.exchange(pct, std::memory_order_acq_rel) != pct;
+}
 
 std::string formatHostLog(const char* tag, const std::string& msg);
 void appendHostLog(HostState& host, std::string line);
