@@ -250,7 +250,6 @@ bool UploadVulkanTextureFromRgba(std::vector<uint8_t> rgba, int w, int h,
     return true;
 }
 
-<<<<<<< HEAD
 constexpr int kMaxAnimPreviewFrames = 64;
 constexpr uint64_t kMaxAnimPreviewBytes = 64ull * 1024ull * 1024ull; // 64 MiB VRAM cap per stage slot
 constexpr uint64_t kMaxAnimPreviewFileBytes = 128ull * 1024ull * 1024ull;
