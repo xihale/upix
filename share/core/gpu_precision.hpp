@@ -7,12 +7,19 @@
 //   Integrated         — phones / laptop iGPUs: fp16 packed+storage, fp32 math
 //                        (Adreno/Mali residual blocks overflow fp16's 65504 range).
 //   Discrete           — PC dGPUs without cooperative matrix: fp16 packed+storage+arith.
-//   DiscreteTensorCore — capable PC dGPUs: Discrete + VK_KHR_cooperative_matrix
-//                        + subgroup ops (accelerates convolutions on Tensor Cores).
+//   DiscreteTensorCore — capable non-mobile GPUs/APUs: fp16 packed+storage+arith +
+//                        VK_KHR_cooperative_matrix + subgroup ops (accelerates
+//                        convolutions on Tensor Cores / matrix units).
 //
-// use_shader_local_memory is ON for Discrete and DiscreteTensorCore profiles
-// (shared-memory tiling for winograd/gemm/deconvolution) and OFF on Integrated
-// (mobile/iGPU tile caches). The vendored ncnn overlay patches lfpvec4 under
+// use_subgroup_ops is decoupled from DiscreteTensorCore so any subgroup-capable
+// GPU (Integrated, Discrete, mobile, or UPIX_GPU_DISABLE_COOPMAT=1 runs) can
+// enable subgroup reductions and subgroup GEMM.
+//
+// use_shader_local_memory is ON for Discrete and DiscreteTensorCore on discrete
+// GPUs (shared-memory tiling for winograd/gemm/deconvolution) and OFF on
+// Integrated or non-discrete APUs (matching ncnn::Net::load_param()'s
+// `info.type() != 0` rule so the frozen pack key never diverges). The vendored
+// ncnn overlay patches lfpvec4 under
 // fp16_storage + fp16_arithmetic (without fp16_uniform) to use portable uvec2
 // + packFloat2x16/unpackFloat2x16 instead of uint64_t + pack64, eliminating
 // local-memory pack4 compile holes under the frozen dump. fp16 arithmetic
@@ -78,21 +85,22 @@ inline const char* profile_name(GpuPrecisionProfile profile) {
     return "unknown";
 }
 
-inline void apply_profile(ncnn::Option& opt, GpuPrecisionProfile profile) {
-    const bool discrete = profile == GpuPrecisionProfile::Discrete ||
-                          profile == GpuPrecisionProfile::DiscreteTensorCore;
+inline void apply_profile(ncnn::Option& opt, GpuPrecisionProfile profile, bool use_subgroup_ops = false,
+                          bool allow_shader_local_memory = true) {
+    const bool fp16_arith =
+        profile == GpuPrecisionProfile::Discrete || profile == GpuPrecisionProfile::DiscreteTensorCore;
     const bool tensor_core = profile == GpuPrecisionProfile::DiscreteTensorCore;
     opt.use_fp16_packed = true;
     opt.use_fp16_storage = true;
-    opt.use_fp16_arithmetic = discrete;
+    opt.use_fp16_arithmetic = fp16_arith;
     opt.use_fp16_uniform = false;
     opt.use_int8_packed = true;
     opt.use_int8_storage = true;
     opt.use_int8_arithmetic = false;
     opt.use_int8_uniform = false;
-    opt.use_shader_local_memory = discrete;
+    opt.use_shader_local_memory = fp16_arith && allow_shader_local_memory;
     opt.use_cooperative_matrix = tensor_core;
-    opt.use_subgroup_ops = tensor_core;
+    opt.use_subgroup_ops = tensor_core || use_subgroup_ops;
 }
 
 #if NCNN_VULKAN
@@ -125,8 +133,11 @@ inline GpuFeatureCaps gpu_feature_caps(const ncnn::GpuInfo& info) {
 }
 #endif
 
-inline bool profile_supported(const GpuFeatureCaps& caps, GpuPrecisionProfile profile) {
+inline bool profile_supported(const GpuFeatureCaps& caps, GpuPrecisionProfile profile, bool use_subgroup_ops = false) {
     if (!caps.fp16_packed || !caps.fp16_storage || !caps.int8_packed || !caps.int8_storage) {
+        return false;
+    }
+    if (use_subgroup_ops && !caps.subgroup_ops) {
         return false;
     }
     if ((profile == GpuPrecisionProfile::Discrete ||
@@ -144,12 +155,10 @@ inline bool profile_supported(const GpuFeatureCaps& caps, GpuPrecisionProfile pr
 inline std::optional<GpuPrecisionProfile> select_profile(const GpuFeatureCaps& caps,
                                                          bool force_fp16_arith,
                                                          bool disable_coopmat = false) {
-    const bool is_non_mobile_discrete = caps.discrete && !caps.mobile_vendor;
-    if (is_non_mobile_discrete && !disable_coopmat &&
-        profile_supported(caps, GpuPrecisionProfile::DiscreteTensorCore)) {
+    if (!caps.mobile_vendor && !disable_coopmat && profile_supported(caps, GpuPrecisionProfile::DiscreteTensorCore)) {
         return GpuPrecisionProfile::DiscreteTensorCore;
     }
-    const bool want_discrete = force_fp16_arith || is_non_mobile_discrete;
+    const bool want_discrete = force_fp16_arith || (caps.discrete && !caps.mobile_vendor);
     if (want_discrete && profile_supported(caps, GpuPrecisionProfile::Discrete)) {
         return GpuPrecisionProfile::Discrete;
     }
