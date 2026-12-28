@@ -77,11 +77,11 @@ struct CoordinatorTestAccess {
                                    const std::vector<uint8_t>& compressed, std::vector<uint8_t>& pixels_out,
                                    int& width_out, int& height_out, int& channels_out,
                                    ImageMetadata& metadata_out) -> std::optional<std::string> {
-        bool is_animated_out = false;
-        int frame_count_out = 1;
-        std::string animated_input_format_out;
+        bool is_animated = false;
+        int frame_count = 1;
+        std::string animated_input_format;
         return coord.prepare_task_input(task, compressed, pixels_out, width_out, height_out, channels_out, metadata_out,
-                                        is_animated_out, frame_count_out, animated_input_format_out);
+                                        is_animated, frame_count, animated_input_format);
     }
 };
 
@@ -2198,6 +2198,113 @@ int main() {
                 CHECK(dec.has_value());
                 CHECK(dec->width() == 24 && dec->height() == 16);
             }
+            // Direct Image::take_u8_pixels() contract test: moves 8-bit buffer
+            // without reallocating, trims +16 upload slack to exact size(),
+            // resets moved-from Image to invalid, and converts 16-bit images.
+            {
+                Image img8(17, 13, 3, 8);
+                for (size_t i = 0; i < img8.size(); ++i) {
+                    img8.data()[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+                }
+                const uint8_t* orig_ptr = img8.data();
+                const size_t orig_size = img8.size();
+                std::vector<uint8_t> moved = img8.take_u8_pixels();
+                CHECK(moved.data() == orig_ptr);
+                CHECK(moved.size() == orig_size);
+                CHECK(!img8.valid());
+                CHECK(img8.width() == 0 && img8.height() == 0);
+                for (size_t i = 0; i < orig_size; ++i) {
+                    CHECK(moved[i] == static_cast<uint8_t>((i * 37u + 11u) & 0xFFu));
+                }
+
+                Image img16(11, 7, 3, 16);
+                for (size_t i = 0; i < img16.sample_count(); ++i) {
+                    img16.data16()[i] = static_cast<uint16_t>((i * 1009u + 73u) & 0xFFFFu);
+                }
+                std::vector<uint8_t> conv = img16.take_u8_pixels();
+                CHECK(conv.size() == 11u * 7u * 3u);
+                CHECK(!img16.valid());
+                for (size_t i = 0; i < conv.size(); ++i) {
+                    CHECK(conv[i] == Image::downconvert_u16_to_u8(static_cast<uint16_t>((i * 1009u + 73u) & 0xFFFFu)));
+                }
+
+                Image empty;
+                CHECK(empty.take_u8_pixels().empty());
+                std::println("OK Image::take_u8_pixels moved 8-bit buffer without copy and trimmed slack");
+            }
+
+            // Bounded MSG_CLIENT_RESPONSE + MSG_CLIENT_DATA chunked response test:
+            // An incompressible PNG result > CLIENT_DATA_CHUNK_BYTES (8 MiB) must
+            // cap the leading MSG_CLIENT_RESPONSE frame to sizeof(ClientTaskResponse)
+            // + CLIENT_DATA_CHUNK_BYTES and stream remaining bytes as <=8 MiB
+            // MSG_CLIENT_DATA frames matching jni_remote_session.cpp reassembly.
+            {
+                constexpr int kNoiseW = 1920;
+                constexpr int kNoiseH = 1600;
+                std::mt19937 rng(0xC41A7E01U);
+                Image noise_img(kNoiseW, kNoiseH, 3, 8);
+                for (size_t i = 0; i < noise_img.size(); ++i) {
+                    noise_img.data()[i] = static_cast<uint8_t>(rng());
+                }
+                auto noise_png = noise_img.save_to_memory("png", 61);
+                CHECK(noise_png.has_value());
+                CHECK(noise_png->size() > CLIENT_DATA_CHUNK_BYTES);
+
+                ClientTaskSubmit t = make_task(*noise_png, "fake-payload-x1", "png", 512);
+                std::strncpy(t.output_format, "png", sizeof(t.output_format) - 1);
+                t.tile_overlap = 0;
+                t.output_quality = 61;
+                CHECK(send_sealed(fsock, *fsession, MessageType::MSG_CLIENT_SUBMIT, &t, sizeof(t)));
+                for (size_t off = 0; off < noise_png->size(); off += CLIENT_DATA_CHUNK_BYTES) {
+                    const size_t n = std::min<size_t>(CLIENT_DATA_CHUNK_BYTES, noise_png->size() - off);
+                    CHECK(send_sealed(fsock, *fsession, MessageType::MSG_CLIENT_DATA, noise_png->data() + off, n));
+                }
+
+                std::vector<uint8_t> assembled;
+                bool have_response = false;
+                size_t expected_total = 0;
+                size_t data_chunks = 0;
+                while (true) {
+                    auto frame = recv_sealed(fsock, *fsession);
+                    CHECK(frame.has_value());
+                    if (frame->first.type == MessageType::MSG_TASK_PROGRESS) {
+                        continue;
+                    }
+                    if (frame->first.type == MessageType::MSG_CLIENT_DATA) {
+                        CHECK(have_response);
+                        CHECK(frame->second.size() > 0);
+                        CHECK(frame->second.size() <= CLIENT_DATA_CHUNK_BYTES);
+                        ++data_chunks;
+                        assembled.insert(assembled.end(), frame->second.begin(), frame->second.end());
+                        if (assembled.size() >= expected_total) {
+                            break;
+                        }
+                        continue;
+                    }
+                    CHECK(frame->first.type == MessageType::MSG_CLIENT_RESPONSE);
+                    CHECK(!have_response);
+                    have_response = true;
+                    CHECK(frame->second.size() == sizeof(ClientTaskResponse) + CLIENT_DATA_CHUNK_BYTES);
+                    assembled = std::move(frame->second);
+                    const auto* hdr = reinterpret_cast<const ClientTaskResponse*>(assembled.data());
+                    CHECK(hdr->success == 1);
+                    CHECK(hdr->result_data_length > CLIENT_DATA_CHUNK_BYTES);
+                    expected_total = sizeof(ClientTaskResponse) + hdr->result_data_length;
+                }
+                CHECK(data_chunks >= 1);
+                CHECK(assembled.size() == expected_total);
+
+                const std::span<const uint8_t> png_span(assembled.data() + sizeof(ClientTaskResponse),
+                                                        assembled.size() - sizeof(ClientTaskResponse));
+                auto dec = Image::load_from_memory("png", png_span);
+                CHECK(dec.has_value());
+                CHECK(dec->width() == kNoiseW && dec->height() == kNoiseH && dec->channels() == 3);
+                CHECK(std::memcmp(dec->data(), noise_img.data(), noise_img.size()) == 0);
+                std::println(
+                    "OK bounded 8 MiB MSG_CLIENT_RESPONSE + {} MSG_CLIENT_DATA chunk(s) ({} bytes) decoded bit-exact",
+                    data_chunks, png_span.size());
+            }
+
             fsock.close();
             fake_coord.stop();
             std::println("OK pipelined 5x multi-chunk batch + 16-bit PNG/TIFF offload passed");

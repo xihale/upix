@@ -169,6 +169,49 @@ function resolveAutoBackend({ caps, modelName = '', batchSizeHint = 1, webnnBack
   return { backend: webgpuOk ? 'webgpu' : 'wasm', webnnDevice: 'gpu' };
 }
 
+const WEBNN_ALL_DEVICES = ['gpu', 'npu', 'cpu'];
+
+function normalizeWebNnProbeRequest(probeWebNnOpt) {
+  if (!probeWebNnOpt) {
+    return { eager: false, devices: null, stopOnFirstAvailable: false };
+  }
+  if (probeWebNnOpt === true) {
+    return { eager: true, devices: WEBNN_ALL_DEVICES, stopOnFirstAvailable: false };
+  }
+  if (typeof probeWebNnOpt === 'object') {
+    const rawDevices = probeWebNnOpt.devices;
+    const devices = rawDevices == null
+      ? WEBNN_ALL_DEVICES
+      : (Array.isArray(rawDevices) ? rawDevices : [rawDevices]);
+    return {
+      eager: true,
+      devices,
+      stopOnFirstAvailable: Boolean(probeWebNnOpt.stopOnFirstAvailable),
+    };
+  }
+  return { eager: false, devices: null, stopOnFirstAvailable: false };
+}
+
+function needsWebNnUpgrade(cachedWebNn, req) {
+  if (!req.eager) return false;
+  if (!cachedWebNn) return true;
+  const devices = cachedWebNn.features?.webnnDevices;
+  if (!devices) return cachedWebNn.probed === false;
+  if (req.stopOnFirstAvailable) {
+    for (const rawDev of req.devices) {
+      const dev = String(rawDev || '').toLowerCase();
+      if (!WEBNN_ALL_DEVICES.includes(dev)) continue;
+      if (devices[dev] === true) return false;
+      if (devices[dev] === null || devices[dev] === undefined) return true;
+    }
+    return false;
+  }
+  return req.devices.some((rawDev) => {
+    const dev = String(rawDev || '').toLowerCase();
+    return WEBNN_ALL_DEVICES.includes(dev) && (devices[dev] === null || devices[dev] === undefined);
+  });
+}
+
 class UpixRuntime {
   constructor(config = {}) {
     this.config = config;
@@ -387,14 +430,22 @@ class UpixRuntime {
     }
   }
 
-  async getCapabilities({ refresh = false, probeGpu = false, probeWebNn: shouldProbeWebNn = probeGpu } = {}) {
+  async getCapabilities({ refresh = false, probeGpu = false, probeWebNn: shouldProbeWebNn = false } = {}) {
+    const webnnReq = normalizeWebNnProbeRequest(shouldProbeWebNn);
     if (this.cachedCapabilities && !refresh) {
       const upgradeGpu = probeGpu && this.cachedCapabilities.webgpu?.probed === false;
-      const upgradeWebNn = shouldProbeWebNn && this.cachedCapabilities.webnn?.probed === false;
+      const upgradeWebNn = needsWebNnUpgrade(this.cachedCapabilities.webnn, webnnReq);
       if (upgradeGpu || upgradeWebNn) {
         const [webgpu, webnn] = await Promise.all([
           upgradeGpu ? probeWebGpu({ eager: true }) : this.cachedCapabilities.webgpu,
-          upgradeWebNn ? probeWebNn({ eager: true }) : this.cachedCapabilities.webnn,
+          upgradeWebNn
+            ? probeWebNn({
+              eager: true,
+              devices: webnnReq.devices,
+              stopOnFirstAvailable: webnnReq.stopOnFirstAvailable,
+              existing: this.cachedCapabilities.webnn,
+            })
+            : this.cachedCapabilities.webnn,
         ]);
         this.cachedCapabilities = { ...this.cachedCapabilities, webgpu, webnn };
       }
@@ -412,7 +463,11 @@ class UpixRuntime {
 
     const [webgpu, webnn] = await Promise.all([
       probeWebGpu({ eager: probeGpu }),
-      probeWebNn({ eager: shouldProbeWebNn }),
+      probeWebNn({
+        eager: webnnReq.eager,
+        devices: webnnReq.devices,
+        stopOnFirstAvailable: webnnReq.stopOnFirstAvailable,
+      }),
     ]);
 
     const hwThreads = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
@@ -520,7 +575,7 @@ class UpixRuntime {
     if (req === 'webgpu' || req === 'wasm' || req === 'webnn') {
       return req;
     }
-    const caps = await this.getCapabilities({ probeGpu: true });
+    const caps = await this.getCapabilities({ probeGpu: true, probeWebNn: false });
     if (caps.webgpu.available) return 'webgpu';
     return 'wasm';
   }
@@ -592,15 +647,38 @@ class UpixRuntime {
 
     const reqBackend = (backend || 'auto').toLowerCase();
     const explicitBackend = reqBackend === 'webgpu' || reqBackend === 'webnn' || reqBackend === 'wasm';
-    const caps = await this.getCapabilities({
-      probeGpu: reqBackend === 'webgpu' || reqBackend === 'auto',
-      probeWebNn: reqBackend === 'webnn' || reqBackend === 'auto',
-    });
+    let caps;
     let backendUsed;
     if (explicitBackend) {
+      caps = await this.getCapabilities({
+        probeGpu: reqBackend === 'webgpu',
+        probeWebNn: reqBackend === 'webnn' ? { devices: [webnnDevice] } : false,
+      });
       // Explicit `backend: 'webgpu' | 'webnn' | 'wasm'` (e.g. bench-webnn.mjs): never rerouted.
       backendUsed = reqBackend;
     } else {
+      caps = await this.getCapabilities({
+        probeGpu: true,
+        probeWebNn: false,
+      });
+      if (!this.webnnAutoDisabled) {
+        if (caps.webgpu?.available) {
+          const lowerModel = String(modelName || '').toLowerCase();
+          const warmGraph = hasWarmWebNnGpuGraph(this.webnnBackend, modelName);
+          const webnnFavoured = WEBNN_WARM_MODEL_KEYS.some((k) => lowerModel.includes(k));
+          if (warmGraph || (hintBatchSize >= 2 && webnnFavoured)) {
+            caps = await this.getCapabilities({
+              probeGpu: false,
+              probeWebNn: { devices: ['gpu'] },
+            });
+          }
+        } else {
+          caps = await this.getCapabilities({
+            probeGpu: false,
+            probeWebNn: { devices: WEBNN_ALL_DEVICES, stopOnFirstAvailable: true },
+          });
+        }
+      }
       const auto = resolveAutoBackend({
         caps,
         modelName,

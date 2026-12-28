@@ -116,7 +116,25 @@ export async function probeWebGpu({ eager = true } = {}) {
   }
 }
 
+const WEBNN_DEVICES = ['gpu', 'npu', 'cpu'];
 const WEBNN_DEVICE_LABELS = { gpu: 'GPU', npu: 'NPU', cpu: 'CPU' };
+
+function normalizeWebNnDevices(devices) {
+  if (devices == null) {
+    return [...WEBNN_DEVICES];
+  }
+  const list = Array.isArray(devices) ? devices : [devices];
+  const seen = new Set();
+  const normalized = [];
+  for (const item of list) {
+    const key = String(item || '').toLowerCase();
+    if (WEBNN_DEVICES.includes(key) && !seen.has(key)) {
+      seen.add(key);
+      normalized.push(key);
+    }
+  }
+  return normalized;
+}
 
 /**
  * Maps raw `navigator.ml.createContext` failures (browser DOMException text such as
@@ -163,7 +181,12 @@ export async function probeWebNnDevice(deviceType = 'gpu', powerPreference = 'de
   }
 }
 
-export async function probeWebNn({ eager = true } = {}) {
+export async function probeWebNn({
+  eager = true,
+  devices = null,
+  stopOnFirstAvailable = false,
+  existing = null,
+} = {}) {
   if (typeof navigator === 'undefined' || !navigator.ml || typeof MLGraphBuilder === 'undefined') {
     return {
       id: 'webnn',
@@ -194,32 +217,68 @@ export async function probeWebNn({ eager = true } = {}) {
     };
   }
 
-  const [gpu, npu, cpu] = await Promise.all([
-    probeWebNnDevice('gpu'),
-    probeWebNnDevice('npu'),
-    probeWebNnDevice('cpu'),
-  ]);
-  const anyAvailable = gpu.available || npu.available || cpu.available;
-  const supportedList = [
-    gpu.available ? 'GPU' : null,
-    npu.available ? 'NPU' : null,
-    cpu.available ? 'CPU' : null,
-  ].filter(Boolean);
+  const prevDevices = existing?.features?.webnnDevices || {};
+  const webnnDevices = {
+    gpu: typeof prevDevices.gpu === 'boolean' ? prevDevices.gpu : null,
+    npu: typeof prevDevices.npu === 'boolean' ? prevDevices.npu : null,
+    cpu: typeof prevDevices.cpu === 'boolean' ? prevDevices.cpu : null,
+  };
+  const targetDevices = normalizeWebNnDevices(devices);
+  const reasons = {};
+
+  if (stopOnFirstAvailable) {
+    for (const dev of targetDevices) {
+      if (webnnDevices[dev] === true) {
+        break;
+      }
+      if (webnnDevices[dev] === false) {
+        continue;
+      }
+      const res = await probeWebNnDevice(dev);
+      webnnDevices[dev] = res.available;
+      if (!res.available && res.reason) {
+        reasons[dev] = res.reason;
+      }
+      if (res.available) {
+        break;
+      }
+    }
+  } else {
+    const toProbe = targetDevices.filter((dev) => webnnDevices[dev] === null);
+    if (toProbe.length > 0) {
+      const results = await Promise.all(toProbe.map((dev) => probeWebNnDevice(dev)));
+      for (let i = 0; i < toProbe.length; i += 1) {
+        const dev = toProbe[i];
+        const res = results[i];
+        webnnDevices[dev] = res.available;
+        if (!res.available && res.reason) {
+          reasons[dev] = res.reason;
+        }
+      }
+    }
+  }
+
+  const allProbed = WEBNN_DEVICES.every((d) => typeof webnnDevices[d] === 'boolean');
+  const anyAvailable = WEBNN_DEVICES.some((d) => webnnDevices[d] === true);
+  const supportedList = WEBNN_DEVICES
+    .filter((d) => webnnDevices[d] === true)
+    .map((d) => WEBNN_DEVICE_LABELS[d]);
+  const fallbackReason = reasons.gpu || reasons.cpu || reasons.npu || existing?.reason;
 
   return {
     id: 'webnn',
-    available: anyAvailable,
-    probed: true,
+    available: anyAvailable || !allProbed,
+    probed: allProbed,
     experimental: true,
     label: 'WebNN',
-    deviceName: anyAvailable ? `WebNN (${supportedList.join(' / ')})` : t('runtime.webnnNoDevices'),
-    reason: anyAvailable ? undefined : (gpu.reason || cpu.reason || t('runtime.webnnNoDevicesReason')),
+    deviceName: anyAvailable
+      ? `WebNN (${supportedList.join(' / ')})`
+      : (allProbed ? t('runtime.webnnNoDevices') : 'WebNN'),
+    reason: anyAvailable
+      ? undefined
+      : (allProbed ? (fallbackReason || t('runtime.webnnNoDevicesReason')) : fallbackReason),
     features: {
-      webnnDevices: {
-        gpu: gpu.available,
-        npu: npu.available,
-        cpu: cpu.available,
-      },
+      webnnDevices,
     },
   };
 }

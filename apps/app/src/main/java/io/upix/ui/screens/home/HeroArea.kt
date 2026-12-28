@@ -48,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -102,6 +103,7 @@ import io.upix.R
 import io.upix.data.repository.FolderInputInfo
 import io.upix.data.thumbnails.decodeQueueThumbnailWithLimit
 import io.upix.ui.components.UpixModalBottomSheet
+import io.upix.ui.screens.LocalHomeRecompositionCounters
 import io.upix.ui.theme.ExpandSizeSpec
 import io.upix.ui.theme.Spacing
 import io.upix.ui.theme.ValueMono
@@ -140,6 +142,9 @@ internal fun ImageStage(
     onPreviewInput: (String) -> Unit,
     overlay: (@Composable BoxScope.() -> Unit)? = null
 ) {
+    LocalHomeRecompositionCounters.current?.let { counters ->
+        SideEffect { counters.imageStage++ }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
         Surface(
             modifier = Modifier
