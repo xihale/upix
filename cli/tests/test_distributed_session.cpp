@@ -71,6 +71,14 @@ struct CoordinatorTestAccess {
                                  std::string& err) {
         return coord.assemble_capture(cap, task_out, input_out, err);
     }
+
+    static auto prepare_task_input(Coordinator& coord, const ClientTaskSubmit& task,
+                                   const std::vector<uint8_t>& compressed, std::vector<uint8_t>& pixels_out,
+                                   int& width_out, int& height_out, int& channels_out,
+                                   ImageMetadata& metadata_out) -> std::optional<std::string> {
+        return coord.prepare_task_input(task, compressed, pixels_out, width_out, height_out, channels_out,
+                                        metadata_out);
+    }
 };
 
 }  // namespace upix
@@ -2046,6 +2054,45 @@ int main() {
                              res->size(), res->capacity());
             }
 
+            // Direct prepare_task_input regression test: 16-bit PNG & TIFF (1..4ch)
+            // must normalize to 8-bit without null-pointer dereference.
+            {
+                for (const char* fmt : {"png", "tiff"}) {
+                    for (int ch : {1, 2, 3, 4}) {
+                        Image img16(12, 8, ch, 16);
+                        for (size_t i = 0; i < img16.sample_count(); ++i) {
+                            img16.data16()[i] = static_cast<uint16_t>((i * 1531u + 257u) & 0xFFFFu);
+                        }
+                        auto enc = img16.save_to_memory(fmt);
+                        CHECK(enc.has_value());
+
+                        ClientTaskSubmit t = make_task(*enc, "fake-payload-x1", fmt, 64);
+                        std::vector<uint8_t> pixels_out;
+                        int w = 0, h = 0, c = 0;
+                        ImageMetadata meta_out;
+                        auto err = CoordinatorTestAccess::prepare_task_input(fake_coord, t, *enc, pixels_out, w, h, c,
+                                                                             meta_out);
+                        CHECK(!err.has_value());
+                        CHECK(w == 12 && h == 8);
+                        const int expected_c = (ch == 4) ? 4 : 3;
+                        CHECK(c == expected_c);
+                        CHECK(pixels_out.size() == static_cast<size_t>(w * h * c));
+                        for (size_t i = 0; i < static_cast<size_t>(w * h); ++i) {
+                            const uint16_t* s = img16.data16() + i * static_cast<size_t>(ch);
+                            const uint8_t* d = pixels_out.data() + i * static_cast<size_t>(c);
+                            const uint8_t exp_r = Image::downconvert_u16_to_u8(s[0]);
+                            const uint8_t exp_g = Image::downconvert_u16_to_u8(ch >= 3 ? s[1] : s[0]);
+                            const uint8_t exp_b = Image::downconvert_u16_to_u8(ch >= 3 ? s[2] : s[0]);
+                            CHECK(d[0] == exp_r && d[1] == exp_g && d[2] == exp_b);
+                            if (c == 4) {
+                                CHECK(d[3] == Image::downconvert_u16_to_u8(s[3]));
+                            }
+                        }
+                    }
+                }
+                std::println("OK prepare_task_input normalized 16-bit PNG and TIFF (1..4ch) to 8-bit");
+            }
+
             // End-to-end pipelined chunked batch: 5 multi-chunk submits back-
             // to-back saturate kMaxInflightTasks (3), leaving capture #4
             // prefetched at captures.front() while capture #5's SUBMIT and DATA
@@ -2091,9 +2138,28 @@ int main() {
                 CHECK(dec.has_value());
                 CHECK(dec->width() == 64 && dec->height() == 48);
             }
+
+            // End-to-end 16-bit PNG and TIFF remote offload through FakePayloadTestEngine.
+            for (const char* fmt : {"png", "tiff"}) {
+                Image img16(24, 16, 3, 16);
+                for (size_t i = 0; i < img16.sample_count(); ++i) {
+                    img16.data16()[i] = static_cast<uint16_t>((i * 2029u + 511u) & 0xFFFFu);
+                }
+                auto enc = img16.save_to_memory(fmt);
+                CHECK(enc.has_value());
+                ClientTaskSubmit t = make_task(*enc, "fake-payload-x1", fmt, 64);
+                CHECK(send_sealed(fsock, *fsession, MessageType::MSG_CLIENT_SUBMIT, &t, sizeof(t)));
+                CHECK(send_sealed(fsock, *fsession, MessageType::MSG_CLIENT_DATA, enc->data(), enc->size()));
+                auto resp = drain_until_response(fsock, *fsession, nullptr);
+                CHECK(resp.has_value());
+                CHECK(resp->first.success == 1);
+                auto dec = Image::load_from_memory("jpg", resp->second);
+                CHECK(dec.has_value());
+                CHECK(dec->width() == 24 && dec->height() == 16);
+            }
             fsock.close();
             fake_coord.stop();
-            std::println("OK pipelined 5x multi-chunk batch passed head reassembly gate");
+            std::println("OK pipelined 5x multi-chunk batch + 16-bit PNG/TIFF offload passed");
         }
     }
 

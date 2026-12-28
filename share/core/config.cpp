@@ -272,10 +272,8 @@ auto ProcessingConfig::validate() const -> std::vector<std::string> {
     }
 
     if (!filename_template.empty()) {
-        if (filename_template.find('\0') != std::string::npos ||
-            filename_template.find('/') != std::string::npos ||
-            filename_template.find('\\') != std::string::npos ||
-            filename_template.find("..") != std::string::npos) {
+        if (filename_template.contains('\0') || filename_template.contains('/') || filename_template.contains('\\') ||
+            filename_template.contains("..")) {
             errors.push_back(
                 "filename_template must not contain path separators or '..' traversal");
         } else {
@@ -326,7 +324,7 @@ auto parse_gpu_id_spec(std::string_view spec) -> std::expected<ParsedGpuSpec, st
         return out;
     }
 
-    const bool is_list = trimmed.find(',') != std::string_view::npos;
+    const bool is_list = trimmed.contains(',');
     if (!is_list) {
         int val = 0;
         const char* begin = trimmed.data();
@@ -607,10 +605,7 @@ auto sanitize_model_for_filename(std::string_view model) -> std::string {
     return out.empty() ? "model" : out;
 }
 
-auto template_uses_dimensions(std::string_view tmpl) -> bool {
-    return tmpl.find("{w}") != std::string_view::npos ||
-           tmpl.find("{h}") != std::string_view::npos;
-}
+auto template_uses_dimensions(std::string_view tmpl) -> bool { return tmpl.contains("{w}") || tmpl.contains("{h}"); }
 
 namespace {
 

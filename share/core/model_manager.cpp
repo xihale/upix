@@ -135,8 +135,7 @@ auto ModelManager::find_model(const std::vector<ModelInfo>& models,
     const ModelInfo* unique = nullptr;
     for (const auto& m : models) {
         const auto norm = normalize_model_name(m.name);
-        if (norm.size() > key.size() && norm.compare(0, key.size(), key) == 0
-            && norm[key.size()] == '-') {
+        if (norm.size() > key.size() && norm.starts_with(key) && norm[key.size()] == '-') {
             if (unique != nullptr) {
                 return nullptr;  // multiple scale variants share this base name
             }
@@ -221,7 +220,7 @@ auto ModelManager::parse_param_file(const std::filesystem::path& path) -> std::e
     auto read_param_int = [](const std::vector<std::string>& param_tokens, int key) -> std::optional<int> {
         const std::string prefix = std::format("{}=", key);
         for (const auto& token : param_tokens) {
-            if (token.rfind(prefix, 0) != 0) {
+            if (!token.starts_with(prefix)) {
                 continue;
             }
 
@@ -322,7 +321,7 @@ auto ModelManager::parse_param_file(const std::filesystem::path& path) -> std::e
         }
 
         for (const auto& bottom : bottoms) {
-            if (input_dependent_blobs.find(bottom) != input_dependent_blobs.end()) {
+            if (input_dependent_blobs.contains(bottom)) {
                 depends_on_input = true;
                 break;
             }

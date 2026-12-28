@@ -92,17 +92,14 @@ inline auto groups(const std::vector<std::string>& names, RecommendedOf recommen
             bool matched = false;
             switch (fam.mode) {
                 case FamilyMatchMode::PrefixDash:
-                    matched = (n == fam.prefix) ||
-                              (n.size() > fam.prefix.size() &&
-                               n.substr(0, fam.prefix.size()) == fam.prefix &&
-                               n[fam.prefix.size()] == '-');
+                    matched = (n == fam.prefix) || (n.size() > fam.prefix.size() && n.starts_with(fam.prefix) &&
+                                                    n[fam.prefix.size()] == '-');
                     break;
                 case FamilyMatchMode::PrefixAny:
-                    matched = n.size() >= fam.prefix.size() &&
-                              n.substr(0, fam.prefix.size()) == fam.prefix;
+                    matched = n.starts_with(fam.prefix);
                     break;
                 case FamilyMatchMode::Contains:
-                    matched = n.find(fam.prefix) != std::string_view::npos;
+                    matched = n.contains(fam.prefix);
                     break;
             }
             if (matched) {

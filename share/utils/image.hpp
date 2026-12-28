@@ -169,6 +169,14 @@ public:
 
     auto to_8bit() const -> Image;
 
+    // Convert this image in place to 8-bit when is_16bit() is true; zero-copy
+    // no-op when already 8-bit.
+    auto ensure_8bit() -> Image&;
+
+    // Return a guaranteed 8-bit view without copying when already 8-bit.
+    // Materializes the rounded 8-bit image into `scratch` when is_16bit().
+    auto as_8bit(Image& scratch) const -> const Image&;
+
     // Extracted or attached raw container metadata (EXIF, ICC, PNG pHYs/text).
     const ImageMetadata& metadata() const noexcept { return metadata_; }
     ImageMetadata& metadata() noexcept { return metadata_; }

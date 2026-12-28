@@ -1,0 +1,403 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { t } from '../src/i18n/index.js';
+import { UpixWasmBridge } from '../src/runtime/wasm-bridge.js';
+
+function createMockWasmBridge({
+  failAllocCalls = new Set(),
+  extraExports = {},
+} = {}) {
+  const memory = new globalThis.WebAssembly.Memory({ initial: 2 });
+  let nextPtr = 64;
+  let allocCall = 0;
+  const allocs = [];
+  const deallocs = [];
+  const live = new Map();
+  let resultPtr = 0;
+  let resultLen = 0;
+  let errorPtr = 0;
+  let errorLen = 0;
+
+  const align8 = (n) => (n + 7) & ~7;
+
+  const setResult = (bytes) => {
+    const ptr = nextPtr;
+    nextPtr += align8(Math.max(bytes.byteLength, 8));
+    new Uint8Array(memory.buffer, ptr, bytes.byteLength).set(bytes);
+    resultPtr = ptr;
+    resultLen = bytes.byteLength;
+  };
+
+  const setLastError = (msg) => {
+    const encoded = new globalThis.TextEncoder().encode(msg);
+    const ptr = nextPtr;
+    nextPtr += align8(Math.max(encoded.byteLength, 8));
+    new Uint8Array(memory.buffer, ptr, encoded.byteLength).set(encoded);
+    errorPtr = ptr;
+    errorLen = encoded.byteLength;
+  };
+
+  const exports = {
+    memory,
+    upix_alloc(len) {
+      allocCall += 1;
+      if (failAllocCalls.has(allocCall)) {
+        return 0;
+      }
+      const ptr = nextPtr;
+      nextPtr += align8(Math.max(len, 8));
+      allocs.push([ptr, len]);
+      live.set(ptr, len);
+      return ptr;
+    },
+    upix_dealloc(ptr, len) {
+      deallocs.push([ptr, len]);
+      assert.ok(live.has(ptr), `double-free or unknown ptr ${ptr} (len=${len})`);
+      assert.equal(live.get(ptr), len, `dealloc length mismatch for ptr ${ptr}`);
+      live.delete(ptr);
+    },
+    upix_result_ptr() {
+      return resultPtr;
+    },
+    upix_result_len() {
+      return resultLen;
+    },
+    upix_last_error_ptr() {
+      return errorPtr;
+    },
+    upix_last_error_len() {
+      return errorLen;
+    },
+    ...extraExports,
+  };
+
+  const bridge = new UpixWasmBridge({ exports }, { tag: 'mock' });
+  return { bridge, memory, allocs, deallocs, live, setResult, setLastError };
+}
+
+test('pinImageU8 grows tile scratch, recovers from OOM without double-free, and disposes idempotently', () => {
+  const extractCalls = [];
+  // Alloc 1: pinned source image
+  // Alloc 2: first tile (2x2x3 f32 = 48B)
+  // Alloc 3: growth attempt (4x4x3 f32 = 192B) -> fail with OOM
+  // Alloc 4: recovery tile (3x3x3 f32 = 108B) -> succeed
+  const { bridge, memory, allocs, deallocs, live } = createMockWasmBridge({
+    failAllocCalls: new Set([3]),
+    extraExports: {
+      upix_extract_tile_u8(_srcPtr, _w, _h, _srcC, dstC, x, y, rw, rh, dstPtr) {
+        extractCalls.push({ x, y, rw, rh, dstC, dstPtr });
+        new Float32Array(memory.buffer, dstPtr, rw * rh * dstC).fill(0.5);
+        return 0;
+      },
+    },
+  });
+
+  const pinned = bridge.pinImageU8(new Uint8Array(16 * 3), 4, 4, 3);
+  assert.equal(allocs.length, 1);
+
+  // First tile allocates 48B scratch.
+  const tile1 = pinned.extractTile({ x: 0, y: 0, width: 2, height: 2 }, 3);
+  assert.equal(tile1.length, 12);
+  assert.equal(tile1[0], 0.5);
+  assert.equal(allocs.length, 2);
+  const firstTileAlloc = allocs[1];
+  assert.equal(firstTileAlloc[1], 48);
+
+  // Smaller/same tile reuses existing scratch without reallocating.
+  const tile2 = pinned.extractTile({ x: 0, y: 0, width: 1, height: 2 }, 3);
+  assert.equal(tile2.length, 6);
+  assert.equal(allocs.length, 2);
+  assert.equal(extractCalls[1].dstPtr, firstTileAlloc[0]);
+
+  // Larger tile frees old scratch, fails OOM on alloc #3, and resets ptr/cap to 0.
+  assert.throws(
+    () => pinned.extractTile({ x: 0, y: 0, width: 4, height: 4 }, 3),
+    (err) => err.message === t('runtime.wasmTileAllocFailed'),
+  );
+  assert.deepEqual(deallocs, [firstTileAlloc]);
+
+  // Recovery: subsequent tile allocates fresh scratch cleanly without double-freeing old scratch.
+  const tile3 = pinned.extractTile({ x: 0, y: 0, width: 3, height: 3 }, 3);
+  assert.equal(tile3.length, 27);
+  assert.equal(allocs.length, 3);
+  assert.equal(allocs[2][1], 108);
+
+  // Idempotent dispose frees active tile scratch and pinned image exactly once.
+  pinned.dispose();
+  pinned.dispose();
+  assert.equal(live.size, 0);
+  assert.equal(deallocs.length, 3);
+});
+
+test('pinImageU8 dispose after tile OOM only frees pinned source image', () => {
+  // Alloc 1: pinned image, Alloc 2: tile (48B), Alloc 3: growth OOM
+  const { bridge, deallocs, live } = createMockWasmBridge({
+    failAllocCalls: new Set([3]),
+    extraExports: {
+      upix_extract_tile_u8() {
+        return 0;
+      },
+    },
+  });
+
+  const pinned = bridge.pinImageU8(new Uint8Array(16), 4, 4, 1);
+  pinned.extractTile({ x: 0, y: 0, width: 2, height: 2 }, 3);
+  assert.throws(
+    () => pinned.extractTile({ x: 0, y: 0, width: 4, height: 4 }, 3),
+    (err) => err.message === t('runtime.wasmTileAllocFailed'),
+  );
+
+  pinned.dispose();
+  pinned.dispose();
+  assert.equal(live.size, 0);
+  assert.equal(deallocs.length, 2);
+});
+
+test('createBlendSession grows tile scratch, recovers from OOM without double-free, and disposes idempotently', () => {
+  const blendCalls = [];
+  // Alloc 1: accum, Alloc 2: weight, Alloc 3: first tile (16B), Alloc 4: growth OOM (64B), Alloc 5: recovery (32B)
+  const { bridge, allocs, deallocs, live } = createMockWasmBridge({
+    failAllocCalls: new Set([4]),
+    extraExports: {
+      upix_blend_tile(tilePtr, _accumPtr, _weightPtr, _ow, _oh, _mc, rx, ry, rw, rh) {
+        blendCalls.push({ tilePtr, rx, ry, rw, rh });
+      },
+    },
+  });
+
+  const session = bridge.createBlendSession(4, 4, 3, 3);
+  assert.equal(allocs.length, 2);
+
+  // First tile allocates 16B scratch.
+  session.blendTile(new Float32Array(4), { x: 0, y: 0, width: 2, height: 2 }, 2, 0);
+  assert.equal(allocs.length, 3);
+  const firstTileAlloc = allocs[2];
+  assert.equal(firstTileAlloc[1], 16);
+
+  // Equal/smaller tile reuses scratch.
+  session.blendTile(new Float32Array(2), { x: 0, y: 0, width: 1, height: 2 }, 2, 0);
+  assert.equal(allocs.length, 3);
+  assert.equal(blendCalls[1].tilePtr, firstTileAlloc[0]);
+
+  // Larger tile frees old scratch and throws blend tile alloc error on OOM.
+  assert.throws(
+    () => session.blendTile(new Float32Array(16), { x: 0, y: 0, width: 4, height: 4 }, 2, 0),
+    (err) => err.message === t('runtime.wasmBlendTileAllocFailed'),
+  );
+  assert.deepEqual(deallocs, [firstTileAlloc]);
+
+  // Recovery works cleanly.
+  session.blendTile(new Float32Array(8), { x: 0, y: 0, width: 2, height: 4 }, 2, 0);
+  assert.equal(allocs.length, 4);
+  assert.equal(allocs[3][1], 32);
+
+  // Idempotent dispose frees active tile scratch, accum, and weight once.
+  session.dispose();
+  session.dispose();
+  assert.equal(live.size, 0);
+  assert.equal(deallocs.length, 4);
+});
+
+test('createBlendSession dispose after tile OOM never double-frees tile scratch', () => {
+  // Alloc 1: accum, Alloc 2: weight, Alloc 3: tile (16B), Alloc 4: growth OOM
+  const { bridge, deallocs, live } = createMockWasmBridge({
+    failAllocCalls: new Set([4]),
+    extraExports: {
+      upix_blend_tile() {},
+    },
+  });
+
+  const session = bridge.createBlendSession(2, 2, 3, 3);
+  session.blendTile(new Float32Array(4), { x: 0, y: 0, width: 2, height: 2 }, 1, 0);
+  assert.throws(
+    () => session.blendTile(new Float32Array(16), { x: 0, y: 0, width: 4, height: 4 }, 1, 0),
+    (err) => err.message === t('runtime.wasmBlendTileAllocFailed'),
+  );
+
+  session.dispose();
+  session.dispose();
+  assert.equal(live.size, 0);
+  assert.equal(deallocs.length, 3);
+});
+
+for (const failAt of [1, 2, 3, 4]) {
+  test(`encodePng frees all earlier allocations when alloc #${failAt} fails`, () => {
+    let encodeCalled = false;
+    const { bridge, allocs, deallocs, live } = createMockWasmBridge({
+      failAllocCalls: new Set([failAt]),
+      extraExports: {
+        upix_encode_png() {
+          encodeCalled = true;
+          return 0;
+        },
+      },
+    });
+
+    const pixels = new Uint8Array([1, 2, 3, 4]);
+    const metadata = {
+      exif: new Uint8Array([0x49, 0x49, 0x2a, 0x00]),
+      icc: new Uint8Array([10, 20, 30]),
+    };
+
+    assert.throws(() => {
+      bridge.encodePng(pixels, 1, 1, 4, 90, -1, '<x:xmpmeta/>', metadata);
+    });
+    assert.equal(encodeCalled, false);
+    assert.equal(allocs.length, failAt - 1);
+    assert.equal(deallocs.length, failAt - 1);
+    assert.equal(live.size, 0);
+  });
+
+  test(`encodeJpeg frees all earlier allocations when alloc #${failAt} fails`, () => {
+    let encodeCalled = false;
+    const { bridge, allocs, deallocs, live } = createMockWasmBridge({
+      failAllocCalls: new Set([failAt]),
+      extraExports: {
+        upix_encode_jpeg() {
+          encodeCalled = true;
+          return 0;
+        },
+      },
+    });
+
+    const pixels = new Uint8Array([1, 2, 3]);
+    const metadata = {
+      exif: new Uint8Array([0x49, 0x49, 0x2a, 0x00]),
+      icc: new Uint8Array([10, 20, 30]),
+    };
+
+    assert.throws(() => {
+      bridge.encodeJpeg(pixels, 1, 1, 3, 92, 420, '<x:xmpmeta/>', metadata);
+    });
+    assert.equal(encodeCalled, false);
+    assert.equal(allocs.length, failAt - 1);
+    assert.equal(deallocs.length, failAt - 1);
+    assert.equal(live.size, 0);
+  });
+
+  test(`webpAttachMetadata frees all earlier allocations when alloc #${failAt} fails`, () => {
+    let attachCalled = false;
+    const { bridge, allocs, deallocs, live } = createMockWasmBridge({
+      failAllocCalls: new Set([failAt]),
+      extraExports: {
+        upix_webp_attach_metadata() {
+          attachCalled = true;
+          return 0;
+        },
+      },
+    });
+
+    const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46]);
+    const metadata = {
+      exif: new Uint8Array([0x49, 0x49, 0x2a, 0x00]),
+      icc: new Uint8Array([10, 20, 30]),
+    };
+
+    assert.throws(() => {
+      bridge.webpAttachMetadata(webp, '<x:xmpmeta/>', metadata);
+    });
+    assert.equal(attachCalled, false);
+    assert.equal(allocs.length, failAt - 1);
+    assert.equal(deallocs.length, failAt - 1);
+    assert.equal(live.size, 0);
+  });
+}
+
+test('encodePng, encodeJpeg, and webpAttachMetadata pass all four buffers and free them on success', () => {
+  const calls = [];
+  const expected = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+  const { bridge, live, setResult } = createMockWasmBridge({
+    extraExports: {
+      upix_encode_png(pxPtr, pxLen, w, h, c, q, lvl, xPtr, xLen, exifPtr, exifLen, iccPtr, iccLen) {
+        calls.push({ kind: 'png', pxPtr, pxLen, w, h, c, q, lvl, xPtr, xLen, exifPtr, exifLen, iccPtr, iccLen });
+        setResult(expected);
+        return 0;
+      },
+      upix_encode_jpeg(pxPtr, pxLen, w, h, c, q, sub, xPtr, xLen, exifPtr, exifLen, iccPtr, iccLen) {
+        calls.push({ kind: 'jpeg', pxPtr, pxLen, w, h, c, q, sub, xPtr, xLen, exifPtr, exifLen, iccPtr, iccLen });
+        setResult(expected);
+        return 0;
+      },
+      upix_webp_attach_metadata(wPtr, wLen, xPtr, xLen, exifPtr, exifLen, iccPtr, iccLen) {
+        calls.push({ kind: 'webp', wPtr, wLen, xPtr, xLen, exifPtr, exifLen, iccPtr, iccLen });
+        setResult(expected);
+        return 0;
+      },
+    },
+  });
+
+  const pixels = new Uint8Array([1, 2, 3]);
+  const metadata = {
+    exif: new Uint8Array([4, 5, 6, 7]),
+    icc: new Uint8Array([8, 9]),
+  };
+
+  assert.deepEqual(bridge.encodePng(pixels, 1, 1, 3, 85, 6, '<x/>', metadata), expected);
+  assert.equal(live.size, 0);
+
+  assert.deepEqual(bridge.encodeJpeg(pixels, 1, 1, 3, 90, 444, '<x/>', metadata), expected);
+  assert.equal(live.size, 0);
+
+  assert.deepEqual(bridge.webpAttachMetadata(pixels, '<x/>', metadata), expected);
+  assert.equal(live.size, 0);
+
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].pxLen, 3);
+  assert.equal(calls[0].xLen, 4);
+  assert.equal(calls[0].exifLen, 4);
+  assert.equal(calls[0].iccLen, 2);
+  assert.equal(calls[1].sub, 444);
+  assert.equal(calls[2].wLen, 3);
+});
+
+test('webpAttachMetadata preserves early return, warning fallback on error, and legacy xmp export fallback', () => {
+  const warnings = [];
+  const origWarn = globalThis.console.warn;
+  globalThis.console.warn = (...args) => warnings.push(args);
+  try {
+    // 1) Early return without allocations when no metadata/xmp is present.
+    const raw = new Uint8Array([0x52, 0x49, 0x46, 0x46]);
+    const mock1 = createMockWasmBridge();
+    const out1 = mock1.bridge.webpAttachMetadata(raw, '', null);
+    assert.equal(out1, raw);
+    assert.equal(mock1.allocs.length, 0);
+
+    // 2) rc !== 0 logs warning, returns original bytes, and frees allocated buffers.
+    const mock2 = createMockWasmBridge({
+      extraExports: {
+        upix_webp_attach_metadata() {
+          return -1;
+        },
+      },
+    });
+    mock2.setLastError('webp attach boom');
+    const out2 = mock2.bridge.webpAttachMetadata(raw, '<x/>', { exif: new Uint8Array([1, 2]) });
+    assert.deepEqual(out2, raw);
+    assert.equal(mock2.live.size, 0);
+    assert.equal(warnings.length, 1);
+    assert.match(String(warnings[0][0]), /webpAttachMetadata failed/);
+    assert.equal(warnings[0][1], 'webp attach boom');
+
+    // 3) Legacy upix_webp_attach_xmp fallback when upix_webp_attach_metadata is absent.
+    const expected = new Uint8Array([1, 2, 3, 4]);
+    let legacyCalled = false;
+    const mock3 = createMockWasmBridge({
+      extraExports: {
+        upix_webp_attach_xmp(_wPtr, wLen, _xPtr, xLen) {
+          legacyCalled = true;
+          assert.equal(wLen, 4);
+          assert.equal(xLen, 4);
+          mock3.setResult(expected);
+          return 0;
+        },
+      },
+    });
+    const out3 = mock3.bridge.webpAttachMetadata(raw, '<x/>', null);
+    assert.equal(legacyCalled, true);
+    assert.deepEqual(out3, expected);
+    assert.equal(mock3.live.size, 0);
+  } finally {
+    globalThis.console.warn = origWarn;
+  }
+});

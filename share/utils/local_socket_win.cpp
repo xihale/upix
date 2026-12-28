@@ -23,7 +23,7 @@ namespace {
 // handed them without platform branching at the call site.
 auto pipe_name(const std::string& path) -> std::wstring {
     std::string full = path;
-    if (full.rfind("\\\\.\\pipe\\", 0) != 0) {
+    if (!full.starts_with("\\\\.\\pipe\\")) {
         full = "\\\\.\\pipe\\" + full;
     }
     return std::wstring(full.begin(), full.end());  // ASCII names only

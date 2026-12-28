@@ -1220,13 +1220,150 @@ int main() {
             reloaded.applyFixture("running");
             CHECK(reloaded.snapshot().job.phase == upix::gui::JobPhase::Running);
             CHECK(!reloaded.applyPreset("builtin:anime-2x-webp"));
+            CHECK(!reloaded.detachPreset());
             CHECK(!reloaded.saveActivePreset());
             CHECK(!reloaded.savePresetAs("Blocked While Running"));
+            CHECK(!reloaded.renamePreset("builtin:anime-2x-webp", "Blocked"));
             CHECK(!reloaded.resetActivePreset());
             CHECK(!reloaded.deletePreset("builtin:anime-2x-webp"));
             const bool ttaBefore = reloaded.snapshot().tta_mode;
             reloaded.setTtaMode(!ttaBefore);
             CHECK(reloaded.snapshot().tta_mode == ttaBefore);
+        }
+
+        // 15g. Effective state comparison, too-long validation, built-in localization refresh, detach, and rename.
+        {
+            const fs::path presetUxPrefs = tmpRoot / "preset_ux_prefs.json";
+            std::string renamedId;
+            {
+                upix::gui::AppState pApp(presetUxPrefs.string());
+                pApp.setLanguage("en");
+
+                // Built-in preset localization refresh on language switch
+                auto findPresetName = [](const upix::gui::Snapshot& snap, std::string_view id) -> std::string {
+                    for (const auto& p : snap.presets) {
+                        if (p.id == id) return p.name;
+                    }
+                    return {};
+                };
+                CHECK(findPresetName(pApp.snapshot(), "builtin:anime-2x-webp") == "Anime 2x WebP");
+                CHECK(findPresetName(pApp.snapshot(), "builtin:photo-4x-png") == "Photo 4x PNG");
+                CHECK(findPresetName(pApp.snapshot(), "builtin:fast-batch-jpg") == "Fast Batch JPEG");
+
+                pApp.setLanguage("zh-CN");
+                CHECK(findPresetName(pApp.snapshot(), "builtin:anime-2x-webp") == "动漫 2x WebP");
+                CHECK(findPresetName(pApp.snapshot(), "builtin:photo-4x-png") == "照片 4x PNG");
+                CHECK(findPresetName(pApp.snapshot(), "builtin:fast-batch-jpg") == "快速批处理 JPEG");
+
+                pApp.setLanguage("en");
+                CHECK(findPresetName(pApp.snapshot(), "builtin:anime-2x-webp") == "Anime 2x WebP");
+
+                // Selecting Fast Batch JPEG with no edits (or changing hidden recursive) keeps preset_modified false
+                CHECK(pApp.applyPreset("builtin:fast-batch-jpg"));
+                CHECK(!pApp.snapshot().preset_modified);
+                pApp.setRecursive(false);
+                CHECK(!pApp.snapshot().preset_modified);
+
+                // Custom -> Native and Scale -> Native output sizing round-trips keep preset_modified false
+                pApp.setOutputSizeMode("custom");
+                pApp.setOutputWidth(2048);
+                pApp.setOutputHeight(1536);
+                pApp.setLockAspect(false);
+                CHECK(pApp.snapshot().preset_modified);
+                pApp.setOutputSizeMode("native");
+                CHECK(!pApp.snapshot().preset_modified);
+
+                pApp.setOutputSizeMode("scale");
+                pApp.setOutputScale(3.0);
+                CHECK(pApp.snapshot().preset_modified);
+                pApp.setOutputSizeMode("native");
+                CHECK(!pApp.snapshot().preset_modified);
+
+                // Inactive codec parameters do not mark preset modified
+                CHECK(pApp.applyPreset("builtin:photo-4x-png"));
+                CHECK(!pApp.snapshot().preset_modified);
+                pApp.setQuality(50);
+                pApp.setJpegSubsampling(444);
+                pApp.setAvifSpeed(8);
+                pApp.setWebpMethod(6);
+                CHECK(!pApp.snapshot().preset_modified);
+                pApp.setPngLevel(5);
+                CHECK(pApp.snapshot().preset_modified);
+                pApp.setPngLevel(-1);
+                CHECK(!pApp.snapshot().preset_modified);
+
+                // Lossless WebP ignores quality
+                CHECK(pApp.applyPreset("builtin:anime-2x-webp"));
+                pApp.setWebpLossless(true);
+                std::string err;
+                CHECK(pApp.savePresetAs("Lossless WebP", &err));
+                CHECK(!pApp.snapshot().preset_modified);
+                pApp.setQuality(42);
+                CHECK(!pApp.snapshot().preset_modified);
+
+                // Toggling overwrite_original on/off with backup_original mutation keeps Follow preset clean
+                pApp.setFormat("");
+                pApp.setOverwriteOriginal(false);
+                pApp.setBackupOriginal(false);
+                CHECK(pApp.savePresetAs("Follow Profile", &err));
+                CHECK(!pApp.snapshot().preset_modified);
+                pApp.setOverwriteOriginal(true);
+                pApp.setBackupOriginal(true);
+                CHECK(pApp.snapshot().preset_modified);
+                pApp.setOverwriteOriginal(false);
+                CHECK(!pApp.snapshot().preset_modified);
+
+                // >64 UTF-8 byte names return InspectorPresetErrTooLong (ASCII and multi-byte Chinese)
+                const std::string tooLongAscii(65, 'a');
+                CHECK(!pApp.savePresetAs(tooLongAscii, &err));
+                CHECK(err == upix::i18n::tr(upix::i18n::Key::InspectorPresetErrTooLong));
+                std::string tooLongZh;
+                for (int i = 0; i < 22; ++i) tooLongZh += "预"; // 22 * 3 = 66 UTF-8 bytes
+                CHECK(!pApp.savePresetAs(tooLongZh, &err));
+                CHECK(err == upix::i18n::tr(upix::i18n::Key::InspectorPresetErrTooLong));
+
+                // Rename custom preset: validation, case change, persistence, and built-in rejection
+                renamedId = pApp.snapshot().active_preset_id;
+                CHECK(!pApp.renamePreset("builtin:anime-2x-webp", "Hacked", &err));
+                CHECK(!pApp.renamePreset(renamedId, "", &err));
+                CHECK(err == upix::i18n::tr(upix::i18n::Key::InspectorPresetErrEmpty));
+                CHECK(!pApp.renamePreset(renamedId, tooLongAscii, &err));
+                CHECK(err == upix::i18n::tr(upix::i18n::Key::InspectorPresetErrTooLong));
+                CHECK(!pApp.renamePreset(renamedId, "Lossless WebP", &err));
+                CHECK(err == upix::i18n::tr(upix::i18n::Key::InspectorPresetErrDuplicate));
+                CHECK(pApp.renamePreset(renamedId, "Portrait WebP", &err));
+                CHECK(pApp.snapshot().active_preset_id == renamedId);
+                CHECK(findPresetName(pApp.snapshot(), renamedId) == "Portrait WebP");
+                CHECK(pApp.renamePreset(renamedId, "portrait webp", &err));
+                CHECK(findPresetName(pApp.snapshot(), renamedId) == "portrait webp");
+                CHECK(pApp.renamePreset(renamedId, "Portrait WebP", &err));
+
+                // Detach preset clears active_preset_id & preset_modified while preserving current settings
+                pApp.setQuality(73);
+                const std::string modelBeforeDetach = pApp.snapshot().model;
+                CHECK(pApp.detachPreset());
+                auto detached = pApp.snapshot();
+                CHECK(detached.active_preset_id.empty());
+                CHECK(!detached.preset_modified);
+                CHECK(detached.quality == 73);
+                CHECK(detached.model == modelBeforeDetach);
+                CHECK(!pApp.detachPreset());
+            }
+
+            // Reload and confirm renamed preset persisted
+            {
+                upix::gui::AppState reloaded(presetUxPrefs.string());
+                auto s = reloaded.snapshot();
+                CHECK(s.active_preset_id.empty());
+                bool foundRenamed = false;
+                for (const auto& p : s.presets) {
+                    if (p.id == renamedId) {
+                        foundRenamed = (p.name == "Portrait WebP");
+                        break;
+                    }
+                }
+                CHECK(foundRenamed);
+            }
         }
     }
 

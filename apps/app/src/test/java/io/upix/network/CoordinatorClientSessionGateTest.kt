@@ -2,6 +2,7 @@ package io.upix.network
 
 import android.graphics.Bitmap
 import android.net.Uri
+import io.upix.data.model.ModelInfo
 import io.upix.data.repository.EncoderSettings
 import io.upix.data.repository.LogRepository
 import io.upix.data.repository.ResolvedImageInput
@@ -14,6 +15,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -185,6 +187,98 @@ class CoordinatorClientSessionGateTest {
         awaitThread.join(5_000)
         assertTrue("Await thread did not finish", !awaitThread.isAlive)
         assertEquals(listOf(505L), bridge.closedHandles)
+    }
+
+    @Test
+    fun beginRemoteTaskReopensSessionAndRetriesOnInitialSendFailure() {
+        val openAttempt = AtomicInteger(0)
+        val sendAttempts = Collections.synchronizedList(mutableListOf<Pair<Long, Boolean>>())
+        val bridge = FakeNativeSessionBridge(
+            nextHandle = 601L,
+            onOpen = { if (openAttempt.getAndIncrement() == 0) 601L else 602L },
+            onSend = { handle, allowChunked ->
+                sendAttempts.add(handle to allowChunked)
+                sendAttempts.size > 1
+            }
+        )
+        val client = newConnectedClient(bridge)
+
+        val result = beginSampleTask(client)
+
+        assertTrue("Expected retry after reopen to succeed", result.isSuccess)
+        assertEquals(listOf(601L to false, 602L to false), sendAttempts)
+        assertEquals(listOf(601L), bridge.closedHandles)
+        assertTrue("Client should stay connected after successful retry", client.isConnected())
+    }
+
+    @Test
+    fun beginRemoteTaskFallsBackCleanlyOnUnsatisfiedLinkError() {
+        val openAttempt = AtomicInteger(0)
+        val bridge = FakeNativeSessionBridge(
+            nextHandle = 701L,
+            onOpen = { if (openAttempt.getAndIncrement() == 0) 701L else 702L },
+            onSend = { _, _ -> throw UnsatisfiedLinkError("mock missing native bridge") }
+        )
+        val client = newConnectedClient(bridge)
+
+        val result = beginSampleTask(client)
+
+        assertTrue("Expected UnsatisfiedLinkError to be converted to Result.failure", result.isFailure)
+        assertEquals(2, bridge.sendCalls.get())
+        assertEquals(listOf(701L, 702L), bridge.closedHandles)
+        assertFalse("Client should clear endpoint after retry exhaustion", client.isConnected())
+    }
+
+    @Test
+    fun beginRemoteTaskAheadFailsWithoutOpeningSessionWhenNoHandleExists() {
+        val openCalls = AtomicInteger(0)
+        val bridge = FakeNativeSessionBridge(
+            nextHandle = 801L,
+            onOpen = {
+                openCalls.incrementAndGet()
+                801L
+            }
+        )
+        val client = newConnectedClient(bridge)
+
+        val result = client.beginRemoteTaskAhead(
+            input = sampleInput,
+            modelName = "test-model",
+            tileSize = 0,
+            tileOverlap = 8,
+            outputFormat = "png"
+        )
+
+        assertTrue("beginRemoteTaskAhead must fail when no session handle is open", result.isFailure)
+        assertEquals(0, openCalls.get())
+        assertEquals(0, bridge.sendCalls.get())
+        assertTrue("beginRemoteTaskAhead must not clear connected state", client.isConnected())
+    }
+
+    @Test
+    fun modelTransfersFailWhenDisconnected() {
+        val bridge = FakeNativeSessionBridge(nextHandle = 901L)
+        val client = CoordinatorClient(
+            context = RuntimeEnvironment.getApplication(),
+            logRepository = LogRepository(),
+            ensureIdentityReady = { true },
+            sessionBridge = bridge
+        )
+        val model = ModelInfo(
+            name = "test-model",
+            scaleFactor = 2,
+            totalSize = 1024L,
+            paramPath = "/tmp/test.param",
+            binPath = "/tmp/test.bin"
+        )
+
+        val uploadResult = client.uploadModelToPC(model)
+        val downloadResult = client.downloadModelFromPC("test-model", "/tmp/out.param", "/tmp/out.bin")
+
+        assertTrue("uploadModelToPC should fail when disconnected", uploadResult.isFailure)
+        assertTrue(uploadResult.exceptionOrNull() is IllegalStateException)
+        assertTrue("downloadModelFromPC should fail when disconnected", downloadResult.isFailure)
+        assertTrue(downloadResult.exceptionOrNull() is IllegalStateException)
     }
 
     private fun verifyDualLeaseDeferredClose(handle: Long, releaseSendFirst: Boolean) {

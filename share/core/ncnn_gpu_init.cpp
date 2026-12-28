@@ -151,11 +151,8 @@ auto NCNNEngineImpl::try_init_vulkan(int gpu_id) -> std::expected<void, EngineEr
                         if (vkdev_ != nullptr) {
                             const char* device_name = vkdev_->info.device_name();
                             const std::string_view name_sv = device_name ? device_name : "";
-                            is_mobile_gpu_ =
-                                name_sv.find("Adreno") != std::string_view::npos ||
-                                name_sv.find("Mali") != std::string_view::npos ||
-                                name_sv.find("PowerVR") != std::string_view::npos ||
-                                name_sv.find("Imagination") != std::string_view::npos;
+                            is_mobile_gpu_ = name_sv.contains("Adreno") || name_sv.contains("Mali") ||
+                                             name_sv.contains("PowerVR") || name_sv.contains("Imagination");
                             invalidate_heap_budget_cache();
                             spirv_pack::register_ncnn_lookup();
                             LOG_INFO("Engine", "Selected Vulkan GPU index {}", target_gpu_idx);

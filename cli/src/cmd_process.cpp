@@ -414,7 +414,7 @@ int cmd_process(const args::Process& a) {
                 }
                 if (!outcome.ok) {
                     LOG_ERROR("Engine", "daemon error: {}", outcome.message);
-                    if (outcome.message.find("model") != std::string::npos) {
+                    if (outcome.message.contains("model")) {
                         log_missing_model_hint();
                     }
                     return 1;
@@ -461,10 +461,9 @@ int cmd_process(const args::Process& a) {
                     LOG_WARNING("Engine", "Processing cancelled");
                     return 1;
                 }
-                const bool missing_model =
-                    spawn_err.find("no models found") != std::string::npos ||
-                    spawn_err.find("model not found") != std::string::npos ||
-                    spawn_err.find("model scan failed") != std::string::npos;
+                const bool missing_model = spawn_err.contains("no models found") ||
+                                           spawn_err.contains("model not found") ||
+                                           spawn_err.contains("model scan failed");
                 if (missing_model) {
                     LOG_ERROR("Engine", "{}", spawn_err);
                     log_missing_model_hint();

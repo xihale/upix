@@ -469,7 +469,7 @@ int main(int argc, char** argv) {
 
     if (!fixtureState.empty()) {
         std::string resolvedState = fixtureState;
-        if (resolvedState.rfind("light_", 0) == 0) {
+        if (resolvedState.starts_with("light_")) {
             resolvedState = resolvedState.substr(6);
             if (!themeOverride.has_value()) themeOverride = false;
         }

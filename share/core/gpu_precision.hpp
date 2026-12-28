@@ -101,10 +101,8 @@ inline GpuFeatureCaps gpu_feature_caps(const ncnn::GpuInfo& info) {
     caps.discrete = info.type() == 0;
     const char* name_raw = info.device_name();
     const auto name = name_raw ? std::string_view(name_raw) : std::string_view{};
-    caps.mobile_vendor = name.find("Adreno") != std::string_view::npos ||
-                         name.find("Mali") != std::string_view::npos ||
-                         name.find("PowerVR") != std::string_view::npos ||
-                         name.find("Imagination") != std::string_view::npos;
+    caps.mobile_vendor =
+        name.contains("Adreno") || name.contains("Mali") || name.contains("PowerVR") || name.contains("Imagination");
     caps.fp16_packed = info.support_fp16_packed();
     caps.fp16_storage = info.support_fp16_storage();
     caps.fp16_arithmetic = info.support_fp16_arithmetic();
