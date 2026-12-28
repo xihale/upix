@@ -833,7 +833,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
 
                 bool dlClicked = false;
                 if (isDl) {
-                    ctl::busyArc(mdl, snapPt(busyR.center()), dp(3.5f), t.accent, dp(1.5f));
+                    mdl->AddCircleFilled(snapPt(busyR.center()), dp(3.0f), t.accent);
                     drawTextCenteredY(mdl, monoFont, monoFs,
                                       pctR.x, pctR.y, pctR.bottom(), t.accent, pctStr);
                     ctl::progressBar(mdl, ImGui::GetID("##pk_dl_bar"), dlBarR.p0(), dlBarR.w,

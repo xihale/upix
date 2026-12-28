@@ -94,7 +94,6 @@ class HomeScreenSnackbarAndStateTest {
                     connectionState = connectionState,
                     connectedEndpoint = null,
                     remoteFallbackMessage = null,
-                    remoteUiState = ModelsUiState(),
                     callbacks = noopHomeCallbacks()
                 )
             }
@@ -129,7 +128,6 @@ class HomeScreenSnackbarAndStateTest {
                     connectionState = connectionState,
                     connectedEndpoint = RemoteEndpoint("192.168.1.42", 9527, "ABCDEF"),
                     remoteFallbackMessage = remoteFallbackMessage,
-                    remoteUiState = ModelsUiState(),
                     callbacks = noopHomeCallbacks(
                         onClearRemoteFallbackMessage = { remoteFallbackMessage = null }
                     )

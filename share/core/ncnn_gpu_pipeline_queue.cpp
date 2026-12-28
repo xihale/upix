@@ -265,14 +265,14 @@ private:
 
 struct U8QueueRuntimeState {
     // Command buffers are declared BEFORE watchdog_submitter so
-    // ~WatchdogSubmitter() always joins its 2 worker threads before any
+    // ~WatchdogSubmitter() always joins its FIFO worker thread before any
     // VkCompute is destroyed.
     std::unique_ptr<ncnn::VkCompute> init_cmd;
     std::array<std::unique_ptr<ncnn::VkCompute>, 2> chunk_cmds;
     WatchdogSubmitter watchdog_submitter;
     PooledHostPublisher host_publisher;
 
-    U8QueueRuntimeState() : watchdog_submitter(2) {}
+    U8QueueRuntimeState() : watchdog_submitter(1) {}
 };
 
 void U8QueueRuntimeStateDeleter::operator()(U8QueueRuntimeState* ptr) const noexcept {
@@ -381,10 +381,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             state.band_count = band_geo.band_count;
             state.band_last_region = band_geo.last_region;
             state.max_band_span = band_geo.max_band_span;
-            // Single-image runs defer prior-chunk fence waits until right before
-            // submission, so 1x band_geo.ring_slots suffices; multi-task runs
-            // retain up to 2x slots so disjoint chunks can overlap on the GPU.
-            // Accounted for in the OOM preflight below.
+            // Chunks submit through a single FIFO WatchdogSubmitter worker, so
+            // cross-chunk band-slot overlap cannot occur and 1x band_geo.ring_slots
+            // suffices for both single-task and multi-task runs. Accounted for in
+            // the OOM preflight below.
             state.band_ring_slots = detail::u8_queue_band_ring_slots(
                 tasks.size(), band_geo.ring_slots, state.band_count);
             state.next_band_to_flush = 0;
@@ -739,8 +739,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         size_t max_tile_in_pixels = 1;
         bool any_tta = false;
         for (const auto& task : tasks) {
-            const size_t tta_mult =
-                task.config.tta_mode ? static_cast<size_t>(tta::kNumTransforms) : size_t{1};
             if (task.config.tta_mode) {
                 any_tta = true;
             }
@@ -750,47 +748,28 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             const size_t t_out = t_in * static_cast<size_t>(std::max(1, scale_factor_));
             const size_t in_px = t_in * t_in;
             const size_t in_buf_mult = task.config.tta_mode ? size_t{2} : size_t{1};
+            // Under TTA, each tile retains only one per-tile scratch accumulator
+            // (tta_tile_acc) instead of 8 out_gpu outputs.
             const size_t tile_bytes =
-                (in_px * in_buf_mult + t_out * t_out * tta_mult) *
-                static_cast<size_t>(task.channels) * in_elemsize;
+                (in_px * in_buf_mult + t_out * t_out) * static_cast<size_t>(task.channels) * in_elemsize;
+            const size_t pixel_scale = task.config.tta_mode ? size_t{2} : size_t{1};
             max_keepalive_per_tile = std::max(max_keepalive_per_tile, tile_bytes);
-            max_tile_in_pixels = std::max(max_tile_in_pixels, in_px * tta_mult);
+            max_tile_in_pixels = std::max(max_tile_in_pixels, in_px * pixel_scale);
         }
         const size_t avail_mb = get_device_memory_budget_mb();
-        const size_t avail_bytes = (avail_mb > 0 ? avail_mb : size_t{1024}) * 1024ull * 1024ull;
-        const size_t chunk_vram_cap = std::min<size_t>(256ull * 1024ull * 1024ull, avail_bytes / 4);
-        const size_t tta_scale = any_tta ? static_cast<size_t>(tta::kNumTransforms) : size_t{1};
-        const size_t min_cap = any_tta ? size_t{1} : size_t{2};
-        const size_t max_cap = std::max<size_t>(1, size_t{16} / tta_scale);
-        const size_t vram_tiles_cap = std::clamp<size_t>(
-            chunk_vram_cap / max_keepalive_per_tile, min_cap, max_cap);
         const size_t layer_count = std::max<size_t>(1, net_->layers().size());
-        const size_t dispatch_cap = std::clamp<size_t>(
-            8000 / (layer_count * tta_scale), any_tta ? size_t{1} : size_t{4}, max_cap);
-        const size_t pixel_cap = std::clamp<size_t>(
-            (size_t{512} * 1024) / max_tile_in_pixels, min_cap, max_cap);
-        const size_t adaptive_cap = std::min({vram_tiles_cap, dispatch_cap, pixel_cap});
+        const size_t adaptive_cap =
+            detail::compute_gpu_chunk_submit_budget(max_keepalive_per_tile, max_tile_in_pixels, avail_mb, layer_count,
+                                                    any_tta, static_cast<size_t>(tta::kNumTransforms));
         const size_t submit_budget = any_tta
             ? adaptive_cap
             : std::max<size_t>(adaptive_cap, std::min<size_t>(states.size(), 16));
 
         const detail::NetIoIndexes net_io = detail::resolve_net_io_indexes(*net_);
 
-        auto record_tile_outputs = [&](ncnn::VkCompute& cmd, const detail::VkPipelineContext& slot_ctx,
-                                       QueueTaskState& state, const TileRegion& region,
-                                       const detail::TilePadInfo& pad_info, ncnn::VkMat& in_gpu_chw,
-                                       std::vector<ncnn::VkMat>& batch_output_keepalive, int transform_id = 0,
-                                       float weight_scale = 1.0f) -> std::expected<void, EngineError> {
-            auto extracted =
-                detail::extract_tile_for_blend(*net_, vkdev_, cmd, slot_ctx, net_io, in_gpu_chw, region, pad_info,
-                                               state.task->channels, state.out_width, state.out_height,
-                                               state.task->config.overlap, scale_factor_, transform_id, weight_scale);
-            if (!extracted.has_value()) {
-                return std::unexpected(extracted.error());
-            }
-            ncnn::VkMat out_gpu = std::move(extracted->out_gpu);
-            detail::BlendTileParams& blend_params = extracted->blend_params;
-
+        auto blend_tile_into_bands = [&](ncnn::VkCompute& cmd, QueueTaskState& state, const TileRegion& region,
+                                         const ncnn::VkMat& src_gpu,
+                                         detail::BlendTileParams blend_params) -> std::expected<void, EngineError> {
             // Blend into every band the tile's output rect intersects. The
             // shader's out_x/out_y/out_w/out_h stay absolute (they drive the
             // weight ramps); dst_row0/y_start/clipped_h clip to the band window.
@@ -810,8 +789,28 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 blend_params.dst_row0 = clip_y0;
                 blend_params.clip_y0 = clip_y0;
                 blend_params.clip_y1 = std::min((b + 1) * state.band_rows, state.out_height);
-                detail::record_blend_tile(cmd, blend_tile_pipeline_.get(), out_gpu,
-                                          slot.acc, slot.weight, blend_params);
+                detail::record_blend_tile(cmd, blend_tile_pipeline_.get(), src_gpu, slot.acc, slot.weight,
+                                          blend_params);
+            }
+            return {};
+        };
+
+        auto record_tile_outputs = [&](ncnn::VkCompute& cmd, const detail::VkPipelineContext& slot_ctx,
+                                       QueueTaskState& state, const TileRegion& region,
+                                       const detail::TilePadInfo& pad_info, ncnn::VkMat& in_gpu_chw,
+                                       std::vector<ncnn::VkMat>& batch_output_keepalive, int transform_id = 0,
+                                       float weight_scale = 1.0f) -> std::expected<void, EngineError> {
+            auto extracted =
+                detail::extract_tile_for_blend(*net_, vkdev_, cmd, slot_ctx, net_io, in_gpu_chw, region, pad_info,
+                                               state.task->channels, state.out_width, state.out_height,
+                                               state.task->config.overlap, scale_factor_, transform_id, weight_scale);
+            if (!extracted.has_value()) {
+                return std::unexpected(extracted.error());
+            }
+            ncnn::VkMat out_gpu = std::move(extracted->out_gpu);
+            if (auto blended = blend_tile_into_bands(cmd, state, region, out_gpu, extracted->blend_params);
+                !blended.has_value()) {
+                return std::unexpected(blended.error());
             }
 
             batch_output_keepalive.emplace_back(std::move(out_gpu));
@@ -825,7 +824,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
 
         auto flush_queue_band = [&](ncnn::VkCompute& cmd, ncnn::Option& dl_opt, QueueTaskState& state, int b,
                                     std::vector<detail::BandFlushCopy>& copies, int owner_chunk_slot,
-                                    bool* depends_on_other_slot,
                                     const char* mismatch_msg) -> std::expected<void, EngineError> {
             QueueTaskState::BandSlot& slot =
                 state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
@@ -834,10 +832,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             }
             if (owner_chunk_slot >= 0) {
                 const uint8_t owner_bit = static_cast<uint8_t>(1u << owner_chunk_slot);
-                const uint8_t other_bit = static_cast<uint8_t>(1u << (owner_chunk_slot ^ 1));
-                if ((slot.inflight_slot_mask & other_bit) != 0 && depends_on_other_slot != nullptr) {
-                    *depends_on_other_slot = true;
-                }
                 slot.inflight_slot_mask |= owner_bit;
             }
             const int row0 = b * state.band_rows;
@@ -894,7 +888,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         };
 
         for (auto& cs : chunk_slots) {
-            cs.keepalive.reserve(submit_budget * tta_scale);
+            cs.keepalive.reserve(submit_budget);
             cs.submitted_tiles.assign(states.size(), 0);
             cs.last_tile_xy.assign(states.size(), {0u, 0u});
         }
@@ -1016,10 +1010,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
 
             auto perf_t_rec_start = std::chrono::steady_clock::now();
             size_t scheduled_tiles = 0;
-            bool depends_on_other_slot = false;
-            const size_t other_slot = slot_idx ^ 1;
             const uint8_t slot_bit = static_cast<uint8_t>(1u << slot_idx);
-            const uint8_t other_bit = static_cast<uint8_t>(1u << other_slot);
 
             size_t idle_rounds = 0;
             while (scheduled_tiles < submit_budget && idle_rounds < states.size()) {
@@ -1072,14 +1063,11 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
 
                     // Claim bands and batch any pending recycle clears into this
                     // chunk's command buffer before the tile executes/blends.
-                    // If the other chunk slot still owns a band slot, defer the
-                    // fence wait until right before GPU submission.
+                    // Cross-chunk ordering on shared band slots is guaranteed by
+                    // the single FIFO WatchdogSubmitter worker.
                     for (int b = first_band; b <= last_band; ++b) {
                         QueueTaskState::BandSlot& bslot =
                             state.band_slots[static_cast<size_t>(b) % state.band_ring_slots];
-                        if ((bslot.inflight_slot_mask & other_bit) != 0) {
-                            depends_on_other_slot = true;
-                        }
                         if (bslot.band != b) {
                             if (bslot.needs_clear) {
                                 detail::record_clear_acc_weight(
@@ -1116,15 +1104,28 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     } else {
                         // Group even-shape {0,2,4,6} then odd-shape {1,3,5,7} so
                         // orientations share at most two scratch in_gpu_chw buffers
-                        // (one when square) and keep intermediate shapes contiguous.
+                        // (one when square) and accumulate all 8 passes into one
+                        // per-tile scratch buffer before a single global blend.
                         constexpr std::array<int, tta::kNumTransforms> kTtaOrder{
                             0, 2, 4, 6, 1, 3, 5, 7};
                         constexpr float kTtaWeightScale =
                             1.0f / static_cast<float>(tta::kNumTransforms);
+                        const detail::BlendTileParams base_blend_params =
+                            detail::make_blend_tile_params(region, pad_info, state.task->channels, state.out_width,
+                                                           state.out_height, state.task->config.overlap, scale_factor_);
+                        auto acc_res = detail::allocate_tta_tile_acc(base_blend_params.tile_out_inner_w,
+                                                                     base_blend_params.tile_out_inner_h,
+                                                                     state.task->channels, slot_vk_ctx[slot_idx].blob);
+                        if (!acc_res.has_value()) {
+                            return fail_with_drain(acc_res.error());
+                        }
+                        ncnn::VkMat tta_tile_acc = std::move(acc_res.value());
+
                         const bool is_square = (pad_info.net_in_w == pad_info.net_in_h);
                         ncnn::VkMat in_gpu_chw_even;
                         ncnn::VkMat in_gpu_chw_odd;
-                        for (int t : kTtaOrder) {
+                        for (size_t pass = 0; pass < kTtaOrder.size(); ++pass) {
+                            const int t = kTtaOrder[pass];
                             const bool use_odd = tta::swaps_dimensions(t) && !is_square;
                             ncnn::VkMat& in_chw = use_odd ? in_gpu_chw_odd : in_gpu_chw_even;
                             if (in_chw.empty()) {
@@ -1142,13 +1143,26 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                                 state.in_gpu_full, in_chw,
                                 state.task->input_width, state.task->input_height,
                                 state.task->channels, pad_info, model_prepadding_ > 0, t);
-                            auto record_result =
-                                record_tile_outputs(cmd, slot_vk_ctx[slot_idx], state, region, pad_info, in_chw,
-                                                    cs.keepalive, t, kTtaWeightScale);
-                            if (!record_result.has_value()) {
-                                return fail_with_drain(record_result.error());
+                            auto extracted = detail::extract_tile_for_blend(
+                                *net_, vkdev_, cmd, slot_vk_ctx[slot_idx], net_io, in_chw, region, pad_info,
+                                state.task->channels, state.out_width, state.out_height, state.task->config.overlap,
+                                scale_factor_, t, kTtaWeightScale);
+                            if (!extracted.has_value()) {
+                                return fail_with_drain(extracted.error());
                             }
+                            detail::record_accumulate_tta_tile(cmd, accumulate_tta_tile_pipeline_.get(),
+                                                               extracted->out_gpu, tta_tile_acc,
+                                                               extracted->blend_params, t, pass > 0, kTtaWeightScale);
+                            // extracted->out_gpu releases back to slot_vk_ctx[slot_idx].blob here
+                            // after the compute barrier recorded by record_accumulate_tta_tile.
                         }
+                        if (auto blended = blend_tile_into_bands(
+                                cmd, state, region, tta_tile_acc,
+                                detail::make_tta_blend_params(base_blend_params, tta_tile_acc.w, tta_tile_acc.h));
+                            !blended.has_value()) {
+                            return fail_with_drain(blended.error());
+                        }
+                        cs.keepalive.emplace_back(std::move(tta_tile_acc));
                         if (!in_gpu_chw_even.empty()) {
                             cs.in_chw_used.emplace_back(std::move(in_gpu_chw_even));
                         }
@@ -1172,10 +1186,9 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                                                    state.next_band_to_flush,
                                                    static_cast<int>(state.region_cursor) - 1)) {
                         const int b = state.next_band_to_flush++;
-                        if (auto flushed =
-                                flush_queue_band(cmd, slot_vk_ctx[slot_idx].opt, state, b, cs.band_flush_copies,
-                                                 static_cast<int>(slot_idx), &depends_on_other_slot,
-                                                 "u8 queue band flush before its last region");
+                        if (auto flushed = flush_queue_band(cmd, slot_vk_ctx[slot_idx].opt, state, b,
+                                                            cs.band_flush_copies, static_cast<int>(slot_idx),
+                                                            "u8 queue band flush before its last region");
                             !flushed.has_value()) {
                             return fail_with_drain(flushed.error());
                         }
@@ -1202,9 +1215,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             auto perf_t_rec_end = std::chrono::steady_clock::now();
             if (cs_perf) perf_record_ms += std::chrono::duration<double, std::milli>(perf_t_rec_end - perf_t_rec_start).count();
 
-            // Ensure initial band clears and in_gpu_full upload have completed
-            // before submitting Chunk 0 so concurrent Chunk 0 / Chunk 1 queues
-            // never read uninitialized input pixels.
+            // FIFO submission ensures init_cmd always finishes before Chunk 0
+            // runs on the GPU; await init_future here so init_cmd has completed
+            // and succeeded before clearing u8_upload_staging and resetting
+            // init_cmd.
             if (init_pending) {
                 auto perf_t_init_wait = std::chrono::steady_clock::now();
                 auto init_res = runtime->watchdog_submitter.wait_inflight(init_future);
@@ -1225,15 +1239,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     return fail_with_drain(EngineError{
                         206, std::format("Vulkan queue init failed (error {})", init_res.value()),
                         /*transient_gpu=*/true});
-                }
-            }
-
-            // Wait for the prior chunk's GPU fence only when this chunk touches
-            // a band slot still owned by `other_slot`, after CPU recording has
-            // already overlapped with `other_slot`'s GPU execution.
-            if (depends_on_other_slot && chunk_slots[other_slot].pending) {
-                if (auto flushed = flush_chunk_slot(other_slot); !flushed.has_value()) {
-                    return fail_with_drain(flushed.error());
                 }
             }
 
@@ -1285,7 +1290,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     const int b = state.next_band_to_flush++;
                     if (auto flushed = flush_queue_band(tail_cmd, opt, state, b, tail_copies,
                                                         /*owner_chunk_slot=*/-1,
-                                                        /*depends_on_other_slot=*/nullptr,
                                                         "u8 queue band tail flush before its last region");
                         !flushed.has_value()) {
                         return fail_with_drain(flushed.error());
