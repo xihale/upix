@@ -600,6 +600,67 @@ int test_u8_queue_band_ring_slots() {
     return 0;
 }
 
+int test_u8_queue_vram_budget() {
+    // Empty batch needs 0 bytes.
+    {
+        upix::detail::U8QueueVramBudget empty;
+        CHECK(empty.resident_bytes == 0u);
+        CHECK(empty.max_working_set_bytes == 0u);
+        CHECK(empty.total_bytes() == 0u);
+    }
+
+    // Single-task batch: resident + working set.
+    {
+        upix::detail::U8QueueVramBudget single;
+        single.add_task(/*task_resident_bytes=*/20'119'552u, /*task_working_set_bytes=*/340'733'952u);
+        CHECK(single.resident_bytes == 20'119'552u);
+        CHECK(single.max_working_set_bytes == 340'733'952u);
+        CHECK(single.total_bytes() == 20'119'552u + 340'733'952u);
+    }
+
+    // Homogeneous multi-task batch: resident bytes sum, shared working set counted once.
+    {
+        constexpr size_t kResident = 80'478'208u;      // 512px @ 4x RGB resident
+        constexpr size_t kWorkingSet = 1'215'705'088u; // 512px tile + 16 overlap, batch=2
+        upix::detail::U8QueueVramBudget homo;
+        for (size_t i = 0; i < 4; ++i) {
+            homo.add_task(kResident, kWorkingSet);
+        }
+        CHECK(homo.resident_bytes == 4u * kResident);
+        CHECK(homo.max_working_set_bytes == kWorkingSet);
+        CHECK(homo.total_bytes() == 4u * kResident + kWorkingSet);
+    }
+
+    // Mixed-size / heterogeneous batches: max working set taken regardless of task order.
+    {
+        upix::detail::U8QueueVramBudget increasing;
+        increasing.add_task(100u, 300u);
+        increasing.add_task(250u, 900u);
+        increasing.add_task(400u, 1500u);
+        CHECK(increasing.resident_bytes == 750u);
+        CHECK(increasing.max_working_set_bytes == 1500u);
+        CHECK(increasing.total_bytes() == 2250u);
+
+        upix::detail::U8QueueVramBudget decreasing;
+        decreasing.add_task(400u, 1500u);
+        decreasing.add_task(250u, 900u);
+        decreasing.add_task(100u, 300u);
+        CHECK(decreasing.resident_bytes == 750u);
+        CHECK(decreasing.max_working_set_bytes == 1500u);
+        CHECK(decreasing.total_bytes() == 2250u);
+
+        upix::detail::U8QueueVramBudget middle_peak;
+        middle_peak.add_task(100u, 300u);
+        middle_peak.add_task(400u, 1500u);
+        middle_peak.add_task(250u, 900u);
+        CHECK(middle_peak.resident_bytes == 750u);
+        CHECK(middle_peak.max_working_set_bytes == 1500u);
+        CHECK(middle_peak.total_bytes() == 2250u);
+    }
+
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -613,6 +674,7 @@ int main() {
     if (test_report_tile_progress() != 0) return 1;
     if (test_run_prefetched_tile_batches() != 0) return 1;
     if (test_u8_queue_band_ring_slots() != 0) return 1;
+    if (test_u8_queue_vram_budget() != 0) return 1;
     std::println("test_ncnn_pipeline_helpers: all OK");
     return 0;
 }

@@ -648,9 +648,8 @@ auto BatchRunner::can_coalesce_u8_queue_task(const PreparedTask& prepared,
     return true;
 }
 
-auto BatchRunner::estimate_u8_queue_task_tiles_and_vram(
-    const PreparedTask& prepared, const Engine& eng) const
-    -> std::pair<size_t, size_t> {
+auto BatchRunner::estimate_u8_queue_task_tiles_and_vram(const PreparedTask& prepared,
+                                                        const Engine& eng) const -> U8QueueTaskEstimate {
     TileConfig tile_config;
     tile_config.tile_size = std::max(1, config.tile_size);
     tile_config.overlap = std::clamp(config.tile_overlap, 0, tile_config.tile_size - 1);
@@ -686,11 +685,10 @@ auto BatchRunner::estimate_u8_queue_task_tiles_and_vram(
     const size_t working_set_bytes = static_cast<size_t>(
         t * t * 64.0 * 2.0 * 16.0 * batch_mult +
         t * t * static_cast<double>(ch) * 2.0 * batch_mult);
-    const size_t vram_bytes =
-        band_ring_slots * (band_acc_elems + band_weight_elems + band_u8_words) * 4u +
-        in_bytes + working_set_bytes;
+    const size_t resident_bytes =
+        band_ring_slots * (band_acc_elems + band_weight_elems + band_u8_words) * 4u + in_bytes;
 
-    return {tile_count, vram_bytes};
+    return {tile_count, resident_bytes, working_set_bytes};
 }
 
 auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,

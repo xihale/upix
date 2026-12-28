@@ -107,6 +107,12 @@ struct BatchInferItemResult {
     InferenceFailure failure;
 };
 
+struct U8QueueTaskEstimate {
+    size_t tiles = 0;
+    size_t resident_bytes = 0;
+    size_t working_set_bytes = 0;
+};
+
 struct BatchRunner {
     const ProcessingConfig& config;
     const BatchCallbacks& callbacks;
@@ -141,8 +147,7 @@ struct BatchRunner {
                                     const Engine& eng) const -> bool;
 
     auto estimate_u8_queue_task_tiles_and_vram(const PreparedTask& prepared,
-                                               const Engine& eng) const
-        -> std::pair<size_t, size_t>;
+                                               const Engine& eng) const -> U8QueueTaskEstimate;
 
     auto infer_prepared_task(PreparedTask&& prepared, Engine& eng,
                              InferenceFailure* failure = nullptr) const

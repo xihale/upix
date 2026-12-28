@@ -365,6 +365,22 @@ constexpr size_t u8_queue_band_ring_slots(size_t task_count, size_t base_ring_sl
                                      base_ring_slots * 2));
 }
 
+// Coalesced u8 queue tasks allocate per-task resident buffers (input + band
+// ring) while sharing one VkPipelineContext blob allocator for sequential tile
+// inference. Total preflight VRAM is therefore the sum of per-task resident
+// bytes plus the single largest tile working set across the batch.
+struct U8QueueVramBudget {
+    size_t resident_bytes = 0;
+    size_t max_working_set_bytes = 0;
+
+    constexpr void add_task(size_t task_resident_bytes, size_t task_working_set_bytes) noexcept {
+        resident_bytes += task_resident_bytes;
+        max_working_set_bytes = std::max(max_working_set_bytes, task_working_set_bytes);
+    }
+
+    constexpr size_t total_bytes() const noexcept { return resident_bytes + max_working_set_bytes; }
+};
+
 inline void report_tile_progress_step(const TileRegion& region, ProcessingProgress& progress,
                                       const std::function<void(const ProcessingProgress&)>& progress_callback) {
     progress.completed_tiles++;
