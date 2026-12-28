@@ -437,7 +437,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     bootRetrying: false,
   });
 
-  async function refreshCaps({ silent = false, refresh = false, probeGpu = false, probeWebNn = probeGpu } = {}) {
+  async function refreshCaps({ silent = false, refresh = false, probeGpu = false, probeWebNn = false } = {}) {
     if (!silent) store.set({ capsLoading: true });
     try {
       const caps = await runtime.getCapabilities({ refresh, probeGpu, probeWebNn });
