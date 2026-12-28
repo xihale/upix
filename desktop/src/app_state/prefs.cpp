@@ -171,7 +171,6 @@ bool hasPresetNameCollisionExcluding(const std::vector<WorkflowPreset>& presets,
     return false;
 }
 
->>>>>>> origin/main
 } // namespace
 
 bool WorkflowSettings::equals(const WorkflowSettings& other) const noexcept {
