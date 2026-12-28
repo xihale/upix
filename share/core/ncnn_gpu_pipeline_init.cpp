@@ -176,9 +176,9 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
         opt.workspace_vkallocator = blob;
         opt.staging_vkallocator = staging;
 
-        auto run_roundtrip = [&](int W, int H) {
+        auto run_roundtrip = [&](int W, int H, int ch) {
             std::vector<float> src(static_cast<size_t>(W) * static_cast<size_t>(H) *
-                                   static_cast<size_t>(C));
+                                   static_cast<size_t>(ch));
             for (size_t i = 0; i < src.size(); ++i) {
                 src[i] = static_cast<float>(i % 251) / 251.0f;
             }
@@ -193,20 +193,20 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
             }
 
             ncnn::VkMat chw;
-            chw.create(W, H, C, 2u, 1, blob);
+            chw.create(W, H, ch, 2u, 1, blob);
             if (auto oom = detail::check_vkmat_allocated(chw, "selftest chw")) {
                 LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
                 return;
             }
-            detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(), in_hwc, chw, W, H, C);
+            detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(), in_hwc, chw, W, H, ch);
 
             ncnn::VkMat out_hwc;
-            out_hwc.create(W, H, C, 4u, 1, blob);
+            out_hwc.create(W, H, ch, 4u, 1, blob);
             if (auto oom = detail::check_vkmat_allocated(out_hwc, "selftest out_hwc")) {
                 LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
                 return;
             }
-            detail::record_chw_to_hwc(cmd, postproc_chw_to_hwc_.get(), chw, out_hwc, W, H, C);
+            detail::record_chw_to_hwc(cmd, postproc_chw_to_hwc_.get(), chw, out_hwc, W, H, ch);
 
             ncnn::Mat hwc_dl;
             cmd.record_clone(out_hwc, hwc_dl, opt);
@@ -218,7 +218,7 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
             double mx = 0.0;
             if (rc == 0 && hwc_dl.data != nullptr && chw_dl.data != nullptr) {
                 const auto* got = static_cast<const float*>(hwc_dl.data);
-                for (int i = 0; i < W * H * C; ++i) {
+                for (int i = 0; i < W * H * ch; ++i) {
                     const double d = std::fabs(static_cast<double>(got[i]) - src[static_cast<size_t>(i)]);
                     if (d > 1.0 / 512.0) {
                         if (bad < 6) {
@@ -234,11 +234,73 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
             }
             LOG_INFO("Engine",
                      "SELFTEST roundtrip w={}x{}x{} cstep={} bad={} maxabs={:.5f} => {}",
-                     W, H, C, chw.cstep, bad, mx, bad == 0 ? "PASS" : "FAIL");
+                     W, H, ch, chw.cstep, bad, mx, bad == 0 ? "PASS" : "FAIL");
         };
 
-        run_roundtrip(5, 3);
-        run_roundtrip(8, 4);
+        auto run_u8_roundtrip = [&](int W, int H, int ch) {
+            if (preproc_hwc_u8_to_chw_ == nullptr || postproc_chw_to_hwc_u8_ == nullptr) {
+                return;
+            }
+            const size_t total_bytes =
+                static_cast<size_t>(W) * static_cast<size_t>(H) * static_cast<size_t>(ch);
+            std::vector<uint8_t> src(total_bytes);
+            for (size_t i = 0; i < src.size(); ++i) {
+                src[i] = static_cast<uint8_t>((i * 37 + 13) % 256);
+            }
+
+            ncnn::VkCompute cmd(vkdev_);
+            std::vector<ncnn::VkMat> keep;
+            ncnn::VkMat in_u8;
+            if (!detail::stage_u8_input(cmd, staging, src.data(), src.size(), opt, in_u8, keep)) {
+                LOG_WARNING("Engine", "SELFTEST u8 aborted: input staging allocation failed");
+                return;
+            }
+
+            ncnn::VkMat chw;
+            chw.create(W, H, ch, 2u, 1, blob);
+            if (auto oom = detail::check_vkmat_allocated(chw, "selftest u8 chw")) {
+                LOG_WARNING("Engine", "SELFTEST u8 aborted: {}", oom->message);
+                return;
+            }
+            detail::record_hwc_u8_to_chw(cmd, preproc_hwc_u8_to_chw_.get(), in_u8, chw, W, H, ch);
+
+            ncnn::VkMat out_u8;
+            out_u8.create(static_cast<int>((total_bytes + 3u) / 4u), 4u, blob);
+            if (auto oom = detail::check_vkmat_allocated(out_u8, "selftest out_u8")) {
+                LOG_WARNING("Engine", "SELFTEST u8 aborted: {}", oom->message);
+                return;
+            }
+            detail::record_chw_to_hwc_u8(cmd, postproc_chw_to_hwc_u8_.get(), chw, out_u8, W, H, ch);
+
+            ncnn::Mat u8_dl = detail::record_u8_download(cmd, out_u8, opt);
+            const int rc = cmd.submit_and_wait();
+
+            int bad = 0;
+            if (rc == 0 && u8_dl.data != nullptr) {
+                const auto* got = static_cast<const uint8_t*>(u8_dl.data);
+                for (size_t i = 0; i < total_bytes; ++i) {
+                    if (got[i] != src[i]) {
+                        if (bad < 6) {
+                            LOG_INFO("Engine", "SELFTEST u8 mismatch i={} got={} want={}", i, got[i], src[i]);
+                        }
+                        ++bad;
+                    }
+                }
+            } else {
+                LOG_WARNING("Engine", "SELFTEST u8 submit rc={} data null", rc);
+                bad = -1;
+            }
+            LOG_INFO("Engine",
+                     "SELFTEST u8 roundtrip w={}x{}x{} cstep={} bad={} => {}",
+                     W, H, ch, chw.cstep, bad, bad == 0 ? "PASS" : "FAIL");
+        };
+
+        for (int ch : {1, 3, 4}) {
+            for (auto [w, h] : {std::pair{5, 3}, std::pair{8, 4}, std::pair{257, 17}, std::pair{512, 512}}) {
+                run_roundtrip(w, h, ch);
+                run_u8_roundtrip(w, h, ch);
+            }
+        }
 
         constexpr int W = 5, H = 3;
 
@@ -473,7 +535,7 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
         }
 
         postproc_chw_to_hwc_ = detail::acquire_custom_pipeline(
-            vkdev_, net_->opt, detail::CustomShader::ChwToHwc, detail::kChwToHwcComp, 32, 8, 1);
+            vkdev_, net_->opt, detail::CustomShader::ChwToHwc, detail::kChwToHwcComp, 256, 1, 1);
         if (postproc_chw_to_hwc_ == nullptr) {
             preproc_hwc_to_chw_.reset();
             return false;

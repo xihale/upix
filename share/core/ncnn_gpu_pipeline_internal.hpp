@@ -532,6 +532,14 @@ void record_hwc_to_chw(ncnn::VkCompute& cmd,
                        int height,
                        int channels);
 
+void record_hwc_u8_to_chw(ncnn::VkCompute& cmd,
+                          const ncnn::Pipeline* hwc_u8_to_chw_pipeline,
+                          const ncnn::VkMat& in_gpu_hwc_u8,
+                          const ncnn::VkMat& in_gpu_chw,
+                          int width,
+                          int height,
+                          int channels);
+
 void record_chw_to_hwc(ncnn::VkCompute& cmd,
                        const ncnn::Pipeline* chw_to_hwc_pipeline,
                        const ncnn::VkMat& in_gpu_chw,
@@ -539,6 +547,14 @@ void record_chw_to_hwc(ncnn::VkCompute& cmd,
                        int width,
                        int height,
                        int channels);
+
+void record_chw_to_hwc_u8(ncnn::VkCompute& cmd,
+                          const ncnn::Pipeline* chw_to_hwc_u8_pipeline,
+                          const ncnn::VkMat& in_gpu_chw,
+                          const ncnn::VkMat& out_gpu_hwc_u8,
+                          int width,
+                          int height,
+                          int channels);
 
 void record_blend_tile(ncnn::VkCompute& cmd,
                        const ncnn::Pipeline* blend_pipeline,
@@ -627,14 +643,16 @@ auto prepare_cpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* hwc_to_ch
                              in_gpu_hwc, batch_keepalive)) {
             return std::unexpected(EngineError{210, "Vulkan input upload failed (staging)"});
         }
+        record_hwc_to_chw(cmd, hwc_to_chw_pipeline, in_gpu_hwc, prep->in_gpu_chw,
+                          prep->pad_info.net_in_w, prep->pad_info.net_in_h, channels);
     } else {
         if (!stage_u8_input(cmd, vk_ctx.staging, tile_input_data, net_in_total, vk_ctx.opt, in_gpu_hwc,
                             batch_keepalive)) {
             return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
         }
+        record_hwc_u8_to_chw(cmd, hwc_to_chw_pipeline, in_gpu_hwc, prep->in_gpu_chw,
+                             prep->pad_info.net_in_w, prep->pad_info.net_in_h, channels);
     }
-    record_hwc_to_chw(cmd, hwc_to_chw_pipeline, in_gpu_hwc, prep->in_gpu_chw,
-                      prep->pad_info.net_in_w, prep->pad_info.net_in_h, channels);
     batch_keepalive.emplace_back(std::move(in_gpu_hwc));
     return prep;
 }
