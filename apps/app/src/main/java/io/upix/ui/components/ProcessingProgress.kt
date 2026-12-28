@@ -180,6 +180,8 @@ internal fun runningPhaseLabel(task: ProcessingTask): String? {
             }
             LocalItemPhase.ENCODING ->
                 stringResource(R.string.processing_local_phase_encoding)
+            LocalItemPhase.COOLING_DOWN ->
+                stringResource(R.string.processing_local_phase_cooling_down)
             null -> null
         }
     }

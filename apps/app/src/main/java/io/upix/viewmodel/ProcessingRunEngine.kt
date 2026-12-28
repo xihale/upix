@@ -22,6 +22,8 @@ import io.upix.data.repository.outputFormatFor
 import io.upix.network.CoordinatorClient
 import io.upix.nativelib.NativeCapabilities
 import io.upix.nativelib.PeerCapabilities
+import io.upix.service.DevicePowerSource
+import io.upix.service.DevicePowerTier
 import io.upix.util.StringProvider
 import java.util.LinkedHashMap
 import java.util.UUID
@@ -29,11 +31,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 // One queued output-commit job: the inference result is already in the
 // staging file; the commit (SAF copy / MediaStore insert / filesystem move)
@@ -63,13 +68,24 @@ private fun ProcessingTask.clearItemProgress(
 private fun Throwable.toException(): Exception =
     this as? Exception ?: IllegalStateException(message)
 
+data class LocalBatchPacingPolicy(
+    val conserveDelayMs: Long = DEFAULT_CONSERVE_DELAY_MS,
+    val coolingMaxWaitMs: Long = DEFAULT_COOLING_MAX_WAIT_MS
+) {
+    companion object {
+        internal const val DEFAULT_CONSERVE_DELAY_MS = 1_500L
+        internal const val DEFAULT_COOLING_MAX_WAIT_MS = 15_000L
+    }
+}
+
 // Execution engine for a single processing run, extracted verbatim from
 // ProcessingViewModel.startProcessingInternal. It validates inputs, asks the
 // planner for a ProcessingRunSetup, then drives the per-item loop (remote or
 // native routing with mid-run remote fallback), output commit/discard,
 // checkpointing and terminal state transitions — reporting every state change
 // back to the owning ProcessingViewModel.
-internal class ProcessingRunEngine(    private val viewModel: ProcessingViewModel,
+internal class ProcessingRunEngine(
+    private val viewModel: ProcessingViewModel,
     private val planner: ProcessingRunPlanner,
     private val modelRepository: ModelProvider,
     private val nativeImageProcessingRepository: ImageProcessingStore,
@@ -79,7 +95,9 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
     private val logRepository: LogRepository,
     private val ioDispatcher: CoroutineDispatcher,
     private val defaultDispatcher: CoroutineDispatcher,
-    private val stringProvider: StringProvider
+    private val stringProvider: StringProvider,
+    private val devicePowerMonitor: DevicePowerSource? = null,
+    private val localBatchPacingPolicy: LocalBatchPacingPolicy = LocalBatchPacingPolicy()
 ) {
     @Volatile
     private var activeLocalSession: ImageProcessingSession? = null
@@ -559,6 +577,11 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                 }
             }
 
+            val powerMonitorHandle = if (!remoteRouting) {
+                devicePowerMonitor?.startMonitoring()
+            } else {
+                null
+            }
             try {
                 if (remoteRouting) {
                     // remoteRouting == true only when coordinatorClient != null
@@ -675,6 +698,15 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     if (!isActive) {
                         return@launchRun
                     }
+                    if (!remoteRouting && itemIndex == 0 &&
+                        devicePowerMonitor?.sampleBetweenItems() == DevicePowerTier.CRITICAL
+                    ) {
+                        logRepository.warning(
+                            "ProcessingViewModel",
+                            "Device thermal status is CRITICAL before starting local batch; pausing cleanly ($successfulCount/$totalItems completed)"
+                        )
+                        break
+                    }
                     // 先收割上一拍已完成的异步 commit:成功计数/进度及时推进。
                     drainCompletedCommits(waitAll = false)
 
@@ -784,12 +816,17 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     } else {
                         withContext(defaultDispatcher) {
                             val sessionForAhead = checkNotNull(currentSession)
-                            // 本地 depth-1 流水线：处理当前张的同时预解码下一
-                            // 张（推理忙 GPU/CPU，解码走独立线程）。join 保证
-                            // process() 时缓存已就绪；解码失败由会话内正常解
-                            // 码路径兜底。
-                            val decodeAheadJob = runImages.getOrNull(itemIndex + 1)?.let { next ->
-                                async(ioDispatcher) { sessionForAhead.prefetch(next) }
+                            // 本地 depth-1 流水线：仅在 NORMAL 电源/热等级下并发预解码
+                            // 下一张，避免省电模式或中高热压时 CPU 解码与 GPU 推理叠加。
+                            val allowPrefetch =
+                                (devicePowerMonitor?.powerTier?.value ?: DevicePowerTier.NORMAL) ==
+                                    DevicePowerTier.NORMAL
+                            val decodeAheadJob = if (allowPrefetch) {
+                                runImages.getOrNull(itemIndex + 1)?.let { next ->
+                                    async(ioDispatcher) { sessionForAhead.prefetch(next) }
+                                }
+                            } else {
+                                null
                             }
                             try {
                                 val result = sessionForAhead.process(
@@ -918,6 +955,17 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         clearRemoteProgress = true,
                         clearLocalProgress = true
                     )
+
+                    if (!remoteRouting && itemIndex + 1 < runImages.size && devicePowerMonitor != null) {
+                        val shouldPauseForThermal = paceBetweenLocalItems(
+                            powerMonitor = devicePowerMonitor,
+                            completedItems = successfulCount,
+                            totalItems = totalItems
+                        )
+                        if (shouldPauseForThermal) {
+                            break
+                        }
+                    }
                 }
 
                 // 终态前全量收割:最后几张的 commit(以及任意仍在飞的任务)
@@ -1032,6 +1080,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     "Task $taskId failed unexpectedly: $errorMessage"
                 )
             } finally {
+                powerMonitorHandle?.close()
                 // 收尾的 native 调用都在主线程之外的调度器上做：run 体跑在
                 // viewModelScope（Main.immediate），而 close() 会销毁 ncnn Net
                 // 与 Vulkan 设备、endRemoteSession() 是阻塞 socket close——放在
@@ -1064,6 +1113,56 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
             }
         }
         return true
+    }
+
+    private suspend fun paceBetweenLocalItems(
+        powerMonitor: DevicePowerSource,
+        completedItems: Int,
+        totalItems: Int
+    ): Boolean {
+        return when (powerMonitor.sampleBetweenItems()) {
+            DevicePowerTier.NORMAL -> false
+            DevicePowerTier.CONSERVE -> {
+                delay(localBatchPacingPolicy.conserveDelayMs)
+                powerMonitor.powerTier.value == DevicePowerTier.CRITICAL
+            }
+            DevicePowerTier.COOLING -> {
+                viewModel.updateUiState { state ->
+                    val currentTask = state.task ?: return@updateUiState state
+                    state.copy(
+                        task = currentTask.copy(
+                            localPhase = LocalItemPhase.COOLING_DOWN,
+                            localItemProgress = null,
+                            localItemEtaSeconds = null,
+                            progress = planner.progressOf(completedItems, totalItems)
+                        )
+                    )
+                }
+                logRepository.info(
+                    "ProcessingViewModel",
+                    "Device thermal pressure high; cooling down before next local image ($completedItems/$totalItems completed)"
+                )
+                val recoveredTier = withTimeoutOrNull(localBatchPacingPolicy.coolingMaxWaitMs) {
+                    powerMonitor.powerTier.first { it != DevicePowerTier.COOLING }
+                } ?: powerMonitor.sampleBetweenItems()
+                if (recoveredTier == DevicePowerTier.CRITICAL) {
+                    logRepository.warning(
+                        "ProcessingViewModel",
+                        "Device thermal status escalated to CRITICAL during cooldown; pausing local batch ($completedItems/$totalItems completed)"
+                    )
+                    true
+                } else {
+                    false
+                }
+            }
+            DevicePowerTier.CRITICAL -> {
+                logRepository.warning(
+                    "ProcessingViewModel",
+                    "Device thermal status is CRITICAL; pausing local batch cleanly ($completedItems/$totalItems completed)"
+                )
+                true
+            }
+        }
     }
 
     private fun emitPreflightFailure(
