@@ -44,6 +44,9 @@
 #include "args.hpp"
 #include "utils/logger.hpp"
 #include "utils/network.hpp"
+#ifndef _WIN32
+#include "utils/wake_signal.hpp"
+#endif
 #include "core/config.hpp"
 #include "core/distributed/identity.hpp"
 #include "core/tile_processor.hpp"  // ProcessingProgress
@@ -343,8 +346,8 @@ void emit_json_line(const std::string& json) {
     std::fflush(stdout);
 }
 
-auto read_line_interruptible(std::string& line,
-                             const std::function<bool()>& still_waiting) -> bool {
+auto read_line_interruptible(std::string& line, const std::function<bool()>& still_waiting,
+                             std::stop_token stop_token) -> bool {
     line.clear();
 #ifdef _WIN32
     HANDLE h = ::GetStdHandle(STD_INPUT_HANDLE);
@@ -352,17 +355,98 @@ auto read_line_interruptible(std::string& line,
         return false;
     }
     const DWORD type = ::GetFileType(h);
+
+    struct HandleGuard {
+        HANDLE handle = nullptr;
+        ~HandleGuard() {
+            if (handle != nullptr) {
+                ::CloseHandle(handle);
+            }
+        }
+        HandleGuard() = default;
+        HandleGuard(const HandleGuard&) = delete;
+        HandleGuard& operator=(const HandleGuard&) = delete;
+    };
+
+    HandleGuard stop_event;
+    struct SetEventOnStop {
+        HANDLE ev = nullptr;
+        void operator()() const noexcept {
+            if (ev != nullptr) {
+                (void)::SetEvent(ev);
+            }
+        }
+    };
+    std::optional<std::stop_callback<SetEventOnStop>> on_console_stop;
+    if (type == FILE_TYPE_CHAR && stop_token.stop_possible()) {
+        stop_event.handle = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (stop_event.handle != nullptr) {
+            on_console_stop.emplace(stop_token, SetEventOnStop{stop_event.handle});
+        }
+    }
+
+    HandleGuard thread_handle;
+    struct PipeCancelState {
+        HANDLE thread = nullptr;
+        std::atomic<bool> in_read{false};
+        std::atomic<bool> canceled{false};
+    };
+    PipeCancelState pipe_cancel;
+    struct CancelPipeOnStop {
+        PipeCancelState* state = nullptr;
+        void operator()() const noexcept {
+            if (state == nullptr || state->thread == nullptr) {
+                return;
+            }
+            state->canceled.store(true, std::memory_order_seq_cst);
+            while (state->in_read.load(std::memory_order_seq_cst)) {
+                if (::CancelSynchronousIo(state->thread) != 0) {
+                    break;
+                }
+                if (::GetLastError() != ERROR_NOT_FOUND) {
+                    break;
+                }
+                ::Sleep(1);
+            }
+        }
+    };
+    std::optional<std::stop_callback<CancelPipeOnStop>> on_pipe_stop;
+    if (type == FILE_TYPE_PIPE && stop_token.stop_possible()) {
+        if (::DuplicateHandle(::GetCurrentProcess(), ::GetCurrentThread(), ::GetCurrentProcess(), &thread_handle.handle,
+                              THREAD_TERMINATE, FALSE, 0) != 0) {
+            pipe_cancel.thread = thread_handle.handle;
+            on_pipe_stop.emplace(stop_token, CancelPipeOnStop{&pipe_cancel});
+        }
+    }
+
     for (;;) {
-        if (!still_waiting()) return false;
+        if (stop_token.stop_requested() || !still_waiting()) return false;
         bool ready = (type == FILE_TYPE_DISK);
         if (type == FILE_TYPE_PIPE) {
-            DWORD avail = 0;
-            if (!::PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) {
-                return !line.empty();  // broken pipe / EOF
+            if (pipe_cancel.thread != nullptr) {
+                ready = true; // blocking ReadFile canceled via CancelSynchronousIo
+            } else {
+                DWORD avail = 0;
+                if (!::PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) {
+                    return !line.empty(); // broken pipe / EOF
+                }
+                ready = avail > 0;
             }
-            ready = avail > 0;
         } else if (type == FILE_TYPE_CHAR) {
-            ready = ::WaitForSingleObject(h, 200) == WAIT_OBJECT_0;
+            if (stop_event.handle != nullptr) {
+                HANDLE handles[2] = {h, stop_event.handle};
+                const DWORD wr = ::WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+                if (wr == WAIT_OBJECT_0 + 1) {
+                    return false;
+                }
+                if (wr == WAIT_FAILED) {
+                    return !line.empty();
+                }
+                ready = (wr == WAIT_OBJECT_0);
+            } else {
+                ready = ::WaitForSingleObject(h, 200) == WAIT_OBJECT_0;
+            }
+            if (stop_token.stop_requested() || !still_waiting()) return false;
             if (ready) {
                 INPUT_RECORD rec{};
                 DWORD nread = 0;
@@ -381,7 +465,27 @@ auto read_line_interruptible(std::string& line,
         }
         char ch = 0;
         DWORD nread = 0;
-        if (!::ReadFile(h, &ch, 1, &nread, nullptr) || nread == 0) {
+        if (type == FILE_TYPE_PIPE && pipe_cancel.thread != nullptr) {
+            pipe_cancel.in_read.store(true, std::memory_order_seq_cst);
+            if (pipe_cancel.canceled.load(std::memory_order_seq_cst) || stop_token.stop_requested() ||
+                !still_waiting()) {
+                pipe_cancel.in_read.store(false, std::memory_order_release);
+                return false;
+            }
+            const BOOL ok = ::ReadFile(h, &ch, 1, &nread, nullptr);
+            const DWORD err = ok ? ERROR_SUCCESS : ::GetLastError();
+            pipe_cancel.in_read.store(false, std::memory_order_release);
+            if (!ok) {
+                if (err == ERROR_OPERATION_ABORTED || pipe_cancel.canceled.load(std::memory_order_acquire) ||
+                    stop_token.stop_requested()) {
+                    return false;
+                }
+                return !line.empty(); // broken pipe / EOF
+            }
+            if (nread == 0) {
+                return !line.empty();
+            }
+        } else if (!::ReadFile(h, &ch, 1, &nread, nullptr) || nread == 0) {
             return !line.empty();
         }
         if (ch == '\r') continue;
@@ -390,27 +494,65 @@ auto read_line_interruptible(std::string& line,
         if (line.size() >= kMaxPromptLineBytes) return true;
     }
 #else
+    std::optional<upix::WakeSignal> wake;
+    if (stop_token.stop_possible()) {
+        wake.emplace();
+    }
+    const bool use_wake = wake.has_value() && wake->valid();
+    struct WakeOnStop {
+        const upix::WakeSignal* wake = nullptr;
+        void operator()() const noexcept {
+            if (wake != nullptr) {
+                wake->signal();
+            }
+        }
+    };
+    std::optional<std::stop_callback<WakeOnStop>> on_stop;
+    if (use_wake) {
+        on_stop.emplace(stop_token, WakeOnStop{&*wake});
+    }
+
     for (;;) {
-        if (!still_waiting()) {
+        if (stop_token.stop_requested() || !still_waiting()) {
             return false;  // shutting down: the caller answers the request
         }
-        pollfd pfd{};
-        pfd.fd = STDIN_FILENO;
-        pfd.events = POLLIN;
-        const int pr = ::poll(&pfd, 1, 200);
+        pollfd pfds[2]{};
+        pfds[0].fd = STDIN_FILENO;
+        pfds[0].events = POLLIN;
+        nfds_t nfds = 1;
+        int timeout_ms = 200;
+        if (use_wake) {
+            pfds[1].fd = wake->fd();
+            pfds[1].events = POLLIN;
+            nfds = 2;
+            timeout_ms = -1;
+        }
+        const int pr = ::poll(pfds, nfds, timeout_ms);
         if (pr < 0) {
-            if (errno == EINTR) continue;  // signal: re-check still_waiting()
+            if (errno == EINTR) continue; // signal: re-check stop_token / still_waiting()
             return false;
         }
         if (pr == 0) {
-            continue;  // tick: re-check still_waiting()
+            continue; // fallback tick when stop_token is non-stoppable or wake handle failed
         }
-        if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+        if (use_wake && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            wake->drain();
+            if (stop_token.stop_requested() || !still_waiting()) {
+                return false;
+            }
+        }
+        if ((pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+            if ((pfds[0].revents & POLLNVAL) != 0) {
+                return false;
+            }
+            continue;
+        }
+        if (stop_token.stop_requested() || !still_waiting()) {
             return false;
         }
         // Bytes are ready, so a single read() cannot block. A partial line from
-        // a GUI writer (no '\n' yet) just loops — with a poll tick in between,
-        // so a signal still gets through.
+        // a GUI writer (no '\n' yet) loops back into poll() with the wake fd,
+        // so a stop signal still cancels immediately.
         char buf[256];
         const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
         if (n < 0) {

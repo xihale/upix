@@ -86,18 +86,23 @@ void enable_machine_output();  // idempotent; also routes Logger to stderr
 auto json_escape(std::string_view s) -> std::string;
 
 // ── Interruptible stdin ─────────────────────────────────────────────────────
-// Read one line from stdin without ever blocking past a poll tick, so a signal
-// can end the wait: std::signal() installs its handler with SA_RESTART, so a
-// blocked std::getline() is restarted rather than returning EINTR — pressing
-// Ctrl+C at a prompt would otherwise look like a hang until Enter is pressed.
-// `still_waiting` is re-checked every tick (the caller passes its shutdown
-// condition); when it returns false, or stdin is at EOF with nothing buffered,
-// the wait is abandoned and the function returns false (callers treat that as
+// Read one line from stdin while multiplexing with `stop_token`, so a signal
+// can end the wait immediately with zero periodic polling: std::signal()
+// installs its handler with SA_RESTART, so a blocked std::getline() would be
+// restarted rather than returning EINTR — pressing Ctrl+C at a prompt would
+// otherwise look like a hang until Enter is pressed.
+// When `stop_token` is stoppable, cancellation wakes the blocked wait directly
+// (WakeSignal + poll on Unix; manual-reset Event + WaitForMultipleObjects on
+// Windows consoles; CancelSynchronousIo on Windows pipes). If `stop_token` is
+// non-stoppable or OS wake-handle creation fails, falls back to a bounded poll
+// timeout and re-checks `still_waiting`. When `stop_token` fires,
+// `still_waiting` returns false, or stdin is at EOF with nothing buffered, the
+// wait is abandoned and the function returns false (callers treat that as
 // "no approval").
 // Returns true when a complete line was read; the trailing '\n' is stripped.
 inline constexpr size_t kMaxPromptLineBytes = 4096;  // bound a silent/hostile writer
-auto read_line_interruptible(std::string& line,
-                             const std::function<bool()>& still_waiting) -> bool;
+auto read_line_interruptible(std::string& line, const std::function<bool()>& still_waiting,
+                             std::stop_token stop_token = {}) -> bool;
 
 // Write one machine event line to stdout and flush (GUI consumers read
 // incrementally; pairing prompts block on stdin right after an event).
