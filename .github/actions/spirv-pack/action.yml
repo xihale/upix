@@ -1,6 +1,16 @@
 name: spirv-pack
 description: Restore the frozen SPIR-V pack, or generate it (needs Vulkan ICD + host ncnn-glslang).
 
+inputs:
+  setup-xmake:
+    description: "Run ./.github/actions/setup-xmake and ./.github/actions/save-xmake-cache lazily only on spirv_pack.bin cache misses."
+    required: false
+    default: "false"
+  xmake-cache-kind:
+    description: "Cache kind passed to ./.github/actions/setup-xmake when setup-xmake is enabled."
+    required: false
+    default: "host"
+
 runs:
   using: composite
   steps:
@@ -19,6 +29,13 @@ runs:
       shell: bash
       run: touch -c share/core/spirv_pack.bin
 
+    - name: Setup xmake
+      id: setup-xmake
+      if: inputs.setup-xmake == 'true' && steps.spirv.outputs.cache-hit != 'true'
+      uses: ./.github/actions/setup-xmake
+      with:
+        cache-kind: ${{ inputs.xmake-cache-kind }}
+
     - name: Install software Vulkan ICD
       if: runner.os == 'Linux' && steps.spirv.outputs.cache-hit != 'true'
       shell: bash
@@ -28,3 +45,10 @@ runs:
       if: steps.spirv.outputs.cache-hit != 'true'
       shell: bash
       run: xmake spirv --force
+
+    - name: Save xmake packages cache
+      if: always() && inputs.setup-xmake == 'true' && steps.spirv.outputs.cache-hit != 'true'
+      uses: ./.github/actions/save-xmake-cache
+      with:
+        cache-hit: ${{ steps.setup-xmake.outputs.cache-hit }}
+        cache-primary-key: ${{ steps.setup-xmake.outputs.cache-primary-key }}

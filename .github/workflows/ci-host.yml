@@ -65,23 +65,16 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 (v4.4.0)
-      - id: setup-xmake
-        uses: ./.github/actions/setup-xmake
-        with:
-          cache-kind: host
       - uses: ./.github/actions/spirv-pack
+        with:
+          setup-xmake: "true"
+          xmake-cache-kind: host
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4 (v4.6.2)
         with:
           name: spirv-pack
           path: share/core/spirv_pack.bin
           if-no-files-found: error
           retention-days: 3
-      - name: Save xmake packages cache
-        if: always()
-        uses: ./.github/actions/save-xmake-cache
-        with:
-          cache-hit: ${{ steps.setup-xmake.outputs.cache-hit }}
-          cache-primary-key: ${{ steps.setup-xmake.outputs.cache-primary-key }}
 
   build:
     name: build (linux-x86_64)
