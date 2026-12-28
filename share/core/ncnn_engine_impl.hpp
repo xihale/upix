@@ -26,6 +26,8 @@
 
 // Forward declarations of ncnn types used by the class members / detail helpers.
 namespace ncnn {
+class Allocator;
+class Mat;
 class Net;
 class VulkanDevice;
 class VkCompute;
@@ -41,12 +43,34 @@ namespace detail {
 
 // Resolve ncnn::Option::openmp_blocktime (ms).
 // UPIX_OPENMP_BLOCKTIME override (non-negative integer ms) wins on all
-// platforms; malformed or negative values fall back to the platform default:
-// 0 ms on Android or GPU engines (stop OpenMP post-barrier busy-spinning)
-// and default_blocktime (ncnn's default) on non-Android CPU hosts.
+// platforms; malformed or negative values fall back to 0 ms on all platforms
+// and devices (Android, desktop CPU, and GPU) to stop OpenMP post-barrier
+// busy-spinning.
 int resolve_openmp_blocktime(bool is_android, int default_blocktime,
                              const char* env_value_or_null,
                              bool is_gpu = false);
+
+// Convert interleaved HWC float buffer to planar CHW ncnn::Mat using
+// pixel-outer (for h, then for w) loops: 3-channel RGB specialized with a
+// generic pixel-outer fallback for other channel counts.
+void pack_hwc_to_planar(const float* input, ncnn::Mat& dst, int width, int height, int channels);
+
+// Convert planar CHW ncnn::Mat to interleaved HWC float buffer using
+// pixel-outer (for h, then for w) loops: 3-channel RGB specialized with a
+// generic pixel-outer fallback for other channel counts. Supports cropped
+// outputs where src.w > out_width or src.h > out_height.
+void unpack_planar_to_hwc(const ncnn::Mat& src, float* output, int out_width, int out_height, int channels);
+
+// Reuse `scratch` in place when its 3D float32 shape and allocator match and
+// its reference count is 1; otherwise allocate a fresh ncnn::Mat. Returns true
+// if the resulting Mat is non-empty.
+bool acquire_reusable_cpu_mat(ncnn::Mat& scratch, int width, int height, int channels,
+                              ncnn::Allocator* allocator = nullptr);
+
+struct CpuTileScratchState;
+struct CpuTileScratchStateDeleter {
+    void operator()(CpuTileScratchState* ptr) const noexcept;
+};
 
 // Resolve ncnn::set_cpu_powersave() mode (0 = all, 1 = little, 2 = big) for
 // CPU execution paths. UPIX_CPU_POWERSAVE override (0, 1, or 2) wins on all
@@ -241,6 +265,10 @@ public:
     auto benchmark(int test_tile_size) -> float override;
     void unload_model() override;
 
+    // Diagnostic/test accessors for per-engine CPU scratch buffers.
+    const void* cpu_input_scratch_data() const noexcept;
+    const void* cpu_padded_scratch_data() const noexcept;
+
     DeviceType current_device() const override;
     bool is_initialized() const override;
     std::string model_name() const override;
@@ -295,6 +323,9 @@ private:
     void teardown_u8_queue_runtime_state();
 #endif
 
+    // Declared before net_ so the per-engine CPU pool allocator outlives net_
+    // during destruction even if unload_model() is skipped.
+    std::unique_ptr<detail::CpuTileScratchState, detail::CpuTileScratchStateDeleter> cpu_tile_scratch_;
     std::unique_ptr<ncnn::Net> net_;
 #if NCNN_VULKAN
     ncnn::VulkanDevice* vkdev_ = nullptr;

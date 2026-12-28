@@ -37,22 +37,23 @@ int main() {
     // Android defaults to 0 ms (immediate sleep after barrier).
     CHECK(resolve_openmp_blocktime(/*is_android=*/true, 20, nullptr) == 0);
     CHECK(resolve_openmp_blocktime(/*is_android=*/true, 20, "") == 0);
-    // Desktop preserves ncnn's default.
-    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, nullptr) == 20);
-    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "") == 20);
+    // Desktop CPU also defaults to 0 ms (immediate sleep after barrier).
+    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, nullptr) == 0);
+    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, nullptr, /*is_gpu=*/false) == 0);
+    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "") == 0);
     // Valid diagnostic overrides win on both Android and desktop.
     CHECK(resolve_openmp_blocktime(/*is_android=*/true, 20, "0") == 0);
     CHECK(resolve_openmp_blocktime(/*is_android=*/true, 20, "20") == 20);
     CHECK(resolve_openmp_blocktime(/*is_android=*/true, 20, " 200 ") == 200);
     CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "0") == 0);
     CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "5") == 5);
-    // Negative or malformed values fall back to the platform default.
+    // Negative or malformed values fall back to 0 ms on all platforms.
     CHECK(resolve_openmp_blocktime(/*is_android=*/true, 20, "-1") == 0);
     CHECK(resolve_openmp_blocktime(/*is_android=*/true, 20, "bogus") == 0);
     CHECK(resolve_openmp_blocktime(/*is_android=*/true, 20, "10ms") == 0);
-    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "-5") == 20);
-    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "bogus") == 20);
-    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "10ms") == 20);
+    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "-5") == 0);
+    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "bogus") == 0);
+    CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, "10ms") == 0);
     // GPU engines default to 0 ms across all platforms (including non-Android)
     // unless UPIX_OPENMP_BLOCKTIME explicitly overrides it.
     CHECK(resolve_openmp_blocktime(/*is_android=*/false, 20, nullptr, /*is_gpu=*/true) == 0);
