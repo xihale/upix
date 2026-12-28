@@ -531,10 +531,19 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
             return false;
         }
 
+        accumulate_tta_tile_pipeline_ = detail::acquire_custom_pipeline(
+            vkdev_, net_->opt, detail::CustomShader::AccumulateTtaTile, detail::kAccumulateTtaTileComp, 32, 8, 1);
+        if (accumulate_tta_tile_pipeline_ == nullptr) {
+            blend_tile_pipeline_.reset();
+            clear_output_pipeline_.reset();
+            return false;
+        }
+
         normalize_output_pipeline_ = detail::acquire_custom_pipeline(
             vkdev_, net_->opt, detail::CustomShader::NormalizeByWeight, detail::kNormalizeByWeightComp,
             256, 1, 1);
         if (normalize_output_pipeline_ == nullptr) {
+            accumulate_tta_tile_pipeline_.reset();
             blend_tile_pipeline_.reset();
             clear_output_pipeline_.reset();
             return false;
@@ -545,6 +554,7 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
             detail::kNormalizeQuantizeByWeightComp, 256, 1, 1);
         if (normalize_quantize_output_pipeline_ == nullptr) {
             normalize_output_pipeline_.reset();
+            accumulate_tta_tile_pipeline_.reset();
             blend_tile_pipeline_.reset();
             clear_output_pipeline_.reset();
             return false;

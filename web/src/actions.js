@@ -10,10 +10,13 @@ import {
 } from './ui/folder-import.js';
 import { getDemoSample, loadSampleFile } from './sample.js';
 import {
-  clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems, putWorkspaceItem, putWorkspaceItems,
+  clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems,
+  putWorkspaceItems, putWorkspaceMeta, putWorkspaceMetas, putWorkspaceOutput,
 } from './runtime/workspace-store.js';
 import { WasmBootError } from './runtime/wasm-bridge.js';
-import { appendFilenameSuffix, formatBatchZipFilename, sanitizeFilename } from './runtime/image-io.js';
+import {
+  appendFilenameSuffix, createThumbnailBlob, formatBatchZipFilename, sanitizeFilename,
+} from './runtime/image-io.js';
 import {
   MAX_OUTPUT_SCALE, MAX_WEB_EDGE, MAX_WEB_PIXELS, RESIZE_ERROR_CODES, resolveOutputDimensions,
 } from './runtime/resize.js';
@@ -202,6 +205,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
   const downloadAborts = new Map();
   const downloadProgress = new Map();
   let runAbort = null;
+  let disposed = false;
   let folderExportActive = false;
   let nextId = 1;
   let progressFrame = 0;
@@ -237,41 +241,53 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
   let wsChain = Promise.resolve();
   const wsEnqueue = (op) => { wsChain = wsChain.then(op).catch(() => { /* storage blocked */ }); };
 
-  // Strips objectURL/bytes duplicates; keeps the Blob + result metadata.
-  function snapshotResult(result) {
+  // Strips objectURL/bytes/blob duplicates; keeps result metadata only.
+  function snapshotResultMeta(result) {
     const rest = { ...result };
     delete rest.url;
     delete rest.bytes;
+    delete rest.blob;
     return rest;
   }
 
-  function snapshotItem(item) {
+  function snapshotItemMeta(item) {
     return {
       id: item.id,
       name: item.name,
       relativePath: item.relativePath || '',
-      file: item.file,
       probe: item.probe ?? null,
       marker: item.marker ?? null,
       force: !!item.force,
       // An interrupted run or probe restores as queued.
       status: (item.status === 'processing' || item.status === 'probing') ? 'queued' : item.status,
       error: item.error ?? '',
-      result: item.result ? snapshotResult(item.result) : null,
+      result: item.result ? snapshotResultMeta(item.result) : null,
     };
   }
 
-  const persistItem = (id) => {
-    const item = findItem(id);
-    if (item) wsEnqueue(() => putWorkspaceItem(snapshotItem(item)));
-  };
-  const persistItems = (ids) => {
-    const snapshots = [];
+  const persistNewItems = (ids) => {
+    const records = [];
     for (const id of ids) {
       const item = findItem(id);
-      if (item) snapshots.push(snapshotItem(item));
+      if (item) records.push({ ...snapshotItemMeta(item), file: item.file });
     }
-    if (snapshots.length) wsEnqueue(() => putWorkspaceItems(snapshots));
+    if (records.length) wsEnqueue(() => putWorkspaceItems(records));
+  };
+  const persistItemMeta = (id) => {
+    const item = findItem(id);
+    if (item) wsEnqueue(() => putWorkspaceMeta(snapshotItemMeta(item)));
+  };
+  const persistItemsMeta = (ids) => {
+    const metas = [];
+    for (const id of ids) {
+      const item = findItem(id);
+      if (item) metas.push(snapshotItemMeta(item));
+    }
+    if (metas.length) wsEnqueue(() => putWorkspaceMetas(metas));
+  };
+  const persistItemOutput = (id, outputBlob) => {
+    const item = findItem(id);
+    if (item) wsEnqueue(() => putWorkspaceOutput(snapshotItemMeta(item), outputBlob));
   };
   const forgetItems = ids => wsEnqueue(() => deleteWorkspaceItems(ids));
 
@@ -286,6 +302,21 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     probeFlushUsesRaf = false;
   }
 
+  function discardPendingPatch(id) {
+    const pending = pendingProbePatches.get(id);
+    if (pending?.thumbUrl) URL.revokeObjectURL(pending.thumbUrl);
+    pendingProbePatches.delete(id);
+    pendingProbePersistIds.delete(id);
+  }
+
+  function discardAllPendingPatches() {
+    for (const pending of pendingProbePatches.values()) {
+      if (pending?.thumbUrl) URL.revokeObjectURL(pending.thumbUrl);
+    }
+    pendingProbePatches.clear();
+    pendingProbePersistIds.clear();
+  }
+
   function flushProbeBatch() {
     cancelProbeFlush();
     if (!pendingProbePatches.size && !pendingProbePersistIds.size) return;
@@ -293,12 +324,25 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     const persistIds = [...pendingProbePersistIds];
     pendingProbePatches.clear();
     pendingProbePersistIds.clear();
-    if (patches.size) patchItems(patches);
-    if (persistIds.length) persistItems(persistIds);
+    if (patches.size) {
+      const liveIds = new Set(get().queue.map(item => item.id));
+      for (const [id, patch] of patches.entries()) {
+        if (!liveIds.has(id)) {
+          if (patch?.thumbUrl) URL.revokeObjectURL(patch.thumbUrl);
+          patches.delete(id);
+        }
+      }
+      if (patches.size) patchItems(patches);
+    }
+    if (persistIds.length) persistItemsMeta(persistIds);
   }
 
   function enqueueProbePatch(id, patch, { persist = true } = {}) {
-    pendingProbePatches.set(id, patch);
+    const prev = pendingProbePatches.get(id);
+    if (prev?.thumbUrl && patch?.thumbUrl && prev.thumbUrl !== patch.thumbUrl) {
+      URL.revokeObjectURL(prev.thumbUrl);
+    }
+    pendingProbePatches.set(id, prev ? { ...prev, ...patch } : patch);
     if (persist) pendingProbePersistIds.add(id);
     if (probeFlushHandle) return;
     if (typeof globalThis.requestAnimationFrame === 'function') {
@@ -308,6 +352,29 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
       probeFlushUsesRaf = false;
       probeFlushHandle = setTimeout(flushProbeBatch, 0);
     }
+  }
+
+  function generateThumbnails(items) {
+    return runWithConcurrency(items, probeConcurrency, async (item) => {
+      if (disposed || !findItem(item.id)) return;
+      try {
+        const blob = await createThumbnailBlob(item.file);
+        const thumbUrl = URL.createObjectURL(blob);
+        const live = findItem(item.id);
+        if (disposed || !live) {
+          URL.revokeObjectURL(thumbUrl);
+          return;
+        }
+        if (live.thumbUrl && live.thumbUrl !== thumbUrl) {
+          URL.revokeObjectURL(live.thumbUrl);
+        }
+        enqueueProbePatch(item.id, { thumbUrl, thumbFailed: false }, { persist: false });
+      } catch {
+        if (!disposed && findItem(item.id)) {
+          enqueueProbePatch(item.id, { thumbFailed: true }, { persist: false });
+        }
+      }
+    }).catch(() => { /* non-blocking thumbnail generation */ });
   }
 
   async function restoreWorkspace() {
@@ -323,6 +390,8 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
       relativePath: sanitizeRelativePath(rec.relativePath || rec.file?.webkitRelativePath || ''),
       status: (rec.status === 'processing' || rec.status === 'probing') ? 'queued' : rec.status,
       url: URL.createObjectURL(rec.file),
+      thumbUrl: null,
+      thumbFailed: false,
       result: rec.result
         ? { ...rec.result, url: rec.result.blob ? URL.createObjectURL(rec.result.blob) : undefined }
         : null,
@@ -332,6 +401,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
       queue: [...items, ...s.queue],
       activeId: s.activeId ?? items[0]?.id ?? null,
     }));
+    void generateThumbnails(items);
     // Records persisted before their probe finished: re-probe now.
     const unprobed = items.filter(i => !i.probe && i.status === 'queued');
     try {
@@ -380,7 +450,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     bootRetrying: false,
   });
 
-  async function refreshCaps({ silent = false, refresh = false, probeGpu = false, probeWebNn = probeGpu } = {}) {
+  async function refreshCaps({ silent = false, refresh = false, probeGpu = false, probeWebNn = false } = {}) {
     if (!silent) store.set({ capsLoading: true });
     try {
       const caps = await runtime.getCapabilities({ refresh, probeGpu, probeWebNn });
@@ -487,6 +557,8 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
       name: file.name,
       relativePath,
       url: URL.createObjectURL(file),
+      thumbUrl: null,
+      thumbFailed: false,
       probe: null,
       marker: null,
       force: false,
@@ -495,7 +567,8 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
       result: null,
     }));
     store.set(s => ({ queue: [...s.queue, ...items], activeId: items[0].id }));
-    persistItems(items.map(item => item.id));
+    persistNewItems(items.map(item => item.id));
+    void generateThumbnails(items);
 
     try {
       await runWithConcurrency(items, probeConcurrency, async (item) => {
@@ -513,6 +586,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
 
   function revoke(item) {
     URL.revokeObjectURL(item.url);
+    if (item.thumbUrl) URL.revokeObjectURL(item.thumbUrl);
     if (item.result?.url) URL.revokeObjectURL(item.result.url);
   }
 
@@ -520,8 +594,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     const item = findItem(id);
     if (!item) return;
     if (item.status === 'processing') cancelRun();
-    pendingProbePatches.delete(id);
-    pendingProbePersistIds.delete(id);
+    discardPendingPatch(id);
     revoke(item);
     forgetItems([id]);
     store.set(s => {
@@ -534,8 +607,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
   function clearQueue() {
     if (get().running) cancelRun();
     cancelProbeFlush();
-    pendingProbePatches.clear();
-    pendingProbePersistIds.clear();
+    discardAllPendingPatches();
     get().queue.forEach(revoke);
     wsEnqueue(() => clearWorkspaceItems());
     store.set({ queue: [], activeId: null, progress: null });
@@ -547,7 +619,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     const item = findItem(id);
     if (!item) return;
     patchItem(id, { force, ...(force && item.status === 'skipped' ? { status: 'queued', result: null } : {}) });
-    persistItem(id);
+    persistItemMeta(id);
   }
 
   // ── processing ───────────────────────────────────────────────────────────
@@ -611,9 +683,12 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
         if (controller.signal.aborted) break;
         const live = findItem(item.id);
         if (!live) continue;
+        const alreadyPersistedQueued = live.status === 'queued' && !live.error && !live.result;
         if (live.result?.url) URL.revokeObjectURL(live.result.url);
         patchItem(item.id, { status: 'processing', error: '', result: null });
-        persistItem(item.id);
+        if (!alreadyPersistedQueued) {
+          persistItemOutput(item.id, null);
+        }
         store.set({ activeId: item.id, progress: {
           itemId: item.id, phase: 'decode', completedTiles: 0, totalTiles: 0, percentage: 0,
           queueIndex: index, queueTotal: items.length,
@@ -635,22 +710,22 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
           if (res.skipped) {
             skipped++;
             patchItem(item.id, { status: 'skipped', result: { ...res }, marker: res.existingMarker ?? live.marker });
-            persistItem(item.id);
+            persistItemMeta(item.id);
           } else {
             done++;
             const blob = res.blob ?? new Blob([res.bytes], { type: res.mimeType });
             patchItem(item.id, { status: 'done', result: { ...res, blob, url: URL.createObjectURL(blob) } });
-            persistItem(item.id);
+            persistItemOutput(item.id, blob);
           }
         } catch (error) {
           if (isAbort(error) || controller.signal.aborted) {
             patchItem(item.id, { status: 'queued', error: '' });
-            persistItem(item.id);
+            persistItemMeta(item.id);
             break;
           }
           failed++;
           patchItem(item.id, { status: 'failed', error: formatOutputSizingError(error) });
-          persistItem(item.id);
+          persistItemMeta(item.id);
         }
       }
     } finally {
@@ -1105,10 +1180,10 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
   }
 
   function dispose() {
+    disposed = true;
     runAbort?.abort();
     cancelProbeFlush();
-    pendingProbePatches.clear();
-    pendingProbePersistIds.clear();
+    discardAllPendingPatches();
     if (progressFrame && typeof globalThis.cancelAnimationFrame === 'function') {
       globalThis.cancelAnimationFrame(progressFrame);
     }

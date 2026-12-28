@@ -326,20 +326,9 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
     const detail::NetIoIndexes net_io = detail::resolve_net_io_indexes(*net_);
     const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
 
-    auto record_tile_outputs = [&](ncnn::VkCompute& cmd, const detail::VkPipelineContext& tile_ctx,
-                                   const TileRegion& region, const detail::TilePadInfo& pad_info,
-                                   ncnn::VkMat& in_gpu_chw, std::vector<ncnn::VkMat>& batch_keepalive,
-                                   bool claim_bands_inline, int transform_id = 0,
-                                   float weight_scale = 1.0f) -> std::expected<void, EngineError> {
-        auto extracted = detail::extract_tile_for_blend(*net_, vkdev_, cmd, tile_ctx, net_io, in_gpu_chw, region,
-                                                        pad_info, channels, out_width, out_height, config.overlap,
-                                                        scale_factor_, transform_id, weight_scale);
-        if (!extracted.has_value()) {
-            return std::unexpected(extracted.error());
-        }
-        ncnn::VkMat out_gpu = std::move(extracted->out_gpu);
-        detail::BlendTileParams& blend_params = extracted->blend_params;
-
+    auto blend_tile_into_bands = [&](ncnn::VkCompute& cmd, const TileRegion& region, const ncnn::VkMat& src_gpu,
+                                     detail::BlendTileParams blend_params,
+                                     bool claim_bands_inline) -> std::expected<void, EngineError> {
         // Blend into every band the tile's output rect intersects. The
         // shader's out_x/out_y/out_w/out_h stay absolute (they drive the
         // weight ramps); dst_row0/clip_y select the destination band window.
@@ -368,7 +357,26 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
             blend_params.dst_row0 = clip_y0;
             blend_params.clip_y0 = clip_y0;
             blend_params.clip_y1 = std::min((b + 1) * band_rows, out_height);
-            detail::record_blend_tile(cmd, blend_tile_pipeline_.get(), out_gpu, slot.acc, slot.weight, blend_params);
+            detail::record_blend_tile(cmd, blend_tile_pipeline_.get(), src_gpu, slot.acc, slot.weight, blend_params);
+        }
+        return {};
+    };
+
+    auto record_tile_outputs = [&](ncnn::VkCompute& cmd, const detail::VkPipelineContext& tile_ctx,
+                                   const TileRegion& region, const detail::TilePadInfo& pad_info,
+                                   ncnn::VkMat& in_gpu_chw, std::vector<ncnn::VkMat>& batch_keepalive,
+                                   bool claim_bands_inline, int transform_id = 0,
+                                   float weight_scale = 1.0f) -> std::expected<void, EngineError> {
+        auto extracted = detail::extract_tile_for_blend(*net_, vkdev_, cmd, tile_ctx, net_io, in_gpu_chw, region,
+                                                        pad_info, channels, out_width, out_height, config.overlap,
+                                                        scale_factor_, transform_id, weight_scale, &batch_keepalive);
+        if (!extracted.has_value()) {
+            return std::unexpected(extracted.error());
+        }
+        ncnn::VkMat out_gpu = std::move(extracted->out_gpu);
+        if (auto blended = blend_tile_into_bands(cmd, region, out_gpu, extracted->blend_params, claim_bands_inline);
+            !blended.has_value()) {
+            return std::unexpected(blended.error());
         }
         batch_keepalive.emplace_back(std::move(out_gpu));
         return {};
@@ -450,28 +458,22 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         // Adaptive per-submit chunk sizing: cap per-VkCompute command buffers
         // by VRAM working set, layer dispatches, and input pixels (matching
         // process_tiles_gpu_u8_queue) rather than allowing 64-tile chunks.
-        const size_t tta_mult = config.tta_mode ? static_cast<size_t>(tta::kNumTransforms) : size_t{1};
         const size_t t_in = static_cast<size_t>(config.tile_size) +
                             2u * static_cast<size_t>(std::max(0, config.overlap)) +
                             2u * static_cast<size_t>(std::max(0, model_prepadding_));
         const size_t t_out = t_in * static_cast<size_t>(std::max(1, scale_factor_));
         const size_t in_px = t_in * t_in;
         const size_t in_buf_mult = config.tta_mode ? size_t{2} : size_t{1};
-        const size_t max_keepalive_per_tile = std::max<size_t>(1, (in_px * in_buf_mult + t_out * t_out * tta_mult) *
-                                                                      static_cast<size_t>(channels) * in_elemsize);
-        const size_t max_tile_in_pixels = std::max<size_t>(1, in_px * tta_mult);
+        const size_t max_keepalive_per_tile =
+            std::max<size_t>(1, (in_px * in_buf_mult + t_out * t_out) * static_cast<size_t>(channels) * in_elemsize);
+        const size_t pixel_scale = config.tta_mode ? size_t{2} : size_t{1};
+        const size_t max_tile_in_pixels = std::max<size_t>(1, in_px * pixel_scale);
 
         const size_t avail_mb = get_device_memory_budget_mb();
-        const size_t avail_bytes = (avail_mb > 0 ? avail_mb : size_t{1024}) * 1024ull * 1024ull;
-        const size_t chunk_vram_cap = std::min<size_t>(256ull * 1024ull * 1024ull, avail_bytes / 4);
-        const size_t min_cap = config.tta_mode ? size_t{1} : size_t{2};
-        const size_t max_cap = std::max<size_t>(1, size_t{16} / tta_mult);
-        const size_t vram_tiles_cap = std::clamp<size_t>(chunk_vram_cap / max_keepalive_per_tile, min_cap, max_cap);
         const size_t layer_count = std::max<size_t>(1, net_->layers().size());
-        const size_t dispatch_cap =
-            std::clamp<size_t>(8000 / (layer_count * tta_mult), config.tta_mode ? size_t{1} : size_t{4}, max_cap);
-        const size_t pixel_cap = std::clamp<size_t>((size_t{512} * 1024) / max_tile_in_pixels, min_cap, max_cap);
-        const size_t submit_budget = std::min({vram_tiles_cap, dispatch_cap, pixel_cap});
+        const size_t submit_budget =
+            detail::compute_gpu_chunk_submit_budget(max_keepalive_per_tile, max_tile_in_pixels, avail_mb, layer_count,
+                                                    config.tta_mode, static_cast<size_t>(tta::kNumTransforms));
 
         std::vector<detail::TilePadInfo> pad_infos;
         pad_infos.reserve(regions.size());
@@ -481,7 +483,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         }
 
         for (auto& cs : chunk_slots) {
-            cs.keepalive.reserve(submit_budget * tta_mult);
+            cs.keepalive.reserve(submit_budget);
         }
 
         auto acquire_slot_in_chw = [&](ChunkSlot& cs, ncnn::VkAllocator* slot_blob, int w, int h,
@@ -657,10 +659,21 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                 } else {
                     constexpr std::array<int, tta::kNumTransforms> kTtaOrder{0, 2, 4, 6, 1, 3, 5, 7};
                     constexpr float kTtaWeightScale = 1.0f / static_cast<float>(tta::kNumTransforms);
+                    const detail::BlendTileParams base_blend_params = detail::make_blend_tile_params(
+                        region, pad_info, channels, out_width, out_height, config.overlap, scale_factor_);
+                    auto acc_res =
+                        detail::allocate_tta_tile_acc(base_blend_params.tile_out_inner_w,
+                                                      base_blend_params.tile_out_inner_h, channels, slot_ctx.blob);
+                    if (!acc_res.has_value()) {
+                        return fail_with_drain(acc_res.error());
+                    }
+                    ncnn::VkMat tta_tile_acc = std::move(acc_res.value());
+
                     const bool is_square = (pad_info.net_in_w == pad_info.net_in_h);
                     ncnn::VkMat in_gpu_chw_even;
                     ncnn::VkMat in_gpu_chw_odd;
-                    for (int t : kTtaOrder) {
+                    for (size_t pass = 0; pass < kTtaOrder.size(); ++pass) {
+                        const int t = kTtaOrder[pass];
                         const bool use_odd = tta::swaps_dimensions(t) && !is_square;
                         ncnn::VkMat& in_chw = use_odd ? in_gpu_chw_odd : in_gpu_chw_even;
                         if (in_chw.empty()) {
@@ -674,12 +687,24 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                         detail::record_crop_to_chw(cmd, preproc_hwc_crop_to_chw_.get(), in_gpu_full, in_chw,
                                                    input_width, input_height, channels, pad_info, model_prepadding_ > 0,
                                                    t);
-                        auto record_result = record_tile_outputs(cmd, slot_ctx, region, pad_info, in_chw, cs.keepalive,
-                                                                 /*claim_bands_inline=*/false, t, kTtaWeightScale);
-                        if (!record_result.has_value()) {
-                            return fail_with_drain(record_result.error());
+                        auto extracted = detail::extract_tile_for_blend(
+                            *net_, vkdev_, cmd, slot_ctx, net_io, in_chw, region, pad_info, channels, out_width,
+                            out_height, config.overlap, scale_factor_, t, kTtaWeightScale);
+                        if (!extracted.has_value()) {
+                            return fail_with_drain(extracted.error());
                         }
+                        detail::record_accumulate_tta_tile(cmd, accumulate_tta_tile_pipeline_.get(), extracted->out_gpu,
+                                                           tta_tile_acc, extracted->blend_params, t, pass > 0,
+                                                           kTtaWeightScale);
                     }
+                    if (auto blended = blend_tile_into_bands(
+                            cmd, region, tta_tile_acc,
+                            detail::make_tta_blend_params(base_blend_params, tta_tile_acc.w, tta_tile_acc.h),
+                            /*claim_bands_inline=*/false);
+                        !blended.has_value()) {
+                        return fail_with_drain(blended.error());
+                    }
+                    cs.keepalive.emplace_back(std::move(tta_tile_acc));
                     if (!in_gpu_chw_even.empty()) {
                         cs.in_chw_used.emplace_back(std::move(in_gpu_chw_even));
                     }

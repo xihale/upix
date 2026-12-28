@@ -41,6 +41,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,6 +71,7 @@ import io.upix.data.repository.OutputSizeMode
 import io.upix.data.repository.OutputSizingSettings
 import io.upix.data.repository.QualityEnhancementSettings
 import io.upix.data.repository.resolveOutputDimensions
+import io.upix.ui.screens.LocalHomeRecompositionCounters
 import io.upix.ui.theme.ExpandSizeSpec
 import io.upix.ui.theme.Spacing
 import io.upix.ui.theme.ValueMono
@@ -119,6 +121,9 @@ internal fun ParameterCard(
     onToggleTtaMode: (Boolean) -> Unit = {},
     onToggleDoubleUpscale: (Boolean) -> Unit = {}
 ) {
+    LocalHomeRecompositionCounters.current?.let { counters ->
+        SideEffect { counters.parameterCard++ }
+    }
     var advancedExpanded by rememberSaveable { mutableStateOf(false) }
     // 覆盖原图开启时输出写回原路径，输出目录与输出格式均不生效：整组锁定。
     val overwriteUsable = overwriteSwitchEnabled(

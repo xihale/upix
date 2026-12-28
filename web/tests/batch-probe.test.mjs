@@ -15,12 +15,16 @@ import {
 import {
   clearWorkspaceItems,
   deleteWorkspaceItems,
+  deleteWorkspaceOutputs,
   loadWorkspaceItems,
   putWorkspaceItem,
   putWorkspaceItems,
+  putWorkspaceMeta,
+  putWorkspaceMetas,
+  putWorkspaceOutput,
 } from '../src/runtime/workspace-store.js';
 
-const { Blob, TextEncoder, queueMicrotask } = globalThis;
+const { Blob, TextEncoder, clearTimeout, queueMicrotask, setTimeout } = globalThis;
 const encoder = new TextEncoder();
 
 function withPatchedGlobals(patches, fn) {
@@ -60,76 +64,126 @@ function makeFile(name, bytes = [0x89, 0x50, 0x4e, 0x47], type = 'image/png') {
   return blob;
 }
 
-function createTrackedIndexedDb() {
-  const records = new Map();
+function createTrackedIndexedDb({ version: initialVersion = 0, initialStores = null } = {}) {
+  const stores = new Map();
+  let dbVersion = initialVersion;
+  if (initialStores) {
+    for (const [name, entries] of Object.entries(initialStores)) {
+      const map = new Map();
+      for (const rec of entries) map.set(rec.id, rec);
+      stores.set(name, map);
+    }
+  }
   let openCount = 0;
   let closeCount = 0;
   const transactions = [];
   let currentDb = null;
 
+  function makeObjectStoreHandle(name, txLog, trackCursor) {
+    const getStoreMap = () => {
+      const map = stores.get(name);
+      if (!map) throw new Error(`Object store "${name}" does not exist`);
+      return map;
+    };
+    return {
+      put(rec) {
+        txLog?.ops.push({ store: name, type: 'put', id: rec.id, rec });
+        getStoreMap().set(rec.id, rec);
+      },
+      delete(id) {
+        txLog?.ops.push({ store: name, type: 'delete', id });
+        getStoreMap().delete(id);
+      },
+      clear() {
+        txLog?.ops.push({ store: name, type: 'clear' });
+        getStoreMap().clear();
+      },
+      openCursor() {
+        txLog?.ops.push({ store: name, type: 'cursor' });
+        const cursorReq = {};
+        const values = [...getStoreMap().values()];
+        let idx = 0;
+        const doneCursor = trackCursor();
+        const emit = () => {
+          if (idx < values.length) {
+            const cursor = {
+              value: values[idx],
+              continue() {
+                idx += 1;
+                queueMicrotask(emit);
+              },
+            };
+            cursorReq.result = cursor;
+            cursorReq.onsuccess?.({ target: { result: cursor } });
+          } else {
+            cursorReq.result = null;
+            cursorReq.onsuccess?.({ target: { result: null } });
+            doneCursor();
+          }
+        };
+        queueMicrotask(emit);
+        return cursorReq;
+      },
+    };
+  }
+
   const indexedDB = {
-    open() {
+    open(_name, requestedVersion = 1) {
       openCount += 1;
       const req = {};
       queueMicrotask(() => {
         const db = {
-          objectStoreNames: { contains: () => true },
+          get version() { return dbVersion; },
+          objectStoreNames: {
+            contains: (storeName) => stores.has(storeName),
+          },
+          createObjectStore(storeName) {
+            if (!stores.has(storeName)) stores.set(storeName, new Map());
+            return makeObjectStoreHandle(storeName, null, () => () => {});
+          },
+          deleteObjectStore(storeName) {
+            stores.delete(storeName);
+          },
           onclose: null,
           onversionchange: null,
-          transaction(_storeName, mode) {
-            const txLog = { mode, ops: [] };
+          transaction(storeNames, mode) {
+            const names = Array.isArray(storeNames) ? [...storeNames] : [storeNames];
+            for (const storeName of names) {
+              if (!stores.has(storeName)) {
+                throw new Error(`Object store "${storeName}" not found`);
+              }
+            }
+            const txLog = { storeNames: names, mode, ops: [] };
             transactions.push(txLog);
+            let pendingCursors = 0;
+            let bodyDone = false;
+            let completed = false;
+            const maybeComplete = () => {
+              if (completed || !bodyDone || pendingCursors > 0) return;
+              completed = true;
+              queueMicrotask(() => tx.oncomplete?.());
+            };
+            const trackCursor = () => {
+              pendingCursors += 1;
+              return () => {
+                pendingCursors -= 1;
+                maybeComplete();
+              };
+            };
             const tx = {
               oncomplete: null,
               onabort: null,
               onerror: null,
-              objectStore() {
-                return {
-                  put(rec) {
-                    txLog.ops.push({ type: 'put', id: rec.id, rec });
-                    records.set(rec.id, rec);
-                  },
-                  delete(id) {
-                    txLog.ops.push({ type: 'delete', id });
-                    records.delete(id);
-                  },
-                  clear() {
-                    txLog.ops.push({ type: 'clear' });
-                    records.clear();
-                  },
-                  openCursor() {
-                    txLog.ops.push({ type: 'cursor' });
-                    const cursorReq = {};
-                    const values = [...records.values()];
-                    let idx = 0;
-                    const emit = () => {
-                      if (idx < values.length) {
-                        cursorReq.onsuccess?.({
-                          target: {
-                            result: {
-                              value: values[idx],
-                              continue() {
-                                idx += 1;
-                                queueMicrotask(emit);
-                              },
-                            },
-                          },
-                        });
-                      } else {
-                        cursorReq.onsuccess?.({ target: { result: null } });
-                        queueMicrotask(() => tx.oncomplete?.());
-                      }
-                    };
-                    queueMicrotask(emit);
-                    return cursorReq;
-                  },
-                };
+              objectStore(storeName) {
+                if (!names.includes(storeName)) {
+                  throw new Error(`Object store "${storeName}" not in transaction scope`);
+                }
+                return makeObjectStoreHandle(storeName, txLog, trackCursor);
               },
             };
             queueMicrotask(() => {
-              if (!txLog.ops.some(op => op.type === 'cursor')) {
-                tx.oncomplete?.();
-              }
+              bodyDone = true;
+              maybeComplete();
             });
             return tx;
           },
@@ -139,7 +193,35 @@ function createTrackedIndexedDb() {
         };
         currentDb = db;
         req.result = db;
-        req.onsuccess?.();
+
+        if (requestedVersion > dbVersion) {
+          dbVersion = requestedVersion;
+          let upgradePendingCursors = 0;
+          let upgradeBodyDone = false;
+          let upgradeFinished = false;
+          const maybeFinishUpgrade = () => {
+            if (upgradeFinished || !upgradeBodyDone || upgradePendingCursors > 0) return;
+            upgradeFinished = true;
+            queueMicrotask(() => req.onsuccess?.());
+          };
+          const trackUpgradeCursor = () => {
+            upgradePendingCursors += 1;
+            return () => {
+              upgradePendingCursors -= 1;
+              maybeFinishUpgrade();
+            };
+          };
+          req.transaction = {
+            objectStore(storeName) {
+              return makeObjectStoreHandle(storeName, null, trackUpgradeCursor);
+            },
+          };
+          req.onupgradeneeded?.();
+          upgradeBodyDone = true;
+          maybeFinishUpgrade();
+        } else {
+          req.onsuccess?.();
+        }
       });
       return req;
     },
@@ -147,8 +229,9 @@ function createTrackedIndexedDb() {
 
   return {
     indexedDB,
-    records,
+    stores,
     transactions,
+    get version() { return dbVersion; },
     get openCount() { return openCount; },
     get closeCount() { return closeCount; },
     get currentDb() { return currentDb; },
@@ -388,7 +471,7 @@ test('addFiles and restoreWorkspace cap probeImage concurrency, persist initial 
           firstProbeStarted = true;
           // Allow the initial batched putWorkspaceItems transaction to commit.
           await delay(5);
-          persistedCountAtFirstProbe = trackedIdb.records.size;
+          persistedCountAtFirstProbe = trackedIdb.stores.get('items_meta')?.size ?? 0;
         }
         inFlight += 1;
         peak = Math.max(peak, inFlight);
@@ -410,7 +493,9 @@ test('addFiles and restoreWorkspace cap probeImage concurrency, persist initial 
     assert.equal(persistedCountAtFirstProbe, 24);
     const initialWriteTx = trackedIdb.transactions.find(tx => tx.mode === 'readwrite');
     assert.ok(initialWriteTx);
-    assert.equal(initialWriteTx.ops.length, 24);
+    assert.deepEqual(initialWriteTx.storeNames, ['items_meta', 'items_inputs']);
+    assert.equal(initialWriteTx.ops.filter(op => op.store === 'items_meta' && op.type === 'put').length, 24);
+    assert.equal(initialWriteTx.ops.filter(op => op.store === 'items_inputs' && op.type === 'put').length, 24);
 
     // 3. Store subscriber ran in grouped batches, far fewer than 1 (initial) + 1 (add) + 24 (per-item).
     const probeSubscriberUpdates = queueSubCalls - 2; // exclude initial subscribe + initial addFiles store.set
@@ -423,13 +508,19 @@ test('addFiles and restoreWorkspace cap probeImage concurrency, persist initial 
     assert.equal(store.get().queue.length, 24);
     assert.ok(store.get().queue.every(i => i.status === 'queued' && i.probe?.width === 64));
 
-    // 4. Persisted probe writes also used batched transactions (far fewer than 24 single-item puts).
-    const writeTxCount = trackedIdb.transactions.filter(tx => tx.mode === 'readwrite').length;
-    assert.ok(writeTxCount < 15, `Expected batched IndexedDB write transactions, got ${writeTxCount}`);
+    // 4. Persisted probe writes also used batched transactions (far fewer than 24 single-item puts)
+    // and never touched items_inputs after initial import.
+    const writeTxs = trackedIdb.transactions.filter(tx => tx.mode === 'readwrite');
+    assert.ok(writeTxs.length < 15, `Expected batched IndexedDB write transactions, got ${writeTxs.length}`);
+    const inputPutCount = writeTxs
+      .flatMap(tx => tx.ops)
+      .filter(op => op.store === 'items_inputs' && op.type === 'put').length;
+    assert.equal(inputPutCount, 24, 'Probe batches must not rewrite items_inputs');
 
     // 5. Simulate reload with 24 unprobed records in IndexedDB: restoreWorkspace caps concurrency too.
-    for (const [id, rec] of trackedIdb.records.entries()) {
-      trackedIdb.records.set(id, { ...rec, probe: null, status: 'queued' });
+    const metaStore = trackedIdb.stores.get('items_meta');
+    for (const [id, rec] of metaStore.entries()) {
+      metaStore.set(id, { ...rec, probe: null, status: 'queued' });
     }
     let restoreInFlight = 0;
     let restorePeak = 0;
@@ -500,12 +591,16 @@ test('wsChain preserves write ordering so removeItem and clearQueue are never re
     await addPromise;
     await delay(20);
 
-    assert.equal(trackedIdb.records.has(1), false, 'Removed item must not be resurrected in IndexedDB');
-    assert.equal(trackedIdb.records.size, 3);
+    assert.equal(trackedIdb.stores.get('items_meta').has(1), false, 'Removed item must not be resurrected in items_meta');
+    assert.equal(trackedIdb.stores.get('items_inputs').has(1), false, 'Removed item must not be resurrected in items_inputs');
+    assert.equal(trackedIdb.stores.get('items_meta').size, 3);
+    assert.equal(trackedIdb.stores.get('items_inputs').size, 3);
 
     actions.clearQueue();
     await delay(20);
-    assert.equal(trackedIdb.records.size, 0);
+    assert.equal(trackedIdb.stores.get('items_meta').size, 0);
+    assert.equal(trackedIdb.stores.get('items_inputs').size, 0);
+    assert.equal(trackedIdb.stores.get('items_outputs').size, 0);
   });
 });
 
@@ -514,11 +609,11 @@ test('workspace-store reuses cached IDBDatabase connection, resets on close/vers
 
   await withPatchedGlobals({ indexedDB: trackedIdb.indexedDB }, async () => {
     await putWorkspaceItems([
-      { id: 1, name: 'a.png' },
-      { id: 2, name: 'b.png' },
-      { id: 3, name: 'c.png' },
+      { id: 1, name: 'a.png', file: makeFile('a.png') },
+      { id: 2, name: 'b.png', file: makeFile('b.png') },
+      { id: 3, name: 'c.png', file: makeFile('c.png') },
     ]);
-    await putWorkspaceItem({ id: 4, name: 'd.png' });
+    await putWorkspaceItem({ id: 4, name: 'd.png', file: makeFile('d.png') });
     const loaded = await loadWorkspaceItems();
     assert.deepEqual(loaded.map(r => r.id), [1, 2, 3, 4]);
 
@@ -526,9 +621,11 @@ test('workspace-store reuses cached IDBDatabase connection, resets on close/vers
     assert.equal(trackedIdb.openCount, 1);
     assert.equal(trackedIdb.closeCount, 0);
 
-    // putWorkspaceItems wrote all 3 records in a single readwrite transaction.
+    // putWorkspaceItems wrote all 3 records in a single readwrite transaction across meta + inputs.
     assert.equal(trackedIdb.transactions[0].mode, 'readwrite');
-    assert.equal(trackedIdb.transactions[0].ops.length, 3);
+    assert.deepEqual(trackedIdb.transactions[0].storeNames, ['items_meta', 'items_inputs']);
+    assert.equal(trackedIdb.transactions[0].ops.filter(op => op.store === 'items_meta').length, 3);
+    assert.equal(trackedIdb.transactions[0].ops.filter(op => op.store === 'items_inputs').length, 3);
 
     // onclose invalidates the cached handle so the next operation reopens.
     trackedIdb.currentDb.onclose();
@@ -541,7 +638,355 @@ test('workspace-store reuses cached IDBDatabase connection, resets on close/vers
     assert.equal(trackedIdb.closeCount, prevCloses + 1);
     await clearWorkspaceItems();
     assert.equal(trackedIdb.openCount, 3);
-    assert.equal(trackedIdb.records.size, 0);
+    assert.equal(trackedIdb.stores.get('items_meta').size, 0);
+    assert.equal(trackedIdb.stores.get('items_inputs').size, 0);
+    assert.equal(trackedIdb.stores.get('items_outputs').size, 0);
+  });
+});
+
+test('workspace-store migrates DB_VERSION 1 legacy items store to DB_VERSION 2 split stores and ignores orphaned metadata', async () => {
+  const file1 = makeFile('queued.png', [1, 2, 3]);
+  const file2 = makeFile('done.png', [4, 5, 6]);
+  const file3 = makeFile('skipped.png', [7, 8, 9]);
+  const file4 = makeFile('failed.png', [10, 11, 12]);
+  const outBlob2 = new Blob([new Uint8Array([99, 98, 97])], { type: 'image/png' });
+
+  const legacyRecords = [
+    {
+      id: 1,
+      name: 'queued.png',
+      relativePath: '',
+      file: file1,
+      probe: { width: 64, height: 64, channels: 3, format: 'PNG' },
+      marker: null,
+      force: false,
+      status: 'queued',
+      error: '',
+      result: null,
+    },
+    {
+      id: 2,
+      name: 'done.png',
+      relativePath: 'sub/done.png',
+      file: file2,
+      probe: { width: 128, height: 128, channels: 4, format: 'PNG' },
+      marker: null,
+      force: true,
+      status: 'done',
+      error: '',
+      result: { width: 256, height: 256, mimeType: 'image/png', filename: 'done-upix.png', blob: outBlob2 },
+    },
+    {
+      id: 3,
+      name: 'skipped.png',
+      relativePath: '',
+      file: file3,
+      probe: { width: 64, height: 64, channels: 3, format: 'PNG' },
+      marker: { model: 'x2', scale: 2 },
+      force: false,
+      status: 'skipped',
+      error: '',
+      result: { skipped: true, existingMarker: { model: 'x2', scale: 2 } },
+    },
+    {
+      id: 4,
+      name: 'failed.png',
+      relativePath: '',
+      file: file4,
+      probe: null,
+      marker: null,
+      force: false,
+      status: 'failed',
+      error: 'decode failed',
+      result: null,
+    },
+  ];
+
+  const trackedIdb = createTrackedIndexedDb({
+    version: 1,
+    initialStores: { items: legacyRecords },
+  });
+
+  await withPatchedGlobals({ indexedDB: trackedIdb.indexedDB }, async () => {
+    const loaded = await loadWorkspaceItems();
+
+    assert.equal(trackedIdb.version, 2);
+    assert.equal(trackedIdb.stores.has('items'), false, 'Legacy items store must be deleted after migration');
+    assert.equal(trackedIdb.stores.get('items_meta').size, 4);
+    assert.equal(trackedIdb.stores.get('items_inputs').size, 4);
+    assert.equal(trackedIdb.stores.get('items_outputs').size, 1);
+
+    // Metadata records must not embed file or result.blob.
+    for (const meta of trackedIdb.stores.get('items_meta').values()) {
+      assert.equal('file' in meta, false);
+      if (meta.result) assert.equal('blob' in meta.result, false);
+    }
+    assert.equal(trackedIdb.stores.get('items_inputs').get(2).file, file2);
+    assert.equal(trackedIdb.stores.get('items_outputs').get(2).blob, outBlob2);
+
+    // Reconstructed items match the original legacy records.
+    assert.deepEqual(loaded, legacyRecords);
+
+    // Orphan resilience: items_meta without a matching items_inputs blob is ignored.
+    await putWorkspaceMeta({ id: 99, name: 'orphan.png', status: 'queued', error: '', result: null });
+    trackedIdb.stores.get('items_outputs').set(99, { id: 99, blob: outBlob2 });
+    const afterOrphan = await loadWorkspaceItems();
+    assert.deepEqual(afterOrphan.map(r => r.id), [1, 2, 3, 4]);
+
+    // Direct targeted helpers: putWorkspaceMetas & deleteWorkspaceOutputs.
+    await putWorkspaceMetas([{ ...trackedIdb.stores.get('items_meta').get(1), force: true }]);
+    assert.equal(trackedIdb.stores.get('items_meta').get(1).force, true);
+    await deleteWorkspaceOutputs([2]);
+    assert.equal(trackedIdb.stores.get('items_outputs').has(2), false);
+    await putWorkspaceOutput({ ...trackedIdb.stores.get('items_meta').get(2), status: 'done' }, outBlob2);
+    assert.equal(trackedIdb.stores.get('items_outputs').get(2).blob, outBlob2);
+  });
+});
+
+test('actions write input blobs once, skip no-op pre-processing writes, and write output blobs only on done', async () => {
+  const trackedIdb = createTrackedIndexedDb();
+
+  await withPatchedGlobals({
+    indexedDB: trackedIdb.indexedDB,
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+  }, async () => {
+    const store = createStore({
+      queue: [],
+      activeId: null,
+      running: false,
+      progress: null,
+      caps: { wasm: { available: true } },
+      models: [{ name: 'test-x2', scale: 2, installed: true }],
+      settings: { backend: 'wasm', modelName: 'test-x2', force: false },
+    });
+
+    const outBlob1 = new Blob([new Uint8Array([1, 1, 1])], { type: 'image/png' });
+    const outBlob2 = new Blob([new Uint8Array([2, 2, 2])], { type: 'image/png' });
+    const outBlob1Retry = new Blob([new Uint8Array([3, 3, 3])], { type: 'image/png' });
+
+    let processCall = 0;
+    const txCountAtProcessStart = [];
+    const runtime = {
+      probeImage: async (file) => ({ width: 64, height: 64, channels: 3, format: 'PNG', srMarker: null, name: file.name }),
+      processImage: async (_file, options) => {
+        // Wait a tick so any pre-processing wsEnqueue write would have executed.
+        await delay(5);
+        txCountAtProcessStart.push(trackedIdb.transactions.length);
+        processCall += 1;
+        if (processCall === 1) {
+          return { width: 128, height: 128, mimeType: 'image/png', filename: 'a-upix.png', blob: outBlob1 };
+        }
+        if (processCall === 2 && !options.force) {
+          return { skipped: true, existingMarker: { model: 'test-x2', scale: 2 } };
+        }
+        if (processCall === 3) {
+          return { width: 128, height: 128, mimeType: 'image/png', filename: 'b-upix.png', blob: outBlob2 };
+        }
+        if (processCall === 4) {
+          throw new Error('simulated failure');
+        }
+        if (processCall === 5) {
+          return { width: 128, height: 128, mimeType: 'image/png', filename: 'b-upix-2.png', blob: outBlob2 };
+        }
+        return { width: 128, height: 128, mimeType: 'image/png', filename: 'a-retry.png', blob: outBlob1Retry };
+      },
+    };
+
+    const actions = createActions({ runtime, store, toast: () => {} });
+    const fileA = makeFile('a.png', [10, 20]);
+    const fileB = makeFile('b.png', [30, 40]);
+
+    // 1. Import & probe
+    await actions.addFiles([fileA, fileB]);
+    await delay(20);
+
+    // 2. Toggle force on item 1 before first run (metadata-only)
+    actions.setItemForce(1, true);
+    await delay(10);
+
+    const txCountBeforeFirstRun = trackedIdb.transactions.length;
+    // 3. First run on freshly queued items: item 1 -> done, item 2 -> skipped
+    await actions.startProcessing();
+    await delay(20);
+
+    // Starting upscaling on freshly queued item 1 triggered ZERO IDB writes before inference!
+    assert.equal(txCountAtProcessStart[0], txCountBeforeFirstRun);
+    assert.equal(trackedIdb.stores.get('items_outputs').get(1)?.blob, outBlob1);
+    assert.equal(trackedIdb.stores.get('items_outputs').has(2), false);
+
+    // 4. Toggle force on skipped item 2 -> becomes queued (metadata-only), then process -> done
+    actions.setItemForce(2, true);
+    await delay(10);
+    const txCountBeforeSecondRun = trackedIdb.transactions.length;
+    await actions.startProcessing();
+    await delay(20);
+    // Item 2 was already persisted as queued with empty error & null result -> 0 pre-processing writes!
+    assert.equal(txCountAtProcessStart[2], txCountBeforeSecondRun);
+    assert.equal(trackedIdb.stores.get('items_outputs').get(2)?.blob, outBlob2);
+
+    // 5. Re-run when all items are done: item 1 fails, item 2 succeeds.
+    // Re-running item 1 must update metadata and delete its stale items_outputs entry in one transaction before inference.
+    const txCountBeforeRerun = trackedIdb.transactions.length;
+    await actions.startProcessing();
+    await delay(20);
+    const rerunPreTx = trackedIdb.transactions[txCountBeforeRerun];
+    assert.deepEqual(rerunPreTx.storeNames, ['items_meta', 'items_outputs']);
+    assert.ok(rerunPreTx.ops.some(op => op.store === 'items_meta' && op.type === 'put' && op.id === 1));
+    assert.ok(rerunPreTx.ops.some(op => op.store === 'items_outputs' && op.type === 'delete' && op.id === 1));
+    assert.equal(trackedIdb.stores.get('items_outputs').has(1), false, 'Failed re-run must leave no stale output blob');
+
+    // 6. Retry failed item 1 -> done
+    await actions.retryItem(1);
+    await delay(20);
+    assert.equal(trackedIdb.stores.get('items_outputs').get(1)?.blob, outBlob1Retry);
+
+    // 7. Subsequent metadata-only update on done item must not rewrite items_inputs or items_outputs.
+    const outputPutsBeforeToggle = trackedIdb.transactions
+      .flatMap(tx => tx.ops)
+      .filter(op => op.store === 'items_outputs' && op.type === 'put').length;
+    actions.setItemForce(1, false);
+    await delay(10);
+    const outputPutsAfterToggle = trackedIdb.transactions
+      .flatMap(tx => tx.ops)
+      .filter(op => op.store === 'items_outputs' && op.type === 'put').length;
+    assert.equal(outputPutsAfterToggle, outputPutsBeforeToggle);
+
+    // Final invariant: items_inputs was written EXACTLY ONCE per item across the entire lifecycle!
+    const inputPutsById = new Map();
+    for (const tx of trackedIdb.transactions) {
+      for (const op of tx.ops) {
+        if (op.store === 'items_inputs' && op.type === 'put') {
+          inputPutsById.set(op.id, (inputPutsById.get(op.id) ?? 0) + 1);
+        }
+      }
+    }
+    assert.equal(inputPutsById.get(1), 1, 'Item 1 input blob must be written exactly once');
+    assert.equal(inputPutsById.get(2), 1, 'Item 2 input blob must be written exactly once');
+  });
+});
+
+test('removeItem, downloadItem, downloadZip, saveToFolder, and clearQueue atomically clean all three stores', async () => {
+  const trackedIdb = createTrackedIndexedDb();
+
+  const makeMockDirHandle = () => ({
+    async getFileHandle() {
+      return {
+        async createWritable() {
+          return {
+            async write() {},
+            async close() {},
+          };
+        },
+      };
+    },
+    async getDirectoryHandle() {
+      return makeMockDirHandle();
+    },
+  });
+
+  await withPatchedGlobals({
+    indexedDB: trackedIdb.indexedDB,
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    document: {
+      createElement: () => ({ click() {}, remove() {}, setAttribute() {} }),
+      body: { append() {}, appendChild() {}, removeChild() {} },
+    },
+    window: {
+      showDirectoryPicker: async () => makeMockDirHandle(),
+    },
+  }, async () => {
+    const store = createStore({
+      queue: [],
+      activeId: null,
+      running: false,
+      progress: null,
+      caps: { wasm: { available: true } },
+      models: [{ name: 'test-x2', scale: 2, installed: true }],
+      settings: { backend: 'wasm', modelName: 'test-x2', force: false, fileConflictPolicy: 'overwrite' },
+    });
+
+    const runtime = {
+      probeImage: async () => ({ width: 32, height: 32, channels: 3, format: 'PNG', srMarker: null }),
+      processImage: async () => ({
+        width: 64,
+        height: 64,
+        mimeType: 'image/png',
+        filename: 'out.png',
+        blob: new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }),
+      }),
+      buildZipArchive: async () => new Blob([new Uint8Array([80, 75])], { type: 'application/zip' }),
+    };
+
+    const actions = createActions({ runtime, store, toast: () => {} });
+    await actions.addFiles([
+      makeFile('1.png'),
+      makeFile('2.png'),
+      makeFile('3.png'),
+      makeFile('4.png'),
+      makeFile('5.png'),
+    ]);
+    await delay(20);
+    await actions.startProcessing();
+    await delay(20);
+
+    assert.equal(trackedIdb.stores.get('items_meta').size, 5);
+    assert.equal(trackedIdb.stores.get('items_inputs').size, 5);
+    assert.equal(trackedIdb.stores.get('items_outputs').size, 5);
+
+    const assertRemovedFromAllStores = (id) => {
+      assert.equal(trackedIdb.stores.get('items_meta').has(id), false);
+      assert.equal(trackedIdb.stores.get('items_inputs').has(id), false);
+      assert.equal(trackedIdb.stores.get('items_outputs').has(id), false);
+    };
+
+    // 1. removeItem(1)
+    actions.removeItem(1);
+    await delay(10);
+    assertRemovedFromAllStores(1);
+
+    // 2. downloadItem(2)
+    actions.downloadItem(2);
+    await delay(10);
+    assertRemovedFromAllStores(2);
+
+    // 3. downloadZip() removes remaining done items (3, 4, 5) from all stores
+    await actions.downloadZip();
+    await delay(10);
+    assertRemovedFromAllStores(3);
+    assertRemovedFromAllStores(4);
+    assertRemovedFromAllStores(5);
+
+    // Re-add and process two items to test saveToFolder and clearQueue
+    await actions.addFiles([makeFile('6.png'), makeFile('7.png')]);
+    await delay(20);
+    await actions.startProcessing();
+    await delay(20);
+    assert.equal(trackedIdb.stores.get('items_meta').size, 2);
+    assert.equal(trackedIdb.stores.get('items_inputs').size, 2);
+    assert.equal(trackedIdb.stores.get('items_outputs').size, 2);
+
+    // 4. saveToFolder()
+    const saved = await actions.saveToFolder();
+    assert.equal(saved, true);
+    await delay(10);
+    assert.equal(trackedIdb.stores.get('items_meta').size, 0);
+    assert.equal(trackedIdb.stores.get('items_inputs').size, 0);
+    assert.equal(trackedIdb.stores.get('items_outputs').size, 0);
+
+    // 5. clearQueue()
+    await actions.addFiles([makeFile('8.png')]);
+    await delay(20);
+    await actions.startProcessing();
+    await delay(20);
+    assert.equal(trackedIdb.stores.get('items_outputs').size, 1);
+
+    actions.clearQueue();
+    await delay(10);
+    assert.equal(trackedIdb.stores.get('items_meta').size, 0);
+    assert.equal(trackedIdb.stores.get('items_inputs').size, 0);
+    assert.equal(trackedIdb.stores.get('items_outputs').size, 0);
   });
 });
 

@@ -351,6 +351,7 @@ private:
     std::shared_ptr<ncnn::Pipeline> quantize_hwc_to_u8_;
     std::shared_ptr<ncnn::Pipeline> clear_output_pipeline_;
     std::shared_ptr<ncnn::Pipeline> blend_tile_pipeline_;
+    std::shared_ptr<ncnn::Pipeline> accumulate_tta_tile_pipeline_;
     std::shared_ptr<ncnn::Pipeline> normalize_output_pipeline_;
     std::shared_ptr<ncnn::Pipeline> normalize_quantize_output_pipeline_;
     bool gpu_layout_pipeline_ready_ = false;
