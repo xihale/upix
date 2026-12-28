@@ -154,6 +154,35 @@ int modelScaleFor(const upix::gui::Snapshot& snap) {
     return 4;
 }
 
+double effectiveScaleFor(const upix::gui::Snapshot& snap, int inW, int inH, int outW, int outH) {
+    if (inW > 0 && inH > 0 && outW > 0 && outH > 0) {
+        const double ratio = std::sqrt(
+            (static_cast<double>(outW) * static_cast<double>(outH)) /
+            (static_cast<double>(inW) * static_cast<double>(inH)));
+        if (std::isfinite(ratio) && ratio > 0.0) {
+            return ratio;
+        }
+    }
+    if (snap.output_size_mode == "scale" && snap.output_scale > 0.0) {
+        return snap.output_scale;
+    }
+    const int base = modelScaleFor(snap);
+    if (inW > 0 && inH > 0 && snap.output_size_mode == "custom" &&
+        (snap.output_width > 0 || snap.output_height > 0)) {
+        upix::ProcessingConfig cfg;
+        cfg.double_upscale = snap.double_upscale;
+        cfg.output_width = snap.output_width;
+        cfg.output_height = snap.output_height;
+        if (const auto resolved = upix::resolve_output_dimensions(inW, inH, base, cfg);
+            resolved.has_value() && std::isfinite(resolved->effective_scale) && resolved->effective_scale > 0.0) {
+            return resolved->effective_scale;
+        }
+    }
+    return snap.double_upscale
+        ? static_cast<double>(base) * static_cast<double>(base)
+        : static_cast<double>(base);
+}
+
 void renderEmptyDropzone(ImDrawList* dl, const upix::ui::flex::Rect& stageRect,
                          const UiViewState& ui, upix::gui::AppState& app,
                          const upix::gui::Snapshot& snap, SDL_Window* window,
