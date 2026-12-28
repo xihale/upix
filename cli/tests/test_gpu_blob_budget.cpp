@@ -99,33 +99,42 @@ int main() {
 
     // ── 1b. Free-range coalescing (pure logic, no GPU required) ─────────────
     {
-        using RangeList = std::list<std::pair<size_t, size_t>>;
+        using RangeVec = std::vector<std::pair<size_t, size_t>>;
 
-        // Tail-insert when offset > 0 and non-adjacent.
-        RangeList ranges = {{64, 32}};
-        coalesce_free_range(ranges, 256, 64);
-        CHECK((ranges == RangeList{{64, 32}, {256, 64}}));
+        // Zero-capacity insert is a no-op.
+        RangeVec empty_ranges;
+        CHECK(coalesce_free_range(empty_ranges, 64, 0) == 0);
+        CHECK(empty_ranges.empty());
+
+        // Tail-insert when offset > existing ranges and non-adjacent.
+        RangeVec ranges = {{64, 32}};
+        CHECK(coalesce_free_range(ranges, 256, 64) == 64);
+        CHECK((ranges == RangeVec{{64, 32}, {256, 64}}));
 
         // Head-insert when offset == 0 and non-adjacent.
-        coalesce_free_range(ranges, 0, 32);
-        CHECK((ranges == RangeList{{0, 32}, {64, 32}, {256, 64}}));
+        CHECK(coalesce_free_range(ranges, 0, 32) == 32);
+        CHECK((ranges == RangeVec{{0, 32}, {64, 32}, {256, 64}}));
+
+        // Middle-insert keeps ranges sorted by offset.
+        CHECK(coalesce_free_range(ranges, 144, 16) == 16);
+        CHECK((ranges == RangeVec{{0, 32}, {64, 32}, {144, 16}, {256, 64}}));
 
         // Left-merge extends the adjacent left range in place.
-        coalesce_free_range(ranges, 96, 32);
-        CHECK((ranges == RangeList{{0, 32}, {64, 64}, {256, 64}}));
+        CHECK(coalesce_free_range(ranges, 96, 32) == 64);
+        CHECK((ranges == RangeVec{{0, 32}, {64, 64}, {144, 16}, {256, 64}}));
 
         // Right-merge shifts and extends the adjacent right range in place.
-        coalesce_free_range(ranges, 192, 64);
-        CHECK((ranges == RangeList{{0, 32}, {64, 64}, {192, 128}}));
+        CHECK(coalesce_free_range(ranges, 192, 64) == 128);
+        CHECK((ranges == RangeVec{{0, 32}, {64, 64}, {144, 16}, {192, 128}}));
 
         // Both-side merge bridges left and right into left and erases right.
-        coalesce_free_range(ranges, 32, 32);
-        CHECK((ranges == RangeList{{0, 128}, {192, 128}}));
+        CHECK(coalesce_free_range(ranges, 32, 32) == 128);
+        CHECK((ranges == RangeVec{{0, 128}, {144, 16}, {192, 128}}));
 
-        // Both-side merge when the right range precedes the left range in list order.
-        RangeList unordered = {{256, 64}, {64, 64}};
-        coalesce_free_range(unordered, 128, 128);
-        CHECK((unordered == RangeList{{64, 256}}));
+        // Bridge remaining gaps into a single contiguous range.
+        CHECK(coalesce_free_range(ranges, 128, 16) == 160);
+        CHECK(coalesce_free_range(ranges, 160, 32) == 320);
+        CHECK((ranges == RangeVec{{0, 320}}));
     }
     // Staging retention budget resolution (pure logic, no GPU required).
     CHECK(gpu_staging_retention_budget_from(nullptr) == 32 * kMB);
@@ -242,6 +251,144 @@ int main() {
         CHECK(alloc.bound_image_bytes() == 0);
         final_bound_bytes = alloc.bound_bytes();
         final_bound_image_bytes = alloc.bound_image_bytes();
+    }
+
+    // ── 2b. max_free_range, header reuse, wild frees, and LRU eviction ───────
+    {
+        // max_free_range skipping and coalescing restoration: carve a 16 MB
+        // block into four 4 MB slices, free the 1st and 3rd slices (leaving
+        // max_free_range == 4 MB). An 8 MB request must skip the fragmented
+        // block and bind a second block; freeing the 2nd slice coalesces a
+        // 12 MB range so a subsequent 8 MB request fits in the first block.
+        BudgetedVkBlobAllocator alloc(dev, 32 * kMB);
+        const size_t slice4 = 4 * kMB;
+        ncnn::VkBufferMemory* s0 = alloc.fastMalloc(slice4);
+        ncnn::VkBufferMemory* s1 = alloc.fastMalloc(slice4);
+        ncnn::VkBufferMemory* s2 = alloc.fastMalloc(slice4);
+        ncnn::VkBufferMemory* s3 = alloc.fastMalloc(slice4);
+        CHECK(s0 != nullptr && s1 != nullptr && s2 != nullptr && s3 != nullptr);
+        const VkBuffer first_block_buf = s0->buffer;
+        CHECK(s1->buffer == first_block_buf && s2->buffer == first_block_buf && s3->buffer == first_block_buf);
+        CHECK(alloc.bound_bytes() == tile16);
+
+        alloc.fastFree(s0);
+        alloc.fastFree(s2);
+
+        // Header pooling: the next fastMalloc reuses the most recently freed
+        // VkBufferMemory header from the bounded freelist.
+        ncnn::VkBufferMemory* reused_hdr = alloc.fastMalloc(slice4);
+        CHECK(reused_hdr != nullptr);
+        CHECK(reused_hdr == s2);
+        CHECK(reused_hdr->buffer == first_block_buf);
+        alloc.fastFree(reused_hdr);
+
+        // Fragmented first block has 8 MB total free across two 4 MB holes
+        // (max_free_range == 4 MB), so an 8 MB request must bind a new block.
+        ncnn::VkBufferMemory* big8 = alloc.fastMalloc(8 * kMB);
+        CHECK(big8 != nullptr);
+        CHECK(big8->buffer != first_block_buf);
+        CHECK(alloc.bound_bytes() == 2 * tile16);
+        alloc.fastFree(big8);
+
+        // Free s1 so [0, 12 MB) coalesces in the first block, updating
+        // max_free_range to 12 MB; a new 8 MB request now fits in block 0.
+        alloc.fastFree(s1);
+        ncnn::VkBufferMemory* big8_reused = alloc.fastMalloc(8 * kMB);
+        CHECK(big8_reused != nullptr);
+        CHECK(big8_reused->buffer == first_block_buf);
+        alloc.fastFree(big8_reused);
+        alloc.fastFree(s3);
+        alloc.clear();
+    }
+
+    {
+        // Wild buffer frees: unknown VkBuffer and mismatched VkDeviceMemory
+        // must be deleted directly without corrupting block state or entering
+        // the header pool.
+        BudgetedVkBlobAllocator alloc(dev, 32 * kMB);
+        ncnn::VkBufferMemory* live = alloc.fastMalloc(tile16);
+        CHECK(live != nullptr);
+
+        auto* foreign_unknown = new ncnn::VkBufferMemory{};
+        foreign_unknown->buffer = VK_NULL_HANDLE;
+        foreign_unknown->memory = VK_NULL_HANDLE;
+        foreign_unknown->capacity = tile16;
+        alloc.fastFree(foreign_unknown);
+
+        auto* foreign_mismatch = new ncnn::VkBufferMemory{};
+        foreign_mismatch->buffer = live->buffer;
+        foreign_mismatch->memory = VK_NULL_HANDLE; // wrong memory handle
+        foreign_mismatch->capacity = tile16;
+        alloc.fastFree(foreign_mismatch);
+
+        // Pool must still be empty (neither wild pointer was pooled), and
+        // live's block must still be marked occupied so a new 16 MB request
+        // binds a second block.
+        ncnn::VkBufferMemory* second = alloc.fastMalloc(tile16);
+        CHECK(second != nullptr);
+        CHECK(second->buffer != live->buffer);
+        CHECK(alloc.bound_bytes() == 2 * tile16);
+
+        alloc.fastFree(second);
+        alloc.fastFree(live);
+        alloc.clear();
+    }
+
+    {
+        // LRU eviction & swap-and-pop handle-index consistency:
+        // Bind 3 x 16 MB blocks (A, B, C) under a 32 MB budget. Free all 3,
+        // then re-touch A so generation order is B < C < A. trim_to_budget()
+        // must evict B (the LRU block) and keep A and C.
+        BudgetedVkBlobAllocator alloc(dev, 32 * kMB);
+        ncnn::VkBufferMemory* a = alloc.fastMalloc(tile16);
+        ncnn::VkBufferMemory* b = alloc.fastMalloc(tile16);
+        ncnn::VkBufferMemory* c = alloc.fastMalloc(tile16);
+        CHECK(a != nullptr && b != nullptr && c != nullptr);
+        const VkBuffer buf_a = a->buffer;
+        const VkBuffer buf_b = b->buffer;
+        const VkBuffer buf_c = c->buffer;
+        CHECK(buf_a != buf_b && buf_b != buf_c && buf_a != buf_c);
+        CHECK(alloc.bound_bytes() == 3 * tile16);
+
+        alloc.fastFree(a);
+        alloc.fastFree(b);
+        alloc.fastFree(c);
+
+        // Re-touch A (first block in buffer_blocks_) to bump its generation
+        // above B and C.
+        ncnn::VkBufferMemory* touch_a = alloc.fastMalloc(tile16);
+        CHECK(touch_a != nullptr);
+        CHECK(touch_a->buffer == buf_a);
+        alloc.fastFree(touch_a);
+
+        // Evict one block to reach the 32 MB budget: B (index 1) must be
+        // evicted and C (index 2) swapped into slot 1.
+        alloc.trim_to_budget();
+        CHECK(alloc.bound_bytes() == 2 * tile16);
+
+        // Re-allocate both surviving blocks to verify A and C survived (not B)
+        // and that swap-and-pop kept buffer_block_index_ valid for C on free.
+        ncnn::VkBufferMemory* s1 = alloc.fastMalloc(tile16);
+        ncnn::VkBufferMemory* s2 = alloc.fastMalloc(tile16);
+        CHECK(s1 != nullptr && s2 != nullptr);
+        CHECK(alloc.bound_bytes() == 2 * tile16);
+        const bool kept_a_and_c =
+            (s1->buffer == buf_a && s2->buffer == buf_c) || (s1->buffer == buf_c && s2->buffer == buf_a);
+        CHECK(kept_a_and_c);
+        CHECK(s1->buffer != buf_b && s2->buffer != buf_b);
+
+        // Free both surviving blocks and re-allocate once more: if C's index
+        // map entry had gone stale during swap-and-pop, fastFree(C) would have
+        // logged a wild free and leaked C's capacity, forcing a 3rd block.
+        alloc.fastFree(s1);
+        alloc.fastFree(s2);
+        ncnn::VkBufferMemory* v1 = alloc.fastMalloc(tile16);
+        ncnn::VkBufferMemory* v2 = alloc.fastMalloc(tile16);
+        CHECK(v1 != nullptr && v2 != nullptr);
+        CHECK(alloc.bound_bytes() == 2 * tile16);
+        alloc.fastFree(v1);
+        alloc.fastFree(v2);
+        alloc.clear();
     }
 
     // ── 3. Shared global cache cap + active-pass guard across queues ─────────

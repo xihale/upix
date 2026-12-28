@@ -20,7 +20,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <list>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 #include <expected>
 
@@ -133,11 +134,10 @@ struct U8QueueRuntimeStateDeleter {
     void operator()(U8QueueRuntimeState* ptr) const noexcept;
 };
 
-// Insert [offset, offset + capacity) into a block's free-range list, coalescing
-// with adjacent left, right, or both ranges in upstream ncnn merge order.
-void coalesce_free_range(std::list<std::pair<size_t, size_t>>& ranges,
-                         size_t offset,
-                         size_t capacity);
+// Insert [offset, offset + capacity) into a block's sorted free-range vector,
+// coalescing with adjacent left, right, or both ranges in place, and return
+// the size of the resulting coalesced range.
+size_t coalesce_free_range(std::vector<std::pair<size_t, size_t>>& ranges, size_t offset, size_t capacity);
 
 // Idempotent per VulkanDevice instance: drain the device's blob-allocator
 // pool (ncnn pre-allocates one VkBlobAllocator per compute queue) and refill
@@ -215,21 +215,30 @@ public:
     size_t evict_one_block_if_idle();
 
 private:
+    static constexpr size_t kMaxPooledBufferHeaders = 256;
+
     struct BufferBlock {
         ncnn::VkBufferMemory* header = nullptr;
         size_t capacity = 0;
         size_t free_bytes = 0;
-        // Carved-free ranges: (offset, size), merge-on-free like upstream.
-        std::list<std::pair<size_t, size_t>> free_ranges;
+        size_t max_free_range = 0;
+        uint64_t last_used_generation = 0;
+        // Carved-free ranges sorted by offset: (offset, size), merge-on-free.
+        std::vector<std::pair<size_t, size_t>> free_ranges;
     };
     struct ImageBlock {
         VkDeviceMemory memory = 0;
         size_t capacity = 0;
         size_t free_bytes = 0;
-        std::list<std::pair<size_t, size_t>> free_ranges;
+        size_t max_free_range = 0;
+        uint64_t last_used_generation = 0;
+        // Carved-free ranges sorted by offset: (offset, size), merge-on-free.
+        std::vector<std::pair<size_t, size_t>> free_ranges;
     };
 
     void select_memory_type_index(uint32_t& memory_type_index, uint32_t memory_type_bits);
+    ncnn::VkBufferMemory* acquire_buffer_header();
+    void release_buffer_header(ncnn::VkBufferMemory* ptr);
     bool evict_fully_free_buffer_block();
     bool evict_fully_free_image_block();
 
@@ -239,6 +248,10 @@ private:
     size_t bind_memory_offset_alignment_ = 0;
     std::vector<BufferBlock> buffer_blocks_;
     std::vector<ImageBlock> image_blocks_;
+    std::unordered_map<VkBuffer, size_t> buffer_block_index_;
+    std::unordered_map<VkDeviceMemory, size_t> image_block_index_;
+    std::vector<ncnn::VkBufferMemory*> buffer_header_pool_;
+    uint64_t generation_ = 0;
     size_t budget_bytes_ = 0;
     std::atomic<size_t> bound_bytes_{0};
     std::atomic<size_t> bound_image_bytes_{0};
