@@ -32,6 +32,7 @@
 // Built as `test_gpu_tta_pipeline`.
 #include "core/config.hpp"
 #include "core/engine.hpp"
+#include "core/ncnn_gpu_pipeline_internal.hpp"
 #include "core/tile_processor.hpp"
 
 #include <algorithm>
@@ -320,6 +321,41 @@ void test_routing_and_fallbacks() {
         CHECK(engine.u8_legacy_calls == 0);
         CHECK(engine.float_gpu_calls == 0);
         CHECK(engine.host_process_calls > 0);
+    }
+
+    // 8. Queue/float TTA chunk submit_budget restores multi-tile chunking on
+    //    256px tiles (1 retained tta_tile_acc per tile) while bounding 512px tiles.
+    {
+        constexpr size_t kChannels = 3;
+        constexpr size_t kFp16Bytes = 2;
+        constexpr size_t kScale = 4;
+        constexpr size_t kAvailMb = 4096;
+        constexpr size_t kLayers = 200;
+
+        // 256px tile (overlap=8 -> t_in=272, t_out=1088) under TTA:
+        const size_t t_in_256 = 256u + 16u;
+        const size_t t_out_256 = t_in_256 * kScale;
+        const size_t in_px_256 = t_in_256 * t_in_256;
+        const size_t keepalive_256_tta = (in_px_256 * 2u + t_out_256 * t_out_256) * kChannels * kFp16Bytes;
+        const size_t budget_256_tta = detail::compute_gpu_chunk_submit_budget(keepalive_256_tta, in_px_256 * 2u,
+                                                                              kAvailMb, kLayers, /*any_tta=*/true);
+        CHECK(budget_256_tta > 1u);
+        CHECK(budget_256_tta <= 4u);
+
+        // 512px tile (overlap=8 -> t_in=528) under TTA safely stays at 1 tile/chunk.
+        const size_t t_in_512 = 512u + 16u;
+        const size_t t_out_512 = t_in_512 * kScale;
+        const size_t in_px_512 = t_in_512 * t_in_512;
+        const size_t keepalive_512_tta = (in_px_512 * 2u + t_out_512 * t_out_512) * kChannels * kFp16Bytes;
+        const size_t budget_512_tta = detail::compute_gpu_chunk_submit_budget(keepalive_512_tta, in_px_512 * 2u,
+                                                                              kAvailMb, kLayers, /*any_tta=*/true);
+        CHECK(budget_512_tta == 1u);
+
+        // Non-TTA 256px tile preserves higher multi-tile chunking.
+        const size_t keepalive_256_std = (in_px_256 + t_out_256 * t_out_256) * kChannels * kFp16Bytes;
+        const size_t budget_256_std =
+            detail::compute_gpu_chunk_submit_budget(keepalive_256_std, in_px_256, kAvailMb, kLayers, /*any_tta=*/false);
+        CHECK(budget_256_std >= 4u);
     }
 
     std::println("test_gpu_tta_pipeline [routing]: OK");
