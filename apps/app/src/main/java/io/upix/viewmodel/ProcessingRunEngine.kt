@@ -5,6 +5,7 @@ import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ProcessingStatus
 import io.upix.data.model.ProcessingTask
 import io.upix.data.model.RemoteItemPhase
+import io.upix.data.repository.BatchOutputDirectory
 import io.upix.data.repository.BatchOutputStore
 import io.upix.data.repository.ImageProcessingSession
 import io.upix.data.repository.ImageProcessingStore
@@ -43,6 +44,24 @@ private data class QueuedCommit(
     val elapsedMs: Long,
     val job: Deferred<Result<String>>
 )
+
+private fun ProcessingTask.clearItemProgress(
+    clearRemote: Boolean,
+    clearLocal: Boolean
+): ProcessingTask {
+    if (!clearRemote && !clearLocal) return this
+    return copy(
+        remotePhase = if (clearRemote) null else remotePhase,
+        remoteItemProgress = if (clearRemote) null else remoteItemProgress,
+        remoteItemEtaSeconds = if (clearRemote) null else remoteItemEtaSeconds,
+        localPhase = if (clearLocal) null else localPhase,
+        localItemProgress = if (clearLocal) null else localItemProgress,
+        localItemEtaSeconds = if (clearLocal) null else localItemEtaSeconds
+    )
+}
+
+private fun Throwable.toException(): Exception =
+    this as? Exception ?: IllegalStateException(message)
 
 // Execution engine for a single processing run, extracted verbatim from
 // ProcessingViewModel.startProcessingInternal. It validates inputs, asks the
@@ -123,12 +142,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
         val effectiveTtaMode = ttaMode ?: qualitySettings.ttaMode
         val effectiveDoubleUpscale = doubleUpscale ?: qualitySettings.doubleUpscale
 
-        // 快速失败路径保留在主线程：模型查表是内存操作。
-        val modelInfo = modelRepository.getModelByName(modelName)
-        if (modelInfo == null) {
-            val errorMessage = stringProvider.getString(
-                R.string.processing_error_model_not_found, modelName
-            )
+        fun failPreflight(errorMessage: String) {
             emitPreflightFailure(
                 taskId = resumeCheckpoint?.taskId ?: UUID.randomUUID().toString(),
                 queueItemId = queueItemId,
@@ -139,6 +153,14 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                 backupOriginal = backupOriginal,
                 processNestedFolders = processNestedFolders,
                 errorMessage = errorMessage
+            )
+        }
+
+        // 快速失败路径保留在主线程：模型查表是内存操作。
+        val modelInfo = modelRepository.getModelByName(modelName)
+        if (modelInfo == null) {
+            failPreflight(
+                stringProvider.getString(R.string.processing_error_model_not_found, modelName)
             )
             return false
         }
@@ -146,18 +168,7 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
         if (!pcAvifEncode && !NativeCapabilities.avifEncode &&
             batchOutputRepository.outputFormatSetting() == OutputImageFormat.AVIF
         ) {
-            val errorMessage = stringProvider.getString(R.string.processing_error_local_avif)
-            emitPreflightFailure(
-                taskId = resumeCheckpoint?.taskId ?: UUID.randomUUID().toString(),
-                queueItemId = queueItemId,
-                imagePath = imagePath,
-                modelName = modelName,
-                distributedMode = effectiveDistributedMode,
-                overwriteOriginal = overwriteOriginal,
-                backupOriginal = backupOriginal,
-                processNestedFolders = processNestedFolders,
-                errorMessage = errorMessage
-            )
+            failPreflight(stringProvider.getString(R.string.processing_error_local_avif))
             return false
         }
 
@@ -242,69 +253,32 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         "Nothing to do: $srSkippedCount input(s) already super-resolved (marker), $totalItems total for source=$imagePath"
                     )
                 }
-                checkpointRepository.clearCheckpoint()
-                val (existingOutputUris, existingOutputPair) = withContext(ioDispatcher) {
-                    batchOutputRepository.readyOutputUris(
-                        outputDirectory = outputDirectory,
-                        inputs = allImages
-                    ) to batchOutputRepository.firstReadyOutputPair(
-                        outputDirectory = outputDirectory,
-                        inputs = allImages
+                finalizeCompletedRun(
+                    taskId = taskId,
+                    queueItemId = queueItemId,
+                    modelName = modelName,
+                    outputDirectory = outputDirectory,
+                    allImages = allImages,
+                    totalItems = totalItems,
+                    completionLogMessage = "All outputs already exist for source=$imagePath, outputDir=${outputDirectory.displayPath}"
+                ) {
+                    ProcessingTask(
+                        id = taskId,
+                        imagePath = imagePath,
+                        modelName = modelName,
+                        distributedMode = effectiveDistributedMode,
+                        outputDirectory = outputDirectory.displayPath,
+                        outputDirectoryUri = outputDirectory.outputDirectoryUri,
+                        overwriteOriginal = outputDirectory.overwriteOriginal,
+                        backupOriginal = outputDirectory.backupOriginal,
+                        processNestedFolders = outputDirectory.processNestedFolders,
+                        completedItems = totalItems,
+                        pendingItems = 0,
+                        totalItems = totalItems,
+                        progress = 1.0f,
+                        status = ProcessingStatus.COMPLETED
                     )
                 }
-                val existingOutputUri = existingOutputUris.firstOrNull() ?: existingOutputPair?.outputUri
-                val existingInputUri = resolvePairedInputUri(
-                    inputUri = existingOutputPair?.inputUri,
-                    outputUri = existingOutputUri,
-                    overwriteOriginal = outputDirectory.overwriteOriginal,
-                    backupOriginal = outputDirectory.backupOriginal
-                )
-                if (existingOutputUris.isNotEmpty() || !existingOutputUri.isNullOrBlank()) {
-                    recordQueueOutputUri(
-                        queueItemId = queueItemId,
-                        outputUri = existingOutputUri,
-                        inputUri = existingInputUri,
-                        outputUris = existingOutputUris
-                    )
-                }
-                viewModel.updateUiState { state ->
-                    state.copy(
-                        task = ProcessingTask(
-                            id = taskId,
-                            imagePath = imagePath,
-                            modelName = modelName,
-                            distributedMode = effectiveDistributedMode,
-                            outputDirectory = outputDirectory.displayPath,
-                            outputDirectoryUri = outputDirectory.outputDirectoryUri,
-                            overwriteOriginal = outputDirectory.overwriteOriginal,
-                            backupOriginal = outputDirectory.backupOriginal,
-                            processNestedFolders = outputDirectory.processNestedFolders,
-                            completedItems = totalItems,
-                            pendingItems = 0,
-                            totalItems = totalItems,
-                            progress = 1.0f,
-                            status = ProcessingStatus.COMPLETED
-                        ),
-                        isProcessing = false,
-                        lastRunOutcome = LastRunOutcome(
-                            taskId = taskId,
-                            batchId = queueItemId,
-                            status = ProcessingStatus.COMPLETED,
-                            modelName = modelName,
-                            completedItems = totalItems,
-                            totalItems = totalItems,
-                            failedItems = 0,
-                            outputUri = existingOutputUri,
-                            inputUri = existingInputUri,
-                            outputUris = existingOutputUris,
-                            lastErrorMessage = null
-                        )
-                    )
-                }
-                logRepository.info(
-                    "ProcessingViewModel",
-                    "All outputs already exist for source=$imagePath, outputDir=${outputDirectory.displayPath}"
-                )
                 return@launchRun
             }
 
@@ -531,13 +505,10 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             pendingItems = pendingByUri.size,
                             failedItems = orderedFailures.size,
                             failureDetails = orderedFailures,
-                            lastErrorMessage = lastError,
-                            remotePhase = if (clearRemoteProgress) null else currentTask.remotePhase,
-                            remoteItemProgress = if (clearRemoteProgress) null else currentTask.remoteItemProgress,
-                            remoteItemEtaSeconds = if (clearRemoteProgress) null else currentTask.remoteItemEtaSeconds,
-                            localPhase = if (clearLocalProgress) null else currentTask.localPhase,
-                            localItemProgress = if (clearLocalProgress) null else currentTask.localItemProgress,
-                            localItemEtaSeconds = if (clearLocalProgress) null else currentTask.localItemEtaSeconds
+                            lastErrorMessage = lastError
+                        ).clearItemProgress(
+                            clearRemote = clearRemoteProgress,
+                            clearLocal = clearLocalProgress
                         )
                     )
                 }
@@ -677,25 +648,14 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                 // 之后的循环里每轮：收结果 → 上传下一张 → 写盘当前张。
                 if (remoteRouting) {
                     remoteInFlight = withContext(ioDispatcher) {
-                        val first = runImages.first()
-                        val firstOutputFile = batchOutputRepository.outputFileFor(
+                        val begun = submitRemoteTask(
+                            input = runImages.first(),
                             outputDirectory = outputDirectory,
-                            input = first
-                        )
-                        val begun = coordinatorClient!!.beginRemoteTask(
-                            input = first,
                             modelName = modelName,
-                            tileSize = DISTRIBUTED_TILE_SIZE,
-                            tileOverlap = DISTRIBUTED_TILE_OVERLAP,
-                            outputFormat = outputFormatFor(firstOutputFile)
+                            ahead = false
                         )
-                        if (begun.isFailure) {
-                            remoteSendAheadError = begun.exceptionOrNull() as? Exception
-                                ?: IllegalStateException(begun.exceptionOrNull()?.message)
-                            null
-                        } else {
-                            begun.getOrThrow()
-                        }
+                        remoteSendAheadError = begun.exceptionOrNull()?.toException()
+                        begun.getOrNull()
                     }
                 }
 
@@ -721,21 +681,18 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     viewModel.updateUiState { state ->
                         val currentTask = state.task ?: return@updateUiState state
                         state.copy(
-                            task = currentTask.copy(
-                                currentItemName = item.displayName,
-                                pendingItems = pendingByUri.size,
-                                remotePhase = null,
-                                remoteItemProgress = null,
-                                remoteItemEtaSeconds = null,
-                                localPhase = if (!remoteRouting) LocalItemPhase.PREPARING else null,
-                                localItemProgress = null,
-                                localItemEtaSeconds = null,
-                                progress = if (!remoteRouting && successfulCount == 0) {
-                                    null
-                                } else {
-                                    planner.progressOf(successfulCount, totalItems)
-                                }
-                            )
+                            task = currentTask
+                                .clearItemProgress(clearRemote = true, clearLocal = true)
+                                .copy(
+                                    currentItemName = item.displayName,
+                                    pendingItems = pendingByUri.size,
+                                    localPhase = if (!remoteRouting) LocalItemPhase.PREPARING else null,
+                                    progress = if (!remoteRouting && successfulCount == 0) {
+                                        null
+                                    } else {
+                                        planner.progressOf(successfulCount, totalItems)
+                                    }
+                                )
                         )
                     }
 
@@ -770,50 +727,28 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         // 上一个作业再发送，因此提交顺序 == 队列顺序，同一条
                         // 会话上不会有两个 CLIENT_SUBMIT 交错。
                         remoteUploadWindow.uploadsForRound(itemIndex).forEach { aheadIndex ->
-                            val aheadOutputFile = batchOutputRepository.outputFileFor(
-                                outputDirectory = outputDirectory,
-                                input = runImages[aheadIndex]
-                            )
                             val previousUpload = lastAheadUpload
                             val uploadJob = async(ioDispatcher) {
                                 previousUpload?.join()
-                                coordinatorClient!!.beginRemoteTaskAhead(
+                                submitRemoteTask(
                                     input = runImages[aheadIndex],
+                                    outputDirectory = outputDirectory,
                                     modelName = modelName,
-                                    tileSize = DISTRIBUTED_TILE_SIZE,
-                                    tileOverlap = DISTRIBUTED_TILE_OVERLAP,
-                                    outputFormat = outputFormatFor(aheadOutputFile)
+                                    ahead = true
                                 )
                             }
                             lastAheadUpload = uploadJob
                             remoteUploads.addLast(uploadJob)
                         }
                         val fetchResult = flight.awaitResult { stage, percent, eta ->
-                            viewModel.updateUiState { state ->
-                                val currentTask = state.task
-                                    ?: return@updateUiState state
-                                val phase: RemoteItemPhase
-                                val itemFraction: Float
-                                if (stage == 1) {
-                                    phase = RemoteItemPhase.ENCODING
-                                    itemFraction = 1.0f
-                                } else {
-                                    phase = RemoteItemPhase.INFERENCE
-                                    itemFraction = (percent / 100.0f)
-                                        .coerceIn(0.0f, 1.0f)
-                                }
-                                state.copy(
-                                    task = currentTask.copy(
-                                        remotePhase = phase,
-                                        remoteItemProgress = itemFraction,
-                                        remoteItemEtaSeconds =
-                                            if (stage == 0 && eta > 0) eta else null,
-                                        progress = combinedRemoteProgress(
-                                            successfulCount, totalItems, itemFraction
-                                        )
-                                    )
-                                )
-                            }
+                            updateItemProgress(
+                                isRemote = true,
+                                stage = stage,
+                                percent = percent,
+                                etaSeconds = eta,
+                                completedItems = successfulCount,
+                                totalItems = totalItems
+                            )
                         }
                         // 收完结果 N：窗口推进到下一张待收任务——队首已传完
                         // 的 submission 直接接棒；没有提前上传时（深度0 或
@@ -824,23 +759,15 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                             val begun = if (successor.uploadedAhead) {
                                 remoteUploads.removeFirst().await()
                             } else {
-                                val nextInput = runImages[successor.index]
-                                val nextOutputFile = batchOutputRepository.outputFileFor(
+                                submitRemoteTask(
+                                    input = runImages[successor.index],
                                     outputDirectory = outputDirectory,
-                                    input = nextInput
-                                )
-                                coordinatorClient!!.beginRemoteTask(
-                                    input = nextInput,
                                     modelName = modelName,
-                                    tileSize = DISTRIBUTED_TILE_SIZE,
-                                    tileOverlap = DISTRIBUTED_TILE_OVERLAP,
-                                    outputFormat = outputFormatFor(nextOutputFile)
+                                    ahead = false
                                 )
                             }
                             remoteInFlight = begun.getOrNull()
-                            remoteSendAheadError = begun.exceptionOrNull()
-                                as? Exception ?: begun.exceptionOrNull()
-                                ?.let { IllegalStateException(it.message) }
+                            remoteSendAheadError = begun.exceptionOrNull()?.toException()
                             if (begun.isFailure) {
                                 logRepository.error(
                                     "ProcessingRunEngine",
@@ -869,34 +796,14 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                                     input = item,
                                     outputFile = outputFile,
                                     onProgress = { stage, percent, etaSeconds ->
-                                        viewModel.updateUiState { state ->
-                                            val currentTask = state.task
-                                                ?: return@updateUiState state
-                                            if (currentTask.status == ProcessingStatus.CANCELED || !state.isProcessing) {
-                                                return@updateUiState state
-                                            }
-                                            val phase: LocalItemPhase
-                                            val itemFraction: Float
-                                            if (stage == 1) {
-                                                phase = LocalItemPhase.ENCODING
-                                                itemFraction = 1.0f
-                                            } else {
-                                                phase = LocalItemPhase.INFERENCE
-                                                itemFraction = (percent / 100.0f)
-                                                    .coerceIn(0.0f, 1.0f)
-                                            }
-                                            state.copy(
-                                                task = currentTask.copy(
-                                                    localPhase = phase,
-                                                    localItemProgress = itemFraction,
-                                                    localItemEtaSeconds =
-                                                        if (stage == 0 && etaSeconds > 0) etaSeconds else null,
-                                                    progress = combinedRemoteProgress(
-                                                        successfulCount, totalItems, itemFraction
-                                                    )
-                                                )
-                                            )
-                                        }
+                                        updateItemProgress(
+                                            isRemote = false,
+                                            stage = stage,
+                                            percent = percent,
+                                            etaSeconds = etaSeconds,
+                                            completedItems = successfulCount,
+                                            totalItems = totalItems
+                                        )
                                     }
                                 )
                                 if (!isActive || result.exceptionOrNull() is CancellationException) {
@@ -1018,77 +925,27 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                 drainCompletedCommits(waitAll = true)
 
                 if (pendingByUri.isEmpty()) {
-                    checkpointRepository.clearCheckpoint()
-                    // Collect all ready outputs and the paired input so the outcome card
-                    // and queue sheet can browse, preview/compare, and share every image.
-                    val (readyOutputUris, outputPair) = withContext(ioDispatcher) {
-                        batchOutputRepository.readyOutputUris(
-                            outputDirectory = outputDirectory,
-                            inputs = allImages
-                        ) to batchOutputRepository.firstReadyOutputPair(
-                            outputDirectory = outputDirectory,
-                            inputs = allImages
-                        )
+                    finalizeCompletedRun(
+                        taskId = taskId,
+                        queueItemId = queueItemId,
+                        modelName = modelName,
+                        outputDirectory = outputDirectory,
+                        allImages = allImages,
+                        totalItems = totalItems,
+                        committedOutputs = committedOutputs,
+                        completionLogMessage = "Task $taskId completed, outputDir=${outputDirectory.displayPath}"
+                    ) { currentTask ->
+                        currentTask?.copy(
+                            status = ProcessingStatus.COMPLETED,
+                            progress = 1.0f,
+                            completedItems = totalItems,
+                            pendingItems = 0,
+                            failedItems = 0,
+                            failureDetails = emptyList(),
+                            currentItemName = null,
+                            lastErrorMessage = null
+                        )?.clearItemProgress(clearRemote = true, clearLocal = true)
                     }
-                    val finalOutputUris = when {
-                        readyOutputUris.size >= committedOutputs.size && readyOutputUris.isNotEmpty() -> readyOutputUris
-                        committedOutputs.isNotEmpty() -> committedOutputs.toList()
-                        else -> readyOutputUris
-                    }
-                    val outputUri = finalOutputUris.firstOrNull() ?: outputPair?.outputUri
-                    val inputUri = resolvePairedInputUri(
-                        inputUri = outputPair?.inputUri,
-                        outputUri = outputUri,
-                        overwriteOriginal = outputDirectory.overwriteOriginal,
-                        backupOriginal = outputDirectory.backupOriginal
-                    )
-                    if (finalOutputUris.isNotEmpty() || outputUri != null) {
-                        recordQueueOutputUri(
-                            queueItemId = queueItemId,
-                            outputUri = outputUri,
-                            inputUri = inputUri,
-                            outputUris = finalOutputUris
-                        )
-                    }
-                    viewModel.updateUiState { state ->
-                        val currentTask = state.task ?: return@updateUiState state
-                        state.copy(
-                            task = currentTask.copy(
-                                status = ProcessingStatus.COMPLETED,
-                                progress = 1.0f,
-                                completedItems = totalItems,
-                                pendingItems = 0,
-                                failedItems = 0,
-                                failureDetails = emptyList(),
-                                currentItemName = null,
-                                lastErrorMessage = null,
-                                remotePhase = null,
-                                remoteItemProgress = null,
-                                remoteItemEtaSeconds = null,
-                                localPhase = null,
-                                localItemProgress = null,
-                                localItemEtaSeconds = null
-                            ),
-                            isProcessing = false,
-                            lastRunOutcome = LastRunOutcome(
-                                taskId = taskId,
-                                batchId = queueItemId,
-                                status = ProcessingStatus.COMPLETED,
-                                modelName = modelName,
-                                completedItems = totalItems,
-                                totalItems = totalItems,
-                                failedItems = 0,
-                                outputUri = outputUri,
-                                inputUri = inputUri,
-                                outputUris = finalOutputUris,
-                                lastErrorMessage = null
-                            )
-                        )
-                    }
-                    logRepository.info(
-                        "ProcessingViewModel",
-                        "Task $taskId completed, outputDir=${outputDirectory.displayPath}"
-                    )
                 } else {
                     // 部分完成/存在待重试项退出前做一次全量快照，压缩 journal 并刷新
                     // checkpointRepository.checkpoint 供 CheckpointSection 展示。
@@ -1195,14 +1052,8 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                         state.copy(
                             task = currentTask.copy(
                                 currentItemName = null,
-                                pendingItems = (currentTask.totalItems - currentTask.completedItems).coerceAtLeast(0),
-                                remotePhase = null,
-                                remoteItemProgress = null,
-                                remoteItemEtaSeconds = null,
-                                localPhase = null,
-                                localItemProgress = null,
-                                localItemEtaSeconds = null
-                            ),
+                                pendingItems = (currentTask.totalItems - currentTask.completedItems).coerceAtLeast(0)
+                            ).clearItemProgress(clearRemote = true, clearLocal = true),
                             isProcessing = false
                         )
                     }
@@ -1283,13 +1134,10 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     failedItems = failureDetails?.size ?: currentTask.failedItems,
                     failureDetails = failureDetails ?: currentTask.failureDetails,
                     progress = progress ?: currentTask.progress,
-                    lastErrorMessage = errorMessage,
-                    remotePhase = if (clearRemoteProgress) null else currentTask.remotePhase,
-                    remoteItemProgress = if (clearRemoteProgress) null else currentTask.remoteItemProgress,
-                    remoteItemEtaSeconds = if (clearRemoteProgress) null else currentTask.remoteItemEtaSeconds,
-                    localPhase = if (clearLocalProgress) null else currentTask.localPhase,
-                    localItemProgress = if (clearLocalProgress) null else currentTask.localItemProgress,
-                    localItemEtaSeconds = if (clearLocalProgress) null else currentTask.localItemEtaSeconds
+                    lastErrorMessage = errorMessage
+                ).clearItemProgress(
+                    clearRemote = clearRemoteProgress,
+                    clearLocal = clearLocalProgress
                 ),
                 isProcessing = false,
                 lastRunOutcome = if (updateOutcome) {
@@ -1373,6 +1221,144 @@ internal class ProcessingRunEngine(    private val viewModel: ProcessingViewMode
                     } else {
                         queueItem
                     }
+                }
+            )
+        }
+    }
+
+    private suspend fun finalizeCompletedRun(
+        taskId: String,
+        queueItemId: String?,
+        modelName: String,
+        outputDirectory: BatchOutputDirectory,
+        allImages: List<ResolvedImageInput>,
+        totalItems: Int,
+        committedOutputs: Collection<String> = emptyList(),
+        completionLogMessage: String,
+        buildCompletedTask: (ProcessingTask?) -> ProcessingTask?
+    ) {
+        checkpointRepository.clearCheckpoint()
+        // Collect all ready outputs and the paired input so the outcome card
+        // and queue sheet can browse, preview/compare, and share every image.
+        val (readyOutputUris, outputPair) = withContext(ioDispatcher) {
+            batchOutputRepository.readyOutputUris(
+                outputDirectory = outputDirectory,
+                inputs = allImages
+            ) to batchOutputRepository.firstReadyOutputPair(
+                outputDirectory = outputDirectory,
+                inputs = allImages
+            )
+        }
+        val finalOutputUris = when {
+            readyOutputUris.size >= committedOutputs.size && readyOutputUris.isNotEmpty() -> readyOutputUris
+            committedOutputs.isNotEmpty() -> committedOutputs.toList()
+            else -> readyOutputUris
+        }
+        val outputUri = finalOutputUris.firstOrNull() ?: outputPair?.outputUri
+        val inputUri = resolvePairedInputUri(
+            inputUri = outputPair?.inputUri,
+            outputUri = outputUri,
+            overwriteOriginal = outputDirectory.overwriteOriginal,
+            backupOriginal = outputDirectory.backupOriginal
+        )
+        if (finalOutputUris.isNotEmpty() || !outputUri.isNullOrBlank()) {
+            recordQueueOutputUri(
+                queueItemId = queueItemId,
+                outputUri = outputUri,
+                inputUri = inputUri,
+                outputUris = finalOutputUris
+            )
+        }
+        viewModel.updateUiState { state ->
+            val completedTask = buildCompletedTask(state.task) ?: return@updateUiState state
+            state.copy(
+                task = completedTask,
+                isProcessing = false,
+                lastRunOutcome = LastRunOutcome(
+                    taskId = taskId,
+                    batchId = queueItemId,
+                    status = ProcessingStatus.COMPLETED,
+                    modelName = modelName,
+                    completedItems = totalItems,
+                    totalItems = totalItems,
+                    failedItems = 0,
+                    outputUri = outputUri,
+                    inputUri = inputUri,
+                    outputUris = finalOutputUris,
+                    lastErrorMessage = null
+                )
+            )
+        }
+        logRepository.info("ProcessingViewModel", completionLogMessage)
+    }
+
+    private fun submitRemoteTask(
+        input: ResolvedImageInput,
+        outputDirectory: BatchOutputDirectory,
+        modelName: String,
+        ahead: Boolean
+    ): Result<CoordinatorClient.RemoteTask> {
+        val outputFile = batchOutputRepository.outputFileFor(
+            outputDirectory = outputDirectory,
+            input = input
+        )
+        val outputFormat = outputFormatFor(outputFile)
+        val client = coordinatorClient!!
+        return if (ahead) {
+            client.beginRemoteTaskAhead(
+                input = input,
+                modelName = modelName,
+                tileSize = DISTRIBUTED_TILE_SIZE,
+                tileOverlap = DISTRIBUTED_TILE_OVERLAP,
+                outputFormat = outputFormat
+            )
+        } else {
+            client.beginRemoteTask(
+                input = input,
+                modelName = modelName,
+                tileSize = DISTRIBUTED_TILE_SIZE,
+                tileOverlap = DISTRIBUTED_TILE_OVERLAP,
+                outputFormat = outputFormat
+            )
+        }
+    }
+
+    private fun updateItemProgress(
+        isRemote: Boolean,
+        stage: Int,
+        percent: Int,
+        etaSeconds: Int,
+        completedItems: Int,
+        totalItems: Int
+    ) {
+        viewModel.updateUiState { state ->
+            val currentTask = state.task ?: return@updateUiState state
+            if (!isRemote && (currentTask.status == ProcessingStatus.CANCELED || !state.isProcessing)) {
+                return@updateUiState state
+            }
+            val isEncoding = stage == 1
+            val itemFraction = if (isEncoding) {
+                1.0f
+            } else {
+                (percent / 100.0f).coerceIn(0.0f, 1.0f)
+            }
+            val eta = if (stage == 0 && etaSeconds > 0) etaSeconds else null
+            val combinedProgress = combinedRemoteProgress(completedItems, totalItems, itemFraction)
+            state.copy(
+                task = if (isRemote) {
+                    currentTask.copy(
+                        remotePhase = if (isEncoding) RemoteItemPhase.ENCODING else RemoteItemPhase.INFERENCE,
+                        remoteItemProgress = itemFraction,
+                        remoteItemEtaSeconds = eta,
+                        progress = combinedProgress
+                    )
+                } else {
+                    currentTask.copy(
+                        localPhase = if (isEncoding) LocalItemPhase.ENCODING else LocalItemPhase.INFERENCE,
+                        localItemProgress = itemFraction,
+                        localItemEtaSeconds = eta,
+                        progress = combinedProgress
+                    )
                 }
             )
         }

@@ -9,6 +9,7 @@
 
 #include "core/engine.hpp"
 #include "core/tile_processor.hpp"
+#include "native_decode.hpp"
 #include "utils/encoder_options.hpp"
 #include "utils/image.hpp"
 #include "utils/sr_marker.hpp"
@@ -555,6 +556,118 @@ void test_streaming_u16_error_cases(const fs::path& tmp) {
     }
 }
 
+void test_ensure_and_as_8bit_helpers() {
+    // 8-bit image: zero-copy no-op for both ensure_8bit() and as_8bit().
+    {
+        Image img8(8, 6, 3, 8);
+        for (size_t i = 0; i < img8.sample_count(); ++i) {
+            img8.data()[i] = static_cast<uint8_t>((i * 19u + 7u) & 0xFFu);
+        }
+        const uint8_t* orig_ptr = img8.data();
+
+        Image scratch;
+        const Image& view = img8.as_8bit(scratch);
+        CHECK(&view == &img8);
+        CHECK(view.data() == orig_ptr);
+        CHECK(!scratch.valid());
+
+        Image& ref = img8.ensure_8bit();
+        CHECK(&ref == &img8);
+        CHECK(img8.data() == orig_ptr);
+        CHECK(!img8.is_16bit() && img8.bit_depth() == 8);
+    }
+
+    // 16-bit image: converts with downconvert_u16_to_u8 and preserves metadata.
+    {
+        Image img16 = make_u16_pattern(11, 7, 4);
+        ImageMetadata meta;
+        meta.icc = {1, 2, 3, 4, 5};
+        meta.exif = build_test_exif_tiff();
+        img16.set_metadata(meta);
+
+        Image scratch;
+        const Image& view = img16.as_8bit(scratch);
+        CHECK(&view == &scratch);
+        CHECK(view.valid() && !view.is_16bit() && view.bit_depth() == 8);
+        CHECK(view.data() != nullptr);
+        CHECK(view.size() == img16.sample_count());
+        CHECK(view.metadata().icc == meta.icc);
+        CHECK(view.metadata().exif == meta.exif);
+        for (size_t i = 0; i < img16.sample_count(); ++i) {
+            CHECK(view.data()[i] == Image::downconvert_u16_to_u8(img16.data16()[i]));
+        }
+
+        img16.ensure_8bit();
+        CHECK(img16.valid() && !img16.is_16bit() && img16.bit_depth() == 8);
+        CHECK(img16.data() != nullptr);
+        CHECK(img16.size() == view.size());
+        CHECK(std::memcmp(img16.data(), view.data(), view.size()) == 0);
+        CHECK(img16.metadata().icc == meta.icc);
+    }
+
+    // Invalid 16-bit image: safe no-crash normalization.
+    {
+        Image empty16(0, 0, 3, 16);
+        CHECK(!empty16.valid());
+        empty16.ensure_8bit();
+        CHECK(!empty16.valid() && !empty16.is_16bit());
+    }
+}
+
+void test_android_native_decode_16bit() {
+    ImageMetadata meta;
+    meta.icc = {0x00, 0x00, 0x00, 0x20, 'a', 'c', 's', 'p', 9, 8, 7, 6};
+
+    for (const char* fmt : {"png", "tiff"}) {
+        for (int ch : {1, 2, 3, 4}) {
+            const Image src = make_u16_pattern(13, 9, ch);
+            auto encoded = src.save_to_memory(fmt, 90, {}, {}, meta);
+            CHECK(encoded.has_value());
+
+            bool consumed = false;
+            int failed_orientation = 0;
+            auto decoded = upix::jni::decode_to_rgb8(
+                fmt, *encoded, /*exif_orientation=*/1, [&] { consumed = true; }, &failed_orientation);
+            CHECK(consumed);
+            CHECK(failed_orientation == 0);
+            CHECK(decoded.has_value());
+            if (!decoded.has_value()) continue;
+
+            CHECK(decoded->valid());
+            CHECK(!decoded->is_16bit() && decoded->bit_depth() == 8);
+            CHECK(decoded->data() != nullptr);
+            CHECK(decoded->width() == 13 && decoded->height() == 9);
+            CHECK(decoded->channels() == 3);
+            CHECK(decoded->size() == static_cast<size_t>(13 * 9 * 3));
+            CHECK(decoded->metadata().icc == meta.icc);
+
+            for (size_t i = 0; i < 13u * 9u; ++i) {
+                const uint16_t* s = src.data16() + i * static_cast<size_t>(ch);
+                const uint8_t* d = decoded->data() + i * 3u;
+                const uint8_t exp_r = Image::downconvert_u16_to_u8(s[0]);
+                const uint8_t exp_g = Image::downconvert_u16_to_u8(ch >= 3 ? s[1] : s[0]);
+                const uint8_t exp_b = Image::downconvert_u16_to_u8(ch >= 3 ? s[2] : s[0]);
+                CHECK(d[0] == exp_r && d[1] == exp_g && d[2] == exp_b);
+            }
+        }
+    }
+
+    // 16-bit PNG with EXIF orientation 6 (90 deg CW) swaps width and height.
+    {
+        const Image src = make_u16_pattern(10, 6, 3);
+        auto encoded = src.save_to_memory("png");
+        CHECK(encoded.has_value());
+        int failed_orientation = 0;
+        auto rotated = upix::jni::decode_to_rgb8("png", *encoded, /*exif_orientation=*/6, &failed_orientation);
+        CHECK(failed_orientation == 0);
+        CHECK(rotated.has_value());
+        if (rotated.has_value()) {
+            CHECK(!rotated->is_16bit() && rotated->data() != nullptr);
+            CHECK(rotated->width() == 6 && rotated->height() == 10 && rotated->channels() == 3);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -570,6 +683,8 @@ int main() {
     test_u8_only_format_fallbacks_and_rounding();
     test_16bit_memory_safety_cap();
     test_streaming_u16_error_cases(tmp);
+    test_ensure_and_as_8bit_helpers();
+    test_android_native_decode_16bit();
 
     fs::remove_all(tmp, ec);
 

@@ -69,7 +69,7 @@ auto detect_model_graph(const std::string& param_path)
     };
     std::string line;
     while (std::getline(file, line)) {
-        if (line.rfind("Input", 0) == 0) {
+        if (line.starts_with("Input")) {
             if (const auto w = param_int(line, " 0=")) info.input_width = *w;
             if (const auto h = param_int(line, " 1=")) info.input_height = *h;
             if (const auto c = param_int(line, " 2=")) info.input_channels = *c;
@@ -161,7 +161,7 @@ auto detect_model_graph(const std::string& param_path)
                 }
             }
         }
-        if (line.rfind("Interp", 0) == 0) {
+        if (line.starts_with("Interp")) {
             auto param = [&line](const std::string& key) -> double {
                 try {
                     size_t pos = line.find(key);
@@ -176,17 +176,17 @@ auto detect_model_graph(const std::string& param_path)
             // the layer is not a scale witness at all: treating it as one (the
             // default 1.0) pinned the net at x1 and suppressed the filename
             // fallback the engine relies on.
-            if (line.find(" 1=") == std::string::npos) continue;
+            if (!line.contains(" 1=")) continue;
             const double h_scale = param(" 1=");
             if (!(h_scale > 0.0)) continue;
             found_interp = true;
             interp_product *= h_scale;
             if (h_scale > 1.0) upsampler_seen = true;
         }
-        if (line.rfind("Crop", 0) == 0) {
+        if (line.starts_with("Crop")) {
             info.has_border_crop = true;
         }
-        if (deconv_scale == 0 && line.rfind("Deconvolution", 0) == 0) {
+        if (deconv_scale == 0 && line.starts_with("Deconvolution")) {
             auto param_i = [&line](const std::string& key) -> int {
                 try {
                     size_t pos = line.find(key);

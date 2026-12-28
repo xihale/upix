@@ -110,9 +110,13 @@ struct InspectorState {
     std::string curCtaLabel;
     double ctaSwapStartSec = -1.0;
     bool presetSaveAsOpen = false;
+    bool presetRenameOpen = false;
     bool presetSaveAsFocus = false;
     char presetNameBuf[96] = {};
     std::string presetSaveAsError;
+    std::string presetRenameTargetId;
+    bool presetDeleteConfirmOpen = false;
+    std::string presetDeleteTargetId;
 };
 
 void drawDashedRoundedRect(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius,
@@ -121,6 +125,21 @@ void drawDashedRoundedRect(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float radius,
 
 const char* inferInputFormatLabel(const upix::gui::InputItem* active);
 int modelScaleFor(const upix::gui::Snapshot& snap);
+double effectiveScaleFor(const upix::gui::Snapshot& snap, int inW, int inH, int outW, int outH);
+
+template <size_t N>
+inline const char* formatScaleBadge(char (&buf)[N], double scale) {
+    const double safeScale = (std::isfinite(scale) && scale > 0.0) ? scale : 1.0;
+    const long long scaled100 = std::max<long long>(1, std::llround(safeScale * 100.0));
+    if (scaled100 % 100 == 0) {
+        return formatInto(buf, "{}×", scaled100 / 100);
+    }
+    if (scaled100 % 10 == 0) {
+        return formatInto(buf, "{}.{}×", scaled100 / 100, (scaled100 / 10) % 10);
+    }
+    return formatInto(buf, "{}.{:02}×", scaled100 / 100, scaled100 % 100);
+}
+
 void openFileInSystem(const std::string& path);
 void revealFileParentInSystem(const std::string& path);
 

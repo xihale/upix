@@ -186,6 +186,21 @@ auto Image::to_8bit() const -> Image {
     return out;
 }
 
+auto Image::ensure_8bit() -> Image& {
+    if (is_16bit()) {
+        *this = to_8bit();
+    }
+    return *this;
+}
+
+auto Image::as_8bit(Image& scratch) const -> const Image& {
+    if (is_16bit()) {
+        scratch = to_8bit();
+        return scratch;
+    }
+    return *this;
+}
+
 auto Image::load(const std::filesystem::path& path) -> std::expected<Image, ImageError> {
     auto file_data = load_raw(path);
     if (!file_data.has_value()) {
@@ -790,7 +805,7 @@ auto Image::save_to_memory(const std::string& format, int quality, const std::st
 
         // 8-bit-only formats: convert 16-bit images with rounded scaling once.
         Image downconverted;
-        const Image& src8 = is_16bit() ? (downconverted = to_8bit()) : *this;
+        const Image& src8 = as_8bit(downconverted);
 
         if (output_format == "jpg" || output_format == "jpeg") {
             return detail::save_jpeg_to_memory(src8, clamped_quality, xmp, opts, effective_meta);

@@ -131,7 +131,7 @@ void downscaleRgba(std::vector<std::uint8_t>& rgba, int& width, int& height, int
 
 bool texturePathPending(const std::unordered_set<std::string>& failed, std::string_view path) {
     if (path.empty()) return false;
-    return failed.find(std::string(path)) == failed.end();
+    return !failed.contains(std::string(path));
 }
 
 void noteTextureFailure(std::unordered_set<std::string>& failed, std::string path, std::size_t cap) {

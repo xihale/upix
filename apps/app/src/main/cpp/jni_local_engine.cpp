@@ -1,4 +1,5 @@
 #include "jni_common.hpp"
+#include "native_decode.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -470,40 +471,18 @@ Java_io_upix_nativelib_NCNNEngine_nativeDecodeImage(
         const std::span<const uint8_t> encoded_span(
             encoded_bytes.data(), static_cast<size_t>(size));
 
-        auto image_result = Image::load_from_memory(*format_name, encoded_span);
+        int failed_orientation = 0;
+        auto image_result = decode_to_rgb8(
+            *format_name, encoded_span, static_cast<int>(exif_orientation), [&] { encoded_bytes.release(); },
+            &failed_orientation);
         if (!image_result) {
-            set_jni_last_error(std::format("nativeDecodeImage: {}", image_result.error().message));
+            set_jni_last_error(std::format("nativeDecodeImage: {}", image_result.error()));
             return nullptr;
         }
+        if (failed_orientation != 0) {
+            LOGE("nativeDecodeImage: failed to apply EXIF orientation %d", failed_orientation);
+        }
         Image& image = image_result.value();
-
-        // Portrait inputs: bake the EXIF transform into the decoded grid so the
-        // upscale runs on the upright frame (same helper as the CLI/remote
-        // path). JPEG orientation is parsed here from the encoded bytes; PNG and
-        // WebP EXIF are only readable by the Kotlin ExifInterface, so their code
-        // arrives as a parameter. AVIF keeps its libavif irot/imir semantics.
-        int orientation = 1;
-        if (*format_name == "jpg" || *format_name == "jpeg") {
-            orientation =
-                exif::parse_jpeg_exif_orientation(encoded_span.data(), encoded_span.size());
-        } else if (exif_orientation >= 2 && exif_orientation <= 8) {
-            orientation = static_cast<int>(exif_orientation);
-        }
-        encoded_bytes.release();
-        if (orientation != 1 &&
-            !exif::autorotate_image(image, orientation)) {
-            LOGE("nativeDecodeImage: failed to apply EXIF orientation %d", orientation);
-        }
-
-        if (image.channels() != 3) {
-            auto converted = convert_image_channels(image, 3);
-            if (!converted) {
-                set_jni_last_error(
-                    std::format("nativeDecodeImage: {}", converted.error().message));
-                return nullptr;
-            }
-            image = std::move(converted.value());
-        }
 
         const size_t pixel_bytes_size = image.size();
         if (pixel_bytes_size == 0 ||

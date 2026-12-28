@@ -164,7 +164,7 @@ auto be32(const uint8_t* p) -> uint32_t {
 auto contains_upix_sr_marker(std::span<const uint8_t> data) -> bool {
     const std::string_view sv(
         reinterpret_cast<const char*>(data.data()), data.size());
-    return sv.find(sr_marker::kNamespaceUrn) != std::string_view::npos;
+    return sv.contains(sr_marker::kNamespaceUrn);
 }
 
 auto is_allowed_png_text_type(const std::array<char, 4>& type) -> bool {

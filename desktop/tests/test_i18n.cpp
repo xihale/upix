@@ -186,6 +186,14 @@ int main() {
     CHECK(std::string_view(tr(Key::SettingsComputeDeviceSub)) == "Select GPU acceleration or CPU fallback");
     CHECK(std::string_view(tr(Key::SettingsDefaultQualityPngSub)) == "PNG output is lossless and ignores quality settings");
     CHECK(std::string_view(tr(Key::SettingsIdleTimeDisabledSub)) == "Enable Resident Engine to configure idle timeout");
+    CHECK(std::string_view(tr(Key::InspectorPresetBuiltinAnime2xWebp)) == "Anime 2x WebP");
+    CHECK(std::string_view(tr(Key::InspectorPresetBuiltinPhoto4xPng)) == "Photo 4x PNG");
+    CHECK(std::string_view(tr(Key::InspectorPresetBuiltinFastBatchJpg)) == "Fast Batch JPEG");
+    CHECK(std::string_view(tr(Key::InspectorPresetRename)) == "Rename");
+    CHECK(std::string_view(tr(Key::InspectorPresetDeleteConfirm)) == "Confirm");
+    CHECK(std::string_view(tr(Key::InspectorPresetBuiltinReadOnlyTip)) == "Built-in presets are read-only");
+    CHECK(std::string_view(tr(Key::InspectorPresetErrTooLong)) == "Preset name is too long (max 64 bytes)");
+    CHECK(fmt(Key::InspectorPresetDeleteConfirmFmt, std::string_view("Portrait WebP")) == "Delete Portrait WebP?");
 
     set_preference("zh-CN");
     CHECK(preference() == LangPref::ZhCn);
@@ -197,6 +205,14 @@ int main() {
     CHECK(std::string_view(tr(Key::SettingsComputeDeviceSub)) == "选择 GPU 加速或 CPU 回退模式");
     CHECK(std::string_view(tr(Key::SettingsDefaultQualityPngSub)) == "PNG 为无损格式，不应用质量设置");
     CHECK(std::string_view(tr(Key::SettingsIdleTimeDisabledSub)) == "需先启用常驻热引擎才能设置空闲超时");
+    CHECK(std::string_view(tr(Key::InspectorPresetBuiltinAnime2xWebp)) == "动漫 2x WebP");
+    CHECK(std::string_view(tr(Key::InspectorPresetBuiltinPhoto4xPng)) == "照片 4x PNG");
+    CHECK(std::string_view(tr(Key::InspectorPresetBuiltinFastBatchJpg)) == "快速批处理 JPEG");
+    CHECK(std::string_view(tr(Key::InspectorPresetRename)) == "重命名");
+    CHECK(std::string_view(tr(Key::InspectorPresetDeleteConfirm)) == "确认");
+    CHECK(std::string_view(tr(Key::InspectorPresetBuiltinReadOnlyTip)) == "内置预设为只读，不可修改或删除");
+    CHECK(std::string_view(tr(Key::InspectorPresetErrTooLong)) == "预设名称过长（最多 64 字节）");
+    CHECK(fmt(Key::InspectorPresetDeleteConfirmFmt, std::string_view("人像 WebP")) == "删除 人像 WebP？");
 
     set_preference("auto");
     CHECK(preference() == LangPref::Auto);
