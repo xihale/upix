@@ -245,6 +245,11 @@ class ProcessingViewModel(
                             totalItems = task?.totalItems ?: 0,
                             currentItemName = task?.currentItemName,
                             remoteMode = task?.distributedMode == true,
+                            remotePhase = if (!isCanceling && task?.distributedMode == true) {
+                                task.remotePhase
+                            } else {
+                                null
+                            },
                             remoteInferencePercent = if (
                                 !isCanceling && task?.remotePhase == RemoteItemPhase.INFERENCE
                             ) {
