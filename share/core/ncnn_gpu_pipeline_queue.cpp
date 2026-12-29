@@ -947,6 +947,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                                 normalize_quantize_bindings,
                                 normalize_quantize_constants,
                                 normalize_quantize_dispatcher);
+            normalize_quantize_bindings[2] = ncnn::VkMat();
 
             detail::BandFlushCopy copy;
             if (use_direct_staging) {

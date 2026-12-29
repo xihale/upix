@@ -547,12 +547,23 @@ bool should_use_direct_staging_shaders(const ncnn::GpuInfo& info) noexcept {
     const auto& mem_props = info.physicalDeviceMemoryProperties();
     constexpr VkMemoryPropertyFlags kUnifiedFlags =
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-    bool has_unified_memory = false;
+    uint32_t unified_heap_index = UINT32_MAX;
+    uint32_t device_local_heap_index = UINT32_MAX;
     for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-        if ((mem_props.memoryTypes[i].propertyFlags & kUnifiedFlags) == kUnifiedFlags) {
-            has_unified_memory = true;
-            break;
+        const VkMemoryPropertyFlags flags = mem_props.memoryTypes[i].propertyFlags;
+        if (unified_heap_index == UINT32_MAX && (flags & kUnifiedFlags) == kUnifiedFlags) {
+            unified_heap_index = mem_props.memoryTypes[i].heapIndex;
         }
+        if (device_local_heap_index == UINT32_MAX && (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 &&
+            (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
+            device_local_heap_index = mem_props.memoryTypes[i].heapIndex;
+        }
+    }
+    bool has_unified_memory = unified_heap_index < mem_props.memoryHeapCount;
+    if (has_unified_memory && device_local_heap_index < mem_props.memoryHeapCount &&
+        device_local_heap_index < unified_heap_index &&
+        mem_props.memoryHeaps[device_local_heap_index].size > mem_props.memoryHeaps[unified_heap_index].size) {
+        has_unified_memory = false;
     }
     return should_use_direct_staging_shaders_from(info.type(), has_unified_memory,
                                                   std::getenv("UPIX_GPU_DIRECT_STAGING"));
