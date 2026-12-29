@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { t } from '../src/i18n/index.js';
-import { UpixWasmBridge } from '../src/runtime/wasm-bridge.js';
+import { MODEL_LOAD_CHUNK_BYTES, UpixWasmBridge } from '../src/runtime/wasm-bridge.js';
 
 function createMockWasmBridge({
   failAllocCalls = new Set(),
@@ -152,6 +152,106 @@ test('pinImageU8 dispose after tile OOM only frees pinned source image', () => {
   pinned.dispose();
   assert.equal(live.size, 0);
   assert.equal(deallocs.length, 2);
+});
+
+test('pinImageU8 extractTileView returns a borrowed WASM view while extractTile returns a detached copy', () => {
+  const { bridge, memory, allocs, live } = createMockWasmBridge({
+    extraExports: {
+      upix_extract_tile_u8(_srcPtr, _w, _h, _srcC, dstC, x, y, rw, rh, dstPtr) {
+        const out = new Float32Array(memory.buffer, dstPtr, rw * rh * dstC);
+        for (let i = 0; i < out.length; i += 1) {
+          out[i] = (x + y * 10 + i) / 255;
+        }
+        return 0;
+      },
+    },
+  });
+
+  const pinned = bridge.pinImageU8(new Uint8Array(16 * 4), 4, 4, 4);
+  assert.equal(allocs.length, 1);
+
+  const view1 = pinned.extractTileView({ x: 0, y: 0, width: 2, height: 2 }, 3);
+  assert.equal(view1.buffer, memory.buffer, 'extractTileView must return a view backed by WASM memory.buffer');
+  assert.equal(view1.length, 12);
+  assert.equal(allocs.length, 2);
+
+  const copy1 = pinned.extractTile({ x: 0, y: 0, width: 2, height: 2 }, 3);
+  assert.notEqual(copy1.buffer, memory.buffer, 'extractTile must return a detached copy');
+  assert.deepEqual(Array.from(copy1), Array.from(view1));
+  assert.equal(allocs.length, 2, 'reusing scratch must not allocate extra WASM buffers');
+
+  // Extracting a different tile overwrites the borrowed view in-place without affecting the detached copy.
+  const view2 = pinned.extractTileView({ x: 1, y: 2, width: 2, height: 2 }, 3);
+  assert.equal(view2.buffer, memory.buffer);
+  assert.equal(view2.byteOffset, view1.byteOffset);
+  assert.equal(allocs.length, 2);
+  assert.notDeepEqual(Array.from(view2), Array.from(copy1));
+  assert.deepEqual(Array.from(view1), Array.from(view2), 'borrowed view aliases reused tileScratch');
+
+  pinned.dispose();
+  assert.equal(live.size, 0);
+});
+
+test('pinImageU8 with srcChannels=4 and dstChannels=3 produces identical normalized RGB floats to srcChannels=3', () => {
+  const calls = [];
+  const { bridge, memory, live } = createMockWasmBridge({
+    extraExports: {
+      upix_extract_tile_u8(srcPtr, imgW, _imgH, srcC, dstC, rx, ry, rw, rh, dstPtr) {
+        calls.push({ srcC, dstC, rx, ry, rw, rh });
+        const src = new Uint8Array(memory.buffer, srcPtr);
+        const dst = new Float32Array(memory.buffer, dstPtr, rw * rh * dstC);
+        const inv255 = Math.fround(1 / 255);
+        const copyC = Math.min(srcC, dstC);
+        for (let y = 0; y < rh; y += 1) {
+          const srcRow = ((ry + y) * imgW + rx) * srcC;
+          const dstRow = y * rw * dstC;
+          for (let x = 0; x < rw; x += 1) {
+            const s = srcRow + x * srcC;
+            const d = dstRow + x * dstC;
+            for (let c = 0; c < copyC; c += 1) {
+              dst[d + c] = Math.fround(src[s + c] * inv255);
+            }
+          }
+        }
+        return 0;
+      },
+    },
+  });
+
+  const width = 4;
+  const height = 3;
+  const pxCount = width * height;
+  const rgba = new Uint8Array(pxCount * 4);
+  const rgb = new Uint8Array(pxCount * 3);
+  for (let p = 0; p < pxCount; p += 1) {
+    const r = (p * 19 + 7) & 0xff;
+    const g = (p * 37 + 13) & 0xff;
+    const b = (p * 53 + 29) & 0xff;
+    rgba[p * 4] = r;
+    rgba[p * 4 + 1] = g;
+    rgba[p * 4 + 2] = b;
+    rgba[p * 4 + 3] = 255;
+    rgb[p * 3] = r;
+    rgb[p * 3 + 1] = g;
+    rgb[p * 3 + 2] = b;
+  }
+
+  const pinnedRgba = bridge.pinImageU8(rgba, width, height, 4);
+  const pinnedRgb = bridge.pinImageU8(rgb, width, height, 3);
+  const region = { x: 1, y: 1, width: 2, height: 2 };
+
+  const fromRgba = pinnedRgba.extractTileView(region, 3).slice();
+  const fromRgb = pinnedRgb.extractTileView(region, 3).slice();
+
+  assert.equal(calls[0].srcC, 4);
+  assert.equal(calls[0].dstC, 3);
+  assert.equal(calls[1].srcC, 3);
+  assert.equal(calls[1].dstC, 3);
+  assert.deepEqual(Array.from(fromRgba), Array.from(fromRgb));
+
+  pinnedRgba.dispose();
+  pinnedRgb.dispose();
+  assert.equal(live.size, 0);
 });
 
 test('createBlendSession grows tile scratch, recovers from OOM without double-free, and disposes idempotently', () => {
@@ -400,4 +500,144 @@ test('webpAttachMetadata preserves early return, warning fallback on error, and 
   } finally {
     globalThis.console.warn = origWarn;
   }
+});
+
+test('loadModel streams .bin in bounded chunks, frees chunk buffer before finish, and supports abort on error', () => {
+  const totalBytes = MODEL_LOAD_CHUNK_BYTES * 2 + 123;
+  const bin = new Uint8Array(totalBytes);
+  for (let i = 0; i < totalBytes; i += 1) {
+    bin[i] = i & 0xff;
+  }
+
+  // Need > 1 MiB mock memory for the 1 MiB chunk buffer.
+  const memory = new globalThis.WebAssembly.Memory({ initial: 24 });
+  let nextPtr = 64;
+  const live = new Map();
+  const allocLens = [];
+  const receivedChunks = [];
+  let finishCalledWithZeroLive = false;
+  let resultPtr = 0;
+  let resultLen = 0;
+  const align8 = (n) => (n + 7) & ~7;
+  const setResult = (bytes) => {
+    const ptr = nextPtr;
+    nextPtr += align8(Math.max(bytes.byteLength, 8));
+    new Uint8Array(memory.buffer, ptr, bytes.byteLength).set(bytes);
+    resultPtr = ptr;
+    resultLen = bytes.byteLength;
+  };
+
+  const exports = {
+    memory,
+    upix_alloc(len) {
+      const ptr = nextPtr;
+      nextPtr += align8(Math.max(len, 8));
+      allocLens.push(len);
+      live.set(ptr, len);
+      return ptr;
+    },
+    upix_dealloc(ptr, len) {
+      assert.equal(live.get(ptr), len);
+      live.delete(ptr);
+    },
+    upix_result_ptr() { return resultPtr; },
+    upix_result_len() { return resultLen; },
+    upix_last_error_ptr() { return 0; },
+    upix_last_error_len() { return 0; },
+    upix_model_load_begin(_nPtr, _nLen, _pPtr, _pLen, expectedLen) {
+      assert.equal(expectedLen, totalBytes);
+      return 7;
+    },
+    upix_model_load_chunk(streamHandle, ptr, len) {
+      assert.equal(streamHandle, 7);
+      assert.ok(len <= MODEL_LOAD_CHUNK_BYTES);
+      receivedChunks.push(new Uint8Array(memory.buffer, ptr, len).slice());
+      return 0;
+    },
+    upix_model_load_finish(streamHandle) {
+      assert.equal(streamHandle, 7);
+      finishCalledWithZeroLive = live.size === 0;
+      return 42;
+    },
+    upix_model_load_abort() {
+      assert.fail('abort should not be called on success');
+    },
+    upix_model_meta_json(handle) {
+      assert.equal(handle, 42);
+      setResult(new globalThis.TextEncoder().encode('{"scale_factor":2}'));
+      return 0;
+    },
+    upix_model_free() {},
+  };
+
+  const bridge = new UpixWasmBridge({ exports }, { tag: 'mock-stream' });
+  const loaded = bridge.loadModel('StreamModel-x2', '7767517\n1 1\n', bin);
+  assert.equal(loaded.handle, 42);
+  assert.deepEqual(loaded.meta, { scale_factor: 2 });
+  assert.equal(finishCalledWithZeroLive, true);
+  assert.equal(live.size, 0);
+  // No single WASM allocation ever matched full bin size.
+  assert.ok(Math.max(...allocLens) <= MODEL_LOAD_CHUNK_BYTES);
+  assert.equal(receivedChunks.length, 3);
+  assert.equal(receivedChunks[0].byteLength, MODEL_LOAD_CHUNK_BYTES);
+  assert.equal(receivedChunks[1].byteLength, MODEL_LOAD_CHUNK_BYTES);
+  assert.equal(receivedChunks[2].byteLength, 123);
+  // Reassembled stream matches original bytes.
+  let offset = 0;
+  for (const ch of receivedChunks) {
+    assert.deepEqual(ch, bin.subarray(offset, offset + ch.byteLength));
+    offset += ch.byteLength;
+  }
+});
+
+test('loadModel aborts stream and frees chunk buffer when chunk feed fails', () => {
+  const abortedHandles = [];
+  const { bridge, live, setLastError } = createMockWasmBridge({
+    extraExports: {
+      upix_model_load_begin() {
+        return 9;
+      },
+      upix_model_load_chunk() {
+        setLastError('ncnn parse failed: UnsupportedWeightTag');
+        return -1;
+      },
+      upix_model_load_finish() {
+        assert.fail('finish must not be called after chunk failure');
+      },
+      upix_model_load_abort(h) {
+        abortedHandles.push(h);
+      },
+    },
+  });
+
+  assert.throws(
+    () => bridge.loadModel('BadModel', '7767517\n', new Uint8Array([1, 2, 3, 4])),
+    /ncnn parse failed: UnsupportedWeightTag/,
+  );
+  assert.deepEqual(abortedHandles, [9]);
+  assert.equal(live.size, 0);
+});
+
+test('loadModel falls back to upix_model_load when streaming ABI exports are absent', () => {
+  let legacyCalled = false;
+  const { bridge, live, setResult } = createMockWasmBridge({
+    extraExports: {
+      upix_model_load(_nPtr, _nLen, _pPtr, _pLen, _bPtr, bLen) {
+        legacyCalled = true;
+        assert.equal(bLen, 4);
+        return 5;
+      },
+      upix_model_meta_json(handle) {
+        assert.equal(handle, 5);
+        setResult(new globalThis.TextEncoder().encode('{"scale_factor":4}'));
+        return 0;
+      },
+    },
+  });
+
+  const loaded = bridge.loadModel('LegacyModel-x4', '7767517\n', new Uint8Array([1, 2, 3, 4]));
+  assert.equal(legacyCalled, true);
+  assert.equal(loaded.handle, 5);
+  assert.deepEqual(loaded.meta, { scale_factor: 4 });
+  assert.equal(live.size, 0);
 });

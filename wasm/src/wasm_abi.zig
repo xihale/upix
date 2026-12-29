@@ -8,6 +8,7 @@ const bicubic = @import("bicubic.zig");
 const catalog = @import("catalog.zig");
 const codec = @import("codec.zig");
 const cpu_engine = @import("cpu_engine.zig");
+const ncnn = @import("ncnn.zig");
 const tile = @import("tile.zig");
 
 pub const allocator: std.mem.Allocator = if (builtin.target.cpu.arch == .wasm32 and builtin.single_threaded)
@@ -19,6 +20,8 @@ var result_buf: []u8 = &.{};
 var last_error_buf: []u8 = &.{};
 var next_handle: u32 = 1;
 var models: std.AutoHashMapUnmanaged(u32, *cpu_engine.WasmCpuEngine) = .empty;
+var next_stream_handle: u32 = 1;
+var stream_loaders: std.AutoHashMapUnmanaged(u32, *ncnn.StreamModelParser) = .empty;
 
 fn setResultBytesOwned(bytes: []u8) i32 {
     if (result_buf.len > 0) {
@@ -128,6 +131,23 @@ pub export fn upix_sha256_hex(ptr: ?[*]const u8, len: usize) i32 {
 // Model Lifecycle & CPU Inference
 // ============================================================================
 
+fn registerModelEngine(eng: *cpu_engine.WasmCpuEngine) u32 {
+    var h = next_handle;
+    while (h == 0 or models.contains(h)) {
+        h +%= 1;
+    }
+    next_handle = h +% 1;
+    if (next_handle == 0) next_handle = 1;
+
+    models.put(allocator, h, eng) catch {
+        _ = setError("out of memory storing model handle");
+        eng.deinit();
+        allocator.destroy(eng);
+        return 0;
+    };
+    return h;
+}
+
 pub export fn upix_model_load(
     name_ptr: ?[*]const u8,
     name_len: usize,
@@ -164,20 +184,110 @@ pub export fn upix_model_load(
         return 0;
     };
 
-    var h = next_handle;
-    while (h == 0 or models.contains(h)) {
+    return registerModelEngine(eng);
+}
+
+pub export fn upix_model_load_begin(
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+    param_ptr: ?[*]const u8,
+    param_len: usize,
+    total_bin_len: usize,
+) u32 {
+    const name = strFromRaw(name_ptr, name_len) catch {
+        _ = setError("invalid UTF-8 model name");
+        return 0;
+    };
+    const param_text = strFromRaw(param_ptr, param_len) catch {
+        _ = setError("invalid UTF-8 param text");
+        return 0;
+    };
+
+    const parser = allocator.create(ncnn.StreamModelParser) catch {
+        _ = setError("out of memory creating model stream parser");
+        return 0;
+    };
+    parser.* = ncnn.StreamModelParser.init(allocator, name, param_text, total_bin_len) catch |err| {
+        _ = setErrorFmt("ncnn parse failed: {s}", .{@errorName(err)});
+        allocator.destroy(parser);
+        return 0;
+    };
+
+    var h = next_stream_handle;
+    while (h == 0 or stream_loaders.contains(h)) {
         h +%= 1;
     }
-    next_handle = h +% 1;
-    if (next_handle == 0) next_handle = 1;
+    next_stream_handle = h +% 1;
+    if (next_stream_handle == 0) next_stream_handle = 1;
 
-    models.put(allocator, h, eng) catch {
-        _ = setError("out of memory storing model handle");
+    stream_loaders.put(allocator, h, parser) catch {
+        _ = setError("out of memory storing model stream handle");
+        parser.deinit();
+        allocator.destroy(parser);
+        return 0;
+    };
+    return h;
+}
+
+pub export fn upix_model_load_chunk(
+    stream_handle: u32,
+    chunk_ptr: ?[*]const u8,
+    chunk_len: usize,
+) i32 {
+    const parser = stream_loaders.get(stream_handle) orelse {
+        return setErrorFmt("invalid model stream handle {d}", .{stream_handle});
+    };
+    const chunk = sliceFromRaw(chunk_ptr, chunk_len);
+    parser.feed(chunk) catch |err| {
+        return setErrorFmt("ncnn parse failed: {s}", .{@errorName(err)});
+    };
+    return 0;
+}
+
+pub export fn upix_model_load_finish(stream_handle: u32) u32 {
+    const kv = stream_loaders.fetchRemove(stream_handle) orelse {
+        _ = setErrorFmt("invalid model stream handle {d}", .{stream_handle});
+        return 0;
+    };
+    const parser = kv.value;
+    defer {
+        parser.deinit();
+        allocator.destroy(parser);
+    }
+
+    const graph = parser.finish() catch |err| {
+        _ = setErrorFmt("ncnn parse failed: {s}", .{@errorName(err)});
+        return 0;
+    };
+
+    const eng = allocator.create(cpu_engine.WasmCpuEngine) catch {
+        var g = graph;
+        g.deinit(allocator);
+        _ = setError("out of memory creating engine");
+        return 0;
+    };
+    eng.* = cpu_engine.WasmCpuEngine.init(allocator);
+
+    eng.loadParsedGraph(graph) catch |err| {
+        const msg = eng.lastError();
+        if (msg.len > 0) {
+            _ = setError(msg);
+        } else {
+            _ = setErrorFmt("model load error: {s}", .{@errorName(err)});
+        }
         eng.deinit();
         allocator.destroy(eng);
         return 0;
     };
-    return h;
+
+    return registerModelEngine(eng);
+}
+
+pub export fn upix_model_load_abort(stream_handle: u32) void {
+    if (stream_loaders.fetchRemove(stream_handle)) |kv| {
+        kv.value.deinit();
+        allocator.destroy(kv.value);
+    }
 }
 
 pub export fn upix_model_free(handle: u32) void {

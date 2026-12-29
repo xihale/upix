@@ -13,7 +13,12 @@
 
 import { formatNumber, t } from '../../i18n/index.js';
 import { resolveConvPads, resolveCropBounds, resolveSliceChannels } from './ops-utils.js';
-import { formatGpuDeviceName, probeWebGpu } from './probe.js';
+import {
+  formatGpuDeviceName,
+  normalizePowerPreference,
+  probeWebGpu,
+  webGpuAdapterOptions,
+} from './probe.js';
 
 export { resolveCropBounds };
 
@@ -1575,6 +1580,7 @@ export class WebGpuBackend {
   constructor() {
     this.adapter = null;
     this.device = null;
+    this.powerPreference = null;
     this.deviceName = 'WebGPU';
     this.features = { fp16: false, maxBufferSize: 0, maxStorageBufferBindingSize: 0 };
     this.pipelines = new Map(); // `${key}:${numRead}:${useFp16 ? 1 : 0}` -> { pipeline, bgl }
@@ -1582,16 +1588,25 @@ export class WebGpuBackend {
     this.loadedModel = null; // { name, useFp16, meta, layerWeights, ownedBuffers, planCache }
   }
 
-  static async probe() {
-    return probeWebGpu();
+  static async probe(options) {
+    return probeWebGpu(options);
   }
 
-  async init() {
-    if (this.device) return;
+  async init(options = {}) {
+    const requestedPower = normalizePowerPreference(
+      typeof options === 'string' ? options : options?.powerPreference,
+    );
+    if (this.device) {
+      if (this.powerPreference === requestedPower) return;
+      this.dispose();
+    }
     if (typeof navigator === 'undefined' || !navigator.gpu) {
       throw new Error(t('runtime.webgpuUnsupportedUseWasm'));
     }
-    this.adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    const adapterOpts = webGpuAdapterOptions(requestedPower);
+    this.adapter = adapterOpts
+      ? await navigator.gpu.requestAdapter(adapterOpts)
+      : await navigator.gpu.requestAdapter();
     if (!this.adapter) {
       throw new Error(t('runtime.webgpuNoAdapterUseWasm'));
     }
@@ -1618,9 +1633,11 @@ export class WebGpuBackend {
       requiredLimits,
     });
     this.device = device;
+    this.powerPreference = requestedPower;
     device.lost.then(() => {
       if (this.device !== device) return;
       this.device = null;
+      this.powerPreference = null;
       this.pipelines.clear();
       this.loadedModel = null;
     });
@@ -1709,8 +1726,8 @@ export class WebGpuBackend {
     this.loadedModel = null;
   }
 
-  async prepareModel(wasmBridge, modelPayload, preferFp16 = true) {
-    await this.init();
+  async prepareModel(wasmBridge, modelPayload, preferFp16 = true, powerPreference = 'default') {
+    await this.init({ powerPreference });
     const wantFp16 = Boolean(preferFp16 !== false && this.features.fp16);
     if (
       this.loadedModel
@@ -2442,11 +2459,6 @@ export class WebGpuBackend {
         inFlightReads: 0,
         chunks,
         ownedBuffers,
-        outBuffers: [
-          new Float32Array(outTotalFloats),
-          new Float32Array(outTotalFloats),
-        ],
-        bufToggle: 0,
       };
       model.planCache.set(planKey, plan);
       return plan;
@@ -2529,20 +2541,24 @@ export class WebGpuBackend {
   }
 
   /**
-   * Await a previously submitted tile's `mapAsync` readback and copy the scaled
-   * HWC `Float32Array` into the plan's CPU double buffer.
+   * Await a previously submitted tile's `mapAsync` readback.
+   * When `onMapped` is provided, invokes it synchronously with a borrowed
+   * `Float32Array` view over the mapped staging range before unmapping.
+   * Otherwise allocates and returns a copied `Float32Array`.
    */
-  async readbackTileGpu(submission) {
+  async readbackTileGpu(submission, onMapped = null) {
     const { plan, readbackBuf, mapPromise } = submission;
     try {
       await mapPromise;
       if (submission.released) {
         throw new DOMException(t('common.cancelled'), 'AbortError');
       }
-      const dst = plan.outBuffers[plan.bufToggle];
-      plan.bufToggle ^= 1;
-      dst.set(new Float32Array(readbackBuf.getMappedRange(0, plan.outByteLen)));
-      return dst;
+      const mappedView = new Float32Array(readbackBuf.getMappedRange(0, plan.outByteLen));
+      if (onMapped) {
+        onMapped(mappedView);
+        return null;
+      }
+      return mappedView.slice();
     } finally {
       this.releaseTileSubmission(submission);
     }
@@ -2563,11 +2579,12 @@ export class WebGpuBackend {
     extractTile,
     channels,
     preferFp16 = true,
+    powerPreference = 'default',
     signal,
     onCompiled,
     onTileDone,
   }) {
-    const model = await this.prepareModel(wasmBridge, modelPayload, preferFp16);
+    const model = await this.prepareModel(wasmBridge, modelPayload, preferFp16, powerPreference);
     if (regions.length > 0) {
       this.getOrCreateTilePlan(model, regions[0].width, regions[0].height, channels);
     }
@@ -2579,7 +2596,6 @@ export class WebGpuBackend {
 
     let inFlight = null;
     let nextInFlight = null;
-    let pendingDone = null;
 
     const onAbort = () => {
       this.releaseTileSubmission(inFlight?.submission);
@@ -2594,6 +2610,8 @@ export class WebGpuBackend {
 
     const launch = (idx) => {
       const region = regions[idx];
+      // `extractTile` may return a borrowed WASM view; `submitTileGpu` consumes
+      // it synchronously via `device.queue.writeBuffer` before returning.
       const tileIn = extractTile(region, channels);
       const t0 = performance.now();
       const submission = this.submitTileGpu(model, tileIn, region.width, region.height, channels);
@@ -2608,15 +2626,6 @@ export class WebGpuBackend {
           throw new DOMException(t('common.cancelled'), 'AbortError');
         }
 
-        if (pendingDone) {
-          onTileDone(pendingDone.idx, pendingDone.region, pendingDone.tileOut, pendingDone.elapsedMs);
-          pendingDone = null;
-        }
-
-        if (signal && signal.aborted) {
-          throw new DOMException(t('common.cancelled'), 'AbortError');
-        }
-
         const canOverlap = inFlight.submission.plan.readbackBuffers.length >= 2;
         // Submit tile i+1 BEFORE awaiting tile i's mapAsync readback when two
         // staging slots are available, keeping the WebGPU command queue fed.
@@ -2624,20 +2633,19 @@ export class WebGpuBackend {
           nextInFlight = launch(i + 1);
         }
 
-        const tileOut = await this.readbackTileGpu(inFlight.submission);
-        const elapsedMs = performance.now() - inFlight.t0;
+        const current = inFlight;
+        await this.readbackTileGpu(current.submission, (mappedView) => {
+          if (signal && signal.aborted) {
+            throw new DOMException(t('common.cancelled'), 'AbortError');
+          }
+          const elapsedMs = performance.now() - current.t0;
+          onTileDone(current.idx, current.region, mappedView, elapsedMs);
+        });
+        inFlight = null;
 
         if (signal && signal.aborted) {
           throw new DOMException(t('common.cancelled'), 'AbortError');
         }
-
-        pendingDone = {
-          idx: inFlight.idx,
-          region: inFlight.region,
-          tileOut,
-          elapsedMs,
-        };
-        inFlight = null;
 
         if (!canOverlap && i + 1 < regions.length) {
           // Single-slot OOM fallback: only submit tile i+1 after tile i unmapped.
@@ -2646,11 +2654,6 @@ export class WebGpuBackend {
 
         inFlight = nextInFlight;
         nextInFlight = null;
-      }
-
-      if (pendingDone) {
-        onTileDone(pendingDone.idx, pendingDone.region, pendingDone.tileOut, pendingDone.elapsedMs);
-        pendingDone = null;
       }
     } catch (err) {
       if (signal && signal.aborted) {
@@ -2668,8 +2671,15 @@ export class WebGpuBackend {
     return { deviceName: this.deviceName };
   }
 
-  async benchmarkTile({ wasmBridge, modelPayload, tileSize = 128, channels = 3, preferFp16 = true }) {
-    const model = await this.prepareModel(wasmBridge, modelPayload, preferFp16);
+  async benchmarkTile({
+    wasmBridge,
+    modelPayload,
+    tileSize = 128,
+    channels = 3,
+    preferFp16 = true,
+    powerPreference = 'default',
+  }) {
+    const model = await this.prepareModel(wasmBridge, modelPayload, preferFp16, powerPreference);
     const dummy = new Float32Array(tileSize * tileSize * channels).fill(0.5);
     const wStart = performance.now();
     for (let w = 0; w < 6; w += 1) {
@@ -2701,5 +2711,6 @@ export class WebGpuBackend {
       this.device = null;
     }
     this.adapter = null;
+    this.powerPreference = null;
   }
 }

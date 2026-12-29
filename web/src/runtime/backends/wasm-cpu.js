@@ -7,10 +7,18 @@ import {
   MAX_WASM_WORKERS,
   defaultThreadCount,
   formatWasmDeviceName,
+  memoryBudgetedThreadCount,
   systemThreadMax,
 } from './probe.js';
 
-export { MAX_WASM_WORKERS, defaultThreadCount, systemThreadMax };
+export { MAX_WASM_WORKERS, defaultThreadCount, memoryBudgetedThreadCount, systemThreadMax };
+
+function resolveRequestedThreads(threads, modelBytes = 0) {
+  if (threads === 'auto' || threads === 0 || threads == null) {
+    return defaultThreadCount(modelBytes);
+  }
+  return Math.max(1, Math.min(Number(threads) || 1, systemThreadMax()));
+}
 
 export class WasmCpuBackend {
   constructor(hostBridgeOrGetter) {
@@ -100,31 +108,34 @@ export class WasmCpuBackend {
   }
 
   async prepareModel(modelPayload, desiredThreads) {
-    await this.ensurePool(desiredThreads);
+    const modelBytes = modelPayload?.binBytes?.byteLength || 0;
+    const requestedThreads = desiredThreads || defaultThreadCount(modelBytes);
+    await this.ensurePool(requestedThreads);
     const activeCount = Math.min(
       this.slots.length,
-      Math.max(1, Math.min(desiredThreads || defaultThreadCount(), MAX_WASM_WORKERS)),
+      Math.max(1, Math.min(requestedThreads, MAX_WASM_WORKERS)),
     );
 
     if (activeCount > 0) {
+      const generation = this.poolGeneration;
       const activeSlots = this.slots.slice(0, activeCount);
-      await Promise.all(
-        activeSlots.map(async (slot) => {
-          if (slot.loadedModelName === modelPayload.name) return;
-          const binCopy = modelPayload.binBytes.slice().buffer;
-          await slot.request(
-            {
-              type: 'load_model',
-              locale: getLocale(),
-              modelName: modelPayload.name,
-              paramText: modelPayload.paramText,
-              binBuffer: binCopy,
-            },
-            [binCopy],
-          );
-          slot.loadedModelName = modelPayload.name;
-        }),
-      );
+      const locale = getLocale();
+      for (const slot of activeSlots) {
+        if (this.poolGeneration !== generation) break;
+        if (slot.loadedModelName === modelPayload.name) continue;
+        const binCopy = modelPayload.binBytes.slice().buffer;
+        await slot.request(
+          {
+            type: 'load_model',
+            locale,
+            modelName: modelPayload.name,
+            paramText: modelPayload.paramText,
+            binBuffer: binCopy,
+          },
+          [binCopy],
+        );
+        slot.loadedModelName = modelPayload.name;
+      }
       return activeSlots;
     }
 
@@ -154,9 +165,10 @@ export class WasmCpuBackend {
     signal,
     onTileDone,
   }) {
+    const modelBytes = modelPayload?.binBytes?.byteLength || 0;
     const activeThreads = Math.max(
       1,
-      Math.min(threads || defaultThreadCount(), regions.length, MAX_WASM_WORKERS),
+      Math.min(resolveRequestedThreads(threads, modelBytes), regions.length),
     );
     const activeSlots = await this.prepareModel(modelPayload, activeThreads);
 
@@ -231,9 +243,8 @@ export class WasmCpuBackend {
   }
 
   async benchmarkTile({ modelPayload, tileSize = 128, channels = 3, scale = 2, threads = 1 }) {
-    const requested = threads === 'auto' || threads === 0
-      ? defaultThreadCount()
-      : Math.max(1, Math.min(Number(threads) || 1, MAX_WASM_WORKERS));
+    const modelBytes = modelPayload?.binBytes?.byteLength || 0;
+    const requested = resolveRequestedThreads(threads, modelBytes);
     const activeSlots = await this.prepareModel(modelPayload, requested);
     const dummy = new Float32Array(tileSize * tileSize * channels).fill(0.5);
 
