@@ -84,8 +84,4 @@ inline bool updateWindowVisibilityState(bool isNonVisible, bool& wasNonVisible, 
     return false;
 }
 
-inline bool updateMinimizedState(bool isMinimized, bool& wasMinimized, int& redrawFrames) {
-    return updateWindowVisibilityState(isMinimized, wasMinimized, redrawFrames);
-}
-
 } // namespace upix::app

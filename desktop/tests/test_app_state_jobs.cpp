@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <print>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>

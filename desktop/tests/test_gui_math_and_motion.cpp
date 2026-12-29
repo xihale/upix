@@ -140,39 +140,39 @@ int main() {
     motion::reduceMotion() = false;
 
     const ImGuiID pillId = 1001;
-    const float first = motion::followSpring(pillId, 180.0f, motion::selectionParams());
+    const float first = motion::springTo(pillId, 180.0f, motion::selectionParams(), 180.0f);
     CHECK(std::fabs(first - 180.0f) < 1e-4f);
     for (int f = 0; f < 5; ++f) {
         motion::stepMotionFrame(1.0f / 60.0f);
-        const float steady = motion::followSpring(pillId, 180.0f, motion::selectionParams());
+        const float steady = motion::springTo(pillId, 180.0f, motion::selectionParams(), 180.0f);
         CHECK(std::fabs(steady - 180.0f) < 1e-4f);
     }
 
     float cur = 180.0f;
     for (int f = 0; f < 20; ++f) {
         motion::stepMotionFrame(1.0f / 60.0f);
-        cur = motion::followSpring(pillId, 240.0f, motion::selectionParams(250.0f));
+        cur = motion::springTo(pillId, 240.0f, motion::selectionParams(250.0f), 240.0f);
     }
     CHECK(std::fabs(cur - 240.0f) < 0.25f);
 
     // 5. reduceMotion snaps instantaneously
     motion::reduceMotion() = true;
     motion::stepMotionFrame(1.0f / 60.0f);
-    CHECK(std::fabs(motion::followSpring(pillId, 60.0f, motion::selectionParams()) - 60.0f) < 1e-5f);
+    CHECK(std::fabs(motion::springTo(pillId, 60.0f, motion::selectionParams(), 60.0f) - 60.0f) < 1e-5f);
     CHECK(std::fabs(motion::approach(2002, 0.25f, motion::BASE, 1.0f) - 0.25f) < 1e-5f);
     motion::reduceMotion() = false;
 
     // 6. Bounded slot eviction removes dormant entries after >600 idle frames
     motion::resetMotionState();
     for (ImGuiID i = 1; i <= 500; ++i) {
-        motion::followSpring(5000 + i, 10.0f, motion::PRESS);
+        motion::springTo(5000 + i, 10.0f, motion::PRESS, 10.0f);
         motion::approach(8000 + i, 1.0f, motion::FAST, 1.0f);
     }
     CHECK(motion::activeMotionSlots() == 1000);
     for (int f = 0; f < 750; ++f) {
         motion::stepMotionFrame(1.0f / 60.0f);
     }
-    motion::followSpring(999999, 1.0f, motion::PRESS);
+    motion::springTo(999999, 1.0f, motion::PRESS, 1.0f);
     motion::approach(999998, 1.0f, motion::FAST, 1.0f);
     CHECK(motion::activeMotionSlots() == 2);
 

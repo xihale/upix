@@ -168,37 +168,37 @@ int main() {
         int redrawFrames = 2;
 
         // Normal visible frame: unchanged, do not skip.
-        CHECK(!updateMinimizedState(false, wasMinimized, redrawFrames));
+        CHECK(!updateWindowVisibilityState(false, wasMinimized, redrawFrames));
         CHECK(!wasMinimized);
         CHECK(redrawFrames == 2);
 
         // Entering minimized: clears redrawFrames and skips frame.
-        CHECK(updateMinimizedState(true, wasMinimized, redrawFrames));
+        CHECK(updateWindowVisibilityState(true, wasMinimized, redrawFrames));
         CHECK(wasMinimized);
         CHECK(redrawFrames == 0);
 
         // Background wakeup raises redrawFrames while still minimized: cleared again.
         redrawFrames = 2;
-        CHECK(updateMinimizedState(true, wasMinimized, redrawFrames));
+        CHECK(updateWindowVisibilityState(true, wasMinimized, redrawFrames));
         CHECK(wasMinimized);
         CHECK(redrawFrames == 0);
 
         // Leaving minimized with redrawFrames == 0 (e.g. display server omitted expose):
         // raises redrawFrames to 2 and does not skip.
-        CHECK(!updateMinimizedState(false, wasMinimized, redrawFrames));
+        CHECK(!updateWindowVisibilityState(false, wasMinimized, redrawFrames));
         CHECK(!wasMinimized);
         CHECK(redrawFrames == 2);
 
         // Next visible frame after restore: does not bump redrawFrames again.
         redrawFrames = 0;
-        CHECK(!updateMinimizedState(false, wasMinimized, redrawFrames));
+        CHECK(!updateWindowVisibilityState(false, wasMinimized, redrawFrames));
         CHECK(!wasMinimized);
         CHECK(redrawFrames == 0);
 
         // Leaving minimized when redrawFrames is already > 2 preserves the higher count.
-        CHECK(updateMinimizedState(true, wasMinimized, redrawFrames));
+        CHECK(updateWindowVisibilityState(true, wasMinimized, redrawFrames));
         redrawFrames = 4;
-        CHECK(!updateMinimizedState(false, wasMinimized, redrawFrames));
+        CHECK(!updateWindowVisibilityState(false, wasMinimized, redrawFrames));
         CHECK(!wasMinimized);
         CHECK(redrawFrames == 4);
     }

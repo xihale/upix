@@ -52,7 +52,6 @@ void Reporter::emit_sample(const Sample& s, std::string_view device) {
     if (s.power_w) { line += ",\"power_w\":"; line += std::to_string(*s.power_w); }
     if (s.sm_clock_mhz) { line += ",\"sm_clock\":"; line += std::to_string(*s.sm_clock_mhz); }
     if (s.graphics_clock_mhz) { line += ",\"graphics_clock\":"; line += std::to_string(*s.graphics_clock_mhz); }
-    if (s.cpu_util_pct) { line += ",\"cpu_util\":"; line += std::to_string(*s.cpu_util_pct); }
     line += "}";
     write(line);
 }

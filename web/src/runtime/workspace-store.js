@@ -210,10 +210,6 @@ export function putWorkspaceItems(records) {
   });
 }
 
-export function putWorkspaceItem(record) {
-  return putWorkspaceItems([record]);
-}
-
 export function putWorkspaceMeta(metaRecord) {
   const { meta } = splitRecord(metaRecord);
   return withStores(STORE_META, 'readwrite', (tx) => {
@@ -243,15 +239,6 @@ export function putWorkspaceOutput(metaRecord, outputBlob) {
     } else {
       outputStore.delete(meta.id);
     }
-  });
-}
-
-export function deleteWorkspaceOutputs(ids) {
-  const list = [...(ids ?? [])];
-  if (!list.length) return Promise.resolve();
-  return withStores(STORE_OUTPUTS, 'readwrite', (tx) => {
-    const outputStore = tx.objectStore(STORE_OUTPUTS);
-    for (const id of list) outputStore.delete(id);
   });
 }
 

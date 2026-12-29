@@ -287,11 +287,6 @@ inline float springTo(ImGuiID id, float target, const SpringParams& p, float def
     return s.value;
 }
 
-// Target-seeded spring helper convenience (never animates on mount).
-inline float followSpring(ImGuiID id, float target, const SpringParams& p) {
-    return springTo(id, target, p, target);
-}
-
 // Press rebound for a control. `pressed` = active this frame.
 inline float pressScale(ImGuiID id, bool pressed, float amount = PRESS_SCALE) {
     return springTo(id, pressed ? amount : 1.0f, PRESS, 1.0f);
