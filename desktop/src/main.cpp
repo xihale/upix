@@ -71,6 +71,7 @@ struct WindowVisibilityFlags {
     bool minimized = false;
     bool occluded = false;
     bool hidden = false;
+    bool focused = false;
 
     bool isNonVisible() const { return minimized || occluded || hidden; }
 };
@@ -82,6 +83,7 @@ WindowVisibilityFlags queryWindowVisibility(SDL_Window* window) {
         .minimized = (flags & SDL_WINDOW_MINIMIZED) != 0,
         .occluded = (flags & SDL_WINDOW_OCCLUDED) != 0,
         .hidden = (flags & SDL_WINDOW_HIDDEN) != 0,
+        .focused = (flags & SDL_WINDOW_INPUT_FOCUS) != 0,
     };
 }
 
@@ -360,6 +362,8 @@ int main(int argc, char** argv) {
     bool done = false;
     bool shotOk = true;
     bool wasNonVisible = false;
+    bool windowFocused = !offscreen && queryWindowVisibility(window).focused;
+    bool animWasActive = false;
     int redrawFrames = 4;
     int renderedCount = 0;
     const int benchWarmup = 10;
@@ -387,6 +391,8 @@ int main(int argc, char** argv) {
             bool gotEvent = false;
             const auto visibilityBeforeWait = queryWindowVisibility(window);
             const bool nonVisibleBeforeWait = visibilityBeforeWait.isNonVisible();
+            windowFocused = visibilityBeforeWait.focused;
+            const auto jobPhaseBeforeWait = app.snapshotPtr()->job.phase;
             double sinceLastTick = 0.0;
             double toastRemainingSec = 0.0;
             if (!nonVisibleBeforeWait && ui.noticeToastTimerActive) {
@@ -408,8 +414,14 @@ int main(int argc, char** argv) {
                                             upix::app::hasOversizedStagingBuffers() && ctx.pendingUploads.empty(),
                                             ctx.lastStagingUploadAt, std::chrono::steady_clock::now())
                                       : std::nullopt;
-            const bool animActive =
-                !nonVisibleBeforeWait && ui.activeTab == 0 && ui.animPlaying && ui.animTotalFrames > 1;
+            const bool animActive = upix::app::shouldScheduleAnimation({
+                .windowVisible = !nonVisibleBeforeWait,
+                .windowFocused = windowFocused,
+                .activeTab = ui.activeTab,
+                .animPlaying = ui.animPlaying,
+                .animTotalFrames = ui.animTotalFrames,
+                .jobPhase = jobPhaseBeforeWait,
+            });
             Sint32 animWaitMs = -1;
             if (animActive) {
                 const double sinceAnimMs =
@@ -493,6 +505,16 @@ int main(int argc, char** argv) {
                     ui.holdCompareKey = false;
                     ui.holdCompareBtn = false;
                     ui.holdCompareActive = false;
+                    windowFocused = false;
+                    animWasActive = false;
+                }
+                if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED && window &&
+                    event.window.windowID == SDL_GetWindowID(window)) {
+                    if (!windowFocused) {
+                        ui.animLastTick = std::chrono::steady_clock::now();
+                        ui.animAccumMs = 0.0;
+                    }
+                    windowFocused = true;
                 }
                 if (event.type == SDL_EVENT_KEY_DOWN) {
 #ifdef __APPLE__
@@ -600,8 +622,11 @@ int main(int argc, char** argv) {
             if (done) break;
 
             const bool wasNonVisibleBefore = wasNonVisible;
-            const bool isNonVisible = queryWindowVisibility(window).isNonVisible();
+            const auto visibilityAfterEvents = queryWindowVisibility(window);
+            const bool isNonVisible = visibilityAfterEvents.isNonVisible();
+            windowFocused = visibilityAfterEvents.focused;
             if (upix::app::updateWindowVisibilityState(isNonVisible, wasNonVisible, redrawFrames)) {
+                animWasActive = false;
                 if (!wasNonVisibleBefore) {
                     upix::app::reclaimStagingBuffersOnNonVisible();
                 }
@@ -624,31 +649,47 @@ int main(int argc, char** argv) {
                 }
             }
 
-            if (ui.activeTab == 0 && ui.animPlaying && ui.animTotalFrames > 1) {
+            const auto jobPhaseAfterEvents = app.snapshotPtr()->job.phase;
+            bool resetAnimClock = false;
+            if (upix::app::updateAnimationScheduleState(
+                    {
+                        .windowVisible = !isNonVisible,
+                        .windowFocused = windowFocused,
+                        .activeTab = ui.activeTab,
+                        .animPlaying = ui.animPlaying,
+                        .animTotalFrames = ui.animTotalFrames,
+                        .jobPhase = jobPhaseAfterEvents,
+                    },
+                    animWasActive, resetAnimClock)) {
                 const auto nowAnim = std::chrono::steady_clock::now();
-                const double dtMs = std::clamp(
-                    std::chrono::duration<double, std::milli>(nowAnim - ui.animLastTick).count(), 0.0, 250.0);
-                ui.animLastTick = nowAnim;
-                ui.animAccumMs += dtMs;
-                int guard = 0;
-                bool frameChanged = false;
-                while (ui.animAccumMs >= static_cast<double>(ui.currentAnimDelayMs()) && guard++ < 8) {
-                    ui.animAccumMs -= static_cast<double>(ui.currentAnimDelayMs());
-                    if (ui.animFrameIdx + 1 < ui.animTotalFrames) {
-                        ++ui.animFrameIdx;
-                        frameChanged = true;
-                    } else if (ui.animLoop) {
-                        ui.animFrameIdx = 0;
-                        frameChanged = true;
-                    } else {
-                        ui.animPlaying = false;
-                        ui.animAccumMs = 0.0;
-                        frameChanged = true;
-                        break;
+                if (resetAnimClock) {
+                    ui.animLastTick = nowAnim;
+                    ui.animAccumMs = 0.0;
+                } else {
+                    const double dtMs = std::clamp(
+                        std::chrono::duration<double, std::milli>(nowAnim - ui.animLastTick).count(), 0.0, 250.0);
+                    ui.animLastTick = nowAnim;
+                    ui.animAccumMs += dtMs;
+                    int guard = 0;
+                    bool frameChanged = false;
+                    while (ui.animAccumMs >= static_cast<double>(ui.currentAnimDelayMs()) && guard++ < 8) {
+                        ui.animAccumMs -= static_cast<double>(ui.currentAnimDelayMs());
+                        if (ui.animFrameIdx + 1 < ui.animTotalFrames) {
+                            ++ui.animFrameIdx;
+                            frameChanged = true;
+                        } else if (ui.animLoop) {
+                            ui.animFrameIdx = 0;
+                            frameChanged = true;
+                        } else {
+                            ui.animPlaying = false;
+                            ui.animAccumMs = 0.0;
+                            frameChanged = true;
+                            break;
+                        }
                     }
-                }
-                if (frameChanged) {
-                    redrawFrames = std::max(redrawFrames, 2);
+                    if (frameChanged) {
+                        redrawFrames = std::max(redrawFrames, 1);
+                    }
                 }
             }
 
