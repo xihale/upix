@@ -389,14 +389,14 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         return std::unexpected(*oom);
     }
 
-    const size_t staging_pass_bytes =
-        ((use_gpu_crop ? in_total_full : size_t{0}) + static_cast<size_t>(band_acc_elems)) * sizeof(float);
+    const auto staging_bytes =
+        detail::compute_float_tile_staging_bytes(use_gpu_crop, in_total_full, static_cast<size_t>(band_acc_elems));
 
-    detail::VkPipelineContext vk_ctx{vkdev_, net_->opt, staging_pass_bytes};
+    detail::VkPipelineContext vk_ctx{vkdev_, net_->opt, staging_bytes.main_ctx_bytes};
     std::array<std::optional<detail::VkPipelineContext>, 2> slot_vk_ctx;
     if (use_gpu_crop) {
-        slot_vk_ctx[0].emplace(vkdev_, net_->opt, staging_pass_bytes);
-        slot_vk_ctx[1].emplace(vkdev_, net_->opt, staging_pass_bytes);
+        slot_vk_ctx[0].emplace(vkdev_, net_->opt, staging_bytes.slot_ctx_bytes);
+        slot_vk_ctx[1].emplace(vkdev_, net_->opt, staging_bytes.slot_ctx_bytes);
     }
 
     struct StagingErrorGuard {

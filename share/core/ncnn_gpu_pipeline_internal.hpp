@@ -504,6 +504,34 @@ struct U8QueueVramBudget {
     constexpr size_t total_bytes() const noexcept { return resident_bytes + max_working_set_bytes; }
 };
 
+// Separates whole-image input upload staging (allocated on vk_ctx) from
+// per-band output download staging (allocated on chunk slot_vk_ctx[0..1]) so
+// chunk slots retain warm band staging buffers even when whole-image input
+// exceeds gpu_staging_retention_budget_bytes().
+struct U8QueueStagingBudget {
+    size_t input_staging_bytes = 0;
+    size_t slot_staging_bytes = 0;
+
+    constexpr void add_task(size_t in_total_bytes, size_t band_u8_words) noexcept {
+        input_staging_bytes += (in_total_bytes + 3u) & ~size_t(3u);
+        slot_staging_bytes += band_u8_words * 4u;
+    }
+};
+
+struct PipelineStagingBytes {
+    size_t main_ctx_bytes = 0;
+    size_t slot_ctx_bytes = 0;
+};
+
+constexpr PipelineStagingBytes compute_float_tile_staging_bytes(bool use_gpu_crop, size_t in_total_full,
+                                                                size_t band_acc_elems) noexcept {
+    const size_t band_bytes = band_acc_elems * sizeof(float);
+    if (use_gpu_crop) {
+        return {in_total_full * sizeof(float), band_bytes};
+    }
+    return {band_bytes, 0};
+}
+
 inline void report_tile_progress_step(const TileRegion& region, ProcessingProgress& progress,
                                       const std::function<void(const ProcessingProgress&)>& progress_callback) {
     progress.completed_tiles++;
