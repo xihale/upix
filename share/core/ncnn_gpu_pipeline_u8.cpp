@@ -198,23 +198,9 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
         // staging buffer; the host invalidate + copy happens after the
         // caller's submit_and_wait.
         auto record_normalize_quantize = [&](ncnn::VkCompute& cmd, ncnn::VkMat& out_u8_staging) {
-            std::vector<ncnn::VkMat> normalize_quantize_bindings(3);
-            normalize_quantize_bindings[0] = out_gpu_hwc;
-            normalize_quantize_bindings[1] = out_gpu_weight;
-            normalize_quantize_bindings[2] = out_u8_staging;
-
-            std::vector<ncnn::vk_constant_type> normalize_quantize_constants(2);
-            normalize_quantize_constants[0].i = static_cast<int>(out_total_pixels);
-            normalize_quantize_constants[1].i = channels;
-
-            ncnn::VkMat normalize_quantize_dispatcher;
-            normalize_quantize_dispatcher.w =
-                (channels == 3) ? ((static_cast<int>(out_total_pixels) + 3) / 4)
-                                : ((static_cast<int>(out_total_pixels) * channels + 3) / 4);
-            normalize_quantize_dispatcher.h = 1;
-            normalize_quantize_dispatcher.c = 1;
-            cmd.record_pipeline(normalize_quantize_output_pipeline_.get(), normalize_quantize_bindings,
-                                normalize_quantize_constants, normalize_quantize_dispatcher);
+            detail::record_normalize_quantize_by_weight(cmd, normalize_quantize_output_pipeline_.get(), out_gpu_hwc,
+                                                        out_gpu_weight, out_u8_staging,
+                                                        static_cast<int>(out_total_pixels), channels, channels);
         };
 
         bool output_downloaded = false;

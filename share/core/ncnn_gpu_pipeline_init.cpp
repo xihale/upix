@@ -467,16 +467,8 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
                 LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
                 return;
             }
-            std::vector<ncnn::VkMat> nb(3);
-            nb[0] = acc;
-            nb[1] = wgt;
-            nb[2] = u8out;
-            std::vector<ncnn::vk_constant_type> nc2(2);
-            nc2[0].i = TW * TH; nc2[1].i = C;
-            ncnn::VkMat nd;
-            nd.w = (C == 3) ? ((TW * TH + 3) / 4) : ((TW * TH * C + 3) / 4);
-            nd.h = 1; nd.c = 1;
-            cmd3.record_pipeline(normalize_quantize_output_pipeline_.get(), nb, nc2, nd);
+            detail::record_normalize_quantize_by_weight(cmd3, normalize_quantize_output_pipeline_.get(), acc, wgt,
+                                                        u8out, TW * TH, C, C);
 
             ncnn::Mat acc_dl;
             cmd3.record_clone(acc, acc_dl, opt);

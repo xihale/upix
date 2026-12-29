@@ -592,6 +592,135 @@ void test_gpu_pipeline_cancellation(const fs::path& tmp) {
     std::println("i. run_gpu_pipeline unblocked promptly on stop_token and legacy cancel");
 }
 
+// ── j. RGBA + 3-channel model coalesces in GPU u8 queue batch ───────────────
+void test_rgba_batch_coalesce_parity(const fs::path& tmp) {
+    class QueueStubEngine final : public Engine {
+    public:
+        int queue_calls = 0;
+        size_t last_batch_size = 0;
+        int last_channels = 0;
+        int last_input_channels = 0;
+        int last_output_channels = 0;
+
+        auto initialize(DeviceType, int = -1) -> std::expected<void, EngineError> override { return {}; }
+        auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+        auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override {
+            return {};
+        }
+        auto process(const float*, float*, int, int, int,
+                     const std::atomic<bool>&) -> std::expected<void, EngineError> override {
+            return std::unexpected(EngineError{1, "unexpected host process"});
+        }
+        auto benchmark(int) -> float override { return 1.0f; }
+        void unload_model() override {}
+        auto current_device() const -> DeviceType override { return DeviceType::GPU_VULKAN; }
+        bool is_initialized() const override { return true; }
+        std::string model_name() const override { return "queue-stub"; }
+        int get_scale_factor() const override { return 2; }
+        int model_input_channels() const override { return 3; }
+        auto get_memory_info() const -> std::pair<size_t, size_t> override { return {1u << 30, 1u << 30}; }
+        bool supports_gpu_tile_pipeline_u8() const override { return true; }
+        bool supports_gpu_tile_pipeline_u8_queue() const override { return true; }
+
+        auto process_tiles_gpu_u8_queue(const std::vector<GPUTileTaskU8>& tasks,
+                                        const std::atomic<bool>&) -> std::expected<void, EngineError> override {
+            ++queue_calls;
+            last_batch_size = tasks.size();
+            for (const auto& t : tasks) {
+                last_channels = t.channels;
+                last_input_channels = t.input_channels;
+                last_output_channels = t.output_channels;
+                const int in_ch = t.input_channels > 0 ? t.input_channels : t.channels;
+                const int out_ch = t.output_channels > 0 ? t.output_channels : t.channels;
+                const int ow = t.input_width * 2;
+                const int oh = t.input_height * 2;
+                std::vector<uint8_t> out(
+                    static_cast<size_t>(ow) * static_cast<size_t>(oh) * static_cast<size_t>(out_ch), 0);
+                for (int y = 0; y < oh; ++y) {
+                    const int sy = y / 2;
+                    for (int x = 0; x < ow; ++x) {
+                        const int sx = x / 2;
+                        const size_t sp =
+                            (static_cast<size_t>(sy) * static_cast<size_t>(t.input_width) + static_cast<size_t>(sx)) *
+                            static_cast<size_t>(in_ch);
+                        const size_t dp = (static_cast<size_t>(y) * static_cast<size_t>(ow) + static_cast<size_t>(x)) *
+                                          static_cast<size_t>(out_ch);
+                        for (int c = 0; c < t.channels; ++c) {
+                            out[dp + static_cast<size_t>(c)] = t.input_data[sp + static_cast<size_t>(c)];
+                        }
+                    }
+                }
+                if (t.row_band_sink) {
+                    const int b0 = std::max(1, oh / 2);
+                    t.row_band_sink(0, b0, out.data());
+                    if (oh > b0) {
+                        t.row_band_sink(b0, oh - b0,
+                                        out.data() + static_cast<size_t>(b0) * static_cast<size_t>(ow) *
+                                                         static_cast<size_t>(out_ch));
+                    }
+                } else if (t.output_data != nullptr) {
+                    std::memcpy(t.output_data, out.data(), out.size());
+                }
+            }
+            return {};
+        }
+    };
+
+    const fs::path out_dir = tmp / "j_out";
+    fs::create_directories(out_dir);
+
+    RunnerHarness h;
+    h.cfg.tile_size = 16;
+    h.cfg.min_tile_size = 16;
+    h.cfg.tile_overlap = 4;
+    h.cfg.use_gpu = true;
+    auto runner = h.runner();
+    QueueStubEngine engine;
+
+    std::vector<upix::detail::PreparedTask> batch;
+    const std::pair<int, int> dims[2] = {{11, 13}, {14, 9}};
+    for (int i = 0; i < 2; ++i) {
+        const fs::path in_p = tmp / "j_in" / ("rgba_" + std::to_string(i) + ".png");
+        const fs::path out_p = out_dir / ("rgba_" + std::to_string(i) + ".png");
+        CHECK(write_image_png(in_p, make_pattern_image(dims[i].first, dims[i].second, 4)));
+        auto task = h.prepared(in_p, out_p, 4, dims[i].first, dims[i].second);
+        CHECK(runner.can_coalesce_u8_queue_task(task, engine));
+        batch.push_back(std::move(task));
+    }
+
+    auto results = runner.infer_prepared_batch(std::move(batch), engine);
+    CHECK(results.size() == 2u);
+    CHECK(engine.queue_calls == 1);
+    CHECK(engine.last_batch_size == 2u);
+    CHECK(engine.last_channels == 3);
+    CHECK(engine.last_input_channels == 4);
+    CHECK(engine.last_output_channels == 4);
+
+    for (size_t i = 0; i < results.size(); ++i) {
+        CHECK(results[i].processed.has_value());
+        CHECK(results[i].processed->stream_encoder != nullptr);
+        CHECK(runner.save_processed_task(std::move(*results[i].processed)));
+
+        const fs::path out_p = out_dir / ("rgba_" + std::to_string(i) + ".png");
+        auto saved = Image::load(out_p);
+        CHECK(saved.has_value());
+        CHECK(saved->channels() == 4);
+
+        const Image pattern = make_pattern_image(dims[i].first, dims[i].second, 4);
+        Image ref(dims[i].first * 2, dims[i].second * 2, 4);
+        TileProcessor processor;
+        const std::atomic<bool> cancel{false};
+        auto ref_res =
+            processor.process_image_u8(pattern.data(), ref.data(), pattern.width(), pattern.height(), 4, engine,
+                                       TileConfig{h.cfg.tile_size, h.cfg.tile_overlap, h.cfg.batch_size}, {}, cancel,
+                                       /*enable_alpha_bicubic=*/true);
+        CHECK(ref_res.has_value());
+        CHECK(saved->width() == ref.width() && saved->height() == ref.height());
+        CHECK(std::memcmp(saved->data(), ref.data(), ref.size()) == 0);
+    }
+    std::println("j. RGBA + 3-channel model coalesces in GPU batch queue and matches single-image output");
+}
+
 }  // namespace
 
 int main() {
@@ -599,11 +728,12 @@ int main() {
     fs::remove_all(tmp);
     fs::create_directories(tmp);
 
-    // ── e/f/g/i first: stub-driven, no model needed ─────────────────────────
+    // ── e/f/g/i/j first: stub-driven, no model needed ───────────────────────
     test_open_failure_falls_back(tmp);
     test_mid_inference_failure_cleans_staged_file(tmp);
     test_alpha_split_streams(tmp);
     test_gpu_pipeline_cancellation(tmp);
+    test_rgba_batch_coalesce_parity(tmp);
 
     // ── model discovery (sections a–d) ──────────────────────────────────────
     const std::string models_dir = env_or("UPIX_TEST_MODELS_DIR", "./models");

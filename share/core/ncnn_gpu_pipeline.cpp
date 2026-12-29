@@ -226,24 +226,18 @@ void record_clear_acc_weight(ncnn::VkCompute& cmd,
     cmd.record_pipeline(clear_pipeline, bindings, constants, dispatcher);
 }
 
-void record_crop_to_chw(ncnn::VkCompute& cmd,
-                        const ncnn::Pipeline* crop_pipeline,
-                        const ncnn::VkMat& in_gpu_full,
-                        const ncnn::VkMat& in_gpu_chw,
-                        int input_width,
-                        int input_height,
-                        int channels,
-                        const TilePadInfo& pad_info,
-                        bool border_replicate,
-                        int transform_id) {
+void record_crop_to_chw(ncnn::VkCompute& cmd, const ncnn::Pipeline* crop_pipeline, const ncnn::VkMat& in_gpu_full,
+                        const ncnn::VkMat& in_gpu_chw, int input_width, int input_height, int channels,
+                        const TilePadInfo& pad_info, bool border_replicate, int transform_id, int src_channels) {
     const int t = transform_id & 7;
+    const int effective_src_channels = (src_channels > 0) ? src_channels : channels;
     const auto [dst_w, dst_h] = tta::transformed_dims(t, pad_info.net_in_w, pad_info.net_in_h);
 
     std::vector<ncnn::VkMat> pre_bindings(2);
     pre_bindings[0] = in_gpu_full;
     pre_bindings[1] = in_gpu_chw;
 
-    std::vector<ncnn::vk_constant_type> pre_constants(10);
+    std::vector<ncnn::vk_constant_type> pre_constants(11);
     pre_constants[0].i = input_width;
     pre_constants[1].i = input_height;
     pre_constants[2].i = channels;
@@ -254,6 +248,7 @@ void record_crop_to_chw(ncnn::VkCompute& cmd,
     pre_constants[7].i = static_cast<int>(in_gpu_chw.cstep);
     pre_constants[8].i = border_replicate ? 1 : 0;
     pre_constants[9].i = t;
+    pre_constants[10].i = effective_src_channels;
 
     const bool use_tiled_transpose = ((t & 1) != 0) && ((dst_w & 1) == 0) && (channels <= 4);
     ncnn::VkMat pre_dispatcher;
@@ -267,6 +262,30 @@ void record_crop_to_chw(ncnn::VkCompute& cmd,
     }
     pre_dispatcher.c = 1;
     cmd.record_pipeline(crop_pipeline, pre_bindings, pre_constants, pre_dispatcher);
+}
+
+void record_normalize_quantize_by_weight(ncnn::VkCompute& cmd, const ncnn::Pipeline* normalize_quantize_pipeline,
+                                         const ncnn::VkMat& acc, const ncnn::VkMat& weight, const ncnn::VkMat& out_u8,
+                                         int total_pixels, int channels, int out_channels) {
+    const int effective_out_channels = (out_channels > 0) ? out_channels : channels;
+
+    std::vector<ncnn::VkMat> bindings(3);
+    bindings[0] = acc;
+    bindings[1] = weight;
+    bindings[2] = out_u8;
+
+    std::vector<ncnn::vk_constant_type> constants(3);
+    constants[0].i = total_pixels;
+    constants[1].i = channels;
+    constants[2].i = effective_out_channels;
+
+    ncnn::VkMat dispatcher;
+    dispatcher.w = (channels == 3 && (effective_out_channels == 3 || effective_out_channels == 4))
+                       ? ((total_pixels + 3) / 4)
+                       : ((total_pixels * effective_out_channels + 3) / 4);
+    dispatcher.h = 1;
+    dispatcher.c = 1;
+    cmd.record_pipeline(normalize_quantize_pipeline, bindings, constants, dispatcher);
 }
 
 void record_hwc_to_chw(ncnn::VkCompute& cmd,

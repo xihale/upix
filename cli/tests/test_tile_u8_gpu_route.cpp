@@ -117,12 +117,13 @@ public:
             queue_in_w = task.input_width;
             queue_in_h = task.input_height;
             queue_channels = task.channels;
+            queue_input_channels = task.input_channels > 0 ? task.input_channels : task.channels;
+            queue_output_channels = task.output_channels > 0 ? task.output_channels : task.channels;
             queue_had_sink = static_cast<bool>(task.row_band_sink);
-            if (task.input_data != nullptr && task.input_width > 0 &&
-                task.input_height > 0 && task.channels > 0) {
-                const size_t in_bytes = static_cast<size_t>(task.input_width) *
-                                        static_cast<size_t>(task.input_height) *
-                                        static_cast<size_t>(task.channels);
+            if (task.input_data != nullptr && task.input_width > 0 && task.input_height > 0 &&
+                queue_input_channels > 0) {
+                const size_t in_bytes = static_cast<size_t>(task.input_width) * static_cast<size_t>(task.input_height) *
+                                        static_cast<size_t>(queue_input_channels);
                 queue_captured_input.assign(task.input_data, task.input_data + in_bytes);
             }
             queue_regions_size = task.regions != nullptr ? task.regions->size() : 0;
@@ -141,16 +142,16 @@ public:
             if (emit_sink_bands && task.row_band_sink) {
                 const int out_w = task.input_width * scale_;
                 const int out_h = task.input_height * scale_;
+                const int out_ch = queue_output_channels;
                 const int band0_rows = std::max(1, out_h / 2);
                 auto make_band = [&](int y0, int rows) {
                     std::vector<uint8_t> buf(
-                        static_cast<size_t>(rows) * static_cast<size_t>(out_w) *
-                        static_cast<size_t>(task.channels));
+                        static_cast<size_t>(rows) * static_cast<size_t>(out_w) * static_cast<size_t>(out_ch), 0u);
                     for (int y = 0; y < rows; ++y) {
                         for (int x = 0; x < out_w; ++x) {
                             const size_t idx =
-                                (static_cast<size_t>(y) * static_cast<size_t>(out_w) +
-                                 static_cast<size_t>(x)) * static_cast<size_t>(task.channels);
+                                (static_cast<size_t>(y) * static_cast<size_t>(out_w) + static_cast<size_t>(x)) *
+                                static_cast<size_t>(out_ch);
                             for (int c = 0; c < task.channels; ++c) {
                                 buf[idx + static_cast<size_t>(c)] = static_cast<uint8_t>(
                                     ((y0 + y) * 19 + x * 7 + c * 53 + 17) & 0xFF);
@@ -248,6 +249,8 @@ public:
     int queue_in_w = 0;
     int queue_in_h = 0;
     int queue_channels = 0;
+    int queue_input_channels = 0;
+    int queue_output_channels = 0;
     bool queue_had_sink = false;
     std::vector<uint8_t> queue_captured_input;
     size_t queue_regions_size = 0;
@@ -489,8 +492,9 @@ int main() {
     }
 
     // 10. RGBA + 3-channel model routes through process_tiles_gpu_u8_queue with
-    //     stripped 3-channel input, null output_data, and a band-merge adapter
-    //     that interleaves RGB and BicubicRows alpha into full-frame output.
+    //     direct 4-channel RGBA input (input_channels=4, output_channels=4),
+    //     null output_data, and a band-merge adapter that overlays BicubicRows
+    //     alpha onto each 4-channel output band.
     {
         constexpr int kW = 11;
         constexpr int kH = 9;
@@ -550,10 +554,12 @@ int main() {
             CHECK(engine.legacy_calls == 0);
             CHECK(engine.host_process_calls == 0);
             CHECK(engine.queue_channels == 3);
+            CHECK(engine.queue_input_channels == 4);
+            CHECK(engine.queue_output_channels == 4);
             CHECK(engine.queue_output_ptr == nullptr);
             CHECK(engine.queue_had_sink);
-            CHECK(engine.queue_input_ptr != rgba_in.data());
-            CHECK(engine.queue_captured_input == expected_rgb_in);
+            CHECK(engine.queue_input_ptr == rgba_in.data());
+            CHECK(engine.queue_captured_input == rgba_in);
             CHECK(rgba_out == expected_rgba);
         }
 
@@ -581,7 +587,11 @@ int main() {
             CHECK(engine.legacy_calls == 0);
             CHECK(engine.host_process_calls == 0);
             CHECK(engine.queue_channels == 3);
+            CHECK(engine.queue_input_channels == 4);
+            CHECK(engine.queue_output_channels == 4);
             CHECK(engine.queue_output_ptr == nullptr);
+            CHECK(engine.queue_input_ptr == rgba_in.data());
+            CHECK(engine.queue_captured_input == rgba_in);
             CHECK(next_row == kOutH);
             CHECK(streamed == expected_rgba);
         }

@@ -88,6 +88,11 @@ struct GPUTileTaskU8 {
     int input_width = 0;
     int input_height = 0;
     int channels = 0;
+    // Optional input/output pixel channel strides (defaults to `channels` when
+    // <= 0). Enables e.g. 4-channel RGBA input/output on a 3-channel model
+    // without CPU alpha stripping or RGB-to-RGBA band expansion.
+    int input_channels = 0;
+    int output_channels = 0;
     const std::vector<TileRegion>* regions = nullptr;
     TileConfig config{};
     std::function<void(const ProcessingProgress&)> progress_callback{};

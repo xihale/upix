@@ -1,4 +1,5 @@
 #include "tile_processor.hpp"
+#include "bicubic_rows.hpp"
 #include "config.hpp"
 #include "engine.hpp"
 #include "band_geometry.hpp"
@@ -1092,218 +1093,8 @@ auto run_tiled_cpu_pipeline(TileProcessor& processor, Engine& engine, const std:
     }
 }
 
-// Bicubic interpolation kernel (Mitchell-Netravali, B=1/3, C=1/3)
-inline auto bicubic_kernel(float t) -> float {
-    constexpr float a = -0.5f;
-    t = std::abs(t);
-    if (t <= 1.0f) {
-        return (a + 2.0f) * t * t * t - (a + 3.0f) * t * t + 1.0f;
-    } else if (t < 2.0f) {
-        return a * t * t * t - 5.0f * a * t * t + 8.0f * a * t - 4.0f * a;
-    }
-    return 0.0f;
-}
-
-// Separable Catmull-Rom bicubic scale of one uint8_t or float32 [0, 1] channel,
-// split into "build the horizontal tap table once" and "produce any output row
-// range on demand".
-//
-// Producing rows on demand is what lets the alpha bypass stream: the tile
-// pipeline finalizes output bands in flush order, so the alpha channel can be
-// scaled band by band into the band being finalized instead of into a
-// whole-plane buffer (1 byte per OUTPUT pixel — 36 MB for a 7680x4800 output).
-// Nothing is cached across calls and an output row's value depends only on its
-// own index and the source rows it taps, so rows produced band-by-band are
-// bit-identical to the same rows of a whole-plane call. That invariant is what
-// streaming correctness rests on (test_streaming_encode compares a sink run
-// against a full-frame run byte for byte).
-//
-// Operating directly on float32 [0, 1] samples lets 16-bit alpha channels
-// bypass neural inference without 8-bit quantization.
-//
-// The source is read interleaved: pixel `i` of a source row is at
-// `src[i * src_stride + src_offset]`, so an RGBA alpha plane is read in place
-// instead of being de-interleaved into a scratch plane first.
-//
-// Destination addressing is (row pitch, pixel stride):
-// output pixel (dst_y0 + i, x) lands at `dst[i * dst_row_pitch +
-// x * dst_pixel_stride]`, so a caller can write a plain plane (pitch = dst_w,
-// stride = 1) or one channel of an interleaved band (pitch = row bytes, stride
-// = channel count) without a staging copy.
-// Bounded worker pool shared by BicubicRows<uint8_t> and BicubicRows<float>.
-// Spawns at most min(hardware_concurrency, 8) - 1 background threads lazily on
-// demand and retires idle workers after `idle_timeout_` of inactivity so
-// long-lived processes hold 0 idle OS threads between jobs. Concurrent or
-// reentrant callers fall back to inline execution on the calling thread without
-// blocking or deadlocking.
-using BicubicWorkerPool = BoundedWorkerPool<true, 8>;
-
-auto bicubic_worker_pool() -> BicubicWorkerPool& {
-    static BicubicWorkerPool pool;
-    return pool;
-}
-
-template <typename Sample>
-class BicubicRows {
-    static_assert(std::is_same_v<Sample, uint8_t> || std::is_same_v<Sample, float>,
-                  "BicubicRows supports uint8_t and float samples");
-
-public:
-    BicubicRows(const Sample* src, uint32_t src_w, uint32_t src_h,
-                uint32_t dst_w, uint32_t dst_h,
-                uint32_t src_stride = 1, uint32_t src_offset = 0)
-        : src_(src), src_w_(src_w), src_h_(src_h), dst_w_(dst_w), dst_h_(dst_h),
-          src_stride_(std::max(1u, src_stride)), src_offset_(src_offset) {
-        if (src_ == nullptr || src_w_ == 0 || src_h_ == 0 || dst_w_ == 0 || dst_h_ == 0) {
-            return;
-        }
-        const float scale_x = static_cast<float>(src_w_) / static_cast<float>(dst_w_);
-        const int max_sx = static_cast<int>(src_w_) - 1;
-        h_taps_.resize(dst_w_);
-        for (uint32_t dx = 0; dx < dst_w_; ++dx) {
-            const float sx = (static_cast<float>(dx) + 0.5f) * scale_x - 0.5f;
-            const int sx0 = static_cast<int>(std::floor(sx));
-            const float w0 = bicubic_kernel(sx - static_cast<float>(sx0 - 1));
-            const float w1 = bicubic_kernel(sx - static_cast<float>(sx0));
-            const float w2 = bicubic_kernel(sx - static_cast<float>(sx0 + 1));
-            const float w3 = bicubic_kernel(sx - static_cast<float>(sx0 + 2));
-            const float wsum = w0 + w1 + w2 + w3;
-            const float inv = std::abs(wsum) > 1e-6f ? (1.0f / wsum) : 0.0f;
-            h_taps_[dx] = HTap{
-                static_cast<size_t>(std::clamp(sx0 - 1, 0, max_sx)),
-                static_cast<size_t>(std::clamp(sx0,     0, max_sx)),
-                static_cast<size_t>(std::clamp(sx0 + 1, 0, max_sx)),
-                static_cast<size_t>(std::clamp(sx0 + 2, 0, max_sx)),
-                w0 * inv, w1 * inv, w2 * inv, w3 * inv,
-            };
-        }
-        scale_y_ = static_cast<float>(src_h_) / static_cast<float>(dst_h_);
-        max_sy_ = static_cast<int>(src_h_) - 1;
-        valid_ = true;
-    }
-
-    // Produce output rows [dst_y0, dst_y0 + rows) into `dst`.
-    void scale_rows(Sample* dst, size_t dst_row_pitch, size_t dst_pixel_stride,
-                    uint32_t dst_y0, uint32_t rows) const {
-        if (!valid_ || dst == nullptr || rows == 0 || dst_y0 >= dst_h_) {
-            return;
-        }
-        rows = std::min(rows, dst_h_ - dst_y0);
-        const size_t dst_w_sz = static_cast<size_t>(dst_w_);
-        const size_t src_w_sz = static_cast<size_t>(src_w_);
-
-        auto process_rows = [&](uint32_t local_begin, uint32_t row_count) {
-            std::array<int, 4> cached_cy{-1, -1, -1, -1};
-            std::vector<float> row_cache(dst_w_sz * 4, 0.0f);
-
-            for (uint32_t local_y = 0; local_y < row_count; ++local_y) {
-                const uint32_t dy = dst_y0 + local_begin + local_y;
-                Sample* drow = dst + static_cast<size_t>(local_begin + local_y) *
-                                         dst_row_pitch;
-
-                const float sy = (static_cast<float>(dy) + 0.5f) * scale_y_ - 0.5f;
-                const int sy0 = static_cast<int>(std::floor(sy));
-                const std::array<int, 4> cys{
-                    std::clamp(sy0 - 1, 0, max_sy_),
-                    std::clamp(sy0,     0, max_sy_),
-                    std::clamp(sy0 + 1, 0, max_sy_),
-                    std::clamp(sy0 + 2, 0, max_sy_),
-                };
-
-                float wy0 = bicubic_kernel(sy - static_cast<float>(sy0 - 1));
-                float wy1 = bicubic_kernel(sy - static_cast<float>(sy0));
-                float wy2 = bicubic_kernel(sy - static_cast<float>(sy0 + 1));
-                float wy3 = bicubic_kernel(sy - static_cast<float>(sy0 + 2));
-                const float wysum = wy0 + wy1 + wy2 + wy3;
-                // The kernel has negative lobes, so weight_sum can collapse to
-                // (near) zero on degenerate size pairs; clamp to black instead of NaN/inf.
-                if (std::abs(wysum) <= 1e-6f) {
-                    if constexpr (std::is_same_v<Sample, uint8_t>) {
-                        if (dst_pixel_stride == 1) {
-                            std::memset(drow, 0, dst_w_sz);
-                            continue;
-                        }
-                    }
-                    for (size_t dx = 0; dx < dst_w_sz; ++dx) {
-                        drow[dx * dst_pixel_stride] = Sample{0};
-                    }
-                    continue;
-                }
-                const float inv_wy = 1.0f / wysum;
-                wy0 *= inv_wy;
-                wy1 *= inv_wy;
-                wy2 *= inv_wy;
-                wy3 *= inv_wy;
-
-                for (const int cy : cys) {
-                    const size_t slot = static_cast<size_t>(cy) & 3u;
-                    if (cached_cy[slot] != cy) {
-                        const Sample* srow = src_ +
-                            static_cast<size_t>(cy) * src_w_sz * src_stride_ + src_offset_;
-                        float* cbuf = row_cache.data() + slot * dst_w_sz;
-                        for (size_t dx = 0; dx < dst_w_sz; ++dx) {
-                            const HTap& t = h_taps_[dx];
-                            cbuf[dx] = static_cast<float>(srow[t.c0 * src_stride_]) * t.w0 +
-                                       static_cast<float>(srow[t.c1 * src_stride_]) * t.w1 +
-                                       static_cast<float>(srow[t.c2 * src_stride_]) * t.w2 +
-                                       static_cast<float>(srow[t.c3 * src_stride_]) * t.w3;
-                        }
-                        cached_cy[slot] = cy;
-                    }
-                }
-
-                const float* r0 = row_cache.data() + (static_cast<size_t>(cys[0]) & 3u) * dst_w_sz;
-                const float* r1 = row_cache.data() + (static_cast<size_t>(cys[1]) & 3u) * dst_w_sz;
-                const float* r2 = row_cache.data() + (static_cast<size_t>(cys[2]) & 3u) * dst_w_sz;
-                const float* r3 = row_cache.data() + (static_cast<size_t>(cys[3]) & 3u) * dst_w_sz;
-
-                constexpr float kMaxVal = std::is_same_v<Sample, uint8_t> ? 255.0f : 1.0f;
-                for (size_t dx = 0; dx < dst_w_sz; ++dx) {
-                    const float val = r0[dx] * wy0 + r1[dx] * wy1 + r2[dx] * wy2 + r3[dx] * wy3;
-                    drow[dx * dst_pixel_stride] =
-                        static_cast<Sample>(std::clamp(val, 0.0f, kMaxVal));
-                }
-            }
-        };
-
-        if (static_cast<size_t>(rows) * dst_w_sz >= (256u * 1024u) && rows >= 16) {
-            auto& pool = bicubic_worker_pool();
-            const size_t threads = std::min(pool.num_threads(), static_cast<size_t>(rows));
-            if (threads > 1) {
-                const uint32_t rows_per_slice =
-                    static_cast<uint32_t>((static_cast<size_t>(rows) + threads - 1) / threads);
-                const size_t slices =
-                    (static_cast<size_t>(rows) + static_cast<size_t>(rows_per_slice) - 1) /
-                    static_cast<size_t>(rows_per_slice);
-                pool.parallel_for(slices, [&](size_t slice_idx) {
-                    const uint32_t y0 = static_cast<uint32_t>(slice_idx) * rows_per_slice;
-                    const uint32_t count = std::min(rows_per_slice, rows - y0);
-                    process_rows(y0, count);
-                });
-                return;
-            }
-        }
-        process_rows(0, rows);
-    }
-
-private:
-    struct HTap {
-        size_t c0, c1, c2, c3;
-        float w0, w1, w2, w3;
-    };
-
-    const Sample* src_ = nullptr;
-    uint32_t src_w_ = 0;
-    uint32_t src_h_ = 0;
-    uint32_t dst_w_ = 0;
-    uint32_t dst_h_ = 0;
-    uint32_t src_stride_ = 1;
-    uint32_t src_offset_ = 0;
-    float scale_y_ = 1.0f;
-    int max_sy_ = 0;
-    bool valid_ = false;
-    std::vector<HTap> h_taps_;
-};
+using detail::bicubic_worker_pool;
+using detail::BicubicRows;
 
 // Advance the GPU-tier OOM ladder by one step: drop batch_size to 1 once
 // tile_size <= 64, then halve tile_size down to 32 (clamping overlap <=
@@ -1341,6 +1132,11 @@ auto step_gpu_oom_ladder(
 } // namespace
 
 namespace detail {
+
+auto bicubic_worker_pool() -> BicubicWorkerPool& {
+    static BicubicWorkerPool pool;
+    return pool;
+}
 
 void set_bicubic_worker_pool_idle_timeout(std::chrono::milliseconds timeout) noexcept {
     bicubic_worker_pool().set_idle_timeout(timeout);
@@ -1668,37 +1464,13 @@ auto TileProcessor::process_image_u8_impl(
 
         // Scoped to the GPU branch so any fallback to the host pipeline frees
         // these buffers before host-side accumulators are allocated.
+        // `rgb_input` is lazily populated only when falling back to the legacy
+        // whole-image GPU tier; the banded queue tier consumes the original
+        // 4-channel input directly via `task.input_channels`.
         std::vector<uint8_t> rgb_input;
         std::vector<uint8_t> rgb_output;
         std::vector<uint8_t> gpu_band_rgba_staging;
-        bool gpu_input_ready = true;
         constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
-        if (strip_input_alpha) {
-            const size_t w_sz = static_cast<size_t>(input_width);
-            const size_t h_sz = static_cast<size_t>(input_height);
-            if (w_sz > kMaxSize / h_sz || (w_sz * h_sz) > kMaxSize / 3u) {
-                LOG_WARNING("TileProcessor",
-                    "Input dimensions overflow 3-channel GPU staging buffer, falling back to host-side banded pipeline");
-                gpu_input_ready = false;
-            } else {
-                const size_t pixel_count = w_sz * h_sz;
-                try {
-                    rgb_input.resize(pixel_count * 3u);
-                    for (size_t i = 0; i < pixel_count; ++i) {
-                        const uint8_t* src = input_data + i * 4u;
-                        uint8_t* dst = rgb_input.data() + i * 3u;
-                        dst[0] = src[0];
-                        dst[1] = src[1];
-                        dst[2] = src[2];
-                    }
-                } catch (const std::bad_alloc&) {
-                    LOG_WARNING("TileProcessor",
-                        "Failed to allocate 3-channel GPU staging buffer, falling back to host-side banded pipeline");
-                    rgb_input.clear();
-                    gpu_input_ready = false;
-                }
-            }
-        }
 
         // GPU tier: prefer the banded queue pipeline — row-band accumulators
         // sized by band_geometry.hpp, the same scheme the host pipeline uses
@@ -1719,46 +1491,39 @@ auto TileProcessor::process_image_u8_impl(
         // unchanged — this is not a CPU fallback). An OOM keeps the ladder on
         // the banded tier: its working set is the smaller one, so shrinking is
         // what helps; switching tiers would allocate more, not less.
-        while (gpu_input_ready) {
+        while (true) {
             if (use_queue_tier) {
                 bool emitted_to_caller_sink = false;
                 GPUTileTaskU8 task;
-                task.input_data = strip_input_alpha ? rgb_input.data() : input_data;
+                task.input_data = input_data;
                 task.output_data = merge_output_alpha ? nullptr : output_data;
                 task.input_width = input_width;
                 task.input_height = input_height;
                 task.channels = model_channels;
+                task.input_channels = input_channels;
+                task.output_channels = output_channels;
                 task.regions = &regions;
                 task.config = pipeline_config;
                 task.progress_callback = progress_callback;
                 if (merge_output_alpha) {
-                    task.row_band_sink = [&](int row0, int rows, const uint8_t* rgb_band) {
-                        if (rows <= 0 || rgb_band == nullptr ||
-                            row0 < 0 || row0 >= output_height) {
+                    task.row_band_sink = [&](int row0, int rows, const uint8_t* rgba_band) {
+                        if (rows <= 0 || rgba_band == nullptr || row0 < 0 || row0 >= output_height) {
                             return;
                         }
                         const int clamped_rows = std::min(rows, output_height - row0);
                         const size_t band_width = static_cast<size_t>(output_width);
-                        const size_t band_pixels =
-                            static_cast<size_t>(clamped_rows) * band_width;
+                        const size_t band_bytes = static_cast<size_t>(clamped_rows) * band_width * 4u;
                         uint8_t* dst_band = nullptr;
                         if (row_band_sink) {
-                            const size_t need = band_pixels * 4u;
-                            if (gpu_band_rgba_staging.size() < need) {
-                                gpu_band_rgba_staging.resize(need);
+                            if (gpu_band_rgba_staging.size() < band_bytes) {
+                                gpu_band_rgba_staging.resize(band_bytes);
                             }
                             dst_band = gpu_band_rgba_staging.data();
                         } else {
                             dst_band = output_data +
                                        static_cast<size_t>(row0) * band_width * 4u;
                         }
-                        for (size_t i = 0; i < band_pixels; ++i) {
-                            const uint8_t* s = rgb_band + i * 3u;
-                            uint8_t* d = dst_band + i * 4u;
-                            d[0] = s[0];
-                            d[1] = s[1];
-                            d[2] = s[2];
-                        }
+                        std::memcpy(dst_band, rgba_band, band_bytes);
                         alpha_scaler->scale_rows(
                             dst_band + 3u,
                             band_width * 4u,
@@ -1836,6 +1601,31 @@ auto TileProcessor::process_image_u8_impl(
                 if (row_band_sink) {
                     // The legacy whole-image tier cannot stream.
                     break;
+                }
+                if (strip_input_alpha && rgb_input.empty()) {
+                    const size_t w_sz = static_cast<size_t>(input_width);
+                    const size_t h_sz = static_cast<size_t>(input_height);
+                    if (w_sz > kMaxSize / h_sz || (w_sz * h_sz) > kMaxSize / 3u) {
+                        LOG_WARNING("TileProcessor", "Input dimensions overflow 3-channel legacy GPU staging buffer, "
+                                                     "falling back to host-side banded pipeline");
+                        break;
+                    }
+                    const size_t pixel_count = w_sz * h_sz;
+                    try {
+                        rgb_input.resize(pixel_count * 3u);
+                        for (size_t i = 0; i < pixel_count; ++i) {
+                            const uint8_t* src = input_data + i * 4u;
+                            uint8_t* dst = rgb_input.data() + i * 3u;
+                            dst[0] = src[0];
+                            dst[1] = src[1];
+                            dst[2] = src[2];
+                        }
+                    } catch (const std::bad_alloc&) {
+                        LOG_WARNING("TileProcessor", "Failed to allocate 3-channel legacy GPU staging buffer, falling "
+                                                     "back to host-side banded pipeline");
+                        rgb_input.clear();
+                        break;
+                    }
                 }
                 uint8_t* legacy_dst = output_data;
                 if (merge_output_alpha) {

@@ -299,6 +299,7 @@ layout (push_constant) uniform parameter
     int dst_cstep;
     int border_replicate;
     int transform_id;
+    int src_channels;
 } p;
 )"
 
@@ -372,7 +373,7 @@ int crop_src_base(int dx, int dy)
     const ivec2 t = inv_dihedral(dx, dy, p.tile_w, p.tile_h, p.transform_id);
     const int sx = map_coord(t.x, p.tile_x, p.src_w);
     const int sy = map_coord(t.y, p.tile_y, p.src_h);
-    return (sy * p.src_w + sx) * p.channels;
+    return (sy * p.src_w + sx) * p.src_channels;
 }
 
 bool lookup_crop_pair(int dst_w, int dst_h, out int base0, out bool has1, out int base1, out int word_base)
@@ -462,7 +463,7 @@ void main()
                     const int ty = ti.flip_ty ? (p.tile_h - 1 - dx) : dx;
                     const int sy = map_coord(ty, p.tile_y, p.src_h);
                     crop_tile[ti.dy_local_in][dx_local] =
-                        src_data[(sy * p.src_w + ti.sx_in) * p.channels + c];
+                        src_data[(sy * p.src_w + ti.sx_in) * p.src_channels + c];
                 }
             }
             barrier();
@@ -527,12 +528,16 @@ void main()
             if (dx < dst_w && ti.dy_in < dst_h) {
                 const int ty = ti.flip_ty ? (p.tile_h - 1 - dx) : dx;
                 const int sy = map_coord(ty, p.tile_y, p.src_h);
-                const int base = (sy * p.src_w + ti.sx_in) * p.channels;
+                const int base = (sy * p.src_w + ti.sx_in) * p.src_channels;
                 uint packed = 0u;
-                for (int c = 0; c < p.channels; ++c) {
-                    const int s = base + c;
-                    const uint b = (src_data[s >> 2] >> ((s & 3) * 8)) & 0xFFu;
-                    packed |= (b << (c * 8));
+                if (p.src_channels == 4) {
+                    packed = src_data[base >> 2];
+                } else {
+                    for (int c = 0; c < p.channels; ++c) {
+                        const int s = base + c;
+                        const uint b = (src_data[s >> 2] >> ((s & 3) * 8)) & 0xFFu;
+                        packed |= (b << (c * 8));
+                    }
                 }
                 crop_u8_tile[ti.dy_local_in][dx_local] = packed;
             }
@@ -564,7 +569,7 @@ void main()
     if (!lookup_crop_pair(dst_w, dst_h, base0, has1, base1, word_base))
         return;
 
-    if (has1 && p.channels == 3 && base1 == base0 + 3) {
+    if (has1 && p.channels == 3 && p.src_channels == 3 && base1 == base0 + 3) {
         const int widx = base0 >> 2;
         const int align = base0 & 3;
         const uint w0 = src_data[widx];
@@ -591,6 +596,23 @@ void main()
         const float r1 = float((lo >> 24) & 0xFFu) * inv255;
         const float g1 = float(hi & 0xFFu) * inv255;
         const float b1 = float((hi >> 8) & 0xFFu) * inv255;
+        dst_data[word_base] = packHalf2x16(vec2(r0, r1));
+        dst_data[cstep_words + word_base] = packHalf2x16(vec2(g0, g1));
+        dst_data[2 * cstep_words + word_base] = packHalf2x16(vec2(b0, b1));
+    } else if (p.channels == 3 && p.src_channels == 4) {
+        const uint w0 = src_data[base0 >> 2];
+        const float r0 = float(w0 & 0xFFu) * inv255;
+        const float g0 = float((w0 >> 8) & 0xFFu) * inv255;
+        const float b0 = float((w0 >> 16) & 0xFFu) * inv255;
+        float r1 = 0.0;
+        float g1 = 0.0;
+        float b1 = 0.0;
+        if (has1) {
+            const uint w1 = src_data[base1 >> 2];
+            r1 = float(w1 & 0xFFu) * inv255;
+            g1 = float((w1 >> 8) & 0xFFu) * inv255;
+            b1 = float((w1 >> 16) & 0xFFu) * inv255;
+        }
         dst_data[word_base] = packHalf2x16(vec2(r0, r1));
         dst_data[cstep_words + word_base] = packHalf2x16(vec2(g0, g1));
         dst_data[2 * cstep_words + word_base] = packHalf2x16(vec2(b0, b1));
@@ -1265,6 +1287,7 @@ layout (push_constant) uniform parameter
 {
     int total_pixels;
     int channels;
+    int out_channels;
 } p;
 
 uint qbyte_scaled(float val, float scale)
@@ -1275,7 +1298,34 @@ uint qbyte_scaled(float val, float scale)
 
 void main()
 {
-    if (p.channels == 3) {
+    const int out_ch = (p.out_channels > 0) ? p.out_channels : p.channels;
+
+    if (p.channels == 3 && out_ch == 4) {
+        const int g = int(gl_GlobalInvocationID.x);
+        const int px0 = g * 4;
+        if (px0 >= p.total_pixels) {
+            return;
+        }
+        for (int i = 0; i < 4; ++i) {
+            const int px = px0 + i;
+            if (px >= p.total_pixels) {
+                break;
+            }
+            uint r = 0u, g_ch = 0u, b = 0u;
+            const float w = weight_data[px];
+            if (w > 1e-6) {
+                const int s = px * 3;
+                const float scale = 255.0 / w;
+                r = qbyte_scaled(src_data[s + 0], scale);
+                g_ch = qbyte_scaled(src_data[s + 1], scale);
+                b = qbyte_scaled(src_data[s + 2], scale);
+            }
+            dst_data[px] = r | (g_ch << 8) | (b << 16);
+        }
+        return;
+    }
+
+    if (p.channels == 3 && out_ch == 3) {
         const int g = int(gl_GlobalInvocationID.x);
         const int px0 = g * 4;
         if (px0 >= p.total_pixels) {
@@ -1346,7 +1396,7 @@ void main()
     }
 
     const int q = int(gl_GlobalInvocationID.x);
-    const int total_bytes = p.total_pixels * p.channels;
+    const int total_bytes = p.total_pixels * out_ch;
     if (total_bytes <= 0 || uint(q) * 4u >= uint(total_bytes)) {
         return;
     }
@@ -1357,11 +1407,14 @@ void main()
         if (e >= total_bytes) {
             continue;
         }
-        const int px = e / p.channels;
-        const float w = weight_data[px];
+        const int px = e / out_ch;
+        const int c = e - px * out_ch;
         uint b = 0u;
-        if (w > 1e-6) {
-            b = qbyte_scaled(src_data[e], 255.0 / w);
+        if (c < p.channels) {
+            const float w = weight_data[px];
+            if (w > 1e-6) {
+                b = qbyte_scaled(src_data[px * p.channels + c], 255.0 / w);
+            }
         }
         word |= b << (j * 8);
     }
