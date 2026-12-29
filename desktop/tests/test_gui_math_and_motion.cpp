@@ -1526,6 +1526,97 @@ int main() {
         stepDimFrame(ImVec2(0.0f, 0.0f), false);
         CHECK(dimVal == 16384);
 
+        // 15e. ctl::qualityField with minVal == 0 displays "0" (not Auto),
+        //      ignores empty-string reset on clear + commit, and does not collide
+        //      with ctl::dimensionInput sharing the same numeric ImGuiID.
+        int qZeroVal = 0;
+        int qZeroVtxDelta = 0;
+        bool qZeroDrewInk = false;
+        bool qZeroDrewFaint = false;
+        bool qZeroActive = false;
+        auto stepQZeroFrame = [&](ImVec2 mousePos, bool clickDown, const char* chars = nullptr,
+                                  bool backspaceAll = false, bool pressEnter = false) -> bool {
+            dimIo.MousePos = mousePos;
+            dimIo.MouseDown[0] = clickDown;
+            if (chars) {
+                for (const char* p = chars; *p != '\0'; ++p) {
+                    dimIo.AddInputCharacter(static_cast<unsigned int>(static_cast<unsigned char>(*p)));
+                }
+            }
+            if (backspaceAll) {
+                dimIo.AddKeyEvent(ImGuiMod_Ctrl, true);
+                dimIo.AddKeyEvent(ImGuiKey_A, true);
+                dimIo.AddKeyEvent(ImGuiKey_A, false);
+                dimIo.AddKeyEvent(ImGuiMod_Ctrl, false);
+                dimIo.AddKeyEvent(ImGuiKey_Backspace, true);
+                dimIo.AddKeyEvent(ImGuiKey_Backspace, false);
+            }
+            if (pressEnter) {
+                dimIo.AddKeyEvent(ImGuiKey_Enter, true);
+                dimIo.AddKeyEvent(ImGuiKey_Enter, false);
+            }
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+            ImGui::SetNextWindowSize(ImVec2(320.0f, 160.0f));
+            ImGui::Begin("##dim_input_probe", nullptr,
+                         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            ctl::dimensionInput(dl, 31001, ImVec2(20.0f, 20.0f), 128.0f,
+                                dimVal, 0, 16384, ImGui::GetFont(), true);
+            const int vtxBefore = dl->VtxBuffer.Size;
+            const bool changed = ctl::qualityField(dl, 31001, ImVec2(20.0f, 100.0f),
+                                                   qZeroVal, 0, 100, ImGui::GetFont(), true);
+            qZeroVtxDelta = dl->VtxBuffer.Size - vtxBefore;
+            const auto& tok = geist::tokens();
+            qZeroDrewInk = false;
+            qZeroDrewFaint = false;
+            for (int i = vtxBefore; i < dl->VtxBuffer.Size; ++i) {
+                const ImU32 col = dl->VtxBuffer[i].col;
+                if (col == tok.ink) qZeroDrewInk = true;
+                if (col == tok.faint) qZeroDrewFaint = true;
+            }
+            qZeroActive = ImGui::IsItemActive();
+            ImGui::End();
+            ImGui::EndFrame();
+            return changed;
+        };
+
+        // Unfocused qualityField at value=0 draws "0" (ink text, not muted Auto)
+        // and keeps dimensionInput sharing ID 31001 at 16384.
+        stepQZeroFrame(ImVec2(0.0f, 0.0f), false);
+        CHECK(qZeroVtxDelta > 0);
+        CHECK(qZeroDrewInk);
+        CHECK(!qZeroDrewFaint);
+        CHECK(qZeroVal == 0);
+        CHECK(dimVal == 16384);
+
+        // Set qualityField to 42, then clear to empty and commit -> reverts to 42 (not 0).
+        stepQZeroFrame(ImVec2(48.0f, 113.0f), true);
+        stepQZeroFrame(ImVec2(48.0f, 113.0f), false);
+        CHECK(qZeroActive);
+        stepQZeroFrame(ImVec2(48.0f, 113.0f), false, nullptr, true, false);
+        stepQZeroFrame(ImVec2(48.0f, 113.0f), false);
+        stepQZeroFrame(ImVec2(48.0f, 113.0f), false);
+        CHECK(stepQZeroFrame(ImVec2(48.0f, 113.0f), false, "42"));
+        CHECK(qZeroVal == 42);
+        stepQZeroFrame(ImVec2(48.0f, 113.0f), false, nullptr, false, true);
+        stepQZeroFrame(ImVec2(0.0f, 0.0f), false);
+        CHECK(qZeroVal == 42);
+
+        stepQZeroFrame(ImVec2(48.0f, 113.0f), true);
+        stepQZeroFrame(ImVec2(48.0f, 113.0f), false);
+        CHECK(qZeroActive);
+        CHECK(!stepQZeroFrame(ImVec2(48.0f, 113.0f), false, nullptr, true, false));
+        CHECK(!stepQZeroFrame(ImVec2(48.0f, 113.0f), false));
+        CHECK(!stepQZeroFrame(ImVec2(48.0f, 113.0f), false));
+        CHECK(qZeroVal == 42);
+        CHECK(!stepQZeroFrame(ImVec2(48.0f, 113.0f), false, nullptr, false, true));
+        stepQZeroFrame(ImVec2(0.0f, 0.0f), false);
+        CHECK(!qZeroActive);
+        CHECK(qZeroVal == 42);
+        CHECK(dimVal == 16384);
+
         ImGui::DestroyContext(dimCtx);
     }
 
