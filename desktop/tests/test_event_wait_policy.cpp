@@ -335,6 +335,151 @@ int main() {
         CHECK(redrawFrames == 5);
     }
 
+    // 10. Animation scheduling policy runs only when visible, focused, on
+    //     Workbench tab, playing multi-frame animation, and not upscaling.
+    {
+        using upix::gui::JobPhase;
+
+        const AnimationScheduleInput base{
+            .windowVisible = true,
+            .windowFocused = true,
+            .activeTab = 0,
+            .animPlaying = true,
+            .animTotalFrames = 8,
+            .jobPhase = JobPhase::Idle,
+        };
+        CHECK(shouldScheduleAnimation(base));
+
+        // Unfocused visible window disables animation scheduling.
+        AnimationScheduleInput unfocused = base;
+        unfocused.windowFocused = false;
+        CHECK(!shouldScheduleAnimation(unfocused));
+
+        // Non-visible window disables animation scheduling even if focused.
+        AnimationScheduleInput nonVisible = base;
+        nonVisible.windowVisible = false;
+        CHECK(!shouldScheduleAnimation(nonVisible));
+
+        // Non-Workbench tabs disable animation scheduling.
+        for (int tab : {1, 2, 3}) {
+            AnimationScheduleInput otherTab = base;
+            otherTab.activeTab = tab;
+            CHECK(!shouldScheduleAnimation(otherTab));
+        }
+
+        // Paused or static previews disable animation scheduling.
+        AnimationScheduleInput paused = base;
+        paused.animPlaying = false;
+        CHECK(!shouldScheduleAnimation(paused));
+
+        for (int frames : {0, 1}) {
+            AnimationScheduleInput staticPreview = base;
+            staticPreview.animTotalFrames = frames;
+            CHECK(!shouldScheduleAnimation(staticPreview));
+        }
+
+        // Active upscaling phases (Running, Cancelling) disable animation scheduling.
+        for (JobPhase phase : {JobPhase::Running, JobPhase::Cancelling}) {
+            AnimationScheduleInput upscaling = base;
+            upscaling.jobPhase = phase;
+            CHECK(!shouldScheduleAnimation(upscaling));
+        }
+
+        // Terminal/idle job phases allow animation scheduling to resume.
+        for (JobPhase phase :
+             {JobPhase::Idle, JobPhase::Done, JobPhase::PartialFailure, JobPhase::Error, JobPhase::Cancelled}) {
+            AnimationScheduleInput inactive = base;
+            inactive.jobPhase = phase;
+            CHECK(shouldScheduleAnimation(inactive));
+        }
+    }
+
+    // 11. Animation schedule state transitions request a clock reset on resume
+    //     from focus loss, non-visibility, tab switch, or upscaling.
+    {
+        using upix::gui::JobPhase;
+
+        const AnimationScheduleInput playing{
+            .windowVisible = true,
+            .windowFocused = true,
+            .activeTab = 0,
+            .animPlaying = true,
+            .animTotalFrames = 12,
+            .jobPhase = JobPhase::Idle,
+        };
+        bool wasActive = false;
+        bool resetClock = false;
+
+        // First active tick resets clock once; subsequent steady ticks do not.
+        CHECK(updateAnimationScheduleState(playing, wasActive, resetClock));
+        CHECK(wasActive);
+        CHECK(resetClock);
+
+        CHECK(updateAnimationScheduleState(playing, wasActive, resetClock));
+        CHECK(wasActive);
+        CHECK(!resetClock);
+
+        // Focus loss suspends without resetting; regaining focus triggers clock reset.
+        AnimationScheduleInput unfocused = playing;
+        unfocused.windowFocused = false;
+        CHECK(!updateAnimationScheduleState(unfocused, wasActive, resetClock));
+        CHECK(!wasActive);
+        CHECK(!resetClock);
+
+        CHECK(updateAnimationScheduleState(playing, wasActive, resetClock));
+        CHECK(wasActive);
+        CHECK(resetClock);
+
+        // Upscaling Running -> Cancelling -> Done suspends and resets clock on Done.
+        AnimationScheduleInput running = playing;
+        running.jobPhase = JobPhase::Running;
+        CHECK(!updateAnimationScheduleState(running, wasActive, resetClock));
+        CHECK(!wasActive);
+        CHECK(!resetClock);
+
+        AnimationScheduleInput cancelling = playing;
+        cancelling.jobPhase = JobPhase::Cancelling;
+        CHECK(!updateAnimationScheduleState(cancelling, wasActive, resetClock));
+        CHECK(!wasActive);
+        CHECK(!resetClock);
+
+        AnimationScheduleInput done = playing;
+        done.jobPhase = JobPhase::Done;
+        CHECK(updateAnimationScheduleState(done, wasActive, resetClock));
+        CHECK(wasActive);
+        CHECK(resetClock);
+    }
+
+    // 12. Setting redrawFrames to 1 on an animation tick produces exactly one
+    //     poll cycle followed by a blocking wait.
+    {
+        int redrawFrames = 0;
+
+        // Animation tick raises redrawFrames to 1.
+        redrawFrames = std::max(redrawFrames, 1);
+        const auto dRender = decideEventWait({
+            .redrawFrames = redrawFrames,
+            .hasShotPath = false,
+            .minimized = false,
+            .noticeToastTimerActive = false,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(dRender.mode == EventWaitMode::Poll);
+
+        // Frame renders and decrements redrawFrames to 0; next iteration blocks.
+        --redrawFrames;
+        CHECK(redrawFrames == 0);
+        const auto dWait = decideEventWait({
+            .redrawFrames = redrawFrames,
+            .hasShotPath = false,
+            .minimized = false,
+            .noticeToastTimerActive = false,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(dWait.mode == EventWaitMode::WaitTimeout);
+        CHECK(dWait.timeoutMs == kIdleWaitTimeoutMs);
+    }
+
     std::printf("test_event_wait_policy: PASS\n");
     return 0;
 }
