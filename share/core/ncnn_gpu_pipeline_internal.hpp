@@ -459,17 +459,54 @@ auto run_prefetched_tile_batches(const T* input_data, int input_width, int input
 }
 
 #if NCNN_VULKAN
+// Returns true only on integrated GPUs (type == 1) whose unified host-visible
+// memory is selected over any separate device-local heap, matching
+// BudgetedVkBlobAllocator::select_memory_type_index. Discrete GPUs (type == 0)
+// and non-UMA devices return false so layout/quantize shaders operate on
+// device-local VRAM with vkCmdCopyBuffer DMA transfers instead of uncoalesced
+// PCIe shader accesses.
+inline bool use_direct_staging(const ncnn::VulkanDevice* vkdev) {
+    if (vkdev == nullptr || vkdev->info.type() != 1) {
+        return false;
+    }
+    constexpr uint32_t kAllMemoryTypes = ~uint32_t{0};
+    const uint32_t unified_index = vkdev->find_memory_index(kAllMemoryTypes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+    const uint32_t device_local_index = vkdev->find_memory_index(kAllMemoryTypes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                                 0, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    const auto& memory_properties = vkdev->info.physicalDeviceMemoryProperties();
+    if (unified_index >= memory_properties.memoryTypeCount) {
+        return false;
+    }
+    const uint32_t unified_heap_index = memory_properties.memoryTypes[unified_index].heapIndex;
+    if (unified_heap_index >= memory_properties.memoryHeapCount) {
+        return false;
+    }
+    if (device_local_index < memory_properties.memoryTypeCount) {
+        const uint32_t device_local_heap_index = memory_properties.memoryTypes[device_local_index].heapIndex;
+        if (device_local_heap_index < memory_properties.memoryHeapCount &&
+            device_local_heap_index < unified_heap_index &&
+            memory_properties.memoryHeaps[device_local_heap_index].size >
+                memory_properties.memoryHeaps[unified_heap_index].size) {
+            return false;
+        }
+    }
+    return vkdev->is_mappable(unified_index);
+}
+
 // Acquires blob + staging allocators, owns VkAllocGuard, and wires ncnn::Option.
 struct VkPipelineContext {
     ncnn::VkAllocator* blob = nullptr;
     ncnn::VkAllocator* staging = nullptr;
     VkAllocGuard alloc_guard;
     ncnn::Option opt;
+    bool direct_staging = false;
 
     VkPipelineContext(ncnn::VulkanDevice* vkdev, const ncnn::Option& base_opt,
                       size_t staging_pass_bytes = std::numeric_limits<size_t>::max())
         : blob(acquire_budgeted_blob_allocator(vkdev)), staging(vkdev->acquire_staging_allocator()),
-          alloc_guard(vkdev, blob, staging, staging_pass_bytes), opt(base_opt) {
+          alloc_guard(vkdev, blob, staging, staging_pass_bytes), opt(base_opt),
+          direct_staging(use_direct_staging(vkdev)) {
         opt.blob_vkallocator = blob;
         opt.workspace_vkallocator = blob;
         opt.staging_vkallocator = staging;
@@ -642,22 +679,30 @@ auto prepare_cpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* hwc_to_ch
     if (!prep.has_value()) return std::unexpected(prep.error());
     const size_t net_in_total = static_cast<size_t>(prep->pad_info.net_in_w) *
                                 static_cast<size_t>(prep->pad_info.net_in_h) * static_cast<size_t>(channels);
-    ncnn::VkMat in_staging_hwc;
+    ncnn::VkMat in_hwc;
     if constexpr (std::is_same_v<T, float>) {
-        if (!stage_raw_input_direct(vk_ctx.staging, tile_input_data, net_in_total * sizeof(float), 4u,
-                                    in_staging_hwc)) {
+        const bool staged =
+            vk_ctx.direct_staging
+                ? stage_raw_input_direct(vk_ctx.staging, tile_input_data, net_in_total * sizeof(float), 4u, in_hwc)
+                : stage_raw_input(cmd, vk_ctx.staging, tile_input_data, net_in_total * sizeof(float), 4u, vk_ctx.opt,
+                                  in_hwc, batch_keepalive);
+        if (!staged) {
             return std::unexpected(EngineError{210, "Vulkan input upload failed (staging)"});
         }
-        record_hwc_to_chw(cmd, hwc_to_chw_pipeline, in_staging_hwc, prep->in_gpu_chw,
-                          prep->pad_info.net_in_w, prep->pad_info.net_in_h, channels);
+        record_hwc_to_chw(cmd, hwc_to_chw_pipeline, in_hwc, prep->in_gpu_chw, prep->pad_info.net_in_w,
+                          prep->pad_info.net_in_h, channels);
     } else {
-        if (!stage_u8_input_direct(vk_ctx.staging, tile_input_data, net_in_total, in_staging_hwc)) {
+        const bool staged = vk_ctx.direct_staging
+                                ? stage_u8_input_direct(vk_ctx.staging, tile_input_data, net_in_total, in_hwc)
+                                : stage_u8_input(cmd, vk_ctx.staging, tile_input_data, net_in_total, vk_ctx.opt, in_hwc,
+                                                 batch_keepalive);
+        if (!staged) {
             return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
         }
-        record_hwc_u8_to_chw(cmd, hwc_to_chw_pipeline, in_staging_hwc, prep->in_gpu_chw,
-                             prep->pad_info.net_in_w, prep->pad_info.net_in_h, channels);
+        record_hwc_u8_to_chw(cmd, hwc_to_chw_pipeline, in_hwc, prep->in_gpu_chw, prep->pad_info.net_in_w,
+                             prep->pad_info.net_in_h, channels);
     }
-    batch_keepalive.emplace_back(std::move(in_staging_hwc));
+    batch_keepalive.emplace_back(std::move(in_hwc));
     return prep;
 }
 

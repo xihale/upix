@@ -44,11 +44,13 @@ namespace upix {
 #if NCNN_VULKAN
 namespace detail {
 
-// Bands flushed per chunk: direct-staging VkMat (owning the quantized bytes) +
-// where they land. Whole-frame tasks memcpy into their output buffer;
-// streaming tasks hand the finalized band to their row-band sink.
+// Bands flushed per chunk: either a direct-staging VkMat (integrated UMA GPUs)
+// or a host download scratch Mat (discrete GPUs) + where they land.
+// Whole-frame tasks memcpy into their output buffer; streaming tasks hand the
+// finalized band to their row-band sink.
 struct BandFlushCopy {
-    ncnn::VkMat staging;
+    ncnn::VkMat staging;                       // direct-staging path (integrated UMA GPUs)
+    ncnn::Mat scratch;                         // DMA download path (discrete GPUs)
     uint8_t* dst = nullptr;                    // whole-frame path
     const GPUTileTaskU8* sink_task = nullptr;  // streaming path
     int sink_row0 = 0;
@@ -64,11 +66,20 @@ struct PublishJob {
 
 static auto publish_band_copies(std::vector<BandFlushCopy>& copies) -> std::expected<void, EngineError> {
     for (auto& copy : copies) {
-        if (copy.staging.data == nullptr || copy.staging.mapped_ptr() == nullptr) {
-            return std::unexpected(EngineError{kErrOutOfMemory, "out of GPU memory mapping u8 queue band staging"});
+        const uint8_t* src_bytes = nullptr;
+        const bool is_direct_staging = !copy.staging.empty();
+        if (is_direct_staging) {
+            if (copy.staging.data == nullptr || copy.staging.mapped_ptr() == nullptr) {
+                return std::unexpected(EngineError{kErrOutOfMemory, "out of GPU memory mapping u8 queue band staging"});
+            }
+            copy.staging.allocator->invalidate(copy.staging.data);
+            src_bytes = static_cast<const uint8_t*>(copy.staging.mapped_ptr());
+        } else {
+            if (copy.scratch.data == nullptr) {
+                return std::unexpected(EngineError{kErrOutOfMemory, "out of host memory for u8 queue band scratch"});
+            }
+            src_bytes = static_cast<const uint8_t*>(copy.scratch.data);
         }
-        copy.staging.allocator->invalidate(copy.staging.data);
-        const auto* src_bytes = static_cast<const uint8_t*>(copy.staging.mapped_ptr());
         if (copy.dst != nullptr) {
             std::memcpy(copy.dst, src_bytes, copy.bytes);
         } else if (copy.sink_task != nullptr) {
@@ -82,8 +93,10 @@ static auto publish_band_copies(std::vector<BandFlushCopy>& copies) -> std::expe
                     "output sink failed (unknown exception)"});
             }
         }
-        copy.staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
-        copy.staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+        if (is_direct_staging) {
+            copy.staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
+            copy.staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+        }
     }
     return {};
 }
@@ -366,6 +379,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 uint8_t inflight_slot_mask = 0;  // 2-bit bitmask of chunk slots (bit 0 / bit 1) touching this slot
                 ncnn::VkMat acc;
                 ncnn::VkMat weight;
+                ncnn::VkMat u8; // quantized words for the band (device-local when !direct_staging)
             };
             int band_rows = 0;
             int band_count = 0;
@@ -476,6 +490,8 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             return {};
         }
 
+        const bool direct_staging = detail::use_direct_staging(vkdev_);
+
         // OOM preflight: band accumulator ring + weight maps + u8 staging +
         // the u8 input upload summed over tasks, plus the shared per-tile
         // working set counted once (max across tasks).
@@ -495,9 +511,12 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             staging_pass_bytes +=
                 ((in_total + 3u) & ~size_t(3u)) +
                 static_cast<size_t>(state.band_u8_words) * 4u;
+            const size_t band_u8_resident_words = direct_staging ? 0u : static_cast<size_t>(state.band_u8_words);
             const size_t task_resident_bytes =
                 state.band_ring_slots *
-                    (static_cast<size_t>(state.band_acc_elems) + static_cast<size_t>(state.band_weight_elems)) * 4 +
+                    (static_cast<size_t>(state.band_acc_elems) + static_cast<size_t>(state.band_weight_elems) +
+                     band_u8_resident_words) *
+                    4 +
                 in_total;
             preflight_vram.add_task(task_resident_bytes,
                                     detail::tile_working_set_bytes(task.config, task.channels, model_prepadding_));
@@ -549,11 +568,22 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             for (auto& slot : state.band_slots) {
                 slot.acc.create(state.band_acc_elems, 4u, blob_vkallocator);
                 slot.weight.create(state.band_weight_elems, 4u, blob_vkallocator);
+                if (!direct_staging) {
+                    // u8 band staging as uint32 words: whole-word stores in the
+                    // quantize kernel never cross the allocation or the
+                    // descriptor range.
+                    slot.u8.create(state.band_u8_words, 4u, blob_vkallocator);
+                }
                 if (auto oom = detail::check_vkmat_allocated(slot.acc, "u8 queue band output accumulator")) {
                     return std::unexpected(*oom);
                 }
                 if (auto oom = detail::check_vkmat_allocated(slot.weight, "u8 queue band weight map")) {
                     return std::unexpected(*oom);
+                }
+                if (!direct_staging) {
+                    if (auto oom = detail::check_vkmat_allocated(slot.u8, "u8 queue band output staging")) {
+                        return std::unexpected(*oom);
+                    }
                 }
             }
         }
@@ -644,6 +674,9 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 for (auto& slot : st.band_slots) {
                     leaked->mats.push_back(std::move(slot.acc));
                     leaked->mats.push_back(std::move(slot.weight));
+                    if (!slot.u8.empty()) {
+                        leaked->mats.push_back(std::move(slot.u8));
+                    }
                 }
             }
             if (u8_queue_runtime_) {
@@ -879,26 +912,32 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                                       static_cast<size_t>(state.task->channels);
             const size_t active_u8_words = (band_bytes + 3u) / 4u;
 
-            // Reclaim any staging buffers already copied by HostPublisher so
-            // VkStagingAllocator can reuse them on the main thread.
-            runtime->host_publisher.reclaim_retired_staging();
+            detail::BandFlushCopy copy;
+            if (direct_staging) {
+                // Reclaim any staging buffers already copied by HostPublisher so
+                // VkStagingAllocator can reuse them on the main thread.
+                runtime->host_publisher.reclaim_retired_staging();
 
-            // Allocate a word-padded direct-staging VkMat for the quantize
-            // shader so kNormalizeQuantizeByWeightComp writes directly to
-            // host-visible memory without a device-local u8 copy or host scratch.
-            ncnn::VkMat out_staging;
-            out_staging.create(static_cast<int>(active_u8_words), 4u, 1, dl_opt.staging_vkallocator);
-            if (auto oom = detail::check_vkmat_allocated(out_staging, "u8 queue band output staging")) {
-                return std::unexpected(*oom);
-            }
-            if (out_staging.mapped_ptr() == nullptr) {
-                return std::unexpected(
-                    EngineError{kErrOutOfMemory, "out of GPU memory mapping u8 queue band output staging"});
+                // Allocate a word-padded direct-staging VkMat for the quantize
+                // shader so kNormalizeQuantizeByWeightComp writes directly to
+                // host-visible memory without a device-local u8 copy or host scratch.
+                ncnn::VkMat out_staging;
+                out_staging.create(static_cast<int>(active_u8_words), 4u, 1, dl_opt.staging_vkallocator);
+                if (auto oom = detail::check_vkmat_allocated(out_staging, "u8 queue band output staging")) {
+                    return std::unexpected(*oom);
+                }
+                if (out_staging.mapped_ptr() == nullptr) {
+                    return std::unexpected(
+                        EngineError{kErrOutOfMemory, "out of GPU memory mapping u8 queue band output staging"});
+                }
+                normalize_quantize_bindings[2] = out_staging;
+                copy.staging = std::move(out_staging);
+            } else {
+                normalize_quantize_bindings[2] = slot.u8;
             }
 
             normalize_quantize_bindings[0] = slot.acc;
             normalize_quantize_bindings[1] = slot.weight;
-            normalize_quantize_bindings[2] = out_staging;
 
             normalize_quantize_constants[0].i = band_pixels;
             normalize_quantize_constants[1].i = state.task->channels;
@@ -914,9 +953,18 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                                 normalize_quantize_bindings,
                                 normalize_quantize_constants,
                                 normalize_quantize_dispatcher);
+            normalize_quantize_bindings[2] = ncnn::VkMat();
 
-            detail::BandFlushCopy copy;
-            copy.staging = std::move(out_staging);
+            if (!direct_staging) {
+                const ncnn::VkMat download_src = (active_u8_words < static_cast<size_t>(state.band_u8_words))
+                                                     ? detail::flat_1d_vkmat_prefix(slot.u8, active_u8_words)
+                                                     : slot.u8;
+                ncnn::Mat band_scratch = detail::record_u8_download(cmd, download_src, dl_opt);
+                if (band_scratch.data == nullptr) {
+                    return std::unexpected(EngineError{kErrOutOfMemory, "out of host memory for u8 download scratch"});
+                }
+                copy.scratch = std::move(band_scratch);
+            }
             if (state.task->row_band_sink) {
                 copy.sink_task = state.task;
                 copy.sink_row0 = row0;

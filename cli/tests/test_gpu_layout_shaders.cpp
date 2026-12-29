@@ -259,6 +259,10 @@ int main() {
 
     ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(0);
     CHECK(vkdev != nullptr);
+    CHECK(!detail::use_direct_staging(nullptr));
+    if (vkdev->info.type() != 1) {
+        CHECK(!detail::use_direct_staging(vkdev));
+    }
 
     ncnn::VkAllocator* blob = vkdev->acquire_blob_allocator();
     ncnn::VkAllocator* staging = vkdev->acquire_staging_allocator();
