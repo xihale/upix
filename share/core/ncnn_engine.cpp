@@ -1468,6 +1468,7 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
                 net_->opt.use_fp16_packed = false;
                 net_->opt.use_fp16_storage = false;
                 net_->opt.use_fp16_arithmetic = false;
+                net_->opt.use_fp16_uniform = false;
                 net_->opt.use_int8_storage = false;
                 net_->opt.use_cooperative_matrix = false;
                 net_->opt.use_subgroup_ops = false;
@@ -1487,24 +1488,19 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
                 if (!profile) {
                     fallback_cpu("GPU lacks frozen SPIR-V pack features");
                 } else {
-                    apply_profile(net_->opt, *profile, caps.subgroup_ops, caps.discrete);
+                    apply_profile(net_->opt, *profile, caps.subgroup_ops, caps.discrete, caps.fp16_uniform);
                     net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
                         kIsAndroid, default_opt.openmp_blocktime, openmp_blocktime_env,
                         /*is_gpu=*/true);
                     net_->opt.num_threads = 1;
-                    LOG_INFO(
-                        "Engine",
-                        "Vulkan precision profile={} key=0x{:x} fp16_packed={:d} "
-                        "fp16_storage={:d} fp16_arithmetic={:d} int8_storage={:d} "
-                        "local_memory={:d} cooperative_matrix={:d} subgroup_ops={:d}",
-                        profile_name(*profile), option_key(net_->opt),
-                        net_->opt.use_fp16_packed,
-                        net_->opt.use_fp16_storage,
-                        net_->opt.use_fp16_arithmetic,
-                        net_->opt.use_int8_storage,
-                        net_->opt.use_shader_local_memory,
-                        net_->opt.use_cooperative_matrix,
-                        net_->opt.use_subgroup_ops);
+                    LOG_INFO("Engine",
+                             "Vulkan precision profile={} key=0x{:x} fp16_packed={:d} "
+                             "fp16_storage={:d} fp16_arithmetic={:d} fp16_uniform={:d} int8_storage={:d} "
+                             "local_memory={:d} cooperative_matrix={:d} subgroup_ops={:d}",
+                             profile_name(*profile), option_key(net_->opt), net_->opt.use_fp16_packed,
+                             net_->opt.use_fp16_storage, net_->opt.use_fp16_arithmetic, net_->opt.use_fp16_uniform,
+                             net_->opt.use_int8_storage, net_->opt.use_shader_local_memory,
+                             net_->opt.use_cooperative_matrix, net_->opt.use_subgroup_ops);
                 }
             }
         } else {

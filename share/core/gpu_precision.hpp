@@ -18,15 +18,17 @@
 // use_shader_local_memory is ON for Discrete and DiscreteTensorCore on discrete
 // GPUs (shared-memory tiling for winograd/gemm/deconvolution) and OFF on
 // Integrated or non-discrete APUs (matching ncnn::Net::load_param()'s
-// `info.type() != 0` rule so the frozen pack key never diverges). The vendored
-// ncnn overlay patches lfpvec4 under
+// `info.type() != 0` rule so the frozen pack key never diverges). When
+// use_fp16_uniform is also enabled on discrete GPUs advertising
+// support_fp16_uniform(), upstream ncnn uses native f16vec4 local memory; when
+// false, the vendored ncnn overlay patches lfpvec4 under
 // fp16_storage + fp16_arithmetic (without fp16_uniform) to use portable uvec2
 // + packFloat2x16/unpackFloat2x16 instead of uint64_t + pack64, eliminating
 // local-memory pack4 compile holes under the frozen dump. fp16 arithmetic
 // alone only drops erf and celu, which no SR model uses.
 //
-// int8 storage stays on (u8 tile queue). Uniform-as-fp16/int8 stays off so a
-// missing VkFeature does not desync the pack key.
+// int8 storage stays on (u8 tile queue). int8 uniform stays off so a missing
+// VkFeature does not desync the pack key.
 
 #include <platform.h>
 #include <option.h>
@@ -51,6 +53,7 @@ struct GpuFeatureCaps {
     bool fp16_packed = false;
     bool fp16_storage = false;
     bool fp16_arithmetic = false;
+    bool fp16_uniform = false;
     bool int8_packed = false;
     bool int8_storage = false;
     bool cooperative_matrix = false;
@@ -86,14 +89,14 @@ inline const char* profile_name(GpuPrecisionProfile profile) {
 }
 
 inline void apply_profile(ncnn::Option& opt, GpuPrecisionProfile profile, bool use_subgroup_ops = false,
-                          bool allow_shader_local_memory = true) {
+                          bool allow_shader_local_memory = true, bool use_fp16_uniform = false) {
     const bool fp16_arith =
         profile == GpuPrecisionProfile::Discrete || profile == GpuPrecisionProfile::DiscreteTensorCore;
     const bool tensor_core = profile == GpuPrecisionProfile::DiscreteTensorCore;
     opt.use_fp16_packed = true;
     opt.use_fp16_storage = true;
     opt.use_fp16_arithmetic = fp16_arith;
-    opt.use_fp16_uniform = false;
+    opt.use_fp16_uniform = fp16_arith && allow_shader_local_memory && use_fp16_uniform;
     opt.use_int8_packed = true;
     opt.use_int8_storage = true;
     opt.use_int8_arithmetic = false;
@@ -114,6 +117,7 @@ inline GpuFeatureCaps gpu_feature_caps(const ncnn::GpuInfo& info) {
     caps.fp16_packed = info.support_fp16_packed();
     caps.fp16_storage = info.support_fp16_storage();
     caps.fp16_arithmetic = info.support_fp16_arithmetic();
+    caps.fp16_uniform = info.support_fp16_uniform();
     caps.int8_packed = info.support_int8_packed();
     caps.int8_storage = info.support_int8_storage();
     // Frozen SPIR-V pack compiles cooperative matrix shaders with
