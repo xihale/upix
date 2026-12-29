@@ -61,6 +61,7 @@ private val DockContainerShape = CircleShape
 internal fun BottomActionDock(
     modifier: Modifier = Modifier,
     isProcessing: Boolean,
+    startEnabled: Boolean = true,
     queueCount: Int = 0,
     hasBackupAvailable: Boolean = false,
     onShowQueue: () -> Unit,
@@ -93,6 +94,7 @@ internal fun BottomActionDock(
                 // 变错误红仍可点（点击即取消），避免「转圈不可控」的死端。
                 Button(
                     onClick = if (isProcessing) onStop else onStart,
+                    enabled = isProcessing || startEnabled,
                     colors = if (isProcessing) {
                         ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.error,

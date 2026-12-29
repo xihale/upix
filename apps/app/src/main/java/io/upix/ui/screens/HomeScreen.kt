@@ -68,6 +68,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import io.upix.R
+import io.upix.isOutputSizingInvalid
 import io.upix.data.model.ConnectionState
 import io.upix.data.model.ModelInfo
 import io.upix.data.model.ProcessingTask
@@ -181,7 +182,8 @@ data class HomeCallbacks(
     val onSelectModelSource: (io.upix.data.repository.ModelSource) -> Unit = {},
     val onToggleTtaMode: (Boolean) -> Unit = {},
     val onToggleDoubleUpscale: (Boolean) -> Unit = {},
-    val onRefreshRemoteModelsIfEmpty: () -> Unit = {}
+    val onRefreshRemoteModelsIfEmpty: () -> Unit = {},
+    val onOutputSizingInvalidChanged: (Boolean) -> Unit = {}
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -251,7 +253,8 @@ fun HomeScreen(
         onSelectModelSource,
         onToggleTtaMode,
         onToggleDoubleUpscale,
-        onRefreshRemoteModelsIfEmpty
+        onRefreshRemoteModelsIfEmpty,
+        onOutputSizingInvalidChanged
     ) = callbacks
     val selectModelLabel = stringResource(R.string.home_model_select)
     val snackbarConnectedMessage = stringResource(R.string.home_snackbar_connected)
@@ -335,6 +338,34 @@ fun HomeScreen(
     val snackbarScope = rememberCoroutineScope()
     val prevConnectionState = remember { mutableStateOf(connectionState) }
     val isProcessing = processingUiState.isProcessing
+    var hasInvalidCustomDimensionDraft by remember { mutableStateOf(false) }
+    LaunchedEffect(state.outputSizingSettings.mode) {
+        if (state.outputSizingSettings.mode == OutputSizeMode.SCALE) {
+            hasInvalidCustomDimensionDraft = false
+        }
+    }
+    val onCustomDimensionInvalidChange = remember {
+        { invalid: Boolean -> hasInvalidCustomDimensionDraft = invalid }
+    }
+    val isCustomDraftInvalid =
+        state.outputSizingSettings.mode == OutputSizeMode.CUSTOM_PX && hasInvalidCustomDimensionDraft
+    val hasInvalidOutputSizing = remember(
+        state.outputSizingSettings,
+        state.selectedModel?.scaleFactor,
+        state.qualityEnhancementSettings.doubleUpscale,
+        state.useRemote,
+        previewInputSize,
+        isCustomDraftInvalid
+    ) {
+        isOutputSizingInvalid(
+            mainUiState = state,
+            hasInvalidOutputSizing = isCustomDraftInvalid,
+            previewInputSize = previewInputSize
+        )
+    }
+    LaunchedEffect(hasInvalidOutputSizing) {
+        onOutputSizingInvalidChanged(hasInvalidOutputSizing)
+    }
     LaunchedEffect(connectionState) {
         val previous = prevConnectionState.value
         if (previous != connectionState) {
@@ -575,6 +606,7 @@ fun HomeScreen(
                 onSelectOutputSizeMode = onSelectOutputSizeMode,
                 onSelectOutputScale = onSelectOutputScale,
                 onChangeOutputDimensions = onChangeOutputDimensions,
+                onCustomOutputDimensionInvalidChange = onCustomDimensionInvalidChange,
                 onPickResizeFilter = { showResizeFilterSheet = true },
                 onPickFormat = { showFormatSheet = true },
                 onSelectOutputFolder = onSelectOutputFolder,
@@ -606,16 +638,19 @@ fun HomeScreen(
             BottomActionDock(
                 modifier = Modifier.align(Alignment.BottomCenter),
                 isProcessing = isProcessing,
+                startEnabled = !hasInvalidOutputSizing,
                 hasBackupAvailable = hasBackupAvailable,
                 queueCount = queueCount,
                 onShowQueue = {
                     queueSheetVisible = true
                 },
                 onStart = {
-                    onStartProcessing {
-                        returnToModelPickerOnRemoteDismiss = false
-                        showModelSheet = false
-                        showRemoteModelsSheet = true
+                    if (!hasInvalidOutputSizing) {
+                        onStartProcessing {
+                            returnToModelPickerOnRemoteDismiss = false
+                            showModelSheet = false
+                            showRemoteModelsSheet = true
+                        }
                     }
                 },
                 onStop = onCancelProcessing,

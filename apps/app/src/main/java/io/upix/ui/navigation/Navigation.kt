@@ -30,6 +30,8 @@ import io.upix.restoreBackup
 import io.upix.shareImageSource
 import io.upix.shareImageSources
 import io.upix.shareQueuedBatchOutput
+import io.upix.isOutputSizingInvalid
+import io.upix.notifyInvalidOutputSize
 import io.upix.startProcessing
 import io.upix.ui.input.rememberInputSelection
 import io.upix.ui.components.RemoteModelsSheet
@@ -161,6 +163,8 @@ fun UpixNavigation(
                     }
             }
 
+            val hasInvalidOutputSizingState = remember { mutableStateOf(false) }
+
             val homeCallbacks = remember(
                 context,
                 mainViewModel,
@@ -169,7 +173,8 @@ fun UpixNavigation(
                 inputSelection,
                 logRepository,
                 scope,
-                navController
+                navController,
+                hasInvalidOutputSizingState
             ) {
                 HomeCallbacks(
                     onClearRemoteFallbackMessage = processingViewModel::clearRemoteFallbackMessage,
@@ -202,21 +207,31 @@ fun UpixNavigation(
                             processingViewModel = processingViewModel,
                             logRepository = logRepository,
                             startQueueWithWritePermissionCheck = inputSelection::startQueueWithWritePermissionCheck,
-                            onOpenModelDownload = onOpenModelDownload
+                            onOpenModelDownload = onOpenModelDownload,
+                            hasInvalidOutputSizing = hasInvalidOutputSizingState.value
                         )
                     },
                     onStartBatchQueue = {
                         val currentMainState = mainViewModel.uiState.value
-                        processingViewModel.syncPendingQueueDefaults(
-                            distributedMode = currentMainState.useRemote,
-                            outputDirectoryUri = currentMainState.selectedOutputDirectoryUri,
-                            overwriteOriginal = currentMainState.overwriteOriginalImage,
-                            backupOriginal = currentMainState.backupOriginalImage,
-                            processNestedFolders = currentMainState.processNestedFolders,
-                            skipSrMarkedInputs = currentMainState.skipSrMarkedInputs,
-                            modelName = currentMainState.selectedModel?.name
-                        )
-                        inputSelection.startQueueWithWritePermissionCheck(null)
+                        if (
+                            isOutputSizingInvalid(
+                                mainUiState = currentMainState,
+                                hasInvalidOutputSizing = hasInvalidOutputSizingState.value
+                            )
+                        ) {
+                            notifyInvalidOutputSize(context, logRepository)
+                        } else {
+                            processingViewModel.syncPendingQueueDefaults(
+                                distributedMode = currentMainState.useRemote,
+                                outputDirectoryUri = currentMainState.selectedOutputDirectoryUri,
+                                overwriteOriginal = currentMainState.overwriteOriginalImage,
+                                backupOriginal = currentMainState.backupOriginalImage,
+                                processNestedFolders = currentMainState.processNestedFolders,
+                                skipSrMarkedInputs = currentMainState.skipSrMarkedInputs,
+                                modelName = currentMainState.selectedModel?.name
+                            )
+                            inputSelection.startQueueWithWritePermissionCheck(null)
+                        }
                     },
                     onPauseBatchQueue = processingViewModel::pauseBatchQueue,
                     onRetryQueuedBatch = { batchId ->
@@ -308,6 +323,9 @@ fun UpixNavigation(
                         if (modelsViewModel.uiState.value.remoteModels.isEmpty()) {
                             modelsViewModel.refreshRemoteModels()
                         }
+                    },
+                    onOutputSizingInvalidChanged = { invalid ->
+                        hasInvalidOutputSizingState.value = invalid
                     }
                 )
             }

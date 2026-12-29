@@ -9,14 +9,25 @@ import io.upix.data.repository.DeviceRepository
 import io.upix.data.repository.EncoderSettings
 import io.upix.data.repository.ImageProcessingSession
 import io.upix.data.repository.ImageProcessingStore
+import io.upix.data.repository.InputSourceRepository
 import io.upix.data.repository.LogRepository
+import io.upix.data.repository.MAX_OUTPUT_DIM
 import io.upix.data.repository.ModelProvider
+import io.upix.data.repository.OutputSizeMode
+import io.upix.data.repository.OutputSizingSettings
+import io.upix.data.repository.PersistedQueueItemStatus
+import io.upix.data.repository.ProcessingCheckpointRepository
+import io.upix.data.repository.ProcessingQueueRepository
+import io.upix.data.repository.QualityEnhancementSettings
 import io.upix.network.CoordinatorClient
 import io.upix.ui.screens.home.needsModelSetup
 import io.upix.util.StringProvider
 import io.upix.viewmodel.MainDispatcherRule
 import io.upix.viewmodel.MainUiState
 import io.upix.viewmodel.MainViewModel
+import io.upix.viewmodel.ProcessingQueueItemSummary
+import io.upix.viewmodel.ProcessingUiState
+import io.upix.viewmodel.ProcessingViewModel
 import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,6 +45,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.shadows.ShadowToast
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -114,6 +126,167 @@ class ModelSetupGuidanceTest {
                     selectedImagePath = "content://images/1.png"
                 )
             )
+        )
+    }
+
+    @Test
+    fun startPreconditionReturnsInvalidOutputSizeForInvalidDraftOrOverflowingResolution() {
+        val baseState = MainUiState(
+            models = listOf(sampleModel),
+            selectedModel = sampleModel,
+            selectedImagePath = "content://images/1.png"
+        )
+
+        assertEquals(
+            StartPrecondition.INVALID_OUTPUT_SIZE,
+            resolveStartPrecondition(baseState, hasInvalidOutputSizing = true)
+        )
+        assertEquals(
+            StartPrecondition.INVALID_OUTPUT_SIZE,
+            resolveStartPrecondition(
+                baseState.copy(
+                    outputSizingSettings = OutputSizingSettings(
+                        mode = OutputSizeMode.CUSTOM_PX,
+                        outputWidth = MAX_OUTPUT_DIM + 1
+                    )
+                )
+            )
+        )
+        assertEquals(
+            StartPrecondition.INVALID_OUTPUT_SIZE,
+            resolveStartPrecondition(
+                baseState.copy(
+                    outputSizingSettings = OutputSizingSettings(
+                        mode = OutputSizeMode.SCALE,
+                        outputScale = 8.0
+                    )
+                ),
+                previewInputSize = 3000 to 3000
+            )
+        )
+        assertEquals(
+            StartPrecondition.INVALID_OUTPUT_SIZE,
+            resolveStartPrecondition(
+                baseState.copy(
+                    selectedModel = sampleModel.copy(scaleFactor = 4),
+                    qualityEnhancementSettings = QualityEnhancementSettings(doubleUpscale = true)
+                ),
+                previewInputSize = 2000 to 2000
+            )
+        )
+        assertEquals(
+            StartPrecondition.READY,
+            resolveStartPrecondition(
+                baseState.copy(
+                    outputSizingSettings = OutputSizingSettings(
+                        mode = OutputSizeMode.CUSTOM_PX,
+                        outputWidth = 4096
+                    )
+                ),
+                previewInputSize = 1000 to 1000
+            )
+        )
+    }
+
+    @Test
+    fun startProcessingBlocksEnqueueAndShowsToastWhenOutputSizingIsInvalid() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val appContext = RuntimeEnvironment.getApplication()
+            val logRepository = LogRepository()
+            val processingViewModel = createProcessingViewModel(logRepository)
+            advanceUntilIdle()
+
+            var startQueueCalled = false
+            val mainUiState = MainUiState(
+                models = listOf(sampleModel),
+                selectedModel = sampleModel,
+                selectedImagePath = "content://images/1.png",
+                outputSizingSettings = OutputSizingSettings(
+                    mode = OutputSizeMode.CUSTOM_PX,
+                    outputWidth = 2000
+                )
+            )
+
+            startProcessing(
+                context = appContext,
+                mainUiState = mainUiState,
+                processingUiState = ProcessingUiState(),
+                processingViewModel = processingViewModel,
+                logRepository = logRepository,
+                startQueueWithWritePermissionCheck = { startQueueCalled = true },
+                hasInvalidOutputSizing = true
+            )
+            advanceUntilIdle()
+
+            assertFalse(startQueueCalled)
+            assertTrue(processingViewModel.uiState.value.queueItems.isEmpty())
+            assertEquals(
+                appContext.getString(R.string.config_output_size_limit_error, MAX_OUTPUT_DIM),
+                ShadowToast.getTextOfLatestToast()
+            )
+        }
+
+    @Test
+    fun startProcessingBlocksPendingQueueWhenOutputSizingIsInvalid() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val appContext = RuntimeEnvironment.getApplication()
+            val logRepository = LogRepository()
+            val processingViewModel = createProcessingViewModel(logRepository)
+            advanceUntilIdle()
+
+            var startQueueCalled = false
+            val mainUiState = MainUiState(
+                models = listOf(sampleModel),
+                selectedModel = sampleModel,
+                selectedImagePath = "content://images/1.png"
+            )
+            val pendingQueueState = ProcessingUiState(
+                queueItems = listOf(
+                    ProcessingQueueItemSummary(
+                        id = "q-1",
+                        source = "content://images/1.png",
+                        modelName = sampleModel.name,
+                        distributedMode = false,
+                        createdAtEpochMs = 1_700_000_000_000L,
+                        status = PersistedQueueItemStatus.PENDING
+                    )
+                )
+            )
+
+            startProcessing(
+                context = appContext,
+                mainUiState = mainUiState,
+                processingUiState = pendingQueueState,
+                processingViewModel = processingViewModel,
+                logRepository = logRepository,
+                startQueueWithWritePermissionCheck = { startQueueCalled = true },
+                hasInvalidOutputSizing = true
+            )
+            advanceUntilIdle()
+
+            assertFalse(startQueueCalled)
+            assertEquals(
+                appContext.getString(R.string.config_output_size_limit_error, MAX_OUTPUT_DIM),
+                ShadowToast.getTextOfLatestToast()
+            )
+        }
+
+    private fun createProcessingViewModel(logRepository: LogRepository): ProcessingViewModel {
+        val appContext = RuntimeEnvironment.getApplication()
+        return ProcessingViewModel(
+            logRepository = logRepository,
+            modelRepository = MutableFakeModelProvider(),
+            inputSourceRepository = InputSourceRepository(appContext, logRepository),
+            batchOutputRepository = BatchOutputRepository(appContext),
+            checkpointRepository = ProcessingCheckpointRepository(appContext, logRepository),
+            queueRepository = ProcessingQueueRepository(appContext, logRepository),
+            nativeImageProcessingRepository = NoOpImageProcessingStore(),
+            ioDispatcher = mainDispatcherRule.testDispatcher,
+            defaultDispatcher = mainDispatcherRule.testDispatcher,
+            stringProvider = StringProvider { resId, formatArgs ->
+                appContext.getString(resId, *formatArgs)
+            },
+            probeSrMarker = { null }
         )
     }
 
