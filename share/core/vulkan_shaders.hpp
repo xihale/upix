@@ -1412,24 +1412,11 @@ void main()
 }
 )";
 
-// GroupNorm over a CHW blob in elempack-1 storage: fp16-as-u32-words when the
-// pack variant has NCNN_fp16_storage, plain fp32 words otherwise. Upstream
-// ncnn ships no Vulkan GroupNorm (CPU-only layer), so every GroupNorm inside a
-// GPU graph forces a device round-trip plus a full queue drain per call —
-// RealPLKSR carries 28 per tile. The engine registers a Layer that runs this
-// shader in-place instead.
-//
-// Two dispatch passes share one pipeline, selected by p.mode:
-//   0 = chunked reduce: N_blocks = min(h, 32) 256-wide WGs per group sum
-//                       (sum, sqsum) over balanced contiguous row chunks and
-//                       write partials to stats_data[(g * n_blocks + b) * 2].
-//   2 = normalize:      same N_blocks WGs per group load the N_blocks partials
-//                       for their group, reduce them in shared memory to
-//                       [mean, rstd], and normalize their row chunk in place.
-// Whole-word write ownership is kept over absolute buffer elements, so words
-// that straddle a row or channel boundary (odd w / 1D / 2D) are still written
-// exactly once with exact per-element group stats and channel weights.
-inline constexpr const char* kGroupNormComp = R"(
+// Shared compile-time GLSL fragments composed by kGroupNormComp,
+// kGroupNormPack4Comp, and kGroupNormPack8Comp. Scoped to this section and
+// #undef'd immediately after kGroupNormPack8Comp.
+#define UPIX_GROUPNORM_GLSL_PREAMBLE                                                                                   \
+    R"(
 #version 450
 
 #if NCNN_subgroup_ops
@@ -1438,9 +1425,10 @@ inline constexpr const char* kGroupNormComp = R"(
 #endif
 
 layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+)"
 
-layout (binding = 0) readonly buffer bottom_blob { uint bottom_data[]; };
-layout (binding = 1) writeonly buffer top_blob { uint top_data[]; };
+#define UPIX_GROUPNORM_GLSL_COMMON_DECLS                                                                               \
+    R"(
 layout (binding = 2) buffer stats_blob { float stats_data[]; };
 layout (binding = 3) readonly buffer weight_blob { uint weight_data[]; }; // gamma[channels] ++ beta[channels]
 
@@ -1465,30 +1453,27 @@ shared float s_sq[64];
 shared float s_sum[256];
 shared float s_sq[256];
 #endif
+)"
 
-float load_elem(uint e)
+#define UPIX_GROUPNORM_GLSL_LOAD_WEIGHT4                                                                               \
+    R"(
+vec4 load_weight4(uint c4)
 {
 #if NCNN_fp16_storage
-    const uint word = bottom_data[e >> 1];
-    return unpackHalf2x16((e & 1u) == 0u ? word : (word >> 16)).x;
+    return vec4(unpackHalf2x16(weight_data[2u * c4]),
+                unpackHalf2x16(weight_data[2u * c4 + 1u]));
 #else
-    return uintBitsToFloat(bottom_data[e]);
+    const uint base = 4u * c4;
+    return vec4(uintBitsToFloat(weight_data[base + 0u]),
+                uintBitsToFloat(weight_data[base + 1u]),
+                uintBitsToFloat(weight_data[base + 2u]),
+                uintBitsToFloat(weight_data[base + 3u]));
 #endif
 }
+)"
 
-// Weights ride the same record_upload auto-cast as every ncnn weight: the
-// buffer holds fp16 pairs under fp16-storage profiles and raw fp32 words
-// otherwise. Scalar float16_t SSBO members stay banned (Adreno).
-float load_weight(uint idx)
-{
-#if NCNN_fp16_storage
-    const uint word = weight_data[idx >> 1];
-    return unpackHalf2x16((idx & 1u) == 0u ? word : (word >> 16)).x;
-#else
-    return uintBitsToFloat(weight_data[idx]);
-#endif
-}
-
+#define UPIX_GROUPNORM_GLSL_REDUCE_SHARED                                                                              \
+    R"(
 void reduceShared(float s, float sq)
 {
 #if NCNN_subgroup_ops
@@ -1539,7 +1524,10 @@ void reduceShared(float s, float sq)
     if (tid == 0u)  { s_sum[0]   += s_sum[1];          s_sq[0]   += s_sq[1]; }
 #endif
 }
+)"
 
+#define UPIX_GROUPNORM_GLSL_MAIN_SETUP                                                                                 \
+    R"(
 void main()
 {
     const uint tid      = gl_LocalInvocationID.x;
@@ -1550,25 +1538,10 @@ void main()
     const uint rem_rows  = p.h % p.n_blocks;
     const uint row_start = block_id * base_rows + min(block_id, rem_rows);
     const uint row_stop  = row_start + base_rows + (block_id < rem_rows ? 1u : 0u);
+)"
 
-    const uint plane = p.w * p.h;
-    const uint block_begin = g * p.channels_g * p.cstep;
-
-    if (p.mode == 0u)
-    {
-        float s = 0.0;
-        float sq = 0.0;
-        for (uint q = 0u; q < p.channels_g; q++)
-        {
-            const uint seg_begin = block_begin + q * p.cstep + row_start * p.w;
-            const uint seg_end   = block_begin + q * p.cstep + row_stop * p.w;
-            for (uint e = seg_begin + tid; e < seg_end; e += 256u)
-            {
-                const float v = load_elem(e);
-                s  += v;
-                sq += v * v;
-            }
-        }
+#define UPIX_GROUPNORM_GLSL_MODE0_EPILOGUE                                                                             \
+    R"(
         reduceShared(s, sq);
 #if NCNN_subgroup_ops
         if (gl_SubgroupID == 0u && subgroupElect())
@@ -1582,7 +1555,10 @@ void main()
         }
         return;
     }
+)"
 
+#define UPIX_GROUPNORM_GLSL_REDUCE_STATS                                                                               \
+    R"(
 #if NCNN_subgroup_ops
     if (gl_SubgroupID == 0u)
     {
@@ -1658,7 +1634,69 @@ void main()
 
     const float mean = s_sum[0];
     const float rstd = s_sq[0];
+)"
 
+// GroupNorm over a CHW blob in elempack-1 storage: fp16-as-u32-words when the
+// pack variant has NCNN_fp16_storage, plain fp32 words otherwise. Upstream
+// ncnn ships no Vulkan GroupNorm (CPU-only layer), so every GroupNorm inside a
+// GPU graph forces a device round-trip plus a full queue drain per call —
+// RealPLKSR carries 28 per tile. The engine registers a Layer that runs this
+// shader in-place instead.
+//
+// Two dispatch passes share one pipeline, selected by p.mode:
+//   0 = chunked reduce: N_blocks = min(h, 32) 256-wide WGs per group sum
+//                       (sum, sqsum) over balanced contiguous row chunks and
+//                       write partials to stats_data[(g * n_blocks + b) * 2].
+//   2 = normalize:      same N_blocks WGs per group load the N_blocks partials
+//                       for their group, reduce them in shared memory to
+//                       [mean, rstd], and normalize their row chunk in place.
+// Whole-word write ownership is kept over absolute buffer elements, so words
+// that straddle a row or channel boundary (odd w / 1D / 2D) are still written
+// exactly once with exact per-element group stats and channel weights.
+inline constexpr const char* kGroupNormComp = UPIX_GROUPNORM_GLSL_PREAMBLE R"(
+layout (binding = 0) readonly buffer bottom_blob { uint bottom_data[]; };
+layout (binding = 1) writeonly buffer top_blob { uint top_data[]; };)" UPIX_GROUPNORM_GLSL_COMMON_DECLS R"(
+float load_elem(uint e)
+{
+#if NCNN_fp16_storage
+    const uint word = bottom_data[e >> 1];
+    return unpackHalf2x16((e & 1u) == 0u ? word : (word >> 16)).x;
+#else
+    return uintBitsToFloat(bottom_data[e]);
+#endif
+}
+
+// Weights ride the same record_upload auto-cast as every ncnn weight: the
+// buffer holds fp16 pairs under fp16-storage profiles and raw fp32 words
+// otherwise. Scalar float16_t SSBO members stay banned (Adreno).
+float load_weight(uint idx)
+{
+#if NCNN_fp16_storage
+    const uint word = weight_data[idx >> 1];
+    return unpackHalf2x16((idx & 1u) == 0u ? word : (word >> 16)).x;
+#else
+    return uintBitsToFloat(weight_data[idx]);
+#endif
+}
+)" UPIX_GROUPNORM_GLSL_REDUCE_SHARED UPIX_GROUPNORM_GLSL_MAIN_SETUP R"(
+    const uint plane = p.w * p.h;
+    const uint block_begin = g * p.channels_g * p.cstep;
+
+    if (p.mode == 0u)
+    {
+        float s = 0.0;
+        float sq = 0.0;
+        for (uint q = 0u; q < p.channels_g; q++)
+        {
+            const uint seg_begin = block_begin + q * p.cstep + row_start * p.w;
+            const uint seg_end   = block_begin + q * p.cstep + row_stop * p.w;
+            for (uint e = seg_begin + tid; e < seg_end; e += 256u)
+            {
+                const float v = load_elem(e);
+                s  += v;
+                sq += v * v;
+            }
+        })" UPIX_GROUPNORM_GLSL_MODE0_EPILOGUE UPIX_GROUPNORM_GLSL_REDUCE_STATS R"(
     for (uint q = 0u; q < p.channels_g; q++)
     {
         const uint c = g * p.channels_g + q;
@@ -1720,48 +1758,14 @@ void main()
 // Eliminates ncnn's pack/unpack dispatches around every GroupNorm layer.
 // p.channels_g and p.channels are in pack4 units; weight_blob remains scalar
 // (gamma[4*p.channels] ++ beta[4*p.channels]).
-inline constexpr const char* kGroupNormPack4Comp = R"(
-#version 450
-
-#if NCNN_subgroup_ops
-#extension GL_KHR_shader_subgroup_basic : enable
-#extension GL_KHR_shader_subgroup_arithmetic : enable
-#endif
-
-layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
+inline constexpr const char* kGroupNormPack4Comp = UPIX_GROUPNORM_GLSL_PREAMBLE R"(
 #if NCNN_fp16_storage
 layout (binding = 0) readonly buffer bottom_blob { uvec2 bottom_data[]; };
 layout (binding = 1) writeonly buffer top_blob { uvec2 top_data[]; };
 #else
 layout (binding = 0) readonly buffer bottom_blob { vec4 bottom_data[]; };
 layout (binding = 1) writeonly buffer top_blob { vec4 top_data[]; };
-#endif
-layout (binding = 2) buffer stats_blob { float stats_data[]; };
-layout (binding = 3) readonly buffer weight_blob { uint weight_data[]; };
-
-layout (push_constant) uniform parameter
-{
-    uint w;
-    uint h;
-    uint cstep;
-    uint channels_g;
-    uint channels;
-    uint mode;
-    uint affine;
-    float eps;
-    float inv_count;
-    uint n_blocks;
-} p;
-
-#if NCNN_subgroup_ops
-shared float s_sum[64];
-shared float s_sq[64];
-#else
-shared float s_sum[256];
-shared float s_sq[256];
-#endif
-
+#endif)" UPIX_GROUPNORM_GLSL_COMMON_DECLS R"(
 vec4 load_elem4(uint e)
 {
 #if NCNN_fp16_storage
@@ -1780,83 +1784,7 @@ void store_elem4(uint e, vec4 v)
     top_data[e] = v;
 #endif
 }
-
-vec4 load_weight4(uint c4)
-{
-#if NCNN_fp16_storage
-    return vec4(unpackHalf2x16(weight_data[2u * c4]),
-                unpackHalf2x16(weight_data[2u * c4 + 1u]));
-#else
-    const uint base = 4u * c4;
-    return vec4(uintBitsToFloat(weight_data[base + 0u]),
-                uintBitsToFloat(weight_data[base + 1u]),
-                uintBitsToFloat(weight_data[base + 2u]),
-                uintBitsToFloat(weight_data[base + 3u]));
-#endif
-}
-
-void reduceShared(float s, float sq)
-{
-#if NCNN_subgroup_ops
-    s = subgroupAdd(s);
-    sq = subgroupAdd(sq);
-    if (subgroupElect())
-    {
-        s_sum[gl_SubgroupID] = s;
-        s_sq[gl_SubgroupID] = sq;
-    }
-    barrier();
-    if (gl_SubgroupID == 0u)
-    {
-        float sum_s = 0.0;
-        float sum_sq = 0.0;
-        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize)
-        {
-            sum_s += s_sum[i];
-            sum_sq += s_sq[i];
-        }
-        sum_s = subgroupAdd(sum_s);
-        sum_sq = subgroupAdd(sum_sq);
-        if (subgroupElect())
-        {
-            s_sum[0] = sum_s;
-            s_sq[0] = sum_sq;
-        }
-    }
-#else
-    const uint tid = gl_LocalInvocationID.x;
-    s_sum[tid] = s;
-    s_sq[tid] = sq;
-    barrier();
-    if (tid < 128u) { s_sum[tid] += s_sum[tid + 128u]; s_sq[tid] += s_sq[tid + 128u]; }
-    barrier();
-    if (tid < 64u)  { s_sum[tid] += s_sum[tid + 64u];  s_sq[tid] += s_sq[tid + 64u]; }
-    barrier();
-    if (tid < 32u)  { s_sum[tid] += s_sum[tid + 32u];  s_sq[tid] += s_sq[tid + 32u]; }
-    barrier();
-    if (tid < 16u)  { s_sum[tid] += s_sum[tid + 16u];  s_sq[tid] += s_sq[tid + 16u]; }
-    barrier();
-    if (tid < 8u)   { s_sum[tid] += s_sum[tid + 8u];   s_sq[tid] += s_sq[tid + 8u]; }
-    barrier();
-    if (tid < 4u)   { s_sum[tid] += s_sum[tid + 4u];   s_sq[tid] += s_sq[tid + 4u]; }
-    barrier();
-    if (tid < 2u)   { s_sum[tid] += s_sum[tid + 2u];   s_sq[tid] += s_sq[tid + 2u]; }
-    barrier();
-    if (tid == 0u)  { s_sum[0]   += s_sum[1];          s_sq[0]   += s_sq[1]; }
-#endif
-}
-
-void main()
-{
-    const uint tid      = gl_LocalInvocationID.x;
-    const uint block_id = gl_GlobalInvocationID.y;
-    const uint g        = gl_GlobalInvocationID.z;
-
-    const uint base_rows = p.h / p.n_blocks;
-    const uint rem_rows  = p.h % p.n_blocks;
-    const uint row_start = block_id * base_rows + min(block_id, rem_rows);
-    const uint row_stop  = row_start + base_rows + (block_id < rem_rows ? 1u : 0u);
-
+)" UPIX_GROUPNORM_GLSL_LOAD_WEIGHT4 UPIX_GROUPNORM_GLSL_REDUCE_SHARED UPIX_GROUPNORM_GLSL_MAIN_SETUP R"(
     if (p.mode == 0u)
     {
         float s = 0.0;
@@ -1871,97 +1799,7 @@ void main()
                 s  += v.x + v.y + v.z + v.w;
                 sq += dot(v, v);
             }
-        }
-        reduceShared(s, sq);
-#if NCNN_subgroup_ops
-        if (gl_SubgroupID == 0u && subgroupElect())
-#else
-        if (tid == 0u)
-#endif
-        {
-            const uint off = (g * p.n_blocks + block_id) * 2u;
-            stats_data[off + 0u] = s_sum[0];
-            stats_data[off + 1u] = s_sq[0];
-        }
-        return;
-    }
-
-#if NCNN_subgroup_ops
-    if (gl_SubgroupID == 0u)
-    {
-        float ps = 0.0;
-        float psq = 0.0;
-        for (uint i = gl_SubgroupInvocationID; i < p.n_blocks; i += gl_SubgroupSize)
-        {
-            const uint off = (g * p.n_blocks + i) * 2u;
-            ps  += stats_data[off + 0u];
-            psq += stats_data[off + 1u];
-        }
-        const float total_s  = subgroupAdd(ps);
-        const float total_sq = subgroupAdd(psq);
-        if (subgroupElect())
-        {
-            const float m = total_s * p.inv_count;
-            const float v = max(total_sq * p.inv_count - m * m, 0.0);
-            s_sum[0] = m;
-            s_sq[0]  = inversesqrt(v + p.eps);
-        }
-    }
-    barrier();
-#else
-    if (p.n_blocks == 1u)
-    {
-        if (tid == 0u)
-        {
-            const float total_s  = stats_data[g * 2u + 0u];
-            const float total_sq = stats_data[g * 2u + 1u];
-            const float m = total_s * p.inv_count;
-            const float v = max(total_sq * p.inv_count - m * m, 0.0);
-            s_sum[0] = m;
-            s_sq[0]  = inversesqrt(v + p.eps);
-        }
-        barrier();
-    }
-    else
-    {
-        if (tid < 32u)
-        {
-            float ps = 0.0;
-            float psq = 0.0;
-            if (tid < p.n_blocks)
-            {
-                const uint off = (g * p.n_blocks + tid) * 2u;
-                ps  = stats_data[off + 0u];
-                psq = stats_data[off + 1u];
-            }
-            s_sum[tid] = ps;
-            s_sq[tid]  = psq;
-        }
-        barrier();
-        if (tid < 16u) { s_sum[tid] += s_sum[tid + 16u]; s_sq[tid] += s_sq[tid + 16u]; }
-        barrier();
-        if (tid < 8u)  { s_sum[tid] += s_sum[tid + 8u];  s_sq[tid] += s_sq[tid + 8u]; }
-        barrier();
-        if (tid < 4u)  { s_sum[tid] += s_sum[tid + 4u];  s_sq[tid] += s_sq[tid + 4u]; }
-        barrier();
-        if (tid < 2u)  { s_sum[tid] += s_sum[tid + 2u];  s_sq[tid] += s_sq[tid + 2u]; }
-        barrier();
-        if (tid == 0u)
-        {
-            const float total_s  = s_sum[0] + s_sum[1];
-            const float total_sq = s_sq[0]  + s_sq[1];
-            const float m = total_s * p.inv_count;
-            const float v = max(total_sq * p.inv_count - m * m, 0.0);
-            s_sum[0] = m;
-            s_sq[0]  = inversesqrt(v + p.eps);
-        }
-        barrier();
-    }
-#endif
-
-    const float mean = s_sum[0];
-    const float rstd = s_sq[0];
-
+        })" UPIX_GROUPNORM_GLSL_MODE0_EPILOGUE UPIX_GROUPNORM_GLSL_REDUCE_STATS R"(
     for (uint q = 0u; q < p.channels_g; q++)
     {
         const uint c4 = g * p.channels_g + q;
@@ -1983,48 +1821,14 @@ void main()
 // Processes pack8 tensors directly in place without convert_packing round-trips.
 // p.channels_g and p.channels are in pack8 units; weight_blob remains scalar
 // (gamma[8*p.channels] ++ beta[8*p.channels]).
-inline constexpr const char* kGroupNormPack8Comp = R"(
-#version 450
-
-#if NCNN_subgroup_ops
-#extension GL_KHR_shader_subgroup_basic : enable
-#extension GL_KHR_shader_subgroup_arithmetic : enable
-#endif
-
-layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
+inline constexpr const char* kGroupNormPack8Comp = UPIX_GROUPNORM_GLSL_PREAMBLE R"(
 #if NCNN_fp16_storage
 layout (binding = 0) readonly buffer bottom_blob { uvec4 bottom_data[]; };
 layout (binding = 1) writeonly buffer top_blob { uvec4 top_data[]; };
 #else
 layout (binding = 0) readonly buffer bottom_blob { vec4 bottom_data[]; };
 layout (binding = 1) writeonly buffer top_blob { vec4 top_data[]; };
-#endif
-layout (binding = 2) buffer stats_blob { float stats_data[]; };
-layout (binding = 3) readonly buffer weight_blob { uint weight_data[]; };
-
-layout (push_constant) uniform parameter
-{
-    uint w;
-    uint h;
-    uint cstep;
-    uint channels_g;
-    uint channels;
-    uint mode;
-    uint affine;
-    float eps;
-    float inv_count;
-    uint n_blocks;
-} p;
-
-#if NCNN_subgroup_ops
-shared float s_sum[64];
-shared float s_sq[64];
-#else
-shared float s_sum[256];
-shared float s_sq[256];
-#endif
-
+#endif)" UPIX_GROUPNORM_GLSL_COMMON_DECLS R"(
 void load_elem8(uint e, out vec4 lo, out vec4 hi)
 {
 #if NCNN_fp16_storage
@@ -2047,83 +1851,7 @@ void store_elem8(uint e, vec4 lo, vec4 hi)
     top_data[2u * e + 1u] = hi;
 #endif
 }
-
-vec4 load_weight4(uint c4)
-{
-#if NCNN_fp16_storage
-    return vec4(unpackHalf2x16(weight_data[2u * c4]),
-                unpackHalf2x16(weight_data[2u * c4 + 1u]));
-#else
-    const uint base = 4u * c4;
-    return vec4(uintBitsToFloat(weight_data[base + 0u]),
-                uintBitsToFloat(weight_data[base + 1u]),
-                uintBitsToFloat(weight_data[base + 2u]),
-                uintBitsToFloat(weight_data[base + 3u]));
-#endif
-}
-
-void reduceShared(float s, float sq)
-{
-#if NCNN_subgroup_ops
-    s = subgroupAdd(s);
-    sq = subgroupAdd(sq);
-    if (subgroupElect())
-    {
-        s_sum[gl_SubgroupID] = s;
-        s_sq[gl_SubgroupID] = sq;
-    }
-    barrier();
-    if (gl_SubgroupID == 0u)
-    {
-        float sum_s = 0.0;
-        float sum_sq = 0.0;
-        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize)
-        {
-            sum_s += s_sum[i];
-            sum_sq += s_sq[i];
-        }
-        sum_s = subgroupAdd(sum_s);
-        sum_sq = subgroupAdd(sum_sq);
-        if (subgroupElect())
-        {
-            s_sum[0] = sum_s;
-            s_sq[0] = sum_sq;
-        }
-    }
-#else
-    const uint tid = gl_LocalInvocationID.x;
-    s_sum[tid] = s;
-    s_sq[tid] = sq;
-    barrier();
-    if (tid < 128u) { s_sum[tid] += s_sum[tid + 128u]; s_sq[tid] += s_sq[tid + 128u]; }
-    barrier();
-    if (tid < 64u)  { s_sum[tid] += s_sum[tid + 64u];  s_sq[tid] += s_sq[tid + 64u]; }
-    barrier();
-    if (tid < 32u)  { s_sum[tid] += s_sum[tid + 32u];  s_sq[tid] += s_sq[tid + 32u]; }
-    barrier();
-    if (tid < 16u)  { s_sum[tid] += s_sum[tid + 16u];  s_sq[tid] += s_sq[tid + 16u]; }
-    barrier();
-    if (tid < 8u)   { s_sum[tid] += s_sum[tid + 8u];   s_sq[tid] += s_sq[tid + 8u]; }
-    barrier();
-    if (tid < 4u)   { s_sum[tid] += s_sum[tid + 4u];   s_sq[tid] += s_sq[tid + 4u]; }
-    barrier();
-    if (tid < 2u)   { s_sum[tid] += s_sum[tid + 2u];   s_sq[tid] += s_sq[tid + 2u]; }
-    barrier();
-    if (tid == 0u)  { s_sum[0]   += s_sum[1];          s_sq[0]   += s_sq[1]; }
-#endif
-}
-
-void main()
-{
-    const uint tid      = gl_LocalInvocationID.x;
-    const uint block_id = gl_GlobalInvocationID.y;
-    const uint g        = gl_GlobalInvocationID.z;
-
-    const uint base_rows = p.h / p.n_blocks;
-    const uint rem_rows  = p.h % p.n_blocks;
-    const uint row_start = block_id * base_rows + min(block_id, rem_rows);
-    const uint row_stop  = row_start + base_rows + (block_id < rem_rows ? 1u : 0u);
-
+)" UPIX_GROUPNORM_GLSL_LOAD_WEIGHT4 UPIX_GROUPNORM_GLSL_REDUCE_SHARED UPIX_GROUPNORM_GLSL_MAIN_SETUP R"(
     if (p.mode == 0u)
     {
         float s = 0.0;
@@ -2140,97 +1868,7 @@ void main()
                 s  += sum4.x + sum4.y + sum4.z + sum4.w;
                 sq += dot(lo, lo) + dot(hi, hi);
             }
-        }
-        reduceShared(s, sq);
-#if NCNN_subgroup_ops
-        if (gl_SubgroupID == 0u && subgroupElect())
-#else
-        if (tid == 0u)
-#endif
-        {
-            const uint off = (g * p.n_blocks + block_id) * 2u;
-            stats_data[off + 0u] = s_sum[0];
-            stats_data[off + 1u] = s_sq[0];
-        }
-        return;
-    }
-
-#if NCNN_subgroup_ops
-    if (gl_SubgroupID == 0u)
-    {
-        float ps = 0.0;
-        float psq = 0.0;
-        for (uint i = gl_SubgroupInvocationID; i < p.n_blocks; i += gl_SubgroupSize)
-        {
-            const uint off = (g * p.n_blocks + i) * 2u;
-            ps  += stats_data[off + 0u];
-            psq += stats_data[off + 1u];
-        }
-        const float total_s  = subgroupAdd(ps);
-        const float total_sq = subgroupAdd(psq);
-        if (subgroupElect())
-        {
-            const float m = total_s * p.inv_count;
-            const float v = max(total_sq * p.inv_count - m * m, 0.0);
-            s_sum[0] = m;
-            s_sq[0]  = inversesqrt(v + p.eps);
-        }
-    }
-    barrier();
-#else
-    if (p.n_blocks == 1u)
-    {
-        if (tid == 0u)
-        {
-            const float total_s  = stats_data[g * 2u + 0u];
-            const float total_sq = stats_data[g * 2u + 1u];
-            const float m = total_s * p.inv_count;
-            const float v = max(total_sq * p.inv_count - m * m, 0.0);
-            s_sum[0] = m;
-            s_sq[0]  = inversesqrt(v + p.eps);
-        }
-        barrier();
-    }
-    else
-    {
-        if (tid < 32u)
-        {
-            float ps = 0.0;
-            float psq = 0.0;
-            if (tid < p.n_blocks)
-            {
-                const uint off = (g * p.n_blocks + tid) * 2u;
-                ps  = stats_data[off + 0u];
-                psq = stats_data[off + 1u];
-            }
-            s_sum[tid] = ps;
-            s_sq[tid]  = psq;
-        }
-        barrier();
-        if (tid < 16u) { s_sum[tid] += s_sum[tid + 16u]; s_sq[tid] += s_sq[tid + 16u]; }
-        barrier();
-        if (tid < 8u)  { s_sum[tid] += s_sum[tid + 8u];  s_sq[tid] += s_sq[tid + 8u]; }
-        barrier();
-        if (tid < 4u)  { s_sum[tid] += s_sum[tid + 4u];  s_sq[tid] += s_sq[tid + 4u]; }
-        barrier();
-        if (tid < 2u)  { s_sum[tid] += s_sum[tid + 2u];  s_sq[tid] += s_sq[tid + 2u]; }
-        barrier();
-        if (tid == 0u)
-        {
-            const float total_s  = s_sum[0] + s_sum[1];
-            const float total_sq = s_sq[0]  + s_sq[1];
-            const float m = total_s * p.inv_count;
-            const float v = max(total_sq * p.inv_count - m * m, 0.0);
-            s_sum[0] = m;
-            s_sq[0]  = inversesqrt(v + p.eps);
-        }
-        barrier();
-    }
-#endif
-
-    const float mean = s_sum[0];
-    const float rstd = s_sq[0];
-
+        })" UPIX_GROUPNORM_GLSL_MODE0_EPILOGUE UPIX_GROUPNORM_GLSL_REDUCE_STATS R"(
     for (uint q = 0u; q < p.channels_g; q++)
     {
         const uint c8 = g * p.channels_g + q;
@@ -2254,6 +1892,14 @@ void main()
     }
 }
 )";
+
+#undef UPIX_GROUPNORM_GLSL_PREAMBLE
+#undef UPIX_GROUPNORM_GLSL_COMMON_DECLS
+#undef UPIX_GROUPNORM_GLSL_LOAD_WEIGHT4
+#undef UPIX_GROUPNORM_GLSL_REDUCE_SHARED
+#undef UPIX_GROUPNORM_GLSL_MAIN_SETUP
+#undef UPIX_GROUPNORM_GLSL_MODE0_EPILOGUE
+#undef UPIX_GROUPNORM_GLSL_REDUCE_STATS
 
 // Unpack an elempack-8 VkMat into elempack-4 (used when elempack == 8 arrives
 // at a GroupNorm layer whose channels_g % 8 != 0; ncnn 20260526's Packing_vulkan
