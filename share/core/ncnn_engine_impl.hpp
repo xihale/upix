@@ -299,6 +299,7 @@ public:
     int get_scale_factor() const override;
     bool scale_factor_detected() const override;
     int model_input_channels() const override;
+    size_t model_layer_count() const override;
 
     std::string debug_blob_scan(const uint8_t* input, int width, int height, int channels) override;
 
@@ -366,6 +367,7 @@ private:
     std::shared_ptr<ncnn::Pipeline> blend_tile_pipeline_;
     std::shared_ptr<ncnn::Pipeline> accumulate_tta_tile_pipeline_;
     std::shared_ptr<ncnn::Pipeline> normalize_output_pipeline_;
+    std::shared_ptr<ncnn::Pipeline> normalize_to_dst_output_pipeline_;
     std::shared_ptr<ncnn::Pipeline> normalize_quantize_output_pipeline_;
     bool gpu_layout_pipeline_ready_ = false;
     bool gpu_layout_u8_pipeline_ready_ = false;

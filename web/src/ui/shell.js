@@ -7,6 +7,7 @@ import { brandMark, icon } from './icons.js';
 import { bindPopoverListbox, segmented, stackField, statusDot } from './controls.js';
 import { animateTabEnter, closeDialogMorph, openDialogMorph } from './motion.js';
 import { loadLocale, resolveLocale, t } from '../i18n/index.js';
+import { normalizePowerPreference } from '../runtime/backends/probe.js';
 
 export const TABS = [
   { value: 'workbench', key: 'nav.workbench' },
@@ -140,14 +141,17 @@ export function mountShell({ root, store, actions, toastHost }) {
     options: ['gpu', 'npu', 'cpu'].map(d => ({ value: d, label: d.toUpperCase() })),
     onChange: v => actions.setSettings({ webnnDevice: v }),
   });
-  const webnnPower = segmented({
-    label: t('sheet.webnnPowerLabel'), fill: true, size: 'sm', value: store.get().settings.webnnPower,
+  const gpuPower = segmented({
+    label: t('sheet.gpuPowerLabel'),
+    fill: true,
+    size: 'sm',
+    value: normalizePowerPreference(store.get().settings.gpuPower ?? store.get().settings.webnnPower),
     options: [],
-    onChange: v => actions.setSettings({ webnnPower: v }),
+    onChange: v => actions.setSettings({ gpuPower: v }),
   });
   const deviceField = stackField(t('sheet.device'), webnnDevice.el);
-  const powerField = stackField(t('sheet.power'), webnnPower.el);
-  const webnnRows = h('div', { class: 'sub-group', hidden: true }, deviceField, powerField);
+  const powerField = stackField(t('sheet.power'), gpuPower.el);
+  const webnnRows = h('div', { class: 'sub-group', hidden: true }, deviceField);
   const sheetTitle = h('h2', { id: 'sheet-title', class: 'sheet-title' }, t('sheet.title'));
   const sheetCloseBtn = h('button', {
     type: 'button', class: 'icon-btn icon-btn-sm',
@@ -159,7 +163,7 @@ export function mountShell({ root, store, actions, toastHost }) {
     onclick: () => { closeSheet({ restoreFocus: false, instant: true }); store.set({ tab: 'runtime' }); },
   }, t('sheet.specsLink'));
   const sheetHead = h('div', { class: 'sheet-head' }, sheetTitle, sheetCloseBtn);
-  const sheetBody = h('div', { class: 'sheet-body' }, sheetSeg.el, sheetNote, webnnRows);
+  const sheetBody = h('div', { class: 'sheet-body' }, sheetSeg.el, sheetNote, webnnRows, powerField);
   const sheetFoot = h('div', { class: 'sheet-foot' }, specsBtn);
 
   const sheet = h('dialog', { class: 'sheet', 'aria-labelledby': 'sheet-title' },
@@ -373,8 +377,8 @@ export function mountShell({ root, store, actions, toastHost }) {
     brandEl.setAttribute('aria-label', t('nav.brandLabel'));
     sheetSeg.setLabel(t('sheet.title'));
     webnnDevice.setLabel(t('sheet.webnnDeviceLabel'));
-    webnnPower.setLabel(t('sheet.webnnPowerLabel'));
-    webnnPower.setOptions([
+    gpuPower.setLabel(t('sheet.gpuPowerLabel'));
+    gpuPower.setOptions([
       { value: 'default', label: t('sheet.powerDefault') },
       { value: 'low-power', label: t('sheet.powerLow') },
       { value: 'high-performance', label: t('sheet.powerHigh') },
@@ -462,7 +466,12 @@ export function mountShell({ root, store, actions, toastHost }) {
       } else text(sheetNote, activeCap?.reason || meta.shortFail || t('common.unavailable'));
     }
     const isNn = settings.backend === 'webnn';
+    const showPower = settings.backend !== 'wasm';
     webnnRows.hidden = !isNn;
+    powerField.hidden = !showPower;
+    if (showPower) {
+      gpuPower.set(normalizePowerPreference(settings.gpuPower ?? settings.webnnPower));
+    }
     if (isNn) {
       const nn = caps?.webnn;
       const devices = nn?.features?.webnnDevices;
@@ -472,7 +481,6 @@ export function mountShell({ root, store, actions, toastHost }) {
         title: !nn?.available || devices?.[d] === false ? t('sheet.deviceUnavailable', { device: d.toUpperCase() }) : undefined,
       })));
       webnnDevice.set(settings.webnnDevice);
-      webnnPower.set(settings.webnnPower);
     }
   });
 

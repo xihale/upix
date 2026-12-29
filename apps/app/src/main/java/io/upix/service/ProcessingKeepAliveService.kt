@@ -23,14 +23,17 @@ import io.upix.MainActivity
 import io.upix.R
 import io.upix.UpixApplication
 import io.upix.data.model.LocalItemPhase
+import io.upix.data.model.RemoteItemPhase
 import io.upix.util.AppLocale
 import io.upix.util.buildShareImageChooserIntent
 import io.upix.util.buildShareMultipleImagesChooserIntent
 import io.upix.util.resolveOutputViewUri
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -59,9 +62,10 @@ class ProcessingKeepAliveService : Service() {
 
     // PARTIAL_WAKE_LOCK 只保 CPU 不保 Wi-Fi：屏灭后 Wi-Fi 进省电态，厂商电源
     // 管理（HarmonyOS/MIUI）会直接掐掉 TCP——远程批处理“Connection lost while
-    // task(s) were running”的根因。仅在远程批处理（remoteMode=true）期间持有
-    // 低延迟 WifiLock，本地批处理或服务停止时释放。
+    // task(s) were running”的根因。仅在远程批处理非被动等待阶段持有有界低延迟
+    // WifiLock，远程 INFERENCE/ENCODING、本地批处理、超时或服务停止时释放。
     private var wifiLock: WifiManager.WifiLock? = null
+    private var wifiLockTimeoutJob: Job? = null
 
     @VisibleForTesting
     internal val isWakeLockHeld: Boolean
@@ -98,7 +102,7 @@ class ProcessingKeepAliveService : Service() {
             coordinator.state.collect { snapshot ->
                 if (snapshot.active) {
                     syncWakeLock(snapshot)
-                    syncWifiLock(snapshot.remoteMode)
+                    syncWifiLock(snapshot)
                     notifyProgress(snapshot)
                 } else {
                     stopKeepAlive()
@@ -138,7 +142,7 @@ class ProcessingKeepAliveService : Service() {
         )
         if (snapshot.active) {
             syncWakeLock(snapshot)
-            syncWifiLock(snapshot.remoteMode)
+            syncWifiLock(snapshot)
         } else {
             stopKeepAlive()
         }
@@ -190,7 +194,8 @@ class ProcessingKeepAliveService : Service() {
     private fun acquireOrRenewWakeLock(snapshot: ForegroundProgressSnapshot) {
         val now = SystemClock.elapsedRealtime()
         val phaseKey =
-            "${snapshot.runningTaskId}|${snapshot.completedItems}|${snapshot.currentItemName}|${snapshot.localPhase}"
+            "${snapshot.runningTaskId}|${snapshot.completedItems}|${snapshot.currentItemName}|" +
+                "${snapshot.localPhase}|${snapshot.remotePhase}"
         val progressKey = "$phaseKey|${snapshot.localInferencePercent}|${snapshot.remoteInferencePercent}"
 
         val lock = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as PowerManager)
@@ -203,7 +208,7 @@ class ProcessingKeepAliveService : Service() {
         val progressChanged = progressKey != lastWakeLockProgressKey
         val throttleElapsed = now - lastWakeLockRenewAtMs >= WAKE_LOCK_RENEW_MIN_INTERVAL_MS
 
-        if (needsInitialAcquire || phaseChanged || (progressChanged && throttleElapsed)) {
+        if (needsInitialAcquire || ((phaseChanged || progressChanged) && throttleElapsed)) {
             lock.acquire(WAKE_LOCK_TIMEOUT_MS)
             lastWakeLockRenewAtMs = now
             lastWakeLockPhaseKey = phaseKey
@@ -229,8 +234,11 @@ class ProcessingKeepAliveService : Service() {
         releaseWifiLock()
     }
 
-    private fun syncWifiLock(remoteMode: Boolean) {
-        if (remoteMode) {
+    private fun syncWifiLock(snapshot: ForegroundProgressSnapshot) {
+        val isPassiveRemoteWait =
+            snapshot.remotePhase == RemoteItemPhase.INFERENCE ||
+                snapshot.remotePhase == RemoteItemPhase.ENCODING
+        if (snapshot.remoteMode && !isPassiveRemoteWait) {
             acquireWifiLock()
         } else {
             releaseWifiLock()
@@ -239,23 +247,29 @@ class ProcessingKeepAliveService : Service() {
 
     private fun acquireWifiLock() {
         val existing = wifiLock
-        if (existing?.isHeld == true) {
-            return
+        if (existing?.isHeld != true) {
+            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            val lock = wifiManager.createWifiLock(mode, WIFI_LOCK_TAG)
+            lock.setReferenceCounted(false)
+            lock.acquire()
+            wifiLock = lock
         }
-        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        } else {
-            @Suppress("DEPRECATION")
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        wifiLockTimeoutJob?.cancel()
+        wifiLockTimeoutJob = serviceScope.launch {
+            delay(WIFI_LOCK_TIMEOUT_MS)
+            releaseWifiLock()
         }
-        val lock = wifiManager.createWifiLock(mode, WIFI_LOCK_TAG)
-        lock.setReferenceCounted(false)
-        lock.acquire()
-        wifiLock = lock
     }
 
     private fun releaseWifiLock() {
+        wifiLockTimeoutJob?.cancel()
+        wifiLockTimeoutJob = null
         wifiLock?.let { lock ->
             if (lock.isHeld) {
                 lock.release()
@@ -597,7 +611,8 @@ class ProcessingKeepAliveService : Service() {
         private const val WAKE_LOCK_TAG = "upix:processing-keepalive"
         private const val WIFI_LOCK_TAG = "upix:processing-wifilock"
         internal const val WAKE_LOCK_TIMEOUT_MS = 10L * 60L * 1_000L
-        private const val WAKE_LOCK_RENEW_MIN_INTERVAL_MS = 1_000L
+        internal const val WAKE_LOCK_RENEW_MIN_INTERVAL_MS = WAKE_LOCK_TIMEOUT_MS / 2L
+        internal const val WIFI_LOCK_TIMEOUT_MS = WAKE_LOCK_TIMEOUT_MS
         private const val PROGRESS_NOTIFY_MIN_INTERVAL_MS = 1_000L
         private const val SEPARATOR = " · "
     }

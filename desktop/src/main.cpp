@@ -3,6 +3,7 @@
 #include "app/idle_wait.hpp"
 #include "app/internal.hpp"
 #include "app/texture_upload_helpers.hpp"
+#include "app/vk_driver_scope.hpp"
 #include "app_state.hpp"
 #include "core/gpu_deep_idle.hpp"
 #include "core/serve/daemon_control.hpp"
@@ -71,6 +72,7 @@ struct WindowVisibilityFlags {
     bool minimized = false;
     bool occluded = false;
     bool hidden = false;
+    bool focused = false;
 
     bool isNonVisible() const { return minimized || occluded || hidden; }
 };
@@ -82,7 +84,33 @@ WindowVisibilityFlags queryWindowVisibility(SDL_Window* window) {
         .minimized = (flags & SDL_WINDOW_MINIMIZED) != 0,
         .occluded = (flags & SDL_WINDOW_OCCLUDED) != 0,
         .hidden = (flags & SDL_WINDOW_HIDDEN) != 0,
+        .focused = (flags & SDL_WINDOW_INPUT_FOCUS) != 0,
     };
+}
+
+upix::app::RedrawBudget sdlEventRedrawBudget(const SDL_Event& event) {
+    switch (event.type) {
+    case SDL_EVENT_WINDOW_SHOWN:
+    case SDL_EVENT_WINDOW_EXPOSED:
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_MAXIMIZED:
+    case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+    case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+    case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+    case SDL_EVENT_DROP_FILE:
+    case SDL_EVENT_DROP_COMPLETE:
+        return upix::app::RedrawBudget::LayoutSettle;
+    default:
+        return upix::app::RedrawBudget::SingleFrame;
+    }
 }
 
 } // namespace
@@ -156,27 +184,28 @@ int main(int argc, char** argv) {
         upix::Logger::instance().set_log_file(logsDir / "desktop.log");
     }
 
-    // Temporarily scope VK_LOADER_DRIVERS_SELECT ONLY during GUI Vulkan device init so
-    // in-process ncnn discrete-GPU compute inference still sees all Vulkan drivers!
+    // Temporarily scope Vulkan loader driver selection ONLY during GUI Vulkan
+    // initialization so in-process ncnn compute probing still sees all installed
+    // GPUs afterward. If scoped init or WSI presentation fails, clean up partial
+    // handles, restore the environment, and retry once unscoped.
 #ifndef _WIN32
-    const char* prevDriversEnv = std::getenv("VK_LOADER_DRIVERS_SELECT");
-    std::optional<std::string> savedDrivers = prevDriversEnv ? std::optional<std::string>(prevDriversEnv) : std::nullopt;
     setenv("VK_LOADER_LAYERS_DISABLE", "~all~", 0);
-    bool scopedIntel = false;
-    if (!savedDrivers.has_value() &&
-        (fs::exists("/usr/share/vulkan/icd.d/intel_icd.x86_64.json") ||
-         fs::exists("/usr/share/vulkan/icd.d/intel_icd.json"))) {
-        setenv("VK_LOADER_DRIVERS_SELECT", "intel*", 1);
-        scopedIntel = true;
-    }
 #endif
+    const auto driverScope = upix::app::detectVulkanDriverScope();
+    bool usedUnscopedFallback = false;
 
     SDL_Window* window = nullptr;
     ImGui_ImplVulkanH_Window* wd = &ctx.mainWindowData;
     VkImageUsageFlags extraUsage = 0;
 
     if (offscreen) {
-        upix::app::setupVulkan({}, false);
+        const bool vkOk = upix::app::runWithVulkanDriverScopeFallback(
+            driverScope, [&](bool /*scoped*/) { return upix::app::setupVulkan({}, false); },
+            [&]() { upix::app::cleanupVulkan(); }, &usedUnscopedFallback);
+        if (!vkOk) {
+            LOG_ERROR("Vulkan", "Failed to initialize Vulkan for offscreen rendering");
+            return 1;
+        }
         const uint32_t fbW = static_cast<uint32_t>(
             std::max<long>(1, std::lround(static_cast<float>(targetW) * offscreenScale)));
         const uint32_t fbH = static_cast<uint32_t>(
@@ -221,25 +250,50 @@ int main(int argc, char** argv) {
         uint32_t sdlExtCount = 0;
         const char* const* sdlExts = SDL_Vulkan_GetInstanceExtensions(&sdlExtCount);
         std::vector<const char*> extensions(sdlExts, sdlExts + sdlExtCount);
-        upix::app::setupVulkan(extensions, true);
 
         VkSurfaceKHR surface = VK_NULL_HANDLE;
-        if (!SDL_Vulkan_CreateSurface(window, ctx.instance, ctx.allocator, &surface)) {
-            LOG_ERROR("SDL", "SDL_Vulkan_CreateSurface failed: {}", SDL_GetError());
+        const bool vkOk = upix::app::runWithVulkanDriverScopeFallback(
+            driverScope,
+            [&](bool /*scoped*/) {
+                if (!upix::app::setupVulkan(extensions, true)) {
+                    return false;
+                }
+                if (!SDL_Vulkan_CreateSurface(window, ctx.instance, ctx.allocator, &surface)) {
+                    LOG_ERROR("SDL", "SDL_Vulkan_CreateSurface failed: {}", SDL_GetError());
+                    return false;
+                }
+                int w = 0, h = 0;
+                SDL_GetWindowSizeInPixels(window, &w, &h);
+                if (!upix::app::setupVulkanWindow(wd, surface, w, h, extraUsage)) {
+                    surface = VK_NULL_HANDLE;
+                    return false;
+                }
+                return true;
+            },
+            [&]() {
+                if (surface != VK_NULL_HANDLE && ctx.instance != VK_NULL_HANDLE) {
+                    vkDestroySurfaceKHR(ctx.instance, surface, ctx.allocator);
+                    surface = VK_NULL_HANDLE;
+                }
+                upix::app::cleanupVulkan();
+            },
+            &usedUnscopedFallback);
+        if (!vkOk) {
+            LOG_ERROR("Vulkan", "Failed to initialize Vulkan for windowed rendering");
+            SDL_DestroyWindow(window);
+            SDL_Quit();
             return 1;
         }
-
-        int w = 0, h = 0;
-        SDL_GetWindowSizeInPixels(window, &w, &h);
-        upix::app::setupVulkanWindow(wd, surface, w, h, extraUsage);
     }
 
-#ifndef _WIN32
-    if (scopedIntel) {
-        if (savedDrivers.has_value()) setenv("VK_LOADER_DRIVERS_SELECT", savedDrivers->c_str(), 1);
-        else unsetenv("VK_LOADER_DRIVERS_SELECT");
+    if (driverScope.has_value()) {
+        if (usedUnscopedFallback) {
+            LOG_INFO("Vulkan", "Scoped GUI Vulkan init ({}={}) failed; succeeded with unscoped fallback",
+                     driverScope->envVar, driverScope->value);
+        } else {
+            LOG_INFO("Vulkan", "Scoped GUI Vulkan init succeeded with {}={}", driverScope->envVar, driverScope->value);
+        }
     }
-#endif
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -360,6 +414,9 @@ int main(int argc, char** argv) {
     bool done = false;
     bool shotOk = true;
     bool wasNonVisible = false;
+    bool prevModalOpen = false;
+    bool windowFocused = !offscreen && queryWindowVisibility(window).focused;
+    bool animWasActive = false;
     int redrawFrames = 4;
     int renderedCount = 0;
     const int benchWarmup = 10;
@@ -380,13 +437,15 @@ int main(int argc, char** argv) {
 
     while (!done) {
         bool stateChanged = app.pollEvents();
-        if (stateChanged) redrawFrames = std::max(redrawFrames, 2);
+        if (stateChanged) upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::SingleFrame);
 
         if (!offscreen) {
             SDL_Event event;
             bool gotEvent = false;
             const auto visibilityBeforeWait = queryWindowVisibility(window);
             const bool nonVisibleBeforeWait = visibilityBeforeWait.isNonVisible();
+            windowFocused = visibilityBeforeWait.focused;
+            const auto jobPhaseBeforeWait = app.snapshotPtr()->job.phase;
             double sinceLastTick = 0.0;
             double toastRemainingSec = 0.0;
             if (!nonVisibleBeforeWait && ui.noticeToastTimerActive) {
@@ -403,13 +462,22 @@ int main(int argc, char** argv) {
                 .noticeToastTimerActive = ui.noticeToastTimerActive,
                 .noticeToastRemainingSec = toastRemainingSec,
             });
-            const auto stagingTrimWaitMs =
-                !nonVisibleBeforeWait ? upix::app::computeStagingTrimWaitMs(
-                                            upix::app::hasOversizedStagingBuffers() && ctx.pendingUploads.empty(),
-                                            ctx.lastStagingUploadAt, std::chrono::steady_clock::now())
-                                      : std::nullopt;
-            const bool animActive =
-                !nonVisibleBeforeWait && ui.activeTab == 0 && ui.animPlaying && ui.animTotalFrames > 1;
+            Sint32 stagingTrimWaitMs = -1;
+            if (!nonVisibleBeforeWait) {
+                if (const auto trimWait = upix::app::computeStagingTrimWaitMs(
+                        upix::app::hasOversizedStagingBuffers() && ctx.pendingUploads.empty(), ctx.lastStagingUploadAt,
+                        std::chrono::steady_clock::now())) {
+                    stagingTrimWaitMs = static_cast<Sint32>(*trimWait);
+                }
+            }
+            const bool animActive = upix::app::shouldScheduleAnimation({
+                .windowVisible = !nonVisibleBeforeWait,
+                .windowFocused = windowFocused,
+                .activeTab = ui.activeTab,
+                .animPlaying = ui.animPlaying,
+                .animTotalFrames = ui.animTotalFrames,
+                .jobPhase = jobPhaseBeforeWait,
+            });
             Sint32 animWaitMs = -1;
             if (animActive) {
                 const double sinceAnimMs =
@@ -427,19 +495,19 @@ int main(int argc, char** argv) {
                     waitMs = std::min(waitMs, upix::app::computeNoticeToastWaitMs(ui.noticeToastElapsedSec,
                                                                                   sinceLastTick, ui.noticeToastFading));
                 }
-                if (stagingTrimWaitMs.has_value()) {
-                    waitMs = std::min(waitMs, static_cast<Sint32>(*stagingTrimWaitMs));
+                if (stagingTrimWaitMs >= 0) {
+                    waitMs = std::min(waitMs, stagingTrimWaitMs);
                 }
                 gotEvent = (waitMs > 0) ? SDL_WaitEventTimeout(&event, waitMs) : SDL_PollEvent(&event);
             } else if (!nonVisibleBeforeWait && ui.noticeToastTimerActive) {
                 Sint32 waitMs =
                     upix::app::computeNoticeToastWaitMs(ui.noticeToastElapsedSec, sinceLastTick, ui.noticeToastFading);
-                if (stagingTrimWaitMs.has_value()) {
-                    waitMs = std::min(waitMs, static_cast<Sint32>(*stagingTrimWaitMs));
+                if (stagingTrimWaitMs >= 0) {
+                    waitMs = std::min(waitMs, stagingTrimWaitMs);
                 }
                 gotEvent = (waitMs > 0) ? SDL_WaitEventTimeout(&event, waitMs) : SDL_PollEvent(&event);
-            } else if (stagingTrimWaitMs.has_value()) {
-                Sint32 waitMs = static_cast<Sint32>(*stagingTrimWaitMs);
+            } else if (stagingTrimWaitMs >= 0) {
+                Sint32 waitMs = stagingTrimWaitMs;
                 if (wakeupEventType == 0u) {
                     waitMs = std::min(waitMs, static_cast<Sint32>(waitDecision.timeoutMs));
                 }
@@ -453,12 +521,11 @@ int main(int argc, char** argv) {
             std::vector<std::string> droppedPaths;
             while (gotEvent) {
                 if (wakeupEventType != 0u && event.type == wakeupEventType) {
-                    redrawFrames = std::max(redrawFrames, 2);
                     gotEvent = SDL_PollEvent(&event);
                     continue;
                 }
                 ImGui_ImplSDL3_ProcessEvent(&event);
-                redrawFrames = std::max(redrawFrames, 2);
+                upix::app::requestRedraw(redrawFrames, sdlEventRedrawBudget(event));
 
                 if (event.type == SDL_EVENT_QUIT)
                     done = true;
@@ -493,6 +560,16 @@ int main(int argc, char** argv) {
                     ui.holdCompareKey = false;
                     ui.holdCompareBtn = false;
                     ui.holdCompareActive = false;
+                    windowFocused = false;
+                    animWasActive = false;
+                }
+                if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED && window &&
+                    event.window.windowID == SDL_GetWindowID(window)) {
+                    if (!windowFocused) {
+                        ui.animLastTick = std::chrono::steady_clock::now();
+                        ui.animAccumMs = 0.0;
+                    }
+                    windowFocused = true;
                 }
                 if (event.type == SDL_EVENT_KEY_DOWN) {
 #ifdef __APPLE__
@@ -592,16 +669,20 @@ int main(int argc, char** argv) {
             }
             if (!droppedPaths.empty()) {
                 app.addPathsAsync(droppedPaths);
+                upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
             }
             if (app.pollEvents()) {
-                redrawFrames = std::max(redrawFrames, 2);
+                upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::SingleFrame);
             }
 
             if (done) break;
 
             const bool wasNonVisibleBefore = wasNonVisible;
-            const bool isNonVisible = queryWindowVisibility(window).isNonVisible();
+            const auto visibilityAfterEvents = queryWindowVisibility(window);
+            const bool isNonVisible = visibilityAfterEvents.isNonVisible();
+            windowFocused = visibilityAfterEvents.focused;
             if (upix::app::updateWindowVisibilityState(isNonVisible, wasNonVisible, redrawFrames)) {
+                animWasActive = false;
                 if (!wasNonVisibleBefore) {
                     upix::app::reclaimStagingBuffersOnNonVisible();
                 }
@@ -620,35 +701,51 @@ int main(int argc, char** argv) {
                 const double elapsed = ui.noticeToastElapsedSec +
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ui.noticeToastLastTick).count();
                 if (ui.noticeToastFading || elapsed >= upix::app::kNoticeAutoDismissSec) {
-                    redrawFrames = std::max(redrawFrames, 2);
+                    upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::SingleFrame);
                 }
             }
 
-            if (ui.activeTab == 0 && ui.animPlaying && ui.animTotalFrames > 1) {
+            const auto jobPhaseAfterEvents = app.snapshotPtr()->job.phase;
+            bool resetAnimClock = false;
+            if (upix::app::updateAnimationScheduleState(
+                    {
+                        .windowVisible = !isNonVisible,
+                        .windowFocused = windowFocused,
+                        .activeTab = ui.activeTab,
+                        .animPlaying = ui.animPlaying,
+                        .animTotalFrames = ui.animTotalFrames,
+                        .jobPhase = jobPhaseAfterEvents,
+                    },
+                    animWasActive, resetAnimClock)) {
                 const auto nowAnim = std::chrono::steady_clock::now();
-                const double dtMs = std::clamp(
-                    std::chrono::duration<double, std::milli>(nowAnim - ui.animLastTick).count(), 0.0, 250.0);
-                ui.animLastTick = nowAnim;
-                ui.animAccumMs += dtMs;
-                int guard = 0;
-                bool frameChanged = false;
-                while (ui.animAccumMs >= static_cast<double>(ui.currentAnimDelayMs()) && guard++ < 8) {
-                    ui.animAccumMs -= static_cast<double>(ui.currentAnimDelayMs());
-                    if (ui.animFrameIdx + 1 < ui.animTotalFrames) {
-                        ++ui.animFrameIdx;
-                        frameChanged = true;
-                    } else if (ui.animLoop) {
-                        ui.animFrameIdx = 0;
-                        frameChanged = true;
-                    } else {
-                        ui.animPlaying = false;
-                        ui.animAccumMs = 0.0;
-                        frameChanged = true;
-                        break;
+                if (resetAnimClock) {
+                    ui.animLastTick = nowAnim;
+                    ui.animAccumMs = 0.0;
+                } else {
+                    const double dtMs = std::clamp(
+                        std::chrono::duration<double, std::milli>(nowAnim - ui.animLastTick).count(), 0.0, 250.0);
+                    ui.animLastTick = nowAnim;
+                    ui.animAccumMs += dtMs;
+                    int guard = 0;
+                    bool frameChanged = false;
+                    while (ui.animAccumMs >= static_cast<double>(ui.currentAnimDelayMs()) && guard++ < 8) {
+                        ui.animAccumMs -= static_cast<double>(ui.currentAnimDelayMs());
+                        if (ui.animFrameIdx + 1 < ui.animTotalFrames) {
+                            ++ui.animFrameIdx;
+                            frameChanged = true;
+                        } else if (ui.animLoop) {
+                            ui.animFrameIdx = 0;
+                            frameChanged = true;
+                        } else {
+                            ui.animPlaying = false;
+                            ui.animAccumMs = 0.0;
+                            frameChanged = true;
+                            break;
+                        }
                     }
-                }
-                if (frameChanged) {
-                    redrawFrames = std::max(redrawFrames, 2);
+                    if (frameChanged) {
+                        upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::SingleFrame);
+                    }
                 }
             }
 
@@ -717,7 +814,7 @@ int main(int argc, char** argv) {
         dl->AddRectFilled(ImVec2(0, 0), winSize, gt.bg);
 
         if (upix::app::ensureStageTextures(ui, snap, offscreen || !shotPath.empty())) {
-            redrawFrames = std::max(redrawFrames, 2);
+            upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
         }
 
         ui.windowMaximized = !offscreen && window &&
@@ -736,7 +833,7 @@ int main(int argc, char** argv) {
                 done = true;
             }
             ui.requestWindowAction = 0;
-            redrawFrames = std::max(redrawFrames, 2);
+            upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
         }
         if (ui.prevRenderedTab < 0) {
             ui.prevRenderedTab = ui.activeTab;
@@ -746,6 +843,7 @@ int main(int argc, char** argv) {
                 ui.tabTransitionStartSec = ImGui::GetTime();
             }
             ui.prevRenderedTab = ui.activeTab;
+            upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
         }
         if (ui.activeTab == 0) {
             renderWorkbench(dl, winSize, ui, app, snap, window, &dlgFiles, &dlgFolder, &dlgOutDir);
@@ -768,11 +866,16 @@ int main(int argc, char** argv) {
                 const ImVec2 paneMin(0.0f, upix::ui::dp(upix::views::kTopbarH));
                 ImDrawList* fdl = ImGui::GetForegroundDrawList();
                 fdl->AddRectFilled(paneMin, winSize, upix::ui::withAlpha(gt.bg, (1.0f - ease) * 0.58f));
-                redrawFrames = std::max(redrawFrames, 2);
+                upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
             }
         }
         upix::app::renderNoticeToast(dl, winSize, ui, app, snap, redrawFrames);
         renderPairingModal(dl, winSize, ui, app, snap);
+        const bool modalOpen = ui.showModelPicker || ui.showIpPicker || !snap.host.pending_device.empty();
+        if (modalOpen != prevModalOpen) {
+            prevModalOpen = modalOpen;
+            upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
+        }
 
         if (ui.themeRevealActive) {
             const int curFbW = offscreen ? static_cast<int>(ctx.offscreen.width) : wd->Width;
@@ -828,7 +931,7 @@ int main(int argc, char** argv) {
                                    upix::ui::hairlinePx());
                 }
                 fdl->PopClipRect();
-                redrawFrames = std::max(redrawFrames, 2);
+                upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
             }
         }
 
@@ -865,7 +968,7 @@ int main(int argc, char** argv) {
                 }
                 app.setDarkMode(wantDark);
                 upix::ui::geist::mode() = wantDark ? upix::ui::geist::Mode::Dark : upix::ui::geist::Mode::Light;
-                redrawFrames = std::max(redrawFrames, 2);
+                upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
             }
         }
         if (offscreen) {
@@ -943,10 +1046,7 @@ int main(int argc, char** argv) {
                 done = true;
             }
         }
-        if (redrawFrames > 0) --redrawFrames;
-        if (upix::ui::motion::hasActiveMotion()) {
-            redrawFrames = std::max(redrawFrames, 2);
-        }
+        upix::app::completeFrameRedraw(redrawFrames, upix::ui::motion::hasActiveMotion());
     }
 
     dlgAlive->store(false, std::memory_order_release);

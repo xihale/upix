@@ -126,10 +126,20 @@ int main(int argc, char** argv) {
         upix::apply_profile(dgpu, upix::GpuPrecisionProfile::Discrete, false, true);
         opts.push_back({"discrete", dgpu});
 
+        ncnn::Option dgpu_fp16u;
+        dgpu_fp16u.use_vulkan_compute = true;
+        upix::apply_profile(dgpu_fp16u, upix::GpuPrecisionProfile::Discrete, false, true, true);
+        opts.push_back({"discrete_fp16u", dgpu_fp16u});
+
         ncnn::Option dgpu_sg;
         dgpu_sg.use_vulkan_compute = true;
         upix::apply_profile(dgpu_sg, upix::GpuPrecisionProfile::Discrete, true, true);
         opts.push_back({"discrete_subgroup", dgpu_sg});
+
+        ncnn::Option dgpu_sg_fp16u;
+        dgpu_sg_fp16u.use_vulkan_compute = true;
+        upix::apply_profile(dgpu_sg_fp16u, upix::GpuPrecisionProfile::Discrete, true, true, true);
+        opts.push_back({"discrete_subgroup_fp16u", dgpu_sg_fp16u});
 
         // ncnn::Net::load_param() clears use_shader_local_memory when
         // vkdev->info.type() != 0. Keep these keys in the pack so non-discrete
@@ -150,6 +160,11 @@ int main(int argc, char** argv) {
         dgpu_tc.use_vulkan_compute = true;
         upix::apply_profile(dgpu_tc, upix::GpuPrecisionProfile::DiscreteTensorCore, true, true);
         opts.push_back({"discrete_tensor_core", dgpu_tc});
+
+        ncnn::Option dgpu_tc_fp16u;
+        dgpu_tc_fp16u.use_vulkan_compute = true;
+        upix::apply_profile(dgpu_tc_fp16u, upix::GpuPrecisionProfile::DiscreteTensorCore, true, true, true);
+        opts.push_back({"discrete_tensor_core_fp16u", dgpu_tc_fp16u});
 
         ncnn::Option dgpu_tc_no_lm;
         dgpu_tc_no_lm.use_vulkan_compute = true;
