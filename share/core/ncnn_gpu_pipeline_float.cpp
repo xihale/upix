@@ -21,8 +21,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <expected>
 #include <format>
@@ -30,6 +32,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -40,15 +43,257 @@ namespace upix {
 #if NCNN_VULKAN
 namespace detail {
 
+struct FloatBandFlushCopy {
+    ncnn::VkMat staging;
+    float* dst = nullptr;
+    size_t bytes = 0;
+};
+
+struct FloatPublishJob {
+    std::vector<FloatBandFlushCopy> band_flush_copies;
+    size_t region_begin = 0;
+    size_t region_end = 0;
+};
+
+static auto publish_float_band_copies(std::vector<FloatBandFlushCopy>& copies) -> std::expected<void, EngineError> {
+    for (auto& copy : copies) {
+        if (copy.staging.data == nullptr || copy.staging.mapped_ptr() == nullptr) {
+            return std::unexpected(EngineError{kErrOutOfMemory, "out of GPU memory mapping float band staging"});
+        }
+        copy.staging.allocator->invalidate(copy.staging.data);
+        if (copy.dst != nullptr && copy.bytes > 0) {
+            std::memcpy(copy.dst, copy.staging.mapped_ptr(), copy.bytes);
+        }
+        copy.staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
+        copy.staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+    }
+    return {};
+}
+
+// Reusable ordered host publisher pooled per NCNNEngineImpl: offloads
+// direct-staging float band copies and progress_callback off the Vulkan
+// recording thread while preserving strict chunk order, synchronizing at the
+// end of every process_tiles_gpu call without respawning the worker thread.
+class FloatPooledHostPublisher {
+public:
+    FloatPooledHostPublisher() = default;
+    ~FloatPooledHostPublisher() { shutdown(); }
+
+    FloatPooledHostPublisher(const FloatPooledHostPublisher&) = delete;
+    FloatPooledHostPublisher& operator=(const FloatPooledHostPublisher&) = delete;
+
+    void begin_call(std::function<void(const FloatPublishJob&)> progress_fn) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        progress_fn_ = std::move(progress_fn);
+        call_cancelled_ = false;
+        error_.reset();
+        uncaught_exc_ = nullptr;
+        has_error_.store(false, std::memory_order_release);
+    }
+
+    void enqueue(FloatPublishJob job) {
+        ensure_started();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            queue_.push_back(std::move(job));
+        }
+        cv_.notify_one();
+    }
+
+    auto check_error() -> std::optional<EngineError> {
+        if (!has_error_.load(std::memory_order_acquire)) {
+            return std::nullopt;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        return error_;
+    }
+
+    // Reclaim completed staging VkMats on the producer thread so
+    // VkStagingAllocator::fastFree() never races with fastMalloc().
+    void reclaim_retired_staging() {
+        std::vector<ncnn::VkMat> to_release;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            to_release.swap(retired_staging_);
+        }
+    }
+
+    std::vector<ncnn::VkMat> take_retired_staging() {
+        std::vector<ncnn::VkMat> out;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            out.swap(retired_staging_);
+        }
+        return out;
+    }
+
+    auto finish_call() -> std::optional<EngineError> {
+        std::optional<EngineError> err;
+        std::exception_ptr exc;
+        std::vector<ncnn::VkMat> to_release;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            done_cv_.wait(lock, [&] { return queue_.empty() && !worker_busy_; });
+            to_release.swap(retired_staging_);
+            progress_fn_ = {};
+            err = std::move(error_);
+            error_.reset();
+            exc = uncaught_exc_;
+            uncaught_exc_ = nullptr;
+            has_error_.store(false, std::memory_order_release);
+        }
+        to_release.clear();
+        if (err.has_value()) {
+            return err;
+        }
+        if (exc) {
+            std::rethrow_exception(exc);
+        }
+        return std::nullopt;
+    }
+
+    void cancel_call() {
+        std::deque<FloatPublishJob> cancelled_jobs;
+        std::vector<ncnn::VkMat> to_release;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            call_cancelled_ = true;
+            cancelled_jobs.swap(queue_);
+            done_cv_.wait(lock, [&] { return queue_.empty() && !worker_busy_; });
+            to_release.swap(retired_staging_);
+            progress_fn_ = {};
+            error_.reset();
+            uncaught_exc_ = nullptr;
+            has_error_.store(false, std::memory_order_release);
+        }
+        cancelled_jobs.clear();
+        to_release.clear();
+    }
+
+    void detach_for_leak() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            call_cancelled_ = true;
+            shutdown_requested_ = true;
+            queue_.clear();
+            progress_fn_ = {};
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.detach();
+        }
+    }
+
+    void shutdown() {
+        if (worker_.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                call_cancelled_ = true;
+                shutdown_requested_ = true;
+                queue_.clear();
+            }
+            cv_.notify_all();
+            worker_.join();
+        }
+    }
+
+private:
+    void ensure_started() {
+        if (worker_.joinable()) {
+            return;
+        }
+        worker_ = std::jthread([this]() { run(); });
+    }
+
+    void run() {
+        while (true) {
+            FloatPublishJob job;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [&] { return shutdown_requested_ || !queue_.empty(); });
+                if (shutdown_requested_) {
+                    queue_.clear();
+                    done_cv_.notify_all();
+                    return;
+                }
+                if (queue_.empty()) {
+                    continue;
+                }
+                job = std::move(queue_.front());
+                queue_.pop_front();
+                worker_busy_ = true;
+            }
+            if (!has_error_.load(std::memory_order_acquire)) {
+                bool cancelled = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    cancelled = call_cancelled_;
+                }
+                if (!cancelled) {
+                    if (!job.band_flush_copies.empty()) {
+                        if (auto published = publish_float_band_copies(job.band_flush_copies); !published.has_value()) {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            if (!error_.has_value()) {
+                                error_ = published.error();
+                            }
+                            has_error_.store(true, std::memory_order_release);
+                        }
+                    }
+                    if (!has_error_.load(std::memory_order_acquire)) {
+                        try {
+                            if (progress_fn_) {
+                                progress_fn_(job);
+                            }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            if (!uncaught_exc_) {
+                                uncaught_exc_ = std::current_exception();
+                            }
+                            has_error_.store(true, std::memory_order_release);
+                        }
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (auto& copy : job.band_flush_copies) {
+                    if (!copy.staging.empty()) {
+                        retired_staging_.push_back(std::move(copy.staging));
+                    }
+                }
+                worker_busy_ = false;
+                if (queue_.empty()) {
+                    done_cv_.notify_all();
+                }
+            }
+        }
+    }
+
+    std::function<void(const FloatPublishJob&)> progress_fn_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::deque<FloatPublishJob> queue_;
+    std::vector<ncnn::VkMat> retired_staging_;
+    bool worker_busy_ = false;
+    bool call_cancelled_ = false;
+    bool shutdown_requested_ = false;
+    std::atomic<bool> has_error_{false};
+    std::optional<EngineError> error_;
+    std::exception_ptr uncaught_exc_;
+    std::jthread worker_;
+};
+
 struct FloatTileRuntimeState {
     // Command buffers are declared BEFORE watchdog_submitter so
-    // ~WatchdogSubmitter() always joins its 2 worker threads before any
+    // ~WatchdogSubmitter() always joins its FIFO worker thread before any
     // VkCompute is destroyed.
     std::unique_ptr<ncnn::VkCompute> init_cmd;
     std::array<std::unique_ptr<ncnn::VkCompute>, 2> chunk_cmds;
     WatchdogSubmitter watchdog_submitter;
+    FloatPooledHostPublisher host_publisher;
 
-    FloatTileRuntimeState() : watchdog_submitter(2) {}
+    FloatTileRuntimeState() : watchdog_submitter(1) {}
 };
 
 void FloatTileRuntimeStateDeleter::operator()(FloatTileRuntimeState* ptr) const noexcept { delete ptr; }
@@ -89,7 +334,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
     }
 
-    if (normalize_output_pipeline_ == nullptr) {
+    if (normalize_to_dst_output_pipeline_ == nullptr) {
         return std::unexpected(EngineError{212, "Vulkan normalize pipeline not available"});
     }
 
@@ -210,6 +455,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         std::vector<ncnn::VkMat> keepalive;
         std::vector<ncnn::VkMat> in_chw_pool;
         std::vector<ncnn::VkMat> in_chw_used;
+        std::vector<detail::FloatBandFlushCopy> band_flush_copies;
         size_t region_begin = 0;
         size_t region_end = 0;
         bool all_tiles_scheduled = false;
@@ -222,6 +468,26 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
     bool init_pending = false;
     std::future<int> init_future;
     ChunkSlot chunk_slots[2];
+
+    ProcessingProgress progress;
+    progress.total_tiles = static_cast<int>(regions.size());
+    progress.completed_tiles = 0;
+
+    runtime->host_publisher.begin_call([&regions, &progress, &progress_callback](const detail::FloatPublishJob& job) {
+        if (job.region_end > job.region_begin) {
+            detail::report_tile_progress_range(regions, job.region_begin, job.region_end, progress, progress_callback);
+        }
+    });
+
+    struct HostPublisherCallGuard {
+        detail::FloatTileRuntimeState*& runtime_ref;
+        bool finished = false;
+        ~HostPublisherCallGuard() {
+            if (!finished && runtime_ref != nullptr) {
+                runtime_ref->host_publisher.cancel_call();
+            }
+        }
+    } host_publisher_guard{runtime};
 
     auto leak_float_resources = [&](std::unique_ptr<ncnn::VkCompute> hung_cmd, std::vector<ncnn::VkMat> extra_mats) {
         struct StalledFloatContext {
@@ -248,18 +514,30 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                 leaked->mats.push_back(std::move(m));
             for (auto& m : cs.in_chw_used)
                 leaked->mats.push_back(std::move(m));
+            for (auto& copy : cs.band_flush_copies) {
+                if (!copy.staging.empty()) {
+                    leaked->mats.push_back(std::move(copy.staging));
+                }
+            }
             cs.keepalive.clear();
             cs.in_chw_pool.clear();
             cs.in_chw_used.clear();
+            cs.band_flush_copies.clear();
         }
         for (auto& slot : band_slots) {
             leaked->mats.push_back(std::move(slot.acc));
             leaked->mats.push_back(std::move(slot.weight));
         }
         if (float_tile_runtime_) {
+            float_tile_runtime_->host_publisher.cancel_call();
+            for (auto& m : float_tile_runtime_->host_publisher.take_retired_staging()) {
+                leaked->mats.push_back(std::move(m));
+            }
+            float_tile_runtime_->host_publisher.detach_for_leak();
             leaked->runtime = std::move(float_tile_runtime_);
         }
         runtime = nullptr;
+        host_publisher_guard.finished = true;
         vk_ctx.disarm();
         if (slot_vk_ctx[0].has_value()) {
             slot_vk_ctx[0]->disarm();
@@ -302,10 +580,10 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         return std::nullopt;
     };
 
-    // Declared AFTER band_slots, in_gpu_full, float_upload_staging, and
-    // chunk_slots so any unwinding exit drains every pending GPU submit via
-    // bounded wait_inflight() (+ leak on timeout) before any VkMat or allocator
-    // is destroyed.
+    // Declared AFTER band_slots, in_gpu_full, float_upload_staging, chunk_slots,
+    // progress, and host_publisher_guard so any unwinding exit drains every
+    // pending GPU submit via bounded wait_inflight() (+ leak on timeout) before
+    // host_publisher_guard cancels or any VkMat or allocator is destroyed.
     struct PendingSlotsGuard {
         decltype(drain_pending_slots)& drain;
         ~PendingSlotsGuard() { (void)drain(); }
@@ -313,15 +591,15 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
 
     auto fail_with_drain = [&](EngineError err) -> std::expected<void, EngineError> {
         auto stall = drain_pending_slots();
+        if (runtime != nullptr) {
+            runtime->host_publisher.cancel_call();
+            host_publisher_guard.finished = true;
+        }
         if (stall) {
             return std::unexpected(*stall);
         }
         return std::unexpected(std::move(err));
     };
-
-    ProcessingProgress progress;
-    progress.total_tiles = static_cast<int>(regions.size());
-    progress.completed_tiles = 0;
 
     const detail::NetIoIndexes net_io = detail::resolve_net_io_indexes(*net_);
     const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
@@ -382,8 +660,8 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         return {};
     };
 
-    auto flush_float_band = [&](ncnn::VkCompute& cmd, ncnn::Option& dl_opt, int b, int owner_chunk_slot,
-                                bool* depends_on_other_slot,
+    auto flush_float_band = [&](ncnn::VkCompute& cmd, ncnn::Option& dl_opt, int b,
+                                std::vector<detail::FloatBandFlushCopy>& copies, int owner_chunk_slot,
                                 const char* mismatch_msg) -> std::expected<void, EngineError> {
         BandSlot& slot = band_slots[band_geometry::slot_index(b, band_ring_slots)];
         if (slot.band != b) {
@@ -391,17 +669,34 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         }
         if (owner_chunk_slot >= 0) {
             const uint8_t owner_bit = static_cast<uint8_t>(1u << owner_chunk_slot);
-            const uint8_t other_bit = static_cast<uint8_t>(1u << (owner_chunk_slot ^ 1));
-            if ((slot.inflight_slot_mask & other_bit) != 0 && depends_on_other_slot != nullptr) {
-                *depends_on_other_slot = true;
-            }
             slot.inflight_slot_mask |= owner_bit;
         }
         const int row0 = b * band_rows;
         const int rows = std::min(band_rows, out_height - row0);
-        std::vector<ncnn::VkMat> band_bindings(2);
+        const size_t band_elems =
+            static_cast<size_t>(rows) * static_cast<size_t>(out_width) * static_cast<size_t>(channels);
+
+        // Reclaim any staging buffers already copied by FloatPooledHostPublisher
+        // so VkStagingAllocator can reuse them on the producer thread.
+        runtime->host_publisher.reclaim_retired_staging();
+
+        // Allocate a direct-staging VkMat so kNormalizeByWeightToDstComp writes
+        // normalized float pixels directly to host-visible memory without
+        // blocking submit_and_wait() on cmd.record_clone.
+        ncnn::VkMat out_staging;
+        out_staging.create(static_cast<int>(band_elems), 4u, 1, dl_opt.staging_vkallocator);
+        if (auto oom = detail::check_vkmat_allocated(out_staging, "float tile band output staging")) {
+            return std::unexpected(*oom);
+        }
+        if (out_staging.mapped_ptr() == nullptr) {
+            return std::unexpected(
+                EngineError{kErrOutOfMemory, "out of GPU memory mapping float tile band output staging"});
+        }
+
+        std::vector<ncnn::VkMat> band_bindings(3);
         band_bindings[0] = slot.acc;
         band_bindings[1] = slot.weight;
+        band_bindings[2] = out_staging;
         std::vector<ncnn::vk_constant_type> band_constants(2);
         band_constants[0].i = rows * out_width;
         band_constants[1].i = channels;
@@ -409,24 +704,15 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         band_dispatcher.w = rows * out_width;
         band_dispatcher.h = 1;
         band_dispatcher.c = 1;
-        cmd.record_pipeline(normalize_output_pipeline_.get(), band_bindings, band_constants, band_dispatcher);
-        // Flat 1-D Mat: ncnn writes total() elements, and a plain
-        // Mat(w, ptr, 4u) reports total() == cstep (w rounded up to 16
-        // bytes), which writes up to 3 elements past the caller's band
-        // buffer.
-        const size_t band_elems =
-            static_cast<size_t>(rows) * static_cast<size_t>(out_width) * static_cast<size_t>(channels);
-        float* band_dst =
+        cmd.record_pipeline(normalize_to_dst_output_pipeline_.get(), band_bindings, band_constants, band_dispatcher);
+
+        detail::FloatBandFlushCopy copy;
+        copy.staging = std::move(out_staging);
+        copy.dst =
             output_data + static_cast<size_t>(row0) * static_cast<size_t>(out_width) * static_cast<size_t>(channels);
-        ncnn::Mat band_cpu = detail::flat_1d_mat(band_elems, band_dst);
-        // Download only this band's valid prefix: the slot is sized for
-        // max_band_rows, and a capacity-vs-band shape mismatch makes
-        // record_clone reallocate the destination, silently losing the
-        // whole band.
-        cmd.record_clone(detail::flat_1d_vkmat_prefix(slot.acc, band_elems), band_cpu, dl_opt);
-        if (band_cpu.data != static_cast<void*>(band_dst)) {
-            return std::unexpected(EngineError{215, "Vulkan output staging replaced the caller's buffer"});
-        }
+        copy.bytes = band_elems * sizeof(float);
+        copies.push_back(std::move(copy));
+
         slot.band = -1; // released: the ring may reuse it
         slot.needs_clear = true;
         return {};
@@ -533,6 +819,17 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                                                    /*transient_gpu=*/true});
             }
 
+            if (auto pub_err = runtime->host_publisher.check_error()) {
+                return std::unexpected(*pub_err);
+            }
+            runtime->host_publisher.reclaim_retired_staging();
+            detail::FloatPublishJob pub_job;
+            pub_job.band_flush_copies = std::move(cs.band_flush_copies);
+            cs.band_flush_copies.clear();
+            pub_job.region_begin = cs.region_begin;
+            pub_job.region_end = cs.region_end;
+            runtime->host_publisher.enqueue(std::move(pub_job));
+
             // Fence signaled: return in_chw_used back to this slot's scratch pool
             // and release out_gpu keepalives before resetting the command buffer.
             const size_t pool_cap = submit_budget * (config.tta_mode ? size_t{2} : size_t{1});
@@ -552,8 +849,6 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                                     /*transient_gpu=*/true});
                 }
             }
-
-            detail::report_tile_progress_range(regions, cs.region_begin, cs.region_end, progress, progress_callback);
             return {};
         };
 
@@ -562,6 +857,9 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         while (region_cursor < regions.size()) {
             if (cancel_flag) {
                 return fail_with_drain(EngineError{3, "Processing cancelled"});
+            }
+            if (auto pub_err = runtime->host_publisher.check_error()) {
+                return fail_with_drain(*pub_err);
             }
 
             const size_t slot_idx = chunk_counter & 1;
@@ -578,15 +876,13 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
             detail::VkPipelineContext& slot_ctx = *slot_vk_ctx[slot_idx];
             cs.keepalive.clear();
             cs.in_chw_used.clear();
+            cs.band_flush_copies.clear();
             cs.region_begin = region_cursor;
             cs.region_end = region_cursor;
             cs.all_tiles_scheduled = false;
 
             size_t scheduled_tiles = 0;
-            bool depends_on_other_slot = false;
-            const size_t other_slot = slot_idx ^ 1;
             const uint8_t slot_bit = static_cast<uint8_t>(1u << slot_idx);
-            const uint8_t other_bit = static_cast<uint8_t>(1u << other_slot);
 
             while (region_cursor < regions.size() && scheduled_tiles < submit_budget) {
                 const auto& region = regions[region_cursor];
@@ -623,13 +919,10 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
 
                 // Claim bands and batch any pending recycle clears into this
                 // chunk's command buffer before the tile executes/blends.
-                // If the other chunk slot still owns a band slot, defer the
-                // fence wait until right before GPU submission.
+                // Cross-chunk ordering on shared band slots is guaranteed by
+                // the single FIFO WatchdogSubmitter worker.
                 for (int b = first_band; b <= last_band; ++b) {
                     BandSlot& bslot = band_slots[band_geometry::slot_index(b, band_ring_slots)];
-                    if ((bslot.inflight_slot_mask & other_bit) != 0) {
-                        depends_on_other_slot = true;
-                    }
                     if (bslot.band != b) {
                         if (bslot.needs_clear) {
                             detail::record_clear_acc_weight(cmd, clear_output_pipeline_.get(), bslot.acc,
@@ -719,7 +1012,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                        band_geometry::is_final(band_last_region, next_band_to_flush, static_cast<int>(region_cursor))) {
                     const int b = next_band_to_flush++;
                     if (auto flushed =
-                            flush_float_band(cmd, slot_ctx.opt, b, static_cast<int>(slot_idx), &depends_on_other_slot,
+                            flush_float_band(cmd, slot_ctx.opt, b, cs.band_flush_copies, static_cast<int>(slot_idx),
                                              "tile band flush before its last region");
                         !flushed.has_value()) {
                         return fail_with_drain(flushed.error());
@@ -733,9 +1026,10 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
             cs.region_end = region_cursor;
             cs.all_tiles_scheduled = (region_cursor >= regions.size());
 
-            // Ensure initial band clears and in_gpu_full upload have completed
-            // before submitting Chunk 0 so concurrent Chunk 0 / Chunk 1 queues
-            // never read uninitialized input pixels.
+            // FIFO submission ensures init_cmd always finishes before Chunk 0
+            // runs on the GPU; await init_future here so init_cmd has completed
+            // and succeeded before clearing float_upload_staging and resetting
+            // init_cmd.
             if (init_pending) {
                 auto init_res = runtime->watchdog_submitter.wait_inflight(init_future);
                 if (!init_res.has_value()) {
@@ -751,15 +1045,6 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                     return fail_with_drain(
                         EngineError{210, std::format("Vulkan input upload failed (error {})", init_res.value()),
                                     /*transient_gpu=*/true});
-                }
-            }
-
-            // Wait for the prior chunk's GPU fence only when this chunk touches
-            // a band slot still owned by `other_slot`, after CPU recording has
-            // already overlapped with `other_slot`'s GPU execution.
-            if (depends_on_other_slot && chunk_slots[other_slot].pending) {
-                if (auto flushed = flush_chunk_slot(other_slot); !flushed.has_value()) {
-                    return fail_with_drain(flushed.error());
                 }
             }
 
@@ -798,6 +1083,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                 }
                 ncnn::VkCompute& cmd = *runtime->chunk_cmds[0];
                 std::vector<ncnn::VkMat> batch_keepalive;
+                std::vector<detail::FloatBandFlushCopy> batch_band_copies;
                 batch_keepalive.reserve(current_batch.input_buffers.size() * 3);
                 for (size_t idx = 0; idx < current_batch.input_buffers.size(); ++idx) {
                     const size_t region_idx = current_batch.begin + idx;
@@ -820,8 +1106,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                         next_band_to_flush < band_count &&
                         band_geometry::is_final(band_last_region, next_band_to_flush, static_cast<int>(region_idx))) {
                         const int b = next_band_to_flush++;
-                        if (auto flushed = flush_float_band(cmd, opt, b, /*owner_chunk_slot=*/-1,
-                                                            /*depends_on_other_slot=*/nullptr,
+                        if (auto flushed = flush_float_band(cmd, opt, b, batch_band_copies, /*owner_chunk_slot=*/-1,
                                                             "tile band flush before its last region");
                             !flushed.has_value()) {
                             return std::unexpected(flushed.error());
@@ -831,6 +1116,11 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
 
                 auto submit_res = runtime->watchdog_submitter.submit(cmd);
                 if (!submit_res.has_value()) {
+                    for (auto& copy : batch_band_copies) {
+                        if (!copy.staging.empty()) {
+                            batch_keepalive.push_back(std::move(copy.staging));
+                        }
+                    }
                     leak_float_resources({}, std::move(batch_keepalive));
                     return std::unexpected(submit_res.error());
                 }
@@ -848,13 +1138,19 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                     return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret),
                                                        /*transient_gpu=*/true});
                 }
-
-                detail::report_tile_progress_range(regions, current_batch.begin, current_batch.end, progress,
-                                                   progress_callback);
+                if (auto pub_err = runtime->host_publisher.check_error()) {
+                    return std::unexpected(*pub_err);
+                }
+                runtime->host_publisher.reclaim_retired_staging();
+                detail::FloatPublishJob pub_job;
+                pub_job.band_flush_copies = std::move(batch_band_copies);
+                pub_job.region_begin = current_batch.begin;
+                pub_job.region_end = current_batch.end;
+                runtime->host_publisher.enqueue(std::move(pub_job));
                 return {};
             });
         if (!batch_res.has_value()) {
-            return std::unexpected(batch_res.error());
+            return fail_with_drain(batch_res.error());
         }
     }
 
@@ -864,18 +1160,25 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
             runtime->init_cmd = std::make_unique<ncnn::VkCompute>(vkdev_);
         }
         ncnn::VkCompute& tail_cmd = *runtime->init_cmd;
+        std::vector<detail::FloatBandFlushCopy> tail_copies;
         while (next_band_to_flush < band_count) {
             const int b = next_band_to_flush++;
-            if (auto flushed =
-                    flush_float_band(tail_cmd, opt, b, /*owner_chunk_slot=*/-1,
-                                     /*depends_on_other_slot=*/nullptr, "tile band tail flush before its last region");
+            if (auto flushed = flush_float_band(tail_cmd, opt, b, tail_copies, /*owner_chunk_slot=*/-1,
+                                                "tile band tail flush before its last region");
                 !flushed.has_value()) {
-                return std::unexpected(flushed.error());
+                return fail_with_drain(flushed.error());
             }
         }
         auto submit_res = runtime->watchdog_submitter.submit(tail_cmd);
         if (!submit_res.has_value()) {
-            leak_float_resources({}, {});
+            std::vector<ncnn::VkMat> tail_mats;
+            tail_mats.reserve(tail_copies.size());
+            for (auto& copy : tail_copies) {
+                if (!copy.staging.empty()) {
+                    tail_mats.push_back(std::move(copy.staging));
+                }
+            }
+            leak_float_resources({}, std::move(tail_mats));
             return std::unexpected(submit_res.error());
         }
         if (runtime->init_cmd && runtime->init_cmd->reset() != 0) {
@@ -883,10 +1186,21 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         }
         const int submit_ret = submit_res.value();
         if (submit_ret != 0) {
-            return std::unexpected(EngineError{214,
+            return fail_with_drain(EngineError{214,
                                                std::format("Vulkan normalize/download failed (error {})", submit_ret),
                                                /*transient_gpu=*/true});
         }
+        if (!tail_copies.empty()) {
+            detail::FloatPublishJob tail_job;
+            tail_job.band_flush_copies = std::move(tail_copies);
+            runtime->host_publisher.enqueue(std::move(tail_job));
+        }
+    }
+
+    auto pub_err = runtime->host_publisher.finish_call();
+    host_publisher_guard.finished = true;
+    if (pub_err) {
+        return std::unexpected(*pub_err);
     }
 
     staging_error_guard.committed = true;
