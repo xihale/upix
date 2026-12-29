@@ -23,7 +23,8 @@ export function mountWorkbench({ root, store, actions }) {
 
   // Paste images straight onto the workbench from anywhere on the page.
   window.addEventListener('paste', event => {
-    if (store.get().tab !== 'workbench') return;
+    const { tab, bootError } = store.get();
+    if (tab !== 'workbench' || bootError) return;
     if (event.target.closest?.('input, textarea, select, [contenteditable]')) return;
     const files = [...(event.clipboardData?.files ?? [])];
     if (!files.length) return;

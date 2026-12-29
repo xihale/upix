@@ -63,12 +63,16 @@ export function mountStage({ host, dropTarget, store, actions }) {
 
   // ── empty state: explicit rounded dropzone + curated demo gallery ────────
   const dzTitle = h('h2', { class: 'dz-title' }, t('stage.dropTitle'));
-  const chooseBtn = h('button', { type: 'button', class: 'btn btn-primary', onclick: () => pickImages(actions) }, t('stage.chooseImages'));
+  const chooseBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-primary',
+    onclick: () => { if (!store.get().bootError) pickImages(actions); },
+  }, t('stage.chooseImages'));
   const selectFolderLabel = h('span', {}, t('stage.selectFolder'));
   const selectFolderBtn = h('button', {
     type: 'button',
     class: 'btn btn-secondary',
-    onclick: () => pickFolder(actions),
+    onclick: () => { if (!store.get().bootError) pickFolder(actions); },
   }, icon('folder', 15), selectFolderLabel);
   const dzHint = h('p', { class: 'dz-hint' }, t('stage.formatsHint'));
 
@@ -88,7 +92,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
       type: 'button',
       class: 'demo-card',
       dataset: { demoId: demo.id },
-      onclick: () => actions.loadSample(demo.id),
+      onclick: () => { if (!store.get().bootError) actions.loadSample(demo.id); },
     }, thumb, h('span', { class: 'demo-meta' }, nameEl, subEl));
     return { demo, btn, thumb, nameEl, subEl };
   });
@@ -101,13 +105,36 @@ export function mountStage({ host, dropTarget, store, actions }) {
     h('div', { class: 'stage-empty-inner' },
       h('div', {
         class: 'dropzone',
-        onclick: e => { if (!e.target.closest('button')) pickImages(actions); },
+        onclick: e => {
+          if (store.get().bootError) return;
+          if (!e.target.closest('button')) pickImages(actions);
+        },
       },
       h('div', { class: 'dz-icon', 'aria-hidden': 'true' }, icon('upload', 20)),
       dzTitle,
       h('div', { class: 'dz-actions' }, chooseBtn, selectFolderBtn),
       dzHint),
       demoGallery));
+
+  // ── boot-error recovery card (replaces dropzone + demo gallery when offline)
+  const bootRecoveryTitle = h('h2', { class: 'boot-recovery-title' }, t('stage.bootOfflineTitle'));
+  const bootRecoveryDesc = h('p', { class: 'boot-recovery-desc' }, t('stage.bootOfflineDesc'));
+  const bootReloadBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-primary boot-recovery-reload',
+    onclick: () => actions.retryInit(),
+  }, t('stage.bootReload'));
+  const bootDiagBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-secondary boot-recovery-diag',
+    onclick: () => store.set({ tab: 'runtime' }),
+  }, t('stage.bootDiagnostics'));
+  const bootRecovery = h('div', { class: 'stage-boot-error', hidden: true },
+    h('div', { class: 'boot-recovery-card' },
+      h('div', { class: 'boot-recovery-icon', 'aria-hidden': 'true' }, icon('alert', 20)),
+      bootRecoveryTitle,
+      bootRecoveryDesc,
+      h('div', { class: 'boot-recovery-actions' }, bootReloadBtn, bootDiagBtn)));
 
   // ── image well ───────────────────────────────────────────────────────────
   const imgBefore = h('img', { class: 'img', alt: t('stage.imgBeforeAlt'), draggable: false, decoding: 'async' });
@@ -201,9 +228,20 @@ export function mountStage({ host, dropTarget, store, actions }) {
   const failText = h('p', { class: 'fail-text mono' });
   const retryWasmBtn = h('button', {
     type: 'button', class: 'btn btn-primary btn-sm', hidden: true,
-    onclick: () => actions.retryOnWasm(store.get().activeId),
+    onclick: () => {
+      const { activeId, bootError } = store.get();
+      if (bootError || activeId == null) return;
+      actions.retryOnWasm(activeId);
+    },
   }, t('stage.retryOnWasm'));
-  const retryBtn = h('button', { type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => actions.startProcessing() }, t('common.retry'));
+  const retryBtn = h('button', {
+    type: 'button', class: 'btn btn-secondary btn-sm',
+    onclick: () => {
+      const { activeId, bootError } = store.get();
+      if (bootError || activeId == null) return;
+      actions.retryItem(activeId);
+    },
+  }, t('common.retry'));
   const removeBtn = h('button', {
     type: 'button', class: 'btn btn-quiet btn-sm',
     onclick: () => store.get().activeId != null && actions.removeItem(store.get().activeId),
@@ -217,7 +255,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
   const view = h('div', { class: 'stage-view' }, animNotice, notice, well);
   const veilLabel = h('span', {}, t('stage.dropToAdd'));
   const veil = h('div', { class: 'drop-veil', 'aria-hidden': 'true' }, veilLabel);
-  host.append(empty, view, veil);
+  host.append(empty, bootRecovery, view, veil);
 
   // ── view state (zoom / pan / curtain / compare mode / lens) ──────────────
   let shown = { id: null, before: '', after: '' };
@@ -678,8 +716,8 @@ export function mountStage({ host, dropTarget, store, actions }) {
     if (isShortcutBlocked(event)) return;
 
     if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === 'Enter') {
-      const { queue, running } = store.get();
-      if (queue.length > 0 && !running) {
+      const { queue, running, bootError } = store.get();
+      if (queue.length > 0 && !running && !bootError) {
         event.preventDefault();
         actions.startProcessing();
       }
@@ -745,10 +783,26 @@ export function mountStage({ host, dropTarget, store, actions }) {
   });
 
   // ── render from store ────────────────────────────────────────────────────
+  let dragDepth = 0;
+
   function render() {
-    const { settings, caps } = store.get();
+    const { settings, caps, bootError, bootRetrying } = store.get();
+    const offline = Boolean(bootError);
     const item = activeItem();
-    host.dataset.state = item ? 'image' : 'empty';
+    const nextState = item ? 'image' : (offline ? 'boot-error' : 'empty');
+    host.dataset.state = nextState;
+    empty.hidden = nextState !== 'empty';
+    bootRecovery.hidden = nextState !== 'boot-error';
+    chooseBtn.disabled = offline;
+    selectFolderBtn.disabled = offline;
+    for (const { btn } of demoCards) btn.disabled = offline;
+    bootReloadBtn.disabled = Boolean(bootRetrying);
+    bootReloadBtn.setAttribute('aria-busy', String(Boolean(bootRetrying)));
+    text(bootReloadBtn, bootRetrying ? t('boot.retrying') : t('stage.bootReload'));
+    if (offline) {
+      dragDepth = 0;
+      delete host.dataset.drag;
+    }
     pixelBtn.setAttribute('aria-pressed', String(settings.pixelated));
     viewport.dataset.pixelated = String(settings.pixelated);
     if (!item) {
@@ -865,7 +919,8 @@ export function mountStage({ host, dropTarget, store, actions }) {
     failure.hidden = !isFailed;
     if (isFailed) {
       text(failText, item.error || t('common.unknownError'));
-      retryWasmBtn.hidden = settings.backend === 'wasm' || !caps?.wasm?.available;
+      retryWasmBtn.hidden = offline || settings.backend === 'wasm' || !caps?.wasm?.available;
+      retryBtn.disabled = offline;
     }
 
     well.dataset.busy = String(item.status === 'processing');
@@ -929,23 +984,36 @@ export function mountStage({ host, dropTarget, store, actions }) {
     text(retryWasmBtn, t('stage.retryOnWasm'));
     text(retryBtn, t('common.retry'));
     text(removeBtn, t('common.remove'));
+    text(bootRecoveryTitle, t('stage.bootOfflineTitle'));
+    text(bootRecoveryDesc, t('stage.bootOfflineDesc'));
+    text(bootReloadBtn, store.get().bootRetrying ? t('boot.retrying') : t('stage.bootReload'));
+    text(bootDiagBtn, t('stage.bootDiagnostics'));
     text(veilLabel, t('stage.dropToAdd'));
   });
 
-  store.subscribe(['queue', 'activeId', 'settings', 'caps', 'running', 'locale'], render);
+  store.subscribe(['queue', 'activeId', 'settings', 'caps', 'running', 'bootError', 'bootRetrying', 'locale'], render);
   store.subscribe(['queue', 'activeId', 'progress', 'settings', 'locale'], renderTelemetry);
   setSplit(0.5);
 
   // ── drag & drop (whole workbench is the target) ──────────────────────────
-  let depth = 0;
   const hasFiles = e => [...(e.dataTransfer?.types ?? [])].includes('Files');
-  dropTarget.addEventListener('dragenter', e => { if (hasFiles(e)) { depth++; host.dataset.drag = 'true'; } });
-  dropTarget.addEventListener('dragover', e => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
-  dropTarget.addEventListener('dragleave', e => { if (hasFiles(e) && --depth <= 0) { depth = 0; delete host.dataset.drag; } });
+  dropTarget.addEventListener('dragenter', e => {
+    if (store.get().bootError) { dragDepth = 0; delete host.dataset.drag; return; }
+    if (hasFiles(e)) { dragDepth++; host.dataset.drag = 'true'; }
+  });
+  dropTarget.addEventListener('dragover', e => {
+    if (store.get().bootError) return;
+    if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; }
+  });
+  dropTarget.addEventListener('dragleave', e => {
+    if (store.get().bootError) { dragDepth = 0; delete host.dataset.drag; return; }
+    if (hasFiles(e) && --dragDepth <= 0) { dragDepth = 0; delete host.dataset.drag; }
+  });
   dropTarget.addEventListener('drop', async e => {
+    if (store.get().bootError) { dragDepth = 0; delete host.dataset.drag; return; }
     if (!hasFiles(e)) return;
     e.preventDefault();
-    depth = 0;
+    dragDepth = 0;
     delete host.dataset.drag;
     const { files, fromDirectory } = await extractDroppedFiles(e.dataTransfer);
     actions.addFiles(files, { fromDirectory });
