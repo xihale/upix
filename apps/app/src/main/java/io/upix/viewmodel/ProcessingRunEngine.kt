@@ -1096,22 +1096,36 @@ internal class ProcessingRunEngine(
                         coordinatorClient?.endRemoteSession()
                     }
                 }
-                if (viewModel.currentUiState().isProcessing) {
-                    viewModel.updateUiState { state ->
-                        val currentTask = state.task ?: return@updateUiState state
-                        state.copy(
-                            task = currentTask.copy(
-                                currentItemName = null,
-                                pendingItems = (currentTask.totalItems - currentTask.completedItems).coerceAtLeast(0)
-                            ).clearItemProgress(clearRemote = true, clearLocal = true),
-                            isProcessing = false
-                        )
-                    }
-                }
             }
             } finally {
                 directoryIndexScope.close()
                 enumerationCacheScope.close()
+                val currentState = viewModel.currentUiState()
+                if (currentState.isProcessing ||
+                    currentState.isCanceling ||
+                    currentState.task?.status == ProcessingStatus.CANCELING
+                ) {
+                    viewModel.updateUiState { state ->
+                        val currentTask = state.task ?: return@updateUiState state.copy(
+                            isProcessing = false,
+                            isCanceling = false
+                        )
+                        val finalStatus = if (currentTask.status == ProcessingStatus.CANCELING) {
+                            ProcessingStatus.CANCELED
+                        } else {
+                            currentTask.status
+                        }
+                        state.copy(
+                            task = currentTask.copy(
+                                status = finalStatus,
+                                currentItemName = null,
+                                pendingItems = (currentTask.totalItems - currentTask.completedItems).coerceAtLeast(0)
+                            ).clearItemProgress(clearRemote = true, clearLocal = true),
+                            isProcessing = false,
+                            isCanceling = false
+                        )
+                    }
+                }
             }
         }
         return true
@@ -1434,7 +1448,10 @@ internal class ProcessingRunEngine(
     ) {
         viewModel.updateUiState { state ->
             val currentTask = state.task ?: return@updateUiState state
-            if (!isRemote && (currentTask.status == ProcessingStatus.CANCELED || !state.isProcessing)) {
+            if (currentTask.status == ProcessingStatus.CANCELING ||
+                currentTask.status == ProcessingStatus.CANCELED ||
+                !state.isProcessing
+            ) {
                 return@updateUiState state
             }
             val isEncoding = stage == 1

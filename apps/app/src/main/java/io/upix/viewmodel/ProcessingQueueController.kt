@@ -594,9 +594,11 @@ internal class ProcessingQueueController(
             }
 
             ProcessingStatus.FAILED,
-            ProcessingStatus.CANCELED -> {
+            ProcessingStatus.CANCELED,
+            ProcessingStatus.CANCELING -> {
                 val failureMessage = lastErrorMessage ?: when (normalizedStatus) {
-                    ProcessingStatus.CANCELED -> stringProvider.getString(R.string.queue_item_canceled)
+                    ProcessingStatus.CANCELED,
+                    ProcessingStatus.CANCELING -> stringProvider.getString(R.string.queue_item_canceled)
                     else -> stringProvider.getString(R.string.queue_item_failed)
                 }
                 val wasQueueRunning = viewModel.currentUiState().isQueueRunning

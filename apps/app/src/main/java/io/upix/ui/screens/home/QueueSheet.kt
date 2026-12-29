@@ -67,6 +67,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.upix.R
+import io.upix.data.model.ProcessingStatus
 import io.upix.data.model.ProcessingTask
 import io.upix.data.repository.InputSourceSpec
 import io.upix.data.repository.PersistedQueueItemStatus
@@ -231,12 +232,19 @@ internal fun QueueBottomSheetContent(
                             processingUiState.isProcessing &&
                                 queueItem.status == PersistedQueueItemStatus.RUNNING
                         }
-                    val runningFraction = runningTask?.progress
-                    val runningPhaseCaption = runningTask?.let { runningPhaseLabel(it) }
+                    val isRunningItemCanceling = runningTask?.status == ProcessingStatus.CANCELING ||
+                        (queueItem.status == PersistedQueueItemStatus.RUNNING && processingUiState.isCanceling)
+                    val runningFraction = if (isRunningItemCanceling) null else runningTask?.progress
+                    val runningPhaseCaption = if (isRunningItemCanceling) {
+                        stringResource(R.string.progress_status_canceling)
+                    } else {
+                        runningTask?.let { runningPhaseLabel(it) }
+                    }
                     DismissibleQueueItem(
                         index = index,
                         queueItem = queueItem,
                         isProcessing = processingUiState.isProcessing,
+                        isCanceling = isRunningItemCanceling,
                         runningProgress = runningFraction,
                         runningPhaseCaption = runningPhaseCaption,
                         modifier = Modifier.animateItem(),
@@ -293,6 +301,7 @@ private fun DismissibleQueueItem(
     index: Int,
     queueItem: ProcessingQueueItemSummary,
     isProcessing: Boolean,
+    isCanceling: Boolean,
     runningProgress: Float?,
     runningPhaseCaption: String?,
     modifier: Modifier = Modifier,
@@ -340,6 +349,7 @@ private fun DismissibleQueueItem(
             index = index,
             queueItem = queueItem,
             isProcessing = isProcessing,
+            isCanceling = isCanceling,
             runningProgress = runningProgress,
             runningPhaseCaption = runningPhaseCaption,
             onCancelProcessing = onCancelProcessing,
@@ -357,6 +367,7 @@ private fun QueueItemCard(
     index: Int,
     queueItem: ProcessingQueueItemSummary,
     isProcessing: Boolean,
+    isCanceling: Boolean,
     runningProgress: Float?,
     runningPhaseCaption: String?,
     onCancelProcessing: () -> Unit,
@@ -553,8 +564,13 @@ private fun QueueItemCard(
                     Spacer(modifier = Modifier.weight(1f))
                     QueueItemAction(
                         iconVector = Icons.Outlined.Close,
-                        contentDescriptionRes = R.string.queue_cancel,
-                        onClick = onCancelProcessing
+                        contentDescriptionRes = if (isCanceling) {
+                            R.string.progress_status_canceling
+                        } else {
+                            R.string.queue_cancel
+                        },
+                        onClick = onCancelProcessing,
+                        enabled = !isCanceling
                     )
                 }
             }

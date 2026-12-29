@@ -230,12 +230,15 @@ class ProcessingViewModel(
                 var completionId = 0L
                 uiState.collect { state ->
                     val task = state.task
+                    val isCanceling = task?.status == ProcessingStatus.CANCELING
                     val isLocalInference = task != null &&
+                        !isCanceling &&
                         !task.distributedMode &&
                         task.localPhase == LocalItemPhase.INFERENCE
                     coordinator.onProgress(
                         ForegroundProgressSnapshot(
                             active = state.isProcessing || state.isQueueRunning,
+                            isCanceling = isCanceling,
                             runningTaskId = task?.id,
                             modelName = task?.modelName,
                             completedItems = task?.completedItems ?: 0,
@@ -243,7 +246,7 @@ class ProcessingViewModel(
                             currentItemName = task?.currentItemName,
                             remoteMode = task?.distributedMode == true,
                             remoteInferencePercent = if (
-                                task?.remotePhase == RemoteItemPhase.INFERENCE
+                                !isCanceling && task?.remotePhase == RemoteItemPhase.INFERENCE
                             ) {
                                 ((task.remoteItemProgress ?: 0.0f) * 100.0f)
                                     .toInt()
@@ -251,12 +254,12 @@ class ProcessingViewModel(
                             } else {
                                 null
                             },
-                            remoteEtaSeconds = if (task?.remotePhase == RemoteItemPhase.INFERENCE) {
+                            remoteEtaSeconds = if (!isCanceling && task?.remotePhase == RemoteItemPhase.INFERENCE) {
                                 task.remoteItemEtaSeconds
                             } else {
                                 null
                             },
-                            localPhase = if (task?.distributedMode == false) {
+                            localPhase = if (!isCanceling && task?.distributedMode == false) {
                                 task.localPhase
                             } else {
                                 null
@@ -273,8 +276,12 @@ class ProcessingViewModel(
                             } else {
                                 null
                             },
-                            overallProgressPercent = task?.progress?.let {
-                                (it * 100.0f).roundToInt().coerceIn(0, 100)
+                            overallProgressPercent = if (isCanceling) {
+                                null
+                            } else {
+                                task?.progress?.let {
+                                    (it * 100.0f).roundToInt().coerceIn(0, 100)
+                                }
                             }
                         )
                     )
@@ -285,7 +292,8 @@ class ProcessingViewModel(
                         status == ProcessingStatus.FAILED ||
                         status == ProcessingStatus.CANCELED
                     if (task != null && isTerminal && observedTaskId == task.id &&
-                        observedStatus == ProcessingStatus.RUNNING
+                        (observedStatus == ProcessingStatus.RUNNING ||
+                            observedStatus == ProcessingStatus.CANCELING)
                     ) {
                         completionId += 1
                         val outcome = state.lastRunOutcome?.takeIf { it.taskId == task.id }
@@ -658,7 +666,11 @@ class ProcessingViewModel(
     // through these hooks.
 
     internal fun updateUiState(transform: (ProcessingUiState) -> ProcessingUiState) {
-        val updated = _uiState.updateAndGet(transform)
+        val updated = _uiState.updateAndGet { state ->
+            val next = transform(state)
+            val canceling = next.isProcessing && next.task?.status == ProcessingStatus.CANCELING
+            if (next.isCanceling == canceling) next else next.copy(isCanceling = canceling)
+        }
         _taskFlow.value = updated.task
     }
 
@@ -713,21 +725,30 @@ class ProcessingViewModel(
     }
 
     fun cancelProcessing() {
+        val jobActive = isProcessingJobActive()
+        if (jobActive && _uiState.value.task?.status == ProcessingStatus.CANCELING) {
+            return
+        }
         updateUiState { state ->
-            val currentTask = state.task ?: return@updateUiState state.copy(isProcessing = false)
+            val currentTask = state.task ?: return@updateUiState state.copy(
+                isProcessing = jobActive,
+                isCanceling = jobActive
+            )
             state.copy(
                 task = currentTask.copy(
-                    status = ProcessingStatus.CANCELED,
-                    currentItemName = null,
+                    status = if (jobActive) ProcessingStatus.CANCELING else ProcessingStatus.CANCELED,
+                    currentItemName = if (jobActive) currentTask.currentItemName else null,
                     pendingItems = (currentTask.totalItems - currentTask.completedItems).coerceAtLeast(0),
                     remotePhase = null,
                     remoteItemProgress = null,
                     remoteItemEtaSeconds = null,
                     localPhase = null,
                     localItemProgress = null,
-                    localItemEtaSeconds = null
+                    localItemEtaSeconds = null,
+                    progress = if (jobActive) null else currentTask.progress
                 ),
-                isProcessing = false
+                isProcessing = jobActive,
+                isCanceling = jobActive
             )
         }
         // 只取消不清引用：job 由该 run 自己的 finally（校验代际后）清理。
@@ -743,7 +764,11 @@ class ProcessingViewModel(
         if (task != null) {
             logRepository.warning(
                 "ProcessingViewModel",
-                "Processing canceled, resume available (done=${task.completedItems}/${task.totalItems}, pending=${task.pendingItems})"
+                if (jobActive) {
+                    "Cancellation requested, waiting for teardown (done=${task.completedItems}/${task.totalItems}, pending=${task.pendingItems})"
+                } else {
+                    "Processing canceled, resume available (done=${task.completedItems}/${task.totalItems}, pending=${task.pendingItems})"
+                }
             )
         } else {
             logRepository.warning("ProcessingViewModel", "Processing canceled")

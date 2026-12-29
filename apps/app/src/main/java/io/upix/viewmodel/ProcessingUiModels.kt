@@ -39,6 +39,7 @@ data class LastRunOutcome(
 data class ProcessingUiState(
     val task: ProcessingTask? = null,
     val isProcessing: Boolean = false,
+    val isCanceling: Boolean = false,
     val checkpointSummary: ProcessingCheckpointSummary? = null,
     val canRetryFailedOnly: Boolean = false,
     val queueItems: List<ProcessingQueueItemSummary> = emptyList(),

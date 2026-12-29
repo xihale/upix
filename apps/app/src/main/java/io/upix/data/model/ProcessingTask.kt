@@ -6,6 +6,7 @@ import io.upix.data.repository.ProcessingFailureDetail
 enum class ProcessingStatus {
     IDLE,
     RUNNING,
+    CANCELING,
     COMPLETED,
     FAILED,
     CANCELED
