@@ -480,7 +480,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         // the u8 input upload summed over tasks, plus the shared per-tile
         // working set counted once (max across tasks).
         // Nothing has been allocated yet — a refusal here is free.
-        size_t staging_pass_bytes = 0;
+        detail::U8QueueStagingBudget staging_budget;
         detail::U8QueueVramBudget preflight_vram;
         for (size_t i = 0; i < tasks.size(); ++i) {
             const auto& task = tasks[i];
@@ -492,9 +492,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             const size_t in_total =
                 static_cast<size_t>(task.input_width) * static_cast<size_t>(task.input_height) *
                 static_cast<size_t>(task.channels);
-            staging_pass_bytes +=
-                ((in_total + 3u) & ~size_t(3u)) +
-                static_cast<size_t>(state.band_u8_words) * 4u;
+            staging_budget.add_task(in_total, static_cast<size_t>(state.band_u8_words));
             const size_t task_resident_bytes =
                 state.band_ring_slots *
                     (static_cast<size_t>(state.band_acc_elems) + static_cast<size_t>(state.band_weight_elems)) * 4 +
@@ -507,10 +505,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             return std::unexpected(*oom);
         }
 
-        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt, staging_pass_bytes};
+        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt, staging_budget.input_staging_bytes};
         detail::VkPipelineContext slot_vk_ctx[2]{
-            {vkdev_, net_->opt, staging_pass_bytes},
-            {vkdev_, net_->opt, staging_pass_bytes},
+            {vkdev_, net_->opt, staging_budget.slot_staging_bytes},
+            {vkdev_, net_->opt, staging_budget.slot_staging_bytes},
         };
         struct StagingErrorGuard {
             detail::VkAllocGuard& guard;
