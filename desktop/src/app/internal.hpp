@@ -137,4 +137,9 @@ void installSdlImeScaleWrapper(SDL_Window* window);
 void syncImGuiStyleScale(float dpiScale);
 void beginSdlPhysicalFrame(SDL_Window* window, bool scanAllQueuedEvents = true);
 
+// notice_toast.cpp
+void renderNoticeToast(ImDrawList* rootDl, ImVec2 winSize, upix::views::UiViewState& ui,
+                       upix::gui::AppState& app, const upix::gui::Snapshot& snap,
+                       int& redrawFrames);
+
 } // namespace upix::app
