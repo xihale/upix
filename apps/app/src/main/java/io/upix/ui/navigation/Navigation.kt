@@ -292,6 +292,7 @@ fun UpixNavigation(
                     onResolveQueuedBatchOutputUri = processingViewModel::outputUriForQueuedBatch,
                     onResolveQueuedBatchOutputUris = processingViewModel::outputUrisForQueuedBatch,
                     onResolveQueuedBatchPreviewPair = processingViewModel::previewPairForQueuedBatch,
+                    onResolveQueuedBatchCompareSources = processingViewModel::compareBeforeSourcesForQueuedBatch,
                     onOpenHelp = {
                         navController.navigate(AppScreen.Help.route)
                     },

@@ -7,23 +7,38 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.unit.IntSize
+import io.upix.data.repository.AvifFormat
 import io.upix.data.repository.InputSourceSpec
 import io.upix.data.repository.applyExifRotation
 import io.upix.data.repository.isImageMimeOrName
 import io.upix.data.repository.readExifOrientationDegrees
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.core.net.toUri
 
 private const val THUMBNAIL_TARGET_SIZE_PX = 192
+private const val AVIF_HEADER_SNIFF_LIMIT_BYTES = 64 * 1024
 
-private fun decodeQueueThumbnail(
+internal data class DecodedThumbnail(
+    val bitmap: ImageBitmap,
+    val sourceSize: IntSize
+)
+
+private data class DecodedBitmapWithBounds(
+    val bitmap: Bitmap,
+    val sourceSize: IntSize
+)
+
+private fun decodeQueueThumbnailWithBounds(
     context: Context,
     source: String,
     targetSizePx: Int
-): ImageBitmap? {
+): DecodedThumbnail? {
     val normalizedSource = source.trim()
     if (normalizedSource.isBlank()) {
         return null
@@ -31,21 +46,33 @@ private fun decodeQueueThumbnail(
 
     val sourceKey = thumbnailCacheKey(normalizedSource, targetSizePx)
     ThumbnailMemoryCache.getThumbnail(sourceKey)?.let { cachedBitmap ->
-        return cachedBitmap
+        val cachedSize = ThumbnailMemoryCache.getSourceDimensions(normalizedSource)
+            ?: readImageDimensions(context = context, source = normalizedSource)?.also { dims ->
+                ThumbnailMemoryCache.putSourceDimensions(normalizedSource, dims)
+            }
+            ?: IntSize(cachedBitmap.width, cachedBitmap.height)
+        return DecodedThumbnail(bitmap = cachedBitmap, sourceSize = cachedSize)
     }
 
     val triedSources = LinkedHashSet<String>()
 
-    fun tryCandidate(thumbnailSource: String): ImageBitmap? {
+    fun tryCandidate(thumbnailSource: String): DecodedThumbnail? {
         if (!triedSources.add(thumbnailSource)) {
             return null
         }
 
         val candidateKey = thumbnailCacheKey(thumbnailSource, targetSizePx)
         ThumbnailMemoryCache.getThumbnail(candidateKey)?.let { cachedBitmap ->
+            val cachedSize = ThumbnailMemoryCache.getSourceDimensions(thumbnailSource)
+                ?: ThumbnailMemoryCache.getSourceDimensions(normalizedSource)
+                ?: readImageDimensions(context = context, source = thumbnailSource)?.also { dims ->
+                    ThumbnailMemoryCache.putSourceDimensions(thumbnailSource, dims)
+                }
+                ?: IntSize(cachedBitmap.width, cachedBitmap.height)
             ThumbnailMemoryCache.putThumbnail(sourceKey, cachedBitmap)
+            ThumbnailMemoryCache.putSourceDimensions(normalizedSource, cachedSize)
             ThumbnailMemoryCache.putSourceCandidates(normalizedSource, listOf(thumbnailSource))
-            return cachedBitmap
+            return DecodedThumbnail(bitmap = cachedBitmap, sourceSize = cachedSize)
         }
 
         val orientedThumbnail = decodeThumbnailBitmap(
@@ -54,11 +81,14 @@ private fun decodeQueueThumbnail(
             targetSizePx = targetSizePx
         ) ?: return null
 
-        val imageBitmap = orientedThumbnail.asImageBitmap()
+        val imageBitmap = orientedThumbnail.bitmap.asImageBitmap()
+        val sourceSize = orientedThumbnail.sourceSize
         ThumbnailMemoryCache.putThumbnail(candidateKey, imageBitmap)
         ThumbnailMemoryCache.putThumbnail(sourceKey, imageBitmap)
+        ThumbnailMemoryCache.putSourceDimensions(thumbnailSource, sourceSize)
+        ThumbnailMemoryCache.putSourceDimensions(normalizedSource, sourceSize)
         ThumbnailMemoryCache.putSourceCandidates(normalizedSource, listOf(thumbnailSource))
-        return imageBitmap
+        return DecodedThumbnail(bitmap = imageBitmap, sourceSize = sourceSize)
     }
 
     ThumbnailMemoryCache.getSourceCandidates(normalizedSource)?.forEach { cachedCandidate ->
@@ -90,7 +120,7 @@ private fun decodeThumbnailBitmap(
     context: Context,
     source: String,
     targetSizePx: Int
-): Bitmap? {
+): DecodedBitmapWithBounds? {
     var shouldFallbackToStreams = true
     val pfd = openThumbnailFileDescriptor(context = context, source = source)
     if (pfd != null) {
@@ -148,7 +178,11 @@ private fun decodeThumbnailBitmap(
                                     openThumbnailInputStream(context = context, source = source)
                                 }
                             }
-                            return applyExifRotation(thumbnail, orientationDegrees)
+                            val rotated = applyExifRotation(thumbnail, orientationDegrees)
+                            return DecodedBitmapWithBounds(
+                                bitmap = rotated,
+                                sourceSize = orientedDimensions(sourceWidth, sourceHeight, orientationDegrees)
+                            )
                         }
                     }
                 }
@@ -170,7 +204,7 @@ private fun decodeThumbnailBitmapFromStreams(
     context: Context,
     source: String,
     targetSizePx: Int
-): Bitmap? {
+): DecodedBitmapWithBounds? {
     val boundsOptions = BitmapFactory.Options().apply {
         inJustDecodeBounds = true
     }
@@ -202,20 +236,157 @@ private fun decodeThumbnailBitmapFromStreams(
     val orientationDegrees = readExifOrientationDegrees {
         openThumbnailInputStream(context = context, source = source)
     }
-    return applyExifRotation(thumbnail, orientationDegrees)
+    val rotated = applyExifRotation(thumbnail, orientationDegrees)
+    return DecodedBitmapWithBounds(
+        bitmap = rotated,
+        sourceSize = orientedDimensions(sourceWidth, sourceHeight, orientationDegrees)
+    )
+}
+
+private fun readImageDimensions(
+    context: Context,
+    source: String
+): IntSize? {
+    val normalizedSource = source.trim()
+    if (normalizedSource.isBlank()) {
+        return null
+    }
+    ThumbnailMemoryCache.getSourceDimensions(normalizedSource)?.let { cached ->
+        return cached
+    }
+
+    val dimensions = readDirectImageDimensions(context = context, source = normalizedSource)
+    if (dimensions != null) {
+        ThumbnailMemoryCache.putSourceDimensions(normalizedSource, dimensions)
+    }
+    return dimensions
+}
+
+private fun readDirectImageDimensions(
+    context: Context,
+    source: String
+): IntSize? {
+    val pfd = openThumbnailFileDescriptor(context = context, source = source)
+    if (pfd != null) {
+        pfd.use { descriptor ->
+            FileInputStream(descriptor.fileDescriptor).use { fis ->
+                val channel = fis.channel
+                val isSeekable = runCatching {
+                    channel.size()
+                    channel.position(0L)
+                    true
+                }.getOrDefault(false)
+                if (isSeekable) {
+                    val fileDescriptor = descriptor.fileDescriptor
+                    val boundsOptions = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
+                    if (runCatching { channel.position(0L); true }.getOrDefault(false)) {
+                        BitmapFactory.decodeFileDescriptor(fileDescriptor, null, boundsOptions)
+                        val sourceWidth = boundsOptions.outWidth
+                        val sourceHeight = boundsOptions.outHeight
+                        if (sourceWidth > 0 && sourceHeight > 0) {
+                            val orientationDegrees = if (runCatching { channel.position(0L); true }.getOrDefault(false)) {
+                                readExifOrientationDegrees(fileDescriptor)
+                            } else {
+                                readExifOrientationDegrees {
+                                    openThumbnailInputStream(context = context, source = source)
+                                }
+                            }
+                            return orientedDimensions(sourceWidth, sourceHeight, orientationDegrees)
+                        }
+                    }
+                    if (runCatching { channel.position(0L); true }.getOrDefault(false)) {
+                        val header = readHeaderBytes(fis)
+                        AvifFormat.sniffDimensions(header)?.let { (w, h) ->
+                            return IntSize(w, h)
+                        }
+                    }
+                    return null
+                }
+            }
+        }
+    }
+
+    val boundsOptions = BitmapFactory.Options().apply {
+        inJustDecodeBounds = true
+    }
+    val hasBounds = openThumbnailInputStream(context = context, source = source)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, boundsOptions)
+        true
+    } == true
+    if (hasBounds && boundsOptions.outWidth > 0 && boundsOptions.outHeight > 0) {
+        val orientationDegrees = readExifOrientationDegrees {
+            openThumbnailInputStream(context = context, source = source)
+        }
+        return orientedDimensions(boundsOptions.outWidth, boundsOptions.outHeight, orientationDegrees)
+    }
+
+    val header = openThumbnailInputStream(context = context, source = source)?.use { stream ->
+        readHeaderBytes(stream)
+    } ?: return null
+    return AvifFormat.sniffDimensions(header)?.let { (w, h) -> IntSize(w, h) }
+}
+
+private fun readHeaderBytes(stream: InputStream): ByteArray {
+    val buffer = ByteArray(4096)
+    val out = ByteArrayOutputStream()
+    var remaining = AVIF_HEADER_SNIFF_LIMIT_BYTES
+    while (remaining > 0) {
+        val toRead = minOf(buffer.size, remaining)
+        val count = stream.read(buffer, 0, toRead)
+        if (count <= 0) break
+        out.write(buffer, 0, count)
+        remaining -= count
+    }
+    return out.toByteArray()
+}
+
+private fun orientedDimensions(
+    width: Int,
+    height: Int,
+    orientationDegrees: Int
+): IntSize {
+    val normalized = ((orientationDegrees % 360) + 360) % 360
+    return if (normalized == 90 || normalized == 270) {
+        IntSize(height, width)
+    } else {
+        IntSize(width, height)
+    }
+}
+
+internal suspend fun decodeQueueThumbnailWithBoundsLimit(
+    context: Context,
+    source: String,
+    targetSizePx: Int = THUMBNAIL_TARGET_SIZE_PX
+): DecodedThumbnail? {
+    return withContext(Dispatchers.IO) {
+        ThumbnailDecodeLimiter.withPermit {
+            decodeQueueThumbnailWithBounds(context = context, source = source, targetSizePx = targetSizePx)
+        }
+    }
+}
+
+internal suspend fun readImageDimensionsWithLimit(
+    context: Context,
+    source: String
+): IntSize? {
+    return withContext(Dispatchers.IO) {
+        ThumbnailDecodeLimiter.withPermit {
+            readImageDimensions(context = context, source = source)
+        }
+    }
 }
 
 internal suspend fun decodeQueueThumbnailWithLimit(
     context: Context,
     source: String,
     targetSizePx: Int = THUMBNAIL_TARGET_SIZE_PX
-): ImageBitmap? {
-    return withContext(Dispatchers.IO) {
-        ThumbnailDecodeLimiter.withPermit {
-            decodeQueueThumbnail(context = context, source = source, targetSizePx = targetSizePx)
-        }
-    }
-}
+): ImageBitmap? = decodeQueueThumbnailWithBoundsLimit(
+    context = context,
+    source = source,
+    targetSizePx = targetSizePx
+)?.bitmap
 
 private fun resolveTreeSourceThumbnail(
     context: Context,

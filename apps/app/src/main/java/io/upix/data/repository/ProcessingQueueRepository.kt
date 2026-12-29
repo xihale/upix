@@ -41,7 +41,8 @@ data class PersistedQueueItem(
     val lastErrorMessage: String? = null,
     val lastOutputUri: String? = null,
     val lastInputUri: String? = null,
-    val outputUris: List<String> = emptyList()
+    val outputUris: List<String> = emptyList(),
+    val outputInputUris: Map<String, String> = emptyMap()
 )
 
 @Serializable
@@ -128,6 +129,15 @@ class ProcessingQueueRepository(
                     .distinct()
                     .ifEmpty { listOfNotNull(normalizedLastOutputUri) }
                 val effectiveLastOutputUri = normalizedLastOutputUri ?: normalizedOutputUris.firstOrNull()
+                val normalizedOutputInputUris = buildMap(item.outputInputUris.size) {
+                    item.outputInputUris.forEach { (rawOutput, rawInput) ->
+                        val out = rawOutput.trim()
+                        val inp = rawInput.trim()
+                        if (out.isNotBlank() && inp.isNotBlank() && out != inp) {
+                            put(out, inp)
+                        }
+                    }
+                }
                 PersistedQueueItem(
                     id = normalizedId,
                     source = normalizedSource,
@@ -146,7 +156,8 @@ class ProcessingQueueRepository(
                     lastErrorMessage = item.lastErrorMessage?.trim()?.ifBlank { null },
                     lastOutputUri = effectiveLastOutputUri,
                     lastInputUri = item.lastInputUri?.trim()?.ifBlank { null },
-                    outputUris = normalizedOutputUris
+                    outputUris = normalizedOutputUris,
+                    outputInputUris = normalizedOutputInputUris
                 )
             }
         }

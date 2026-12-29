@@ -29,10 +29,21 @@ data class LastRunOutcome(
     val outputUri: String?,
     val inputUri: String? = null,
     val outputUris: List<String> = emptyList(),
+    val outputInputUris: Map<String, String> = emptyMap(),
     val lastErrorMessage: String?
 ) {
     val resolvedOutputUris: List<String>
         get() = outputUris.ifEmpty { listOfNotNull(outputUri?.takeIf { it.isNotBlank() }) }
+
+    val resolvedCompareBeforeSources: Map<String, String>
+        get() {
+            if (outputInputUris.isNotEmpty()) {
+                return outputInputUris
+            }
+            val out = outputUri?.trim()?.ifBlank { null } ?: return emptyMap()
+            val inp = inputUri?.trim()?.ifBlank { null }?.takeUnless { it == out } ?: return emptyMap()
+            return mapOf(out to inp)
+        }
 }
 
 @Immutable
@@ -66,10 +77,21 @@ data class ProcessingQueueItemSummary(
     val lastErrorMessage: String? = null,
     val lastOutputUri: String? = null,
     val lastInputUri: String? = null,
-    val outputUris: List<String> = emptyList()
+    val outputUris: List<String> = emptyList(),
+    val outputInputUris: Map<String, String> = emptyMap()
 ) {
     val resolvedOutputUris: List<String>
         get() = outputUris.ifEmpty { listOfNotNull(lastOutputUri?.takeIf { it.isNotBlank() }) }
+
+    val resolvedCompareBeforeSources: Map<String, String>
+        get() {
+            if (outputInputUris.isNotEmpty()) {
+                return outputInputUris
+            }
+            val out = lastOutputUri?.trim()?.ifBlank { null } ?: return emptyMap()
+            val inp = lastInputUri?.trim()?.ifBlank { null }?.takeUnless { it == out } ?: return emptyMap()
+            return mapOf(out to inp)
+        }
 }
 
 @Immutable

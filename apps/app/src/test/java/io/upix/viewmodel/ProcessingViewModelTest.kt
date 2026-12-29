@@ -1254,6 +1254,50 @@ class ProcessingViewModelTest {
         }
 
     @Test
+    fun completedMultiItemBatchPopulatesFullCompareMapOnOutcomeAndQueueItem() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://source/multi-compare"
+            val inputUris = listOf(
+                "content://images/p1.png",
+                "content://images/p2.png",
+                "content://images/p3.png",
+                "content://images/p4.png"
+            )
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(source, inputUris)
+            }
+            val imageProcessingStore = FakeImageProcessingStore()
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                nativeImageProcessingRepository = imageProcessingStore
+            )
+
+            advanceUntilIdle()
+            val batchId = viewModel.enqueueBatch(
+                imagePath = source,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            assertNotNull(batchId)
+            viewModel.startBatchQueue()
+            advanceUntilIdle()
+
+            val expectedCompareMap = mapOf(
+                "content://outputs/p1.png" to "content://images/p1.png",
+                "content://outputs/p2.png" to "content://images/p2.png",
+                "content://outputs/p3.png" to "content://images/p3.png",
+                "content://outputs/p4.png" to "content://images/p4.png"
+            )
+            val outcome = viewModel.uiState.value.lastRunOutcome
+            assertNotNull(outcome)
+            assertEquals(expectedCompareMap, outcome?.outputInputUris)
+            assertEquals(expectedCompareMap, outcome?.resolvedCompareBeforeSources)
+            assertEquals(expectedCompareMap, viewModel.uiState.value.queueItems.first().outputInputUris)
+            assertEquals(expectedCompareMap, viewModel.compareBeforeSourcesForQueuedBatch(batchId!!))
+        }
+
+    @Test
     fun failedQueuedBatchPopulatesLastRunOutcomeAndAutoStartRetrySucceeds() =
         runTest(mainDispatcherRule.testDispatcher) {
             val source = "content://source/outcome-fail"
