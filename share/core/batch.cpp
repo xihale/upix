@@ -35,6 +35,7 @@
 #include "utils/sr_marker.hpp"
 #include "core/animated_upscale.hpp"
 #include "core/band_geometry.hpp"
+#include "core/bicubic_rows.hpp"
 #include "core/engine.hpp"
 #include "core/engine_pool.hpp"
 #include "core/gpu_retry.hpp"
@@ -670,9 +671,7 @@ auto BatchRunner::can_coalesce_u8_queue_task(const PreparedTask& prepared,
     if (prepared.width <= 0 || prepared.height <= 0 || prepared.channels <= 0) {
         return false;
     }
-    // Keep 4-channel-on-3-channel alpha bicubic bypass on the single-image
-    // TileProcessor path so alpha scaling stays identical.
-    if (prepared.channels == 4 && eng.model_input_channels() == 3) {
+    if (prepared.channels == 4 && eng.model_input_channels() == 3 && eng.get_scale_factor() <= 0) {
         return false;
     }
     // Preserve test-only single-shot VK_LOST fault injection in TileProcessor.
@@ -703,17 +702,21 @@ auto BatchRunner::estimate_u8_queue_task_tiles_and_vram(const PreparedTask& prep
     const int scale = std::max(1, eng.get_scale_factor());
     const size_t out_w = static_cast<size_t>(prepared.width) * static_cast<size_t>(scale);
     const size_t out_h = static_cast<size_t>(prepared.height) * static_cast<size_t>(scale);
-    const size_t ch = static_cast<size_t>(std::max(1, prepared.channels));
+    const bool alpha_bypass = (prepared.channels == 4 && eng.model_input_channels() == 3);
+    const size_t in_ch = static_cast<size_t>(std::max(1, prepared.channels));
+    const size_t model_ch = alpha_bypass ? size_t{3} : in_ch;
+    const size_t out_ch = in_ch;
     const auto band_geo = band_geometry::compute(
         regions, scale, tile_config, static_cast<int>(std::min<size_t>(
             out_h, static_cast<size_t>(std::numeric_limits<int>::max()))));
-
     const size_t working_set_bytes =
         detail::tile_working_set_bytes_for_layers(tile_config.tile_size, tile_config.overlap, tile_config.batch_size,
-                                                  static_cast<int>(ch), /*prepadding=*/0, eng.model_layer_count());
+                                                  static_cast<int>(model_ch), /*prepadding=*/0,
+                                                  eng.model_layer_count());
     const size_t resident_bytes = detail::u8_queue_task_resident_bytes(
-        static_cast<size_t>(prepared.width), static_cast<size_t>(prepared.height), out_w, out_h, ch,
-        static_cast<size_t>(band_geo.band_rows), band_geo.ring_slots, band_geo.band_count);
+        static_cast<size_t>(prepared.width), static_cast<size_t>(prepared.height), out_w, out_h, model_ch,
+        static_cast<size_t>(band_geo.band_rows), band_geo.ring_slots, band_geo.band_count,
+        /*task_count=*/1, /*use_direct_staging=*/true, in_ch, out_ch);
 
     return {tile_count, resident_bytes, working_set_bytes};
 }
@@ -747,6 +750,9 @@ auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,
         std::vector<TileRegion> regions;
         TaskOutputSink output_sink;
         bool emitted_to_caller_sink = false;
+        bool merge_output_alpha = false;
+        std::optional<detail::BicubicRows<uint8_t>> alpha_scaler;
+        std::vector<uint8_t> band_rgba_staging;
     };
 
     results.resize(batch.size());
@@ -799,16 +805,56 @@ auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,
     std::vector<GPUTileTaskU8> gpu_tasks;
     gpu_tasks.reserve(active.size());
     for (auto& item : active) {
+        const bool alpha_bypass = (item.prepared.channels == 4 && eng.model_input_channels() == 3);
+        const int out_w = item.prepared.width * scale_factor;
+        const int out_h = item.prepared.height * scale_factor;
+        item.merge_output_alpha = alpha_bypass;
+        if (alpha_bypass) {
+            item.alpha_scaler.emplace(item.prepared.input_image.data(), static_cast<uint32_t>(item.prepared.width),
+                                      static_cast<uint32_t>(item.prepared.height), static_cast<uint32_t>(out_w),
+                                      static_cast<uint32_t>(out_h),
+                                      /*src_stride=*/4u,
+                                      /*src_offset=*/3u);
+        }
+
         GPUTileTaskU8 gpu_task;
         gpu_task.input_data = item.prepared.input_image.data();
-        gpu_task.output_data = item.output_sink.stream_encoder ? nullptr : item.output_sink.output_image.data();
+        gpu_task.output_data =
+            (alpha_bypass || item.output_sink.stream_encoder) ? nullptr : item.output_sink.output_image.data();
         gpu_task.input_width = item.prepared.width;
         gpu_task.input_height = item.prepared.height;
-        gpu_task.channels = item.prepared.channels;
+        gpu_task.channels = alpha_bypass ? 3 : item.prepared.channels;
+        gpu_task.input_channels = item.prepared.channels;
+        gpu_task.output_channels = item.prepared.channels;
         gpu_task.regions = &item.regions;
         gpu_task.config = tile_config;
         gpu_task.progress_callback = make_tile_progress_callback(batch_infer_start, callbacks.on_progress);
-        if (item.output_sink.stream_encoder) {
+        if (alpha_bypass) {
+            gpu_task.row_band_sink = [item_ptr = &item, out_w, out_h](int row0, int rows, const uint8_t* rgba_band) {
+                if (rows <= 0 || rgba_band == nullptr || row0 < 0 || row0 >= out_h) {
+                    return;
+                }
+                const int clamped_rows = std::min(rows, out_h - row0);
+                const size_t band_width = static_cast<size_t>(out_w);
+                const size_t band_bytes = static_cast<size_t>(clamped_rows) * band_width * 4u;
+                uint8_t* dst_band = nullptr;
+                if (item_ptr->output_sink.stream_encoder) {
+                    if (item_ptr->band_rgba_staging.size() < band_bytes) {
+                        item_ptr->band_rgba_staging.resize(band_bytes);
+                    }
+                    dst_band = item_ptr->band_rgba_staging.data();
+                } else {
+                    dst_band = item_ptr->output_sink.output_image.data() + static_cast<size_t>(row0) * band_width * 4u;
+                }
+                std::memcpy(dst_band, rgba_band, band_bytes);
+                item_ptr->alpha_scaler->scale_rows(dst_band + 3u, band_width * 4u, 4u, static_cast<uint32_t>(row0),
+                                                   static_cast<uint32_t>(clamped_rows));
+                if (item_ptr->output_sink.stream_encoder) {
+                    item_ptr->emitted_to_caller_sink = true;
+                    item_ptr->output_sink.stream_encoder->write_rows(row0, clamped_rows, dst_band);
+                }
+            };
+        } else if (item.output_sink.stream_encoder) {
             gpu_task.row_band_sink = [enc = item.output_sink.stream_encoder.get(),
                                       emitted = &item.emitted_to_caller_sink](int y0, int rows, const uint8_t* data) {
                 *emitted = true;

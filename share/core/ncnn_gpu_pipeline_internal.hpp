@@ -407,13 +407,16 @@ constexpr size_t u8_queue_band_ring_slots(size_t /*task_count*/, size_t base_rin
 constexpr size_t u8_queue_task_resident_bytes(size_t input_width, size_t input_height, size_t out_width,
                                               size_t out_height, size_t channels, size_t band_rows,
                                               size_t base_ring_slots, int band_count, size_t task_count = 1,
-                                              bool use_direct_staging = true) noexcept {
+                                              bool use_direct_staging = true, size_t input_channels = 0,
+                                              size_t output_channels = 0) noexcept {
+    const size_t in_ch = (input_channels > 0) ? input_channels : channels;
+    const size_t out_ch = (output_channels > 0) ? output_channels : channels;
     const size_t max_band_rows = std::min(band_rows, out_height);
     const size_t band_acc_elems = max_band_rows * out_width * channels;
     const size_t band_weight_elems = max_band_rows * out_width;
-    const size_t band_u8_words = use_direct_staging ? size_t{0} : (band_acc_elems + 3u) / 4u;
+    const size_t band_u8_words = use_direct_staging ? size_t{0} : (max_band_rows * out_width * out_ch + 3u) / 4u;
     const size_t ring_slots = u8_queue_band_ring_slots(task_count, base_ring_slots, band_count);
-    const size_t in_bytes = input_width * input_height * channels;
+    const size_t in_bytes = input_width * input_height * in_ch;
     return ring_slots * (band_acc_elems + band_weight_elems + band_u8_words) * 4u + in_bytes;
 }
 
@@ -634,16 +637,13 @@ void record_clear_acc_weight(ncnn::VkCompute& cmd,
                              const ncnn::VkMat& weight,
                              int weight_elems);
 
-void record_crop_to_chw(ncnn::VkCompute& cmd,
-                        const ncnn::Pipeline* crop_pipeline,
-                        const ncnn::VkMat& in_gpu_full,
-                        const ncnn::VkMat& in_gpu_chw,
-                        int input_width,
-                        int input_height,
-                        int channels,
-                        const TilePadInfo& pad_info,
-                        bool border_replicate,
-                        int transform_id = 0);
+void record_crop_to_chw(ncnn::VkCompute& cmd, const ncnn::Pipeline* crop_pipeline, const ncnn::VkMat& in_gpu_full,
+                        const ncnn::VkMat& in_gpu_chw, int input_width, int input_height, int channels,
+                        const TilePadInfo& pad_info, bool border_replicate, int transform_id = 0, int src_channels = 0);
+
+void record_normalize_quantize_by_weight(ncnn::VkCompute& cmd, const ncnn::Pipeline* normalize_quantize_pipeline,
+                                         const ncnn::VkMat& acc, const ncnn::VkMat& weight, const ncnn::VkMat& out_u8,
+                                         int total_pixels, int channels, int out_channels = 0);
 
 void record_hwc_to_chw(ncnn::VkCompute& cmd,
                        const ncnn::Pipeline* hwc_to_chw_pipeline,

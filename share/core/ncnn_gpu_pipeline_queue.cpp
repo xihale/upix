@@ -369,6 +369,8 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             size_t task_index = 0;
             int out_width = 0;
             int out_height = 0;
+            int in_channels = 0;
+            int out_channels = 0;
             size_t out_total = 0;
             size_t out_total_pixels = 0;
             // Row-band state (same scheme as the float pipeline): bands
@@ -411,15 +413,21 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             if (task.channels <= 0 || task.input_width <= 0 || task.input_height <= 0) {
                 return std::unexpected(EngineError{202, "Invalid input dimensions"});
             }
+            const int in_channels = (task.input_channels > 0) ? task.input_channels : task.channels;
+            const int out_channels = (task.output_channels > 0) ? task.output_channels : task.channels;
+            if (in_channels < task.channels || out_channels < task.channels) {
+                return std::unexpected(EngineError{202, "Invalid channel stride"});
+            }
 
             QueueTaskState state;
             state.task = &task;
             state.task_index = states.size();
             state.out_width = task.input_width * scale_factor_;
             state.out_height = task.input_height * scale_factor_;
-            state.out_total = static_cast<size_t>(state.out_width) *
-                              static_cast<size_t>(state.out_height) *
-                              static_cast<size_t>(task.channels);
+            state.in_channels = in_channels;
+            state.out_channels = out_channels;
+            state.out_total = static_cast<size_t>(state.out_width) * static_cast<size_t>(state.out_height) *
+                              static_cast<size_t>(state.out_channels);
             state.out_total_pixels =
                 static_cast<size_t>(state.out_width) * static_cast<size_t>(state.out_height);
             if (state.out_total > static_cast<size_t>(std::numeric_limits<int>::max()) ||
@@ -470,8 +478,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                     // row is unweighted — hand the sink the zeroed bands the
                     // frame buffer would have received.
                     const size_t row_bytes =
-                        static_cast<size_t>(state.out_width) *
-                        static_cast<size_t>(state.task->channels);
+                        static_cast<size_t>(state.out_width) * static_cast<size_t>(state.out_channels);
                     const int rows_per_band = std::min(state.band_rows, state.out_height);
                     std::vector<uint8_t> zeros(row_bytes * static_cast<size_t>(rows_per_band), 0);
                     for (int y = 0; y < state.out_height; y += rows_per_band) {
@@ -505,16 +512,16 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             const int max_band_rows = std::min(state.band_rows, state.out_height);
             state.band_acc_elems = max_band_rows * state.out_width * task.channels;
             state.band_weight_elems = max_band_rows * state.out_width;
-            state.band_u8_words = (state.band_acc_elems + 3) / 4;
-            const size_t in_total =
-                static_cast<size_t>(task.input_width) * static_cast<size_t>(task.input_height) *
-                static_cast<size_t>(task.channels);
+            state.band_u8_words = (max_band_rows * state.out_width * state.out_channels + 3) / 4;
+            const size_t in_total = static_cast<size_t>(task.input_width) * static_cast<size_t>(task.input_height) *
+                                    static_cast<size_t>(state.in_channels);
             staging_budget.add_task(in_total, static_cast<size_t>(state.band_u8_words));
             const size_t task_resident_bytes = detail::u8_queue_task_resident_bytes(
                 static_cast<size_t>(task.input_width), static_cast<size_t>(task.input_height),
                 static_cast<size_t>(state.out_width), static_cast<size_t>(state.out_height),
                 static_cast<size_t>(task.channels), static_cast<size_t>(state.band_rows), state.band_ring_slots,
-                state.band_count, tasks.size(), use_direct_staging);
+                state.band_count, tasks.size(), use_direct_staging, static_cast<size_t>(state.in_channels),
+                static_cast<size_t>(state.out_channels));
             preflight_vram.add_task(
                 task_resident_bytes,
                 detail::tile_working_set_bytes(task.config, task.channels, model_prepadding_, model_layer_count()));
@@ -779,7 +786,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             for (auto& state : states) {
                 const size_t in_total = static_cast<size_t>(state.task->input_width) *
                                         static_cast<size_t>(state.task->input_height) *
-                                        static_cast<size_t>(state.task->channels);
+                                        static_cast<size_t>(state.in_channels);
                 if (in_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
                     return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
                 }
@@ -886,8 +893,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
 
         size_t rr_cursor = 0;
         bool outputs_downloaded = false;
-        std::vector<ncnn::VkMat> normalize_quantize_bindings(3);
-        std::vector<ncnn::vk_constant_type> normalize_quantize_constants(2);
 
         auto flush_queue_band = [&](ncnn::VkCompute& cmd, ncnn::Option& dl_opt, QueueTaskState& state, int b,
                                     std::vector<detail::BandFlushCopy>& copies, int owner_chunk_slot,
@@ -905,7 +910,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             const int rows = std::min(state.band_rows, state.out_height - row0);
             const int band_pixels = rows * state.out_width;
             const size_t band_bytes = static_cast<size_t>(rows) * static_cast<size_t>(state.out_width) *
-                                      static_cast<size_t>(state.task->channels);
+                                      static_cast<size_t>(state.out_channels);
             const size_t active_u8_words = (band_bytes + 3u) / 4u;
 
             // Reclaim any staging buffers already copied by HostPublisher so
@@ -927,25 +932,9 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 }
             }
 
-            normalize_quantize_bindings[0] = slot.acc;
-            normalize_quantize_bindings[1] = slot.weight;
-            normalize_quantize_bindings[2] = use_direct_staging ? out_staging : slot.u8;
-
-            normalize_quantize_constants[0].i = band_pixels;
-            normalize_quantize_constants[1].i = state.task->channels;
-
-            ncnn::VkMat normalize_quantize_dispatcher;
-            normalize_quantize_dispatcher.w =
-                (state.task->channels == 3)
-                    ? ((band_pixels + 3) / 4)
-                    : ((band_pixels * state.task->channels + 3) / 4);
-            normalize_quantize_dispatcher.h = 1;
-            normalize_quantize_dispatcher.c = 1;
-            cmd.record_pipeline(normalize_quantize_output_pipeline_.get(),
-                                normalize_quantize_bindings,
-                                normalize_quantize_constants,
-                                normalize_quantize_dispatcher);
-            normalize_quantize_bindings[2] = ncnn::VkMat();
+            detail::record_normalize_quantize_by_weight(cmd, normalize_quantize_output_pipeline_.get(), slot.acc,
+                                                        slot.weight, use_direct_staging ? out_staging : slot.u8,
+                                                        band_pixels, state.task->channels, state.out_channels);
 
             detail::BandFlushCopy copy;
             if (use_direct_staging) {
@@ -965,9 +954,8 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 copy.sink_row0 = row0;
                 copy.sink_rows = rows;
             } else {
-                copy.dst = state.task->output_data +
-                           static_cast<size_t>(row0) * static_cast<size_t>(state.out_width) *
-                               static_cast<size_t>(state.task->channels);
+                copy.dst = state.task->output_data + static_cast<size_t>(row0) * static_cast<size_t>(state.out_width) *
+                                                         static_cast<size_t>(state.out_channels);
             }
             copy.bytes = band_bytes;
             copies.push_back(std::move(copy));
@@ -1179,11 +1167,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                         }
                         ncnn::VkMat in_gpu_chw = std::move(in_chw_res.value());
 
-                        detail::record_crop_to_chw(
-                            cmd, preproc_hwc_crop_u8_to_chw_.get(),
-                            state.in_gpu_full, in_gpu_chw,
-                            state.task->input_width, state.task->input_height,
-                            state.task->channels, pad_info, model_prepadding_ > 0, 0);
+                        detail::record_crop_to_chw(cmd, preproc_hwc_crop_u8_to_chw_.get(), state.in_gpu_full,
+                                                   in_gpu_chw, state.task->input_width, state.task->input_height,
+                                                   state.task->channels, pad_info, model_prepadding_ > 0, 0,
+                                                   state.in_channels);
 
                         auto record_result = record_tile_outputs(cmd, slot_vk_ctx[slot_idx], state, region, pad_info,
                                                                  in_gpu_chw, cs.keepalive, 0, 1.0f);
@@ -1228,11 +1215,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                                 }
                                 in_chw = std::move(in_chw_res.value());
                             }
-                            detail::record_crop_to_chw(
-                                cmd, preproc_hwc_crop_u8_to_chw_.get(),
-                                state.in_gpu_full, in_chw,
-                                state.task->input_width, state.task->input_height,
-                                state.task->channels, pad_info, model_prepadding_ > 0, t);
+                            detail::record_crop_to_chw(cmd, preproc_hwc_crop_u8_to_chw_.get(), state.in_gpu_full,
+                                                       in_chw, state.task->input_width, state.task->input_height,
+                                                       state.task->channels, pad_info, model_prepadding_ > 0, t,
+                                                       state.in_channels);
                             auto extracted = detail::extract_tile_for_blend(
                                 *net_, vkdev_, cmd, slot_vk_ctx[slot_idx], net_io, in_chw, region, pad_info,
                                 state.task->channels, state.out_width, state.out_height, state.task->config.overlap,

@@ -194,16 +194,19 @@ public:
             const int ow = task.input_width * scale_;
             const int oh = task.input_height * scale_;
             const int c = task.channels;
-            std::vector<uint8_t> upscaled(static_cast<size_t>(ow) * static_cast<size_t>(oh) *
-                                          static_cast<size_t>(c));
+            const int in_ch = task.input_channels > 0 ? task.input_channels : c;
+            const int out_ch = task.output_channels > 0 ? task.output_channels : c;
+            std::vector<uint8_t> upscaled(
+                static_cast<size_t>(ow) * static_cast<size_t>(oh) * static_cast<size_t>(out_ch), 0);
             for (int y = 0; y < oh; ++y) {
                 const int sy = y / scale_;
                 for (int x = 0; x < ow; ++x) {
                     const int sx = x / scale_;
-                    const size_t src = (static_cast<size_t>(sy) * static_cast<size_t>(task.input_width) +
-                                        static_cast<size_t>(sx)) * static_cast<size_t>(c);
-                    const size_t dst = (static_cast<size_t>(y) * static_cast<size_t>(ow) +
-                                        static_cast<size_t>(x)) * static_cast<size_t>(c);
+                    const size_t src =
+                        (static_cast<size_t>(sy) * static_cast<size_t>(task.input_width) + static_cast<size_t>(sx)) *
+                        static_cast<size_t>(in_ch);
+                    const size_t dst = (static_cast<size_t>(y) * static_cast<size_t>(ow) + static_cast<size_t>(x)) *
+                                       static_cast<size_t>(out_ch);
                     for (int ch = 0; ch < c; ++ch) {
                         upscaled[dst + static_cast<size_t>(ch)] = task.input_data[src + static_cast<size_t>(ch)];
                     }
@@ -213,7 +216,7 @@ public:
                 const int b0 = std::max(1, oh / 2);
                 task.row_band_sink(0, b0, upscaled.data());
                 if (oh > b0) {
-                    const size_t off = static_cast<size_t>(b0) * static_cast<size_t>(ow) * static_cast<size_t>(c);
+                    const size_t off = static_cast<size_t>(b0) * static_cast<size_t>(ow) * static_cast<size_t>(out_ch);
                     task.row_band_sink(b0, oh - b0, upscaled.data() + off);
                 }
             } else if (task.output_data != nullptr) {
@@ -354,22 +357,74 @@ void test_batch_coalescing_and_fallbacks() {
         }
     }
 
-    // 2. Ineligible tasks (double_upscale and RGBA on 3-ch model) do not coalesce.
+    // 2. 8-bit RGBA on 3-ch model coalesces and matches single-image output;
+    //    double_upscale remains ineligible and does not coalesce.
     {
-        fs::remove_all(tmp / "out_ineligible", ec);
+        fs::remove_all(tmp / "out_rgba_coalesce", ec);
         std::vector<std::pair<std::string, std::string>> rgba_tasks;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 6; ++i) {
             const fs::path in = tmp / "in_rgba" / ("rgba_" + std::to_string(i) + ".png");
-            const fs::path out = tmp / "out_ineligible" / ("rgba_" + std::to_string(i) + ".png");
+            const fs::path out = tmp / "out_rgba_coalesce" / ("rgba_" + std::to_string(i) + ".png");
             CHECK(make_pattern_png(in, 16, 16, 4, i + 1));
             rgba_tasks.emplace_back(in.string(), out.string());
         }
         CoalesceStubEngine eng(2);
-        eng.first_call_delay_ms = 20;
+        eng.first_call_delay_ms = 40;
         std::vector<Engine*> engines{&eng};
         auto runner = make_runner();
         const size_t saved = detail::run_gpu_pipeline(runner, rgba_tasks, engines);
         CHECK(saved == rgba_tasks.size());
+        size_t max_batch = 0;
+        for (size_t bs : eng.queue_batch_sizes) {
+            max_batch = std::max(max_batch, bs);
+        }
+        CHECK(max_batch > 1);
+        for (const auto& [in_p, out_p] : rgba_tasks) {
+            auto in_img = Image::load(in_p);
+            auto out_img = Image::load(out_p);
+            CHECK(in_img.has_value() && out_img.has_value());
+            CHECK(out_img->width() == 32 && out_img->height() == 32 && out_img->channels() == 4);
+            Image ref(32, 32, 4);
+            TileProcessor processor;
+            auto ref_res =
+                processor.process_image_u8(in_img->data(), ref.data(), in_img->width(), in_img->height(), 4, eng,
+                                           TileConfig{cfg.tile_size, cfg.tile_overlap, cfg.batch_size}, {}, cancel,
+                                           /*enable_alpha_bicubic=*/true);
+            CHECK(ref_res.has_value());
+            CHECK(std::memcmp(out_img->data(), ref.data(), ref.size()) == 0);
+        }
+    }
+    {
+        fs::remove_all(tmp / "out_double_ineligible", ec);
+        std::vector<std::pair<std::string, std::string>> dbl_tasks;
+        for (int i = 0; i < 4; ++i) {
+            const fs::path in = tmp / "in_dbl" / ("dbl_" + std::to_string(i) + ".png");
+            const fs::path out = tmp / "out_double_ineligible" / ("dbl_" + std::to_string(i) + ".png");
+            CHECK(make_pattern_png(in, 16, 16, 3, i + 1));
+            dbl_tasks.emplace_back(in.string(), out.string());
+        }
+        CoalesceStubEngine eng(2);
+        eng.first_call_delay_ms = 20;
+        std::vector<Engine*> engines{&eng};
+        ProcessingConfig dbl_cfg = cfg;
+        dbl_cfg.double_upscale = true;
+        detail::BatchRunner runner{
+            .config = dbl_cfg,
+            .callbacks = callbacks,
+            .cancel = cancel,
+            .stop_token = {},
+            .model_name_used = model,
+            .model_total_size = 0,
+            .model_input_channels = 3,
+            .model_scale_factor = 2,
+            .force = true,
+            .overwrite_original = false,
+            .backup_original = false,
+            .overwrite_policy = OverwritePolicy::Overwrite,
+            .batch_start_time = std::chrono::steady_clock::now(),
+        };
+        const size_t saved = detail::run_gpu_pipeline(runner, dbl_tasks, engines);
+        CHECK(saved == dbl_tasks.size());
         for (size_t bs : eng.queue_batch_sizes) {
             CHECK(bs == 1);
         }
@@ -983,6 +1038,91 @@ void test_vulkan_u8_queue_pooling_and_band_prefix(const char* self_exe) {
         task.config = wrap_cfg;
         CHECK(engine->process_tiles_gpu_u8_queue({task}, no_cancel).has_value());
         CHECK(wrap_queue == wrap_legacy);
+    }
+
+    // RGBA-on-RGB channel-stride parity on real Vulkan (2x Interp model):
+    //   - direct process_tiles_gpu_u8_queue (in=4, model=3, out=4), non-TTA and TTA
+    //   - TileProcessor::process_image_u8 (full-frame & streaming sink)
+    //   - NCNNEngineImpl::process_u8 (4-ch input on 3-ch model)
+    {
+        constexpr int kW = 37;
+        constexpr int kH = 29;
+        constexpr int kOutW = kW * 2;
+        constexpr int kOutH = kH * 2;
+        const auto rgba_in = make_u8_image(kW, kH, 4, 41);
+        std::vector<uint8_t> rgb_in(static_cast<size_t>(kW) * static_cast<size_t>(kH) * 3u);
+        std::vector<uint8_t> alpha_in(static_cast<size_t>(kW) * static_cast<size_t>(kH));
+        for (size_t p = 0; p < static_cast<size_t>(kW) * static_cast<size_t>(kH); ++p) {
+            rgb_in[p * 3u + 0u] = rgba_in[p * 4u + 0u];
+            rgb_in[p * 3u + 1u] = rgba_in[p * 4u + 1u];
+            rgb_in[p * 3u + 2u] = rgba_in[p * 4u + 2u];
+            alpha_in[p] = rgba_in[p * 4u + 3u];
+        }
+        std::vector<uint8_t> expected_alpha(static_cast<size_t>(kOutW) * static_cast<size_t>(kOutH), 0);
+        TileProcessor::bicubic_scale_u8(alpha_in.data(), kW, kH, expected_alpha.data(), kOutW, kOutH);
+
+        for (bool tta : {false, true}) {
+            TileConfig cfg_stride;
+            cfg_stride.tile_size = 24;
+            cfg_stride.overlap = 4;
+            cfg_stride.batch_size = 1;
+            cfg_stride.tta_mode = tta;
+            const auto regions = TileProcessor{}.compute_tile_layout(kW, kH, cfg_stride);
+
+            std::vector<uint8_t> ref_rgb(static_cast<size_t>(kOutW) * static_cast<size_t>(kOutH) * 3u, 0);
+            GPUTileTaskU8 ref_task;
+            ref_task.input_data = rgb_in.data();
+            ref_task.output_data = ref_rgb.data();
+            ref_task.input_width = kW;
+            ref_task.input_height = kH;
+            ref_task.channels = 3;
+            ref_task.regions = &regions;
+            ref_task.config = cfg_stride;
+            CHECK(engine->process_tiles_gpu_u8_queue({ref_task}, no_cancel).has_value());
+            CHECK(std::any_of(ref_rgb.begin(), ref_rgb.end(), [](uint8_t v) { return v != 0; }));
+
+            std::vector<uint8_t> got_rgba(static_cast<size_t>(kOutW) * static_cast<size_t>(kOutH) * 4u, 0xEE);
+            GPUTileTaskU8 stride_task = ref_task;
+            stride_task.input_data = rgba_in.data();
+            stride_task.output_data = got_rgba.data();
+            stride_task.input_channels = 4;
+            stride_task.output_channels = 4;
+            CHECK(engine->process_tiles_gpu_u8_queue({stride_task}, no_cancel).has_value());
+
+            for (size_t p = 0; p < static_cast<size_t>(kOutW) * static_cast<size_t>(kOutH); ++p) {
+                CHECK(got_rgba[p * 4u + 0u] == ref_rgb[p * 3u + 0u]);
+                CHECK(got_rgba[p * 4u + 1u] == ref_rgb[p * 3u + 1u]);
+                CHECK(got_rgba[p * 4u + 2u] == ref_rgb[p * 3u + 2u]);
+                CHECK(got_rgba[p * 4u + 3u] == 0u);
+            }
+
+            // TileProcessor::process_image_u8 full-frame RGBA parity
+            std::vector<uint8_t> tp_rgba(static_cast<size_t>(kOutW) * static_cast<size_t>(kOutH) * 4u, 0);
+            TileProcessor processor;
+            CHECK(processor
+                      .process_image_u8(rgba_in.data(), tp_rgba.data(), kW, kH, 4, *engine, cfg_stride, {}, no_cancel,
+                                        /*enable_alpha_bicubic=*/true)
+                      .has_value());
+            for (size_t p = 0; p < static_cast<size_t>(kOutW) * static_cast<size_t>(kOutH); ++p) {
+                CHECK(tp_rgba[p * 4u + 0u] == ref_rgb[p * 3u + 0u]);
+                CHECK(tp_rgba[p * 4u + 1u] == ref_rgb[p * 3u + 1u]);
+                CHECK(tp_rgba[p * 4u + 2u] == ref_rgb[p * 3u + 2u]);
+                CHECK(tp_rgba[p * 4u + 3u] == expected_alpha[p]);
+            }
+        }
+
+        // NCNNEngineImpl::process_u8 direct RGBA-on-RGB fast path
+        std::vector<uint8_t> proc_rgba(static_cast<size_t>(kOutW) * static_cast<size_t>(kOutH) * 4u, 0);
+        CHECK(engine->process_u8(rgba_in.data(), proc_rgba.data(), kW, kH, 4, no_cancel).has_value());
+        std::vector<uint8_t> proc_rgb(static_cast<size_t>(kOutW) * static_cast<size_t>(kOutH) * 3u, 0);
+        CHECK(engine->process_u8(rgb_in.data(), proc_rgb.data(), kW, kH, 3, no_cancel).has_value());
+        CHECK(std::any_of(proc_rgb.begin(), proc_rgb.end(), [](uint8_t v) { return v != 0; }));
+        for (size_t p = 0; p < static_cast<size_t>(kOutW) * static_cast<size_t>(kOutH); ++p) {
+            CHECK(proc_rgba[p * 4u + 0u] == proc_rgb[p * 3u + 0u]);
+            CHECK(proc_rgba[p * 4u + 1u] == proc_rgb[p * 3u + 1u]);
+            CHECK(proc_rgba[p * 4u + 2u] == proc_rgb[p * 3u + 2u]);
+            CHECK(proc_rgba[p * 4u + 3u] == expected_alpha[p]);
+        }
     }
 
     // Overlapping-chunk multi-layer model test: verifies chunk_cmds[0] and

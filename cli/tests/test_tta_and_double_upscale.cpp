@@ -440,18 +440,22 @@ public:
         const int out_w = task.input_width * scale_factor_;
         const int out_h = task.input_height * scale_factor_;
         const int ch = task.channels;
+        const int in_ch = task.input_channels > 0 ? task.input_channels : ch;
+        const int out_ch = task.output_channels > 0 ? task.output_channels : ch;
         auto fill_row = [&](uint8_t* dst_row, int oy) {
             const int iy = oy / scale_factor_;
             for (int ox = 0; ox < out_w; ++ox) {
                 const int ix = ox / scale_factor_;
                 const uint8_t* src_px =
                     task.input_data +
-                    (static_cast<size_t>(iy) * static_cast<size_t>(task.input_width) +
-                     static_cast<size_t>(ix)) *
-                        static_cast<size_t>(ch);
-                uint8_t* dst_px = dst_row + static_cast<size_t>(ox) * static_cast<size_t>(ch);
+                    (static_cast<size_t>(iy) * static_cast<size_t>(task.input_width) + static_cast<size_t>(ix)) *
+                        static_cast<size_t>(in_ch);
+                uint8_t* dst_px = dst_row + static_cast<size_t>(ox) * static_cast<size_t>(out_ch);
                 for (int c = 0; c < ch; ++c) {
                     dst_px[c] = static_cast<uint8_t>((src_px[c] + ox + oy + c * 7) & 0xFF);
+                }
+                for (int c = ch; c < out_ch; ++c) {
+                    dst_px[c] = 0;
                 }
             }
         };
@@ -459,11 +463,11 @@ public:
         if (task.row_band_sink) {
             const int band0 = std::max(1, out_h / 2);
             auto emit_band = [&](int y0, int rows) {
-                std::vector<uint8_t> band(
-                    static_cast<size_t>(rows) * static_cast<size_t>(out_w) * static_cast<size_t>(ch));
+                std::vector<uint8_t> band(static_cast<size_t>(rows) * static_cast<size_t>(out_w) *
+                                          static_cast<size_t>(out_ch));
                 for (int y = 0; y < rows; ++y) {
-                    fill_row(band.data() + static_cast<size_t>(y) * static_cast<size_t>(out_w) *
-                                               static_cast<size_t>(ch),
+                    fill_row(band.data() +
+                                 static_cast<size_t>(y) * static_cast<size_t>(out_w) * static_cast<size_t>(out_ch),
                              y0 + y);
                 }
                 task.row_band_sink(y0, rows, band.data());
@@ -475,8 +479,8 @@ public:
         } else {
             CHECK(task.output_data != nullptr);
             for (int oy = 0; oy < out_h; ++oy) {
-                fill_row(task.output_data + static_cast<size_t>(oy) * static_cast<size_t>(out_w) *
-                                                static_cast<size_t>(ch),
+                fill_row(task.output_data +
+                             static_cast<size_t>(oy) * static_cast<size_t>(out_w) * static_cast<size_t>(out_ch),
                          oy);
             }
         }

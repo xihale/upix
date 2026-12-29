@@ -424,15 +424,7 @@ int test_clear_and_quantize(ncnn::VulkanDevice* vkdev, const ncnn::Option& base_
         ncnn::VkMat u8out;
         const int out_words = (acc_elems + 3) / 4;
         u8out.create(out_words, 4u, 1, blob);
-        std::vector<ncnn::VkMat> nb = {acc, wgt, u8out};
-        std::vector<ncnn::vk_constant_type> nc(2);
-        nc[0].i = pixels;
-        nc[1].i = C;
-        ncnn::VkMat nd{};
-        nd.w = (pixels + 3) / 4;
-        nd.h = 1;
-        nd.c = 1;
-        cmd.record_pipeline(quant_pipe.get(), nb, nc, nd);
+        upix::detail::record_normalize_quantize_by_weight(cmd, quant_pipe.get(), acc, wgt, u8out, pixels, C, C);
 
         ncnn::Mat u8_dl;
         u8_dl.create(out_words, static_cast<size_t>(4), 1);

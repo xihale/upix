@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "bicubic_rows.hpp"
 #include "tile_processor.hpp"
 #include "utils/logger.hpp"
 #include "utils/benchmark.hpp"
@@ -1947,226 +1948,233 @@ auto NCNNEngineImpl::process_u8(
     }
 
 #if NCNN_VULKAN
-        if (current_device_ == DeviceType::GPU_VULKAN &&
-            !(channels == 4 && input_channels_ == 3)) {
-            if (vkdev_ == nullptr) {
-                const std::string detail = format_vulkan_runtime_snapshot("process_u8_device_not_ready", width, height, channels);
-                return std::unexpected(EngineError{23, "GPU device not ready; " + detail});            }
+    if (current_device_ == DeviceType::GPU_VULKAN) {
+        if (vkdev_ == nullptr) {
+            const std::string detail =
+                format_vulkan_runtime_snapshot("process_u8_device_not_ready", width, height, channels);
+            return std::unexpected(EngineError{23, "GPU device not ready; " + detail});
+        }
 
-            // Use the most efficient U8 queue pipeline if available
-            if (supports_gpu_tile_pipeline_u8_queue()) {
-                LOG_INFO("Engine", "Processing u8 input through optimized Vulkan U8 queue pipeline");
+        const bool alpha_bypass = (channels == 4 && input_channels_ == 3);
 
-                TileConfig tile_config = tile_config_from_env(
-                    get_recommended_tile_size(), 16, 4,
-                    "UPIX_GPU_TILE_SIZE", "UPIX_GPU_TILE_OVERLAP", "UPIX_GPU_TILE_BATCH",
-                    64, 2048, 32);
+        // Use the most efficient U8 queue pipeline if available
+        if (supports_gpu_tile_pipeline_u8_queue() && (!alpha_bypass || scale_factor_ > 0)) {
+            LOG_INFO("Engine", "Processing u8 input through optimized Vulkan U8 queue pipeline");
 
-                std::vector<TileRegion> regions;
-                const int step = std::max(1, tile_config.tile_size - tile_config.overlap);
-                for (int y = 0; y < height; y += step) {
-                    int tile_h = std::min(tile_config.tile_size, height - y);
-                    for (int x = 0; x < width; x += step) {
-                        int tile_w = std::min(tile_config.tile_size, width - x);
-                        TileRegion region;
-                        region.x = static_cast<uint32_t>(x);
-                        region.y = static_cast<uint32_t>(y);
-                        region.width = static_cast<uint32_t>(tile_w);
-                        region.height = static_cast<uint32_t>(tile_h);
-                        region.overlap = static_cast<uint32_t>(tile_config.overlap);
-                        regions.push_back(region);
-                    }
-                }
+            TileConfig tile_config = tile_config_from_env(get_recommended_tile_size(), 16, 4, "UPIX_GPU_TILE_SIZE",
+                                                          "UPIX_GPU_TILE_OVERLAP", "UPIX_GPU_TILE_BATCH", 64, 2048, 32);
 
-                GPUTileTaskU8 task;
-                task.input_data = input;
-                task.output_data = output;
-                task.input_width = width;
-                task.input_height = height;
-                task.channels = channels;
-                task.regions = &regions;
-                task.config = tile_config;
-                task.progress_callback = progress_callback;
-
-                auto u8_result = process_tiles_gpu_u8_queue({task}, cancel_flag);
-                if (!u8_result.has_value()) {
-                    if (!is_oom_error(u8_result.error())) {
-                        return u8_result;
-                    }
-                    // OOM in the queue pipeline (full-output buffers): the
-                    // float pipeline needs slightly less device memory, and
-                    // the CPU tile path after it needs none at all.
-                    LOG_WARNING("Engine", u8_result.error().message +
-                        ", falling back to float tile pipeline");
-                } else {
-
-                    // Adreno/Mali drivers with int8_storage + fp16_arithmetic have been
-                    // observed to submit successfully but produce all-zero output on some
-                    // shapes. Detect that and fall through to the float tile pipeline
-                    // rather than handing back a black image.
-                    const size_t out_bytes =
-                        static_cast<size_t>(width) * static_cast<size_t>(height) *
-                        static_cast<size_t>(scale_factor_) * static_cast<size_t>(scale_factor_) *
-                        static_cast<size_t>(channels);
-                    bool all_zero = true;
-                    for (size_t i = 0; i < out_bytes; i += 4096) {
-                        if (output[i] != 0) {
-                            all_zero = false;
-                            break;
-                        }
-                    }
-                    if (all_zero && out_bytes > 0 && output[out_bytes - 1] == 0) {
-                        LOG_WARNING("Engine",
-                            "U8 queue pipeline produced all-zero output (bytes={}), falling back to float tile pipeline",
-                            out_bytes);
-                    } else {
-                        return u8_result;
-                    }
+            std::vector<TileRegion> regions;
+            const int step = std::max(1, tile_config.tile_size - tile_config.overlap);
+            for (int y = 0; y < height; y += step) {
+                int tile_h = std::min(tile_config.tile_size, height - y);
+                for (int x = 0; x < width; x += step) {
+                    int tile_w = std::min(tile_config.tile_size, width - x);
+                    TileRegion region;
+                    region.x = static_cast<uint32_t>(x);
+                    region.y = static_cast<uint32_t>(y);
+                    region.width = static_cast<uint32_t>(tile_w);
+                    region.height = static_cast<uint32_t>(tile_h);
+                    region.overlap = static_cast<uint32_t>(tile_config.overlap);
+                    regions.push_back(region);
                 }
             }
 
-            bool fell_back_from_gpu_layout = false;
-            // supports_gpu_tile_pipeline() (not just gpu_tile_pipeline_ready_):
-            // Crop-layer models without a known prepadding margin must skip
-            // both tile pipelines and would fail with error 201 the moment
-            // process_tiles_gpu re-checks the same gate.
-            if (supports_gpu_tile_pipeline()) {
-                LOG_INFO("Engine", "Processing u8 input through Vulkan float tile pipeline (fallback)");
+            const int out_width = width * scale_factor_;
+            const int out_height = height * scale_factor_;
+            std::optional<detail::BicubicRows<uint8_t>> alpha_scaler;
+            if (alpha_bypass) {
+                alpha_scaler.emplace(input, static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+                                     static_cast<uint32_t>(out_width), static_cast<uint32_t>(out_height),
+                                     /*src_stride=*/4u,
+                                     /*src_offset=*/3u);
+            }
 
-                const size_t in_total =
-                    static_cast<size_t>(width) * static_cast<size_t>(height) *
-                    static_cast<size_t>(channels);
-                const int out_width = width * scale_factor_;
-                const int out_height = height * scale_factor_;
-                const size_t out_total =
-                    static_cast<size_t>(out_width) * static_cast<size_t>(out_height) *
-                    static_cast<size_t>(channels);
+            GPUTileTaskU8 task;
+            task.input_data = input;
+            task.output_data = alpha_bypass ? nullptr : output;
+            task.input_width = width;
+            task.input_height = height;
+            task.channels = alpha_bypass ? 3 : channels;
+            task.input_channels = channels;
+            task.output_channels = channels;
+            task.regions = &regions;
+            task.config = tile_config;
+            task.progress_callback = progress_callback;
+            if (alpha_bypass) {
+                task.row_band_sink = [&](int row0, int rows, const uint8_t* rgba_band) {
+                    if (rows <= 0 || rgba_band == nullptr || row0 < 0 || row0 >= out_height) {
+                        return;
+                    }
+                    const int clamped_rows = std::min(rows, out_height - row0);
+                    const size_t band_width = static_cast<size_t>(out_width);
+                    const size_t band_bytes = static_cast<size_t>(clamped_rows) * band_width * 4u;
+                    uint8_t* dst = output + static_cast<size_t>(row0) * band_width * 4u;
+                    std::memcpy(dst, rgba_band, band_bytes);
+                    alpha_scaler->scale_rows(dst + 3u, band_width * 4u, 4u, static_cast<uint32_t>(row0),
+                                             static_cast<uint32_t>(clamped_rows));
+                };
+            }
 
-                if (auto oom = check_host_memory((in_total + out_total) * sizeof(float), get_memory_info())) {
-                    return std::unexpected(*oom);
+            auto u8_result = process_tiles_gpu_u8_queue({task}, cancel_flag);
+            if (!u8_result.has_value()) {
+                if (!is_oom_error(u8_result.error())) {
+                    return u8_result;
                 }
-                std::vector<float> input_float = u8_to_float_buffer(input, in_total);
+                // OOM in the queue pipeline (full-output buffers): the
+                // float pipeline needs slightly less device memory, and
+                // the CPU tile path after it needs none at all.
+                LOG_WARNING("Engine", u8_result.error().message + ", falling back to float tile pipeline");
+            } else {
 
-                std::vector<float> output_float(out_total, 0.0f);
-
-                TileConfig tile_config = tile_config_from_env(
-                    256, 16, 2,
-                    "UPIX_GPU_TILE_SIZE", "UPIX_GPU_TILE_OVERLAP", "UPIX_GPU_TILE_BATCH",
-                    64, 1024, 8);
-
-                std::vector<TileRegion> regions;
-                const int effective_tile_size = std::max(1, tile_config.tile_size);
-                const int effective_overlap = std::clamp(tile_config.overlap, 0, effective_tile_size - 1);
-                const int step = std::max(1, effective_tile_size - effective_overlap);
-                for (int y = 0; y < height; y += step) {
-                    int tile_y = y;
-                    if (tile_y + effective_tile_size >= height) {
-                        tile_y = std::max(0, height - effective_tile_size);
-                    }
-                    bool reached_bottom = false;
-                    for (int x = 0; x < width; x += step) {
-                        int tile_x = x;
-                        if (tile_x + effective_tile_size >= width) {
-                            tile_x = std::max(0, width - effective_tile_size);
-                        }
-                        TileRegion region;
-                        region.x = static_cast<uint32_t>(tile_x);
-                        region.y = static_cast<uint32_t>(tile_y);
-                        region.width = static_cast<uint32_t>(std::min(effective_tile_size, width - tile_x));
-                        region.height = static_cast<uint32_t>(std::min(effective_tile_size, height - tile_y));
-                        region.overlap = static_cast<uint32_t>(effective_overlap);
-                        regions.push_back(region);
-
-                        if (tile_x + effective_tile_size >= width) {
-                            break;
-                        }
-                    }
-                    if (tile_y + effective_tile_size >= height) {
-                        reached_bottom = true;
-                    }
-                    if (reached_bottom) {
+                // Adreno/Mali drivers with int8_storage + fp16_arithmetic have been
+                // observed to submit successfully but produce all-zero output on some
+                // shapes. Detect that and fall through to the float tile pipeline
+                // rather than handing back a black image.
+                const size_t out_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) *
+                                         static_cast<size_t>(scale_factor_) * static_cast<size_t>(scale_factor_) *
+                                         static_cast<size_t>(channels);
+                bool all_zero = true;
+                for (size_t i = 0; i < out_bytes; i += 4096) {
+                    if (output[i] != 0) {
+                        all_zero = false;
                         break;
                     }
                 }
-
-                auto tile_result = process_tiles_gpu(
-                    input_float.data(),
-                    output_float.data(),
-                    width,
-                    height,
-                    channels,
-                    regions,
-                    tile_config,
-                    progress_callback,
-                    cancel_flag
-                );
-                if (!tile_result.has_value()) {
-                    if (!is_oom_error(tile_result.error())) {
-                        return std::unexpected(EngineError{24, "Vulkan float tile pipeline failed: " + tile_result.error().message});
-                    }
-                    // Device memory still does not fit the full-output buffers
-                    // — skip the whole-image compatibility path (it needs even
-                    // more) and continue to the host-side tiled path below. Not
-                    // a CPU fallback: the engine keeps its device.
-                    LOG_WARNING("Engine", tile_result.error().message +
-                        ", falling back to the tiled path (device unchanged)");
-                    fell_back_from_gpu_layout = true;
+                const size_t tail_idx = (alpha_bypass && out_bytes >= 2u) ? (out_bytes - 2u) : (out_bytes - 1u);
+                if (all_zero && out_bytes > 0 && output[tail_idx] == 0) {
+                    LOG_WARNING(
+                        "Engine",
+                        "U8 queue pipeline produced all-zero output (bytes={}), falling back to float tile pipeline",
+                        out_bytes);
                 } else {
-                    return float_to_u8_checked(output_float.data(), output, out_total);
+                    return u8_result;
                 }
-            }
-
-            const size_t compat_in_total =
-                static_cast<size_t>(width) * static_cast<size_t>(height) *
-                static_cast<size_t>(channels);
-            const int compat_out_width = width * scale_factor_;
-            const int compat_out_height = height * scale_factor_;
-            const size_t compat_out_total =
-                static_cast<size_t>(compat_out_width) * static_cast<size_t>(compat_out_height) *
-                static_cast<size_t>(channels);
-
-            if (!fell_back_from_gpu_layout) {
-                // Whole-image host staging: the generic path below allocates
-                // the same float buffers, so a shortfall here is terminal —
-                // refuse cleanly instead of throwing mid-run. Every sibling
-                // path preflights this; the compat path never did. The
-                // device budget is preflighted at the entry of
-                // process_vulkan_with_gpu_layout; the OOM error it returns
-                // is handled below.
-                if (auto oom = check_host_memory(
-                        (compat_in_total + compat_out_total) * sizeof(float), get_memory_info())) {
-                    return std::unexpected(*oom);
-                }
-            }
-
-            if (!fell_back_from_gpu_layout) {
-                LOG_WARNING("Engine", "Vulkan tile pipeline unavailable, switching to non-tile Vulkan float compatibility path");
-
-                std::vector<float> input_float = u8_to_float_buffer(input, compat_in_total);
-
-                std::vector<float> output_float(compat_out_total);
-                auto vk_result = process_vulkan_with_gpu_layout(
-                    input_float.data(),
-                    output_float.data(),
-                    width,
-                    height,
-                    channels,
-                    cancel_flag
-                );
-                if (vk_result.has_value()) {
-                    return float_to_u8_checked(output_float.data(), output, compat_out_total);
-                }
-                if (!is_oom_error(vk_result.error())) {
-                    return std::unexpected(EngineError{24, "Vulkan float compatibility path failed: " + vk_result.error().message});
-                }
-                // Device memory shortfall in the whole-image Vulkan path: the
-                // tiled path below bounds the per-tile working set, and its
-                // host staging already passed the preflight above. The device is
-                // unchanged — this is not a CPU fallback.
-                LOG_WARNING("Engine", vk_result.error().message +
-                    ", falling back to the tiled path (device unchanged)");
             }
         }
+
+        bool fell_back_from_gpu_layout = alpha_bypass;
+        // supports_gpu_tile_pipeline() (not just gpu_tile_pipeline_ready_):
+        // Crop-layer models without a known prepadding margin must skip
+        // both tile pipelines and would fail with error 201 the moment
+        // process_tiles_gpu re-checks the same gate.
+        if (!alpha_bypass && supports_gpu_tile_pipeline()) {
+            LOG_INFO("Engine", "Processing u8 input through Vulkan float tile pipeline (fallback)");
+
+            const size_t in_total =
+                static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels);
+            const int out_width = width * scale_factor_;
+            const int out_height = height * scale_factor_;
+            const size_t out_total =
+                static_cast<size_t>(out_width) * static_cast<size_t>(out_height) * static_cast<size_t>(channels);
+
+            if (auto oom = check_host_memory((in_total + out_total) * sizeof(float), get_memory_info())) {
+                return std::unexpected(*oom);
+            }
+            std::vector<float> input_float = u8_to_float_buffer(input, in_total);
+
+            std::vector<float> output_float(out_total, 0.0f);
+
+            TileConfig tile_config = tile_config_from_env(256, 16, 2, "UPIX_GPU_TILE_SIZE", "UPIX_GPU_TILE_OVERLAP",
+                                                          "UPIX_GPU_TILE_BATCH", 64, 1024, 8);
+
+            std::vector<TileRegion> regions;
+            const int effective_tile_size = std::max(1, tile_config.tile_size);
+            const int effective_overlap = std::clamp(tile_config.overlap, 0, effective_tile_size - 1);
+            const int step = std::max(1, effective_tile_size - effective_overlap);
+            for (int y = 0; y < height; y += step) {
+                int tile_y = y;
+                if (tile_y + effective_tile_size >= height) {
+                    tile_y = std::max(0, height - effective_tile_size);
+                }
+                bool reached_bottom = false;
+                for (int x = 0; x < width; x += step) {
+                    int tile_x = x;
+                    if (tile_x + effective_tile_size >= width) {
+                        tile_x = std::max(0, width - effective_tile_size);
+                    }
+                    TileRegion region;
+                    region.x = static_cast<uint32_t>(tile_x);
+                    region.y = static_cast<uint32_t>(tile_y);
+                    region.width = static_cast<uint32_t>(std::min(effective_tile_size, width - tile_x));
+                    region.height = static_cast<uint32_t>(std::min(effective_tile_size, height - tile_y));
+                    region.overlap = static_cast<uint32_t>(effective_overlap);
+                    regions.push_back(region);
+
+                    if (tile_x + effective_tile_size >= width) {
+                        break;
+                    }
+                }
+                if (tile_y + effective_tile_size >= height) {
+                    reached_bottom = true;
+                }
+                if (reached_bottom) {
+                    break;
+                }
+            }
+
+            auto tile_result = process_tiles_gpu(input_float.data(), output_float.data(), width, height, channels,
+                                                 regions, tile_config, progress_callback, cancel_flag);
+            if (!tile_result.has_value()) {
+                if (!is_oom_error(tile_result.error())) {
+                    return std::unexpected(
+                        EngineError{24, "Vulkan float tile pipeline failed: " + tile_result.error().message});
+                }
+                // Device memory still does not fit the full-output buffers
+                // — skip the whole-image compatibility path (it needs even
+                // more) and continue to the host-side tiled path below. Not
+                // a CPU fallback: the engine keeps its device.
+                LOG_WARNING("Engine",
+                            tile_result.error().message + ", falling back to the tiled path (device unchanged)");
+                fell_back_from_gpu_layout = true;
+            } else {
+                return float_to_u8_checked(output_float.data(), output, out_total);
+            }
+        }
+
+        const size_t compat_in_total =
+            static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels);
+        const int compat_out_width = width * scale_factor_;
+        const int compat_out_height = height * scale_factor_;
+        const size_t compat_out_total = static_cast<size_t>(compat_out_width) * static_cast<size_t>(compat_out_height) *
+                                        static_cast<size_t>(channels);
+
+        if (!fell_back_from_gpu_layout) {
+            // Whole-image host staging: the generic path below allocates
+            // the same float buffers, so a shortfall here is terminal —
+            // refuse cleanly instead of throwing mid-run. Every sibling
+            // path preflights this; the compat path never did. The
+            // device budget is preflighted at the entry of
+            // process_vulkan_with_gpu_layout; the OOM error it returns
+            // is handled below.
+            if (auto oom = check_host_memory((compat_in_total + compat_out_total) * sizeof(float), get_memory_info())) {
+                return std::unexpected(*oom);
+            }
+        }
+
+        if (!fell_back_from_gpu_layout) {
+            LOG_WARNING("Engine",
+                        "Vulkan tile pipeline unavailable, switching to non-tile Vulkan float compatibility path");
+
+            std::vector<float> input_float = u8_to_float_buffer(input, compat_in_total);
+
+            std::vector<float> output_float(compat_out_total);
+            auto vk_result = process_vulkan_with_gpu_layout(input_float.data(), output_float.data(), width, height,
+                                                            channels, cancel_flag);
+            if (vk_result.has_value()) {
+                return float_to_u8_checked(output_float.data(), output, compat_out_total);
+            }
+            if (!is_oom_error(vk_result.error())) {
+                return std::unexpected(
+                    EngineError{24, "Vulkan float compatibility path failed: " + vk_result.error().message});
+            }
+            // Device memory shortfall in the whole-image Vulkan path: the
+            // tiled path below bounds the per-tile working set, and its
+            // host staging already passed the preflight above. The device is
+            // unchanged — this is not a CPU fallback.
+            LOG_WARNING("Engine", vk_result.error().message + ", falling back to the tiled path (device unchanged)");
+        }
+    }
 #endif
         // Host-side tiled path: tile the image to bound the host accumulator and
         // the per-tile working set. The engine keeps its device, so a Vulkan
