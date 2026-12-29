@@ -728,6 +728,153 @@ class ProcessingViewModelTest {
         }
 
     @Test
+    fun cancelProcessingHoldsCancelingUntilTeardownIgnoresProgressEmitsForegroundCompletionAndAllowsImmediateRestart() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://source/canceling-lifecycle"
+            val firstUri = "content://images/first.jpg"
+            val secondUri = "content://images/second.jpg"
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(source, listOf(firstUri, secondUri))
+            }
+            val checkpointStore = FakeCheckpointStore(null)
+            val coordinator = ProcessingForegroundCoordinator(org.robolectric.RuntimeEnvironment.getApplication())
+            val completions = mutableListOf<io.upix.service.ForegroundCompletionSnapshot>()
+            val completionJob = launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) {
+                coordinator.completions.collect { completions += it }
+            }
+
+            val releaseProcessLatch = java.util.concurrent.CountDownLatch(1)
+            val closeEntered = java.util.concurrent.atomic.AtomicBoolean(false)
+            val releaseCloseLatch = java.util.concurrent.CountDownLatch(1)
+            val staleProgressSentLatch = java.util.concurrent.CountDownLatch(1)
+            val blockFirstRun = java.util.concurrent.atomic.AtomicBoolean(true)
+
+            val imageProcessingStore = FakeImageProcessingStore().apply {
+                processBlocker = {
+                    if (blockFirstRun.get()) {
+                        releaseProcessLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                }
+                progressEventsByUri[firstUri] = listOf(
+                    Triple(0, 80, 12),
+                    Triple(1, 100, 0)
+                )
+                onAfterProgressEvent = {
+                    if (blockFirstRun.get()) {
+                        staleProgressSentLatch.countDown()
+                    }
+                }
+                onCloseSession = {
+                    if (blockFirstRun.get()) {
+                        closeEntered.set(true)
+                        releaseCloseLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                }
+            }
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                checkpointRepository = checkpointStore,
+                nativeImageProcessingRepository = imageProcessingStore,
+                foregroundCoordinator = coordinator,
+                defaultDispatcher = Dispatchers.Default,
+                ioDispatcher = Dispatchers.IO
+            )
+
+            try {
+                advanceUntilIdle()
+                viewModel.startProcessing(
+                    imagePath = source,
+                    modelName = "Real-ESRGANv3-anime-x2",
+                    distributedMode = false,
+                    outputDirectoryUri = null
+                )
+                waitForTrue(pump = { advanceUntilIdle() }) { imageProcessingStore.processingEntered }
+
+                // Cancel while active native processing is in flight: must enter CANCELING and stay isProcessing=true.
+                viewModel.cancelProcessing()
+                advanceUntilIdle()
+
+                val cancelingState = viewModel.uiState.value
+                assertEquals(ProcessingStatus.CANCELING, cancelingState.task?.status)
+                assertTrue(cancelingState.isProcessing)
+                assertTrue(cancelingState.isCanceling)
+                assertNull(cancelingState.task?.progress)
+                assertNull(cancelingState.task?.localPhase)
+                assertNull(cancelingState.task?.localItemProgress)
+                assertNull(cancelingState.task?.localItemEtaSeconds)
+                assertTrue(coordinator.state.value.active)
+                assertTrue(coordinator.state.value.isCanceling)
+                assertNull(coordinator.state.value.overallProgressPercent)
+                assertTrue("Completion must not fire before teardown finishes", completions.isEmpty())
+
+                // Release inference so stale progress callbacks fire while CANCELING, then hold in close().
+                releaseProcessLatch.countDown()
+                assertTrue(staleProgressSentLatch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+                waitForTrue(pump = { advanceUntilIdle() }) { closeEntered.get() }
+                advanceUntilIdle()
+
+                val duringCloseState = viewModel.uiState.value
+                assertEquals(ProcessingStatus.CANCELING, duringCloseState.task?.status)
+                assertTrue(duringCloseState.isProcessing)
+                assertNull("Stale progress during CANCELING must be dropped", duringCloseState.task?.progress)
+                assertNull("Stale localPhase during CANCELING must be dropped", duringCloseState.task?.localPhase)
+                assertNull("Stale localItemProgress during CANCELING must be dropped", duringCloseState.task?.localItemProgress)
+                assertNull("Stale localItemEtaSeconds during CANCELING must be dropped", duringCloseState.task?.localItemEtaSeconds)
+
+                // Release close(): teardown finishes -> transitions CANCELING -> CANCELED and emits completion.
+                releaseCloseLatch.countDown()
+                waitForTrue(pump = { advanceUntilIdle() }) {
+                    !viewModel.uiState.value.isProcessing && !viewModel.isProcessingJobActive()
+                }
+
+                val canceledState = viewModel.uiState.value
+                assertEquals(ProcessingStatus.CANCELED, canceledState.task?.status)
+                assertFalse(canceledState.isProcessing)
+                assertFalse(canceledState.isCanceling)
+                assertNull(canceledState.task?.currentItemName)
+                assertFalse(coordinator.state.value.active)
+                assertFalse(coordinator.state.value.isCanceling)
+                assertEquals(1, completions.size)
+                assertTrue(completions.single().canceled)
+                assertFalse(completions.single().completed)
+
+                // First tap after teardown finishes must immediately start a new run and complete cleanly.
+                blockFirstRun.set(false)
+                viewModel.startProcessing(
+                    imagePath = source,
+                    modelName = "Real-ESRGANv3-anime-x2",
+                    distributedMode = false,
+                    outputDirectoryUri = null
+                )
+                waitForTrue(pump = { advanceUntilIdle() }) {
+                    viewModel.uiState.value.task?.status == ProcessingStatus.COMPLETED &&
+                        !viewModel.uiState.value.isProcessing
+                }
+                assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+                assertEquals(2, completions.size)
+                assertTrue(completions.last().completed)
+            } finally {
+                releaseProcessLatch.countDown()
+                releaseCloseLatch.countDown()
+                completionJob.cancel()
+            }
+        }
+
+    @Test
+    fun cancelProcessingWithNoActiveJobTransitionsDirectlyToCanceled() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val viewModel = makeViewModel()
+            advanceUntilIdle()
+
+            viewModel.cancelProcessing()
+            advanceUntilIdle()
+
+            assertFalse(viewModel.uiState.value.isProcessing)
+            assertFalse(viewModel.uiState.value.isCanceling)
+        }
+
+    @Test
     fun failedOnlyQueueRetryUsesCheckpointFailedUrisOnly() = runTest(mainDispatcherRule.testDispatcher) {
         val source = "content://source/queue-failed-only"
         val failedUri = "content://images/failed.jpg"
@@ -2499,6 +2646,7 @@ class ProcessingViewModelTest {
         // 取消测试用：处理阻塞在闩上制造可取消的“运行中”窗口。
         var processBlocker: (() -> Unit)? = null
         var onOpenSession: (() -> Unit)? = null
+        var onCloseSession: (() -> Unit)? = null
         var onSessionCancel: (() -> Unit)? = null
         var onPrefetch: ((ResolvedImageInput) -> Unit)? = null
         val progressEventsByUri = mutableMapOf<String, List<Triple<Int, Int, Int>>>()
@@ -2584,6 +2732,7 @@ class ProcessingViewModelTest {
 
                 override fun close() {
                     closeCalls.incrementAndGet()
+                    onCloseSession?.invoke()
                 }
             }
         }

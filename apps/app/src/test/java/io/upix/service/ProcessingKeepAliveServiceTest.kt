@@ -941,6 +941,91 @@ class ProcessingKeepAliveServiceTest {
         assertTrue(service.isWakeLockHeld)
     }
 
+    @Test
+    fun cancelingSnapshotUpdatesNotificationImmediatelyWithStoppingCopyIndeterminateProgressAndNoCancelAction() {
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "local-cancel-notif",
+                modelName = "Real-ESRGANv3-anime",
+                completedItems = 1,
+                totalItems = 4,
+                currentItemName = "IMG_2048.png",
+                remoteMode = false,
+                localPhase = LocalItemPhase.INFERENCE,
+                localInferencePercent = 42,
+                localEtaSeconds = 10,
+                overallProgressPercent = 35
+            )
+        )
+
+        val service = startService()
+        val runningNotif = latestProgressNotification()
+        assertNotNull(runningNotif)
+        assertFalse(runningNotif!!.extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE))
+        assertEquals(1, runningNotif.actions?.size ?: 0)
+
+        // Transition to isCanceling=true within the 1s throttle window: must update immediately.
+        ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                isCanceling = true,
+                runningTaskId = "local-cancel-notif",
+                modelName = "Real-ESRGANv3-anime",
+                completedItems = 1,
+                totalItems = 4,
+                currentItemName = "IMG_2048.png",
+                remoteMode = false,
+                localPhase = null,
+                overallProgressPercent = null
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse(Shadows.shadowOf(service).isStoppedBySelf)
+        assertTrue(service.isWakeLockHeld)
+        val stoppingNotif = latestProgressNotification()
+        assertNotNull(stoppingNotif)
+        assertEquals(
+            app.getString(R.string.notification_stopping_title, "Real-ESRGANv3-anime"),
+            stoppingNotif!!.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+        )
+        val stoppingText = stoppingNotif.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        assertTrue(
+            "Expected stopping status in '$stoppingText'",
+            stoppingText.contains(app.getString(R.string.notification_stopping_status))
+        )
+        assertTrue(stoppingNotif.extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE))
+        assertTrue("Cancel action must be omitted while stopping", stoppingNotif.actions.isNullOrEmpty())
+
+        // Teardown completes: active=false stops service and emits Batch canceled notification.
+        coordinator.onProgress(ForegroundProgressSnapshot(active = false))
+        coordinator.emitCompletion(
+            ForegroundCompletionSnapshot(
+                id = 900L,
+                taskId = "local-cancel-notif",
+                completed = false,
+                canceled = true,
+                completedItems = 1,
+                totalItems = 4,
+                failedItems = 0,
+                outputDirectory = "Pictures/Upix",
+                errorMessage = null
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(Shadows.shadowOf(service).isStoppedBySelf)
+        val completionNotif = Shadows.shadowOf(notificationManager())
+            .getNotification(ProcessingKeepAliveService.NOTIFICATION_ID_COMPLETION)
+        assertNotNull(completionNotif)
+        assertEquals(
+            app.getString(R.string.notification_canceled_title),
+            completionNotif!!.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+        )
+    }
+
     private fun latestProgressNotification(): Notification? {
         return Shadows.shadowOf(notificationManager())
             .getNotification(ProcessingKeepAliveService.NOTIFICATION_ID_PROGRESS)

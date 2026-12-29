@@ -70,6 +70,7 @@ import androidx.core.net.toUri
 import io.upix.R
 import io.upix.data.model.ConnectionState
 import io.upix.data.model.ModelInfo
+import io.upix.data.model.ProcessingStatus
 import io.upix.data.model.ProcessingTask
 import io.upix.data.model.RemoteEndpoint
 import io.upix.data.model.RemoteModel
@@ -335,6 +336,8 @@ fun HomeScreen(
     val snackbarScope = rememberCoroutineScope()
     val prevConnectionState = remember { mutableStateOf(connectionState) }
     val isProcessing = processingUiState.isProcessing
+    val isCanceling = processingUiState.isCanceling ||
+        processingUiState.task?.status == ProcessingStatus.CANCELING
     LaunchedEffect(connectionState) {
         val previous = prevConnectionState.value
         if (previous != connectionState) {
@@ -606,6 +609,7 @@ fun HomeScreen(
             BottomActionDock(
                 modifier = Modifier.align(Alignment.BottomCenter),
                 isProcessing = isProcessing,
+                isCanceling = isCanceling,
                 hasBackupAvailable = hasBackupAvailable,
                 queueCount = queueCount,
                 onShowQueue = {

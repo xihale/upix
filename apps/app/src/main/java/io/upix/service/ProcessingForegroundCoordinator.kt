@@ -121,6 +121,8 @@ class ProcessingForegroundCoordinator(
 data class ForegroundProgressSnapshot(
     /** 有批次在跑（或队列在推进）：前台服务应存活。 */
     val active: Boolean = false,
+    /** 正在等待当前图/原生会话收尾取消。 */
+    val isCanceling: Boolean = false,
     val runningTaskId: String? = null,
     val modelName: String? = null,
     val completedItems: Int = 0,

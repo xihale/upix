@@ -50,6 +50,7 @@
     <string name="home_restore_backup_result_partial">Restored %1$d, failed %2$d</string>
     <string name="home_start_upscaling">Start</string>
     <string name="home_stop_processing">Stop</string>
+    <string name="home_stopping_processing">Stopping…</string>
     <string name="home_open_queue_cd">Open queue</string>
     <string name="home_animated_flatten_warning">Animated image detected: on-device Android processing upscales and saves the first frame only. Connect to Upix PC or use Desktop/CLI for full multi-frame animation.</string>
     <string name="home_animated_remote_flatten_warning">Animated image detected: selected output format only supports static images and will save the first frame only. Choose Match input or WebP to preserve animation on PC.</string>
@@ -268,6 +269,7 @@
 
     <!-- Processing progress panel -->
     <string name="progress_status_idle">Idle</string>
+    <string name="progress_status_canceling">Canceling…</string>
     <string name="progress_status_canceled">Canceled</string>
     <string name="progress_completed_items">Processed %1$d/%2$d</string>
     <!-- Remote per-image phase (streamed PC TASK_PROGRESS) -->
@@ -444,6 +446,8 @@
     <string name="notification_channel_processing_name">Upscaling</string>
     <string name="notification_channel_processing_description">Keep-alive progress and completion alerts for batch upscaling</string>
     <string name="notification_processing_title">Upscaling (%1$s)</string>
+    <string name="notification_stopping_title">Stopping upscaling (%1$s)</string>
+    <string name="notification_stopping_status">Stopping…</string>
     <string name="notification_processing_counts">Processed %1$d/%2$d</string>
     <string name="notification_processing_current">Current: %1$s</string>
     <string name="notification_completed_title">Batch completed</string>

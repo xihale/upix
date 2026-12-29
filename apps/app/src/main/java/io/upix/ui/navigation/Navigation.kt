@@ -547,8 +547,14 @@ private fun DestinationContainer(content: @Composable () -> Unit) {
     }
 }
 
-internal fun ProcessingUiState.withoutTaskForHomeSummary(): ProcessingUiState =
-    if (task == null) this else copy(task = null)
+internal fun ProcessingUiState.withoutTaskForHomeSummary(): ProcessingUiState {
+    val canceling = isCanceling || (isProcessing && task?.status == ProcessingStatus.CANCELING)
+    return if (task == null && isCanceling == canceling) {
+        this
+    } else {
+        copy(task = null, isCanceling = canceling)
+    }
+}
 
 internal fun Flow<ProcessingUiState>.toHomeLowFrequencySummary(): Flow<ProcessingUiState> =
     map { state -> state.withoutTaskForHomeSummary() }.distinctUntilChanged()
