@@ -311,6 +311,177 @@ export function bindPopoverListbox({
   return { open, close };
 }
 
+/**
+ * Shared popover focus controller for utility/action popovers (e.g. Models overflow menu).
+ * Manages `aria-controls` and `aria-expanded`, viewport positioning, initial focus on the
+ * first enabled control, keyboard navigation (`ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape`),
+ * `Tab` / `focusout` outside dismissal, and non-focus-stealing `scroll` / `resize` dismissal.
+ */
+export function bindPopoverMenu({
+  trigger,
+  menu,
+  getItems,
+  align = 'right',
+  offset = 6,
+  minWidth = 0,
+  onOpen,
+  onClose,
+}) {
+  const menuId = menu.id || menu.getAttribute?.('id') || nextId('popover');
+  if (!menu.id) menu.id = menuId;
+  if (menu.getAttribute?.('id') !== menuId) menu.setAttribute?.('id', menuId);
+  trigger.setAttribute('aria-controls', menuId);
+  trigger.setAttribute('aria-expanded', 'false');
+
+  const isEnabledItem = el => (
+    !!el
+    && !el.disabled
+    && el.getAttribute?.('aria-disabled') !== 'true'
+    && !el.hidden
+  );
+
+  const resolveEnabledItems = () => {
+    const raw = getItems
+      ? getItems()
+      : [...(menu.querySelectorAll?.('button, [href], input, select, textarea, [tabindex]') ?? [])]
+        .filter(el => el.tabIndex >= 0);
+    return raw.filter(isEnabledItem);
+  };
+
+  function detachListeners() {
+    document.removeEventListener('pointerdown', onOutsidePointer, true);
+    document.removeEventListener('keydown', onEscape, true);
+    window.removeEventListener('resize', onResize);
+    window.removeEventListener('scroll', onScroll, true);
+  }
+
+  function close(restoreFocus = false) {
+    if (!menu.matches(':popover-open')) return;
+    detachListeners();
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.classList.remove('is-open');
+    onClose?.();
+    if (restoreFocus) trigger.focus();
+    closeTopLayer(menu, () => {
+      if (menu.matches(':popover-open')) {
+        try { menu.hidePopover(); } catch { /* ignore */ }
+      }
+    });
+  }
+
+  function open() {
+    if (menu.matches(':popover-open') && !menu.hasAttribute('data-closing')) {
+      close(false);
+      return;
+    }
+    if (!trigger.isConnected) return;
+    menu.removeAttribute('data-closing');
+    const r = trigger.getBoundingClientRect();
+    if (minWidth) menu.style.width = `${Math.max(minWidth, r.width)}px`;
+    menu.style.left = `${Math.max(8, r.left)}px`;
+    menu.style.right = 'auto';
+    menu.style.top = `${r.bottom + offset}px`;
+    try { menu.showPopover(); } catch { /* already open during closing */ }
+    const mw = menu.offsetWidth || minWidth || r.width;
+    const mh = menu.offsetHeight;
+    const left = align === 'right'
+      ? Math.max(8, Math.min(window.innerWidth - mw - 8, r.right - mw))
+      : Math.max(8, Math.min(window.innerWidth - mw - 8, r.left));
+    const placeBelow = r.bottom + offset + mh <= window.innerHeight - 8;
+    const top = placeBelow ? r.bottom + offset : Math.max(8, r.top - offset - mh);
+    menu.style.left = `${left}px`;
+    menu.style.right = 'auto';
+    menu.style.top = `${top}px`;
+    menu.dataset.placement = placeBelow ? 'bottom' : 'top';
+    menu.style.transformOrigin = `${placeBelow ? 'top' : 'bottom'} ${align === 'right' ? 'right' : 'left'}`;
+    onOpen?.();
+    resolveEnabledItems()[0]?.focus();
+  }
+
+  const onOutsidePointer = e => {
+    if (!trigger.contains(e.target) && !menu.contains(e.target)) close(false);
+  };
+  const onScroll = e => {
+    if (e.target !== menu && !(e.target instanceof Node && menu.contains(e.target))) close(false);
+  };
+  const onResize = () => close(false);
+  const onEscape = e => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      close(true);
+    }
+  };
+
+  menu.addEventListener('toggle', e => {
+    const isOpen = e.newState === 'open';
+    trigger.setAttribute('aria-expanded', String(isOpen));
+    trigger.classList.toggle('is-open', isOpen);
+    if (isOpen) {
+      document.addEventListener('pointerdown', onOutsidePointer, true);
+      document.addEventListener('keydown', onEscape, true);
+      window.addEventListener('resize', onResize);
+      window.addEventListener('scroll', onScroll, true);
+    } else {
+      menu.removeAttribute('data-closing');
+      detachListeners();
+    }
+  });
+
+  trigger.addEventListener('click', () => {
+    if (menu.matches(':popover-open') && !menu.hasAttribute('data-closing')) close(false);
+    else open();
+  });
+  trigger.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      open();
+    } else if (e.key === 'Escape' && menu.matches(':popover-open')) {
+      e.preventDefault();
+      close(true);
+    }
+  });
+
+  // Capture phase so vertical navigation moves across menu actions even when a
+  // nested horizontal radiogroup (e.g. segmented control) is focused.
+  menu.addEventListener('keydown', e => {
+    const enabled = resolveEnabledItems();
+    if (!enabled.length) return;
+    const at = enabled.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      e.stopPropagation?.();
+      enabled[(at + 1) % enabled.length].focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      e.stopPropagation?.();
+      const prev = at < 0 ? enabled.length - 1 : (at - 1 + enabled.length) % enabled.length;
+      enabled[prev].focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      e.stopPropagation?.();
+      enabled[0].focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      e.stopPropagation?.();
+      enabled[enabled.length - 1].focus();
+    } else if (e.key === 'Tab') {
+      if (e.shiftKey ? at <= 0 : at < 0 || at >= enabled.length - 1) {
+        close(false);
+      }
+    }
+  }, true);
+
+  menu.addEventListener('focusout', e => {
+    if (!menu.matches(':popover-open')) return;
+    const next = e.relatedTarget;
+    if (next && !menu.contains(next) && !trigger.contains(next)) {
+      close(false);
+    }
+  });
+
+  return { open, close };
+}
+
 /** Custom Geist popover listbox select matching 6px functional chrome. */
 export function selectControl({ label, options, value, onChange }) {
   const menuId = nextId('select');
