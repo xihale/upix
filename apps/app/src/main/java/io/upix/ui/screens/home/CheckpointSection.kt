@@ -34,6 +34,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.upix.R
+import io.upix.data.model.ProcessingStatus
 import io.upix.ui.theme.ExpandSizeSpec
 import io.upix.ui.theme.Spacing
 import io.upix.ui.theme.ValueMono
@@ -88,10 +89,15 @@ internal fun CheckpointSection(
                         text = stringResource(R.string.checkpoint_title),
                         style = MaterialTheme.typography.titleSmall
                     )
+                    val isThermalPaused = checkpointSummary.pausedThermal ||
+                        (processingUiState.lastRunOutcome?.taskId == checkpointSummary.taskId &&
+                            processingUiState.lastRunOutcome.status == ProcessingStatus.PAUSED_THERMAL) ||
+                        (processingUiState.task?.id == checkpointSummary.taskId &&
+                            processingUiState.task.status == ProcessingStatus.PAUSED_THERMAL)
                     Text(
                         text = stringResource(
                             R.string.checkpoint_summary,
-                            checkpointStatusLabel(checkpointSummary),
+                            checkpointStatusLabel(checkpointSummary, isThermalPaused),
                             checkpointSummary.pendingItems,
                             checkpointSummary.failedItems
                         ),
@@ -234,10 +240,14 @@ internal fun CheckpointSection(
  * StringProvider on the viewmodel side).
  */
 @Composable
-private fun checkpointStatusLabel(summary: ProcessingCheckpointSummary): String {
+private fun checkpointStatusLabel(
+    summary: ProcessingCheckpointSummary,
+    isThermalPaused: Boolean = summary.pausedThermal
+): String {
     val statusRes = when {
         summary.pendingItems <= 0 && summary.failedItems <= 0 -> R.string.common_status_completed
         summary.failedItems > 0 -> R.string.checkpoint_status_resumable_with_failures
+        isThermalPaused -> R.string.checkpoint_status_paused_thermal
         else -> R.string.checkpoint_status_resumable
     }
     return stringResource(statusRes)

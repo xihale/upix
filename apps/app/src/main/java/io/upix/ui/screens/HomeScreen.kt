@@ -583,6 +583,14 @@ fun HomeScreen(
                                 onRetryFailedItems()
                             }
                         },
+                        onResume = {
+                            val batchId = outcome.batchId
+                            if (batchId != null && processingUiState.queueItems.any { it.id == batchId }) {
+                                onStartBatchQueue()
+                            } else {
+                                onResumeProcessing()
+                            }
+                        },
                         onDismiss = onDismissLastRunOutcome
                     )
                 }

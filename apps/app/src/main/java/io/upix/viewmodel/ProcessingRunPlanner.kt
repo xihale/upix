@@ -292,7 +292,8 @@ class ProcessingRunPlanner(
         createdAtEpochMs: Long,
         pendingImages: List<ResolvedImageInput>,
         failureDetails: Map<String, ProcessingFailureDetail>,
-        lastErrorMessage: String?
+        lastErrorMessage: String?,
+        pausedThermal: Boolean = false
     ) {
         val orderedPendingItems = pendingImages.map { item ->
             val uri = item.uri.toString()
@@ -322,7 +323,8 @@ class ProcessingRunPlanner(
                 lastErrorMessage = lastErrorMessage,
                 pendingItems = orderedPendingItems,
                 failureDetails = orderedFailureDetails(failureDetails),
-                queueItemId = queueItemId
+                queueItemId = queueItemId,
+                pausedThermal = pausedThermal
             )
         )
     }

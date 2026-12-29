@@ -126,6 +126,8 @@ internal fun ProcessingCheckpoint.toUiSummary(stringProvider: StringProvider): P
             stringProvider.getString(R.string.common_status_completed)
         failedCount > 0 ->
             stringProvider.getString(R.string.checkpoint_status_resumable_with_failures)
+        pausedThermal ->
+            stringProvider.getString(R.string.checkpoint_status_paused_thermal)
         else ->
             stringProvider.getString(R.string.checkpoint_status_resumable)
     }
@@ -144,6 +146,7 @@ internal fun ProcessingCheckpoint.toUiSummary(stringProvider: StringProvider): P
         deferredItems = deferredCount,
         statusLabel = checkpointStatus,
         lastErrorMessage = lastErrorMessage,
-        pendingItemDetails = pendingItemDetails
+        pendingItemDetails = pendingItemDetails,
+        pausedThermal = pausedThermal
     )
 }

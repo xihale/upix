@@ -1026,6 +1026,53 @@ class ProcessingKeepAliveServiceTest {
         )
     }
 
+    @Test
+    fun backgroundThermalPauseStopsServiceAndPostsLocalizedThermalPausedNotification() {
+        coordinator.setAppInForeground(false)
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "local-thermal-notif",
+                modelName = "Real-ESRGANv3-anime",
+                completedItems = 4,
+                totalItems = 12,
+                remoteMode = false
+            )
+        )
+        val service = startService()
+
+        coordinator.onProgress(ForegroundProgressSnapshot(active = false))
+        coordinator.emitCompletion(
+            ForegroundCompletionSnapshot(
+                id = 901L,
+                taskId = "local-thermal-notif",
+                completed = false,
+                canceled = false,
+                pausedThermal = true,
+                completedItems = 4,
+                totalItems = 12,
+                failedItems = 0,
+                outputDirectory = "Pictures/Upix",
+                errorMessage = null
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(Shadows.shadowOf(service).isStoppedBySelf)
+        val notification = Shadows.shadowOf(notificationManager())
+            .getNotification(ProcessingKeepAliveService.NOTIFICATION_ID_COMPLETION)
+        assertNotNull(notification)
+        assertEquals(
+            app.getString(R.string.notification_paused_thermal_title),
+            notification!!.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+        )
+        assertEquals(
+            app.getString(R.string.notification_paused_thermal_content, 4, 12),
+            notification.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+        )
+        assertTrue(notification.actions.isNullOrEmpty())
+    }
+
     private fun latestProgressNotification(): Notification? {
         return Shadows.shadowOf(notificationManager())
             .getNotification(ProcessingKeepAliveService.NOTIFICATION_ID_PROGRESS)

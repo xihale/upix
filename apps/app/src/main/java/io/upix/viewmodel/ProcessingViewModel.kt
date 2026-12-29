@@ -290,7 +290,8 @@ class ProcessingViewModel(
                     // 空 task：uiState 不跨进程存活，不会重放旧终态）。
                     val isTerminal = status == ProcessingStatus.COMPLETED ||
                         status == ProcessingStatus.FAILED ||
-                        status == ProcessingStatus.CANCELED
+                        status == ProcessingStatus.CANCELED ||
+                        status == ProcessingStatus.PAUSED_THERMAL
                     if (task != null && isTerminal && observedTaskId == task.id &&
                         (observedStatus == ProcessingStatus.RUNNING ||
                             observedStatus == ProcessingStatus.CANCELING)
@@ -304,6 +305,7 @@ class ProcessingViewModel(
                                 taskId = task.id,
                                 completed = status == ProcessingStatus.COMPLETED,
                                 canceled = status == ProcessingStatus.CANCELED,
+                                pausedThermal = status == ProcessingStatus.PAUSED_THERMAL,
                                 completedItems = task.completedItems,
                                 totalItems = task.totalItems,
                                 failedItems = task.failedItems,
