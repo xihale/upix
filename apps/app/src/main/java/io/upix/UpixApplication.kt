@@ -47,12 +47,4 @@ class UpixApplication : Application() {
             container.memoryTrimCoordinator.onTrimMemory(level)
         }
     }
-
-    @Suppress("OVERRIDE_DEPRECATION")
-    override fun onLowMemory() {
-        super.onLowMemory()
-        if (::container.isInitialized) {
-            container.memoryTrimCoordinator.onLowMemory()
-        }
-    }
 }
