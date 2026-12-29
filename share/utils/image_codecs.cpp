@@ -608,10 +608,17 @@ struct ZlibSlot {
     bool initialized = false;
     std::vector<uint8_t> filtered_scratch;
 
-    ~ZlibSlot() {
+    ~ZlibSlot() { release(); }
+
+    void release() noexcept {
         if (initialized) {
             deflateEnd(&zs);
+            zs = {};
+            level = -1;
+            initialized = false;
         }
+        filtered_scratch.clear();
+        filtered_scratch.shrink_to_fit();
     }
 
     bool prepare(int target_level) noexcept {
@@ -636,8 +643,13 @@ struct ZlibSlot {
 // and parallel raw-DEFLATE stripe compression (StripedPngWriter). Multiple
 // concurrent callers push independent tasks onto the FIFO queue without
 // thread oversubscription or cross-task deadlocks.
+//
+// Workers are spawned lazily on demand and retire after `idle_timeout_` of
+// inactivity (freeing their stack ZlibSlot and returning 0 idle OS threads).
 class PngWorkerPool {
 public:
+    static constexpr std::chrono::milliseconds kDefaultIdleTimeout{30000};
+
     struct Task {
         void (*fn)(void*, ZlibSlot&) noexcept = nullptr;
         void* ctx = nullptr;
@@ -680,44 +692,113 @@ public:
     }
 
     auto worker_count() const noexcept -> size_t {
+        std::lock_guard<std::mutex> lk(mtx_);
         return workers_.size();
     }
 
+    void set_idle_timeout(std::chrono::milliseconds timeout) noexcept {
+        const auto clamped = std::max(timeout, std::chrono::milliseconds{1});
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            idle_timeout_ = clamped;
+            ++timeout_generation_;
+        }
+        cv_.notify_all();
+    }
+
+    auto idle_timeout() const noexcept -> std::chrono::milliseconds {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return idle_timeout_;
+    }
+
+    void release_idle_resources() noexcept {
+        std::lock_guard<std::mutex> lk(inline_mtx_);
+        inline_slot_.release();
+    }
+
+    auto stats() const noexcept -> PngWorkerPoolStats {
+        PngWorkerPoolStats out{};
+        out.max_workers = max_workers_;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            out.live_workers = workers_.size();
+            out.running_threads = running_threads_;
+        }
+        {
+            std::lock_guard<std::mutex> lk(inline_mtx_);
+            out.inline_slot_initialized = inline_slot_.initialized;
+            out.inline_slot_scratch_capacity = inline_slot_.filtered_scratch.capacity();
+        }
+        return out;
+    }
+
+    void touch_inline_slot_for_test(size_t scratch_bytes) noexcept {
+        std::lock_guard<std::mutex> lk(inline_mtx_);
+        (void)inline_slot_.prepare(1);
+        try {
+            inline_slot_.filtered_scratch.resize(scratch_bytes, 0x5Au);
+        } catch (...) {
+        }
+    }
+
     void submit(void (*fn)(void*, ZlibSlot&) noexcept, void* ctx) noexcept {
-        if (workers_.empty()) {
+        if (max_workers_ == 0) {
             std::lock_guard<std::mutex> lk(inline_mtx_);
             fn(ctx, inline_slot_);
             return;
         }
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (stopping_) {
-            std::lock_guard<std::mutex> ilk(inline_mtx_);
-            fn(ctx, inline_slot_);
-            return;
-        }
-        queue_.push_back(Task{fn, ctx});
-        cv_.notify_one();
-    }
-
-    void dispatch_parallel_for(int height, void (*fn)(void*, int, int) noexcept, void* ctx) noexcept {
-        if (workers_.empty() || height <= 1) {
-            fn(ctx, 0, height);
-            return;
-        }
-        const size_t n_workers = workers_.size();
-        const int total_threads = static_cast<int>(n_workers) + 1;
-        const int chunk_rows = std::max(8, height / (total_threads * 4));
-        ParallelForJob job{fn, ctx, height, chunk_rows, {0}, {n_workers}, {}, {}};
+        bool run_inline = false;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (stopping_) {
-                fn(ctx, 0, height);
-                return;
+                run_inline = true;
+            } else {
+                queue_.push_back(Task{fn, ctx});
+                const size_t needed = std::min(max_workers_, busy_workers_ + queue_.size());
+                ensure_workers_locked(needed);
+                if (workers_.empty()) {
+                    queue_.pop_back();
+                    run_inline = true;
+                } else {
+                    cv_.notify_one();
+                }
             }
-            for (size_t i = 0; i < n_workers; ++i) {
-                queue_.push_back(Task{&ParallelForJob::worker_entry, &job});
+        }
+        if (run_inline) {
+            std::lock_guard<std::mutex> ilk(inline_mtx_);
+            fn(ctx, inline_slot_);
+        }
+    }
+
+    void dispatch_parallel_for(int height, void (*fn)(void*, int, int) noexcept, void* ctx) noexcept {
+        if (max_workers_ == 0 || height <= 1) {
+            fn(ctx, 0, height);
+            return;
+        }
+        const size_t desired = std::min(max_workers_, static_cast<size_t>(height - 1));
+        ParallelForJob job{fn, ctx, height, 16, {0}, {0}, {}, {}};
+        size_t n_workers = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (stopping_) {
+                n_workers = 0;
+            } else {
+                ensure_workers_locked(desired);
+                n_workers = std::min(desired, workers_.size());
+                if (n_workers > 0) {
+                    const int total_threads = static_cast<int>(n_workers) + 1;
+                    job.chunk_rows = std::max(8, height / (total_threads * 4));
+                    job.remaining_workers.store(n_workers, std::memory_order_relaxed);
+                    for (size_t i = 0; i < n_workers; ++i) {
+                        queue_.push_back(Task{&ParallelForJob::worker_entry, &job});
+                    }
+                    cv_.notify_all();
+                }
             }
-            cv_.notify_all();
+        }
+        if (n_workers == 0) {
+            fn(ctx, 0, height);
+            return;
         }
         job.run_slices();
         std::unique_lock<std::mutex> dlk(job.done_mtx);
@@ -727,62 +808,127 @@ public:
     }
 
 private:
+    struct WorkerEntry {
+        uint64_t id = 0;
+        std::jthread thread;
+    };
+
     PngWorkerPool() {
         const auto hw = std::thread::hardware_concurrency();
         const size_t total = hw > 1 ? std::min<size_t>(hw, 8u) : 1u;
-        const size_t num_workers = total > 1 ? total - 1 : 0;
-        workers_.reserve(num_workers);
-        for (size_t i = 0; i < num_workers; ++i) {
-            try {
-                workers_.emplace_back([this](std::stop_token st) { worker_loop(st); });
-            } catch (const std::system_error&) {
-                break;
-            }
-        }
+        max_workers_ = total > 1 ? total - 1 : 0;
+        workers_.reserve(max_workers_);
     }
 
     ~PngWorkerPool() {
+        std::vector<WorkerEntry> to_join;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             stopping_ = true;
             for (auto& w : workers_) {
-                w.request_stop();
+                w.thread.request_stop();
             }
-            cv_.notify_all();
+            to_join = std::move(workers_);
+            workers_.clear();
         }
-        workers_.clear();
+        cv_.notify_all();
+        to_join.clear();
+        std::unique_lock<std::mutex> lk(mtx_);
+        exit_cv_.wait(lk, [this] { return running_threads_ == 0; });
     }
 
     PngWorkerPool(const PngWorkerPool&) = delete;
     PngWorkerPool& operator=(const PngWorkerPool&) = delete;
 
-    void worker_loop(std::stop_token st) noexcept {
+    void ensure_workers_locked(size_t target) noexcept {
+        while (workers_.size() < target) {
+            const uint64_t worker_id = ++next_worker_id_;
+            ++running_threads_;
+            try {
+                workers_.push_back(WorkerEntry{
+                    worker_id,
+                    std::jthread([this, worker_id](std::stop_token st) { worker_loop(st, worker_id); }),
+                });
+            } catch (const std::system_error&) {
+                --running_threads_;
+                break;
+            }
+        }
+    }
+
+    auto detach_worker_locked(uint64_t worker_id) noexcept -> std::jthread {
+        for (size_t i = 0; i < workers_.size(); ++i) {
+            if (workers_[i].id == worker_id) {
+                std::jthread self = std::move(workers_[i].thread);
+                if (i + 1 < workers_.size()) {
+                    workers_[i] = std::move(workers_.back());
+                }
+                workers_.pop_back();
+                return self;
+            }
+        }
+        return {};
+    }
+
+    void worker_loop(std::stop_token st, uint64_t worker_id) noexcept {
         ZlibSlot zslot;
+        bool detached_on_idle = false;
+        std::jthread self_thread;
         while (true) {
             Task task;
             {
                 std::unique_lock<std::mutex> lk(mtx_);
-                cv_.wait(lk, st, [this] { return !queue_.empty() || stopping_; });
-                if (queue_.empty() && (stopping_ || st.stop_requested())) {
-                    return;
-                }
-                if (queue_.empty()) {
+                const uint64_t timeout_gen = timeout_generation_;
+                const auto timeout = idle_timeout_;
+                const bool woke = cv_.wait_for(lk, st, timeout, [this, timeout_gen] {
+                    return !queue_.empty() || stopping_ || timeout_generation_ != timeout_gen;
+                });
+                if (!queue_.empty()) {
+                    task = queue_.front();
+                    queue_.pop_front();
+                    ++busy_workers_;
+                } else if (stopping_ || st.stop_requested()) {
+                    break;
+                } else if (timeout_generation_ != timeout_gen) {
+                    continue;
+                } else if (!woke) {
+                    self_thread = detach_worker_locked(worker_id);
+                    detached_on_idle = true;
+                    break;
+                } else {
                     continue;
                 }
-                task = queue_.front();
-                queue_.pop_front();
             }
             task.fn(task.ctx, zslot);
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                --busy_workers_;
+            }
+        }
+        zslot.release();
+        if (detached_on_idle && self_thread.joinable()) {
+            self_thread.detach();
+        }
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (--running_threads_ == 0) {
+            exit_cv_.notify_all();
         }
     }
 
-    std::mutex mtx_;
+    size_t max_workers_ = 0;
+    mutable std::mutex mtx_;
     std::condition_variable_any cv_;
+    std::condition_variable exit_cv_;
     std::deque<Task> queue_;
+    std::chrono::milliseconds idle_timeout_ = kDefaultIdleTimeout;
+    uint64_t timeout_generation_ = 0;
+    uint64_t next_worker_id_ = 0;
+    size_t busy_workers_ = 0;
+    size_t running_threads_ = 0;
     bool stopping_ = false;
-    std::mutex inline_mtx_;
+    mutable std::mutex inline_mtx_;
     ZlibSlot inline_slot_;
-    std::vector<std::jthread> workers_;  // Declared last: stopped & joined first.
+    std::vector<WorkerEntry> workers_; // Declared last: stopped & joined first.
 };
 
 class PngOutputSink {
@@ -1085,6 +1231,22 @@ struct CompressGuard {
 };
 
 } // namespace
+
+void release_png_worker_pool_idle_resources() noexcept { PngWorkerPool::instance().release_idle_resources(); }
+
+void set_png_worker_pool_idle_timeout(std::chrono::milliseconds timeout) noexcept {
+    PngWorkerPool::instance().set_idle_timeout(timeout);
+}
+
+auto png_worker_pool_idle_timeout() noexcept -> std::chrono::milliseconds {
+    return PngWorkerPool::instance().idle_timeout();
+}
+
+auto png_worker_pool_stats() noexcept -> PngWorkerPoolStats { return PngWorkerPool::instance().stats(); }
+
+void png_worker_pool_touch_inline_slot_for_test(size_t scratch_bytes) noexcept {
+    PngWorkerPool::instance().touch_inline_slot_for_test(scratch_bytes);
+}
 
 struct StripedPngWriter::Impl {
     static constexpr size_t kMaxInFlightStripes = 24;

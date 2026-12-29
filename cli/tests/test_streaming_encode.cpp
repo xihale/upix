@@ -25,12 +25,14 @@
 #include "core/tile_processor.hpp"
 #include "core/engine.hpp"
 #include "core/engine_setup.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "utils/image.hpp"
 #include "utils/image_internal.hpp"
 #include "utils/streaming_encoder.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -39,6 +41,7 @@
 #include <fstream>
 #include <print>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <expected>
@@ -696,6 +699,67 @@ int test_gpu_queue_tier_sink() {
     return 0;
 }
 
+void test_png_worker_pool_lazy_spawn_and_idle_eviction(const std::filesystem::path& dir) {
+    // Pool must start with 0 background threads before first PNG encode.
+    const auto initial = detail::png_worker_pool_stats();
+    CHECK(initial.live_workers == 0);
+    CHECK(initial.running_threads == 0);
+
+    const auto saved_timeout = detail::png_worker_pool_idle_timeout();
+    detail::set_png_worker_pool_idle_timeout(std::chrono::milliseconds{30});
+
+    constexpr int w = 512;
+    constexpr int h = 512;
+    constexpr int c = 3;
+    std::vector<uint8_t> pixels(static_cast<size_t>(w) * static_cast<size_t>(h) * c);
+    for (size_t i = 0; i < pixels.size(); ++i) {
+        pixels[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+    }
+
+    auto wait_for_idle_exit = []() -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto st = detail::png_worker_pool_stats();
+            if (st.live_workers == 0 && st.running_threads == 0) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
+        return false;
+    };
+
+    // Repeated idle/wake cycles must respawn cleanly, produce pixel-identical
+    // PNGs, and retire back to 0 threads + 0 inline_slot scratch capacity.
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        const auto out_path = dir / ("pool_idle_cycle_" + std::to_string(cycle) + ".png");
+        auto writer = detail::StripedPngWriter::open(out_path, w, h, c, 1, "");
+        CHECK(writer.has_value());
+        (*writer)->write_rows(0, h, pixels.data());
+        auto fin = (*writer)->finish();
+        CHECK(fin.has_value());
+
+        auto decoded = Image::load(out_path);
+        CHECK(decoded.has_value());
+        CHECK(decoded->width() == w && decoded->height() == h && decoded->channels() == c);
+        CHECK(std::memcmp(decoded->data(), pixels.data(), pixels.size()) == 0);
+
+        CHECK(wait_for_idle_exit());
+
+        detail::png_worker_pool_touch_inline_slot_for_test(64 * 1024);
+        CHECK(detail::png_worker_pool_stats().inline_slot_initialized);
+        CHECK(detail::png_worker_pool_stats().inline_slot_scratch_capacity >= 64 * 1024);
+
+        trim_process_memory();
+        const auto after_trim = detail::png_worker_pool_stats();
+        CHECK(after_trim.live_workers == 0);
+        CHECK(after_trim.running_threads == 0);
+        CHECK(!after_trim.inline_slot_initialized);
+        CHECK(after_trim.inline_slot_scratch_capacity == 0);
+    }
+
+    detail::set_png_worker_pool_idle_timeout(saved_timeout);
+}
+
 } // namespace
 
 int main() {
@@ -740,6 +804,7 @@ int main() {
 
     // ── 3. Encoder parity (PNG bit-identical, JPEG >= 40 dB) ───────────────
     const auto dir = test_dir();
+    test_png_worker_pool_lazy_spawn_and_idle_eviction(dir);
     test_png_band_parity(dir);
     test_striped_png_memory_sink_parity(dir);
     test_save_png_to_memory_parallel_threshold(dir);

@@ -9,6 +9,7 @@
 #include "core/engine.hpp"
 #include "core/gpu_deep_idle.hpp"
 #include "core/ncnn_engine_impl.hpp"
+#include "utils/image_internal.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -63,7 +64,18 @@ void test_trim_process_memory_noop_safe() {
         std::vector<uint8_t> transient(4 * 1024 * 1024, 0x5A);
         CHECK(transient.size() == 4 * 1024 * 1024);
     }
+    detail::png_worker_pool_touch_inline_slot_for_test(128 * 1024);
+    const auto before_stats = detail::png_worker_pool_stats();
+    CHECK(before_stats.inline_slot_initialized);
+    CHECK(before_stats.inline_slot_scratch_capacity >= 128 * 1024);
+
+    const uint64_t before_count = trim_process_memory_count();
     trim_process_memory();
+    CHECK(trim_process_memory_count() == before_count + 1);
+
+    const auto after_stats = detail::png_worker_pool_stats();
+    CHECK(!after_stats.inline_slot_initialized);
+    CHECK(after_stats.inline_slot_scratch_capacity == 0);
 }
 
 void test_force_release_before_gpu_stack_init() {
