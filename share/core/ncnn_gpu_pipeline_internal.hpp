@@ -713,14 +713,32 @@ inline ncnn::VkMat flat_1d_vkmat_prefix(const ncnn::VkMat& src, size_t elems) {
     return view;
 }
 
+// Process-wide per-VulkanDevice submit mutex registry. Concurrent engines and
+// pipelines sharing one ncnn::VulkanDevice* serialize submit_and_wait() on the
+// same mutex while distinct devices submit in parallel. Null returns a fresh
+// standalone mutex; clear_vulkan_device_submit_mutexes() drops map entries on
+// global Vulkan teardown without invalidating shared_ptrs held by live or
+// abandoned threads.
+std::shared_ptr<std::mutex> acquire_vulkan_device_submit_mutex(const ncnn::VulkanDevice* vkdev);
+void clear_vulkan_device_submit_mutexes();
+
+inline int submit_and_wait_locked(ncnn::VkCompute& cmd, const std::shared_ptr<std::mutex>& submit_mutex) {
+    if (submit_mutex) {
+        std::lock_guard<std::mutex> submit_lock(*submit_mutex);
+        return cmd.submit_and_wait();
+    }
+    return cmd.submit_and_wait();
+}
+
 // Bounded-wait wrapper around ncnn::VkCompute::submit_and_wait() honoring
 // gpu_submit_watchdog_from_env(). On timeout the worker thread is detached and
 // leaked, and the caller must likewise leak any VkCompute / VkMat / allocators
 // still referenced by the hung command before returning submit_stalled=true.
 class WatchdogSubmitter {
 public:
-    explicit WatchdogSubmitter(size_t worker_count = 1);
-    WatchdogSubmitter(size_t worker_count, std::chrono::milliseconds timeout_override);
+    explicit WatchdogSubmitter(size_t worker_count = 1, std::shared_ptr<std::mutex> submit_mutex = {});
+    WatchdogSubmitter(size_t worker_count, std::chrono::milliseconds timeout_override,
+                      std::shared_ptr<std::mutex> submit_mutex = {});
     ~WatchdogSubmitter();
     WatchdogSubmitter(const WatchdogSubmitter&) = delete;
     WatchdogSubmitter& operator=(const WatchdogSubmitter&) = delete;
@@ -735,6 +753,7 @@ private:
     struct State;
     std::chrono::milliseconds timeout_;
     size_t worker_count_;
+    std::shared_ptr<std::mutex> submit_mutex_;
     std::unique_ptr<State> state_;
 };
 
