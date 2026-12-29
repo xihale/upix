@@ -97,9 +97,9 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
         // so it is budgeted up front.
         if (auto oom = detail::check_gpu_memory_budget(
                 *this,
-                detail::full_output_gpu_bytes(static_cast<size_t>(out_width),
-                                              static_cast<size_t>(out_height), channels, true) +
-                    detail::tile_working_set_bytes(config, channels, model_prepadding_),
+                detail::full_output_gpu_bytes(static_cast<size_t>(out_width), static_cast<size_t>(out_height), channels,
+                                              true) +
+                    detail::tile_working_set_bytes(config, channels, model_prepadding_, model_layer_count()),
                 "u8 tile pipeline")) {
             return std::unexpected(*oom);
         }

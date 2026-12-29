@@ -138,7 +138,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
     if (auto oom = detail::check_gpu_memory_budget(
             *this,
             accumulator_bytes + (use_gpu_crop ? (in_total_full * sizeof(float)) : size_t{0}) +
-                detail::tile_working_set_bytes(config, channels, model_prepadding_),
+                detail::tile_working_set_bytes(config, channels, model_prepadding_, model_layer_count()),
             "float tile pipeline")) {
         return std::unexpected(*oom);
     }
