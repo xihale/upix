@@ -154,6 +154,7 @@ internal class ProcessingRunEngine(
         // 远端看配对握手学到的 PC 编码能力位（CONNECT_RESPONSE），不再无脑假设。
         val pcAvifEncode = useRemote && PeerCapabilities.avifEncode
         batchOutputRepository.setWriteAvif(pcAvifEncode || NativeCapabilities.avifEncode)
+        batchOutputRepository.setWriteGif(useRemote)
         // 跳过开关与目录扫描同规则：resume 还原 checkpoint 记录的值。
         val effectiveSkipSrMarked = resumeCheckpoint?.skipSrMarkedInputs ?: skipSrMarkedInputs
         val qualitySettings = nativeImageProcessingRepository.currentQualityEnhancementSettings()
@@ -187,6 +188,11 @@ internal class ProcessingRunEngine(
             batchOutputRepository.outputFormatSetting() == OutputImageFormat.AVIF
         ) {
             failPreflight(stringProvider.getString(R.string.processing_error_local_avif))
+            return false
+        }
+
+        if (!useRemote && batchOutputRepository.outputFormatSetting() == OutputImageFormat.GIF) {
+            failPreflight(stringProvider.getString(R.string.processing_error_local_gif))
             return false
         }
 
@@ -866,6 +872,7 @@ internal class ProcessingRunEngine(
                     // PC 处理失败：直接报错并终止批次，不回退手机本地。
                     // 静默回退会掩盖 PC 端问题，且手机 CPU 处理大图极慢。
                     if (remoteRouting && result.isFailure) {
+                        batchOutputRepository.setWriteGif(false)
                         val reason = result.exceptionOrNull()?.message
                             ?: stringProvider.getString(R.string.processing_error_unknown_processing)
                         val errText = stringProvider.getString(R.string.processing_error_pc_failed, reason)

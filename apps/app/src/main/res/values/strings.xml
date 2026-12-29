@@ -53,7 +53,7 @@
     <string name="home_stopping_processing">Stopping…</string>
     <string name="home_open_queue_cd">Open queue</string>
     <string name="home_animated_flatten_warning">Animated image detected: on-device Android processing upscales and saves the first frame only. Connect to Upix PC or use Desktop/CLI for full multi-frame animation.</string>
-    <string name="home_animated_remote_flatten_warning">Animated image detected: selected output format only supports static images and will save the first frame only. Choose Match input or WebP to preserve animation on PC.</string>
+    <string name="home_animated_remote_flatten_warning">Animated image detected: selected output format only supports static images and will save the first frame only. Choose Match input, GIF, or WebP to preserve animation on PC.</string>
 
     <!-- Home hero area -->
     <string name="hero_thumbnail_corrupted">Corrupted</string>
@@ -291,6 +291,7 @@
     <string name="processing_error_save_output">Failed to save output file</string>
     <string name="processing_error_unknown_processing">Unknown error while processing</string>
     <string name="processing_error_local_avif">Local AVIF encoding is unavailable. Connect to a PC for remote processing or choose PNG/JPEG/WebP.</string>
+    <string name="processing_error_local_gif">Local GIF encoding is unavailable. Connect to a PC for remote processing or choose PNG/JPEG/WebP.</string>
     <string name="processing_error_unknown_failure">Unknown error</string>
     <string name="processing_error_remote_upload_failed">Remote upload failed</string>
     <string name="processing_error_pc_failed">PC processing failed: %1$s</string>
@@ -341,6 +342,8 @@
     <string name="settings_encoder_avif_speed_hint">0-10, higher is faster with larger files (default 6)</string>
     <string name="settings_encoder_avif_subsampling">Chroma subsampling</string>
     <string name="home_output_format_avif_remote_only">No built-in local AVIF encoder; requires PC connection</string>
+    <string name="home_output_format_gif_remote_only">No built-in local GIF encoder; requires PC connection</string>
+    <string name="home_output_format_gif_pc_animated">Preserves animation on PC</string>
 
     <!-- Help screen -->
     <string name="help_step_1">Pick images or a folder</string>
