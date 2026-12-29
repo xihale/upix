@@ -15,9 +15,7 @@ import {
 import {
   clearWorkspaceItems,
   deleteWorkspaceItems,
-  deleteWorkspaceOutputs,
   loadWorkspaceItems,
-  putWorkspaceItem,
   putWorkspaceItems,
   putWorkspaceMeta,
   putWorkspaceMetas,
@@ -613,7 +611,7 @@ test('workspace-store reuses cached IDBDatabase connection, resets on close/vers
       { id: 2, name: 'b.png', file: makeFile('b.png') },
       { id: 3, name: 'c.png', file: makeFile('c.png') },
     ]);
-    await putWorkspaceItem({ id: 4, name: 'd.png', file: makeFile('d.png') });
+    await putWorkspaceItems([{ id: 4, name: 'd.png', file: makeFile('d.png') }]);
     const loaded = await loadWorkspaceItems();
     assert.deepEqual(loaded.map(r => r.id), [1, 2, 3, 4]);
 
@@ -733,10 +731,10 @@ test('workspace-store migrates DB_VERSION 1 legacy items store to DB_VERSION 2 s
     const afterOrphan = await loadWorkspaceItems();
     assert.deepEqual(afterOrphan.map(r => r.id), [1, 2, 3, 4]);
 
-    // Direct targeted helpers: putWorkspaceMetas & deleteWorkspaceOutputs.
+    // Direct targeted helpers: putWorkspaceMetas & putWorkspaceOutput (delete and write).
     await putWorkspaceMetas([{ ...trackedIdb.stores.get('items_meta').get(1), force: true }]);
     assert.equal(trackedIdb.stores.get('items_meta').get(1).force, true);
-    await deleteWorkspaceOutputs([2]);
+    await putWorkspaceOutput({ ...trackedIdb.stores.get('items_meta').get(2), status: 'queued', result: null }, null);
     assert.equal(trackedIdb.stores.get('items_outputs').has(2), false);
     await putWorkspaceOutput({ ...trackedIdb.stores.get('items_meta').get(2), status: 'done' }, outBlob2);
     assert.equal(trackedIdb.stores.get('items_outputs').get(2).blob, outBlob2);
