@@ -108,12 +108,35 @@ local HOST_TEST_SPECS = {
     },
     test_machine_events = {
         -- Compiles cli/src/common.cpp in (like test_processing_config):
-        -- json_escape / build_connection_card live there.
+        -- json_escape / build_connection_card / event formatters live there.
         deps = {"upix-core"},
-        packages = {"ncnn~runtime", "libwebp", "qr-code-generator-cpp", "cli11", "libsodium", "libcurl", "libzip"},
+        packages = {"ncnn~runtime", "libwebp", "qr-code-generator-cpp", "cli11", "libsodium", "libcurl", "libzip", "yyjson"},
         avif = true,
         includedirs = {"$(projectdir)/cli/src", "$(projectdir)/share"},
         extra_files = {"$(projectdir)/cli/src/common.cpp"},
+    },
+    test_cli_complete_and_batch_errors = {
+        deps = {"upix-core"},
+        packages = {"ncnn~runtime", "libwebp", "qr-code-generator-cpp", "cli11", "libsodium", "libcurl", "libzip", "yyjson"},
+        avif = true,
+        syslinks = {"dl"},
+        includedirs = {"$(projectdir)/cli/src", "$(projectdir)/share"},
+        extra_files = {
+            "$(projectdir)/cli/src/cli_app.cpp",
+            "$(projectdir)/cli/src/cli_app_upscale.cpp",
+            "$(projectdir)/cli/src/cli_app_model.cpp",
+            "$(projectdir)/cli/src/cli_app_host.cpp",
+            "$(projectdir)/cli/src/cli_app_daemon.cpp",
+            "$(projectdir)/cli/src/cli_app_completions.cpp",
+            "$(projectdir)/cli/src/common.cpp",
+            "$(projectdir)/cli/src/cmd_model.cpp",
+            "$(projectdir)/cli/src/cmd_host.cpp",
+            "$(projectdir)/cli/src/cmd_daemon.cpp",
+            "$(projectdir)/cli/src/cmd_completions.cpp",
+            "$(projectdir)/cli/src/cmd_complete.cpp",
+            "$(projectdir)/cli/src/cmd_process.cpp",
+            "$(projectdir)/cli/src/process_batch.cpp",
+        },
     },
     test_model_catalog = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},
     test_model_scene = {deps = {"upix-core"}, packages = TEST_ENGINE_PKGS, syslinks = {"dl"}, includedirs = {"$(projectdir)/share"}},

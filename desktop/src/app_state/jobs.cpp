@@ -540,20 +540,25 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
             return;
         }
 
-        const bool batchFailedAll = !stats || (stats->succeeded + stats->skipped == 0);
+        const bool batchFailedAll = !stats.has_value() || (stats->succeeded + stats->skipped == 0);
         const bool batchPartialFailure = !batchFailedAll && (stats->succeeded + stats->skipped < stats->total);
-        const std::size_t runSucceeded = stats ? (stats->succeeded + stats->skipped) : 0;
-        const std::size_t runFailed = stats ? stats->failed() : targetIndices.size();
+        const std::size_t runSucceeded = stats.has_value() ? (stats->succeeded + stats->skipped) : 0;
+        const std::size_t runFailed = stats.has_value() ? stats->failed() : targetIndices.size();
+        const std::string setupErr = (!stats.has_value() && !stats.error().message.empty())
+            ? stats.error().message
+            : std::string{};
         size_t failIdx = targetIndices.front();
         {
             std::lock_guard<std::mutex> lk(cbMtx);
             failIdx = lastActiveIdx;
         }
         double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        post([this, targetIndices, failIdx, totalSec, batchFailedAll, batchPartialFailure, runSucceeded, runFailed]() {
+        post([this, targetIndices, failIdx, totalSec, batchFailedAll, batchPartialFailure, runSucceeded, runFailed, setupErr]() {
             if (batchFailedAll) {
                 if (snap_.job.diag_detail.empty()) {
-                    snap_.job.diag_detail = upix::i18n::tr(upix::i18n::Key::JobErrInferDetail);
+                    snap_.job.diag_detail = !setupErr.empty()
+                        ? setupErr
+                        : upix::i18n::tr(upix::i18n::Key::JobErrInferDetail);
                 }
                 for (size_t idx : targetIndices) {
                     if (idx < snap_.inputs.size() &&

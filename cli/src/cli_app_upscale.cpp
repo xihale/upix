@@ -7,6 +7,7 @@
 #include "args.hpp"
 #include "cli_app.hpp"  // cmd_process
 #include "cli_app_internal.hpp"
+#include "cli_option_choices.hpp"
 #include "common.hpp"  // default_models_dir
 #include "core/config.hpp"
 
@@ -75,6 +76,8 @@ void add_upscale_command(CLI::App& app) {
     cpu_opt->excludes(gpu_id_opt);
     app.add_flag("--list-gpus", proc_args.list_gpus,
                  "List available Vulkan GPU devices and exit");
+    app.add_flag("--json", proc_args.json,
+                 "Emit JSON output (for --list-gpus)");
     app.add_flag("--no-daemon", proc_args.no_daemon,
                   "Never use the warm-engine daemon (process inline)");
     app.add_flag("--reupscale,-f,--force", proc_args.force,
@@ -94,7 +97,7 @@ void add_upscale_command(CLI::App& app) {
     auto* overwrite_policy_opt =
         app.add_option("--overwrite-policy", proc_args.overwrite_policy,
                         "Behavior when output file exists: overwrite, skip, rename")
-            ->check(CLI::IsMember({"overwrite", "skip", "rename"}));
+            ->check(CLI::IsMember(cli_options::option_choice_strings(cli_options::kOverwritePolicyChoices)));
     skip_existing_opt->excludes(overwrite_policy_opt);
     overwrite_policy_opt->excludes(skip_existing_opt);
     app.add_option("--output-quality", proc_args.output_quality,
@@ -102,11 +105,11 @@ void add_upscale_command(CLI::App& app) {
         ->check(CLI::Range(0, 100));
     app.add_option("--output-format", proc_args.output_format,
                     "Output format (default: auto from extension)")
-        ->check(CLI::IsMember({"png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp", "gif"}));
+        ->check(CLI::IsMember(cli_options::option_choice_strings(cli_options::kOutputFormatChoices)));
     auto* bit_depth_opt =
         app.add_option("--bit-depth", proc_args.bit_depth,
                         "Output bit depth per channel: auto, 8, 16 (default: auto)")
-            ->check(CLI::IsMember({"auto", "8", "16"}));
+            ->check(CLI::IsMember(cli_options::option_choice_strings(cli_options::kBitDepthChoices)));
     auto* scale_opt =
         app.add_option("--scale", proc_args.output_scale,
                         "Custom output scale factor relative to input (0.01-16, default: native model scale)")
@@ -125,7 +128,7 @@ void add_upscale_command(CLI::App& app) {
     auto* resize_filter_opt =
         app.add_option("--resize-filter", proc_args.resize_filter,
                        "Post-upscale resize filter: lanczos, lanczos3, bicubic")
-            ->check(CLI::IsMember({"lanczos", "lanczos3", "bicubic"}))
+            ->check(CLI::IsMember(cli_options::option_choice_strings(cli_options::kResizeFilterChoices)))
             ->capture_default_str();
 
     // ── per-format encoder knobs ────────────────────────────────────────────
@@ -140,7 +143,7 @@ void add_upscale_command(CLI::App& app) {
     auto* jpeg_subsampling_opt =
         app.add_option("--jpeg-subsampling", proc_args.jpeg_subsampling,
                         "JPEG chroma subsampling")
-            ->check(CLI::IsMember({420, 422, 444}))
+            ->check(CLI::IsMember(cli_options::option_choice_ints(cli_options::kJpegSubsamplingChoices)))
             ->capture_default_str();
     auto* webp_method_opt =
         app.add_option("--webp-method", proc_args.webp_method,
@@ -157,7 +160,7 @@ void add_upscale_command(CLI::App& app) {
     auto* avif_subsampling_opt =
         app.add_option("--avif-subsampling", proc_args.avif_subsampling,
                         "AVIF chroma subsampling")
-            ->check(CLI::IsMember({420, 444}))
+            ->check(CLI::IsMember(cli_options::option_choice_ints(cli_options::kAvifSubsamplingChoices)))
             ->capture_default_str();
     auto* avif_threads_opt =
         app.add_option("--avif-threads", proc_args.avif_threads,
@@ -204,7 +207,7 @@ void add_upscale_command(CLI::App& app) {
         proc_args.avif_subsampling_explicit = avif_subsampling_opt->count() > 0;
         proc_args.avif_threads_explicit = avif_threads_opt->count() > 0;
         if (proc_args.list_gpus) {
-            g_exit_code = cmd_list_gpus();
+            g_exit_code = cmd_list_gpus(proc_args.json);
             return;
         }
         if (input_opt->count() > 0) {

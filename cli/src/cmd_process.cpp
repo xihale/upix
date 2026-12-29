@@ -132,10 +132,7 @@ auto prepare_output_target(const std::string& input_path,
             LOG_INFO("Engine", "Skipped (output already exists): {} -> {}",
                      input_path, final_output_path.string());
             if (machine_output_enabled()) {
-                const std::string name = fs::path(input_path).filename().string();
-                emit_json_line(std::format(
-                    R"({{"t":"skipped","file":"{}","reason":"output_exists"}})",
-                    json_escape(name.empty() ? input_path : name)));
+                emit_json_line(format_skipped_event(input_path, "output_exists"));
             }
             target.final_output_path = std::move(final_output_path);
             target.skipped = true;
@@ -420,6 +417,9 @@ int cmd_process(const args::Process& a) {
                     return 1;
                 }
                 if (outcome.skipped) {
+                    if (machine_output_enabled()) {
+                        emit_json_line(format_skipped_event(input_path, "already_upscaled"));
+                    }
                     LOG_INFO("Engine",
                              "Skipped (already upscaled by Upix): {}; "
                              "re-run with --reupscale to process anyway",
@@ -427,12 +427,9 @@ int cmd_process(const args::Process& a) {
                     return 0;
                 }
                 if (machine_output_enabled()) {
-                    emit_json_line(std::format(
-                        R"({{"t":"saved","path":"{}"}})",
-                        json_escape(outcome.out_path)));
-                    emit_json_line(std::format(
-                        R"({{"t":"note","message":"{}x{}"}})",
-                        outcome.width, outcome.height));
+                    emit_json_line(format_saved_event(outcome.out_path));
+                    emit_json_line(format_note_event(
+                        std::format("{}x{}", outcome.width, outcome.height)));
                 }
                 LOG_INFO("Engine", "Output saved (via warm daemon): {}",
                          outcome.out_path);
@@ -511,6 +508,9 @@ int cmd_process(const args::Process& a) {
             if (auto marker = upix::sr_marker::probe(input_bytes.data(),
                                                      input_bytes.size())) {
                 if (upix::sr_marker::matches_model(*marker, target_model)) {
+                    if (machine_output_enabled()) {
+                        emit_json_line(format_skipped_event(input_path, "already_upscaled"));
+                    }
                     LOG_INFO("Engine",
                              "Skipped (already upscaled by Upix): {} "
                              "[model={} scale={}x ts={}]; re-run with --reupscale to process anyway",
@@ -599,12 +599,10 @@ int cmd_process(const args::Process& a) {
         }
 
         if (machine_output_enabled()) {
-            emit_json_line(std::format(R"({{"t":"saved","path":"{}","wrote_static_fallback":{},"frame_count":{}}})",
-                                       json_escape(final_output_path.string()),
-                                       anim_res->wrote_static_fallback ? "true" : "false", anim_res->frame_count));
-            emit_json_line(std::format(
-                R"({{"t":"note","message":"{}x{}"}})",
-                anim_res->out_width, anim_res->out_height));
+            emit_json_line(format_saved_event(
+                final_output_path.string(), anim_res->wrote_static_fallback, anim_res->frame_count));
+            emit_json_line(format_note_event(
+                std::format("{}x{}", anim_res->out_width, anim_res->out_height)));
         }
         LOG_INFO("Engine", "Output saved: {}", final_output_path.string());
         LOG_INFO("Engine", "Processing complete: {}x{} ({} frames)",
@@ -922,20 +920,31 @@ int cmd_process(const args::Process& a) {
     }
 
     if (machine_output_enabled()) {
-        emit_json_line(std::format(
-            R"({{"t":"saved","path":"{}"}})",
-            json_escape(final_output_path.string())));
-        emit_json_line(std::format(
-            R"({{"t":"note","message":"{}x{}"}})", out_width, out_height));
+        emit_json_line(format_saved_event(final_output_path.string()));
+        emit_json_line(format_note_event(std::format("{}x{}", out_width, out_height)));
     }
     LOG_INFO("Engine", "Output saved: {}", final_output_path.string());
     LOG_INFO("Engine", "Processing complete: {}x{}", out_width, out_height);
     return 0;
 }
 
-int cmd_list_gpus() {
+int cmd_list_gpus(bool json) {
+    const bool env_json = [] {
+        if (const char* progress_env = std::getenv("UPIX_PROGRESS");
+            progress_env != nullptr && std::string_view(progress_env) == "json") {
+            return true;
+        }
+        return false;
+    }();
+    if (json || env_json) {
+        enable_machine_output();
+    }
     auto engine = upix::create_ncnn_engine();
     const auto devices = engine->list_devices();
+    if (json || machine_output_enabled()) {
+        emit_json_line(format_gpu_list_json(devices));
+        return 0;
+    }
     bool found = false;
     for (const auto& d : devices) {
         if (d.type == upix::DeviceType::GPU_VULKAN) {

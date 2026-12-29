@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -125,12 +126,26 @@ struct BatchStats {
     auto failed() const -> size_t { return total - succeeded - skipped; }
 };
 
+enum class BatchSetupErrorKind {
+    NoModelsFound,
+    ModelNotFound,
+    OutputCollision,
+    InvalidConfig,
+    EngineInitFailed,
+};
+
+struct BatchSetupError {
+    BatchSetupErrorKind kind = BatchSetupErrorKind::EngineInitFailed;
+    std::string message;
+};
+
 // Runs the batch to completion (or until `cancel` flips). Fatal setup
-// problems (no models, invalid config, output collision) return nullopt;
-// the reason is logged (utils/logger). Per-file failures count into
-// BatchStats and carry on.
+// problems (no models, invalid config, output collision, engine init failure)
+// return a typed BatchSetupError; the reason is also logged (utils/logger).
+// Per-file failures count into BatchStats and carry on.
 auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
                const std::atomic<bool>& cancel,
-               std::stop_token stop_token = {}) -> std::optional<BatchStats>;
+               std::stop_token stop_token = {})
+    -> std::expected<BatchStats, BatchSetupError>;
 
 }  // namespace upix

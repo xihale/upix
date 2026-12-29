@@ -14,32 +14,6 @@
 
 namespace fs = std::filesystem;
 
-namespace {
-// GCC 16 immediate-escalation: std::format may not appear lexically inside a
-// lambda stored in std::function (the invocation gets promoted to an
-// immediate function and fails to compile). Route every JSON line through a
-// plain function instead — same bytes either way.
-auto current_event(const std::string& file) -> std::string {
-    return std::format(R"({{"t":"current","file":"{}}}")",
-                       json_escape(fs::path(file).filename().string()));
-}
-auto saved_event(const std::string& path, const upix::SavedTaskInfo& info) -> std::string {
-    if (info.wrote_static_fallback || info.frame_count > 1) {
-        return std::format(R"({{"t":"saved","path":"{}","wrote_static_fallback":{},"frame_count":{}}})",
-                           json_escape(path), info.wrote_static_fallback ? "true" : "false", info.frame_count);
-    }
-    return std::format(R"({{"t":"saved","path":"{}"}})", json_escape(path));
-}
-auto skipped_event(const std::string& path, upix::SkipReason reason) -> std::string {
-    const std::string name = fs::path(path).filename().string();
-    const char* reason_str = (reason == upix::SkipReason::OutputExists)
-        ? "output_exists"
-        : "already_upscaled";
-    return std::format(R"({{"t":"skipped","file":"{}","reason":"{}"}})",
-                       json_escape(name.empty() ? path : name), reason_str);
-}
-}  // namespace
-
 int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
     const std::string& input_path = a.input_path;
     const std::string& output_path = a.output_path;
@@ -87,7 +61,7 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
     upix::BatchCallbacks callbacks;
     callbacks.on_current = [machine, total_count, &started_count](const std::string& file) {
         if (machine) {
-            emit_json_line(current_event(file));
+            emit_json_line(format_current_event(file));
         } else {
             const size_t n = started_count.fetch_add(1, std::memory_order_relaxed) + 1;
             const std::string name = fs::path(file).filename().string();
@@ -96,7 +70,7 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
     };
     callbacks.on_saved = [machine](const std::string& path, const upix::SavedTaskInfo& info) {
         if (machine) {
-            emit_json_line(saved_event(path, info));
+            emit_json_line(format_saved_event(path, info.wrote_static_fallback, info.frame_count));
         } else if (info.wrote_static_fallback) {
             LOG_WARNING("Engine", "Saved (static fallback, Frame 1 only): {}", path);
         } else {
@@ -105,7 +79,10 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
     };
     callbacks.on_skipped = [machine](const std::string& path, upix::SkipReason reason) {
         if (machine) {
-            emit_json_line(skipped_event(path, reason));
+            const std::string_view reason_str = (reason == upix::SkipReason::OutputExists)
+                ? "output_exists"
+                : "already_upscaled";
+            emit_json_line(format_skipped_event(path, reason_str));
         }
     };
     callbacks.on_progress = [](const upix::ProcessingProgress& prog, int eta_sec) {
@@ -115,9 +92,13 @@ int run_batch(const args::Process& a, EffectiveProcessingConfig effective) {
     auto stats = upix::run_batch(request, callbacks, g_cancel_requested,
                                  cli_cancel_stop_token());
     if (!stats.has_value()) {
-        LOG_ERROR("Engine",
-                  "Install a model with `upix model download <name>` "
-                  "(see `upix model list-remote` or `upix model list`)");
+        const auto kind = stats.error().kind;
+        if (kind == upix::BatchSetupErrorKind::NoModelsFound ||
+            kind == upix::BatchSetupErrorKind::ModelNotFound) {
+            LOG_ERROR("Engine",
+                      "Install a model with `upix model download <name>` "
+                      "(see `upix model list-remote` or `upix model list`)");
+        }
         return 1;  // fatal setup problem, already logged
     }
     return stats->succeeded + stats->skipped == stats->total ? 0 : 1;

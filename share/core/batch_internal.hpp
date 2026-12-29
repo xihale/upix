@@ -345,8 +345,8 @@ auto run_gpu_pipeline(
 
 // Multi-engine GPU branch: initializes primary engine #0, runs VRAM admission
 // control, initializes remaining workers, applies optional tile-size
-// recommendation, and executes run_gpu_pipeline. Returns nullopt if primary
-// engine #0 fails to initialize.
+// recommendation, and executes run_gpu_pipeline. Returns a typed setup error
+// if target GPU resolution or primary engine #0 initialization fails.
 auto run_gpu_multi_engine_batch(
     BatchRunner& runner,
     ProcessingConfig& config,
@@ -354,6 +354,6 @@ auto run_gpu_multi_engine_batch(
     std::span<const std::pair<std::string, std::string>> tasks,
     const std::string& param_path,
     const std::string& bin_path,
-    int fallback_scale_factor = 0) -> std::optional<size_t>;
+    int fallback_scale_factor = 0) -> std::expected<size_t, BatchSetupError>;
 
 }  // namespace upix::detail

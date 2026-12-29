@@ -610,7 +610,7 @@ auto run_gpu_multi_engine_batch(
     std::span<const std::pair<std::string, std::string>> tasks,
     const std::string& param_path,
     const std::string& bin_path,
-    int fallback_scale_factor) -> std::optional<size_t> {
+    int fallback_scale_factor) -> std::expected<size_t, BatchSetupError> {
     struct EngineInitResult {
         int gpu_id = -1;
         std::unique_ptr<Engine> engine;
@@ -660,7 +660,10 @@ auto run_gpu_multi_engine_batch(
         auto resolved = resolve_batch_gpu_targets(request.config, devices);
         if (!resolved.has_value()) {
             LOG_ERROR("Engine", "{}", resolved.error());
-            return std::nullopt;
+            return std::unexpected(BatchSetupError{
+                .kind = BatchSetupErrorKind::InvalidConfig,
+                .message = resolved.error(),
+            });
         }
         target_gpu_ids = std::move(*resolved);
     } else {
@@ -680,7 +683,10 @@ auto run_gpu_multi_engine_batch(
         if (!primary.engine) {
             if (request.config.has_explicit_gpu_selection() || target_gpu_ids.size() == 1) {
                 LOG_ERROR("Engine", "{}", primary.error);
-                return std::nullopt;
+                return std::unexpected(BatchSetupError{
+                    .kind = BatchSetupErrorKind::EngineInitFailed,
+                    .message = primary.error,
+                });
             }
             LOG_WARNING("Engine", "{}, skipping this GPU", primary.error);
             continue;
@@ -689,7 +695,10 @@ auto run_gpu_multi_engine_batch(
     }
     if (primaries.empty()) {
         LOG_ERROR("Engine", "No usable Vulkan GPU engines could be initialized");
-        return std::nullopt;
+        return std::unexpected(BatchSetupError{
+            .kind = BatchSetupErrorKind::EngineInitFailed,
+            .message = "No usable Vulkan GPU engines could be initialized",
+        });
     }
 
     std::optional<int> recommended_tile_size;
