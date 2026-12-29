@@ -30,7 +30,8 @@ data class LastRunOutcome(
     val inputUri: String? = null,
     val outputUris: List<String> = emptyList(),
     val outputInputUris: Map<String, String> = emptyMap(),
-    val lastErrorMessage: String?
+    val lastErrorMessage: String?,
+    val failureDetails: List<ProcessingFailureDetail> = emptyList()
 ) {
     val resolvedOutputUris: List<String>
         get() = outputUris.ifEmpty { listOfNotNull(outputUri?.takeIf { it.isNotBlank() }) }

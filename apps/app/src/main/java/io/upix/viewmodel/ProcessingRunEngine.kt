@@ -1007,11 +1007,15 @@ internal class ProcessingRunEngine(
                     flushQueueOutputUris()
                     saveCheckpointSnapshot()
                     val hasFailedPending = failureDetailsByUri.isNotEmpty()
-                    val terminalStatus = if (hasFailedPending) {
-                        ProcessingStatus.FAILED
-                    } else {
-                        ProcessingStatus.IDLE
+                    val terminalStatus = when {
+                        hasFailedPending && successfulCount > 0 -> ProcessingStatus.PARTIAL_FAILURE
+                        hasFailedPending -> ProcessingStatus.FAILED
+                        else -> ProcessingStatus.IDLE
                     }
+                    val savedOutputUris = committedOutputs.toList()
+                    val savedOutputUri = savedOutputUris.firstOrNull() ?: lastCommittedOutputUri
+                    val savedComparePairs = committedComparePairs.toMap()
+                    val savedInputUri = savedOutputUri?.let { savedComparePairs[it] } ?: lastCommittedInputUri
                     emitTerminalFailure(
                         taskId = taskId,
                         queueItemId = queueItemId,
@@ -1023,6 +1027,10 @@ internal class ProcessingRunEngine(
                         failureDetails = planner.orderedFailureDetails(failureDetailsByUri),
                         progress = planner.progressOf(successfulCount, totalItems),
                         errorMessage = if (hasFailedPending) lastError else null,
+                        outputUri = savedOutputUri,
+                        inputUri = savedInputUri,
+                        outputUris = savedOutputUris,
+                        outputInputUris = savedComparePairs,
                         clearRemoteProgress = true,
                         clearLocalProgress = true,
                         updateOutcome = hasFailedPending
@@ -1069,16 +1077,30 @@ internal class ProcessingRunEngine(
                         "Failed to persist failed task checkpoint: ${checkpointFailure.message}"
                     )
                 }
+                val savedOutputUris = committedOutputs.toList()
+                val savedOutputUri = savedOutputUris.firstOrNull() ?: lastCommittedOutputUri
+                val savedComparePairs = committedComparePairs.toMap()
+                val savedInputUri = savedOutputUri?.let { savedComparePairs[it] } ?: lastCommittedInputUri
+                val unexpectedStatus = if (successfulCount > 0) {
+                    ProcessingStatus.PARTIAL_FAILURE
+                } else {
+                    ProcessingStatus.FAILED
+                }
                 emitTerminalFailure(
                     taskId = taskId,
                     queueItemId = queueItemId,
                     modelName = modelName,
+                    status = unexpectedStatus,
                     completedItems = successfulCount,
                     totalItems = totalItems,
                     pendingItems = pendingByUri.size,
                     failureDetails = planner.orderedFailureDetails(failureDetailsByUri),
                     progress = planner.progressOf(successfulCount, totalItems),
                     errorMessage = errorMessage,
+                    outputUri = savedOutputUri,
+                    inputUri = savedInputUri,
+                    outputUris = savedOutputUris,
+                    outputInputUris = savedComparePairs,
                     clearRemoteProgress = true,
                     clearLocalProgress = true
                 )
@@ -1239,6 +1261,10 @@ internal class ProcessingRunEngine(
         failureDetails: List<ProcessingFailureDetail>? = null,
         progress: Float? = null,
         errorMessage: String?,
+        outputUri: String? = null,
+        inputUri: String? = null,
+        outputUris: List<String> = emptyList(),
+        outputInputUris: Map<String, String> = emptyMap(),
         clearRemoteProgress: Boolean = false,
         clearLocalProgress: Boolean = false,
         updateOutcome: Boolean = true,
@@ -1266,10 +1292,16 @@ internal class ProcessingRunEngine(
                         taskId = taskId,
                         batchId = queueItemId,
                         modelName = modelName,
+                        status = status,
                         completedItems = completedItems,
                         totalItems = totalItems,
                         failedItems = failureDetails?.size ?: 0,
-                        errorMessage = errorMessage
+                        outputUri = outputUri,
+                        inputUri = inputUri,
+                        outputUris = outputUris,
+                        outputInputUris = outputInputUris,
+                        errorMessage = errorMessage,
+                        failureDetails = failureDetails.orEmpty()
                     )
                 } else {
                     state.lastRunOutcome
@@ -1282,20 +1314,30 @@ internal class ProcessingRunEngine(
         taskId: String,
         batchId: String?,
         modelName: String,
+        status: ProcessingStatus = ProcessingStatus.FAILED,
         completedItems: Int,
         totalItems: Int,
         failedItems: Int,
-        errorMessage: String?
+        outputUri: String? = null,
+        inputUri: String? = null,
+        outputUris: List<String> = emptyList(),
+        outputInputUris: Map<String, String> = emptyMap(),
+        errorMessage: String?,
+        failureDetails: List<ProcessingFailureDetail> = emptyList()
     ): LastRunOutcome = LastRunOutcome(
         taskId = taskId,
         batchId = batchId,
-        status = ProcessingStatus.FAILED,
+        status = status,
         modelName = modelName,
         completedItems = completedItems,
         totalItems = totalItems,
         failedItems = failedItems,
-        outputUri = null,
-        lastErrorMessage = errorMessage
+        outputUri = outputUri,
+        inputUri = inputUri,
+        outputUris = outputUris,
+        outputInputUris = outputInputUris,
+        lastErrorMessage = errorMessage,
+        failureDetails = failureDetails
     )
 
     private fun resolvePairedInputUri(

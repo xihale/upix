@@ -606,6 +606,7 @@ internal class ProcessingQueueController(
                 }
             }
 
+            ProcessingStatus.PARTIAL_FAILURE,
             ProcessingStatus.FAILED,
             ProcessingStatus.CANCELED,
             ProcessingStatus.CANCELING -> {
@@ -626,14 +627,15 @@ internal class ProcessingQueueController(
                 viewModel.updateUiState { state ->
                     val queueItem = state.queueItems.firstOrNull { it.id == queueItemId }
                     val fallbackOutcome = if (
-                        normalizedStatus == ProcessingStatus.FAILED &&
+                        (normalizedStatus == ProcessingStatus.FAILED ||
+                            normalizedStatus == ProcessingStatus.PARTIAL_FAILURE) &&
                         state.lastRunOutcome?.batchId != queueItemId &&
                         queueItem != null
                     ) {
                         LastRunOutcome(
                             taskId = state.task?.id ?: queueItemId,
                             batchId = queueItemId,
-                            status = ProcessingStatus.FAILED,
+                            status = normalizedStatus,
                             modelName = queueItem.modelName,
                             completedItems = state.task?.completedItems ?: 0,
                             totalItems = state.task?.totalItems ?: (queueItem.expectedItems ?: 0),

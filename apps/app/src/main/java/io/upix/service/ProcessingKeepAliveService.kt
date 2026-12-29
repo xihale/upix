@@ -420,6 +420,7 @@ class ProcessingKeepAliveService : Service() {
         }
         val titleRes = when {
             completion.completed -> R.string.notification_completed_title
+            completion.partialFailure -> R.string.notification_partial_title
             completion.canceled -> R.string.notification_canceled_title
             else -> R.string.notification_failed_title
         }
@@ -429,6 +430,13 @@ class ProcessingKeepAliveService : Service() {
                 completion.completedItems,
                 completion.completedItems,
                 completion.outputDirectory ?: localizedGetString(R.string.app_name)
+            )
+
+            completion.partialFailure -> localizedGetString(
+                R.string.notification_partial_content,
+                completion.completedItems,
+                completion.totalItems,
+                completion.failedItems
             )
 
             completion.canceled -> localizedGetString(
@@ -451,8 +459,8 @@ class ProcessingKeepAliveService : Service() {
             .setStyle(NotificationCompat.BigTextStyle().bigText(content))
             .setAutoCancel(true)
 
-        if (completion.completed) {
-            val resolvedUris = resolveCompletionOutputUris(completion)
+        val resolvedUris = resolveCompletionOutputUris(completion)
+        if (completion.completed || resolvedUris.isNotEmpty()) {
             val primaryOutputUri = resolvedUris.firstOrNull()?.toString()
             builder.setContentIntent(
                 completionContentPendingIntent(

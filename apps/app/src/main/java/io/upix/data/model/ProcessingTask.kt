@@ -8,6 +8,7 @@ enum class ProcessingStatus {
     RUNNING,
     CANCELING,
     COMPLETED,
+    PARTIAL_FAILURE,
     FAILED,
     CANCELED
 }
