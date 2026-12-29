@@ -85,6 +85,31 @@ WindowVisibilityFlags queryWindowVisibility(SDL_Window* window) {
     };
 }
 
+upix::app::RedrawBudget sdlEventRedrawBudget(const SDL_Event& event) {
+    switch (event.type) {
+    case SDL_EVENT_WINDOW_SHOWN:
+    case SDL_EVENT_WINDOW_EXPOSED:
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_MAXIMIZED:
+    case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+    case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+    case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+    case SDL_EVENT_DROP_FILE:
+    case SDL_EVENT_DROP_COMPLETE:
+        return upix::app::RedrawBudget::LayoutSettle;
+    default:
+        return upix::app::RedrawBudget::SingleFrame;
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -360,6 +385,7 @@ int main(int argc, char** argv) {
     bool done = false;
     bool shotOk = true;
     bool wasNonVisible = false;
+    bool prevModalOpen = false;
     int redrawFrames = 4;
     int renderedCount = 0;
     const int benchWarmup = 10;
@@ -380,7 +406,7 @@ int main(int argc, char** argv) {
 
     while (!done) {
         bool stateChanged = app.pollEvents();
-        if (stateChanged) redrawFrames = std::max(redrawFrames, 2);
+        if (stateChanged) upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::SingleFrame);
 
         if (!offscreen) {
             SDL_Event event;
@@ -453,12 +479,11 @@ int main(int argc, char** argv) {
             std::vector<std::string> droppedPaths;
             while (gotEvent) {
                 if (wakeupEventType != 0u && event.type == wakeupEventType) {
-                    redrawFrames = std::max(redrawFrames, 2);
                     gotEvent = SDL_PollEvent(&event);
                     continue;
                 }
                 ImGui_ImplSDL3_ProcessEvent(&event);
-                redrawFrames = std::max(redrawFrames, 2);
+                upix::app::requestRedraw(redrawFrames, sdlEventRedrawBudget(event));
 
                 if (event.type == SDL_EVENT_QUIT)
                     done = true;
@@ -592,9 +617,10 @@ int main(int argc, char** argv) {
             }
             if (!droppedPaths.empty()) {
                 app.addPathsAsync(droppedPaths);
+                upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
             }
             if (app.pollEvents()) {
-                redrawFrames = std::max(redrawFrames, 2);
+                upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::SingleFrame);
             }
 
             if (done) break;
@@ -620,7 +646,7 @@ int main(int argc, char** argv) {
                 const double elapsed = ui.noticeToastElapsedSec +
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ui.noticeToastLastTick).count();
                 if (ui.noticeToastFading || elapsed >= upix::app::kNoticeAutoDismissSec) {
-                    redrawFrames = std::max(redrawFrames, 2);
+                    upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::SingleFrame);
                 }
             }
 
@@ -648,7 +674,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (frameChanged) {
-                    redrawFrames = std::max(redrawFrames, 2);
+                    upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::SingleFrame);
                 }
             }
 
@@ -717,7 +743,7 @@ int main(int argc, char** argv) {
         dl->AddRectFilled(ImVec2(0, 0), winSize, gt.bg);
 
         if (upix::app::ensureStageTextures(ui, snap, offscreen || !shotPath.empty())) {
-            redrawFrames = std::max(redrawFrames, 2);
+            upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
         }
 
         ui.windowMaximized = !offscreen && window &&
@@ -736,7 +762,7 @@ int main(int argc, char** argv) {
                 done = true;
             }
             ui.requestWindowAction = 0;
-            redrawFrames = std::max(redrawFrames, 2);
+            upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
         }
         if (ui.prevRenderedTab < 0) {
             ui.prevRenderedTab = ui.activeTab;
@@ -746,6 +772,7 @@ int main(int argc, char** argv) {
                 ui.tabTransitionStartSec = ImGui::GetTime();
             }
             ui.prevRenderedTab = ui.activeTab;
+            upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
         }
         if (ui.activeTab == 0) {
             renderWorkbench(dl, winSize, ui, app, snap, window, &dlgFiles, &dlgFolder, &dlgOutDir);
@@ -768,11 +795,16 @@ int main(int argc, char** argv) {
                 const ImVec2 paneMin(0.0f, upix::ui::dp(upix::views::kTopbarH));
                 ImDrawList* fdl = ImGui::GetForegroundDrawList();
                 fdl->AddRectFilled(paneMin, winSize, upix::ui::withAlpha(gt.bg, (1.0f - ease) * 0.58f));
-                redrawFrames = std::max(redrawFrames, 2);
+                upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
             }
         }
         upix::app::renderNoticeToast(dl, winSize, ui, app, snap, redrawFrames);
         renderPairingModal(dl, winSize, ui, app, snap);
+        const bool modalOpen = ui.showModelPicker || ui.showIpPicker || !snap.host.pending_device.empty();
+        if (modalOpen != prevModalOpen) {
+            prevModalOpen = modalOpen;
+            upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
+        }
 
         if (ui.themeRevealActive) {
             const int curFbW = offscreen ? static_cast<int>(ctx.offscreen.width) : wd->Width;
@@ -828,7 +860,7 @@ int main(int argc, char** argv) {
                                    upix::ui::hairlinePx());
                 }
                 fdl->PopClipRect();
-                redrawFrames = std::max(redrawFrames, 2);
+                upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
             }
         }
 
@@ -865,7 +897,7 @@ int main(int argc, char** argv) {
                 }
                 app.setDarkMode(wantDark);
                 upix::ui::geist::mode() = wantDark ? upix::ui::geist::Mode::Dark : upix::ui::geist::Mode::Light;
-                redrawFrames = std::max(redrawFrames, 2);
+                upix::app::requestRedraw(redrawFrames, upix::app::RedrawBudget::LayoutSettle);
             }
         }
         if (offscreen) {
@@ -943,10 +975,7 @@ int main(int argc, char** argv) {
                 done = true;
             }
         }
-        if (redrawFrames > 0) --redrawFrames;
-        if (upix::ui::motion::hasActiveMotion()) {
-            redrawFrames = std::max(redrawFrames, 2);
-        }
+        upix::app::completeFrameRedraw(redrawFrames, upix::ui::motion::hasActiveMotion());
     }
 
     dlgAlive->store(false, std::memory_order_release);

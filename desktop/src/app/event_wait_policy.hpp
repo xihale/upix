@@ -17,6 +17,36 @@ inline constexpr std::int32_t kMinimizedWaitTimeoutMs = 1000;
 inline constexpr std::int32_t kToastMinWaitTimeoutMs = 16;
 inline constexpr std::int32_t kToastMaxWaitTimeoutMs = 100;
 
+enum class RedrawBudget : int {
+    None = 0,
+    SingleFrame = 1,
+    LayoutSettle = 2,
+};
+
+inline constexpr int redrawFrameCount(RedrawBudget budget) { return static_cast<int>(budget); }
+
+inline void requestRedraw(int& redrawFrames, RedrawBudget budget) {
+    const int frames = redrawFrameCount(budget);
+    if (frames > redrawFrames) {
+        redrawFrames = frames;
+    }
+}
+
+// Advances the pending redraw budget after a frame is presented. Decrements
+// remaining frames by one and, while spring/hover motion is active, schedules
+// a single continuation frame so settling motion reaches redrawFrames == 0 on
+// the exact frame motion becomes inactive with no extra tail frame.
+inline void completeFrameRedraw(int& redrawFrames, bool hasActiveMotion) {
+    if (redrawFrames > 0) {
+        --redrawFrames;
+    } else {
+        redrawFrames = 0;
+    }
+    if (hasActiveMotion) {
+        requestRedraw(redrawFrames, RedrawBudget::SingleFrame);
+    }
+}
+
 enum class EventWaitMode {
     Poll,
     WaitTimeout,
@@ -79,7 +109,7 @@ inline bool updateWindowVisibilityState(bool isNonVisible, bool& wasNonVisible, 
     }
     if (wasNonVisible) {
         wasNonVisible = false;
-        redrawFrames = std::max(redrawFrames, 2);
+        requestRedraw(redrawFrames, RedrawBudget::LayoutSettle);
     }
     return false;
 }
