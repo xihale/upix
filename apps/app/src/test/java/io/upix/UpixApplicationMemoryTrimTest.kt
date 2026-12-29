@@ -190,4 +190,53 @@ class UpixApplicationMemoryTrimTest {
             executor.shutdownNow()
         }
     }
+
+    @Test
+    fun onTrimMemory_cancelsPendingIdleTimerAndDeduplicatesConcurrentReleases() {
+        val executor = Executors.newFixedThreadPool(2) { runnable ->
+            Thread(runnable, "test-io-trim-dedupe")
+        }
+        val dispatcher = executor.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val releaseCalls = AtomicInteger(0)
+            val enteredRelease = CountDownLatch(1)
+            val allowFinish = CountDownLatch(1)
+            val scheduler = GpuIdleReleaseScheduler(
+                scope = scope,
+                ioDispatcher = dispatcher,
+                idleTimeoutMs = 60_000L,
+                isLocalEngineInitialized = { true },
+                releaseNativeGpuMemory = {
+                    releaseCalls.incrementAndGet()
+                    enteredRelease.countDown()
+                    allowFinish.await(5, TimeUnit.SECONDS)
+                    true
+                }
+            )
+            val coordinator = AppMemoryTrimCoordinator(
+                scope = scope,
+                ioDispatcher = dispatcher,
+                gpuIdleReleaseScheduler = scheduler
+            )
+
+            val pendingIdle = scheduler.scheduleIdleRelease("session_closed")
+            val firstTrim = coordinator.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+            assertTrue("Expected trim GPU release to start", enteredRelease.await(5, TimeUnit.SECONDS))
+            assertTrue("Pending idle timer must be cancelled on trim", pendingIdle?.isCancelled == true)
+
+            // Immediate follow-up TRIM_MEMORY_BACKGROUND shares the active release without duplicate calls.
+            val secondTrim = coordinator.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+            assertEquals(firstTrim, secondTrim)
+
+            allowFinish.countDown()
+            runBlocking {
+                firstTrim?.join()
+            }
+            assertEquals(1, releaseCalls.get())
+        } finally {
+            scope.cancel()
+            executor.shutdownNow()
+        }
+    }
 }

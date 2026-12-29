@@ -1,20 +1,19 @@
 package io.upix
 
 import android.content.ComponentCallbacks2
-import android.util.Log
 import io.upix.data.thumbnails.ThumbnailMemoryCache
 import io.upix.nativelib.NCNNEngine
 import io.upix.nativelib.NativeEngineState
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 
 /**
  * Coordinates Android lifecycle memory trims (`onTrimMemory`):
  * - Trims or evicts [ThumbnailMemoryCache] entries synchronously.
- * - Dispatches native Vulkan GPU stack teardown and Bionic heap purging on
- *   [ioDispatcher] so main-thread lifecycle callbacks never block.
+ * - Cancels any pending foreground idle GPU timer and dispatches native Vulkan
+ *   GPU stack teardown and Bionic heap purging off the main thread via
+ *   [gpuIdleReleaseScheduler] so main-thread lifecycle callbacks never block.
  * - Skips touching [NCNNEngine] if no local native engine has been initialized
  *   in the current process.
  */
@@ -30,7 +29,13 @@ class AppMemoryTrimCoordinator internal constructor(
     private val currentThumbnailSizeKb: () -> Int = { ThumbnailMemoryCache.thumbnailSizeKb() },
     private val currentSourceCandidateSize: () -> Int = { ThumbnailMemoryCache.sourceCandidateSize() },
     private val isLocalEngineInitialized: () -> Boolean = { NativeEngineState.isLocalEngineInitialized },
-    private val releaseNativeGpuMemory: () -> Boolean = { NCNNEngine.nativeReleaseGpuMemory() }
+    private val releaseNativeGpuMemory: () -> Boolean = { NCNNEngine.nativeReleaseGpuMemory() },
+    private val gpuIdleReleaseScheduler: GpuIdleReleaseScheduler = GpuIdleReleaseScheduler(
+        scope = scope,
+        ioDispatcher = ioDispatcher,
+        isLocalEngineInitialized = isLocalEngineInitialized,
+        releaseNativeGpuMemory = releaseNativeGpuMemory
+    )
 ) {
     fun onTrimMemory(level: Int): Job? {
         return when {
@@ -53,19 +58,6 @@ class AppMemoryTrimCoordinator internal constructor(
     }
 
     private fun dispatchNativeGpuReleaseIfInitialized(reason: String): Job? {
-        if (!isLocalEngineInitialized()) {
-            return null
-        }
-        return scope.launch(ioDispatcher) {
-            runCatching {
-                releaseNativeGpuMemory()
-            }.onFailure { throwable ->
-                Log.w(TAG, "Native GPU memory release failed ($reason): ${throwable.message}")
-            }
-        }
-    }
-
-    private companion object {
-        private const val TAG = "Upix"
+        return gpuIdleReleaseScheduler.releaseNow(reason)
     }
 }
