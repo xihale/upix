@@ -225,11 +225,20 @@ class DevicePowerMonitorTest {
             assertEquals(DevicePowerTier.COOLING, monitor.powerTier.value)
             assertEquals(1, headroomSamples)
 
-            // NaN headroom (rate-limited or unsupported) does not hold COOLING.
+            // Headroom dropping below 1.0f updates powerTier back to NORMAL via sampleBetweenItems().
+            nextHeadroom = 0.75f
+            assertEquals(DevicePowerTier.NORMAL, monitor.sampleBetweenItems())
+            assertEquals(DevicePowerTier.NORMAL, monitor.powerTier.value)
+            assertEquals(2, headroomSamples)
+
+            // Re-entering COOLING and then receiving NaN headroom (rate-limited or unsupported) does not hold COOLING.
+            nextHeadroom = 1.05f
+            assertEquals(DevicePowerTier.COOLING, monitor.sampleBetweenItems())
+            assertEquals(DevicePowerTier.COOLING, monitor.powerTier.value)
             nextHeadroom = Float.NaN
             assertEquals(DevicePowerTier.NORMAL, monitor.sampleBetweenItems())
             assertEquals(DevicePowerTier.NORMAL, monitor.powerTier.value)
-            assertTrue(headroomSamples == 2)
+            assertTrue(headroomSamples == 4)
         } finally {
             handle.close()
         }
