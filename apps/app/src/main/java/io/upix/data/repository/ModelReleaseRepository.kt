@@ -75,10 +75,6 @@ enum class ModelSource(
         baseUrl = "https://github.com/xihale/upix/releases/download/models"
     );
 
-    fun manifestUrl(): String = "$baseUrl/manifest.json"
-
-    fun modelZipUrl(modelName: String): String = "$baseUrl/$modelName.zip"
-
     /** Ordered primary -> fallback chain matching `upix::model_source_chain`. */
     fun fallbackChain(): List<ModelSource> = when (this) {
         HF_MIRROR -> listOf(HF_MIRROR, HUGGING_FACE, GITHUB)

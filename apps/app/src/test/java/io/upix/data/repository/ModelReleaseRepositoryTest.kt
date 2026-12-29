@@ -491,7 +491,7 @@ class ModelReleaseRepositoryTest {
             scale = 2,
             sizeBytes = validZip.size.toLong(),
             sha256 = sha256(validZip),
-            url = ModelSource.HF_MIRROR.modelZipUrl("model-x2")
+            url = "${ModelSource.HF_MIRROR.baseUrl}/model-x2.zip"
         )
 
         val result = runBlocking {
