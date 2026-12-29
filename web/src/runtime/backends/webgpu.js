@@ -13,7 +13,12 @@
 
 import { formatNumber, t } from '../../i18n/index.js';
 import { resolveConvPads, resolveCropBounds, resolveSliceChannels } from './ops-utils.js';
-import { formatGpuDeviceName, probeWebGpu } from './probe.js';
+import {
+  formatGpuDeviceName,
+  normalizePowerPreference,
+  probeWebGpu,
+  webGpuAdapterOptions,
+} from './probe.js';
 
 export { resolveCropBounds };
 
@@ -1575,6 +1580,7 @@ export class WebGpuBackend {
   constructor() {
     this.adapter = null;
     this.device = null;
+    this.powerPreference = null;
     this.deviceName = 'WebGPU';
     this.features = { fp16: false, maxBufferSize: 0, maxStorageBufferBindingSize: 0 };
     this.pipelines = new Map(); // `${key}:${numRead}:${useFp16 ? 1 : 0}` -> { pipeline, bgl }
@@ -1582,16 +1588,25 @@ export class WebGpuBackend {
     this.loadedModel = null; // { name, useFp16, meta, layerWeights, ownedBuffers, planCache }
   }
 
-  static async probe() {
-    return probeWebGpu();
+  static async probe(options) {
+    return probeWebGpu(options);
   }
 
-  async init() {
-    if (this.device) return;
+  async init(options = {}) {
+    const requestedPower = normalizePowerPreference(
+      typeof options === 'string' ? options : options?.powerPreference,
+    );
+    if (this.device) {
+      if (this.powerPreference === requestedPower) return;
+      this.dispose();
+    }
     if (typeof navigator === 'undefined' || !navigator.gpu) {
       throw new Error(t('runtime.webgpuUnsupportedUseWasm'));
     }
-    this.adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    const adapterOpts = webGpuAdapterOptions(requestedPower);
+    this.adapter = adapterOpts
+      ? await navigator.gpu.requestAdapter(adapterOpts)
+      : await navigator.gpu.requestAdapter();
     if (!this.adapter) {
       throw new Error(t('runtime.webgpuNoAdapterUseWasm'));
     }
@@ -1618,9 +1633,11 @@ export class WebGpuBackend {
       requiredLimits,
     });
     this.device = device;
+    this.powerPreference = requestedPower;
     device.lost.then(() => {
       if (this.device !== device) return;
       this.device = null;
+      this.powerPreference = null;
       this.pipelines.clear();
       this.loadedModel = null;
     });
@@ -1709,8 +1726,8 @@ export class WebGpuBackend {
     this.loadedModel = null;
   }
 
-  async prepareModel(wasmBridge, modelPayload, preferFp16 = true) {
-    await this.init();
+  async prepareModel(wasmBridge, modelPayload, preferFp16 = true, powerPreference = 'default') {
+    await this.init({ powerPreference });
     const wantFp16 = Boolean(preferFp16 !== false && this.features.fp16);
     if (
       this.loadedModel
@@ -2563,11 +2580,12 @@ export class WebGpuBackend {
     extractTile,
     channels,
     preferFp16 = true,
+    powerPreference = 'default',
     signal,
     onCompiled,
     onTileDone,
   }) {
-    const model = await this.prepareModel(wasmBridge, modelPayload, preferFp16);
+    const model = await this.prepareModel(wasmBridge, modelPayload, preferFp16, powerPreference);
     if (regions.length > 0) {
       this.getOrCreateTilePlan(model, regions[0].width, regions[0].height, channels);
     }
@@ -2668,8 +2686,15 @@ export class WebGpuBackend {
     return { deviceName: this.deviceName };
   }
 
-  async benchmarkTile({ wasmBridge, modelPayload, tileSize = 128, channels = 3, preferFp16 = true }) {
-    const model = await this.prepareModel(wasmBridge, modelPayload, preferFp16);
+  async benchmarkTile({
+    wasmBridge,
+    modelPayload,
+    tileSize = 128,
+    channels = 3,
+    preferFp16 = true,
+    powerPreference = 'default',
+  }) {
+    const model = await this.prepareModel(wasmBridge, modelPayload, preferFp16, powerPreference);
     const dummy = new Float32Array(tileSize * tileSize * channels).fill(0.5);
     const wStart = performance.now();
     for (let w = 0; w < 6; w += 1) {
@@ -2701,5 +2726,6 @@ export class WebGpuBackend {
       this.device = null;
     }
     this.adapter = null;
+    this.powerPreference = null;
   }
 }

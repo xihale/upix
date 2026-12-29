@@ -3,7 +3,12 @@
 // using strictly <=4D intermediate shapes for maximum DirectML / CoreML / XNNPACK / LiteRT compatibility.
 
 import { resolveConvPads, resolveCropBounds, resolveSliceChannels } from './ops-utils.js';
-import { friendlyWebNnContextError, probeWebNn, probeWebNnDevice } from './probe.js';
+import {
+  friendlyWebNnContextError,
+  normalizePowerPreference,
+  probeWebNn,
+  probeWebNnDevice,
+} from './probe.js';
 import { t } from '../../i18n/index.js';
 
 function tensorDesc(dims, dataType = 'float32') {
@@ -274,24 +279,25 @@ export class WebNnBackend {
   }
 
   static async probeDevice(deviceType = 'gpu', powerPreference = 'default') {
-    return probeWebNnDevice(deviceType, powerPreference);
+    return probeWebNnDevice(deviceType, normalizePowerPreference(powerPreference));
   }
 
-  static async probe() {
-    return probeWebNn();
+  static async probe(options) {
+    return probeWebNn(options);
   }
 
-  async getContext(deviceType = 'gpu', powerPreference = 'high-performance') {
+  async getContext(deviceType = 'gpu', powerPreference = 'default') {
     if (typeof navigator === 'undefined' || !navigator.ml || typeof MLGraphBuilder === 'undefined') {
       throw new Error(`${t('runtime.webnnNotEnabled')} · ${t('runtime.webnnFlagHint')}`);
     }
-    const key = `${deviceType}:${powerPreference}`;
+    const normalizedPower = normalizePowerPreference(powerPreference);
+    const key = `${deviceType}:${normalizedPower}`;
     if (this.contexts.has(key)) {
       return { context: this.contexts.get(key), key };
     }
     let ctx;
     try {
-      ctx = await navigator.ml.createContext({ deviceType, powerPreference });
+      ctx = await navigator.ml.createContext({ deviceType, powerPreference: normalizedPower });
     } catch (err) {
       throw new Error(`${friendlyWebNnContextError(err, deviceType)} · ${t('runtime.webnnFlagHint')}`, { cause: err });
     }
@@ -933,7 +939,7 @@ export class WebNnBackend {
     extractTile,
     channels,
     deviceType = 'gpu',
-    powerPreference = 'high-performance',
+    powerPreference = 'default',
     signal,
     onPhase,
     onTileDone,
@@ -1151,7 +1157,7 @@ export class WebNnBackend {
     tileSize = 128,
     channels = 3,
     deviceType = 'gpu',
-    powerPreference = 'high-performance',
+    powerPreference = 'default',
   }) {
     const parsed = this.ensureModelParsed(wasmBridge, modelPayload);
     const { context, key: ctxKey } = await this.getContext(deviceType, powerPreference);
