@@ -181,7 +181,8 @@ data class HomeCallbacks(
     val onSelectModelSource: (io.upix.data.repository.ModelSource) -> Unit = {},
     val onToggleTtaMode: (Boolean) -> Unit = {},
     val onToggleDoubleUpscale: (Boolean) -> Unit = {},
-    val onRefreshRemoteModelsIfEmpty: () -> Unit = {}
+    val onRefreshRemoteModelsIfEmpty: () -> Unit = {},
+    val onResolveQueuedBatchCompareSources: (String) -> Map<String, String> = { emptyMap() }
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -251,7 +252,8 @@ fun HomeScreen(
         onSelectModelSource,
         onToggleTtaMode,
         onToggleDoubleUpscale,
-        onRefreshRemoteModelsIfEmpty
+        onRefreshRemoteModelsIfEmpty,
+        onResolveQueuedBatchCompareSources
     ) = callbacks
     val selectModelLabel = stringResource(R.string.home_model_select)
     val snackbarConnectedMessage = stringResource(R.string.home_snackbar_connected)
@@ -502,15 +504,22 @@ fun HomeScreen(
                             if (resolved.isEmpty()) {
                                 Toast.makeText(context, openOutputFailedMessage, Toast.LENGTH_SHORT).show()
                             } else {
-                                val pairedOutputUri = pair?.outputUri ?: outcome.outputUri ?: resolved.firstOrNull()
-                                val pairedInputUri = (pair?.inputUri ?: outcome.inputUri)
-                                    ?.takeUnless { it == pairedOutputUri }
+                                val compareMap = outcome.batchId?.let(onResolveQueuedBatchCompareSources).orEmpty()
+                                    .ifEmpty { outcome.resolvedCompareBeforeSources }
+                                    .ifEmpty {
+                                        val pairedOutputUri = pair?.outputUri ?: outcome.outputUri ?: resolved.firstOrNull()
+                                        val pairedInputUri = (pair?.inputUri ?: outcome.inputUri)
+                                            ?.takeUnless { it == pairedOutputUri }
+                                        if (!pairedOutputUri.isNullOrBlank() && !pairedInputUri.isNullOrBlank()) {
+                                            mapOf(pairedOutputUri to pairedInputUri)
+                                        } else {
+                                            emptyMap()
+                                        }
+                                    }
                                 previewInitialIndex = index.coerceIn(0, resolved.lastIndex)
                                 previewSources = resolved
-                                previewCompareBeforeSources = if (!pairedOutputUri.isNullOrBlank() && !pairedInputUri.isNullOrBlank()) {
-                                    mapOf(pairedOutputUri to pairedInputUri)
-                                } else {
-                                    emptyMap()
+                                previewCompareBeforeSources = compareMap.filter { (out, inp) ->
+                                    out.isNotBlank() && inp.isNotBlank() && out != inp
                                 }
                             }
                         },
@@ -734,14 +743,20 @@ fun HomeScreen(
                     if (resolved.isEmpty()) {
                         Toast.makeText(context, openOutputFailedMessage, Toast.LENGTH_SHORT).show()
                     } else {
-                        val pairedOutputUri = pair?.outputUri ?: resolved.firstOrNull()
-                        val pairedInputUri = pair?.inputUri?.takeUnless { it == pairedOutputUri }
+                        val compareMap = onResolveQueuedBatchCompareSources(batchId)
+                            .ifEmpty {
+                                val pairedOutputUri = pair?.outputUri ?: resolved.firstOrNull()
+                                val pairedInputUri = pair?.inputUri?.takeUnless { it == pairedOutputUri }
+                                if (!pairedOutputUri.isNullOrBlank() && !pairedInputUri.isNullOrBlank()) {
+                                    mapOf(pairedOutputUri to pairedInputUri)
+                                } else {
+                                    emptyMap()
+                                }
+                            }
                         previewInitialIndex = index.coerceIn(0, resolved.lastIndex)
                         previewSources = resolved
-                        previewCompareBeforeSources = if (!pairedOutputUri.isNullOrBlank() && !pairedInputUri.isNullOrBlank()) {
-                            mapOf(pairedOutputUri to pairedInputUri)
-                        } else {
-                            emptyMap()
+                        previewCompareBeforeSources = compareMap.filter { (out, inp) ->
+                            out.isNotBlank() && inp.isNotBlank() && out != inp
                         }
                     }
                 },

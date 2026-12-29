@@ -755,6 +755,9 @@ class ProcessingViewModel(
     fun previewPairForQueuedBatch(batchId: String): PairedPreviewUris? =
         queueController.previewPairForQueuedBatch(batchId)
 
+    fun compareBeforeSourcesForQueuedBatch(batchId: String): Map<String, String> =
+        queueController.compareBeforeSourcesForQueuedBatch(batchId)
+
     fun outputUrisForQueuedBatch(batchId: String): List<String> = queueController.outputUrisForQueuedBatch(batchId)
 
     companion object {
