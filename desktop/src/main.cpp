@@ -3,6 +3,7 @@
 #include "app/idle_wait.hpp"
 #include "app/internal.hpp"
 #include "app/texture_upload_helpers.hpp"
+#include "app/vk_driver_scope.hpp"
 #include "app_state.hpp"
 #include "core/gpu_deep_idle.hpp"
 #include "core/serve/daemon_control.hpp"
@@ -156,27 +157,28 @@ int main(int argc, char** argv) {
         upix::Logger::instance().set_log_file(logsDir / "desktop.log");
     }
 
-    // Temporarily scope VK_LOADER_DRIVERS_SELECT ONLY during GUI Vulkan device init so
-    // in-process ncnn discrete-GPU compute inference still sees all Vulkan drivers!
+    // Temporarily scope Vulkan loader driver selection ONLY during GUI Vulkan
+    // initialization so in-process ncnn compute probing still sees all installed
+    // GPUs afterward. If scoped init or WSI presentation fails, clean up partial
+    // handles, restore the environment, and retry once unscoped.
 #ifndef _WIN32
-    const char* prevDriversEnv = std::getenv("VK_LOADER_DRIVERS_SELECT");
-    std::optional<std::string> savedDrivers = prevDriversEnv ? std::optional<std::string>(prevDriversEnv) : std::nullopt;
     setenv("VK_LOADER_LAYERS_DISABLE", "~all~", 0);
-    bool scopedIntel = false;
-    if (!savedDrivers.has_value() &&
-        (fs::exists("/usr/share/vulkan/icd.d/intel_icd.x86_64.json") ||
-         fs::exists("/usr/share/vulkan/icd.d/intel_icd.json"))) {
-        setenv("VK_LOADER_DRIVERS_SELECT", "intel*", 1);
-        scopedIntel = true;
-    }
 #endif
+    const auto driverScope = upix::app::detectVulkanDriverScope();
+    bool usedUnscopedFallback = false;
 
     SDL_Window* window = nullptr;
     ImGui_ImplVulkanH_Window* wd = &ctx.mainWindowData;
     VkImageUsageFlags extraUsage = 0;
 
     if (offscreen) {
-        upix::app::setupVulkan({}, false);
+        const bool vkOk = upix::app::runWithVulkanDriverScopeFallback(
+            driverScope, [&](bool /*scoped*/) { return upix::app::setupVulkan({}, false); },
+            [&]() { upix::app::cleanupVulkan(); }, &usedUnscopedFallback);
+        if (!vkOk) {
+            LOG_ERROR("Vulkan", "Failed to initialize Vulkan for offscreen rendering");
+            return 1;
+        }
         const uint32_t fbW = static_cast<uint32_t>(
             std::max<long>(1, std::lround(static_cast<float>(targetW) * offscreenScale)));
         const uint32_t fbH = static_cast<uint32_t>(
@@ -221,25 +223,50 @@ int main(int argc, char** argv) {
         uint32_t sdlExtCount = 0;
         const char* const* sdlExts = SDL_Vulkan_GetInstanceExtensions(&sdlExtCount);
         std::vector<const char*> extensions(sdlExts, sdlExts + sdlExtCount);
-        upix::app::setupVulkan(extensions, true);
 
         VkSurfaceKHR surface = VK_NULL_HANDLE;
-        if (!SDL_Vulkan_CreateSurface(window, ctx.instance, ctx.allocator, &surface)) {
-            LOG_ERROR("SDL", "SDL_Vulkan_CreateSurface failed: {}", SDL_GetError());
+        const bool vkOk = upix::app::runWithVulkanDriverScopeFallback(
+            driverScope,
+            [&](bool /*scoped*/) {
+                if (!upix::app::setupVulkan(extensions, true)) {
+                    return false;
+                }
+                if (!SDL_Vulkan_CreateSurface(window, ctx.instance, ctx.allocator, &surface)) {
+                    LOG_ERROR("SDL", "SDL_Vulkan_CreateSurface failed: {}", SDL_GetError());
+                    return false;
+                }
+                int w = 0, h = 0;
+                SDL_GetWindowSizeInPixels(window, &w, &h);
+                if (!upix::app::setupVulkanWindow(wd, surface, w, h, extraUsage)) {
+                    surface = VK_NULL_HANDLE;
+                    return false;
+                }
+                return true;
+            },
+            [&]() {
+                if (surface != VK_NULL_HANDLE && ctx.instance != VK_NULL_HANDLE) {
+                    vkDestroySurfaceKHR(ctx.instance, surface, ctx.allocator);
+                    surface = VK_NULL_HANDLE;
+                }
+                upix::app::cleanupVulkan();
+            },
+            &usedUnscopedFallback);
+        if (!vkOk) {
+            LOG_ERROR("Vulkan", "Failed to initialize Vulkan for windowed rendering");
+            SDL_DestroyWindow(window);
+            SDL_Quit();
             return 1;
         }
-
-        int w = 0, h = 0;
-        SDL_GetWindowSizeInPixels(window, &w, &h);
-        upix::app::setupVulkanWindow(wd, surface, w, h, extraUsage);
     }
 
-#ifndef _WIN32
-    if (scopedIntel) {
-        if (savedDrivers.has_value()) setenv("VK_LOADER_DRIVERS_SELECT", savedDrivers->c_str(), 1);
-        else unsetenv("VK_LOADER_DRIVERS_SELECT");
+    if (driverScope.has_value()) {
+        if (usedUnscopedFallback) {
+            LOG_INFO("Vulkan", "Scoped GUI Vulkan init ({}={}) failed; succeeded with unscoped fallback",
+                     driverScope->envVar, driverScope->value);
+        } else {
+            LOG_INFO("Vulkan", "Scoped GUI Vulkan init succeeded with {}={}", driverScope->envVar, driverScope->value);
+        }
     }
-#endif
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();

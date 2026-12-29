@@ -91,8 +91,8 @@ uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties);
 bool createDeviceLocalImage2D(uint32_t width, uint32_t height, VkFormat format,
                               VkImageUsageFlags usage, VkImage& outImage,
                               VkDeviceMemory& outMemory, VkImageView& outView);
-void setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain);
-void setupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface, int width, int height,
+bool setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain);
+bool setupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface, int width, int height,
                        VkImageUsageFlags extraUsage);
 void cleanupVulkanWindow();
 void cleanupVulkan();
