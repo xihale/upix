@@ -1,10 +1,13 @@
 package io.upix.viewmodel
 
 import android.net.Uri
+import io.upix.GpuIdleReleaseScheduler
 import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ModelImportResult
 import io.upix.data.model.ModelInfo
 import io.upix.data.model.ProcessingStatus
+import io.upix.data.model.ProcessingTask
+import io.upix.data.model.RemoteItemPhase
 import io.upix.service.DevicePowerSource
 import io.upix.service.DevicePowerTier
 import io.upix.service.ForegroundProgressSnapshot
@@ -2283,6 +2286,94 @@ class ProcessingViewModelTest {
         }
 
     @Test
+    fun remotePhaseProjectsToForegroundCoordinatorAndClearsWhenCancelingOrLocal() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val coordinator = ProcessingForegroundCoordinator(RuntimeEnvironment.getApplication())
+            val viewModel = makeViewModel(foregroundCoordinator = coordinator)
+            advanceUntilIdle()
+
+            val baseTask = ProcessingTask(
+                id = "remote-proj-1",
+                imagePath = "content://images/remote.jpg",
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = true,
+                currentItemName = "remote.jpg",
+                totalItems = 2,
+                remotePhase = RemoteItemPhase.UPLOADING,
+                progress = 0.0f,
+                status = ProcessingStatus.RUNNING
+            )
+
+            viewModel.updateUiState {
+                it.copy(isProcessing = true, task = baseTask)
+            }
+            runCurrent()
+            assertTrue(coordinator.state.value.active)
+            assertTrue(coordinator.state.value.remoteMode)
+            assertEquals(RemoteItemPhase.UPLOADING, coordinator.state.value.remotePhase)
+
+            viewModel.updateUiState {
+                it.copy(
+                    task = baseTask.copy(
+                        remotePhase = RemoteItemPhase.INFERENCE,
+                        remoteItemProgress = 0.55f,
+                        remoteItemEtaSeconds = 12
+                    )
+                )
+            }
+            runCurrent()
+            assertEquals(RemoteItemPhase.INFERENCE, coordinator.state.value.remotePhase)
+            assertEquals(55, coordinator.state.value.remoteInferencePercent)
+            assertEquals(12, coordinator.state.value.remoteEtaSeconds)
+
+            viewModel.updateUiState {
+                it.copy(
+                    task = baseTask.copy(
+                        remotePhase = RemoteItemPhase.ENCODING,
+                        remoteItemProgress = null,
+                        remoteItemEtaSeconds = null
+                    )
+                )
+            }
+            runCurrent()
+            assertEquals(RemoteItemPhase.ENCODING, coordinator.state.value.remotePhase)
+            assertNull(coordinator.state.value.remoteInferencePercent)
+
+            viewModel.updateUiState {
+                it.copy(task = baseTask.copy(remotePhase = null))
+            }
+            runCurrent()
+            assertNull(coordinator.state.value.remotePhase)
+
+            // Canceling clears remotePhase in ForegroundProgressSnapshot.
+            viewModel.updateUiState {
+                it.copy(
+                    task = baseTask.copy(
+                        remotePhase = RemoteItemPhase.INFERENCE,
+                        status = ProcessingStatus.CANCELING
+                    )
+                )
+            }
+            runCurrent()
+            assertTrue(coordinator.state.value.isCanceling)
+            assertNull(coordinator.state.value.remotePhase)
+
+            // Local mode clears remotePhase even if task.remotePhase is non-null.
+            viewModel.updateUiState {
+                it.copy(
+                    task = baseTask.copy(
+                        distributedMode = false,
+                        remotePhase = RemoteItemPhase.UPLOADING,
+                        status = ProcessingStatus.RUNNING
+                    )
+                )
+            }
+            runCurrent()
+            assertFalse(coordinator.state.value.remoteMode)
+            assertNull(coordinator.state.value.remotePhase)
+        }
+
+    @Test
     fun localBatchSkipsPrefetchUnderConserveAndAppliesShortDelay() = runTest(mainDispatcherRule.testDispatcher) {
         val inputResolver = FakeInputSourceResolver().apply {
             register("content://source/conserve", listOf("content://images/a.jpg", "content://images/b.jpg"))
@@ -2397,17 +2488,23 @@ class ProcessingViewModelTest {
         }
 
     @Test
-    fun localBatchCoolingResumesAfterBoundedTimeoutWhenStillCooling() =
+    fun localBatchCoolingPausesThermalAfterBoundedTimeoutWhenStillCooling() =
         runTest(mainDispatcherRule.testDispatcher) {
             val inputResolver = FakeInputSourceResolver().apply {
                 register("content://source/cooling-timeout", listOf("content://images/w1.jpg", "content://images/w2.jpg"))
             }
+            val checkpointStore = FakeCheckpointStore(null)
             val imageStore = FakeImageProcessingStore()
             val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.COOLING)
-            val policy = LocalBatchPacingPolicy(conserveDelayMs = 1_500L, coolingMaxWaitMs = 15_000L)
+            val policy = LocalBatchPacingPolicy(
+                conserveDelayMs = 1_500L,
+                coolingMaxWaitMs = 15_000L,
+                coolingPollIntervalMs = 2_000L
+            )
 
             val viewModel = makeViewModel(
                 inputSourceRepository = inputResolver,
+                checkpointRepository = checkpointStore,
                 nativeImageProcessingRepository = imageStore,
                 devicePowerMonitor = powerSource,
                 localBatchPacingPolicy = policy
@@ -2423,13 +2520,302 @@ class ProcessingViewModelTest {
             assertEquals(LocalItemPhase.COOLING_DOWN, viewModel.uiState.value.task?.localPhase)
             assertEquals(listOf("content://images/w1.jpg"), imageStore.processedUris)
 
-            // Bounded cooldown window ends: batch resumes automatically.
+            // Bounded cooldown window ends while still COOLING: pause cleanly instead of resuming hot.
             advanceTimeBy(15_000L)
             advanceUntilIdle()
 
-            assertEquals(listOf("content://images/w1.jpg", "content://images/w2.jpg"), imageStore.processedUris)
-            assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+            assertEquals(listOf("content://images/w1.jpg"), imageStore.processedUris)
+            assertEquals(ProcessingStatus.PAUSED_THERMAL, viewModel.uiState.value.task?.status)
+            assertFalse(viewModel.uiState.value.isProcessing)
+            assertEquals(1, viewModel.uiState.value.task?.completedItems)
+            assertEquals(1, viewModel.uiState.value.task?.pendingItems)
+            assertEquals(0, viewModel.uiState.value.task?.failedItems)
             assertEquals(1, powerSource.closeCount)
+
+            val outcome = viewModel.uiState.value.lastRunOutcome
+            assertNotNull(outcome)
+            assertEquals(ProcessingStatus.PAUSED_THERMAL, outcome?.status)
+            assertEquals(1, outcome?.completedItems)
+            assertEquals(2, outcome?.totalItems)
+            assertEquals(1, outcome?.pendingItems)
+            assertEquals(0, outcome?.failedItems)
+
+            val savedCheckpoint = checkpointStore.loadCheckpoint()
+            assertNotNull(savedCheckpoint)
+            assertTrue(savedCheckpoint?.pausedThermal == true)
+            assertEquals(1, savedCheckpoint?.completedItems)
+            assertEquals(
+                listOf("content://images/w2.jpg"),
+                savedCheckpoint?.pendingItems?.map { it.uri }
+            )
+        }
+
+    @Test
+    fun localBatchCoolingPollsSampleBetweenItemsAndResumesEarlyOnHeadroomRecovery() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputResolver = FakeInputSourceResolver().apply {
+                register("content://source/cooling-poll", listOf("content://images/h1.jpg", "content://images/h2.jpg"))
+            }
+            val imageStore = FakeImageProcessingStore()
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.COOLING).apply {
+                // Calls 1 & 2 are pre-start/item-0 checks, call 3 is entering paceBetweenLocalItems,
+                // call 4 is the first poll (still COOLING), call 5 is the second poll (recovers to NORMAL).
+                onSampleBetweenItems = { sampleIndex ->
+                    if (sampleIndex >= 5) {
+                        DevicePowerTier.NORMAL
+                    } else {
+                        DevicePowerTier.COOLING
+                    }
+                }
+            }
+            val policy = LocalBatchPacingPolicy(
+                conserveDelayMs = 1_500L,
+                coolingMaxWaitMs = 15_000L,
+                coolingPollIntervalMs = 2_000L
+            )
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource,
+                localBatchPacingPolicy = policy
+            )
+
+            viewModel.startProcessing(
+                imagePath = "content://source/cooling-poll",
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            runCurrent()
+
+            assertEquals(LocalItemPhase.COOLING_DOWN, viewModel.uiState.value.task?.localPhase)
+            assertEquals(listOf("content://images/h1.jpg"), imageStore.processedUris)
+
+            // First poll at 2s still COOLING; second poll at 4s recovers via sampleBetweenItems().
+            advanceTimeBy(4_000L)
+            advanceUntilIdle()
+
+            assertEquals(listOf("content://images/h1.jpg", "content://images/h2.jpg"), imageStore.processedUris)
+            assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+            assertTrue("Expected early resume before coolingMaxWaitMs, was $currentTime", currentTime < 15_000L)
+            assertTrue("Expected periodic sampleBetweenItems() polls", powerSource.sampleCount >= 5)
+            assertEquals(1, powerSource.closeCount)
+        }
+
+    @Test
+    fun singleImageLocalRunCriticalThermalMidProcessCancelsSessionDeletesPartialOutputAndPausesThermal() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://source/single-mid-critical"
+            val onlyUri = "content://images/single_critical.jpg"
+            val inputResolver = FakeInputSourceResolver().apply {
+                register(source, listOf(onlyUri))
+            }
+            val checkpointStore = FakeCheckpointStore(null)
+            val batchOutputStore = FakeBatchOutputStore()
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.NORMAL)
+            val cancelObservedLatch = java.util.concurrent.CountDownLatch(1)
+            var partialStagingFile: File? = null
+
+            val imageStore = FakeImageProcessingStore().apply {
+                returnCancellationOnCancel = true
+                onSessionCancel = { cancelObservedLatch.countDown() }
+                onProcessStart = { _, outputFile ->
+                    outputFile.parentFile?.mkdirs()
+                    outputFile.writeBytes(byteArrayOf(0x09, 0x0A))
+                    partialStagingFile = outputFile
+                }
+                processBlocker = {
+                    cancelObservedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                batchOutputRepository = batchOutputStore,
+                checkpointRepository = checkpointStore,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource,
+                defaultDispatcher = Dispatchers.Default,
+                ioDispatcher = Dispatchers.IO
+            )
+
+            advanceUntilIdle()
+            viewModel.startProcessing(
+                imagePath = source,
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            waitForTrue(pump = { advanceUntilIdle() }) { imageStore.processingEntered }
+
+            powerSource.setTier(DevicePowerTier.CRITICAL)
+            assertTrue(
+                "Mid-image CRITICAL must invoke ImageProcessingSession.cancel()",
+                cancelObservedLatch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            )
+            waitForTrue(pump = { advanceUntilIdle() }) {
+                imageStore.closeCalls.get() == 1 && !viewModel.isProcessingJobActive()
+            }
+
+            assertEquals(1, imageStore.cancelCalls.get())
+            assertNotNull(partialStagingFile)
+            assertFalse(
+                "Partial staging output file must be deleted after mid-image thermal abort",
+                partialStagingFile!!.exists()
+            )
+            assertEquals(ProcessingStatus.PAUSED_THERMAL, viewModel.uiState.value.task?.status)
+            assertFalse(viewModel.uiState.value.isProcessing)
+            assertEquals(0, viewModel.uiState.value.task?.completedItems)
+            assertEquals(1, viewModel.uiState.value.task?.pendingItems)
+            assertEquals(0, viewModel.uiState.value.task?.failedItems)
+            assertTrue(viewModel.uiState.value.task?.failureDetails.orEmpty().isEmpty())
+            assertEquals(1, powerSource.closeCount)
+
+            val savedCheckpoint = checkpointStore.loadCheckpoint()
+            assertNotNull(savedCheckpoint)
+            assertTrue(savedCheckpoint?.pausedThermal == true)
+            assertEquals(0, savedCheckpoint?.completedItems)
+            assertEquals(listOf(onlyUri), savedCheckpoint?.pendingItems?.map { it.uri })
+            assertTrue(savedCheckpoint?.failureDetails.orEmpty().isEmpty())
+        }
+
+    @Test
+    fun multiImageLocalBatchCriticalThermalMidProcessPreservesCompletedAndLeavesInterruptedPending() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://source/batch-mid-critical"
+            val firstUri = "content://images/mid1.jpg"
+            val secondUri = "content://images/mid2.jpg"
+            val thirdUri = "content://images/mid3.jpg"
+            val inputResolver = FakeInputSourceResolver().apply {
+                register(source, listOf(firstUri, secondUri, thirdUri))
+            }
+            val checkpointStore = FakeCheckpointStore(null)
+            val batchOutputStore = FakeBatchOutputStore()
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.NORMAL)
+            val secondStartedLatch = java.util.concurrent.CountDownLatch(1)
+            val cancelObservedLatch = java.util.concurrent.CountDownLatch(1)
+            var secondPartialFile: File? = null
+
+            val imageStore = FakeImageProcessingStore().apply {
+                returnCancellationOnCancel = true
+                onSessionCancel = { cancelObservedLatch.countDown() }
+                onProcessStart = { input, outputFile ->
+                    if (input.uri.toString() == secondUri) {
+                        outputFile.parentFile?.mkdirs()
+                        outputFile.writeBytes(byteArrayOf(0x0B))
+                        secondPartialFile = outputFile
+                        secondStartedLatch.countDown()
+                    }
+                }
+                processBlockerForUri = { uri ->
+                    if (uri == secondUri) {
+                        cancelObservedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                }
+            }
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                batchOutputRepository = batchOutputStore,
+                checkpointRepository = checkpointStore,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource,
+                defaultDispatcher = Dispatchers.Default,
+                ioDispatcher = Dispatchers.IO
+            )
+
+            advanceUntilIdle()
+            viewModel.startProcessing(
+                imagePath = source,
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            waitForTrue(pump = { advanceUntilIdle() }) {
+                secondStartedLatch.count == 0L
+            }
+
+            powerSource.setTier(DevicePowerTier.CRITICAL)
+            assertTrue(
+                "Mid-image CRITICAL must invoke ImageProcessingSession.cancel()",
+                cancelObservedLatch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            )
+            waitForTrue(pump = { advanceUntilIdle() }) {
+                imageStore.closeCalls.get() == 1 && !viewModel.isProcessingJobActive()
+            }
+
+            assertEquals(listOf(firstUri), imageStore.processedUris)
+            assertNotNull(secondPartialFile)
+            assertFalse(
+                "Partial staging output file for interrupted item must be deleted",
+                secondPartialFile!!.exists()
+            )
+            assertEquals(ProcessingStatus.PAUSED_THERMAL, viewModel.uiState.value.task?.status)
+            assertFalse(viewModel.uiState.value.isProcessing)
+            assertEquals(1, viewModel.uiState.value.task?.completedItems)
+            assertEquals(2, viewModel.uiState.value.task?.pendingItems)
+            assertEquals(0, viewModel.uiState.value.task?.failedItems)
+            assertTrue(viewModel.uiState.value.task?.failureDetails.orEmpty().isEmpty())
+            assertEquals(1, powerSource.closeCount)
+
+            val savedCheckpoint = checkpointStore.loadCheckpoint()
+            assertNotNull(savedCheckpoint)
+            assertTrue(savedCheckpoint?.pausedThermal == true)
+            assertEquals(1, savedCheckpoint?.completedItems)
+            assertEquals(
+                listOf(secondUri, thirdUri),
+                savedCheckpoint?.pendingItems?.map { it.uri }
+            )
+            assertTrue(savedCheckpoint?.failureDetails.orEmpty().isEmpty())
+        }
+
+    @Test
+    fun userCancelDuringActiveLocalInferenceTakesPrecedenceOverThermalCritical() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://source/user-cancel-precedence"
+            val onlyUri = "content://images/user_cancel.jpg"
+            val inputResolver = FakeInputSourceResolver().apply {
+                register(source, listOf(onlyUri))
+            }
+            val checkpointStore = FakeCheckpointStore(null)
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.NORMAL)
+            val cancelObservedLatch = java.util.concurrent.CountDownLatch(1)
+
+            val imageStore = FakeImageProcessingStore().apply {
+                returnCancellationOnCancel = true
+                onSessionCancel = { cancelObservedLatch.countDown() }
+                processBlocker = {
+                    cancelObservedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                checkpointRepository = checkpointStore,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource,
+                defaultDispatcher = Dispatchers.Default,
+                ioDispatcher = Dispatchers.IO
+            )
+
+            advanceUntilIdle()
+            viewModel.startProcessing(
+                imagePath = source,
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            waitForTrue(pump = { advanceUntilIdle() }) { imageStore.processingEntered }
+
+            viewModel.cancelProcessing()
+            powerSource.setTier(DevicePowerTier.CRITICAL)
+            assertTrue(cancelObservedLatch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            waitForTrue(pump = { advanceUntilIdle() }) {
+                imageStore.closeCalls.get() == 1 && !viewModel.isProcessingJobActive()
+            }
+
+            assertEquals(ProcessingStatus.CANCELED, viewModel.uiState.value.task?.status)
+            assertFalse(viewModel.uiState.value.isProcessing)
+            val savedCheckpoint = checkpointStore.loadCheckpoint()
+            assertNotNull(savedCheckpoint)
+            assertFalse(savedCheckpoint?.pausedThermal == true)
         }
 
     @Test
@@ -2531,6 +2917,211 @@ class ProcessingViewModelTest {
                 listOf("content://images/k2.jpg", "content://images/k3.jpg"),
                 savedCheckpoint?.pendingItems?.map { it.uri }
             )
+        }
+
+    @Test
+    fun localBatchCoolingClosesSessionReleasesGpuOffMainThreadAndReopensOnResume() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputResolver = FakeInputSourceResolver().apply {
+                register("content://source/cooling-gpu", listOf("content://images/g1.jpg", "content://images/g2.jpg"))
+            }
+            val events = mutableListOf<String>()
+            val imageStore = FakeImageProcessingStore().apply {
+                onOpenSession = { events += "open" }
+                onCloseSession = { events += "close" }
+            }
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.COOLING)
+            val policy = LocalBatchPacingPolicy(conserveDelayMs = 1_500L, coolingMaxWaitMs = 15_000L)
+            val releaseGpuCalls = java.util.concurrent.atomic.AtomicInteger(0)
+            val scheduler = GpuIdleReleaseScheduler(
+                scope = backgroundScope,
+                ioDispatcher = mainDispatcherRule.testDispatcher,
+                idleTimeoutMs = 45_000L,
+                isLocalEngineInitialized = { true },
+                releaseNativeGpuMemory = {
+                    events += "release_gpu"
+                    releaseGpuCalls.incrementAndGet()
+                    true
+                }
+            )
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource,
+                localBatchPacingPolicy = policy,
+                gpuIdleReleaseScheduler = scheduler
+            )
+
+            viewModel.startProcessing(
+                imagePath = "content://source/cooling-gpu",
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            runCurrent()
+
+            // Entering COOLING_DOWN must close the active session before releasing GPU memory.
+            assertEquals(LocalItemPhase.COOLING_DOWN, viewModel.uiState.value.task?.localPhase)
+            assertEquals(listOf("content://images/g1.jpg"), imageStore.processedUris)
+            assertEquals(1, imageStore.openedModelNames.size)
+            assertEquals(1, imageStore.closeCalls.get())
+            assertEquals(1, releaseGpuCalls.get())
+            assertEquals(listOf("open", "close", "release_gpu"), events)
+
+            // Cooling ends -> next local item lazily reopens the session and finishes cleanly.
+            advanceTimeBy(2_000L)
+            powerSource.setTier(DevicePowerTier.NORMAL)
+            advanceUntilIdle()
+
+            assertEquals(listOf("content://images/g1.jpg", "content://images/g2.jpg"), imageStore.processedUris)
+            assertEquals(2, imageStore.openedModelNames.size)
+            assertEquals(2, imageStore.closeCalls.get())
+            assertEquals(1, releaseGpuCalls.get())
+            assertEquals(listOf("open", "close", "release_gpu", "open", "close"), events)
+            assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+        }
+
+    @Test
+    fun localBatchConserveKeepsSessionOpenWithoutReleasingGpu() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputResolver = FakeInputSourceResolver().apply {
+                register("content://source/conserve-gpu", listOf("content://images/s1.jpg", "content://images/s2.jpg"))
+            }
+            val imageStore = FakeImageProcessingStore()
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.CONSERVE)
+            val policy = LocalBatchPacingPolicy(conserveDelayMs = 1_500L, coolingMaxWaitMs = 15_000L)
+            val releaseGpuCalls = java.util.concurrent.atomic.AtomicInteger(0)
+            val scheduler = GpuIdleReleaseScheduler(
+                scope = backgroundScope,
+                ioDispatcher = mainDispatcherRule.testDispatcher,
+                idleTimeoutMs = 45_000L,
+                isLocalEngineInitialized = { true },
+                releaseNativeGpuMemory = {
+                    releaseGpuCalls.incrementAndGet()
+                    true
+                }
+            )
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource,
+                localBatchPacingPolicy = policy,
+                gpuIdleReleaseScheduler = scheduler
+            )
+
+            viewModel.startProcessing(
+                imagePath = "content://source/conserve-gpu",
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            runCurrent()
+
+            // During short CONSERVE delay, session stays open and GPU is not released.
+            assertEquals(listOf("content://images/s1.jpg"), imageStore.processedUris)
+            assertEquals(1, imageStore.openedModelNames.size)
+            assertEquals(0, imageStore.closeCalls.get())
+            assertEquals(0, releaseGpuCalls.get())
+
+            advanceTimeBy(1_500L)
+            advanceUntilIdle()
+
+            assertEquals(listOf("content://images/s1.jpg", "content://images/s2.jpg"), imageStore.processedUris)
+            assertEquals(1, imageStore.openedModelNames.size)
+            assertEquals(1, imageStore.closeCalls.get())
+            assertEquals(0, releaseGpuCalls.get())
+            assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+        }
+
+    @Test
+    fun localBatchCoolingEscalatingToCriticalSkipsReopenAndPausesCleanly() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputResolver = FakeInputSourceResolver().apply {
+                register("content://source/cooling-critical", listOf("content://images/e1.jpg", "content://images/e2.jpg"))
+            }
+            val imageStore = FakeImageProcessingStore()
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.COOLING)
+            val policy = LocalBatchPacingPolicy(conserveDelayMs = 1_500L, coolingMaxWaitMs = 15_000L)
+            val releaseGpuCalls = java.util.concurrent.atomic.AtomicInteger(0)
+            val scheduler = GpuIdleReleaseScheduler(
+                scope = backgroundScope,
+                ioDispatcher = mainDispatcherRule.testDispatcher,
+                idleTimeoutMs = 45_000L,
+                isLocalEngineInitialized = { true },
+                releaseNativeGpuMemory = {
+                    releaseGpuCalls.incrementAndGet()
+                    true
+                }
+            )
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource,
+                localBatchPacingPolicy = policy,
+                gpuIdleReleaseScheduler = scheduler
+            )
+
+            viewModel.startProcessing(
+                imagePath = "content://source/cooling-critical",
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            runCurrent()
+
+            assertEquals(LocalItemPhase.COOLING_DOWN, viewModel.uiState.value.task?.localPhase)
+            assertEquals(1, imageStore.closeCalls.get())
+            assertEquals(1, releaseGpuCalls.get())
+
+            // Thermal escalates to CRITICAL while cooling: pause without reopening session.
+            powerSource.setTier(DevicePowerTier.CRITICAL)
+            advanceUntilIdle()
+
+            assertEquals(listOf("content://images/e1.jpg"), imageStore.processedUris)
+            assertEquals(1, imageStore.openedModelNames.size)
+            assertEquals(1, imageStore.closeCalls.get())
+            assertEquals(ProcessingStatus.PAUSED_THERMAL, viewModel.uiState.value.task?.status)
+            assertFalse(viewModel.uiState.value.isProcessing)
+        }
+
+    @Test
+    fun localBatchCoolingReopenFailureReportsTerminalFailureAndPreservesCommittedOutputs() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputResolver = FakeInputSourceResolver().apply {
+                register("content://source/cooling-reopen-fail", listOf("content://images/r1.jpg", "content://images/r2.jpg"))
+            }
+            val imageStore = FakeImageProcessingStore().apply {
+                failOpenOnAttempt = 2
+            }
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.COOLING)
+            val policy = LocalBatchPacingPolicy(conserveDelayMs = 1_500L, coolingMaxWaitMs = 15_000L)
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource,
+                localBatchPacingPolicy = policy,
+                stringProvider = StringProvider { _, args -> "open-failed:${args.firstOrNull()}" }
+            )
+
+            viewModel.startProcessing(
+                imagePath = "content://source/cooling-reopen-fail",
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            runCurrent()
+            assertEquals(LocalItemPhase.COOLING_DOWN, viewModel.uiState.value.task?.localPhase)
+
+            powerSource.setTier(DevicePowerTier.NORMAL)
+            advanceUntilIdle()
+
+            assertEquals(listOf("content://images/r1.jpg"), imageStore.processedUris)
+            assertEquals(2, imageStore.openedModelNames.size)
+            assertEquals(ProcessingStatus.FAILED, viewModel.uiState.value.task?.status)
+            assertFalse(viewModel.uiState.value.isProcessing)
+            assertEquals("open-failed:${testModel().name}", viewModel.uiState.value.task?.lastErrorMessage)
+            assertEquals(1, viewModel.uiState.value.lastRunOutcome?.completedItems)
+            assertEquals(1, viewModel.uiState.value.lastRunOutcome?.outputUris?.size)
         }
 
     @Test
@@ -2724,6 +3315,7 @@ class ProcessingViewModelTest {
         foregroundCoordinator: ProcessingForegroundCoordinator? = null,
         devicePowerMonitor: DevicePowerSource? = null,
         localBatchPacingPolicy: LocalBatchPacingPolicy = LocalBatchPacingPolicy(),
+        gpuIdleReleaseScheduler: GpuIdleReleaseScheduler? = null,
         ioDispatcher: CoroutineDispatcher = mainDispatcherRule.testDispatcher,
         defaultDispatcher: CoroutineDispatcher = mainDispatcherRule.testDispatcher,
         stringProvider: StringProvider = StringProvider { _, _ -> "" }
@@ -2738,6 +3330,7 @@ class ProcessingViewModelTest {
         foregroundCoordinator = foregroundCoordinator,
         devicePowerMonitor = devicePowerMonitor,
         localBatchPacingPolicy = localBatchPacingPolicy,
+        gpuIdleReleaseScheduler = gpuIdleReleaseScheduler,
         ioDispatcher = ioDispatcher,
         defaultDispatcher = defaultDispatcher,
         stringProvider = stringProvider,
@@ -2754,6 +3347,9 @@ class ProcessingViewModelTest {
             private set
         var closeCount: Int = 0
             private set
+        var sampleCount: Int = 0
+            private set
+        var onSampleBetweenItems: ((Int) -> DevicePowerTier?)? = null
 
         fun setTier(tier: DevicePowerTier) {
             _powerTier.value = tier
@@ -2766,7 +3362,14 @@ class ProcessingViewModelTest {
             }
         }
 
-        override fun sampleBetweenItems(): DevicePowerTier = _powerTier.value
+        override fun sampleBetweenItems(): DevicePowerTier {
+            sampleCount += 1
+            val updated = onSampleBetweenItems?.invoke(sampleCount)
+            if (updated != null) {
+                _powerTier.value = updated
+            }
+            return _powerTier.value
+        }
     }
 
     private class FakeModelProvider(
@@ -2986,10 +3589,14 @@ class ProcessingViewModelTest {
 
         // 取消测试用：处理阻塞在闩上制造可取消的“运行中”窗口。
         var processBlocker: (() -> Unit)? = null
+        var processBlockerForUri: ((String) -> Unit)? = null
+        var onProcessStart: ((ResolvedImageInput, File) -> Unit)? = null
+        var returnCancellationOnCancel: Boolean = false
         var onOpenSession: (() -> Unit)? = null
         var onCloseSession: (() -> Unit)? = null
         var onSessionCancel: (() -> Unit)? = null
         var onPrefetch: ((ResolvedImageInput) -> Unit)? = null
+        var failOpenOnAttempt: Int? = null
         val progressEventsByUri = mutableMapOf<String, List<Triple<Int, Int, Int>>>()
         var onAfterProgressEvent: (() -> Unit)? = null
         val cancelCalls = java.util.concurrent.atomic.AtomicInteger(0)
@@ -3009,7 +3616,7 @@ class ProcessingViewModelTest {
             modelName: String,
             modelBasePath: String,
             preferGpu: Boolean
-        ): ImageProcessingSession = openSession(
+        ): ImageProcessingSession? = openSession(
             modelName = modelName,
             modelBasePath = modelBasePath,
             preferGpu = preferGpu,
@@ -3023,11 +3630,17 @@ class ProcessingViewModelTest {
             preferGpu: Boolean,
             ttaMode: Boolean,
             doubleUpscale: Boolean
-        ): ImageProcessingSession {
+        ): ImageProcessingSession? {
             openedModelNames += modelName
             openedQualityFlags += Pair(ttaMode, doubleUpscale)
             onOpenSession?.invoke()
+            if (failOpenOnAttempt != null && openedModelNames.size == failOpenOnAttempt) {
+                return null
+            }
             return object : ImageProcessingSession {
+                @Volatile
+                private var cancelRequested = false
+
                 override fun process(
                     input: ResolvedImageInput,
                     outputFile: File
@@ -3040,7 +3653,12 @@ class ProcessingViewModelTest {
                 ): Result<NativeProcessResult> {
                     val uri = input.uri.toString()
                     processingEntered = true
+                    onProcessStart?.invoke(input, outputFile)
                     processBlocker?.invoke()
+                    processBlockerForUri?.invoke(uri)
+                    if (returnCancellationOnCancel && cancelRequested) {
+                        return Result.failure(kotlinx.coroutines.CancellationException("Local processing canceled"))
+                    }
                     progressEventsByUri[uri]?.forEach { (stage, percent, eta) ->
                         onProgress?.invoke(stage, percent, eta)
                         onAfterProgressEvent?.invoke()
@@ -3067,6 +3685,7 @@ class ProcessingViewModelTest {
                 }
 
                 override fun cancel() {
+                    cancelRequested = true
                     cancelCalls.incrementAndGet()
                     onSessionCancel?.invoke()
                 }

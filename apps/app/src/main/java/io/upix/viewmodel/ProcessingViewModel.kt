@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import io.upix.AppContainer
+import io.upix.GpuIdleReleaseScheduler
 import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ProcessingStatus
 import io.upix.data.model.ProcessingTask
@@ -74,7 +75,8 @@ class ProcessingViewModel(
     private val foregroundCoordinator: ProcessingForegroundCoordinator? = null,
     // 设备电源/温控监视器（AppContainer 单例）：null = 不做热/省电节流（单测按需注入）。
     private val devicePowerMonitor: DevicePowerSource? = null,
-    private val localBatchPacingPolicy: LocalBatchPacingPolicy = LocalBatchPacingPolicy()
+    private val localBatchPacingPolicy: LocalBatchPacingPolicy = LocalBatchPacingPolicy(),
+    private val gpuIdleReleaseScheduler: GpuIdleReleaseScheduler? = null
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(ProcessingUiState())
     val uiState: StateFlow<ProcessingUiState> = _uiState.asStateFlow()
@@ -123,7 +125,8 @@ class ProcessingViewModel(
         defaultDispatcher = defaultDispatcher,
         stringProvider = stringProvider,
         devicePowerMonitor = devicePowerMonitor,
-        localBatchPacingPolicy = localBatchPacingPolicy
+        localBatchPacingPolicy = localBatchPacingPolicy,
+        gpuIdleReleaseScheduler = gpuIdleReleaseScheduler
     )
 
     private val queueController = ProcessingQueueController(
@@ -245,6 +248,11 @@ class ProcessingViewModel(
                             totalItems = task?.totalItems ?: 0,
                             currentItemName = task?.currentItemName,
                             remoteMode = task?.distributedMode == true,
+                            remotePhase = if (!isCanceling && task?.distributedMode == true) {
+                                task.remotePhase
+                            } else {
+                                null
+                            },
                             remoteInferencePercent = if (
                                 !isCanceling && task?.remotePhase == RemoteItemPhase.INFERENCE
                             ) {
@@ -813,7 +821,8 @@ class ProcessingViewModel(
                         }
                     },
                     foregroundCoordinator = container.processingForegroundCoordinator,
-                    devicePowerMonitor = container.devicePowerMonitor
+                    devicePowerMonitor = container.devicePowerMonitor,
+                    gpuIdleReleaseScheduler = container.gpuIdleReleaseScheduler
                 )
             }
         }

@@ -56,8 +56,18 @@ class AppContainer(context: Context) {
     val processingQueueRepository by lazy {
         ProcessingQueueRepository(appContext, logRepository, ioDispatcher)
     }
+    val gpuIdleReleaseScheduler: GpuIdleReleaseScheduler by lazy {
+        GpuIdleReleaseScheduler(
+            scope = appScope,
+            ioDispatcher = ioDispatcher
+        )
+    }
     val nativeImageProcessingRepository by lazy {
-        NativeImageProcessingRepository(appContext, logRepository)
+        NativeImageProcessingRepository(
+            context = appContext,
+            logRepository = logRepository,
+            gpuIdleReleaseScheduler = gpuIdleReleaseScheduler
+        )
     }
     val coordinatorClient by lazy {
         CoordinatorClient(appContext, logRepository, ::ensureNativeIdentityLoaded)
@@ -76,7 +86,8 @@ class AppContainer(context: Context) {
     private val defaultMemoryTrimCoordinator by lazy {
         AppMemoryTrimCoordinator(
             scope = appScope,
-            ioDispatcher = ioDispatcher
+            ioDispatcher = ioDispatcher,
+            gpuIdleReleaseScheduler = gpuIdleReleaseScheduler
         )
     }
 

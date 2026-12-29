@@ -1,5 +1,6 @@
 package io.upix.viewmodel
 
+import io.upix.GpuIdleReleaseScheduler
 import io.upix.R
 import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ProcessingStatus
@@ -20,20 +21,26 @@ import io.upix.data.repository.ProcessingFailureDetail
 import io.upix.data.repository.ResolvedImageInput
 import io.upix.data.repository.outputFormatFor
 import io.upix.network.CoordinatorClient
+import io.upix.nativelib.NCNNEngine
 import io.upix.nativelib.NativeCapabilities
+import io.upix.nativelib.NativeEngineState
 import io.upix.nativelib.PeerCapabilities
 import io.upix.service.DevicePowerSource
 import io.upix.service.DevicePowerTier
 import io.upix.util.StringProvider
 import java.util.LinkedHashMap
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -70,11 +77,13 @@ private fun Throwable.toException(): Exception =
 
 data class LocalBatchPacingPolicy(
     val conserveDelayMs: Long = DEFAULT_CONSERVE_DELAY_MS,
-    val coolingMaxWaitMs: Long = DEFAULT_COOLING_MAX_WAIT_MS
+    val coolingMaxWaitMs: Long = DEFAULT_COOLING_MAX_WAIT_MS,
+    val coolingPollIntervalMs: Long = DEFAULT_COOLING_POLL_INTERVAL_MS
 ) {
     companion object {
         internal const val DEFAULT_CONSERVE_DELAY_MS = 1_500L
         internal const val DEFAULT_COOLING_MAX_WAIT_MS = 15_000L
+        internal const val DEFAULT_COOLING_POLL_INTERVAL_MS = 2_000L
     }
 }
 
@@ -97,7 +106,8 @@ internal class ProcessingRunEngine(
     private val defaultDispatcher: CoroutineDispatcher,
     private val stringProvider: StringProvider,
     private val devicePowerMonitor: DevicePowerSource? = null,
-    private val localBatchPacingPolicy: LocalBatchPacingPolicy = LocalBatchPacingPolicy()
+    private val localBatchPacingPolicy: LocalBatchPacingPolicy = LocalBatchPacingPolicy(),
+    private val gpuIdleReleaseScheduler: GpuIdleReleaseScheduler? = null
 ) {
     @Volatile
     private var activeLocalSession: ImageProcessingSession? = null
@@ -622,7 +632,10 @@ internal class ProcessingRunEngine(
                     )
                 }
 
-                if (!remoteRouting && !pausedForThermal) {
+                suspend fun ensureLocalSessionOpen(): Boolean {
+                    if (processingSession != null) {
+                        return true
+                    }
                     viewModel.updateUiState { state ->
                         val currentTask = state.task ?: return@updateUiState state
                         state.copy(
@@ -674,7 +687,12 @@ internal class ProcessingRunEngine(
                         )
                         lastError = errorMessage
                         logRepository.error("ProcessingViewModel", errorMessage)
+                        flushQueueOutputUris()
                         saveCheckpointSnapshot()
+                        val savedOutputUris = committedOutputs.toList()
+                        val savedOutputUri = savedOutputUris.firstOrNull() ?: lastCommittedOutputUri
+                        val savedComparePairs = committedComparePairs.toMap()
+                        val savedInputUri = savedOutputUri?.let { savedComparePairs[it] } ?: lastCommittedInputUri
                         emitTerminalFailure(
                             taskId = taskId,
                             queueItemId = queueItemId,
@@ -685,8 +703,19 @@ internal class ProcessingRunEngine(
                             failureDetails = planner.orderedFailureDetails(failureDetailsByUri),
                             progress = planner.progressOf(successfulCount, totalItems),
                             errorMessage = errorMessage,
+                            outputUri = savedOutputUri,
+                            inputUri = savedInputUri,
+                            outputUris = savedOutputUris,
+                            outputInputUris = savedComparePairs,
                             clearLocalProgress = true
                         )
+                        return false
+                    }
+                    return true
+                }
+
+                if (!remoteRouting && !pausedForThermal) {
+                    if (!ensureLocalSessionOpen()) {
                         return@launchRun
                     }
                 }
@@ -738,6 +767,12 @@ internal class ProcessingRunEngine(
                     // 先收割上一拍已完成的异步 commit:成功计数/进度及时推进。
                     drainCompletedCommits(waitAll = false)
 
+                    if (!remoteRouting && processingSession == null) {
+                        if (!ensureLocalSessionOpen()) {
+                            return@launchRun
+                        }
+                    }
+
                     viewModel.updateUiState { state ->
                         val currentTask = state.task ?: return@updateUiState state
                         state.copy(
@@ -763,6 +798,7 @@ internal class ProcessingRunEngine(
 
                     val startedAt = System.currentTimeMillis()
                     val currentSession = processingSession
+                    val thermalAborted = AtomicBoolean(false)
                     // 远程路径是阻塞文件读 + 阻塞 JNI 网络，归 IO 调度器；
                     // 本地路径是 CPU 密集的 JNI 推理，保持在 defaultDispatcher。
                     val result = if (remoteRouting) {
@@ -856,33 +892,66 @@ internal class ProcessingRunEngine(
                             } else {
                                 null
                             }
+                            val thermalWatchJob = devicePowerMonitor?.let { monitor ->
+                                launch(start = CoroutineStart.UNDISPATCHED) {
+                                    monitor.powerTier.first { it == DevicePowerTier.CRITICAL }
+                                    thermalAborted.set(true)
+                                    sessionForAhead.cancel()
+                                }
+                            }
                             try {
-                                val result = sessionForAhead.process(
-                                    input = item,
-                                    outputFile = outputFile,
-                                    onProgress = { stage, percent, etaSeconds ->
-                                        updateItemProgress(
-                                            isRemote = false,
-                                            stage = stage,
-                                            percent = percent,
-                                            etaSeconds = etaSeconds,
-                                            completedItems = successfulCount,
-                                            totalItems = totalItems
-                                        )
-                                    }
-                                )
-                                if (!isActive || result.exceptionOrNull() is CancellationException) {
+                                val result = try {
+                                    sessionForAhead.process(
+                                        input = item,
+                                        outputFile = outputFile,
+                                        onProgress = { stage, percent, etaSeconds ->
+                                            updateItemProgress(
+                                                isRemote = false,
+                                                stage = stage,
+                                                percent = percent,
+                                                etaSeconds = etaSeconds,
+                                                completedItems = successfulCount,
+                                                totalItems = totalItems
+                                            )
+                                        }
+                                    )
+                                } finally {
+                                    thermalWatchJob?.cancel()
+                                }
+                                if (!isActive ||
+                                    thermalAborted.get() ||
+                                    result.exceptionOrNull() is CancellationException
+                                ) {
                                     decodeAheadJob?.cancel()
                                 } else {
                                     decodeAheadJob?.join()
                                 }
                                 result
                             } finally {
-                                if (!isActive) {
+                                thermalWatchJob?.cancel()
+                                if (!isActive || thermalAborted.get()) {
                                     decodeAheadJob?.cancel()
                                 }
                             }
                         }
+                    }
+
+                    if (!remoteRouting &&
+                        thermalAborted.get() &&
+                        result.exceptionOrNull() is CancellationException
+                    ) {
+                        if (!isActive || viewModel.currentUiState().isCanceling) {
+                            throw CancellationException("Local processing canceled")
+                        }
+                        withContext(ioDispatcher) {
+                            batchOutputRepository.discardOutputFile(outputFile)
+                        }
+                        pausedForThermal = true
+                        logRepository.warning(
+                            "ProcessingViewModel",
+                            "Device thermal status escalated to CRITICAL while processing ${item.displayName}; pausing cleanly ($successfulCount/$totalItems completed)"
+                        )
+                        break
                     }
 
                     // PC 处理失败：直接报错并终止批次，不回退手机本地。
@@ -989,7 +1058,20 @@ internal class ProcessingRunEngine(
                         val shouldPauseForThermal = paceBetweenLocalItems(
                             powerMonitor = devicePowerMonitor,
                             completedItems = successfulCount,
-                            totalItems = totalItems
+                            totalItems = totalItems,
+                            onEnterCooling = {
+                                val sessionToClose = processingSession
+                                if (sessionToClose != null) {
+                                    processingSession = null
+                                    if (activeLocalSession === sessionToClose) {
+                                        activeLocalSession = null
+                                    }
+                                    withContext(NonCancellable + defaultDispatcher) {
+                                        sessionToClose.close()
+                                    }
+                                }
+                                dispatchCooldownGpuRelease()
+                            }
                         )
                         if (shouldPauseForThermal) {
                             pausedForThermal = true
@@ -1190,10 +1272,32 @@ internal class ProcessingRunEngine(
         return true
     }
 
+    private suspend fun dispatchCooldownGpuRelease() {
+        val scheduler = gpuIdleReleaseScheduler
+        if (scheduler != null) {
+            scheduler.releaseNow("thermal_cooldown")
+            return
+        }
+        if (!NativeEngineState.isLocalEngineInitialized) {
+            return
+        }
+        withContext(NonCancellable + ioDispatcher) {
+            runCatching {
+                NCNNEngine.nativeReleaseGpuMemory()
+            }.onFailure { throwable ->
+                logRepository.warning(
+                    "ProcessingViewModel",
+                    "Native GPU memory release during cooldown failed: ${throwable.message}"
+                )
+            }
+        }
+    }
+
     private suspend fun paceBetweenLocalItems(
         powerMonitor: DevicePowerSource,
         completedItems: Int,
-        totalItems: Int
+        totalItems: Int,
+        onEnterCooling: suspend () -> Unit
     ): Boolean {
         return when (powerMonitor.sampleBetweenItems()) {
             DevicePowerTier.NORMAL -> false
@@ -1224,17 +1328,43 @@ internal class ProcessingRunEngine(
                     "ProcessingViewModel",
                     "Device thermal pressure high; cooling down before next local image ($completedItems/$totalItems completed)"
                 )
+                onEnterCooling()
+                val pollIntervalMs = localBatchPacingPolicy.coolingPollIntervalMs
                 val recoveredTier = withTimeoutOrNull(localBatchPacingPolicy.coolingMaxWaitMs) {
-                    powerMonitor.powerTier.first { it != DevicePowerTier.COOLING }
+                    coroutineScope {
+                        val pollJob = if (pollIntervalMs > 0L) {
+                            launch {
+                                while (true) {
+                                    delay(pollIntervalMs)
+                                    powerMonitor.sampleBetweenItems()
+                                }
+                            }
+                        } else {
+                            null
+                        }
+                        try {
+                            powerMonitor.powerTier.first { it != DevicePowerTier.COOLING }
+                        } finally {
+                            pollJob?.cancel()
+                        }
+                    }
                 } ?: powerMonitor.sampleBetweenItems()
-                if (recoveredTier == DevicePowerTier.CRITICAL) {
-                    logRepository.warning(
-                        "ProcessingViewModel",
-                        "Device thermal status escalated to CRITICAL during cooldown; pausing local batch ($completedItems/$totalItems completed)"
-                    )
-                    true
-                } else {
-                    false
+                when (recoveredTier) {
+                    DevicePowerTier.CRITICAL -> {
+                        logRepository.warning(
+                            "ProcessingViewModel",
+                            "Device thermal status escalated to CRITICAL during cooldown; pausing local batch ($completedItems/$totalItems completed)"
+                        )
+                        true
+                    }
+                    DevicePowerTier.COOLING -> {
+                        logRepository.warning(
+                            "ProcessingViewModel",
+                            "Device remained in COOLING after ${localBatchPacingPolicy.coolingMaxWaitMs}ms cooldown; pausing local batch ($completedItems/$totalItems completed)"
+                        )
+                        true
+                    }
+                    else -> false
                 }
             }
             DevicePowerTier.CRITICAL -> {

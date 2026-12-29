@@ -464,10 +464,10 @@ int main(int argc, char** argv) {
             });
             Sint32 stagingTrimWaitMs = -1;
             if (!nonVisibleBeforeWait) {
-                if (const auto waitMs = upix::app::computeStagingTrimWaitMs(
+                if (const auto trimWait = upix::app::computeStagingTrimWaitMs(
                         upix::app::hasOversizedStagingBuffers() && ctx.pendingUploads.empty(), ctx.lastStagingUploadAt,
                         std::chrono::steady_clock::now())) {
-                    stagingTrimWaitMs = static_cast<Sint32>(*waitMs);
+                    stagingTrimWaitMs = static_cast<Sint32>(*trimWait);
                 }
             }
             const bool animActive = upix::app::shouldScheduleAnimation({

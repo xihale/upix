@@ -90,28 +90,36 @@ size_t compute_trim_hysteresis_bytes(size_t global_budget) {
     return std::min(kPreferredBlockSize, global_budget / 8);
 }
 
-// Registry of the process's budgeted allocators (seed fills it). Pointer
+// Per-VulkanDevice registry of budgeted allocators (seed fills it). Pointer
 // identity, no RTTI (Android builds run -fno-rtti): lets the guard's trim
 // hook tell budgeted allocators from plain ncnn ones without locking
-// g_budgeted_registry_mutex on the hot path.
+// g_budgeted_registry_mutex on the hot path, while keeping each GPU's bound
+// byte accounting and eviction strictly isolated.
+struct DeviceBlobBudgetState {
+    std::atomic<size_t> bound_bytes{0};
+    std::vector<BudgetedVkBlobAllocator*> allocators;
+};
+
 std::mutex g_budgeted_registry_mutex;
-std::vector<BudgetedVkBlobAllocator*> g_budgeted_allocators;
+std::unordered_map<const ncnn::VulkanDevice*, std::unique_ptr<DeviceBlobBudgetState>> g_device_blob_states;
 
 constexpr size_t kFastRegistrySlots = 64;
 std::atomic<uintptr_t> g_fast_registry_slots[kFastRegistrySlots]{};
 std::atomic<size_t> g_fast_registry_high_water{0};
 std::atomic<size_t> g_budgeted_allocator_count{0};
 std::atomic<size_t> g_budgeted_overflow_count{0};
-std::atomic<size_t> g_total_budgeted_bound_bytes{0};
 
-BudgetedVkBlobAllocator* find_budgeted_allocator_locked(ncnn::VkAllocator* allocator) {
-    if (allocator == nullptr) return nullptr;
-    for (auto* candidate : g_budgeted_allocators) {
-        if (candidate == allocator) {
-            return candidate;
+std::pair<BudgetedVkBlobAllocator*, DeviceBlobBudgetState*>
+find_budgeted_allocator_locked(ncnn::VkAllocator* allocator) {
+    if (allocator == nullptr) return {nullptr, nullptr};
+    for (auto& [dev, state] : g_device_blob_states) {
+        for (auto* candidate : state->allocators) {
+            if (candidate == allocator) {
+                return {candidate, state.get()};
+            }
         }
     }
-    return nullptr;
+    return {nullptr, nullptr};
 }
 
 // Lock-free pointer-identity check for the hot path. Only compares pointer
@@ -134,7 +142,7 @@ BudgetedVkBlobAllocator* lookup_budgeted_allocator_lockfree(ncnn::VkAllocator* a
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);
-    return find_budgeted_allocator_locked(allocator);
+    return find_budgeted_allocator_locked(allocator).first;
 }
 
 } // namespace
@@ -142,10 +150,14 @@ BudgetedVkBlobAllocator* lookup_budgeted_allocator_lockfree(ncnn::VkAllocator* a
 void register_budgeted_blob_allocator(BudgetedVkBlobAllocator* allocator) {
     if (allocator == nullptr) return;
     std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);
-    if (std::find(g_budgeted_allocators.begin(), g_budgeted_allocators.end(), allocator) ==
-        g_budgeted_allocators.end()) {
-        g_budgeted_allocators.push_back(allocator);
-        allocator->on_register();
+    const ncnn::VulkanDevice* key = allocator->budget_device();
+    auto& state = g_device_blob_states[key];
+    if (!state) {
+        state = std::make_unique<DeviceBlobBudgetState>();
+    }
+    if (std::find(state->allocators.begin(), state->allocators.end(), allocator) == state->allocators.end()) {
+        state->allocators.push_back(allocator);
+        allocator->on_register(&state->bound_bytes);
         const uintptr_t addr = reinterpret_cast<uintptr_t>(allocator);
         bool placed = false;
         for (size_t i = 0; i < kFastRegistrySlots; ++i) {
@@ -169,7 +181,9 @@ void register_budgeted_blob_allocator(BudgetedVkBlobAllocator* allocator) {
 void unregister_budgeted_blob_allocator(BudgetedVkBlobAllocator* allocator) {
     if (allocator == nullptr) return;
     std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);
-    if (std::erase(g_budgeted_allocators, allocator) > 0) {
+    const ncnn::VulkanDevice* key = allocator->budget_device();
+    auto it = g_device_blob_states.find(key);
+    if (it != g_device_blob_states.end() && std::erase(it->second->allocators, allocator) > 0) {
         const uintptr_t addr = reinterpret_cast<uintptr_t>(allocator);
         bool removed = false;
         for (size_t i = 0; i < kFastRegistrySlots; ++i) {
@@ -187,6 +201,9 @@ void unregister_budgeted_blob_allocator(BudgetedVkBlobAllocator* allocator) {
         }
         allocator->on_unregister();
         g_budgeted_allocator_count.fetch_sub(1, std::memory_order_release);
+        if (it->second->allocators.empty()) {
+            g_device_blob_states.erase(it);
+        }
     }
 }
 
@@ -223,64 +240,72 @@ void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator) {
 
     const size_t fast_budget = fast_budgeted->budget_bytes();
     if (fast_budget == 0) {
-        return; // budget disabled: skip global mutex
+        return; // budget disabled: skip registry mutex
     }
     const size_t fast_hysteresis = compute_trim_hysteresis_bytes(fast_budget);
     const size_t fast_high_watermark =
         (fast_budget <= std::numeric_limits<size_t>::max() - fast_hysteresis)
             ? fast_budget + fast_hysteresis
             : std::numeric_limits<size_t>::max();
-    const size_t fast_global = g_total_budgeted_bound_bytes.load(std::memory_order_acquire);
-    if (fast_global <= fast_high_watermark) {
-        return; // within global cap + hysteresis: skip global mutex
+    if (auto* device_counter = fast_budgeted->device_bound_bytes(); device_counter != nullptr) {
+        const size_t fast_device_bound = device_counter->load(std::memory_order_acquire);
+        if (fast_device_bound <= fast_high_watermark) {
+            return; // within per-device cap + hysteresis: skip registry mutex
+        }
     }
 
     std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);
-    BudgetedVkBlobAllocator* budgeted = find_budgeted_allocator_locked(allocator);
-    if (budgeted == nullptr) return; // unregistered concurrently
+    auto [budgeted, device_state] = find_budgeted_allocator_locked(allocator);
+    if (budgeted == nullptr || device_state == nullptr) return; // unregistered concurrently
 
+    auto& device_allocators = device_state->allocators;
     const size_t before_self = budgeted->total_bound_bytes();
     size_t before_total = 0;
     size_t participating_queues = 0;
-    for (auto* candidate : g_budgeted_allocators) {
+    bool has_active_sibling = false;
+    for (auto* candidate : device_allocators) {
         const size_t candidate_bound = candidate->total_bound_bytes();
         before_total += candidate_bound;
-        if (candidate == budgeted || candidate_bound > 0 || candidate->active_passes() > 0) {
+        const bool candidate_active = candidate->active_passes() > 0;
+        if (candidate != budgeted && candidate_active) {
+            has_active_sibling = true;
+        }
+        if (candidate == budgeted || candidate_bound > 0 || candidate_active) {
             ++participating_queues;
         }
     }
 
-    const size_t global_budget = budgeted->budget_bytes();
+    const size_t device_budget = budgeted->budget_bytes();
     const size_t queue_count = std::max<size_t>(1, participating_queues);
-    const size_t fair_share = global_budget / queue_count;
-    const size_t hysteresis_bytes = compute_trim_hysteresis_bytes(global_budget);
-    const size_t high_watermark =
-        (global_budget <= std::numeric_limits<size_t>::max() - hysteresis_bytes)
-            ? global_budget + hysteresis_bytes
-            : std::numeric_limits<size_t>::max();
+    const size_t fair_share = device_budget / queue_count;
+    const size_t hysteresis_bytes = compute_trim_hysteresis_bytes(device_budget);
+    const size_t high_watermark = (device_budget <= std::numeric_limits<size_t>::max() - hysteresis_bytes)
+                                      ? device_budget + hysteresis_bytes
+                                      : std::numeric_limits<size_t>::max();
 
     size_t total_bound = before_total;
 
-    // Enforce a shared global cache cap across all seeded queues with
-    // hysteresis (skip trimming on minor single-block overshoots) and a fair
-    // per-queue floor:
-    //   1. Evict fully-free blocks from OTHER idle queues that exceed their
-    //      fair share first (largest bound total first),
-    //   2. Then evict from other idle queues at/below fair share if still over
-    //      the global budget,
-    //   3. Only trim this finishing queue itself if other idle queues couldn't
-    //      absorb the excess.
+    // Enforce a per-device cache cap across all seeded queues on this device
+    // with hysteresis (skip trimming on minor single-block overshoots) and a
+    // fair per-queue floor:
+    //   1. Evict fully-free blocks from OTHER idle queues on this device that
+    //      exceed their fair share first (largest bound total first),
+    //   2. Then evict from other idle queues on this device at/below fair share
+    //      if still over the device budget,
+    //   3. Trim this finishing queue itself if other idle queues couldn't
+    //      absorb the excess, stopping at fair_share while a sibling on this
+    //      device has an active pass so concurrent slots keep warm blocks.
     // Active allocators (active_passes > 0) are never evicted.
-    if (global_budget > 0 && total_bound > high_watermark) {
-        std::vector<bool> exhausted(g_budgeted_allocators.size(), false);
+    if (device_budget > 0 && total_bound > high_watermark) {
+        std::vector<bool> exhausted(device_allocators.size(), false);
 
         auto evict_other_idle = [&](size_t min_bound_exclusive) {
-            while (total_bound > global_budget) {
-                size_t best_idx = g_budgeted_allocators.size();
+            while (total_bound > device_budget) {
+                size_t best_idx = device_allocators.size();
                 size_t best_bound = 0;
-                for (size_t i = 0; i < g_budgeted_allocators.size(); ++i) {
+                for (size_t i = 0; i < device_allocators.size(); ++i) {
                     if (exhausted[i]) continue;
-                    auto* candidate = g_budgeted_allocators[i];
+                    auto* candidate = device_allocators[i];
                     if (candidate == budgeted) continue;
                     if (candidate->active_passes() != 0) continue;
                     const size_t candidate_bound = candidate->total_bound_bytes();
@@ -290,8 +315,8 @@ void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator) {
                         best_idx = i;
                     }
                 }
-                if (best_idx == g_budgeted_allocators.size()) break;
-                const size_t freed = g_budgeted_allocators[best_idx]->evict_one_block_if_idle();
+                if (best_idx == device_allocators.size()) break;
+                const size_t freed = device_allocators[best_idx]->evict_one_block_if_idle();
                 if (freed > 0) {
                     total_bound -= std::min(total_bound, freed);
                 } else {
@@ -302,10 +327,12 @@ void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator) {
 
         // Phase 1: evict other idle queues exceeding their fair per-queue share.
         evict_other_idle(fair_share);
-        // Phase 2: evict remaining other idle queues if still over global budget.
+        // Phase 2: evict remaining other idle queues if still over device budget.
         evict_other_idle(0);
-        // Phase 3: trim the finishing queue itself if still over global budget.
-        while (total_bound > global_budget) {
+        // Phase 3: trim the finishing queue itself if still over device budget,
+        // preserving its fair share while a sibling on this device is active.
+        const size_t self_floor = has_active_sibling ? fair_share : 0;
+        while (total_bound > device_budget && budgeted->total_bound_bytes() > self_floor) {
             const size_t freed = budgeted->evict_one_block_if_idle();
             if (freed == 0) break;
             total_bound -= std::min(total_bound, freed);
@@ -315,11 +342,10 @@ void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator) {
     const size_t after_self = budgeted->total_bound_bytes();
     if (before_self != after_self || before_total != total_bound) {
         LOG_INFO("Engine",
-                 "GPU blob cache trim: self {} MB -> {} MB, total {} MB -> {} MB "
+                 "GPU blob cache trim: self {} MB -> {} MB, device total {} MB -> {} MB "
                  "(budget {} MB, fair share {} MB)",
-                 before_self / (1024 * 1024), after_self / (1024 * 1024),
-                 before_total / (1024 * 1024), total_bound / (1024 * 1024),
-                 global_budget / (1024 * 1024), fair_share / (1024 * 1024));
+                 before_self / (1024 * 1024), after_self / (1024 * 1024), before_total / (1024 * 1024),
+                 total_bound / (1024 * 1024), device_budget / (1024 * 1024), fair_share / (1024 * 1024));
     }
 }
 
@@ -406,10 +432,10 @@ size_t gpu_blob_budget_from(size_t heap_budget_mb, const char* env_value_or_null
     return default_mb * 1024 * 1024;
 }
 
-BudgetedVkBlobAllocator::BudgetedVkBlobAllocator(const ncnn::VulkanDevice* dev,
-                                                 size_t budget_bytes,
-                                                 bool device_seeded)
-    : ncnn::VkAllocator(dev), budget_bytes_(budget_bytes), device_seeded_(device_seeded) {
+BudgetedVkBlobAllocator::BudgetedVkBlobAllocator(const ncnn::VulkanDevice* dev, size_t budget_bytes, bool device_seeded,
+                                                 const ncnn::VulkanDevice* budget_device)
+    : ncnn::VkAllocator(dev), budget_bytes_(budget_bytes),
+      budget_device_(budget_device != nullptr ? budget_device : dev), device_seeded_(device_seeded) {
     buffer_offset_alignment_ = vkdev->info.buffer_offset_alignment();
     bind_memory_offset_alignment_ = vkdev->info.buffer_image_granularity();
 
@@ -548,8 +574,9 @@ bool BudgetedVkBlobAllocator::evict_fully_free_buffer_block() {
     ncnn::vkDestroyBuffer(vkdev->vkdevice(), victim.header->buffer, 0);
     ncnn::vkFreeMemory(vkdev->vkdevice(), victim.header->memory, 0);
     bound_bytes_.fetch_sub(victim_capacity, std::memory_order_release);
-    if (registered_) {
-        g_total_budgeted_bound_bytes.fetch_sub(victim_capacity, std::memory_order_acq_rel);
+    if (auto* device_counter = device_bound_bytes_.load(std::memory_order_relaxed);
+        registered_ && device_counter != nullptr) {
+        device_counter->fetch_sub(victim_capacity, std::memory_order_acq_rel);
     }
     delete victim.header;
     buffer_block_index_.erase(victim_buffer);
@@ -581,8 +608,9 @@ bool BudgetedVkBlobAllocator::evict_fully_free_image_block() {
     const size_t victim_capacity = victim.capacity;
     ncnn::vkFreeMemory(vkdev->vkdevice(), victim.memory, 0);
     bound_image_bytes_.fetch_sub(victim_capacity, std::memory_order_release);
-    if (registered_) {
-        g_total_budgeted_bound_bytes.fetch_sub(victim_capacity, std::memory_order_acq_rel);
+    if (auto* device_counter = device_bound_bytes_.load(std::memory_order_relaxed);
+        registered_ && device_counter != nullptr) {
+        device_counter->fetch_sub(victim_capacity, std::memory_order_acq_rel);
     }
     image_block_index_.erase(victim_memory);
     const size_t last_idx = image_blocks_.size() - 1;
@@ -623,14 +651,15 @@ void BudgetedVkBlobAllocator::end_pass() {
     }
 }
 
-void BudgetedVkBlobAllocator::on_register() {
+void BudgetedVkBlobAllocator::on_register(std::atomic<size_t>* device_bound_bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!registered_) {
         registered_ = true;
+        device_bound_bytes_.store(device_bound_bytes, std::memory_order_release);
         const size_t total = bound_bytes_.load(std::memory_order_relaxed) +
                              bound_image_bytes_.load(std::memory_order_relaxed);
-        if (total > 0) {
-            g_total_budgeted_bound_bytes.fetch_add(total, std::memory_order_acq_rel);
+        if (total > 0 && device_bound_bytes != nullptr) {
+            device_bound_bytes->fetch_add(total, std::memory_order_acq_rel);
         }
     }
 }
@@ -639,10 +668,11 @@ void BudgetedVkBlobAllocator::on_unregister() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (registered_) {
         registered_ = false;
+        std::atomic<size_t>* device_counter = device_bound_bytes_.exchange(nullptr, std::memory_order_acq_rel);
         const size_t total = bound_bytes_.load(std::memory_order_relaxed) +
                              bound_image_bytes_.load(std::memory_order_relaxed);
-        if (total > 0) {
-            g_total_budgeted_bound_bytes.fetch_sub(total, std::memory_order_acq_rel);
+        if (total > 0 && device_counter != nullptr) {
+            device_counter->fetch_sub(total, std::memory_order_acq_rel);
         }
     }
 }
@@ -692,8 +722,9 @@ void BudgetedVkBlobAllocator::clear() {
     image_block_index_.clear();
     bound_image_bytes_.store(0, std::memory_order_release);
 
-    if (registered_ && prev_total > 0) {
-        g_total_budgeted_bound_bytes.fetch_sub(prev_total, std::memory_order_acq_rel);
+    if (auto* device_counter = device_bound_bytes_.load(std::memory_order_relaxed);
+        registered_ && device_counter != nullptr && prev_total > 0) {
+        device_counter->fetch_sub(prev_total, std::memory_order_acq_rel);
     }
 }
 
@@ -788,8 +819,9 @@ ncnn::VkBufferMemory* BudgetedVkBlobAllocator::fastMalloc(size_t size) {
     buffer_block_index_[block_header->buffer] = buffer_blocks_.size();
     buffer_blocks_.push_back(std::move(block));
     bound_bytes_.fetch_add(new_block_size, std::memory_order_release);
-    if (registered_) {
-        g_total_budgeted_bound_bytes.fetch_add(new_block_size, std::memory_order_acq_rel);
+    if (auto* device_counter = device_bound_bytes_.load(std::memory_order_relaxed);
+        registered_ && device_counter != nullptr) {
+        device_counter->fetch_add(new_block_size, std::memory_order_acq_rel);
     }
 
     ncnn::VkBufferMemory* ptr = acquire_buffer_header();
@@ -962,8 +994,9 @@ ncnn::VkImageMemory* BudgetedVkBlobAllocator::fastMalloc(int w, int h, int c, si
     image_block_index_[block.memory] = image_blocks_.size();
     image_blocks_.push_back(std::move(block));
     bound_image_bytes_.fetch_add(new_block_size, std::memory_order_release);
-    if (registered_) {
-        g_total_budgeted_bound_bytes.fetch_add(new_block_size, std::memory_order_acq_rel);
+    if (auto* device_counter = device_bound_bytes_.load(std::memory_order_relaxed);
+        registered_ && device_counter != nullptr) {
+        device_counter->fetch_add(new_block_size, std::memory_order_acq_rel);
     }
 
     return ptr;
@@ -1005,9 +1038,11 @@ void seed_budgeted_blob_allocator(const ncnn::VulkanDevice* dev) {
     std::lock_guard<std::mutex> seed_lock(seed_mutex);
     {
         std::lock_guard<std::mutex> reg_lock(g_budgeted_registry_mutex);
-        for (const auto* candidate : g_budgeted_allocators) {
-            if (candidate->vkdev == dev && candidate->is_device_seeded()) {
-                return;
+        if (auto it = g_device_blob_states.find(dev); it != g_device_blob_states.end()) {
+            for (const auto* candidate : it->second->allocators) {
+                if (candidate->is_device_seeded()) {
+                    return;
+                }
             }
         }
     }
@@ -1469,6 +1504,7 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
                 net_->opt.use_fp16_packed = false;
                 net_->opt.use_fp16_storage = false;
                 net_->opt.use_fp16_arithmetic = false;
+                net_->opt.use_fp16_uniform = false;
                 net_->opt.use_int8_storage = false;
                 net_->opt.use_cooperative_matrix = false;
                 net_->opt.use_subgroup_ops = false;
@@ -1488,24 +1524,19 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
                 if (!profile) {
                     fallback_cpu("GPU lacks frozen SPIR-V pack features");
                 } else {
-                    apply_profile(net_->opt, *profile, caps.subgroup_ops, caps.discrete);
+                    apply_profile(net_->opt, *profile, caps.subgroup_ops, caps.discrete, caps.fp16_uniform);
                     net_->opt.openmp_blocktime = detail::resolve_openmp_blocktime(
                         kIsAndroid, default_opt.openmp_blocktime, openmp_blocktime_env,
                         /*is_gpu=*/true);
                     net_->opt.num_threads = 1;
-                    LOG_INFO(
-                        "Engine",
-                        "Vulkan precision profile={} key=0x{:x} fp16_packed={:d} "
-                        "fp16_storage={:d} fp16_arithmetic={:d} int8_storage={:d} "
-                        "local_memory={:d} cooperative_matrix={:d} subgroup_ops={:d}",
-                        profile_name(*profile), option_key(net_->opt),
-                        net_->opt.use_fp16_packed,
-                        net_->opt.use_fp16_storage,
-                        net_->opt.use_fp16_arithmetic,
-                        net_->opt.use_int8_storage,
-                        net_->opt.use_shader_local_memory,
-                        net_->opt.use_cooperative_matrix,
-                        net_->opt.use_subgroup_ops);
+                    LOG_INFO("Engine",
+                             "Vulkan precision profile={} key=0x{:x} fp16_packed={:d} "
+                             "fp16_storage={:d} fp16_arithmetic={:d} fp16_uniform={:d} int8_storage={:d} "
+                             "local_memory={:d} cooperative_matrix={:d} subgroup_ops={:d}",
+                             profile_name(*profile), option_key(net_->opt), net_->opt.use_fp16_packed,
+                             net_->opt.use_fp16_storage, net_->opt.use_fp16_arithmetic, net_->opt.use_fp16_uniform,
+                             net_->opt.use_int8_storage, net_->opt.use_shader_local_memory,
+                             net_->opt.use_cooperative_matrix, net_->opt.use_subgroup_ops);
                 }
             }
         } else {
@@ -2559,6 +2590,7 @@ auto NCNNEngineImpl::process_u8(
         blend_tile_pipeline_.reset();
         accumulate_tta_tile_pipeline_.reset();
         normalize_output_pipeline_.reset();
+        normalize_to_dst_output_pipeline_.reset();
         normalize_quantize_output_pipeline_.reset();
         gpu_crop_pipeline_ready_ = false;
         gpu_crop_u8_pipeline_ready_ = false;

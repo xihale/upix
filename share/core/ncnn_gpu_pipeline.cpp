@@ -35,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <expected>
@@ -565,12 +566,23 @@ bool should_use_direct_staging_shaders(const ncnn::GpuInfo& info) noexcept {
     const auto& mem_props = info.physicalDeviceMemoryProperties();
     constexpr VkMemoryPropertyFlags kUnifiedFlags =
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-    bool has_unified_memory = false;
+    uint32_t unified_heap_index = UINT32_MAX;
+    uint32_t device_local_heap_index = UINT32_MAX;
     for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-        if ((mem_props.memoryTypes[i].propertyFlags & kUnifiedFlags) == kUnifiedFlags) {
-            has_unified_memory = true;
-            break;
+        const VkMemoryPropertyFlags flags = mem_props.memoryTypes[i].propertyFlags;
+        if (unified_heap_index == UINT32_MAX && (flags & kUnifiedFlags) == kUnifiedFlags) {
+            unified_heap_index = mem_props.memoryTypes[i].heapIndex;
         }
+        if (device_local_heap_index == UINT32_MAX && (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 &&
+            (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
+            device_local_heap_index = mem_props.memoryTypes[i].heapIndex;
+        }
+    }
+    bool has_unified_memory = unified_heap_index < mem_props.memoryHeapCount;
+    if (has_unified_memory && device_local_heap_index < mem_props.memoryHeapCount &&
+        device_local_heap_index < unified_heap_index &&
+        mem_props.memoryHeaps[device_local_heap_index].size > mem_props.memoryHeaps[unified_heap_index].size) {
+        has_unified_memory = false;
     }
     return should_use_direct_staging_shaders_from(info.type(), has_unified_memory,
                                                   std::getenv("UPIX_GPU_DIRECT_STAGING"));
@@ -728,9 +740,40 @@ void replicate_pad_hwc(const float* src, int w, int h, int c, int pad,
 
 namespace detail {
 
-struct FloatStreamSlot {
-    explicit FloatStreamSlot(std::shared_ptr<std::mutex> submit_mutex = {}) : submitter(std::move(submit_mutex)) {}
+namespace {
 
+struct VulkanDeviceSubmitMutexRegistry {
+    std::mutex mutex;
+    std::unordered_map<const ncnn::VulkanDevice*, std::shared_ptr<std::mutex>> by_device;
+};
+
+VulkanDeviceSubmitMutexRegistry& vulkan_device_submit_mutex_registry() {
+    static VulkanDeviceSubmitMutexRegistry registry;
+    return registry;
+}
+
+} // namespace
+
+std::shared_ptr<std::mutex> acquire_vulkan_device_submit_mutex(const ncnn::VulkanDevice* vkdev) {
+    if (vkdev == nullptr) {
+        return std::make_shared<std::mutex>();
+    }
+    auto& registry = vulkan_device_submit_mutex_registry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto& entry = registry.by_device[vkdev];
+    if (!entry) {
+        entry = std::make_shared<std::mutex>();
+    }
+    return entry;
+}
+
+void clear_vulkan_device_submit_mutexes() {
+    auto& registry = vulkan_device_submit_mutex_registry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.by_device.clear();
+}
+
+struct FloatStreamSlot {
     std::unique_ptr<ncnn::VkCompute> cmd;
     ncnn::VkAllocator* blob_allocator = nullptr;
     ncnn::VkAllocator* staging_allocator = nullptr;
@@ -750,16 +793,15 @@ struct FloatStreamSlot {
 };
 
 struct FloatStreamState {
-    std::shared_ptr<std::mutex> submit_mutex;
     FloatStreamSlot slots[2];
     size_t head = 0;
     size_t tail = 0;
     size_t inflight = 0;
     bool stalled = false;
 
-    FloatStreamState()
-        : submit_mutex(std::make_shared<std::mutex>()),
-          slots{FloatStreamSlot(submit_mutex), FloatStreamSlot(submit_mutex)} {}
+    std::shared_ptr<std::mutex> submit_mutex;
+    explicit FloatStreamState(const ncnn::VulkanDevice* vkdev)
+        : submit_mutex(acquire_vulkan_device_submit_mutex(vkdev)) {}
 };
 
 void FloatStreamStateDeleter::operator()(FloatStreamState* ptr) const noexcept {
@@ -1002,7 +1044,7 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
     }
 
     if (!float_stream_) {
-        float_stream_.reset(new detail::FloatStreamState());
+        float_stream_.reset(new detail::FloatStreamState(vkdev_));
     }
     detail::FloatStreamSlot& slot = float_stream_->slots[0];
 
@@ -1163,7 +1205,7 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
         slot.device_keepalive.push_back(std::move(out_gpu_hwc));
     }
 
-    const int ret = cmd.submit_and_wait();
+    const int ret = detail::submit_and_wait_locked(cmd, float_stream_->submit_mutex);
     if (ret != 0) {
         return std::unexpected(EngineError{17, std::format("Vulkan submit failed (error {})", ret),
                                            /*transient_gpu=*/true});
@@ -1218,7 +1260,7 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
     }
 
     if (!float_stream_) {
-        float_stream_.reset(new detail::FloatStreamState());
+        float_stream_.reset(new detail::FloatStreamState(vkdev_));
     }
     detail::FloatStreamState& stream = *float_stream_;
     if (stream.stalled) {
@@ -1545,17 +1587,19 @@ struct WatchdogSubmitter::State {
     };
     std::mutex mutex;
     std::condition_variable_any cv;
+    std::shared_ptr<std::mutex> submit_mutex;
     std::deque<Job> jobs;
     std::vector<std::jthread> threads;
 };
 
-WatchdogSubmitter::WatchdogSubmitter(size_t worker_count)
+WatchdogSubmitter::WatchdogSubmitter(size_t worker_count, std::shared_ptr<std::mutex> submit_mutex)
     : timeout_(std::chrono::duration_cast<std::chrono::milliseconds>(gpu_submit_watchdog_from_env())),
-      worker_count_(std::max<size_t>(1, worker_count)) {}
+      worker_count_(std::max<size_t>(1, worker_count)), submit_mutex_(std::move(submit_mutex)) {}
 
-WatchdogSubmitter::WatchdogSubmitter(size_t worker_count, std::chrono::milliseconds timeout_override)
-    : timeout_(timeout_override),
-      worker_count_(std::max<size_t>(1, worker_count)) {}
+WatchdogSubmitter::WatchdogSubmitter(size_t worker_count, std::chrono::milliseconds timeout_override,
+                                     std::shared_ptr<std::mutex> submit_mutex)
+    : timeout_(timeout_override), worker_count_(std::max<size_t>(1, worker_count)),
+      submit_mutex_(std::move(submit_mutex)) {}
 
 WatchdogSubmitter::~WatchdogSubmitter() {
     if (state_) {
@@ -1571,6 +1615,7 @@ void WatchdogSubmitter::ensure_threads_started() {
         return;
     }
     state_ = std::make_unique<State>();
+    state_->submit_mutex = submit_mutex_;
     state_->threads.reserve(worker_count_);
     for (size_t i = 0; i < worker_count_; ++i) {
         state_->threads.emplace_back([&st = *state_](std::stop_token stop_tok) {
@@ -1594,7 +1639,13 @@ void WatchdogSubmitter::ensure_threads_started() {
                     job = std::move(st.jobs.front());
                     st.jobs.pop_front();
                 }
-                const int rc = job.fn ? job.fn() : job.cmd->submit_and_wait();
+                int rc = 0;
+                if (st.submit_mutex) {
+                    std::lock_guard<std::mutex> submit_lock(*st.submit_mutex);
+                    rc = job.fn ? job.fn() : job.cmd->submit_and_wait();
+                } else {
+                    rc = job.fn ? job.fn() : job.cmd->submit_and_wait();
+                }
                 job.result.set_value(rc);
             }
         });
@@ -1659,7 +1710,7 @@ auto WatchdogSubmitter::wait_inflight(std::future<int>& future) -> std::expected
 
 auto WatchdogSubmitter::submit(ncnn::VkCompute& cmd) -> std::expected<int, EngineError> {
     if (timeout_.count() <= 0 && !state_) {
-        return cmd.submit_and_wait();
+        return submit_and_wait_locked(cmd, submit_mutex_);
     }
     std::future<int> future = submit_async(cmd);
     return wait_inflight(future);
@@ -1674,19 +1725,16 @@ struct SlotSubmitter::State {
     std::atomic<uint32_t> phase{kIdle};
     std::binary_semaphore work_sem{0};
     std::binary_semaphore done_sem{0};
-    std::shared_ptr<std::mutex> submit_mutex;
     ncnn::VkCompute* cmd = nullptr;
     std::function<int()> fn;
     int result = 0;
     std::thread worker;
 };
 
-SlotSubmitter::SlotSubmitter(std::shared_ptr<std::mutex> submit_mutex)
-    : timeout_(std::chrono::duration_cast<std::chrono::milliseconds>(gpu_submit_watchdog_from_env())),
-      submit_mutex_(std::move(submit_mutex)) {}
+SlotSubmitter::SlotSubmitter()
+    : timeout_(std::chrono::duration_cast<std::chrono::milliseconds>(gpu_submit_watchdog_from_env())) {}
 
-SlotSubmitter::SlotSubmitter(std::chrono::milliseconds timeout_override, std::shared_ptr<std::mutex> submit_mutex)
-    : timeout_(timeout_override), submit_mutex_(std::move(submit_mutex)) {}
+SlotSubmitter::SlotSubmitter(std::chrono::milliseconds timeout_override) : timeout_(timeout_override) {}
 
 SlotSubmitter::~SlotSubmitter() {
     if (state_) {
@@ -1703,7 +1751,6 @@ void SlotSubmitter::ensure_thread_started() {
         return;
     }
     state_ = std::make_unique<State>();
-    state_->submit_mutex = submit_mutex_;
     State* st = state_.get();
     st->worker = std::thread([st]() {
         while (true) {
@@ -1711,13 +1758,7 @@ void SlotSubmitter::ensure_thread_started() {
             if (st->phase.load(std::memory_order_acquire) == State::kStop) {
                 return;
             }
-            int rc = 0;
-            if (st->submit_mutex) {
-                std::lock_guard<std::mutex> submit_lock(*st->submit_mutex);
-                rc = st->fn ? st->fn() : st->cmd->submit_and_wait();
-            } else {
-                rc = st->fn ? st->fn() : st->cmd->submit_and_wait();
-            }
+            const int rc = st->fn ? st->fn() : st->cmd->submit_and_wait();
             st->result = rc;
             st->cmd = nullptr;
             if (st->fn) {

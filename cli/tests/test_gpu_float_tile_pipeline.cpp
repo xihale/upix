@@ -25,6 +25,7 @@
 #include <fstream>
 #include <print>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -243,6 +244,7 @@ void test_vulkan_float_tile_band_ring(const char* self_exe) {
             {48, 70, 32, 4, 1},  // partial trailing band (140 % 56 = 28)
             {57, 43, 32, 8, 2},  // odd dims + partial trailing band (86 % 48 = 38)
             {96, 176, 64, 8, 3}, // 3-band ring wrap on a 2-slot ring (352 / 112 -> 4 bands)
+            {128, 96, 16, 4, 4}, // many small tiles spanning multiple chunks sharing row bands
         };
 
         for (const auto& cs : cases) {
@@ -256,16 +258,24 @@ void test_vulkan_float_tile_band_ring(const char* self_exe) {
                       .process_image(in.data(), cpu_ref.data(), cs.w, cs.h, 3, *cpu_engine, cfg, {}, no_cancel)
                       .has_value());
 
+            const auto caller_tid = std::this_thread::get_id();
             std::vector<float> first_run;
             for (int round = 0; round < 3; ++round) {
                 std::vector<float> gpu_out(out_elems, -1.0f);
                 int last_completed = 0;
                 int callback_count = 0;
+                bool saw_async_publisher_thread = false;
                 auto res = gpu_engine->process_tiles_gpu(
                     in.data(), gpu_out.data(), cs.w, cs.h, 3, regions, cfg,
                     [&](const ProcessingProgress& p) {
-                        CHECK(p.completed_tiles >= last_completed);
+                        CHECK(p.completed_tiles == last_completed + 1);
                         CHECK(p.total_tiles == static_cast<int>(regions.size()));
+                        const auto& expected_region = regions[static_cast<size_t>(p.completed_tiles - 1)];
+                        CHECK(p.current_tile_x == static_cast<uint32_t>(expected_region.x));
+                        CHECK(p.current_tile_y == static_cast<uint32_t>(expected_region.y));
+                        if (std::this_thread::get_id() != caller_tid) {
+                            saw_async_publisher_thread = true;
+                        }
                         last_completed = p.completed_tiles;
                         callback_count++;
                     },
@@ -273,6 +283,7 @@ void test_vulkan_float_tile_band_ring(const char* self_exe) {
                 CHECK(res.has_value());
                 CHECK(last_completed == static_cast<int>(regions.size()));
                 CHECK(callback_count == static_cast<int>(regions.size()));
+                CHECK(saw_async_publisher_thread);
 
                 const float diff = max_abs_diff_f32(gpu_out, cpu_ref);
                 CHECK(diff < 0.005f);
@@ -283,7 +294,7 @@ void test_vulkan_float_tile_band_ring(const char* self_exe) {
                 }
             }
         }
-        std::println("1. partial trailing bands, ring wrap, and consecutive pool reuse: OK");
+        std::println("1. partial trailing bands, ring wrap, async progress, and consecutive pool reuse: OK");
     }
 
     // 3. unload_model() teardown and reload recovery.

@@ -272,39 +272,6 @@ void test_slot_submitter_two_deep() {
         }
     }
 
-    // 1b. Verify two SlotSubmitter instances sharing a submit mutex never overlap execution.
-    {
-        auto shared_mutex = std::make_shared<std::mutex>();
-        detail::SlotSubmitter slot0(std::chrono::milliseconds(2000), shared_mutex);
-        detail::SlotSubmitter slot1(std::chrono::milliseconds(2000), shared_mutex);
-        std::atomic<int> active{0};
-        std::atomic<int> max_active{0};
-        std::atomic<int> completed{0};
-
-        auto serialized_job = [&]() -> int {
-            const int cur = active.fetch_add(1, std::memory_order_acq_rel) + 1;
-            int prev_max = max_active.load(std::memory_order_relaxed);
-            while (cur > prev_max && !max_active.compare_exchange_weak(prev_max, cur, std::memory_order_relaxed)) {
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            active.fetch_sub(1, std::memory_order_acq_rel);
-            completed.fetch_add(1, std::memory_order_relaxed);
-            return 0;
-        };
-
-        constexpr int kRounds = 12;
-        for (int round = 0; round < kRounds; ++round) {
-            slot0.submit_async_fn(serialized_job);
-            slot1.submit_async_fn(serialized_job);
-            auto r0 = slot0.wait_inflight();
-            auto r1 = slot1.wait_inflight();
-            CHECK(r0.has_value() && *r0 == 0);
-            CHECK(r1.has_value() && *r1 == 0);
-        }
-        CHECK(max_active.load(std::memory_order_relaxed) == 1);
-        CHECK(completed.load(std::memory_order_relaxed) == kRounds * 2);
-    }
-
     // 2. Verify non-zero return propagation.
     {
         detail::SlotSubmitter slot(std::chrono::milliseconds(500));

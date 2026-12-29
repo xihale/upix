@@ -507,6 +507,34 @@ struct U8QueueVramBudget {
     constexpr size_t total_bytes() const noexcept { return resident_bytes + max_working_set_bytes; }
 };
 
+// Separates whole-image input upload staging (allocated on vk_ctx) from
+// per-band output download staging (allocated on chunk slot_vk_ctx[0..1]) so
+// chunk slots retain warm band staging buffers even when whole-image input
+// exceeds gpu_staging_retention_budget_bytes().
+struct U8QueueStagingBudget {
+    size_t input_staging_bytes = 0;
+    size_t slot_staging_bytes = 0;
+
+    constexpr void add_task(size_t in_total_bytes, size_t band_u8_words) noexcept {
+        input_staging_bytes += (in_total_bytes + 3u) & ~size_t(3u);
+        slot_staging_bytes += band_u8_words * 4u;
+    }
+};
+
+struct PipelineStagingBytes {
+    size_t main_ctx_bytes = 0;
+    size_t slot_ctx_bytes = 0;
+};
+
+constexpr PipelineStagingBytes compute_float_tile_staging_bytes(bool use_gpu_crop, size_t in_total_full,
+                                                                size_t band_acc_elems) noexcept {
+    const size_t band_bytes = band_acc_elems * sizeof(float);
+    if (use_gpu_crop) {
+        return {in_total_full * sizeof(float), band_bytes};
+    }
+    return {band_bytes, 0};
+}
+
 inline void report_tile_progress_step(const TileRegion& region, ProcessingProgress& progress,
                                       const std::function<void(const ProcessingProgress&)>& progress_callback) {
     progress.completed_tiles++;
@@ -817,14 +845,32 @@ inline ncnn::VkMat flat_1d_vkmat_prefix(const ncnn::VkMat& src, size_t elems) {
     return view;
 }
 
+// Process-wide per-VulkanDevice submit mutex registry. Concurrent engines and
+// pipelines sharing one ncnn::VulkanDevice* serialize submit_and_wait() on the
+// same mutex while distinct devices submit in parallel. Null returns a fresh
+// standalone mutex; clear_vulkan_device_submit_mutexes() drops map entries on
+// global Vulkan teardown without invalidating shared_ptrs held by live or
+// abandoned threads.
+std::shared_ptr<std::mutex> acquire_vulkan_device_submit_mutex(const ncnn::VulkanDevice* vkdev);
+void clear_vulkan_device_submit_mutexes();
+
+inline int submit_and_wait_locked(ncnn::VkCompute& cmd, const std::shared_ptr<std::mutex>& submit_mutex) {
+    if (submit_mutex) {
+        std::lock_guard<std::mutex> submit_lock(*submit_mutex);
+        return cmd.submit_and_wait();
+    }
+    return cmd.submit_and_wait();
+}
+
 // Bounded-wait wrapper around ncnn::VkCompute::submit_and_wait() honoring
 // gpu_submit_watchdog_from_env(). On timeout the worker thread is detached and
 // leaked, and the caller must likewise leak any VkCompute / VkMat / allocators
 // still referenced by the hung command before returning submit_stalled=true.
 class WatchdogSubmitter {
 public:
-    explicit WatchdogSubmitter(size_t worker_count = 1);
-    WatchdogSubmitter(size_t worker_count, std::chrono::milliseconds timeout_override);
+    explicit WatchdogSubmitter(size_t worker_count = 1, std::shared_ptr<std::mutex> submit_mutex = {});
+    WatchdogSubmitter(size_t worker_count, std::chrono::milliseconds timeout_override,
+                      std::shared_ptr<std::mutex> submit_mutex = {});
     ~WatchdogSubmitter();
     WatchdogSubmitter(const WatchdogSubmitter&) = delete;
     WatchdogSubmitter& operator=(const WatchdogSubmitter&) = delete;
@@ -839,6 +885,7 @@ private:
     struct State;
     std::chrono::milliseconds timeout_;
     size_t worker_count_;
+    std::shared_ptr<std::mutex> submit_mutex_;
     std::unique_ptr<State> state_;
 };
 
@@ -848,8 +895,8 @@ private:
 // preserving the bounded watchdog timeout and abandon-and-leak stall policy.
 class SlotSubmitter {
 public:
-    explicit SlotSubmitter(std::shared_ptr<std::mutex> submit_mutex = {});
-    explicit SlotSubmitter(std::chrono::milliseconds timeout_override, std::shared_ptr<std::mutex> submit_mutex = {});
+    SlotSubmitter();
+    explicit SlotSubmitter(std::chrono::milliseconds timeout_override);
     ~SlotSubmitter();
     SlotSubmitter(const SlotSubmitter&) = delete;
     SlotSubmitter& operator=(const SlotSubmitter&) = delete;
@@ -863,7 +910,6 @@ private:
     void ensure_thread_started();
     struct State;
     std::chrono::milliseconds timeout_;
-    std::shared_ptr<std::mutex> submit_mutex_;
     std::unique_ptr<State> state_;
 };
 

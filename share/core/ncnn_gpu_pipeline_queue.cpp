@@ -325,7 +325,8 @@ struct U8QueueRuntimeState {
     WatchdogSubmitter watchdog_submitter;
     PooledHostPublisher host_publisher;
 
-    U8QueueRuntimeState() : watchdog_submitter(1) {}
+    explicit U8QueueRuntimeState(const ncnn::VulkanDevice* vkdev)
+        : watchdog_submitter(1, acquire_vulkan_device_submit_mutex(vkdev)) {}
 };
 
 void U8QueueRuntimeStateDeleter::operator()(U8QueueRuntimeState* ptr) const noexcept {
@@ -503,7 +504,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         // the u8 input upload summed over tasks, plus the shared per-tile
         // working set counted once (max across tasks).
         // Nothing has been allocated yet — a refusal here is free.
-        size_t staging_pass_bytes = 0;
+        detail::U8QueueStagingBudget staging_budget;
         detail::U8QueueVramBudget preflight_vram;
         for (size_t i = 0; i < tasks.size(); ++i) {
             const auto& task = tasks[i];
@@ -514,9 +515,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             state.band_u8_words = (max_band_rows * state.out_width * state.out_channels + 3) / 4;
             const size_t in_total = static_cast<size_t>(task.input_width) * static_cast<size_t>(task.input_height) *
                                     static_cast<size_t>(state.in_channels);
-            staging_pass_bytes +=
-                ((in_total + 3u) & ~size_t(3u)) +
-                static_cast<size_t>(state.band_u8_words) * 4u;
+            staging_budget.add_task(in_total, static_cast<size_t>(state.band_u8_words));
             const size_t task_resident_bytes = detail::u8_queue_task_resident_bytes(
                 static_cast<size_t>(task.input_width), static_cast<size_t>(task.input_height),
                 static_cast<size_t>(state.out_width), static_cast<size_t>(state.out_height),
@@ -532,10 +531,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             return std::unexpected(*oom);
         }
 
-        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt, staging_pass_bytes};
+        detail::VkPipelineContext vk_ctx{vkdev_, net_->opt, staging_budget.input_staging_bytes};
         detail::VkPipelineContext slot_vk_ctx[2]{
-            {vkdev_, net_->opt, staging_pass_bytes},
-            {vkdev_, net_->opt, staging_pass_bytes},
+            {vkdev_, net_->opt, staging_budget.slot_staging_bytes},
+            {vkdev_, net_->opt, staging_budget.slot_staging_bytes},
         };
         struct StagingErrorGuard {
             detail::VkAllocGuard& guard;
@@ -565,7 +564,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         ncnn::Option& opt = vk_ctx.opt;
 
         if (!u8_queue_runtime_) {
-            u8_queue_runtime_.reset(new detail::U8QueueRuntimeState());
+            u8_queue_runtime_.reset(new detail::U8QueueRuntimeState(vkdev_));
         }
         detail::U8QueueRuntimeState* runtime = u8_queue_runtime_.get();
 

@@ -22,6 +22,7 @@
 //
 // Built as `test_gpu_blob_budget`.
 #include "core/ncnn_engine_impl.hpp"
+#include "core/ncnn_gpu_pipeline_internal.hpp"
 #include "core/vulkan_shaders.hpp"
 
 #include <gpu.h>
@@ -33,10 +34,10 @@
 #include <thread>
 #include <vector>
 
-using upix::detail::BudgetedVkBlobAllocator;
-using upix::detail::VkAllocGuard;
 using upix::detail::begin_budgeted_blob_pass;
+using upix::detail::BudgetedVkBlobAllocator;
 using upix::detail::coalesce_free_range;
+using upix::detail::compute_float_tile_staging_bytes;
 using upix::detail::end_budgeted_blob_pass;
 using upix::detail::gpu_blob_budget_from;
 using upix::detail::gpu_staging_retention_budget_from;
@@ -44,7 +45,9 @@ using upix::detail::is_budgeted_blob_allocator;
 using upix::detail::register_budgeted_blob_allocator;
 using upix::detail::seed_budgeted_blob_allocator;
 using upix::detail::trim_budgeted_blob_allocator;
+using upix::detail::U8QueueStagingBudget;
 using upix::detail::unregister_budgeted_blob_allocator;
+using upix::detail::VkAllocGuard;
 
 namespace {
 
@@ -143,6 +146,32 @@ int main() {
     CHECK(gpu_staging_retention_budget_from("") == 32 * kMB);
     CHECK(gpu_staging_retention_budget_from("bogus") == 32 * kMB);
     CHECK(gpu_staging_retention_budget_from("-4") == 32 * kMB);
+
+    // Separate input-upload vs per-band slot staging byte accounting (pure logic).
+    {
+        // U8 queue: whole-image input > 32 MB (e.g. 4000x3000x3 + 1 byte for alignment check)
+        // while per-band output is small (e.g. 6 MB).
+        U8QueueStagingBudget u8_budget;
+        u8_budget.add_task(36 * kMB + 1, (6 * kMB) / 4);
+        CHECK(u8_budget.input_staging_bytes == 36 * kMB + 4);
+        CHECK(u8_budget.slot_staging_bytes == 6 * kMB);
+        u8_budget.add_task(10 * kMB + 2, (4 * kMB) / 4);
+        CHECK(u8_budget.input_staging_bytes == 46 * kMB + 8);
+        CHECK(u8_budget.slot_staging_bytes == 10 * kMB);
+
+        // Float tile pipeline with GPU crop: vk_ctx accounts for whole-image float input,
+        // slot_vk_ctx[0..1] account only for per-band float output.
+        const auto float_gpu_crop = compute_float_tile_staging_bytes(
+            /*use_gpu_crop=*/true, /*in_total_full=*/12 * kMB, /*band_acc_elems=*/2 * kMB);
+        CHECK(float_gpu_crop.main_ctx_bytes == 48 * kMB);
+        CHECK(float_gpu_crop.slot_ctx_bytes == 8 * kMB);
+
+        // Float tile pipeline without GPU crop: slot_vk_ctx is unused, vk_ctx tracks band output.
+        const auto float_cpu_crop = compute_float_tile_staging_bytes(
+            /*use_gpu_crop=*/false, /*in_total_full=*/12 * kMB, /*band_acc_elems=*/2 * kMB);
+        CHECK(float_cpu_crop.main_ctx_bytes == 8 * kMB);
+        CHECK(float_cpu_crop.slot_ctx_bytes == 0);
+    }
 
     // ── 2. Allocator cap on a real device ───────────────────────────────────
     // macOS hosted runners segfault inside MoltenVK's create_gpu_instance —
@@ -439,21 +468,45 @@ int main() {
         q0.clear();
         q1.clear();
 
-        // 3b. Active-pass protection: q0 holds an active pass with fully-free
-        // blocks mid-pass; q1 finishes and trims. q0 MUST NOT be evicted;
-        // q1 is trimmed below its own cap to satisfy the shared budget.
+        // 3b. Active-pass protection + fair-share floor: q0 holds an active pass
+        // with fully-free blocks mid-pass; q1 finishes and trims. q0 MUST NOT be
+        // evicted, and q1 stops Phase 3 self-eviction at its fair share (32 MB)
+        // instead of draining below fair_share. Once q0 finishes and trims,
+        // combined idle bytes converge to <= budget.
         begin_budgeted_blob_pass(&q0);
         CHECK(alloc_and_free_blocks(q0, 3)); // 48 MB, still in active pass!
         begin_budgeted_blob_pass(&q1);
-        CHECK(alloc_and_free_blocks(q1, 3)); // 48 MB
+        CHECK(alloc_and_free_blocks(q1, 3)); // 48 MB; combined = 96 MB > 64 + 8 MB
         end_budgeted_blob_pass(&q1);
         trim_budgeted_blob_allocator(&q1);
 
         CHECK(q0.bound_bytes() == 3 * tile16); // untouched while active
-        CHECK(q1.bound_bytes() <= 1 * tile16); // trimmed below own cap
-        CHECK(q0.bound_bytes() + q1.bound_bytes() <= budget);
+        CHECK(q1.bound_bytes() == 2 * tile16); // trimmed to fair_share (32 MB), not drained
 
         end_budgeted_blob_pass(&q0);
+        trim_budgeted_blob_allocator(&q0);
+        CHECK(q0.bound_bytes() + q1.bound_bytes() <= budget);
+
+        q0.clear();
+        q1.clear();
+
+        // 3b-2. Active sibling holds > budget while finishing sibling is already
+        // at fair_share: finishing sibling suffers zero evictions while sibling
+        // is active, then idle bytes converge once the sibling completes.
+        begin_budgeted_blob_pass(&q0);
+        CHECK(alloc_and_free_blocks(q0, 4)); // 64 MB active
+        begin_budgeted_blob_pass(&q1);
+        CHECK(alloc_and_free_blocks(q1, 2)); // 32 MB == fair_share; combined = 96 MB
+        end_budgeted_blob_pass(&q1);
+        trim_budgeted_blob_allocator(&q1);
+
+        CHECK(q0.bound_bytes() == 4 * tile16); // untouched while active
+        CHECK(q1.bound_bytes() == 2 * tile16); // fair_share retained with zero evictions
+
+        end_budgeted_blob_pass(&q0);
+        trim_budgeted_blob_allocator(&q0);
+        CHECK(q0.bound_bytes() + q1.bound_bytes() <= budget);
+
         q0.clear();
         q1.clear();
 
@@ -603,6 +656,65 @@ int main() {
         CHECK(w0.bound_bytes() == 4 * tile16); // only over-share queue evicted (96 -> 64 MB)
     }
 
+    // ── 3g. Per-VulkanDevice budget isolation (zero cross-device evictions) ──
+    {
+        struct ScopedReg {
+            BudgetedVkBlobAllocator* a;
+            explicit ScopedReg(BudgetedVkBlobAllocator* ptr) : a(ptr) { register_budgeted_blob_allocator(a); }
+            ~ScopedReg() { unregister_budgeted_blob_allocator(a); }
+        };
+
+        auto alloc_and_free_blocks = [&](BudgetedVkBlobAllocator& a, int count) {
+            std::vector<ncnn::VkBufferMemory*> ptrs;
+            ptrs.reserve(static_cast<size_t>(count));
+            for (int i = 0; i < count; ++i) {
+                ncnn::VkBufferMemory* p = a.fastMalloc(tile16);
+                if (p == nullptr) return false;
+                ptrs.push_back(p);
+            }
+            for (ncnn::VkBufferMemory* p : ptrs) {
+                a.fastFree(p);
+            }
+            return true;
+        };
+
+        // Use a real second VulkanDevice when available, or a distinct opaque
+        // budget_device key on single-GPU hosts (key is never dereferenced).
+        ncnn::VulkanDevice* dev1_real = (ncnn::get_gpu_count() >= 2) ? ncnn::get_gpu_device(1) : nullptr;
+        const ncnn::VulkanDevice* dev1_key =
+            (dev1_real != nullptr) ? dev1_real
+                                   : reinterpret_cast<const ncnn::VulkanDevice*>(reinterpret_cast<uintptr_t>(dev) + 1);
+        ncnn::VulkanDevice* dev1_vk = (dev1_real != nullptr) ? dev1_real : dev;
+
+        BudgetedVkBlobAllocator d0_q0(dev, budget);
+        BudgetedVkBlobAllocator d1_q0(dev1_vk, budget, /*device_seeded=*/false, dev1_key);
+        ScopedReg reg_d0(&d0_q0);
+        ScopedReg reg_d1(&d1_q0);
+
+        // Each device holds 48 MB <= 64 MB cap; combined across devices is 96 MB
+        // (> 64 MB + 8 MB hysteresis). Trimming on either device must NOT evict
+        // anything on the other device or on itself.
+        CHECK(alloc_and_free_blocks(d0_q0, 3)); // 48 MB on dev 0
+        CHECK(alloc_and_free_blocks(d1_q0, 3)); // 48 MB on dev 1
+        begin_budgeted_blob_pass(&d0_q0);
+        end_budgeted_blob_pass(&d0_q0);
+        trim_budgeted_blob_allocator(&d0_q0);
+        CHECK(d0_q0.bound_bytes() == 3 * tile16);
+        CHECK(d1_q0.bound_bytes() == 3 * tile16);
+
+        // Exceeding budget on dev 0 (80 MB > 64 MB + 8 MB) trims ONLY dev 0
+        // down to <= 64 MB while leaving dev 1's 48 MB completely untouched.
+        CHECK(alloc_and_free_blocks(d0_q0, 5)); // 80 MB on dev 0
+        begin_budgeted_blob_pass(&d0_q0);
+        end_budgeted_blob_pass(&d0_q0);
+        trim_budgeted_blob_allocator(&d0_q0);
+        CHECK(d0_q0.bound_bytes() <= budget);
+        CHECK(d1_q0.bound_bytes() == 3 * tile16);
+
+        d0_q0.clear();
+        d1_q0.clear();
+    }
+
     // ── 4. VkAllocGuard active-pass tracking on seeded device allocators ────
     seed_budgeted_blob_allocator(dev);
     const bool budget_enabled =
@@ -655,6 +767,46 @@ int main() {
             {
                 VkAllocGuard guard{dev, b3, s3, 128 * kMB};
                 CHECK(!guard.will_retain_staging());
+            }
+
+            // Separated upload vs per-band slot staging retention: even when
+            // whole-image input exceeds the 32 MB retention cap, slot guards
+            // receiving per-band staging bytes retain their warm staging buffers.
+            {
+                U8QueueStagingBudget u8_budget;
+                u8_budget.add_task(48 * kMB, (8 * kMB) / 4);
+                const auto float_budget = compute_float_tile_staging_bytes(
+                    /*use_gpu_crop=*/true, /*in_total_full=*/12 * kMB, /*band_acc_elems=*/2 * kMB);
+
+                ncnn::VkAllocator* b_in = dev->acquire_blob_allocator();
+                ncnn::VkAllocator* s_in = dev->acquire_staging_allocator();
+                ncnn::VkAllocator* b_slot0 = dev->acquire_blob_allocator();
+                ncnn::VkAllocator* s_slot0 = dev->acquire_staging_allocator();
+                ncnn::VkAllocator* b_slot1 = dev->acquire_blob_allocator();
+                ncnn::VkAllocator* s_slot1 = dev->acquire_staging_allocator();
+                {
+                    VkAllocGuard main_u8_guard{dev, b_in, s_in, u8_budget.input_staging_bytes};
+                    VkAllocGuard slot0_u8_guard{dev, b_slot0, s_slot0, u8_budget.slot_staging_bytes};
+                    VkAllocGuard slot1_u8_guard{dev, b_slot1, s_slot1, u8_budget.slot_staging_bytes};
+                    CHECK(!main_u8_guard.will_retain_staging());
+                    CHECK(slot0_u8_guard.will_retain_staging());
+                    CHECK(slot1_u8_guard.will_retain_staging());
+                }
+
+                ncnn::VkAllocator* fb_in = dev->acquire_blob_allocator();
+                ncnn::VkAllocator* fs_in = dev->acquire_staging_allocator();
+                ncnn::VkAllocator* fb_slot0 = dev->acquire_blob_allocator();
+                ncnn::VkAllocator* fs_slot0 = dev->acquire_staging_allocator();
+                ncnn::VkAllocator* fb_slot1 = dev->acquire_blob_allocator();
+                ncnn::VkAllocator* fs_slot1 = dev->acquire_staging_allocator();
+                {
+                    VkAllocGuard main_float_guard{dev, fb_in, fs_in, float_budget.main_ctx_bytes};
+                    VkAllocGuard slot0_float_guard{dev, fb_slot0, fs_slot0, float_budget.slot_ctx_bytes};
+                    VkAllocGuard slot1_float_guard{dev, fb_slot1, fs_slot1, float_budget.slot_ctx_bytes};
+                    CHECK(!main_float_guard.will_retain_staging());
+                    CHECK(slot0_float_guard.will_retain_staging());
+                    CHECK(slot1_float_guard.will_retain_staging());
+                }
             }
         }
 

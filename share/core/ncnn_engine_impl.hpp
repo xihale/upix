@@ -157,10 +157,11 @@ ncnn::VkAllocator* acquire_budgeted_blob_allocator(ncnn::VulkanDevice* dev);
 
 // Called by VkAllocGuard's constructor/destructor to track active GPU passes
 // per seeded allocator and, at the proven-quiescent point of a pipeline pass
-// (all submits waited), enforce the shared global cap across all seeded
-// allocators with hysteresis and a fair per-queue floor: over-share idle
-// queues are evicted first, and active allocators (active_passes > 0) are
-// never evicted.
+// (all submits waited), enforce the per-device cap across all seeded
+// allocators on the same VulkanDevice with hysteresis and a fair per-queue
+// floor: over-share idle queues are evicted first, active allocators
+// (active_passes > 0) are never evicted, and a finishing queue keeps its fair
+// share while a sibling on the same device is still active.
 void begin_budgeted_blob_pass(ncnn::VkAllocator* allocator);
 void end_budgeted_blob_pass(ncnn::VkAllocator* allocator);
 void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator);
@@ -178,8 +179,8 @@ bool is_budgeted_blob_allocator(const ncnn::VkAllocator* allocator);
 // the cap), so the working-set peak becomes max(budget, live set + 1 block).
 class BudgetedVkBlobAllocator final : public ncnn::VkAllocator {
 public:
-    BudgetedVkBlobAllocator(const ncnn::VulkanDevice* dev, size_t budget_bytes,
-                            bool device_seeded = false);
+    BudgetedVkBlobAllocator(const ncnn::VulkanDevice* dev, size_t budget_bytes, bool device_seeded = false,
+                            const ncnn::VulkanDevice* budget_device = nullptr);
     ~BudgetedVkBlobAllocator() override;
 
     void clear() override;
@@ -191,6 +192,8 @@ public:
 
     size_t budget_bytes() const { return budget_bytes_; }
     bool is_device_seeded() const { return device_seeded_; }
+    const ncnn::VulkanDevice* budget_device() const { return budget_device_; }
+    std::atomic<size_t>* device_bound_bytes() const { return device_bound_bytes_.load(std::memory_order_acquire); }
     // Total bytes bound to the driver across buffer/image blocks (cache + live).
     size_t bound_bytes() const;
     size_t bound_image_bytes() const;
@@ -200,7 +203,7 @@ public:
     void begin_pass();
     void end_pass();
 
-    void on_register();
+    void on_register(std::atomic<size_t>* device_bound_bytes);
     void on_unregister();
 
     // Release fully-free blocks (buffer + image) back to the driver until the
@@ -256,6 +259,8 @@ private:
     std::atomic<size_t> bound_bytes_{0};
     std::atomic<size_t> bound_image_bytes_{0};
     std::atomic<size_t> active_passes_{0};
+    const ncnn::VulkanDevice* budget_device_ = nullptr;
+    std::atomic<std::atomic<size_t>*> device_bound_bytes_{nullptr};
     bool registered_ = false;
     bool device_seeded_ = false;
 };
@@ -367,6 +372,7 @@ private:
     std::shared_ptr<ncnn::Pipeline> blend_tile_pipeline_;
     std::shared_ptr<ncnn::Pipeline> accumulate_tta_tile_pipeline_;
     std::shared_ptr<ncnn::Pipeline> normalize_output_pipeline_;
+    std::shared_ptr<ncnn::Pipeline> normalize_to_dst_output_pipeline_;
     std::shared_ptr<ncnn::Pipeline> normalize_quantize_output_pipeline_;
     bool gpu_layout_pipeline_ready_ = false;
     bool gpu_layout_u8_pipeline_ready_ = false;
