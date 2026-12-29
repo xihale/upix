@@ -6,6 +6,11 @@ import { supportsWasmSimd128 } from '../wasm-bridge.js';
 import { t } from '../../i18n/index.js';
 
 export const MAX_WASM_WORKERS = 16;
+export const DEFAULT_WASM_MEMORY_BUDGET_BYTES = 512 * 1024 * 1024;
+export const MIN_WASM_MEMORY_BUDGET_BYTES = 192 * 1024 * 1024;
+export const MAX_WASM_MEMORY_BUDGET_BYTES = 512 * 1024 * 1024;
+export const WASM_WORKER_OVERHEAD_BYTES = 32 * 1024 * 1024;
+export const WASM_WEIGHT_EXPANSION_FACTOR = 2;
 export const POWER_PREFERENCES = ['default', 'low-power', 'high-performance'];
 
 export function normalizePowerPreference(value) {
@@ -21,9 +26,52 @@ export function webGpuAdapterOptions(powerPreference) {
   return pref === 'default' ? undefined : { powerPreference: pref };
 }
 
-export function defaultThreadCount() {
-  const hw = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
-  return Math.max(1, Math.min(hw, 12));
+export function resolveWasmMemoryBudgetBytes(
+  deviceMemory = (typeof navigator !== 'undefined' ? navigator.deviceMemory : undefined),
+) {
+  const memGiB = Number(deviceMemory);
+  if (Number.isFinite(memGiB) && memGiB > 0) {
+    const scaled = Math.floor(memGiB * 64 * 1024 * 1024);
+    return Math.max(MIN_WASM_MEMORY_BUDGET_BYTES, Math.min(scaled, MAX_WASM_MEMORY_BUDGET_BYTES));
+  }
+  return DEFAULT_WASM_MEMORY_BUDGET_BYTES;
+}
+
+export function estimateWorkerMemoryBytes(modelBytes = 0) {
+  const rawBytes = Number(modelBytes);
+  const safeBytes = Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : 0;
+  return Math.ceil(safeBytes * WASM_WEIGHT_EXPANSION_FACTOR) + WASM_WORKER_OVERHEAD_BYTES;
+}
+
+export function memoryBudgetedThreadCount({
+  modelBytes = 0,
+  hardwareConcurrency = (typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : undefined),
+  deviceMemory = (typeof navigator !== 'undefined' ? navigator.deviceMemory : undefined),
+  memoryBudgetBytes = undefined,
+} = {}) {
+  const parsedHw = Number(hardwareConcurrency);
+  const hw = Number.isFinite(parsedHw) && parsedHw >= 1 ? Math.floor(parsedHw) : 4;
+  const hwCap = Math.max(1, Math.min(hw, 12));
+
+  const parsedModelBytes = Number(modelBytes);
+  if (!Number.isFinite(parsedModelBytes) || parsedModelBytes <= 0) {
+    return hwCap;
+  }
+
+  const parsedBudget = Number(memoryBudgetBytes);
+  const budget = Number.isFinite(parsedBudget) && parsedBudget > 0
+    ? parsedBudget
+    : resolveWasmMemoryBudgetBytes(deviceMemory);
+  const perWorker = estimateWorkerMemoryBytes(parsedModelBytes);
+  const memCap = Math.max(1, Math.floor(budget / perWorker));
+  return Math.max(1, Math.min(hwCap, memCap));
+}
+
+export function defaultThreadCount(modelBytesOrOptions = 0) {
+  if (modelBytesOrOptions && typeof modelBytesOrOptions === 'object') {
+    return memoryBudgetedThreadCount(modelBytesOrOptions);
+  }
+  return memoryBudgetedThreadCount({ modelBytes: modelBytesOrOptions });
 }
 
 /** Hard ceiling for worker count on this device: cores, never above 16. */
