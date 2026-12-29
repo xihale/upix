@@ -27,7 +27,7 @@ target("upix")
     if is_plat("linux", "bsd") then
         add_syslinks("vulkan", "dl", "pthread")
     elseif is_plat("windows", "mingw") then
-        add_syslinks("vulkan-1", "ws2_32", "iphlpapi")
+        add_syslinks("vulkan-1", "ws2_32", "iphlpapi", "advapi32")
     elseif is_plat("macosx") then
         add_frameworks("CoreFoundation")
         -- SDL3's Cocoa Vulkan loader resolves vkGetInstanceProcAddr via
@@ -130,6 +130,7 @@ target("upix")
         "src/main.cpp",
         "src/app/clipboard.cpp",
         "src/app/vk_backend.cpp",
+        "src/app/vk_driver_scope.cpp",
         "src/app/vk_texture.cpp",
         "src/app/vk_texture_decode.cpp",
         "src/app/notice_toast.cpp",
@@ -370,6 +371,22 @@ target("test_texture_upload_helpers")
     add_includedirs("src")
     add_files("tests/test_texture_upload_helpers.cpp")
     if is_plat("macosx") then
+        add_frameworks("CoreFoundation")
+    end
+    set_targetdir("$(projectdir)/desktop/build/tests")
+
+-- Headless Vulkan driver scoping & fallback policy test (Linux ICD discovery,
+-- Windows manifest classification, override preservation, RAII env restore,
+-- and unscoped retry orchestration; no GPU/SDL/Vulkan runtime needed).
+target("test_vk_driver_scope")
+    set_kind("binary")
+    set_default(false)
+    add_tests("default", {rundir = "$(projectdir)"})
+    add_includedirs("src")
+    add_files("tests/test_vk_driver_scope.cpp", "src/app/vk_driver_scope.cpp")
+    if is_plat("windows", "mingw") then
+        add_syslinks("advapi32")
+    elseif is_plat("macosx") then
         add_frameworks("CoreFoundation")
     end
     set_targetdir("$(projectdir)/desktop/build/tests")
