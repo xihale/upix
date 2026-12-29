@@ -848,6 +848,11 @@ class NativeImageProcessingRepository internal constructor(
                     AppLocale.localizedContext(context).getString(R.string.processing_error_local_avif)
                 )
             }
+            if (outputFormat == GIF_OUTPUT_FORMAT) {
+                throw IllegalArgumentException(
+                    AppLocale.localizedContext(context).getString(R.string.processing_error_local_gif)
+                )
+            }
             val settings = encoderSettings
             val sizing = outputSizingSettings
             val resolvedSize = resolveOutputDimensions(

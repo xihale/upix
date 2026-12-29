@@ -52,7 +52,7 @@
     <string name="home_stopping_processing">正在停止…</string>
     <string name="home_open_queue_cd">打开队列</string>
     <string name="home_animated_flatten_warning">检测到动图：Android 本地处理仅超分并导出首帧静态图。连接 Upix PC 端或使用桌面端 / CLI 可保留完整多帧动图。</string>
-    <string name="home_animated_remote_flatten_warning">检测到动图：当前输出格式仅支持静态图，将仅导出首帧。选择「跟随原图」或 WebP 可由 PC 端保留多帧动图。</string>
+    <string name="home_animated_remote_flatten_warning">检测到动图：当前输出格式仅支持静态图，将仅导出首帧。选择「跟随原图」、GIF 或 WebP 可由 PC 端保留多帧动图。</string>
 
     <!-- Home hero area -->
     <string name="hero_thumbnail_corrupted">已损坏</string>
@@ -283,6 +283,7 @@
     <string name="processing_error_save_output">保存输出文件失败</string>
     <string name="processing_error_unknown_processing">处理时发生未知错误</string>
     <string name="processing_error_local_avif">本地无法编码 AVIF。请连接 PC 远程处理，或改用 PNG/JPEG/WebP</string>
+    <string name="processing_error_local_gif">本地无法编码 GIF。请连接 PC 远程处理，或改用 PNG/JPEG/WebP</string>
     <string name="processing_error_unknown_failure">发生未知错误</string>
     <string name="processing_error_remote_upload_failed">远程上传失败</string>
     <string name="processing_error_pc_failed">PC 处理失败：%1$s</string>
@@ -333,6 +334,8 @@
     <string name="settings_encoder_avif_speed_hint">0-10，越大越快、体积越大（默认 6）</string>
     <string name="settings_encoder_avif_subsampling">色度子采样</string>
     <string name="home_output_format_avif_remote_only">本地未内置 AVIF 编码器，需连接 PC 远程处理</string>
+    <string name="home_output_format_gif_remote_only">本地未内置 GIF 编码器，需连接 PC 远程处理</string>
+    <string name="home_output_format_gif_pc_animated">在 PC 端保留多帧动图</string>
 
     <!-- Help screen -->
     <string name="help_step_1">选择图片或文件夹</string>

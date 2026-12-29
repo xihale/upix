@@ -5,10 +5,20 @@ import org.junit.Test
 
 class OutputFormatTest {
     @Test
-    fun outputFormatForExtensionRecognizesAvif() {
+    fun outputFormatForExtensionRecognizesAvifAndGif() {
         assertEquals("avif", outputFormatForExtension("avif"))
         assertEquals("avif", outputFormatForExtension(".AVIF"))
-        assertEquals("png", outputFormatForExtension("gif"))
+        assertEquals("gif", outputFormatForExtension("gif"))
+        assertEquals("gif", outputFormatForExtension(".GIF"))
+        assertEquals("png", outputFormatForExtension("bmp"))
+    }
+
+    @Test
+    fun normalizedOutputExtensionRecognizesGifAndAvif() {
+        assertEquals("gif", normalizedOutputExtension("loop.gif"))
+        assertEquals("gif", normalizedOutputExtension("LOOP.GIF"))
+        assertEquals("avif", normalizedOutputExtension("photo.avif"))
+        assertEquals("png", normalizedOutputExtension("unknown.bmp"))
     }
 
     @Test
@@ -59,6 +69,62 @@ class OutputFormatTest {
                 requested = OutputImageFormat.PNG,
                 overwriteOriginal = true,
                 writeAvif = false
+            )
+        )
+    }
+
+    @Test
+    fun followGifFallsBackToPngWhenLocal() {
+        assertEquals(
+            "png",
+            resolveOutputExtension(
+                displayName = "loop.gif",
+                requested = OutputImageFormat.FOLLOW,
+                overwriteOriginal = false,
+                writeAvif = false,
+                writeGif = false
+            )
+        )
+    }
+
+    @Test
+    fun followGifKeepsGifWhenRemote() {
+        assertEquals(
+            "gif",
+            resolveOutputExtension(
+                displayName = "loop.gif",
+                requested = OutputImageFormat.FOLLOW,
+                overwriteOriginal = false,
+                writeAvif = false,
+                writeGif = true
+            )
+        )
+    }
+
+    @Test
+    fun forcedGifKeepsExtensionEvenLocally() {
+        assertEquals(
+            "gif",
+            resolveOutputExtension(
+                displayName = "photo.webp",
+                requested = OutputImageFormat.GIF,
+                overwriteOriginal = false,
+                writeAvif = false,
+                writeGif = false
+            )
+        )
+    }
+
+    @Test
+    fun overwriteKeepsOriginalGifExtension() {
+        assertEquals(
+            "gif",
+            resolveOutputExtension(
+                displayName = "loop.gif",
+                requested = OutputImageFormat.PNG,
+                overwriteOriginal = true,
+                writeAvif = false,
+                writeGif = false
             )
         )
     }

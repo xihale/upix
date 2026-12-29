@@ -73,10 +73,17 @@ class BatchOutputRepository internal constructor(
     @Volatile
     private var writeAvif: Boolean = false
 
+    @Volatile
+    private var writeGif: Boolean = false
+
     override fun outputFormatSetting(): OutputImageFormat = requestedOutputFormat
 
     override fun setWriteAvif(enabled: Boolean) {
         writeAvif = enabled
+    }
+
+    override fun setWriteGif(enabled: Boolean) {
+        writeGif = enabled
     }
 
     override fun beginDirectoryIndexScope(): AutoCloseable {
@@ -812,15 +819,17 @@ class BatchOutputRepository internal constructor(
             displayName = input.displayName,
             requested = requestedOutputFormat,
             overwriteOriginal = outputDirectory.overwriteOriginal,
-            writeAvif = writeAvif
+            writeAvif = writeAvif,
+            writeGif = writeGif
         )
         return "$baseName.$extension"
     }
 
-    private fun mimeTypeForOutputName(outputName: String): String {
+    internal fun mimeTypeForOutputName(outputName: String): String {
         return when (outputName.substringAfterLast('.', "").lowercase()) {
             "jpg", "jpeg" -> JPEG_MIME_TYPE
             "webp" -> WEBP_MIME_TYPE
+            "gif" -> GIF_MIME_TYPE
             "avif" -> AVIF_MIME_TYPE
             else -> PNG_MIME_TYPE
         }
@@ -1637,6 +1646,7 @@ class BatchOutputRepository internal constructor(
         private const val PNG_MIME_TYPE = "image/png"
         private const val JPEG_MIME_TYPE = "image/jpeg"
         private const val WEBP_MIME_TYPE = "image/webp"
+        private const val GIF_MIME_TYPE = "image/gif"
         private const val AVIF_MIME_TYPE = "image/avif"
         private const val CONTENT_SCHEME_PREFIX = "content://"
         private const val MAX_CREATE_DOCUMENT_RETRIES = 99
