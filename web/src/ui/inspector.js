@@ -11,6 +11,7 @@ import {
 } from './controls.js';
 import { getModelHint, isCuratedPick } from './modelCatalogMeta.js';
 import { mountModelPicker } from './modelPicker.js';
+import { resolveWebModelSource } from '../runtime/model-store.js';
 import { t } from '../i18n/index.js';
 import { DEFAULT_FILENAME_TEMPLATE, formatOutputFilename } from '../runtime/image-io.js';
 import {
@@ -28,7 +29,17 @@ export function mountInspector({ host, store, actions }) {
 
   // ── 1. Model ─────────────────────────────────────────────────────────────
   const modelState = h('span', { class: 'sec-meta mono' });
-  const modelHeadEnd = h('span', { class: 'sec-end' }, modelState);
+  const modelCancelBtn = h('button', {
+    type: 'button',
+    class: 'icon-btn icon-btn-sm icon-btn-danger model-cancel-btn',
+    title: t('common.cancel'),
+    hidden: true,
+    onclick: () => {
+      const m = modelOf(store.get());
+      if (m) actions.cancelDownload(m.name);
+    },
+  }, icon('x', 14));
+  const modelHeadEnd = h('span', { class: 'sec-end' }, modelState, modelCancelBtn);
 
   const modelName = h('span', { class: 'model-name mono truncate' });
   const modelDesc = h('span', { class: 'model-desc', hidden: true });
@@ -41,6 +52,48 @@ export function mountInspector({ host, store, actions }) {
   h('span', { class: 'model-main' }, modelName, modelDesc, modelTags),
   icon('chevron-down', 14, 'model-chevron'));
   const modelBar = progressBar(t('common.downloadProgress'));
+
+  const modelErrText = h('span', { class: 'model-recovery-msg' });
+  const modelRetryBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-primary btn-xs model-recovery-retry',
+    onclick: () => {
+      const m = modelOf(store.get());
+      if (m) actions.downloadModel(m.name);
+    },
+  }, t('common.retry'));
+  const modelSwitchSourceBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-secondary btn-xs model-recovery-source',
+    onclick: () => {
+      const s = store.get();
+      const m = modelOf(s);
+      if (!m) return;
+      const nextSource = resolveWebModelSource(s.mirrorBaseUrl) === 'hf-mirror' ? 'hf' : 'hf-mirror';
+      actions.setMirror(nextSource);
+      actions.downloadModel(m.name);
+    },
+  });
+  const modelDismissBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-quiet btn-xs model-recovery-dismiss',
+    onclick: () => {
+      const m = modelOf(store.get());
+      if (m) actions.dismissDownloadError(m.name);
+    },
+  }, t('common.dismiss'));
+  const modelRecovery = h('div', {
+    class: 'model-recovery',
+    role: 'alert',
+    hidden: true,
+  },
+  h('div', { class: 'model-recovery-head' },
+    icon('alert', 14, 'model-recovery-icon'),
+    modelErrText),
+  h('div', { class: 'model-recovery-actions' },
+    modelRetryBtn,
+    modelSwitchSourceBtn,
+    modelDismissBtn));
 
   // ── 2. Output ────────────────────────────────────────────────────────────
   // Backend switching lives in the topbar capsule sheet; the workbench keeps
@@ -338,7 +391,7 @@ export function mountInspector({ host, store, actions }) {
   // No section titles in the workbench inspector: the model trigger and the
   // labelled format control identify themselves. The model head keeps only the
   // download state; selecting an uninstalled model auto-downloads it.
-  const modelSec = section(null, modelHeadEnd, modelTrigger, modelBar.el);
+  const modelSec = section(null, modelHeadEnd, modelTrigger, modelBar.el, modelRecovery);
   // Keep lossless above quality so toggling it hides quality below without shifting the switch.
   const outputSec = section(null, null, format.el, sizeField, lossless.el, quality.el, subsampling, pngLevel, templateField, conflictField, skipUpscaled.el);
   const scroll = h('div', { class: 'inspector-scroll' }, modelSec, outputSec, advSection.el);
@@ -416,7 +469,7 @@ export function mountInspector({ host, store, actions }) {
   });
 
   let lastBadgeKey = null;
-  store.subscribe(['models', 'settings', 'downloads', 'modelsLoading', 'locale'], s => {
+  store.subscribe(['models', 'settings', 'downloads', 'modelsLoading', 'mirrorBaseUrl', 'locale'], s => {
     const m = modelOf(s);
     const dl = m && s.downloads[m.name];
     const hint = m ? getModelHint(m) : '';
@@ -433,20 +486,32 @@ export function mountInspector({ host, store, actions }) {
       lastBadgeKey = badgeKey;
       modelTags.replaceChildren(...(m ? [scaleBadge(m.scale), ...sceneBadges(m.scene), ...(pick ? [pickBadge()] : [])] : []));
     }
-    modelBar.el.hidden = !(dl && !dl.error);
+    const activeDl = Boolean(m && dl && !dl.error);
+    const failedDl = Boolean(m && !m.installed && dl?.error);
+    modelBar.el.hidden = !activeDl;
+    modelCancelBtn.hidden = !activeDl;
+    modelRecovery.hidden = !failedDl;
     if (!m) {
       text(modelState, '');
       return;
     }
-    if (dl && !dl.error) {
+    if (activeDl) {
       const pct = dl.total ? (dl.loaded / dl.total) * 100 : 0;
       modelBar.set(pct);
       text(modelState, dl.phase === 'verify' ? t('inspector.verifying') : `${Math.round(pct)}%`);
-    } else if (m.installed) {
+      modelCancelBtn.title = t('common.cancel');
+      modelCancelBtn.setAttribute('aria-label', t('inspector.cancelDownloadAria', { name: m.name }));
+    } else if (failedDl) {
       text(modelState, '');
+      text(modelErrText, dl.error
+        ? t('inspector.downloadFailedDetail', { error: dl.error })
+        : t('inspector.downloadFailed'));
+      text(modelRetryBtn, t('common.retry'));
+      const altSource = resolveWebModelSource(s.mirrorBaseUrl) === 'hf-mirror' ? 'Hugging Face' : 'HF-Mirror';
+      text(modelSwitchSourceBtn, t('inspector.useSource', { source: altSource }));
+      text(modelDismissBtn, t('common.dismiss'));
     } else {
-      // Selection auto-downloads; surface a failure without a button.
-      text(modelState, dl?.error ? t('inspector.downloadFailed') : '');
+      text(modelState, '');
     }
   });
 

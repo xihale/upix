@@ -371,7 +371,8 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     char modHeadRightBuf[32] = {};
     const char* modHeadRight = nullptr;
     if (mod.downloading) {
-        modHeadRight = formatInto(modHeadRightBuf, "{}%", snap.download_pct);
+        modHeadRight = snap.download_cancelling ? tr(Key::ModelsCancelling)
+                                                : formatInto(modHeadRightBuf, "{}%", snap.download_pct);
     } else if (!snap.model.empty() && !mod.installed && !mod.size.empty()) {
         modHeadRight = mod.size.c_str();
     }
@@ -646,7 +647,17 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
 
     // Section 1: 模型
     auto sec1 = body.col({.gap = dp(12.0f)});
-    const flex::Slot hdr1Slot = sec1.slot(flex::Auto(), flex::Fixed(hdr1H));
+    const float dlCancelBox = dp(22.0f);
+    auto hdr1Row = sec1.row({
+        .gap = dp(6.0f),
+        .align = flex::Align::Center,
+    });
+    const flex::Slot hdr1Slot = hdr1Row.slot(flex::Grow(1.0f), flex::Fixed(hdr1H));
+    const flex::Slot mpCancelSlot = hdr1Row.slot({
+        .width = flex::Fixed(dlCancelBox),
+        .height = flex::Fixed(dlCancelBox),
+        .visible = mod.downloading,
+    });
     auto trigCol = sec1.col({
         .padding = flex::Edges::xy(dp(12.0f), dp(12.0f)),
         .gap = dp(8.0f),
@@ -939,6 +950,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Rect presetRuleR = fx.rect(presetRuleSlot);
 
     const flex::Rect hdr1R = fx.rect(hdr1Slot);
+    const flex::Rect mpCancelR = fx.rect(mpCancelSlot);
     const flex::Rect mpR = fx.rect(trigCol);
     const flex::Rect mpNameR = fx.rect(mpNameSlot);
     const flex::Rect mpChevR = fx.rect(mpChevSlot);
@@ -1261,8 +1273,17 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     ctl::hairlineRule(dl, presetRuleR.x, presetRuleR.right(), presetRuleR.y, t.outline);
 
     // ── Section 1: 模型 ──
-    ctl::eyebrowHeader(dl, mediumFont, hdr1R.p0(), hdr1R.w, tr(Key::InspectorSecModel), modHeadRight,
-                       t.mute, mod.downloading ? t.ink : t.mute);
+    ctl::eyebrowHeader(dl, mediumFont, hdr1R.p0(), hdr1R.w, tr(Key::InspectorSecModel), modHeadRight, t.mute,
+                       (mod.downloading && !snap.download_cancelling) ? t.ink : t.mute);
+    if (fx.isVisible(mpCancelSlot)) {
+        const bool cancelling = snap.download_cancelling;
+        if (ctl::iconAction(dl, ImGui::GetID("##mp_cancel_dl"), mpCancelR.p0(), dlCancelBox, "x",
+                            tr(cancelling ? Key::ModelsCancelling : Key::ModelsCancelDownload), sansFont, dp(11.5f),
+                            dlCancelBox * 0.5f, !cancelling, false, true)) {
+            app.cancelModelDownload();
+        }
+        ensureVisibleOnFocus(mpCancelR);
+    }
     {
         ui.modelTriggerRect = {mpR.x, mpR.y, mpR.right(), mpR.bottom()};
         ImGui::SetCursorScreenPos(mpR.p0());
