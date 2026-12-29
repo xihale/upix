@@ -784,7 +784,7 @@ class UpixRuntime {
       alphaScaled = this.wasm.bicubicScaleU8(alphaIn, inW, inH, outW, outH);
     }
 
-    const pinnedInput = this.wasm.pinImageU8(decoded.pixels, inW, inH, srcChannels);
+    const pinnedInput = this.wasm.pinImageU8(decoded.pixels, inW, inH, decoded.pixelChannels ?? srcChannels);
 
     // `pinnedInput` now owns the only needed copy (inside WASM linear memory).
     // Drop the JS-side decoded pixels: they would otherwise stay reachable for
@@ -855,7 +855,7 @@ class UpixRuntime {
               wasmBridge: this.wasm,
               modelPayload,
               regions,
-              extractTile: (r, ch) => pinnedInput.extractTile(r, ch),
+              extractTile: (r, ch) => pinnedInput.extractTileView(r, ch),
               channels: modelChannels,
               preferFp16,
               signal,

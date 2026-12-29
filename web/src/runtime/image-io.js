@@ -604,34 +604,15 @@ export async function decodeInputImage(fileOrBlob, wasmBridge, { metadataOnly = 
     }
   }
 
-  if (hasTransparency) {
-    return {
-      width,
-      height,
-      channels: 4,
-      format,
-      srMarker,
-      metadata,
-      pixels: new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength),
-    };
-  }
-
-  const rgb = new Uint8Array(pxCount * 3);
-  for (let p = 0; p < pxCount; p += 1) {
-    const s = p * 4;
-    const d = p * 3;
-    rgb[d] = rgba[s];
-    rgb[d + 1] = rgba[s + 1];
-    rgb[d + 2] = rgba[s + 2];
-  }
   return {
     width,
     height,
-    channels: 3,
+    channels: hasTransparency ? 4 : 3,
+    pixelChannels: 4,
     format,
     srMarker,
     metadata,
-    pixels: rgb,
+    pixels: new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength),
   };
 }
 

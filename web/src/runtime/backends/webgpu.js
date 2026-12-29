@@ -2442,11 +2442,6 @@ export class WebGpuBackend {
         inFlightReads: 0,
         chunks,
         ownedBuffers,
-        outBuffers: [
-          new Float32Array(outTotalFloats),
-          new Float32Array(outTotalFloats),
-        ],
-        bufToggle: 0,
       };
       model.planCache.set(planKey, plan);
       return plan;
@@ -2529,20 +2524,24 @@ export class WebGpuBackend {
   }
 
   /**
-   * Await a previously submitted tile's `mapAsync` readback and copy the scaled
-   * HWC `Float32Array` into the plan's CPU double buffer.
+   * Await a previously submitted tile's `mapAsync` readback.
+   * When `onMapped` is provided, invokes it synchronously with a borrowed
+   * `Float32Array` view over the mapped staging range before unmapping.
+   * Otherwise allocates and returns a copied `Float32Array`.
    */
-  async readbackTileGpu(submission) {
+  async readbackTileGpu(submission, onMapped = null) {
     const { plan, readbackBuf, mapPromise } = submission;
     try {
       await mapPromise;
       if (submission.released) {
         throw new DOMException(t('common.cancelled'), 'AbortError');
       }
-      const dst = plan.outBuffers[plan.bufToggle];
-      plan.bufToggle ^= 1;
-      dst.set(new Float32Array(readbackBuf.getMappedRange(0, plan.outByteLen)));
-      return dst;
+      const mappedView = new Float32Array(readbackBuf.getMappedRange(0, plan.outByteLen));
+      if (onMapped) {
+        onMapped(mappedView);
+        return null;
+      }
+      return mappedView.slice();
     } finally {
       this.releaseTileSubmission(submission);
     }
@@ -2579,7 +2578,6 @@ export class WebGpuBackend {
 
     let inFlight = null;
     let nextInFlight = null;
-    let pendingDone = null;
 
     const onAbort = () => {
       this.releaseTileSubmission(inFlight?.submission);
@@ -2594,6 +2592,8 @@ export class WebGpuBackend {
 
     const launch = (idx) => {
       const region = regions[idx];
+      // `extractTile` may return a borrowed WASM view; `submitTileGpu` consumes
+      // it synchronously via `device.queue.writeBuffer` before returning.
       const tileIn = extractTile(region, channels);
       const t0 = performance.now();
       const submission = this.submitTileGpu(model, tileIn, region.width, region.height, channels);
@@ -2608,15 +2608,6 @@ export class WebGpuBackend {
           throw new DOMException(t('common.cancelled'), 'AbortError');
         }
 
-        if (pendingDone) {
-          onTileDone(pendingDone.idx, pendingDone.region, pendingDone.tileOut, pendingDone.elapsedMs);
-          pendingDone = null;
-        }
-
-        if (signal && signal.aborted) {
-          throw new DOMException(t('common.cancelled'), 'AbortError');
-        }
-
         const canOverlap = inFlight.submission.plan.readbackBuffers.length >= 2;
         // Submit tile i+1 BEFORE awaiting tile i's mapAsync readback when two
         // staging slots are available, keeping the WebGPU command queue fed.
@@ -2624,20 +2615,19 @@ export class WebGpuBackend {
           nextInFlight = launch(i + 1);
         }
 
-        const tileOut = await this.readbackTileGpu(inFlight.submission);
-        const elapsedMs = performance.now() - inFlight.t0;
+        const current = inFlight;
+        await this.readbackTileGpu(current.submission, (mappedView) => {
+          if (signal && signal.aborted) {
+            throw new DOMException(t('common.cancelled'), 'AbortError');
+          }
+          const elapsedMs = performance.now() - current.t0;
+          onTileDone(current.idx, current.region, mappedView, elapsedMs);
+        });
+        inFlight = null;
 
         if (signal && signal.aborted) {
           throw new DOMException(t('common.cancelled'), 'AbortError');
         }
-
-        pendingDone = {
-          idx: inFlight.idx,
-          region: inFlight.region,
-          tileOut,
-          elapsedMs,
-        };
-        inFlight = null;
 
         if (!canOverlap && i + 1 < regions.length) {
           // Single-slot OOM fallback: only submit tile i+1 after tile i unmapped.
@@ -2646,11 +2636,6 @@ export class WebGpuBackend {
 
         inFlight = nextInFlight;
         nextInFlight = null;
-      }
-
-      if (pendingDone) {
-        onTileDone(pendingDone.idx, pendingDone.region, pendingDone.tileOut, pendingDone.elapsedMs);
-        pendingDone = null;
       }
     } catch (err) {
       if (signal && signal.aborted) {

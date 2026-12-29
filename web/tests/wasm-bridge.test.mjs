@@ -154,6 +154,106 @@ test('pinImageU8 dispose after tile OOM only frees pinned source image', () => {
   assert.equal(deallocs.length, 2);
 });
 
+test('pinImageU8 extractTileView returns a borrowed WASM view while extractTile returns a detached copy', () => {
+  const { bridge, memory, allocs, live } = createMockWasmBridge({
+    extraExports: {
+      upix_extract_tile_u8(_srcPtr, _w, _h, _srcC, dstC, x, y, rw, rh, dstPtr) {
+        const out = new Float32Array(memory.buffer, dstPtr, rw * rh * dstC);
+        for (let i = 0; i < out.length; i += 1) {
+          out[i] = (x + y * 10 + i) / 255;
+        }
+        return 0;
+      },
+    },
+  });
+
+  const pinned = bridge.pinImageU8(new Uint8Array(16 * 4), 4, 4, 4);
+  assert.equal(allocs.length, 1);
+
+  const view1 = pinned.extractTileView({ x: 0, y: 0, width: 2, height: 2 }, 3);
+  assert.equal(view1.buffer, memory.buffer, 'extractTileView must return a view backed by WASM memory.buffer');
+  assert.equal(view1.length, 12);
+  assert.equal(allocs.length, 2);
+
+  const copy1 = pinned.extractTile({ x: 0, y: 0, width: 2, height: 2 }, 3);
+  assert.notEqual(copy1.buffer, memory.buffer, 'extractTile must return a detached copy');
+  assert.deepEqual(Array.from(copy1), Array.from(view1));
+  assert.equal(allocs.length, 2, 'reusing scratch must not allocate extra WASM buffers');
+
+  // Extracting a different tile overwrites the borrowed view in-place without affecting the detached copy.
+  const view2 = pinned.extractTileView({ x: 1, y: 2, width: 2, height: 2 }, 3);
+  assert.equal(view2.buffer, memory.buffer);
+  assert.equal(view2.byteOffset, view1.byteOffset);
+  assert.equal(allocs.length, 2);
+  assert.notDeepEqual(Array.from(view2), Array.from(copy1));
+  assert.deepEqual(Array.from(view1), Array.from(view2), 'borrowed view aliases reused tileScratch');
+
+  pinned.dispose();
+  assert.equal(live.size, 0);
+});
+
+test('pinImageU8 with srcChannels=4 and dstChannels=3 produces identical normalized RGB floats to srcChannels=3', () => {
+  const calls = [];
+  const { bridge, memory, live } = createMockWasmBridge({
+    extraExports: {
+      upix_extract_tile_u8(srcPtr, imgW, _imgH, srcC, dstC, rx, ry, rw, rh, dstPtr) {
+        calls.push({ srcC, dstC, rx, ry, rw, rh });
+        const src = new Uint8Array(memory.buffer, srcPtr);
+        const dst = new Float32Array(memory.buffer, dstPtr, rw * rh * dstC);
+        const inv255 = Math.fround(1 / 255);
+        const copyC = Math.min(srcC, dstC);
+        for (let y = 0; y < rh; y += 1) {
+          const srcRow = ((ry + y) * imgW + rx) * srcC;
+          const dstRow = y * rw * dstC;
+          for (let x = 0; x < rw; x += 1) {
+            const s = srcRow + x * srcC;
+            const d = dstRow + x * dstC;
+            for (let c = 0; c < copyC; c += 1) {
+              dst[d + c] = Math.fround(src[s + c] * inv255);
+            }
+          }
+        }
+        return 0;
+      },
+    },
+  });
+
+  const width = 4;
+  const height = 3;
+  const pxCount = width * height;
+  const rgba = new Uint8Array(pxCount * 4);
+  const rgb = new Uint8Array(pxCount * 3);
+  for (let p = 0; p < pxCount; p += 1) {
+    const r = (p * 19 + 7) & 0xff;
+    const g = (p * 37 + 13) & 0xff;
+    const b = (p * 53 + 29) & 0xff;
+    rgba[p * 4] = r;
+    rgba[p * 4 + 1] = g;
+    rgba[p * 4 + 2] = b;
+    rgba[p * 4 + 3] = 255;
+    rgb[p * 3] = r;
+    rgb[p * 3 + 1] = g;
+    rgb[p * 3 + 2] = b;
+  }
+
+  const pinnedRgba = bridge.pinImageU8(rgba, width, height, 4);
+  const pinnedRgb = bridge.pinImageU8(rgb, width, height, 3);
+  const region = { x: 1, y: 1, width: 2, height: 2 };
+
+  const fromRgba = pinnedRgba.extractTileView(region, 3).slice();
+  const fromRgb = pinnedRgb.extractTileView(region, 3).slice();
+
+  assert.equal(calls[0].srcC, 4);
+  assert.equal(calls[0].dstC, 3);
+  assert.equal(calls[1].srcC, 3);
+  assert.equal(calls[1].dstC, 3);
+  assert.deepEqual(Array.from(fromRgba), Array.from(fromRgb));
+
+  pinnedRgba.dispose();
+  pinnedRgb.dispose();
+  assert.equal(live.size, 0);
+});
+
 test('createBlendSession grows tile scratch, recovers from OOM without double-free, and disposes idempotently', () => {
   const blendCalls = [];
   // Alloc 1: accum, Alloc 2: weight, Alloc 3: first tile (16B), Alloc 4: growth OOM (64B), Alloc 5: recovery (32B)
