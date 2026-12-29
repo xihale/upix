@@ -157,7 +157,7 @@ auto build_reuse_context(const TestConfig& cfg) -> std::unique_ptr<ReuseContext>
         LOG_ERROR("Perf", "gpu-reuse: GPU lacks frozen SPIR-V pack features");
         return nullptr;
     }
-    apply_profile(opt, *profile, caps.subgroup_ops, caps.discrete);
+    apply_profile(opt, *profile, caps.subgroup_ops, caps.discrete, caps.fp16_uniform);
     const char* omp_bt_env = std::getenv("UPIX_OPENMP_BLOCKTIME");
     opt.openmp_blocktime = 0;
     if (omp_bt_env != nullptr) {
