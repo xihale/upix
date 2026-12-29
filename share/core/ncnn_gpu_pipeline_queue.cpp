@@ -495,12 +495,14 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             staging_pass_bytes +=
                 ((in_total + 3u) & ~size_t(3u)) +
                 static_cast<size_t>(state.band_u8_words) * 4u;
-            const size_t task_resident_bytes =
-                state.band_ring_slots *
-                    (static_cast<size_t>(state.band_acc_elems) + static_cast<size_t>(state.band_weight_elems)) * 4 +
-                in_total;
-            preflight_vram.add_task(task_resident_bytes,
-                                    detail::tile_working_set_bytes(task.config, task.channels, model_prepadding_));
+            const size_t task_resident_bytes = detail::u8_queue_task_resident_bytes(
+                static_cast<size_t>(task.input_width), static_cast<size_t>(task.input_height),
+                static_cast<size_t>(state.out_width), static_cast<size_t>(state.out_height),
+                static_cast<size_t>(task.channels), static_cast<size_t>(state.band_rows), state.band_ring_slots,
+                state.band_count, tasks.size());
+            preflight_vram.add_task(
+                task_resident_bytes,
+                detail::tile_working_set_bytes(task.config, task.channels, model_prepadding_, model_layer_count()));
         }
         const size_t total_need_bytes = preflight_vram.total_bytes();
         if (auto oom = detail::check_gpu_memory_budget(*this, total_need_bytes, "u8 queue pipeline")) {

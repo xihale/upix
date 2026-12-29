@@ -266,27 +266,33 @@ auto run_gpu_pipeline(
                         size_t batch_resident_bytes = first_est.resident_bytes;
                         size_t batch_working_set_bytes = first_est.working_set_bytes;
 
-                        while (!prepared_queue.empty() &&
-                               batch.size() < kMaxCoalescedTasks &&
-                               batch_tiles < kMaxCoalescedTiles) {
-                            const PreparedTask& next = prepared_queue.front();
+                        constexpr size_t kMaxCoalesceScanDepth = 32;
+                        size_t scanned = 0;
+                        for (auto it = prepared_queue.begin();
+                             it != prepared_queue.end() && scanned < kMaxCoalesceScanDepth &&
+                             batch.size() < kMaxCoalescedTasks && batch_tiles < kMaxCoalescedTiles;) {
+                            ++scanned;
+                            const PreparedTask& next = *it;
                             if (!runner.can_coalesce_u8_queue_task(next, eng)) {
-                                break;
+                                ++it;
+                                continue;
                             }
                             const auto next_est = runner.estimate_u8_queue_task_tiles_and_vram(next, eng);
                             if (batch_tiles + next_est.tiles > kMaxCoalescedTiles) {
-                                break;
+                                ++it;
+                                continue;
                             }
                             const size_t candidate_resident_bytes = batch_resident_bytes + next_est.resident_bytes;
                             const size_t candidate_working_set_bytes =
                                 std::max(batch_working_set_bytes, next_est.working_set_bytes);
                             if (vram_ceiling_bytes > 0 &&
                                 candidate_resident_bytes + candidate_working_set_bytes > vram_ceiling_bytes) {
-                                break;
+                                ++it;
+                                continue;
                             }
                             prepared_queue_bytes -= next.pixel_bytes;
-                            batch.emplace_back(std::move(prepared_queue.front()));
-                            prepared_queue.pop_front();
+                            batch.emplace_back(std::move(*it));
+                            it = prepared_queue.erase(it);
                             batch_tiles += next_est.tiles;
                             batch_resident_bytes = candidate_resident_bytes;
                             batch_working_set_bytes = candidate_working_set_bytes;

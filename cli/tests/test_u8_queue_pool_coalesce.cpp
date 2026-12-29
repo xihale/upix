@@ -101,6 +101,7 @@ public:
     bool fail_stalled = false;
     int first_call_delay_ms = 0;
     size_t device_memory_budget_mb = 0;
+    size_t layer_count = 0;
 
     std::mutex mu;
     std::vector<size_t> queue_batch_sizes;
@@ -117,6 +118,7 @@ public:
     std::string model_name() const override { return "coalesce-stub"; }
     int get_scale_factor() const override { return scale_; }
     int model_input_channels() const override { return 3; }
+    size_t model_layer_count() const override { return layer_count; }
     auto get_memory_info() const -> std::pair<size_t, size_t> override {
         constexpr size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
         return {4 * kGiB, 8 * kGiB};
@@ -454,6 +456,114 @@ auto make_solid_png(const fs::path& path, int w, int h, int channels, uint8_t va
     return img.save(path, 90).has_value();
 }
 
+auto make_pattern_u16_png(const fs::path& path, int w, int h, int channels, int seed) -> bool {
+    fs::create_directories(path.parent_path());
+    Image img(w, h, channels, 16);
+    uint16_t* dst = img.data16();
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) *
+                               static_cast<size_t>(channels);
+            for (int ch = 0; ch < channels; ++ch) {
+                dst[idx + static_cast<size_t>(ch)] =
+                    static_cast<uint16_t>(((x * 257 + y * 521 + ch * 4099 + seed * 1031) & 0xFFFFu));
+            }
+        }
+    }
+    return img.save(path, 90).has_value();
+}
+
+void test_mixed_queue_scan_coalescing_and_fairness() {
+    const fs::path tmp = fs::temp_directory_path() / "upix_test_u8_queue_mixed_scan";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+
+    // Interleave RGB u8, RGBA u8 (ineligible on 3-ch model), and 16-bit RGB PNG
+    // (ineligible for u8_queue) so that non-coalesceable tasks sit directly
+    // ahead of coalesceable RGB u8 tasks in prepared_queue while the first GPU
+    // call is in flight.
+    // Layout: [RGB0, RGBA1, U16_2, RGB3, RGBA4, RGB5, U16_6, RGB7]
+    // With first_call_delay_ms on the first call, the remaining tasks fill
+    // prepared_queue; bounded forward scan must coalesce RGB3/RGB5/RGB7 (and/or
+    // RGB0 with subsequent RGB tasks) in one submission instead of breaking at
+    // RGBA1/U16_2, and every RGBA and 16-bit task must still complete without
+    // starvation.
+    std::vector<std::pair<std::string, std::string>> tasks;
+    const std::vector<int> kinds = {0, 1, 2, 0, 1, 0, 2, 0}; // 0=RGB8, 1=RGBA8, 2=RGB16
+    size_t rgb8_count = 0;
+    for (size_t i = 0; i < kinds.size(); ++i) {
+        const fs::path in = tmp / "in" / ("mixed_" + std::to_string(i) + ".png");
+        const fs::path out = tmp / "out" / ("mixed_" + std::to_string(i) + ".png");
+        if (kinds[i] == 0) {
+            CHECK(make_pattern_png(in, 16, 16, 3, static_cast<int>(i + 1)));
+            ++rgb8_count;
+        } else if (kinds[i] == 1) {
+            CHECK(make_pattern_png(in, 16, 16, 4, static_cast<int>(i + 1)));
+        } else {
+            CHECK(make_pattern_u16_png(in, 16, 16, 3, static_cast<int>(i + 1)));
+        }
+        tasks.emplace_back(in.string(), out.string());
+    }
+
+    ProcessingConfig cfg;
+    cfg.tile_size = 32;
+    cfg.min_tile_size = 16;
+    cfg.tile_overlap = 0;
+
+    BatchCallbacks callbacks;
+    std::atomic<bool> cancel{false};
+    const std::string model = "coalesce-stub-mixed";
+
+    CoalesceStubEngine eng(2);
+    eng.first_call_delay_ms = 60;
+    std::vector<Engine*> engines{&eng};
+
+    detail::BatchRunner runner{
+        .config = cfg,
+        .callbacks = callbacks,
+        .cancel = cancel,
+        .stop_token = {},
+        .model_name_used = model,
+        .model_total_size = 0,
+        .model_input_channels = 3,
+        .model_scale_factor = 2,
+        .force = true,
+        .overwrite_original = false,
+        .backup_original = false,
+        .overwrite_policy = OverwritePolicy::Overwrite,
+        .batch_start_time = std::chrono::steady_clock::now(),
+    };
+
+    const size_t saved = detail::run_gpu_pipeline(runner, tasks, engines);
+    CHECK(saved == tasks.size());
+
+    // Every output file must exist and have the expected 2x dimensions.
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        auto loaded = Image::load(tasks[i].second);
+        CHECK(loaded.has_value());
+        CHECK(loaded->width() == 32 && loaded->height() == 32);
+        if (kinds[i] == 1) {
+            CHECK(loaded->channels() == 4);
+        } else {
+            CHECK(loaded->channels() == 3);
+        }
+    }
+
+    // Eligible RGB8 tasks must have been coalesced (max batch > 1), while all
+    // non-coalesceable RGBA and 16-bit tasks also completed without starvation.
+    size_t max_batch = 0;
+    size_t total_queue_tasks = 0;
+    for (size_t bs : eng.queue_batch_sizes) {
+        max_batch = std::max(max_batch, bs);
+        total_queue_tasks += bs;
+    }
+    CHECK(max_batch >= 2u);
+    CHECK(total_queue_tasks >= rgb8_count);
+
+    fs::remove_all(tmp, ec);
+    std::println("1c. mixed-queue forward scan coalescing (RGBA + 16-bit + RGB u8) and fairness: OK");
+}
+
 void test_coalesce_vram_budget_shared_working_set() {
     const fs::path tmp = fs::temp_directory_path() / "upix_test_u8_queue_vram_budget";
     std::error_code ec;
@@ -467,9 +577,10 @@ void test_coalesce_vram_budget_shared_working_set() {
     std::atomic<bool> cancel{false};
     const std::string model = "coalesce-stub-4x";
 
-    auto run_budget_case = [&](int dim, int scale, size_t budget_mb, size_t expected_vram_cap) {
-        const std::string tag =
-            std::to_string(dim) + "px_x" + std::to_string(scale) + "_" + std::to_string(budget_mb) + "mb";
+    auto run_budget_case = [&](int dim, int scale, size_t budget_mb, size_t expected_vram_cap,
+                               size_t model_layers = 0) {
+        const std::string tag = std::to_string(dim) + "px_x" + std::to_string(scale) + "_" + std::to_string(budget_mb) +
+                                "mb_L" + std::to_string(model_layers);
         const fs::path in_dir = tmp / ("in_" + std::to_string(dim));
         const fs::path out_dir = tmp / ("out_" + tag);
         fs::remove_all(out_dir, ec);
@@ -498,6 +609,7 @@ void test_coalesce_vram_budget_shared_working_set() {
 
         CoalesceStubEngine eng(scale);
         eng.device_memory_budget_mb = budget_mb;
+        eng.layer_count = model_layers;
         eng.first_call_delay_ms = 120;
         std::vector<Engine*> engines{&eng};
 
@@ -517,24 +629,29 @@ void test_coalesce_vram_budget_shared_working_set() {
             .batch_start_time = std::chrono::steady_clock::now(),
         };
 
-        // Direct estimate check: resident_bytes and working_set_bytes are separated.
+        // Direct estimate check: resident_bytes matches process_tiles_gpu_u8_queue
+        // (1x band_geo.ring_slots, no band_u8_words) and working_set_bytes is tiered.
         detail::PreparedTask probe_task;
         probe_task.width = dim;
         probe_task.height = dim;
         probe_task.channels = 3;
         const auto est = runner.estimate_u8_queue_task_tiles_and_vram(probe_task, eng);
         CHECK(est.tiles == 1u);
-        if (dim == 256 && scale == 4) {
-            // band_rows = 4*(256-16) = 960 -> 2 bands -> 2 ring slots + 256*256*3 input
-            CHECK(est.resident_bytes == 37'552'128u);
+        if (dim == 256 && scale == 4 && model_layers == 0) {
+            // band_rows = 4*(256-16) = 960 -> 2 bands, ring_slots=3 (no band_u8_words) + 256*256*3 input
+            CHECK(est.resident_bytes == 47'382'528u);
             CHECK(est.working_set_bytes == 340'733'952u);
-        } else if (dim == 512 && scale == 4) {
-            // band_rows = 4*(512-16) = 1984 -> 2 bands -> 2 ring slots + 512*512*3 input
-            CHECK(est.resident_bytes == 155'189'248u);
+        } else if (dim == 512 && scale == 4 && model_layers == 0) {
+            // band_rows = 4*(512-16) = 1984 -> 2 bands, ring_slots=3 (no band_u8_words) + 512*512*3 input
+            CHECK(est.resident_bytes == 195'821'568u);
             CHECK(est.working_set_bytes == 1'215'705'088u);
-        } else if (dim == 512 && scale == 2) {
-            // band_rows = 2*(512-16) = 992 -> 2 bands -> 2 ring slots + 512*512*3 input
-            CHECK(est.resident_bytes == 39'387'136u);
+        } else if (dim == 512 && scale == 4 && model_layers == 64) {
+            // Compact/SPAN tier (48ch x 6 blobs): working set drops to 344,469,504 bytes.
+            CHECK(est.resident_bytes == 195'821'568u);
+            CHECK(est.working_set_bytes == 344'469'504u);
+        } else if (dim == 512 && scale == 2 && model_layers == 0) {
+            // band_rows = 2*(512-16) = 992 -> 2 bands, ring_slots=3 (no band_u8_words) + 512*512*3 input
+            CHECK(est.resident_bytes == 49'545'216u);
             CHECK(est.working_set_bytes == 1'215'705'088u);
         }
 
@@ -554,21 +671,61 @@ void test_coalesce_vram_budget_shared_working_set() {
         fs::remove_all(out_dir, ec);
     };
 
-    // 256px @ 4x (35.81 MiB resident + 324.95 MiB shared working set):
+    // Multi-band resident alignment check (512x1536 @ 4x, tile=256, overlap=16 ->
+    // 7 bands, ring_slots=3): estimate must match u8_queue_task_resident_bytes
+    // (1x ring_slots, no band_u8_words) rather than 2x ring_slots + band_u8_words.
+    {
+        ProcessingConfig mb_cfg;
+        mb_cfg.tile_size = 256;
+        mb_cfg.min_tile_size = 64;
+        mb_cfg.tile_overlap = 16;
+        mb_cfg.batch_size = 1;
+        CoalesceStubEngine mb_eng(4);
+        mb_eng.layer_count = 64;
+        detail::BatchRunner mb_runner{
+            .config = mb_cfg,
+            .callbacks = callbacks,
+            .cancel = cancel,
+            .stop_token = {},
+            .model_name_used = model,
+            .model_total_size = 0,
+            .model_input_channels = 3,
+            .model_scale_factor = 4,
+            .force = true,
+            .overwrite_original = false,
+            .backup_original = false,
+            .overwrite_policy = OverwritePolicy::Overwrite,
+            .batch_start_time = std::chrono::steady_clock::now(),
+        };
+        detail::PreparedTask mb_task;
+        mb_task.width = 512;
+        mb_task.height = 1536;
+        mb_task.channels = 3;
+        const auto est = mb_runner.estimate_u8_queue_task_tiles_and_vram(mb_task, mb_eng);
+        const size_t expected_resident = detail::u8_queue_task_resident_bytes(512, 1536, 2048, 6144, 3, 960,
+                                                                              /*base_ring_slots=*/3, /*band_count=*/7);
+        CHECK(est.resident_bytes == expected_resident);
+    }
+
+    // 256px @ 4x (45.19 MiB resident + 324.95 MiB shared RRDB working set):
     // 2 GB, 4 GB, and 8 GB budgets all fit up to kMaxCoalescedTasks (16).
     run_budget_case(256, 4, 2048, 16);
     run_budget_case(256, 4, 4096, 16);
     run_budget_case(256, 4, 8192, 16);
 
-    // 512px @ 4x (148.00 MiB resident + 1159.39 MiB shared working set):
-    // 2 GB (70% ceiling = 1433.6 MiB) fits 1 task; 4 GB fits 11; 8 GB fits 16.
+    // 512px @ 4x (186.75 MiB resident + 1159.39 MiB shared RRDB working set):
+    // 2 GB (70% ceiling = 1433.6 MiB) fits 1 task; 4 GB fits 9; 8 GB fits 16.
     run_budget_case(512, 4, 2048, 1);
-    run_budget_case(512, 4, 4096, 11);
+    run_budget_case(512, 4, 4096, 9);
     run_budget_case(512, 4, 8192, 16);
 
-    // 512px @ 2x (37.56 MiB resident + 1159.39 MiB shared working set):
-    // 2 GB fits 7 tasks (previously capped at 1 when working set was multiplied).
-    run_budget_case(512, 2, 2048, 7);
+    // 512px @ 4x with compact/SPAN model (layer_count=64, 328.51 MiB working set):
+    // 2 GB fits 5 tasks instead of 1.
+    run_budget_case(512, 4, 2048, 5, /*model_layers=*/64);
+
+    // 512px @ 2x (47.25 MiB resident + 1159.39 MiB shared RRDB working set):
+    // 2 GB fits 5 tasks (previously capped at 1 when working set was multiplied).
+    run_budget_case(512, 2, 2048, 5);
 
     fs::remove_all(tmp, ec);
     std::println("1b. VRAM budget coalescing with shared working set (256px/512px, 2/4/8 GB): OK");
@@ -921,6 +1078,7 @@ int main(int argc, char** argv) {
 #endif
     test_batch_coalescing_and_fallbacks();
     test_coalesce_vram_budget_shared_working_set();
+    test_mixed_queue_scan_coalescing_and_fairness();
 #if NCNN_VULKAN
     test_vulkan_u8_queue_pooling_and_band_prefix(argv[0]);
 #else

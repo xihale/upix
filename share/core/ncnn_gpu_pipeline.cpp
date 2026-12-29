@@ -619,15 +619,14 @@ size_t full_output_gpu_bytes(size_t out_width, size_t out_height, int channels,
     return px * ch * 4 + px * 4 + (with_u8_staging ? px * ch : 0);
 }
 
-// Per-tile inference working set: input tile + fp16 feature maps (~64ch,
-// ~16 live blobs in light mode), times the in-flight batch. Rough, on
+// Per-tile inference working set: input tile + fp16 feature maps tiered by
+// model layer_count (64ch x 16 blobs for heavy RRDB / unknown, smaller tiers
+// for mid-size and compact/SPAN graphs), times the in-flight batch. Rough, on
 // purpose — the runtime fallback ladder catches underestimates. For
 // pre-padding models the net consumes (tile + 2*prepad)², not tile².
-size_t tile_working_set_bytes(const TileConfig& config, int channels, int prepadding) {
-    const double t = static_cast<double>(config.tile_size) + 2 * std::max(0, config.overlap) +
-                     2 * std::max(0, prepadding);
-    const double batch = std::max(1, config.batch_size);
-    return static_cast<size_t>(t * t * 64 * 2 * 16 * batch + t * t * channels * 2 * batch);
+size_t tile_working_set_bytes(const TileConfig& config, int channels, int prepadding, size_t layer_count) {
+    return tile_working_set_bytes_for_layers(config.tile_size, config.overlap, config.batch_size, channels, prepadding,
+                                             layer_count);
 }
 
 // Preflight device allocations before anything big is created: refuse with a
