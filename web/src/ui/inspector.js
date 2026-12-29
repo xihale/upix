@@ -556,7 +556,7 @@ export function mountInspector({ host, store, actions }) {
   });
 
   let lastSyncedActiveKey = null;
-  store.subscribe(['settings', 'queue', 'activeId', 'models', 'locale'], ({ settings: s, queue, activeId, models }) => {
+  store.subscribe(['settings', 'queue', 'activeId', 'models', 'folderExport', 'locale'], ({ settings: s, queue, activeId, models, folderExport }) => {
     format.set(s.outputFormat);
     const follow = isFollowOutputFormat(s.outputFormat);
     const active = queue.find(i => i.id === activeId) ?? null;
@@ -651,8 +651,8 @@ export function mountInspector({ host, store, actions }) {
     conflictSeg.set(s.fileConflictPolicy);
     conflictField.hidden = !shouldShowFileConflicts({
       canExportFolder: canSaveToFolder(),
-      queueLength: s.queue.length,
-      exportingFolder: Boolean(s.folderExport?.active),
+      queueLength: queue.length,
+      exportingFolder: Boolean(folderExport?.active),
     });
 
     const tmplVal = s.filenameTemplate ?? DEFAULT_FILENAME_TEMPLATE;
@@ -697,7 +697,7 @@ export function mountInspector({ host, store, actions }) {
   });
 
   let lastCtaDlKey = null;
-  store.subscribe(['queue', 'models', 'settings', 'caps', 'running', 'folderExport', 'downloads', 'activeId', 'locale'], (s, prev) => {
+  store.subscribe(['queue', 'models', 'settings', 'caps', 'running', 'folderExport', 'downloads', 'activeId', 'bootError', 'locale'], (s, prev) => {
     const m = modelOf(s);
     const dl = m && s.downloads[m.name];
     const downloading = !!dl && !dl.error;
@@ -711,6 +711,7 @@ export function mountInspector({ host, store, actions }) {
       && s.running === prev.running
       && s.folderExport === prev.folderExport
       && s.activeId === prev.activeId
+      && s.bootError === prev.bootError
       && s.locale === prev.locale;
     if (onlyDownloadsChanged && ctaDlKey === lastCtaDlKey) return;
     lastCtaDlKey = ctaDlKey;
@@ -719,6 +720,7 @@ export function mountInspector({ host, store, actions }) {
     const pending = ready.filter(i => i.status !== 'done');
     const allDone = s.queue.length > 0 && pending.length === 0;
     const exportingFolder = Boolean(s.folderExport?.active);
+    const offline = Boolean(s.bootError);
     const nativeScale = m?.scale || 2;
     const blocked = s.caps
       ? (s.settings.backend === 'auto'
@@ -800,7 +802,7 @@ export function mountInspector({ host, store, actions }) {
       saveBtn.hidden = true;
       syncCopyBtn(hasActiveOutput);
       reupscaleBtn.hidden = false;
-      reupscaleBtn.disabled = !m || downloading || blocked || exportingFolder || Boolean(sizingError);
+      reupscaleBtn.disabled = !m || downloading || offline || blocked || exportingFolder || Boolean(sizingError);
       reupscaleBtn.title = t('inspector.reUpscaleTitle');
       text(reupscaleBtn, t('inspector.reUpscale'));
       return;
@@ -812,16 +814,18 @@ export function mountInspector({ host, store, actions }) {
     const sizingError = findOutputSizingError(pending, s.settings, nativeScale);
     const resuming = doneCount > 0 && pending.length > 0;
     const action = resuming ? t('inspector.ctaResume') : t('inspector.ctaStart');
-    const buttonText = downloading ? (dl.phase === 'verify' ? t('inspector.ctaVerifyingModel') : t('inspector.ctaDownloadingModel'))
-      : !s.queue.length ? t('inspector.ctaAddImages')
-        : !m ? t('inspector.ctaSelectModel')
-          : blocked ? t('inspector.ctaBackendUnavailable') : action;
-    const hint = !downloading && s.queue.length && m
-      ? (blocked ? t('inspector.hintSwitchBackend')
-        : sizingError ? t('inspector.hintInvalidOutputSize')
-          : !m.installed ? t('inspector.hintDownloadModel') : '')
-      : '';
-    const locked = downloading || !s.queue.length || !m || blocked || exportingFolder || Boolean(sizingError);
+    const buttonText = offline ? t('inspector.ctaEngineOffline')
+      : downloading ? (dl.phase === 'verify' ? t('inspector.ctaVerifyingModel') : t('inspector.ctaDownloadingModel'))
+        : !s.queue.length ? t('inspector.ctaAddImages')
+          : !m ? t('inspector.ctaSelectModel')
+            : blocked ? t('inspector.ctaBackendUnavailable') : action;
+    const hint = offline ? t('inspector.hintEngineOffline')
+      : !downloading && s.queue.length && m
+        ? (blocked ? t('inspector.hintSwitchBackend')
+          : sizingError ? t('inspector.hintInvalidOutputSize')
+            : !m.installed ? t('inspector.hintDownloadModel') : '')
+        : '';
+    const locked = offline || downloading || !s.queue.length || !m || blocked || exportingFolder || Boolean(sizingError);
     cta.classList.toggle('is-disabled', locked);
     if (locked) cta.setAttribute('aria-disabled', 'true');
     else cta.removeAttribute('aria-disabled');
