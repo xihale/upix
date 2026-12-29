@@ -2,32 +2,14 @@
 #pragma once
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
 #include <limits>
-#include <mutex>
-#include <stop_token>
 
 namespace upix::app {
 
 inline constexpr double kNoticeAutoDismissSec = 4.0;
 inline constexpr double kNoticeFadeOutSec = 0.20;
-
-// Stop-aware timed wait for the deep-idle GPU reaper thread. Returns
-// immediately when `st` receives a stop request; otherwise sleeps for the full
-// `nap` duration without intermediate polling wakeups. Returns true when the
-// interval elapsed without a stop request.
-inline bool waitStoppableInterval(std::stop_token st, std::chrono::milliseconds nap) {
-    if (st.stop_requested()) return false;
-    if (nap.count() <= 0) return true;
-    std::mutex m;
-    std::condition_variable_any cv;
-    std::unique_lock lk(m);
-    cv.wait_for(lk, st, nap, [] { return false; });
-    return !st.stop_requested();
-}
 
 // Clamp positive notice toast dt so a delayed wakeup (e.g. after sleeping
 // through the full countdown or system suspend) still completes auto-dismiss.

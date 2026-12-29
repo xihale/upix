@@ -265,7 +265,6 @@ struct Node {
 struct LineInfo {
     int32_t scratchOffset = 0;
     int32_t count = 0;
-    float mainBasisSum = 0.0f;
     float crossSize = 0.0f;
 };
 
@@ -696,7 +695,6 @@ private:
         const auto parent = ctx_.nodes[static_cast<size_t>(containerId)];
         const int32_t offset = static_cast<int32_t>(ctx_.scratchItems.size());
         int32_t count = 0;
-        float sum = 0.0f;
         for (int32_t cid = parent.firstChild; cid != -1;) {
             const int32_t next = ctx_.nodes[static_cast<size_t>(cid)].nextSibling;
             if (!ctx_.nodes[static_cast<size_t>(cid)].visible) {
@@ -709,13 +707,12 @@ private:
             ctx_.nodes[static_cast<size_t>(cid)].mainSize = basisM;
             ctx_.nodes[static_cast<size_t>(cid)].crossSize =
                 detail::isDefinite(innerMain) ? 0.0f : childBasisCross(cid, parent.dir, basisM, detail::isDefinite(innerCross) ? availC : kUnbounded);
-            sum += basisM + mainMargin(ctx_.nodes[static_cast<size_t>(cid)], parent.dir);
             ctx_.scratchItems.push_back(cid);
             ++count;
             cid = next;
         }
         if (count > 0) {
-            ctx_.scratchLines.push_back(detail::LineInfo{offset, count, sum, 0.0f});
+            ctx_.scratchLines.push_back(detail::LineInfo{offset, count, 0.0f});
         }
     }
 
@@ -739,7 +736,7 @@ private:
 
             const float gapIfAdded = (lineCount > 0) ? parent.gap : 0.0f;
             if (lineCount > 0 && lineSum + gapIfAdded + outerM > innerMain + 1e-3f) {
-                ctx_.scratchLines.push_back(detail::LineInfo{lineOffset, lineCount, lineSum, 0.0f});
+                ctx_.scratchLines.push_back(detail::LineInfo{lineOffset, lineCount, 0.0f});
                 lineOffset = static_cast<int32_t>(ctx_.scratchItems.size());
                 lineCount = 0;
                 lineSum = 0.0f;
@@ -751,7 +748,7 @@ private:
             cid = next;
         }
         if (lineCount > 0) {
-            ctx_.scratchLines.push_back(detail::LineInfo{lineOffset, lineCount, lineSum, 0.0f});
+            ctx_.scratchLines.push_back(detail::LineInfo{lineOffset, lineCount, 0.0f});
         }
     }
 
