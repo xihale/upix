@@ -22,9 +22,6 @@ struct Sample {
     std::optional<unsigned> power_w;             // draw in watts
     std::optional<unsigned> sm_clock_mhz;        // SM clock
     std::optional<unsigned> graphics_clock_mhz;  // graphics clock
-
-    // CPU metrics (populated by CpuProbe; nullopt otherwise)
-    std::optional<unsigned> cpu_util_pct;        // aggregate 0-100
 };
 
 // A Probe samples one metric category during a test run.
@@ -50,7 +47,6 @@ public:
 
     void tic();              // mark start of a unit
     auto toc() -> double;    // ms since tic(); does not reset
-    auto toc_reset() -> double;  // ms since tic(), then resets for next unit
 
 private:
     std::chrono::high_resolution_clock::time_point start_time_{};
@@ -72,7 +68,6 @@ public:
     auto device_name() const -> std::string;
 
 private:
-    void* lib_handle_ = nullptr;        // dlopen handle
     void* nvml_handle_ = nullptr;       // nvmlDevice_t (opaque)
     void* api_handle_ = nullptr;        // points to NvmlApi (defined in .cpp), opaque here
     std::chrono::high_resolution_clock::time_point start_time_{};

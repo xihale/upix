@@ -33,13 +33,6 @@ auto TimerProbe::toc() -> double {
         .count();
 }
 
-auto TimerProbe::toc_reset() -> double {
-    auto now = std::chrono::high_resolution_clock::now();
-    double ms = std::chrono::duration<double, std::milli>(now - tic_time_).count();
-    tic_time_ = now;
-    return ms;
-}
-
 // ---- NvmlProbe (dlopen) ----
 // NVML types and function pointer signatures. We define our own opaque types to
 // avoid depending on nvidia-ml dev headers (which aren't installed on this box).
@@ -137,7 +130,6 @@ auto NvmlProbe::start() -> bool {
         return false;
     }
 
-    lib_handle_ = api->lib;
     nvml_handle_ = dev;
     api_handle_ = api;  // owned by this probe until stop()
     start_time_ = std::chrono::high_resolution_clock::now();
@@ -184,7 +176,6 @@ void NvmlProbe::stop() {
     }
     delete static_cast<NvmlApi*>(api_handle_);
     api_handle_ = nullptr;
-    lib_handle_ = nullptr;
     nvml_handle_ = nullptr;
     initialized_ = false;
 }
