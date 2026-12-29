@@ -77,6 +77,21 @@ export function mountStage({ host, dropTarget, store, actions }) {
   const dzHint = h('p', { class: 'dz-hint' }, t('stage.formatsHint'));
 
   const demoGalleryLabel = h('p', { class: 'demo-gallery-label' }, t('stage.demoTry'));
+  let loadingDemoId = null;
+  const syncDemoLoadingState = () => {
+    const offline = Boolean(store.get().bootError);
+    for (const card of demoCards) {
+      const isLoading = loadingDemoId === card.demo.id;
+      const isLocked = loadingDemoId !== null && !isLoading;
+      card.btn.disabled = offline || loadingDemoId !== null;
+      if (isLoading) card.btn.dataset.loading = 'true';
+      else delete card.btn.dataset.loading;
+      if (isLocked) card.btn.dataset.locked = 'true';
+      else delete card.btn.dataset.locked;
+      card.btn.setAttribute('aria-busy', String(isLoading));
+      card.spinner.hidden = !isLoading;
+    }
+  };
   const demoCards = DEMO_SAMPLES.map(demo => {
     const thumb = h('img', {
       class: 'demo-thumb',
@@ -86,15 +101,28 @@ export function mountStage({ host, dropTarget, store, actions }) {
       decoding: 'async',
       draggable: false,
     });
+    const spinner = h('span', { class: 'demo-spinner', 'aria-hidden': 'true', hidden: true });
     const nameEl = h('span', { class: 'demo-name' }, t(demo.labelKey));
     const subEl = h('span', { class: 'demo-sub' }, t(demo.metaKey));
     const btn = h('button', {
       type: 'button',
       class: 'demo-card',
       dataset: { demoId: demo.id },
-      onclick: () => { if (!store.get().bootError) actions.loadSample(demo.id); },
-    }, thumb, h('span', { class: 'demo-meta' }, nameEl, subEl));
-    return { demo, btn, thumb, nameEl, subEl };
+      onclick: async () => {
+        if (store.get().bootError || loadingDemoId !== null) return;
+        loadingDemoId = demo.id;
+        syncDemoLoadingState();
+        try {
+          await actions.loadSample(demo.id);
+        } catch {
+          // Sample loading errors are handled by actions/runtime; always release the card lock.
+        } finally {
+          loadingDemoId = null;
+          syncDemoLoadingState();
+        }
+      },
+    }, thumb, h('span', { class: 'demo-meta' }, h('span', { class: 'demo-name-row' }, spinner, nameEl), subEl));
+    return { demo, btn, thumb, spinner, nameEl, subEl };
   });
   const demoGallery = h('section', {
     class: 'demo-gallery',
@@ -795,7 +823,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
     bootRecovery.hidden = nextState !== 'boot-error';
     chooseBtn.disabled = offline;
     selectFolderBtn.disabled = offline;
-    for (const { btn } of demoCards) btn.disabled = offline;
+    syncDemoLoadingState();
     bootReloadBtn.disabled = Boolean(bootRetrying);
     bootReloadBtn.setAttribute('aria-busy', String(Boolean(bootRetrying)));
     text(bootReloadBtn, bootRetrying ? t('boot.retrying') : t('stage.bootReload'));

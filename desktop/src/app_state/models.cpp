@@ -54,7 +54,7 @@ std::vector<ModelFamily> buildGroups(const std::vector<ModelItem>& list, bool re
 }
 
 bool applyDownloadProgress(Snapshot& snap, const std::string& name, int pct, bool cancelled) {
-    if (cancelled || snap.downloading != name) return false;
+    if (cancelled || snap.download_cancelling || snap.downloading != name) return false;
     snap.download_pct = std::clamp(pct, 0, 100);
     snap.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadPctFmt, name, snap.download_pct);
     return true;
@@ -199,12 +199,18 @@ void AppState::cancelModelDownload() {
     }
     if (download_cancel_) {
         download_cancel_->store(true, std::memory_order_release);
+        if (!snap_.downloading.empty() && !snap_.download_cancelling) {
+            snap_.download_cancelling = true;
+            snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadCancellingFmt, snap_.downloading);
+            publishLocked();
+        }
         return;
     }
     if (!snap_.downloading.empty()) {
         const std::string cancelledName = snap_.downloading;
         snap_.downloading.clear();
         snap_.download_pct = -1;
+        snap_.download_cancelling = false;
         snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadCancelledFmt, cancelledName);
         publishLocked();
     }
@@ -223,6 +229,7 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
         download_cancel_ = cancelFlag;
         snap_.downloading = name;
         snap_.download_pct = 0;
+        snap_.download_cancelling = false;
         snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadingFmt, name);
         publishLocked();
     }
@@ -239,6 +246,7 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
                 }
                 snap_.downloading.clear();
                 snap_.download_pct = -1;
+                snap_.download_cancelling = false;
                 snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadCancelledFmt, name);
             });
             return;
@@ -260,6 +268,7 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
                 }
                 snap_.downloading.clear();
                 snap_.download_pct = -1;
+                snap_.download_cancelling = false;
                 snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadCancelledFmt, name);
             });
             return;
@@ -271,6 +280,7 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
                 }
                 snap_.downloading.clear();
                 snap_.download_pct = -1;
+                snap_.download_cancelling = false;
                 snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsNotFoundRemoteFmt, name);
                 assignNotice(snap_.models_status, NoticeSeverity::Error);
             });
@@ -294,6 +304,7 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
             }
             snap_.downloading.clear();
             snap_.download_pct = -1;
+            snap_.download_cancelling = false;
             if (res.ok) {
                 snap_.models_status.clear();
                 if (snap_.job.phase == JobPhase::Error && snap_.job.missing_model == name) {
