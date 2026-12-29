@@ -401,6 +401,93 @@ constexpr size_t u8_queue_band_ring_slots(size_t /*task_count*/, size_t base_rin
     return base_ring_slots;
 }
 
+// Exact resident device VRAM for one u8_queue task: 1x band_geo.ring_slots
+// of float accumulator + weight map (+ device-local packed u8 band output when
+// direct-staging layout shaders are disabled) plus the u8 input upload.
+constexpr size_t u8_queue_task_resident_bytes(size_t input_width, size_t input_height, size_t out_width,
+                                              size_t out_height, size_t channels, size_t band_rows,
+                                              size_t base_ring_slots, int band_count, size_t task_count = 1,
+                                              bool use_direct_staging = true) noexcept {
+    const size_t max_band_rows = std::min(band_rows, out_height);
+    const size_t band_acc_elems = max_band_rows * out_width * channels;
+    const size_t band_weight_elems = max_band_rows * out_width;
+    const size_t band_u8_words = use_direct_staging ? size_t{0} : (band_acc_elems + 3u) / 4u;
+    const size_t ring_slots = u8_queue_band_ring_slots(task_count, base_ring_slots, band_count);
+    const size_t in_bytes = input_width * input_height * channels;
+    return ring_slots * (band_acc_elems + band_weight_elems + band_u8_words) * 4u + in_bytes;
+}
+
+// Model-aware per-tile working-set multiplier tiered by graph layer_count.
+// Heavy RRDB graphs (>= 600 layers, or unknown layer_count == 0) keep the
+// conservative 64ch x 16-blob estimate; mid-size graphs (200..599 layers) and
+// compact/SPAN graphs (< 200 layers) use smaller multipliers so mid-VRAM GPUs
+// do not unnecessarily halve tiles or under-fill coalesced batches.
+struct TileWorkingSetTier {
+    size_t feature_channels = 64;
+    size_t live_blobs = 16;
+};
+
+constexpr TileWorkingSetTier tile_working_set_tier_for_layers(size_t layer_count) noexcept {
+    if (layer_count == 0 || layer_count >= 600) {
+        return {64u, 16u};
+    }
+    if (layer_count >= 200) {
+        return {64u, 8u};
+    }
+    return {48u, 6u};
+}
+
+constexpr size_t tile_working_set_bytes_for_layers(int tile_size, int overlap, int batch_size, int channels,
+                                                   int prepadding, size_t layer_count) noexcept {
+    const auto tier = tile_working_set_tier_for_layers(layer_count);
+    const double t = static_cast<double>(std::max(1, tile_size)) + 2.0 * static_cast<double>(std::max(0, overlap)) +
+                     2.0 * static_cast<double>(std::max(0, prepadding));
+    const double batch = static_cast<double>(std::max(1, batch_size));
+    const double feature_bytes_per_px =
+        static_cast<double>(tier.feature_channels) * 2.0 * static_cast<double>(tier.live_blobs);
+    const double io_bytes_per_px = static_cast<double>(std::max(1, channels)) * 2.0;
+    return static_cast<size_t>(t * t * (feature_bytes_per_px + io_bytes_per_px) * batch);
+}
+
+// VRAM- and model-aware tile size recommendation. Preserves the 128px cap for
+// heavy RRDB graphs (layer_count >= 600) and shrinks until the tiered per-tile
+// feature-map working set fits within 1/8 of heap_budget_mb.
+constexpr int recommend_tile_size(size_t heap_budget_mb, bool is_mobile_gpu, size_t layer_count,
+                                  int model_prepadding = 0) noexcept {
+    int tilesize = 32;
+    if (heap_budget_mb > 6000 && !is_mobile_gpu) {
+        tilesize = 384;
+    } else if (heap_budget_mb > 2800) {
+        tilesize = is_mobile_gpu ? 160 : 256;
+    } else if (heap_budget_mb > 1600) {
+        tilesize = is_mobile_gpu ? 128 : 192;
+    } else if (heap_budget_mb > 800) {
+        tilesize = is_mobile_gpu ? 96 : 128;
+    } else if (heap_budget_mb > 200) {
+        tilesize = 64;
+    } else {
+        tilesize = 32; // extremely constrained
+    }
+
+    if (layer_count >= 600 && tilesize > 128) {
+        tilesize = 128;
+    }
+
+    const auto tier = tile_working_set_tier_for_layers(layer_count);
+    const double feature_bytes_per_px =
+        static_cast<double>(tier.feature_channels) * 2.0 * static_cast<double>(tier.live_blobs);
+    while (tilesize > 32) {
+        const double t =
+            static_cast<double>(tilesize) + 2.0 * 16.0 + 2.0 * static_cast<double>(std::max(0, model_prepadding));
+        const double working_set_mb = t * t * feature_bytes_per_px * 2.0 / (1024.0 * 1024.0);
+        if (working_set_mb <= static_cast<double>(heap_budget_mb) / 8.0) {
+            break;
+        }
+        tilesize /= 2;
+    }
+    return tilesize;
+}
+
 // Coalesced u8 queue tasks allocate per-task resident buffers (input + band
 // ring) while sharing one VkPipelineContext blob allocator for sequential tile
 // inference. Total preflight VRAM is therefore the sum of per-task resident
@@ -660,7 +747,7 @@ ncnn::Mat record_u8_download(ncnn::VkCompute& cmd, const ncnn::VkMat& gpu_u8, nc
 size_t full_output_gpu_bytes(size_t out_width, size_t out_height, int channels,
                              bool with_u8_staging);
 
-size_t tile_working_set_bytes(const TileConfig& config, int channels, int prepadding);
+size_t tile_working_set_bytes(const TileConfig& config, int channels, int prepadding, size_t layer_count = 0);
 
 auto check_gpu_memory_budget(const NCNNEngineImpl& engine, size_t need_bytes,
                              std::string_view what) -> std::optional<EngineError>;
@@ -758,14 +845,32 @@ inline ncnn::VkMat flat_1d_vkmat_prefix(const ncnn::VkMat& src, size_t elems) {
     return view;
 }
 
+// Process-wide per-VulkanDevice submit mutex registry. Concurrent engines and
+// pipelines sharing one ncnn::VulkanDevice* serialize submit_and_wait() on the
+// same mutex while distinct devices submit in parallel. Null returns a fresh
+// standalone mutex; clear_vulkan_device_submit_mutexes() drops map entries on
+// global Vulkan teardown without invalidating shared_ptrs held by live or
+// abandoned threads.
+std::shared_ptr<std::mutex> acquire_vulkan_device_submit_mutex(const ncnn::VulkanDevice* vkdev);
+void clear_vulkan_device_submit_mutexes();
+
+inline int submit_and_wait_locked(ncnn::VkCompute& cmd, const std::shared_ptr<std::mutex>& submit_mutex) {
+    if (submit_mutex) {
+        std::lock_guard<std::mutex> submit_lock(*submit_mutex);
+        return cmd.submit_and_wait();
+    }
+    return cmd.submit_and_wait();
+}
+
 // Bounded-wait wrapper around ncnn::VkCompute::submit_and_wait() honoring
 // gpu_submit_watchdog_from_env(). On timeout the worker thread is detached and
 // leaked, and the caller must likewise leak any VkCompute / VkMat / allocators
 // still referenced by the hung command before returning submit_stalled=true.
 class WatchdogSubmitter {
 public:
-    explicit WatchdogSubmitter(size_t worker_count = 1);
-    WatchdogSubmitter(size_t worker_count, std::chrono::milliseconds timeout_override);
+    explicit WatchdogSubmitter(size_t worker_count = 1, std::shared_ptr<std::mutex> submit_mutex = {});
+    WatchdogSubmitter(size_t worker_count, std::chrono::milliseconds timeout_override,
+                      std::shared_ptr<std::mutex> submit_mutex = {});
     ~WatchdogSubmitter();
     WatchdogSubmitter(const WatchdogSubmitter&) = delete;
     WatchdogSubmitter& operator=(const WatchdogSubmitter&) = delete;
@@ -780,6 +885,7 @@ private:
     struct State;
     std::chrono::milliseconds timeout_;
     size_t worker_count_;
+    std::shared_ptr<std::mutex> submit_mutex_;
     std::unique_ptr<State> state_;
 };
 
@@ -789,8 +895,8 @@ private:
 // preserving the bounded watchdog timeout and abandon-and-leak stall policy.
 class SlotSubmitter {
 public:
-    explicit SlotSubmitter(std::shared_ptr<std::mutex> submit_mutex = {});
-    explicit SlotSubmitter(std::chrono::milliseconds timeout_override, std::shared_ptr<std::mutex> submit_mutex = {});
+    SlotSubmitter();
+    explicit SlotSubmitter(std::chrono::milliseconds timeout_override);
     ~SlotSubmitter();
     SlotSubmitter(const SlotSubmitter&) = delete;
     SlotSubmitter& operator=(const SlotSubmitter&) = delete;
@@ -804,7 +910,6 @@ private:
     void ensure_thread_started();
     struct State;
     std::chrono::milliseconds timeout_;
-    std::shared_ptr<std::mutex> submit_mutex_;
     std::unique_ptr<State> state_;
 };
 

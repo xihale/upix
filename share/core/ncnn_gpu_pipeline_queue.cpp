@@ -325,7 +325,8 @@ struct U8QueueRuntimeState {
     WatchdogSubmitter watchdog_submitter;
     PooledHostPublisher host_publisher;
 
-    U8QueueRuntimeState() : watchdog_submitter(1) {}
+    explicit U8QueueRuntimeState(const ncnn::VulkanDevice* vkdev)
+        : watchdog_submitter(1, acquire_vulkan_device_submit_mutex(vkdev)) {}
 };
 
 void U8QueueRuntimeStateDeleter::operator()(U8QueueRuntimeState* ptr) const noexcept {
@@ -509,16 +510,14 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 static_cast<size_t>(task.input_width) * static_cast<size_t>(task.input_height) *
                 static_cast<size_t>(task.channels);
             staging_budget.add_task(in_total, static_cast<size_t>(state.band_u8_words));
-            const size_t band_u8_resident_words =
-                use_direct_staging ? size_t{0} : static_cast<size_t>(state.band_u8_words);
-            const size_t task_resident_bytes =
-                state.band_ring_slots *
-                    (static_cast<size_t>(state.band_acc_elems) + static_cast<size_t>(state.band_weight_elems) +
-                     band_u8_resident_words) *
-                    4 +
-                in_total;
-            preflight_vram.add_task(task_resident_bytes,
-                                    detail::tile_working_set_bytes(task.config, task.channels, model_prepadding_));
+            const size_t task_resident_bytes = detail::u8_queue_task_resident_bytes(
+                static_cast<size_t>(task.input_width), static_cast<size_t>(task.input_height),
+                static_cast<size_t>(state.out_width), static_cast<size_t>(state.out_height),
+                static_cast<size_t>(task.channels), static_cast<size_t>(state.band_rows), state.band_ring_slots,
+                state.band_count, tasks.size(), use_direct_staging);
+            preflight_vram.add_task(
+                task_resident_bytes,
+                detail::tile_working_set_bytes(task.config, task.channels, model_prepadding_, model_layer_count()));
         }
         const size_t total_need_bytes = preflight_vram.total_bytes();
         if (auto oom = detail::check_gpu_memory_budget(*this, total_need_bytes, "u8 queue pipeline")) {
@@ -558,7 +557,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         ncnn::Option& opt = vk_ctx.opt;
 
         if (!u8_queue_runtime_) {
-            u8_queue_runtime_.reset(new detail::U8QueueRuntimeState());
+            u8_queue_runtime_.reset(new detail::U8QueueRuntimeState(vkdev_));
         }
         detail::U8QueueRuntimeState* runtime = u8_queue_runtime_.get();
 

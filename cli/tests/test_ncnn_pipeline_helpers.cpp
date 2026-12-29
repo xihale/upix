@@ -661,6 +661,115 @@ int test_u8_queue_vram_budget() {
     return 0;
 }
 
+int test_u8_queue_task_resident_bytes() {
+    // 256px @ 4x RGB: band_rows=960, out_w=1024, out_h=1024, ring_slots=3, band_count=2.
+    // Exact resident bytes = 3 * (960*1024*3 + 960*1024) * 4 + 256*256*3 = 47,382,528.
+    const size_t res_256_4x_single = upix::detail::u8_queue_task_resident_bytes(
+        256, 256, 1024, 1024, 3, 960, /*base_ring_slots=*/3, /*band_count=*/2, /*task_count=*/1);
+    const size_t res_256_4x_multi = upix::detail::u8_queue_task_resident_bytes(
+        256, 256, 1024, 1024, 3, 960, /*base_ring_slots=*/3, /*band_count=*/2, /*task_count=*/4);
+    CHECK(res_256_4x_single == 47'382'528u);
+    CHECK(res_256_4x_multi == res_256_4x_single);
+
+    // When direct-staging layout shaders are disabled (discrete GPU), device-local
+    // band_u8_words are included in resident VRAM.
+    const size_t res_256_4x_discrete = upix::detail::u8_queue_task_resident_bytes(
+        256, 256, 1024, 1024, 3, 960, /*base_ring_slots=*/3, /*band_count=*/2, /*task_count=*/1,
+        /*use_direct_staging=*/false);
+    const size_t expected_band_u8_bytes = 3u * ((960u * 1024u * 3u + 3u) / 4u) * 4u;
+    CHECK(res_256_4x_discrete == res_256_4x_single + expected_band_u8_bytes);
+
+    // Multi-band image (512x1536 @ 4x RGB, tile=256, overlap=16 -> band_rows=960,
+    // out_w=2048, out_h=6144, band_count=7, ring_slots=3):
+    // Uses 1x ring_slots (3, not 6) and excludes band_u8_words.
+    const size_t expected_multiband = 3u * (960u * 2048u * 3u + 960u * 2048u) * 4u + 512u * 1536u * 3u;
+    const size_t actual_multiband = upix::detail::u8_queue_task_resident_bytes(
+        512, 1536, 2048, 6144, 3, 960, /*base_ring_slots=*/3, /*band_count=*/7, /*task_count=*/4);
+    CHECK(actual_multiband == expected_multiband);
+
+    // Single-band clamp: band_rows > out_height clamps max_band_rows to out_height.
+    const size_t single_band = upix::detail::u8_queue_task_resident_bytes(
+        64, 64, 128, 128, 3, /*band_rows=*/256, /*base_ring_slots=*/2, /*band_count=*/1, /*task_count=*/1);
+    const size_t expected_single_band = 2u * (128u * 128u * 3u + 128u * 128u) * 4u + 64u * 64u * 3u;
+    CHECK(single_band == expected_single_band);
+
+    return 0;
+}
+
+int test_tiered_tile_working_set_and_recommend_tile_size() {
+    // 1. Tier mapping by layer_count.
+    {
+        const auto unknown_tier = upix::detail::tile_working_set_tier_for_layers(0);
+        CHECK(unknown_tier.feature_channels == 64u && unknown_tier.live_blobs == 16u);
+
+        const auto compact_tier = upix::detail::tile_working_set_tier_for_layers(48);
+        CHECK(compact_tier.feature_channels == 48u && compact_tier.live_blobs == 6u);
+
+        const auto span_tier = upix::detail::tile_working_set_tier_for_layers(199);
+        CHECK(span_tier.feature_channels == 48u && span_tier.live_blobs == 6u);
+
+        const auto mid_lo = upix::detail::tile_working_set_tier_for_layers(200);
+        CHECK(mid_lo.feature_channels == 64u && mid_lo.live_blobs == 8u);
+
+        const auto mid_hi = upix::detail::tile_working_set_tier_for_layers(599);
+        CHECK(mid_hi.feature_channels == 64u && mid_hi.live_blobs == 8u);
+
+        const auto rrdb_lo = upix::detail::tile_working_set_tier_for_layers(600);
+        CHECK(rrdb_lo.feature_channels == 64u && rrdb_lo.live_blobs == 16u);
+
+        const auto rrdb_hi = upix::detail::tile_working_set_tier_for_layers(1050);
+        CHECK(rrdb_hi.feature_channels == 64u && rrdb_hi.live_blobs == 16u);
+    }
+
+    // 2. Working-set byte ordering: compact/SPAN < mid-size < RRDB == unknown.
+    {
+        const size_t ws_unknown = upix::detail::tile_working_set_bytes_for_layers(256, 16, 2, 3, 0, 0);
+        const size_t ws_rrdb = upix::detail::tile_working_set_bytes_for_layers(256, 16, 2, 3, 0, 600);
+        const size_t ws_mid = upix::detail::tile_working_set_bytes_for_layers(256, 16, 2, 3, 0, 320);
+        const size_t ws_compact = upix::detail::tile_working_set_bytes_for_layers(256, 16, 2, 3, 0, 64);
+        CHECK(ws_unknown == 340'733'952u);
+        CHECK(ws_rrdb == ws_unknown);
+        CHECK(ws_compact < ws_mid);
+        CHECK(ws_mid < ws_rrdb);
+    }
+
+    // 3. Simulated 2 GB and 4 GB VRAM budgets: compact/SPAN keep larger tiles
+    // while heavy RRDB (layer_count >= 600) keeps its 128px cap and exact sizing.
+    {
+        // 2 GB desktop GPU (2048 MB), prepad=0:
+        CHECK(upix::detail::recommend_tile_size(2048, false, /*compact*/ 64, 0) == 192);
+        CHECK(upix::detail::recommend_tile_size(2048, false, /*mid*/ 300, 0) == 192);
+        CHECK(upix::detail::recommend_tile_size(2048, false, /*RRDB*/ 600, 0) == 128);
+        CHECK(upix::detail::recommend_tile_size(2048, false, /*RRDB*/ 1000, 0) == 128);
+
+        // 2 GB desktop GPU with OS/driver reserve (1800 MB) and prepad=16:
+        // RRDB formula shrinks 192 -> 96 (256^2 * 4096 / 1MiB = 256MB > 225MB),
+        // while compact/SPAN stays at 192 (72MB <= 225MB) and mid stays at 192 (128MB <= 225MB).
+        CHECK(upix::detail::recommend_tile_size(1800, false, /*compact*/ 64, 16) == 192);
+        CHECK(upix::detail::recommend_tile_size(1800, false, /*mid*/ 300, 16) == 192);
+        CHECK(upix::detail::recommend_tile_size(1800, false, /*RRDB*/ 600, 16) == 128);
+
+        // 4 GB desktop GPU (4096 MB):
+        CHECK(upix::detail::recommend_tile_size(4096, false, /*compact*/ 64, 0) == 256);
+        CHECK(upix::detail::recommend_tile_size(4096, false, /*mid*/ 300, 0) == 256);
+        CHECK(upix::detail::recommend_tile_size(4096, false, /*RRDB*/ 600, 0) == 128);
+        CHECK(upix::detail::recommend_tile_size(4096, false, /*RRDB*/ 1000, 0) == 128);
+
+        // 4 GB desktop GPU with prepad=48 (or 3 GB GPU with prepad=16):
+        // RRDB working set would halve 256 -> 128, while compact/SPAN preserves 256.
+        CHECK(upix::detail::recommend_tile_size(4096, false, /*compact*/ 64, 48) == 256);
+        CHECK(upix::detail::recommend_tile_size(3072, false, /*compact*/ 64, 16) == 256);
+        CHECK(upix::detail::recommend_tile_size(3072, false, /*mid*/ 300, 16) == 256);
+        CHECK(upix::detail::recommend_tile_size(3072, false, /*RRDB*/ 600, 16) == 128);
+
+        // 8 GB desktop GPU: compact/SPAN get 384, RRDB still capped at 128.
+        CHECK(upix::detail::recommend_tile_size(8192, false, /*compact*/ 64, 0) == 384);
+        CHECK(upix::detail::recommend_tile_size(8192, false, /*RRDB*/ 600, 0) == 128);
+    }
+
+    return 0;
+}
+
 int test_should_use_direct_staging_shaders_from() {
     // Discrete GPU (type == 0): disabled even if a ReBAR / host-visible
     // device-local memory type is exposed.
@@ -705,6 +814,8 @@ int main() {
     if (test_run_prefetched_tile_batches() != 0) return 1;
     if (test_u8_queue_band_ring_slots() != 0) return 1;
     if (test_u8_queue_vram_budget() != 0) return 1;
+    if (test_u8_queue_task_resident_bytes() != 0) return 1;
+    if (test_tiered_tile_working_set_and_recommend_tile_size() != 0) return 1;
     if (test_should_use_direct_staging_shaders_from() != 0) return 1;
     std::println("test_ncnn_pipeline_helpers: all OK");
     return 0;
