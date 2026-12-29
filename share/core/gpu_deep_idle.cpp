@@ -9,6 +9,9 @@
 
 #include "core/distributed/engine_lifecycle.hpp"
 #include "core/ncnn_engine_impl.hpp"
+#if NCNN_VULKAN
+#include "core/ncnn_gpu_pipeline_internal.hpp"
+#endif
 #include "utils/image_internal.hpp"
 #include "utils/logger.hpp"
 
@@ -114,6 +117,7 @@ static bool teardown_vulkan_stack_locked(const char* why) {
         return false;
     }
     ncnn::destroy_gpu_instance();
+    detail::clear_vulkan_device_submit_mutexes();
     {
         std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
         g_stack_present = false;

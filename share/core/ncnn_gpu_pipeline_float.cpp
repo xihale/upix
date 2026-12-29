@@ -293,7 +293,8 @@ struct FloatTileRuntimeState {
     WatchdogSubmitter watchdog_submitter;
     FloatPooledHostPublisher host_publisher;
 
-    FloatTileRuntimeState() : watchdog_submitter(1) {}
+    explicit FloatTileRuntimeState(const ncnn::VulkanDevice* vkdev)
+        : watchdog_submitter(1, acquire_vulkan_device_submit_mutex(vkdev)) {}
 };
 
 void FloatTileRuntimeStateDeleter::operator()(FloatTileRuntimeState* ptr) const noexcept { delete ptr; }
@@ -435,7 +436,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
     ncnn::Option& opt = vk_ctx.opt;
 
     if (!float_tile_runtime_) {
-        float_tile_runtime_.reset(new detail::FloatTileRuntimeState());
+        float_tile_runtime_.reset(new detail::FloatTileRuntimeState(vkdev_));
     }
     detail::FloatTileRuntimeState* runtime = float_tile_runtime_.get();
 
