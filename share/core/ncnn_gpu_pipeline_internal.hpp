@@ -848,8 +848,8 @@ private:
 // preserving the bounded watchdog timeout and abandon-and-leak stall policy.
 class SlotSubmitter {
 public:
-    explicit SlotSubmitter(std::shared_ptr<std::mutex> submit_mutex = {});
-    explicit SlotSubmitter(std::chrono::milliseconds timeout_override, std::shared_ptr<std::mutex> submit_mutex = {});
+    SlotSubmitter();
+    explicit SlotSubmitter(std::chrono::milliseconds timeout_override);
     ~SlotSubmitter();
     SlotSubmitter(const SlotSubmitter&) = delete;
     SlotSubmitter& operator=(const SlotSubmitter&) = delete;
@@ -863,7 +863,6 @@ private:
     void ensure_thread_started();
     struct State;
     std::chrono::milliseconds timeout_;
-    std::shared_ptr<std::mutex> submit_mutex_;
     std::unique_ptr<State> state_;
 };
 

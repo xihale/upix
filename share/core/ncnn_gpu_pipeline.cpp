@@ -710,8 +710,6 @@ void replicate_pad_hwc(const float* src, int w, int h, int c, int pad,
 namespace detail {
 
 struct FloatStreamSlot {
-    explicit FloatStreamSlot(std::shared_ptr<std::mutex> submit_mutex = {}) : submitter(std::move(submit_mutex)) {}
-
     std::unique_ptr<ncnn::VkCompute> cmd;
     ncnn::VkAllocator* blob_allocator = nullptr;
     ncnn::VkAllocator* staging_allocator = nullptr;
@@ -731,16 +729,11 @@ struct FloatStreamSlot {
 };
 
 struct FloatStreamState {
-    std::shared_ptr<std::mutex> submit_mutex;
     FloatStreamSlot slots[2];
     size_t head = 0;
     size_t tail = 0;
     size_t inflight = 0;
     bool stalled = false;
-
-    FloatStreamState()
-        : submit_mutex(std::make_shared<std::mutex>()),
-          slots{FloatStreamSlot(submit_mutex), FloatStreamSlot(submit_mutex)} {}
 };
 
 void FloatStreamStateDeleter::operator()(FloatStreamState* ptr) const noexcept {
@@ -1655,19 +1648,16 @@ struct SlotSubmitter::State {
     std::atomic<uint32_t> phase{kIdle};
     std::binary_semaphore work_sem{0};
     std::binary_semaphore done_sem{0};
-    std::shared_ptr<std::mutex> submit_mutex;
     ncnn::VkCompute* cmd = nullptr;
     std::function<int()> fn;
     int result = 0;
     std::thread worker;
 };
 
-SlotSubmitter::SlotSubmitter(std::shared_ptr<std::mutex> submit_mutex)
-    : timeout_(std::chrono::duration_cast<std::chrono::milliseconds>(gpu_submit_watchdog_from_env())),
-      submit_mutex_(std::move(submit_mutex)) {}
+SlotSubmitter::SlotSubmitter()
+    : timeout_(std::chrono::duration_cast<std::chrono::milliseconds>(gpu_submit_watchdog_from_env())) {}
 
-SlotSubmitter::SlotSubmitter(std::chrono::milliseconds timeout_override, std::shared_ptr<std::mutex> submit_mutex)
-    : timeout_(timeout_override), submit_mutex_(std::move(submit_mutex)) {}
+SlotSubmitter::SlotSubmitter(std::chrono::milliseconds timeout_override) : timeout_(timeout_override) {}
 
 SlotSubmitter::~SlotSubmitter() {
     if (state_) {
@@ -1684,7 +1674,6 @@ void SlotSubmitter::ensure_thread_started() {
         return;
     }
     state_ = std::make_unique<State>();
-    state_->submit_mutex = submit_mutex_;
     State* st = state_.get();
     st->worker = std::thread([st]() {
         while (true) {
@@ -1692,13 +1681,7 @@ void SlotSubmitter::ensure_thread_started() {
             if (st->phase.load(std::memory_order_acquire) == State::kStop) {
                 return;
             }
-            int rc = 0;
-            if (st->submit_mutex) {
-                std::lock_guard<std::mutex> submit_lock(*st->submit_mutex);
-                rc = st->fn ? st->fn() : st->cmd->submit_and_wait();
-            } else {
-                rc = st->fn ? st->fn() : st->cmd->submit_and_wait();
-            }
+            const int rc = st->fn ? st->fn() : st->cmd->submit_and_wait();
             st->result = rc;
             st->cmd = nullptr;
             if (st->fn) {
