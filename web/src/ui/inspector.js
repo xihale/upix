@@ -21,6 +21,25 @@ import {
   MAX_WEB_EDGE, RESIZE_ERROR_CODES, resolveOutputDimensions,
 } from '../runtime/resize.js';
 
+export const FILENAME_TEMPLATE_TOKENS = ['{stem}', '{model}', '{scale}', '{w}', '{h}'];
+
+export function insertTemplateToken(currentValue, token, selectionStart = null, selectionEnd = null) {
+  const value = String(currentValue ?? '');
+  const len = value.length;
+  const start = typeof selectionStart === 'number' && Number.isFinite(selectionStart)
+    ? Math.max(0, Math.min(len, selectionStart))
+    : len;
+  const end = typeof selectionEnd === 'number' && Number.isFinite(selectionEnd)
+    ? Math.max(start, Math.min(len, selectionEnd))
+    : start;
+  const nextValue = `${value.slice(0, start)}${token}${value.slice(end)}`;
+  return { value: nextValue, caret: start + token.length };
+}
+
+export function shouldShowAvifFallbackNotice(outputFormat, activeItem) {
+  return isFollowOutputFormat(outputFormat) && inferInputFormat(activeItem) === 'avif';
+}
+
 export function mountInspector({ host, store, actions }) {
   host.classList.add('inspector');
   const picker = mountModelPicker({ store, actions });
@@ -50,6 +69,14 @@ export function mountInspector({ host, store, actions }) {
     options: getOutputFormats(),
     onChange: v => set({ outputFormat: v }),
   });
+  const avifNoticeText = h('span', {}, t('inspector.avifFallbackNotice'));
+  const avifNotice = h('div', {
+    class: 'format-notice',
+    role: 'note',
+    'aria-live': 'polite',
+    hidden: true,
+  }, icon('info', 14, 'format-notice-icon'), avifNoticeText);
+  const formatGroup = h('div', { class: 'field-stack format-group' }, format.el, avifNotice);
 
   // Output sizing controls: Native / Scale / Custom + live target resolution readout.
   const sizeReadout = h('span', { class: 'field-meta mono', hidden: true });
@@ -209,7 +236,11 @@ export function mountInspector({ host, store, actions }) {
     options: [{ value: '420', label: '4:2:0' }, { value: '422', label: '4:2:2' }, { value: '444', label: '4:4:4' }],
     onChange: v => set({ jpegSubsampling: v }),
   });
-  const subsampling = stackField(t('inspector.chromaSubsampling'), subsamplingSeg.el);
+  const subsampling = stackField(
+    t('inspector.chromaSubsampling'),
+    subsamplingSeg.el,
+    t('inspector.chromaSubsamplingHint'),
+  );
 
   const pngSelect = selectControl({
     label: t('inspector.pngLevelLabel'),
@@ -229,6 +260,7 @@ export function mountInspector({ host, store, actions }) {
   });
 
   const templateLabelEl = h('span', { class: 'field-label' }, t('inspector.filenameTemplate'));
+  let templateHasSelection = false;
   const templateInput = h('input', {
     type: 'text',
     class: 'dim-input template-input mono',
@@ -236,13 +268,59 @@ export function mountInspector({ host, store, actions }) {
     placeholder: DEFAULT_FILENAME_TEMPLATE,
     'aria-label': t('inspector.filenameTemplate'),
   });
+  const markTemplateSelection = () => { templateHasSelection = true; };
+  templateInput.addEventListener('focus', markTemplateSelection);
+  templateInput.addEventListener('mouseup', markTemplateSelection);
+  templateInput.addEventListener('keyup', markTemplateSelection);
+  templateInput.addEventListener('select', markTemplateSelection);
   templateInput.addEventListener('input', () => {
+    templateHasSelection = true;
     set({ filenameTemplate: templateInput.value });
   });
+  const templateResetBtn = h('button', {
+    type: 'button',
+    class: 'template-reset',
+    title: t('inspector.filenameTemplateResetTitle'),
+    hidden: true,
+    onclick: () => {
+      templateInput.value = DEFAULT_FILENAME_TEMPLATE;
+      templateHasSelection = true;
+      templateInput.focus();
+      if (typeof templateInput.setSelectionRange === 'function') {
+        templateInput.setSelectionRange(DEFAULT_FILENAME_TEMPLATE.length, DEFAULT_FILENAME_TEMPLATE.length);
+      }
+      set({ filenameTemplate: DEFAULT_FILENAME_TEMPLATE });
+    },
+  }, t('inspector.filenameTemplateReset'));
+  const templateChipButtons = FILENAME_TEMPLATE_TOKENS.map(token => h('button', {
+    type: 'button',
+    class: 'template-chip mono',
+    title: t('inspector.insertTokenTitle', { token }),
+    dataset: { token },
+    onmousedown: event => { event.preventDefault(); },
+    onclick: () => {
+      const start = templateHasSelection ? templateInput.selectionStart : null;
+      const end = templateHasSelection ? templateInput.selectionEnd : null;
+      const { value: nextValue, caret } = insertTemplateToken(templateInput.value, token, start, end);
+      templateInput.value = nextValue;
+      templateHasSelection = true;
+      templateInput.focus();
+      if (typeof templateInput.setSelectionRange === 'function') {
+        templateInput.setSelectionRange(caret, caret);
+      }
+      set({ filenameTemplate: nextValue });
+    },
+  }, token));
+  const templateChips = h('div', {
+    class: 'template-chips',
+    role: 'group',
+    'aria-label': t('inspector.filenameTokensLabel'),
+  }, ...templateChipButtons);
   const templatePreview = h('span', { class: 'field-hint mono truncate template-preview' });
   const templateField = h('div', { class: 'field-stack template-group' },
-    h('div', { class: 'field-head' }, templateLabelEl),
+    h('div', { class: 'field-head' }, templateLabelEl, templateResetBtn),
     templateInput,
+    templateChips,
     templatePreview);
 
   const conflictSeg = segmented({
@@ -278,11 +356,12 @@ export function mountInspector({ host, store, actions }) {
     label: t('inspector.cpuThreads'), value: String(store.get().settings.wasmThreads), options: [],
     onChange: v => set({ wasmThreads: v }),
   });
-  const tileField = stackField(t('inspector.tileSize'), tileSelect.el);
-  const overlapField = stackField(t('inspector.overlap'), overlapSeg.el);
+  const tileField = stackField(t('inspector.tileSize'), tileSelect.el, t('inspector.tileSizeHint'));
+  const overlapField = stackField(t('inspector.overlap'), overlapSeg.el, t('inspector.overlapHint'));
   const threadsField = stackField(t('inspector.cpuThreads'), threadsSelect.el);
   const fp16 = switchRow({
-    label: t('inspector.preferFp16'), checked: store.get().settings.preferFp16,
+    label: t('inspector.preferFp16'), hint: t('inspector.preferFp16Hint'),
+    checked: store.get().settings.preferFp16,
     onChange: v => set({ preferFp16: v }),
   });
   const advSection = accordion(t('inspector.secAdvanced'),
@@ -340,7 +419,7 @@ export function mountInspector({ host, store, actions }) {
   // download state; selecting an uninstalled model auto-downloads it.
   const modelSec = section(null, modelHeadEnd, modelTrigger, modelBar.el);
   // Keep lossless above quality so toggling it hides quality below without shifting the switch.
-  const outputSec = section(null, null, format.el, sizeField, lossless.el, quality.el, subsampling, pngLevel, templateField, conflictField, skipUpscaled.el);
+  const outputSec = section(null, null, formatGroup, sizeField, lossless.el, quality.el, subsampling, pngLevel, templateField, conflictField, skipUpscaled.el);
   const scroll = h('div', { class: 'inspector-scroll' }, modelSec, outputSec, advSection.el);
   host.append(scroll, dock);
 
@@ -362,6 +441,7 @@ export function mountInspector({ host, store, actions }) {
     modelBar.setLabel(t('common.downloadProgress'));
     format.setLabel(t('inspector.outputFormat'));
     format.setOptions(getOutputFormats());
+    text(avifNoticeText, t('inspector.avifFallbackNotice'));
     text(sizeLabelEl, t('inspector.outputSize'));
     sizeModeSeg.setLabel(t('inspector.outputSize'));
     sizeModeSeg.setOptions([
@@ -377,6 +457,7 @@ export function mountInspector({ host, store, actions }) {
     lossless.setText({ label: t('inspector.lossless') });
     subsamplingSeg.setLabel(t('inspector.jpegChromaLabel'));
     text(subsampling.querySelector('.field-label'), t('inspector.chromaSubsampling'));
+    text(subsampling.querySelector('.field-hint'), t('inspector.chromaSubsamplingHint'));
     pngSelect.setLabel(t('inspector.pngLevelLabel'));
     pngSelect.setOptions([
       { value: 'auto', label: t('inspector.pngAuto') },
@@ -391,14 +472,22 @@ export function mountInspector({ host, store, actions }) {
       ...[128, 256, 384, 512].map(v => ({ value: String(v), label: `${v} px` })),
     ]);
     text(tileField.querySelector('.field-label'), t('inspector.tileSize'));
+    text(tileField.querySelector('.field-hint'), t('inspector.tileSizeHint'));
     overlapSeg.setLabel(t('inspector.overlap'));
     text(overlapField.querySelector('.field-label'), t('inspector.overlap'));
+    text(overlapField.querySelector('.field-hint'), t('inspector.overlapHint'));
     threadsSelect.setLabel(t('inspector.cpuThreads'));
     text(threadsField.querySelector('.field-label'), t('inspector.cpuThreads'));
-    fp16.setText({ label: t('inspector.preferFp16') });
+    fp16.setText({ label: t('inspector.preferFp16'), hint: t('inspector.preferFp16Hint') });
     skipUpscaled.setText({ label: t('inspector.skipUpscaled'), hint: t('inspector.skipUpscaledHint') });
     text(templateLabelEl, t('inspector.filenameTemplate'));
     templateInput.setAttribute('aria-label', t('inspector.filenameTemplate'));
+    text(templateResetBtn, t('inspector.filenameTemplateReset'));
+    templateResetBtn.title = t('inspector.filenameTemplateResetTitle');
+    templateChips.setAttribute('aria-label', t('inspector.filenameTokensLabel'));
+    for (const btn of templateChipButtons) {
+      btn.title = t('inspector.insertTokenTitle', { token: btn.dataset.token });
+    }
     text(conflictField.querySelector('.field-label'), t('inspector.fileConflicts'));
     text(conflictField.querySelector('.field-hint'), t('inspector.fileConflictsHint'));
     conflictSeg.setLabel(t('inspector.fileConflicts'));
@@ -491,7 +580,7 @@ export function mountInspector({ host, store, actions }) {
   });
 
   let lastSyncedActiveKey = null;
-  store.subscribe(['settings', 'queue', 'activeId', 'models', 'locale'], ({ settings: s, queue, activeId, models }) => {
+  store.subscribe(['settings', 'queue', 'activeId', 'models', 'folderExport', 'locale'], ({ settings: s, queue, activeId, models, folderExport }) => {
     format.set(s.outputFormat);
     const follow = isFollowOutputFormat(s.outputFormat);
     const active = queue.find(i => i.id === activeId) ?? null;
@@ -500,6 +589,7 @@ export function mountInspector({ host, store, actions }) {
     const effectiveFmt = follow
       ? (srcFmt ? normalizeOutputFormat(srcFmt) : '')
       : normalizeOutputFormat(s.outputFormat);
+    avifNotice.hidden = !shouldShowAvifFallbackNotice(s.outputFormat, active);
 
     // Resync linked custom dimension when switching active images with lockAspect enabled.
     if (s.outputSizeMode === 'custom' && s.lockAspect && active?.probe?.width > 0 && active?.probe?.height > 0) {
@@ -586,14 +676,15 @@ export function mountInspector({ host, store, actions }) {
     conflictSeg.set(s.fileConflictPolicy);
     conflictField.hidden = !shouldShowFileConflicts({
       canExportFolder: canSaveToFolder(),
-      queueLength: s.queue.length,
-      exportingFolder: Boolean(s.folderExport?.active),
+      queueLength: queue.length,
+      exportingFolder: Boolean(folderExport?.active),
     });
 
     const tmplVal = s.filenameTemplate ?? DEFAULT_FILENAME_TEMPLATE;
     if (document.activeElement !== templateInput && templateInput.value !== tmplVal) {
       templateInput.value = tmplVal;
     }
+    templateResetBtn.hidden = tmplVal === DEFAULT_FILENAME_TEMPLATE;
     const previewExt = effectiveFmt === 'jpeg' ? 'jpg' : (effectiveFmt || 'png');
     const previewNativeScale = activeModel?.scale || 2;
     let previewScale = previewNativeScale;
