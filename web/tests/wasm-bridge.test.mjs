@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { t } from '../src/i18n/index.js';
-import { UpixWasmBridge } from '../src/runtime/wasm-bridge.js';
+import { MODEL_LOAD_CHUNK_BYTES, UpixWasmBridge } from '../src/runtime/wasm-bridge.js';
 
 function createMockWasmBridge({
   failAllocCalls = new Set(),
@@ -400,4 +400,144 @@ test('webpAttachMetadata preserves early return, warning fallback on error, and 
   } finally {
     globalThis.console.warn = origWarn;
   }
+});
+
+test('loadModel streams .bin in bounded chunks, frees chunk buffer before finish, and supports abort on error', () => {
+  const totalBytes = MODEL_LOAD_CHUNK_BYTES * 2 + 123;
+  const bin = new Uint8Array(totalBytes);
+  for (let i = 0; i < totalBytes; i += 1) {
+    bin[i] = i & 0xff;
+  }
+
+  // Need > 1 MiB mock memory for the 1 MiB chunk buffer.
+  const memory = new globalThis.WebAssembly.Memory({ initial: 24 });
+  let nextPtr = 64;
+  const live = new Map();
+  const allocLens = [];
+  const receivedChunks = [];
+  let finishCalledWithZeroLive = false;
+  let resultPtr = 0;
+  let resultLen = 0;
+  const align8 = (n) => (n + 7) & ~7;
+  const setResult = (bytes) => {
+    const ptr = nextPtr;
+    nextPtr += align8(Math.max(bytes.byteLength, 8));
+    new Uint8Array(memory.buffer, ptr, bytes.byteLength).set(bytes);
+    resultPtr = ptr;
+    resultLen = bytes.byteLength;
+  };
+
+  const exports = {
+    memory,
+    upix_alloc(len) {
+      const ptr = nextPtr;
+      nextPtr += align8(Math.max(len, 8));
+      allocLens.push(len);
+      live.set(ptr, len);
+      return ptr;
+    },
+    upix_dealloc(ptr, len) {
+      assert.equal(live.get(ptr), len);
+      live.delete(ptr);
+    },
+    upix_result_ptr() { return resultPtr; },
+    upix_result_len() { return resultLen; },
+    upix_last_error_ptr() { return 0; },
+    upix_last_error_len() { return 0; },
+    upix_model_load_begin(_nPtr, _nLen, _pPtr, _pLen, expectedLen) {
+      assert.equal(expectedLen, totalBytes);
+      return 7;
+    },
+    upix_model_load_chunk(streamHandle, ptr, len) {
+      assert.equal(streamHandle, 7);
+      assert.ok(len <= MODEL_LOAD_CHUNK_BYTES);
+      receivedChunks.push(new Uint8Array(memory.buffer, ptr, len).slice());
+      return 0;
+    },
+    upix_model_load_finish(streamHandle) {
+      assert.equal(streamHandle, 7);
+      finishCalledWithZeroLive = live.size === 0;
+      return 42;
+    },
+    upix_model_load_abort() {
+      assert.fail('abort should not be called on success');
+    },
+    upix_model_meta_json(handle) {
+      assert.equal(handle, 42);
+      setResult(new globalThis.TextEncoder().encode('{"scale_factor":2}'));
+      return 0;
+    },
+    upix_model_free() {},
+  };
+
+  const bridge = new UpixWasmBridge({ exports }, { tag: 'mock-stream' });
+  const loaded = bridge.loadModel('StreamModel-x2', '7767517\n1 1\n', bin);
+  assert.equal(loaded.handle, 42);
+  assert.deepEqual(loaded.meta, { scale_factor: 2 });
+  assert.equal(finishCalledWithZeroLive, true);
+  assert.equal(live.size, 0);
+  // No single WASM allocation ever matched full bin size.
+  assert.ok(Math.max(...allocLens) <= MODEL_LOAD_CHUNK_BYTES);
+  assert.equal(receivedChunks.length, 3);
+  assert.equal(receivedChunks[0].byteLength, MODEL_LOAD_CHUNK_BYTES);
+  assert.equal(receivedChunks[1].byteLength, MODEL_LOAD_CHUNK_BYTES);
+  assert.equal(receivedChunks[2].byteLength, 123);
+  // Reassembled stream matches original bytes.
+  let offset = 0;
+  for (const ch of receivedChunks) {
+    assert.deepEqual(ch, bin.subarray(offset, offset + ch.byteLength));
+    offset += ch.byteLength;
+  }
+});
+
+test('loadModel aborts stream and frees chunk buffer when chunk feed fails', () => {
+  const abortedHandles = [];
+  const { bridge, live, setLastError } = createMockWasmBridge({
+    extraExports: {
+      upix_model_load_begin() {
+        return 9;
+      },
+      upix_model_load_chunk() {
+        setLastError('ncnn parse failed: UnsupportedWeightTag');
+        return -1;
+      },
+      upix_model_load_finish() {
+        assert.fail('finish must not be called after chunk failure');
+      },
+      upix_model_load_abort(h) {
+        abortedHandles.push(h);
+      },
+    },
+  });
+
+  assert.throws(
+    () => bridge.loadModel('BadModel', '7767517\n', new Uint8Array([1, 2, 3, 4])),
+    /ncnn parse failed: UnsupportedWeightTag/,
+  );
+  assert.deepEqual(abortedHandles, [9]);
+  assert.equal(live.size, 0);
+});
+
+test('loadModel falls back to upix_model_load when streaming ABI exports are absent', () => {
+  let legacyCalled = false;
+  const { bridge, live, setResult } = createMockWasmBridge({
+    extraExports: {
+      upix_model_load(_nPtr, _nLen, _pPtr, _pLen, _bPtr, bLen) {
+        legacyCalled = true;
+        assert.equal(bLen, 4);
+        return 5;
+      },
+      upix_model_meta_json(handle) {
+        assert.equal(handle, 5);
+        setResult(new globalThis.TextEncoder().encode('{"scale_factor":4}'));
+        return 0;
+      },
+    },
+  });
+
+  const loaded = bridge.loadModel('LegacyModel-x4', '7767517\n', new Uint8Array([1, 2, 3, 4]));
+  assert.equal(legacyCalled, true);
+  assert.equal(loaded.handle, 5);
+  assert.deepEqual(loaded.meta, { scale_factor: 4 });
+  assert.equal(live.size, 0);
 });

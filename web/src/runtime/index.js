@@ -829,7 +829,14 @@ class UpixRuntime {
           const avgMs = sumTileMs / completedCount;
           const remaining = Math.max(0, tilesTotal - completedCount);
           const concurrency = backendUsed === 'wasm'
-            ? Math.max(1, Math.min(wasmThreads || defaultThreadCount(), tilesTotal, systemThreadMax()))
+            ? Math.max(
+              1,
+              Math.min(
+                wasmThreads || defaultThreadCount(modelPayload?.binBytes?.byteLength),
+                tilesTotal,
+                systemThreadMax(),
+              ),
+            )
             : 1;
           const effectiveTileMs = avgMs / concurrency;
           const etaMs = remaining * effectiveTileMs;
