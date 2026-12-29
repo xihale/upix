@@ -60,6 +60,7 @@
 # r4-exempt: inputFocusHalo: draw primitive
 # r4-exempt: metaChipWidth: text measure helper
 # r4-exempt: mouseIn: geometry query primitive
+# r4-exempt: numericField: private shared helper for qualityField and dimensionInput
 # r4-exempt: parseSceneTags: scene tag parsing helper
 # r4-exempt: primaryButton: alias of primaryCta
 # r4-exempt: progressSpring: motion helper
