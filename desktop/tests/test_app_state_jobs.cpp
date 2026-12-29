@@ -1042,6 +1042,7 @@ int main() {
             auto s = app.snapshot();
             CHECK(s.downloading == "BSRGAN-x4");
             CHECK(s.download_pct == 60);
+            CHECK(!s.download_cancelling);
         }
         const int noticeSeqBefore = app.snapshot().notice_seq;
         app.cancelModelDownload();
@@ -1049,10 +1050,43 @@ int main() {
             auto s = app.snapshot();
             CHECK(s.downloading.empty());
             CHECK(s.download_pct == -1);
+            CHECK(!s.download_cancelling);
             CHECK(!s.models_status.empty());
             CHECK(s.notice_seq == noticeSeqBefore);
         }
         app.clearModelsStatus();
+
+        // Active download worker: cancelModelDownload publishes cancelling state immediately
+        // and worker exit clears download_cancelling.
+        {
+            app.downloadModel("Real-ESRGAN-x4plus");
+            {
+                auto s = app.snapshot();
+                CHECK(s.downloading == "Real-ESRGAN-x4plus");
+                CHECK(!s.download_cancelling);
+            }
+            app.cancelModelDownload();
+            {
+                auto s = app.snapshot();
+                if (!s.downloading.empty()) {
+                    CHECK(s.download_cancelling);
+                    CHECK(!s.models_status.empty());
+                } else {
+                    CHECK(!s.download_cancelling);
+                }
+            }
+            const auto waitStart = std::chrono::steady_clock::now();
+            while (!app.snapshot().downloading.empty()) {
+                app.pollEvents();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                CHECK(std::chrono::steady_clock::now() - waitStart < std::chrono::seconds(10));
+            }
+            auto finalSnap = app.snapshot();
+            CHECK(finalSnap.downloading.empty());
+            CHECK(finalSnap.download_pct == -1);
+            CHECK(!finalSnap.download_cancelling);
+            app.clearModelsStatus();
+        }
         CHECK(app.snapshot().models_status.empty());
         unsetEnvVar("UPIX_FAKE");
     }
@@ -1451,6 +1485,15 @@ int main() {
             CHECK(!upix::gui::detail::applyDownloadProgress(snap, "BSRGAN-x4", 55, true));
             CHECK(snap.download_pct == 45);
             CHECK(snap.models_status == activeStatus);
+
+            // Cancelling snapshot flag also ignores stale progress
+            snap.download_cancelling = true;
+            snap.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadCancellingFmt, "BSRGAN-x4");
+            const std::string cancellingStatus = snap.models_status;
+            CHECK(!upix::gui::detail::applyDownloadProgress(snap, "BSRGAN-x4", 60, false));
+            CHECK(snap.download_pct == 45);
+            CHECK(snap.models_status == cancellingStatus);
+            snap.download_cancelling = false;
 
             // Completed download (downloading cleared, download_pct = -1, status cleared)
             snap.downloading.clear();

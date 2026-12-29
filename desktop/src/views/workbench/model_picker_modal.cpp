@@ -640,7 +640,12 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                 break;
             }
         }
-        const float trailColW = anyDlInPicker ? std::max(dp(54.0f), pctMaxW + dp(14.0f)) : kActionBox;
+        const float dlStatusMaxW = snap.download_cancelling
+                                       ? (std::ceil(calcText(sansFont, monoFs, tr(Key::ModelsCancelling)).x) + dp(2.0f))
+                                       : pctMaxW;
+        const float trailColW = anyDlInPicker
+                                    ? std::max(dp(54.0f), dp(8.0f) + dp(6.0f) + dlStatusMaxW + dp(6.0f) + kActionBox)
+                                    : kActionBox;
         const float chipPadX = dp(6.0f);
 
         int flatIdx = 0;
@@ -699,8 +704,11 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                 const bool showSize = (rowR.w >= dp(420.0f));
 
                 char pctStr[16] = {};
-                if (isDl) formatInto(pctStr, "{}%", std::clamp(snap.download_pct, 0, 100));
-                const ImVec2 pctSz = isDl ? calcText(monoFont, monoFs, pctStr) : ImVec2{};
+                const bool isCancelling = isDl && snap.download_cancelling;
+                if (isDl && !isCancelling) formatInto(pctStr, "{}%", std::clamp(snap.download_pct, 0, 100));
+                const char* dlStatusStr = isCancelling ? tr(Key::ModelsCancelling) : pctStr;
+                ImFont* dlStatusFont = isCancelling ? sansFont : monoFont;
+                const ImVec2 pctSz = isDl ? calcText(dlStatusFont, monoFs, dlStatusStr) : ImVec2{};
 
                 flex::Layout rfx(rowCtx);
                 auto rCol = rfx.col({
@@ -762,7 +770,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                 const flex::Slot btnSlot = actBox.slot({
                     .width = flex::Fixed(kActionBox),
                     .height = flex::Fixed(kActionBox),
-                    .visible = !isDl,
+                    .visible = true,
                 });
                 const flex::Slot dlBarSlot = rCol.slot({
                     .width = flex::Auto(),
@@ -787,13 +795,12 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
 
                 const bool inListClip = ctl::mouseIn(listClipMin, listClipMax);
                 const bool rowHov = inListClip && ctl::mouseIn(rowR.p0(), rowR.p1());
-                const bool overDlBtn = isDlBtn && inListClip && ctl::mouseIn(btnR.p0(), btnR.p1());
+                const bool overActBtn = (isDlBtn || isDl) && inListClip && ctl::mouseIn(btnR.p0(), btnR.p1());
                 const bool canPick = !m->remote || isDl || snap.downloading.empty();
                 const bool isKb = (flatIdx == kbCursor);
 
-                const float rowHovT = motion::hoverFactor(
-                    ImGui::GetID("##pk_row_hov"),
-                    (rowHov && !overDlBtn && canPick) || isKb);
+                const float rowHovT =
+                    motion::hoverFactor(ImGui::GetID("##pk_row_hov"), (rowHov && !overActBtn && canPick) || isKb);
 
                 const ImVec2 bg0 = snapPt(rowR.x + dp(6.0f), rowR.y + dp(1.0f));
                 const ImVec2 bg1 = snapPt(rowR.right() - dp(6.0f), rowR.bottom() - dp(1.0f));
@@ -806,7 +813,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                     mdl->AddRectFilled(bg0, bg1, withAlpha(t.container, rowHovT), rMd);
                 }
 
-                ctl::hoverCursor(rowHov && !overDlBtn && canPick);
+                ctl::hoverCursor(rowHov && !overActBtn && canPick);
 
                 drawTextFit(mdl, mediumFont, bodyFs, nameR, t.ink, rowTitle, nameSz.x);
                 if (nameShortened) {
@@ -833,9 +840,18 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
 
                 bool dlClicked = false;
                 if (isDl) {
-                    mdl->AddCircleFilled(snapPt(busyR.center()), dp(3.0f), t.accent);
-                    drawTextCenteredY(mdl, monoFont, monoFs,
-                                      pctR.x, pctR.y, pctR.bottom(), t.accent, pctStr);
+                    const ImU32 dlCol = isCancelling ? t.mute : t.accent;
+                    mdl->AddCircleFilled(snapPt(busyR.center()), dp(3.0f), dlCol);
+                    drawTextCenteredY(mdl, dlStatusFont, monoFs, pctR.x, pctR.y, pctR.bottom(), dlCol, dlStatusStr);
+                    const ImVec2 savedPos = io.MousePos;
+                    if (!inListClip) io.MousePos = ImVec2(-1.0e6f, -1.0e6f);
+                    dlClicked = ctl::iconAction(mdl, ImGui::GetID("##pk_cancel_dl"), btnR.p0(), kActionBox, "x",
+                                                tr(isCancelling ? Key::ModelsCancelling : Key::ModelsCancelDownload),
+                                                sansFont, dp(12.5f), kActionBox * 0.5f, !isCancelling, false, true);
+                    if (dlClicked) {
+                        app.cancelModelDownload();
+                    }
+                    if (!inListClip) io.MousePos = savedPos;
                     ctl::progressBar(mdl, ImGui::GetID("##pk_dl_bar"), dlBarR.p0(), dlBarR.w,
                                      std::clamp(static_cast<float>(snap.download_pct) / 100.0f, 0.0f, 1.0f),
                                      dlBarR.h);
@@ -858,7 +874,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                     drawIcon(mdl, "check", snapPt(btnR.center()), dp(16.0f), t.accent, dp(1.85f));
                 }
 
-                if (interactive && rowHov && !dlClicked && !overDlBtn && canPick &&
+                if (interactive && rowHov && !dlClicked && !overActBtn && canPick &&
                     ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                     pickModelRow(*m);
                 }
