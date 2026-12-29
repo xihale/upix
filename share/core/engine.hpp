@@ -259,6 +259,11 @@ public:
     // never emits. 0 = unknown, which keeps the caller's channel count.
     virtual int model_input_channels() const { return 0; }
 
+    // Layer count of the loaded model graph (0 = unknown / not loaded).
+    // Used to tier tile working-set estimates across compact/SPAN, mid-size,
+    // and heavy RRDB architectures.
+    virtual size_t model_layer_count() const { return 0; }
+
     // Provide the scale factor parsed from the model filename (parsed by
     // model_manager, e.g. "x4" -> 4). Called after load_model(); engines
     // with a successful param-graph detection ignore it. No-op for engines

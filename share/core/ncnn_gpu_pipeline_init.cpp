@@ -133,9 +133,11 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
             net_->opt.use_cooperative_matrix ? 1 : 0, net_->opt.use_subgroup_ops ? 1 : 0);
 
         if (vkdev_ != nullptr) {
-            stream += std::format(", heap_budget_mb={}", vkdev_->get_heap_budget());
+            stream +=
+                std::format(", direct_staging={}, heap_budget_mb={}",
+                            detail::should_use_direct_staging_shaders(vkdev_->info) ? 1 : 0, vkdev_->get_heap_budget());
         } else {
-            stream += ", heap_budget_mb=-1";
+            stream += ", direct_staging=0, heap_budget_mb=-1";
         }
 
         if (width > 0 && height > 0 && channels > 0) {

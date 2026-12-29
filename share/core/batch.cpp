@@ -40,6 +40,7 @@
 #include "core/engine_pool.hpp"
 #include "core/gpu_retry.hpp"
 #include "core/model_manager.hpp"
+#include "core/ncnn_gpu_pipeline_internal.hpp"
 #include "core/tile_processor.hpp"
 
 namespace fs = std::filesystem;
@@ -708,21 +709,14 @@ auto BatchRunner::estimate_u8_queue_task_tiles_and_vram(const PreparedTask& prep
     const auto band_geo = band_geometry::compute(
         regions, scale, tile_config, static_cast<int>(std::min<size_t>(
             out_h, static_cast<size_t>(std::numeric_limits<int>::max()))));
-    const size_t max_band_rows = std::min(static_cast<size_t>(band_geo.band_rows), out_h);
-    const size_t band_acc_elems = max_band_rows * out_w * model_ch;
-    const size_t band_weight_elems = max_band_rows * out_w;
-    const size_t band_u8_words = (max_band_rows * out_w * out_ch + 3u) / 4u;
-    const size_t band_ring_slots = std::max<size_t>(
-        1, std::min(static_cast<size_t>(band_geo.band_count), band_geo.ring_slots * 2u));
-
-    const size_t in_bytes = static_cast<size_t>(prepared.width) * static_cast<size_t>(prepared.height) * in_ch;
-    const double t = static_cast<double>(tile_config.tile_size) +
-                     2.0 * static_cast<double>(tile_config.overlap);
-    const double batch_mult = static_cast<double>(tile_config.batch_size);
-    const size_t working_set_bytes = static_cast<size_t>(t * t * 64.0 * 2.0 * 16.0 * batch_mult +
-                                                         t * t * static_cast<double>(model_ch) * 2.0 * batch_mult);
-    const size_t resident_bytes =
-        band_ring_slots * (band_acc_elems + band_weight_elems + band_u8_words) * 4u + in_bytes;
+    const size_t working_set_bytes =
+        detail::tile_working_set_bytes_for_layers(tile_config.tile_size, tile_config.overlap, tile_config.batch_size,
+                                                  static_cast<int>(model_ch), /*prepadding=*/0,
+                                                  eng.model_layer_count());
+    const size_t resident_bytes = detail::u8_queue_task_resident_bytes(
+        static_cast<size_t>(prepared.width), static_cast<size_t>(prepared.height), out_w, out_h, model_ch,
+        static_cast<size_t>(band_geo.band_rows), band_geo.ring_slots, band_geo.band_count,
+        /*task_count=*/1, /*use_direct_staging=*/true, in_ch, out_ch);
 
     return {tile_count, resident_bytes, working_set_bytes};
 }

@@ -67,7 +67,7 @@ export default {
   sheet: {
     title: 'Compute backend',
     webnnDeviceLabel: 'WebNN device',
-    webnnPowerLabel: 'WebNN power',
+    gpuPowerLabel: 'GPU power',
     device: 'Device',
     power: 'Power',
     powerDefault: 'Default',

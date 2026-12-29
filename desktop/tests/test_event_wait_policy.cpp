@@ -1,6 +1,7 @@
 // Headless unit tests for the desktop event-loop wait policy and minimized
 // state transitions (no SDL/Vulkan/display needed).
 #include "app/event_wait_policy.hpp"
+#include "app/idle_wait.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -333,6 +334,268 @@ int main() {
         CHECK(!updateWindowVisibilityState(isWindowNonVisible(visibleIn), wasNonVisible, redrawFrames));
         CHECK(!wasNonVisible);
         CHECK(redrawFrames == 5);
+    }
+
+    // 10. Animation scheduling policy runs only when visible, focused, on
+    //     Workbench tab, playing multi-frame animation, and not upscaling.
+    {
+        using upix::gui::JobPhase;
+
+        const AnimationScheduleInput base{
+            .windowVisible = true,
+            .windowFocused = true,
+            .activeTab = 0,
+            .animPlaying = true,
+            .animTotalFrames = 8,
+            .jobPhase = JobPhase::Idle,
+        };
+        CHECK(shouldScheduleAnimation(base));
+
+        // Unfocused visible window disables animation scheduling.
+        AnimationScheduleInput unfocused = base;
+        unfocused.windowFocused = false;
+        CHECK(!shouldScheduleAnimation(unfocused));
+
+        // Non-visible window disables animation scheduling even if focused.
+        AnimationScheduleInput nonVisible = base;
+        nonVisible.windowVisible = false;
+        CHECK(!shouldScheduleAnimation(nonVisible));
+
+        // Non-Workbench tabs disable animation scheduling.
+        for (int tab : {1, 2, 3}) {
+            AnimationScheduleInput otherTab = base;
+            otherTab.activeTab = tab;
+            CHECK(!shouldScheduleAnimation(otherTab));
+        }
+
+        // Paused or static previews disable animation scheduling.
+        AnimationScheduleInput paused = base;
+        paused.animPlaying = false;
+        CHECK(!shouldScheduleAnimation(paused));
+
+        for (int frames : {0, 1}) {
+            AnimationScheduleInput staticPreview = base;
+            staticPreview.animTotalFrames = frames;
+            CHECK(!shouldScheduleAnimation(staticPreview));
+        }
+
+        // Active upscaling phases (Running, Cancelling) disable animation scheduling.
+        for (JobPhase phase : {JobPhase::Running, JobPhase::Cancelling}) {
+            AnimationScheduleInput upscaling = base;
+            upscaling.jobPhase = phase;
+            CHECK(!shouldScheduleAnimation(upscaling));
+        }
+
+        // Terminal/idle job phases allow animation scheduling to resume.
+        for (JobPhase phase :
+             {JobPhase::Idle, JobPhase::Done, JobPhase::PartialFailure, JobPhase::Error, JobPhase::Cancelled}) {
+            AnimationScheduleInput inactive = base;
+            inactive.jobPhase = phase;
+            CHECK(shouldScheduleAnimation(inactive));
+        }
+    }
+
+    // 11. Animation schedule state transitions request a clock reset on resume
+    //     from focus loss, non-visibility, tab switch, or upscaling.
+    {
+        using upix::gui::JobPhase;
+
+        const AnimationScheduleInput playing{
+            .windowVisible = true,
+            .windowFocused = true,
+            .activeTab = 0,
+            .animPlaying = true,
+            .animTotalFrames = 12,
+            .jobPhase = JobPhase::Idle,
+        };
+        bool wasActive = false;
+        bool resetClock = false;
+
+        // First active tick resets clock once; subsequent steady ticks do not.
+        CHECK(updateAnimationScheduleState(playing, wasActive, resetClock));
+        CHECK(wasActive);
+        CHECK(resetClock);
+
+        CHECK(updateAnimationScheduleState(playing, wasActive, resetClock));
+        CHECK(wasActive);
+        CHECK(!resetClock);
+
+        // Focus loss suspends without resetting; regaining focus triggers clock reset.
+        AnimationScheduleInput unfocused = playing;
+        unfocused.windowFocused = false;
+        CHECK(!updateAnimationScheduleState(unfocused, wasActive, resetClock));
+        CHECK(!wasActive);
+        CHECK(!resetClock);
+
+        CHECK(updateAnimationScheduleState(playing, wasActive, resetClock));
+        CHECK(wasActive);
+        CHECK(resetClock);
+
+        // Upscaling Running -> Cancelling -> Done suspends and resets clock on Done.
+        AnimationScheduleInput running = playing;
+        running.jobPhase = JobPhase::Running;
+        CHECK(!updateAnimationScheduleState(running, wasActive, resetClock));
+        CHECK(!wasActive);
+        CHECK(!resetClock);
+
+        AnimationScheduleInput cancelling = playing;
+        cancelling.jobPhase = JobPhase::Cancelling;
+        CHECK(!updateAnimationScheduleState(cancelling, wasActive, resetClock));
+        CHECK(!wasActive);
+        CHECK(!resetClock);
+
+        AnimationScheduleInput done = playing;
+        done.jobPhase = JobPhase::Done;
+        CHECK(updateAnimationScheduleState(done, wasActive, resetClock));
+        CHECK(wasActive);
+        CHECK(resetClock);
+    }
+
+    // 12. Setting redrawFrames to 1 on an animation tick produces exactly one
+    //     poll cycle followed by a blocking wait.
+    {
+        int redrawFrames = 0;
+
+        // Animation tick raises redrawFrames to 1.
+        redrawFrames = std::max(redrawFrames, 1);
+        const auto dRender = decideEventWait({
+            .redrawFrames = redrawFrames,
+            .hasShotPath = false,
+            .minimized = false,
+            .noticeToastTimerActive = false,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(dRender.mode == EventWaitMode::Poll);
+
+        // Frame renders and decrements redrawFrames to 0; next iteration blocks.
+        --redrawFrames;
+        CHECK(redrawFrames == 0);
+        const auto dWait = decideEventWait({
+            .redrawFrames = redrawFrames,
+            .hasShotPath = false,
+            .minimized = false,
+            .noticeToastTimerActive = false,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(dWait.mode == EventWaitMode::WaitTimeout);
+        CHECK(dWait.timeoutMs == kIdleWaitTimeoutMs);
+    }
+
+    // 13. Typed redraw budgets: None (0), SingleFrame (1), LayoutSettle (2)
+    //     and monotonic requestRedraw semantics.
+    {
+        CHECK(redrawFrameCount(RedrawBudget::None) == 0);
+        CHECK(redrawFrameCount(RedrawBudget::SingleFrame) == 1);
+        CHECK(redrawFrameCount(RedrawBudget::LayoutSettle) == 2);
+
+        int redrawFrames = 0;
+        requestRedraw(redrawFrames, RedrawBudget::None);
+        CHECK(redrawFrames == 0);
+
+        requestRedraw(redrawFrames, RedrawBudget::SingleFrame);
+        CHECK(redrawFrames == 1);
+
+        // Escalating from SingleFrame to LayoutSettle raises the budget to 2.
+        requestRedraw(redrawFrames, RedrawBudget::LayoutSettle);
+        CHECK(redrawFrames == 2);
+
+        // Requesting a lower budget never shrinks an already-higher pending budget.
+        requestRedraw(redrawFrames, RedrawBudget::SingleFrame);
+        CHECK(redrawFrames == 2);
+        requestRedraw(redrawFrames, RedrawBudget::None);
+        CHECK(redrawFrames == 2);
+
+        redrawFrames = 4;
+        requestRedraw(redrawFrames, RedrawBudget::LayoutSettle);
+        CHECK(redrawFrames == 4);
+    }
+
+    // 14. Single-frame update (progress poll or animated preview frame advance)
+    //     renders exactly one frame when motion is inactive, then sleeps.
+    {
+        int redrawFrames = 0;
+
+        // No-op wakeup (no state change) schedules zero frames and stays in WaitTimeout.
+        CHECK(decideEventWait({.redrawFrames = redrawFrames}).mode == EventWaitMode::WaitTimeout);
+
+        // Discrete state change or animFrameIdx advance requests SingleFrame (1).
+        requestRedraw(redrawFrames, RedrawBudget::SingleFrame);
+        CHECK(redrawFrames == 1);
+        CHECK(decideEventWait({.redrawFrames = redrawFrames}).mode == EventWaitMode::Poll);
+
+        // After presenting that single frame with no active motion, budget reaches 0 and sleeps.
+        completeFrameRedraw(redrawFrames, false);
+        CHECK(redrawFrames == 0);
+        const auto waitDecision = decideEventWait({.redrawFrames = redrawFrames});
+        CHECK(waitDecision.mode == EventWaitMode::WaitTimeout);
+        CHECK(waitDecision.timeoutMs == kIdleWaitTimeoutMs);
+    }
+
+    // 15. Structural transition (LayoutSettle) renders exactly two settle frames, then sleeps.
+    {
+        int redrawFrames = 0;
+        requestRedraw(redrawFrames, RedrawBudget::LayoutSettle);
+        CHECK(redrawFrames == 2);
+        CHECK(decideEventWait({.redrawFrames = redrawFrames}).mode == EventWaitMode::Poll);
+
+        // Frame 1 presented: one settle frame remains.
+        completeFrameRedraw(redrawFrames, false);
+        CHECK(redrawFrames == 1);
+        CHECK(decideEventWait({.redrawFrames = redrawFrames}).mode == EventWaitMode::Poll);
+
+        // Frame 2 presented: budget drained to 0, loop returns to WaitTimeout.
+        completeFrameRedraw(redrawFrames, false);
+        CHECK(redrawFrames == 0);
+        CHECK(decideEventWait({.redrawFrames = redrawFrames}).mode == EventWaitMode::WaitTimeout);
+    }
+
+    // 16. Notice toast fade-out steps pace via the 16 ms timeout from computeNoticeToastWaitMs
+    //     instead of polling back-to-back.
+    {
+        int redrawFrames = 0;
+
+        // Timer tick schedules a single fade step frame.
+        requestRedraw(redrawFrames, RedrawBudget::SingleFrame);
+        CHECK(redrawFrames == 1);
+
+        // Fade step does not force redrawFrames = 2; after presenting, budget reaches 0.
+        completeFrameRedraw(redrawFrames, false);
+        CHECK(redrawFrames == 0);
+
+        const auto waitDecision = decideEventWait({
+            .redrawFrames = redrawFrames,
+            .noticeToastTimerActive = true,
+            .noticeToastRemainingSec = 0.0,
+        });
+        CHECK(waitDecision.mode == EventWaitMode::WaitTimeout);
+        CHECK(waitDecision.timeoutMs == kToastMinWaitTimeoutMs);
+        CHECK(computeNoticeToastWaitMs(kNoticeAutoDismissSec + 0.05, 0.0, true) == 16);
+    }
+
+    // 17. Active motion schedules single continuation frames and stops with zero tail frames
+    //     on the exact frame hasActiveMotion transitions from true to false.
+    {
+        int redrawFrames = 0;
+        requestRedraw(redrawFrames, RedrawBudget::SingleFrame);
+
+        // Motion active across two frames keeps redrawFrames at 1 (Poll).
+        completeFrameRedraw(redrawFrames, true);
+        CHECK(redrawFrames == 1);
+        CHECK(decideEventWait({.redrawFrames = redrawFrames}).mode == EventWaitMode::Poll);
+
+        completeFrameRedraw(redrawFrames, true);
+        CHECK(redrawFrames == 1);
+        CHECK(decideEventWait({.redrawFrames = redrawFrames}).mode == EventWaitMode::Poll);
+
+        // Motion settles on the next frame: redrawFrames immediately reaches 0 (WaitTimeout).
+        completeFrameRedraw(redrawFrames, false);
+        CHECK(redrawFrames == 0);
+        CHECK(decideEventWait({.redrawFrames = redrawFrames}).mode == EventWaitMode::WaitTimeout);
+
+        // Defensive: negative redrawFrames clamps to 0 when motion is inactive.
+        redrawFrames = -3;
+        completeFrameRedraw(redrawFrames, false);
+        CHECK(redrawFrames == 0);
     }
 
     std::printf("test_event_wait_policy: PASS\n");

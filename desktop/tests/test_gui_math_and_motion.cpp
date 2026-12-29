@@ -1649,34 +1649,35 @@ int main() {
             ImGui::End();
             ImGui::EndFrame();
 
-            if (motion::hasActiveMotion()) {
-                redrawFrames = std::max(redrawFrames, 2);
-            } else if (redrawFrames > 0) {
-                --redrawFrames;
-            }
+            upix::app::completeFrameRedraw(redrawFrames, motion::hasActiveMotion());
         };
 
         // Initial mount at 0% seeds at target with no active motion.
         renderDownloadRow(0);
         CHECK(!motion::hasActiveMotion());
+        CHECK(redrawFrames == 0);
         CHECK(upix::app::decideEventWait({.redrawFrames = redrawFrames}).mode == upix::app::EventWaitMode::WaitTimeout);
 
-        // Stepping download_pct triggers a spring transition and Poll mode.
+        // Stepping download_pct triggers a spring transition and single-frame continuation in Poll mode.
         motion::stepMotionFrame(1.0f / 60.0f);
         renderDownloadRow(40);
         CHECK(motion::hasActiveMotion());
+        CHECK(redrawFrames == 1);
         CHECK(upix::app::decideEventWait({.redrawFrames = redrawFrames}).mode == upix::app::EventWaitMode::Poll);
 
-        // Without further updates, the progress spring settles and redrawFrames drains to WaitTimeout.
+        // Without further updates, the progress spring settles and redrawFrames reaches 0 on the exact settle frame.
         bool settled = false;
         for (int frame = 0; frame < 180; ++frame) {
             motion::stepMotionFrame(1.0f / 60.0f);
             renderDownloadRow(40);
-            if (!motion::hasActiveMotion() && upix::app::decideEventWait({.redrawFrames = redrawFrames}).mode ==
-                                                  upix::app::EventWaitMode::WaitTimeout) {
+            if (!motion::hasActiveMotion()) {
+                CHECK(redrawFrames == 0);
+                CHECK(upix::app::decideEventWait({.redrawFrames = redrawFrames}).mode ==
+                      upix::app::EventWaitMode::WaitTimeout);
                 settled = true;
                 break;
             }
+            CHECK(redrawFrames == 1);
         }
         CHECK(settled);
         CHECK(!motion::hasActiveMotion());
