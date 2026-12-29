@@ -2551,6 +2551,7 @@ auto NCNNEngineImpl::process_u8(
         blend_tile_pipeline_.reset();
         accumulate_tta_tile_pipeline_.reset();
         normalize_output_pipeline_.reset();
+        normalize_to_dst_output_pipeline_.reset();
         normalize_quantize_output_pipeline_.reset();
         gpu_crop_pipeline_ready_ = false;
         gpu_crop_u8_pipeline_ready_ = false;

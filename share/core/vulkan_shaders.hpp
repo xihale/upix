@@ -1243,6 +1243,45 @@ void main()
 }
 )";
 
+inline constexpr const char* kNormalizeByWeightToDstComp = R"(
+#version 450
+
+// Per-pixel weight normalization over HWC fp32 writing directly into a
+// separate output buffer (e.g. host-visible staging VkMat). Dispatch: 1D over
+// (total_pixels, 1, 1); loads weight_data[gx] and computes 1.0 / w once per
+// pixel across all channels.
+layout (binding = 0) readonly buffer src_blob { float src_data[]; };
+layout (binding = 1) readonly buffer weight_blob { float weight_data[]; };
+layout (binding = 2) writeonly buffer dst_blob { float dst_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int total_pixels;
+    int channels;
+} p;
+
+void main()
+{
+    const int gx = int(gl_GlobalInvocationID.x);
+    if (gx >= p.total_pixels)
+        return;
+
+    const float w = weight_data[gx];
+    const int base = gx * p.channels;
+    if (w <= 1e-6) {
+        for (int c = 0; c < p.channels; ++c) {
+            dst_data[base + c] = 0.0;
+        }
+        return;
+    }
+
+    const float inv_w = 1.0 / w;
+    for (int c = 0; c < p.channels; ++c) {
+        dst_data[base + c] = src_data[base + c] * inv_w;
+    }
+}
+)";
+
 inline constexpr const char* kNormalizeQuantizeByWeightComp = R"(
 #version 450
 
@@ -1958,6 +1997,7 @@ enum class CustomShader : uint32_t {
     GroupNormPack8 = 14,
     GroupNormUnpack8To4 = 15,
     AccumulateTtaTile = 16,
+    NormalizeByWeightToDst = 17,
 };
 
 // Diagnostic micro-kernels (scalar float16_t SSBO bisect).
@@ -1984,6 +2024,7 @@ inline constexpr CustomShaderSrc kCustomShaders[] = {
     {CustomShader::GroupNormPack8, "group_norm_pack8", kGroupNormPack8Comp},
     {CustomShader::GroupNormUnpack8To4, "group_norm_unpack8to4", kGroupNormUnpack8To4Comp},
     {CustomShader::AccumulateTtaTile, "accumulate_tta_tile", kAccumulateTtaTileComp},
+    {CustomShader::NormalizeByWeightToDst, "normalize_by_weight_to_dst", kNormalizeByWeightToDstComp},
 };
 
 #endif // NCNN_VULKAN

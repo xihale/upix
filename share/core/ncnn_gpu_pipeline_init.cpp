@@ -613,10 +613,22 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
             return false;
         }
 
+        normalize_to_dst_output_pipeline_ =
+            detail::acquire_custom_pipeline(vkdev_, net_->opt, detail::CustomShader::NormalizeByWeightToDst,
+                                            detail::kNormalizeByWeightToDstComp, 256, 1, 1);
+        if (normalize_to_dst_output_pipeline_ == nullptr) {
+            normalize_output_pipeline_.reset();
+            accumulate_tta_tile_pipeline_.reset();
+            blend_tile_pipeline_.reset();
+            clear_output_pipeline_.reset();
+            return false;
+        }
+
         normalize_quantize_output_pipeline_ = detail::acquire_custom_pipeline(
             vkdev_, net_->opt, detail::CustomShader::NormalizeQuantizeByWeight,
             detail::kNormalizeQuantizeByWeightComp, 256, 1, 1);
         if (normalize_quantize_output_pipeline_ == nullptr) {
+            normalize_to_dst_output_pipeline_.reset();
             normalize_output_pipeline_.reset();
             accumulate_tta_tile_pipeline_.reset();
             blend_tile_pipeline_.reset();
