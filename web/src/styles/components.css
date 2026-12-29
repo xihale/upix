@@ -1036,6 +1036,11 @@ dialog.sheet::backdrop {
   display: flex; align-items: center; flex: none; gap: var(--s3);
   padding: 0 var(--s3) 0 var(--s4); height: 46px;
 }
+.picker-bar:has(.picker-input:focus-visible) {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
+  border-radius: var(--r-md) var(--r-md) 0 0;
+}
 .picker-bar > .icon { color: var(--ink-muted); }
 .picker-input {
   flex: 1; min-width: 0; height: 100%; padding: 0; border: 0;

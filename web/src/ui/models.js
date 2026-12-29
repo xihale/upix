@@ -7,8 +7,7 @@ import {
   downloadProgress, formatBytes, groupModelsByFamily, matchesModelQuery, matchesSceneFilter,
 } from './format.js';
 import { getModelHint, isCuratedPick } from './modelCatalogMeta.js';
-import { confirmButton, scaleBadge, sceneBadges, segmented } from './controls.js';
-import { closeTopLayer } from './motion.js';
+import { bindPopoverMenu, confirmButton, scaleBadge, sceneBadges, segmented } from './controls.js';
 import { resolveWebModelSource } from '../runtime/model-store.js';
 import { getLocale, t } from '../i18n/index.js';
 
@@ -79,17 +78,18 @@ export function mountModels({ root, store, actions }) {
   });
   const refreshBtn = h('button', {
     type: 'button', class: 'btn btn-secondary btn-sm btn-block',
-    onclick: () => { closeMenu(); actions.refreshModels({ remote: true }); },
+    onclick: () => { menuPopover.close(true); actions.refreshModels({ remote: true }); },
   }, icon('refresh', 14), h('span', {}, t('models.refreshCatalog')));
   const clearBtn = confirmButton({
     label: t('models.clearCache'),
     confirmLabel: t('models.confirmClear'),
     className: 'btn btn-danger-quiet btn-sm btn-block',
     iconName: null,
-    onConfirm: () => { closeMenu(); actions.clearCache(); },
+    onConfirm: () => { menuPopover.close(true); actions.clearCache(); },
   });
 
   const libMenu = h('div', {
+    id: 'lib-menu',
     class: 'lib-menu',
     popover: 'manual',
     role: 'region',
@@ -98,45 +98,18 @@ export function mountModels({ root, store, actions }) {
   h('div', { class: 'lib-menu-sec' }, sourceLabel, sourceSeg.el),
   h('div', { class: 'lib-menu-actions' }, refreshBtn, clearBtn));
 
-  const detachMenuListeners = () => {
-    document.removeEventListener('pointerdown', onOutsideMenuPointer, true);
-    document.removeEventListener('keydown', onMenuEscape, true);
-    window.removeEventListener('resize', closeMenu);
-    window.removeEventListener('scroll', closeMenu, true);
-  };
-  function closeMenu(restoreFocus = false) {
-    if (!libMenu.matches(':popover-open')) return;
-    detachMenuListeners();
-    moreBtn.setAttribute('aria-expanded', 'false');
-    if (restoreFocus) moreBtn.focus();
-    closeTopLayer(libMenu, () => {
-      if (libMenu.matches(':popover-open')) {
-        try { libMenu.hidePopover(); } catch { /* ignore */ }
-      }
-    });
-  }
-  const onOutsideMenuPointer = (e) => {
-    if (!moreBtn.contains(e.target) && !libMenu.contains(e.target)) closeMenu(false);
-  };
-  const onMenuEscape = (e) => {
-    if (e.key === 'Escape') { e.preventDefault(); closeMenu(true); }
-  };
-  moreBtn.addEventListener('click', () => {
-    if (libMenu.matches(':popover-open') && !libMenu.hasAttribute('data-closing')) {
-      closeMenu(false);
-      return;
-    }
-    libMenu.removeAttribute('data-closing');
-    const r = moreBtn.getBoundingClientRect();
-    libMenu.style.top = `${r.bottom + 6}px`;
-    libMenu.style.right = `${Math.max(12, window.innerWidth - r.right)}px`;
-    libMenu.style.left = 'auto';
-    try { libMenu.showPopover(); } catch { /* ignore */ }
-    moreBtn.setAttribute('aria-expanded', 'true');
-    document.addEventListener('pointerdown', onOutsideMenuPointer, true);
-    document.addEventListener('keydown', onMenuEscape, true);
-    window.addEventListener('resize', closeMenu);
-    window.addEventListener('scroll', closeMenu, true);
+  const menuPopover = bindPopoverMenu({
+    trigger: moreBtn,
+    menu: libMenu,
+    align: 'right',
+    offset: 6,
+    getItems: () => {
+      const sourceBtns = [...(sourceSeg.el.querySelectorAll?.('.seg-btn') ?? sourceSeg.el.children.filter(c => c.tagName === 'BUTTON'))];
+      const activeSource = sourceBtns.find(b => b.getAttribute('aria-checked') === 'true' && b.getAttribute('aria-disabled') !== 'true')
+        ?? sourceBtns.find(b => b.getAttribute('aria-disabled') !== 'true');
+      return [activeSource, refreshBtn, clearBtn].filter(Boolean);
+    },
+    onClose: () => clearBtn.disarm(),
   });
 
   // ── Filters + Search on one shared rule ──────────────────────────────────

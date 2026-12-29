@@ -18,8 +18,8 @@ const STATUS = {
 export function mountQueue({ host, store, actions }) {
   host.classList.add('queue');
   const list = h('ul', {
-    class: 'q-list', role: 'listbox',
-    'aria-label': t('queue.label'), 'aria-orientation': 'horizontal',
+    class: 'q-list',
+    'aria-label': t('queue.label'),
   });
   const addTile = h('button', {
     type: 'button', class: 'q-add',
@@ -48,6 +48,38 @@ export function mountQueue({ host, store, actions }) {
 
   const cache = new Map();
 
+  function orderedSelectButtons() {
+    return store.get().queue.map(item => cache.get(item.id)?.select).filter(Boolean);
+  }
+
+  function syncRovingTabIndex() {
+    const selects = orderedSelectButtons();
+    if (!selects.length) return;
+    const focused = selects.find(btn => btn === document.activeElement);
+    const active = selects.find(btn => btn.getAttribute('aria-pressed') === 'true');
+    const tabTarget = focused ?? active ?? selects[0];
+    for (const btn of selects) {
+      btn.tabIndex = btn === tabTarget ? 0 : -1;
+    }
+  }
+
+  list.addEventListener('keydown', e => {
+    const keys = { ArrowRight: 1, ArrowLeft: -1 };
+    if (e.key !== 'Home' && e.key !== 'End' && !(e.key in keys)) return;
+    const selects = orderedSelectButtons();
+    if (!selects.length) return;
+    const at = selects.indexOf(document.activeElement);
+    if (at < 0) return;
+    let next;
+    if (e.key === 'Home') next = selects[0];
+    else if (e.key === 'End') next = selects[selects.length - 1];
+    else next = selects[(at + keys[e.key] + selects.length) % selects.length];
+    e.preventDefault();
+    for (const btn of selects) btn.tabIndex = btn === next ? 0 : -1;
+    next.focus();
+    next.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  });
+
   function createRow(item) {
     const thumb = h('img', { class: 'q-thumb', alt: '', draggable: false, loading: 'lazy', decoding: 'async' });
     const dot = h('i', { class: 'status-dot' });
@@ -63,12 +95,13 @@ export function mountQueue({ host, store, actions }) {
       onclick: () => actions.removeItem(item.id),
     }, icon('x', 13));
     const select = h('button', {
-      type: 'button', class: 'q-select', role: 'option', onclick: () => actions.selectItem(item.id),
+      type: 'button', class: 'q-select', onclick: () => actions.selectItem(item.id),
     }, thumb, dot);
     const el = h('li', { class: 'q-item' }, select, retry, rm, bar.el);
     return {
       el,
       bar,
+      select,
       update(next) {
         const { activeId, running } = store.get();
         const st = STATUS[next.status] ?? STATUS.queued;
@@ -82,7 +115,7 @@ export function mountQueue({ host, store, actions }) {
         }
         dot.className = `status-dot is-${st.kind}`;
         el.dataset.status = next.status;
-        select.setAttribute('aria-selected', String(next.id === activeId));
+        select.setAttribute('aria-pressed', String(next.id === activeId));
         select.setAttribute('aria-label', t('queue.itemAria', { name: next.name, status: stLabel }));
         el.classList.toggle('is-active', next.id === activeId);
         bar.el.hidden = next.status !== 'processing';
@@ -114,12 +147,13 @@ export function mountQueue({ host, store, actions }) {
   store.subscribe(['queue', 'activeId', 'running', 'locale'], ({ queue, activeId }) => {
     host.hidden = queue.length === 0;
     reconcile(list, queue, i => i.id, createRow, cache);
+    syncRovingTabIndex();
     const done = queue.filter(i => i.status === 'done').length;
     text(summary, `${done}/${queue.length}`);
     navHint.hidden = queue.length <= 1;
     if (activeId !== lastActive) {
       lastActive = activeId;
-      list.querySelector('.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      list.querySelector?.('.is-active')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     }
   });
 
