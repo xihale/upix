@@ -97,6 +97,7 @@ struct JobState {
     int in_w = 0, in_h = 0;
     int out_w = 0, out_h = 0;
     std::string out_size_str;
+    int active_gpu_workers = 0;
 };
 
 struct TrustedDeviceItem {
@@ -126,6 +127,7 @@ struct DaemonState {
     int pid = 0;
     int idle_secs = 300;
     std::string label;
+    int gpu_id = -1;
 };
 
 struct WorkflowSettings {
@@ -138,6 +140,7 @@ struct WorkflowSettings {
     bool webp_lossless = false;
     int webp_method = -1;
     int png_level = -1;
+    upix::BitDepth bit_depth = upix::BitDepth::Auto;
     std::string output_size_mode = "native";
     double output_scale = 2.0;
     int output_width = 0;
@@ -178,6 +181,7 @@ struct Snapshot {
     bool webp_lossless = false;
     int webp_method = -1;             // -1 (auto) or 0..6
     int png_level = -1;               // -1 (auto) or 0..9
+    upix::BitDepth bit_depth = upix::BitDepth::Auto; // auto / 8 / 16 (PNG, TIFF)
     std::string output_size_mode = "native"; // "native" | "scale" | "custom"
     double output_scale = 2.0;               // used when output_size_mode == "scale"
     int output_width = 0;                    // used when output_size_mode == "custom" (0 = auto)
@@ -191,6 +195,8 @@ struct Snapshot {
     bool recursive = false;
     bool gpu = true;
     int gpu_id = -1;                  // -1 = auto, >= 0 = explicit Vulkan GPU index
+    bool auto_multi_gpu = false;      // true = automatic multi-GPU across eligible discrete GPUs
+    std::vector<int> gpu_ids;         // explicit multi-GPU device indices
     std::vector<upix::DeviceCapability> gpu_devices;
     int tile_size = 0;                // 0 = 自动, 512, 256, 128
     bool tta_mode = false;
@@ -281,6 +287,7 @@ public:
     void setAvifSpeed(int s);
     void setWebpLossless(bool lossless);
     void setWebpMethod(int method);
+    void setBitDepth(upix::BitDepth depth);
     void setOutputSizeMode(const std::string& mode);
     void setOutputScale(double scale);
     void setOutputWidth(int width);
@@ -289,6 +296,8 @@ public:
     void setTileSize(int ts);
     void setGpu(bool g);
     void setGpuId(int id);
+    void setAutoMultiGpu(bool enabled);
+    void setGpuIds(std::vector<int> ids);
     void ensureGpuDevicesLoaded();
     void setGpuDeviceProberForTesting(std::function<std::vector<upix::DeviceCapability>()> prober);
     void setTtaMode(bool enabled);

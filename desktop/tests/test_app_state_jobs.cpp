@@ -2031,6 +2031,72 @@ int main() {
             app.pollEvents();
             CHECK(probeCalls.load(std::memory_order_acquire) == 0);
         }
+
+        // 21. Multi-GPU (auto_multi_gpu / gpu_ids) and bit_depth prefs round-trip,
+        //     mutual exclusion, legacy gui-prefs.json compatibility, and stale gpu_ids pruning.
+        {
+            const fs::path legacyPrefs = tmpRoot / "legacy_v2_prefs.json";
+            {
+                std::ofstream out(legacyPrefs, std::ios::binary | std::ios::trunc);
+                out << R"({"schema_version":2,"gpu":true,"gpu_id":-1,"format":"png"})";
+            }
+            {
+                upix::gui::AppState app(legacyPrefs.string());
+                const auto s = app.snapshot();
+                CHECK(!s.auto_multi_gpu);
+                CHECK(s.gpu_ids.empty());
+                CHECK(s.bit_depth == upix::BitDepth::Auto);
+
+                // Mutual exclusion between gpu_id, auto_multi_gpu, and gpu_ids.
+                app.setGpuId(1);
+                CHECK(app.snapshot().gpu_id == 1);
+                CHECK(!app.snapshot().auto_multi_gpu);
+                CHECK(app.snapshot().gpu_ids.empty());
+
+                app.setAutoMultiGpu(true);
+                CHECK(app.snapshot().auto_multi_gpu);
+                CHECK(app.snapshot().gpu_id == -1);
+                CHECK(app.snapshot().gpu_ids.empty());
+
+                app.setGpuIds({0, 2, 0, -1, 1});
+                CHECK(!app.snapshot().auto_multi_gpu);
+                CHECK(app.snapshot().gpu_id == -1);
+                CHECK((app.snapshot().gpu_ids == std::vector<int>{0, 2, 1}));
+
+                app.setBitDepth(upix::BitDepth::Bit16);
+                CHECK(app.snapshot().bit_depth == upix::BitDepth::Bit16);
+            }
+
+            // Re-open prefs file and verify round-trip persistence + stale gpu_ids pruning.
+            {
+                upix::gui::AppState app2(legacyPrefs.string());
+                const auto s2 = app2.snapshot();
+                CHECK(!s2.auto_multi_gpu);
+                CHECK(s2.gpu_id == -1);
+                CHECK((s2.gpu_ids == std::vector<int>{0, 2, 1}));
+                CHECK(s2.bit_depth == upix::BitDepth::Bit16);
+
+                app2.setGpuDeviceProberForTesting([]() {
+                    upix::DeviceCapability gpu0{};
+                    gpu0.type = upix::DeviceType::GPU_VULKAN;
+                    gpu0.name = "GPU 0";
+                    gpu0.device_index = 0;
+                    upix::DeviceCapability gpu1{};
+                    gpu1.type = upix::DeviceType::GPU_VULKAN;
+                    gpu1.name = "GPU 1";
+                    gpu1.device_index = 1;
+                    return std::vector<upix::DeviceCapability>{gpu0, gpu1};
+                });
+                app2.ensureGpuDevicesLoaded();
+                waitUntil(app2, [&]() { return app2.snapshot().gpu_devices.size() == 2; });
+                // Stale index 2 must be pruned while valid indices 0 and 1 remain.
+                CHECK((app2.snapshot().gpu_ids == std::vector<int>{0, 1}));
+
+                const std::string diag = app2.buildDiagnosticReport();
+                CHECK(diag.find("Multi-GPU [2]: 0: GPU 0, 1: GPU 1") != std::string::npos);
+                CHECK(diag.find("Bit Depth: 16-bit") != std::string::npos);
+            }
+        }
     }
 
     fs::remove_all(tmpRoot, ec);

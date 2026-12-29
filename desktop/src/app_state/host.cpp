@@ -92,10 +92,11 @@ void AppState::refreshDaemonStatus() {
         auto st = upix::serve_daemon_status(sock);
         const bool ready = st.running && (!st.socket_missing || upix::daemon_endpoint_present(sock));
         if (!alive->load(std::memory_order_acquire)) return;
-        post([this, ready, pid = static_cast<int>(st.pid)]() {
+        post([this, ready, pid = static_cast<int>(st.pid), gpuId = st.gpu_id]() {
             snap_.daemon.running = ready;
             snap_.daemon.loading = false;
             snap_.daemon.pid = pid;
+            snap_.daemon.gpu_id = ready ? gpuId : -1;
             snap_.daemon.label = upix::i18n::tr(ready ? upix::i18n::Key::DaemonReady : upix::i18n::Key::DaemonStopped);
         });
     });
@@ -114,6 +115,14 @@ void AppState::toggleDaemon() {
     const int idleSecs = snap->daemon.idle_secs;
     const std::string modelName = snap->model;
     const bool forceCpu = !snap->gpu;
+    int pinnedGpuId = -1;
+    if (snap->gpu && !snap->auto_multi_gpu) {
+        if (snap->gpu_ids.size() == 1) {
+            pinnedGpuId = snap->gpu_ids.front();
+        } else if (snap->gpu_ids.empty() && snap->gpu_id >= 0) {
+            pinnedGpuId = snap->gpu_id;
+        }
+    }
     std::string sock = upix::default_serve_socket_path();
     if (running) {
         {
@@ -127,10 +136,11 @@ void AppState::toggleDaemon() {
             auto st = upix::serve_daemon_status(sock);
             const bool ready = st.running && (!st.socket_missing || upix::daemon_endpoint_present(sock));
             if (!alive->load(std::memory_order_acquire)) return;
-            post([this, ready, pid = static_cast<int>(st.pid)]() {
+            post([this, ready, pid = static_cast<int>(st.pid), gpuId = st.gpu_id]() {
                 snap_.daemon.running = ready;
                 snap_.daemon.loading = false;
                 snap_.daemon.pid = pid;
+                snap_.daemon.gpu_id = ready ? gpuId : -1;
                 snap_.daemon.label = upix::i18n::tr(ready ? upix::i18n::Key::DaemonReady : upix::i18n::Key::DaemonStopped);
             });
         });
@@ -141,20 +151,21 @@ void AppState::toggleDaemon() {
             snap_.daemon.label = upix::i18n::tr(upix::i18n::Key::DaemonStarting);
             publishLocked();
         }
-        spawnWorker([this, sock, idleSecs, modelName, forceCpu,
+        spawnWorker([this, sock, idleSecs, modelName, forceCpu, pinnedGpuId,
                      cancel = shutdown_cancel_](std::shared_ptr<std::atomic<bool>> alive) {
             std::string err;
             bool ok = upix::ensure_serve_daemon_running(
                 upix::default_models_dir(), idleSecs, err, sock, modelName, forceCpu,
-                cancel.get());
+                cancel.get(), pinnedGpuId);
             if (!alive->load(std::memory_order_acquire)) return;
             auto st = upix::serve_daemon_status(sock);
             const bool ready = st.running && (!st.socket_missing || upix::daemon_endpoint_present(sock));
             if (!alive->load(std::memory_order_acquire)) return;
-            post([this, ok, ready, pid = static_cast<int>(st.pid), err = std::move(err)]() {
+            post([this, ok, ready, pid = static_cast<int>(st.pid), gpuId = st.gpu_id, err = std::move(err)]() {
                 snap_.daemon.running = ready;
                 snap_.daemon.loading = false;
                 snap_.daemon.pid = pid;
+                snap_.daemon.gpu_id = ready ? gpuId : -1;
                 snap_.daemon.label = upix::i18n::tr(ready ? upix::i18n::Key::DaemonReady : upix::i18n::Key::DaemonStopped);
                 if (!ok && !err.empty()) {
                     assignNotice(upix::i18n::fmt(upix::i18n::Key::DaemonStartFailedFmt, err),

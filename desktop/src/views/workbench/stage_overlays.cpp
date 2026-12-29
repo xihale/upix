@@ -679,7 +679,19 @@ void renderRunningTelemetryPill(ImDrawList* dl, const upix::ui::flex::Rect& view
     const char* pctStr = formatInto(pctBuf, "{}%", snap.job.percent);
 
     char statsBuf[160] = {};
-    const char* backendStr = snap.gpu ? "Vulkan" : "CPU";
+    char backendBuf[48] = {};
+    const char* backendStr = "CPU";
+    if (snap.gpu) {
+        int activeWorkers = snap.job.active_gpu_workers;
+        if (activeWorkers <= 0 && !snap.gpu_ids.empty()) {
+            activeWorkers = static_cast<int>(snap.gpu_ids.size());
+        }
+        if (activeWorkers > 1) {
+            backendStr = formatInto(backendBuf, "Vulkan ({} GPUs)", activeWorkers);
+        } else {
+            backendStr = "Vulkan";
+        }
+    }
     if (snap.job.tiles_total > 0 && snap.job.eta_sec > 0) {
         formatKeyInto(statsBuf, Key::WbStatsTileEtaFmt, snap.model,
                       snap.job.tiles_done, snap.job.tiles_total, snap.job.eta_sec, backendStr);

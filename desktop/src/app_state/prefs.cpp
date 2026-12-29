@@ -28,6 +28,7 @@ struct JsonMeta<upix::gui::WorkflowSettings> {
         JsonField{"webp_lossless", &W::webp_lossless},
         JsonField{"webp_method", &W::webp_method},
         JsonField{"png_level", &W::png_level},
+        JsonField{"bit_depth", &W::bit_depth},
         JsonField{"output_size_mode", &W::output_size_mode},
         JsonField{"output_scale", &W::output_scale},
         JsonField{"output_width", &W::output_width},
@@ -51,6 +52,8 @@ struct JsonMeta<upix::gui::detail::MachinePrefs> {
     static constexpr std::tuple fields{
         JsonField{"gpu", &M::gpu},
         JsonField{"gpu_id", &M::gpu_id},
+        JsonField{"auto_multi_gpu", &M::auto_multi_gpu},
+        JsonField{"gpu_ids", &M::gpu_ids},
         JsonField{"tile_size", &M::tile_size},
         JsonField{"dark_mode", &M::dark_mode},
         JsonField{"reduce_motion", &M::reduce_motion},
@@ -198,7 +201,7 @@ bool WorkflowSettings::equals(const WorkflowSettings& other) const noexcept {
     }
 
     if (lhsFmt == "png") {
-        if (png_level != other.png_level) return false;
+        if (png_level != other.png_level || bit_depth != other.bit_depth) return false;
     } else if (lhsFmt == "jpg") {
         if (quality != other.quality || jpeg_subsampling != other.jpeg_subsampling) return false;
     } else if (lhsFmt == "webp") {
@@ -210,7 +213,9 @@ bool WorkflowSettings::equals(const WorkflowSettings& other) const noexcept {
             avif_speed != other.avif_speed) {
             return false;
         }
-    } else if (lhsFmt == "tiff" || lhsFmt == "bmp") {
+    } else if (lhsFmt == "tiff") {
+        if (bit_depth != other.bit_depth) return false;
+    } else if (lhsFmt == "bmp") {
         // Lossless / uncompressed formats expose no codec parameters in the Inspector.
     } else if (!overwrite_original) {
         // Auto/Follow format (lhsFmt.empty()): compare codec parameters since effective format depends on input.
@@ -220,9 +225,12 @@ bool WorkflowSettings::equals(const WorkflowSettings& other) const noexcept {
             avif_speed != other.avif_speed ||
             webp_lossless != other.webp_lossless ||
             webp_method != other.webp_method ||
-            png_level != other.png_level) {
+            png_level != other.png_level ||
+            bit_depth != other.bit_depth) {
             return false;
         }
+    } else if (bit_depth != other.bit_depth) {
+        return false;
     }
     // `recursive` is intentionally ignored because the Workbench Inspector does not expose it.
     return true;
@@ -239,6 +247,9 @@ WorkflowSettings sanitizeWorkflowSettings(WorkflowSettings s) {
     s.avif_speed = std::clamp(s.avif_speed, 0, 10);
     s.webp_method = std::clamp(s.webp_method, -1, 6);
     s.png_level = std::clamp(s.png_level, -1, 9);
+    if (s.bit_depth != upix::BitDepth::Bit8 && s.bit_depth != upix::BitDepth::Bit16) {
+        s.bit_depth = upix::BitDepth::Auto;
+    }
     s.output_size_mode = (s.output_size_mode == "scale" || s.output_size_mode == "custom")
         ? s.output_size_mode
         : std::string("native");
@@ -327,6 +338,7 @@ WorkflowSettings extractWorkflowSettings(const Snapshot& snap) {
     s.webp_lossless = snap.webp_lossless;
     s.webp_method = snap.webp_method;
     s.png_level = snap.png_level;
+    s.bit_depth = snap.bit_depth;
     s.output_size_mode = snap.output_size_mode;
     s.output_scale = snap.output_scale;
     s.output_width = snap.output_width;
@@ -357,6 +369,7 @@ void applyWorkflowSettingsToSnapshot(Snapshot& snap, const WorkflowSettings& raw
     snap.webp_lossless = s.webp_lossless;
     snap.webp_method = s.webp_method;
     snap.png_level = s.png_level;
+    snap.bit_depth = s.bit_depth;
     snap.output_size_mode = s.output_size_mode;
     snap.output_scale = s.output_scale;
     snap.output_width = s.output_width;
@@ -504,7 +517,23 @@ void AppState::loadPrefs() {
     detail::applyWorkflowSettingsToSnapshot(snap_, data.workflow);
 
     snap_.gpu = data.machine.gpu;
-    snap_.gpu_id = (data.machine.gpu_id >= -1) ? data.machine.gpu_id : -1;
+    snap_.gpu_id = (data.machine.gpu_id >= -1 && data.machine.gpu_id <= upix::kGpuIdMax)
+        ? data.machine.gpu_id
+        : -1;
+    snap_.auto_multi_gpu = data.machine.auto_multi_gpu;
+    snap_.gpu_ids.clear();
+    for (int id : data.machine.gpu_ids) {
+        if (id >= 0 && id <= upix::kGpuIdMax &&
+            std::find(snap_.gpu_ids.begin(), snap_.gpu_ids.end(), id) == snap_.gpu_ids.end()) {
+            snap_.gpu_ids.push_back(id);
+        }
+    }
+    if (snap_.auto_multi_gpu) {
+        snap_.gpu_id = -1;
+        snap_.gpu_ids.clear();
+    } else if (!snap_.gpu_ids.empty()) {
+        snap_.gpu_id = -1;
+    }
     snap_.tile_size = data.machine.tile_size;
     snap_.dark_mode = data.machine.dark_mode;
     snap_.reduce_motion = data.machine.reduce_motion;
@@ -532,6 +561,8 @@ void AppState::scheduleSavePrefs() {
     data->workflow = detail::extractWorkflowSettings(snap_);
     data->machine.gpu = snap_.gpu;
     data->machine.gpu_id = snap_.gpu_id;
+    data->machine.auto_multi_gpu = snap_.auto_multi_gpu;
+    data->machine.gpu_ids = snap_.gpu_ids;
     data->machine.tile_size = snap_.tile_size;
     data->machine.dark_mode = snap_.dark_mode;
     data->machine.reduce_motion = snap_.reduce_motion;
@@ -848,6 +879,17 @@ void AppState::setWebpMethod(int method) {
     publishLocked();
 }
 
+void AppState::setBitDepth(upix::BitDepth depth) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
+    if (depth != upix::BitDepth::Bit8 && depth != upix::BitDepth::Bit16) {
+        depth = upix::BitDepth::Auto;
+    }
+    snap_.bit_depth = depth;
+    scheduleSavePrefs();
+    publishLocked();
+}
+
 void AppState::setOutputSizeMode(const std::string& mode) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
@@ -910,7 +952,39 @@ void AppState::setGpu(bool g) {
 
 void AppState::setGpuId(int id) {
     std::lock_guard<std::mutex> lk(mtx_);
-    snap_.gpu_id = (id >= -1) ? id : -1;
+    snap_.gpu_id = (id >= -1 && id <= upix::kGpuIdMax) ? id : -1;
+    snap_.auto_multi_gpu = false;
+    snap_.gpu_ids.clear();
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setAutoMultiGpu(bool enabled) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.auto_multi_gpu = enabled;
+    if (enabled) {
+        snap_.gpu_id = -1;
+        snap_.gpu_ids.clear();
+    }
+    scheduleSavePrefs();
+    publishLocked();
+}
+
+void AppState::setGpuIds(std::vector<int> ids) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::vector<int> clean;
+    clean.reserve(ids.size());
+    for (int id : ids) {
+        if (id >= 0 && id <= upix::kGpuIdMax &&
+            std::find(clean.begin(), clean.end(), id) == clean.end()) {
+            clean.push_back(id);
+        }
+    }
+    snap_.gpu_ids = std::move(clean);
+    snap_.auto_multi_gpu = false;
+    if (!snap_.gpu_ids.empty()) {
+        snap_.gpu_id = -1;
+    }
     scheduleSavePrefs();
     publishLocked();
 }

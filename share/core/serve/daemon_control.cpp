@@ -403,6 +403,23 @@ auto serve_daemon_status(const std::string& socket_path) -> ServeDaemonStatus {
     st.running = true;
     st.pid = pid;
     st.socket_missing = !local_endpoint_exists(socket_path);
+    std::string line;
+    while (std::getline(pf, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.starts_with("gpu_id=")) {
+            const std::string_view val = std::string_view(line).substr(7);
+            int parsed = -1;
+            const char* const begin = val.data();
+            const char* const end = begin + val.size();
+            auto [ptr, ec] = std::from_chars(begin, end, parsed);
+            if (ec == std::errc{} && ptr == end && parsed >= -1 && parsed <= kGpuIdMax) {
+                st.gpu_id = parsed;
+            }
+            break;
+        }
+    }
     return st;
 }
 
@@ -527,10 +544,12 @@ auto run_serve_daemon(const ServeDaemonOptions& options) -> int {
 
     ServeDaemon daemon;
     daemon.set_idle_timeout(options.idle_timeout_s);
+    const int effective_gpu_id =
+        (!options.force_cpu && options.gpu_id >= 0) ? options.gpu_id : -1;
     std::string start_err;
     int rc = daemon.start(socket_path, options.models_dir, options.model_name,
                           options.force_cpu ? ServeDevice::CPU : ServeDevice::GPU,
-                          &start_err);
+                          &start_err, effective_gpu_id);
     if (rc != 0) {
         startup_pipe.send_error(
             start_err.empty()
@@ -553,11 +572,13 @@ auto run_serve_daemon(const ServeDaemonOptions& options) -> int {
     // Write pid file after successful start (so stop and status callers see
     // the live pid as soon as READY arrives over the startup pipe).
     {
+        std::ofstream pf(pid_path);
 #ifdef _WIN32
-        std::ofstream(pid_path) << static_cast<unsigned long>(::GetCurrentProcessId());
+        pf << static_cast<unsigned long>(::GetCurrentProcessId());
 #else
-        std::ofstream(pid_path) << ::getpid();
+        pf << ::getpid();
 #endif
+        pf << '\n' << "gpu_id=" << effective_gpu_id << '\n';
     }
 
     g_control_daemon = &daemon;
@@ -740,6 +761,10 @@ auto spawn_serve_daemon_impl(const ServeDaemonOptions& options,
     append_quoted_win32_arg(cmdline, utf8_to_wide(options.model_name));
     append_quoted_win32_arg(cmdline, utf8_to_wide(device));
     append_quoted_win32_arg(cmdline, utf8_to_wide(idle));
+    if (!options.force_cpu && options.gpu_id >= 0) {
+        append_quoted_win32_arg(
+            cmdline, utf8_to_wide("--gpu-id=" + std::to_string(options.gpu_id)));
+    }
     if (out_read_handle) {
         const auto hval = reinterpret_cast<uintptr_t>(write_h);
         append_quoted_win32_arg(
@@ -852,6 +877,7 @@ auto spawn_serve_daemon_impl(const ServeDaemonOptions& options,
     std::string model_arg = options.model_name;
     std::string dev_arg = device;
     std::string idle_arg = idle;
+    std::string gpu_arg;
     std::string pipe_arg;
     std::vector<char*> child_argv = {
         exe_str.data(),
@@ -862,6 +888,10 @@ auto spawn_serve_daemon_impl(const ServeDaemonOptions& options,
         dev_arg.data(),
         idle_arg.data(),
     };
+    if (!options.force_cpu && options.gpu_id >= 0) {
+        gpu_arg = "--gpu-id=" + std::to_string(options.gpu_id);
+        child_argv.push_back(gpu_arg.data());
+    }
     if (pipe_write_fd >= 0) {
         pipe_arg = "--startup-pipe=" + std::to_string(pipe_write_fd);
         child_argv.push_back(pipe_arg.data());
@@ -958,6 +988,17 @@ auto maybe_run_internal_serve_daemon(int argc, char* argv[])
             parse_idle(arg.substr(15), opts.idle_timeout_s);
             continue;
         }
+        if (arg.starts_with("--gpu-id=")) {
+            const std::string_view val = arg.substr(9);
+            int parsed = -1;
+            const char* const begin = val.data();
+            const char* const end = begin + val.size();
+            auto [ptr, ec] = std::from_chars(begin, end, parsed);
+            if (ec == std::errc{} && ptr == end && parsed >= -1 && parsed <= kGpuIdMax) {
+                opts.gpu_id = parsed;
+            }
+            continue;
+        }
         if (arg.starts_with("--startup-pipe=")) {
             const std::string_view val = arg.substr(15);
             const char* const begin = val.data();
@@ -1007,7 +1048,8 @@ auto ensure_serve_daemon_running(
     const std::string& socket_path,
     const std::string& model_name,
     bool force_cpu,
-    const std::atomic<bool>* cancel) -> bool {
+    const std::atomic<bool>* cancel,
+    int gpu_id) -> bool {
     err.clear();
     if (cancel && cancel->load(std::memory_order_acquire)) {
         err = "cancelled";
@@ -1028,6 +1070,7 @@ auto ensure_serve_daemon_running(
         opts.model_name = model_name;
         opts.force_cpu = force_cpu;
         opts.idle_timeout_s = idle_secs >= 0 ? idle_secs : 600;
+        opts.gpu_id = force_cpu ? -1 : gpu_id;
         intptr_t read_handle = -1;
         if (!spawn_serve_daemon_impl(opts, err, &read_handle)) {
             return false;
@@ -1159,6 +1202,7 @@ auto serve_request(
         ? args.avif_subsampling
         : (args.chroma == 444 ? 444 : 420);
     enc.avif_threads = args.avif_threads;
+    enc.bit_depth = args.bit_depth;
     req.encoder = to_wire(enc);
     req.force = args.force ? 1 : 0;
     req.input_path_length = static_cast<uint32_t>(in_abs.size());

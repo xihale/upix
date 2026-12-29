@@ -45,6 +45,8 @@ namespace detail {
 struct MachinePrefs {
     bool gpu = true;
     int gpu_id = -1;
+    bool auto_multi_gpu = false;
+    std::vector<int> gpu_ids;
     int tile_size = 0;
     bool dark_mode = true;
     bool reduce_motion = false;

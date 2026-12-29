@@ -608,6 +608,90 @@ int main(int argc, char* argv[]) {
 #endif
     }
 
+    // 9. serve_daemon_supports_config gating for bit_depth, multi-GPU, and pinned gpu_id.
+    {
+        ProcessingConfig cfg{};
+        // Default Auto config is supported by running daemon.
+        CHECK(serve_daemon_supports_config(cfg, false, false, true, -1));
+        // Non-Auto bit depth is now supported over the daemon wire protocol.
+        cfg.bit_depth = BitDepth::Bit16;
+        CHECK(serve_daemon_supports_config(cfg, false, false, true, -1));
+        cfg.bit_depth = BitDepth::Bit8;
+        CHECK(serve_daemon_supports_config(cfg, false, false, true, -1));
+        // Multi-GPU modes still fall back to inline batch execution.
+        cfg.auto_multi_gpu = true;
+        CHECK(!serve_daemon_supports_config(cfg, false, false, true, -1));
+        cfg.auto_multi_gpu = false;
+        cfg.gpu_ids = {0, 1};
+        CHECK(!serve_daemon_supports_config(cfg, false, false, true, -1));
+        cfg.gpu_ids.clear();
+        // Single pinned GPU matches only when daemon is running on that exact GPU.
+        cfg.gpu_id = 1;
+        CHECK(serve_daemon_supports_config(cfg, false, false, true, 1));
+        CHECK(!serve_daemon_supports_config(cfg, false, false, true, -1));
+        CHECK(!serve_daemon_supports_config(cfg, false, false, false, 1));
+        cfg.gpu_id = 0;
+        CHECK(!serve_daemon_supports_config(cfg, false, false, true, 1));
+    }
+
+    // 10. Pid-file gpu_id metadata parsing (legacy 1-line and new 2-line format).
+    {
+        const std::string meta_sock = make_endpoint(dir, "pid_meta");
+        LocalServer meta_srv;
+        CHECK(meta_srv.listen(meta_sock).has_value());
+        const auto pid_path = serve_pid_file_path(meta_sock);
+        fs::create_directories(fs::path(pid_path).parent_path(), ec);
+        {
+            std::ofstream pf(pid_path, std::ios::binary | std::ios::trunc);
+            pf << current_pid() << "\n";
+        }
+        const auto stLegacy = serve_daemon_status(meta_sock);
+        CHECK(stLegacy.running);
+        CHECK(stLegacy.gpu_id == -1);
+        {
+            std::ofstream pf(pid_path, std::ios::binary | std::ios::trunc);
+            pf << current_pid() << "\ngpu_id=2\n";
+        }
+        const auto stPinned = serve_daemon_status(meta_sock);
+        CHECK(stPinned.running);
+        CHECK(stPinned.gpu_id == 2);
+        fs::remove(pid_path, ec);
+    }
+
+    // 11. ServeRequestArgs::bit_depth wire forwarding over LocalSocket.
+    {
+        const std::string bd_sock = make_endpoint(dir, "mock_bit_depth");
+        LocalServer server;
+        CHECK(server.listen(bd_sock).has_value());
+
+        std::jthread srv([&]() {
+            auto acc = server.accept();
+            CHECK(acc.has_value());
+            auto sock = std::move(*acc);
+            ServeRequest req{};
+            std::string in_p, out_p;
+            CHECK(recv_serve_request(*sock, req, in_p, out_p));
+            CHECK(from_wire(req.encoder).bit_depth == BitDepth::Bit16);
+
+            ServeResponse resp{};
+            resp.ok = 1;
+            resp.width = 64;
+            resp.height = 64;
+            resp.channels = 3;
+            auto f = make_frame(MessageType::MSG_SERVE_RESPONSE, &resp, sizeof(resp));
+            CHECK(sock->send_all(f.data(), f.size()).has_value());
+        });
+
+        ServeRequestArgs req_args{};
+        req_args.input_path = (dir / "in16.png").string();
+        req_args.output_path = (dir / "out16.png").string();
+        req_args.model_name = "test-model";
+        req_args.output_format = "png";
+        req_args.bit_depth = BitDepth::Bit16;
+        const ServeOutcome out = serve_request(req_args, bd_sock);
+        CHECK(out.ok);
+    }
+
     fs::remove_all(dir, ec);
     std::println("ALL SERVE DAEMON CONTROL TESTS PASSED");
     return 0;

@@ -57,6 +57,7 @@ ActiveModelInfo inspectActiveModel(const upix::gui::Snapshot& snap) {
 
 struct OutputFormatSpec {
     std::string_view effectiveFmt;
+    bool showBitDepth = false;
     bool showPngLevel = false;
     bool showWebpLossless = false;
     bool showWebpMethod = false;
@@ -96,6 +97,7 @@ OutputFormatSpec resolveOutputFormat(const upix::gui::Snapshot& snap,
     const bool isWebp = (spec.effectiveFmt == "webp");
     const bool isAvif = (spec.effectiveFmt == "avif");
 
+    spec.showBitDepth = !snap.overwrite_original && upix::format_supports_16bit(spec.effectiveFmt);
     spec.showPngLevel = isPng;
     spec.showWebpLossless = isWebp;
     spec.showWebpMethod = isWebp;
@@ -164,11 +166,11 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const bool doneReady = isCompare;
     const bool trackParams = doneReady || hasRetryableFailures;
     const std::string curParamSig = std::format(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:.4f}|{}|{}|{}|{}|{}|{}|{}",
-        snap.model, snap.format, snap.quality, snap.jpeg_subsampling, snap.avif_subsampling,
-        snap.avif_speed, snap.webp_lossless ? 1 : 0, snap.webp_method, snap.png_level,
-        snap.tile_size, snap.gpu ? 1 : 0, snap.gpu_id, snap.force ? 1 : 0,
-        snap.overwrite_original ? 1 : 0, snap.backup_original ? 1 : 0,
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:.4f}|{}|{}|{}|{}|{}|{}|{}",
+        snap.model, snap.format, static_cast<int>(snap.bit_depth), snap.quality, snap.jpeg_subsampling,
+        snap.avif_subsampling, snap.avif_speed, snap.webp_lossless ? 1 : 0, snap.webp_method, snap.png_level,
+        snap.tile_size, snap.gpu ? 1 : 0, snap.gpu_id, snap.auto_multi_gpu ? 1 : 0, snap.gpu_ids.size(),
+        snap.force ? 1 : 0, snap.overwrite_original ? 1 : 0, snap.backup_original ? 1 : 0,
         snap.output_size_mode, snap.output_scale,
         snap.output_width, snap.output_height,
         snap.double_upscale ? 1 : 0,
@@ -396,7 +398,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const ImVec2 modNameSz = calcText(mediumFont, bodyFs, mod.displayShort);
 
     static StaticTextCache hdr0Cache, hdr1Cache, hdr2Cache, qlCache, clCache, slCache;
-    static StaticTextCache pngLblCache, webpLosslessCache, webpEffortCache;
+    static StaticTextCache bitDepthLblCache, pngLblCache, webpLosslessCache, webpEffortCache;
     static StaticTextCache sizeLblCache, wLblCache, hLblCache, lockLblCache, doubleLblCache, ttaLblCache;
     static StaticTextCache resetCache, skipTCache, ovTCache, bkTCache, outStaticCache;
     static StaticTextCache tmplLblCache, policyLblCache;
@@ -476,6 +478,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const ImVec2 doubleLblSz = doubleLblCache.get(sansFont, smallFs, tr(Key::InspectorDoubleUpscale));
     const ImVec2 ttaLblSz = ttaLblCache.get(sansFont, smallFs, tr(Key::SettingsTtaMode));
 
+    const ImVec2 bitDepthLblSz = fmtSpec.showBitDepth ? bitDepthLblCache.get(sansFont, bodyFs, tr(Key::SettingsBitDepth)) : ImVec2{};
     const ImVec2 pngLblSz = fmtSpec.showPngLevel ? pngLblCache.get(sansFont, bodyFs, tr(Key::SettingsPngCompression)) : ImVec2{};
     const ImVec2 webpLosslessSz = fmtSpec.showWebpLossless ? webpLosslessCache.get(sansFont, bodyFs, tr(Key::SettingsWebpLossless)) : ImVec2{};
     const ImVec2 webpEffortSz = fmtSpec.showWebpMethod ? webpEffortCache.get(sansFont, bodyFs, tr(Key::SettingsWebpEffort)) : ImVec2{};
@@ -792,6 +795,13 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Slot ttaSwSlot = ttaRow.slot(
         flex::Fixed(dp(ctl::geom::TOGGLE_W)), flex::Fixed(dp(ctl::geom::TOGGLE_H)));
 
+    auto bitDepthGroup = sec2.col({
+        .gap = dp(8.0f),
+        .visible = fmtSpec.showBitDepth,
+    });
+    const flex::Slot bitDepthLblSlot = bitDepthGroup.slot(flex::Auto(), flex::Fixed(bitDepthLblSz.y));
+    const flex::Slot bitDepthSegSlot = bitDepthGroup.slot(flex::Auto(), flex::Fixed(segHCompact));
+
     auto pngRow = sec2.row({
         .gap = spSm,
         .align = flex::Align::Center,
@@ -970,6 +980,8 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     const flex::Rect doubleSwR = fx.rect(doubleSwSlot);
     const flex::Rect ttaLblR = fx.rect(ttaLblSlot);
     const flex::Rect ttaSwR = fx.rect(ttaSwSlot);
+    const flex::Rect bitDepthLblR = fx.rect(bitDepthLblSlot);
+    const flex::Rect bitDepthSegR = fx.rect(bitDepthSegSlot);
     const flex::Rect pngLblR = fx.rect(pngLblSlot);
     const flex::Rect pngSelR = fx.rect(pngSelSlot);
     const flex::Rect webpLosslessLblR = fx.rect(webpLosslessLblSlot);
@@ -1467,6 +1479,28 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
             app.setTtaMode(nextTta);
         }
         ensureVisibleOnFocus(ttaSwR);
+    }
+
+    if (fx.isVisible(bitDepthGroup.handle())) {
+        drawTextCenteredY(dl, sansFont, bodyFs, bitDepthLblR.x, bitDepthLblR.y, bitDepthLblR.bottom(),
+                          t.body, tr(Key::SettingsBitDepth));
+        const char* bdLabels[3] = {
+            tr(Key::CommonAuto),
+            tr(Key::BitDepth8),
+            tr(Key::BitDepth16),
+        };
+        static constexpr upix::BitDepth bdVals[3] = {
+            upix::BitDepth::Auto,
+            upix::BitDepth::Bit8,
+            upix::BitDepth::Bit16,
+        };
+        int bdIdx = (snap.bit_depth == upix::BitDepth::Bit8) ? 1
+                  : (snap.bit_depth == upix::BitDepth::Bit16 ? 2 : 0);
+        if (ctl::segmented(dl, ImGui::GetID("##bit_depth"), bitDepthSegR.p0(), bitDepthSegR.size(),
+                           bdLabels, 3, bdIdx, sansFont, smallFs, isRunning, true)) {
+            app.setBitDepth(bdVals[bdIdx]);
+        }
+        ensureVisibleOnFocus(bitDepthSegR);
     }
 
     if (fx.isVisible(pngRow.handle())) {

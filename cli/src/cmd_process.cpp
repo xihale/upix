@@ -345,20 +345,16 @@ int cmd_process(const args::Process& a) {
     // Try the warm daemon BEFORE reading input_bytes into CLI memory: the
     // daemon reads the file, checks the SR marker (`force`), runs inference,
     // and writes the output itself, keeping the CLI's memory near zero.
-    const bool daemon_supports_config =
-        !config.has_explicit_gpu_selection() &&
-        !is_animated_single_input &&
-        config.gpu_id < 0 &&
-        config.bit_depth == upix::BitDepth::Auto &&
-        config.encoder.bit_depth == upix::BitDepth::Auto &&
-        !config.auto_tile_size && !config.has_custom_output_size() &&
-        !config.tta_mode && !config.double_upscale &&
-        config.filename_template.empty() &&
-        config.overwrite_policy == upix::OverwritePolicy::Overwrite &&
-        config.batch_size == upix::kDefaultBatchSize &&
-        (!effective.recommend_tile_size ||
-         (config.min_tile_size == upix::kDefaultMinTileSize &&
-          config.max_tile_size == upix::kDefaultMaxTileSize));
+    bool daemon_running = false;
+    int daemon_gpu_id = -1;
+    if (!is_dir && !a.no_daemon && !force_cpu) {
+        const auto st = upix::serve_daemon_status(upix::default_serve_socket_path());
+        daemon_running = st.running && !st.socket_missing;
+        daemon_gpu_id = st.gpu_id;
+    }
+    const bool daemon_supports_config = upix::serve_daemon_supports_config(
+        config, is_animated_single_input, effective.recommend_tile_size,
+        daemon_running, daemon_gpu_id);
     if (!is_dir && !a.no_daemon && !force_cpu && daemon_supports_config) {
         std::error_code ex_ec;
         if (fs::exists(input_path, ex_ec)) {
@@ -380,6 +376,9 @@ int cmd_process(const args::Process& a) {
             req_args.avif_subsampling = config.encoder.avif_subsampling;
             req_args.avif_threads = config.encoder.avif_threads;
             req_args.webp_lossless = config.encoder.webp_lossless;
+            req_args.bit_depth = (config.encoder.bit_depth != upix::BitDepth::Auto)
+                ? config.encoder.bit_depth
+                : config.bit_depth;
             req_args.use_gpu = !force_cpu;
             req_args.force = a.force;
             req_args.tile_size = effective.recommend_tile_size

@@ -280,9 +280,11 @@ auto ServeDaemon::start(const std::string& socket_path,
                         const std::string& models_dir,
                         const std::string& model_name,
                         ServeDevice device,
-                        std::string* err_out) -> int {
+                        std::string* err_out,
+                        int gpu_id) -> int {
     if (err_out) err_out->clear();
     device_ = device;
+    gpu_id_ = (device == ServeDevice::GPU && gpu_id >= 0) ? gpu_id : -1;
     socket_path_ = socket_path;
 
     // ── Model scan + selection before engine init ───────────────────────────
@@ -320,12 +322,13 @@ auto ServeDaemon::start(const std::string& socket_path,
     // ── Engine init + initial model load via IdleEngineSlot ─────────────────
     const SetupDevice setup_dev =
         device == ServeDevice::GPU ? SetupDevice::GPU : SetupDevice::CPU;
+    const int target_gpu_id = gpu_id_;
     int initial_scale = 0;
     {
         std::lock_guard<std::mutex> lk(engine_mutex_);
         if (!custom_engine_factory_) {
-            engine_slot_.set_factory([setup_dev]() {
-                return initialize_engine(setup_dev);
+            engine_slot_.set_factory([setup_dev, target_gpu_id]() {
+                return initialize_engine(setup_dev, target_gpu_id);
             });
         }
         auto acquired = engine_slot_.acquire(std::chrono::steady_clock::now());
@@ -386,9 +389,9 @@ auto ServeDaemon::start(const std::string& socket_path,
 
     gpu_reaper_handle_ = GpuDeepIdleReaper::acquire();
 
-    LOG_INFO("Daemon", "daemon ready: socket={} model={} scale={} device={} pid={}",
+    LOG_INFO("Daemon", "daemon ready: socket={} model={} scale={} device={} gpu_id={} pid={}",
              socket_path_, loaded_model_name_, initial_scale,
-             device == ServeDevice::GPU ? "GPU" : "CPU", current_pid());
+             device == ServeDevice::GPU ? "GPU" : "CPU", gpu_id_, current_pid());
     LOG_INFO("Daemon", "`upix <image>` will now reuse this warm engine");
     return 0;
 }
@@ -607,7 +610,8 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
     const int in_w = image.width();
     const int in_h = image.height();
     const int in_ch = image.channels();
-    const bool use_u16_pipeline = image.is_16bit();
+    const EncoderOptions req_encoder = from_wire(req.encoder);
+    bool use_u16_pipeline = image.is_16bit();
     int out_w = 0, out_h = 0;
     int used_scale = 0;
     std::string used_model;
@@ -625,6 +629,26 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
     int prepared_scale = 0;
 
     auto prepare_output = [&](const std::string& model_name, int scale) -> std::string {
+        const std::filesystem::path eff_out = [&]() -> std::filesystem::path {
+            if (!output_path.empty()) return output_path;
+            std::filesystem::path in(input_path);
+            std::string ext = in.extension().string();
+            if (!is_supported_output_format(normalize_output_format(
+                    ext.empty() ? "" : ext.substr(1)))) {
+                ext = ".png";
+            }
+            return in.parent_path() /
+                   (in.stem().string() + "_" +
+                    sanitize_model_for_filename(model_name) + ext);
+        }();
+        final_path = resolve_output_path(eff_out, out_cfg);
+        const std::string out_format =
+            infer_format_from_extension(final_path.string());
+        use_u16_pipeline =
+            image.is_16bit() ||
+            (req_encoder.bit_depth == BitDepth::Bit16 &&
+             format_supports_16bit(out_format));
+
         // 64-bit math, then range-check before narrowing: an overflowed int
         // would size the output Image from a bogus (often negative → huge)
         // value. Mirrors the coordinator's/CLI's guard on the same product.
@@ -648,19 +672,6 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
         out_w = static_cast<int>(out_w64);
         out_h = static_cast<int>(out_h64);
 
-        const std::filesystem::path eff_out = [&]() -> std::filesystem::path {
-            if (!output_path.empty()) return output_path;
-            std::filesystem::path in(input_path);
-            std::string ext = in.extension().string();
-            if (!is_supported_output_format(normalize_output_format(
-                    ext.empty() ? "" : ext.substr(1)))) {
-                ext = ".png";
-            }
-            return in.parent_path() /
-                   (in.stem().string() + "_" +
-                    sanitize_model_for_filename(model_name) + ext);
-        }();
-        final_path = resolve_output_path(eff_out, out_cfg);
         if (!final_path.parent_path().empty()) {
             std::error_code ec;
             std::filesystem::create_directories(final_path.parent_path(), ec);
@@ -670,14 +681,16 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
 
         stream_encoder.reset();
         out_image = Image{};
-        const std::string out_format =
-            infer_format_from_extension(final_path.string());
-        if (!use_u16_pipeline &&
+        const bool skip_stream_for_bit_depth =
+            use_u16_pipeline ||
+            (req_encoder.bit_depth == BitDepth::Bit16 &&
+             !format_supports_16bit(out_format));
+        if (!skip_stream_for_bit_depth &&
             (out_format == "png" || out_format == "jpg" || out_format == "jpeg")) {
             stream_encoder = StreamingImageEncoder::open(
                 final_path, out_format, out_w, out_h, in_ch,
                 static_cast<int>(req.output_quality), sr_xmp,
-                from_wire(req.encoder), input_metadata);
+                req_encoder, input_metadata);
         }
         if (!stream_encoder) {
             out_image = Image(out_w, out_h, in_ch, use_u16_pipeline ? 16 : 8);
@@ -824,7 +837,7 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
     } else {
         save_res = out_image.save(final_path,
                                   static_cast<int>(req.output_quality), sr_xmp,
-                                  from_wire(req.encoder), input_metadata);
+                                  req_encoder, input_metadata);
     }
     if (!save_res) {
         send_serve_error(*sock, ("save failed: " + save_res.error().message).c_str());

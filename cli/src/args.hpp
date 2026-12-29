@@ -123,6 +123,7 @@ struct Daemon {
     std::string model_name;
     std::string models_dir;         // pre-filled by cli_app.cpp from default_models_dir()
     std::string socket_path;        // empty = default_serve_socket_path()
+    int gpu_id = -1;                // -1 = auto, >= 0 = explicit Vulkan GPU index
     bool force_cpu = false;
     bool foreground = false;
     int idle_timeout_s = 600;       // exit after this many idle seconds (0 = never)

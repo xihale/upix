@@ -1,5 +1,7 @@
 #pragma once
 
+#include "utils/encoder_options.hpp"
+
 #include <cstddef>
 #include <format>
 #include <string>
@@ -18,8 +20,11 @@ struct DiagnosticInfo {
     std::string version;
     bool gpu = true;
     int gpu_id = -1;
+    bool auto_multi_gpu = false;
+    std::vector<int> gpu_ids;
     std::vector<DiagnosticDeviceInfo> gpu_devices;
     int tile_size = 0;
+    upix::BitDepth bit_depth = upix::BitDepth::Auto;
     std::string models_dir;
     std::string logs_dir;
 };
@@ -69,7 +74,29 @@ inline std::string formatDiagnosticReport(const DiagnosticInfo& info,
     out += std::format("OS: {}\n", osPlatformSummary());
 
     if (info.gpu) {
-        if (info.gpu_id < 0) {
+        if (info.auto_multi_gpu) {
+            out += "Compute Device: GPU (Vulkan, Auto Multi-GPU)\n";
+        } else if (!info.gpu_ids.empty()) {
+            std::string selectedList;
+            for (std::size_t i = 0; i < info.gpu_ids.size(); ++i) {
+                if (i > 0) selectedList += ", ";
+                const int id = info.gpu_ids[i];
+                std::string selectedName;
+                for (const auto& d : info.gpu_devices) {
+                    if (d.device_index == id) {
+                        selectedName = d.name;
+                        break;
+                    }
+                }
+                if (!selectedName.empty()) {
+                    selectedList += std::format("{}: {}", id, selectedName);
+                } else {
+                    selectedList += std::format("index {}", id);
+                }
+            }
+            out += std::format("Compute Device: GPU (Vulkan, Multi-GPU [{}]: {})\n",
+                               info.gpu_ids.size(), selectedList);
+        } else if (info.gpu_id < 0) {
             out += "Compute Device: GPU (Vulkan, Auto)\n";
         } else {
             std::string selectedName;
@@ -107,6 +134,13 @@ inline std::string formatDiagnosticReport(const DiagnosticInfo& info,
     } else {
         out += std::format("Tile Size: {}\n", info.tile_size);
     }
+
+    const std::string_view depthLabel =
+        (info.bit_depth == upix::BitDepth::Bit8)
+            ? std::string_view("8-bit")
+            : ((info.bit_depth == upix::BitDepth::Bit16) ? std::string_view("16-bit")
+                                                         : std::string_view("Auto"));
+    out += std::format("Bit Depth: {}\n", depthLabel);
 
     out += std::format("Models Directory: {}\n",
                        info.models_dir.empty() ? std::string_view("(unset)")

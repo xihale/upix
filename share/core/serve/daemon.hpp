@@ -72,7 +72,8 @@ public:
                const std::string& models_dir,
                const std::string& model_name,
                ServeDevice device,
-               std::string* err_out = nullptr) -> int;
+               std::string* err_out = nullptr,
+               int gpu_id = -1) -> int;
 
     // Blocking accept loop. Spawns one tracked jthread per connection. Returns
     // when stop() is called (from a signal handler or another thread) or on a
@@ -179,6 +180,7 @@ private:
     std::string cached_model_name_;
     int cached_model_scale_ = 0;
     ServeDevice device_ = ServeDevice::GPU;
+    int gpu_id_ = -1;
 };
 
 // Warm-daemon endpoint. POSIX: `$XDG_CACHE_HOME/upix/serve.sock` (a

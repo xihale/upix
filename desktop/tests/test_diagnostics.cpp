@@ -165,10 +165,32 @@ void testDiagnosticReportFormatting() {
     CHECK(report.find("[0] NVIDIA GeForce RTX 4070 (12288 MB)") != std::string::npos);
     CHECK(report.find("[1] Intel UHD Graphics") != std::string::npos);
     CHECK(report.find("Tile Size: 256") != std::string::npos);
+    CHECK(report.find("Bit Depth: Auto") != std::string::npos);
     CHECK(report.find("Models Directory: /home/user/.local/share/upix/models") != std::string::npos);
     CHECK(report.find("Logs Directory: /home/user/.config/upix/logs") != std::string::npos);
     CHECK(report.find("Recent Logs (2 lines):") != std::string::npos);
     CHECK(report.find("Out of device memory") != std::string::npos);
+
+    // Auto Multi-GPU + 16-bit depth formatting.
+    upix::gui::DiagnosticInfo autoMultiInfo = info;
+    autoMultiInfo.gpu_id = -1;
+    autoMultiInfo.auto_multi_gpu = true;
+    autoMultiInfo.bit_depth = upix::BitDepth::Bit16;
+    const std::string autoMultiReport = upix::gui::formatDiagnosticReport(autoMultiInfo, {});
+    CHECK(autoMultiReport.find("Compute Device: GPU (Vulkan, Auto Multi-GPU)") != std::string::npos);
+    CHECK(autoMultiReport.find("Bit Depth: 16-bit") != std::string::npos);
+
+    // Explicit Multi-GPU device indices + 8-bit depth formatting.
+    upix::gui::DiagnosticInfo explicitMultiInfo = info;
+    explicitMultiInfo.gpu_id = -1;
+    explicitMultiInfo.auto_multi_gpu = false;
+    explicitMultiInfo.gpu_ids = {0, 1};
+    explicitMultiInfo.bit_depth = upix::BitDepth::Bit8;
+    const std::string explicitMultiReport = upix::gui::formatDiagnosticReport(explicitMultiInfo, {});
+    CHECK(explicitMultiReport.find(
+              "Compute Device: GPU (Vulkan, Multi-GPU [2]: 0: NVIDIA GeForce RTX 4070, 1: Intel UHD Graphics)") !=
+          std::string::npos);
+    CHECK(explicitMultiReport.find("Bit Depth: 8-bit") != std::string::npos);
 
     // Empty logs + CPU mode + Auto tile size + no GPUs must still output system details.
     upix::gui::DiagnosticInfo emptyInfo;
