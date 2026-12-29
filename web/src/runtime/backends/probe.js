@@ -11,6 +11,20 @@ export const MIN_WASM_MEMORY_BUDGET_BYTES = 192 * 1024 * 1024;
 export const MAX_WASM_MEMORY_BUDGET_BYTES = 512 * 1024 * 1024;
 export const WASM_WORKER_OVERHEAD_BYTES = 32 * 1024 * 1024;
 export const WASM_WEIGHT_EXPANSION_FACTOR = 2;
+export const POWER_PREFERENCES = ['default', 'low-power', 'high-performance'];
+
+export function normalizePowerPreference(value) {
+  const key = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (key === 'low-power' || key === 'high-performance') {
+    return key;
+  }
+  return 'default';
+}
+
+export function webGpuAdapterOptions(powerPreference) {
+  const pref = normalizePowerPreference(powerPreference);
+  return pref === 'default' ? undefined : { powerPreference: pref };
+}
 
 export function resolveWasmMemoryBudgetBytes(
   deviceMemory = (typeof navigator !== 'undefined' ? navigator.deviceMemory : undefined),
@@ -99,12 +113,14 @@ export function formatGpuDeviceName(info = {}) {
   return vendor || rawArch || 'WebGPU GPU';
 }
 
-export async function probeWebGpu({ eager = true } = {}) {
+export async function probeWebGpu({ eager = true, powerPreference = 'default' } = {}) {
+  const normalizedPower = normalizePowerPreference(powerPreference);
   if (typeof navigator === 'undefined' || !navigator.gpu) {
     return {
       id: 'webgpu',
       available: false,
       probed: true,
+      powerPreference: normalizedPower,
       label: 'WebGPU',
       deviceName: t('common.unavailable'),
       reason: t('runtime.webgpuUnsupportedProbe'),
@@ -115,6 +131,7 @@ export async function probeWebGpu({ eager = true } = {}) {
       id: 'webgpu',
       available: true,
       probed: false,
+      powerPreference: normalizedPower,
       label: 'WebGPU',
       deviceName: 'WebGPU',
       features: {
@@ -125,12 +142,16 @@ export async function probeWebGpu({ eager = true } = {}) {
     };
   }
   try {
-    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    const adapterOpts = webGpuAdapterOptions(normalizedPower);
+    const adapter = adapterOpts
+      ? await navigator.gpu.requestAdapter(adapterOpts)
+      : await navigator.gpu.requestAdapter();
     if (!adapter) {
       return {
         id: 'webgpu',
         available: false,
         probed: true,
+        powerPreference: normalizedPower,
         label: 'WebGPU',
         deviceName: t('runtime.noGpuAdapter'),
         reason: t('runtime.noGpuAdapterReason'),
@@ -144,6 +165,7 @@ export async function probeWebGpu({ eager = true } = {}) {
       id: 'webgpu',
       available: true,
       probed: true,
+      powerPreference: normalizedPower,
       label: 'WebGPU',
       deviceName,
       features: {
@@ -157,6 +179,7 @@ export async function probeWebGpu({ eager = true } = {}) {
       id: 'webgpu',
       available: false,
       probed: true,
+      powerPreference: normalizedPower,
       label: 'WebGPU',
       deviceName: t('runtime.initFailed'),
       reason: err instanceof Error ? err.message : String(err),
@@ -209,6 +232,7 @@ export function friendlyWebNnContextError(err, deviceType = 'gpu') {
 }
 
 export async function probeWebNnDevice(deviceType = 'gpu', powerPreference = 'default') {
+  const normalizedPower = normalizePowerPreference(powerPreference);
   if (typeof navigator === 'undefined' || !navigator.ml || typeof MLGraphBuilder === 'undefined') {
     return {
       available: false,
@@ -216,7 +240,7 @@ export async function probeWebNnDevice(deviceType = 'gpu', powerPreference = 'de
     };
   }
   try {
-    const ctx = await navigator.ml.createContext({ deviceType, powerPreference });
+    const ctx = await navigator.ml.createContext({ deviceType, powerPreference: normalizedPower });
     if (ctx && typeof ctx.destroy === 'function') {
       ctx.destroy();
     }
@@ -234,12 +258,15 @@ export async function probeWebNn({
   devices = null,
   stopOnFirstAvailable = false,
   existing = null,
+  powerPreference = 'default',
 } = {}) {
+  const normalizedPower = normalizePowerPreference(powerPreference);
   if (typeof navigator === 'undefined' || !navigator.ml || typeof MLGraphBuilder === 'undefined') {
     return {
       id: 'webnn',
       available: false,
       probed: true,
+      powerPreference: normalizedPower,
       experimental: true,
       label: 'WebNN',
       deviceName: t('common.disabled'),
@@ -252,6 +279,7 @@ export async function probeWebNn({
       id: 'webnn',
       available: true,
       probed: false,
+      powerPreference: normalizedPower,
       experimental: true,
       label: 'WebNN',
       deviceName: 'WebNN',
@@ -265,7 +293,8 @@ export async function probeWebNn({
     };
   }
 
-  const prevDevices = existing?.features?.webnnDevices || {};
+  const samePower = !existing?.powerPreference || existing.powerPreference === normalizedPower;
+  const prevDevices = samePower ? (existing?.features?.webnnDevices || {}) : {};
   const webnnDevices = {
     gpu: typeof prevDevices.gpu === 'boolean' ? prevDevices.gpu : null,
     npu: typeof prevDevices.npu === 'boolean' ? prevDevices.npu : null,
@@ -282,7 +311,7 @@ export async function probeWebNn({
       if (webnnDevices[dev] === false) {
         continue;
       }
-      const res = await probeWebNnDevice(dev);
+      const res = await probeWebNnDevice(dev, normalizedPower);
       webnnDevices[dev] = res.available;
       if (!res.available && res.reason) {
         reasons[dev] = res.reason;
@@ -294,7 +323,7 @@ export async function probeWebNn({
   } else {
     const toProbe = targetDevices.filter((dev) => webnnDevices[dev] === null);
     if (toProbe.length > 0) {
-      const results = await Promise.all(toProbe.map((dev) => probeWebNnDevice(dev)));
+      const results = await Promise.all(toProbe.map((dev) => probeWebNnDevice(dev, normalizedPower)));
       for (let i = 0; i < toProbe.length; i += 1) {
         const dev = toProbe[i];
         const res = results[i];
@@ -311,12 +340,13 @@ export async function probeWebNn({
   const supportedList = WEBNN_DEVICES
     .filter((d) => webnnDevices[d] === true)
     .map((d) => WEBNN_DEVICE_LABELS[d]);
-  const fallbackReason = reasons.gpu || reasons.cpu || reasons.npu || existing?.reason;
+  const fallbackReason = reasons.gpu || reasons.cpu || reasons.npu || (samePower ? existing?.reason : undefined);
 
   return {
     id: 'webnn',
     available: anyAvailable || !allProbed,
     probed: allProbed,
+    powerPreference: normalizedPower,
     experimental: true,
     label: 'WebNN',
     deviceName: anyAvailable

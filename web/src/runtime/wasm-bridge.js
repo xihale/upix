@@ -523,26 +523,28 @@ export class UpixWasmBridge {
     const alloc = this.allocBytes(pixelsU8);
     const tileScratch = this.createScratchBuffer(() => new Error(t('runtime.wasmTileAllocFailed')));
     let disposed = false;
+    const extractTileView = (region, dstChannels) => {
+      const outLen = region.width * region.height * dstChannels;
+      const outBytes = outLen * 4;
+      const tilePtr = tileScratch.ensure(outBytes);
+      const rc = this.exports.upix_extract_tile_u8(
+        alloc.ptr,
+        width,
+        height,
+        srcChannels,
+        dstChannels,
+        region.x,
+        region.y,
+        region.width,
+        region.height,
+        tilePtr,
+      );
+      if (rc !== 0) throw new Error(this.readLastError());
+      return new Float32Array(this.memory.buffer, tilePtr, outLen);
+    };
     return {
-      extractTile: (region, dstChannels) => {
-        const outLen = region.width * region.height * dstChannels;
-        const outBytes = outLen * 4;
-        const tilePtr = tileScratch.ensure(outBytes);
-        const rc = this.exports.upix_extract_tile_u8(
-          alloc.ptr,
-          width,
-          height,
-          srcChannels,
-          dstChannels,
-          region.x,
-          region.y,
-          region.width,
-          region.height,
-          tilePtr,
-        );
-        if (rc !== 0) throw new Error(this.readLastError());
-        return new Float32Array(this.memory.buffer, tilePtr, outLen).slice();
-      },
+      extractTileView,
+      extractTile: (region, dstChannels) => extractTileView(region, dstChannels).slice(),
       dispose: () => {
         if (!disposed) {
           disposed = true;
