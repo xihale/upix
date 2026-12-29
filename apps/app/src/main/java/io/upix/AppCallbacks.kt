@@ -3,7 +3,10 @@ package io.upix
 import android.content.Context
 import android.widget.Toast
 import io.upix.data.repository.LogRepository
+import io.upix.data.repository.MAX_OUTPUT_DIM
+import io.upix.data.repository.MAX_OUTPUT_SCALE
 import io.upix.data.repository.PersistedQueueItemStatus
+import io.upix.data.repository.resolveOutputDimensions
 import io.upix.util.openImageOutput
 import io.upix.util.shareImageOutput
 import io.upix.util.shareImageOutputs
@@ -30,10 +33,59 @@ internal enum class StartPrecondition {
     OPEN_MODEL_DOWNLOAD,
     NEED_IMAGE_AND_MODEL,
     NEED_MODEL,
-    NEED_IMAGE
+    NEED_IMAGE,
+    INVALID_OUTPUT_SIZE
 }
 
-internal fun resolveStartPrecondition(mainUiState: MainUiState): StartPrecondition {
+internal fun isOutputSizingInvalid(
+    mainUiState: MainUiState,
+    hasInvalidOutputSizing: Boolean = false,
+    previewInputSize: Pair<Int, Int>? = null
+): Boolean {
+    if (hasInvalidOutputSizing) return true
+    val settings = mainUiState.outputSizingSettings
+    if (!settings.outputScale.isFinite() ||
+        settings.outputScale < 0.0 ||
+        settings.outputScale > MAX_OUTPUT_SCALE ||
+        settings.outputWidth < 0 ||
+        settings.outputWidth > MAX_OUTPUT_DIM ||
+        settings.outputHeight < 0 ||
+        settings.outputHeight > MAX_OUTPUT_DIM
+    ) {
+        return true
+    }
+    if (previewInputSize != null) {
+        val nativeScale = mainUiState.selectedModel?.scaleFactor ?: 1
+        val doubleUpscale = mainUiState.qualityEnhancementSettings.doubleUpscale && !mainUiState.useRemote
+        val resolved = resolveOutputDimensions(
+            inputWidth = previewInputSize.first,
+            inputHeight = previewInputSize.second,
+            nativeScale = nativeScale,
+            settings = settings,
+            doubleUpscale = doubleUpscale
+        )
+        if (resolved.isFailure) return true
+    }
+    return false
+}
+
+internal fun notifyInvalidOutputSize(
+    context: Context,
+    logRepository: LogRepository
+) {
+    logRepository.warning("UpixApp", "Invalid output dimensions exceed maximum edge limit ($MAX_OUTPUT_DIM px)")
+    Toast.makeText(
+        context,
+        context.getString(R.string.config_output_size_limit_error, MAX_OUTPUT_DIM),
+        Toast.LENGTH_SHORT
+    ).show()
+}
+
+internal fun resolveStartPrecondition(
+    mainUiState: MainUiState,
+    hasInvalidOutputSizing: Boolean = false,
+    previewInputSize: Pair<Int, Int>? = null
+): StartPrecondition {
     val selectedModelName = mainUiState.selectedModel?.name
     val imagePath = mainUiState.selectedImagePath
     return when {
@@ -41,6 +93,11 @@ internal fun resolveStartPrecondition(mainUiState: MainUiState): StartPreconditi
         selectedModelName == null && imagePath == null -> StartPrecondition.NEED_IMAGE_AND_MODEL
         selectedModelName == null -> StartPrecondition.NEED_MODEL
         imagePath == null -> StartPrecondition.NEED_IMAGE
+        isOutputSizingInvalid(
+            mainUiState = mainUiState,
+            hasInvalidOutputSizing = hasInvalidOutputSizing,
+            previewInputSize = previewInputSize
+        ) -> StartPrecondition.INVALID_OUTPUT_SIZE
         else -> StartPrecondition.READY
     }
 }
@@ -52,7 +109,9 @@ internal fun startProcessing(
     processingViewModel: ProcessingViewModel,
     logRepository: LogRepository,
     startQueueWithWritePermissionCheck: (String?) -> Unit,
-    onOpenModelDownload: () -> Unit = {}
+    onOpenModelDownload: () -> Unit = {},
+    hasInvalidOutputSizing: Boolean = false,
+    previewInputSize: Pair<Int, Int>? = null
 ) {
     processingViewModel.syncPendingQueueDefaults(
         distributedMode = mainUiState.useRemote,
@@ -65,7 +124,13 @@ internal fun startProcessing(
     )
     var hasQueueItems = processingUiState.queueItems.isNotEmpty()
     if (processingUiState.queueItems.isEmpty()) {
-        when (resolveStartPrecondition(mainUiState)) {
+        when (
+            resolveStartPrecondition(
+                mainUiState = mainUiState,
+                hasInvalidOutputSizing = hasInvalidOutputSizing,
+                previewInputSize = previewInputSize
+            )
+        ) {
             StartPrecondition.OPEN_MODEL_DOWNLOAD -> {
                 logRepository.info("UpixApp", "No local models installed; opening model download catalog")
                 onOpenModelDownload()
@@ -99,6 +164,10 @@ internal fun startProcessing(
                 ).show()
             }
 
+            StartPrecondition.INVALID_OUTPUT_SIZE -> {
+                notifyInvalidOutputSize(context, logRepository)
+            }
+
             StartPrecondition.READY -> {
                 val selectedModelName = requireNotNull(mainUiState.selectedModel?.name)
                 val imagePath = requireNotNull(mainUiState.selectedImagePath)
@@ -115,6 +184,15 @@ internal fun startProcessing(
                 hasQueueItems = true
             }
         }
+    } else if (
+        isOutputSizingInvalid(
+            mainUiState = mainUiState,
+            hasInvalidOutputSizing = hasInvalidOutputSizing,
+            previewInputSize = previewInputSize
+        )
+    ) {
+        notifyInvalidOutputSize(context, logRepository)
+        return
     }
     if (hasQueueItems) {
         // 队列里只剩已完成/失败记录时无可启动项：可见反馈，而不是无声空转。

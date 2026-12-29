@@ -68,6 +68,7 @@ private enum class DockCtaState {
 internal fun BottomActionDock(
     modifier: Modifier = Modifier,
     isProcessing: Boolean,
+    startEnabled: Boolean = true,
     isCanceling: Boolean = false,
     queueCount: Int = 0,
     hasBackupAvailable: Boolean = false,
@@ -106,7 +107,7 @@ internal fun BottomActionDock(
                 // 变错误红仍可点（点击即取消），取消收尾期禁用并展示紧凑旋转指示器。
                 Button(
                     onClick = if (isProcessing) onStop else onStart,
-                    enabled = !isCanceling,
+                    enabled = !isCanceling && (isProcessing || startEnabled),
                     colors = when (ctaState) {
                         DockCtaState.CANCELING -> ButtonDefaults.buttonColors(
                             disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,

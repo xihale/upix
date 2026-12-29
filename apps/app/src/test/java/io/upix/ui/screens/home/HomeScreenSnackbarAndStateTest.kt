@@ -1,9 +1,14 @@
 package io.upix.ui.screens.home
 
+import android.graphics.Bitmap
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -11,6 +16,8 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
 import io.upix.R
 import io.upix.data.model.ConnectionState
 import io.upix.data.model.LogEntry
@@ -18,7 +25,11 @@ import io.upix.data.model.LogLevel
 import io.upix.data.model.ModelInfo
 import io.upix.data.model.ModelLibraryEntry
 import io.upix.data.model.RemoteEndpoint
+import io.upix.data.repository.MAX_OUTPUT_DIM
+import io.upix.data.repository.OutputSizeMode
+import io.upix.data.repository.OutputSizingSettings
 import io.upix.data.repository.PersistedQueueItemStatus
+import io.upix.data.repository.QualityEnhancementSettings
 import io.upix.ui.screens.HomeCallbacks
 import io.upix.ui.screens.HomeScreen
 import io.upix.ui.screens.LogsScreen
@@ -30,8 +41,10 @@ import io.upix.viewmodel.ProcessingCheckpointItemSummary
 import io.upix.viewmodel.ProcessingCheckpointSummary
 import io.upix.viewmodel.ProcessingQueueItemSummary
 import io.upix.viewmodel.ProcessingUiState
+import java.io.File
 import java.time.Instant
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -49,7 +62,11 @@ class HomeScreenSnackbarAndStateTest {
     private val appContext get() = RuntimeEnvironment.getApplication()
 
     private fun noopHomeCallbacks(
-        onClearRemoteFallbackMessage: () -> Unit = {}
+        onClearRemoteFallbackMessage: () -> Unit = {},
+        onStartProcessing: (() -> Unit) -> Unit = {},
+        onCancelProcessing: () -> Unit = {},
+        onSelectOutputSizeMode: (OutputSizeMode) -> Unit = {},
+        onChangeOutputDimensions: (Int, Int) -> Unit = { _, _ -> }
     ) = HomeCallbacks(
         onClearRemoteFallbackMessage = onClearRemoteFallbackMessage,
         onSelectModel = {},
@@ -66,7 +83,7 @@ class HomeScreenSnackbarAndStateTest {
         onRefreshRemoteModels = {},
         onDownloadRemoteModel = {},
         onDismissDownloadError = {},
-        onStartProcessing = {},
+        onStartProcessing = onStartProcessing,
         onStartBatchQueue = {},
         onPauseBatchQueue = {},
         onRetryQueuedBatch = {},
@@ -74,12 +91,14 @@ class HomeScreenSnackbarAndStateTest {
         onOpenQueuedBatchOutput = {},
         onRemoveQueuedBatch = {},
         onClearBatchQueue = {},
-        onCancelProcessing = {},
+        onCancelProcessing = onCancelProcessing,
         onResumeProcessing = {},
         onRetryFailedItems = {},
         onResumePendingItem = {},
         onRetryFailedItem = {},
-        onDiscardCheckpoint = {}
+        onDiscardCheckpoint = {},
+        onSelectOutputSizeMode = onSelectOutputSizeMode,
+        onChangeOutputDimensions = onChangeOutputDimensions
     )
 
     @Test
@@ -380,5 +399,190 @@ class HomeScreenSnackbarAndStateTest {
 
         composeRule.onNodeWithText(appContext.getString(R.string.logs_clear_confirm_title))
             .assertIsDisplayed()
+    }
+
+    @Test
+    fun invalidCustomOutputDimensionDisablesStartKeepsStopEnabledAndRecovers() {
+        val modelInfo = ModelInfo(
+            name = "Real-ESRGANv3-anime-x4",
+            scaleFactor = 4,
+            totalSize = 1_024L,
+            paramPath = "/tmp/model.param",
+            binPath = "/tmp/model.bin"
+        )
+        var mainUiState by mutableStateOf(
+            MainUiState(
+                models = listOf(modelInfo),
+                selectedModel = modelInfo,
+                selectedImagePath = "content://inputs/img1.png",
+                selectedInputSources = listOf("content://inputs/img1.png"),
+                outputSizingSettings = OutputSizingSettings(mode = OutputSizeMode.CUSTOM_PX)
+            )
+        )
+        var processingUiState by mutableStateOf(ProcessingUiState())
+        var startCount = 0
+        var cancelCount = 0
+        val dimensionUpdates = mutableListOf<Pair<Int, Int>>()
+
+        composeRule.setContent {
+            UpixTheme(darkTheme = true) {
+                HomeScreen(
+                    state = mainUiState,
+                    processingUiState = processingUiState,
+                    connectionState = ConnectionState.DISCONNECTED,
+                    connectedEndpoint = null,
+                    remoteFallbackMessage = null,
+                    callbacks = noopHomeCallbacks(
+                        onStartProcessing = { startCount++ },
+                        onCancelProcessing = { cancelCount++ },
+                        onSelectOutputSizeMode = { mode ->
+                            mainUiState = mainUiState.copy(
+                                outputSizingSettings = mainUiState.outputSizingSettings.copy(mode = mode)
+                            )
+                        },
+                        onChangeOutputDimensions = { width, height ->
+                            dimensionUpdates.add(width to height)
+                            mainUiState = mainUiState.copy(
+                                outputSizingSettings = mainUiState.outputSizingSettings.copy(
+                                    mode = OutputSizeMode.CUSTOM_PX,
+                                    outputWidth = width.coerceIn(0, MAX_OUTPUT_DIM),
+                                    outputHeight = height.coerceIn(0, MAX_OUTPUT_DIM)
+                                )
+                            )
+                        }
+                    )
+                )
+            }
+        }
+
+        val startLabel = appContext.getString(R.string.home_start_upscaling)
+        val stopLabel = appContext.getString(R.string.home_stop_processing)
+        val scaleModeLabel = appContext.getString(R.string.config_output_size_mode_scale)
+
+        composeRule.onNode(hasText(startLabel) and hasClickAction()).assertIsEnabled()
+
+        // Paste / enter oversized 5-digit value into empty width field: Start must be disabled
+        // and invalid value must not be persisted.
+        composeRule.onNodeWithTag("param_output_width_field")
+            .performScrollTo()
+            .performTextReplacement("20000")
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("param_output_size_error").assertIsDisplayed()
+        composeRule.onNode(hasText(startLabel) and hasClickAction()).assertIsNotEnabled()
+        assertTrue(dimensionUpdates.none { (w, _) -> w > MAX_OUTPUT_DIM })
+        assertEquals(0, startCount)
+
+        // While processing, Stop must remain clickable even with invalid draft sizing.
+        composeRule.runOnUiThread {
+            processingUiState = ProcessingUiState(isProcessing = true)
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNode(hasText(stopLabel) and hasClickAction())
+            .assertIsEnabled()
+            .performClick()
+        assertEquals(1, cancelCount)
+
+        // Return to idle and recover with valid width 4096.
+        composeRule.runOnUiThread {
+            processingUiState = ProcessingUiState(isProcessing = false)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNode(hasText(startLabel) and hasClickAction()).assertIsNotEnabled()
+
+        composeRule.onNodeWithTag("param_output_width_field")
+            .performScrollTo()
+            .performTextReplacement("4096")
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("param_output_size_error").assertDoesNotExist()
+        composeRule.onNode(hasText(startLabel) and hasClickAction()).assertIsEnabled()
+
+        // Enter invalid 20000 again, then recover by switching to Scale mode.
+        composeRule.onNodeWithTag("param_output_width_field")
+            .performScrollTo()
+            .performTextReplacement("20000")
+        composeRule.waitForIdle()
+        composeRule.onNode(hasText(startLabel) and hasClickAction()).assertIsNotEnabled()
+
+        composeRule.onNodeWithText(scaleModeLabel)
+            .performScrollTo()
+            .performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNode(hasText(startLabel) and hasClickAction()).assertIsEnabled()
+    }
+
+    @Test
+    fun doubleUpscaleOverflowOnLargeInputDisablesStart() {
+        val largePng = writeSolidPng(
+            file = File(appContext.cacheDir, "large_preview_test.png"),
+            width = 2048,
+            height = 2048
+        )
+        try {
+            val modelInfo = ModelInfo(
+                name = "Real-ESRGANv3-anime-x4",
+                scaleFactor = 4,
+                totalSize = 1_024L,
+                paramPath = "/tmp/model.param",
+                binPath = "/tmp/model.bin"
+            )
+            var mainUiState by mutableStateOf(
+                MainUiState(
+                    models = listOf(modelInfo),
+                    selectedModel = modelInfo,
+                    selectedImagePath = largePng.absolutePath,
+                    selectedInputSources = listOf(largePng.absolutePath),
+                    outputSizingSettings = OutputSizingSettings(mode = OutputSizeMode.SCALE),
+                    qualityEnhancementSettings = QualityEnhancementSettings(doubleUpscale = true)
+                )
+            )
+
+            composeRule.setContent {
+                UpixTheme(darkTheme = true) {
+                    HomeScreen(
+                        state = mainUiState,
+                        processingUiState = ProcessingUiState(),
+                        connectionState = ConnectionState.DISCONNECTED,
+                        connectedEndpoint = null,
+                        remoteFallbackMessage = null,
+                        callbacks = noopHomeCallbacks()
+                    )
+                }
+            }
+
+            val startLabel = appContext.getString(R.string.home_start_upscaling)
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                composeRule.onAllNodesWithText(
+                    appContext.getString(R.string.config_output_size_limit_error, MAX_OUTPUT_DIM)
+                ).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNode(hasText(startLabel) and hasClickAction()).assertIsNotEnabled()
+
+            // Turning off doubleUpscale resolves to 8192x8192 (valid) and re-enables Start.
+            composeRule.runOnUiThread {
+                mainUiState = mainUiState.copy(
+                    qualityEnhancementSettings = QualityEnhancementSettings(doubleUpscale = false)
+                )
+            }
+            composeRule.waitForIdle()
+            composeRule.onNode(hasText(startLabel) and hasClickAction()).assertIsEnabled()
+        } finally {
+            largePng.delete()
+        }
+    }
+
+    private fun writeSolidPng(file: File, width: Int, height: Int): File {
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ALPHA_8)
+        try {
+            file.outputStream().use { out ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+        } finally {
+            bitmap.recycle()
+        }
+        return file
     }
 }

@@ -111,6 +111,7 @@ internal fun ParameterCard(
     onSelectOutputSizeMode: (OutputSizeMode) -> Unit = {},
     onSelectOutputScale: (Double) -> Unit = {},
     onChangeOutputDimensions: (Int, Int) -> Unit = { _, _ -> },
+    onCustomOutputDimensionInvalidChange: (Boolean) -> Unit = {},
     onPickResizeFilter: () -> Unit = {},
     onPickFormat: () -> Unit = {},
     onSelectOutputFolder: () -> Unit,
@@ -223,7 +224,8 @@ internal fun ParameterCard(
                     onPickModelScale = onPickScale,
                     onSelectMode = onSelectOutputSizeMode,
                     onSelectScale = onSelectOutputScale,
-                    onChangeDimensions = onChangeOutputDimensions
+                    onChangeDimensions = onChangeOutputDimensions,
+                    onCustomDimInvalidChange = onCustomOutputDimensionInvalidChange
                 )
             }
 
@@ -641,7 +643,8 @@ private fun OutputSizeSection(
     onPickModelScale: (Int) -> Unit,
     onSelectMode: (OutputSizeMode) -> Unit,
     onSelectScale: (Double) -> Unit,
-    onChangeDimensions: (Int, Int) -> Unit
+    onChangeDimensions: (Int, Int) -> Unit,
+    onCustomDimInvalidChange: (Boolean) -> Unit = {}
 ) {
     val nativeScale = selectedModel?.scaleFactor ?: 1
     val effectiveNativeScale = if (doubleUpscale) nativeScale * nativeScale else nativeScale
@@ -662,7 +665,10 @@ private fun OutputSizeSection(
         ) {
             SegmentedButton(
                 selected = settings.mode == OutputSizeMode.SCALE,
-                onClick = { onSelectMode(OutputSizeMode.SCALE) },
+                onClick = {
+                    onCustomDimInvalidChange(false)
+                    onSelectMode(OutputSizeMode.SCALE)
+                },
                 icon = { },
                 shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
                 label = {
@@ -688,7 +694,7 @@ private fun OutputSizeSection(
             )
         }
 
-        var dimLimitExceeded by remember { mutableStateOf(false) }
+        val dimLimitExceeded: Boolean
 
         if (settings.mode == OutputSizeMode.SCALE) {
             dimLimitExceeded = false
@@ -820,6 +826,7 @@ private fun OutputSizeSection(
                         val digits = raw.filter(Char::isDigit).take(5)
                         widthText = digits
                         val nextW = digits.toIntOrNull() ?: 0
+                        onCustomDimInvalidChange(nextW > MAX_OUTPUT_DIM || heightOverLimit)
                         if (nextW <= MAX_OUTPUT_DIM) {
                             onChangeDimensions(nextW, settings.outputHeight)
                         }
@@ -847,6 +854,7 @@ private fun OutputSizeSection(
                         val digits = raw.filter(Char::isDigit).take(5)
                         heightText = digits
                         val nextH = digits.toIntOrNull() ?: 0
+                        onCustomDimInvalidChange(widthOverLimit || nextH > MAX_OUTPUT_DIM)
                         if (nextH <= MAX_OUTPUT_DIM) {
                             onChangeDimensions(settings.outputWidth, nextH)
                         }
@@ -869,6 +877,10 @@ private fun OutputSizeSection(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                 )
             }
+        }
+
+        LaunchedEffect(dimLimitExceeded) {
+            onCustomDimInvalidChange(dimLimitExceeded)
         }
 
         val resolvedPreview = previewInputSize?.let { (inW, inH) ->
