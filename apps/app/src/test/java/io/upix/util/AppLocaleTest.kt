@@ -129,6 +129,29 @@ class AppLocaleTest {
     }
 
     @Test
+    fun `gif warning and remote-only hints match across English and Simplified Chinese`() {
+        val enCtx = contextForTag("en")
+        val zhCnCtx = contextForTag("zh-CN")
+
+        val enWarning = enCtx.getString(R.string.home_animated_remote_flatten_warning)
+        assertTrue(enWarning.contains("Match input"))
+        assertTrue(enWarning.contains("GIF"))
+        assertTrue(enWarning.contains("WebP"))
+
+        val zhWarning = zhCnCtx.getString(R.string.home_animated_remote_flatten_warning)
+        assertTrue(zhWarning.contains("跟随原图"))
+        assertTrue(zhWarning.contains("GIF"))
+        assertTrue(zhWarning.contains("WebP"))
+
+        assertTrue(enCtx.getString(R.string.processing_error_local_gif).contains("GIF"))
+        assertTrue(zhCnCtx.getString(R.string.processing_error_local_gif).contains("GIF"))
+        assertTrue(enCtx.getString(R.string.home_output_format_gif_remote_only).contains("GIF"))
+        assertTrue(zhCnCtx.getString(R.string.home_output_format_gif_remote_only).contains("GIF"))
+        assertEquals("Preserves animation on PC", enCtx.getString(R.string.home_output_format_gif_pc_animated))
+        assertTrue(zhCnCtx.getString(R.string.home_output_format_gif_pc_animated).contains("PC"))
+    }
+
+    @Test
     fun `all string resources resolve cleanly and non-blank in English and Simplified Chinese`() {
         val enCtx = contextForTag("en")
         val zhCnCtx = contextForTag("zh-CN")

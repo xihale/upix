@@ -51,7 +51,8 @@ data class ProcessingCheckpoint(
     val lastErrorMessage: String? = null,
     val pendingItems: List<ProcessingPendingItem> = emptyList(),
     val failureDetails: List<ProcessingFailureDetail> = emptyList(),
-    val queueItemId: String? = null
+    val queueItemId: String? = null,
+    val pausedThermal: Boolean = false
 )
 
 @Serializable

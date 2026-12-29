@@ -11,7 +11,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
- * Coordinates Android lifecycle memory trims (`onTrimMemory` / `onLowMemory`):
+ * Coordinates Android lifecycle memory trims (`onTrimMemory`):
  * - Trims or evicts [ThumbnailMemoryCache] entries synchronously.
  * - Dispatches native Vulkan GPU stack teardown and Bionic heap purging on
  *   [ioDispatcher] so main-thread lifecycle callbacks never block.
@@ -32,7 +32,6 @@ class AppMemoryTrimCoordinator internal constructor(
     private val isLocalEngineInitialized: () -> Boolean = { NativeEngineState.isLocalEngineInitialized },
     private val releaseNativeGpuMemory: () -> Boolean = { NCNNEngine.nativeReleaseGpuMemory() }
 ) {
-    @Suppress("DEPRECATION")
     fun onTrimMemory(level: Int): Job? {
         return when {
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
@@ -43,25 +42,8 @@ class AppMemoryTrimCoordinator internal constructor(
                 trimCachesByDivisor(2)
                 dispatchNativeGpuReleaseIfInitialized("onTrimMemory(UI_HIDDEN)")
             }
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
-                evictAllThumbnailCaches()
-                dispatchNativeGpuReleaseIfInitialized("onTrimMemory(RUNNING_CRITICAL)")
-            }
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
-                trimCachesByDivisor(4)
-                null
-            }
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
-                trimCachesByDivisor(2)
-                null
-            }
             else -> null
         }
-    }
-
-    fun onLowMemory(): Job? {
-        evictAllThumbnailCaches()
-        return dispatchNativeGpuReleaseIfInitialized("onLowMemory")
     }
 
     private fun trimCachesByDivisor(divisor: Int) {

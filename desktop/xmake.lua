@@ -131,6 +131,8 @@ target("upix")
         "src/app/clipboard.cpp",
         "src/app/vk_backend.cpp",
         "src/app/vk_texture.cpp",
+        "src/app/vk_texture_decode.cpp",
+        "src/app/notice_toast.cpp",
         "src/app/image_scale.cpp",
         "src/app/audit_runner.cpp",
         "src/app/window_assets.cpp",
@@ -147,6 +149,10 @@ target("upix")
         "src/views/workbench/filmstrip_dock.cpp",
         "src/views/workbench/model_picker_modal.cpp",
         "src/views/workbench/inspector.cpp",
+        "src/views/workbench/inspector/presets.cpp",
+        "src/views/workbench/inspector/model.cpp",
+        "src/views/workbench/inspector/output.cpp",
+        "src/views/workbench/inspector/export.cpp",
         "src/views/models.cpp",
         "src/views/host.cpp",
         "src/views/host/widgets.cpp",
@@ -155,7 +161,12 @@ target("upix")
         "src/views/host/hero_card.cpp",
         "src/views/host/trusted_devices.cpp",
         "src/views/host/activity_log.cpp",
-        "src/views/settings.cpp"
+        "src/views/settings.cpp",
+        "src/views/settings/engine.cpp",
+        "src/views/settings/encoding.cpp",
+        "src/views/settings/appearance.cpp",
+        "src/views/settings/diagnostics.cpp",
+        "src/views/settings/about.cpp"
     )
     set_targetdir("$(projectdir)/desktop/build")
     -- Vendored nanosvg headers trip GCC's -Wmaybe-uninitialized false positive

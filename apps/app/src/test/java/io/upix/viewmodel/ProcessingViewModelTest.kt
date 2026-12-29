@@ -2507,16 +2507,25 @@ class ProcessingViewModelTest {
             )
             advanceUntilIdle()
 
-            // Only first image processed; batch stopped cleanly with checkpoint preserved.
+            // Only first image processed; batch stopped cleanly as PAUSED_THERMAL with outcome and checkpoint preserved.
             assertEquals(listOf("content://images/k1.jpg"), imageStore.processedUris)
-            assertEquals(ProcessingStatus.IDLE, viewModel.uiState.value.task?.status)
+            assertEquals(ProcessingStatus.PAUSED_THERMAL, viewModel.uiState.value.task?.status)
             assertFalse(viewModel.uiState.value.isProcessing)
             assertEquals(1, viewModel.uiState.value.task?.completedItems)
             assertEquals(2, viewModel.uiState.value.task?.pendingItems)
             assertEquals(1, powerSource.closeCount)
 
+            val outcome = viewModel.uiState.value.lastRunOutcome
+            assertNotNull(outcome)
+            assertEquals(ProcessingStatus.PAUSED_THERMAL, outcome?.status)
+            assertEquals(1, outcome?.completedItems)
+            assertEquals(3, outcome?.totalItems)
+            assertEquals(2, outcome?.pendingItems)
+            assertEquals(0, outcome?.failedItems)
+
             val savedCheckpoint = checkpointStore.loadCheckpoint()
             assertNotNull(savedCheckpoint)
+            assertTrue(savedCheckpoint?.pausedThermal == true)
             assertEquals(1, savedCheckpoint?.completedItems)
             assertEquals(
                 listOf("content://images/k2.jpg", "content://images/k3.jpg"),
@@ -2524,7 +2533,188 @@ class ProcessingViewModelTest {
             )
         }
 
+    @Test
+    fun localBatchCriticalThermalBeforeStartSkipsOpenSessionAndUpdatesOutcome() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputResolver = FakeInputSourceResolver().apply {
+                register(
+                    "content://source/critical-prestart",
+                    listOf("content://images/p1.jpg", "content://images/p2.jpg")
+                )
+            }
+            val checkpointStore = FakeCheckpointStore(null)
+            val imageStore = FakeImageProcessingStore()
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.CRITICAL)
+            val coordinator = ProcessingForegroundCoordinator(RuntimeEnvironment.getApplication())
+            val completions = mutableListOf<io.upix.service.ForegroundCompletionSnapshot>()
+            val collectorJob = backgroundScope.launch {
+                coordinator.completions.collect { completions += it }
+            }
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                checkpointRepository = checkpointStore,
+                nativeImageProcessingRepository = imageStore,
+                foregroundCoordinator = coordinator,
+                devicePowerMonitor = powerSource
+            )
+
+            viewModel.startProcessing(
+                imagePath = "content://source/critical-prestart",
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            advanceUntilIdle()
+            collectorJob.cancel()
+
+            assertTrue("Native session must not be opened when CRITICAL before start", imageStore.openedModelNames.isEmpty())
+            assertTrue(imageStore.processedUris.isEmpty())
+            assertEquals(ProcessingStatus.PAUSED_THERMAL, viewModel.uiState.value.task?.status)
+            assertFalse(viewModel.uiState.value.isProcessing)
+            assertEquals(0, viewModel.uiState.value.task?.completedItems)
+            assertEquals(2, viewModel.uiState.value.task?.pendingItems)
+            assertEquals(1, completions.size)
+            assertTrue(completions.single().pausedThermal)
+            assertFalse(completions.single().completed)
+            assertFalse(completions.single().canceled)
+            assertEquals(0, completions.single().completedItems)
+            assertEquals(2, completions.single().totalItems)
+
+            val outcome = viewModel.uiState.value.lastRunOutcome
+            assertNotNull(outcome)
+            assertEquals(ProcessingStatus.PAUSED_THERMAL, outcome?.status)
+            assertEquals(0, outcome?.completedItems)
+            assertEquals(2, outcome?.totalItems)
+            assertEquals(2, outcome?.pendingItems)
+
+            val savedCheckpoint = checkpointStore.loadCheckpoint()
+            assertNotNull(savedCheckpoint)
+            assertTrue(savedCheckpoint?.pausedThermal == true)
+            assertEquals(
+                listOf("content://images/p1.jpg", "content://images/p2.jpg"),
+                savedCheckpoint?.pendingItems?.map { it.uri }
+            )
+        }
+
+    @Test
+    fun localBatchConserveEscalatingToCriticalLogsWarningAndPausesThermal() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputResolver = FakeInputSourceResolver().apply {
+                register(
+                    "content://source/conserve-critical",
+                    listOf("content://images/c1.jpg", "content://images/c2.jpg")
+                )
+            }
+            val checkpointStore = FakeCheckpointStore(null)
+            val imageStore = FakeImageProcessingStore()
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.CONSERVE)
+            val logRepository = LogRepository()
+            val policy = LocalBatchPacingPolicy(conserveDelayMs = 1_500L, coolingMaxWaitMs = 15_000L)
+
+            val viewModel = makeViewModel(
+                logRepository = logRepository,
+                inputSourceRepository = inputResolver,
+                checkpointRepository = checkpointStore,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource,
+                localBatchPacingPolicy = policy
+            )
+
+            viewModel.startProcessing(
+                imagePath = "content://source/conserve-critical",
+                modelName = testModel().name,
+                distributedMode = false
+            )
+            runCurrent()
+
+            assertEquals(listOf("content://images/c1.jpg"), imageStore.processedUris)
+            powerSource.setTier(DevicePowerTier.CRITICAL)
+            advanceTimeBy(1_500L)
+            advanceUntilIdle()
+
+            assertEquals(ProcessingStatus.PAUSED_THERMAL, viewModel.uiState.value.task?.status)
+            assertEquals(listOf("content://images/c1.jpg"), imageStore.processedUris)
+            assertTrue(
+                "Expected warning log when CONSERVE escalates to CRITICAL",
+                logRepository.logs.value.any { entry ->
+                    entry.level == io.upix.data.model.LogLevel.WARNING &&
+                        entry.message.contains("CONSERVE", ignoreCase = true) &&
+                        entry.message.contains("CRITICAL")
+                }
+            )
+        }
+
+    @Test
+    fun queuedLocalBatchPausingOnCriticalThermalResetsToPendingHaltsQueueAndDoesNotLoop() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputResolver = FakeInputSourceResolver().apply {
+                register(
+                    "content://source/queued-critical-1",
+                    listOf("content://images/q1.jpg", "content://images/q2.jpg")
+                )
+                register(
+                    "content://source/queued-critical-2",
+                    listOf("content://images/q3.jpg")
+                )
+            }
+            val checkpointStore = FakeCheckpointStore(null)
+            val powerSource = FakeDevicePowerSource(initialTier = DevicePowerTier.CRITICAL)
+            val imageStore = FakeImageProcessingStore()
+
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputResolver,
+                checkpointRepository = checkpointStore,
+                nativeImageProcessingRepository = imageStore,
+                devicePowerMonitor = powerSource
+            )
+
+            val batch1 = viewModel.enqueueBatch(
+                imagePath = "content://source/queued-critical-1",
+                modelName = testModel().name,
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            val batch2 = viewModel.enqueueBatch(
+                imagePath = "content://source/queued-critical-2",
+                modelName = testModel().name,
+                distributedMode = false,
+                outputDirectoryUri = null
+            )
+            assertNotNull(batch1)
+            assertNotNull(batch2)
+
+            viewModel.startBatchQueue()
+            advanceUntilIdle()
+
+            assertTrue("Must not open native session when CRITICAL", imageStore.openedModelNames.isEmpty())
+            assertFalse("Queue must halt automatically on thermal pause", viewModel.uiState.value.isQueueRunning)
+            assertFalse(viewModel.uiState.value.isProcessing)
+            assertEquals(ProcessingStatus.PAUSED_THERMAL, viewModel.uiState.value.task?.status)
+            assertEquals(
+                PersistedQueueItemStatus.PENDING,
+                viewModel.uiState.value.queueItems.first { it.id == batch1 }.status
+            )
+            assertEquals(
+                PersistedQueueItemStatus.PENDING,
+                viewModel.uiState.value.queueItems.first { it.id == batch2 }.status
+            )
+            assertEquals(batch1, viewModel.uiState.value.lastRunOutcome?.batchId)
+            assertEquals(ProcessingStatus.PAUSED_THERMAL, viewModel.uiState.value.lastRunOutcome?.status)
+
+            // Once cooled down, user manually resuming the queue completes both batches.
+            powerSource.setTier(DevicePowerTier.NORMAL)
+            viewModel.startBatchQueue()
+            advanceUntilIdle()
+
+            assertEquals(
+                listOf("content://images/q1.jpg", "content://images/q2.jpg", "content://images/q3.jpg"),
+                imageStore.processedUris
+            )
+            assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+        }
+
     private fun makeViewModel(
+        logRepository: LogRepository = LogRepository(),
         modelRepository: ModelProvider = FakeModelProvider(testModel()),
         inputSourceRepository: InputSourceResolver = FakeInputSourceResolver(),
         batchOutputRepository: BatchOutputStore = FakeBatchOutputStore(),
@@ -2538,7 +2728,7 @@ class ProcessingViewModelTest {
         defaultDispatcher: CoroutineDispatcher = mainDispatcherRule.testDispatcher,
         stringProvider: StringProvider = StringProvider { _, _ -> "" }
     ): ProcessingViewModel = ProcessingViewModel(
-        logRepository = LogRepository(),
+        logRepository = logRepository,
         modelRepository = modelRepository,
         inputSourceRepository = inputSourceRepository,
         batchOutputRepository = batchOutputRepository,

@@ -83,8 +83,12 @@ class AnimationProbeTest {
         assertFalse(willFlattenAnimation(isAnimated = false, useRemotePc = false, requested = OutputImageFormat.PNG))
         assertTrue(willFlattenAnimation(isAnimated = true, useRemotePc = false, requested = OutputImageFormat.FOLLOW))
         assertTrue(willFlattenAnimation(isAnimated = true, useRemotePc = false, requested = OutputImageFormat.WEBP))
+        assertTrue(willFlattenAnimation(isAnimated = true, useRemotePc = false, requested = OutputImageFormat.GIF))
         assertFalse(willFlattenAnimation(isAnimated = true, useRemotePc = true, requested = OutputImageFormat.FOLLOW))
         assertFalse(willFlattenAnimation(isAnimated = true, useRemotePc = true, requested = OutputImageFormat.WEBP))
+        assertFalse(willFlattenAnimation(isAnimated = true, useRemotePc = true, requested = OutputImageFormat.GIF))
         assertTrue(willFlattenAnimation(isAnimated = true, useRemotePc = true, requested = OutputImageFormat.PNG))
+        assertTrue(willFlattenAnimation(isAnimated = true, useRemotePc = true, requested = OutputImageFormat.JPG))
+        assertTrue(willFlattenAnimation(isAnimated = true, useRemotePc = true, requested = OutputImageFormat.AVIF))
     }
 }

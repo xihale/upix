@@ -90,6 +90,7 @@ enum class OutputImageFormat(val forcedExtension: String?) {
     PNG("png"),
     JPG("jpg"),
     WEBP("webp"),
+    GIF("gif"),
     AVIF("avif")
 }
 
@@ -122,6 +123,9 @@ interface BatchOutputStore {
 
     /** Writing AVIF is allowed: remote PC, or a local build with the AVIF encoder. */
     fun setWriteAvif(enabled: Boolean) {}
+
+    /** Writing GIF is allowed: remote PC only (local Android builds have no GIF encoder). */
+    fun setWriteGif(enabled: Boolean) {}
 
     fun prepareOutputDirectory(
         source: String,

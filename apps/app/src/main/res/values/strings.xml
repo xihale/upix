@@ -42,6 +42,12 @@
     <string name="home_outcome_failure_details_show">Details</string>
     <string name="home_outcome_failure_details_hide">Hide details</string>
     <string name="home_outcome_failed_counts">Completed %1$d/%2$d · Failed %3$d</string>
+    <string name="home_outcome_paused_thermal_title">Paused to cool down</string>
+    <plurals name="home_outcome_paused_thermal_summary">
+        <item quantity="one">Processed %1$d/%2$d · %3$d remaining · %4$s</item>
+        <item quantity="other">Processed %1$d/%2$d · %3$d remaining · %4$s</item>
+    </plurals>
+    <string name="home_outcome_paused_thermal_body">Device temperature is too high. Let it cool down, then resume from the saved checkpoint.</string>
     <string name="home_outcome_share_all">Share all</string>
     <string name="home_model_select">Select model</string>
     <string name="home_model_download_prompt">Download a model to start</string>
@@ -61,7 +67,7 @@
     <string name="home_stopping_processing">Stopping…</string>
     <string name="home_open_queue_cd">Open queue</string>
     <string name="home_animated_flatten_warning">Animated image detected: on-device Android processing upscales and saves the first frame only. Connect to Upix PC or use Desktop/CLI for full multi-frame animation.</string>
-    <string name="home_animated_remote_flatten_warning">Animated image detected: selected output format only supports static images and will save the first frame only. Choose Match input or WebP to preserve animation on PC.</string>
+    <string name="home_animated_remote_flatten_warning">Animated image detected: selected output format only supports static images and will save the first frame only. Choose Match input, GIF, or WebP to preserve animation on PC.</string>
 
     <!-- Home hero area -->
     <string name="hero_thumbnail_corrupted">Corrupted</string>
@@ -169,6 +175,7 @@
     <string name="checkpoint_title">Resume checkpoint</string>
     <string name="checkpoint_summary">%1$s · Pending %2$d · Failed %3$d</string>
     <string name="checkpoint_status_resumable_with_failures">Resumable (with failures)</string>
+    <string name="checkpoint_status_paused_thermal">Paused (overheating)</string>
     <string name="checkpoint_status_resumable">Resumable</string>
     <string name="checkpoint_resume">Resume</string>
     <string name="checkpoint_retry_failed">Retry failed</string>
@@ -279,6 +286,7 @@
     <string name="progress_status_idle">Idle</string>
     <string name="progress_status_canceling">Canceling…</string>
     <string name="progress_status_canceled">Canceled</string>
+    <string name="progress_status_paused_thermal">Paused (overheating)</string>
     <string name="progress_completed_items">Processed %1$d/%2$d</string>
     <!-- Remote per-image phase (streamed PC TASK_PROGRESS) -->
     <string name="processing_remote_phase_uploading">Uploading to PC…</string>
@@ -299,6 +307,7 @@
     <string name="processing_error_save_output">Failed to save output file</string>
     <string name="processing_error_unknown_processing">Unknown error while processing</string>
     <string name="processing_error_local_avif">Local AVIF encoding is unavailable. Connect to a PC for remote processing or choose PNG/JPEG/WebP.</string>
+    <string name="processing_error_local_gif">Local GIF encoding is unavailable. Connect to a PC for remote processing or choose PNG/JPEG/WebP.</string>
     <string name="processing_error_unknown_failure">Unknown error</string>
     <string name="processing_error_remote_upload_failed">Remote upload failed</string>
     <string name="processing_error_pc_failed">PC processing failed: %1$s</string>
@@ -349,6 +358,8 @@
     <string name="settings_encoder_avif_speed_hint">0-10, higher is faster with larger files (default 6)</string>
     <string name="settings_encoder_avif_subsampling">Chroma subsampling</string>
     <string name="home_output_format_avif_remote_only">No built-in local AVIF encoder; requires PC connection</string>
+    <string name="home_output_format_gif_remote_only">No built-in local GIF encoder; requires PC connection</string>
+    <string name="home_output_format_gif_pc_animated">Preserves animation on PC</string>
 
     <!-- Help screen -->
     <string name="help_step_1">Pick images or a folder</string>
@@ -469,6 +480,8 @@
     <string name="notification_failed_content">Completed %1$d/%2$d: %3$s</string>
     <string name="notification_canceled_title">Batch canceled</string>
     <string name="notification_canceled_content">Completed %1$d/%2$d, resumable from checkpoint</string>
+    <string name="notification_paused_thermal_title">Paused to cool down</string>
+    <string name="notification_paused_thermal_content">Completed %1$d/%2$d · Device too hot, tap to resume after cooling down</string>
     <string name="notification_action_cancel">Cancel</string>
     <string name="notification_action_open">Open</string>
     <string name="notification_action_share">Share</string>

@@ -33,6 +33,11 @@
 .search-wrap {
   display: flex; align-items: center; gap: var(--s2); width: 220px; max-width: 100%;
   padding-bottom: 4px;
+  border-radius: var(--r-sm);
+}
+.search-wrap:has(.search-line:focus-visible) {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
 }
 .search-wrap > .icon { color: var(--ink-muted); }
 .search-line {

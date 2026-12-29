@@ -20,9 +20,11 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.DeviceThermostat
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -67,6 +69,7 @@ internal fun LastRunOutcomeCard(
     onShare: () -> Unit,
     onOpenOutput: () -> Unit,
     onRetry: () -> Unit,
+    onResume: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     when (outcome.status) {
@@ -84,6 +87,11 @@ internal fun LastRunOutcomeCard(
             onShare = onShare,
             onOpenOutput = onOpenOutput,
             onRetry = onRetry,
+            onDismiss = onDismiss
+        )
+        ProcessingStatus.PAUSED_THERMAL -> PausedThermalOutcomeCard(
+            outcome = outcome,
+            onResume = onResume,
             onDismiss = onDismiss
         )
         ProcessingStatus.FAILED -> FailedOutcomeCard(
@@ -720,6 +728,118 @@ private fun FailedOutcomeCard(
                     onClick = onDismiss,
                     colors = ButtonDefaults.textButtonColors(
                         contentColor = MaterialTheme.colorScheme.onErrorContainer
+                    ),
+                    contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs)
+                ) {
+                    Text(
+                        text = stringResource(R.string.common_dismiss),
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PausedThermalOutcomeCard(
+    outcome: LastRunOutcome,
+    onResume: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val pendingItems = outcome.pendingItems.coerceAtLeast(0)
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("home_outcome_paused_thermal_card"),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainer
+    ) {
+        Column(
+            modifier = Modifier.padding(Spacing.lg),
+            verticalArrangement = Arrangement.spacedBy(Spacing.md)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeviceThermostat,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.xs)
+                ) {
+                    Text(
+                        text = stringResource(R.string.home_outcome_paused_thermal_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = pluralStringResource(
+                            R.plurals.home_outcome_paused_thermal_summary,
+                            pendingItems,
+                            outcome.completedItems,
+                            outcome.totalItems,
+                            pendingItems,
+                            outcome.modelName
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Text(
+                text = stringResource(R.string.home_outcome_paused_thermal_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilledTonalButton(
+                    onClick = onResume,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    ),
+                    contentPadding = PaddingValues(horizontal = Spacing.lg, vertical = Spacing.xs)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(Spacing.xs))
+                    Text(
+                        text = stringResource(R.string.checkpoint_resume),
+                        maxLines = 1
+                    )
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                TextButton(
+                    onClick = onDismiss,
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
                     ),
                     contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs)
                 ) {

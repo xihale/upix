@@ -10,7 +10,8 @@ enum class ProcessingStatus {
     COMPLETED,
     PARTIAL_FAILURE,
     FAILED,
-    CANCELED
+    CANCELED,
+    PAUSED_THERMAL
 }
 
 /** 远程（手机→PC）当前图的阶段；null = 本地模式或不适用。 */

@@ -2,6 +2,8 @@ package io.upix.ui.screens
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.DocumentsContract
 import android.widget.Toast
 import androidx.activity.compose.ReportDrawn
 import androidx.exifinterface.media.ExifInterface
@@ -320,12 +322,20 @@ fun HomeScreen(
             }
         }
     }
-    val hasAnimatedInput by produceState(initialValue = false, key1 = selectedInputs) {
+    val hasAnimatedInput by produceState(
+        initialValue = false,
+        key1 = selectedInputs,
+        key2 = state.processNestedFolders
+    ) {
         value = if (selectedInputs.isEmpty()) {
             false
         } else {
             withContext(Dispatchers.IO) {
-                hasAnyAnimatedInput(context, selectedInputs)
+                hasAnyAnimatedInput(
+                    context = context,
+                    rawSources = selectedInputs,
+                    processNestedFolders = state.processNestedFolders
+                )
             }
         }
     }
@@ -584,6 +594,14 @@ fun HomeScreen(
                                 onRetryFailedItems()
                             }
                         },
+                        onResume = {
+                            val batchId = outcome.batchId
+                            if (batchId != null && processingUiState.queueItems.any { it.id == batchId }) {
+                                onStartBatchQueue()
+                            } else {
+                                onResumeProcessing()
+                            }
+                        },
                         onDismiss = onDismissLastRunOutcome
                     )
                 }
@@ -714,14 +732,20 @@ fun HomeScreen(
                 modifier = Modifier.padding(horizontal = Spacing.xl, vertical = Spacing.sm)
             )
             // 无任何 AVIF 编码能力（本地构建未带、已连 PC 也不支持）时，副标签
-            // 如实提示；选项保留，本地运行会快速失败。
+            // 如实提示；选项保留，本地运行会快速失败。GIF 仅在已连 PC 时可写，
+            // 断开时提示需连接 PC，已连时标注 PC 端保留多帧动图。
             val avifHint = stringResource(R.string.home_output_format_avif_remote_only)
+            val gifRemoteOnlyHint = stringResource(R.string.home_output_format_gif_remote_only)
+            val gifConnectedHint = stringResource(R.string.home_output_format_gif_pc_animated)
             OutputImageFormat.entries.forEach { format ->
-                val avifRemoteOnly = format == OutputImageFormat.AVIF &&
-                    !state.avifEncodeCapable
+                val sublabel = when (format) {
+                    OutputImageFormat.AVIF -> if (!state.avifEncodeCapable) avifHint else null
+                    OutputImageFormat.GIF -> if (effectiveRemotePc) gifConnectedHint else gifRemoteOnlyHint
+                    else -> null
+                }
                 SelectSheetItem(
                     label = outputFormatLabel(format, followLabel),
-                    sublabel = if (avifRemoteOnly) avifHint else null,
+                    sublabel = sublabel,
                     selected = state.outputImageFormat == format,
                     // 等宽字体无 CJK 字形：「跟随原图」等中文走系统字体，仅拉丁格式名用 mono。
                     labelStyle = if (format == OutputImageFormat.FOLLOW) null else ValueMono
@@ -1013,6 +1037,7 @@ private fun outputFormatLabel(format: OutputImageFormat, followLabel: String): S
     OutputImageFormat.PNG -> "PNG"
     OutputImageFormat.JPG -> "JPG"
     OutputImageFormat.WEBP -> "WebP"
+    OutputImageFormat.GIF -> "GIF"
     OutputImageFormat.AVIF -> "AVIF"
 }
 
@@ -1073,10 +1098,42 @@ private fun readPreviewImageDimensions(context: Context, rawSource: String): Pai
     }.getOrNull()
 }
 
-private fun hasAnyAnimatedInput(context: Context, rawSources: List<String>): Boolean {
+internal const val MAX_ANIMATION_PROBE_FILES_PER_FOLDER = 128
+
+internal fun hasAnyAnimatedInput(
+    context: Context,
+    rawSources: List<String>,
+    processNestedFolders: Boolean = false,
+    maxFolderFilesToProbe: Int = MAX_ANIMATION_PROBE_FILES_PER_FOLDER
+): Boolean {
+    val probeLimit = maxFolderFilesToProbe.coerceAtLeast(0)
     for (rawSource in rawSources) {
         val source = rawSource.trim()
-        if (source.isEmpty() || source.contains("/tree/")) continue
+        if (source.isEmpty()) continue
+        if (source.contains("/tree/")) {
+            if (probeLimit > 0 && hasAnimatedInTreeFolder(
+                    context = context,
+                    treeUri = source.toUri(),
+                    processNestedFolders = processNestedFolders,
+                    maxFiles = probeLimit
+                )
+            ) {
+                return true
+            }
+            continue
+        }
+        val localDir = resolveLocalDirectory(source)
+        if (localDir != null) {
+            if (probeLimit > 0 && hasAnimatedInLocalFolder(
+                    directory = localDir,
+                    processNestedFolders = processNestedFolders,
+                    maxFiles = probeLimit
+                )
+            ) {
+                return true
+            }
+            continue
+        }
         val isAnimated = runCatching {
             val stream = when {
                 source.startsWith("/") -> {
@@ -1102,6 +1159,116 @@ private fun hasAnyAnimatedInput(context: Context, rawSources: List<String>): Boo
             stream.use { probeAnimationStream(it).isAnimated }
         }.getOrDefault(false)
         if (isAnimated) return true
+    }
+    return false
+}
+
+private fun resolveLocalDirectory(source: String): File? {
+    val file = when {
+        source.startsWith("/") -> File(source)
+        else -> {
+            val uri = source.toUri()
+            when (uri.scheme?.lowercase()) {
+                null -> File(source)
+                "file" -> uri.path?.let(::File) ?: return null
+                else -> return null
+            }
+        }
+    }
+    return file.takeIf { it.isDirectory }
+}
+
+private fun mayBeAnimatedFormat(mimeType: String?, displayName: String?): Boolean {
+    val normalizedMime = mimeType?.trim()?.lowercase()
+    if (!normalizedMime.isNullOrEmpty()) {
+        if (normalizedMime == "image/gif" || normalizedMime == "image/webp") return true
+        if (normalizedMime.startsWith("image/")) return false
+    }
+    val ext = displayName?.substringAfterLast('.', "")?.lowercase()
+    return ext == "gif" || ext == "webp" || ext.isNullOrEmpty()
+}
+
+private fun hasAnimatedInLocalFolder(
+    directory: File,
+    processNestedFolders: Boolean,
+    maxFiles: Int
+): Boolean {
+    val pendingDirs = ArrayDeque<File>()
+    pendingDirs.add(directory)
+    var inspectedFiles = 0
+    while (pendingDirs.isNotEmpty() && inspectedFiles < maxFiles) {
+        val currentDir = pendingDirs.removeFirst()
+        val children = currentDir.listFiles() ?: continue
+        children.sortBy { it.name.lowercase() }
+        for (child in children) {
+            if (inspectedFiles >= maxFiles) return false
+            if (child.isDirectory) {
+                if (processNestedFolders) {
+                    pendingDirs.addLast(child)
+                }
+                continue
+            }
+            if (!child.isFile) continue
+            inspectedFiles += 1
+            if (!mayBeAnimatedFormat(mimeType = null, displayName = child.name)) continue
+            val animated = runCatching {
+                child.inputStream().use { probeAnimationStream(it).isAnimated }
+            }.getOrDefault(false)
+            if (animated) return true
+        }
+    }
+    return false
+}
+
+private fun hasAnimatedInTreeFolder(
+    context: Context,
+    treeUri: Uri,
+    processNestedFolders: Boolean,
+    maxFiles: Int
+): Boolean {
+    val rootDocumentId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+        ?: return false
+    val pendingDocumentIds = ArrayDeque<String>()
+    pendingDocumentIds.add(rootDocumentId)
+    val contentResolver = context.contentResolver
+    val projection = arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME
+    )
+    var inspectedFiles = 0
+
+    while (pendingDocumentIds.isNotEmpty() && inspectedFiles < maxFiles) {
+        val currentDocumentId = pendingDocumentIds.removeFirst()
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, currentDocumentId)
+        val cursor = runCatching {
+            contentResolver.query(childrenUri, projection, null, null, null)
+        }.getOrNull() ?: continue
+        cursor.use { c ->
+            val docIdIndex = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val mimeIndex = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val nameIndex = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            while (c.moveToNext()) {
+                if (inspectedFiles >= maxFiles) return false
+                if (docIdIndex < 0) continue
+                val childDocId = c.getString(docIdIndex) ?: continue
+                val mimeType = if (mimeIndex >= 0) c.getString(mimeIndex) else null
+                if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    if (processNestedFolders) {
+                        pendingDocumentIds.addLast(childDocId)
+                    }
+                    continue
+                }
+                val displayName = if (nameIndex >= 0) c.getString(nameIndex) else null
+                inspectedFiles += 1
+                if (!mayBeAnimatedFormat(mimeType = mimeType, displayName = displayName)) continue
+                val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId)
+                val animated = runCatching {
+                    contentResolver.openInputStream(childUri)?.use { probeAnimationStream(it).isAnimated } ?: false
+                }.getOrDefault(false)
+                if (animated) return true
+            }
+        }
     }
     return false
 }

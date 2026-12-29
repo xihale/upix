@@ -657,6 +657,25 @@ internal class ProcessingQueueController(
                 )
             }
 
+            ProcessingStatus.PAUSED_THERMAL -> {
+                // 设备达到 CRITICAL 过热暂停：回到 PENDING 保留断点，立即停掉队列自动推进，
+                // 避免热机死循环反复重启和重载模型。
+                updateItem(queueItemId) { item ->
+                    item.copy(
+                        status = PersistedQueueItemStatus.PENDING,
+                        retryFailedOnly = false,
+                        lastErrorMessage = null
+                    )
+                }
+                viewModel.updateUiState { state ->
+                    state.copy(isQueueRunning = false)
+                }
+                logRepository.warning(
+                    "ProcessingViewModel",
+                    "Queued batch paused for critical thermal status, returned to PENDING and halted queue: ${queueItemId.take(8)}"
+                )
+            }
+
             ProcessingStatus.IDLE -> {
                 // 失败项重试完成但仍有延迟项：回到 PENDING（清除 retryFailedOnly），
                 // 队列继续时立即链接下一轮，避免批次被无声搁置。

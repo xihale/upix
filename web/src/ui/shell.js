@@ -166,6 +166,7 @@ export function mountShell({ root, store, actions, toastHost }) {
     sheetHead, sheetBody, sheetFoot);
   const statusBtn = h('button', {
     type: 'button', class: 'top-meta-btn',
+    'aria-haspopup': 'dialog',
     onclick: () => openDialogMorph({
       dialog: sheet,
       anchor: statusBtn,

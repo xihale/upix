@@ -2,19 +2,12 @@
 #include "app/internal.hpp"
 #include "app/texture_decode.hpp"
 #include "app/texture_upload_helpers.hpp"
-#include "utils/animated_image.hpp"
-#include "utils/image.hpp"
+#include "app/vk_texture_internal.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
-#include <condition_variable>
 #include <cstring>
-#include <deque>
 #include <filesystem>
-#include <fstream>
-#include <mutex>
-#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -26,6 +19,11 @@ namespace {
 
 using upix::views::UiViewState;
 using upix::views::VulkanTexture;
+using tex_detail::DecodedAnimPreview;
+using tex_detail::DecodeRequest;
+using tex_detail::DecodeResult;
+using tex_detail::decodeAnimatedPreview;
+using tex_detail::decodeManager;
 
 struct PendingTexDestroy {
     VulkanTexture tex;
@@ -250,79 +248,6 @@ bool UploadVulkanTextureFromRgba(std::vector<uint8_t> rgba, int w, int h,
     return true;
 }
 
-constexpr int kMaxAnimPreviewFrames = 64;
-constexpr uint64_t kMaxAnimPreviewBytes = 64ull * 1024ull * 1024ull; // 64 MiB VRAM cap per stage slot
-constexpr uint64_t kMaxAnimPreviewFileBytes = 128ull * 1024ull * 1024ull;
-
-struct DecodedAnimPreview {
-    std::vector<RgbaImage> frames;
-    std::vector<int> delaysMs;
-    bool valid() const noexcept { return frames.size() > 1; }
-};
-
-std::string animatedFormatForPath(const std::string& path) {
-    const size_t dot = path.rfind('.');
-    if (dot == std::string::npos || dot + 1 >= path.size()) return {};
-    std::string ext = path.substr(dot + 1);
-    for (char& c : ext)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (ext == "gif" || ext == "webp") return ext;
-    return {};
-}
-
-DecodedAnimPreview decodeAnimatedPreview(const std::string& path, int maxDim) {
-    const std::string fmt = animatedFormatForPath(path);
-    if (fmt.empty()) return {};
-
-    std::error_code ec;
-    const auto fsize = fs::file_size(path, ec);
-    if (ec || fsize == 0 || fsize > kMaxAnimPreviewFileBytes) return {};
-
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return {};
-    std::vector<uint8_t> bytes(static_cast<size_t>(fsize));
-    if (!ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
-        return {};
-    }
-
-    const upix::AnimationInfo info = upix::probe_animation(fmt, bytes);
-    if (!info.is_animated || info.frame_count <= 1 || info.width <= 0 || info.height <= 0) {
-        return {};
-    }
-
-    const int targetFrames = std::min(info.frame_count, kMaxAnimPreviewFrames);
-    const uint64_t perFrameBytes = kMaxAnimPreviewBytes / static_cast<uint64_t>(std::max(1, targetFrames));
-    const double srcPixels = static_cast<double>(info.width) * static_cast<double>(info.height);
-    const double maxPixels = static_cast<double>(perFrameBytes) / 4.0;
-    int effectiveMaxDim = maxDim > 0 ? maxDim : kStageTextureMaxDim;
-    if (srcPixels > maxPixels && srcPixels > 0.0) {
-        const double scale = std::sqrt(maxPixels / srcPixels);
-        const int longest = std::max(info.width, info.height);
-        effectiveMaxDim = std::min(effectiveMaxDim, std::max(64, static_cast<int>(std::floor(longest * scale))));
-    }
-
-    auto dec = upix::AnimatedDecoder::open(fmt, bytes);
-    if (!dec) return {};
-
-    DecodedAnimPreview out;
-    out.frames.reserve(static_cast<size_t>(targetFrames));
-    out.delaysMs.reserve(static_cast<size_t>(targetFrames));
-    while ((*dec)->has_more_frames() && static_cast<int>(out.frames.size()) < targetFrames) {
-        auto frameRes = (*dec)->next_frame();
-        if (!frameRes || !frameRes->image.valid()) break;
-        RgbaImage rgba = toRgbaCapped(frameRes->image.data(), frameRes->image.width(), frameRes->image.height(),
-                                      frameRes->image.channels(), effectiveMaxDim);
-        if (!rgba.valid()) break;
-        out.frames.push_back(std::move(rgba));
-        out.delaysMs.push_back(std::clamp(frameRes->delay_ms, 20, 10000));
-    }
-    if (out.frames.size() <= 1) {
-        out.frames.clear();
-        out.delaysMs.clear();
-    }
-    return out;
-}
-
 void clearSlotAnimFrames(std::vector<VulkanTexture>& frames, std::vector<int>& delays) {
     for (auto& tex : frames) {
         if (tex.valid() || tex.image != VK_NULL_HANDLE) {
@@ -379,169 +304,6 @@ void ensureCheckerboardTexture(UiViewState& ui) {
         ui.checkerTexA = t.checkerA;
         ui.checkerTexB = t.checkerB;
     }
-}
-
-struct DecodeRequest {
-    enum class Kind { StageBefore, StageAfter, Thumb };
-    Kind kind = Kind::Thumb;
-    std::string path;
-    int maxDim = kThumbTextureMaxDim;
-    uint64_t generation = 0;
-};
-
-struct DecodeResult {
-    DecodeRequest::Kind kind = DecodeRequest::Kind::Thumb;
-    std::string path;
-    uint64_t generation = 0;
-    bool ok = false;
-    RgbaImage rgba;
-    DecodedAnimPreview anim;
-};
-
-class AsyncDecodeManager {
-public:
-    ~AsyncDecodeManager() { shutdown(); }
-
-    void setWakeupCallback(std::function<void()> cb) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        wakeup_ = std::move(cb);
-    }
-
-    void shutdown() {
-        std::jthread t;
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            stop_ = true;
-            stageQueue_.clear();
-            thumbQueue_.clear();
-            readyQueue_.clear();
-            inflightThumbs_.clear();
-            wakeup_ = {};
-            t = std::move(worker_);
-        }
-        cv_.notify_all();
-        if (t.joinable()) t.join();
-    }
-
-    uint64_t enqueueStage(DecodeRequest::Kind kind, const std::string& path, int maxDim) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        stop_ = false;
-        ensureWorkerLocked();
-        uint64_t gen = (kind == DecodeRequest::Kind::StageBefore) ? ++beforeGen_ : ++afterGen_;
-        stageQueue_.push_back(DecodeRequest{kind, path, maxDim, gen});
-        cv_.notify_one();
-        return gen;
-    }
-
-    void cancelStage(DecodeRequest::Kind kind) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (kind == DecodeRequest::Kind::StageBefore) ++beforeGen_;
-        else ++afterGen_;
-    }
-
-    void enqueueThumb(const std::string& path, int maxDim) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        stop_ = false;
-        if (!inflightThumbs_.insert(path).second) return;
-        ensureWorkerLocked();
-        if (thumbQueue_.size() >= 96) {
-            inflightThumbs_.erase(thumbQueue_.front().path);
-            thumbQueue_.pop_front();
-        }
-        thumbQueue_.push_back(DecodeRequest{DecodeRequest::Kind::Thumb, path, maxDim, 0});
-        cv_.notify_one();
-    }
-
-    void drainReady(std::vector<DecodeResult>& outStage, std::vector<DecodeResult>& outThumbs,
-                    size_t maxThumbs, bool& moreThumbsPending) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        std::deque<DecodeResult> remaining;
-        while (!readyQueue_.empty()) {
-            DecodeResult res = std::move(readyQueue_.front());
-            readyQueue_.pop_front();
-            if (res.kind == DecodeRequest::Kind::Thumb) {
-                if (outThumbs.size() < maxThumbs) {
-                    inflightThumbs_.erase(res.path);
-                    outThumbs.push_back(std::move(res));
-                } else {
-                    remaining.push_back(std::move(res));
-                }
-            } else {
-                outStage.push_back(std::move(res));
-            }
-        }
-        readyQueue_.swap(remaining);
-        moreThumbsPending = !readyQueue_.empty();
-    }
-
-private:
-    void ensureWorkerLocked() {
-        if (worker_.joinable()) return;
-        worker_ = std::jthread([this](std::stop_token) { runLoop(); });
-    }
-
-    void runLoop() {
-        while (true) {
-            DecodeRequest req;
-            {
-                std::unique_lock<std::mutex> lk(mtx_);
-                cv_.wait(lk, [this] { return stop_ || !stageQueue_.empty() || !thumbQueue_.empty(); });
-                if (stop_) break;
-                if (!stageQueue_.empty()) {
-                    req = std::move(stageQueue_.front());
-                    stageQueue_.pop_front();
-                    if ((req.kind == DecodeRequest::Kind::StageBefore && req.generation != beforeGen_) ||
-                        (req.kind == DecodeRequest::Kind::StageAfter && req.generation != afterGen_)) {
-                        continue;
-                    }
-                } else {
-                    req = std::move(thumbQueue_.front());
-                    thumbQueue_.pop_front();
-                }
-            }
-
-            RgbaImage img;
-            DecodedAnimPreview anim;
-            if (req.kind != DecodeRequest::Kind::Thumb) {
-                anim = decodeAnimatedPreview(req.path, req.maxDim);
-            }
-            if (!anim.valid()) {
-                img = decodeCappedRgba(req.path, req.maxDim);
-            }
-            const bool ok = anim.valid() || img.valid();
-
-            std::function<void()> cb;
-            {
-                std::lock_guard<std::mutex> lk(mtx_);
-                if (stop_) break;
-                if ((req.kind == DecodeRequest::Kind::StageBefore && req.generation != beforeGen_) ||
-                    (req.kind == DecodeRequest::Kind::StageAfter && req.generation != afterGen_)) {
-                    continue;
-                }
-                readyQueue_.push_back(
-                    DecodeResult{req.kind, std::move(req.path), req.generation, ok, std::move(img), std::move(anim)});
-                cb = wakeup_;
-            }
-            if (cb) cb();
-        }
-    }
-
-    std::mutex mtx_;
-    std::condition_variable cv_;
-    std::deque<DecodeRequest> stageQueue_;
-    std::deque<DecodeRequest> thumbQueue_;
-    std::deque<DecodeResult> readyQueue_;
-    std::unordered_set<std::string> inflightThumbs_;
-    uint64_t beforeGen_ = 0;
-    uint64_t afterGen_ = 0;
-    bool stop_ = false;
-    std::function<void()> wakeup_;
-    std::jthread worker_;
-};
-
-AsyncDecodeManager& decodeManager() {
-    static AsyncDecodeManager mgr;
-    return mgr;
 }
 
 bool fileExistsCached(UiViewState& ui, const std::string& path) {
@@ -852,14 +614,6 @@ void recordPendingTextureUploads(VkCommandBuffer cmd) {
                          static_cast<uint32_t>(barriers.size()), barriers.data());
 
     ctx.pendingUploads.clear();
-}
-
-void setTextureWakeupCallback(std::function<void()> cb) {
-    decodeManager().setWakeupCallback(std::move(cb));
-}
-
-void shutdownAsyncTextureWorker() {
-    decodeManager().shutdown();
 }
 
 void flushDestroyQueue(bool forceAll) {

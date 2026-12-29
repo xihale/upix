@@ -291,7 +291,8 @@ class ProcessingViewModel(
                     val isTerminal = status == ProcessingStatus.COMPLETED ||
                         status == ProcessingStatus.PARTIAL_FAILURE ||
                         status == ProcessingStatus.FAILED ||
-                        status == ProcessingStatus.CANCELED
+                        status == ProcessingStatus.CANCELED ||
+                        status == ProcessingStatus.PAUSED_THERMAL
                     if (task != null && isTerminal && observedTaskId == task.id &&
                         (observedStatus == ProcessingStatus.RUNNING ||
                             observedStatus == ProcessingStatus.CANCELING)
@@ -305,6 +306,7 @@ class ProcessingViewModel(
                                 taskId = task.id,
                                 completed = status == ProcessingStatus.COMPLETED,
                                 canceled = status == ProcessingStatus.CANCELED,
+                                pausedThermal = status == ProcessingStatus.PAUSED_THERMAL,
                                 completedItems = task.completedItems,
                                 totalItems = task.totalItems,
                                 failedItems = task.failedItems,
