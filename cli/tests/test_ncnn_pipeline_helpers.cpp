@@ -671,6 +671,14 @@ int test_u8_queue_task_resident_bytes() {
     CHECK(res_256_4x_single == 47'382'528u);
     CHECK(res_256_4x_multi == res_256_4x_single);
 
+    // When direct-staging layout shaders are disabled (discrete GPU), device-local
+    // band_u8_words are included in resident VRAM.
+    const size_t res_256_4x_discrete = upix::detail::u8_queue_task_resident_bytes(
+        256, 256, 1024, 1024, 3, 960, /*base_ring_slots=*/3, /*band_count=*/2, /*task_count=*/1,
+        /*use_direct_staging=*/false);
+    const size_t expected_band_u8_bytes = 3u * ((960u * 1024u * 3u + 3u) / 4u) * 4u;
+    CHECK(res_256_4x_discrete == res_256_4x_single + expected_band_u8_bytes);
+
     // Multi-band image (512x1536 @ 4x RGB, tile=256, overlap=16 -> band_rows=960,
     // out_w=2048, out_h=6144, band_count=7, ring_slots=3):
     // Uses 1x ring_slots (3, not 6) and excludes band_u8_words.
@@ -762,6 +770,36 @@ int test_tiered_tile_working_set_and_recommend_tile_size() {
     return 0;
 }
 
+int test_should_use_direct_staging_shaders_from() {
+    // Discrete GPU (type == 0): disabled even if a ReBAR / host-visible
+    // device-local memory type is exposed.
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(0, false, nullptr));
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(0, true, nullptr));
+
+    // Integrated GPU (type == 1): enabled only when unified memory is present.
+    CHECK(upix::detail::should_use_direct_staging_shaders_from(1, true, nullptr));
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(1, false, nullptr));
+
+    // Virtual GPU (type == 2) and CPU / llvmpipe (type == 3): disabled by default.
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(2, true, nullptr));
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(3, true, nullptr));
+
+    // Diagnostic environment overrides UPIX_GPU_DIRECT_STAGING=0 / 1.
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(1, true, "0"));
+    CHECK(upix::detail::should_use_direct_staging_shaders_from(0, false, "1"));
+    CHECK(upix::detail::should_use_direct_staging_shaders_from(3, false, "1"));
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(0, true, "0"));
+
+    // Empty or malformed override strings fall back to the device policy.
+    CHECK(upix::detail::should_use_direct_staging_shaders_from(1, true, ""));
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(0, true, ""));
+    CHECK(upix::detail::should_use_direct_staging_shaders_from(1, true, "2"));
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(0, true, "true"));
+    CHECK(upix::detail::should_use_direct_staging_shaders_from(1, true, "01"));
+
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -778,6 +816,7 @@ int main() {
     if (test_u8_queue_vram_budget() != 0) return 1;
     if (test_u8_queue_task_resident_bytes() != 0) return 1;
     if (test_tiered_tile_working_set_and_recommend_tile_size() != 0) return 1;
+    if (test_should_use_direct_staging_shaders_from() != 0) return 1;
     std::println("test_ncnn_pipeline_helpers: all OK");
     return 0;
 }

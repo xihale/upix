@@ -465,8 +465,10 @@ auto make_pattern_u16_png(const fs::path& path, int w, int h, int channels, int 
             const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) *
                                static_cast<size_t>(channels);
             for (int ch = 0; ch < channels; ++ch) {
-                dst[idx + static_cast<size_t>(ch)] =
-                    static_cast<uint16_t>(((x * 257 + y * 521 + ch * 4099 + seed * 1031) & 0xFFFFu));
+                const unsigned int val = static_cast<unsigned int>(x) * 257u + static_cast<unsigned int>(y) * 521u +
+                                         static_cast<unsigned int>(ch) * 4099u +
+                                         static_cast<unsigned int>(seed) * 1031u;
+                dst[idx + static_cast<size_t>(ch)] = static_cast<uint16_t>(val & 0xFFFFu);
             }
         }
     }

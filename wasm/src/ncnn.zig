@@ -1067,100 +1067,50 @@ const ParamDict = struct {
     }
 };
 
-const BinReader = struct {
-    data: []const u8,
-    pos: usize = 0,
+const WeightJobKind = enum {
+    f32_raw,
+    tagged,
+};
 
-    inline fn align4(n: usize) usize {
-        return (n + 3) & ~@as(usize, 3);
+const WeightJob = struct {
+    kind: WeightJobKind,
+    count: usize,
+};
+
+const WeightPlanner = struct {
+    jobs: std.ArrayList(WeightJob) = .empty,
+    total_weights: usize = 0,
+
+    fn deinit(self: *WeightPlanner, allocator: std.mem.Allocator) void {
+        self.jobs.deinit(allocator);
     }
 
-    fn readBytes(self: *BinReader, len: usize) ParseError![]const u8 {
-        const end = std.math.add(usize, self.pos, len) catch return ParseError.OffsetOverflow;
-        if (end > self.data.len) return ParseError.UnexpectedEof;
-        const s = self.data[self.pos..end];
-        self.pos = end;
-        return s;
-    }
-
-    fn loadF32Raw(
-        self: *BinReader,
+    fn reserve(
+        self: *WeightPlanner,
         allocator: std.mem.Allocator,
+        kind: WeightJobKind,
         count: usize,
-        bank: *std.ArrayList(f32),
     ) ParseError!WeightSpan {
-        if (count == 0) return .{ .offset = bank.items.len, .len = 0 };
-        const byte_len = std.math.mul(usize, count, 4) catch return ParseError.OffsetOverflow;
-        const bytes = try self.readBytes(byte_len);
-        const offset = bank.items.len;
-        try bank.ensureUnusedCapacity(allocator, count);
-        for (0..count) |k| {
-            const b = bytes[k * 4 ..][0..4];
-            const bits = std.mem.readInt(u32, b, .little);
-            bank.appendAssumeCapacity(@bitCast(bits));
-        }
+        const offset = self.total_weights;
+        if (count == 0) return .{ .offset = offset, .len = 0 };
+        self.total_weights = std.math.add(usize, self.total_weights, count) catch return ParseError.OffsetOverflow;
+        try self.jobs.append(allocator, .{ .kind = kind, .count = count });
         return .{ .offset = offset, .len = count };
     }
 
-    fn loadTagged(
-        self: *BinReader,
-        allocator: std.mem.Allocator,
-        count: usize,
-        bank: *std.ArrayList(f32),
-    ) ParseError!WeightSpan {
-        if (count == 0) return .{ .offset = bank.items.len, .len = 0 };
-        const tag_bytes = try self.readBytes(4);
-        const tag = std.mem.readInt(u32, tag_bytes[0..4], .little);
-        const flag_sum: u32 = @as(u32, tag_bytes[0]) + tag_bytes[1] + tag_bytes[2] + tag_bytes[3];
+    fn loadF32Raw(self: *WeightPlanner, allocator: std.mem.Allocator, count: usize) ParseError!WeightSpan {
+        return self.reserve(allocator, .f32_raw, count);
+    }
 
-        const offset = bank.items.len;
-        try bank.ensureUnusedCapacity(allocator, count);
-
-        if (tag == 0x0130_6B47) {
-            // IEEE 754 float16 weights, 4-byte padded
-            const raw_len = std.math.mul(usize, count, 2) catch return ParseError.OffsetOverflow;
-            const aligned = align4(raw_len);
-            const raw = try self.readBytes(aligned);
-            for (0..count) |k| {
-                const h = std.mem.readInt(u16, raw[k * 2 ..][0..2], .little);
-                bank.appendAssumeCapacity(f16ToF32(h));
-            }
-        } else if (tag == 0x000D_4B38) {
-            // int8 weights, 4-byte padded
-            const aligned = align4(count);
-            const raw = try self.readBytes(aligned);
-            for (raw[0..count]) |b| {
-                const signed: i8 = @bitCast(b);
-                bank.appendAssumeCapacity(@floatFromInt(signed));
-            }
-        } else if (flag_sum != 0) {
-            // 256-entry float32 quantization LUT + uint8 indices
-            const lut_bytes = try self.readBytes(256 * 4);
-            var lut: [256]f32 = undefined;
-            for (0..256) |k| {
-                const bits = std.mem.readInt(u32, lut_bytes[k * 4 ..][0..4], .little);
-                lut[k] = @bitCast(bits);
-            }
-            const aligned = align4(count);
-            const idx_bytes = try self.readBytes(aligned);
-            for (idx_bytes[0..count]) |idx| {
-                bank.appendAssumeCapacity(lut[idx]);
-            }
-        } else if (tag_bytes[0] == 0) {
-            // Raw float32 weights
-            const byte_len = std.math.mul(usize, count, 4) catch return ParseError.OffsetOverflow;
-            const raw = try self.readBytes(byte_len);
-            for (0..count) |k| {
-                const bits = std.mem.readInt(u32, raw[k * 4 ..][0..4], .little);
-                bank.appendAssumeCapacity(@bitCast(bits));
-            }
-        } else {
-            return ParseError.UnsupportedWeightTag;
-        }
-
-        return .{ .offset = offset, .len = count };
+    fn loadTagged(self: *WeightPlanner, allocator: std.mem.Allocator, count: usize) ParseError!WeightSpan {
+        return self.reserve(allocator, .tagged, count);
     }
 };
+
+inline fn align4Checked(n: usize) ParseError!usize {
+    const padded = std.math.add(usize, n, 3) catch return ParseError.OffsetOverflow;
+    return padded & ~@as(usize, 3);
+}
 
 fn nonNegUsize(v: i32) usize {
     return if (v > 0) @intCast(v) else 0;
@@ -1169,8 +1119,7 @@ fn nonNegUsize(v: i32) usize {
 fn parseConvLayer(
     allocator: std.mem.Allocator,
     pd: *const ParamDict,
-    reader: *BinReader,
-    weights: *std.ArrayList(f32),
+    planner: *WeightPlanner,
     is_deconv: bool,
     is_depthwise: bool,
 ) ParseError!ConvParams {
@@ -1205,9 +1154,9 @@ fn parseConvLayer(
         return ParseError.InvalidLayerParams;
     }
     const num_input = (weight_data_size / num_output / maxk) * group;
-    const weight = try reader.loadTagged(allocator, weight_data_size, weights);
+    const weight = try planner.loadTagged(allocator, weight_data_size);
     const bias = if (bias_term)
-        try reader.loadF32Raw(allocator, num_output, weights)
+        try planner.loadF32Raw(allocator, num_output)
     else
         WeightSpan{};
 
@@ -1238,387 +1187,434 @@ fn parseConvLayer(
     };
 }
 
-/// Parse an ncnn `.param` text + `.bin` weight buffer into an `NcnnGraph`
-/// containing metadata, layer IR, and contiguous `f32` weights.
-pub fn parseNcnnModel(
+/// Incremental `.bin` weight parser that parses `.param` up front and consumes
+/// `.bin` bytes in arbitrary chunks without retaining the raw `.bin` buffer.
+pub const StreamModelParser = struct {
+    const Phase = enum {
+        start_job,
+        read_tag,
+        read_f32,
+        read_f16,
+        read_i8,
+        read_lut,
+        read_lut_indices,
+        skip_pad,
+        done,
+    };
+
     allocator: std.mem.Allocator,
-    model_name: []const u8,
-    param_text: []const u8,
-    bin_bytes: []const u8,
-) ParseError!NcnnGraph {
-    var line_it = std.mem.splitScalar(u8, param_text, '\n');
+    model_name: []u8,
+    scale_factor: i32,
+    scale_detected: bool,
+    input_channels: i32,
+    prepadding: i32,
+    input_align: i32,
+    has_border_crop: bool,
+    blob_count: usize,
+    input_blob: usize,
+    output_blob: usize,
+    blob_consumers: []usize,
+    layers: []GraphLayer,
+    weights: std.ArrayList(f32),
+    jobs: []WeightJob,
+    job_idx: usize,
+    phase: Phase,
+    remaining_elems: usize,
+    pad_bytes: usize,
+    scratch: [4]u8,
+    scratch_len: u8,
+    lut: [256]f32,
+    lut_filled: usize,
+    finished: bool,
 
-    const nextNonEmpty = struct {
-        fn next(it: *std.mem.SplitIterator(u8, .scalar)) ?[]const u8 {
-            while (it.next()) |raw| {
-                const trimmed = std.mem.trim(u8, raw, " \t\r");
-                if (trimmed.len > 0 and trimmed[0] != '#') return trimmed;
+    pub fn init(
+        allocator: std.mem.Allocator,
+        model_name: []const u8,
+        param_text: []const u8,
+        expected_bin_len: usize,
+    ) ParseError!StreamModelParser {
+        var line_it = std.mem.splitScalar(u8, param_text, '\n');
+
+        const nextNonEmpty = struct {
+            fn next(it: *std.mem.SplitIterator(u8, .scalar)) ?[]const u8 {
+                while (it.next()) |raw| {
+                    const trimmed = std.mem.trim(u8, raw, " \t\r");
+                    if (trimmed.len > 0 and trimmed[0] != '#') return trimmed;
+                }
+                return null;
             }
-            return null;
-        }
-    }.next;
+        }.next;
 
-    const magic = nextNonEmpty(&line_it) orelse return ParseError.EmptyParam;
-    if (!std.mem.eql(u8, magic, "7767517")) return ParseError.InvalidMagic;
+        const magic = nextNonEmpty(&line_it) orelse return ParseError.EmptyParam;
+        if (!std.mem.eql(u8, magic, "7767517")) return ParseError.InvalidMagic;
 
-    const counts_line = nextNonEmpty(&line_it) orelse return ParseError.MissingHeader;
-    var count_toks = std.mem.tokenizeAny(u8, counts_line, " \t\r");
-    const layer_count_str = count_toks.next() orelse return ParseError.InvalidLayerCount;
-    _ = std.fmt.parseInt(usize, layer_count_str, 10) catch return ParseError.InvalidLayerCount;
-    const declared_blobs: u32 = if (count_toks.next()) |s|
-        (std.fmt.parseInt(u32, s, 10) catch 64)
-    else
-        64;
+        const counts_line = nextNonEmpty(&line_it) orelse return ParseError.MissingHeader;
+        var count_toks = std.mem.tokenizeAny(u8, counts_line, " \t\r");
+        const layer_count_str = count_toks.next() orelse return ParseError.InvalidLayerCount;
+        _ = std.fmt.parseInt(usize, layer_count_str, 10) catch return ParseError.InvalidLayerCount;
+        const declared_blobs: u32 = if (count_toks.next()) |s|
+            (std.fmt.parseInt(u32, s, 10) catch 64)
+        else
+            64;
 
-    var blob_map = std.StringHashMap(usize).init(allocator);
-    defer blob_map.deinit();
-    try blob_map.ensureTotalCapacity(declared_blobs);
+        var blob_map = std.StringHashMap(usize).init(allocator);
+        defer blob_map.deinit();
+        try blob_map.ensureTotalCapacity(declared_blobs);
 
-    var reader: BinReader = .{ .data = bin_bytes };
-    var weights: std.ArrayList(f32) = .empty;
-    errdefer weights.deinit(allocator);
-    try weights.ensureTotalCapacity(allocator, bin_bytes.len / 2 + 64);
+        var planner: WeightPlanner = .{};
+        errdefer planner.deinit(allocator);
 
-    var layers: std.ArrayList(GraphLayer) = .empty;
-    errdefer {
-        for (layers.items) |*l| l.deinit(allocator);
-        layers.deinit(allocator);
-    }
-
-    var input_blob: ?usize = null;
-
-    while (nextNonEmpty(&line_it)) |line| {
-        var toks = std.mem.tokenizeAny(u8, line, " \t\r");
-        const op_type = toks.next() orelse continue;
-        const layer_name_raw = toks.next() orelse return ParseError.MissingLayerName;
-        const bc_str = toks.next() orelse return ParseError.InvalidBlobCount;
-        const tc_str = toks.next() orelse return ParseError.InvalidBlobCount;
-        const bottom_count = std.fmt.parseInt(usize, bc_str, 10) catch return ParseError.InvalidBlobCount;
-        const top_count = std.fmt.parseInt(usize, tc_str, 10) catch return ParseError.InvalidBlobCount;
-
-        const bottoms = try allocator.alloc(usize, bottom_count);
-        errdefer allocator.free(bottoms);
-        for (0..bottom_count) |bi| {
-            const b = toks.next() orelse return ParseError.MissingBlobName;
-            const gop = try blob_map.getOrPut(b);
-            if (!gop.found_existing) gop.value_ptr.* = blob_map.count() - 1;
-            bottoms[bi] = gop.value_ptr.*;
+        var layers: std.ArrayList(GraphLayer) = .empty;
+        errdefer {
+            for (layers.items) |*l| l.deinit(allocator);
+            layers.deinit(allocator);
         }
 
-        const tops = try allocator.alloc(usize, top_count);
-        errdefer allocator.free(tops);
-        for (0..top_count) |ti| {
-            const t = toks.next() orelse return ParseError.MissingBlobName;
-            const gop = try blob_map.getOrPut(t);
-            if (!gop.found_existing) gop.value_ptr.* = blob_map.count() - 1;
-            tops[ti] = gop.value_ptr.*;
-        }
+        var input_blob: ?usize = null;
 
-        var pd = try ParamDict.parse(allocator, &toks);
-        defer pd.deinit();
+        while (nextNonEmpty(&line_it)) |line| {
+            var toks = std.mem.tokenizeAny(u8, line, " \t\r");
+            const op_type = toks.next() orelse continue;
+            const layer_name_raw = toks.next() orelse return ParseError.MissingLayerName;
+            const bc_str = toks.next() orelse return ParseError.InvalidBlobCount;
+            const tc_str = toks.next() orelse return ParseError.InvalidBlobCount;
+            const bottom_count = std.fmt.parseInt(usize, bc_str, 10) catch return ParseError.InvalidBlobCount;
+            const top_count = std.fmt.parseInt(usize, tc_str, 10) catch return ParseError.InvalidBlobCount;
 
-        const op: LayerOp = if (std.mem.eql(u8, op_type, "Input")) blk: {
-            if (tops.len > 0 and input_blob == null) {
-                input_blob = tops[0];
+            const bottoms = try allocator.alloc(usize, bottom_count);
+            errdefer allocator.free(bottoms);
+            for (0..bottom_count) |bi| {
+                const b = toks.next() orelse return ParseError.MissingBlobName;
+                const gop = try blob_map.getOrPut(b);
+                if (!gop.found_existing) gop.value_ptr.* = blob_map.count() - 1;
+                bottoms[bi] = gop.value_ptr.*;
             }
-            break :blk .{ .input = .{
-                .w = pd.i(0, 0),
-                .h = pd.i(1, 0),
-                .c = pd.i(2, 0),
-            } };
-        } else if (std.mem.eql(u8, op_type, "MemoryData")) blk: {
-            const w = pd.i(0, 0);
-            const h = pd.i(1, 0);
-            const d = pd.i(11, 0);
-            const c = pd.i(2, 0);
-            const load_type = pd.i(21, 1);
-            const elem_count: usize = if (d != 0)
-                nonNegUsize(@max(w, 1)) * nonNegUsize(@max(h, 1)) * nonNegUsize(d) * nonNegUsize(@max(c, 1))
-            else if (c != 0)
-                nonNegUsize(@max(w, 1)) * nonNegUsize(@max(h, 1)) * nonNegUsize(c)
-            else if (h != 0)
-                nonNegUsize(@max(w, 1)) * nonNegUsize(h)
-            else if (w != 0)
-                nonNegUsize(w)
-            else
-                1;
-            const data = if (load_type == 1)
-                try reader.loadF32Raw(allocator, elem_count, &weights)
-            else
-                try reader.loadTagged(allocator, elem_count, &weights);
-            break :blk .{ .memory_data = .{ .w = w, .h = h, .d = d, .c = c, .data = data } };
-        } else if (std.mem.eql(u8, op_type, "Split")) blk: {
-            break :blk .split;
-        } else if (std.mem.eql(u8, op_type, "Convolution") or std.mem.eql(u8, op_type, "ConvolutionDepthWise")) blk: {
-            break :blk .{ .convolution = try parseConvLayer(
-                allocator,
-                &pd,
-                &reader,
-                &weights,
-                false,
-                std.mem.eql(u8, op_type, "ConvolutionDepthWise"),
-            ) };
-        } else if (std.mem.eql(u8, op_type, "Deconvolution") or std.mem.eql(u8, op_type, "DeconvolutionDepthWise")) blk: {
-            break :blk .{ .deconvolution = try parseConvLayer(
-                allocator,
-                &pd,
-                &reader,
-                &weights,
-                true,
-                std.mem.eql(u8, op_type, "DeconvolutionDepthWise"),
-            ) };
-        } else if (std.mem.eql(u8, op_type, "InnerProduct")) blk: {
-            const num_output = nonNegUsize(pd.i(0, 0));
-            const bias_term = pd.i(1, 0) != 0;
-            const weight_data_size = nonNegUsize(pd.i(2, 0));
-            const activation_type = pd.i(9, 0);
-            const activation_params = try pd.arrF(allocator, 10);
-            errdefer if (activation_params.len > 0) allocator.free(activation_params);
-            if (num_output == 0 or weight_data_size == 0) {
-                return ParseError.InvalidLayerParams;
+
+            const tops = try allocator.alloc(usize, top_count);
+            errdefer allocator.free(tops);
+            for (0..top_count) |ti| {
+                const t = toks.next() orelse return ParseError.MissingBlobName;
+                const gop = try blob_map.getOrPut(t);
+                if (!gop.found_existing) gop.value_ptr.* = blob_map.count() - 1;
+                tops[ti] = gop.value_ptr.*;
             }
-            const num_input = weight_data_size / num_output;
-            const weight = try reader.loadTagged(allocator, weight_data_size, &weights);
-            const bias = if (bias_term)
-                try reader.loadF32Raw(allocator, num_output, &weights)
-            else
-                WeightSpan{};
 
-            break :blk .{ .inner_product = .{
-                .num_output = num_output,
-                .num_input = num_input,
-                .bias_term = bias_term,
-                .activation_type = activation_type,
-                .activation_params = activation_params,
-                .weight = weight,
-                .bias = bias,
-            } };
-        } else if (std.mem.eql(u8, op_type, "Pooling")) blk: {
-            const pooling_type = pd.i(0, 0);
-            const kernel_w = nonNegUsize(pd.i(1, 0));
-            const kernel_h = nonNegUsize(pd.i(11, @intCast(kernel_w)));
-            const stride_w = nonNegUsize(@max(pd.i(2, 1), 1));
-            const stride_h = nonNegUsize(@max(pd.i(12, @intCast(stride_w)), 1));
-            const pad_left = pd.i(3, 0);
-            const pad_top = pd.i(13, pad_left);
-            const pad_right = pd.i(14, pad_left);
-            const pad_bottom = pd.i(15, pad_top);
-            const global_pooling = pd.i(4, 0) != 0;
-            const pad_mode = pd.i(5, 0);
-            const avgpool_count_include_pad = pd.i(6, 0) != 0;
+            var pd = try ParamDict.parse(allocator, &toks);
+            defer pd.deinit();
 
-            break :blk .{ .pooling = .{
-                .pooling_type = pooling_type,
-                .kernel_w = kernel_w,
-                .kernel_h = kernel_h,
-                .stride_w = stride_w,
-                .stride_h = stride_h,
-                .pad_left = pad_left,
-                .pad_right = pad_right,
-                .pad_top = pad_top,
-                .pad_bottom = pad_bottom,
-                .global_pooling = global_pooling,
-                .pad_mode = pad_mode,
-                .avgpool_count_include_pad = avgpool_count_include_pad,
-            } };
-        } else if (std.mem.eql(u8, op_type, "PReLU")) blk: {
-            const num_slope = nonNegUsize(pd.i(0, 0));
-            const slope = try reader.loadF32Raw(allocator, num_slope, &weights);
-            break :blk .{ .p_re_lu = .{ .num_slope = num_slope, .slope = slope } };
-        } else if (std.mem.eql(u8, op_type, "ReLU")) blk: {
-            break :blk .{ .re_lu = .{ .slope = pd.f(0, 0.0) } };
-        } else if (std.mem.eql(u8, op_type, "Clip")) blk: {
-            break :blk .{ .clip = .{
-                .min = pd.f(0, -std.math.inf(f32)),
-                .max = pd.f(1, std.math.inf(f32)),
-            } };
-        } else if (std.mem.eql(u8, op_type, "Swish")) blk: {
-            break :blk .swish;
-        } else if (std.mem.eql(u8, op_type, "HardSwish")) {
-            return ParseError.UnsupportedLayer;
-        } else if (std.mem.eql(u8, op_type, "Sigmoid")) blk: {
-            break :blk .sigmoid;
-        } else if (std.mem.eql(u8, op_type, "BinaryOp")) blk: {
-            break :blk .{ .binary_op = .{
-                .op_type = pd.i(0, 0),
-                .with_scalar = pd.i(1, 0) != 0,
-                .scalar = pd.f(2, 0.0),
-            } };
-        } else if (std.mem.eql(u8, op_type, "Eltwise")) blk: {
-            const coeffs = try pd.arrF(allocator, 1);
-            break :blk .{ .eltwise = .{
-                .op_type = pd.i(0, 0),
-                .coeffs = coeffs,
-            } };
-        } else if (std.mem.eql(u8, op_type, "Concat")) blk: {
-            break :blk .{ .concat = .{ .axis = pd.i(0, 0) } };
-        } else if (std.mem.eql(u8, op_type, "Slice")) blk: {
-            const slices = try pd.arrI(allocator, 0);
-            errdefer if (slices.len > 0) allocator.free(slices);
-            const axis = pd.i(1, 0);
-            const indices = try pd.arrI(allocator, 2);
-            break :blk .{ .slice = .{
-                .slices = slices,
-                .indices = indices,
-                .axis = axis,
-            } };
-        } else if (std.mem.eql(u8, op_type, "GroupNorm")) blk: {
-            const group = nonNegUsize(@max(pd.i(0, 1), 1));
-            const channels = nonNegUsize(pd.i(1, 0));
-            const eps = pd.f(2, 0.001);
-            const affine = pd.i(3, 1) != 0;
-            const gamma = if (affine) try reader.loadF32Raw(allocator, channels, &weights) else WeightSpan{};
-            const beta = if (affine) try reader.loadF32Raw(allocator, channels, &weights) else WeightSpan{};
-            break :blk .{ .group_norm = .{
-                .group = group,
-                .channels = channels,
-                .eps = eps,
-                .affine = affine,
-                .gamma = gamma,
-                .beta = beta,
-            } };
-        } else if (std.mem.eql(u8, op_type, "Interp")) blk: {
-            break :blk .{ .interp = .{
-                .resize_type = pd.i(0, 1),
-                .height_scale = pd.f(1, 1.0),
-                .width_scale = pd.f(2, 1.0),
-                .output_height = pd.i(3, 0),
-                .output_width = pd.i(4, 0),
-                .align_corner = pd.i(6, 0) != 0,
-            } };
-        } else if (std.mem.eql(u8, op_type, "PixelShuffle")) blk: {
-            break :blk .{ .pixel_shuffle = .{
-                .upscale_factor = nonNegUsize(@max(pd.i(0, 1), 1)),
-                .mode = pd.i(1, 0),
-            } };
-        } else if (std.mem.eql(u8, op_type, "Reorg")) blk: {
-            break :blk .{ .reorg = .{
-                .stride = nonNegUsize(@max(pd.i(0, 1), 1)),
-                .mode = pd.i(1, 0),
-            } };
-        } else if (std.mem.eql(u8, op_type, "Crop")) blk: {
-            const starts = try pd.arrI(allocator, 9);
-            errdefer if (starts.len > 0) allocator.free(starts);
-            const ends = try pd.arrI(allocator, 10);
-            errdefer if (ends.len > 0) allocator.free(ends);
-            const axes = try pd.arrI(allocator, 11);
-            break :blk .{ .crop = .{
-                .woffset = pd.i(0, 0),
-                .hoffset = pd.i(1, 0),
-                .coffset = pd.i(2, 0),
-                .outw = pd.i(3, 0),
-                .outh = pd.i(4, 0),
-                .outc = pd.i(5, 0),
-                .woffset2 = pd.i(6, 0),
-                .hoffset2 = pd.i(7, 0),
-                .coffset2 = pd.i(8, 0),
-                .starts = starts,
-                .ends = ends,
-                .axes = axes,
-            } };
-        } else if (std.mem.eql(u8, op_type, "Padding")) blk: {
-            break :blk .{ .padding = .{
-                .top = nonNegUsize(pd.i(0, 0)),
-                .bottom = nonNegUsize(pd.i(1, 0)),
-                .left = nonNegUsize(pd.i(2, 0)),
-                .right = nonNegUsize(pd.i(3, 0)),
-                .pad_type = pd.i(4, 0),
-                .value = pd.f(5, 0.0),
-            } };
-        } else {
-            return ParseError.UnsupportedLayer;
-        };
+            const op: LayerOp = if (std.mem.eql(u8, op_type, "Input")) blk: {
+                if (tops.len > 0 and input_blob == null) {
+                    input_blob = tops[0];
+                }
+                break :blk .{ .input = .{
+                    .w = pd.i(0, 0),
+                    .h = pd.i(1, 0),
+                    .c = pd.i(2, 0),
+                } };
+            } else if (std.mem.eql(u8, op_type, "MemoryData")) blk: {
+                const w = pd.i(0, 0);
+                const h = pd.i(1, 0);
+                const d = pd.i(11, 0);
+                const c = pd.i(2, 0);
+                const load_type = pd.i(21, 1);
+                const elem_count: usize = if (d != 0)
+                    nonNegUsize(@max(w, 1)) * nonNegUsize(@max(h, 1)) * nonNegUsize(d) * nonNegUsize(@max(c, 1))
+                else if (c != 0)
+                    nonNegUsize(@max(w, 1)) * nonNegUsize(@max(h, 1)) * nonNegUsize(c)
+                else if (h != 0)
+                    nonNegUsize(@max(w, 1)) * nonNegUsize(h)
+                else if (w != 0)
+                    nonNegUsize(w)
+                else
+                    1;
+                const data = if (load_type == 1)
+                    try planner.loadF32Raw(allocator, elem_count)
+                else
+                    try planner.loadTagged(allocator, elem_count);
+                break :blk .{ .memory_data = .{ .w = w, .h = h, .d = d, .c = c, .data = data } };
+            } else if (std.mem.eql(u8, op_type, "Split")) blk: {
+                break :blk .split;
+            } else if (std.mem.eql(u8, op_type, "Convolution") or std.mem.eql(u8, op_type, "ConvolutionDepthWise")) blk: {
+                break :blk .{ .convolution = try parseConvLayer(
+                    allocator,
+                    &pd,
+                    &planner,
+                    false,
+                    std.mem.eql(u8, op_type, "ConvolutionDepthWise"),
+                ) };
+            } else if (std.mem.eql(u8, op_type, "Deconvolution") or std.mem.eql(u8, op_type, "DeconvolutionDepthWise")) blk: {
+                break :blk .{ .deconvolution = try parseConvLayer(
+                    allocator,
+                    &pd,
+                    &planner,
+                    true,
+                    std.mem.eql(u8, op_type, "DeconvolutionDepthWise"),
+                ) };
+            } else if (std.mem.eql(u8, op_type, "InnerProduct")) blk: {
+                const num_output = nonNegUsize(pd.i(0, 0));
+                const bias_term = pd.i(1, 0) != 0;
+                const weight_data_size = nonNegUsize(pd.i(2, 0));
+                const activation_type = pd.i(9, 0);
+                const activation_params = try pd.arrF(allocator, 10);
+                errdefer if (activation_params.len > 0) allocator.free(activation_params);
+                if (num_output == 0 or weight_data_size == 0) {
+                    return ParseError.InvalidLayerParams;
+                }
+                const num_input = weight_data_size / num_output;
+                const weight = try planner.loadTagged(allocator, weight_data_size);
+                const bias = if (bias_term)
+                    try planner.loadF32Raw(allocator, num_output)
+                else
+                    WeightSpan{};
 
-        // Ensure op is cleaned up if layer_name dupe or layers.append fails
-        errdefer op.deinit(allocator);
-        const layer_name = try allocator.dupe(u8, layer_name_raw);
-        errdefer allocator.free(layer_name);
+                break :blk .{ .inner_product = .{
+                    .num_output = num_output,
+                    .num_input = num_input,
+                    .bias_term = bias_term,
+                    .activation_type = activation_type,
+                    .activation_params = activation_params,
+                    .weight = weight,
+                    .bias = bias,
+                } };
+            } else if (std.mem.eql(u8, op_type, "Pooling")) blk: {
+                const pooling_type = pd.i(0, 0);
+                const kernel_w = nonNegUsize(pd.i(1, 0));
+                const kernel_h = nonNegUsize(pd.i(11, @intCast(kernel_w)));
+                const stride_w = nonNegUsize(@max(pd.i(2, 1), 1));
+                const stride_h = nonNegUsize(@max(pd.i(12, @intCast(stride_w)), 1));
+                const pad_left = pd.i(3, 0);
+                const pad_top = pd.i(13, pad_left);
+                const pad_right = pd.i(14, pad_left);
+                const pad_bottom = pd.i(15, pad_top);
+                const global_pooling = pd.i(4, 0) != 0;
+                const pad_mode = pd.i(5, 0);
+                const avgpool_count_include_pad = pd.i(6, 0) != 0;
 
-        try layers.append(allocator, .{
-            .name = layer_name,
-            .bottoms = bottoms,
-            .tops = tops,
-            .op = op,
-        });
-    }
+                break :blk .{ .pooling = .{
+                    .pooling_type = pooling_type,
+                    .kernel_w = kernel_w,
+                    .kernel_h = kernel_h,
+                    .stride_w = stride_w,
+                    .stride_h = stride_h,
+                    .pad_left = pad_left,
+                    .pad_right = pad_right,
+                    .pad_top = pad_top,
+                    .pad_bottom = pad_bottom,
+                    .global_pooling = global_pooling,
+                    .pad_mode = pad_mode,
+                    .avgpool_count_include_pad = avgpool_count_include_pad,
+                } };
+            } else if (std.mem.eql(u8, op_type, "PReLU")) blk: {
+                const num_slope = nonNegUsize(pd.i(0, 0));
+                const slope = try planner.loadF32Raw(allocator, num_slope);
+                break :blk .{ .p_re_lu = .{ .num_slope = num_slope, .slope = slope } };
+            } else if (std.mem.eql(u8, op_type, "ReLU")) blk: {
+                break :blk .{ .re_lu = .{ .slope = pd.f(0, 0.0) } };
+            } else if (std.mem.eql(u8, op_type, "Clip")) blk: {
+                break :blk .{ .clip = .{
+                    .min = pd.f(0, -std.math.inf(f32)),
+                    .max = pd.f(1, std.math.inf(f32)),
+                } };
+            } else if (std.mem.eql(u8, op_type, "Swish")) blk: {
+                break :blk .swish;
+            } else if (std.mem.eql(u8, op_type, "HardSwish")) {
+                return ParseError.UnsupportedLayer;
+            } else if (std.mem.eql(u8, op_type, "Sigmoid")) blk: {
+                break :blk .sigmoid;
+            } else if (std.mem.eql(u8, op_type, "BinaryOp")) blk: {
+                break :blk .{ .binary_op = .{
+                    .op_type = pd.i(0, 0),
+                    .with_scalar = pd.i(1, 0) != 0,
+                    .scalar = pd.f(2, 0.0),
+                } };
+            } else if (std.mem.eql(u8, op_type, "Eltwise")) blk: {
+                const coeffs = try pd.arrF(allocator, 1);
+                break :blk .{ .eltwise = .{
+                    .op_type = pd.i(0, 0),
+                    .coeffs = coeffs,
+                } };
+            } else if (std.mem.eql(u8, op_type, "Concat")) blk: {
+                break :blk .{ .concat = .{ .axis = pd.i(0, 0) } };
+            } else if (std.mem.eql(u8, op_type, "Slice")) blk: {
+                const slices = try pd.arrI(allocator, 0);
+                errdefer if (slices.len > 0) allocator.free(slices);
+                const axis = pd.i(1, 0);
+                const indices = try pd.arrI(allocator, 2);
+                break :blk .{ .slice = .{
+                    .slices = slices,
+                    .indices = indices,
+                    .axis = axis,
+                } };
+            } else if (std.mem.eql(u8, op_type, "GroupNorm")) blk: {
+                const group = nonNegUsize(@max(pd.i(0, 1), 1));
+                const channels = nonNegUsize(pd.i(1, 0));
+                const eps = pd.f(2, 0.001);
+                const affine = pd.i(3, 1) != 0;
+                const gamma = if (affine) try planner.loadF32Raw(allocator, channels) else WeightSpan{};
+                const beta = if (affine) try planner.loadF32Raw(allocator, channels) else WeightSpan{};
+                break :blk .{ .group_norm = .{
+                    .group = group,
+                    .channels = channels,
+                    .eps = eps,
+                    .affine = affine,
+                    .gamma = gamma,
+                    .beta = beta,
+                } };
+            } else if (std.mem.eql(u8, op_type, "Interp")) blk: {
+                break :blk .{ .interp = .{
+                    .resize_type = pd.i(0, 1),
+                    .height_scale = pd.f(1, 1.0),
+                    .width_scale = pd.f(2, 1.0),
+                    .output_height = pd.i(3, 0),
+                    .output_width = pd.i(4, 0),
+                    .align_corner = pd.i(6, 0) != 0,
+                } };
+            } else if (std.mem.eql(u8, op_type, "PixelShuffle")) blk: {
+                break :blk .{ .pixel_shuffle = .{
+                    .upscale_factor = nonNegUsize(@max(pd.i(0, 1), 1)),
+                    .mode = pd.i(1, 0),
+                } };
+            } else if (std.mem.eql(u8, op_type, "Reorg")) blk: {
+                break :blk .{ .reorg = .{
+                    .stride = nonNegUsize(@max(pd.i(0, 1), 1)),
+                    .mode = pd.i(1, 0),
+                } };
+            } else if (std.mem.eql(u8, op_type, "Crop")) blk: {
+                const starts = try pd.arrI(allocator, 9);
+                errdefer if (starts.len > 0) allocator.free(starts);
+                const ends = try pd.arrI(allocator, 10);
+                errdefer if (ends.len > 0) allocator.free(ends);
+                const axes = try pd.arrI(allocator, 11);
+                break :blk .{ .crop = .{
+                    .woffset = pd.i(0, 0),
+                    .hoffset = pd.i(1, 0),
+                    .coffset = pd.i(2, 0),
+                    .outw = pd.i(3, 0),
+                    .outh = pd.i(4, 0),
+                    .outc = pd.i(5, 0),
+                    .woffset2 = pd.i(6, 0),
+                    .hoffset2 = pd.i(7, 0),
+                    .coffset2 = pd.i(8, 0),
+                    .starts = starts,
+                    .ends = ends,
+                    .axes = axes,
+                } };
+            } else if (std.mem.eql(u8, op_type, "Padding")) blk: {
+                break :blk .{ .padding = .{
+                    .top = nonNegUsize(pd.i(0, 0)),
+                    .bottom = nonNegUsize(pd.i(1, 0)),
+                    .left = nonNegUsize(pd.i(2, 0)),
+                    .right = nonNegUsize(pd.i(3, 0)),
+                    .pad_type = pd.i(4, 0),
+                    .value = pd.f(5, 0.0),
+                } };
+            } else {
+                return ParseError.UnsupportedLayer;
+            };
 
-    const blob_count = blob_map.count();
-    if (blob_count == 0 or layers.items.len == 0) {
-        return ParseError.NoLayers;
-    }
+            // Ensure op is cleaned up if layer_name dupe or layers.append fails
+            errdefer op.deinit(allocator);
+            const layer_name = try allocator.dupe(u8, layer_name_raw);
+            errdefer allocator.free(layer_name);
 
-    const resolved_input_blob = input_blob orelse 0;
-    const blob_consumers = try allocator.alloc(usize, blob_count);
-    errdefer allocator.free(blob_consumers);
-    @memset(blob_consumers, 0);
-    for (layers.items) |layer| {
-        for (layer.bottoms) |b| {
-            blob_consumers[b] += 1;
+            try layers.append(allocator, .{
+                .name = layer_name,
+                .bottoms = bottoms,
+                .tops = tops,
+                .op = op,
+            });
         }
-    }
 
-    var output_blob: ?usize = null;
-    var ri: usize = layers.items.len;
-    while (ri > 0) {
-        ri -= 1;
-        const tops = layers.items[ri].tops;
-        if (tops.len > 0) {
-            output_blob = tops[tops.len - 1];
-            break;
+        const blob_count = blob_map.count();
+        if (blob_count == 0 or layers.items.len == 0) {
+            return ParseError.NoLayers;
         }
-    }
-    const resolved_output_blob = output_blob orelse return ParseError.NoOutputBlob;
 
-    const graph_info = try detectFromParamStr(allocator, param_text);
-    var scale_factor = graph_info.scale_factor;
-    var scale_detected = graph_info.scale_detected;
-    if (!scale_detected) {
-        if (catalog.scaleFromFilename(model_name)) |from_name| {
-            scale_factor = from_name;
-            scale_detected = true;
+        const resolved_input_blob = input_blob orelse 0;
+        const blob_consumers = try allocator.alloc(usize, blob_count);
+        errdefer allocator.free(blob_consumers);
+        @memset(blob_consumers, 0);
+        for (layers.items) |layer| {
+            for (layer.bottoms) |b| {
+                blob_consumers[b] += 1;
+            }
         }
-    }
 
-    const prepadding: i32 = if (graph_info.has_border_crop) switch (scale_factor) {
-        2 => 18,
-        3 => 14,
-        4 => 19,
-        else => 0,
-    } else 0;
-
-    var head_reorg_align: i32 = 1;
-    for (layers.items) |l| {
-        switch (l.op) {
-            .reorg => |r| if (r.stride > 1) {
-                head_reorg_align = @intCast(r.stride);
+        var output_blob: ?usize = null;
+        var ri: usize = layers.items.len;
+        while (ri > 0) {
+            ri -= 1;
+            const tops = layers.items[ri].tops;
+            if (tops.len > 0) {
+                output_blob = tops[tops.len - 1];
                 break;
-            },
-            .convolution, .deconvolution, .interp, .pixel_shuffle => {
-                head_reorg_align = 1;
-                break;
-            },
-            else => {},
+            }
         }
-    }
+        const resolved_output_blob = output_blob orelse return ParseError.NoOutputBlob;
 
-    const input_align: i32 = if (prepadding > 0)
-        (if (scale_factor == 3) @as(i32, 4) else @as(i32, 2))
-    else
-        head_reorg_align;
+        const graph_info = try detectFromParamStr(allocator, param_text);
+        var scale_factor = graph_info.scale_factor;
+        var scale_detected = graph_info.scale_detected;
+        if (!scale_detected) {
+            if (catalog.scaleFromFilename(model_name)) |from_name| {
+                scale_factor = from_name;
+                scale_detected = true;
+            }
+        }
 
-    const input_channels: i32 = if (graph_info.input_channels > 0) graph_info.input_channels else 3;
+        const prepadding: i32 = if (graph_info.has_border_crop) switch (scale_factor) {
+            2 => 18,
+            3 => 14,
+            4 => 19,
+            else => 0,
+        } else 0;
 
-    const owned_name = try allocator.dupe(u8, model_name);
-    errdefer allocator.free(owned_name);
-    const owned_layers = try layers.toOwnedSlice(allocator);
-    errdefer {
-        for (owned_layers) |*l| l.deinit(allocator);
-        allocator.free(owned_layers);
-    }
-    const owned_weights = try weights.toOwnedSlice(allocator);
+        var head_reorg_align: i32 = 1;
+        for (layers.items) |l| {
+            switch (l.op) {
+                .reorg => |r| if (r.stride > 1) {
+                    head_reorg_align = @intCast(r.stride);
+                    break;
+                },
+                .convolution, .deconvolution, .interp, .pixel_shuffle => {
+                    head_reorg_align = 1;
+                    break;
+                },
+                else => {},
+            }
+        }
 
-    return .{
-        .meta = .{
+        const input_align: i32 = if (prepadding > 0)
+            (if (scale_factor == 3) @as(i32, 4) else @as(i32, 2))
+        else
+            head_reorg_align;
+
+        const input_channels: i32 = if (graph_info.input_channels > 0) graph_info.input_channels else 3;
+
+        var weights: std.ArrayList(f32) = .empty;
+        errdefer weights.deinit(allocator);
+        // Every valid FP32/FP16/INT8/LUT model has total_weights <= expected_bin_len,
+        // so capping by expected_bin_len pre-allocates the exact bank size in one shot
+        // while protecting against hostile .param files paired with small .bin payloads.
+        const initial_cap = if (expected_bin_len > 0)
+            @min(planner.total_weights, expected_bin_len)
+        else
+            0;
+        if (initial_cap > 0) {
+            try weights.ensureTotalCapacityPrecise(allocator, initial_cap);
+        }
+
+        const owned_name = try allocator.dupe(u8, model_name);
+        errdefer allocator.free(owned_name);
+        const owned_layers = try layers.toOwnedSlice(allocator);
+        errdefer {
+            for (owned_layers) |*l| l.deinit(allocator);
+            allocator.free(owned_layers);
+        }
+        const owned_jobs = try planner.jobs.toOwnedSlice(allocator);
+
+        return .{
+            .allocator = allocator,
             .model_name = owned_name,
             .scale_factor = scale_factor,
             .scale_detected = scale_detected,
@@ -1631,10 +1627,289 @@ pub fn parseNcnnModel(
             .output_blob = resolved_output_blob,
             .blob_consumers = blob_consumers,
             .layers = owned_layers,
-            .weight_floats = owned_weights.len,
-        },
-        .weights = owned_weights,
-    };
+            .weights = weights,
+            .jobs = owned_jobs,
+            .job_idx = 0,
+            .phase = if (owned_jobs.len == 0) .done else .start_job,
+            .remaining_elems = 0,
+            .pad_bytes = 0,
+            .scratch = .{ 0, 0, 0, 0 },
+            .scratch_len = 0,
+            .lut = undefined,
+            .lut_filled = 0,
+            .finished = false,
+        };
+    }
+
+    pub fn deinit(self: *StreamModelParser) void {
+        if (!self.finished) {
+            self.allocator.free(self.model_name);
+            self.allocator.free(self.blob_consumers);
+            for (self.layers) |*l| l.deinit(self.allocator);
+            self.allocator.free(self.layers);
+            self.weights.deinit(self.allocator);
+            self.finished = true;
+        }
+        if (self.jobs.len > 0) {
+            self.allocator.free(self.jobs);
+            self.jobs = &.{};
+        }
+    }
+
+    pub fn feed(self: *StreamModelParser, chunk_in: []const u8) ParseError!void {
+        var chunk = chunk_in;
+        while (true) {
+            switch (self.phase) {
+                .done => return,
+                .start_job => {
+                    if (self.job_idx >= self.jobs.len) {
+                        self.phase = .done;
+                        return;
+                    }
+                    const job = self.jobs[self.job_idx];
+                    self.remaining_elems = job.count;
+                    self.pad_bytes = 0;
+                    self.scratch_len = 0;
+                    switch (job.kind) {
+                        .f32_raw => {
+                            _ = std.math.mul(usize, job.count, 4) catch return ParseError.OffsetOverflow;
+                            self.phase = .read_f32;
+                        },
+                        .tagged => {
+                            self.phase = .read_tag;
+                        },
+                    }
+                },
+                .read_tag => {
+                    if (chunk.len == 0) return;
+                    const need: usize = 4 - self.scratch_len;
+                    const take = @min(need, chunk.len);
+                    @memcpy(self.scratch[self.scratch_len .. self.scratch_len + take], chunk[0..take]);
+                    self.scratch_len += @intCast(take);
+                    chunk = chunk[take..];
+                    if (self.scratch_len < 4) return;
+
+                    const tag = std.mem.readInt(u32, self.scratch[0..4], .little);
+                    const flag_sum: u32 = @as(u32, self.scratch[0]) + self.scratch[1] + self.scratch[2] + self.scratch[3];
+                    const job = self.jobs[self.job_idx];
+                    self.remaining_elems = job.count;
+                    self.scratch_len = 0;
+
+                    if (tag == 0x0130_6B47) {
+                        const raw_len = std.math.mul(usize, job.count, 2) catch return ParseError.OffsetOverflow;
+                        const aligned = try align4Checked(raw_len);
+                        self.pad_bytes = aligned - raw_len;
+                        self.phase = .read_f16;
+                    } else if (tag == 0x000D_4B38) {
+                        const aligned = try align4Checked(job.count);
+                        self.pad_bytes = aligned - job.count;
+                        self.phase = .read_i8;
+                    } else if (flag_sum != 0) {
+                        const aligned = try align4Checked(job.count);
+                        self.pad_bytes = aligned - job.count;
+                        self.lut_filled = 0;
+                        self.phase = .read_lut;
+                    } else if (self.scratch[0] == 0) {
+                        _ = std.math.mul(usize, job.count, 4) catch return ParseError.OffsetOverflow;
+                        self.pad_bytes = 0;
+                        self.phase = .read_f32;
+                    } else {
+                        return ParseError.UnsupportedWeightTag;
+                    }
+                },
+                .read_f32 => {
+                    if (self.remaining_elems == 0) {
+                        self.phase = .skip_pad;
+                        continue;
+                    }
+                    if (chunk.len == 0) return;
+                    if (self.scratch_len > 0) {
+                        const need: usize = 4 - self.scratch_len;
+                        const take = @min(need, chunk.len);
+                        @memcpy(self.scratch[self.scratch_len .. self.scratch_len + take], chunk[0..take]);
+                        self.scratch_len += @intCast(take);
+                        chunk = chunk[take..];
+                        if (self.scratch_len == 4) {
+                            const bits = std.mem.readInt(u32, self.scratch[0..4], .little);
+                            try self.weights.append(self.allocator, @bitCast(bits));
+                            self.remaining_elems -= 1;
+                            self.scratch_len = 0;
+                        }
+                        continue;
+                    }
+                    const whole = @min(self.remaining_elems, chunk.len / 4);
+                    if (whole > 0) {
+                        try self.weights.ensureUnusedCapacity(self.allocator, whole);
+                        for (0..whole) |k| {
+                            const b = chunk[k * 4 ..][0..4];
+                            const bits = std.mem.readInt(u32, b, .little);
+                            self.weights.appendAssumeCapacity(@bitCast(bits));
+                        }
+                        chunk = chunk[whole * 4 ..];
+                        self.remaining_elems -= whole;
+                    } else {
+                        @memcpy(self.scratch[0..chunk.len], chunk);
+                        self.scratch_len = @intCast(chunk.len);
+                        return;
+                    }
+                },
+                .read_f16 => {
+                    if (self.remaining_elems == 0) {
+                        self.phase = .skip_pad;
+                        continue;
+                    }
+                    if (chunk.len == 0) return;
+                    if (self.scratch_len > 0) {
+                        self.scratch[1] = chunk[0];
+                        chunk = chunk[1..];
+                        const h = std.mem.readInt(u16, self.scratch[0..2], .little);
+                        try self.weights.append(self.allocator, f16ToF32(h));
+                        self.remaining_elems -= 1;
+                        self.scratch_len = 0;
+                        continue;
+                    }
+                    const whole = @min(self.remaining_elems, chunk.len / 2);
+                    if (whole > 0) {
+                        try self.weights.ensureUnusedCapacity(self.allocator, whole);
+                        for (0..whole) |k| {
+                            const h = std.mem.readInt(u16, chunk[k * 2 ..][0..2], .little);
+                            self.weights.appendAssumeCapacity(f16ToF32(h));
+                        }
+                        chunk = chunk[whole * 2 ..];
+                        self.remaining_elems -= whole;
+                    } else {
+                        self.scratch[0] = chunk[0];
+                        self.scratch_len = 1;
+                        return;
+                    }
+                },
+                .read_i8 => {
+                    if (self.remaining_elems == 0) {
+                        self.phase = .skip_pad;
+                        continue;
+                    }
+                    if (chunk.len == 0) return;
+                    const take = @min(self.remaining_elems, chunk.len);
+                    try self.weights.ensureUnusedCapacity(self.allocator, take);
+                    for (chunk[0..take]) |b| {
+                        const signed: i8 = @bitCast(b);
+                        self.weights.appendAssumeCapacity(@floatFromInt(signed));
+                    }
+                    chunk = chunk[take..];
+                    self.remaining_elems -= take;
+                },
+                .read_lut => {
+                    if (self.lut_filled == 256) {
+                        self.phase = .read_lut_indices;
+                        continue;
+                    }
+                    if (chunk.len == 0) return;
+                    if (self.scratch_len > 0) {
+                        const need: usize = 4 - self.scratch_len;
+                        const take = @min(need, chunk.len);
+                        @memcpy(self.scratch[self.scratch_len .. self.scratch_len + take], chunk[0..take]);
+                        self.scratch_len += @intCast(take);
+                        chunk = chunk[take..];
+                        if (self.scratch_len == 4) {
+                            const bits = std.mem.readInt(u32, self.scratch[0..4], .little);
+                            self.lut[self.lut_filled] = @bitCast(bits);
+                            self.lut_filled += 1;
+                            self.scratch_len = 0;
+                        }
+                        continue;
+                    }
+                    const whole = @min(256 - self.lut_filled, chunk.len / 4);
+                    if (whole > 0) {
+                        for (0..whole) |k| {
+                            const b = chunk[k * 4 ..][0..4];
+                            const bits = std.mem.readInt(u32, b, .little);
+                            self.lut[self.lut_filled + k] = @bitCast(bits);
+                        }
+                        chunk = chunk[whole * 4 ..];
+                        self.lut_filled += whole;
+                    } else {
+                        @memcpy(self.scratch[0..chunk.len], chunk);
+                        self.scratch_len = @intCast(chunk.len);
+                        return;
+                    }
+                },
+                .read_lut_indices => {
+                    if (self.remaining_elems == 0) {
+                        self.phase = .skip_pad;
+                        continue;
+                    }
+                    if (chunk.len == 0) return;
+                    const take = @min(self.remaining_elems, chunk.len);
+                    try self.weights.ensureUnusedCapacity(self.allocator, take);
+                    for (chunk[0..take]) |idx| {
+                        self.weights.appendAssumeCapacity(self.lut[idx]);
+                    }
+                    chunk = chunk[take..];
+                    self.remaining_elems -= take;
+                },
+                .skip_pad => {
+                    if (self.pad_bytes == 0) {
+                        self.job_idx += 1;
+                        self.phase = if (self.job_idx >= self.jobs.len) .done else .start_job;
+                        continue;
+                    }
+                    if (chunk.len == 0) return;
+                    const take = @min(self.pad_bytes, chunk.len);
+                    chunk = chunk[take..];
+                    self.pad_bytes -= take;
+                },
+            }
+        }
+    }
+
+    pub fn finish(self: *StreamModelParser) ParseError!NcnnGraph {
+        if (self.phase == .start_job and self.job_idx >= self.jobs.len) {
+            self.phase = .done;
+        }
+        if (self.phase != .done) {
+            return ParseError.UnexpectedEof;
+        }
+
+        const owned_weights = try self.weights.toOwnedSlice(self.allocator);
+        if (self.jobs.len > 0) {
+            self.allocator.free(self.jobs);
+            self.jobs = &.{};
+        }
+        self.finished = true;
+
+        return .{
+            .meta = .{
+                .model_name = self.model_name,
+                .scale_factor = self.scale_factor,
+                .scale_detected = self.scale_detected,
+                .input_channels = self.input_channels,
+                .prepadding = self.prepadding,
+                .input_align = self.input_align,
+                .has_border_crop = self.has_border_crop,
+                .blob_count = self.blob_count,
+                .input_blob = self.input_blob,
+                .output_blob = self.output_blob,
+                .blob_consumers = self.blob_consumers,
+                .layers = self.layers,
+                .weight_floats = owned_weights.len,
+            },
+            .weights = owned_weights,
+        };
+    }
+};
+
+/// Parse an ncnn `.param` text + `.bin` weight buffer into an `NcnnGraph`
+/// containing metadata, layer IR, and contiguous `f32` weights.
+pub fn parseNcnnModel(
+    allocator: std.mem.Allocator,
+    model_name: []const u8,
+    param_text: []const u8,
+    bin_bytes: []const u8,
+) ParseError!NcnnGraph {
+    var parser = try StreamModelParser.init(allocator, model_name, param_text, bin_bytes.len);
+    errdefer parser.deinit();
+    try parser.feed(bin_bytes);
+    return parser.finish();
 }
 
 // ============================================================================
@@ -1987,5 +2262,120 @@ test "parseNcnnModel parses real models on disk if present" {
         var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, meta_json, .{});
         defer parsed.deinit();
         try testing.expectEqualStrings(c.name, parsed.value.object.get("model_name").?.string);
+    }
+}
+
+test "StreamModelParser parses FP32, FP16, INT8, and LUT tagged weights across arbitrary chunk sizes" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const param =
+        \\7767517
+        \\6 6
+        \\Input data 0 1 data 0=0 1=0 2=1
+        \\Convolution c_fp16 1 1 data b1 0=1 1=5 11=1 5=1 6=5
+        \\Convolution c_int8 1 1 b1 b2 0=1 1=5 11=1 5=1 6=5
+        \\Convolution c_lut 1 1 b2 b3 0=1 1=5 11=1 5=1 6=5
+        \\Convolution c_fp32 1 1 b3 b4 0=1 1=3 11=1 5=0 6=3
+        \\PReLU prelu 1 1 b4 out 0=2
+    ;
+
+    var bin: std.ArrayList(u8) = .empty;
+    defer bin.deinit(alloc);
+
+    var u32_buf: [4]u8 = undefined;
+    var u16_buf: [2]u8 = undefined;
+
+    // 1) c_fp16: FP16 tag + 5 fp16 weights (10 bytes + 2 pad bytes = 12 bytes) + 1 f32 bias
+    std.mem.writeInt(u32, &u32_buf, 0x0130_6B47, .little);
+    try bin.appendSlice(alloc, &u32_buf);
+    const fp16_vals = [_]u16{ 0x3C00, 0x4000, 0xC200, 0x3800, 0x0000 }; // 1, 2, -3, 0.5, 0
+    for (fp16_vals) |h| {
+        std.mem.writeInt(u16, &u16_buf, h, .little);
+        try bin.appendSlice(alloc, &u16_buf);
+    }
+    try bin.appendSlice(alloc, &.{ 0xAA, 0xBB }); // 2-byte 4-byte alignment padding
+    std.mem.writeInt(u32, &u32_buf, @bitCast(@as(f32, 0.25)), .little);
+    try bin.appendSlice(alloc, &u32_buf);
+
+    // 2) c_int8: INT8 tag + 5 i8 weights (5 bytes + 3 pad bytes = 8 bytes) + 1 f32 bias
+    std.mem.writeInt(u32, &u32_buf, 0x000D_4B38, .little);
+    try bin.appendSlice(alloc, &u32_buf);
+    const i8_vals = [_]i8{ -128, -1, 0, 7, 127 };
+    for (i8_vals) |v| try bin.append(alloc, @bitCast(v));
+    try bin.appendSlice(alloc, &.{ 0xCC, 0xDD, 0xEE }); // 3-byte padding
+    std.mem.writeInt(u32, &u32_buf, @bitCast(@as(f32, -0.75)), .little);
+    try bin.appendSlice(alloc, &u32_buf);
+
+    // 3) c_lut: non-zero LUT tag + 256 f32 LUT + 5 u8 indices (5 bytes + 3 pad bytes) + 1 f32 bias
+    std.mem.writeInt(u32, &u32_buf, 0x0000_0001, .little);
+    try bin.appendSlice(alloc, &u32_buf);
+    for (0..256) |k| {
+        const val: f32 = @as(f32, @floatFromInt(k)) * 0.125 - 16.0;
+        std.mem.writeInt(u32, &u32_buf, @bitCast(val), .little);
+        try bin.appendSlice(alloc, &u32_buf);
+    }
+    try bin.appendSlice(alloc, &.{ 0, 1, 128, 254, 255 });
+    try bin.appendSlice(alloc, &.{ 0x11, 0x22, 0x33 }); // 3-byte padding
+    std.mem.writeInt(u32, &u32_buf, @bitCast(@as(f32, 1.5)), .little);
+    try bin.appendSlice(alloc, &u32_buf);
+
+    // 4) c_fp32: FP32 tag (0) + 3 f32 weights, no bias
+    std.mem.writeInt(u32, &u32_buf, 0x0000_0000, .little);
+    try bin.appendSlice(alloc, &u32_buf);
+    for ([_]f32{ -3.5, 0.0, 42.25 }) |w| {
+        std.mem.writeInt(u32, &u32_buf, @bitCast(w), .little);
+        try bin.appendSlice(alloc, &u32_buf);
+    }
+
+    // 5) prelu: 2 raw f32 slopes
+    for ([_]f32{ 0.1, 0.25 }) |s| {
+        std.mem.writeInt(u32, &u32_buf, @bitCast(s), .little);
+        try bin.appendSlice(alloc, &u32_buf);
+    }
+
+    var ref_graph = try parseNcnnModel(alloc, "AllTags-x2", param, bin.items);
+    defer ref_graph.deinit(alloc);
+
+    const expected_weights = [_]f32{
+        // c_fp16 weights + bias
+        1.0,    2.0,     -3.0,  0.5,   0.0,    0.25,
+        // c_int8 weights + bias
+        -128.0, -1.0,    0.0,   7.0,   127.0,  -0.75,
+        // c_lut weights + bias
+        -16.0,  -15.875, 0.0,   15.75, 15.875, 1.5,
+        // c_fp32 weights
+        -3.5,   0.0,     42.25,
+        // prelu slopes
+        0.1,   0.25,
+    };
+    try testing.expectEqualSlices(f32, &expected_weights, ref_graph.weights);
+
+    for ([_]usize{ 1, 2, 3, 5, 7, 13, 64, bin.items.len }) |chunk_size| {
+        var parser = try StreamModelParser.init(alloc, "AllTags-x2", param, bin.items.len);
+        defer parser.deinit();
+
+        var off: usize = 0;
+        while (off < bin.items.len) {
+            const end = @min(off + chunk_size, bin.items.len);
+            try parser.feed(bin.items[off..end]);
+            // Empty chunks must be harmless no-ops.
+            try parser.feed(&.{});
+            off = end;
+        }
+        var streamed = try parser.finish();
+        defer streamed.deinit(alloc);
+
+        try testing.expectEqualSlices(f32, ref_graph.weights, streamed.weights);
+        try testing.expectEqual(ref_graph.meta.weight_floats, streamed.meta.weight_floats);
+        try testing.expectEqual(ref_graph.meta.layers.len, streamed.meta.layers.len);
+    }
+
+    // Truncated payloads at multiple offsets must fail with UnexpectedEof and leak nothing.
+    for ([_]usize{ 0, 2, 4, 14, 15, 24, 500, bin.items.len - 1 }) |trunc_len| {
+        var parser = try StreamModelParser.init(alloc, "AllTags-x2", param, trunc_len);
+        defer parser.deinit();
+        try parser.feed(bin.items[0..trunc_len]);
+        try testing.expectError(ParseError.UnexpectedEof, parser.finish());
     }
 }
