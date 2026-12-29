@@ -14,6 +14,7 @@ import io.upix.MainActivity
 import io.upix.R
 import io.upix.UpixApplication
 import io.upix.data.model.LocalItemPhase
+import io.upix.data.model.RemoteItemPhase
 import io.upix.handleNotificationCompletionIntent
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -920,7 +921,7 @@ class ProcessingKeepAliveServiceTest {
         val initialAcquires = service.wakeLockAcquireCount
         assertEquals(1, initialAcquires)
 
-        // Advancing progress past the 1s renewal throttle renews the bounded wake lock.
+        // Progress and phase changes inside WAKE_LOCK_RENEW_MIN_INTERVAL_MS do not renew the wake lock.
         ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
         coordinator.onProgress(
             ForegroundProgressSnapshot(
@@ -939,9 +940,11 @@ class ProcessingKeepAliveServiceTest {
         Shadows.shadowOf(Looper.getMainLooper()).idle()
 
         assertTrue(service.isWakeLockHeld)
-        assertEquals(initialAcquires + 1, service.wakeLockAcquireCount)
+        assertEquals(initialAcquires, service.wakeLockAcquireCount)
 
-        // Advancing to the next item immediately renews the bounded wake lock.
+        ShadowSystemClock.advanceBy(
+            Duration.ofMillis(ProcessingKeepAliveService.WAKE_LOCK_RENEW_MIN_INTERVAL_MS - 3_000L)
+        )
         coordinator.onProgress(
             ForegroundProgressSnapshot(
                 active = true,
@@ -958,6 +961,47 @@ class ProcessingKeepAliveServiceTest {
         Shadows.shadowOf(Looper.getMainLooper()).idle()
 
         assertTrue(service.isWakeLockHeld)
+        assertEquals(initialAcquires, service.wakeLockAcquireCount)
+
+        // Advancing past WAKE_LOCK_RENEW_MIN_INTERVAL_MS renews the bounded wake lock on progress change.
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "local-wl",
+                modelName = "realesrgan-x4plus",
+                completedItems = 1,
+                totalItems = 2,
+                currentItemName = "photo_2.jpg",
+                remoteMode = false,
+                localPhase = LocalItemPhase.INFERENCE,
+                localInferencePercent = 25,
+                overallProgressPercent = 62
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(service.isWakeLockHeld)
+        assertEquals(initialAcquires + 1, service.wakeLockAcquireCount)
+
+        // Advancing past WAKE_LOCK_RENEW_MIN_INTERVAL_MS again renews on phase/item transition.
+        ShadowSystemClock.advanceBy(Duration.ofMillis(ProcessingKeepAliveService.WAKE_LOCK_RENEW_MIN_INTERVAL_MS))
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "local-wl",
+                modelName = "realesrgan-x4plus",
+                completedItems = 1,
+                totalItems = 2,
+                currentItemName = "photo_2.jpg",
+                remoteMode = false,
+                localPhase = LocalItemPhase.ENCODING,
+                overallProgressPercent = 95
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(service.isWakeLockHeld)
         assertEquals(initialAcquires + 2, service.wakeLockAcquireCount)
 
         // Verify the wake lock has a bounded timeout (expires after WAKE_LOCK_TIMEOUT_MS if not renewed).
@@ -965,6 +1009,176 @@ class ProcessingKeepAliveServiceTest {
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertFalse(wakeLock!!.isHeld)
         assertFalse(service.isWakeLockHeld)
+    }
+
+    @Test
+    fun remotePassivePhasesReleaseWifiLockAndActivePhasesReacquire() {
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "remote-phases",
+                modelName = "realesrgan-x4plus",
+                completedItems = 0,
+                totalItems = 2,
+                currentItemName = "photo_1.jpg",
+                remoteMode = true,
+                remotePhase = RemoteItemPhase.UPLOADING
+            )
+        )
+
+        val service = startService()
+        assertTrue(service.isWakeLockHeld)
+        assertTrue(service.isWifiLockHeld)
+
+        // Passive PC inference wait releases Wi-Fi lock while keeping partial wake lock held.
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "remote-phases",
+                modelName = "realesrgan-x4plus",
+                completedItems = 0,
+                totalItems = 2,
+                currentItemName = "photo_1.jpg",
+                remoteMode = true,
+                remotePhase = RemoteItemPhase.INFERENCE,
+                remoteInferencePercent = 40
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(service.isWakeLockHeld)
+        assertFalse(service.isWifiLockHeld)
+
+        // Passive PC encoding wait keeps Wi-Fi lock released.
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "remote-phases",
+                modelName = "realesrgan-x4plus",
+                completedItems = 0,
+                totalItems = 2,
+                currentItemName = "photo_1.jpg",
+                remoteMode = true,
+                remotePhase = RemoteItemPhase.ENCODING
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(service.isWakeLockHeld)
+        assertFalse(service.isWifiLockHeld)
+
+        // Inter-item handoff (remotePhase = null) re-acquires Wi-Fi lock.
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "remote-phases",
+                modelName = "realesrgan-x4plus",
+                completedItems = 1,
+                totalItems = 2,
+                currentItemName = "photo_2.jpg",
+                remoteMode = true,
+                remotePhase = null
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(service.isWakeLockHeld)
+        assertTrue(service.isWifiLockHeld)
+
+        // Transition back to INFERENCE releases, then UPLOADING re-acquires.
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "remote-phases",
+                modelName = "realesrgan-x4plus",
+                completedItems = 1,
+                totalItems = 2,
+                currentItemName = "photo_2.jpg",
+                remoteMode = true,
+                remotePhase = RemoteItemPhase.INFERENCE,
+                remoteInferencePercent = 10
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(service.isWifiLockHeld)
+
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "remote-phases",
+                modelName = "realesrgan-x4plus",
+                completedItems = 1,
+                totalItems = 2,
+                currentItemName = "photo_2.jpg",
+                remoteMode = true,
+                remotePhase = RemoteItemPhase.UPLOADING
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(service.isWifiLockHeld)
+    }
+
+    @Test
+    fun wifiLockExpiresAfterBoundedTimeoutAndRenewsOnActiveRemoteUpdates() {
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "remote-timeout",
+                modelName = "realesrgan-x4plus",
+                completedItems = 0,
+                totalItems = 2,
+                currentItemName = "photo_1.jpg",
+                remoteMode = true,
+                remotePhase = RemoteItemPhase.UPLOADING
+            )
+        )
+
+        val service = startService()
+        assertTrue(service.isWifiLockHeld)
+
+        // Halfway through the timeout, Wi-Fi lock is still held.
+        val halfTimeout = ProcessingKeepAliveService.WIFI_LOCK_TIMEOUT_MS / 2L
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(halfTimeout))
+        assertTrue(service.isWifiLockHeld)
+
+        // Active non-passive remote update renews the timeout window.
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "remote-timeout",
+                modelName = "realesrgan-x4plus",
+                completedItems = 1,
+                totalItems = 2,
+                currentItemName = "photo_2.jpg",
+                remoteMode = true,
+                remotePhase = RemoteItemPhase.UPLOADING
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        // Past the original deadline (halfTimeout + halfTimeout + 1s), still held thanks to renewal.
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(halfTimeout + 1_000L))
+        assertTrue(service.isWifiLockHeld)
+
+        // Advancing past the renewed WIFI_LOCK_TIMEOUT_MS releases the Wi-Fi lock.
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(halfTimeout))
+        assertFalse(service.isWifiLockHeld)
+
+        // Subsequent active remote update re-acquires the Wi-Fi lock.
+        coordinator.onProgress(
+            ForegroundProgressSnapshot(
+                active = true,
+                runningTaskId = "remote-timeout",
+                modelName = "realesrgan-x4plus",
+                completedItems = 1,
+                totalItems = 2,
+                currentItemName = "photo_3.jpg",
+                remoteMode = true,
+                remotePhase = RemoteItemPhase.UPLOADING
+            )
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(service.isWifiLockHeld)
     }
 
     @Test

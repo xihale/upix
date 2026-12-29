@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import io.upix.data.model.LocalItemPhase
+import io.upix.data.model.RemoteItemPhase
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -129,6 +130,8 @@ data class ForegroundProgressSnapshot(
     val totalItems: Int = 0,
     val currentItemName: String? = null,
     val remoteMode: Boolean = false,
+    /** 远程当前图阶段（PC 流式 TASK_PROGRESS 透传）。 */
+    val remotePhase: RemoteItemPhase? = null,
     /** PC 推理百分比 0..100；仅 INFERENCE 阶段非 null。 */
     val remoteInferencePercent: Int? = null,
     val remoteEtaSeconds: Int? = null,

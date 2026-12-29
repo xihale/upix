@@ -5,6 +5,8 @@ import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ModelImportResult
 import io.upix.data.model.ModelInfo
 import io.upix.data.model.ProcessingStatus
+import io.upix.data.model.ProcessingTask
+import io.upix.data.model.RemoteItemPhase
 import io.upix.service.DevicePowerSource
 import io.upix.service.DevicePowerTier
 import io.upix.service.ForegroundProgressSnapshot
@@ -2280,6 +2282,94 @@ class ProcessingViewModelTest {
             )
             assertFalse(coordinator.state.value.active)
             assertEquals(100, coordinator.state.value.overallProgressPercent)
+        }
+
+    @Test
+    fun remotePhaseProjectsToForegroundCoordinatorAndClearsWhenCancelingOrLocal() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val coordinator = ProcessingForegroundCoordinator(RuntimeEnvironment.getApplication())
+            val viewModel = makeViewModel(foregroundCoordinator = coordinator)
+            advanceUntilIdle()
+
+            val baseTask = ProcessingTask(
+                id = "remote-proj-1",
+                imagePath = "content://images/remote.jpg",
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = true,
+                currentItemName = "remote.jpg",
+                totalItems = 2,
+                remotePhase = RemoteItemPhase.UPLOADING,
+                progress = 0.0f,
+                status = ProcessingStatus.RUNNING
+            )
+
+            viewModel.updateUiState {
+                it.copy(isProcessing = true, task = baseTask)
+            }
+            runCurrent()
+            assertTrue(coordinator.state.value.active)
+            assertTrue(coordinator.state.value.remoteMode)
+            assertEquals(RemoteItemPhase.UPLOADING, coordinator.state.value.remotePhase)
+
+            viewModel.updateUiState {
+                it.copy(
+                    task = baseTask.copy(
+                        remotePhase = RemoteItemPhase.INFERENCE,
+                        remoteItemProgress = 0.55f,
+                        remoteItemEtaSeconds = 12
+                    )
+                )
+            }
+            runCurrent()
+            assertEquals(RemoteItemPhase.INFERENCE, coordinator.state.value.remotePhase)
+            assertEquals(55, coordinator.state.value.remoteInferencePercent)
+            assertEquals(12, coordinator.state.value.remoteEtaSeconds)
+
+            viewModel.updateUiState {
+                it.copy(
+                    task = baseTask.copy(
+                        remotePhase = RemoteItemPhase.ENCODING,
+                        remoteItemProgress = null,
+                        remoteItemEtaSeconds = null
+                    )
+                )
+            }
+            runCurrent()
+            assertEquals(RemoteItemPhase.ENCODING, coordinator.state.value.remotePhase)
+            assertNull(coordinator.state.value.remoteInferencePercent)
+
+            viewModel.updateUiState {
+                it.copy(task = baseTask.copy(remotePhase = null))
+            }
+            runCurrent()
+            assertNull(coordinator.state.value.remotePhase)
+
+            // Canceling clears remotePhase in ForegroundProgressSnapshot.
+            viewModel.updateUiState {
+                it.copy(
+                    task = baseTask.copy(
+                        remotePhase = RemoteItemPhase.INFERENCE,
+                        status = ProcessingStatus.CANCELING
+                    )
+                )
+            }
+            runCurrent()
+            assertTrue(coordinator.state.value.isCanceling)
+            assertNull(coordinator.state.value.remotePhase)
+
+            // Local mode clears remotePhase even if task.remotePhase is non-null.
+            viewModel.updateUiState {
+                it.copy(
+                    task = baseTask.copy(
+                        distributedMode = false,
+                        remotePhase = RemoteItemPhase.UPLOADING,
+                        status = ProcessingStatus.RUNNING
+                    )
+                )
+            }
+            runCurrent()
+            assertFalse(coordinator.state.value.remoteMode)
+            assertNull(coordinator.state.value.remotePhase)
         }
 
     @Test
