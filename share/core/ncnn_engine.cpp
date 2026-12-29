@@ -2551,6 +2551,7 @@ auto NCNNEngineImpl::process_u8(
         blend_tile_pipeline_.reset();
         accumulate_tta_tile_pipeline_.reset();
         normalize_output_pipeline_.reset();
+        normalize_to_dst_output_pipeline_.reset();
         normalize_quantize_output_pipeline_.reset();
         gpu_crop_pipeline_ready_ = false;
         gpu_crop_u8_pipeline_ready_ = false;
@@ -2674,47 +2675,12 @@ auto NCNNEngineImpl::process_u8(
         // Cached mobile GPU family flag (populated once in try_init_vulkan)
         const bool is_mobile_gpu = is_mobile_gpu_;
 
-        // VRAM-aware tile size selection. With multi-tile async command batching
-        // in u8_queue, desktop GPUs (>1600 MB) benefit from larger tiles (192–256)
-        // that cut per-tile overlap redundancy and Extractor/dispatch overhead;
-        // the working-set shrink loop below still scales down whenever
-        // per-tile feature maps (including prepadding) exceed 1/8 of heap budget.
-        int tilesize;
-        if (heap_budget_mb > 6000 && !is_mobile_gpu) {
-            tilesize = 384;
-        } else if (heap_budget_mb > 2800) {
-            tilesize = is_mobile_gpu ? 160 : 256;
-        } else if (heap_budget_mb > 1600) {
-            tilesize = is_mobile_gpu ? 128 : 192;
-        } else if (heap_budget_mb > 800) {
-            tilesize = is_mobile_gpu ? 96 : 128;
-        } else if (heap_budget_mb > 200) {
-            tilesize = 64;
-        } else {
-            tilesize = 32;  // extremely constrained
-        }
-
-        // Heavy RRDB graphs (~1000+ layers with dense multi-branch concats,
-        // e.g. Real-ESRGAN-x4plus) blow up intermediate blob VRAM (>2 GiB)
-        // and regress throughput above tile=128; cap them at 128 while
-        // keeping tile=256 for compact/SPAN/RealPLKSR (<500 layers).
-        const size_t layer_count = net_ ? net_->layers().size() : 0;
-        if (layer_count >= 600 && tilesize > 128) {
-            tilesize = 128;
-        }
-
-        // The per-tile feature-map working set scales with tile²; shrink until
-        // its estimate fits within 1/8 of the heap budget. For the RRDB family
-        // this is ~(t+2*16)² × 64 ch × 2 B (fp16) × ~16 live blobs × batch 2.
-        // Pre-padding models feed the net (t + 2*prepadding), which counts too.
-        while (tilesize > 32) {
-            const double t = static_cast<double>(tilesize) + 2 * 16 + 2 * model_prepadding_;
-            const double working_set_mb = t * t * 64 * 2 * 16 * 2 / (1024.0 * 1024.0);
-            if (working_set_mb <= static_cast<double>(heap_budget_mb) / 8.0) {
-                break;
-            }
-            tilesize /= 2;
-        }
+        // VRAM- and model-aware tile size selection. Heavy RRDB graphs
+        // (>= 600 layers) stay capped at 128px with 64ch x 16-blob sizing,
+        // while compact/SPAN (< 200 layers) and mid-size graphs use tiered
+        // working-set multipliers so 2-4 GB GPUs avoid unnecessary halving.
+        const int tilesize =
+            detail::recommend_tile_size(heap_budget_mb, is_mobile_gpu, model_layer_count(), model_prepadding_);
 
         LOG_INFO("Engine", "Auto tile size: {} (VRAM {}MB{})",
                  tilesize, heap_budget_mb, is_mobile_gpu ? ", mobile GPU" : "");
@@ -2723,6 +2689,8 @@ auto NCNNEngineImpl::process_u8(
         return 128;
 #endif
     }
+
+    size_t NCNNEngineImpl::model_layer_count() const { return net_ ? net_->layers().size() : 0; }
 
 #if NCNN_VULKAN
     void NCNNEngineImpl::invalidate_heap_budget_cache() const {

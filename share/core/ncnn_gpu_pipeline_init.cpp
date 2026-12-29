@@ -133,9 +133,11 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
             net_->opt.use_cooperative_matrix ? 1 : 0, net_->opt.use_subgroup_ops ? 1 : 0);
 
         if (vkdev_ != nullptr) {
-            stream += std::format(", heap_budget_mb={}", vkdev_->get_heap_budget());
+            stream +=
+                std::format(", direct_staging={}, heap_budget_mb={}",
+                            detail::should_use_direct_staging_shaders(vkdev_->info) ? 1 : 0, vkdev_->get_heap_budget());
         } else {
-            stream += ", heap_budget_mb=-1";
+            stream += ", direct_staging=0, heap_budget_mb=-1";
         }
 
         if (width > 0 && height > 0 && channels > 0) {
@@ -612,10 +614,22 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
             return false;
         }
 
+        normalize_to_dst_output_pipeline_ =
+            detail::acquire_custom_pipeline(vkdev_, net_->opt, detail::CustomShader::NormalizeByWeightToDst,
+                                            detail::kNormalizeByWeightToDstComp, 256, 1, 1);
+        if (normalize_to_dst_output_pipeline_ == nullptr) {
+            normalize_output_pipeline_.reset();
+            accumulate_tta_tile_pipeline_.reset();
+            blend_tile_pipeline_.reset();
+            clear_output_pipeline_.reset();
+            return false;
+        }
+
         normalize_quantize_output_pipeline_ = detail::acquire_custom_pipeline(
             vkdev_, net_->opt, detail::CustomShader::NormalizeQuantizeByWeight,
             detail::kNormalizeQuantizeByWeightComp, 256, 1, 1);
         if (normalize_quantize_output_pipeline_ == nullptr) {
+            normalize_to_dst_output_pipeline_.reset();
             normalize_output_pipeline_.reset();
             accumulate_tta_tile_pipeline_.reset();
             blend_tile_pipeline_.reset();

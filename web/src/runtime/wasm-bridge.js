@@ -36,6 +36,7 @@ function defaultWasmUrl(simd) {
 }
 
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d];
+export const MODEL_LOAD_CHUNK_BYTES = 1024 * 1024;
 
 export class WasmBootError extends Error {
   constructor(code, message, detail = '', options = undefined) {
@@ -369,22 +370,90 @@ export class UpixWasmBridge {
   }
 
   /**
-   * Parse `.param` + `.bin` inside Rust WASM, returning `{ handle, meta, getWeightsView() }`.
+   * Parse `.param` + `.bin` inside WASM, returning `{ handle, meta, getWeightsView() }`.
+   * Streams `.bin` in fixed chunks when streaming ABI exports are available so the full
+   * raw `.bin` buffer never coexists with expanded FP32 weights in WASM linear memory.
    */
   loadModel(name, paramText, binBytes) {
-    const n = this.allocString(name);
-    const p = this.allocString(paramText);
-    const b = this.allocBytes(binBytes);
+    const view = !binBytes
+      ? new Uint8Array(0)
+      : (binBytes instanceof Uint8Array ? binBytes : new Uint8Array(binBytes));
+    const hasStreamingAbi = typeof this.exports.upix_model_load_begin === 'function'
+      && typeof this.exports.upix_model_load_chunk === 'function'
+      && typeof this.exports.upix_model_load_finish === 'function';
+
     let handle = 0;
-    try {
-      handle = this.exports.upix_model_load(n.ptr, n.len, p.ptr, p.len, b.ptr, b.len) >>> 0;
-      if (!handle) {
-        throw new Error(this.readLastError());
+    if (hasStreamingAbi) {
+      let streamHandle;
+      let n = { ptr: 0, len: 0 };
+      let p = { ptr: 0, len: 0 };
+      try {
+        n = this.allocString(name);
+        p = this.allocString(paramText);
+        streamHandle = this.exports.upix_model_load_begin(
+          n.ptr,
+          n.len,
+          p.ptr,
+          p.len,
+          view.byteLength,
+        ) >>> 0;
+        if (!streamHandle) {
+          throw new Error(this.readLastError());
+        }
+      } finally {
+        this.free(n.ptr, n.len);
+        this.free(p.ptr, p.len);
       }
-    } finally {
-      this.free(n.ptr, n.len);
-      this.free(p.ptr, p.len);
-      this.free(b.ptr, b.len);
+
+      let finished = false;
+      try {
+        if (view.byteLength > 0) {
+          const chunkCap = Math.min(view.byteLength, MODEL_LOAD_CHUNK_BYTES);
+          const chunkPtr = this.exports.upix_alloc(chunkCap) >>> 0;
+          if (!chunkPtr) {
+            throw new Error(t('runtime.wasmMemAllocFailed', { bytes: chunkCap }));
+          }
+          try {
+            for (let offset = 0; offset < view.byteLength; offset += chunkCap) {
+              const chunkLen = Math.min(chunkCap, view.byteLength - offset);
+              this.u8().set(view.subarray(offset, offset + chunkLen), chunkPtr);
+              const rc = this.exports.upix_model_load_chunk(streamHandle, chunkPtr, chunkLen);
+              if (rc !== 0) {
+                throw new Error(this.readLastError());
+              }
+            }
+          } finally {
+            this.free(chunkPtr, chunkCap);
+          }
+        }
+        finished = true;
+        handle = this.exports.upix_model_load_finish(streamHandle) >>> 0;
+        if (!handle) {
+          throw new Error(this.readLastError());
+        }
+      } catch (err) {
+        if (!finished && typeof this.exports.upix_model_load_abort === 'function') {
+          this.exports.upix_model_load_abort(streamHandle);
+        }
+        throw err;
+      }
+    } else {
+      let n = { ptr: 0, len: 0 };
+      let p = { ptr: 0, len: 0 };
+      let b = { ptr: 0, len: 0 };
+      try {
+        n = this.allocString(name);
+        p = this.allocString(paramText);
+        b = this.allocBytes(view);
+        handle = this.exports.upix_model_load(n.ptr, n.len, p.ptr, p.len, b.ptr, b.len) >>> 0;
+        if (!handle) {
+          throw new Error(this.readLastError());
+        }
+      } finally {
+        this.free(n.ptr, n.len);
+        this.free(p.ptr, p.len);
+        this.free(b.ptr, b.len);
+      }
     }
 
     const metaRc = this.exports.upix_model_meta_json(handle);
@@ -454,26 +523,28 @@ export class UpixWasmBridge {
     const alloc = this.allocBytes(pixelsU8);
     const tileScratch = this.createScratchBuffer(() => new Error(t('runtime.wasmTileAllocFailed')));
     let disposed = false;
+    const extractTileView = (region, dstChannels) => {
+      const outLen = region.width * region.height * dstChannels;
+      const outBytes = outLen * 4;
+      const tilePtr = tileScratch.ensure(outBytes);
+      const rc = this.exports.upix_extract_tile_u8(
+        alloc.ptr,
+        width,
+        height,
+        srcChannels,
+        dstChannels,
+        region.x,
+        region.y,
+        region.width,
+        region.height,
+        tilePtr,
+      );
+      if (rc !== 0) throw new Error(this.readLastError());
+      return new Float32Array(this.memory.buffer, tilePtr, outLen);
+    };
     return {
-      extractTile: (region, dstChannels) => {
-        const outLen = region.width * region.height * dstChannels;
-        const outBytes = outLen * 4;
-        const tilePtr = tileScratch.ensure(outBytes);
-        const rc = this.exports.upix_extract_tile_u8(
-          alloc.ptr,
-          width,
-          height,
-          srcChannels,
-          dstChannels,
-          region.x,
-          region.y,
-          region.width,
-          region.height,
-          tilePtr,
-        );
-        if (rc !== 0) throw new Error(this.readLastError());
-        return new Float32Array(this.memory.buffer, tilePtr, outLen).slice();
-      },
+      extractTileView,
+      extractTile: (region, dstChannels) => extractTileView(region, dstChannels).slice(),
       dispose: () => {
         if (!disposed) {
           disposed = true;

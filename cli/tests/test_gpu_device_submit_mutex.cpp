@@ -128,7 +128,7 @@ void test_same_device_serializes_and_distinct_devices_overlap() {
     const auto* dev_a = mock_device_ptr(0x40000);
     const auto* dev_b = mock_device_ptr(0x50000);
 
-    // 1. Same mock device key: WatchdogSubmitter and SlotSubmitter sharing the
+    // 1. Same mock device key: two WatchdogSubmitters sharing the
     //    device mutex must never execute concurrently.
     {
         auto dev_a_mutex_1 = detail::acquire_vulkan_device_submit_mutex(dev_a);
@@ -136,7 +136,7 @@ void test_same_device_serializes_and_distinct_devices_overlap() {
         CHECK(dev_a_mutex_1 == dev_a_mutex_2);
 
         detail::WatchdogSubmitter wd(2, std::chrono::milliseconds(2000), dev_a_mutex_1);
-        detail::SlotSubmitter slot(std::chrono::milliseconds(2000), dev_a_mutex_2);
+        detail::WatchdogSubmitter slot(1, std::chrono::milliseconds(2000), dev_a_mutex_2);
 
         std::atomic<int> active{0};
         std::atomic<int> max_active{0};
@@ -157,10 +157,10 @@ void test_same_device_serializes_and_distinct_devices_overlap() {
         for (int r = 0; r < kRounds; ++r) {
             auto f0 = wd.submit_async_fn(serialized_work);
             auto f1 = wd.submit_async_fn(serialized_work);
-            slot.submit_async_fn(serialized_work);
+            auto f2 = slot.submit_async_fn(serialized_work);
             auto r0 = wd.wait_inflight(f0);
             auto r1 = wd.wait_inflight(f1);
-            auto r2 = slot.wait_inflight();
+            auto r2 = slot.wait_inflight(f2);
             CHECK(r0.has_value() && *r0 == 0);
             CHECK(r1.has_value() && *r1 == 0);
             CHECK(r2.has_value() && *r2 == 0);
@@ -169,7 +169,7 @@ void test_same_device_serializes_and_distinct_devices_overlap() {
         CHECK(completed.load(std::memory_order_relaxed) == kRounds * 3);
     }
 
-    // 2. Distinct mock device keys: WatchdogSubmitters (and SlotSubmitters) on
+    // 2. Distinct mock device keys: WatchdogSubmitters on
     //    dev_a and dev_b must overlap concurrently at a 2-party barrier.
     {
         auto dev_a_mutex = detail::acquire_vulkan_device_submit_mutex(dev_a);
@@ -204,8 +204,8 @@ void test_same_device_serializes_and_distinct_devices_overlap() {
         auto dev_a_mutex = detail::acquire_vulkan_device_submit_mutex(dev_a);
         auto dev_b_mutex = detail::acquire_vulkan_device_submit_mutex(dev_b);
 
-        detail::SlotSubmitter slot_a(std::chrono::milliseconds(1000), dev_a_mutex);
-        detail::SlotSubmitter slot_b(std::chrono::milliseconds(1000), dev_b_mutex);
+        detail::WatchdogSubmitter slot_a(1, std::chrono::milliseconds(1000), dev_a_mutex);
+        detail::WatchdogSubmitter slot_b(1, std::chrono::milliseconds(1000), dev_b_mutex);
 
         std::mutex m;
         std::condition_variable cv;
@@ -220,10 +220,10 @@ void test_same_device_serializes_and_distinct_devices_overlap() {
             return 0;
         };
 
-        slot_a.submit_async_fn(barrier_work);
-        slot_b.submit_async_fn(barrier_work);
-        auto ra = slot_a.wait_inflight();
-        auto rb = slot_b.wait_inflight();
+        auto fa2 = slot_a.submit_async_fn(barrier_work);
+        auto fb2 = slot_b.submit_async_fn(barrier_work);
+        auto ra = slot_a.wait_inflight(fa2);
+        auto rb = slot_b.wait_inflight(fb2);
         CHECK(ra.has_value() && *ra == 0);
         CHECK(rb.has_value() && *rb == 0);
     }

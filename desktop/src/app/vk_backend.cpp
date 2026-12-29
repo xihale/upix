@@ -236,16 +236,30 @@ bool createDeviceLocalImage2D(uint32_t width, uint32_t height, VkFormat format,
     return true;
 }
 
-void setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain) {
+bool setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain) {
     auto& ctx = vk();
-    VkResult err;
+    auto failInit = [&](const char* step, VkResult err = VK_SUCCESS) -> bool {
+        if (err != VK_SUCCESS) {
+            LOG_ERROR("Vulkan", "{} failed (VkResult = {})", step, static_cast<int>(err));
+        } else {
+            LOG_ERROR("Vulkan", "{} failed", step);
+        }
+        cleanupVulkan();
+        return false;
+    };
+
+    VkResult err = VK_SUCCESS;
     VkInstanceCreateInfo createInfo = {};
     createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
 
     uint32_t propsCount = 0;
-    vkEnumerateInstanceExtensionProperties(nullptr, &propsCount, nullptr);
+    err = vkEnumerateInstanceExtensionProperties(nullptr, &propsCount, nullptr);
+    if (err != VK_SUCCESS) return failInit("vkEnumerateInstanceExtensionProperties", err);
     std::vector<VkExtensionProperties> props(propsCount);
-    vkEnumerateInstanceExtensionProperties(nullptr, &propsCount, props.data());
+    if (propsCount > 0) {
+        err = vkEnumerateInstanceExtensionProperties(nullptr, &propsCount, props.data());
+        if (err != VK_SUCCESS) return failInit("vkEnumerateInstanceExtensionProperties", err);
+    }
 
     if (IsExtensionAvailable(props, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
         instanceExtensions.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
@@ -259,10 +273,15 @@ void setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain
     createInfo.enabledExtensionCount = static_cast<uint32_t>(instanceExtensions.size());
     createInfo.ppEnabledExtensionNames = instanceExtensions.empty() ? nullptr : instanceExtensions.data();
     err = vkCreateInstance(&createInfo, ctx.allocator, &ctx.instance);
-    checkVkResult(err);
+    if (err != VK_SUCCESS || ctx.instance == VK_NULL_HANDLE) return failInit("vkCreateInstance", err);
 
     ctx.physicalDevice = SelectGuiPhysicalDevice(ctx.instance);
+    if (ctx.physicalDevice == VK_NULL_HANDLE) return failInit("SelectGuiPhysicalDevice (no physical devices)");
+
     ctx.queueFamily = ImGui_ImplVulkanH_SelectQueueFamilyIndex(ctx.physicalDevice);
+    if (ctx.queueFamily == static_cast<uint32_t>(-1)) {
+        return failInit("ImGui_ImplVulkanH_SelectQueueFamilyIndex (no graphics queue)");
+    }
     {
         VkPhysicalDeviceProperties devPropsLimits{};
         vkGetPhysicalDeviceProperties(ctx.physicalDevice, &devPropsLimits);
@@ -270,15 +289,23 @@ void setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain
             std::max<VkDeviceSize>(1, devPropsLimits.limits.optimalBufferCopyOffsetAlignment);
     }
 
+    uint32_t devPropsCount = 0;
+    err = vkEnumerateDeviceExtensionProperties(ctx.physicalDevice, nullptr, &devPropsCount, nullptr);
+    if (err != VK_SUCCESS) return failInit("vkEnumerateDeviceExtensionProperties", err);
+    std::vector<VkExtensionProperties> devProps(devPropsCount);
+    if (devPropsCount > 0) {
+        err = vkEnumerateDeviceExtensionProperties(ctx.physicalDevice, nullptr, &devPropsCount, devProps.data());
+        if (err != VK_SUCCESS) return failInit("vkEnumerateDeviceExtensionProperties", err);
+    }
+
     std::vector<const char*> deviceExtensions;
     if (withSwapchain) {
+        if (!IsExtensionAvailable(devProps, "VK_KHR_swapchain")) {
+            return failInit("VK_KHR_swapchain not supported by selected physical device");
+        }
         deviceExtensions.push_back("VK_KHR_swapchain");
     }
 
-    uint32_t devPropsCount = 0;
-    vkEnumerateDeviceExtensionProperties(ctx.physicalDevice, nullptr, &devPropsCount, nullptr);
-    std::vector<VkExtensionProperties> devProps(devPropsCount);
-    vkEnumerateDeviceExtensionProperties(ctx.physicalDevice, nullptr, &devPropsCount, devProps.data());
     // MoltenVK requires VK_KHR_portability_subset whenever the device advertises it;
     // check by string so vulkan_beta.h is not needed.
     if (IsExtensionAvailable(devProps, "VK_KHR_portability_subset"))
@@ -298,27 +325,31 @@ void setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain
     devInfo.enabledExtensionCount = static_cast<uint32_t>(deviceExtensions.size());
     devInfo.ppEnabledExtensionNames = deviceExtensions.empty() ? nullptr : deviceExtensions.data();
     err = vkCreateDevice(ctx.physicalDevice, &devInfo, ctx.allocator, &ctx.device);
-    checkVkResult(err);
+    if (err != VK_SUCCESS || ctx.device == VK_NULL_HANDLE) return failInit("vkCreateDevice", err);
     vkGetDeviceQueue(ctx.device, ctx.queueFamily, 0, &ctx.queue);
 
     VkCommandPoolCreateInfo poolInfo = {};
     poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     poolInfo.queueFamilyIndex = ctx.queueFamily;
     poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    checkVkResult(vkCreateCommandPool(ctx.device, &poolInfo, ctx.allocator, &ctx.uploadPool));
+    err = vkCreateCommandPool(ctx.device, &poolInfo, ctx.allocator, &ctx.uploadPool);
+    if (err != VK_SUCCESS) return failInit("vkCreateCommandPool", err);
 
     VkCommandBufferAllocateInfo cmdAlloc = {};
     cmdAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cmdAlloc.commandPool = ctx.uploadPool;
     cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cmdAlloc.commandBufferCount = 1;
-    checkVkResult(vkAllocateCommandBuffers(ctx.device, &cmdAlloc, &ctx.uploadCmd));
+    err = vkAllocateCommandBuffers(ctx.device, &cmdAlloc, &ctx.uploadCmd);
+    if (err != VK_SUCCESS) return failInit("vkAllocateCommandBuffers", err);
 
     VkFenceCreateInfo fenceInfo = {};
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    checkVkResult(vkCreateFence(ctx.device, &fenceInfo, ctx.allocator, &ctx.uploadFence));
+    err = vkCreateFence(ctx.device, &fenceInfo, ctx.allocator, &ctx.uploadFence);
+    if (err != VK_SUCCESS) return failInit("vkCreateFence", err);
 
-    auto makeSampler = [&](VkFilter filter, VkSamplerMipmapMode mipMode, VkSamplerAddressMode addr) {
+    auto makeSampler = [&](VkFilter filter, VkSamplerMipmapMode mipMode, VkSamplerAddressMode addr,
+                           VkSampler& outSampler) -> bool {
         VkSamplerCreateInfo sInfo = {};
         sInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
         sInfo.magFilter = filter;
@@ -328,25 +359,43 @@ void setupVulkan(std::vector<const char*> instanceExtensions, bool withSwapchain
         sInfo.addressModeV = addr;
         sInfo.addressModeW = addr;
         sInfo.maxAnisotropy = 1.0f;
-        VkSampler samp = VK_NULL_HANDLE;
-        checkVkResult(vkCreateSampler(ctx.device, &sInfo, ctx.allocator, &samp));
-        return samp;
+        const VkResult sampErr = vkCreateSampler(ctx.device, &sInfo, ctx.allocator, &outSampler);
+        if (sampErr != VK_SUCCESS) {
+            return failInit("vkCreateSampler", sampErr);
+        }
+        return true;
     };
-    ctx.linearSampler = makeSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
-    ctx.nearestSampler = makeSampler(VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
-    ctx.repeatNearestSampler = makeSampler(VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT);
+    if (!makeSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                     ctx.linearSampler)) {
+        return false;
+    }
+    if (!makeSampler(VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                     ctx.nearestSampler)) {
+        return false;
+    }
+    if (!makeSampler(VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT,
+                     ctx.repeatNearestSampler)) {
+        return false;
+    }
+    return true;
 }
 
-void setupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface, int width, int height,
+bool setupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface, int width, int height,
                        VkImageUsageFlags extraUsage) {
     auto& ctx = vk();
-    wd->Surface = surface;
-    VkBool32 res;
-    vkGetPhysicalDeviceSurfaceSupportKHR(ctx.physicalDevice, ctx.queueFamily, wd->Surface, &res);
-    if (res != VK_TRUE) {
-        LOG_ERROR("Vulkan", "No WSI support on physical device");
-        std::exit(-1);
+    VkBool32 res = VK_FALSE;
+    const VkResult err = vkGetPhysicalDeviceSurfaceSupportKHR(ctx.physicalDevice, ctx.queueFamily, surface, &res);
+    if (err != VK_SUCCESS || res != VK_TRUE) {
+        LOG_ERROR("Vulkan", "No WSI support on physical device (VkResult = {}, supported = {})", static_cast<int>(err),
+                  static_cast<int>(res));
+        if (surface != VK_NULL_HANDLE && ctx.instance != VK_NULL_HANDLE) {
+            vkDestroySurfaceKHR(ctx.instance, surface, ctx.allocator);
+        }
+        wd->Surface = VK_NULL_HANDLE;
+        return false;
     }
+
+    wd->Surface = surface;
 
     const VkFormat requestSurfaceImageFormat[] = {
         VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
@@ -364,39 +413,53 @@ void setupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface, int w
     ImGui_ImplVulkanH_CreateOrResizeWindow(
         ctx.instance, ctx.physicalDevice, ctx.device, wd, ctx.queueFamily,
         ctx.allocator, width, height, ctx.minImageCount, extraUsage);
+    return true;
 }
 
 void cleanupVulkanWindow() {
     auto& ctx = vk();
-    ImGui_ImplVulkanH_DestroyWindow(ctx.instance, ctx.device, &ctx.mainWindowData, ctx.allocator);
+    if (ctx.instance != VK_NULL_HANDLE && ctx.device != VK_NULL_HANDLE) {
+        ImGui_ImplVulkanH_DestroyWindow(ctx.instance, ctx.device, &ctx.mainWindowData, ctx.allocator);
+    }
+    ctx.mainWindowData = ImGui_ImplVulkanH_Window{};
 }
 
 void cleanupVulkan() {
     auto& ctx = vk();
     ctx.pendingUploads.clear();
-    destroyStagingBuffersImmediate();
-    if (ctx.linearSampler) {
-        vkDestroySampler(ctx.device, ctx.linearSampler, ctx.allocator);
-        ctx.linearSampler = VK_NULL_HANDLE;
+    if (ctx.device != VK_NULL_HANDLE) {
+        destroyStagingBuffersImmediate();
+        if (ctx.linearSampler) {
+            vkDestroySampler(ctx.device, ctx.linearSampler, ctx.allocator);
+            ctx.linearSampler = VK_NULL_HANDLE;
+        }
+        if (ctx.nearestSampler) {
+            vkDestroySampler(ctx.device, ctx.nearestSampler, ctx.allocator);
+            ctx.nearestSampler = VK_NULL_HANDLE;
+        }
+        if (ctx.repeatNearestSampler) {
+            vkDestroySampler(ctx.device, ctx.repeatNearestSampler, ctx.allocator);
+            ctx.repeatNearestSampler = VK_NULL_HANDLE;
+        }
+        if (ctx.uploadFence) {
+            vkDestroyFence(ctx.device, ctx.uploadFence, ctx.allocator);
+            ctx.uploadFence = VK_NULL_HANDLE;
+        }
+        if (ctx.uploadPool) {
+            vkDestroyCommandPool(ctx.device, ctx.uploadPool, ctx.allocator);
+            ctx.uploadPool = VK_NULL_HANDLE;
+        }
+        ctx.uploadCmd = VK_NULL_HANDLE;
+        vkDestroyDevice(ctx.device, ctx.allocator);
+        ctx.device = VK_NULL_HANDLE;
     }
-    if (ctx.nearestSampler) {
-        vkDestroySampler(ctx.device, ctx.nearestSampler, ctx.allocator);
-        ctx.nearestSampler = VK_NULL_HANDLE;
+    ctx.queue = VK_NULL_HANDLE;
+    ctx.physicalDevice = VK_NULL_HANDLE;
+    ctx.queueFamily = static_cast<uint32_t>(-1);
+    if (ctx.instance != VK_NULL_HANDLE) {
+        vkDestroyInstance(ctx.instance, ctx.allocator);
+        ctx.instance = VK_NULL_HANDLE;
     }
-    if (ctx.repeatNearestSampler) {
-        vkDestroySampler(ctx.device, ctx.repeatNearestSampler, ctx.allocator);
-        ctx.repeatNearestSampler = VK_NULL_HANDLE;
-    }
-    if (ctx.uploadFence) {
-        vkDestroyFence(ctx.device, ctx.uploadFence, ctx.allocator);
-        ctx.uploadFence = VK_NULL_HANDLE;
-    }
-    if (ctx.uploadPool) {
-        vkDestroyCommandPool(ctx.device, ctx.uploadPool, ctx.allocator);
-        ctx.uploadPool = VK_NULL_HANDLE;
-    }
-    vkDestroyDevice(ctx.device, ctx.allocator);
-    vkDestroyInstance(ctx.instance, ctx.allocator);
 }
 
 void frameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* drawData) {
