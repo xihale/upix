@@ -231,6 +231,10 @@ int test_crop_kernels(ncnn::VulkanDevice* vkdev, const ncnn::Option& base_opt) {
         {7, 5, 3, 1, 1, 5, 3, true, 0},
         {7, 5, 3, 0, 0, 7, 5, false, 1},
         {7, 5, 3, -1, 0, 6, 4, true, 4},
+        {8, 6, 3, -1, -1, 8, 6, true, 1},
+        {8, 6, 3, 0, 0, 8, 6, false, 3},
+        {8, 6, 3, -1, 0, 8, 6, true, 5},
+        {8, 6, 3, 0, -1, 8, 6, false, 7},
         {5, 3, 4, -1, -1, 7, 5, true, 0},
     };
 
@@ -449,6 +453,175 @@ int test_clear_and_quantize(ncnn::VulkanDevice* vkdev, const ncnn::Option& base_
                     std::cerr << "quant mismatch (" << tc.w << "x" << tc.h << ") px=" << off
                               << " c=" << c << " got=" << got << " want=" << want << "\n";
                     return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int test_accumulate_tta_tile(ncnn::VulkanDevice* vkdev, const ncnn::Option& base_opt) {
+    using upix::detail::CustomShader;
+    auto acc_pipe = upix::detail::acquire_custom_pipeline(vkdev, base_opt, CustomShader::AccumulateTtaTile,
+                                                          upix::detail::kAccumulateTtaTileComp, 32, 8, 1);
+    auto blend_pipe = upix::detail::acquire_custom_pipeline(vkdev, base_opt, CustomShader::BlendTile,
+                                                            upix::detail::kBlendTileComp, 32, 8, 1);
+    auto clear_pipe = upix::detail::acquire_custom_pipeline(vkdev, base_opt, CustomShader::Clear,
+                                                            upix::detail::kClearComp, 256, 1, 1);
+    if (!acc_pipe || !blend_pipe || !clear_pipe) {
+        std::cerr << "failed to acquire accumulate_tta_tile/blend/clear pipelines\n";
+        return 1;
+    }
+
+    ncnn::VkAllocator* blob = vkdev->acquire_blob_allocator();
+    ncnn::VkAllocator* staging = vkdev->acquire_staging_allocator();
+    upix::detail::VkAllocGuard guard{vkdev, blob, staging};
+    ncnn::Option opt = base_opt;
+    opt.blob_vkallocator = blob;
+    opt.workspace_vkallocator = blob;
+    opt.staging_vkallocator = staging;
+
+    auto fwd_dihedral = [](int x, int y, int w, int h, int t) -> std::pair<int, int> {
+        switch (t & 7) {
+        case 0:
+            return {x, y};
+        case 1:
+            return {h - 1 - y, x};
+        case 2:
+            return {w - 1 - x, h - 1 - y};
+        case 3:
+            return {y, w - 1 - x};
+        case 4:
+            return {w - 1 - x, y};
+        case 5:
+            return {h - 1 - y, w - 1 - x};
+        case 6:
+            return {x, h - 1 - y};
+        default:
+            return {y, x};
+        }
+    };
+
+    struct Case {
+        int tile_w;
+        int tile_h;
+        int src_w;
+        int src_h;
+        int off_x;
+        int off_y;
+    };
+    const Case cases[] = {
+        {5, 3, 9, 7, 1, 2},
+        {8, 6, 10, 8, 1, 1},
+    };
+    constexpr int C = 3;
+
+    for (const auto& tc : cases) {
+        for (int t = 0; t < 8; ++t) {
+            const auto [tf_w, tf_h] = upix::tta::transformed_dims(t, tc.src_w, tc.src_h);
+            ncnn::VkMat src_shape;
+            src_shape.create(tf_w, tf_h, C, 2u, 1, blob);
+            const int src_cs = static_cast<int>(src_shape.cstep);
+            const int tf_pixels = tf_w * tf_h;
+            std::vector<float> src_vals(static_cast<size_t>(C) * static_cast<size_t>(src_cs), 0.0f);
+            std::vector<uint8_t> src_f16(src_vals.size() * 2, 0u);
+            for (int c = 0; c < C; ++c) {
+                for (int px = 0; px < tf_pixels; ++px) {
+                    const size_t idx = static_cast<size_t>(c) * static_cast<size_t>(src_cs) + static_cast<size_t>(px);
+                    const float raw = static_cast<float>((c * 61 + px * 17 + t * 7 + 5) % 239) / 239.0f;
+                    const uint16_t h = float_to_fp16_trunc(raw);
+                    src_f16[idx * 2] = static_cast<uint8_t>(h & 0xFFu);
+                    src_f16[idx * 2 + 1] = static_cast<uint8_t>(h >> 8);
+                    src_vals[idx] = fp16_bits_to_float(h);
+                }
+            }
+
+            auto tta_acc_res = upix::detail::allocate_tta_tile_acc(tc.tile_w, tc.tile_h, C, blob);
+            if (!tta_acc_res) {
+                std::cerr << "allocate_tta_tile_acc failed\n";
+                return 1;
+            }
+            ncnn::VkMat tta_acc = *tta_acc_res;
+
+            ncnn::VkCompute cmd(vkdev);
+            std::vector<ncnn::VkMat> keep;
+            ncnn::VkMat src_gpu;
+            if (!upix::detail::stage_raw_input(cmd, staging, src_f16.data(), src_f16.size(), 2u, opt, src_gpu, keep)) {
+                std::cerr << "accumulate_tta_tile staging failed\n";
+                return 1;
+            }
+            src_gpu.dims = 3;
+            src_gpu.w = tf_w;
+            src_gpu.h = tf_h;
+            src_gpu.c = C;
+            src_gpu.cstep = src_shape.cstep;
+
+            upix::detail::BlendTileParams bp{};
+            bp.tile_out_inner_w = tc.tile_w;
+            bp.tile_out_inner_h = tc.tile_h;
+            bp.channels = C;
+            bp.out_width = tc.tile_w;
+            bp.out_height = tc.tile_h;
+            bp.tile_out_full_w = tc.src_w;
+            bp.tile_out_full_h = tc.src_h;
+            bp.src_offset_x = tc.off_x;
+            bp.src_offset_y = tc.off_y;
+            bp.clip_y0 = 0;
+            bp.clip_y1 = tc.tile_h;
+
+            // Exercise both overwrite (accumulate=false) and add (accumulate=true).
+            upix::detail::record_accumulate_tta_tile(cmd, acc_pipe.get(), src_gpu, tta_acc, bp, t, false, 0.25f);
+            upix::detail::record_accumulate_tta_tile(cmd, acc_pipe.get(), src_gpu, tta_acc, bp, t, true, 0.50f);
+
+            // Also verify kBlendTileComp with non-zero transform_id (exercises fwd_dihedral + load_half fallback).
+            const int pixels = tc.tile_w * tc.tile_h;
+            ncnn::VkMat blend_acc;
+            blend_acc.create(pixels * C, 4u, 1, blob);
+            ncnn::VkMat blend_wgt;
+            blend_wgt.create(pixels, 4u, 1, blob);
+            upix::detail::record_clear_acc_weight(cmd, clear_pipe.get(), blend_acc, pixels * C, blend_wgt, pixels);
+            bp.transform_id = t;
+            bp.weight_scale = 1.0f;
+            upix::detail::record_blend_tile(cmd, blend_pipe.get(), src_gpu, blend_acc, blend_wgt, bp);
+
+            ncnn::Mat tta_dl;
+            ncnn::Mat blend_dl;
+            cmd.record_clone(tta_acc, tta_dl, opt);
+            cmd.record_clone(blend_acc, blend_dl, opt);
+            if (cmd.submit_and_wait() != 0 || tta_dl.data == nullptr || blend_dl.data == nullptr) {
+                std::cerr << "accumulate_tta_tile submit failed for t=" << t << "\n";
+                return 1;
+            }
+
+            const auto* got_tta = static_cast<const uint16_t*>(tta_dl.data);
+            const auto* got_blend = static_cast<const float*>(blend_dl.data);
+            for (int y = 0; y < tc.tile_h; ++y) {
+                for (int x = 0; x < tc.tile_w; ++x) {
+                    const auto [fx, fy] = fwd_dihedral(tc.off_x + x, tc.off_y + y, tc.src_w, tc.src_h, t);
+                    const int tf_xy = fy * tf_w + fx;
+                    for (int c = 0; c < C; ++c) {
+                        const float src_v =
+                            src_vals[static_cast<size_t>(c) * static_cast<size_t>(src_cs) + static_cast<size_t>(tf_xy)];
+                        const size_t tta_off = static_cast<size_t>(c) * tta_acc.cstep +
+                                               static_cast<size_t>(y) * static_cast<size_t>(tta_acc.w) +
+                                               static_cast<size_t>(x);
+                        const float got_v = fp16_bits_to_float(got_tta[tta_off]);
+                        const float want_v = src_v * 0.75f;
+                        if (std::fabs(got_v - want_v) > 1.0f / 256.0f) {
+                            std::cerr << "accumulate_tta_tile mismatch t=" << t << " (" << x << "," << y << "," << c
+                                      << ") got=" << got_v << " want=" << want_v << "\n";
+                            return 1;
+                        }
+                        const size_t blend_off =
+                            (static_cast<size_t>(y) * static_cast<size_t>(tc.tile_w) + static_cast<size_t>(x)) *
+                                static_cast<size_t>(C) +
+                            static_cast<size_t>(c);
+                        if (std::fabs(got_blend[blend_off] - src_v) > 1.0f / 512.0f) {
+                            std::cerr << "blend_tile dihedral mismatch t=" << t << " (" << x << "," << y << "," << c
+                                      << ") got=" << got_blend[blend_off] << " want=" << src_v << "\n";
+                            return 1;
+                        }
+                    }
                 }
             }
         }
@@ -799,6 +972,7 @@ int main() {
                 if (rc == 0) rc = test_chw_to_hwc_roundtrip(vkdev, opt);
                 if (rc == 0) rc = test_crop_kernels(vkdev, opt);
                 if (rc == 0) rc = test_clear_and_quantize(vkdev, opt);
+                if (rc == 0) rc = test_accumulate_tta_tile(vkdev, opt);
             }
         }
         ncnn::destroy_gpu_instance();
