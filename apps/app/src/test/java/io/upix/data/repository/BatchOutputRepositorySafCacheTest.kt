@@ -631,6 +631,242 @@ class BatchOutputRepositorySafCacheTest {
         )
     }
 
+    @Test
+    fun firstReadyOutputPairShortCircuitsLazilyAndReadyOutputUrisPreservesDistinctOrder() {
+        val app = RuntimeEnvironment.getApplication()
+        val repo = BatchOutputRepository(app)
+
+        // Overwrite branch: two SAF folders; first input has a backup in dir1, second is in dir2.
+        // firstReadyOutputPair must short-circuit on input 0 without querying dir2 at all.
+        val dir1 = "primary:lazy_dir1"
+        val dir2 = "primary:lazy_dir2"
+        provider.ensureDirectory(dir1)
+        provider.ensureDirectory(dir2)
+        val tree1 = DocumentsContract.buildTreeDocumentUri(AUTHORITY, dir1)
+        val tree2 = DocumentsContract.buildTreeDocumentUri(AUTHORITY, dir2)
+        val orig1 = provider.addFile(dir1, "a.png", "image/png", byteArrayOf(1))
+        val orig2 = provider.addFile(dir2, "b.png", "image/png", byteArrayOf(2))
+        val bak1Dir = provider.addSubDirectory(dir1, ".bak")
+        val bak2Dir = provider.addSubDirectory(dir2, ".bak")
+        val bak1Doc = provider.addFile(bak1Dir, "a.png", "image/png", byteArrayOf(9))
+        val bak2Doc = provider.addFile(bak2Dir, "b.png", "image/png", byteArrayOf(8))
+
+        val input1 = ResolvedImageInput(
+            uri = DocumentsContract.buildDocumentUriUsingTree(tree1, orig1),
+            displayName = "a.png"
+        )
+        val input2 = ResolvedImageInput(
+            uri = DocumentsContract.buildDocumentUriUsingTree(tree2, orig2),
+            displayName = "b.png"
+        )
+        val overwriteOutDir = BatchOutputDirectory(
+            batchId = "lazy_overwrite",
+            displayPath = tree1.toString(),
+            outputDirectoryUri = tree1.toString(),
+            overwriteOriginal = true,
+            backupOriginal = true
+        )
+
+        provider.resetCounters()
+        val firstPair = repo.firstReadyOutputPair(overwriteOutDir, listOf(input1, input2))
+        assertEquals(
+            ReadyOutputPair(
+                inputUri = DocumentsContract.buildDocumentUriUsingTree(tree1, bak1Doc).toString(),
+                outputUri = input1.uri.toString()
+            ),
+            firstPair
+        )
+        assertEquals(1, provider.queryCountFor(dir1))
+        assertEquals(1, provider.queryCountFor(bak1Dir))
+        assertEquals(0, provider.queryCountFor(dir2))
+        assertEquals(0, provider.queryCountFor(bak2Dir))
+
+        // Distinct ordering across duplicate inputs in overwrite branch
+        val overwritePairs = repo.readyOutputPairs(overwriteOutDir, listOf(input1, input1, input2))
+        assertEquals(
+            listOf(
+                ReadyOutputPair(
+                    inputUri = DocumentsContract.buildDocumentUriUsingTree(tree1, bak1Doc).toString(),
+                    outputUri = input1.uri.toString()
+                ),
+                ReadyOutputPair(
+                    inputUri = DocumentsContract.buildDocumentUriUsingTree(tree2, bak2Doc).toString(),
+                    outputUri = input2.uri.toString()
+                )
+            ),
+            overwritePairs
+        )
+        assertEquals(
+            listOf(input1.uri.toString(), input2.uri.toString()),
+            repo.readyOutputUris(overwriteOutDir, listOf(input1, input1, input2))
+        )
+
+        // SAF output branch: distinct ordering and firstReadyOutputPair consistency
+        val safOutDirId = "primary:ready_saf"
+        provider.ensureDirectory(safOutDirId)
+        val safOutDirUri = dirUri(safOutDirId)
+        val outA = provider.addFile(safOutDirId, "a.png", "image/png", byteArrayOf(1))
+        val outB = provider.addFile(safOutDirId, "b.png", "image/png", byteArrayOf(2))
+        val safOutDir = BatchOutputDirectory(
+            batchId = "ready_saf",
+            displayPath = safOutDirUri.toString(),
+            outputDirectoryUri = safOutDirUri.toString(),
+            overwriteOriginal = false
+        )
+        val safInputs = listOf(
+            ResolvedImageInput(uri = Uri.parse("file:///tmp/1/a.png"), displayName = "a.png"),
+            ResolvedImageInput(uri = Uri.parse("file:///tmp/2/a.png"), displayName = "a.png"),
+            ResolvedImageInput(uri = Uri.parse("file:///tmp/1/missing.png"), displayName = "missing.png"),
+            ResolvedImageInput(uri = Uri.parse("file:///tmp/1/b.png"), displayName = "b.png")
+        )
+        val expectedOutAUri = DocumentsContract.buildDocumentUriUsingTree(safOutDirUri, outA).toString()
+        val expectedOutBUri = DocumentsContract.buildDocumentUriUsingTree(safOutDirUri, outB).toString()
+
+        assertEquals(
+            ReadyOutputPair(inputUri = "file:///tmp/1/a.png", outputUri = expectedOutAUri),
+            repo.firstReadyOutputPair(safOutDir, safInputs)
+        )
+        assertEquals(
+            listOf(expectedOutAUri, expectedOutBUri),
+            repo.readyOutputUris(safOutDir, safInputs)
+        )
+    }
+
+    @Test
+    fun prepareOutputDirectoryCoversAllFourBranchesWithConsistentBatchFields() {
+        val app = RuntimeEnvironment.getApplication()
+        val repo = BatchOutputRepository(app)
+
+        val prefDirId = "primary:pref_root"
+        provider.ensureDirectory(prefDirId)
+        val prefTreeUri = DocumentsContract.buildTreeDocumentUri(AUTHORITY, prefDirId)
+        val resumeUri = dirUri(prefDirId).toString()
+
+        // 1. resumeOutputDirectoryUri branch
+        val fromResumeUri = repo.prepareOutputDirectory(
+            source = "file:///tmp/sample.png",
+            modelName = "realesrgan",
+            preferredTreeUri = null,
+            overwriteOriginal = false,
+            backupOriginal = true,
+            processNestedFolders = false,
+            resumeOutputDirectory = "Custom Display",
+            resumeOutputDirectoryUri = resumeUri,
+            resumeOverwriteOriginal = true,
+            resumeBackupOriginal = false
+        )
+        assertEquals("Custom Display", fromResumeUri.displayPath)
+        assertEquals(resumeUri, fromResumeUri.outputDirectoryUri)
+        assertNull(fromResumeUri.internalDirectory)
+        assertTrue(fromResumeUri.overwriteOriginal)
+        assertFalse(fromResumeUri.backupOriginal)
+        assertFalse(fromResumeUri.processNestedFolders)
+
+        // 2. resumeOutputDirectory content:// branch
+        val fromResumeContentDir = repo.prepareOutputDirectory(
+            source = "file:///tmp/sample.png",
+            modelName = "realesrgan",
+            preferredTreeUri = null,
+            overwriteOriginal = true,
+            backupOriginal = true,
+            processNestedFolders = true,
+            resumeOutputDirectory = resumeUri,
+            resumeOutputDirectoryUri = null,
+            resumeOverwriteOriginal = null,
+            resumeBackupOriginal = null
+        )
+        assertEquals(fromResumeUri.batchId, fromResumeContentDir.batchId)
+        assertEquals(resumeUri, fromResumeContentDir.displayPath)
+        assertEquals(resumeUri, fromResumeContentDir.outputDirectoryUri)
+        assertNull(fromResumeContentDir.internalDirectory)
+        assertTrue(fromResumeContentDir.overwriteOriginal)
+        assertTrue(fromResumeContentDir.backupOriginal)
+        assertTrue(fromResumeContentDir.processNestedFolders)
+
+        // 3. preferredTreeUri branch
+        val fromPreferredTree = repo.prepareOutputDirectory(
+            source = "file:///tmp/sample.png",
+            modelName = "realesrgan",
+            preferredTreeUri = prefTreeUri.toString(),
+            overwriteOriginal = false,
+            backupOriginal = true,
+            processNestedFolders = false,
+            resumeOutputDirectory = null,
+            resumeOutputDirectoryUri = null,
+            resumeOverwriteOriginal = null,
+            resumeBackupOriginal = null
+        )
+        val expectedRootDocUri = DocumentsContract.buildDocumentUriUsingTree(prefTreeUri, prefDirId).toString()
+        assertEquals(fromResumeUri.batchId, fromPreferredTree.batchId)
+        assertEquals(expectedRootDocUri, fromPreferredTree.displayPath)
+        assertEquals(expectedRootDocUri, fromPreferredTree.outputDirectoryUri)
+        assertNull(fromPreferredTree.internalDirectory)
+        assertFalse(fromPreferredTree.overwriteOriginal)
+        assertFalse(fromPreferredTree.backupOriginal)
+        assertFalse(fromPreferredTree.processNestedFolders)
+
+        // 4. internalDirectory fallback branch
+        val fallbackDir = File(tempFolder.root, "prepared_internal")
+        val fromInternalFallback = repo.prepareOutputDirectory(
+            source = "file:///tmp/sample.png",
+            modelName = "realesrgan",
+            preferredTreeUri = null,
+            overwriteOriginal = false,
+            backupOriginal = true,
+            processNestedFolders = true,
+            resumeOutputDirectory = fallbackDir.absolutePath,
+            resumeOutputDirectoryUri = null,
+            resumeOverwriteOriginal = null,
+            resumeBackupOriginal = null
+        )
+        assertEquals(fromResumeUri.batchId, fromInternalFallback.batchId)
+        assertEquals(fallbackDir.absolutePath, fromInternalFallback.displayPath)
+        assertNull(fromInternalFallback.outputDirectoryUri)
+        assertEquals(fallbackDir, fromInternalFallback.internalDirectory)
+        assertTrue(fallbackDir.exists())
+        assertFalse(fromInternalFallback.overwriteOriginal)
+        assertFalse(fromInternalFallback.backupOriginal)
+        assertTrue(fromInternalFallback.processNestedFolders)
+    }
+
+    @Test
+    fun safDirectoryIndexRecordCreatedAndDeletedIgnoreExpiredEntriesWithoutThrowing() {
+        val app = RuntimeEnvironment.getApplication()
+        var nowMs = 1_000L
+        val repo = BatchOutputRepository(
+            context = app,
+            clockMs = { nowMs },
+            maxCachedDirectories = 4,
+            cacheIdleTtlMs = 2_000L
+        )
+
+        val dirId = "primary:ttl_record"
+        provider.ensureDirectory(dirId)
+        val parentUri = dirUri(dirId)
+        val outDir = BatchOutputDirectory(
+            batchId = "ttl_record",
+            displayPath = parentUri.toString(),
+            outputDirectoryUri = parentUri.toString(),
+            overwriteOriginal = false
+        )
+        val input = ResolvedImageInput(uri = Uri.parse("file:///tmp/new.png"), displayName = "new.png")
+
+        // Warm cache at t=1000.
+        assertFalse(repo.isOutputReady(outDir, input))
+        assertEquals(1, provider.queryCountFor(dirId))
+
+        // Expire entry (t=5000 > 1000 + 2000), then commitOutput (triggers getOrLoad + createAndRecordChildDocument).
+        nowMs = 5_000L
+        val tempFile = File(tempFolder.root, "ttl_new.png").apply { writeBytes(byteArrayOf(7, 8)) }
+        val commitRes = repo.commitOutput(outDir, input, tempFile)
+        assertTrue(commitRes.isSuccess)
+        assertEquals(2, provider.queryCountFor(dirId))
+
+        // Immediately within TTL, isOutputReady sees the recorded child without re-querying SAF.
+        assertTrue(repo.isOutputReady(outDir, input))
+        assertEquals(2, provider.queryCountFor(dirId))
+    }
+
     private fun dirUri(documentId: String): Uri {
         val treeUri = DocumentsContract.buildTreeDocumentUri(AUTHORITY, documentId)
         return DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId)

@@ -110,19 +110,28 @@ class BatchOutputRepository internal constructor(
         val sourceFolderName = sourceFolderName(source)
         val resolvedOverwrite = resumeOverwriteOriginal ?: overwriteOriginal
         val resolvedBackup = if (resolvedOverwrite) (resumeBackupOriginal ?: backupOriginal) else false
+        fun buildDirectory(
+            displayPath: String,
+            outputDirectoryUri: String? = null,
+            internalDirectory: File? = null
+        ) = BatchOutputDirectory(
+            batchId = batchId,
+            displayPath = displayPath,
+            outputDirectoryUri = outputDirectoryUri,
+            internalDirectory = internalDirectory,
+            overwriteOriginal = resolvedOverwrite,
+            backupOriginal = resolvedBackup,
+            processNestedFolders = processNestedFolders
+        )
+
         val normalizedResumeUri = resumeOutputDirectoryUri.orEmpty().trim()
         if (normalizedResumeUri.isNotBlank()) {
             val parsedResumeUri = parseUri(normalizedResumeUri)
             if (parsedResumeUri != null && !parsedResumeUri.scheme.isNullOrBlank()) {
                 val displayPath = resumeOutputDirectory?.takeIf { it.isNotBlank() } ?: parsedResumeUri.toString()
-                return BatchOutputDirectory(
-                    batchId = batchId,
+                return buildDirectory(
                     displayPath = displayPath,
-                    outputDirectoryUri = parsedResumeUri.toString(),
-                    internalDirectory = null,
-                    overwriteOriginal = resolvedOverwrite,
-                    backupOriginal = resolvedBackup,
-                    processNestedFolders = processNestedFolders
+                    outputDirectoryUri = parsedResumeUri.toString()
                 )
             }
         }
@@ -131,14 +140,9 @@ class BatchOutputRepository internal constructor(
         if (normalizedResumeDirectory.startsWith(CONTENT_SCHEME_PREFIX, ignoreCase = true)) {
             val parsedResumeDirectoryUri = parseUri(normalizedResumeDirectory)
             if (parsedResumeDirectoryUri != null && !parsedResumeDirectoryUri.scheme.isNullOrBlank()) {
-                return BatchOutputDirectory(
-                    batchId = batchId,
+                return buildDirectory(
                     displayPath = normalizedResumeDirectory,
-                    outputDirectoryUri = parsedResumeDirectoryUri.toString(),
-                    internalDirectory = null,
-                    overwriteOriginal = resolvedOverwrite,
-                    backupOriginal = resolvedBackup,
-                    processNestedFolders = processNestedFolders
+                    outputDirectoryUri = parsedResumeDirectoryUri.toString()
                 )
             }
         }
@@ -153,14 +157,9 @@ class BatchOutputRepository internal constructor(
                 )
             }
             if (outputDirectoryUri != null) {
-                return BatchOutputDirectory(
-                    batchId = batchId,
+                return buildDirectory(
                     displayPath = outputDirectoryUri.toString(),
-                    outputDirectoryUri = outputDirectoryUri.toString(),
-                    internalDirectory = null,
-                    overwriteOriginal = resolvedOverwrite,
-                    backupOriginal = resolvedBackup,
-                    processNestedFolders = processNestedFolders
+                    outputDirectoryUri = outputDirectoryUri.toString()
                 )
             }
         }
@@ -176,14 +175,9 @@ class BatchOutputRepository internal constructor(
         if (!internalDirectory.exists()) {
             internalDirectory.mkdirs()
         }
-        return BatchOutputDirectory(
-            batchId = batchId,
+        return buildDirectory(
             displayPath = internalDirectory.absolutePath,
-            outputDirectoryUri = null,
-            internalDirectory = internalDirectory,
-            overwriteOriginal = resolvedOverwrite,
-            backupOriginal = resolvedBackup,
-            processNestedFolders = processNestedFolders
+            internalDirectory = internalDirectory
         )
     }
 
@@ -228,120 +222,63 @@ class BatchOutputRepository internal constructor(
     override fun firstReadyOutputPair(
         outputDirectory: BatchOutputDirectory,
         inputs: List<ResolvedImageInput>
-    ): ReadyOutputPair? {
-        if (inputs.isEmpty()) {
-            return null
-        }
-        if (outputDirectory.overwriteOriginal) {
-            inputs.forEach { input ->
-                val backupUri = readableBackupUriForInput(input)
-                if (backupUri != null) {
-                    return ReadyOutputPair(inputUri = backupUri, outputUri = input.uri.toString())
-                }
-            }
-            return null
-        }
-
-        val outputDirectoryUri = outputDirectory.outputDirectoryUri.orEmpty()
-        if (outputDirectoryUri.isBlank()) {
-            val internalDirectory = outputDirectory.internalDirectory ?: return null
-            inputs.forEach { input ->
-                val outputFile = File(internalDirectory, outputNameFor(outputDirectory, input))
-                if (outputFile.exists()) {
-                    return ReadyOutputPair(
-                        inputUri = input.uri.toString(),
-                        outputUri = Uri.fromFile(outputFile).toString()
-                    )
-                }
-            }
-            return null
-        }
-
-        val parsedDirectoryUri = parseUri(outputDirectoryUri) ?: return null
-        inputs.forEach { input ->
-            val outputUri = findChildDocumentUri(
-                parentDocumentUri = parsedDirectoryUri,
-                displayName = outputNameFor(outputDirectory, input),
-                expectDirectory = false
-            )
-            if (outputUri != null) {
-                return ReadyOutputPair(
-                    inputUri = input.uri.toString(),
-                    outputUri = outputUri.toString()
-                )
-            }
-        }
-        return null
-    }
+    ): ReadyOutputPair? = readyOutputPairSequence(outputDirectory, inputs).firstOrNull()
 
     override fun readyOutputPairs(
         outputDirectory: BatchOutputDirectory,
         inputs: List<ResolvedImageInput>
-    ): List<ReadyOutputPair> {
-        if (inputs.isEmpty()) {
-            return emptyList()
-        }
-        val seenOutputs = HashSet<String>(inputs.size)
-        if (outputDirectory.overwriteOriginal) {
-            return buildList(inputs.size) {
-                inputs.forEach { input ->
-                    val backupUri = readableBackupUriForInput(input) ?: return@forEach
-                    val outputUri = input.uri.toString()
-                    if (seenOutputs.add(outputUri)) {
-                        add(ReadyOutputPair(inputUri = backupUri, outputUri = outputUri))
-                    }
-                }
-            }
-        }
-
-        val outputDirectoryUri = outputDirectory.outputDirectoryUri.orEmpty()
-        if (outputDirectoryUri.isBlank()) {
-            val internalDirectory = outputDirectory.internalDirectory ?: return emptyList()
-            return buildList(inputs.size) {
-                inputs.forEach { input ->
-                    val outputFile = File(internalDirectory, outputNameFor(outputDirectory, input))
-                    if (outputFile.exists()) {
-                        val outputUri = Uri.fromFile(outputFile).toString()
-                        if (seenOutputs.add(outputUri)) {
-                            add(
-                                ReadyOutputPair(
-                                    inputUri = input.uri.toString(),
-                                    outputUri = outputUri
-                                )
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        val parsedDirectoryUri = parseUri(outputDirectoryUri) ?: return emptyList()
-        return buildList(inputs.size) {
-            inputs.forEach { input ->
-                val outputUri = findChildDocumentUri(
-                    parentDocumentUri = parsedDirectoryUri,
-                    displayName = outputNameFor(outputDirectory, input),
-                    expectDirectory = false
-                )
-                if (outputUri != null) {
-                    val outputUriString = outputUri.toString()
-                    if (seenOutputs.add(outputUriString)) {
-                        add(
-                            ReadyOutputPair(
-                                inputUri = input.uri.toString(),
-                                outputUri = outputUriString
-                            )
-                        )
-                    }
-                }
-            }
-        }
-    }
+    ): List<ReadyOutputPair> =
+        readyOutputPairSequence(outputDirectory, inputs)
+            .distinctBy { it.outputUri }
+            .toList()
 
     override fun readyOutputUris(
         outputDirectory: BatchOutputDirectory,
         inputs: List<ResolvedImageInput>
     ): List<String> = readyOutputPairs(outputDirectory, inputs).map { it.outputUri }
+
+    private fun readyOutputPairSequence(
+        outputDirectory: BatchOutputDirectory,
+        inputs: List<ResolvedImageInput>
+    ): Sequence<ReadyOutputPair> {
+        if (inputs.isEmpty()) {
+            return emptySequence()
+        }
+        if (outputDirectory.overwriteOriginal) {
+            return inputs.asSequence().mapNotNull { input ->
+                val backupUri = readableBackupUriForInput(input) ?: return@mapNotNull null
+                ReadyOutputPair(inputUri = backupUri, outputUri = input.uri.toString())
+            }
+        }
+
+        val outputDirectoryUri = outputDirectory.outputDirectoryUri.orEmpty()
+        if (outputDirectoryUri.isBlank()) {
+            val internalDirectory = outputDirectory.internalDirectory ?: return emptySequence()
+            return inputs.asSequence().mapNotNull { input ->
+                val outputFile = File(internalDirectory, outputNameFor(outputDirectory, input))
+                if (!outputFile.exists()) {
+                    return@mapNotNull null
+                }
+                ReadyOutputPair(
+                    inputUri = input.uri.toString(),
+                    outputUri = Uri.fromFile(outputFile).toString()
+                )
+            }
+        }
+
+        val parsedDirectoryUri = parseUri(outputDirectoryUri) ?: return emptySequence()
+        return inputs.asSequence().mapNotNull { input ->
+            val outputUri = findChildDocumentUri(
+                parentDocumentUri = parsedDirectoryUri,
+                displayName = outputNameFor(outputDirectory, input),
+                expectDirectory = false
+            ) ?: return@mapNotNull null
+            ReadyOutputPair(
+                inputUri = input.uri.toString(),
+                outputUri = outputUri.toString()
+            )
+        }
+    }
 
     /** Where the .bak backup of [input] lives: file system or SAF documents. */
     private sealed interface BackupTarget {
@@ -1247,27 +1184,13 @@ class BatchOutputRepository internal constructor(
         }
 
         var createFailure: Throwable? = null
-        val createdUri = runCatching {
-            DocumentsContract.createDocument(
-                contentResolver,
-                parentDocumentUri,
-                mimeType,
-                displayName
-            )
-        }.onFailure { throwable ->
-            createFailure = throwable
-        }.getOrNull()
-
-        if (createdUri != null) {
-            safDirectoryIndex.recordCreated(
-                parentDocumentUri = parentDocumentUri,
-                child = ChildDocument(
-                    uri = createdUri,
-                    displayName = displayName,
-                    lastModifiedMs = System.currentTimeMillis(),
-                    isDirectory = expectDirectory
-                )
-            )
+        createAndRecordChildDocument(
+            parentDocumentUri = parentDocumentUri,
+            displayName = displayName,
+            mimeType = mimeType,
+            isDirectory = expectDirectory,
+            onFailure = { createFailure = it }
+        )?.let { createdUri ->
             return ResolvedChildDocument(uri = createdUri, fromCache = false)
         }
 
@@ -1294,24 +1217,12 @@ class BatchOutputRepository internal constructor(
                 )?.let { existingUri ->
                     return ResolvedChildDocument(uri = existingUri, fromCache = true)
                 }
-                val candidateUri = runCatching {
-                    DocumentsContract.createDocument(
-                        contentResolver,
-                        parentDocumentUri,
-                        mimeType,
-                        candidateName
-                    )
-                }.getOrNull()
-                if (candidateUri != null) {
-                    safDirectoryIndex.recordCreated(
-                        parentDocumentUri = parentDocumentUri,
-                        child = ChildDocument(
-                            uri = candidateUri,
-                            displayName = candidateName,
-                            lastModifiedMs = System.currentTimeMillis(),
-                            isDirectory = false
-                        )
-                    )
+                createAndRecordChildDocument(
+                    parentDocumentUri = parentDocumentUri,
+                    displayName = candidateName,
+                    mimeType = mimeType,
+                    isDirectory = false
+                )?.let { candidateUri ->
                     return ResolvedChildDocument(uri = candidateUri, fromCache = false)
                 }
             }
@@ -1319,6 +1230,36 @@ class BatchOutputRepository internal constructor(
 
         val messageSuffix = createFailure?.message?.let { message -> ": $message" }.orEmpty()
         throw IOException("Failed to create output document: $displayName$messageSuffix", createFailure)
+    }
+
+    private fun createAndRecordChildDocument(
+        parentDocumentUri: Uri,
+        displayName: String,
+        mimeType: String,
+        isDirectory: Boolean,
+        onFailure: ((Throwable) -> Unit)? = null
+    ): Uri? {
+        val createdUri = runCatching {
+            DocumentsContract.createDocument(
+                contentResolver,
+                parentDocumentUri,
+                mimeType,
+                displayName
+            )
+        }.onFailure { throwable ->
+            onFailure?.invoke(throwable)
+        }.getOrNull() ?: return null
+
+        safDirectoryIndex.recordCreated(
+            parentDocumentUri = parentDocumentUri,
+            child = ChildDocument(
+                uri = createdUri,
+                displayName = displayName,
+                lastModifiedMs = System.currentTimeMillis(),
+                isDirectory = isDirectory
+            )
+        )
+        return createdUri
     }
 
     private fun outputNameWithRetrySuffix(
@@ -1434,14 +1375,7 @@ class BatchOutputRepository internal constructor(
             val parentKey = parentDocumentUri.toString()
             val now = clockMs()
             synchronized(cacheLock) {
-                val existing = entries[parentKey]
-                if (existing != null) {
-                    if (!isExpired(existing, now)) {
-                        existing.lastAccessedMs = now
-                        return existing
-                    }
-                    entries.remove(parentKey)
-                }
+                getOrEvictLocked(parentKey, now)?.let { return it }
             }
 
             val dirLock = dirLocks.computeIfAbsent(parentKey) { Any() }
@@ -1449,25 +1383,10 @@ class BatchOutputRepository internal constructor(
                 val nowAfterLock = clockMs()
                 val genBeforeLoad: Long
                 synchronized(cacheLock) {
-                    val existing = entries[parentKey]
-                    if (existing != null) {
-                        if (!isExpired(existing, nowAfterLock)) {
-                            existing.lastAccessedMs = nowAfterLock
-                            return existing
-                        }
-                        entries.remove(parentKey)
-                    }
+                    getOrEvictLocked(parentKey, nowAfterLock)?.let { return it }
                     genBeforeLoad = clearGeneration
                 }
-                val children = loader(parentDocumentUri) ?: return null
-                val loadedAt = clockMs()
-                val newEntry = DirectoryIndexEntry.from(children, loadedAt)
-                synchronized(cacheLock) {
-                    if (clearGeneration == genBeforeLoad) {
-                        entries[parentKey] = newEntry
-                    }
-                }
-                return newEntry
+                return loadAndStore(parentKey, parentDocumentUri, genBeforeLoad, loader)
             }
         }
 
@@ -1478,42 +1397,53 @@ class BatchOutputRepository internal constructor(
             val parentKey = parentDocumentUri.toString()
             val dirLock = dirLocks.computeIfAbsent(parentKey) { Any() }
             synchronized(dirLock) {
-                val genBeforeLoad: Long
-                synchronized(cacheLock) {
+                val genBeforeLoad = synchronized(cacheLock) {
                     entries.remove(parentKey)
-                    genBeforeLoad = clearGeneration
+                    clearGeneration
                 }
-                val children = loader(parentDocumentUri) ?: return null
-                val loadedAt = clockMs()
-                val newEntry = DirectoryIndexEntry.from(children, loadedAt)
-                synchronized(cacheLock) {
-                    if (clearGeneration == genBeforeLoad) {
-                        entries[parentKey] = newEntry
-                    }
-                }
-                return newEntry
+                return loadAndStore(parentKey, parentDocumentUri, genBeforeLoad, loader)
             }
         }
 
         fun recordCreated(parentDocumentUri: Uri, child: ChildDocument) {
-            val parentKey = parentDocumentUri.toString()
-            val now = clockMs()
-            val entry = synchronized(cacheLock) {
-                val existing = entries[parentKey]
-                if (existing != null && !isExpired(existing, now)) {
-                    existing.lastAccessedMs = now
-                    existing
-                } else {
-                    null
-                }
-            }
-            entry?.putChild(child)
+            findActiveEntry(parentDocumentUri)?.putChild(child)
         }
 
         fun recordDeleted(parentDocumentUri: Uri, childUri: Uri) {
+            findActiveEntry(parentDocumentUri)?.removeByUri(childUri)
+        }
+
+        private fun getOrEvictLocked(parentKey: String, nowMs: Long): DirectoryIndexEntry? {
+            val existing = entries[parentKey] ?: return null
+            if (!isExpired(existing, nowMs)) {
+                existing.lastAccessedMs = nowMs
+                return existing
+            }
+            entries.remove(parentKey)
+            return null
+        }
+
+        private fun loadAndStore(
+            parentKey: String,
+            parentDocumentUri: Uri,
+            genBeforeLoad: Long,
+            loader: (Uri) -> List<ChildDocument>?
+        ): DirectoryIndexEntry? {
+            val children = loader(parentDocumentUri) ?: return null
+            val loadedAt = clockMs()
+            val newEntry = DirectoryIndexEntry.from(children, loadedAt)
+            synchronized(cacheLock) {
+                if (clearGeneration == genBeforeLoad) {
+                    entries[parentKey] = newEntry
+                }
+            }
+            return newEntry
+        }
+
+        private fun findActiveEntry(parentDocumentUri: Uri): DirectoryIndexEntry? {
             val parentKey = parentDocumentUri.toString()
             val now = clockMs()
-            val entry = synchronized(cacheLock) {
+            return synchronized(cacheLock) {
                 val existing = entries[parentKey]
                 if (existing != null && !isExpired(existing, now)) {
                     existing.lastAccessedMs = now
@@ -1522,7 +1452,6 @@ class BatchOutputRepository internal constructor(
                     null
                 }
             }
-            entry?.removeByUri(childUri)
         }
 
         private fun isExpired(entry: DirectoryIndexEntry, nowMs: Long): Boolean {
