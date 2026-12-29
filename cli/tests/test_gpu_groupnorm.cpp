@@ -255,6 +255,9 @@ struct CaseSpec {
     int expected_out_pack;
     int affine;
     uint32_t seed;
+    uint64_t expected_dispatches_fp16; // 0 = only check > 0 (e.g. unpack fallback)
+    uint64_t expected_dispatches_fp32; // 0 = only check > 0
+    uint32_t min_expected_blocks;      // 0 = don't assert n_blocks lower bound
 };
 
 int run_parity_suite(ncnn::VulkanDevice* dev, const ncnn::Option& base_opt, const char* profile_tag,
@@ -271,25 +274,44 @@ int run_parity_suite(ncnn::VulkanDevice* dev, const ncnn::Option& base_opt, cons
 
     const CaseSpec cases[] = {
         // pack1: odd spatial dims, h > 32, affine=0/1
-        {"pack1_3d_odd_affine1", 3, 37, 41, 6, 2, 1, 1, 1, 101},
-        {"pack1_3d_odd_affine0", 3, 37, 41, 6, 2, 1, 1, 0, 102},
-        // pack1: 1D and 2D blobs (including odd w and odd channels_g)
-        {"pack1_1d_odd_cg", 1, 1, 1, 6, 2, 1, 1, 1, 103},
-        {"pack1_2d_odd_w", 2, 19, 1, 6, 2, 1, 1, 1, 104},
-        // pack4: h > 32 and h < 32, affine=0/1, 1D/2D/3D
-        {"pack4_3d_large_affine1", 3, 64, 64, 16, 4, 4, 4, 1, 201},
-        {"pack4_3d_small_affine0", 3, 13, 7, 16, 4, 4, 4, 0, 202},
-        {"pack4_1d_affine1", 1, 1, 1, 16, 4, 4, 4, 1, 203},
-        {"pack4_2d_affine1", 2, 23, 1, 16, 4, 4, 4, 1, 204},
+        {"pack1_3d_odd_affine1", 3, 37, 41, 6, 2, 1, 1, 1, 101, 2, 2, 2},
+        {"pack1_3d_odd_affine0", 3, 37, 41, 6, 2, 1, 1, 0, 102, 2, 2, 2},
+        // pack1: 1D and 2D blobs with odd cstep and odd channels_g (group > 1):
+        // FP16 keeps 2 dispatches for cross-group shared word; FP32 fuses to 1 dispatch.
+        {"pack1_1d_odd_cg", 1, 1, 1, 6, 2, 1, 1, 1, 103, 2, 1, 1},
+        {"pack1_2d_odd_w", 2, 19, 1, 6, 2, 1, 1, 1, 104, 2, 1, 1},
+        // pack1: odd cstep with even channels_g or group=1 -> fuses to 1 dispatch even under FP16
+        {"pack1_2d_odd_w_even_cg_fused", 2, 19, 1, 6, 3, 1, 1, 1, 105, 1, 1, 1},
+        {"pack1_2d_odd_w_g1_fused", 2, 19, 1, 3, 1, 1, 1, 1, 106, 1, 1, 1},
+        // pack1: small 3D fused single-block
+        {"pack1_3d_small_fused", 3, 9, 5, 6, 2, 1, 1, 1, 107, 1, 1, 1},
+        // pack1: group=1 with small h (partitions across channels_g * h > h)
+        {"pack1_3d_g1_small_h", 3, 64, 4, 15, 1, 1, 1, 1, 108, 2, 2, 7},
+        // pack1: n_blocks > 32 (72 blocks)
+        {"pack1_3d_g1_over32_blocks", 3, 64, 64, 9, 1, 1, 1, 1, 109, 2, 2, 72},
+        // pack4: h > 32 and small fused 3D/1D/2D
+        {"pack4_3d_large_affine1", 3, 64, 64, 16, 4, 4, 4, 1, 201, 2, 2, 2},
+        {"pack4_3d_small_affine0_fused", 3, 13, 7, 16, 4, 4, 4, 0, 202, 1, 1, 1},
+        {"pack4_1d_affine1_fused", 1, 1, 1, 16, 4, 4, 4, 1, 203, 1, 1, 1},
+        {"pack4_2d_affine1_fused", 2, 23, 1, 16, 4, 4, 4, 1, 204, 1, 1, 1},
+        // pack4: group=1 with small h (partitions across channels_g * h > h)
+        {"pack4_3d_g1_small_h", 3, 64, 4, 64, 1, 4, 4, 1, 205, 2, 2, 8},
+        // pack4: n_blocks > 32 (64 and 128 blocks)
+        {"pack4_3d_g1_64_blocks", 3, 64, 64, 32, 1, 4, 4, 1, 206, 2, 2, 64},
+        {"pack4_3d_g1_128_blocks", 3, 128, 64, 32, 1, 4, 4, 1, 207, 2, 2, 128},
         // aligned pack8: (channels / group) % 8 == 0 -> stays pack8 in place (zero convert_packing)
-        {"pack8_aligned_3d_affine1", 3, 64, 64, 32, 4, 8, 8, 1, 301},
-        {"pack8_aligned_3d_affine0", 3, 29, 35, 64, 4, 8, 8, 0, 302},
-        {"pack8_aligned_1d_affine1", 1, 1, 1, 32, 4, 8, 8, 1, 303},
-        {"pack8_aligned_2d_affine1", 2, 17, 1, 32, 4, 8, 8, 1, 304},
+        {"pack8_aligned_3d_affine1", 3, 64, 64, 32, 4, 8, 8, 1, 301, 2, 2, 2},
+        {"pack8_aligned_3d_affine0", 3, 29, 35, 64, 4, 8, 8, 0, 302, 2, 2, 2},
+        {"pack8_aligned_1d_affine1_fused", 1, 1, 1, 32, 4, 8, 8, 1, 303, 1, 1, 1},
+        {"pack8_aligned_2d_affine1_fused", 2, 17, 1, 32, 4, 8, 8, 1, 304, 1, 1, 1},
+        {"pack8_aligned_3d_small_fused", 3, 8, 8, 32, 4, 8, 8, 1, 305, 1, 1, 1},
+        // aligned pack8: group=1 with small h and n_blocks > 32
+        {"pack8_aligned_3d_g1_small_h", 3, 64, 4, 64, 1, 8, 8, 1, 306, 2, 2, 4},
+        {"pack8_aligned_3d_g1_64_blocks", 3, 64, 64, 64, 1, 8, 8, 1, 307, 2, 2, 64},
         // unaligned pack8: (channels / group) % 8 != 0 -> fallback to pack4 or pack1
-        {"pack8_unaligned_3d_affine1", 3, 32, 40, 16, 4, 8, 4, 1, 401},
-        {"pack8_unaligned_3d_affine0", 3, 15, 19, 16, 4, 8, 4, 0, 402},
-        {"pack8_unaligned_to_pack1_3d", 3, 21, 17, 16, 8, 8, 1, 1, 403},
+        {"pack8_unaligned_3d_affine1", 3, 32, 40, 16, 4, 8, 4, 1, 401, 0, 0, 0},
+        {"pack8_unaligned_3d_affine0", 3, 15, 19, 16, 4, 8, 4, 0, 402, 0, 0, 0},
+        {"pack8_unaligned_to_pack1_3d", 3, 21, 17, 16, 8, 8, 1, 1, 403, 0, 0, 0},
     };
 
     auto record_upload_packed = [&](const ncnn::Mat& host_pack1, int target_pack,
@@ -361,9 +383,45 @@ int run_parity_suite(ncnn::VulkanDevice* dev, const ncnn::Option& base_opt, cons
             forward_opt.blob_vkallocator = nullptr;
         }
         CHECK(layer.forward_inplace(gpu_blob, cmd, forward_opt) == 0);
-        const uint64_t dispatches_added = cmd.pending_dispatch_total() - dispatches_before;
+        const uint64_t workgroups_added = cmd.pending_dispatch_total() - dispatches_before;
         CHECK(gpu_blob.elempack == tc.expected_out_pack);
-        CHECK(dispatches_added > 0u);
+        const uint64_t expected_passes =
+            opt.use_fp16_storage ? tc.expected_dispatches_fp16 : tc.expected_dispatches_fp32;
+        if (expected_passes > 0u || tc.min_expected_blocks > 0u) {
+            const uint32_t blob_w = (gpu_blob.dims == 1) ? 1u : static_cast<uint32_t>(gpu_blob.w);
+            const uint32_t blob_h = (gpu_blob.dims <= 2) ? 1u : static_cast<uint32_t>(gpu_blob.h);
+            const uint32_t blob_cstep = (gpu_blob.dims == 1)
+                                            ? 1u
+                                            : ((gpu_blob.dims == 2) ? static_cast<uint32_t>(gpu_blob.w)
+                                                                    : static_cast<uint32_t>(gpu_blob.cstep));
+            const uint32_t packed_c = (gpu_blob.dims == 1) ? static_cast<uint32_t>(gpu_blob.w)
+                                                           : ((gpu_blob.dims == 2) ? static_cast<uint32_t>(gpu_blob.h)
+                                                                                   : static_cast<uint32_t>(gpu_blob.c));
+            const uint32_t cg_packed = packed_c / static_cast<uint32_t>(tc.group);
+            const uint32_t n_blocks = upix::detail::GroupNormLayer::compute_n_blocks(
+                blob_w, blob_h, cg_packed, blob_cstep, tc.group, gpu_blob.elempack, opt.use_fp16_storage);
+            if (tc.min_expected_blocks > 0u && n_blocks < tc.min_expected_blocks) {
+                std::fprintf(stderr, "FAIL [%s] %s: n_blocks=%u < min_expected=%u\n", profile_tag, tc.name, n_blocks,
+                             tc.min_expected_blocks);
+                layer.destroy_pipeline(opt);
+                return 1;
+            }
+            if (expected_passes > 0u) {
+                const uint64_t expected_workgroups =
+                    expected_passes * static_cast<uint64_t>(n_blocks) * static_cast<uint64_t>(tc.group);
+                if (workgroups_added != expected_workgroups) {
+                    std::fprintf(
+                        stderr, "FAIL [%s] %s: workgroups_added=%llu != expected=%llu (passes=%llu n_blocks=%u g=%d)\n",
+                        profile_tag, tc.name, static_cast<unsigned long long>(workgroups_added),
+                        static_cast<unsigned long long>(expected_workgroups),
+                        static_cast<unsigned long long>(expected_passes), n_blocks, tc.group);
+                    layer.destroy_pipeline(opt);
+                    return 1;
+                }
+            }
+        } else {
+            CHECK(workgroups_added > 0u);
+        }
 
         ncnn::Mat packed_out;
         record_download_packed(gpu_blob, packed_out, cmd);

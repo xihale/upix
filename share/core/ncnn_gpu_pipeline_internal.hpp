@@ -388,6 +388,12 @@ constexpr size_t max_tiles_per_submit_for_heap(size_t heap_budget_mb) noexcept {
     return (heap_budget_mb > 2000) ? 64u : 16u;
 }
 
+// Enable direct-staging layout shaders only on unified-memory integrated GPUs
+// (ncnn::GpuInfo::type() == 1 with a DEVICE_LOCAL | HOST_VISIBLE memory type),
+// unless overridden by UPIX_GPU_DIRECT_STAGING ("0" or "1") for diagnostics.
+bool should_use_direct_staging_shaders_from(int device_type, bool has_unified_memory,
+                                            const char* env_value_or_null) noexcept;
+
 // Single-image and multi-task u8 queue runs submit chunks through a single
 // FIFO WatchdogSubmitter worker, so cross-chunk band-slot overlap cannot occur
 // and 1x `base_ring_slots` suffices for all task counts.
@@ -459,54 +465,17 @@ auto run_prefetched_tile_batches(const T* input_data, int input_width, int input
 }
 
 #if NCNN_VULKAN
-// Returns true only on integrated GPUs (type == 1) whose unified host-visible
-// memory is selected over any separate device-local heap, matching
-// BudgetedVkBlobAllocator::select_memory_type_index. Discrete GPUs (type == 0)
-// and non-UMA devices return false so layout/quantize shaders operate on
-// device-local VRAM with vkCmdCopyBuffer DMA transfers instead of uncoalesced
-// PCIe shader accesses.
-inline bool use_direct_staging(const ncnn::VulkanDevice* vkdev) {
-    if (vkdev == nullptr || vkdev->info.type() != 1) {
-        return false;
-    }
-    constexpr uint32_t kAllMemoryTypes = ~uint32_t{0};
-    const uint32_t unified_index = vkdev->find_memory_index(kAllMemoryTypes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
-    const uint32_t device_local_index = vkdev->find_memory_index(kAllMemoryTypes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                                                                 0, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-    const auto& memory_properties = vkdev->info.physicalDeviceMemoryProperties();
-    if (unified_index >= memory_properties.memoryTypeCount) {
-        return false;
-    }
-    const uint32_t unified_heap_index = memory_properties.memoryTypes[unified_index].heapIndex;
-    if (unified_heap_index >= memory_properties.memoryHeapCount) {
-        return false;
-    }
-    if (device_local_index < memory_properties.memoryTypeCount) {
-        const uint32_t device_local_heap_index = memory_properties.memoryTypes[device_local_index].heapIndex;
-        if (device_local_heap_index < memory_properties.memoryHeapCount &&
-            device_local_heap_index < unified_heap_index &&
-            memory_properties.memoryHeaps[device_local_heap_index].size >
-                memory_properties.memoryHeaps[unified_heap_index].size) {
-            return false;
-        }
-    }
-    return vkdev->is_mappable(unified_index);
-}
-
 // Acquires blob + staging allocators, owns VkAllocGuard, and wires ncnn::Option.
 struct VkPipelineContext {
     ncnn::VkAllocator* blob = nullptr;
     ncnn::VkAllocator* staging = nullptr;
     VkAllocGuard alloc_guard;
     ncnn::Option opt;
-    bool direct_staging = false;
 
     VkPipelineContext(ncnn::VulkanDevice* vkdev, const ncnn::Option& base_opt,
                       size_t staging_pass_bytes = std::numeric_limits<size_t>::max())
         : blob(acquire_budgeted_blob_allocator(vkdev)), staging(vkdev->acquire_staging_allocator()),
-          alloc_guard(vkdev, blob, staging, staging_pass_bytes), opt(base_opt),
-          direct_staging(use_direct_staging(vkdev)) {
+          alloc_guard(vkdev, blob, staging, staging_pass_bytes), opt(base_opt) {
         opt.blob_vkallocator = blob;
         opt.workspace_vkallocator = blob;
         opt.staging_vkallocator = staging;
@@ -633,6 +602,8 @@ auto prepare_gpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* crop_pipe
                            int scale_factor, int model_prepadding, size_t in_elemsize,
                            ncnn::VkAllocator* blob_vkallocator) -> std::expected<PreparedTile, EngineError>;
 
+bool should_use_direct_staging_shaders(const ncnn::GpuInfo& info) noexcept;
+
 bool stage_raw_input_direct(ncnn::VkAllocator* staging_vkallocator, const void* bytes, size_t total_bytes,
                             size_t elemsize, ncnn::VkMat& dst);
 
@@ -673,7 +644,8 @@ template <typename T>
 auto prepare_cpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* hwc_to_chw_pipeline, const T* tile_input_data,
                            const TileRegion& region, int input_width, int input_height, int channels, int overlap,
                            int scale_factor, int model_prepadding, size_t in_elemsize, VkPipelineContext& vk_ctx,
-                           std::vector<ncnn::VkMat>& batch_keepalive) -> std::expected<PreparedTile, EngineError> {
+                           std::vector<ncnn::VkMat>& batch_keepalive,
+                           bool use_direct_staging = false) -> std::expected<PreparedTile, EngineError> {
     auto prep = allocate_tile_net_input(region, input_width, input_height, channels, overlap, scale_factor,
                                         model_prepadding, in_elemsize, vk_ctx.blob);
     if (!prep.has_value()) return std::unexpected(prep.error());
@@ -682,7 +654,7 @@ auto prepare_cpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* hwc_to_ch
     ncnn::VkMat in_hwc;
     if constexpr (std::is_same_v<T, float>) {
         const bool staged =
-            vk_ctx.direct_staging
+            use_direct_staging
                 ? stage_raw_input_direct(vk_ctx.staging, tile_input_data, net_in_total * sizeof(float), 4u, in_hwc)
                 : stage_raw_input(cmd, vk_ctx.staging, tile_input_data, net_in_total * sizeof(float), 4u, vk_ctx.opt,
                                   in_hwc, batch_keepalive);
@@ -692,7 +664,7 @@ auto prepare_cpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* hwc_to_ch
         record_hwc_to_chw(cmd, hwc_to_chw_pipeline, in_hwc, prep->in_gpu_chw, prep->pad_info.net_in_w,
                           prep->pad_info.net_in_h, channels);
     } else {
-        const bool staged = vk_ctx.direct_staging
+        const bool staged = use_direct_staging
                                 ? stage_u8_input_direct(vk_ctx.staging, tile_input_data, net_in_total, in_hwc)
                                 : stage_u8_input(cmd, vk_ctx.staging, tile_input_data, net_in_total, vk_ctx.opt, in_hwc,
                                                  batch_keepalive);

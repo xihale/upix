@@ -259,9 +259,8 @@ int main() {
 
     ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(0);
     CHECK(vkdev != nullptr);
-    CHECK(!detail::use_direct_staging(nullptr));
-    if (vkdev->info.type() != 1) {
-        CHECK(!detail::use_direct_staging(vkdev));
+    if (vkdev->info.type() != 1 && std::getenv("UPIX_GPU_DIRECT_STAGING") == nullptr) {
+        CHECK(!detail::should_use_direct_staging_shaders(vkdev->info));
     }
 
     ncnn::VkAllocator* blob = vkdev->acquire_blob_allocator();
