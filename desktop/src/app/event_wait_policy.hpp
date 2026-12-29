@@ -6,6 +6,8 @@
 // capture or animations.
 #pragma once
 
+#include "app/job_phase.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +18,36 @@ inline constexpr std::int32_t kIdleWaitTimeoutMs = 1000;
 inline constexpr std::int32_t kMinimizedWaitTimeoutMs = 1000;
 inline constexpr std::int32_t kToastMinWaitTimeoutMs = 16;
 inline constexpr std::int32_t kToastMaxWaitTimeoutMs = 100;
+
+enum class RedrawBudget : int {
+    None = 0,
+    SingleFrame = 1,
+    LayoutSettle = 2,
+};
+
+inline constexpr int redrawFrameCount(RedrawBudget budget) { return static_cast<int>(budget); }
+
+inline void requestRedraw(int& redrawFrames, RedrawBudget budget) {
+    const int frames = redrawFrameCount(budget);
+    if (frames > redrawFrames) {
+        redrawFrames = frames;
+    }
+}
+
+// Advances the pending redraw budget after a frame is presented. Decrements
+// remaining frames by one and, while spring/hover motion is active, schedules
+// a single continuation frame so settling motion reaches redrawFrames == 0 on
+// the exact frame motion becomes inactive with no extra tail frame.
+inline void completeFrameRedraw(int& redrawFrames, bool hasActiveMotion) {
+    if (redrawFrames > 0) {
+        --redrawFrames;
+    } else {
+        redrawFrames = 0;
+    }
+    if (hasActiveMotion) {
+        requestRedraw(redrawFrames, RedrawBudget::SingleFrame);
+    }
+}
 
 enum class EventWaitMode {
     Poll,
@@ -79,9 +111,49 @@ inline bool updateWindowVisibilityState(bool isNonVisible, bool& wasNonVisible, 
     }
     if (wasNonVisible) {
         wasNonVisible = false;
-        redrawFrames = std::max(redrawFrames, 2);
+        requestRedraw(redrawFrames, RedrawBudget::LayoutSettle);
     }
     return false;
+}
+
+struct AnimationScheduleInput {
+    bool windowVisible = true;
+    bool windowFocused = true;
+    int activeTab = 0;
+    bool animPlaying = false;
+    int animTotalFrames = 0;
+    upix::gui::JobPhase jobPhase = upix::gui::JobPhase::Idle;
+};
+
+// Returns true when animated preview timers and frame advancement should run.
+// Suspends automatically while the window is non-visible or unfocused, when
+// viewing a non-Workbench tab, when playback is paused or static, or while an
+// upscaling job is actively running or cancelling.
+inline constexpr bool shouldScheduleAnimation(const AnimationScheduleInput& in) noexcept {
+    if (!in.windowVisible || !in.windowFocused) {
+        return false;
+    }
+    if (in.activeTab != 0) {
+        return false;
+    }
+    if (!in.animPlaying || in.animTotalFrames <= 1) {
+        return false;
+    }
+    if (upix::gui::isJobActivePhase(in.jobPhase)) {
+        return false;
+    }
+    return true;
+}
+
+// Tracks active vs. suspended animation scheduling across frames. Sets
+// `resetClock` to true on the transition from suspended to active so callers
+// reset `ui.animLastTick` and `ui.animAccumMs` without fast-forwarding.
+inline constexpr bool updateAnimationScheduleState(const AnimationScheduleInput& in, bool& wasActive,
+                                                   bool& resetClock) noexcept {
+    const bool active = shouldScheduleAnimation(in);
+    resetClock = active && !wasActive;
+    wasActive = active;
+    return active;
 }
 
 } // namespace upix::app
