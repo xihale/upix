@@ -77,17 +77,6 @@ class UpixApplicationMemoryTrimTest {
     }
 
     @Test
-    fun onLowMemory_beforeLocalEngineInit_evictsAllCachesWithoutCrashing() {
-        seedCaches(3)
-        assertFalse(NativeEngineState.isLocalEngineInitialized)
-
-        app.onLowMemory()
-
-        assertEquals(0, ThumbnailMemoryCache.thumbnailSizeKb())
-        assertEquals(0, ThumbnailMemoryCache.sourceCandidateSize())
-    }
-
-    @Test
     fun onTrimMemory_uiHidden_dispatchesOffMainThreadGpuReleaseWhenInitialized() {
         seedCaches(4)
         val executor = Executors.newSingleThreadExecutor { runnable ->
@@ -134,7 +123,7 @@ class UpixApplicationMemoryTrimTest {
     }
 
     @Test
-    fun onTrimMemory_backgroundAndLowMemory_evictAllAndReleaseNativeGpu() {
+    fun onTrimMemory_backgroundAndHigherLevels_evictAllAndReleaseNativeGpu() {
         val executor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "test-io-bg")
         }
@@ -163,7 +152,7 @@ class UpixApplicationMemoryTrimTest {
 
             seedCaches(2)
             runBlocking {
-                coordinator.onLowMemory()?.join()
+                coordinator.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND + 40)?.join()
             }
             assertEquals(0, ThumbnailMemoryCache.thumbnailSizeKb())
             assertEquals(0, ThumbnailMemoryCache.sourceCandidateSize())
@@ -174,9 +163,8 @@ class UpixApplicationMemoryTrimTest {
         }
     }
 
-    @Suppress("DEPRECATION")
     @Test
-    fun legacyTrimLevels_handleRunningModerateLowCriticalAndComplete() {
+    fun onTrimMemory_belowUiHidden_isNoOp() {
         val executor = Executors.newSingleThreadExecutor()
         val dispatcher = executor.asCoroutineDispatcher()
         val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -192,37 +180,11 @@ class UpixApplicationMemoryTrimTest {
                 }
             )
 
-            // RUNNING_MODERATE: trims to half without tearing down warm foreground GPU.
             seedCaches(4)
-            assertNull(coordinator.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE))
-            assertEquals(32, ThumbnailMemoryCache.thumbnailSizeKb())
-            assertEquals(2, ThumbnailMemoryCache.sourceCandidateSize())
+            assertNull(coordinator.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN - 1))
+            assertEquals(64, ThumbnailMemoryCache.thumbnailSizeKb())
+            assertEquals(4, ThumbnailMemoryCache.sourceCandidateSize())
             assertEquals(0, releaseCalls.get())
-
-            // RUNNING_LOW: trims to a quarter without tearing down warm foreground GPU.
-            seedCaches(4)
-            assertNull(coordinator.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW))
-            assertEquals(16, ThumbnailMemoryCache.thumbnailSizeKb())
-            assertEquals(1, ThumbnailMemoryCache.sourceCandidateSize())
-            assertEquals(0, releaseCalls.get())
-
-            // RUNNING_CRITICAL: evicts all caches and dispatches native release (guarded by live engines).
-            seedCaches(4)
-            runBlocking {
-                coordinator.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)?.join()
-            }
-            assertEquals(0, ThumbnailMemoryCache.thumbnailSizeKb())
-            assertEquals(0, ThumbnailMemoryCache.sourceCandidateSize())
-            assertEquals(1, releaseCalls.get())
-
-            // TRIM_MEMORY_COMPLETE (legacy >= BACKGROUND): evicts all caches and dispatches native release.
-            seedCaches(4)
-            runBlocking {
-                coordinator.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)?.join()
-            }
-            assertEquals(0, ThumbnailMemoryCache.thumbnailSizeKb())
-            assertEquals(0, ThumbnailMemoryCache.sourceCandidateSize())
-            assertEquals(2, releaseCalls.get())
         } finally {
             scope.cancel()
             executor.shutdownNow()
