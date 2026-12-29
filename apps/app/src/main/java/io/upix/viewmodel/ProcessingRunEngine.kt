@@ -398,7 +398,7 @@ internal class ProcessingRunEngine(
             // run-invariant fields are captured here; the mutable progress
             // (successfulCount / pendingByUri / failureDetailsByUri / lastError)
             // is read at invocation time, so every call site is a one-liner.
-            suspend fun saveCheckpointSnapshot() {
+            suspend fun saveCheckpointSnapshot(pausedThermal: Boolean = false) {
                 planner.saveCheckpointSnapshot(
                     taskId = taskId,
                     queueItemId = queueItemId,
@@ -416,7 +416,8 @@ internal class ProcessingRunEngine(
                     createdAtEpochMs = createdAt,
                     pendingImages = pendingByUri.values.toList(),
                     failureDetails = failureDetailsByUri,
-                    lastErrorMessage = lastError
+                    lastErrorMessage = lastError,
+                    pausedThermal = pausedThermal
                 )
             }
 
@@ -594,6 +595,7 @@ internal class ProcessingRunEngine(
             } else {
                 null
             }
+            var pausedForThermal = false
             try {
                 if (remoteRouting) {
                     // remoteRouting == true only when coordinatorClient != null
@@ -610,7 +612,17 @@ internal class ProcessingRunEngine(
                     )
                 }
 
-                if (!remoteRouting) {
+                if (!remoteRouting &&
+                    devicePowerMonitor?.sampleBetweenItems() == DevicePowerTier.CRITICAL
+                ) {
+                    pausedForThermal = true
+                    logRepository.warning(
+                        "ProcessingViewModel",
+                        "Device thermal status is CRITICAL before starting local batch; pausing cleanly ($successfulCount/$totalItems completed)"
+                    )
+                }
+
+                if (!remoteRouting && !pausedForThermal) {
                     viewModel.updateUiState { state ->
                         val currentTask = state.task ?: return@updateUiState state
                         state.copy(
@@ -707,12 +719,16 @@ internal class ProcessingRunEngine(
                 )
 
                 for ((itemIndex, item) in runImages.withIndex()) {
+                    if (pausedForThermal) {
+                        break
+                    }
                     if (!isActive) {
                         return@launchRun
                     }
                     if (!remoteRouting && itemIndex == 0 &&
                         devicePowerMonitor?.sampleBetweenItems() == DevicePowerTier.CRITICAL
                     ) {
+                        pausedForThermal = true
                         logRepository.warning(
                             "ProcessingViewModel",
                             "Device thermal status is CRITICAL before starting local batch; pausing cleanly ($successfulCount/$totalItems completed)"
@@ -976,6 +992,7 @@ internal class ProcessingRunEngine(
                             totalItems = totalItems
                         )
                         if (shouldPauseForThermal) {
+                            pausedForThermal = true
                             break
                         }
                     }
@@ -1012,12 +1029,13 @@ internal class ProcessingRunEngine(
                     // 部分完成/存在待重试项退出前做一次全量快照，压缩 journal 并刷新
                     // checkpointRepository.checkpoint 供 CheckpointSection 展示。
                     flushQueueOutputUris()
-                    saveCheckpointSnapshot()
                     val hasFailedPending = failureDetailsByUri.isNotEmpty()
-                    val terminalStatus = if (hasFailedPending) {
-                        ProcessingStatus.FAILED
-                    } else {
-                        ProcessingStatus.IDLE
+                    val isThermalPause = pausedForThermal && !hasFailedPending
+                    saveCheckpointSnapshot(pausedThermal = isThermalPause)
+                    val terminalStatus = when {
+                        hasFailedPending -> ProcessingStatus.FAILED
+                        isThermalPause -> ProcessingStatus.PAUSED_THERMAL
+                        else -> ProcessingStatus.IDLE
                     }
                     emitTerminalFailure(
                         taskId = taskId,
@@ -1032,12 +1050,17 @@ internal class ProcessingRunEngine(
                         errorMessage = if (hasFailedPending) lastError else null,
                         clearRemoteProgress = true,
                         clearLocalProgress = true,
-                        updateOutcome = hasFailedPending
+                        updateOutcome = hasFailedPending || isThermalPause
                     )
                     if (hasFailedPending) {
                         logRepository.warning(
                             "ProcessingViewModel",
                             "Task $taskId finished with failed pending items (${successfulCount}/$totalItems success, pending=${pendingByUri.size}, failed=${failureDetailsByUri.size}). Resume is available."
+                        )
+                    } else if (isThermalPause) {
+                        logRepository.warning(
+                            "ProcessingViewModel",
+                            "Task $taskId paused due to critical thermal status (${successfulCount}/$totalItems success, pending=${pendingByUri.size}). Resume is available."
                         )
                     } else {
                         logRepository.info(
@@ -1153,7 +1176,14 @@ internal class ProcessingRunEngine(
             DevicePowerTier.NORMAL -> false
             DevicePowerTier.CONSERVE -> {
                 delay(localBatchPacingPolicy.conserveDelayMs)
-                powerMonitor.powerTier.value == DevicePowerTier.CRITICAL
+                val escalatedToCritical = powerMonitor.powerTier.value == DevicePowerTier.CRITICAL
+                if (escalatedToCritical) {
+                    logRepository.warning(
+                        "ProcessingViewModel",
+                        "Device thermal status escalated to CRITICAL during conserve pacing; pausing local batch ($completedItems/$totalItems completed)"
+                    )
+                }
+                escalatedToCritical
             }
             DevicePowerTier.COOLING -> {
                 viewModel.updateUiState { state ->
@@ -1272,10 +1302,12 @@ internal class ProcessingRunEngine(
                     failedRunOutcome(
                         taskId = taskId,
                         batchId = queueItemId,
+                        status = status,
                         modelName = modelName,
                         completedItems = completedItems,
                         totalItems = totalItems,
                         failedItems = failureDetails?.size ?: 0,
+                        pendingItems = pendingItems ?: (totalItems - completedItems).coerceAtLeast(0),
                         errorMessage = errorMessage
                     )
                 } else {
@@ -1288,19 +1320,22 @@ internal class ProcessingRunEngine(
     private fun failedRunOutcome(
         taskId: String,
         batchId: String?,
+        status: ProcessingStatus = ProcessingStatus.FAILED,
         modelName: String,
         completedItems: Int,
         totalItems: Int,
         failedItems: Int,
+        pendingItems: Int = (totalItems - completedItems).coerceAtLeast(0),
         errorMessage: String?
     ): LastRunOutcome = LastRunOutcome(
         taskId = taskId,
         batchId = batchId,
-        status = ProcessingStatus.FAILED,
+        status = status,
         modelName = modelName,
         completedItems = completedItems,
         totalItems = totalItems,
         failedItems = failedItems,
+        pendingItems = pendingItems,
         outputUri = null,
         lastErrorMessage = errorMessage
     )

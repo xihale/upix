@@ -420,6 +420,7 @@ class ProcessingKeepAliveService : Service() {
         }
         val titleRes = when {
             completion.completed -> R.string.notification_completed_title
+            completion.pausedThermal -> R.string.notification_paused_thermal_title
             completion.canceled -> R.string.notification_canceled_title
             else -> R.string.notification_failed_title
         }
@@ -429,6 +430,12 @@ class ProcessingKeepAliveService : Service() {
                 completion.completedItems,
                 completion.completedItems,
                 completion.outputDirectory ?: localizedGetString(R.string.app_name)
+            )
+
+            completion.pausedThermal -> localizedGetString(
+                R.string.notification_paused_thermal_content,
+                completion.completedItems,
+                completion.totalItems
             )
 
             completion.canceled -> localizedGetString(

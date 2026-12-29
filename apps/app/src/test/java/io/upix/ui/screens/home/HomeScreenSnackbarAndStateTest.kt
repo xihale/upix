@@ -24,6 +24,7 @@ import io.upix.data.model.LogEntry
 import io.upix.data.model.LogLevel
 import io.upix.data.model.ModelInfo
 import io.upix.data.model.ModelLibraryEntry
+import io.upix.data.model.ProcessingStatus
 import io.upix.data.model.RemoteEndpoint
 import io.upix.data.repository.MAX_OUTPUT_DIM
 import io.upix.data.repository.OutputSizeMode
@@ -35,6 +36,7 @@ import io.upix.ui.screens.HomeScreen
 import io.upix.ui.screens.LogsScreen
 import io.upix.ui.screens.ModelsScreen
 import io.upix.ui.theme.UpixTheme
+import io.upix.viewmodel.LastRunOutcome
 import io.upix.viewmodel.MainUiState
 import io.upix.viewmodel.ModelsUiState
 import io.upix.viewmodel.ProcessingCheckpointItemSummary
@@ -64,7 +66,10 @@ class HomeScreenSnackbarAndStateTest {
     private fun noopHomeCallbacks(
         onClearRemoteFallbackMessage: () -> Unit = {},
         onStartProcessing: (() -> Unit) -> Unit = {},
+        onStartBatchQueue: () -> Unit = {},
         onCancelProcessing: () -> Unit = {},
+        onResumeProcessing: () -> Unit = {},
+        onDismissLastRunOutcome: () -> Unit = {},
         onSelectOutputSizeMode: (OutputSizeMode) -> Unit = {},
         onChangeOutputDimensions: (Int, Int) -> Unit = { _, _ -> }
     ) = HomeCallbacks(
@@ -84,7 +89,7 @@ class HomeScreenSnackbarAndStateTest {
         onDownloadRemoteModel = {},
         onDismissDownloadError = {},
         onStartProcessing = onStartProcessing,
-        onStartBatchQueue = {},
+        onStartBatchQueue = onStartBatchQueue,
         onPauseBatchQueue = {},
         onRetryQueuedBatch = {},
         onRetryQueuedBatchFailedOnly = {},
@@ -92,11 +97,12 @@ class HomeScreenSnackbarAndStateTest {
         onRemoveQueuedBatch = {},
         onClearBatchQueue = {},
         onCancelProcessing = onCancelProcessing,
-        onResumeProcessing = {},
+        onResumeProcessing = onResumeProcessing,
         onRetryFailedItems = {},
         onResumePendingItem = {},
         onRetryFailedItem = {},
         onDiscardCheckpoint = {},
+        onDismissLastRunOutcome = onDismissLastRunOutcome,
         onSelectOutputSizeMode = onSelectOutputSizeMode,
         onChangeOutputDimensions = onChangeOutputDimensions
     )
@@ -572,6 +578,123 @@ class HomeScreenSnackbarAndStateTest {
         } finally {
             largePng.delete()
         }
+    }
+
+    @Test
+    fun thermalPausedOutcomeCardAndCheckpointDisplayCopyAndWireResumeAndDismiss() {
+        var manualResumeClicks = 0
+        var queueStartClicks = 0
+        var dismissClicks = 0
+        var processingUiState by mutableStateOf(
+            ProcessingUiState(
+                lastRunOutcome = LastRunOutcome(
+                    taskId = "thermal-task-1",
+                    batchId = null,
+                    status = ProcessingStatus.PAUSED_THERMAL,
+                    modelName = "Real-ESRGANv3-anime",
+                    completedItems = 4,
+                    totalItems = 12,
+                    failedItems = 0,
+                    pendingItems = 8,
+                    outputUri = null,
+                    lastErrorMessage = null
+                ),
+                checkpointSummary = ProcessingCheckpointSummary(
+                    taskId = "thermal-task-1",
+                    source = "content://inputs/folder",
+                    modelName = "Real-ESRGANv3-anime",
+                    distributedMode = false,
+                    outputDirectory = "Pictures/Upix",
+                    outputDirectoryUri = null,
+                    updatedAtEpochMs = 1_700_000_000_000L,
+                    totalItems = 12,
+                    completedItems = 4,
+                    pendingItems = 8,
+                    failedItems = 0,
+                    deferredItems = 8,
+                    statusLabel = appContext.getString(R.string.checkpoint_status_paused_thermal),
+                    lastErrorMessage = null,
+                    pausedThermal = true
+                )
+            )
+        )
+
+        composeRule.setContent {
+            UpixTheme(darkTheme = true) {
+                HomeScreen(
+                    state = MainUiState(),
+                    processingUiState = processingUiState,
+                    connectionState = ConnectionState.DISCONNECTED,
+                    connectedEndpoint = null,
+                    remoteFallbackMessage = null,
+                    callbacks = noopHomeCallbacks(
+                        onStartBatchQueue = { queueStartClicks += 1 },
+                        onResumeProcessing = { manualResumeClicks += 1 },
+                        onDismissLastRunOutcome = { dismissClicks += 1 }
+                    )
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("home_outcome_paused_thermal_card").assertIsDisplayed()
+        composeRule.onNodeWithText(appContext.getString(R.string.home_outcome_paused_thermal_title))
+            .assertIsDisplayed()
+        composeRule.onNodeWithText(
+            appContext.resources.getQuantityString(
+                R.plurals.home_outcome_paused_thermal_summary,
+                8,
+                4,
+                12,
+                8,
+                "Real-ESRGANv3-anime"
+            )
+        ).assertIsDisplayed()
+        composeRule.onNodeWithText(appContext.getString(R.string.home_outcome_paused_thermal_body))
+            .assertIsDisplayed()
+        composeRule.onNodeWithText(
+            appContext.getString(
+                R.string.checkpoint_summary,
+                appContext.getString(R.string.checkpoint_status_paused_thermal),
+                8,
+                0
+            )
+        ).performScrollTo().assertIsDisplayed()
+
+        // Tapping Resume on a manual thermal-paused outcome resumes the checkpoint.
+        composeRule.onNode(
+            hasText(appContext.getString(R.string.checkpoint_resume)) and hasClickAction()
+        ).performScrollTo().performClick()
+        assertEquals(1, manualResumeClicks)
+        assertEquals(0, queueStartClicks)
+
+        // Tapping Dismiss invokes onDismissLastRunOutcome.
+        composeRule.onNode(
+            hasText(appContext.getString(R.string.common_dismiss)) and hasClickAction()
+        ).performScrollTo().performClick()
+        assertEquals(1, dismissClicks)
+
+        // When the thermal-paused outcome belongs to a queued batch, Resume starts the batch queue.
+        composeRule.runOnUiThread {
+            processingUiState = processingUiState.copy(
+                lastRunOutcome = processingUiState.lastRunOutcome?.copy(batchId = "batch-1"),
+                queueItems = listOf(
+                    ProcessingQueueItemSummary(
+                        id = "batch-1",
+                        source = "content://inputs/folder",
+                        modelName = "Real-ESRGANv3-anime",
+                        distributedMode = false,
+                        createdAtEpochMs = 1_700_000_000_000L,
+                        status = PersistedQueueItemStatus.PENDING
+                    )
+                )
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNode(
+            hasText(appContext.getString(R.string.checkpoint_resume)) and hasClickAction()
+        ).performScrollTo().performClick()
+        assertEquals(1, queueStartClicks)
+        assertEquals(1, manualResumeClicks)
     }
 
     private fun writeSolidPng(file: File, width: Int, height: Int): File {

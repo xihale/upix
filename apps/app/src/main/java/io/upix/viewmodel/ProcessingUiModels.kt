@@ -26,6 +26,7 @@ data class LastRunOutcome(
     val completedItems: Int,
     val totalItems: Int,
     val failedItems: Int,
+    val pendingItems: Int = (totalItems - completedItems).coerceAtLeast(0),
     val outputUri: String?,
     val inputUri: String? = null,
     val outputUris: List<String> = emptyList(),
@@ -110,7 +111,8 @@ data class ProcessingCheckpointSummary(
     val deferredItems: Int,
     val statusLabel: String,
     val lastErrorMessage: String?,
-    val pendingItemDetails: List<ProcessingCheckpointItemSummary> = emptyList()
+    val pendingItemDetails: List<ProcessingCheckpointItemSummary> = emptyList(),
+    val pausedThermal: Boolean = false
 )
 
 @Immutable
