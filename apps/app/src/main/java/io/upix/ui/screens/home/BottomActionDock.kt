@@ -22,6 +22,7 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -57,11 +58,18 @@ internal val DockCtaHeight = 56.dp
 /** 药丸容器圆角：全高圆弧（= CircleShape，spec §4 只允许 MaterialTheme.shapes.* / CircleShape）。 */
 private val DockContainerShape = CircleShape
 
+private enum class DockCtaState {
+    IDLE,
+    RUNNING,
+    CANCELING
+}
+
 @Composable
 internal fun BottomActionDock(
     modifier: Modifier = Modifier,
     isProcessing: Boolean,
     startEnabled: Boolean = true,
+    isCanceling: Boolean = false,
     queueCount: Int = 0,
     hasBackupAvailable: Boolean = false,
     onShowQueue: () -> Unit,
@@ -71,6 +79,11 @@ internal fun BottomActionDock(
 ) {
     LocalHomeRecompositionCounters.current?.let { counters ->
         SideEffect { counters.bottomActionDock++ }
+    }
+    val ctaState = when {
+        isCanceling -> DockCtaState.CANCELING
+        isProcessing -> DockCtaState.RUNNING
+        else -> DockCtaState.IDLE
     }
     Box(
         modifier = modifier.fillMaxWidth(),
@@ -90,45 +103,74 @@ internal fun BottomActionDock(
                 // 左侧贴 CTA（按钮自带内边距），右侧留出图标触控呼吸空间。
                 modifier = Modifier.padding(start = Spacing.xs, end = Spacing.xs)
             ) {
-                // 同一 CTA 承载开始/停止两个互斥状态：空闲主色可点，处理中
-                // 变错误红仍可点（点击即取消），避免「转圈不可控」的死端。
+                // 同一 CTA 承载开始/停止/停止中三个互斥状态：空闲主色可点，处理中
+                // 变错误红仍可点（点击即取消），取消收尾期禁用并展示紧凑旋转指示器。
                 Button(
                     onClick = if (isProcessing) onStop else onStart,
-                    enabled = isProcessing || startEnabled,
-                    colors = if (isProcessing) {
-                        ButtonDefaults.buttonColors(
+                    enabled = !isCanceling && (isProcessing || startEnabled),
+                    colors = when (ctaState) {
+                        DockCtaState.CANCELING -> ButtonDefaults.buttonColors(
+                            disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        DockCtaState.RUNNING -> ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.error,
                             contentColor = MaterialTheme.colorScheme.onError
                         )
-                    } else {
-                        ButtonDefaults.buttonColors()
+                        DockCtaState.IDLE -> ButtonDefaults.buttonColors()
                     },
                     interactionSource = ctaInteractionSource,
                     modifier = Modifier
                         .height(DockCtaHeight)
                         .pressScale(ctaInteractionSource)
                 ) {
-                    // 空闲↔停止切换走统一纯 fade，不跳变。
+                    // 空闲↔停止↔停止中切换走统一纯 fade，不跳变。
                     AnimatedContent(
-                        targetState = isProcessing,
+                        targetState = ctaState,
                         transitionSpec = {
                             fadeIn(EnterMotionSpec) togetherWith fadeOut(EnterMotionSpec)
                         },
                         label = "ctaStateFade"
-                    ) { processing ->
+                    ) { state ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = if (processing) Icons.Filled.Stop else Icons.Filled.PlayArrow,
-                                contentDescription = null,
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Spacer(modifier = Modifier.width(Spacing.sm))
-                            Text(
-                                text = stringResource(
-                                    if (processing) R.string.home_stop_processing else R.string.home_start_upscaling
-                                ),
-                                style = MaterialTheme.typography.titleMedium
-                            )
+                            when (state) {
+                                DockCtaState.CANCELING -> {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Spacer(modifier = Modifier.width(Spacing.sm))
+                                    Text(
+                                        text = stringResource(R.string.home_stopping_processing),
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                }
+                                DockCtaState.RUNNING -> {
+                                    Icon(
+                                        imageVector = Icons.Filled.Stop,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(Spacing.sm))
+                                    Text(
+                                        text = stringResource(R.string.home_stop_processing),
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                }
+                                DockCtaState.IDLE -> {
+                                    Icon(
+                                        imageVector = Icons.Filled.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(Spacing.sm))
+                                    Text(
+                                        text = stringResource(R.string.home_start_upscaling),
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                }
+                            }
                         }
                     }
                 }

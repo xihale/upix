@@ -227,9 +227,9 @@ class BatchOutputRepository internal constructor(
         }
         if (outputDirectory.overwriteOriginal) {
             inputs.forEach { input ->
-                if (hasBackupForInput(input)) {
-                    val uriString = input.uri.toString()
-                    return ReadyOutputPair(inputUri = uriString, outputUri = uriString)
+                val backupUri = readableBackupUriForInput(input)
+                if (backupUri != null) {
+                    return ReadyOutputPair(inputUri = backupUri, outputUri = input.uri.toString())
                 }
             }
             return null
@@ -267,21 +267,24 @@ class BatchOutputRepository internal constructor(
         return null
     }
 
-    override fun readyOutputUris(
+    override fun readyOutputPairs(
         outputDirectory: BatchOutputDirectory,
         inputs: List<ResolvedImageInput>
-    ): List<String> {
+    ): List<ReadyOutputPair> {
         if (inputs.isEmpty()) {
             return emptyList()
         }
+        val seenOutputs = HashSet<String>(inputs.size)
         if (outputDirectory.overwriteOriginal) {
             return buildList(inputs.size) {
                 inputs.forEach { input ->
-                    if (hasBackupForInput(input)) {
-                        add(input.uri.toString())
+                    val backupUri = readableBackupUriForInput(input) ?: return@forEach
+                    val outputUri = input.uri.toString()
+                    if (seenOutputs.add(outputUri)) {
+                        add(ReadyOutputPair(inputUri = backupUri, outputUri = outputUri))
                     }
                 }
-            }.distinct()
+            }
         }
 
         val outputDirectoryUri = outputDirectory.outputDirectoryUri.orEmpty()
@@ -291,10 +294,18 @@ class BatchOutputRepository internal constructor(
                 inputs.forEach { input ->
                     val outputFile = File(internalDirectory, outputNameFor(outputDirectory, input))
                     if (outputFile.exists()) {
-                        add(Uri.fromFile(outputFile).toString())
+                        val outputUri = Uri.fromFile(outputFile).toString()
+                        if (seenOutputs.add(outputUri)) {
+                            add(
+                                ReadyOutputPair(
+                                    inputUri = input.uri.toString(),
+                                    outputUri = outputUri
+                                )
+                            )
+                        }
                     }
                 }
-            }.distinct()
+            }
         }
 
         val parsedDirectoryUri = parseUri(outputDirectoryUri) ?: return emptyList()
@@ -306,11 +317,24 @@ class BatchOutputRepository internal constructor(
                     expectDirectory = false
                 )
                 if (outputUri != null) {
-                    add(outputUri.toString())
+                    val outputUriString = outputUri.toString()
+                    if (seenOutputs.add(outputUriString)) {
+                        add(
+                            ReadyOutputPair(
+                                inputUri = input.uri.toString(),
+                                outputUri = outputUriString
+                            )
+                        )
+                    }
                 }
             }
-        }.distinct()
+        }
     }
+
+    override fun readyOutputUris(
+        outputDirectory: BatchOutputDirectory,
+        inputs: List<ResolvedImageInput>
+    ): List<String> = readyOutputPairs(outputDirectory, inputs).map { it.outputUri }
 
     /** Where the .bak backup of [input] lives: file system or SAF documents. */
     private sealed interface BackupTarget {
@@ -351,6 +375,15 @@ class BatchOutputRepository internal constructor(
     private fun hasBackupForInput(input: ResolvedImageInput): Boolean {
         val target = backupTargetFor(input) ?: return false
         return findBackupMatch(target, input.displayName) != null
+    }
+
+    private fun readableBackupUriForInput(input: ResolvedImageInput): String? {
+        val target = backupTargetFor(input) ?: return null
+        return when (val match = findBackupMatch(target, input.displayName)) {
+            is BackupMatch.FileSystem -> if (match.file.canRead()) Uri.fromFile(match.file).toString() else null
+            is BackupMatch.Document -> match.uri.toString()
+            null -> null
+        }
     }
 
     /** A backup located by [findBackupMatch]: a plain file or a SAF document. */

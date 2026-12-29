@@ -160,6 +160,20 @@ interface BatchOutputStore {
         return ReadyOutputPair(inputUri = firstInputUri, outputUri = outputUri)
     }
 
+    fun readyOutputPairs(
+        outputDirectory: BatchOutputDirectory,
+        inputs: List<ResolvedImageInput>
+    ): List<ReadyOutputPair> {
+        val outputs = readyOutputUris(outputDirectory, inputs)
+        if (outputs.isEmpty() || inputs.isEmpty()) {
+            return emptyList()
+        }
+        return outputs.mapIndexedNotNull { index, outputUri ->
+            val inputUri = inputs.getOrNull(index)?.uri?.toString() ?: return@mapIndexedNotNull null
+            ReadyOutputPair(inputUri = inputUri, outputUri = outputUri)
+        }
+    }
+
     fun readyOutputUris(
         outputDirectory: BatchOutputDirectory,
         inputs: List<ResolvedImageInput>

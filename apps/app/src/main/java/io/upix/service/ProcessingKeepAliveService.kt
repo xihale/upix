@@ -122,9 +122,9 @@ class ProcessingKeepAliveService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val snapshot = coordinator.state.value
         if (intent?.action == ACTION_CANCEL) {
-            if (snapshot.active) {
+            if (snapshot.active && !snapshot.isCanceling) {
                 coordinator.requestCancel()
-            } else {
+            } else if (!snapshot.active) {
                 stopKeepAlive()
             }
             return START_NOT_STICKY
@@ -298,7 +298,8 @@ class ProcessingKeepAliveService : Service() {
 
     private fun notifyProgress(snapshot: ForegroundProgressSnapshot) {
         val now = SystemClock.elapsedRealtime()
-        val key = "${snapshot.runningTaskId}|${snapshot.currentItemName}|${snapshot.active}|${snapshot.localPhase}"
+        val key =
+            "${snapshot.runningTaskId}|${snapshot.currentItemName}|${snapshot.active}|${snapshot.isCanceling}|${snapshot.localPhase}"
         if (key == lastProgressNotifyKey && now - lastProgressNotifyAtMs < PROGRESS_NOTIFY_MIN_INTERVAL_MS) {
             return
         }
@@ -319,7 +320,10 @@ class ProcessingKeepAliveService : Service() {
                 append(SEPARATOR)
                 append(localizedGetString(R.string.notification_processing_current, name))
             }
-            if (snapshot.remoteMode) {
+            if (snapshot.isCanceling) {
+                append(SEPARATOR)
+                append(localizedGetString(R.string.notification_stopping_status))
+            } else if (snapshot.remoteMode) {
                 snapshot.remoteInferencePercent?.let { percent ->
                     append(SEPARATOR)
                     append(
@@ -369,11 +373,16 @@ class ProcessingKeepAliveService : Service() {
                 }
             }
         }
+        val titleRes = if (snapshot.isCanceling) {
+            R.string.notification_stopping_title
+        } else {
+            R.string.notification_processing_title
+        }
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(
                 localizedGetString(
-                    R.string.notification_processing_title,
+                    titleRes,
                     snapshot.modelName ?: localizedGetString(R.string.app_name)
                 )
             )
@@ -382,13 +391,17 @@ class ProcessingKeepAliveService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setContentIntent(mainActivityPendingIntent())
-            .addAction(
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+        if (!snapshot.isCanceling) {
+            builder.addAction(
                 0,
                 localizedGetString(R.string.notification_action_cancel),
                 cancelPendingIntent()
             )
-            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-        if (!snapshot.remoteMode) {
+        }
+        if (snapshot.isCanceling) {
+            builder.setProgress(0, 0, true)
+        } else if (!snapshot.remoteMode) {
             val overallPercent = snapshot.overallProgressPercent
             if (overallPercent == null || snapshot.totalItems <= 0) {
                 builder.setProgress(0, 0, true)

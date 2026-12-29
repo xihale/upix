@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import en from '../src/i18n/locales/en.js';
+import zhCN from '../src/i18n/locales/zh-CN.js';
+import { DEFAULT_FILENAME_TEMPLATE, formatOutputFilename } from '../src/runtime/image-io.js';
+
+async function loadInspectorModule() {
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', {
+    value: {
+      createElement(tag) {
+        if (tag === 'template') {
+          return {
+            innerHTML: '',
+            content: { firstChild: { cloneNode: () => ({}) } },
+          };
+        }
+        return {};
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+  try {
+    return await import('../src/ui/inspector.js');
+  } finally {
+    if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+    else delete globalThis.document;
+  }
+}
+
+const {
+  FILENAME_TEMPLATE_TOKENS,
+  insertTemplateToken,
+  shouldShowAvifFallbackNotice,
+} = await loadInspectorModule();
+
+test('inspector hints, token labels, and AVIF notice exist in both en and zh-CN locales', () => {
+  const keys = [
+    'avifFallbackNotice',
+    'filenameTemplateReset',
+    'filenameTemplateResetTitle',
+    'filenameTokensLabel',
+    'insertTokenTitle',
+    'chromaSubsamplingHint',
+    'tileSizeHint',
+    'overlapHint',
+    'preferFp16Hint',
+  ];
+
+  for (const key of keys) {
+    assert.equal(typeof en.inspector[key], 'string', `en.inspector.${key} should be a string`);
+    assert.ok(en.inspector[key].trim().length > 0, `en.inspector.${key} should be non-empty`);
+    assert.equal(typeof zhCN.inspector[key], 'string', `zhCN.inspector.${key} should be a string`);
+    assert.ok(zhCN.inspector[key].trim().length > 0, `zhCN.inspector.${key} should be non-empty`);
+  }
+
+  assert.ok(en.inspector.insertTokenTitle.includes('{token}'));
+  assert.ok(zhCN.inspector.insertTokenTitle.includes('{token}'));
+});
+
+test('FILENAME_TEMPLATE_TOKENS matches all supported formatOutputFilename tokens', () => {
+  assert.deepEqual(FILENAME_TEMPLATE_TOKENS, ['{stem}', '{model}', '{scale}', '{w}', '{h}']);
+
+  const allTokensTemplate = FILENAME_TEMPLATE_TOKENS.join('_');
+  const rendered = formatOutputFilename('sunset-coast.avif', 'Real-ESRGAN', 4, 'webp', {
+    width: 4800,
+    height: 3200,
+    template: allTokensTemplate,
+  });
+  assert.equal(rendered, 'sunset-coast_Real-ESRGAN_4_4800_3200.webp');
+});
+
+test('insertTemplateToken inserts at cursor, replaces selection, and appends when untouched', () => {
+  // Appends to end when selectionStart is null (input not yet focused)
+  assert.deepEqual(
+    insertTemplateToken(DEFAULT_FILENAME_TEMPLATE, '{w}', null, null),
+    { value: '{stem}_{model}_x{scale}{w}', caret: '{stem}_{model}_x{scale}{w}'.length },
+  );
+
+  // Inserts at exact cursor position
+  assert.deepEqual(
+    insertTemplateToken('{stem}_x{scale}', '_{w}x{h}', 6, 6),
+    { value: '{stem}_{w}x{h}_x{scale}', caret: 14 },
+  );
+
+  // Replaces selected range
+  assert.deepEqual(
+    insertTemplateToken('{stem}_{model}_x{scale}', '{w}', 7, 14),
+    { value: '{stem}_{w}_x{scale}', caret: 10 },
+  );
+
+  // Clamps out-of-range indices safely
+  assert.deepEqual(
+    insertTemplateToken('{stem}', '{h}', -5, 999),
+    { value: '{h}', caret: 3 },
+  );
+});
+
+test('shouldShowAvifFallbackNotice shows only when outputFormat follows input and active image is AVIF', () => {
+  const avifByProbe = { name: 'sunset-coast.avif', probe: { format: 'avif' } };
+  const avifByMime = { name: 'photo', file: { type: 'image/avif' } };
+  const avifByExt = { name: 'coast.AVIF' };
+  const pngItem = { name: 'photo.png', probe: { format: 'png' } };
+  const webpItem = { name: 'photo.webp', probe: { format: 'webp' } };
+
+  assert.equal(shouldShowAvifFallbackNotice('follow', avifByProbe), true);
+  assert.equal(shouldShowAvifFallbackNotice('auto', avifByMime), true);
+  assert.equal(shouldShowAvifFallbackNotice('', avifByExt), true);
+
+  assert.equal(shouldShowAvifFallbackNotice('png', avifByProbe), false);
+  assert.equal(shouldShowAvifFallbackNotice('jpeg', avifByProbe), false);
+  assert.equal(shouldShowAvifFallbackNotice('webp', avifByProbe), false);
+
+  assert.equal(shouldShowAvifFallbackNotice('follow', pngItem), false);
+  assert.equal(shouldShowAvifFallbackNotice('follow', webpItem), false);
+  assert.equal(shouldShowAvifFallbackNotice('follow', null), false);
+});

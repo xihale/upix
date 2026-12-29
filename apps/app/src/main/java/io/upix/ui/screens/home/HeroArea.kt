@@ -101,7 +101,9 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import io.upix.R
 import io.upix.data.repository.FolderInputInfo
+import io.upix.data.thumbnails.decodeQueueThumbnailWithBoundsLimit
 import io.upix.data.thumbnails.decodeQueueThumbnailWithLimit
+import io.upix.data.thumbnails.readImageDimensionsWithLimit
 import io.upix.ui.components.UpixModalBottomSheet
 import io.upix.ui.screens.LocalHomeRecompositionCounters
 import io.upix.ui.theme.ExpandSizeSpec
@@ -615,7 +617,8 @@ private fun StageActionTile(
 private data class PreviewCompareBitmaps(
     val after: ImageBitmap?,
     val before: ImageBitmap?,
-    val settled: Boolean
+    val settled: Boolean,
+    val afterDimensions: IntSize? = null
 )
 
 private enum class PreviewGestureMode {
@@ -660,6 +663,7 @@ internal fun PreviewBottomSheet(
         pageCount = { sources.size }
     )
     val zoomedPages = remember(sources) { mutableStateMapOf<Int, Boolean>() }
+    val splitDraggingPages = remember(sources) { mutableStateMapOf<Int, Boolean>() }
     val comparePages = remember(sources, compareBeforeSources) { mutableStateMapOf<Int, Boolean>() }
     val decodedDimensions = remember(sources) { mutableStateMapOf<String, IntSize>() }
     val currentPage = if (sources.size > 1) {
@@ -670,6 +674,7 @@ internal fun PreviewBottomSheet(
     val currentSource = sources[currentPage]
     val currentIsCorrupted = currentSource in corruptedSources
     val isCurrentPageZoomed = zoomedPages[currentPage] == true
+    val isCurrentPageSplitDragging = splitDraggingPages[currentPage] == true
     val isCurrentPageCompareMode = comparePages[currentPage] == true
     var isHoldingOriginal by remember(currentPage, currentSource, isCurrentPageCompareMode) {
         mutableStateOf(false)
@@ -681,7 +686,7 @@ internal fun PreviewBottomSheet(
                 if (sources.size > 1) {
                     HorizontalPager(
                         state = pagerState,
-                        userScrollEnabled = !isCurrentPageZoomed,
+                        userScrollEnabled = !isCurrentPageZoomed && !isCurrentPageSplitDragging,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("preview_pager")
@@ -694,6 +699,7 @@ internal fun PreviewBottomSheet(
                             previewTargetPx = previewTargetPx,
                             isHoldingOriginal = page == currentPage && isHoldingOriginal,
                             onZoomedChanged = { zoomed -> zoomedPages[page] = zoomed },
+                            onSplitDragActiveChanged = { dragging -> splitDraggingPages[page] = dragging },
                             onCompareModeChanged = { compare -> comparePages[page] = compare },
                             onDimensionsDecoded = { dims -> decodedDimensions[pageSource] = dims }
                         )
@@ -727,6 +733,7 @@ internal fun PreviewBottomSheet(
                         previewTargetPx = previewTargetPx,
                         isHoldingOriginal = isHoldingOriginal,
                         onZoomedChanged = { zoomed -> zoomedPages[0] = zoomed },
+                        onSplitDragActiveChanged = { dragging -> splitDraggingPages[0] = dragging },
                         onCompareModeChanged = { compare -> comparePages[0] = compare },
                         onDimensionsDecoded = { dims -> decodedDimensions[currentSource] = dims }
                     )
@@ -756,8 +763,10 @@ internal fun PreviewSheetContent(
     beforeBitmap: ImageBitmap?,
     settled: Boolean,
     isCorrupted: Boolean,
+    afterDimensions: IntSize? = afterBitmap?.let { IntSize(it.width, it.height) },
     processNestedFolders: Boolean = true,
     countFolderImages: (suspend (String, Boolean) -> Int?)? = null,
+    onSplitDragActiveChanged: (Boolean) -> Unit = {},
     onShare: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
@@ -774,11 +783,12 @@ internal fun PreviewSheetContent(
             isCorrupted = isCorrupted,
             isCompareMode = isCompareMode,
             isHoldingOriginal = isHoldingOriginal,
-            onZoomedChanged = {}
+            onZoomedChanged = {},
+            onSplitDragActiveChanged = onSplitDragActiveChanged
         )
         PreviewSheetFooter(
             source = source,
-            dimensions = afterBitmap?.let { IntSize(it.width, it.height) },
+            dimensions = afterDimensions,
             isFolderSource = isFolderSource,
             processNestedFolders = processNestedFolders,
             countFolderImages = countFolderImages,
@@ -801,7 +811,8 @@ internal fun PreviewImageViewport(
     isCorrupted: Boolean,
     isCompareMode: Boolean,
     isHoldingOriginal: Boolean,
-    onZoomedChanged: (Boolean) -> Unit
+    onZoomedChanged: (Boolean) -> Unit,
+    onSplitDragActiveChanged: (Boolean) -> Unit = {}
 ) {
     // 照片查看器：图片铺满 sheet 宽，视口高度封顶；双指缩放（1-6x）+
     // 拖动平移 + 双击切换放大。长图（高 > 视口）在 1x 即可上下滑动查看。
@@ -814,6 +825,8 @@ internal fun PreviewImageViewport(
     val resources = LocalResources.current
     val splitHandleHitSlopPx = with(density) { SPLIT_DIVIDER_HIT_SLOP.toPx() }
     val currentOnZoomedChanged by rememberUpdatedState(onZoomedChanged)
+    val currentOnSplitDragActiveChanged by rememberUpdatedState(onSplitDragActiveChanged)
+    val currentIsHoldingOriginal by rememberUpdatedState(isHoldingOriginal)
 
     LaunchedEffect(source, isCompareMode) {
         snapshotFlow { scale > 1f }
@@ -866,117 +879,104 @@ internal fun PreviewImageViewport(
                     val viewportWidth = viewport.width.toFloat()
                     val splitX = viewportWidth * splitFraction
                     val startedNearSplit = isCompareMode &&
-                        !isHoldingOriginal &&
+                        !currentIsHoldingOriginal &&
                         viewportWidth > 0f &&
                         abs(firstDown.position.x - splitX) <= splitHandleHitSlopPx
+                    var splitDragLockActive = false
+                    if (startedNearSplit) {
+                        splitDragLockActive = true
+                        currentOnSplitDragActiveChanged(true)
+                    }
                     var gestureMode = PreviewGestureMode.UNDECIDED
                     var zoom = 1f
                     var pan = Offset.Zero
                     var pastTouchSlop = false
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val changes = event.changes
-                        var anyConsumed = false
-                        var pressedCount = 0
-                        var sumDeltaX = 0f
-                        var sumDeltaY = 0f
-                        var firstPressed: PointerInputChange? = null
-                        var secondPressed: PointerInputChange? = null
-                        for (i in changes.indices) {
-                            val change = changes[i]
-                            if (change.isConsumed) {
-                                anyConsumed = true
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val changes = event.changes
+                            var anyConsumed = false
+                            var pressedCount = 0
+                            var sumDeltaX = 0f
+                            var sumDeltaY = 0f
+                            var firstPressed: PointerInputChange? = null
+                            var secondPressed: PointerInputChange? = null
+                            for (i in changes.indices) {
+                                val change = changes[i]
+                                if (change.isConsumed) {
+                                    anyConsumed = true
+                                    break
+                                }
+                                if (change.pressed) {
+                                    if (pressedCount == 0) {
+                                        firstPressed = change
+                                    } else if (pressedCount == 1) {
+                                        secondPressed = change
+                                    }
+                                    pressedCount++
+                                    sumDeltaX += change.position.x - change.previousPosition.x
+                                    sumDeltaY += change.position.y - change.previousPosition.y
+                                }
+                            }
+                            if (anyConsumed || pressedCount == 0) {
                                 break
                             }
-                            if (change.pressed) {
-                                if (pressedCount == 0) {
-                                    firstPressed = change
-                                } else if (pressedCount == 1) {
-                                    secondPressed = change
+                            val primaryPressed = firstPressed ?: break
+                            val secondaryPressed = secondPressed
+                            val multiTouch = pressedCount >= 2 && secondaryPressed != null
+                            if (multiTouch) {
+                                gestureMode = PreviewGestureMode.TRANSFORM
+                                if (splitDragLockActive) {
+                                    splitDragLockActive = false
+                                    currentOnSplitDragActiveChanged(false)
                                 }
-                                pressedCount++
-                                sumDeltaX += change.position.x - change.previousPosition.x
-                                sumDeltaY += change.position.y - change.previousPosition.y
                             }
-                        }
-                        if (anyConsumed || pressedCount == 0) {
-                            break
-                        }
-                        val primaryPressed = firstPressed ?: break
-                        val secondaryPressed = secondPressed
-                        val multiTouch = pressedCount >= 2 && secondaryPressed != null
-                        if (multiTouch) {
-                            gestureMode = PreviewGestureMode.TRANSFORM
-                        }
-                        val panChange = Offset(
-                            x = sumDeltaX / pressedCount,
-                            y = sumDeltaY / pressedCount
-                        )
-                        val spread = if (multiTouch) {
-                            (primaryPressed.position - secondaryPressed.position).getDistance()
-                        } else {
-                            0f
-                        }
-                        val zoomChange = if (multiTouch) {
-                            val previousSpread = (
-                                primaryPressed.previousPosition -
-                                    secondaryPressed.previousPosition
-                                ).getDistance()
-                            if (previousSpread > 0f) spread / previousSpread else 1f
-                        } else {
-                            1f
-                        }
-                        if (!pastTouchSlop) {
-                            zoom *= zoomChange
-                            pan += panChange
-                            // 与 detectTransformGestures 相同的触达判定。
-                            val zoomMotion = abs(1f - zoom) * spread
-                            if (zoomMotion > touchSlop || pan.getDistance() > touchSlop) {
-                                pastTouchSlop = true
-                                if (gestureMode == PreviewGestureMode.UNDECIDED) {
-                                    gestureMode = when {
-                                        multiTouch -> PreviewGestureMode.TRANSFORM
-                                        startedNearSplit && abs(pan.x) >= abs(pan.y) ->
-                                            PreviewGestureMode.SPLIT_DRAG
-                                        scale > 1f -> PreviewGestureMode.TRANSFORM
-                                        else -> PreviewGestureMode.PASS_THROUGH
+                            val panChange = Offset(
+                                x = sumDeltaX / pressedCount,
+                                y = sumDeltaY / pressedCount
+                            )
+                            val spread = if (multiTouch) {
+                                (primaryPressed.position - secondaryPressed.position).getDistance()
+                            } else {
+                                0f
+                            }
+                            val zoomChange = if (multiTouch) {
+                                val previousSpread = (
+                                    primaryPressed.previousPosition -
+                                        secondaryPressed.previousPosition
+                                    ).getDistance()
+                                if (previousSpread > 0f) spread / previousSpread else 1f
+                            } else {
+                                1f
+                            }
+                            if (!pastTouchSlop) {
+                                zoom *= zoomChange
+                                pan += panChange
+                                // 与 detectTransformGestures 相同的触达判定。
+                                val zoomMotion = abs(1f - zoom) * spread
+                                if (zoomMotion > touchSlop || pan.getDistance() > touchSlop) {
+                                    pastTouchSlop = true
+                                    if (gestureMode == PreviewGestureMode.UNDECIDED) {
+                                        gestureMode = when {
+                                            multiTouch -> PreviewGestureMode.TRANSFORM
+                                            startedNearSplit && abs(pan.x) >= abs(pan.y) ->
+                                                PreviewGestureMode.SPLIT_DRAG
+                                            scale > 1f -> PreviewGestureMode.TRANSFORM
+                                            else -> PreviewGestureMode.PASS_THROUGH
+                                        }
+                                        if (gestureMode != PreviewGestureMode.SPLIT_DRAG && splitDragLockActive) {
+                                            splitDragLockActive = false
+                                            currentOnSplitDragActiveChanged(false)
+                                        }
                                     }
                                 }
                             }
-                        }
-                        when (gestureMode) {
-                            PreviewGestureMode.SPLIT_DRAG -> {
-                                if (viewportWidth > 0f) {
-                                    splitFraction = (primaryPressed.position.x / viewportWidth)
-                                        .coerceIn(0f, 1f)
-                                }
-                                for (i in changes.indices) {
-                                    val change = changes[i]
-                                    if (change.position != change.previousPosition) {
-                                        change.consume()
+                            when (gestureMode) {
+                                PreviewGestureMode.SPLIT_DRAG -> {
+                                    if (viewportWidth > 0f) {
+                                        splitFraction = (primaryPressed.position.x / viewportWidth)
+                                            .coerceIn(0f, 1f)
                                     }
-                                }
-                            }
-                            PreviewGestureMode.TRANSFORM -> {
-                                if (pastTouchSlop) {
-                                    if (zoomChange != 1f) {
-                                        scale = (scale * zoomChange).coerceIn(1f, 6f)
-                                    }
-                                    if (panChange != Offset.Zero) {
-                                        offset = clampOffset(offset + panChange)
-                                    }
-                                }
-                                for (i in changes.indices) {
-                                    val change = changes[i]
-                                    if (change.position != change.previousPosition) {
-                                        change.consume()
-                                    }
-                                }
-                            }
-                            PreviewGestureMode.UNDECIDED -> {
-                                // 触达阈值前对多指/已放大保持消费：否则 sheet 的拖拽可能在
-                                // 捏合或放大平移越过阈值之前先抢占指针。
-                                if (multiTouch || scale > 1f) {
                                     for (i in changes.indices) {
                                         val change = changes[i]
                                         if (change.position != change.previousPosition) {
@@ -984,10 +984,42 @@ internal fun PreviewImageViewport(
                                         }
                                     }
                                 }
+                                PreviewGestureMode.TRANSFORM -> {
+                                    if (pastTouchSlop) {
+                                        if (zoomChange != 1f) {
+                                            scale = (scale * zoomChange).coerceIn(1f, 6f)
+                                        }
+                                        if (panChange != Offset.Zero) {
+                                            offset = clampOffset(offset + panChange)
+                                        }
+                                    }
+                                    for (i in changes.indices) {
+                                        val change = changes[i]
+                                        if (change.position != change.previousPosition) {
+                                            change.consume()
+                                        }
+                                    }
+                                }
+                                PreviewGestureMode.UNDECIDED -> {
+                                    // 触达阈值前对多指/已放大/对比滑块保持消费：否则 pager/sheet
+                                    // 可能在捏合、放大平移或滑块拖拽越过阈值之前先抢占指针。
+                                    if (multiTouch || scale > 1f || startedNearSplit) {
+                                        for (i in changes.indices) {
+                                            val change = changes[i]
+                                            if (change.position != change.previousPosition) {
+                                                change.consume()
+                                            }
+                                        }
+                                    }
+                                }
+                                PreviewGestureMode.PASS_THROUGH -> {
+                                    // 不消费也不更新图片状态，pager / sheet 自行决定是否翻页或下滑关闭。
+                                }
                             }
-                            PreviewGestureMode.PASS_THROUGH -> {
-                                // 不消费也不更新图片状态，pager / sheet 自行决定是否翻页或下滑关闭。
-                            }
+                        }
+                    } finally {
+                        if (splitDragLockActive) {
+                            currentOnSplitDragActiveChanged(false)
                         }
                     }
                 }
@@ -1409,6 +1441,7 @@ private fun PreviewImagePage(
     previewTargetPx: Int,
     isHoldingOriginal: Boolean,
     onZoomedChanged: (Boolean) -> Unit,
+    onSplitDragActiveChanged: (Boolean) -> Unit = {},
     onCompareModeChanged: (Boolean) -> Unit,
     onDimensionsDecoded: (IntSize) -> Unit
 ) {
@@ -1427,17 +1460,22 @@ private fun PreviewImagePage(
         }
     }
     val previewBitmaps by produceState(
-        initialValue = PreviewCompareBitmaps(after = null, before = null, settled = false),
+        initialValue = PreviewCompareBitmaps(after = null, before = null, settled = false, afterDimensions = null),
         source,
         effectiveCompareSource
     ) {
-        val afterBitmap = runCatching {
-            decodeQueueThumbnailWithLimit(
+        val afterDecoded = runCatching {
+            decodeQueueThumbnailWithBoundsLimit(
                 context = context,
                 source = source,
                 targetSizePx = previewTargetPx
             )
         }.getOrNull()
+        val afterBitmap = afterDecoded?.bitmap
+        val afterDimensions = afterDecoded?.sourceSize
+            ?: runCatching {
+                readImageDimensionsWithLimit(context = context, source = source)
+            }.getOrNull()
         val beforeBitmap = if (afterBitmap != null && effectiveCompareSource != null) {
             runCatching {
                 decodeQueueThumbnailWithLimit(
@@ -1452,7 +1490,8 @@ private fun PreviewImagePage(
         value = PreviewCompareBitmaps(
             after = afterBitmap,
             before = beforeBitmap,
-            settled = true
+            settled = true,
+            afterDimensions = afterDimensions
         )
     }
     val isFolderSource = FolderInputInfo.isFolderSource(source)
@@ -1461,9 +1500,9 @@ private fun PreviewImagePage(
     LaunchedEffect(source, isCompareMode) {
         onCompareModeChanged(isCompareMode)
     }
-    LaunchedEffect(source, previewBitmaps.after) {
-        previewBitmaps.after?.let { bitmap ->
-            onDimensionsDecoded(IntSize(bitmap.width, bitmap.height))
+    LaunchedEffect(source, previewBitmaps.afterDimensions) {
+        previewBitmaps.afterDimensions?.let { dims ->
+            onDimensionsDecoded(dims)
         }
     }
 
@@ -1475,7 +1514,8 @@ private fun PreviewImagePage(
         isCorrupted = isCorrupted,
         isCompareMode = isCompareMode,
         isHoldingOriginal = isHoldingOriginal,
-        onZoomedChanged = onZoomedChanged
+        onZoomedChanged = onZoomedChanged,
+        onSplitDragActiveChanged = onSplitDragActiveChanged
     )
 }
 

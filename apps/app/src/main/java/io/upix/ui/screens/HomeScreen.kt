@@ -71,6 +71,7 @@ import io.upix.R
 import io.upix.isOutputSizingInvalid
 import io.upix.data.model.ConnectionState
 import io.upix.data.model.ModelInfo
+import io.upix.data.model.ProcessingStatus
 import io.upix.data.model.ProcessingTask
 import io.upix.data.model.RemoteEndpoint
 import io.upix.data.model.RemoteModel
@@ -183,7 +184,8 @@ data class HomeCallbacks(
     val onToggleTtaMode: (Boolean) -> Unit = {},
     val onToggleDoubleUpscale: (Boolean) -> Unit = {},
     val onRefreshRemoteModelsIfEmpty: () -> Unit = {},
-    val onOutputSizingInvalidChanged: (Boolean) -> Unit = {}
+    val onOutputSizingInvalidChanged: (Boolean) -> Unit = {},
+    val onResolveQueuedBatchCompareSources: (String) -> Map<String, String> = { emptyMap() }
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -254,7 +256,8 @@ fun HomeScreen(
         onToggleTtaMode,
         onToggleDoubleUpscale,
         onRefreshRemoteModelsIfEmpty,
-        onOutputSizingInvalidChanged
+        onOutputSizingInvalidChanged,
+        onResolveQueuedBatchCompareSources
     ) = callbacks
     val selectModelLabel = stringResource(R.string.home_model_select)
     val snackbarConnectedMessage = stringResource(R.string.home_snackbar_connected)
@@ -366,6 +369,8 @@ fun HomeScreen(
     LaunchedEffect(hasInvalidOutputSizing) {
         onOutputSizingInvalidChanged(hasInvalidOutputSizing)
     }
+    val isCanceling = processingUiState.isCanceling ||
+        processingUiState.task?.status == ProcessingStatus.CANCELING
     LaunchedEffect(connectionState) {
         val previous = prevConnectionState.value
         if (previous != connectionState) {
@@ -533,15 +538,22 @@ fun HomeScreen(
                             if (resolved.isEmpty()) {
                                 Toast.makeText(context, openOutputFailedMessage, Toast.LENGTH_SHORT).show()
                             } else {
-                                val pairedOutputUri = pair?.outputUri ?: outcome.outputUri ?: resolved.firstOrNull()
-                                val pairedInputUri = (pair?.inputUri ?: outcome.inputUri)
-                                    ?.takeUnless { it == pairedOutputUri }
+                                val compareMap = outcome.batchId?.let(onResolveQueuedBatchCompareSources).orEmpty()
+                                    .ifEmpty { outcome.resolvedCompareBeforeSources }
+                                    .ifEmpty {
+                                        val pairedOutputUri = pair?.outputUri ?: outcome.outputUri ?: resolved.firstOrNull()
+                                        val pairedInputUri = (pair?.inputUri ?: outcome.inputUri)
+                                            ?.takeUnless { it == pairedOutputUri }
+                                        if (!pairedOutputUri.isNullOrBlank() && !pairedInputUri.isNullOrBlank()) {
+                                            mapOf(pairedOutputUri to pairedInputUri)
+                                        } else {
+                                            emptyMap()
+                                        }
+                                    }
                                 previewInitialIndex = index.coerceIn(0, resolved.lastIndex)
                                 previewSources = resolved
-                                previewCompareBeforeSources = if (!pairedOutputUri.isNullOrBlank() && !pairedInputUri.isNullOrBlank()) {
-                                    mapOf(pairedOutputUri to pairedInputUri)
-                                } else {
-                                    emptyMap()
+                                previewCompareBeforeSources = compareMap.filter { (out, inp) ->
+                                    out.isNotBlank() && inp.isNotBlank() && out != inp
                                 }
                             }
                         },
@@ -639,6 +651,7 @@ fun HomeScreen(
                 modifier = Modifier.align(Alignment.BottomCenter),
                 isProcessing = isProcessing,
                 startEnabled = !hasInvalidOutputSizing,
+                isCanceling = isCanceling,
                 hasBackupAvailable = hasBackupAvailable,
                 queueCount = queueCount,
                 onShowQueue = {
@@ -769,14 +782,20 @@ fun HomeScreen(
                     if (resolved.isEmpty()) {
                         Toast.makeText(context, openOutputFailedMessage, Toast.LENGTH_SHORT).show()
                     } else {
-                        val pairedOutputUri = pair?.outputUri ?: resolved.firstOrNull()
-                        val pairedInputUri = pair?.inputUri?.takeUnless { it == pairedOutputUri }
+                        val compareMap = onResolveQueuedBatchCompareSources(batchId)
+                            .ifEmpty {
+                                val pairedOutputUri = pair?.outputUri ?: resolved.firstOrNull()
+                                val pairedInputUri = pair?.inputUri?.takeUnless { it == pairedOutputUri }
+                                if (!pairedOutputUri.isNullOrBlank() && !pairedInputUri.isNullOrBlank()) {
+                                    mapOf(pairedOutputUri to pairedInputUri)
+                                } else {
+                                    emptyMap()
+                                }
+                            }
                         previewInitialIndex = index.coerceIn(0, resolved.lastIndex)
                         previewSources = resolved
-                        previewCompareBeforeSources = if (!pairedOutputUri.isNullOrBlank() && !pairedInputUri.isNullOrBlank()) {
-                            mapOf(pairedOutputUri to pairedInputUri)
-                        } else {
-                            emptyMap()
+                        previewCompareBeforeSources = compareMap.filter { (out, inp) ->
+                            out.isNotBlank() && inp.isNotBlank() && out != inp
                         }
                     }
                 },

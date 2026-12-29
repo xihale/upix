@@ -3,6 +3,7 @@ package io.upix.data.thumbnails
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
@@ -19,6 +20,7 @@ internal object ThumbnailMemoryCache {
             (value.asAndroidBitmap().byteCount / BYTES_PER_KB).coerceAtLeast(1)
     }
     private val sourceCandidateCache = LruCache<String, List<String>>(SOURCE_CANDIDATE_CACHE_SIZE)
+    private val sourceDimensionsCache = LruCache<String, IntSize>(SOURCE_CANDIDATE_CACHE_SIZE)
 
     fun getThumbnail(sourceKey: String): ImageBitmap? {
         if (sourceKey.isBlank()) {
@@ -35,6 +37,24 @@ internal object ThumbnailMemoryCache {
         }
         synchronized(this) {
             thumbnailCache.put(sourceKey, bitmap)
+        }
+    }
+
+    fun getSourceDimensions(source: String): IntSize? {
+        if (source.isBlank()) {
+            return null
+        }
+        return synchronized(this) {
+            sourceDimensionsCache.get(source)
+        }
+    }
+
+    fun putSourceDimensions(source: String, size: IntSize) {
+        if (source.isBlank() || size.width <= 0 || size.height <= 0) {
+            return
+        }
+        synchronized(this) {
+            sourceDimensionsCache.put(source, size)
         }
     }
 
@@ -78,8 +98,10 @@ internal object ThumbnailMemoryCache {
             }
             if (targetSourceCandidates == 0) {
                 sourceCandidateCache.evictAll()
+                sourceDimensionsCache.evictAll()
             } else {
                 sourceCandidateCache.trimToSize(targetSourceCandidates)
+                sourceDimensionsCache.trimToSize(targetSourceCandidates)
             }
         }
     }
@@ -88,6 +110,7 @@ internal object ThumbnailMemoryCache {
         synchronized(this) {
             thumbnailCache.evictAll()
             sourceCandidateCache.evictAll()
+            sourceDimensionsCache.evictAll()
         }
     }
 }
