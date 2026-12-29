@@ -462,11 +462,14 @@ int main(int argc, char** argv) {
                 .noticeToastTimerActive = ui.noticeToastTimerActive,
                 .noticeToastRemainingSec = toastRemainingSec,
             });
-            const auto stagingTrimWaitMs =
-                !nonVisibleBeforeWait ? upix::app::computeStagingTrimWaitMs(
-                                            upix::app::hasOversizedStagingBuffers() && ctx.pendingUploads.empty(),
-                                            ctx.lastStagingUploadAt, std::chrono::steady_clock::now())
-                                      : std::nullopt;
+            Sint32 stagingTrimWaitMs = -1;
+            if (!nonVisibleBeforeWait) {
+                if (const auto waitMs = upix::app::computeStagingTrimWaitMs(
+                        upix::app::hasOversizedStagingBuffers() && ctx.pendingUploads.empty(), ctx.lastStagingUploadAt,
+                        std::chrono::steady_clock::now())) {
+                    stagingTrimWaitMs = static_cast<Sint32>(*waitMs);
+                }
+            }
             const bool animActive = upix::app::shouldScheduleAnimation({
                 .windowVisible = !nonVisibleBeforeWait,
                 .windowFocused = windowFocused,
@@ -492,19 +495,19 @@ int main(int argc, char** argv) {
                     waitMs = std::min(waitMs, upix::app::computeNoticeToastWaitMs(ui.noticeToastElapsedSec,
                                                                                   sinceLastTick, ui.noticeToastFading));
                 }
-                if (stagingTrimWaitMs.has_value()) {
-                    waitMs = std::min(waitMs, static_cast<Sint32>(*stagingTrimWaitMs));
+                if (stagingTrimWaitMs >= 0) {
+                    waitMs = std::min(waitMs, stagingTrimWaitMs);
                 }
                 gotEvent = (waitMs > 0) ? SDL_WaitEventTimeout(&event, waitMs) : SDL_PollEvent(&event);
             } else if (!nonVisibleBeforeWait && ui.noticeToastTimerActive) {
                 Sint32 waitMs =
                     upix::app::computeNoticeToastWaitMs(ui.noticeToastElapsedSec, sinceLastTick, ui.noticeToastFading);
-                if (stagingTrimWaitMs.has_value()) {
-                    waitMs = std::min(waitMs, static_cast<Sint32>(*stagingTrimWaitMs));
+                if (stagingTrimWaitMs >= 0) {
+                    waitMs = std::min(waitMs, stagingTrimWaitMs);
                 }
                 gotEvent = (waitMs > 0) ? SDL_WaitEventTimeout(&event, waitMs) : SDL_PollEvent(&event);
-            } else if (stagingTrimWaitMs.has_value()) {
-                Sint32 waitMs = static_cast<Sint32>(*stagingTrimWaitMs);
+            } else if (stagingTrimWaitMs >= 0) {
+                Sint32 waitMs = stagingTrimWaitMs;
                 if (wakeupEventType == 0u) {
                     waitMs = std::min(waitMs, static_cast<Sint32>(waitDecision.timeoutMs));
                 }

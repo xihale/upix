@@ -1419,9 +1419,10 @@ int main() {
                 CHECK(task.row_band_sink);
                 const int out_w = task.input_width * 2;
                 const int out_h = task.input_height * 2;
+                const int out_ch = task.output_channels > 0 ? task.output_channels : task.channels;
                 const int band_rows = 256;
                 std::vector<uint8_t> rgb_band(
-                    static_cast<size_t>(band_rows) * static_cast<size_t>(out_w) * 3u, 42);
+                    static_cast<size_t>(band_rows) * static_cast<size_t>(out_w) * static_cast<size_t>(out_ch), 42);
                 for (int y0 = 0; y0 < out_h; y0 += band_rows) {
                     const int rows = std::min(band_rows, out_h - y0);
                     task.row_band_sink(y0, rows, rgb_band.data());

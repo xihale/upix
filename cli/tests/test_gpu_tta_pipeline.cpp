@@ -157,21 +157,21 @@ public:
             const auto& task = tasks.front();
             const int out_w = task.input_width * scale_;
             const int out_h = task.input_height * scale_;
+            const int out_ch = task.output_channels > 0 ? task.output_channels : task.channels;
             if (emit_sink_bands && task.row_band_sink) {
                 const int band0 = std::max(1, out_h / 2);
-                std::vector<uint8_t> b0(
-                    static_cast<size_t>(band0) * static_cast<size_t>(out_w) *
-                    static_cast<size_t>(task.channels), kQueueTtaMarker);
+                std::vector<uint8_t> b0(static_cast<size_t>(band0) * static_cast<size_t>(out_w) *
+                                            static_cast<size_t>(out_ch),
+                                        kQueueTtaMarker);
                 task.row_band_sink(0, band0, b0.data());
                 if (out_h > band0) {
-                    std::vector<uint8_t> b1(
-                        static_cast<size_t>(out_h - band0) * static_cast<size_t>(out_w) *
-                        static_cast<size_t>(task.channels), kQueueTtaMarker);
+                    std::vector<uint8_t> b1(static_cast<size_t>(out_h - band0) * static_cast<size_t>(out_w) *
+                                                static_cast<size_t>(out_ch),
+                                            kQueueTtaMarker);
                     task.row_band_sink(band0, out_h - band0, b1.data());
                 }
             } else if (task.output_data != nullptr) {
-                const size_t n = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) *
-                                 static_cast<size_t>(task.channels);
+                const size_t n = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * static_cast<size_t>(out_ch);
                 std::memset(task.output_data, kQueueTtaMarker, n);
             }
         }
