@@ -265,7 +265,7 @@ class ProcessingViewModelTest {
         advanceUntilIdle()
 
         val state = viewModel.uiState.value
-        assertEquals(ProcessingStatus.FAILED, state.task?.status)
+        assertEquals(ProcessingStatus.PARTIAL_FAILURE, state.task?.status)
         assertEquals(2, state.task?.completedItems)
         assertEquals(2, state.task?.pendingItems)
         assertEquals(1, state.task?.failedItems)
@@ -1328,10 +1328,14 @@ class ProcessingViewModelTest {
             val failedOutcome = viewModel.uiState.value.lastRunOutcome
             assertNotNull(failedOutcome)
             assertEquals(batchId, failedOutcome?.batchId)
-            assertEquals(ProcessingStatus.FAILED, failedOutcome?.status)
+            assertEquals(ProcessingStatus.PARTIAL_FAILURE, failedOutcome?.status)
             assertEquals(1, failedOutcome?.completedItems)
             assertEquals(2, failedOutcome?.totalItems)
             assertEquals(1, failedOutcome?.failedItems)
+            assertEquals(1, failedOutcome?.resolvedOutputUris?.size)
+            assertNotNull(failedOutcome?.outputUri)
+            assertEquals(okUri, failedOutcome?.inputUri)
+            assertEquals(1, failedOutcome?.failureDetails?.size)
             assertTrue(failedOutcome?.lastErrorMessage?.contains("mock failure") == true)
             assertTrue(viewModel.uiState.value.canRetryFailedOnly)
 
@@ -1348,6 +1352,109 @@ class ProcessingViewModelTest {
             assertEquals(2, retriedOutcome?.totalItems)
             assertEquals(0, retriedOutcome?.failedItems)
             assertNull(retriedOutcome?.lastErrorMessage)
+        }
+
+    @Test
+    fun partialFailurePreservesCommittedOutputsAndEmitsPartialCompletionSnapshot() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://source/partial-multi"
+            val ok1 = "content://images/ok1.png"
+            val ok2 = "content://images/ok2.png"
+            val fail1 = "content://images/fail1.png"
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(source, listOf(ok1, ok2, fail1))
+            }
+            val imageProcessingStore = FakeImageProcessingStore().apply {
+                failingUris += fail1
+            }
+            val coordinator = io.upix.service.ProcessingForegroundCoordinator(
+                androidx.test.core.app.ApplicationProvider.getApplicationContext()
+            )
+            val completions = mutableListOf<io.upix.service.ForegroundCompletionSnapshot>()
+            val collectorJob = launch(mainDispatcherRule.testDispatcher) {
+                coordinator.completions.collect { completions += it }
+            }
+            try {
+                val viewModel = makeViewModel(
+                    inputSourceRepository = inputSourceResolver,
+                    nativeImageProcessingRepository = imageProcessingStore,
+                    foregroundCoordinator = coordinator
+                )
+                advanceUntilIdle()
+
+                viewModel.startProcessing(
+                    imagePath = source,
+                    modelName = "Real-ESRGANv3-anime-x2",
+                    distributedMode = false
+                )
+                advanceUntilIdle()
+
+                val state = viewModel.uiState.value
+                assertEquals(ProcessingStatus.PARTIAL_FAILURE, state.task?.status)
+                val outcome = state.lastRunOutcome
+                assertNotNull(outcome)
+                assertEquals(ProcessingStatus.PARTIAL_FAILURE, outcome?.status)
+                assertEquals(2, outcome?.completedItems)
+                assertEquals(3, outcome?.totalItems)
+                assertEquals(1, outcome?.failedItems)
+                assertEquals(2, outcome?.resolvedOutputUris?.size)
+                assertEquals(outcome?.resolvedOutputUris?.first(), outcome?.outputUri)
+                assertEquals(ok1, outcome?.inputUri)
+                assertEquals(2, outcome?.resolvedCompareBeforeSources?.size)
+                assertEquals(1, outcome?.failureDetails?.size)
+                assertEquals(fail1, outcome?.failureDetails?.first()?.uri)
+
+                val completion = completions.lastOrNull()
+                assertNotNull(completion)
+                assertFalse(completion!!.completed)
+                assertTrue(completion.partialFailure)
+                assertFalse(completion.canceled)
+                assertEquals(2, completion.completedItems)
+                assertEquals(3, completion.totalItems)
+                assertEquals(1, completion.failedItems)
+                assertEquals(outcome?.resolvedOutputUris, completion.outputUris)
+                assertEquals(outcome?.outputUri, completion.outputUri)
+            } finally {
+                collectorJob.cancel()
+            }
+        }
+
+    @Test
+    fun totalBatchFailureRemainsFailedWithEmptyOutputUris() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val source = "content://source/total-fail"
+            val fail1 = "content://images/fail1.png"
+            val fail2 = "content://images/fail2.png"
+            val inputSourceResolver = FakeInputSourceResolver().apply {
+                register(source, listOf(fail1, fail2))
+            }
+            val imageProcessingStore = FakeImageProcessingStore().apply {
+                failingUris += fail1
+                failingUris += fail2
+            }
+            val viewModel = makeViewModel(
+                inputSourceRepository = inputSourceResolver,
+                nativeImageProcessingRepository = imageProcessingStore
+            )
+            advanceUntilIdle()
+
+            viewModel.startProcessing(
+                imagePath = source,
+                modelName = "Real-ESRGANv3-anime-x2",
+                distributedMode = false
+            )
+            advanceUntilIdle()
+
+            val state = viewModel.uiState.value
+            assertEquals(ProcessingStatus.FAILED, state.task?.status)
+            val outcome = state.lastRunOutcome
+            assertNotNull(outcome)
+            assertEquals(ProcessingStatus.FAILED, outcome?.status)
+            assertEquals(0, outcome?.completedItems)
+            assertEquals(2, outcome?.totalItems)
+            assertEquals(2, outcome?.failedItems)
+            assertTrue(outcome?.resolvedOutputUris?.isEmpty() == true)
+            assertNull(outcome?.outputUri)
         }
 
     @Test

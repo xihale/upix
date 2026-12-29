@@ -628,6 +628,95 @@ class ProcessingKeepAliveServiceTest {
     }
 
     @Test
+    fun partialFailureNotificationUsesPartialTitleAndIncludesOpenAndShareActions() {
+        val output1 = File(app.filesDir, "Upix/notif_partial_1.png").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+        }
+        val output2 = File(app.filesDir, "Upix/notif_partial_2.png").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+        }
+        try {
+            coordinator.setAppInForeground(false)
+            coordinator.onProgress(
+                ForegroundProgressSnapshot(
+                    active = true,
+                    runningTaskId = "task-partial"
+                )
+            )
+            startService()
+
+            coordinator.emitCompletion(
+                ForegroundCompletionSnapshot(
+                    id = 550L,
+                    taskId = "task-partial",
+                    completed = false,
+                    partialFailure = true,
+                    canceled = false,
+                    completedItems = 2,
+                    totalItems = 3,
+                    failedItems = 1,
+                    outputDirectory = "Pictures/Upix",
+                    errorMessage = "OOM",
+                    outputUri = output1.absolutePath,
+                    outputUris = listOf(output1.absolutePath, output2.absolutePath)
+                )
+            )
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            val posted = Shadows.shadowOf(notificationManager())
+                .getNotification(ProcessingKeepAliveService.NOTIFICATION_ID_COMPLETION)
+            assertNotNull(posted)
+            val extras = posted!!.extras
+            assertEquals(
+                app.getString(R.string.notification_partial_title),
+                extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+            )
+            assertEquals(
+                app.getString(R.string.notification_partial_content, 2, 3, 1),
+                extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+            )
+
+            val contentIntent = Shadows.shadowOf(posted.contentIntent).savedIntent
+            assertEquals(ProcessingKeepAliveService.ACTION_OPEN_COMPLETION_OUTPUT, contentIntent.action)
+            assertEquals(
+                "task-partial",
+                contentIntent.getStringExtra(ProcessingKeepAliveService.EXTRA_NOTIFICATION_TASK_ID)
+            )
+            assertNotNull(
+                contentIntent.getStringExtra(ProcessingKeepAliveService.EXTRA_NOTIFICATION_OUTPUT_URI)
+            )
+
+            val actions = posted.actions
+            assertNotNull(actions)
+            assertEquals(2, actions.size)
+            assertEquals(app.getString(R.string.notification_action_open), actions[0].title.toString())
+            assertEquals(app.getString(R.string.notification_action_share), actions[1].title.toString())
+
+            val chooserIntent = Shadows.shadowOf(actions[1].actionIntent).savedIntent
+            assertEquals(Intent.ACTION_CHOOSER, chooserIntent.action)
+            val innerIntent = IntentCompat.getParcelableExtra(
+                chooserIntent,
+                Intent.EXTRA_INTENT,
+                Intent::class.java
+            )
+            assertNotNull(innerIntent)
+            assertEquals(Intent.ACTION_SEND_MULTIPLE, innerIntent!!.action)
+            val streams = IntentCompat.getParcelableArrayListExtra(
+                innerIntent,
+                Intent.EXTRA_STREAM,
+                Uri::class.java
+            )
+            assertNotNull(streams)
+            assertEquals(2, streams!!.size)
+        } finally {
+            output1.delete()
+            output2.delete()
+        }
+    }
+
+    @Test
     fun notificationDeepLinkOpensViewerAndConsumesIntent() {
         val viewerComponent = ComponentName("com.example.gallery", "com.example.gallery.ViewActivity")
         val shadowPm = Shadows.shadowOf(app.packageManager)

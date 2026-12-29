@@ -200,6 +200,7 @@ private fun ProcessingStatus.toDisplayLabelRes(): Int {
         ProcessingStatus.RUNNING -> R.string.common_status_processing
         ProcessingStatus.CANCELING -> R.string.progress_status_canceling
         ProcessingStatus.COMPLETED -> R.string.common_status_completed
+        ProcessingStatus.PARTIAL_FAILURE -> R.string.common_status_partial_failure
         ProcessingStatus.FAILED -> R.string.common_status_failed
         ProcessingStatus.CANCELED -> R.string.progress_status_canceled
         ProcessingStatus.PAUSED_THERMAL -> R.string.progress_status_paused_thermal

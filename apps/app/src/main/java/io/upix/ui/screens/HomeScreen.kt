@@ -536,6 +536,7 @@ fun HomeScreen(
                         processingUiState.canRetryFailedOnly
                     LastRunOutcomeCard(
                         outcome = outcome,
+                        isRetryFailedOnly = hasPartialFailures,
                         onPreview = { index ->
                             val pair = outcome.batchId?.let(onResolveQueuedBatchPreviewPair)
                             val resolved = outcome.batchId?.let(onResolveQueuedBatchOutputUris).orEmpty()

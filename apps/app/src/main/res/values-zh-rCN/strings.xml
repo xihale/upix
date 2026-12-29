@@ -18,6 +18,7 @@
     <string name="common_details">详情</string>
     <string name="common_status_processing">处理中</string>
     <string name="common_status_completed">已完成</string>
+    <string name="common_status_partial_failure">部分完成</string>
     <string name="common_status_failed">失败</string>
     <string name="cd_back">返回</string>
     <string name="settings_detail_empty">从左侧选择要查看的内容</string>
@@ -33,6 +34,12 @@
     <string name="home_snackbar_pc_unreachable_local">PC 不可达，本次使用本地处理</string>
     <string name="home_snackbar_auto_upload_failed">同步 %1$s 到 PC 失败：%2$s</string>
     <string name="home_outcome_completed_summary">已处理 %1$d/%2$d · %3$s</string>
+    <string name="home_outcome_partial_summary">已完成 %1$d/%2$d · 失败 %3$d · %4$s</string>
+    <plurals name="home_outcome_partial_failure_summary">
+        <item quantity="other">%1$d 张图片失败（%2$s）</item>
+    </plurals>
+    <string name="home_outcome_failure_details_show">详情</string>
+    <string name="home_outcome_failure_details_hide">收起详情</string>
     <string name="home_outcome_failed_counts">已完成 %1$d/%2$d · 失败 %3$d</string>
     <string name="home_outcome_paused_thermal_title">因设备过热已暂停</string>
     <plurals name="home_outcome_paused_thermal_summary">
@@ -455,6 +462,8 @@
     <plurals name="notification_completed_content">
         <item quantity="other">已处理 %1$d 张 · 保存到 %2$s</item>
     </plurals>
+    <string name="notification_partial_title">批次部分完成</string>
+    <string name="notification_partial_content">已完成 %1$d/%2$d，失败 %3$d</string>
     <string name="notification_failed_title">批次失败</string>
     <string name="notification_failed_content">已完成 %1$d/%2$d：%3$s</string>
     <string name="notification_canceled_title">批次已取消</string>

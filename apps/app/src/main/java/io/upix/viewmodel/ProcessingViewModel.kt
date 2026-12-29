@@ -289,6 +289,7 @@ class ProcessingViewModel(
                     // 只对本会话内观察过的任务发终态通知（collector 首个值恒为
                     // 空 task：uiState 不跨进程存活，不会重放旧终态）。
                     val isTerminal = status == ProcessingStatus.COMPLETED ||
+                        status == ProcessingStatus.PARTIAL_FAILURE ||
                         status == ProcessingStatus.FAILED ||
                         status == ProcessingStatus.CANCELED ||
                         status == ProcessingStatus.PAUSED_THERMAL
@@ -312,7 +313,8 @@ class ProcessingViewModel(
                                 outputDirectory = task.outputDirectory ?: task.outputDirectoryUri,
                                 errorMessage = task.lastErrorMessage,
                                 outputUri = outcome?.outputUri ?: resolvedOutputUris.firstOrNull(),
-                                outputUris = resolvedOutputUris
+                                outputUris = resolvedOutputUris,
+                                partialFailure = status == ProcessingStatus.PARTIAL_FAILURE
                             )
                         )
                     }

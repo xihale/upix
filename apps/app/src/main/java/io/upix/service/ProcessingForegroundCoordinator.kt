@@ -141,7 +141,7 @@ data class ForegroundProgressSnapshot(
     val overallProgressPercent: Int? = null
 )
 
-/** 批次终态快照（完成/过热暂停/失败/取消），驱动一条完成通知。 */
+/** 批次终态快照（完成/部分完成/过热暂停/失败/取消），驱动一条完成通知。 */
 @Immutable
 data class ForegroundCompletionSnapshot(
     val id: Long,
@@ -155,5 +155,6 @@ data class ForegroundCompletionSnapshot(
     val outputDirectory: String?,
     val errorMessage: String?,
     val outputUri: String? = null,
-    val outputUris: List<String> = emptyList()
+    val outputUris: List<String> = emptyList(),
+    val partialFailure: Boolean = false
 )

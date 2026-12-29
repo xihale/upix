@@ -18,6 +18,7 @@
     <string name="common_details">Details</string>
     <string name="common_status_processing">Processing</string>
     <string name="common_status_completed">Completed</string>
+    <string name="common_status_partial_failure">Partially completed</string>
     <string name="common_status_failed">Failed</string>
     <string name="cd_back">Back</string>
     <string name="settings_detail_empty">Select an item on the left to view details</string>
@@ -33,6 +34,13 @@
     <string name="home_snackbar_pc_unreachable_local">PC unreachable; processing locally</string>
     <string name="home_snackbar_auto_upload_failed">Failed to sync %1$s to PC: %2$s</string>
     <string name="home_outcome_completed_summary">Processed %1$d/%2$d · %3$s</string>
+    <string name="home_outcome_partial_summary">Completed %1$d/%2$d · Failed %3$d · %4$s</string>
+    <plurals name="home_outcome_partial_failure_summary">
+        <item quantity="one">%1$d image failed (%2$s)</item>
+        <item quantity="other">%1$d images failed (%2$s)</item>
+    </plurals>
+    <string name="home_outcome_failure_details_show">Details</string>
+    <string name="home_outcome_failure_details_hide">Hide details</string>
     <string name="home_outcome_failed_counts">Completed %1$d/%2$d · Failed %3$d</string>
     <string name="home_outcome_paused_thermal_title">Paused to cool down</string>
     <plurals name="home_outcome_paused_thermal_summary">
@@ -466,6 +474,8 @@
         <item quantity="one">Processed %1$d image · Saved to %2$s</item>
         <item quantity="other">Processed %1$d images · Saved to %2$s</item>
     </plurals>
+    <string name="notification_partial_title">Batch partially completed</string>
+    <string name="notification_partial_content">Completed %1$d/%2$d, failed %3$d</string>
     <string name="notification_failed_title">Batch failed</string>
     <string name="notification_failed_content">Completed %1$d/%2$d: %3$s</string>
     <string name="notification_canceled_title">Batch canceled</string>
