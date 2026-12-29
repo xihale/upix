@@ -1,5 +1,6 @@
 package io.upix.data.repository
 
+import android.content.ContentUris
 import android.content.Context
 import android.content.ContentValues
 import android.media.MediaScannerConnection
@@ -8,6 +9,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.DocumentsContract
+import androidx.annotation.RequiresApi
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -24,7 +26,8 @@ data class BatchOutputDirectory(
     val internalDirectory: File? = null,
     val overwriteOriginal: Boolean = false,
     val backupOriginal: Boolean = true,
-    val processNestedFolders: Boolean = true
+    val processNestedFolders: Boolean = true,
+    val mediaStoreRelativePath: String? = null
 )
 
 class BatchOutputRepository internal constructor(
@@ -47,12 +50,6 @@ class BatchOutputRepository internal constructor(
         maxCachedDirectories = maxCachedDirectories.coerceAtLeast(1),
         cacheIdleTtlMs = cacheIdleTtlMs
     )
-    private val publicRootOutputDir by lazy {
-        File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-            OUTPUT_ROOT_DIR
-        )
-    }
     private val fallbackRootOutputDir by lazy {
         appContext.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
             ?.let { directory -> File(directory, OUTPUT_ROOT_DIR) }
@@ -113,7 +110,8 @@ class BatchOutputRepository internal constructor(
         fun buildDirectory(
             displayPath: String,
             outputDirectoryUri: String? = null,
-            internalDirectory: File? = null
+            internalDirectory: File? = null,
+            mediaStoreRelativePath: String? = null
         ) = BatchOutputDirectory(
             batchId = batchId,
             displayPath = displayPath,
@@ -121,7 +119,8 @@ class BatchOutputRepository internal constructor(
             internalDirectory = internalDirectory,
             overwriteOriginal = resolvedOverwrite,
             backupOriginal = resolvedBackup,
-            processNestedFolders = processNestedFolders
+            processNestedFolders = processNestedFolders,
+            mediaStoreRelativePath = mediaStoreRelativePath
         )
 
         val normalizedResumeUri = resumeOutputDirectoryUri.orEmpty().trim()
@@ -160,6 +159,19 @@ class BatchOutputRepository internal constructor(
                 return buildDirectory(
                     displayPath = outputDirectoryUri.toString(),
                     outputDirectoryUri = outputDirectoryUri.toString()
+                )
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val mediaStoreRelativePath = resolveMediaStoreRelativePath(
+                resumeDirectory = normalizedResumeDirectory,
+                sourceFolderName = sourceFolderName
+            )
+            if (mediaStoreRelativePath != null) {
+                return buildDirectory(
+                    displayPath = mediaStoreRelativePath,
+                    mediaStoreRelativePath = mediaStoreRelativePath
                 )
             }
         }
@@ -203,6 +215,14 @@ class BatchOutputRepository internal constructor(
         val outputName = outputNameFor(outputDirectory, input)
         val outputDirectoryUri = outputDirectory.outputDirectoryUri.orEmpty()
         if (outputDirectoryUri.isBlank()) {
+            val mediaStoreRelativePath = outputDirectory.mediaStoreRelativePath
+                ?.takeIf { it.isNotBlank() }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaStoreRelativePath != null) {
+                return findMediaStoreOutputUri(
+                    relativePath = mediaStoreRelativePath,
+                    displayName = outputName
+                ) != null
+            }
             val internalDirectory = outputDirectory.internalDirectory ?: return false
             return File(internalDirectory, outputName).exists()
         }
@@ -253,6 +273,20 @@ class BatchOutputRepository internal constructor(
 
         val outputDirectoryUri = outputDirectory.outputDirectoryUri.orEmpty()
         if (outputDirectoryUri.isBlank()) {
+            val mediaStoreRelativePath = outputDirectory.mediaStoreRelativePath
+                ?.takeIf { it.isNotBlank() }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaStoreRelativePath != null) {
+                return inputs.asSequence().mapNotNull { input ->
+                    val outputUri = findMediaStoreOutputUri(
+                        relativePath = mediaStoreRelativePath,
+                        displayName = outputNameFor(outputDirectory, input)
+                    ) ?: return@mapNotNull null
+                    ReadyOutputPair(
+                        inputUri = input.uri.toString(),
+                        outputUri = outputUri.toString()
+                    )
+                }
+            }
             val internalDirectory = outputDirectory.internalDirectory ?: return emptySequence()
             return inputs.asSequence().mapNotNull { input ->
                 val outputFile = File(internalDirectory, outputNameFor(outputDirectory, input))
@@ -581,22 +615,29 @@ class BatchOutputRepository internal constructor(
         outputFile: File
     ): Result<String> {
         return runCatching {
+            val mediaStoreRelativePath = outputDirectory.mediaStoreRelativePath
+                ?.takeIf { it.isNotBlank() }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaStoreRelativePath != null) {
+                // MediaStore 后端不依赖 File API：目录由 MediaProvider 创建，且厂商
+                // ROM 上对公共 Pictures 的 exists/mkdirs 会失败，这里不得做 File 门禁；
+                // 私有目录（或 Q 以下）才走传统 File 写。
+                val mediaStoreUri = commitToMediaStore(
+                    relativePath = normalizeMediaStoreRelativePath(mediaStoreRelativePath),
+                    outputName = outputName,
+                    outputFile = outputFile
+                )
+                outputFile.delete()
+                return@runCatching mediaStoreUri.toString()
+            }
+
             val targetDirectory = requireNotNull(outputDirectory.internalDirectory) {
                 "Internal output directory is missing for ${outputDirectory.batchId}"
             }
-
-            val useMediaStore = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                targetDirectory.absolutePath.startsWith(publicRootOutputDir.absolutePath)
-            // MediaStore 后端不依赖 File API：目录由 MediaProvider 创建，且厂商
-            // ROM 上对公共 Pictures 的 exists/mkdirs 会失败，这里不得做 File 门禁；
-            // 私有目录（或 Q 以下）才走传统 File 写。
-            if (!useMediaStore) {
-                if (targetDirectory.exists() && !targetDirectory.isDirectory) {
-                    throw IOException("Output parent is not directory: ${targetDirectory.absolutePath}")
-                }
-                if (!targetDirectory.exists() && !targetDirectory.mkdirs()) {
-                    throw IOException("Failed to create output directory: ${targetDirectory.absolutePath}")
-                }
+            if (targetDirectory.exists() && !targetDirectory.isDirectory) {
+                throw IOException("Output parent is not directory: ${targetDirectory.absolutePath}")
+            }
+            if (!targetDirectory.exists() && !targetDirectory.mkdirs()) {
+                throw IOException("Failed to create output directory: ${targetDirectory.absolutePath}")
             }
 
             val targetFile = resolveAvailableTargetFile(
@@ -609,41 +650,19 @@ class BatchOutputRepository internal constructor(
                 }
             }
 
-            if (useMediaStore) {
-                val mediaStoreUri = commitToMediaStore(
-                    targetDirectory = targetDirectory,
-                    outputName = outputName,
-                    outputFile = outputFile
-                )
-                outputFile.delete()
-                mediaStoreUri.toString()
-            } else {
-                writeTempToTarget(outputFile = outputFile, targetFile = targetFile)
-                outputFile.delete()
-                notifyMediaScanner(targetFile)
-                targetFile.absolutePath
-            }
+            writeTempToTarget(outputFile = outputFile, targetFile = targetFile)
+            outputFile.delete()
+            notifyMediaScanner(targetFile)
+            targetFile.absolutePath
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
     private fun commitToMediaStore(
-        targetDirectory: File,
+        relativePath: String,
         outputName: String,
         outputFile: File
     ): Uri {
-        val relativeSubPath = targetDirectory.absolutePath
-            .removePrefix(publicRootOutputDir.absolutePath)
-            .trimStart('/')
-        val relativePath = buildString {
-            append(Environment.DIRECTORY_PICTURES)
-            append('/')
-            append(OUTPUT_ROOT_DIR)
-            append('/')
-            if (relativeSubPath.isNotBlank()) {
-                append(relativeSubPath)
-                append('/')
-            }
-        }
         var lastError: Throwable? = null
         for (attempt in 0..MAX_CREATE_DOCUMENT_RETRIES) {
             val candidateName = if (attempt == 0) outputName else outputNameWithRetrySuffix(outputName, attempt)
@@ -821,38 +840,71 @@ class BatchOutputRepository internal constructor(
     }
 
     private fun resolveRealUriFromPicker(pickerUri: Uri): Uri? {
-        var realPath: String? = null
+        var displayName: String? = null
+        var sizeBytes: Long? = null
+        var mimeType: String? = null
         runCatching {
-            contentResolver.query(pickerUri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { cursor ->
+            val pickerProjection = arrayOf(
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.MIME_TYPE
+            )
+            contentResolver.query(pickerUri, pickerProjection, null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
-                    val columnIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
-                    if (columnIndex != -1) {
-                        realPath = cursor.getString(columnIndex)
+                    val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    if (nameIndex != -1 && !cursor.isNull(nameIndex)) {
+                        displayName = cursor.getString(nameIndex)
+                    }
+                    val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    if (sizeIndex != -1 && !cursor.isNull(sizeIndex)) {
+                        sizeBytes = cursor.getLong(sizeIndex)
+                    }
+                    val mimeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+                    if (mimeIndex != -1 && !cursor.isNull(mimeIndex)) {
+                        mimeType = cursor.getString(mimeIndex)
                     }
                 }
             }
         }
 
-        if (realPath.isNullOrBlank()) return null
+        val resolvedName = displayName?.takeIf { it.isNotBlank() } ?: return null
+        val resolvedSize = sizeBytes?.takeIf { it >= 0L } ?: return null
+        val resolvedMimeType = mimeType?.takeIf { it.isNotBlank() }
 
-        // Try to map back to a real MediaStore URI
-        runCatching {
+        return runCatching {
             val projection = arrayOf(MediaStore.Images.Media._ID)
-            val selection = "${MediaStore.Images.Media.DATA} = ?"
-            val selectionArgs = arrayOf(realPath)
-            contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, selection, selectionArgs, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idColumn = cursor.getColumnIndex(MediaStore.Images.Media._ID)
-                    if (idColumn != -1) {
-                        val id = cursor.getLong(idColumn)
-                        return android.content.ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                    }
-                }
+            val selection: String
+            val selectionArgs: Array<String>
+            if (resolvedMimeType != null) {
+                selection =
+                    "${MediaStore.Images.Media.DISPLAY_NAME} = ? " +
+                        "AND ${MediaStore.Images.Media.SIZE} = ? " +
+                        "AND ${MediaStore.Images.Media.MIME_TYPE} = ?"
+                selectionArgs = arrayOf(resolvedName, resolvedSize.toString(), resolvedMimeType)
+            } else {
+                selection =
+                    "${MediaStore.Images.Media.DISPLAY_NAME} = ? " +
+                        "AND ${MediaStore.Images.Media.SIZE} = ?"
+                selectionArgs = arrayOf(resolvedName, resolvedSize.toString())
             }
-        }
-
-        // Fallback to a File URI if we got a valid path but couldn't find it in MediaStore
-        return Uri.fromFile(File(realPath))
+            contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                null
+            )?.use { cursor ->
+                val idColumn = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+                if (idColumn == -1 || !cursor.moveToFirst()) {
+                    return@use null
+                }
+                val matchedId = cursor.getLong(idColumn)
+                if (cursor.moveToNext()) {
+                    return@use null
+                }
+                ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, matchedId)
+            }
+        }.getOrNull()
     }
 
     private fun isPhotoPickerUri(uri: Uri): Boolean {
@@ -1021,7 +1073,12 @@ class BatchOutputRepository internal constructor(
             }
             null -> {
                 // Fallback for simple content URIs
-                val backupOutputRootDir = File(defaultOutputRootDir(), BACKUP_ROOT_DIR)
+                val backupBaseRootDir = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    fallbackRootOutputDir
+                } else {
+                    defaultOutputRootDir()
+                }
+                val backupOutputRootDir = File(backupBaseRootDir, BACKUP_ROOT_DIR)
                 val backupDir = File(backupOutputRootDir, outputDirectory.batchId)
                 if (!backupDir.exists() && !backupDir.mkdirs()) {
                     throw IOException("Failed to create backup directory: ${backupDir.absolutePath}")
@@ -1541,20 +1598,116 @@ class BatchOutputRepository internal constructor(
         return runCatching { rawValue.toUri() }.getOrNull()
     }
 
-    private fun defaultOutputRootDir(): File {
-        // Q+ 上公共 Pictures 由 MediaStore 后端提交（见 commitToFilesystem）：
-        // RELATIVE_PATH 目录由 MediaProvider 在插入时隐式创建。File API 的
-        // exists/mkdirs 探测在不少厂商 ROM（HarmonyOS/MIUI 实测）会失败，
-        // 不能作为可用性依据——否则默认输出会静默退到 app 私有目录。
-        // Q 以下无 MediaStore RELATIVE_PATH，仍走传统 File 写（权限仅申请到 P）。
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            return publicRootOutputDir
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun findMediaStoreOutputUri(
+        relativePath: String,
+        displayName: String
+    ): Uri? {
+        val normalizedRelativePath = normalizeMediaStoreRelativePath(relativePath)
+        if (normalizedRelativePath.isBlank()) {
+            return null
         }
-        val publicReady = runCatching {
-            publicRootOutputDir.exists() || publicRootOutputDir.mkdirs()
-        }.getOrDefault(false)
-        if (publicReady) {
-            return publicRootOutputDir
+        val trimmedRelativePath = normalizedRelativePath.trimEnd('/')
+        return runCatching {
+            val projection = arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.IS_PENDING
+            )
+            val selection =
+                "(${MediaStore.Images.Media.RELATIVE_PATH} = ? OR ${MediaStore.Images.Media.RELATIVE_PATH} = ?) " +
+                    "AND ${MediaStore.Images.Media.DISPLAY_NAME} = ?"
+            val selectionArgs = arrayOf(normalizedRelativePath, trimmedRelativePath, displayName)
+            contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                null
+            )?.use { cursor ->
+                val idColumn = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+                if (idColumn == -1) {
+                    return@use null
+                }
+                val pendingColumn = cursor.getColumnIndex(MediaStore.Images.Media.IS_PENDING)
+                while (cursor.moveToNext()) {
+                    if (pendingColumn != -1 && !cursor.isNull(pendingColumn) && cursor.getInt(pendingColumn) != 0) {
+                        continue
+                    }
+                    return@use ContentUris.withAppendedId(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        cursor.getLong(idColumn)
+                    )
+                }
+                null
+            }
+        }.getOrNull()
+    }
+
+    private fun resolveMediaStoreRelativePath(
+        resumeDirectory: String,
+        sourceFolderName: String?
+    ): String? {
+        if (resumeDirectory.isBlank()) {
+            return buildMediaStoreRelativePath(sourceFolderName)
+        }
+        val rootPrefix = "${Environment.DIRECTORY_PICTURES}/$OUTPUT_ROOT_DIR"
+        val trimmed = resumeDirectory.trim().trimEnd('/')
+        val legacyMarker = "/$rootPrefix/"
+        val subPath = when {
+            trimmed == rootPrefix -> ""
+            trimmed.startsWith("$rootPrefix/") -> trimmed.removePrefix("$rootPrefix/").trim('/')
+            trimmed.endsWith("/$rootPrefix") -> ""
+            trimmed.contains(legacyMarker) -> trimmed.substringAfter(legacyMarker).trim('/')
+            else -> return null
+        }
+        return if (subPath.isNotBlank()) {
+            buildMediaStoreRelativePath(subPath)
+        } else {
+            buildMediaStoreRelativePath(sourceFolderName)
+        }
+    }
+
+    private fun buildMediaStoreRelativePath(subPath: String?): String {
+        val cleanedSubPath = subPath?.trim()?.trim('/')
+        return buildString {
+            append(Environment.DIRECTORY_PICTURES)
+            append('/')
+            append(OUTPUT_ROOT_DIR)
+            append('/')
+            if (!cleanedSubPath.isNullOrBlank()) {
+                append(cleanedSubPath)
+                append('/')
+            }
+        }
+    }
+
+    private fun normalizeMediaStoreRelativePath(relativePath: String): String {
+        val trimmed = relativePath.trim().trim('/')
+        return if (trimmed.isEmpty()) "" else "$trimmed/"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun legacyPublicRootOutputDir(): File? {
+        return if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                OUTPUT_ROOT_DIR
+            )
+        } else {
+            null
+        }
+    }
+
+    private fun defaultOutputRootDir(): File {
+        // Q 以下无 MediaStore RELATIVE_PATH，仍走传统 File 写（权限仅申请到 P）。
+        val publicDir = legacyPublicRootOutputDir()
+        if (publicDir != null) {
+            val publicReady = runCatching {
+                publicDir.exists() || publicDir.mkdirs()
+            }.getOrDefault(false)
+            if (publicReady) {
+                return publicDir
+            }
         }
 
         val fallbackReady = runCatching {
@@ -1564,7 +1717,7 @@ class BatchOutputRepository internal constructor(
             return fallbackRootOutputDir
         }
 
-        return publicRootOutputDir
+        return publicDir ?: fallbackRootOutputDir
     }
 
     companion object {
