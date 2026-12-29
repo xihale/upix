@@ -12,6 +12,9 @@
 #include <stop_token>
 #include <string>
 
+#include "core/config.hpp"
+#include "utils/encoder_options.hpp"
+
 #ifdef _WIN32
 // pid_t below
 #else
@@ -35,6 +38,8 @@ struct ServeDaemonStatus {
     // Liveness can race with shutdown; the endpoint is the real contract.
     bool socket_missing = false;
     std::string socket_path;
+    // Pinned Vulkan GPU index (-1 = auto/default or CPU daemon).
+    int gpu_id = -1;
 };
 
 auto serve_daemon_status(const std::string& socket_path) -> ServeDaemonStatus;
@@ -62,6 +67,8 @@ struct ServeDaemonOptions {
     // Optional OS pipe write-end (POSIX fd or Windows HANDLE cast to intptr_t)
     // used to report "READY\n" or "ERROR:<message>\n" back to the spawner.
     intptr_t startup_pipe_fd = -1;
+    // Pin the warm GPU engine to a specific Vulkan GPU index (-1 = auto).
+    int gpu_id = -1;
 };
 
 // Start, write the pid file, run the serve loop until stop()/idle timeout,
@@ -102,7 +109,34 @@ auto ensure_serve_daemon_running(
     const std::string& socket_path = {},
     const std::string& model_name = {},
     bool force_cpu = false,
-    const std::atomic<bool>* cancel = nullptr) -> bool;
+    const std::atomic<bool>* cancel = nullptr,
+    int gpu_id = -1) -> bool;
+
+// Gate warm daemon delegation for single-image CLI processing. Allows non-Auto
+// bit_depth and a single explicit gpu_id matching the running daemon's pinned
+// GPU, while safely rejecting multi-GPU requests or mismatched GPU indices.
+inline auto serve_daemon_supports_config(
+    const ProcessingConfig& config,
+    bool is_animated_single_input,
+    bool recommend_tile_size,
+    bool daemon_running,
+    int daemon_gpu_id) noexcept -> bool {
+    if (is_animated_single_input || config.auto_multi_gpu || config.gpu_ids.size() > 1) {
+        return false;
+    }
+    const int requested_gpu = config.primary_gpu_id();
+    if (requested_gpu >= 0 && (!daemon_running || daemon_gpu_id != requested_gpu)) {
+        return false;
+    }
+    return !config.auto_tile_size && !config.has_custom_output_size() &&
+           !config.tta_mode && !config.double_upscale &&
+           config.filename_template.empty() &&
+           config.overwrite_policy == OverwritePolicy::Overwrite &&
+           config.batch_size == kDefaultBatchSize &&
+           (!recommend_tile_size ||
+            (config.min_tile_size == kDefaultMinTileSize &&
+             config.max_tile_size == kDefaultMaxTileSize));
+}
 
 // Client-side single-image RPC parameters.
 struct ServeRequestArgs {
@@ -118,6 +152,7 @@ struct ServeRequestArgs {
     int avif_subsampling = 0;  // 0 = follow chroma (444 -> 444, else 420)
     int avif_threads = 0;
     bool webp_lossless = false;
+    BitDepth bit_depth = BitDepth::Auto;
     bool use_gpu = true;
     bool force = false;
     uint32_t tile_size = 0;

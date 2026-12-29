@@ -130,6 +130,27 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         snap_.job.total = static_cast<int>(targetIndices.size());
         snap_.job.index = 1;
         snap_.job.current_file = snap_.inputs[targetIndices.front()].name;
+        if (snap_.gpu) {
+            upix::ProcessingConfig probeCfg;
+            probeCfg.use_gpu = true;
+            probeCfg.gpu_id = snap_.gpu_id;
+            probeCfg.auto_multi_gpu = snap_.auto_multi_gpu;
+            probeCfg.gpu_ids = snap_.gpu_ids;
+            if (!snap_.gpu_devices.empty()) {
+                if (auto targets = upix::resolve_batch_gpu_targets(probeCfg, snap_.gpu_devices);
+                    targets.has_value() && !targets->empty()) {
+                    snap_.job.active_gpu_workers = static_cast<int>(targets->size());
+                } else {
+                    snap_.job.active_gpu_workers = 1;
+                }
+            } else if (!snap_.gpu_ids.empty()) {
+                snap_.job.active_gpu_workers = static_cast<int>(snap_.gpu_ids.size());
+            } else {
+                snap_.job.active_gpu_workers = 1;
+            }
+        } else {
+            snap_.job.active_gpu_workers = 0;
+        }
         for (size_t idx : targetIndices) {
             auto& inp = snap_.inputs[idx];
             inp.status_kind = 0;
@@ -175,12 +196,17 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         req.recommend_tile_size = (runSnap.tile_size <= 0);
         req.config.use_gpu = runSnap.gpu;
         req.config.gpu_id = runSnap.gpu ? runSnap.gpu_id : -1;
+        req.config.auto_multi_gpu = runSnap.gpu && runSnap.auto_multi_gpu;
+        if (runSnap.gpu && !runSnap.auto_multi_gpu) {
+            req.config.gpu_ids = runSnap.gpu_ids;
+        }
         req.config.auto_tile_size = (runSnap.tile_size <= 0);
         req.config.tile_size = (runSnap.tile_size > 0) ? runSnap.tile_size : 256;
         req.config.tile_overlap = upix::kDefaultTileOverlap;
         req.config.tta_mode = runSnap.tta_mode;
         req.config.double_upscale = runSnap.double_upscale;
         req.config.output_quality = runSnap.quality;
+        req.config.bit_depth = runSnap.bit_depth;
         req.config.overwrite_policy = req.overwrite_policy;
         if (!runSnap.overwrite_original) {
             req.config.filename_template = runSnap.filename_template;
@@ -194,6 +220,7 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         req.config.encoder.webp_lossless = runSnap.webp_lossless;
         req.config.encoder.webp_method = runSnap.webp_method;
         req.config.encoder.png_level = runSnap.png_level;
+        req.config.encoder.bit_depth = runSnap.bit_depth;
         if (runSnap.output_size_mode == "scale" && runSnap.output_scale > 0.0) {
             req.config.output_scale = runSnap.output_scale;
         } else if (runSnap.output_size_mode == "custom") {

@@ -284,6 +284,20 @@ void AppState::ensureGpuDevicesLoaded() {
                         scheduleSavePrefs();
                     }
                 }
+                if (!snap_.gpu_ids.empty()) {
+                    std::vector<int> validIds;
+                    validIds.reserve(snap_.gpu_ids.size());
+                    for (int id : snap_.gpu_ids) {
+                        const bool found = std::any_of(
+                            snap_.gpu_devices.begin(), snap_.gpu_devices.end(),
+                            [id](const upix::DeviceCapability& d) { return d.device_index == id; });
+                        if (found) validIds.push_back(id);
+                    }
+                    if (validIds.size() != snap_.gpu_ids.size()) {
+                        snap_.gpu_ids = std::move(validIds);
+                        scheduleSavePrefs();
+                    }
+                }
             });
         } catch (...) {
         }
@@ -296,6 +310,9 @@ std::string AppState::buildDiagnosticReport() const {
     info.version = cur.version;
     info.gpu = cur.gpu;
     info.gpu_id = cur.gpu_id;
+    info.auto_multi_gpu = cur.auto_multi_gpu;
+    info.gpu_ids = cur.gpu_ids;
+    info.bit_depth = cur.bit_depth;
     info.gpu_devices.reserve(cur.gpu_devices.size());
     for (const auto& d : cur.gpu_devices) {
         info.gpu_devices.push_back({d.device_index, d.name, d.memory_mb});
@@ -336,7 +353,7 @@ void AppState::applyFixture(const std::string& state) {
         {"UltraSharp-x4", "UltraSharp-x4", 4, "31.2 MB", "照片", true, true},
     };
     rebuildModelGroups();
-    snap_.daemon = {true, false, 4321, 300, upix::i18n::tr(upix::i18n::Key::DaemonReady)};
+    snap_.daemon = {true, false, 4321, 300, upix::i18n::tr(upix::i18n::Key::DaemonReady), -1};
     snap_.host.fingerprint = "EC61F2B66D4C25C4";
     snap_.host.ips = {"192.168.0.126", "10.210.210.2"};
     snap_.host.port = 9527;

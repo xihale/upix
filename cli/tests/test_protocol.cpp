@@ -213,6 +213,32 @@ int main() {
         CHECK(sizeof(ClientConnectResponse) == 6);
         // 128-byte base + 8-byte force/reserved tail (daemon legacy floor: sizeof - 8).
         CHECK(sizeof(ServeRequest) == 136);
+
+        // Bit depth wire encoding uses 1 byte of EncoderOptionsWire reserved space.
+        {
+            EncoderOptions eAuto{};
+            eAuto.bit_depth = BitDepth::Auto;
+            const EncoderOptionsWire wAuto = to_wire(eAuto);
+            CHECK(wAuto.bit_depth == 0);
+            CHECK(from_wire(wAuto).bit_depth == BitDepth::Auto);
+
+            EncoderOptions e8{};
+            e8.bit_depth = BitDepth::Bit8;
+            const EncoderOptionsWire w8 = to_wire(e8);
+            CHECK(w8.bit_depth == 8);
+            CHECK(from_wire(w8).bit_depth == BitDepth::Bit8);
+
+            EncoderOptions e16{};
+            e16.bit_depth = BitDepth::Bit16;
+            const EncoderOptionsWire w16 = to_wire(e16);
+            CHECK(w16.bit_depth == 16);
+            CHECK(from_wire(w16).bit_depth == BitDepth::Bit16);
+
+            // Unknown / future wire byte values safely fall back to BitDepth::Auto.
+            EncoderOptionsWire wUnknown = wAuto;
+            wUnknown.bit_depth = 99;
+            CHECK(from_wire(wUnknown).bit_depth == BitDepth::Auto);
+        }
     }
     {
         ClientConnectRequest r{};

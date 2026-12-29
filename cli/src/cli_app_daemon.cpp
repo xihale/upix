@@ -8,6 +8,7 @@
 #include "cli_app.hpp"  // cmd_daemon
 #include "cli_app_internal.hpp"
 #include "common.hpp"  // default_models_dir
+#include "core/config.hpp"  // kGpuIdMax
 
 // ── daemon ────────────────────────────────────────────────────────────────
 // Flags are shared by start/stop. We register them on each nested
@@ -25,6 +26,9 @@ void add_daemon_command(CLI::App& app) {
         s->add_option("--models-dir", daemon_args.models_dir, "Models directory")
             ->capture_default_str();
         s->add_option("--socket", daemon_args.socket_path, "Unix socket path");
+        s->add_option("-g,--gpu-id", daemon_args.gpu_id,
+                      "Pin warm daemon to a specific Vulkan GPU index (-1 = auto)")
+            ->check(CLI::Range(-1, upix::kGpuIdMax));
         s->add_flag("--cpu", daemon_args.force_cpu, "Force CPU");
         s->add_flag("--fg", daemon_args.foreground, "Run in foreground");
         s->add_option("--idle-timeout,--idle-secs", daemon_args.idle_timeout_s,

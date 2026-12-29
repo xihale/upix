@@ -110,7 +110,8 @@ struct EncoderOptionsWire {
     int32_t jpeg_subsampling = 420;
     int32_t webp_method = -1;       // -1 = auto (libwebp default)
     uint8_t webp_lossless = 0;
-    uint8_t reserved[3] = {0, 0, 0};
+    uint8_t bit_depth = 0;          // 0 = Auto, 8 = Bit8, 16 = Bit16
+    uint8_t reserved[2] = {0, 0};
     int32_t avif_speed = 6;
     int32_t avif_subsampling = 420;
     int32_t avif_threads = 0;       // 0 = auto (hardware concurrency)
@@ -123,6 +124,7 @@ inline auto to_wire(const EncoderOptions& opts) -> EncoderOptionsWire {
     w.jpeg_subsampling = opts.jpeg_subsampling;
     w.webp_method = opts.webp_method;
     w.webp_lossless = opts.webp_lossless ? 1 : 0;
+    w.bit_depth = static_cast<uint8_t>(opts.bit_depth);
     w.avif_speed = opts.avif_speed;
     w.avif_subsampling = opts.avif_subsampling;
     w.avif_threads = opts.avif_threads;
@@ -135,6 +137,13 @@ inline auto from_wire(const EncoderOptionsWire& w) -> EncoderOptions {
     opts.jpeg_subsampling = w.jpeg_subsampling;
     opts.webp_method = w.webp_method;
     opts.webp_lossless = w.webp_lossless != 0;
+    if (w.bit_depth == 8) {
+        opts.bit_depth = BitDepth::Bit8;
+    } else if (w.bit_depth == 16) {
+        opts.bit_depth = BitDepth::Bit16;
+    } else {
+        opts.bit_depth = BitDepth::Auto;
+    }
     opts.avif_speed = w.avif_speed;
     opts.avif_subsampling = w.avif_subsampling;
     opts.avif_threads = w.avif_threads;

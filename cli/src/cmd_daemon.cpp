@@ -81,8 +81,13 @@ int cmd_daemon(const args::Daemon& a) {
     // Background via share's cross-platform detached daemon launcher
     // (double-fork + setsid on POSIX, CreateProcessW DETACHED_PROCESS on
     // Windows); the child runs run_serve_daemon() via --upix-internal-daemon.
-    const upix::ServeDaemonOptions opts{
-        socket_path, a.models_dir, a.model_name, a.force_cpu, a.idle_timeout_s};
+    upix::ServeDaemonOptions opts;
+    opts.socket_path = socket_path;
+    opts.models_dir = a.models_dir;
+    opts.model_name = a.model_name;
+    opts.force_cpu = a.force_cpu;
+    opts.idle_timeout_s = a.idle_timeout_s;
+    opts.gpu_id = a.force_cpu ? -1 : a.gpu_id;
     if (!a.foreground) {
         std::string err;
         if (!upix::spawn_serve_daemon(opts, err)) {
