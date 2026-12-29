@@ -922,6 +922,7 @@ int main() {
             req.jobs_explicit = true;
             auto stats = run_batch(req, ev.callbacks(), cancel);
             CHECK(!stats.has_value());
+            CHECK(stats.error().kind == BatchSetupErrorKind::OutputCollision);
         }
 
         std::println("h. mixed-format batch preserved per-file extensions, and "

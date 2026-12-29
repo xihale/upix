@@ -11,8 +11,10 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <expected>
@@ -23,6 +25,7 @@
 #include "core/model_manager.hpp"
 
 namespace upix {
+struct DeviceCapability;
 struct ProcessingProgress;
 }  // namespace upix
 
@@ -84,6 +87,47 @@ void enable_machine_output();  // idempotent; also routes Logger to stderr
 // Escape a UTF-8 string for embedding in a JSON string literal (quotes,
 // backslashes, control chars; bytes >= 0x20 pass through untouched).
 auto json_escape(std::string_view s) -> std::string;
+
+// Lightweight structured JSON writers backed by `json_escape` (no third-party
+// JSON dependency). Every string key/value is escaped and delimiters are
+// emitted mechanically so malformed quotes/braces cannot slip through.
+class JsonObjectWriter {
+public:
+    JsonObjectWriter();
+    auto field(std::string_view key, std::string_view value) -> JsonObjectWriter&;
+    auto field(std::string_view key, const char* value) -> JsonObjectWriter&;
+    auto field(std::string_view key, bool value) -> JsonObjectWriter&;
+    auto field(std::string_view key, int value) -> JsonObjectWriter&;
+    auto field(std::string_view key, long long value) -> JsonObjectWriter&;
+    auto field(std::string_view key, std::size_t value) -> JsonObjectWriter&;
+    auto field_raw(std::string_view key, std::string_view raw_json) -> JsonObjectWriter&;
+    auto finish() -> std::string;
+
+private:
+    void append_key(std::string_view key);
+    std::string buf_;
+    bool first_ = true;
+};
+
+class JsonArrayWriter {
+public:
+    JsonArrayWriter();
+    auto element_string(std::string_view value) -> JsonArrayWriter&;
+    auto element_raw(std::string_view raw_json) -> JsonArrayWriter&;
+    auto finish() -> std::string;
+
+private:
+    std::string buf_;
+    bool first_ = true;
+};
+
+// Typed machine-output event & document formatters.
+auto format_current_event(std::string_view file) -> std::string;
+auto format_saved_event(std::string_view path) -> std::string;
+auto format_saved_event(std::string_view path, bool wrote_static_fallback, int frame_count) -> std::string;
+auto format_skipped_event(std::string_view path, std::string_view reason) -> std::string;
+auto format_note_event(std::string_view message) -> std::string;
+auto format_gpu_list_json(std::span<const upix::DeviceCapability> devices) -> std::string;
 
 // ── Interruptible stdin ─────────────────────────────────────────────────────
 // Read one line from stdin while multiplexing with `stop_token`, so a signal

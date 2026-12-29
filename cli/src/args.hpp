@@ -79,6 +79,7 @@ struct Process {
     bool gpu_auto_all = false;        // true when `-g auto` requests automatic multi-GPU
     bool gpu_id_explicit = false;
     bool list_gpus = false;           // --list-gpus: enumerate Vulkan GPUs and exit
+    bool json = false;                // --json: machine-readable output (e.g. with --list-gpus)
     bool no_daemon = false;
     bool force = false;               // re-process inputs carrying an SR marker
                                       // (default: such inputs are skipped)

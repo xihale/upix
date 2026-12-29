@@ -6,6 +6,9 @@
 
 #include "common.hpp"
 #include "core/distributed/identity.hpp"  // upix::fingerprint
+#include "core/engine.hpp"
+
+#include <yyjson.h>
 
 #include <atomic>
 #include <chrono>
@@ -53,6 +56,148 @@ void test_json_escape() {
     // Unix paths (the bulk of what we escape) survive verbatim.
     const std::string path = "/home/u/.local/share/upix/models/Real-CUGAN-x2.bin";
     CHECK(json_escape(path) == path);
+}
+
+struct ParsedJsonDoc {
+    yyjson_doc* doc = nullptr;
+    ~ParsedJsonDoc() {
+        if (doc != nullptr) yyjson_doc_free(doc);
+    }
+    ParsedJsonDoc(const std::string& json)
+        : doc(yyjson_read(json.data(), json.size(), 0)) {}
+    ParsedJsonDoc(const ParsedJsonDoc&) = delete;
+    ParsedJsonDoc& operator=(const ParsedJsonDoc&) = delete;
+    auto root() const -> yyjson_val* { return doc != nullptr ? yyjson_doc_get_root(doc) : nullptr; }
+};
+
+auto json_str_eq(yyjson_val* obj, const char* key, std::string_view expected) -> bool {
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    return v != nullptr && yyjson_is_str(v) && std::string_view(yyjson_get_str(v)) == expected;
+}
+
+void test_structured_json_writer_and_events() {
+    // Generic JsonObjectWriter / JsonArrayWriter round-trip.
+    {
+        JsonArrayWriter arr;
+        arr.element_string("alpha").element_string("a\"b\\c");
+        JsonObjectWriter obj;
+        obj.field("str", "hello\n\"world\"")
+            .field("flag", true)
+            .field("neg", -1)
+            .field("count", static_cast<std::size_t>(42))
+            .field_raw("items", arr.finish());
+        const std::string json = obj.finish();
+        ParsedJsonDoc parsed(json);
+        CHECK(parsed.root() != nullptr);
+        CHECK(json_str_eq(parsed.root(), "str", "hello\n\"world\""));
+        CHECK(yyjson_get_bool(yyjson_obj_get(parsed.root(), "flag")) == true);
+        CHECK(yyjson_get_int(yyjson_obj_get(parsed.root(), "neg")) == -1);
+        CHECK(yyjson_get_uint(yyjson_obj_get(parsed.root(), "count")) == 42);
+        yyjson_val* items = yyjson_obj_get(parsed.root(), "items");
+        CHECK(items != nullptr && yyjson_is_arr(items) && yyjson_arr_size(items) == 2);
+        CHECK(std::string_view(yyjson_get_str(yyjson_arr_get(items, 1))) == "a\"b\\c");
+    }
+
+    // format_current_event: must emit valid JSON with filename extracted.
+    {
+        const std::string json = format_current_event("/tmp/dir/photo \"1\".png");
+        ParsedJsonDoc parsed(json);
+        CHECK(parsed.root() != nullptr);
+        CHECK(json_str_eq(parsed.root(), "t", "current"));
+        CHECK(json_str_eq(parsed.root(), "file", "photo \"1\".png"));
+    }
+
+    // format_saved_event (simple + animated/fallback).
+    {
+        const std::string simple = format_saved_event("/out/img.png");
+        ParsedJsonDoc parsed(simple);
+        CHECK(parsed.root() != nullptr);
+        CHECK(json_str_eq(parsed.root(), "t", "saved"));
+        CHECK(json_str_eq(parsed.root(), "path", "/out/img.png"));
+        CHECK(yyjson_obj_get(parsed.root(), "frame_count") == nullptr);
+
+        const std::string anim = format_saved_event("/out/anim.webp", true, 12);
+        ParsedJsonDoc parsed_anim(anim);
+        CHECK(parsed_anim.root() != nullptr);
+        CHECK(json_str_eq(parsed_anim.root(), "t", "saved"));
+        CHECK(json_str_eq(parsed_anim.root(), "path", "/out/anim.webp"));
+        CHECK(yyjson_get_bool(yyjson_obj_get(parsed_anim.root(), "wrote_static_fallback")) == true);
+        CHECK(yyjson_get_int(yyjson_obj_get(parsed_anim.root(), "frame_count")) == 12);
+    }
+
+    // format_skipped_event: identical shape for already_upscaled and output_exists.
+    {
+        const std::string sr = format_skipped_event("/in/sub/cat.png", "already_upscaled");
+        ParsedJsonDoc parsed_sr(sr);
+        CHECK(parsed_sr.root() != nullptr);
+        CHECK(json_str_eq(parsed_sr.root(), "t", "skipped"));
+        CHECK(json_str_eq(parsed_sr.root(), "file", "cat.png"));
+        CHECK(json_str_eq(parsed_sr.root(), "reason", "already_upscaled"));
+
+        const std::string ex = format_skipped_event("dog.jpg", "output_exists");
+        ParsedJsonDoc parsed_ex(ex);
+        CHECK(parsed_ex.root() != nullptr);
+        CHECK(json_str_eq(parsed_ex.root(), "t", "skipped"));
+        CHECK(json_str_eq(parsed_ex.root(), "file", "dog.jpg"));
+        CHECK(json_str_eq(parsed_ex.root(), "reason", "output_exists"));
+    }
+
+    // format_note_event.
+    {
+        const std::string note = format_note_event("1024x768");
+        ParsedJsonDoc parsed(note);
+        CHECK(parsed.root() != nullptr);
+        CHECK(json_str_eq(parsed.root(), "t", "note"));
+        CHECK(json_str_eq(parsed.root(), "message", "1024x768"));
+    }
+
+    // format_gpu_list_json: empty and populated (filtering out CPU devices).
+    {
+        const std::vector<upix::DeviceCapability> empty_devs;
+        const std::string empty_json = format_gpu_list_json(empty_devs);
+        CHECK(empty_json == R"({"gpus":[]})");
+        ParsedJsonDoc parsed_empty(empty_json);
+        CHECK(parsed_empty.root() != nullptr);
+        yyjson_val* arr = yyjson_obj_get(parsed_empty.root(), "gpus");
+        CHECK(arr != nullptr && yyjson_is_arr(arr) && yyjson_arr_size(arr) == 0);
+
+        std::vector<upix::DeviceCapability> devs;
+        devs.push_back(upix::DeviceCapability{
+            .type = upix::DeviceType::CPU,
+            .name = "CPU",
+            .compute_units = 8,
+            .memory_mb = 0,
+            .benchmark_score = 0.0f,
+            .device_index = -1,
+        });
+        devs.push_back(upix::DeviceCapability{
+            .type = upix::DeviceType::GPU_VULKAN,
+            .name = "NVIDIA \"RTX\" 4090",
+            .compute_units = 128,
+            .memory_mb = 24576,
+            .benchmark_score = 0.0f,
+            .device_index = 0,
+        });
+        devs.push_back(upix::DeviceCapability{
+            .type = upix::DeviceType::GPU_VULKAN,
+            .name = "Intel\\Arc",
+            .compute_units = 32,
+            .memory_mb = 8192,
+            .benchmark_score = 0.0f,
+            .device_index = 1,
+        });
+        const std::string json = format_gpu_list_json(devs);
+        ParsedJsonDoc parsed(json);
+        CHECK(parsed.root() != nullptr);
+        yyjson_val* gpus = yyjson_obj_get(parsed.root(), "gpus");
+        CHECK(gpus != nullptr && yyjson_is_arr(gpus) && yyjson_arr_size(gpus) == 2);
+        yyjson_val* g0 = yyjson_arr_get(gpus, 0);
+        yyjson_val* g1 = yyjson_arr_get(gpus, 1);
+        CHECK(yyjson_get_int(yyjson_obj_get(g0, "index")) == 0);
+        CHECK(json_str_eq(g0, "name", "NVIDIA \"RTX\" 4090"));
+        CHECK(yyjson_get_int(yyjson_obj_get(g1, "index")) == 1);
+        CHECK(json_str_eq(g1, "name", "Intel\\Arc"));
+    }
 }
 
 void test_connection_card_payload() {
@@ -300,6 +445,7 @@ void test_read_line_interruptible() {
 
 int main() {
     test_json_escape();
+    test_structured_json_writer_and_events();
     test_connection_card_payload();
     test_read_line_interruptible();
     if (g_failures != 0) {

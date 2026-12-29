@@ -1186,7 +1186,8 @@ auto run_cpu_batch_workers(BatchRunner& runner, std::span<const std::pair<std::s
 
 auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
                const std::atomic<bool>& cancel,
-               std::stop_token stop_token) -> std::optional<BatchStats> {
+               std::stop_token stop_token)
+    -> std::expected<BatchStats, BatchSetupError> {
     ProcessingConfig config = request.config;
     const bool recommend_tile_size = request.recommend_tile_size;
     const int jobs = request.jobs;
@@ -1230,8 +1231,12 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
     upix::ModelManager manager(request.models_dir);
     auto models_opt = manager.scan_models();
     if (!models_opt.has_value() || models_opt->empty()) {
-        LOG_ERROR("Engine", "No models found in {}", request.models_dir);
-        return std::nullopt;
+        std::string msg = std::format("No models found in {}", request.models_dir);
+        LOG_ERROR("Engine", "{}", msg);
+        return std::unexpected(BatchSetupError{
+            .kind = BatchSetupErrorKind::NoModelsFound,
+            .message = std::move(msg),
+        });
     }
     auto& models = models_opt.value();
 
@@ -1245,12 +1250,16 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
                                           &upix::ModelInfo::name);
         if (it != models.end()) selected_model = &*it;
         if (!selected_model) {
-            LOG_ERROR("Engine", "Model not found: {}", request.model_name);
+            std::string msg = std::format("Model not found: {}", request.model_name);
+            LOG_ERROR("Engine", "{}", msg);
             LOG_ERROR("Engine", "Available models:");
             for (const auto& m : models) {
                 LOG_ERROR("Engine", "  - {} ({}x)", m.name, m.scale_factor);
             }
-            return std::nullopt;
+            return std::unexpected(BatchSetupError{
+                .kind = BatchSetupErrorKind::ModelNotFound,
+                .message = std::move(msg),
+            });
         }
     }
 
@@ -1283,12 +1292,15 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
             const std::string final_path = final_p.string();
             const auto [it, inserted] = outputs.emplace(final_path, in_file);
             if (!inserted) {
-                LOG_ERROR("CLI",
-                          "Output collision: {} and {} both map to {} — "
-                          "use separate input trees or a per-file output "
-                          "format",
-                          it->second, in_file, final_path);
-                return std::nullopt;
+                std::string msg = std::format(
+                    "Output collision: {} and {} both map to {} — "
+                    "use separate input trees or a per-file output format",
+                    it->second, in_file, final_path);
+                LOG_ERROR("CLI", "{}", msg);
+                return std::unexpected(BatchSetupError{
+                    .kind = BatchSetupErrorKind::OutputCollision,
+                    .message = std::move(msg),
+                });
             }
         }
     }
@@ -1300,7 +1312,10 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         for (const auto& err : errors) {
             LOG_ERROR("Config", "  - {}", err);
         }
-        return std::nullopt;
+        return std::unexpected(BatchSetupError{
+            .kind = BatchSetupErrorKind::InvalidConfig,
+            .message = errors.front(),
+        });
     }
 
     detail::BatchRunner runner{
@@ -1357,7 +1372,7 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
             runner, config, request, tasks, param_path, bin_path,
             selected_model->scale_factor);
         if (!succeeded.has_value()) {
-            return std::nullopt;
+            return std::unexpected(std::move(succeeded.error()));
         }
         return finalize_stats(*succeeded);
     }
@@ -1367,7 +1382,12 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         auto init_result = engine->initialize(upix::DeviceType::CPU);
         if (!init_result.has_value()) {
             LOG_ERROR("Engine", "Failed to initialize engine");
-            return std::nullopt;
+            return std::unexpected(BatchSetupError{
+                .kind = BatchSetupErrorKind::EngineInitFailed,
+                .message = init_result.error().message.empty()
+                    ? std::string("Failed to initialize engine")
+                    : init_result.error().message,
+            });
         }
         const bool initialized_on_gpu = engine->current_device() == upix::DeviceType::GPU_VULKAN;
         LOG_INFO("Engine", "Engine initialized on {}",
@@ -1377,7 +1397,12 @@ auto run_batch(const BatchRequest& request, const BatchCallbacks& callbacks,
         auto load_result = engine->load_model(param_path, bin_path);
         if (!load_result.has_value()) {
             LOG_ERROR("Engine", "Failed to load model: {}", load_result.error().message);
-            return std::nullopt;
+            return std::unexpected(BatchSetupError{
+                .kind = BatchSetupErrorKind::EngineInitFailed,
+                .message = load_result.error().message.empty()
+                    ? std::string("Failed to load model")
+                    : load_result.error().message,
+            });
         }
         // Fall back to the filename-parsed scale only when the engine
         // could not detect it from the param graph.

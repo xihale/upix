@@ -20,20 +20,34 @@
 // every filesystem/library probe fails silent.
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <print>
 #include <set>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <CLI/CLI.hpp>
 
 #include "cli_app.hpp"
+#include "cli_option_choices.hpp"
 #include "common.hpp"  // default_models_dir
+#include "core/engine.hpp"
 #include "core/model_manager.hpp"
 #include "utils/image_avif.hpp"
+#include "utils/logger.hpp"
 
 namespace fs = std::filesystem;
 
@@ -68,17 +82,104 @@ auto image_exts() -> const std::set<std::string>& {
     return exts;
 }
 
-void complete_output_formats() {
-    emit("png", "lossless");
-    emit("jpg", "quality 1-100");
-    emit("jpeg", "quality 1-100");
-    emit("webp", "quality 1-100");
-    emit("tiff", "lossless LZW");
-    emit("tif", "lossless LZW");
-    emit("bmp", "uncompressed 24/32-bit");
-    emit("gif", "animated/indexed 256-color");
-    if (upix::avif_codec::avif_encode_available()) {
-        emit("avif", "needs system libavif");
+void complete_choices(std::span<const cli_options::OptionChoice> choices,
+                      std::string_view cur) {
+    for (const auto& c : choices) {
+        if (cur.empty() || c.value.starts_with(cur)) {
+            emit(std::string(c.value), std::string(c.description));
+        }
+    }
+}
+
+void complete_output_formats(std::string_view cur) {
+    const bool avif_ok = upix::avif_codec::avif_encode_available();
+    for (const auto& c : cli_options::kOutputFormatChoices) {
+        if (c.value == "avif" && !avif_ok) continue;
+        if (cur.empty() || c.value.starts_with(cur)) {
+            emit(std::string(c.value), std::string(c.description));
+        }
+    }
+}
+
+// Temporarily redirect fd 1 (stdout) to /dev/null (or NUL on Windows) so
+// Vulkan/ncnn initialization diagnostics can never corrupt completion output.
+class ScopedSilenceStdout {
+public:
+    ScopedSilenceStdout() {
+        std::fflush(stdout);
+#ifdef _WIN32
+        saved_fd_ = ::_dup(1);
+        if (saved_fd_ >= 0) {
+            const int null_fd = ::_open("NUL", _O_WRONLY);
+            if (null_fd >= 0) {
+                (void)::_dup2(null_fd, 1);
+                ::_close(null_fd);
+                silenced_ = true;
+            }
+        }
+#else
+        saved_fd_ = ::dup(STDOUT_FILENO);
+        if (saved_fd_ >= 0) {
+            const int null_fd = ::open("/dev/null", O_WRONLY);
+            if (null_fd >= 0) {
+                (void)::dup2(null_fd, STDOUT_FILENO);
+                ::close(null_fd);
+                silenced_ = true;
+            }
+        }
+#endif
+    }
+
+    ~ScopedSilenceStdout() {
+        if (silenced_) {
+            std::fflush(stdout);
+#ifdef _WIN32
+            (void)::_dup2(saved_fd_, 1);
+#else
+            (void)::dup2(saved_fd_, STDOUT_FILENO);
+#endif
+        }
+        if (saved_fd_ >= 0) {
+#ifdef _WIN32
+            ::_close(saved_fd_);
+#else
+            ::close(saved_fd_);
+#endif
+        }
+    }
+
+    ScopedSilenceStdout(const ScopedSilenceStdout&) = delete;
+    ScopedSilenceStdout& operator=(const ScopedSilenceStdout&) = delete;
+
+private:
+    int saved_fd_ = -1;
+    bool silenced_ = false;
+};
+
+void complete_gpu_ids(std::string_view cur) {
+    auto emit_if_match = [cur](std::string val, std::string desc) {
+        if (cur.empty() || val.starts_with(cur)) {
+            emit(std::move(val), std::move(desc));
+        }
+    };
+    emit_if_match("-1", "default auto GPU");
+    emit_if_match("auto", "all eligible GPUs");
+
+    std::vector<upix::DeviceCapability> devices;
+    try {
+        ScopedSilenceStdout silence;
+        auto engine = upix::create_ncnn_engine();
+        if (engine) {
+            devices = engine->list_devices();
+        }
+    } catch (...) {
+        return;
+    }
+
+    for (const auto& d : devices) {
+        if (d.type == upix::DeviceType::GPU_VULKAN && d.device_index >= 0) {
+            emit_if_match(std::to_string(d.device_index), d.name);
+        }
     }
 }
 
@@ -236,14 +337,21 @@ void complete_option_value(const CLI::Option* o, const std::string& cur,
     } else if (opt_is(o, {"models", "models-dir"})) {
         complete_files(cur, nullptr, /*dirs_only=*/true);
     } else if (opt_is(o, {"output-format"})) {
-        complete_output_formats();
+        complete_output_formats(cur);
     } else if (opt_is(o, {"jpeg-subsampling"})) {
-        emit("420", "default");
-        emit("422", "");
-        emit("444", "best chroma");
+        complete_choices(cli_options::kJpegSubsamplingChoices, cur);
     } else if (opt_is(o, {"avif-subsampling"})) {
-        emit("420", "default");
-        emit("444", "best chroma");
+        complete_choices(cli_options::kAvifSubsamplingChoices, cur);
+    } else if (opt_is(o, {"bit-depth"})) {
+        complete_choices(cli_options::kBitDepthChoices, cur);
+    } else if (opt_is(o, {"overwrite-policy"})) {
+        complete_choices(cli_options::kOverwritePolicyChoices, cur);
+    } else if (opt_is(o, {"resize-filter"})) {
+        complete_choices(cli_options::kResizeFilterChoices, cur);
+    } else if (opt_is(o, {"source"})) {
+        complete_choices(cli_options::kModelSourceChoices, cur);
+    } else if (opt_is(o, {"gpu-id"}, {"g"})) {
+        complete_gpu_ids(cur);
     } else if (opt_is(o, {"output", "out", "config", "socket"}, {"o"})) {
         complete_files(cur, nullptr);  // plain paths: let every entry through
     }
@@ -251,6 +359,8 @@ void complete_option_value(const CLI::Option* o, const std::string& cur,
 }
 
 int cmd_complete_impl(int argc, char* argv[]) {
+    g_out.clear();
+    upix::Logger::instance().set_output_stderr(true);
     std::vector<std::string> words(argv, argv + argc);
     const std::string cur = words.empty() ? std::string{} : words.back();
     if (!words.empty()) words.pop_back();

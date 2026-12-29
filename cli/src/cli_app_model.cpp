@@ -6,6 +6,7 @@
 #include "args.hpp"
 #include "cli_app.hpp"  // cmd_model
 #include "cli_app_internal.hpp"
+#include "cli_option_choices.hpp"
 #include "common.hpp"  // default_models_dir
 
 // ── model ───────────────────────────────────────────────────────────────
@@ -34,7 +35,8 @@ void add_model_command(CLI::App& app) {
     model_remote_args.models_dir = default_models_dir();  // env-aware (common.cpp)
     auto* mremote = model->add_subcommand("list-remote", "List models available in the model release");
     mremote->add_option("--source", model_remote_args.source,
-                        "Download source mirror: hf-mirror, hf, or github (default: locale-aware)");
+                        "Download source mirror: hf-mirror, hf, or github (default: locale-aware)")
+        ->check(CLI::IsMember(cli_options::option_choice_strings(cli_options::kModelSourceChoices)));
     mremote->add_option("--repo", model_remote_args.repo,
                         "Custom GitHub repo owner/name (overrides --source)");
     mremote->add_flag("--json", model_remote_args.json,
@@ -49,7 +51,8 @@ void add_model_command(CLI::App& app) {
     mdl->add_option("--models-dir", model_dl_args.models_dir,
                     "Models directory (default: " + default_models_dir() + ")");
     mdl->add_option("--source", model_dl_args.source,
-                    "Download source mirror: hf-mirror, hf, or github (default: locale-aware)");
+                    "Download source mirror: hf-mirror, hf, or github (default: locale-aware)")
+        ->check(CLI::IsMember(cli_options::option_choice_strings(cli_options::kModelSourceChoices)));
     mdl->add_option("--repo", model_dl_args.repo,
                     "Custom GitHub repo owner/name (overrides --source)");
     mdl->add_flag("--json", model_dl_args.json,

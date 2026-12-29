@@ -49,6 +49,7 @@
 #endif
 #include "core/config.hpp"
 #include "core/distributed/identity.hpp"
+#include "core/engine.hpp"
 #include "core/tile_processor.hpp"  // ProcessingProgress
 
 // ── Global run-state ────────────────────────────────────────────────────────
@@ -339,6 +340,149 @@ auto json_escape(std::string_view s) -> std::string {
     return out;
 }
 
+JsonObjectWriter::JsonObjectWriter() : buf_("{") {}
+
+void JsonObjectWriter::append_key(std::string_view key) {
+    if (!first_) {
+        buf_.push_back(',');
+    }
+    first_ = false;
+    buf_.push_back('"');
+    buf_ += json_escape(key);
+    buf_ += "\":";
+}
+
+auto JsonObjectWriter::field(std::string_view key, std::string_view value) -> JsonObjectWriter& {
+    append_key(key);
+    buf_.push_back('"');
+    buf_ += json_escape(value);
+    buf_.push_back('"');
+    return *this;
+}
+
+auto JsonObjectWriter::field(std::string_view key, const char* value) -> JsonObjectWriter& {
+    return field(key, value != nullptr ? std::string_view(value) : std::string_view{});
+}
+
+auto JsonObjectWriter::field(std::string_view key, bool value) -> JsonObjectWriter& {
+    append_key(key);
+    buf_ += value ? "true" : "false";
+    return *this;
+}
+
+auto JsonObjectWriter::field(std::string_view key, int value) -> JsonObjectWriter& {
+    append_key(key);
+    buf_ += std::to_string(value);
+    return *this;
+}
+
+auto JsonObjectWriter::field(std::string_view key, long long value) -> JsonObjectWriter& {
+    append_key(key);
+    buf_ += std::to_string(value);
+    return *this;
+}
+
+auto JsonObjectWriter::field(std::string_view key, std::size_t value) -> JsonObjectWriter& {
+    append_key(key);
+    buf_ += std::to_string(value);
+    return *this;
+}
+
+auto JsonObjectWriter::field_raw(std::string_view key, std::string_view raw_json) -> JsonObjectWriter& {
+    append_key(key);
+    buf_ += raw_json;
+    return *this;
+}
+
+auto JsonObjectWriter::finish() -> std::string {
+    buf_.push_back('}');
+    return std::move(buf_);
+}
+
+JsonArrayWriter::JsonArrayWriter() : buf_("[") {}
+
+auto JsonArrayWriter::element_string(std::string_view value) -> JsonArrayWriter& {
+    if (!first_) {
+        buf_.push_back(',');
+    }
+    first_ = false;
+    buf_.push_back('"');
+    buf_ += json_escape(value);
+    buf_.push_back('"');
+    return *this;
+}
+
+auto JsonArrayWriter::element_raw(std::string_view raw_json) -> JsonArrayWriter& {
+    if (!first_) {
+        buf_.push_back(',');
+    }
+    first_ = false;
+    buf_ += raw_json;
+    return *this;
+}
+
+auto JsonArrayWriter::finish() -> std::string {
+    buf_.push_back(']');
+    return std::move(buf_);
+}
+
+namespace {
+auto event_filename_or_path(std::string_view path) -> std::string {
+    const std::string name = std::filesystem::path(path).filename().string();
+    return name.empty() ? std::string(path) : name;
+}
+}  // namespace
+
+auto format_current_event(std::string_view file) -> std::string {
+    JsonObjectWriter w;
+    w.field("t", "current").field("file", event_filename_or_path(file));
+    return w.finish();
+}
+
+auto format_saved_event(std::string_view path) -> std::string {
+    JsonObjectWriter w;
+    w.field("t", "saved").field("path", path);
+    return w.finish();
+}
+
+auto format_saved_event(std::string_view path, bool wrote_static_fallback, int frame_count) -> std::string {
+    JsonObjectWriter w;
+    w.field("t", "saved").field("path", path);
+    if (wrote_static_fallback || frame_count > 1) {
+        w.field("wrote_static_fallback", wrote_static_fallback)
+            .field("frame_count", frame_count);
+    }
+    return w.finish();
+}
+
+auto format_skipped_event(std::string_view path, std::string_view reason) -> std::string {
+    JsonObjectWriter w;
+    w.field("t", "skipped")
+        .field("file", event_filename_or_path(path))
+        .field("reason", reason);
+    return w.finish();
+}
+
+auto format_note_event(std::string_view message) -> std::string {
+    JsonObjectWriter w;
+    w.field("t", "note").field("message", message);
+    return w.finish();
+}
+
+auto format_gpu_list_json(std::span<const upix::DeviceCapability> devices) -> std::string {
+    JsonArrayWriter gpus;
+    for (const auto& d : devices) {
+        if (d.type == upix::DeviceType::GPU_VULKAN) {
+            JsonObjectWriter entry;
+            entry.field("index", d.device_index).field("name", d.name);
+            gpus.element_raw(entry.finish());
+        }
+    }
+    JsonObjectWriter root;
+    root.field_raw("gpus", gpus.finish());
+    return root.finish();
+}
+
 void emit_json_line(const std::string& json) {
     std::println("{}", json);
     // GUI consumers read incrementally; the pairing prompt blocks on stdin
@@ -622,10 +766,13 @@ void report_progress(const upix::ProcessingProgress& prog,
                      long long eta_sec) {
     if (prog.total_tiles <= 0) return;
     if (machine_output_enabled()) {
-        emit_json_line(std::format(
-            R"({{"t":"progress","pct":{:.0f},"done":{},"total":{},"eta":{}}})",
-            prog.percentage(), prog.completed_tiles, prog.total_tiles,
-            std::max<long long>(0, eta_sec)));
+        JsonObjectWriter w;
+        w.field("t", "progress")
+            .field_raw("pct", std::format("{:.0f}", prog.percentage()))
+            .field("done", prog.completed_tiles)
+            .field("total", prog.total_tiles)
+            .field("eta", std::max<long long>(0, eta_sec));
+        emit_json_line(w.finish());
         return;
     }
     print_progress_stderr(prog, eta_sec);
