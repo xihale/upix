@@ -198,7 +198,7 @@ test('releaseSharedDecodeSurface zeroes canvas dimensions and allows lazy recrea
   );
 });
 
-test('probeWebGpu defers high-performance adapter request when eager is false', async () => {
+test('probeWebGpu defers adapter request when eager is false and omits powerPreference by default', async () => {
   const requests = [];
   const fakeNavigator = {
     gpu: {
@@ -221,7 +221,7 @@ test('probeWebGpu defers high-performance adapter request when eager is false', 
 
     const eager = await probeWebGpu({ eager: true });
     assert.equal(requests.length, 1);
-    assert.deepEqual(requests[0], { powerPreference: 'high-performance' });
+    assert.equal(requests[0], undefined);
     assert.equal(eager.available, true);
     assert.equal(eager.probed, true);
     assert.equal(eager.deviceName, 'Mock RTX');
@@ -275,7 +275,7 @@ test('UpixRuntime defers GPU adapter probe on startup and falls back to wasm whe
     // First job / auto-backend resolution upgrades the deferred probe and falls back cleanly.
     const resolved = await rt.resolveBackend('auto');
     assert.equal(requests.length, 1);
-    assert.deepEqual(requests[0], { powerPreference: 'high-performance' });
+    assert.equal(requests[0], undefined);
     assert.equal(resolved, 'wasm');
     assert.equal(rt.cachedCapabilities.webgpu.available, false);
     assert.equal(rt.cachedCapabilities.webgpu.probed, true);
@@ -833,9 +833,14 @@ test('actions.refreshCaps decouples probeWebNn and Engine Lab first-visit/Rechec
       });
       const actions = createActions({ runtime, store, toast: () => {} });
 
-      // actions.refreshCaps({ probeGpu: true }) defaults probeWebNn to false.
+      // actions.refreshCaps({ probeGpu: true }) defaults probeWebNn to false and forwards powerPreference.
       await actions.refreshCaps({ probeGpu: true });
-      assert.deepEqual(capCalls, [{ refresh: false, probeGpu: true, probeWebNn: false }]);
+      assert.deepEqual(capCalls, [{
+        refresh: false,
+        probeGpu: true,
+        probeWebNn: false,
+        powerPreference: 'default',
+      }]);
 
       const { mountRuntimeLab } = await import('../src/ui/runtimeLab.js');
       const refreshCalls = [];
