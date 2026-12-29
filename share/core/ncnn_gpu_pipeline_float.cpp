@@ -1075,6 +1075,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
             return fail_with_drain(flushed.error());
         }
     } else {
+        const bool use_direct_staging = detail::should_use_direct_staging_shaders(vkdev_->info);
         auto batch_res = detail::run_prefetched_tile_batches<float>(
             input_data, input_width, input_height, channels, regions, config, scale_factor_, model_prepadding_,
             cancel_flag, [&](const detail::BatchWork<float>& current_batch) -> std::expected<void, EngineError> {
@@ -1084,14 +1085,14 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                 ncnn::VkCompute& cmd = *runtime->chunk_cmds[0];
                 std::vector<ncnn::VkMat> batch_keepalive;
                 std::vector<detail::FloatBandFlushCopy> batch_band_copies;
-                batch_keepalive.reserve(current_batch.input_buffers.size() * 3);
+                batch_keepalive.reserve(current_batch.input_buffers.size() * 4);
                 for (size_t idx = 0; idx < current_batch.input_buffers.size(); ++idx) {
                     const size_t region_idx = current_batch.begin + idx;
                     const auto& region = regions[region_idx];
                     auto prep = detail::prepare_cpu_crop_tile<float>(
                         cmd, preproc_hwc_to_chw_.get(), current_batch.input_buffers[idx].data(), region, input_width,
                         input_height, channels, config.overlap, scale_factor_, model_prepadding_, in_elemsize, vk_ctx,
-                        batch_keepalive);
+                        batch_keepalive, use_direct_staging);
                     if (!prep.has_value()) {
                         return std::unexpected(prep.error());
                     }

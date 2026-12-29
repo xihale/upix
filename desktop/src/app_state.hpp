@@ -1,4 +1,5 @@
 #pragma once
+#include "app/job_phase.hpp"
 #include "core/batch.hpp"
 #include "core/config.hpp"
 #include "core/distributed/connection_card.hpp"
@@ -75,8 +76,6 @@ struct ModelFamily {
     std::string label;
     std::vector<ModelItem> items;
 };
-
-enum class JobPhase { Idle, Running, Cancelling, Done, PartialFailure, Error, Cancelled };
 
 enum class NoticeSeverity { Info, Warning, Error };
 

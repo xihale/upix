@@ -67,7 +67,7 @@ export default {
   sheet: {
     title: '计算后端',
     webnnDeviceLabel: 'WebNN 设备',
-    webnnPowerLabel: 'WebNN 功耗',
+    gpuPowerLabel: 'GPU 功耗',
     device: '设备',
     power: '功耗',
     powerDefault: '默认',

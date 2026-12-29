@@ -1530,62 +1530,40 @@ void main()
     const uint block_id = gl_GlobalInvocationID.y;
     const uint g        = gl_GlobalInvocationID.z;
 
-    const uint base_rows = p.h / p.n_blocks;
-    const uint rem_rows  = p.h % p.n_blocks;
-    const uint row_start = block_id * base_rows + min(block_id, rem_rows);
-    const uint row_stop  = row_start + base_rows + (block_id < rem_rows ? 1u : 0u);
+    const uint total_slices = p.channels_g * p.h;
+    const uint base_slices  = total_slices / p.n_blocks;
+    const uint rem_slices   = total_slices % p.n_blocks;
+    const uint slice_start  = block_id * base_slices + min(block_id, rem_slices);
+    const uint slice_stop   = slice_start + base_slices + (block_id < rem_slices ? 1u : 0u);
+    const uint q_start      = slice_start / p.h;
+    const uint q_end        = (slice_stop > slice_start) ? ((slice_stop + p.h - 1u) / p.h) : q_start;
 )"
 
-#define UPIX_GROUPNORM_GLSL_MODE0_EPILOGUE                                                                             \
+#define UPIX_GROUPNORM_GLSL_REDUCE_EPILOGUE                                                                            \
     R"(
         reduceShared(s, sq);
+        if (p.mode == 0u)
+        {
+#if NCNN_subgroup_ops
+            if (gl_SubgroupID == 0u && subgroupElect())
+#else
+            if (tid == 0u)
+#endif
+            {
+                const uint off = (g * p.n_blocks + block_id) * 2u;
+                stats_data[off + 0u] = s_sum[0];
+                stats_data[off + 1u] = s_sq[0];
+            }
+            return;
+        }
 #if NCNN_subgroup_ops
         if (gl_SubgroupID == 0u && subgroupElect())
 #else
         if (tid == 0u)
 #endif
         {
-            const uint off = (g * p.n_blocks + block_id) * 2u;
-            stats_data[off + 0u] = s_sum[0];
-            stats_data[off + 1u] = s_sq[0];
-        }
-        return;
-    }
-)"
-
-#define UPIX_GROUPNORM_GLSL_REDUCE_STATS                                                                               \
-    R"(
-#if NCNN_subgroup_ops
-    if (gl_SubgroupID == 0u)
-    {
-        float ps = 0.0;
-        float psq = 0.0;
-        for (uint i = gl_SubgroupInvocationID; i < p.n_blocks; i += gl_SubgroupSize)
-        {
-            const uint off = (g * p.n_blocks + i) * 2u;
-            ps  += stats_data[off + 0u];
-            psq += stats_data[off + 1u];
-        }
-        const float total_s  = subgroupAdd(ps);
-        const float total_sq = subgroupAdd(psq);
-        if (subgroupElect())
-        {
-            const float m = total_s * p.inv_count;
-            const float v = max(total_sq * p.inv_count - m * m, 0.0);
-            s_sum[0] = m;
-            s_sq[0]  = inversesqrt(v + p.eps);
-        }
-    }
-    barrier();
-#else
-    if (p.n_blocks == 1u)
-    {
-        if (tid == 0u)
-        {
-            const float total_s  = stats_data[g * 2u + 0u];
-            const float total_sq = stats_data[g * 2u + 1u];
-            const float m = total_s * p.inv_count;
-            const float v = max(total_sq * p.inv_count - m * m, 0.0);
+            const float m = s_sum[0] * p.inv_count;
+            const float v = max(s_sq[0] * p.inv_count - m * m, 0.0);
             s_sum[0] = m;
             s_sq[0]  = inversesqrt(v + p.eps);
         }
@@ -1593,40 +1571,68 @@ void main()
     }
     else
     {
-        if (tid < 32u)
+)"
+
+#define UPIX_GROUPNORM_GLSL_REDUCE_STATS                                                                               \
+    R"(
+#if NCNN_subgroup_ops
+        if (gl_SubgroupID == 0u)
         {
             float ps = 0.0;
             float psq = 0.0;
-            if (tid < p.n_blocks)
+            for (uint i = gl_SubgroupInvocationID; i < p.n_blocks; i += gl_SubgroupSize)
             {
-                const uint off = (g * p.n_blocks + tid) * 2u;
-                ps  = stats_data[off + 0u];
-                psq = stats_data[off + 1u];
+                const uint off = (g * p.n_blocks + i) * 2u;
+                ps  += stats_data[off + 0u];
+                psq += stats_data[off + 1u];
             }
-            s_sum[tid] = ps;
-            s_sq[tid]  = psq;
+            const float total_s  = subgroupAdd(ps);
+            const float total_sq = subgroupAdd(psq);
+            if (subgroupElect())
+            {
+                const float m = total_s * p.inv_count;
+                const float v = max(total_sq * p.inv_count - m * m, 0.0);
+                s_sum[0] = m;
+                s_sq[0]  = inversesqrt(v + p.eps);
+            }
         }
         barrier();
-        if (tid < 16u) { s_sum[tid] += s_sum[tid + 16u]; s_sq[tid] += s_sq[tid + 16u]; }
-        barrier();
-        if (tid < 8u)  { s_sum[tid] += s_sum[tid + 8u];  s_sq[tid] += s_sq[tid + 8u]; }
-        barrier();
-        if (tid < 4u)  { s_sum[tid] += s_sum[tid + 4u];  s_sq[tid] += s_sq[tid + 4u]; }
-        barrier();
-        if (tid < 2u)  { s_sum[tid] += s_sum[tid + 2u];  s_sq[tid] += s_sq[tid + 2u]; }
-        barrier();
-        if (tid == 0u)
+#else
+        if (p.n_blocks == 1u)
         {
-            const float total_s  = s_sum[0] + s_sum[1];
-            const float total_sq = s_sq[0]  + s_sq[1];
-            const float m = total_s * p.inv_count;
-            const float v = max(total_sq * p.inv_count - m * m, 0.0);
-            s_sum[0] = m;
-            s_sq[0]  = inversesqrt(v + p.eps);
+            if (tid == 0u)
+            {
+                const float total_s  = stats_data[g * 2u + 0u];
+                const float total_sq = stats_data[g * 2u + 1u];
+                const float m = total_s * p.inv_count;
+                const float v = max(total_sq * p.inv_count - m * m, 0.0);
+                s_sum[0] = m;
+                s_sq[0]  = inversesqrt(v + p.eps);
+            }
+            barrier();
         }
-        barrier();
-    }
+        else
+        {
+            float ps = 0.0;
+            float psq = 0.0;
+            for (uint i = tid; i < p.n_blocks; i += 256u)
+            {
+                const uint off = (g * p.n_blocks + i) * 2u;
+                ps  += stats_data[off + 0u];
+                psq += stats_data[off + 1u];
+            }
+            reduceShared(ps, psq);
+            if (tid == 0u)
+            {
+                const float m = s_sum[0] * p.inv_count;
+                const float v = max(s_sq[0] * p.inv_count - m * m, 0.0);
+                s_sum[0] = m;
+                s_sq[0]  = inversesqrt(v + p.eps);
+            }
+            barrier();
+        }
 #endif
+    }
 
     const float mean = s_sum[0];
     const float rstd = s_sq[0];
@@ -1639,28 +1645,27 @@ void main()
 // RealPLKSR carries 28 per tile. The engine registers a Layer that runs this
 // shader in-place instead.
 //
-// Two dispatch passes share one pipeline, selected by p.mode:
-//   0 = chunked reduce: N_blocks = min(h, 32) 256-wide WGs per group sum
-//                       (sum, sqsum) over balanced contiguous row chunks and
-//                       write partials to stats_data[(g * n_blocks + b) * 2].
-//   2 = normalize:      same N_blocks WGs per group load the N_blocks partials
-//                       for their group, reduce them in shared memory to
-//                       [mean, rstd], and normalize their row chunk in place.
+// Dispatch modes share one pipeline, selected by p.mode:
+//   0 = chunked reduce: n_blocks 256-wide WGs per group partition [0, channels_g * h),
+//                       sum (sum, sqsum) over their channel-row slices, and write
+//                       partials to stats_data[(g * n_blocks + b) * 2].
+//   1 = fused single:   n_blocks == 1 WG per group reduces in shared memory, computes
+//                       [mean, rstd], and normalizes in place without stats_data.
+//   2 = normalize:      same n_blocks WGs per group load the n_blocks partials for
+//                       their group, reduce them in shared memory to [mean, rstd],
+//                       and normalize their channel-row slices in place.
 // Whole-word write ownership is kept over absolute buffer elements, so words
 // that straddle a row or channel boundary (odd w / 1D / 2D) are still written
 // exactly once with exact per-element group stats and channel weights.
 inline constexpr const char* kGroupNormComp = UPIX_GROUPNORM_GLSL_PREAMBLE R"(
 layout (binding = 0) readonly buffer bottom_blob { uint bottom_data[]; };
 layout (binding = 1) writeonly buffer top_blob { uint top_data[]; };)" UPIX_GROUPNORM_GLSL_COMMON_DECLS R"(
+#if !NCNN_fp16_storage
 float load_elem(uint e)
 {
-#if NCNN_fp16_storage
-    const uint word = bottom_data[e >> 1];
-    return unpackHalf2x16((e & 1u) == 0u ? word : (word >> 16)).x;
-#else
     return uintBitsToFloat(bottom_data[e]);
-#endif
 }
+#endif
 
 // Weights ride the same record_upload auto-cast as every ncnn weight: the
 // buffer holds fp16 pairs under fp16-storage profiles and raw fp32 words
@@ -1678,23 +1683,50 @@ float load_weight(uint idx)
     const uint plane = p.w * p.h;
     const uint block_begin = g * p.channels_g * p.cstep;
 
-    if (p.mode == 0u)
+    if (p.mode != 2u)
     {
         float s = 0.0;
         float sq = 0.0;
-        for (uint q = 0u; q < p.channels_g; q++)
+        for (uint q = q_start; q < q_end; q++)
         {
+            const uint row_start = (q == q_start) ? (slice_start - q_start * p.h) : 0u;
+            const uint row_stop  = (q + 1u == q_end) ? (slice_stop - q * p.h) : p.h;
             const uint seg_begin = block_begin + q * p.cstep + row_start * p.w;
             const uint seg_end   = block_begin + q * p.cstep + row_stop * p.w;
+#if NCNN_fp16_storage
+            if ((seg_begin & 1u) != 0u && seg_begin < seg_end && tid == 0u)
+            {
+                const float v = unpackHalf2x16(bottom_data[seg_begin >> 1]).y;
+                s  += v;
+                sq += v * v;
+            }
+            const uint e_pair_begin = seg_begin + (seg_begin & 1u);
+            const uint e_pair_end   = seg_end & ~1u;
+            for (uint e0 = e_pair_begin + 2u * tid; e0 < e_pair_end; e0 += 512u)
+            {
+                const vec2 v = unpackHalf2x16(bottom_data[e0 >> 1]);
+                s  += v.x + v.y;
+                sq += dot(v, v);
+            }
+            if ((seg_end & 1u) != 0u && e_pair_end >= e_pair_begin && tid == 0u)
+            {
+                const float v = unpackHalf2x16(bottom_data[e_pair_end >> 1]).x;
+                s  += v;
+                sq += v * v;
+            }
+#else
             for (uint e = seg_begin + tid; e < seg_end; e += 256u)
             {
                 const float v = load_elem(e);
                 s  += v;
                 sq += v * v;
             }
-        })" UPIX_GROUPNORM_GLSL_MODE0_EPILOGUE UPIX_GROUPNORM_GLSL_REDUCE_STATS R"(
-    for (uint q = 0u; q < p.channels_g; q++)
+#endif
+        })" UPIX_GROUPNORM_GLSL_REDUCE_EPILOGUE UPIX_GROUPNORM_GLSL_REDUCE_STATS R"(
+    for (uint q = q_start; q < q_end; q++)
     {
+        const uint row_start = (q == q_start) ? (slice_start - q_start * p.h) : 0u;
+        const uint row_stop  = (q + 1u == q_end) ? (slice_stop - q * p.h) : p.h;
         const uint c = g * p.channels_g + q;
         const float gamma_c = p.affine != 0u ? load_weight(c) : 1.0;
         const float beta_c = p.affine != 0u ? load_weight(p.channels + c) : 0.0;
@@ -1708,14 +1740,14 @@ float load_weight(uint idx)
         const uint e_first = seg_begin + (seg_begin & 1u);
         for (uint e0 = e_first + 2u * tid; e0 < seg_end; e0 += 512u)
         {
-            const float n0 = fma(load_elem(e0), scale_c, bias_c);
-            uint word = packHalf2x16(vec2(n0, 0.0));
+            const vec2 v = unpackHalf2x16(bottom_data[e0 >> 1]);
+            const float n0 = fma(v.x, scale_c, bias_c);
+            float n1 = 0.0;
             const uint e1 = e0 + 1u;
             const uint off1 = e1 - c * p.cstep;
             if (e1 < chan_end && off1 < plane)
             {
-                const float n1 = fma(load_elem(e1), scale_c, bias_c);
-                word |= packHalf2x16(vec2(n1, 0.0)) << 16;
+                n1 = fma(v.y, scale_c, bias_c);
             }
             else if (e1 == chan_end && p.n_blocks == 1u && (c + 1u) < p.channels)
             {
@@ -1735,10 +1767,9 @@ float load_weight(uint idx)
                 const float beta1  = p.affine != 0u ? load_weight(p.channels + c1) : 0.0;
                 const float scale1 = gamma1 * r1;
                 const float bias1  = fma(-m1, scale1, beta1);
-                const float n1 = fma(load_elem(e1), scale1, bias1);
-                word |= packHalf2x16(vec2(n1, 0.0)) << 16;
+                n1 = fma(v.y, scale1, bias1);
             }
-            top_data[e0 >> 1] = word;
+            top_data[e0 >> 1] = packHalf2x16(vec2(n0, n1));
         }
 #else
         for (uint e = seg_begin + tid; e < seg_end; e += 256u)
@@ -1781,12 +1812,14 @@ void store_elem4(uint e, vec4 v)
 #endif
 }
 )" UPIX_GROUPNORM_GLSL_LOAD_WEIGHT4 UPIX_GROUPNORM_GLSL_REDUCE_SHARED UPIX_GROUPNORM_GLSL_MAIN_SETUP R"(
-    if (p.mode == 0u)
+    if (p.mode != 2u)
     {
         float s = 0.0;
         float sq = 0.0;
-        for (uint q = 0u; q < p.channels_g; q++)
+        for (uint q = q_start; q < q_end; q++)
         {
+            const uint row_start = (q == q_start) ? (slice_start - q_start * p.h) : 0u;
+            const uint row_stop  = (q + 1u == q_end) ? (slice_stop - q * p.h) : p.h;
             const uint seg_begin = (g * p.channels_g + q) * p.cstep + row_start * p.w;
             const uint seg_end   = (g * p.channels_g + q) * p.cstep + row_stop * p.w;
             for (uint e = seg_begin + tid; e < seg_end; e += 256u)
@@ -1795,9 +1828,11 @@ void store_elem4(uint e, vec4 v)
                 s  += v.x + v.y + v.z + v.w;
                 sq += dot(v, v);
             }
-        })" UPIX_GROUPNORM_GLSL_MODE0_EPILOGUE UPIX_GROUPNORM_GLSL_REDUCE_STATS R"(
-    for (uint q = 0u; q < p.channels_g; q++)
+        })" UPIX_GROUPNORM_GLSL_REDUCE_EPILOGUE UPIX_GROUPNORM_GLSL_REDUCE_STATS R"(
+    for (uint q = q_start; q < q_end; q++)
     {
+        const uint row_start = (q == q_start) ? (slice_start - q_start * p.h) : 0u;
+        const uint row_stop  = (q + 1u == q_end) ? (slice_stop - q * p.h) : p.h;
         const uint c4 = g * p.channels_g + q;
         const vec4 gamma4 = p.affine != 0u ? load_weight4(c4) : vec4(1.0);
         const vec4 beta4  = p.affine != 0u ? load_weight4(p.channels + c4) : vec4(0.0);
@@ -1848,12 +1883,14 @@ void store_elem8(uint e, vec4 lo, vec4 hi)
 #endif
 }
 )" UPIX_GROUPNORM_GLSL_LOAD_WEIGHT4 UPIX_GROUPNORM_GLSL_REDUCE_SHARED UPIX_GROUPNORM_GLSL_MAIN_SETUP R"(
-    if (p.mode == 0u)
+    if (p.mode != 2u)
     {
         float s = 0.0;
         float sq = 0.0;
-        for (uint q = 0u; q < p.channels_g; q++)
+        for (uint q = q_start; q < q_end; q++)
         {
+            const uint row_start = (q == q_start) ? (slice_start - q_start * p.h) : 0u;
+            const uint row_stop  = (q + 1u == q_end) ? (slice_stop - q * p.h) : p.h;
             const uint seg_begin = (g * p.channels_g + q) * p.cstep + row_start * p.w;
             const uint seg_end   = (g * p.channels_g + q) * p.cstep + row_stop * p.w;
             for (uint e = seg_begin + tid; e < seg_end; e += 256u)
@@ -1864,9 +1901,11 @@ void store_elem8(uint e, vec4 lo, vec4 hi)
                 s  += sum4.x + sum4.y + sum4.z + sum4.w;
                 sq += dot(lo, lo) + dot(hi, hi);
             }
-        })" UPIX_GROUPNORM_GLSL_MODE0_EPILOGUE UPIX_GROUPNORM_GLSL_REDUCE_STATS R"(
-    for (uint q = 0u; q < p.channels_g; q++)
+        })" UPIX_GROUPNORM_GLSL_REDUCE_EPILOGUE UPIX_GROUPNORM_GLSL_REDUCE_STATS R"(
+    for (uint q = q_start; q < q_end; q++)
     {
+        const uint row_start = (q == q_start) ? (slice_start - q_start * p.h) : 0u;
+        const uint row_stop  = (q + 1u == q_end) ? (slice_stop - q * p.h) : p.h;
         const uint c8 = g * p.channels_g + q;
         const vec4 gamma_lo = p.affine != 0u ? load_weight4(2u * c8) : vec4(1.0);
         const vec4 gamma_hi = p.affine != 0u ? load_weight4(2u * c8 + 1u) : vec4(1.0);
@@ -1894,7 +1933,7 @@ void store_elem8(uint e, vec4 lo, vec4 hi)
 #undef UPIX_GROUPNORM_GLSL_LOAD_WEIGHT4
 #undef UPIX_GROUPNORM_GLSL_REDUCE_SHARED
 #undef UPIX_GROUPNORM_GLSL_MAIN_SETUP
-#undef UPIX_GROUPNORM_GLSL_MODE0_EPILOGUE
+#undef UPIX_GROUPNORM_GLSL_REDUCE_EPILOGUE
 #undef UPIX_GROUPNORM_GLSL_REDUCE_STATS
 
 // Unpack an elempack-8 VkMat into elempack-4 (used when elempack == 8 arrives
