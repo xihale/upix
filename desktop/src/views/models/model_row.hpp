@@ -108,12 +108,16 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
     const bool wideSpecs = (rowRect.w >= dp(540.0f));
     const bool showSize = (rowRect.w >= dp(620.0f));
 
+    const bool cancelling = downloading && snap.download_cancelling;
     std::string pctText;
     if (downloading) {
-        pctText = std::format("{}%", std::clamp(snap.download_pct, 0, 100));
+        pctText = cancelling ? std::string(upix::i18n::tr(upix::i18n::Key::ModelsCancelling))
+                             : std::format("{}%", std::clamp(snap.download_pct, 0, 100));
     }
-    const ImVec2 pctSz = calcText(mono, monoFs, downloading ? pctText.c_str() : "100%");
-    const float pctColW = std::ceil(calcText(mono, monoFs, "100%").x) + dp(2.0f);
+    ImFont* pctFont = cancelling ? sans : mono;
+    const ImVec2 pctSz = calcText(pctFont, monoFs, downloading ? pctText.c_str() : "100%");
+    const float pctColW =
+        std::max(std::ceil(calcText(mono, monoFs, "100%").x), downloading ? std::ceil(pctSz.x) : 0.0f) + dp(2.0f);
     const float actionGap = dp(6.0f);
     const float rightClusterW = std::max(dp(56.0f), pctColW + actionGap + actionBox);
 
@@ -280,13 +284,14 @@ inline void drawModelRow(ImDrawList* dl, ImFont* sans, ImFont* sansMed, ImFont* 
     if (downloading) {
         if (fx.isVisible(pctSlot)) {
             const flex::Rect pctR = fx.rect(pctSlot);
-            drawTextCenteredY(dl, mono, monoFs, pctR.x, pctR.y, pctR.bottom(),
-                              t.accent, pctText.c_str());
+            drawTextCenteredY(dl, pctFont, monoFs, pctR.x, pctR.y, pctR.bottom(), cancelling ? t.mute : t.accent,
+                              pctText.c_str());
         }
         const flex::Rect btnR = fx.rect(btnSlot);
-        if (ctl::iconAction(dl, ImGui::GetID("cancel_dl"), btnR.p0(), actionBox,
-                            "x", upix::i18n::tr(upix::i18n::Key::ModelsCancelDownload),
-                            sans, dp(12.5f), actionBox * 0.5f, true, false, true)) {
+        if (ctl::iconAction(
+                dl, ImGui::GetID("cancel_dl"), btnR.p0(), actionBox, "x",
+                upix::i18n::tr(cancelling ? upix::i18n::Key::ModelsCancelling : upix::i18n::Key::ModelsCancelDownload),
+                sans, dp(12.5f), actionBox * 0.5f, !cancelling, false, true)) {
             app.cancelModelDownload();
         }
     } else if (installed) {

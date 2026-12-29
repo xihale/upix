@@ -300,9 +300,10 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     const bool showCatalogErrorBanner = !showCatalogErrorCard && !snap.remote_error.empty() &&
                                         snap.remote_error != gDismissedRemoteError;
 
-    const std::string bannerMsg = hasDownload
-        ? upix::i18n::fmt(Key::ModelsDownloadingBanner, snap.downloading)
-        : snap.models_status;
+    const std::string bannerMsg =
+        hasDownload ? (snap.download_cancelling ? upix::i18n::fmt(Key::ModelsDownloadCancellingFmt, snap.downloading)
+                                                : upix::i18n::fmt(Key::ModelsDownloadingBanner, snap.downloading))
+                    : snap.models_status;
     const ImVec2 msz = showBanner ? calcText(sans, smallFs, bannerMsg.c_str()) : ImVec2(0.0f, 0.0f);
     const std::string pctStr = hasDownload
         ? std::format("{}%", std::clamp(snap.download_pct, 0, 100))
@@ -320,7 +321,7 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     const float errBannerH = std::max(dp(44.0f), std::ceil(std::max(errBannerMsgSz.y, errBannerBtnH)) + dp(14.0f));
 
     const char* emptyTitle = tr(hasFilter ? Key::ModelsEmptyFiltered : Key::ModelsEmptyCatalog);
-    const char* cancelLabel = tr(Key::ModelsCancel);
+    const char* cancelLabel = tr(snap.download_cancelling ? Key::ModelsCancelling : Key::ModelsCancel);
     const float cancelBtnH = std::max(dp(28.0f), std::ceil(calcText(sansMed, labelFs, cancelLabel).y) + dp(10.0f));
     const float cancelBtnW = std::max(dp(64.0f), std::ceil(calcText(sansMed, labelFs, cancelLabel).x) + dp(22.0f));
     const float closeSz = dp(28.0f);
@@ -529,7 +530,8 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
         if (hasDownload) {
             if (ctl::secondaryButton(cdl, ImGui::GetID("models.cancel_download"), cancelLabel, sansMed,
-                                     pageFx.p0(cancelSlot), pageFx.p1(cancelSlot), nullptr, true, false, labelFs)) {
+                                     pageFx.p0(cancelSlot), pageFx.p1(cancelSlot), nullptr, !snap.download_cancelling,
+                                     false, labelFs)) {
                 app.cancelModelDownload();
             }
         } else if (ctl::iconAction(cdl, ImGui::GetID("models.clear_status"), pageFx.p0(closeSlot), closeSz,

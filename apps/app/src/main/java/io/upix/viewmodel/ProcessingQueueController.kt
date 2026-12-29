@@ -81,7 +81,8 @@ internal class ProcessingQueueController(
                         lastErrorMessage = null,
                         lastOutputUri = null,
                         lastInputUri = null,
-                        outputUris = emptyList()
+                        outputUris = emptyList(),
+                        outputInputUris = emptyMap()
                     )
                 } else {
                     item
@@ -107,7 +108,8 @@ internal class ProcessingQueueController(
                     lastErrorMessage = null,
                     lastOutputUri = null,
                     lastInputUri = null,
-                    outputUris = emptyList()
+                    outputUris = emptyList(),
+                    outputInputUris = emptyMap()
                 )
             }
             logRepository.info(
@@ -271,7 +273,8 @@ internal class ProcessingQueueController(
                     lastErrorMessage = null,
                     lastOutputUri = null,
                     lastInputUri = null,
-                    outputUris = emptyList()
+                    outputUris = emptyList(),
+                    outputInputUris = emptyMap()
                 )
             } else {
                 item
@@ -324,7 +327,8 @@ internal class ProcessingQueueController(
                         lastErrorMessage = null,
                         lastOutputUri = null,
                         lastInputUri = null,
-                        outputUris = emptyList()
+                        outputUris = emptyList(),
+                        outputInputUris = emptyMap()
                     )
                 } else {
                     item
@@ -459,6 +463,14 @@ internal class ProcessingQueueController(
         return PairedPreviewUris(outputUri = outputUri, inputUri = inputUri)
     }
 
+    fun compareBeforeSourcesForQueuedBatch(batchId: String): Map<String, String> {
+        val normalizedBatchId = normalizeBatchId(batchId) ?: return emptyMap()
+        val item = viewModel.currentUiState().queueItems.firstOrNull { queueItem ->
+            queueItem.id == normalizedBatchId && queueItem.status == PersistedQueueItemStatus.COMPLETED
+        } ?: return emptyMap()
+        return item.resolvedCompareBeforeSources
+    }
+
     fun pauseBatchQueueForManualRun() {
         if (!viewModel.currentUiState().isQueueRunning) {
             return
@@ -519,7 +531,8 @@ internal class ProcessingQueueController(
                 lastErrorMessage = null,
                 lastOutputUri = null,
                 lastInputUri = null,
-                outputUris = emptyList()
+                outputUris = emptyList(),
+                outputInputUris = emptyMap()
             )
         }
         logRepository.info(
@@ -594,9 +607,11 @@ internal class ProcessingQueueController(
             }
 
             ProcessingStatus.FAILED,
-            ProcessingStatus.CANCELED -> {
+            ProcessingStatus.CANCELED,
+            ProcessingStatus.CANCELING -> {
                 val failureMessage = lastErrorMessage ?: when (normalizedStatus) {
-                    ProcessingStatus.CANCELED -> stringProvider.getString(R.string.queue_item_canceled)
+                    ProcessingStatus.CANCELED,
+                    ProcessingStatus.CANCELING -> stringProvider.getString(R.string.queue_item_canceled)
                     else -> stringProvider.getString(R.string.queue_item_failed)
                 }
                 val wasQueueRunning = viewModel.currentUiState().isQueueRunning

@@ -215,6 +215,7 @@ struct Snapshot {
     std::string models_status;
     std::string downloading;
     int download_pct = -1;
+    bool download_cancelling = false;
 
     JobState job;
     HostState host;

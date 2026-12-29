@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.unit.IntSize
 import androidx.exifinterface.media.ExifInterface
 import io.upix.data.repository.InputSourceSpec
 import java.io.File
@@ -412,6 +413,103 @@ class ThumbnailLoaderTest {
             saveAttributes()
         }
         return file
+    }
+
+    @Test
+    fun decodeQueueThumbnailWithBoundsLimit_returnsTrueDimensionsWhenDownsampled() {
+        val context = RuntimeEnvironment.getApplication()
+        val file = createSolidJpeg("large_landscape.jpg", 640, 480, ExifInterface.ORIENTATION_NORMAL)
+        ThumbnailMemoryCache.evictAll()
+
+        val decoded = runBlocking {
+            decodeQueueThumbnailWithBoundsLimit(
+                context = context,
+                source = Uri.fromFile(file).toString(),
+                targetSizePx = 160
+            )
+        }
+
+        assertNotNull(decoded)
+        assertTrue(
+            "Expected downsampled bitmap width < 640, got ${decoded!!.bitmap.width}",
+            decoded.bitmap.width < 640
+        )
+        assertEquals(IntSize(640, 480), decoded.sourceSize)
+    }
+
+    @Test
+    fun decodeQueueThumbnailWithBoundsLimit_appliesExifRotationToTrueSourceSize() {
+        val context = RuntimeEnvironment.getApplication()
+        val file = createSolidJpeg("large_rotated90.jpg", 640, 480, ExifInterface.ORIENTATION_ROTATE_90)
+        ThumbnailMemoryCache.evictAll()
+
+        val decoded = runBlocking {
+            decodeQueueThumbnailWithBoundsLimit(
+                context = context,
+                source = Uri.fromFile(file).toString(),
+                targetSizePx = 160
+            )
+        }
+
+        assertNotNull(decoded)
+        assertTrue(
+            "Expected downsampled bitmap width < 480, got ${decoded!!.bitmap.width}",
+            decoded.bitmap.width < 480
+        )
+        assertEquals(IntSize(480, 640), decoded.sourceSize)
+    }
+
+    @Test
+    fun readImageDimensionsWithLimit_fallsBackToAvifSniffDimensions() {
+        val context = RuntimeEnvironment.getApplication()
+        val avifFile = tempFolder.newFile("upscaled_4k.avif").apply {
+            writeBytes(avifStub(width = 3840, height = 2160))
+        }
+        ThumbnailMemoryCache.evictAll()
+
+        val dimensions = runBlocking {
+            readImageDimensionsWithLimit(
+                context = context,
+                source = Uri.fromFile(avifFile).toString()
+            )
+        }
+
+        assertEquals(IntSize(3840, 2160), dimensions)
+    }
+
+    private fun createSolidJpeg(name: String, width: Int, height: Int, orientation: Int): File {
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(42, 128, 200))
+        }
+        val file = tempFolder.newFile(name)
+        file.outputStream().use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+        }
+        bitmap.recycle()
+        ExifInterface(file.absolutePath).apply {
+            setAttribute(ExifInterface.TAG_ORIENTATION, orientation.toString())
+            saveAttributes()
+        }
+        return file
+    }
+
+    private fun avifStub(width: Int, height: Int): ByteArray {
+        val out = ArrayList<Byte>()
+        fun u32(value: Int) {
+            out += (value ushr 24).toByte()
+            out += (value ushr 16).toByte()
+            out += (value ushr 8).toByte()
+            out += value.toByte()
+        }
+        fun fourcc(text: String) {
+            text.forEach { out += it.code.toByte() }
+        }
+        u32(20); fourcc("ftyp"); fourcc("avif"); u32(0); fourcc("avif")
+        u32(48); fourcc("meta"); u32(0)
+        u32(36); fourcc("iprp")
+        u32(28); fourcc("ipco")
+        u32(20); fourcc("ispe"); u32(0); u32(width); u32(height)
+        return out.toByteArray()
     }
 
     private fun assertColorClose(expected: Int, actual: Int) {

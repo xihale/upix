@@ -39,6 +39,7 @@ fun StageProgressOverlay(
     onCancel: () -> Unit
 ) {
     val task = task ?: return
+    val isCanceling = task.status == ProcessingStatus.CANCELING
 
     Box(
         modifier = Modifier
@@ -53,8 +54,8 @@ fun StageProgressOverlay(
             verticalArrangement = Arrangement.spacedBy(Spacing.sm)
         ) {
             // 进度数值做 300ms 线性平滑（lambda 版 API + State 读取下沉到绘制阶段）；
-            // progress 为 null（如本地准备/加载模型阶段）显示不确定进度条。
-            val progress = task.progress
+            // progress 为 null（如本地准备/加载模型/取消收尾阶段）显示不确定进度条。
+            val progress = if (isCanceling) null else task.progress
             if (progress != null) {
                 val animatedProgress = rememberSmoothProgress(progress)
                 LinearProgressIndicator(
@@ -119,11 +120,16 @@ fun StageProgressOverlay(
             }
             TextButton(
                 onClick = onCancel,
+                enabled = !isCanceling,
                 colors = ButtonDefaults.textButtonColors(
                     contentColor = MaterialTheme.colorScheme.error
                 )
             ) {
-                Text(stringResource(R.string.common_cancel))
+                Text(
+                    stringResource(
+                        if (isCanceling) R.string.progress_status_canceling else R.string.common_cancel
+                    )
+                )
             }
         }
     }
@@ -192,6 +198,7 @@ private fun ProcessingStatus.toDisplayLabelRes(): Int {
     return when (this) {
         ProcessingStatus.IDLE -> R.string.progress_status_idle
         ProcessingStatus.RUNNING -> R.string.common_status_processing
+        ProcessingStatus.CANCELING -> R.string.progress_status_canceling
         ProcessingStatus.COMPLETED -> R.string.common_status_completed
         ProcessingStatus.FAILED -> R.string.common_status_failed
         ProcessingStatus.CANCELED -> R.string.progress_status_canceled

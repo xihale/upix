@@ -49,6 +49,7 @@
     <string name="home_restore_backup_result_partial">已恢复 %1$d 个，失败 %2$d 个</string>
     <string name="home_start_upscaling">开始超分</string>
     <string name="home_stop_processing">停止</string>
+    <string name="home_stopping_processing">正在停止…</string>
     <string name="home_open_queue_cd">打开队列</string>
     <string name="home_animated_flatten_warning">检测到动图：Android 本地处理仅超分并导出首帧静态图。连接 Upix PC 端或使用桌面端 / CLI 可保留完整多帧动图。</string>
     <string name="home_animated_remote_flatten_warning">检测到动图：当前输出格式仅支持静态图，将仅导出首帧。选择「跟随原图」或 WebP 可由 PC 端保留多帧动图。</string>
@@ -260,6 +261,7 @@
 
     <!-- Processing progress panel -->
     <string name="progress_status_idle">未开始</string>
+    <string name="progress_status_canceling">正在取消…</string>
     <string name="progress_status_canceled">已取消</string>
     <string name="progress_completed_items">已处理 %1$d/%2$d</string>
     <!-- Remote per-image phase (streamed PC TASK_PROGRESS) -->
@@ -435,6 +437,8 @@
     <string name="notification_channel_processing_name">超分处理</string>
     <string name="notification_channel_processing_description">批处理进行中的前台保活与完成提醒</string>
     <string name="notification_processing_title">正在超分（%1$s）</string>
+    <string name="notification_stopping_title">正在停止超分（%1$s）</string>
+    <string name="notification_stopping_status">正在停止…</string>
     <string name="notification_processing_counts">已处理 %1$d/%2$d</string>
     <string name="notification_processing_current">当前：%1$s</string>
     <string name="notification_completed_title">批次已完成</string>

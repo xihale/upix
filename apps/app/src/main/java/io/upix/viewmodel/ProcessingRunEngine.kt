@@ -372,6 +372,7 @@ internal class ProcessingRunEngine(
             val pendingCommits = mutableListOf<QueuedCommit>()
             val commitLimiter = Semaphore(1)
             val committedOutputs = LinkedHashSet<String>()
+            val committedComparePairs = LinkedHashMap<String, String>()
             var lastCommittedOutputUri: String? = null
             var lastCommittedInputUri: String? = null
 
@@ -382,6 +383,7 @@ internal class ProcessingRunEngine(
                     outputUri = lastCommittedOutputUri,
                     inputUri = lastCommittedInputUri,
                     outputUris = if (committedOutputs.isNotEmpty()) committedOutputs.toList() else null,
+                    outputInputUris = if (committedComparePairs.isNotEmpty()) committedComparePairs.toMap() else null,
                     mergeOutputUris = true
                 )
             }
@@ -490,6 +492,9 @@ internal class ProcessingRunEngine(
                         overwriteOriginal = outputDirectory.overwriteOriginal,
                         backupOriginal = outputDirectory.backupOriginal
                     )
+                    if (destination.isNotBlank() && !pairedInput.isNullOrBlank() && pairedInput != destination) {
+                        committedComparePairs[destination] = pairedInput
+                    }
                     lastCommittedOutputUri = destination
                     lastCommittedInputUri = pairedInput
                 } else {
@@ -982,6 +987,7 @@ internal class ProcessingRunEngine(
                         allImages = allImages,
                         totalItems = totalItems,
                         committedOutputs = committedOutputs,
+                        committedComparePairs = committedComparePairs,
                         completionLogMessage = "Task $taskId completed, outputDir=${outputDirectory.displayPath}"
                     ) { currentTask ->
                         currentTask?.copy(
@@ -1096,22 +1102,36 @@ internal class ProcessingRunEngine(
                         coordinatorClient?.endRemoteSession()
                     }
                 }
-                if (viewModel.currentUiState().isProcessing) {
-                    viewModel.updateUiState { state ->
-                        val currentTask = state.task ?: return@updateUiState state
-                        state.copy(
-                            task = currentTask.copy(
-                                currentItemName = null,
-                                pendingItems = (currentTask.totalItems - currentTask.completedItems).coerceAtLeast(0)
-                            ).clearItemProgress(clearRemote = true, clearLocal = true),
-                            isProcessing = false
-                        )
-                    }
-                }
             }
             } finally {
                 directoryIndexScope.close()
                 enumerationCacheScope.close()
+                val currentState = viewModel.currentUiState()
+                if (currentState.isProcessing ||
+                    currentState.isCanceling ||
+                    currentState.task?.status == ProcessingStatus.CANCELING
+                ) {
+                    viewModel.updateUiState { state ->
+                        val currentTask = state.task ?: return@updateUiState state.copy(
+                            isProcessing = false,
+                            isCanceling = false
+                        )
+                        val finalStatus = if (currentTask.status == ProcessingStatus.CANCELING) {
+                            ProcessingStatus.CANCELED
+                        } else {
+                            currentTask.status
+                        }
+                        state.copy(
+                            task = currentTask.copy(
+                                status = finalStatus,
+                                currentItemName = null,
+                                pendingItems = (currentTask.totalItems - currentTask.completedItems).coerceAtLeast(0)
+                            ).clearItemProgress(clearRemote = true, clearLocal = true),
+                            isProcessing = false,
+                            isCanceling = false
+                        )
+                    }
+                }
             }
         }
         return true
@@ -1294,6 +1314,7 @@ internal class ProcessingRunEngine(
         outputUri: String?,
         inputUri: String?,
         outputUris: List<String>? = null,
+        outputInputUris: Map<String, String>? = null,
         mergeOutputUris: Boolean = false
     ) {
         if (queueItemId.isNullOrBlank()) return
@@ -1314,10 +1335,26 @@ internal class ProcessingRunEngine(
                             }
                             else -> queueItem.outputUris
                         }
+                        val updatedCompareMap = when {
+                            outputInputUris != null && mergeOutputUris -> {
+                                LinkedHashMap<String, String>(
+                                    queueItem.outputInputUris.size + outputInputUris.size
+                                ).apply {
+                                    putAll(queueItem.outputInputUris)
+                                    putAll(outputInputUris)
+                                }
+                            }
+                            outputInputUris != null -> outputInputUris
+                            !outputUri.isNullOrBlank() && !inputUri.isNullOrBlank() && outputUri != inputUri -> {
+                                queueItem.outputInputUris + (outputUri to inputUri)
+                            }
+                            else -> queueItem.outputInputUris
+                        }
                         queueItem.copy(
                             lastOutputUri = outputUri,
                             lastInputUri = inputUri,
-                            outputUris = updatedOutputs
+                            outputUris = updatedOutputs,
+                            outputInputUris = updatedCompareMap
                         )
                     } else {
                         queueItem
@@ -1335,29 +1372,55 @@ internal class ProcessingRunEngine(
         allImages: List<ResolvedImageInput>,
         totalItems: Int,
         committedOutputs: Collection<String> = emptyList(),
+        committedComparePairs: Map<String, String> = emptyMap(),
         completionLogMessage: String,
         buildCompletedTask: (ProcessingTask?) -> ProcessingTask?
     ) {
         checkpointRepository.clearCheckpoint()
-        // Collect all ready outputs and the paired input so the outcome card
-        // and queue sheet can browse, preview/compare, and share every image.
-        val (readyOutputUris, outputPair) = withContext(ioDispatcher) {
-            batchOutputRepository.readyOutputUris(
-                outputDirectory = outputDirectory,
-                inputs = allImages
-            ) to batchOutputRepository.firstReadyOutputPair(
+        // Collect all ready output/input pairs so the outcome card and queue
+        // sheet can browse, preview/compare, and share every image in the batch.
+        val readyOutputPairs = withContext(ioDispatcher) {
+            batchOutputRepository.readyOutputPairs(
                 outputDirectory = outputDirectory,
                 inputs = allImages
             )
         }
+        val readyOutputUris = readyOutputPairs.map { it.outputUri }
         val finalOutputUris = when {
             readyOutputUris.size >= committedOutputs.size && readyOutputUris.isNotEmpty() -> readyOutputUris
             committedOutputs.isNotEmpty() -> committedOutputs.toList()
             else -> readyOutputUris
         }
-        val outputUri = finalOutputUris.firstOrNull() ?: outputPair?.outputUri
-        val inputUri = resolvePairedInputUri(
-            inputUri = outputPair?.inputUri,
+        val readyCompareMap = buildMap<String, String>(readyOutputPairs.size) {
+            readyOutputPairs.forEach { pair ->
+                val resolvedInput = resolvePairedInputUri(
+                    inputUri = pair.inputUri,
+                    outputUri = pair.outputUri,
+                    overwriteOriginal = outputDirectory.overwriteOriginal,
+                    backupOriginal = outputDirectory.backupOriginal
+                )
+                if (pair.outputUri.isNotBlank() && !resolvedInput.isNullOrBlank() && resolvedInput != pair.outputUri) {
+                    put(pair.outputUri, resolvedInput)
+                }
+            }
+        }
+        val finalCompareMap = buildMap<String, String>(finalOutputUris.size) {
+            finalOutputUris.forEach { outUri ->
+                val rawInput = readyCompareMap[outUri] ?: committedComparePairs[outUri]
+                val resolvedInput = resolvePairedInputUri(
+                    inputUri = rawInput,
+                    outputUri = outUri,
+                    overwriteOriginal = outputDirectory.overwriteOriginal,
+                    backupOriginal = outputDirectory.backupOriginal
+                )
+                if (outUri.isNotBlank() && !resolvedInput.isNullOrBlank() && resolvedInput != outUri) {
+                    put(outUri, resolvedInput)
+                }
+            }
+        }
+        val outputUri = finalOutputUris.firstOrNull() ?: readyOutputPairs.firstOrNull()?.outputUri
+        val inputUri = outputUri?.let { finalCompareMap[it] } ?: resolvePairedInputUri(
+            inputUri = readyOutputPairs.firstOrNull()?.inputUri,
             outputUri = outputUri,
             overwriteOriginal = outputDirectory.overwriteOriginal,
             backupOriginal = outputDirectory.backupOriginal
@@ -1367,7 +1430,8 @@ internal class ProcessingRunEngine(
                 queueItemId = queueItemId,
                 outputUri = outputUri,
                 inputUri = inputUri,
-                outputUris = finalOutputUris
+                outputUris = finalOutputUris,
+                outputInputUris = finalCompareMap
             )
         }
         viewModel.updateUiState { state ->
@@ -1386,6 +1450,7 @@ internal class ProcessingRunEngine(
                     outputUri = outputUri,
                     inputUri = inputUri,
                     outputUris = finalOutputUris,
+                    outputInputUris = finalCompareMap,
                     lastErrorMessage = null
                 )
             )
@@ -1434,7 +1499,10 @@ internal class ProcessingRunEngine(
     ) {
         viewModel.updateUiState { state ->
             val currentTask = state.task ?: return@updateUiState state
-            if (!isRemote && (currentTask.status == ProcessingStatus.CANCELED || !state.isProcessing)) {
+            if (currentTask.status == ProcessingStatus.CANCELING ||
+                currentTask.status == ProcessingStatus.CANCELED ||
+                !state.isProcessing
+            ) {
                 return@updateUiState state
             }
             val isEncoding = stage == 1

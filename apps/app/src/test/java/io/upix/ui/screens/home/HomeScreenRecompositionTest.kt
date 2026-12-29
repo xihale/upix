@@ -3,7 +3,11 @@ package io.upix.ui.screens.home
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import io.upix.R
 import io.upix.data.model.ConnectionState
@@ -302,5 +306,150 @@ class HomeScreenRecompositionTest {
         assertEquals(null, emissions.last().task)
 
         job.cancel()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun homeLowFrequencySummaryPropagatesCancelingTransition() = runTest {
+        val source = MutableStateFlow(
+            ProcessingUiState(
+                isProcessing = true,
+                task = runningTask(1, 0.25f, "a.png", 0.5f)
+            )
+        )
+        val emissions = mutableListOf<ProcessingUiState>()
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) {
+            source.toHomeLowFrequencySummary().toList(emissions)
+        }
+
+        assertEquals(1, emissions.size)
+        assertEquals(false, emissions.last().isCanceling)
+
+        source.value = source.value.copy(
+            task = runningTask(1, 0.25f, "a.png", 0.5f).copy(
+                status = ProcessingStatus.CANCELING,
+                progress = null,
+                localPhase = null
+            )
+        )
+        assertEquals(2, emissions.size)
+        assertEquals(true, emissions.last().isCanceling)
+        assertEquals(null, emissions.last().task)
+
+        job.cancel()
+    }
+
+    @Test
+    fun homeScreenAndQueueSheetDisableCancelControlsWhileCanceling() {
+        val cancelingTask = ProcessingTask(
+            id = "task-canceling",
+            imagePath = "content://inputs/IMG_2048.png",
+            modelName = "Real-ESRGANv3-anime-x4",
+            distributedMode = false,
+            currentItemName = "IMG_2048.png",
+            completedItems = 1,
+            pendingItems = 3,
+            totalItems = 4,
+            progress = null,
+            status = ProcessingStatus.CANCELING
+        )
+        val taskFlow = MutableStateFlow<ProcessingTask?>(cancelingTask)
+        val processingSummary = ProcessingUiState(
+            isProcessing = true,
+            isCanceling = true,
+            queueItems = listOf(
+                ProcessingQueueItemSummary(
+                    id = "q-canceling",
+                    source = "content://inputs/IMG_2048.png",
+                    modelName = "Real-ESRGANv3-anime-x4",
+                    distributedMode = false,
+                    createdAtEpochMs = 1_700_000_000_000L,
+                    status = PersistedQueueItemStatus.RUNNING
+                )
+            )
+        )
+
+        composeRule.setContent {
+            val callbacks = remember { stableNoopCallbacks() }
+            UpixTheme(darkTheme = true) {
+                HomeScreen(
+                    state = MainUiState(),
+                    processingUiState = processingSummary,
+                    connectionState = ConnectionState.DISCONNECTED,
+                    connectedEndpoint = null,
+                    remoteFallbackMessage = null,
+                    callbacks = callbacks,
+                    taskFlow = taskFlow
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        val stoppingLabel = appContext.getString(R.string.home_stopping_processing)
+        val cancelingLabel = appContext.getString(R.string.progress_status_canceling)
+        composeRule.onNode(hasText(stoppingLabel) and hasClickAction())
+            .assertIsDisplayed()
+            .assertIsNotEnabled()
+        composeRule.onNode(hasText(cancelingLabel) and hasClickAction())
+            .assertIsDisplayed()
+            .assertIsNotEnabled()
+    }
+
+    @Test
+    fun queueBottomSheetDisablesRunningCancelActionWhileCanceling() {
+        val cancelingTask = ProcessingTask(
+            id = "task-queue-canceling",
+            imagePath = "content://inputs/IMG_2048.png",
+            modelName = "Real-ESRGANv3-anime-x4",
+            distributedMode = false,
+            currentItemName = "IMG_2048.png",
+            completedItems = 1,
+            pendingItems = 3,
+            totalItems = 4,
+            progress = null,
+            status = ProcessingStatus.CANCELING
+        )
+        val taskFlow = MutableStateFlow<ProcessingTask?>(cancelingTask)
+        val processingSummary = ProcessingUiState(
+            isProcessing = true,
+            isCanceling = true,
+            isQueueRunning = true,
+            queueItems = listOf(
+                ProcessingQueueItemSummary(
+                    id = "q-1",
+                    source = "content://inputs/IMG_2048.png",
+                    modelName = "Real-ESRGANv3-anime-x4",
+                    distributedMode = false,
+                    createdAtEpochMs = 1_700_000_000_000L,
+                    status = PersistedQueueItemStatus.RUNNING
+                )
+            )
+        )
+
+        composeRule.setContent {
+            UpixTheme(darkTheme = true) {
+                QueueBottomSheetContent(
+                    processingUiState = processingSummary,
+                    taskFlow = taskFlow,
+                    onStartBatchQueue = {},
+                    onPauseBatchQueue = {},
+                    onCancelProcessing = {},
+                    onRetryQueuedBatch = {},
+                    onRetryQueuedBatchFailedOnly = {},
+                    onPreviewQueuedBatchOutput = { _, _ -> },
+                    onOpenQueuedBatchOutput = {},
+                    onRemoveQueuedBatch = {},
+                    onClearBatchQueue = {},
+                    onDismiss = {}
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        val cancelingLabel = appContext.getString(R.string.progress_status_canceling)
+        composeRule.onNodeWithText(cancelingLabel).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription(cancelingLabel)
+            .assertIsDisplayed()
+            .assertIsNotEnabled()
     }
 }
