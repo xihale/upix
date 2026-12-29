@@ -1,5 +1,6 @@
 package io.upix.viewmodel
 
+import io.upix.GpuIdleReleaseScheduler
 import io.upix.R
 import io.upix.data.model.LocalItemPhase
 import io.upix.data.model.ProcessingStatus
@@ -20,7 +21,9 @@ import io.upix.data.repository.ProcessingFailureDetail
 import io.upix.data.repository.ResolvedImageInput
 import io.upix.data.repository.outputFormatFor
 import io.upix.network.CoordinatorClient
+import io.upix.nativelib.NCNNEngine
 import io.upix.nativelib.NativeCapabilities
+import io.upix.nativelib.NativeEngineState
 import io.upix.nativelib.PeerCapabilities
 import io.upix.service.DevicePowerSource
 import io.upix.service.DevicePowerTier
@@ -103,7 +106,8 @@ internal class ProcessingRunEngine(
     private val defaultDispatcher: CoroutineDispatcher,
     private val stringProvider: StringProvider,
     private val devicePowerMonitor: DevicePowerSource? = null,
-    private val localBatchPacingPolicy: LocalBatchPacingPolicy = LocalBatchPacingPolicy()
+    private val localBatchPacingPolicy: LocalBatchPacingPolicy = LocalBatchPacingPolicy(),
+    private val gpuIdleReleaseScheduler: GpuIdleReleaseScheduler? = null
 ) {
     @Volatile
     private var activeLocalSession: ImageProcessingSession? = null
@@ -628,7 +632,10 @@ internal class ProcessingRunEngine(
                     )
                 }
 
-                if (!remoteRouting && !pausedForThermal) {
+                suspend fun ensureLocalSessionOpen(): Boolean {
+                    if (processingSession != null) {
+                        return true
+                    }
                     viewModel.updateUiState { state ->
                         val currentTask = state.task ?: return@updateUiState state
                         state.copy(
@@ -680,7 +687,12 @@ internal class ProcessingRunEngine(
                         )
                         lastError = errorMessage
                         logRepository.error("ProcessingViewModel", errorMessage)
+                        flushQueueOutputUris()
                         saveCheckpointSnapshot()
+                        val savedOutputUris = committedOutputs.toList()
+                        val savedOutputUri = savedOutputUris.firstOrNull() ?: lastCommittedOutputUri
+                        val savedComparePairs = committedComparePairs.toMap()
+                        val savedInputUri = savedOutputUri?.let { savedComparePairs[it] } ?: lastCommittedInputUri
                         emitTerminalFailure(
                             taskId = taskId,
                             queueItemId = queueItemId,
@@ -691,8 +703,19 @@ internal class ProcessingRunEngine(
                             failureDetails = planner.orderedFailureDetails(failureDetailsByUri),
                             progress = planner.progressOf(successfulCount, totalItems),
                             errorMessage = errorMessage,
+                            outputUri = savedOutputUri,
+                            inputUri = savedInputUri,
+                            outputUris = savedOutputUris,
+                            outputInputUris = savedComparePairs,
                             clearLocalProgress = true
                         )
+                        return false
+                    }
+                    return true
+                }
+
+                if (!remoteRouting && !pausedForThermal) {
+                    if (!ensureLocalSessionOpen()) {
                         return@launchRun
                     }
                 }
@@ -743,6 +766,12 @@ internal class ProcessingRunEngine(
                     }
                     // 先收割上一拍已完成的异步 commit:成功计数/进度及时推进。
                     drainCompletedCommits(waitAll = false)
+
+                    if (!remoteRouting && processingSession == null) {
+                        if (!ensureLocalSessionOpen()) {
+                            return@launchRun
+                        }
+                    }
 
                     viewModel.updateUiState { state ->
                         val currentTask = state.task ?: return@updateUiState state
@@ -1029,7 +1058,20 @@ internal class ProcessingRunEngine(
                         val shouldPauseForThermal = paceBetweenLocalItems(
                             powerMonitor = devicePowerMonitor,
                             completedItems = successfulCount,
-                            totalItems = totalItems
+                            totalItems = totalItems,
+                            onEnterCooling = {
+                                val sessionToClose = processingSession
+                                if (sessionToClose != null) {
+                                    processingSession = null
+                                    if (activeLocalSession === sessionToClose) {
+                                        activeLocalSession = null
+                                    }
+                                    withContext(NonCancellable + defaultDispatcher) {
+                                        sessionToClose.close()
+                                    }
+                                }
+                                dispatchCooldownGpuRelease()
+                            }
                         )
                         if (shouldPauseForThermal) {
                             pausedForThermal = true
@@ -1230,10 +1272,32 @@ internal class ProcessingRunEngine(
         return true
     }
 
+    private suspend fun dispatchCooldownGpuRelease() {
+        val scheduler = gpuIdleReleaseScheduler
+        if (scheduler != null) {
+            scheduler.releaseNow("thermal_cooldown")
+            return
+        }
+        if (!NativeEngineState.isLocalEngineInitialized) {
+            return
+        }
+        withContext(NonCancellable + ioDispatcher) {
+            runCatching {
+                NCNNEngine.nativeReleaseGpuMemory()
+            }.onFailure { throwable ->
+                logRepository.warning(
+                    "ProcessingViewModel",
+                    "Native GPU memory release during cooldown failed: ${throwable.message}"
+                )
+            }
+        }
+    }
+
     private suspend fun paceBetweenLocalItems(
         powerMonitor: DevicePowerSource,
         completedItems: Int,
-        totalItems: Int
+        totalItems: Int,
+        onEnterCooling: suspend () -> Unit
     ): Boolean {
         return when (powerMonitor.sampleBetweenItems()) {
             DevicePowerTier.NORMAL -> false
@@ -1264,6 +1328,7 @@ internal class ProcessingRunEngine(
                     "ProcessingViewModel",
                     "Device thermal pressure high; cooling down before next local image ($completedItems/$totalItems completed)"
                 )
+                onEnterCooling()
                 val pollIntervalMs = localBatchPacingPolicy.coolingPollIntervalMs
                 val recoveredTier = withTimeoutOrNull(localBatchPacingPolicy.coolingMaxWaitMs) {
                     coroutineScope {

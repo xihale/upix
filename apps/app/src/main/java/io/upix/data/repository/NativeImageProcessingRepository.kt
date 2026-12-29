@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import androidx.core.content.pm.PackageInfoCompat
+import io.upix.GpuIdleReleaseScheduler
 import io.upix.R
 import io.upix.nativelib.NCNNEngine
 import io.upix.nativelib.NativeEngineState
@@ -120,17 +121,22 @@ class NativeImageProcessingRepository internal constructor(
     private val logRepository: LogRepository,
     private val engineBackend: NativeEngineBackend,
     private val validationCache: GpuValidationCache,
-    private val appVersionCodeProvider: () -> Long
+    private val appVersionCodeProvider: () -> Long,
+    private val onSessionOpened: () -> Unit = {},
+    private val onSessionClosed: () -> Unit = {}
 ) : ImageProcessingStore {
     constructor(
         context: Context,
-        logRepository: LogRepository
+        logRepository: LogRepository,
+        gpuIdleReleaseScheduler: GpuIdleReleaseScheduler? = null
     ) : this(
         context = context,
         logRepository = logRepository,
         engineBackend = DefaultNativeEngineBackend,
         validationCache = GpuValidationCache(context.applicationContext, logRepository),
-        appVersionCodeProvider = { resolveAppVersionCode(context.applicationContext) }
+        appVersionCodeProvider = { resolveAppVersionCode(context.applicationContext) },
+        onSessionOpened = { gpuIdleReleaseScheduler?.cancelPendingIdleRelease() },
+        onSessionClosed = { gpuIdleReleaseScheduler?.scheduleIdleRelease("session_closed") }
     )
 
     private val appContext = context.applicationContext
@@ -185,6 +191,7 @@ class NativeImageProcessingRepository internal constructor(
         ttaMode: Boolean,
         doubleUpscale: Boolean
     ): ImageProcessingSession? {
+        onSessionOpened()
         if (!preferGpu) {
             val cpuHandle = createEngineHandle(
                 modelName = modelName,
@@ -345,7 +352,8 @@ class NativeImageProcessingRepository internal constructor(
             outputSizingSettings = outputSizingSettings,
             ttaMode = ttaMode,
             doubleUpscale = doubleUpscale,
-            onNativeGpuFailure = onNativeGpuFailure
+            onNativeGpuFailure = onNativeGpuFailure,
+            onSessionClosed = onSessionClosed
         )
     }
 
@@ -736,7 +744,8 @@ class NativeImageProcessingRepository internal constructor(
         private val outputSizingSettings: OutputSizingSettings,
         private val ttaMode: Boolean,
         private val doubleUpscale: Boolean,
-        private val onNativeGpuFailure: (() -> Unit)?
+        private val onNativeGpuFailure: (() -> Unit)?,
+        private val onSessionClosed: () -> Unit
     ) : ImageProcessingSession {
         // 保护 enginePtr 在 cancel() 与 close() 之间的生命周期竞争：
         // cancel() 持锁期间执行非阻塞的 nativeCancelLocalTask；close() 仅在锁内
@@ -992,6 +1001,7 @@ class NativeImageProcessingRepository internal constructor(
                     "Failed to release native engine: ${throwable.message}"
                 )
             }
+            onSessionClosed()
         }
 
         private fun decodeInput(input: ResolvedImageInput): DecodedRgbImage? {
