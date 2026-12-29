@@ -276,9 +276,235 @@ auto BatchRunner::prepare_task(const std::string& in_path,
     return {PrepareStatus::Ok, std::move(prepared)};
 }
 
-auto BatchRunner::infer_prepared_task(
-    PreparedTask&& prepared, Engine& eng,
-    InferenceFailure* failure) const -> std::optional<ProcessedTask> {
+namespace {
+
+struct ResolvedTaskOutput {
+    ResolvedOutputSize resolved_size{};
+    fs::path resolved_final_path;
+    std::string resolved_out_format;
+    bool use_u16_pipeline = false;
+    int native_width = 0;
+    int native_height = 0;
+    int effective_marker_scale = 1;
+};
+
+struct TaskOutputSink {
+    std::unique_ptr<StreamingImageEncoder> stream_encoder;
+    fs::path stream_final_path;
+    Image output_image;
+};
+
+auto resolve_task_output(const BatchRunner& runner, PreparedTask& prepared,
+                         int scale_factor) -> std::expected<ResolvedTaskOutput, std::string> {
+    // 64-bit math, then range-check BEFORE the narrowing cast: an
+    // overflowed int would make Image() allocate a bogus (often
+    // negative -> huge) buffer, and the byte product must still fit a
+    // size_t. The bound is the int payload the rest of the pipeline
+    // (TileConfig/Image/ServeResponse) carries — not a memory policy,
+    // so previously-working large inputs keep working.
+    const auto resolved_res = resolve_output_dimensions(prepared.width, prepared.height, scale_factor, runner.config);
+    if (!resolved_res.has_value()) {
+        LOG_ERROR("Task", "Invalid output dimensions for {}: {}",
+                  prepared.in_path, resolved_res.error());
+        if (runner.callbacks.on_error) {
+            runner.callbacks.on_error(prepared.in_path, resolved_res.error());
+        }
+        return std::unexpected(resolved_res.error());
+    }
+    const ResolvedOutputSize resolved_size = resolved_res.value();
+
+    // Refresh templated output path with exact post-EXIF resolved dimensions
+    // and effective scale so rotated JPEGs or formats without header-only
+    // probing still get exact target tokens in the filename.
+    if (!runner.overwrite_original && !runner.config.filename_template.empty() &&
+        (template_uses_dimensions(runner.config.filename_template) || runner.config.double_upscale ||
+         runner.config.has_custom_output_size())) {
+        const fs::path current_out(prepared.out_path);
+        const std::string formatted = format_output_filename(runner.config.filename_template,
+                                                             FilenameTemplateContext{
+                                                                 .stem = fs::path(prepared.in_path).stem().string(),
+                                                                 .model = runner.model_name_used,
+                                                                 .scale = resolved_size.effective_scale,
+                                                                 .width = resolved_size.width,
+                                                                 .height = resolved_size.height,
+                                                             });
+        if (formatted != prepared.template_stem) {
+            fs::path refreshed = current_out.parent_path() /
+                                 (formatted + current_out.extension().string());
+            if (refreshed != current_out) {
+                if (runner.overwrite_policy == OverwritePolicy::Rename) {
+                    refreshed = runner.claim_unique_output_path(refreshed);
+                }
+                prepared.out_path = refreshed.string();
+            }
+            prepared.template_stem = formatted;
+        }
+    }
+
+    const fs::path out_path_obj(prepared.out_path);
+    const fs::path resolved_final_path =
+        runner.overwrite_original ? fs::path(prepared.in_path) : resolve_output_path(out_path_obj, runner.config);
+    const std::string resolved_out_format =
+        infer_format_from_extension(resolved_final_path.string());
+    const bool use_u16_pipeline =
+        prepared.input_image.is_16bit() ||
+        (runner.config.encoder.bit_depth == BitDepth::Bit16 && format_supports_16bit(resolved_out_format));
+
+    const int64_t neural_scale = runner.config.double_upscale ? static_cast<int64_t>(scale_factor) * scale_factor
+                                                              : static_cast<int64_t>(scale_factor);
+    const int64_t out_w64 = static_cast<int64_t>(prepared.width) * neural_scale;
+    const int64_t out_h64 = static_cast<int64_t>(prepared.height) * neural_scale;
+    const uint64_t bytes_per_pixel =
+        static_cast<uint64_t>(std::max(1, prepared.channels)) *
+        static_cast<uint64_t>(use_u16_pipeline ? 2 : 1);
+    const bool size_overflow =
+        out_w64 > 0 && out_h64 > 0 &&
+        static_cast<uint64_t>(out_w64) >
+            std::numeric_limits<size_t>::max() /
+                (static_cast<uint64_t>(out_h64) * bytes_per_pixel);
+    if (out_w64 <= 0 || out_h64 <= 0 ||
+        out_w64 > std::numeric_limits<int>::max() ||
+        out_h64 > std::numeric_limits<int>::max() || size_overflow) {
+        LOG_ERROR("Task", "Upscaled output out of range: {}x{} at {}x",
+                  prepared.width, prepared.height, scale_factor);
+        if (runner.callbacks.on_error) {
+            runner.callbacks.on_error(prepared.in_path, "upscaled output dimensions out of range");
+        }
+        return std::unexpected(std::string("upscaled output dimensions out of range"));
+    }
+
+    return ResolvedTaskOutput{
+        .resolved_size = resolved_size,
+        .resolved_final_path = resolved_final_path,
+        .resolved_out_format = resolved_out_format,
+        .use_u16_pipeline = use_u16_pipeline,
+        .native_width = static_cast<int>(out_w64),
+        .native_height = static_cast<int>(out_h64),
+        .effective_marker_scale = std::max(1, static_cast<int>(std::lround(resolved_size.effective_scale))),
+    };
+}
+
+auto prepare_task_output_sink(const BatchRunner& runner, const PreparedTask& prepared,
+                              const ResolvedTaskOutput& resolved) -> std::expected<TaskOutputSink, std::string> {
+    // Line-encodable formats (PNG/JPEG) stream when output stays at native
+    // model scale and 8-bit fast path is active: the final output path is
+    // resolved and the backup taken BEFORE inference, the StreamingImageEncoder
+    // opens on it, and finalized bands go straight from the tile pipeline into
+    // the encoder — no whole-frame output buffer is allocated. When
+    // post-upscale resizing or 16-bit processing is active, inference writes
+    // to a whole-frame buffer before encoding.
+    TaskOutputSink sink;
+    const bool suppress_stream_for_warning =
+        runner.config.encoder.bit_depth == BitDepth::Bit16 && !format_supports_16bit(resolved.resolved_out_format);
+    if (!resolved.resolved_size.needs_resize && !resolved.use_u16_pipeline && !suppress_stream_for_warning) {
+        if (resolved.resolved_out_format == "png" || resolved.resolved_out_format == "jpg" ||
+            resolved.resolved_out_format == "jpeg") {
+            // Backup BEFORE the encoder opens: with overwrite_original the
+            // final path IS the input path and the encoder writes it directly,
+            // so the original must already be safe when the first band lands.
+            if (runner.overwrite_original && runner.backup_original) {
+                std::string backup_err;
+                if (!backup_original_once(prepared.in_path, backup_err)) {
+                    LOG_ERROR("Task", "Failed to backup original before overwrite: {}", backup_err);
+                    if (runner.callbacks.on_error) {
+                        runner.callbacks.on_error(prepared.in_path, backup_err);
+                    }
+                    return std::unexpected(std::move(backup_err));
+                }
+            }
+            if (!resolved.resolved_final_path.parent_path().empty()) {
+                std::error_code mk_ec;
+                fs::create_directories(resolved.resolved_final_path.parent_path(), mk_ec);
+                if (mk_ec) {
+                    LOG_ERROR("Task", "Cannot create output directory {}: {}",
+                              resolved.resolved_final_path.parent_path().string(), mk_ec.message());
+                    if (runner.callbacks.on_error) {
+                        runner.callbacks.on_error(prepared.in_path, mk_ec.message());
+                    }
+                    return std::unexpected(mk_ec.message());
+                }
+            }
+            // SR marker embeds while the bands arrive (same as the single-image
+            // path); the whole-frame path rebuilds it at save time.
+            const auto sr_xmp = sr_marker::build_xmp(runner.model_name_used, resolved.effective_marker_scale,
+                                                     static_cast<int64_t>(std::time(nullptr)));
+            sink.stream_encoder = StreamingImageEncoder::open(
+                resolved.resolved_final_path, resolved.resolved_out_format, resolved.native_width,
+                resolved.native_height, prepared.channels, runner.config.output_quality, sr_xmp, runner.config.encoder,
+                prepared.input_image.metadata());
+            if (sink.stream_encoder) {
+                sink.stream_final_path = resolved.resolved_final_path;
+            }
+        }
+    }
+
+    if (!sink.stream_encoder) {
+        sink.output_image =
+            Image(resolved.native_width, resolved.native_height, prepared.channels, resolved.use_u16_pipeline ? 16 : 8);
+    }
+
+    return sink;
+}
+
+auto make_u8_queue_tile_config(const ProcessingConfig& config, const Engine& eng) -> TileConfig {
+    TileConfig tile_config;
+    tile_config.tile_size = std::max(1, config.tile_size);
+    tile_config.overlap = std::clamp(config.tile_overlap, 0, tile_config.tile_size - 1);
+    tile_config.batch_size = std::max(1, config.batch_size);
+    if (eng.current_device() == DeviceType::GPU_VULKAN && tile_config.batch_size == 1) {
+        tile_config.batch_size = 2;
+    }
+    tile_config.tta_mode = config.tta_mode;
+    return tile_config;
+}
+
+auto make_tile_progress_callback(std::chrono::steady_clock::time_point start_time,
+                                 const std::function<void(const ProcessingProgress&, int)>& on_progress)
+    -> std::function<void(const ProcessingProgress&)> {
+    if (!on_progress) {
+        return {};
+    }
+    return [start_time, &on_progress](const ProcessingProgress& prog) {
+        long long eta = 0;
+        if (prog.completed_tiles > 0 && prog.total_tiles > prog.completed_tiles) {
+            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
+            if (elapsed > 0.1) {
+                const double tiles_per_sec = static_cast<double>(prog.completed_tiles) / elapsed;
+                eta = std::llround(static_cast<double>(prog.total_tiles - prog.completed_tiles) / tiles_per_sec);
+                eta = std::clamp<long long>(eta, 0, std::numeric_limits<int>::max());
+            }
+        }
+        on_progress(prog, static_cast<int>(eta));
+    };
+}
+
+auto assemble_processed_task(PreparedTask& prepared, const ResolvedOutputSize& resolved_size,
+                             int effective_marker_scale, TaskOutputSink&& output_sink) -> ProcessedTask {
+    ProcessedTask processed;
+    processed.in_path = prepared.in_path;
+    processed.out_path = prepared.out_path;
+    processed.task_index = prepared.task_index;
+    processed.out_width = resolved_size.width;
+    processed.out_height = resolved_size.height;
+    processed.channels = prepared.channels;
+    processed.scale = effective_marker_scale;
+    processed.needs_resize = resolved_size.needs_resize;
+    if (output_sink.stream_encoder) {
+        processed.pixel_bytes = 0; // no whole-frame buffer held (queue byte caps)
+        processed.final_out_path = output_sink.stream_final_path.string();
+        processed.stream_encoder = std::move(output_sink.stream_encoder);
+    } else {
+        processed.pixel_bytes = output_sink.output_image.size();
+        processed.output_image = std::move(output_sink.output_image);
+        processed.metadata = std::move(prepared.input_image.metadata());
+    }
+    return processed;
+}
+
+} // namespace
+
+auto BatchRunner::infer_prepared_task(PreparedTask&& prepared, Engine& eng,
+                                      InferenceFailure* failure) const -> std::optional<ProcessedTask> {
     if (failure != nullptr) {
         *failure = InferenceFailure{};
     }
@@ -297,10 +523,8 @@ auto BatchRunner::infer_prepared_task(
         mc.min_tile_size = local_config.min_tile_size;
         mc.max_tile_size = local_config.max_tile_size;
 
-        local_config.tile_size = optimizer.find_optimal_tile_size(
-            eng, mc, local_config,
-            prepared.width, prepared.height
-        );
+        local_config.tile_size =
+            optimizer.find_optimal_tile_size(eng, mc, local_config, prepared.width, prepared.height);
         local_config.auto_tile_size = true;
         LOG_INFO("Task", "Optimal tile size: {}", local_config.tile_size);
     }
@@ -311,105 +535,20 @@ auto BatchRunner::infer_prepared_task(
     tile_config.batch_size = local_config.batch_size;
     tile_config.tta_mode = local_config.tta_mode;
 
-    // 64-bit math, then range-check BEFORE the narrowing cast: an
-    // overflowed int would make Image() allocate a bogus (often
-    // negative → huge) buffer, and the byte product must still fit a
-    // size_t. The bound is the int payload the rest of the pipeline
-    // (TileConfig/Image/ServeResponse) carries — not a memory policy,
-    // so previously-working large inputs keep working.
     const int scale_factor = eng.get_scale_factor();
-    const auto resolved_res = resolve_output_dimensions(
-        prepared.width, prepared.height, scale_factor, config);
-    if (!resolved_res.has_value()) {
-        LOG_ERROR("Task", "Invalid output dimensions for {}: {}",
-                  prepared.in_path, resolved_res.error());
-        if (callbacks.on_error) callbacks.on_error(prepared.in_path, resolved_res.error());
+    auto resolved_output = resolve_task_output(*this, prepared, scale_factor);
+    if (!resolved_output.has_value()) {
         return std::nullopt;
     }
-    const ResolvedOutputSize resolved_size = resolved_res.value();
-
-    // Refresh templated output path with exact post-EXIF resolved dimensions
-    // and effective scale so rotated JPEGs or formats without header-only
-    // probing still get exact target tokens in the filename.
-    if (!overwrite_original && !config.filename_template.empty() &&
-        (template_uses_dimensions(config.filename_template) ||
-         config.double_upscale ||
-         config.has_custom_output_size())) {
-        const fs::path current_out(prepared.out_path);
-        const std::string formatted = format_output_filename(
-            config.filename_template,
-            FilenameTemplateContext{
-                .stem = fs::path(prepared.in_path).stem().string(),
-                .model = model_name_used,
-                .scale = resolved_size.effective_scale,
-                .width = resolved_size.width,
-                .height = resolved_size.height,
-            });
-        if (formatted != prepared.template_stem) {
-            fs::path refreshed = current_out.parent_path() /
-                                 (formatted + current_out.extension().string());
-            if (refreshed != current_out) {
-                if (overwrite_policy == OverwritePolicy::Rename) {
-                    refreshed = claim_unique_output_path(refreshed);
-                }
-                prepared.out_path = refreshed.string();
-            }
-            prepared.template_stem = formatted;
-        }
-    }
-
-    const std::filesystem::path out_path_obj(prepared.out_path);
-    const std::filesystem::path resolved_final_path = overwrite_original
-        ? fs::path(prepared.in_path)
-        : resolve_output_path(out_path_obj, config);
-    const std::string resolved_out_format =
-        infer_format_from_extension(resolved_final_path.string());
-    const bool use_u16_pipeline =
-        prepared.input_image.is_16bit() ||
-        (config.encoder.bit_depth == BitDepth::Bit16 &&
-         format_supports_16bit(resolved_out_format));
-
-    const int64_t neural_scale = config.double_upscale
-        ? static_cast<int64_t>(scale_factor) * scale_factor
-        : static_cast<int64_t>(scale_factor);
-    const int64_t out_w64 = static_cast<int64_t>(prepared.width) * neural_scale;
-    const int64_t out_h64 = static_cast<int64_t>(prepared.height) * neural_scale;
-    const uint64_t bytes_per_pixel =
-        static_cast<uint64_t>(std::max(1, prepared.channels)) *
-        static_cast<uint64_t>(use_u16_pipeline ? 2 : 1);
-    const bool size_overflow =
-        out_w64 > 0 && out_h64 > 0 &&
-        static_cast<uint64_t>(out_w64) >
-            std::numeric_limits<size_t>::max() /
-                (static_cast<uint64_t>(out_h64) * bytes_per_pixel);
-    if (out_w64 <= 0 || out_h64 <= 0 ||
-        out_w64 > std::numeric_limits<int>::max() ||
-        out_h64 > std::numeric_limits<int>::max() || size_overflow) {
-        LOG_ERROR("Task", "Upscaled output out of range: {}x{} at {}x",
-                  prepared.width, prepared.height, scale_factor);
-        if (callbacks.on_error) callbacks.on_error(prepared.in_path, "upscaled output dimensions out of range");
-        return std::nullopt;
-    }
-    const int native_width = static_cast<int>(out_w64);
-    const int native_height = static_cast<int>(out_h64);
-    const int effective_marker_scale = std::max(
-        1, static_cast<int>(std::lround(resolved_size.effective_scale)));
+    const ResolvedTaskOutput& resolved = resolved_output.value();
 
     if (prepared.is_animated) {
-        const auto sr_xmp = sr_marker::build_xmp(
-            model_name_used, effective_marker_scale,
-            static_cast<int64_t>(std::time(nullptr)));
+        const auto sr_xmp = sr_marker::build_xmp(model_name_used, resolved.effective_marker_scale,
+                                                 static_cast<int64_t>(std::time(nullptr)));
 
         auto anim_res = upscale_animated_from_memory(
-            prepared.animated_input_format,
-            prepared.animated_raw_bytes,
-            resolved_out_format,
-            prepared.in_path,
-            eng,
-            local_config,
-            tile_config,
-            model_input_channels,
-            sr_xmp,
+            prepared.animated_input_format, prepared.animated_raw_bytes, resolved.resolved_out_format, prepared.in_path,
+            eng, local_config, tile_config, model_input_channels, sr_xmp,
             [&](const ProcessingProgress& prog) {
                 if (!callbacks.on_progress) return;
                 long long eta = 0;
@@ -463,113 +602,32 @@ auto BatchRunner::infer_prepared_task(
         return processed;
     }
 
-    // Line-encodable formats (PNG/JPEG) stream when output stays at native
-    // model scale and 8-bit fast path is active: the final output path is
-    // resolved and the backup taken BEFORE inference, the StreamingImageEncoder
-    // opens on it, and finalized bands go straight from the tile pipeline into
-    // the encoder — no whole-frame output buffer is allocated. When
-    // post-upscale resizing or 16-bit processing is active, inference writes
-    // to a whole-frame buffer before encoding.
-    std::unique_ptr<StreamingImageEncoder> stream_encoder;
-    std::filesystem::path stream_final_path;
-    const bool suppress_stream_for_warning =
-        config.encoder.bit_depth == BitDepth::Bit16 &&
-        !format_supports_16bit(resolved_out_format);
-    if (!resolved_size.needs_resize && !use_u16_pipeline && !suppress_stream_for_warning) {
-        if (resolved_out_format == "png" || resolved_out_format == "jpg" ||
-            resolved_out_format == "jpeg") {
-            // Backup BEFORE the encoder opens: with overwrite_original the
-            // final path IS the input path and the encoder writes it directly,
-            // so the original must already be safe when the first band lands.
-            if (overwrite_original && backup_original) {
-                std::string backup_err;
-                if (!backup_original_once(prepared.in_path, backup_err)) {
-                    LOG_ERROR("Task", "Failed to backup original before overwrite: {}",
-                              backup_err);
-                    if (callbacks.on_error) callbacks.on_error(prepared.in_path, backup_err);
-                    return std::nullopt;
-                }
-            }
-            if (!resolved_final_path.parent_path().empty()) {
-                std::error_code mk_ec;
-                std::filesystem::create_directories(resolved_final_path.parent_path(), mk_ec);
-                if (mk_ec) {
-                    LOG_ERROR("Task", "Cannot create output directory {}: {}",
-                              resolved_final_path.parent_path().string(), mk_ec.message());
-                    if (callbacks.on_error) callbacks.on_error(prepared.in_path, mk_ec.message());
-                    return std::nullopt;
-                }
-            }
-            // SR marker embeds while the bands arrive (same as the single-image
-            // path); the whole-frame path rebuilds it at save time.
-            const auto sr_xmp = sr_marker::build_xmp(
-                model_name_used, effective_marker_scale,
-                static_cast<int64_t>(std::time(nullptr)));
-            stream_encoder = StreamingImageEncoder::open(
-                resolved_final_path, resolved_out_format, native_width, native_height,
-                prepared.channels, config.output_quality, sr_xmp, config.encoder,
-                prepared.input_image.metadata());
-            if (stream_encoder) {
-                stream_final_path = resolved_final_path;
-            }
-        }
+    auto sink_res = prepare_task_output_sink(*this, prepared, resolved);
+    if (!sink_res.has_value()) {
+        return std::nullopt;
     }
-
-    Image output_image;
-    if (!stream_encoder) {
-        output_image = Image(
-            native_width, native_height, prepared.channels,
-            use_u16_pipeline ? 16 : 8);
-    }
+    TaskOutputSink output_sink = std::move(sink_res.value());
 
     const auto image_start_time = std::chrono::steady_clock::now();
-    auto progress_cb = [&](const ProcessingProgress& prog) {
-        if (!callbacks.on_progress) return;
-        long long eta = 0;
-        if (prog.completed_tiles > 0 && prog.total_tiles > prog.completed_tiles) {
-            const double elapsed = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - image_start_time).count();
-            if (elapsed > 0.1) {
-                const double tiles_per_sec =
-                    static_cast<double>(prog.completed_tiles) / elapsed;
-                eta = std::llround(
-                    static_cast<double>(prog.total_tiles - prog.completed_tiles) /
-                    tiles_per_sec);
-                eta = std::clamp<long long>(
-                    eta, 0, std::numeric_limits<int>::max());
-            }
-        }
-        callbacks.on_progress(prog, static_cast<int>(eta));
-    };
+    auto progress_cb = make_tile_progress_callback(image_start_time, callbacks.on_progress);
 
     TileProcessor processor;
     std::expected<void, TileProcessorError> result;
-    if (use_u16_pipeline) {
-        result = processor.process_image_u16_multipass(
-            prepared.input_image, output_image,
-            eng, tile_config,
-            config.double_upscale,
-            progress_cb,
-            cancel
-        );
+    if (resolved.use_u16_pipeline) {
+        result = processor.process_image_u16_multipass(prepared.input_image, output_sink.output_image, eng, tile_config,
+                                                       config.double_upscale, progress_cb, cancel);
     } else {
         upix::RowBandSink row_band_sink;
-        if (stream_encoder) {
-            row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint8_t* data) {
+        if (output_sink.stream_encoder) {
+            row_band_sink = [enc = output_sink.stream_encoder.get()](int y0, int rows, const uint8_t* data) {
                 enc->write_rows(y0, rows, data);  // noexcept: poisons on failure
             };
         }
         result = processor.process_image_u8_multipass(
-            prepared.input_image.data(),
-            stream_encoder ? nullptr : output_image.data(),
-            prepared.width, prepared.height, prepared.channels,
-            eng, tile_config,
-            config.double_upscale,
-            progress_cb,
+            prepared.input_image.data(), output_sink.stream_encoder ? nullptr : output_sink.output_image.data(),
+            prepared.width, prepared.height, prepared.channels, eng, tile_config, config.double_upscale, progress_cb,
             cancel,
-            /*enable_alpha_bicubic=*/true,
-            std::move(row_band_sink)
-        );
+            /*enable_alpha_bicubic=*/true, std::move(row_band_sink));
     }
 
     if (!result.has_value()) {
@@ -589,29 +647,12 @@ auto BatchRunner::infer_prepared_task(
             failure->message = result.error().message;
         }
         // A staged streaming file is removed by the encoder destructor when
-        // stream_encoder goes out of scope.
+        // output_sink.stream_encoder goes out of scope.
         return std::nullopt;
     }
 
-    ProcessedTask processed;
-    processed.in_path = prepared.in_path;
-    processed.out_path = prepared.out_path;
-    processed.task_index = prepared.task_index;
-    processed.out_width = resolved_size.width;
-    processed.out_height = resolved_size.height;
-    processed.channels = prepared.channels;
-    processed.scale = effective_marker_scale;
-    processed.needs_resize = resolved_size.needs_resize;
-    if (stream_encoder) {
-        processed.pixel_bytes = 0;  // no whole-frame buffer held (queue byte caps)
-        processed.final_out_path = stream_final_path.string();
-        processed.stream_encoder = std::move(stream_encoder);
-    } else {
-        processed.pixel_bytes = output_image.size();
-        processed.output_image = std::move(output_image);
-        processed.metadata = std::move(prepared.input_image.metadata());
-    }
-    return processed;
+    return assemble_processed_task(prepared, resolved.resolved_size, resolved.effective_marker_scale,
+                                   std::move(output_sink));
 }
 
 auto BatchRunner::can_coalesce_u8_queue_task(const PreparedTask& prepared,
@@ -652,14 +693,7 @@ auto BatchRunner::can_coalesce_u8_queue_task(const PreparedTask& prepared,
 
 auto BatchRunner::estimate_u8_queue_task_tiles_and_vram(const PreparedTask& prepared,
                                                         const Engine& eng) const -> U8QueueTaskEstimate {
-    TileConfig tile_config;
-    tile_config.tile_size = std::max(1, config.tile_size);
-    tile_config.overlap = std::clamp(config.tile_overlap, 0, tile_config.tile_size - 1);
-    tile_config.batch_size = std::max(1, config.batch_size);
-    if (eng.current_device() == DeviceType::GPU_VULKAN && tile_config.batch_size == 1) {
-        tile_config.batch_size = 2;
-    }
-    tile_config.tta_mode = config.tta_mode;
+    const TileConfig tile_config = make_u8_queue_tile_config(config, eng);
 
     const auto regions = TileProcessor{}.compute_tile_layout(
         prepared.width, prepared.height, tile_config);
@@ -712,14 +746,7 @@ auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,
     }
 
     const int scale_factor = eng.get_scale_factor();
-    TileConfig tile_config;
-    tile_config.tile_size = std::max(1, config.tile_size);
-    tile_config.overlap = std::clamp(config.tile_overlap, 0, tile_config.tile_size - 1);
-    tile_config.batch_size = std::max(1, config.batch_size);
-    if (eng.current_device() == DeviceType::GPU_VULKAN && tile_config.batch_size == 1) {
-        tile_config.batch_size = 2;
-    }
-    tile_config.tta_mode = config.tta_mode;
+    const TileConfig tile_config = make_u8_queue_tile_config(config, eng);
 
     struct ActiveItem {
         size_t result_index = 0;
@@ -727,9 +754,7 @@ auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,
         ResolvedOutputSize resolved_size{};
         int effective_marker_scale = 1;
         std::vector<TileRegion> regions;
-        std::unique_ptr<StreamingImageEncoder> stream_encoder;
-        std::filesystem::path stream_final_path;
-        Image output_image;
+        TaskOutputSink output_sink;
         bool emitted_to_caller_sink = false;
     };
 
@@ -751,129 +776,27 @@ auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,
             callbacks.on_current(fs::path(prepared.in_path).filename().string());
         }
 
-        const auto resolved_res = resolve_output_dimensions(
-            prepared.width, prepared.height, scale_factor, config);
-        if (!resolved_res.has_value()) {
-            LOG_ERROR("Task", "Invalid output dimensions for {}: {}",
-                      prepared.in_path, resolved_res.error());
-            if (callbacks.on_error) callbacks.on_error(prepared.in_path, resolved_res.error());
-            results[i].failure.message = resolved_res.error();
+        auto resolved_output = resolve_task_output(*this, prepared, scale_factor);
+        if (!resolved_output.has_value()) {
+            results[i].failure.message = std::move(resolved_output.error());
             continue;
         }
-        const ResolvedOutputSize resolved_size = resolved_res.value();
+        const ResolvedTaskOutput& resolved = resolved_output.value();
 
-        if (!overwrite_original && !config.filename_template.empty() &&
-            (template_uses_dimensions(config.filename_template) ||
-             config.has_custom_output_size())) {
-            const fs::path current_out(prepared.out_path);
-            const std::string formatted = format_output_filename(
-                config.filename_template,
-                FilenameTemplateContext{
-                    .stem = fs::path(prepared.in_path).stem().string(),
-                    .model = model_name_used,
-                    .scale = resolved_size.effective_scale,
-                    .width = resolved_size.width,
-                    .height = resolved_size.height,
-                });
-            if (formatted != prepared.template_stem) {
-                fs::path refreshed = current_out.parent_path() /
-                                     (formatted + current_out.extension().string());
-                if (refreshed != current_out) {
-                    if (overwrite_policy == OverwritePolicy::Rename) {
-                        refreshed = claim_unique_output_path(refreshed);
-                    }
-                    prepared.out_path = refreshed.string();
-                }
-                prepared.template_stem = formatted;
-            }
-        }
-
-        const std::filesystem::path out_path_obj(prepared.out_path);
-        const std::filesystem::path resolved_final_path = overwrite_original
-            ? fs::path(prepared.in_path)
-            : resolve_output_path(out_path_obj, config);
-        const std::string resolved_out_format =
-            infer_format_from_extension(resolved_final_path.string());
-
-        const int64_t out_w64 = static_cast<int64_t>(prepared.width) * scale_factor;
-        const int64_t out_h64 = static_cast<int64_t>(prepared.height) * scale_factor;
-        const uint64_t bytes_per_pixel = static_cast<uint64_t>(std::max(1, prepared.channels));
-        const bool size_overflow =
-            out_w64 > 0 && out_h64 > 0 &&
-            static_cast<uint64_t>(out_w64) >
-                std::numeric_limits<size_t>::max() /
-                    (static_cast<uint64_t>(out_h64) * bytes_per_pixel);
-        if (out_w64 <= 0 || out_h64 <= 0 ||
-            out_w64 > std::numeric_limits<int>::max() ||
-            out_h64 > std::numeric_limits<int>::max() || size_overflow) {
-            LOG_ERROR("Task", "Upscaled output out of range: {}x{} at {}x",
-                      prepared.width, prepared.height, scale_factor);
-            if (callbacks.on_error) callbacks.on_error(prepared.in_path, "upscaled output dimensions out of range");
-            results[i].failure.message = "upscaled output dimensions out of range";
+        auto sink_res = prepare_task_output_sink(*this, prepared, resolved);
+        if (!sink_res.has_value()) {
+            results[i].failure.message = std::move(sink_res.error());
             continue;
-        }
-        const int native_width = static_cast<int>(out_w64);
-        const int native_height = static_cast<int>(out_h64);
-        const int effective_marker_scale = std::max(
-            1, static_cast<int>(std::lround(resolved_size.effective_scale)));
-
-        std::unique_ptr<StreamingImageEncoder> stream_encoder;
-        std::filesystem::path stream_final_path;
-        const bool suppress_stream_for_warning =
-            config.encoder.bit_depth == BitDepth::Bit16 &&
-            !format_supports_16bit(resolved_out_format);
-        if (!resolved_size.needs_resize && !suppress_stream_for_warning) {
-            if (resolved_out_format == "png" || resolved_out_format == "jpg" ||
-                resolved_out_format == "jpeg") {
-                if (overwrite_original && backup_original) {
-                    std::string backup_err;
-                    if (!backup_original_once(prepared.in_path, backup_err)) {
-                        LOG_ERROR("Task", "Failed to backup original before overwrite: {}",
-                                  backup_err);
-                        if (callbacks.on_error) callbacks.on_error(prepared.in_path, backup_err);
-                        results[i].failure.message = std::move(backup_err);
-                        continue;
-                    }
-                }
-                if (!resolved_final_path.parent_path().empty()) {
-                    std::error_code mk_ec;
-                    std::filesystem::create_directories(resolved_final_path.parent_path(), mk_ec);
-                    if (mk_ec) {
-                        LOG_ERROR("Task", "Cannot create output directory {}: {}",
-                                  resolved_final_path.parent_path().string(), mk_ec.message());
-                        if (callbacks.on_error) callbacks.on_error(prepared.in_path, mk_ec.message());
-                        results[i].failure.message = mk_ec.message();
-                        continue;
-                    }
-                }
-                const auto sr_xmp = sr_marker::build_xmp(
-                    model_name_used, effective_marker_scale,
-                    static_cast<int64_t>(std::time(nullptr)));
-                stream_encoder = StreamingImageEncoder::open(
-                    resolved_final_path, resolved_out_format, native_width, native_height,
-                    prepared.channels, config.output_quality, sr_xmp, config.encoder,
-                    prepared.input_image.metadata());
-                if (stream_encoder) {
-                    stream_final_path = resolved_final_path;
-                }
-            }
-        }
-
-        Image output_image;
-        if (!stream_encoder) {
-            output_image = Image(native_width, native_height, prepared.channels, 8);
         }
 
         ActiveItem item;
         item.result_index = i;
         item.prepared = std::move(prepared);
-        item.resolved_size = resolved_size;
-        item.effective_marker_scale = effective_marker_scale;
+        item.resolved_size = resolved.resolved_size;
+        item.effective_marker_scale = resolved.effective_marker_scale;
         item.regions = TileProcessor{}.compute_tile_layout(
             item.prepared.width, item.prepared.height, tile_config);
-        item.stream_encoder = std::move(stream_encoder);
-        item.stream_final_path = std::move(stream_final_path);
-        item.output_image = std::move(output_image);
+        item.output_sink = std::move(sink_res.value());
         active.push_back(std::move(item));
     }
 
@@ -887,34 +810,16 @@ auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,
     for (auto& item : active) {
         GPUTileTaskU8 gpu_task;
         gpu_task.input_data = item.prepared.input_image.data();
-        gpu_task.output_data = item.stream_encoder ? nullptr : item.output_image.data();
+        gpu_task.output_data = item.output_sink.stream_encoder ? nullptr : item.output_sink.output_image.data();
         gpu_task.input_width = item.prepared.width;
         gpu_task.input_height = item.prepared.height;
         gpu_task.channels = item.prepared.channels;
         gpu_task.regions = &item.regions;
         gpu_task.config = tile_config;
-        if (callbacks.on_progress) {
-            gpu_task.progress_callback = [this, batch_infer_start](const ProcessingProgress& prog) {
-                long long eta = 0;
-                if (prog.completed_tiles > 0 && prog.total_tiles > prog.completed_tiles) {
-                    const double elapsed = std::chrono::duration<double>(
-                        std::chrono::steady_clock::now() - batch_infer_start).count();
-                    if (elapsed > 0.1) {
-                        const double tiles_per_sec =
-                            static_cast<double>(prog.completed_tiles) / elapsed;
-                        eta = std::llround(
-                            static_cast<double>(prog.total_tiles - prog.completed_tiles) /
-                            tiles_per_sec);
-                        eta = std::clamp<long long>(eta, 0, std::numeric_limits<int>::max());
-                    }
-                }
-                callbacks.on_progress(prog, static_cast<int>(eta));
-            };
-        }
-        if (item.stream_encoder) {
-            gpu_task.row_band_sink = [enc = item.stream_encoder.get(),
-                                      emitted = &item.emitted_to_caller_sink](
-                                         int y0, int rows, const uint8_t* data) {
+        gpu_task.progress_callback = make_tile_progress_callback(batch_infer_start, callbacks.on_progress);
+        if (item.output_sink.stream_encoder) {
+            gpu_task.row_band_sink = [enc = item.output_sink.stream_encoder.get(),
+                                      emitted = &item.emitted_to_caller_sink](int y0, int rows, const uint8_t* data) {
                 *emitted = true;
                 enc->write_rows(y0, rows, data);
             };
@@ -925,25 +830,8 @@ auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,
     auto queue_res = eng.process_tiles_gpu_u8_queue(gpu_tasks, cancel);
     if (queue_res.has_value()) {
         for (auto& item : active) {
-            ProcessedTask processed;
-            processed.in_path = item.prepared.in_path;
-            processed.out_path = item.prepared.out_path;
-            processed.task_index = item.prepared.task_index;
-            processed.out_width = item.resolved_size.width;
-            processed.out_height = item.resolved_size.height;
-            processed.channels = item.prepared.channels;
-            processed.scale = item.effective_marker_scale;
-            processed.needs_resize = item.resolved_size.needs_resize;
-            if (item.stream_encoder) {
-                processed.pixel_bytes = 0;
-                processed.final_out_path = item.stream_final_path.string();
-                processed.stream_encoder = std::move(item.stream_encoder);
-            } else {
-                processed.pixel_bytes = item.output_image.size();
-                processed.output_image = std::move(item.output_image);
-                processed.metadata = std::move(item.prepared.input_image.metadata());
-            }
-            results[item.result_index].processed = std::move(processed);
+            results[item.result_index].processed = assemble_processed_task(
+                item.prepared, item.resolved_size, item.effective_marker_scale, std::move(item.output_sink));
         }
         return results;
     }
@@ -958,7 +846,7 @@ auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,
     if (stalled || is_cancelled() || retryable) {
         const bool defer_error_callback = retryable;
         for (auto& item : active) {
-            item.stream_encoder.reset();
+            item.output_sink.stream_encoder.reset();
             auto& out = results[item.result_index];
             out.failure.retryable = retryable;
             out.failure.stalled = stalled;
@@ -981,8 +869,8 @@ auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,
                 "Coalesced u8 queue batch of {} failed ({}), falling back to per-image inference",
                 active.size(), err.message);
     for (auto& item : active) {
-        item.stream_encoder.reset();
-        item.output_image = Image{};
+        item.output_sink.stream_encoder.reset();
+        item.output_sink.output_image = Image{};
         auto& out = results[item.result_index];
         if (item.emitted_to_caller_sink) {
             out.failure.message = err.message;
