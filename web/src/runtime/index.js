@@ -14,6 +14,7 @@ import {
   MAX_WASM_WORKERS,
   defaultThreadCount,
   formatWasmDeviceName,
+  normalizePowerPreference,
   probeWebGpu,
   probeWebNn,
   probeWebNnDevice,
@@ -192,9 +193,10 @@ function normalizeWebNnProbeRequest(probeWebNnOpt) {
   return { eager: false, devices: null, stopOnFirstAvailable: false };
 }
 
-function needsWebNnUpgrade(cachedWebNn, req) {
+function needsWebNnUpgrade(cachedWebNn, req, powerPref) {
   if (!req.eager) return false;
   if (!cachedWebNn) return true;
+  if (cachedWebNn.powerPreference && cachedWebNn.powerPreference !== powerPref) return true;
   const devices = cachedWebNn.features?.webnnDevices;
   if (!devices) return cachedWebNn.probed === false;
   if (req.stopOnFirstAvailable) {
@@ -430,20 +432,38 @@ class UpixRuntime {
     }
   }
 
-  async getCapabilities({ refresh = false, probeGpu = false, probeWebNn: shouldProbeWebNn = false } = {}) {
+  async getCapabilities({
+    refresh = false,
+    probeGpu = false,
+    probeWebNn: shouldProbeWebNn = false,
+    powerPreference,
+    gpuPower,
+    webnnPower,
+    webnnPowerPreference,
+  } = {}) {
     const webnnReq = normalizeWebNnProbeRequest(shouldProbeWebNn);
+    const powerPref = normalizePowerPreference(
+      powerPreference || gpuPower || webnnPower || webnnPowerPreference,
+    );
     if (this.cachedCapabilities && !refresh) {
-      const upgradeGpu = probeGpu && this.cachedCapabilities.webgpu?.probed === false;
-      const upgradeWebNn = needsWebNnUpgrade(this.cachedCapabilities.webnn, webnnReq);
+      const cachedGpuPower = normalizePowerPreference(this.cachedCapabilities.webgpu?.powerPreference);
+      const upgradeGpu = probeGpu && (
+        this.cachedCapabilities.webgpu?.probed === false
+        || cachedGpuPower !== powerPref
+      );
+      const upgradeWebNn = needsWebNnUpgrade(this.cachedCapabilities.webnn, webnnReq, powerPref);
       if (upgradeGpu || upgradeWebNn) {
         const [webgpu, webnn] = await Promise.all([
-          upgradeGpu ? probeWebGpu({ eager: true }) : this.cachedCapabilities.webgpu,
+          upgradeGpu
+            ? probeWebGpu({ eager: true, powerPreference: powerPref })
+            : this.cachedCapabilities.webgpu,
           upgradeWebNn
             ? probeWebNn({
               eager: true,
               devices: webnnReq.devices,
               stopOnFirstAvailable: webnnReq.stopOnFirstAvailable,
               existing: this.cachedCapabilities.webnn,
+              powerPreference: powerPref,
             })
             : this.cachedCapabilities.webnn,
         ]);
@@ -462,11 +482,12 @@ class UpixRuntime {
     }
 
     const [webgpu, webnn] = await Promise.all([
-      probeWebGpu({ eager: probeGpu }),
+      probeWebGpu({ eager: probeGpu, powerPreference: powerPref }),
       probeWebNn({
         eager: webnnReq.eager,
         devices: webnnReq.devices,
         stopOnFirstAvailable: webnnReq.stopOnFirstAvailable,
+        powerPreference: powerPref,
       }),
     ]);
 
@@ -499,7 +520,7 @@ class UpixRuntime {
   }
 
   async probeWebNnDevice(deviceType = 'gpu', powerPreference = 'default') {
-    return probeWebNnDevice(deviceType, powerPreference);
+    return probeWebNnDevice(deviceType, normalizePowerPreference(powerPreference));
   }
 
   async listModels(options = {}) {
@@ -570,12 +591,24 @@ class UpixRuntime {
     });
   }
 
-  async resolveBackend(requestedBackend = 'auto') {
+  async resolveBackend(requestedBackend = 'auto', {
+    powerPreference,
+    gpuPower,
+    webnnPower,
+    webnnPowerPreference,
+  } = {}) {
     const req = (requestedBackend || 'auto').toLowerCase();
     if (req === 'webgpu' || req === 'wasm' || req === 'webnn') {
       return req;
     }
-    const caps = await this.getCapabilities({ probeGpu: true, probeWebNn: false });
+    const powerPref = normalizePowerPreference(
+      powerPreference || gpuPower || webnnPower || webnnPowerPreference,
+    );
+    const caps = await this.getCapabilities({
+      probeGpu: true,
+      probeWebNn: false,
+      powerPreference: powerPref,
+    });
     if (caps.webgpu.available) return 'webgpu';
     return 'wasm';
   }
@@ -591,6 +624,8 @@ class UpixRuntime {
     const {
       modelName = 'AnimeJaNai-v2-Compact-x2',
       backend = 'auto',
+      powerPreference,
+      gpuPower,
       webnnDevice: rawWebnnDevice = 'gpu',
       webnnPower,
       webnnPowerPreference,
@@ -615,7 +650,9 @@ class UpixRuntime {
       onFallback,
     } = options;
 
-    const powerPref = webnnPower || webnnPowerPreference || 'high-performance';
+    const powerPref = normalizePowerPreference(
+      powerPreference || gpuPower || webnnPower || webnnPowerPreference,
+    );
     // Batch callers (e.g. `upscaleBatch`) pass `batchSizeHint = files.length` so the auto
     // router can amortize WebNN's cold compile across the batch; default is a single image.
     const hintBatchSize = Math.max(1, Math.floor(Number(batchSizeHint) || 1));
@@ -653,6 +690,7 @@ class UpixRuntime {
       caps = await this.getCapabilities({
         probeGpu: reqBackend === 'webgpu',
         probeWebNn: reqBackend === 'webnn' ? { devices: [webnnDevice] } : false,
+        powerPreference: powerPref,
       });
       // Explicit `backend: 'webgpu' | 'webnn' | 'wasm'` (e.g. bench-webnn.mjs): never rerouted.
       backendUsed = reqBackend;
@@ -660,6 +698,7 @@ class UpixRuntime {
       caps = await this.getCapabilities({
         probeGpu: true,
         probeWebNn: false,
+        powerPreference: powerPref,
       });
       if (!this.webnnAutoDisabled) {
         if (caps.webgpu?.available) {
@@ -670,12 +709,14 @@ class UpixRuntime {
             caps = await this.getCapabilities({
               probeGpu: false,
               probeWebNn: { devices: ['gpu'] },
+              powerPreference: powerPref,
             });
           }
         } else {
           caps = await this.getCapabilities({
             probeGpu: false,
             probeWebNn: { devices: WEBNN_ALL_DEVICES, stopOnFirstAvailable: true },
+            powerPreference: powerPref,
           });
         }
       }
@@ -784,7 +825,7 @@ class UpixRuntime {
       alphaScaled = this.wasm.bicubicScaleU8(alphaIn, inW, inH, outW, outH);
     }
 
-    const pinnedInput = this.wasm.pinImageU8(decoded.pixels, inW, inH, srcChannels);
+    const pinnedInput = this.wasm.pinImageU8(decoded.pixels, inW, inH, decoded.pixelChannels ?? srcChannels);
 
     // `pinnedInput` now owns the only needed copy (inside WASM linear memory).
     // Drop the JS-side decoded pixels: they would otherwise stay reachable for
@@ -829,7 +870,14 @@ class UpixRuntime {
           const avgMs = sumTileMs / completedCount;
           const remaining = Math.max(0, tilesTotal - completedCount);
           const concurrency = backendUsed === 'wasm'
-            ? Math.max(1, Math.min(wasmThreads || defaultThreadCount(), tilesTotal, systemThreadMax()))
+            ? Math.max(
+              1,
+              Math.min(
+                wasmThreads || defaultThreadCount(modelPayload?.binBytes?.byteLength),
+                tilesTotal,
+                systemThreadMax(),
+              ),
+            )
             : 1;
           const effectiveTileMs = avgMs / concurrency;
           const etaMs = remaining * effectiveTileMs;
@@ -855,9 +903,10 @@ class UpixRuntime {
               wasmBridge: this.wasm,
               modelPayload,
               regions,
-              extractTile: (r, ch) => pinnedInput.extractTile(r, ch),
+              extractTile: (r, ch) => pinnedInput.extractTileView(r, ch),
               channels: modelChannels,
               preferFp16,
+              powerPreference: powerPref,
               signal,
               onCompiled: () => emitProgress({
                 phase: 'infer',
@@ -1086,14 +1135,18 @@ class UpixRuntime {
     modelName = '',
     tileSize = 128,
     preferFp16 = true,
+    powerPreference,
+    gpuPower,
     webnnDevice = 'gpu',
     webnnPower,
     webnnPowerPreference,
     wasmThreads = 1,
   } = {}) {
     await this.init();
-    const resolvedBackend = await this.resolveBackend(backend);
-    const powerPref = webnnPower || webnnPowerPreference || 'high-performance';
+    const powerPref = normalizePowerPreference(
+      powerPreference || gpuPower || webnnPower || webnnPowerPreference,
+    );
+    const resolvedBackend = await this.resolveBackend(backend, { powerPreference: powerPref });
 
     let modelPayload = null;
     if (modelName && modelName !== SYNTH_BENCHMARK_MODEL_NAME) {
@@ -1126,6 +1179,7 @@ class UpixRuntime {
         tileSize,
         channels,
         preferFp16,
+        powerPreference: powerPref,
       });
     } else if (resolvedBackend === 'webnn') {
       const webnnBackend = await this.getWebNnBackend();

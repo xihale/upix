@@ -14,7 +14,7 @@
 //
 // Concurrency: one ncnn::Net is driven by one worker at a time, and multiple
 // tiles may be recorded into a single VkCompute command buffer. A fixed-capacity
-// ring of stats workspaces (each sized for 2 * group_ * kMaxBlocksPerGroup
+// ring of stats workspaces (each sized for 2 * group_ * max_blocks_per_group(group_)
 // floats) is pre-allocated in create_pipeline() from a shared per-device
 // VkBlobAllocator and released in destroy_pipeline(). Each forward_inplace()
 // call advances the ring slot atomically with zero per-call allocations,
@@ -127,8 +127,30 @@ public:
     }
 
 #if NCNN_VULKAN
-    static constexpr uint32_t kMaxBlocksPerGroup = 32u;
+    static constexpr uint32_t kMaxBlocksPerGroup = 128u;
+    static constexpr uint32_t kTargetTotalWorkgroups = 256u;
+    static constexpr uint32_t kPackedElemsPerBlock = 512u;
     static constexpr size_t kStatsRingSize = 8u;
+
+    static uint32_t max_blocks_per_group(int group) {
+        if (group <= 0) return 1u;
+        const uint32_t g = static_cast<uint32_t>(group);
+        const uint32_t per_group = (kTargetTotalWorkgroups + g - 1u) / g;
+        return std::clamp(per_group, 1u, kMaxBlocksPerGroup);
+    }
+
+    static uint32_t compute_n_blocks(uint32_t w, uint32_t h, uint32_t channels_g_packed, uint32_t cstep, int group,
+                                     int elempack, bool use_fp16_storage) {
+        if (elempack == 1 && use_fp16_storage && ((cstep & 1u) != 0u)) {
+            return 1u;
+        }
+        const uint32_t total_slices = channels_g_packed * h;
+        if (total_slices <= 1u) return 1u;
+        const uint64_t packed_elems_per_group = static_cast<uint64_t>(total_slices) * w;
+        const uint64_t work_blocks = std::max<uint64_t>(1u, packed_elems_per_group / kPackedElemsPerBlock);
+        const uint32_t cap = std::min(total_slices, max_blocks_per_group(group));
+        return static_cast<uint32_t>(std::min<uint64_t>(work_blocks, static_cast<uint64_t>(std::max(1u, cap))));
+    }
 
     int create_pipeline(const ncnn::Option& opt) override {
         if (!opt.use_vulkan_compute) return 0;
@@ -170,8 +192,8 @@ public:
                 destroy_pipeline(opt);
                 return -100;
             }
-            const int max_stats_elems =
-                static_cast<int>(2u * static_cast<size_t>(group_) * kMaxBlocksPerGroup);
+            const uint32_t cap_blocks = max_blocks_per_group(group_);
+            const int max_stats_elems = static_cast<int>(2u * static_cast<size_t>(group_) * cap_blocks);
             stats_ring_.resize(kStatsRingSize);
             for (auto& slot : stats_ring_) {
                 slot.create(max_stats_elems, 4u, 1, stats_allocator_.get());
@@ -318,15 +340,23 @@ public:
         const uint32_t channels_g_packed = packed_channels / static_cast<uint32_t>(group_);
         const uint32_t channels_g_scalar = channels_g_packed * static_cast<uint32_t>(elempack);
 
+        // Partition workgroups across channels_g_packed * h slices, bounded by
+        // packed work size and per-group cap. Odd-cstep FP16 pack1 stays at 1
+        // block so cross-channel 32-bit half-pair words are written once.
+        const uint32_t n_blocks =
+            compute_n_blocks(w, h, channels_g_packed, cstep, group_, elempack, opt.use_fp16_storage);
+        const bool odd_group_boundary_fp16_pack1 =
+            (elempack == 1 && opt.use_fp16_storage && group_ > 1 && (((channels_g_packed * cstep) & 1u) != 0u));
+        const bool fused_single_block = (n_blocks == 1u && !odd_group_boundary_fp16_pack1);
+
         // Reuse a pre-allocated fixed-capacity stats workspace slot from the ring:
         //   [0 .. 2*group_*n_blocks - 1] = per-(group,block) [sum, sqsum] partials.
-        // Zero per-call allocator churn and no cross-tile aliasing inside
-        // multi-tile VkCompute command buffers.
-        const uint32_t n_blocks = std::min(h, kMaxBlocksPerGroup);
+        // Fused single-block dispatches never read or write stats_data.
         if (stats_ring_.empty()) return -100;
         const uint32_t slot =
-            stats_slot_.fetch_add(1u, std::memory_order_relaxed) %
-            static_cast<uint32_t>(stats_ring_.size());
+            fused_single_block
+                ? 0u
+                : (stats_slot_.fetch_add(1u, std::memory_order_relaxed) % static_cast<uint32_t>(stats_ring_.size()));
         const ncnn::VkMat& stats = stats_ring_[slot];
         if (stats.data == nullptr) return -100;
 
@@ -336,14 +366,13 @@ public:
         constants[2].i = static_cast<int>(cstep);
         constants[3].i = static_cast<int>(channels_g_packed);
         constants[4].i = static_cast<int>(packed_channels);
-        constants[5].i = 0;  // mode: chunked reduce
+        constants[5].i = fused_single_block ? 1 : 0; // mode: 1=fused, 0=chunked reduce
         constants[6].i = affine_;
         constants[7].f = eps_;
         constants[8].f = 1.0f / static_cast<float>(channels_g_scalar * w * h);
         constants[9].i = static_cast<int>(n_blocks);
 
-        // Grid: N_blocks 256-wide workgroups per group for both pass 0 (chunked reduce)
-        // and pass 1 (fused finalize + normalize).
+        // Grid: n_blocks 256-wide workgroups per group.
         ncnn::VkMat dispatcher;
         dispatcher.dims = 3;
         dispatcher.w = 1;
@@ -359,8 +388,10 @@ public:
         bindings[3] = weights_gpu_;
         cmd.record_pipeline(pipe, bindings, constants, dispatcher);
 
-        constants[5].i = 2;  // mode: fused finalize + normalize
-        cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+        if (!fused_single_block) {
+            constants[5].i = 2; // mode: fused finalize + normalize
+            cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+        }
         return 0;
     }
 #endif  // NCNN_VULKAN

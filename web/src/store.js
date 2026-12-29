@@ -4,6 +4,7 @@
 import {
   readStoredLocalePref, resolveLocale, setActiveLocale, t, writeStoredLocalePref,
 } from './i18n/index.js';
+import { normalizePowerPreference } from './runtime/backends/probe.js';
 
 export function createStore(initial) {
   let state = initial;
@@ -37,8 +38,8 @@ const FILE_CONFLICT_POLICIES = ['rename', 'overwrite', 'skip'];
 const DEFAULT_SETTINGS = {
   modelName: '',
   backend: 'auto',
+  gpuPower: 'default',
   webnnDevice: 'gpu',
-  webnnPower: 'default',
   outputFormat: 'follow',
   quality: 90,
   jpegSubsampling: '420',
@@ -102,6 +103,10 @@ function loadPersisted() {
     for (const key of Object.keys(DEFAULT_SETTINGS)) {
       if (key in saved && typeof saved[key] === typeof DEFAULT_SETTINGS[key]) settings[key] = saved[key];
     }
+    if (typeof saved.gpuPower !== 'string' && typeof saved.webnnPower === 'string') {
+      settings.gpuPower = saved.webnnPower;
+    }
+    settings.gpuPower = normalizePowerPreference(settings.gpuPower);
     if (!COMPARE_MODES.includes(settings.compareMode)) settings.compareMode = DEFAULT_SETTINGS.compareMode;
     if (!FILE_CONFLICT_POLICIES.includes(settings.fileConflictPolicy)) {
       settings.fileConflictPolicy = DEFAULT_SETTINGS.fileConflictPolicy;

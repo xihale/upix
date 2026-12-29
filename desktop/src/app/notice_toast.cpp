@@ -1,4 +1,5 @@
 // app/notice_toast.cpp — global auto-dismissing toast notification overlay.
+#include "app/event_wait_policy.hpp"
 #include "app/internal.hpp"
 #include "app/idle_wait.hpp"
 #include "i18n.hpp"
@@ -59,7 +60,7 @@ void renderNoticeToast(ImDrawList* rootDl, ImVec2 winSize, upix::views::UiViewSt
                 ui.noticeToastVisible = false;
                 ui.noticeToastTimerActive = false;
                 ui.noticeToastFading = false;
-                redrawFrames = std::max(redrawFrames, 2);
+                requestRedraw(redrawFrames, RedrawBudget::SingleFrame);
                 return;
             }
             const double fadeElapsed = ui.noticeToastElapsedSec - kNoticeAutoDismissSec;
@@ -68,13 +69,12 @@ void renderNoticeToast(ImDrawList* rootDl, ImVec2 winSize, upix::views::UiViewSt
                 ui.noticeToastVisible = false;
                 ui.noticeToastTimerActive = false;
                 ui.noticeToastFading = false;
-                redrawFrames = std::max(redrawFrames, 2);
+                requestRedraw(redrawFrames, RedrawBudget::SingleFrame);
                 return;
             }
             alpha = std::clamp(1.0f - static_cast<float>(fadeElapsed / kNoticeFadeOutSec), 0.0f, 1.0f);
             ui.noticeToastFading = true;
             ui.noticeToastTimerActive = true;
-            redrawFrames = std::max(redrawFrames, 2);
         } else {
             ui.noticeToastFading = false;
             ui.noticeToastTimerActive = !pairingOpen;
@@ -165,7 +165,7 @@ void renderNoticeToast(ImDrawList* rootDl, ImVec2 winSize, upix::views::UiViewSt
         ui.noticeToastHovered = false;
         ui.noticeToastTimerActive = false;
         ui.noticeToastFading = false;
-        redrawFrames = std::max(redrawFrames, 2);
+        requestRedraw(redrawFrames, RedrawBudget::SingleFrame);
     } else if (pairingOpen) {
         drawIcon(dl, "x", ImVec2(closePos.x + closeSz * 0.5f, closePos.y + closeSz * 0.5f),
                  dp(12.0f), withAlpha(t.mute, alpha));

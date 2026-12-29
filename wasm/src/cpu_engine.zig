@@ -49,19 +49,46 @@ const Tensor = struct {
     }
 };
 
+const WORKSPACE_CACHE_MAX_BUFFERS: usize = 40;
+const DEFAULT_WORKSPACE_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+
 const Workspace = struct {
     allocator: std.mem.Allocator,
     free_buffers: std.ArrayList([]f32),
+    free_bytes: usize,
+    max_free_bytes: usize,
     col_buf: []f32,
     b_pack: []f32,
 
     fn init(allocator: std.mem.Allocator) Workspace {
+        return initWithBudget(allocator, DEFAULT_WORKSPACE_CACHE_MAX_BYTES);
+    }
+
+    fn initWithBudget(allocator: std.mem.Allocator, max_free_bytes: usize) Workspace {
         return .{
             .allocator = allocator,
             .free_buffers = .empty,
+            .free_bytes = 0,
+            .max_free_bytes = max_free_bytes,
             .col_buf = &.{},
             .b_pack = &.{},
         };
+    }
+
+    fn clearCache(self: *Workspace) void {
+        for (self.free_buffers.items) |buf| {
+            self.allocator.free(buf);
+        }
+        self.free_buffers.clearRetainingCapacity();
+        self.free_bytes = 0;
+        if (self.col_buf.len > 0) {
+            self.allocator.free(self.col_buf);
+            self.col_buf = &.{};
+        }
+        if (self.b_pack.len > 0) {
+            self.allocator.free(self.b_pack);
+            self.b_pack = &.{};
+        }
     }
 
     fn deinit(self: *Workspace) void {
@@ -95,9 +122,12 @@ const Workspace = struct {
             }
         }
 
-        const backing: []f32 = if (best_idx) |idx|
-            self.free_buffers.swapRemove(idx)
-        else if (self.free_buffers.pop()) |any| blk: {
+        const backing: []f32 = if (best_idx) |idx| blk: {
+            const reused = self.free_buffers.swapRemove(idx);
+            self.free_bytes -|= reused.len * @sizeOf(f32);
+            break :blk reused;
+        } else if (self.free_buffers.pop()) |any| blk: {
+            self.free_bytes -|= any.len * @sizeOf(f32);
             if (any.len >= len) break :blk any;
             const grown = self.allocator.realloc(any, len) catch |err| {
                 self.allocator.free(any);
@@ -126,10 +156,15 @@ const Workspace = struct {
 
     fn recycle(self: *Workspace, t: Tensor) void {
         if (t.backing.len == 0) return;
-        if (self.free_buffers.items.len < 40) {
+        const buf_bytes = t.backing.len *| @sizeOf(f32);
+        if (self.free_buffers.items.len < WORKSPACE_CACHE_MAX_BUFFERS and
+            self.free_bytes +| buf_bytes <= self.max_free_bytes)
+        {
             self.free_buffers.append(self.allocator, t.backing) catch {
                 self.allocator.free(t.backing);
+                return;
             };
+            self.free_bytes += buf_bytes;
         } else {
             self.allocator.free(t.backing);
         }
@@ -2797,25 +2832,31 @@ pub const WasmCpuEngine = struct {
         self.last_error_len = res.len;
     }
 
-    pub fn loadModelBytes(
-        self: *WasmCpuEngine,
-        model_name: []const u8,
-        param_text: []const u8,
-        bin_bytes: []const u8,
-    ) !void {
-        var parsed = ncnn.parseNcnnModel(self.allocator, model_name, param_text, bin_bytes) catch |err| {
-            self.setErr("ncnn parse failed: {s}", .{@errorName(err)});
-            return err;
-        };
+    pub fn loadParsedGraph(self: *WasmCpuEngine, parsed_in: ncnn.NcnnGraph) !void {
+        var parsed = parsed_in;
         errdefer parsed.deinit(self.allocator);
 
         const new_plan = try buildExecPlan(self.allocator, &parsed);
 
         if (self.plan) |*old_plan| old_plan.deinit(self.allocator);
         if (self.graph_data) |*old_g| old_g.deinit(self.allocator);
+        self.workspace.clearCache();
         self.graph_data = parsed;
         self.plan = new_plan;
         self.last_error_len = 0;
+    }
+
+    pub fn loadModelBytes(
+        self: *WasmCpuEngine,
+        model_name: []const u8,
+        param_text: []const u8,
+        bin_bytes: []const u8,
+    ) !void {
+        const parsed = ncnn.parseNcnnModel(self.allocator, model_name, param_text, bin_bytes) catch |err| {
+            self.setErr("ncnn parse failed: {s}", .{@errorName(err)});
+            return err;
+        };
+        try self.loadParsedGraph(parsed);
     }
 
     pub fn graph(self: *const WasmCpuEngine) ?*const ncnn.NcnnGraph {
@@ -4122,4 +4163,49 @@ test "bicubic forwardInterp 4-row ring cache matches 2d reference" {
 
         try assertClose(actual, expect, 1e-5);
     }
+}
+
+test "Workspace.recycle enforces total byte budget and releases excess buffers" {
+    const alloc = std.testing.allocator;
+    var ws = Workspace.initWithBudget(alloc, 1024); // 256 f32s max cached
+    defer ws.deinit();
+
+    // Allocate 3 tensors of 128 f32s (512 bytes each).
+    const t1 = try ws.allocTensor(16, 8, 1, 1.0);
+    const t2 = try ws.allocTensor(16, 8, 1, 2.0);
+    const t3 = try ws.allocTensor(16, 8, 1, 3.0);
+
+    // First two fit inside the 1024-byte budget.
+    ws.recycle(t1);
+    try std.testing.expectEqual(@as(usize, 1), ws.free_buffers.items.len);
+    try std.testing.expectEqual(@as(usize, 512), ws.free_bytes);
+
+    ws.recycle(t2);
+    try std.testing.expectEqual(@as(usize, 2), ws.free_buffers.items.len);
+    try std.testing.expectEqual(@as(usize, 1024), ws.free_bytes);
+
+    // Third exceeds the byte budget and must be freed rather than cached.
+    ws.recycle(t3);
+    try std.testing.expectEqual(@as(usize, 2), ws.free_buffers.items.len);
+    try std.testing.expectEqual(@as(usize, 1024), ws.free_bytes);
+
+    // Reusing a cached buffer reduces free_bytes so a subsequent recycle fits again.
+    const t4 = try ws.allocTensor(16, 8, 1, null);
+    try std.testing.expectEqual(@as(usize, 1), ws.free_buffers.items.len);
+    try std.testing.expectEqual(@as(usize, 512), ws.free_bytes);
+    ws.recycle(t4);
+    try std.testing.expectEqual(@as(usize, 2), ws.free_buffers.items.len);
+    try std.testing.expectEqual(@as(usize, 1024), ws.free_bytes);
+
+    // A single buffer larger than the entire budget is never retained (allocTensor
+    // pops and grows one cached 512-byte buffer to 1280 bytes, then recycle frees it).
+    const big = try ws.allocTensor(20, 16, 1, null); // 320 f32s = 1280 bytes > 1024
+    ws.recycle(big);
+    try std.testing.expectEqual(@as(usize, 1), ws.free_buffers.items.len);
+    try std.testing.expectEqual(@as(usize, 512), ws.free_bytes);
+
+    // clearCache releases all cached buffers and resets free_bytes to 0.
+    ws.clearCache();
+    try std.testing.expectEqual(@as(usize, 0), ws.free_buffers.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ws.free_bytes);
 }

@@ -661,6 +661,36 @@ int test_u8_queue_vram_budget() {
     return 0;
 }
 
+int test_should_use_direct_staging_shaders_from() {
+    // Discrete GPU (type == 0): disabled even if a ReBAR / host-visible
+    // device-local memory type is exposed.
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(0, false, nullptr));
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(0, true, nullptr));
+
+    // Integrated GPU (type == 1): enabled only when unified memory is present.
+    CHECK(upix::detail::should_use_direct_staging_shaders_from(1, true, nullptr));
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(1, false, nullptr));
+
+    // Virtual GPU (type == 2) and CPU / llvmpipe (type == 3): disabled by default.
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(2, true, nullptr));
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(3, true, nullptr));
+
+    // Diagnostic environment overrides UPIX_GPU_DIRECT_STAGING=0 / 1.
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(1, true, "0"));
+    CHECK(upix::detail::should_use_direct_staging_shaders_from(0, false, "1"));
+    CHECK(upix::detail::should_use_direct_staging_shaders_from(3, false, "1"));
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(0, true, "0"));
+
+    // Empty or malformed override strings fall back to the device policy.
+    CHECK(upix::detail::should_use_direct_staging_shaders_from(1, true, ""));
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(0, true, ""));
+    CHECK(upix::detail::should_use_direct_staging_shaders_from(1, true, "2"));
+    CHECK(!upix::detail::should_use_direct_staging_shaders_from(0, true, "true"));
+    CHECK(upix::detail::should_use_direct_staging_shaders_from(1, true, "01"));
+
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -675,6 +705,7 @@ int main() {
     if (test_run_prefetched_tile_batches() != 0) return 1;
     if (test_u8_queue_band_ring_slots() != 0) return 1;
     if (test_u8_queue_vram_budget() != 0) return 1;
+    if (test_should_use_direct_staging_shaders_from() != 0) return 1;
     std::println("test_ncnn_pipeline_helpers: all OK");
     return 0;
 }

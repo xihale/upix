@@ -14,6 +14,7 @@ import {
   putWorkspaceItems, putWorkspaceMeta, putWorkspaceMetas, putWorkspaceOutput,
 } from './runtime/workspace-store.js';
 import { WasmBootError } from './runtime/wasm-bridge.js';
+import { normalizePowerPreference } from './runtime/backends/probe.js';
 import {
   appendFilenameSuffix, createThumbnailBlob, formatBatchZipFilename, sanitizeFilename,
 } from './runtime/image-io.js';
@@ -450,10 +451,26 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     bootRetrying: false,
   });
 
-  async function refreshCaps({ silent = false, refresh = false, probeGpu = false, probeWebNn = false } = {}) {
+  const currentPowerPreference = () => {
+    const s = get().settings;
+    return normalizePowerPreference(s?.gpuPower ?? s?.webnnPower);
+  };
+
+  async function refreshCaps({
+    silent = false,
+    refresh = false,
+    probeGpu = false,
+    probeWebNn = false,
+    powerPreference,
+  } = {}) {
     if (!silent) store.set({ capsLoading: true });
     try {
-      const caps = await runtime.getCapabilities({ refresh, probeGpu, probeWebNn });
+      const caps = await runtime.getCapabilities({
+        refresh,
+        probeGpu,
+        probeWebNn,
+        powerPreference: normalizePowerPreference(powerPreference ?? currentPowerPreference()),
+      });
       store.set(s => ({
         caps,
         capsLoading: false,
@@ -634,11 +651,13 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
 
   function buildOptions(item, signal) {
     const s = get().settings;
+    const powerPreference = normalizePowerPreference(s.gpuPower ?? s.webnnPower);
     const options = {
       modelName: s.modelName,
       backend: s.backend,
+      powerPreference,
       webnnDevice: s.webnnDevice,
-      webnnPower: s.webnnPower,
+      webnnPower: powerPreference,
       tileOverlap: s.tileOverlap,
       preferFp16: s.preferFp16,
       outputFormat: s.outputFormat,
@@ -1133,7 +1152,7 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     const setProbe = value => store.set(s => ({ lab: { ...s.lab, webnn: { ...s.lab.webnn, [device]: value } } }));
     setProbe({ status: 'probing' });
     try {
-      const res = await runtime.probeWebNnDevice(device);
+      const res = await runtime.probeWebNnDevice(device, currentPowerPreference());
       setProbe({ status: res.available ? 'ok' : 'fail', reason: res.reason });
     } catch (error) {
       setProbe({ status: 'fail', reason: errorMessage(error) });
@@ -1158,12 +1177,14 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
       setRow({ status: 'running' });
       try {
         const isNn = def.id.startsWith('webnn:');
+        const powerPreference = currentPowerPreference();
         const res = await runtime.benchmark({
           backend: isNn ? 'webnn' : def.id,
           webnnDevice: isNn ? def.id.slice('webnn:'.length) : settings.webnnDevice,
           modelName: settings.modelName || undefined,
           tileSize,
-          webnnPower: settings.webnnPower,
+          powerPreference,
+          webnnPower: powerPreference,
           preferFp16: settings.preferFp16,
           wasmThreads: settings.wasmThreads === 'auto' ? 0 : Number(settings.wasmThreads),
         });
