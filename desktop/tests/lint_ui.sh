@@ -35,7 +35,6 @@
 # R4(b) exemptions — public controls/ helpers that are not interactive
 # components. One `r4-exempt: <name>: <reason>` line each; keep reasons real.
 # r4-exempt: asciiUpperCopy: text measure helper
-# r4-exempt: busyArc: visual primitive (busy spinner)
 # r4-exempt: decodeUtf8: text helper
 # r4-exempt: drawIconLabelCentered: draw primitive
 # r4-exempt: drawInner: draw primitive
